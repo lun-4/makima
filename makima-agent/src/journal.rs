@@ -1170,12 +1170,7 @@ impl SessionJournal {
                     .all(|entry| entry.snapshot.revision > target)
                 {
                     Self::emit_unwritten(&mut state);
-                    Some(
-                        state
-                            .writer
-                            .as_ref()
-                            .map(|writer| writer.append(Vec::new())),
-                    )
+                    Some(state.writer.as_ref().map(SessionWriter::drained))
                 } else {
                     None
                 }

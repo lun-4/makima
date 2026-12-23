@@ -19,7 +19,7 @@ export type NodeEvent = {
 export type Service = {
   read list: (Service) -> { Node },
   -- Calls `handler` when a machine comes or goes.
-  read subscribe: (Service, owner: plugin.Owner, handler: (NodeEvent) -> ()) -> (),
+  read subscribe: (Service, owner: plugin.Owner, handler: (NodeEvent, call: plugin.Call) -> ()) -> (),
 }
 
 return plugin.contract<<Service>> { name = 'ukai/nodes', version = 1 }

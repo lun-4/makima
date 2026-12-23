@@ -118,8 +118,14 @@ impl Tui {
     /// Waits for text of one style in one line, which the TUI draws in one piece
     /// when it draws everything anew. That it does for a new size.
     pub fn wait_for_text(&self, text: &str) {
+        self.wait_for_frame(text, true);
+    }
+
+    /// Waits for a whole frame with the text, or for one without it.
+    pub fn wait_for_frame(&self, text: &str, with: bool) {
         let mut columns = COLUMNS;
-        wait_for(text, || {
+        let what = format!("a frame {} {text}", if with { "with" } else { "without" });
+        wait_for(&what, || {
             columns = if columns == COLUMNS {
                 COLUMNS - 1
             } else {
@@ -129,7 +135,8 @@ impl Tui {
             thread::sleep(REDRAW);
             let screen = self.screen.lock().unwrap();
             let mut windows = screen.windows(text.len());
-            windows.any(|shown| shown == text.as_bytes()).then_some(())
+            let found = windows.any(|shown| shown == text.as_bytes());
+            (!screen.is_empty() && found == with).then_some(())
         });
     }
 

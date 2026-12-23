@@ -78,7 +78,7 @@ impl SessionWriter {
     }
 
     pub async fn drain(&self) -> Result<(), CheckpointError> {
-        self.append(Vec::new()).await?;
+        self.drained().await?;
         Ok(())
     }
 

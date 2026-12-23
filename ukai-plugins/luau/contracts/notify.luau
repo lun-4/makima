@@ -20,7 +20,7 @@ export type Service = {
   -- Without a client, the newest one per thread waits for the next that connects.
   read push: (Service, push: Push) -> (),
   -- Calls `handler` with warnings of the daemon, such as that it has to be restarted.
-  read subscribe: (Service, owner: plugin.Owner, handler: (Warning) -> ()) -> (),
+  read subscribe: (Service, owner: plugin.Owner, handler: (Warning, call: plugin.Call) -> ()) -> (),
 }
 
 return plugin.contract<<Service>> { name = 'ukai/notify', version = 1 }

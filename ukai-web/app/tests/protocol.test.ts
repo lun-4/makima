@@ -48,6 +48,31 @@ test("a compaction keeps what was said, and a fork may go back to what it kept",
   assert.equal(texts(journal).length, 2);
 });
 
+test("a plugin reads what the model gets, and what was spent", () => {
+  const journal = new Journal();
+  const read = (most?: number) =>
+    journal.messages(journal.root, most).map(({ content }) => (content?.[0] as { text: string }).text);
+  journal.apply(said("1", user("one")));
+  journal.apply(said("2", model("two")));
+  assert.deepEqual(read(), ["one", "two"]);
+  assert.deepEqual(read(1), ["two"]);
+  const messages = [user("summary"), model("kept")];
+  journal.apply({ t: "compaction", agent: ROOT, messages, ids: ["s", "k"] });
+  journal.apply(said("3", user("three")));
+  assert.deepEqual(read(), ["summary", "kept", "three"]);
+  journal.apply({ t: "fork", agent: ROOT, target: "s", note_id: "n", note: "went back" });
+  assert.deepEqual(read(), ["summary", "went back"]);
+  journal.apply({ t: "fork", agent: ROOT, target: "2", note_id: "m", note: "further" });
+  assert.deepEqual(read(), ["one", "two", "further"]);
+
+  const small = { provider: "p", id: "small", input: 1, cost: 0.5 };
+  const large = { provider: "p", id: "large", input: 9, cost: 1 };
+  journal.apply({ t: "usage", token_usage: { input: 10 }, usage_by_model: [small, large] });
+  const { total, models } = journal.usage();
+  assert.deepEqual([total.input, total.output, total.cost], [10, 0, 1.5]);
+  assert.deepEqual(models, [large, small]);
+});
+
 test("only what a user would see is shown", () => {
   const journal = new Journal();
   journal.apply(said("1", { ...user("for the model"), display_text: "typed" }));
@@ -101,4 +126,23 @@ test("the newest entry of an author about something is kept", () => {
   const first = merged({}, [entry("a", 2, "new"), entry("a", 1, "old"), entry("b", 1, "other")]);
   const names = Object.values(first).map(({ payload }) => JSON.parse(payload).name);
   assert.deepEqual(names.sort(), ["new", "other"]);
+});
+
+test("a message keeps the setup of its turn, also when the agent changes later", () => {
+  const journal = new Journal();
+  const state = (generation: number, change: object): JournalRecord =>
+    ({ t: "state", d: { agent: ROOT, generation, change } }) as JournalRecord;
+  const config = (id: string) => ({ kind: "config", model: { provider: "p", id }, fast: false, mode: { id: "build" } });
+  const turn = (name: string, generation: number) => [
+    state(generation, { kind: "admitted", turn: name }),
+    state(generation, { kind: "turn_input", turn: name, input: null }),
+  ];
+  const records = [state(1, config("one")), ...turn("a", 1), said("1", model("first")), state(2, config("two"))];
+  for (const record of [...records, said("2", model("still first")), ...turn("b", 2), said("3", model("second"))]) {
+    journal.apply(record);
+  }
+  const writers = journal
+    .items(ROOT)
+    .map((item) => item.kind === "agent" && journal.config(ROOT, item.generation ?? 0)?.model.id);
+  assert.deepEqual(writers, ["one", "one", "two"]);
 });

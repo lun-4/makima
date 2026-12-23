@@ -94,15 +94,18 @@ fn inline(style: Style) -> Value {
     let fields = [
         ("fg", rgb(style.fg).map(|color| json!(color))),
         ("bg", rgb(style.bg).map(|color| json!(color))),
-        ("bold", has(Modifier::BOLD).then(|| json!(true))),
-        ("italic", has(Modifier::ITALIC).then(|| json!(true))),
-        ("underline", has(Modifier::UNDERLINED).then(|| json!(true))),
-        ("dim", has(Modifier::DIM).then(|| json!(true))),
+        ("bold", has(Modifier::BOLD).then_some(json!(true))),
+        ("italic", has(Modifier::ITALIC).then_some(json!(true))),
+        (
+            "underline",
+            has(Modifier::UNDERLINED).then_some(json!(true)),
+        ),
+        ("dim", has(Modifier::DIM).then_some(json!(true))),
         (
             "strikethrough",
-            has(Modifier::CROSSED_OUT).then(|| json!(true)),
+            has(Modifier::CROSSED_OUT).then_some(json!(true)),
         ),
-        ("reversed", has(Modifier::REVERSED).then(|| json!(true))),
+        ("reversed", has(Modifier::REVERSED).then_some(json!(true))),
     ];
     let present = fields
         .into_iter()

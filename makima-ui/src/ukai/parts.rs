@@ -11,7 +11,8 @@ use ratatui::widgets::{Paragraph, Wrap};
 use ukai_protocol::{NewThread, Request, TransferState};
 use unicode_width::UnicodeWidthStr;
 
-use crate::components::list_picker::{ListPicker, PickerItem};
+use crate::components::keybindings::key;
+use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
 use crate::components::list_view::{ListViewport, SearchLine};
 use crate::components::modal::{CHROME_LINES, Modal, ModalSize};
 use crate::components::scrollbar::{render_vertical_scrollbar, saturating_u16};
@@ -31,6 +32,18 @@ const CARET_ROOM: usize = 3;
 const CONFIRM_HINT: &[(&str, &str)] = &[("Enter", "yes"), ("Esc", "no")];
 const PROMPT_HINT: &[(&str, &str)] = &[("Enter", "go on"), ("Esc", "leave it")];
 const NOTE_HINT: &[(&str, &str)] = &[("Esc", "close")];
+const MODEL_HINT: &[(&str, &str)] = &[
+    ("Enter", "choose"),
+    (key::REFRESH.label, "refresh"),
+    ("Esc", "close"),
+];
+const REVOKE_HINT: &[(&str, &str)] = &[("Space", "keep"), ("Enter", "revoke"), ("Esc", "leave")];
+const REVOKE_HELP: &[&str] = &[
+    "  It is shut out of all your machines for good.",
+    "  It can only come back as a new machine.",
+];
+const LET_IN: &str = "Machines it let in";
+const REVOKED: &str = "Machines it revoked";
 const TICKET_HINT: &[(&str, &str)] = &[("c", "copy the command"), ("Esc", "close")];
 
 pub(super) fn size(bytes: u64) -> String {
@@ -282,6 +295,85 @@ impl PickerItem for Choice {
     }
 }
 
+/// A machine that the revoked one had let in or revoked itself.
+#[derive(Clone, Debug)]
+pub(super) struct Fate {
+    pub(super) node: String,
+    pub(super) name: String,
+    pub(super) was_let_in: bool,
+    /// Whether what the revoked one did stays so.
+    pub(super) kept: bool,
+}
+
+impl PickerItem for Fate {
+    fn label(&self) -> &str {
+        &self.name
+    }
+
+    fn section(&self) -> Option<&str> {
+        Some(if self.was_let_in { LET_IN } else { REVOKED })
+    }
+
+    fn detail(&self) -> Option<&str> {
+        Some(match (self.was_let_in, self.kept) {
+            (true, true) => "stays",
+            (true, false) => "is revoked too",
+            (false, true) => "stays out",
+            (false, false) => "comes back",
+        })
+    }
+}
+
+/// A machine to revoke, with what the user decides about the others.
+pub(super) struct Revocation {
+    node: String,
+    picker: Box<ListPicker<Fate>>,
+}
+
+impl Revocation {
+    pub(super) fn new(node: String, name: &str, fates: Vec<Fate>) -> Self {
+        let kept = fates.iter().map(|fate| fate.kept).collect();
+        let mut picker = ListPicker::new();
+        picker.open_toggleable(fates, kept, format!(" Revoke {name}? "));
+        Self {
+            node,
+            picker: Box::new(picker),
+        }
+    }
+
+    pub(super) fn handle_key(&mut self, key: KeyEvent) {
+        let key = match key.code {
+            KeyCode::Char(' ') => KeyCode::Enter.into(),
+            _ => key,
+        };
+        if let PickerAction::Toggle(at, kept) = self.picker.handle_key(key) {
+            let mut fates = self.fates().to_vec();
+            fates[at].kept = kept;
+            let kept = fates.iter().map(|fate| fate.kept).collect();
+            self.picker.replace_toggleable(fates, kept);
+        }
+    }
+
+    fn fates(&self) -> &[Fate] {
+        self.picker.items().unwrap_or_default()
+    }
+
+    pub(super) fn request(&self) -> Request {
+        let nodes = |was_let_in: bool, kept: bool| {
+            let fates = self.fates().iter();
+            fates
+                .filter(|fate| fate.was_let_in == was_let_in && fate.kept == kept)
+                .map(|fate| fate.node.clone())
+                .collect()
+        };
+        Request::RevokeNode {
+            node: self.node.clone(),
+            keep_nodes: nodes(true, true),
+            decline_revocations: nodes(false, false),
+        }
+    }
+}
+
 /// A box above a screen, which takes every key.
 pub(super) enum Above {
     Confirm {
@@ -298,6 +390,11 @@ pub(super) enum Above {
     Pick {
         picker: Box<ListPicker<Choice>>,
         purpose: Purpose,
+    },
+    Revoke {
+        revocation: Revocation,
+        /// What to say once it is done.
+        done: String,
     },
     Note {
         title: String,
@@ -327,6 +424,9 @@ impl Above {
 
     pub(super) fn pick(title: &str, choices: Vec<Choice>, purpose: Purpose) -> Self {
         let mut picker = ListPicker::new();
+        if purpose == Purpose::Model {
+            picker = picker.with_footer_line(hint_line(MODEL_HINT));
+        }
         picker.open(choices, title);
         Self::Pick {
             picker: Box::new(picker),
@@ -375,6 +475,12 @@ impl Above {
             }
             Self::Pick { picker, .. } => {
                 picker.view(frame, area);
+            }
+            Self::Revoke { revocation, .. } => {
+                let mut foot: Vec<Line> = REVOKE_HELP.iter().copied().map(Line::raw).collect();
+                foot.push(hint_line(REVOKE_HINT));
+                let picker = &mut revocation.picker;
+                picker.view_with_footer_lines(frame, area, foot);
             }
             Self::Code { text, opens } => qr::draw(frame, area, text, *opens),
         }

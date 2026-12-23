@@ -58,7 +58,7 @@ pub unsafe fn store_interrupt(state: *mut ffi::lua_State, cb: Option<InterruptFn
 
 /// Cancellation watchdog. A resident mlua interrupt fires at every
 /// safepoint and costs ~100ns a pop, which ate most of the codegen win
-/// (see `makima-lua/benches/luau_perf.rs`). So the VM runs with no interrupt
+/// of the hosts that use it. So the VM runs with no interrupt
 /// at all, and this thread arms a one-shot native one every poll tick.
 /// Luau documents `lua_callbacks(L)->interrupt` as safe to assign from
 /// another thread, and the VM only pays a null check per safepoint.

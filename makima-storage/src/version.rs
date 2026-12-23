@@ -38,15 +38,12 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
     matches!((parse(latest), parse(current)), (Some(l), Some(c)) if l > c)
 }
 
-fn client() -> Result<isahc::HttpClient, VersionError> {
-    Ok(isahc::HttpClient::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(REQUEST_TIMEOUT)
-        .build()?)
-}
-
+/// For the client that everybody shares. One of its own would be dropped after a timeout, and that
+/// blocks for as long as a lookup of the name hangs, on the thread that all async work needs.
 fn request(url: &str) -> Result<isahc::Request<()>, VersionError> {
     Ok(Request::get(url)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
         .header("Accept", "application/vnd.github+json")
         .header("User-Agent", APP_NAME)
         .body(())?)
@@ -66,7 +63,7 @@ pub fn fetch_latest() -> Result<String, VersionError> {
 }
 
 fn fetch_bytes() -> Result<Vec<u8>, VersionError> {
-    let mut resp = client()?.send(request(RELEASES_URL)?)?;
+    let mut resp = isahc::send(request(RELEASES_URL)?)?;
     if !resp.status().is_success() {
         return Err(VersionError::Status(resp.status().as_u16()));
     }
@@ -74,7 +71,7 @@ fn fetch_bytes() -> Result<Vec<u8>, VersionError> {
 }
 
 pub async fn fetch_latest_async(url: &str) -> Result<String, VersionError> {
-    let mut resp = client()?.send_async(request(url)?).await?;
+    let mut resp = isahc::send_async(request(url)?).await?;
     if !resp.status().is_success() {
         return Err(VersionError::Status(resp.status().as_u16()));
     }

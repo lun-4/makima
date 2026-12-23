@@ -9,7 +9,7 @@ export type Command = {
   read name: string,
   read description: string,
   -- Gets what the user typed after the name, and returns what to show.
-  read run: (Command, arguments: string) -> string?,
+  read run: (Command, arguments: string, call: plugin.Call) -> string?,
 }
 
 export type Service = {

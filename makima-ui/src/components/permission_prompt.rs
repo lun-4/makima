@@ -121,7 +121,8 @@ pub enum PermissionPrompt {
         ask: AnswerKey,
         tool: ToolKey,
         scopes: Vec<String>,
-        is_subagent: bool,
+        /// The subagent that asks, `None` for the main agent.
+        asker: Option<String>,
         allow_scopes: Vec<String>,
         state: PromptState,
         buffer: TextBuffer,
@@ -148,12 +149,12 @@ impl PermissionPrompt {
     }
 
     #[cfg(test)]
-    pub fn open(&mut self, tool: ToolKey, scopes: Vec<String>, is_subagent: bool) {
+    pub fn open(&mut self, tool: ToolKey, scopes: Vec<String>, asker: Option<String>) {
         let ask = AnswerKey {
             agent_id: AgentId::generate(),
             ask_id: MakimaId::generate(),
         };
-        self.open_request(ask, tool, scopes, is_subagent);
+        self.open_request(ask, tool, scopes, asker);
     }
 
     pub(crate) fn open_request(
@@ -161,7 +162,7 @@ impl PermissionPrompt {
         ask: AnswerKey,
         tool: ToolKey,
         scopes: Vec<String>,
-        is_subagent: bool,
+        asker: Option<String>,
     ) {
         let allow_scopes = generalized_scopes(&tool, &scopes);
         let allow_scopes = if allow_scopes == scopes {
@@ -173,7 +174,7 @@ impl PermissionPrompt {
             ask,
             tool,
             scopes,
-            is_subagent,
+            asker,
             allow_scopes,
             state: PromptState::Normal,
             buffer: TextBuffer::new(String::new()),
@@ -291,7 +292,7 @@ impl PermissionPrompt {
         let Self::Open {
             tool,
             scopes,
-            is_subagent,
+            asker,
             allow_scopes,
             state,
             buffer,
@@ -305,8 +306,8 @@ impl PermissionPrompt {
         let value_style = Style::new().fg(t.foreground);
 
         let mut tool_spans = vec![Span::raw("  "), Span::styled("tool  ", label_style)];
-        if *is_subagent {
-            tool_spans.push(Span::styled("[subtask] ", t.item_desc));
+        if let Some(asker) = asker {
+            tool_spans.push(Span::styled(format!("[{asker}] "), t.item_desc));
         }
         tool_spans.push(Span::styled(tool.to_string(), value_style));
 
@@ -628,7 +629,7 @@ mod tests {
 
     fn open_prompt() -> PermissionPrompt {
         let mut prompt = PermissionPrompt::new();
-        prompt.open(ToolKey::native("bash"), vec!["execute".into()], false);
+        prompt.open(ToolKey::native("bash"), vec!["execute".into()], None);
         prompt
     }
 
@@ -713,8 +714,16 @@ mod tests {
     #[test]
     fn wildcard_tool_key_opens() {
         let mut prompt = PermissionPrompt::new();
-        prompt.open(ToolKey::Wildcard, vec![], false);
+        prompt.open(ToolKey::Wildcard, vec![], None);
         assert!(matches!(prompt, PermissionPrompt::Open { .. }));
+    }
+
+    #[test_case(None => "  tool  bash" ; "main agent")]
+    #[test_case(Some("reviewer") => "  tool  [reviewer] bash" ; "subagent")]
+    fn the_prompt_names_the_subagent_that_asks(asker: Option<&str>) -> String {
+        let mut prompt = PermissionPrompt::new();
+        prompt.open(ToolKey::native("bash"), vec![], asker.map(str::to_owned));
+        prompt.body_lines()[1].to_string()
     }
 
     #[test]

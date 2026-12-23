@@ -71,7 +71,7 @@ A [frontend-neutral widget protocol](https://github.com/lun-4/makima/issues/159)
 - Interactive terminal clients.
 - Editor integrations over the Agent Client Protocol (ACP).
 - Headless and programmatic SDK interfaces for scripts and CI.
-- Persistent web, desktop, mobile, or spatial clients (such as [`polymakima`](https://github.com/lun-4/makima/issues/120)).
+- Persistent web, desktop, mobile, or spatial clients (such as [`ukai`](https://github.com/lun-4/makima/issues/120)).
 
 ## Durable agent graph and swarm scalability
 

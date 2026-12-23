@@ -106,6 +106,8 @@ requests! {
     "_ukai/threads/stop" => StopThread { machine: String, thread: String },
     // Deletes the thread with everything that was said in it.
     "_ukai/threads/delete" => DeleteThread { machine: String, thread: String },
+    // Starts its worker if there is none.
+    "_ukai/threads/rename" => RenameThread { machine: String, thread: String, title: String },
     // Reads a thread without a worker, also when its folder is gone. Answered with [`Records`].
     "_ukai/threads/read" => ReadThread { machine: String, thread: String, after_ord: Option<u64> },
     // What a message says about where it goes. Answered with a [`Route`].

@@ -368,7 +368,8 @@ pub(crate) struct PermissionPayload {
     ask: AnswerKey,
     tool: ToolKey,
     scopes: Vec<String>,
-    is_subagent: bool,
+    /// The subagent that asks, `None` for the main agent.
+    asker: Option<String>,
 }
 
 /// The form of the `question` tool, with what the user filled in so far.
@@ -3603,7 +3604,7 @@ impl App {
                         ask,
                         tool,
                         scopes,
-                        is_subagent,
+                        asker: is_subagent.then(|| self.chats[chat].name.clone()),
                     }),
                     question: None,
                 };
@@ -3612,7 +3613,10 @@ impl App {
                     self.pending_bell = true;
                 }
             }
-            AskedFor::Answers(questions) => match QuestionForm::new(&questions) {
+            AskedFor::Answers(questions) => match QuestionForm::new(
+                &questions,
+                is_subagent.then(|| self.chats[chat].name.as_str()),
+            ) {
                 Ok(form) => {
                     self.begin_question(Some(Box::new(OpenQuestion { ask, form })));
                 }
@@ -4000,7 +4004,7 @@ impl App {
         self.question = demand.question;
         if let Some(perm) = demand.perm {
             self.permission_prompt
-                .open_request(perm.ask, perm.tool, perm.scopes, perm.is_subagent);
+                .open_request(perm.ask, perm.tool, perm.scopes, perm.asker);
         }
         false
     }
@@ -4051,7 +4055,7 @@ impl App {
                         perm.ask,
                         perm.tool,
                         perm.scopes,
-                        perm.is_subagent,
+                        perm.asker,
                     );
                 }
                 self.ui_config.bell.permission
@@ -4136,13 +4140,13 @@ impl App {
                 ask,
                 tool,
                 scopes,
-                is_subagent,
+                asker,
                 ..
             } => PermissionPayload {
                 ask: *ask,
                 tool: tool.clone(),
                 scopes: scopes.clone(),
-                is_subagent: *is_subagent,
+                asker: asker.clone(),
             },
             PermissionPrompt::Closed => unreachable!("permission_active requires an open prompt"),
         }

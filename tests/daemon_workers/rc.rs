@@ -29,17 +29,18 @@ use ukai_daemon::{DaemonFile, IDLE_LIMIT, NoDaemon, ThreadState};
 use super::terminal::Tui;
 use super::{
     ANSWER, Client, HOME_ENV, Home, Host, PERMISSION, PORT_ENV, PROMPT, Place, READY, Turn, YOLO,
-    has_database_open, is_running, poll_until, signal,
+    has_database_open, is_running, poll_until, signal, until_there,
 };
 
-const MODEL_ARG: &str = "--model=mock/slow";
+pub(super) const MODEL_ARG: &str = "--model=mock/slow";
 const TUI_CLIENT: &str = "tui";
 const RC: &str = "/rc";
 const DAEMON_FILE: &str = "daemon.json";
 const ELSEWHERE: &str = "elsewhere";
 const NEWER_PROTOCOL: u32 = 99;
 /// Says that it runs with the file `started`, until the test makes the file `go`.
-const WAITS: &str = "touch started; until [ -e go ]; do sleep 0.01; done; echo went";
+const WAITS: &str =
+    "touch started; for i in $(seq 6000); do [ -e go ] && break; sleep 0.01; done; echo went";
 pub(super) const ENTER: &[u8] = b"\r";
 pub(super) const INTERRUPT: &[u8] = b"\x03";
 const PROMPT_MARK: &str = "❯";
@@ -545,11 +546,12 @@ fn rc_handoff_failure(halted: Side, step: &'static str, killed: Side, then: Then
 
 /// The model asks for a tool while nobody knows whose the session is. The tool
 /// would run in a worker that has to go, beside the one that goes on.
-#[test]
-fn a_lost_handover_starts_no_tool() {
+#[test_case("sent" ; "before_the_answer")]
+#[test_case("adopted" ; "after_the_daemon_said_yes")]
+fn a_lost_handover_starts_no_tool(step: &'static str) {
     let home = Home::new();
     home.set_init(YOLO);
-    let halt = Halt::at(&home, "sent");
+    let halt = Halt::at(&home, step);
     let mut daemon = DaemonProcess::start(&home.place, None);
     let (tab, turn) = Tab::asking(&home, Some(&halt));
     tab.rc();
@@ -692,8 +694,10 @@ fn rc_mid_turn() {
         <[Turn; 1]>::try_from(child).ok().unwrap(),
     );
     let wait = json!({ "task_id": task_id(&parent.request) });
-    let command =
-        format!("touch started; until [ -e live ]; do sleep 0.01; done; echo {LIVE}; {WAITS}");
+    let command = format!(
+        "touch started; {}; echo {LIVE}; {WAITS}",
+        until_there("live")
+    );
     let bash = json!({ "command": command });
     parent.call_all(&[("bash", &bash), ("task_wait", &wait)]);
     let project = home.place.project();

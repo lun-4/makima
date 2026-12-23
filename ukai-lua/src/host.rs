@@ -5,6 +5,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    convert::Infallible,
     future::{Future, poll_fn},
     pin::pin,
     sync::{Arc, Mutex, MutexGuard, Weak, atomic::AtomicBool},
@@ -30,7 +31,7 @@ use thiserror::Error;
 
 use crate::{
     modules::{Modules, SharedModules, SourceTree, evaluate, load},
-    native::{Caller, METHODS, NativeEntry, NativeMethod},
+    native::{Caller, Cancellation, METHODS, NativeEntry, NativeMethod, TaskId},
 };
 
 const HOST_GONE: &str = "the plugin host is gone";
@@ -159,6 +160,9 @@ struct Activation {
     loading: bool,
     tasks: BTreeMap<EffectId, AbortHandle>,
     authority: Option<BTreeSet<String>>,
+    /// Dropped with this, which cancels what it asked for.
+    _ends: flume::Sender<Infallible>,
+    cancellation: Cancellation,
 }
 
 struct State {
@@ -170,6 +174,7 @@ struct State {
     activations: BTreeMap<u64, (ActivationId, Activation)>,
     effects: BTreeMap<(ActivationId, EffectId), Function>,
     spawned: Vec<(ActivationId, EffectId, Function)>,
+    last_task: u64,
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -192,6 +197,11 @@ impl State {
             .get_mut(&raw)
             .map(|(id, activation)| (*id, activation))
             .ok_or_else(|| mlua::Error::runtime(ACTIVATION_ENDED))
+    }
+
+    fn next_task(&mut self) -> TaskId {
+        self.last_task += 1;
+        TaskId(self.last_task)
     }
 
     fn definition(&self, instance: InstanceId) -> Option<Definition> {
@@ -332,6 +342,7 @@ impl Host {
             activations: BTreeMap::new(),
             effects: BTreeMap::new(),
             spawned: Vec::new(),
+            last_task: 0,
         }));
         let native = native_table(&lua, &Arc::downgrade(&state), options.guard)?;
         Ok(Self {
@@ -454,6 +465,7 @@ impl Host {
             let step = lock(&self.state).runtime.next_step(now)?;
             let Some(step) = step else {
                 self.start_spawned();
+                self.forget_ended();
                 return Ok(());
             };
             self.run(step, now)?;
@@ -499,8 +511,9 @@ impl Host {
                 live.tasks.insert(effect, abort);
             }
             let (lua, slice) = (self.lua.clone(), self.options.lua_slice);
+            let value = self.call_value(activation);
             self.tasks.push(Box::pin(async move {
-                let call = sliced(&lua, slice, task.call_async::<()>(()));
+                let call = async { sliced(&lua, slice, task.call_async::<()>(value?)).await };
                 match Abortable::new(call, registration).await {
                     Ok(result) => TaskDone::Spawned(
                         activation,
@@ -692,6 +705,7 @@ impl Host {
                 .iter()
                 .map(|native| (native.contract.to_string(), Service::Native(native.clone())))
                 .collect();
+            let (ends, ended) = flume::bounded(0);
             state.activations.insert(
                 id.raw(),
                 (
@@ -704,6 +718,8 @@ impl Host {
                         loading: true,
                         tasks: BTreeMap::new(),
                         authority,
+                        _ends: ends,
+                        cancellation: Cancellation(Some(ended)),
                     },
                 ),
             );
@@ -727,7 +743,7 @@ impl Host {
     }
 
     /// Lets go of what ended activations held. Runs between steps, never from a Lua destructor.
-    fn forget_ended(&mut self) {
+    fn forget_ended(&self) {
         let mut state = lock(&self.state);
         let State {
             runtime,
@@ -765,11 +781,11 @@ impl Host {
         method: &str,
         argument: &Json,
     ) -> Result<LocalBoxFuture<'static, Result<Json, CallError>>, CallError> {
-        let service = {
+        let (provider, service) = {
             let mut state = lock(&self.state);
             let id = state.runtime.resolve(contract, project)?;
             let (_, live) = state.activation(id.raw())?;
-            live.services.get(&contract.to_string()).cloned()
+            (id, live.services.get(&contract.to_string()).cloned())
         };
         let missing = || CallError::NoMethod {
             contract: contract.clone(),
@@ -779,13 +795,14 @@ impl Host {
             Service::Luau(service) => service,
             Service::Native(native) => {
                 let arguments = vec![argument.clone()];
+                let caller = Caller::host(lock(&self.state).next_task());
                 return match native.methods.get(method) {
                     Some(NativeMethod::Sync(method)) => {
-                        let result = method(&Caller::host(), arguments).map_err(CallError::Native);
+                        let result = method(&caller, arguments).map_err(CallError::Native);
                         Ok(ready(result).boxed_local())
                     }
                     Some(NativeMethod::Async(method)) => {
-                        let result = method(Caller::host(), arguments);
+                        let result = method(caller, arguments);
                         Ok(result
                             .map(|result| result.map_err(CallError::Native))
                             .boxed_local())
@@ -799,7 +816,7 @@ impl Host {
             .and_then(|table| table.get::<Option<Function>>(method).ok().flatten())
             .ok_or_else(missing)?;
         let argument = to_lua(&self.lua, argument)?;
-        let call = self.run_function(function, (service, argument));
+        let call = self.run_function(function, (service, argument, self.call_value(provider)?));
         Ok(call.map(|result| Ok(result?)).boxed_local())
     }
 
@@ -815,6 +832,43 @@ impl Host {
             lua.from_value(result)
         }
         .boxed_local()
+    }
+
+    /// What Lua gets last when it runs for somebody. It is the only way to learn about the run,
+    /// since a run that waited cannot rely on anything that is set beside it.
+    fn call_value(&self, id: ActivationId) -> mlua::Result<Table> {
+        let task = lock(&self.state).next_task();
+        let table = self.lua.create_table()?;
+        table.raw_set("task", task.0)?;
+        let shared = Arc::downgrade(&self.state);
+        table.raw_set(
+            "cancelled",
+            self.lua.create_function(move |_, _call: Value| {
+                let state = upgrade(&shared)?;
+                let state = lock(&state);
+                Ok(state.runtime.check(id).is_err())
+            })?,
+        )?;
+        let shared = Arc::downgrade(&self.state);
+        table.raw_set(
+            "permits",
+            self.lua.create_function(
+                move |_, (_call, contract, dimension, value): (Value, Table, String, String)| {
+                    let name: String = contract.get("name")?;
+                    let state = upgrade(&shared)?;
+                    let mut state = lock(&state);
+                    let Ok((_, live)) = state.activation(id.raw()) else {
+                        return Ok(false);
+                    };
+                    let mut bindings = live.bindings.iter();
+                    let is_bound = bindings.any(|binding| binding.slot.contract.name() == name);
+                    let narrowing = state.runtime.narrowing(id, &name);
+                    Ok(is_bound && narrowing.permits(&dimension, |allowed| allowed == value))
+                },
+            )?,
+        )?;
+        table.set_readonly(true);
+        Ok(table)
     }
 
     /// Whether somebody serves `contract` for `project` right now.
@@ -897,16 +951,19 @@ impl Host {
         let value = lock(&self.state)
             .registrations
             .get(&handler.key)
-            .map(|registration| registration.value.clone());
+            .map(|registration| (registration.value.clone(), registration.caller));
         let started = value
             .ok_or_else(|| mlua::Error::runtime(HANDLER_GONE))
-            .and_then(|value| {
+            .and_then(|(value, caller)| {
                 let argument = to_lua(&self.lua, argument)?;
+                let call = self.call_value(caller)?;
                 Ok(match value {
-                    Value::Function(function) => Some(self.run_function(function, argument)),
+                    Value::Function(function) => {
+                        Some(self.run_function(function, (argument, call)))
+                    }
                     Value::Table(table) => table
                         .get::<Option<Function>>(field)?
-                        .map(|function| self.run_function(function, (table, argument))),
+                        .map(|function| self.run_function(function, (table, argument, call))),
                     _ => None,
                 })
             });
@@ -921,10 +978,6 @@ impl Host {
 
     pub fn force_release(&mut self, entry: &str) -> Result<(), RuntimeError> {
         lock(&self.state).runtime.force_release(entry)
-    }
-
-    pub fn restart(&mut self, entry: &str) -> Result<(), RuntimeError> {
-        lock(&self.state).runtime.reload(entry)
     }
 
     pub fn shutdown(&mut self) -> Result<(), RuntimeError> {
@@ -1239,8 +1292,11 @@ fn read_service(
 fn caller(shared: &Weak<Mutex<State>>, raw: u64, contract: &str) -> mlua::Result<Caller> {
     let state = upgrade(shared)?;
     let mut state = lock(&state);
-    let (activation, _) = state.activation(raw)?;
+    let (activation, live) = state.activation(raw)?;
+    let cancellation = live.cancellation.clone();
     Ok(Caller {
+        task: state.next_task(),
+        cancellation,
         activation: Some(activation),
         entry: state.runtime.entry_name(activation).unwrap_or_default(),
         narrowing: state.runtime.narrowing(activation, contract),

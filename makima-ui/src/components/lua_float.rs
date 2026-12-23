@@ -71,6 +71,8 @@ struct FloatWindow {
     buf: Arc<SharedBuf>,
     config: FloatConfig,
     scroll_offset: usize,
+    /// Cells hidden on the left, for lines that a wider client has room for.
+    left: u16,
     cached_lines: Arc<Vec<SnapshotLine>>,
     /// Locked at the last render. Only [`refresh_layout`] writes here, so
     /// scroll math stays consistent between frames.
@@ -106,6 +108,14 @@ impl FloatWindow {
             self.scroll_offset =
                 (self.scroll_offset + delta.unsigned_abs() as usize).min(max_offset);
         }
+    }
+
+    fn max_left(&self) -> u16 {
+        let widest = self.cached_lines.iter().map(|line| {
+            let spans = line.spans.iter();
+            spans.map(|span| span.text.width()).sum::<usize>()
+        });
+        saturating_u16(widest.max().unwrap_or(0)).saturating_sub(self.last_content.width)
     }
 
     fn set_cursor(&mut self, row: usize) {
@@ -225,6 +235,7 @@ impl FloatManager {
             buf,
             config,
             scroll_offset: 0,
+            left: 0,
             cached_lines,
             viewport_h: 1,
             last_content: Rect::default(),
@@ -455,6 +466,16 @@ impl FloatManager {
         }
     }
 
+    /// Positive {cells} show what is further right.
+    pub fn scroll_window_sideways(&mut self, id: u32, cells: i16) -> Dirty {
+        let Some(win) = self.windows.iter_mut().find(|win| win.id == id) else {
+            return Dirty::NO;
+        };
+        let before = win.left;
+        win.left = before.saturating_add_signed(cells).min(win.max_left());
+        Dirty::from(win.left != before)
+    }
+
     /// Delivers a click to the focused float, translating the pointer to a
     /// 1-based content row. `row = 0` means the click landed on chrome or
     /// outside the content.
@@ -483,7 +504,7 @@ impl FloatManager {
             let col = 1 + pos.x.saturating_sub(win.last_content.x);
             (
                 row.clamp(1, max_row) as u16,
-                col.min(win.last_content.width.max(1)),
+                col.min(win.last_content.width.max(1)) + win.left,
             )
         };
         let _ = win.event_tx.try_send(WinEvent::Click { row, col });
@@ -600,6 +621,8 @@ impl FloatManager {
             });
             win.last_content = content_area;
         }
+        win.left = win.left.min(win.max_left());
+        let sideways = (0, win.left);
 
         let layout = win.layout();
         let reserved_top_h = layout.reserved_top as u16;
@@ -654,14 +677,14 @@ impl FloatManager {
             })
             .collect();
 
-        frame.render_widget(Paragraph::new(lines), scroll_area);
+        frame.render_widget(Paragraph::new(lines).scroll(sideways), scroll_area);
 
         if let Some(pa) = pinned_top_area {
             let pinned: Vec<Line<'_>> = win.cached_lines[..top]
                 .iter()
                 .map(snapshot_to_line)
                 .collect();
-            frame.render_widget(Paragraph::new(pinned), pa);
+            frame.render_widget(Paragraph::new(pinned).scroll(sideways), pa);
         }
 
         if let Some(pa) = pinned_bot_area {
@@ -669,7 +692,7 @@ impl FloatManager {
                 .iter()
                 .map(snapshot_to_line)
                 .collect();
-            frame.render_widget(Paragraph::new(pinned), pa);
+            frame.render_widget(Paragraph::new(pinned).scroll(sideways), pa);
         }
 
         win.scrollbar_hit = if scrollable > usize::from(win.viewport_h) {
@@ -2093,6 +2116,7 @@ mod tests {
             buf,
             config: make_config(),
             scroll_offset: 0,
+            left: 0,
             cached_lines,
             viewport_h: 1,
             last_content: Rect::default(),
@@ -2556,6 +2580,42 @@ mod tests {
             serx.drain().any(|e| matches!(e, WinEvent::Resize { .. })),
             "{EXPECT_SPLIT_DRAWN}: split joins layout via view_split",
         );
+    }
+
+    /// A window is as wide as the client that opened it wants. Others have to get at the rest.
+    #[test]
+    fn a_line_wider_than_the_window_scrolls_sideways() {
+        const WIDE: &str = "0123456789abcdef";
+        let mut mgr = FloatManager::new();
+        let (event_tx, cmd_rx, event_rx, _cmd_tx) = make_channels();
+        let mut config = make_config();
+        config.width = Dimension::Abs(12);
+        mgr.open(make_buf(&["short", WIDE]), config, true, event_tx, cmd_rx);
+        let area = Rect::new(0, 0, 40, 10);
+        let draw = |mgr: &mut FloatManager| {
+            let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    mgr.begin_frame();
+                    mgr.view(frame, area);
+                })
+                .unwrap();
+            let cells = terminal.backend().buffer().content().iter();
+            cells.map(|cell| cell.symbol()).collect::<String>()
+        };
+        assert!(draw(&mut mgr).contains("0123456789│"));
+        assert_eq!(mgr.scroll_window_sideways(0, 4), Dirty::YES);
+        assert!(draw(&mut mgr).contains("│456789abcd"));
+        event_rx.drain();
+        let content = mgr.windows[0].last_content;
+        mgr.click_at(0, Position::new(content.x, content.y + 1));
+        let clicked = event_rx.try_recv();
+        assert!(matches!(clicked, Ok(WinEvent::Click { row: 2, col: 5 })));
+        let _ = mgr.scroll_window_sideways(0, i16::MAX);
+        assert!(draw(&mut mgr).contains("6789abcdef│"));
+        assert_eq!(mgr.scroll_window_sideways(0, 1), Dirty::NO);
+        let _ = mgr.scroll_window_sideways(0, i16::MIN);
+        assert!(draw(&mut mgr).contains("0123456789│"));
     }
 
     #[test]

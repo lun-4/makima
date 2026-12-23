@@ -16,7 +16,10 @@ use super::migrations::{Migration, migrate};
 use crate::store::{LeaseToken, StoreError};
 
 pub const UKAI_DB_FILE: &str = "ukai.db";
-const MIGRATIONS: &[Migration] = &[Migration::new(initial_schema)];
+const MIGRATIONS: &[Migration] = &[
+    Migration::new(initial_schema),
+    Migration::new(threads_of_the_fleet),
+];
 const NODE_KEY: &str = "node_key";
 const NODE_KEY_BYTES: usize = 32;
 
@@ -58,6 +61,19 @@ CREATE TABLE plugin_state (
 
 fn initial_schema(tx: &Transaction) -> rusqlite::Result<()> {
     tx.execute_batch(INITIAL_SCHEMA)
+}
+
+fn threads_of_the_fleet(tx: &Transaction) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE waiting_threads (
+           id TEXT PRIMARY KEY,
+           thread TEXT NOT NULL
+         ) STRICT, WITHOUT ROWID;
+         CREATE TABLE heard_threads (
+           node TEXT PRIMARY KEY,
+           threads TEXT NOT NULL
+         ) STRICT, WITHOUT ROWID;",
+    )
 }
 
 /// A session whose worker belongs to the daemon.
@@ -225,6 +241,45 @@ impl UkaiStore {
         )
     }
 
+    /// Keeps a thread whose project is still being copied, as the daemon describes it. `None`
+    /// forgets it.
+    pub fn set_waiting_thread(&self, id: &str, thread: Option<&str>) -> Result<(), StoreError> {
+        self.write(|tx| {
+            match thread {
+                Some(thread) => tx.execute(
+                    "INSERT OR REPLACE INTO waiting_threads VALUES (?1, ?2)",
+                    [id, thread],
+                ),
+                None => tx.execute("DELETE FROM waiting_threads WHERE id = ?1", [id]),
+            }
+            .map(drop)
+        })
+    }
+
+    pub fn waiting_threads(&self) -> Result<Vec<(String, String)>, StoreError> {
+        self.rows(
+            "SELECT id, thread FROM waiting_threads ORDER BY id",
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+    }
+
+    /// Keeps what another node told last of its threads, for while it is away.
+    pub fn set_heard_threads(&self, node: &str, threads: &str) -> Result<(), StoreError> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT OR REPLACE INTO heard_threads VALUES (?1, ?2)",
+                [node, threads],
+            )
+            .map(drop)
+        })
+    }
+
+    pub fn heard_threads(&self) -> Result<Vec<(String, String)>, StoreError> {
+        self.rows("SELECT node, threads FROM heard_threads", |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+    }
+
     /// `None` removes the value.
     pub fn set_plugin_state(
         &self,
@@ -339,12 +394,21 @@ mod tests {
         store.own_session(&owned(None)).unwrap();
         store.own_session(&owned(Some("lease"))).unwrap();
         store.set_plugin_state("e", "k", Some("1")).unwrap();
+        store.set_waiting_thread("t", Some("old")).unwrap();
+        store.set_waiting_thread("t", Some("new")).unwrap();
+        store.set_heard_threads("t", "old").unwrap();
+        store.set_heard_threads("t", "new").unwrap();
 
         let store = reopen(&dir, store);
         assert_eq!(store.node_key().unwrap(), key);
         assert_eq!(store.entries().unwrap(), ["new"]);
         assert_eq!(store.owned_sessions().unwrap(), [owned(Some("lease"))]);
         assert_eq!(store.plugin_state("e", "k").unwrap().as_deref(), Some("1"));
+        let waiting = [("t".to_owned(), "new".to_owned())];
+        assert_eq!(store.heard_threads().unwrap(), waiting);
+        assert_eq!(store.waiting_threads().unwrap(), waiting);
+        store.set_waiting_thread("t", None).unwrap();
+        assert!(store.waiting_threads().unwrap().is_empty());
         store.disown_session(SESSION).unwrap();
         store.set_plugin_state("e", "k", None).unwrap();
         assert!(store.owned_sessions().unwrap().is_empty());

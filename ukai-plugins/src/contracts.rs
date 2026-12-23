@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use cordis_runtime::ContractKey;
+use serde_json::Value as Json;
 
 use crate::luau::{List, LuauType, Types, comments, shared};
 
@@ -123,8 +124,14 @@ shared! {
 }
 
 shared! {
-    /// `permission` and `question` wait for the user. `finished` ends a turn.
-    pub enum Happening { Permission = "permission", Question = "question", Finished = "finished" }
+    /// `permission` and `question` wait for the user. `finished` ends a turn. `state` comes whenever
+    /// the thread's `state` is another one, also beside the others.
+    pub enum Happening {
+        Permission = "permission",
+        Question = "question",
+        Finished = "finished",
+        State = "state",
+    }
 }
 
 shared! {
@@ -313,7 +320,12 @@ fn signal(_: &mut Types) -> String {
 
 /// A function that gets a `T` and answers nothing.
 fn listener<T: LuauType>(types: &mut Types) -> String {
-    format!("({}) -> ()", T::luau(types))
+    format!("({}, call: plugin.Call) -> ()", T::luau(types))
+}
+
+/// The last parameter of a method that plugins provide and the daemon calls.
+fn call(_: &mut Types) -> String {
+    "plugin.Call?".to_owned()
 }
 
 fn policy(types: &mut Types) -> String {
@@ -321,14 +333,14 @@ fn policy(types: &mut Types) -> String {
     let (receiving, decision) = (Receiving::luau(types), Decision::luau(types));
     types.declare("Policy", &["Asked about every copy. The first refusal counts."], |_| {
         format!(
-            "{{\n  read send: ((Policy, {sending}) -> {verdict})?,\n  read receive: ((Policy, {receiving}) -> {decision})?,\n}}"
+            "{{\n  read send: ((Policy, {sending}, call: plugin.Call) -> {verdict})?,\n  read receive: ((Policy, {receiving}, call: plugin.Call) -> {decision})?,\n}}"
         )
     })
 }
 
 fn command(types: &mut Types) -> String {
     types.declare("Command", &["A command that clients show."], |_| {
-        "{\n  read name: string,\n  read description: string,\n  -- Gets what the user typed after the name, and returns what to show.\n  read run: (Command, arguments: string) -> string?,\n}"
+        "{\n  read name: string,\n  read description: string,\n  -- Gets what the user typed after the name, and returns what to show.\n  read run: (Command, arguments: string, call: plugin.Call) -> string?,\n}"
             .to_owned()
     })
 }
@@ -370,7 +382,7 @@ pub fn all() -> Vec<Contract> {
             &[],
             methods! {
                 /// Called for every worker, so for every new thread and every thread that continues.
-                spec(request: of::<Request>) -> Spec;
+                spec(request: of::<Request>, call: call) -> Spec;
             },
         ),
         here(
@@ -449,6 +461,19 @@ pub fn all() -> Vec<Contract> {
                 subscribe(owner: owner, handler: listener::<Warning>) -> ();
             },
         ),
+        here(
+            "state",
+            &[
+                "What a plugin keeps over restarts of the daemon, on this machine. Every entry has its own.",
+            ],
+            &[],
+            methods! {
+                /// `nil` for a key that was never set.
+                get(key: of::<String>) -> Json;
+                /// Returns once it is on the disk. A value is plain data of 256 KiB at most, and `nil` forgets the key.
+                set(key: of::<String>, value: of::<Json>) -> ();
+            },
+        ),
         across(
             "models",
             &["The models that a machine's providers offer."],
@@ -464,7 +489,7 @@ pub fn all() -> Vec<Contract> {
             ],
             &[],
             methods! {
-                defaults(place: of::<Where>) -> Defaults;
+                defaults(place: of::<Where>, call: call) -> Defaults;
             },
         ),
     ]

@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 cordis-runtime = { workspace = true }
+flume = { workspace = true }
 futures = { workspace = true }
 luau-host = { workspace = true }
 mlua = { workspace = true }

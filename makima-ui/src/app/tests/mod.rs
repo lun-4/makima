@@ -2859,7 +2859,7 @@ fn bash_perm_demand() -> InputDemand {
             ask: shown_key(&AnswerRouter::default().register(AgentId::generate())),
             tool: makima_config::ToolKey::native(PERM_TOOL),
             scopes: vec![PERM_SCOPE.into()],
-            is_subagent: false,
+            asker: None,
         }),
         question: None,
     }

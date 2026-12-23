@@ -35,17 +35,24 @@ impl AgentManagerHandle {
         let result = loop {
             let shutdown = self.0.shutdown_started.listen();
             let progress = self.0.journal.listen_for_progress();
+            let reaped = self.0.reaped.listen();
             {
                 let mut graph = self.lock_graph();
                 if graph.shutting_down {
                     return Err(ManagerError::GraphShutdown);
                 }
-                if !self.0.journal.agent_revision_blocked() {
-                    let Some((commit, work_idle)) =
-                        self.prepare_retirement(&graph, agent_id, current)?
-                    else {
-                        return Ok(());
-                    };
+                let prepared = if self.0.journal.agent_revision_blocked() {
+                    None
+                } else {
+                    match self.prepare_retirement(&graph, agent_id, current) {
+                        Ok(Some(prepared)) => Some(prepared),
+                        Ok(None) => return Ok(()),
+                        // It still leaves, after a close for example, and can retire after that.
+                        Err(ManagerError::Reactivation(ReactivationError::Cancelled)) => None,
+                        Err(error) => return Err(error),
+                    }
+                };
+                if let Some((commit, work_idle)) = prepared {
                     match self.0.journal.begin_agent_revision(commit) {
                         Ok(None) => {
                             return self.finish_retirement(graph, agent_id, work_idle, Ok(()));
@@ -71,7 +78,7 @@ impl AgentManagerHandle {
                     }
                 }
             }
-            or(progress, shutdown).await;
+            or(progress, or(reaped, shutdown)).await;
         };
         result
             .recv_async()

@@ -11,6 +11,8 @@
 mod browser;
 #[path = "daemon_workers/fleet.rs"]
 mod fleet;
+#[path = "support/follower.rs"]
+mod follower;
 #[path = "daemon_workers/plugins.rs"]
 mod plugins;
 #[path = "support/programs.rs"]
@@ -22,13 +24,13 @@ mod terminal;
 
 use std::collections::BTreeMap;
 use std::env;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::mem;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr as UnixAddr, UnixListener};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
@@ -312,8 +314,35 @@ struct Home {
     _root: TempDir,
 }
 
+/// Shell that waits for a file in its folder, but not forever, should nobody be left to write it.
+fn until_there(file: &str) -> String {
+    format!("for i in $(seq 6000); do [ -e {file} ] && break; sleep 0.01; done")
+}
+
+/// Ends what still runs in a folder, or with its home there.
+fn end_processes_in(folder: &Path) {
+    let home = format!("HOME={}", folder.display());
+    for process in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let name = process.file_name();
+        let Some(pid) = name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
+            continue;
+        };
+        let env = fs::read(process.path().join("environ")).unwrap_or_default();
+        let lives_there = env
+            .split(|byte| *byte == 0)
+            .any(|variable| variable.strip_suffix(b"/").unwrap_or(variable) == home.as_bytes());
+        let works_there =
+            fs::read_link(process.path().join("cwd")).is_ok_and(|cwd| cwd.starts_with(folder));
+        if pid != std::process::id() && (lives_there || works_there) {
+            // SAFETY: no memory is involved. It may be gone already.
+            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+        }
+    }
+}
+
 impl Drop for Home {
     fn drop(&mut self) {
+        end_processes_in(&self.place.0);
         if thread::panicking() {
             let log = self.place.0.join(".local/logs").join(APP_DIR);
             let log = fs::read_to_string(log.join(LOG_FILE)).unwrap_or_default();
@@ -349,6 +378,13 @@ impl Home {
             provider: Provider::start(),
             _root: root,
         }
+    }
+
+    /// The model takes pictures from now on.
+    fn let_it_see(&self) {
+        let providers = self.place.config().join("providers.toml");
+        let mut providers = OpenOptions::new().append(true).open(providers).unwrap();
+        writeln!(providers, "supports_vision = true").unwrap();
     }
 
     fn set_init(&self, init: &str) {
@@ -809,6 +845,20 @@ fn db_modes() {
     );
     signal(daemon.id(), libc::SIGTERM);
     assert!(daemon.wait().unwrap().success());
+
+    let mut storage = serving(&["storage", "serve", "--listen=127.0.0.1:0"]);
+    let mut said = BufReader::new(storage.stderr.take().unwrap()).lines();
+    assert!(said.any(|line| line.unwrap().contains("ws://")));
+    let second = serving(&["daemon", "--listen=127.0.0.1:0", "--relay=off"]);
+    let refused = second.wait_with_output().unwrap();
+    assert!(!refused.status.success());
+    let reason = String::from_utf8(refused.stderr).unwrap();
+    assert!(
+        reason.contains("already runs on this state dir"),
+        "{reason}"
+    );
+    signal(storage.id(), libc::SIGTERM);
+    storage.wait().unwrap();
 }
 
 #[test]
@@ -849,9 +899,14 @@ fn idle_exit() {
     let phone = host.attach(&asking);
     phone.wait_for_request(PERMISSION);
     drop(phone);
+    let (puzzled, wants) = host.asking(&home);
+    wants.call("question", &fleet::a_question());
+    let phone = host.attach(&puzzled);
+    phone.wait_for_request(QUESTION);
+    drop(phone);
     let watched = host.thread(&home);
     let watcher = host.attach(&watched);
-    let needed = [&busy, &asking, &watched].map(|session| (session, host.pid(session)));
+    let needed = [&busy, &asking, &puzzled, &watched].map(|session| (session, host.pid(session)));
 
     host.pass(IDLE_LIMIT);
     host.wait_resting(&idle);
@@ -884,6 +939,11 @@ fn idle_exit() {
         json!({ "outcome": { "outcome": "selected", "optionId": allowed } }),
     );
     answered(&asking);
+    drop(phone);
+    let phone = host.attach(&puzzled);
+    let request = phone.wait_for_request(QUESTION);
+    phone.answer(&request, json!({ "answer": { "dismissed": true } }));
+    answered(&puzzled);
     drop(phone);
     host.pass(IDLE_LIMIT);
     for (session, _) in needed {
@@ -1039,6 +1099,30 @@ fn a_turn_goes_on_after_an_orderly_restart() {
     turn.finish(ANSWER);
     host.wait_idle(&session);
     assert_eq!(host.info(&resting).state, ThreadState::Resting);
+    host.stop();
+}
+
+/// It gets no chance to end them itself.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_killed_worker_leaves_no_tool_behind() {
+    let home = Home::new();
+    home.set_init(YOLO);
+    let host = Host::start(&home.place);
+    let (session, turn) = host.asking(&home);
+    let command = "echo $$ > pid.new && mv pid.new pid && exec sleep 1000";
+    turn.call("bash", &json!({ "command": command }));
+    let pid_file = home.place.project().join("pid");
+    poll_until("the tool to run", || pid_file.exists());
+    let tool: u32 = fs::read_to_string(pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+
+    signal(host.pid(&session), libc::SIGKILL);
+
+    poll_until("the tool to end", || !is_running(tool));
     host.stop();
 }
 

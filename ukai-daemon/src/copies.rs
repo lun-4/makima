@@ -247,6 +247,7 @@ impl Copies {
             | Ask::Prompt { .. }
             | Ask::Stop { .. }
             | Ask::Delete { .. }
+            | Ask::Rename { .. }
             | Ask::Read { .. }
             | Ask::Models { .. }
             | Ask::Open { .. }

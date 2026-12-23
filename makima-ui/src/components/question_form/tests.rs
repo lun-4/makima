@@ -28,7 +28,7 @@ const SELECTION_VISIBLE: &str = "the selected choice must be on screen";
 const WHEEL_KEPT: &str = "a redraw must not undo the wheel";
 
 fn form(questions: Value) -> QuestionForm {
-    QuestionForm::new(&questions).unwrap()
+    QuestionForm::new(&questions, None).unwrap()
 }
 
 fn yes_no(multiple: bool) -> QuestionForm {
@@ -155,7 +155,7 @@ fn target_rects(form: &QuestionForm, wanted: Target) -> Vec<Rect> {
 #[test_case(json!([]), NO_QUESTIONS ; "empty")]
 fn unusable_questions_are_refused(questions: Value, expected: &str) {
     assert_eq!(
-        QuestionForm::new(&questions).err().as_deref(),
+        QuestionForm::new(&questions, None).err().as_deref(),
         Some(expected)
     );
 }

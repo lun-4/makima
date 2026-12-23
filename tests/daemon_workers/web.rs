@@ -1,6 +1,5 @@
 //! The web client in a real browser: on loopback, and as a phone behind a relay.
 
-use std::fs::OpenOptions;
 use std::io::{BufReader as IoReader, Write as _};
 use std::net::TcpStream;
 
@@ -16,7 +15,7 @@ const NOT_CONNECTED: &str = "Not connected for";
 const WORKING: &str = "Working";
 const SWITCHED: &[u8] = b"HTTP/1.1 101";
 /// A red pixel.
-const PICTURE: &[u8] = &[
+pub(super) const PICTURE: &[u8] = &[
     0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
     0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
     0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
@@ -73,6 +72,9 @@ fn web_client() {
     let turn = desk.home.provider.next_turn();
     assert!(!turn.request.contains("@project"));
     page.wait_for_text("app on ");
+    // Where a thread works is chosen once, before it starts.
+    let choices = "[...document.querySelectorAll('button')].filter((it) => /^(Project|Machine)\\b/.test(it.innerText.trim())).length";
+    assert_eq!(page.eval(choices), 0);
     turn.call("bash", &json!({ "command": "echo printed there" }));
     page.wait_for_text("echo printed there");
     page.picture("permission-desktop");
@@ -124,13 +126,13 @@ fn web_client() {
     laptop.stop();
 }
 
-const PLUGIN: &str = r#"
+const PLUGIN: &str = r##"
 makima.setup({ always_yolo = true })
 makima.api.register_command({
   name = "board", tui_only = true, description = "Opens a window",
   handler = function(_, ctx)
     local buf = makima.ui.buf()
-    buf:line("a window of the worker")
+    buf:line({ { "a window of the worker", { fg = "#ff0000", bold = true } } })
     local win = makima.ui.open_win(buf, { title = " Board ", width = 40, height = 6, footer = { { "q", "go on" } } })
     while true do
       local ev = win:recv()
@@ -149,13 +151,20 @@ makima.api.register_command({
   arguments = { { name = "colour", type = "enum", choices = { "crimson", "teal" } } },
   handler = function(opts) makima.notify("painted " .. opts.values.colour) end,
 })
+makima.keymap.set("n", "<C-y>", function() makima.notify("the key was pressed") end, { desc = "Says so" })
+makima.ui.set_status_hint({ { "^Y", "bold" }, { " says so", "dim" } })
+makima.ui.bar.set("mine", { bar = "bottom", side = "left", order = 1, content = "MY-BAR" })
+makima.api.register_command({
+  name = "menu", tui_only = true, description = "Opens a menu",
+  handler = function() assert(makima.ui.action("permission_menu", { anchor = "mine" })) end,
+})
 makima.api.register_command({
   name = "note", tui_only = true, description = "Edits a file",
   handler = function(_, ctx)
     makima.ui.open_editor(makima.uv.cwd() .. "/note.txt")
   end,
 })
-"#;
+"##;
 
 /// What the thread's worker draws and asks on the other machine works in a browser, on a phone's
 /// screen.
@@ -163,9 +172,7 @@ makima.api.register_command({
 fn ui_bridge() {
     let (desk, mut laptop) = pair();
     desk.home.set_init(PLUGIN);
-    let providers = desk.home.place.config().join("providers.toml");
-    let mut providers = OpenOptions::new().append(true).open(providers).unwrap();
-    writeln!(providers, "supports_vision = true").unwrap();
+    desk.home.let_it_see();
     let mut new = on(&desk.node);
     new.prompt = Some(PROMPT.to_owned());
     let started = laptop.start(new).unwrap();
@@ -179,7 +186,10 @@ fn ui_bridge() {
     page.picture("list-phone");
     page.click(PROMPT);
     page.wait_for_text("Send");
-    let command = "echo live one; until [ -e go ]; do sleep 0.01; done; echo live two";
+    let command = format!(
+        "echo live one; {}; seq 5001 5300; echo live two",
+        until_there("go")
+    );
     desk.home
         .provider
         .next_turn()
@@ -190,8 +200,15 @@ fn ui_bridge() {
     page.wait_for_text("live two");
     turn.finish("**bold** and `code`");
     page.wait_until("document.querySelector('.markdown strong')?.textContent === 'bold'");
+    // A long output is folded until it is clicked, which the tool's plugin answers.
+    page.wait_until_gone("5100");
+    page.wait_until("document.querySelector('.tool .row') !== null");
+    page.eval("document.querySelector('.tool .row').click()");
+    page.wait_for_text("5100");
     send(&page, "/board");
     page.wait_for_text("a window of the worker");
+    let style = "(({ color, fontWeight }) => [color, fontWeight])(getComputedStyle([...document.querySelectorAll('span')].findLast((it) => it.textContent === 'a window of the worker')))";
+    assert_eq!(page.eval(style), json!(["rgb(255, 0, 0)", "700"]));
     // This client acted last, so plugins fill the bars from what it says that it shows.
     other.wait_method(BAR);
     page.wait_until("document.querySelector('.bar.bottom')?.innerText.includes('slow') ?? false");
@@ -234,6 +251,23 @@ fn ui_bridge() {
     page.wait_until(
         "(({ scrollHeight, scrollTop, clientHeight }) => scrollHeight - scrollTop - clientHeight < 2)(document.querySelector('.conversation'))",
     );
+
+    page.wait_for_text("^Y says so");
+    page.click("Keys");
+    page.click("Says so");
+    page.wait_for_text("the key was pressed");
+    page.click("Dismiss");
+    page.wait_until_gone("the key was pressed");
+    page.click("Message");
+    page.eval("document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'y', ctrlKey: true, bubbles: true, cancelable: true }))");
+    page.wait_for_text("the key was pressed");
+    // The bundled plugin names the model.
+    page.wait_until("document.querySelector('.writer')?.textContent === 'slow'");
+
+    send(&page, "/menu");
+    page.wait_for_text("Allow everything");
+    page.click("Close");
+    page.wait_until_gone("Allow everything");
 
     send(&page, "/note");
     page.wait_for_text("Save");

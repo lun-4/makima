@@ -138,7 +138,7 @@ fn names(folder: &Path) -> Vec<String> {
 }
 
 #[test]
-fn a_repository_arrives_as_git_sees_it() {
+fn transfer_rules() {
     let desk = Desk::new();
     desk.write(&[
         ("tracked.pack", "matches a pattern"),
@@ -402,7 +402,7 @@ fn send_while(
 }
 
 #[test]
-fn a_commit_during_the_copy_starts_it_over() {
+fn transfer_live_repo() {
     let desk = Desk::new();
     desk.write(&[("a", "old")]);
     desk.repository("");

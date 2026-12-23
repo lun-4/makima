@@ -1021,6 +1021,32 @@ fn a_question_for_one_client_reaches_it_alone(for_phone: bool) {
     assert!(reply.recv_timeout(HANG_GUARD).is_err());
 }
 
+#[test]
+fn a_picker_opens_only_where_its_key_was_pressed() {
+    const PLUGIN: &str = "opens-picker";
+    const SOURCE: &str = r#"
+makima.keymap.set("n", "<C-y>", function()
+  makima.ui.open_list_picker({ "alpha" }, {})
+end)"#;
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    host.load_source(PLUGIN, SOURCE).unwrap();
+    let worker = ServedWorker::start(&host).unwrap();
+    let [laptop, phone] = [LAPTOP, PHONE]
+        .map(|name| Frontend::connect(worker.address().clone(), name, None).unwrap());
+    let key = poll_until("the keymap", || {
+        let keymaps = laptop.surfaces().keymaps.0.load_full();
+        keymaps.entries.first().map(|entry| entry.id)
+    });
+
+    for (pressed, other) in [(&laptop, &phone), (&phone, &laptop)] {
+        pressed.port().run_keybind_callback(key, None);
+        let opened = pressed.actions().recv_timeout(HANG_GUARD).unwrap();
+        assert!(matches!(opened, UiAction::OpenListPicker { .. }));
+        settle(other);
+        assert!(other.actions().is_empty());
+    }
+}
+
 struct Window {
     buf: Arc<SharedBuf>,
     focus: bool,

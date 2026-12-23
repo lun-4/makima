@@ -21,7 +21,7 @@ use makima_storage::StateDir;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, from_value, json};
 
-use crate::client::{Client, ClientError};
+use ukai_client::{Client, ClientError};
 
 const READER_THREAD: &str = "ukai-thread";
 /// How many messages wait for a client that does not take them. The machine of the thread waits
@@ -29,7 +29,6 @@ const READER_THREAD: &str = "ukai-thread";
 const QUEUED: usize = 256;
 const FIRST_WAIT: Duration = Duration::from_millis(100);
 const LONGEST_WAIT: Duration = Duration::from_secs(1);
-const LAST_LINE: &str = "the connection to the thread was lost";
 
 /// What a client hears of a thread.
 #[derive(Debug)]
@@ -43,7 +42,7 @@ pub enum News {
     /// Anything else that the worker says, asks or answers.
     Message(Message),
     /// The link is gone. It is tried again until [`Thread`] is dropped. Whatever was asked is void.
-    Lost { reason: String },
+    Lost,
 }
 
 /// How to get a channel.
@@ -156,12 +155,6 @@ impl Thread {
         })
     }
 
-    #[must_use]
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-
-    #[must_use]
     pub fn news(&self) -> &flume::Receiver<News> {
         &self.news
     }
@@ -173,11 +166,6 @@ impl Thread {
         let request = Request::new(id.clone(), method, params)?;
         self.shared.send(Message::Request(request))?;
         Ok(id)
-    }
-
-    pub fn notify(&self, method: &str, params: &impl Serialize) -> Result<(), ClientError> {
-        let notification = Notification::new(method, params)?;
-        self.shared.send(Message::Notification(notification))
     }
 
     /// Answers a request of the worker, such as one for permission.
@@ -236,15 +224,9 @@ impl<D: Door> Reader<D> {
     fn run(mut self) {
         let mut wait = FIRST_WAIT;
         loop {
-            let reason = match self.connect() {
-                Ok(followed) => {
-                    if followed {
-                        wait = FIRST_WAIT;
-                    }
-                    LAST_LINE.to_owned()
-                }
-                Err(error) => error.to_string(),
-            };
+            if self.connect().is_ok_and(|followed| followed) {
+                wait = FIRST_WAIT;
+            }
             let (waiting, over) = flume::bounded::<()>(0);
             {
                 let mut link = lock(&self.shared.link);
@@ -254,7 +236,7 @@ impl<D: Door> Reader<D> {
                 }
                 link.waiting = Some(waiting);
             }
-            if self.tell.send(News::Lost { reason }).is_err() {
+            if self.tell.send(News::Lost).is_err() {
                 return;
             }
             if over.recv_timeout(wait) == Err(flume::RecvTimeoutError::Disconnected) {

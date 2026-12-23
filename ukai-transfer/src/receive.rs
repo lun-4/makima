@@ -90,6 +90,8 @@ impl Incoming {
                 (_, Err(error)) => return Err(error),
                 (Some(Control::Commit { sent }), Ok(unpacked)) if sent == unpacked.total => {
                     unpacked.set_folder_modes(&incoming.folder)?;
+                    write_out(&incoming.folder)
+                        .map_err(|error| ReceiveError::write(&incoming.folder, error))?;
                     return Ok(incoming);
                 }
                 (_, Ok(_)) => return Err(ReceiveError::Incomplete),
@@ -98,7 +100,8 @@ impl Incoming {
         Err(ReceiveError::Sender(KEPT_CHANGING.to_owned()))
     }
 
-    /// Moves the copy to `name` in its root, which must be free.
+    /// Moves the copy to `name` in its root, which must be free. Its contents are on disk before
+    /// it has the name, so a machine that loses power never finds half a copy there.
     pub fn place(mut self, name: &str) -> Result<PathBuf, ReceiveError> {
         let place = self.folder.with_file_name(name);
         if fs::symlink_metadata(&place).is_ok() {
@@ -197,6 +200,8 @@ fn unpack(
                         Err(ReceiveError::Incomplete)
                     }
                 })?;
+                #[cfg(not(target_os = "linux"))]
+                file.sync_all().map_err(written)?;
                 set_mode(&full, mode).map_err(written)?;
             }
             EntryType::Symlink => {
@@ -220,6 +225,18 @@ fn inside(path: &Path) -> Option<PathBuf> {
         })
         .collect::<Option<_>>()?;
     (!path.as_os_str().is_empty()).then_some(path)
+}
+
+/// Everything at once, which is much faster than one file at a time.
+#[cfg(target_os = "linux")]
+fn write_out(folder: &Path) -> io::Result<()> {
+    Ok(rustix::fs::syncfs(File::open(folder)?)?)
+}
+
+/// The files are on disk already.
+#[cfg(not(target_os = "linux"))]
+fn write_out(_folder: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 /// Like `io::copy`, but tells a broken stream from a full disk.

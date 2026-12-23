@@ -113,7 +113,7 @@ fn keeping(seeds: &[u8]) -> Choices {
 }
 
 #[test]
-fn the_newest_entry_wins_and_a_removal_beats_an_older_edit() {
+fn directory_merge() {
     let mut desk = Device::founder(1);
     let mut laptop = desk.enroll(2);
     desk.write(project("p"), at(1, "/old"), NOW);
@@ -176,9 +176,19 @@ fn a_revoked_node_is_out_everywhere_and_cannot_come_back() {
     phone.write(project("p"), at(2, "/evil"), NOW * 9);
     sync(&mut laptop, &mut phone);
     sync(&mut laptop, &mut desk);
-    for device in [&laptop, &desk] {
+    // As if it was written long before anybody revoked the phone.
+    let backdated = Entry {
+        key: project("backdated"),
+        author: id(2),
+        stamp: Stamp::default(),
+        body: at(2, "/evil"),
+    };
+    let backdated = SignedEntry::sign(&backdated, &key(2)).unwrap();
+    for device in [&mut laptop, &mut desk] {
+        let _ = device.directory.accept(backdated.clone());
         assert!(!device.directory.trusts(id(2)));
         assert_eq!(device.directory.get(&project("p")), None);
+        assert_eq!(device.directory.get(&project("backdated")), None);
     }
     desk.introduce(2);
     assert!(
@@ -227,6 +237,25 @@ fn what_the_user_keeps_outlives_the_node_that_wrote_it() {
     assert_eq!(tablet.view(), desk.view());
 }
 
+/// Its clock is ahead, or it writes its entry again later.
+#[test]
+fn a_node_cannot_claim_that_nobody_introduced_it() {
+    let mut desk = Device::founder(1);
+    let mut phone = desk.enroll(2);
+    let mut tablet = phone.enroll(3);
+    let itself = Body::Node(Node {
+        name: "tablet".to_owned(),
+        introduced_by: id(3),
+        client_only: false,
+    });
+    tablet.write(node(3), itself, NOW * 9);
+    sync(&mut desk, &mut phone);
+    sync(&mut desk, &mut tablet);
+    assert_eq!(desk.directory.impact(id(2), id(1)).introduced, [id(3)]);
+    desk.revoke(2, &Choices::default());
+    assert!(desk.directory.is_revoked(id(3)));
+}
+
 #[test]
 fn revoking_a_revoker_keeps_its_revocations_unless_declined() {
     let mut desk = Device::founder(1);
@@ -236,6 +265,10 @@ fn revoking_a_revoker_keeps_its_revocations_unless_declined() {
     laptop.directory = Directory::default();
     pull(&mut laptop, &desk);
     laptop.write(project("old"), at(2, "/x"), NOW);
+    sync(&mut desk, &mut laptop);
+    // It is away from here on, and still has the project.
+    let mut away = desk.enroll(6);
+    assert_eq!(away.directory.get(&project("old")), Some(&at(2, "/x")));
     laptop.revoke(3, &Choices::default());
     laptop.revoke(4, &Choices::default());
     laptop.write(project("old"), Body::Tombstone, NOW);
@@ -249,7 +282,8 @@ fn revoking_a_revoker_keeps_its_revocations_unless_declined() {
     };
     desk.revoke(2, &choices);
     let newcomer = desk.enroll(5);
-    for device in [&desk, &newcomer] {
+    sync(&mut desk, &mut away);
+    for device in [&desk, &newcomer, &away] {
         assert!(device.directory.is_revoked(id(3)), "the phone came back");
         assert!(device.directory.trusts(id(4)), "a declined revocation held");
         assert_eq!(device.directory.get(&project("old")), None);

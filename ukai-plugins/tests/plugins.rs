@@ -190,6 +190,52 @@ fn a_composition_can_say_everything_that_its_types_allow() {
     assert_eq!(report.checked, 4);
 }
 
+/// Settings for a plugin of the user and for a bundled one, by the schema that each has.
+#[test_case("{ depth = 2 }", "{}", None ; "right")]
+#[test_case("{}", "{}", Some("depth is a number") ; "left_out")]
+#[test_case("{ depth = 'x' }", "{}", Some("depth is a number") ; "wrong_type")]
+#[test_case("{ depth = 2 }", "{ confirm_above = 5 }", Some("no setting confirm_above") ; "misspelled")]
+fn settings_are_checked_where_they_are_written(user: &str, bundled: &str, why: Option<&str>) {
+    const DEEP: &str = "--!strict
+local plugin = require '@ukai-plugin'
+local schema = require '@ukai-schema'
+local settings = schema.object { depth = schema.number, name = schema.default(schema.string, 'x') }
+return plugin.consumer<<schema.Output<typeof(settings)>>> {
+  name = 'deep', schema = settings, init = function() end,
+}
+";
+    let text = format!(
+        "--!strict
+local plugin = require '@ukai-plugin'
+return plugin.compose {{
+  add = {{ {{ id = 'deep', package = 'deep' }} }},
+  configure = {{
+    deep = plugin.configure(require '@user/deep') {user},
+    ['transfer-policy'] = plugin.configure(require '@ukai/transfer-policy') {bundled},
+  }},
+}}
+"
+    );
+    let mut config = Config::new(&[("ukai/deep.luau", DEEP), (COMPOSITION_FILE, &text)]);
+    let composed = config.compose();
+    let sources = Sources::read(config.dir.path()).unwrap();
+    let files = [(config.dir.path().join(COMPOSITION_FILE), text)];
+    let types = check(&sources, &[], &files.into()).unwrap().problems;
+    match why {
+        None => {
+            composed.unwrap();
+            assert!(config.is_active("deep"));
+            assert!(types.is_empty(), "{types:#?}");
+        }
+        Some(why) => {
+            let error = composed.unwrap_err();
+            assert!(error.contains(why), "{error}");
+            // A table may have more fields than its type for all that the checker knows.
+            assert_eq!(types.is_empty(), why.contains("no setting"), "{types:#?}");
+        }
+    }
+}
+
 #[test]
 fn the_checker_names_the_file_of_a_type_error() {
     let broken = QUIET.replace("name = 'quiet'", "name = 5");
@@ -286,10 +332,17 @@ fn the_examples_of_the_guide_have_no_type_errors() {
     let files = examples.iter().enumerate();
     let files =
         files.map(|(index, text)| (format!("/guide/{index}.luau").into(), (*text).to_owned()));
-    let sources = Sources {
+    let mut sources = Sources {
         tree: bundled(),
         ..Sources::default()
     };
+    // One of them requires a plugin that another one is.
+    let plugins = examples.iter().filter(|text| !text.contains("compose"));
+    sources.tree.extend(plugins.map(|text| {
+        let name = text.split("  name = '").nth(1).unwrap();
+        let name = name.split('\'').next().unwrap();
+        (format!("@user/{name}"), (*text).to_owned())
+    }));
     let report = check(&sources, &[], &files.collect()).unwrap();
     assert!(report.problems.is_empty(), "{:#?}", report.problems);
 }

@@ -10,7 +10,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
 use ukai_client::mentions;
-use ukai_protocol::{MachineChoice, Message, ModelInfo, NewThread, Placement, Route};
+use ukai_protocol::{CopyPlan, Message, ModelInfo, NewThread, Placement, Route};
 
 use crate::components::input::{InputAction, InputBox, Placeholder};
 use crate::theme;
@@ -56,6 +56,15 @@ pub(super) enum Wish {
     Leave,
 }
 
+/// A copy of the project, which is as big for one machine as for another.
+struct ProjectCopy {
+    project: String,
+    /// The one that was asked about.
+    machine: String,
+    /// What it would send, or why it cannot be made. `None` until the daemon answers.
+    plan: Option<Result<CopyPlan, String>>,
+}
+
 pub(super) struct Compose {
     input: InputBox,
     pub(super) field: Field,
@@ -64,8 +73,7 @@ pub(super) struct Compose {
     machine: Option<String>,
     pub(super) model: Option<String>,
     route: Option<Route>,
-    /// What a copy to the chosen machine would send, or why it cannot be made.
-    copy: Option<Result<u64, String>>,
+    copy: Option<ProjectCopy>,
     pub(super) starting: bool,
     pub(super) problem: Option<String>,
     /// Mentions that left the text and that no answer of the daemon covers yet.
@@ -120,7 +128,10 @@ impl Compose {
             // Another machine has other models.
             self.model = None;
         }
-        self.copy = None;
+        // What went wrong may work by now.
+        self.copy = self.copy.take().filter(|copy| {
+            Some(&copy.project) == route.project.as_ref() && !matches!(copy.plan, Some(Err(_)))
+        });
         self.unrouted.clear();
         self.route = Some(route);
     }
@@ -131,18 +142,82 @@ impl Compose {
         self.problem = Some(problem);
     }
 
-    /// The project and the machine that a copy would be made for.
-    pub(super) fn needs_copy(&self) -> Option<(&str, &str)> {
-        let route = self.route.as_ref()?;
-        let will_copy = |choice: &&MachineChoice| {
-            choice.machine == route.machine && choice.place == Placement::WillCopy
-        };
-        route.machines.iter().find(will_copy)?;
-        Some((self.project.as_deref()?, &route.machine))
+    fn without_copy(&self) -> impl Iterator<Item = &str> {
+        let machines = self.route.iter().flat_map(|route| &route.machines);
+        machines
+            .filter(|choice| choice.place == Placement::WillCopy)
+            .map(|choice| choice.machine.as_str())
     }
 
-    pub(super) fn take_copy(&mut self, copy: Result<u64, String>) {
-        self.copy = Some(copy);
+    /// The chosen machine, if it gets a copy.
+    pub(super) fn needs_copy(&self) -> Option<&str> {
+        self.without_copy()
+            .find(|machine| self.machine() == Some(*machine))
+    }
+
+    /// The chosen machine if it gets a copy, or any other that would.
+    pub(super) fn copy_target(&self) -> Option<&str> {
+        self.needs_copy().or_else(|| self.without_copy().next())
+    }
+
+    /// The project whose copy to {machine} to ask about, unless that is known or
+    /// asked already.
+    pub(super) fn asks_plan(&mut self, machine: &str) -> Option<String> {
+        let project = self.project.clone()?;
+        let is_asked = self.copy.as_ref().is_some_and(|copy| {
+            let failed = matches!(copy.plan, Some(Err(_)));
+            copy.project == project && (!failed || copy.machine == machine)
+        });
+        if is_asked {
+            return None;
+        }
+        self.copy = Some(ProjectCopy {
+            project: project.clone(),
+            machine: machine.to_owned(),
+            plan: None,
+        });
+        Some(project)
+    }
+
+    pub(super) fn take_plan(
+        &mut self,
+        project: String,
+        machine: String,
+        plan: Result<CopyPlan, String>,
+    ) {
+        let known = self.copy.as_ref();
+        let is_known =
+            known.is_some_and(|copy| copy.project == project && matches!(copy.plan, Some(Ok(_))));
+        if self.project.as_ref() == Some(&project) && !is_known {
+            self.copy = Some(ProjectCopy {
+                project,
+                machine,
+                plan: Some(plan),
+            });
+        }
+    }
+
+    /// The copy comes from elsewhere now.
+    pub(super) fn forget_plan(&mut self) {
+        self.copy = None;
+    }
+
+    /// What to know about the copy that the chosen machine gets.
+    pub(super) fn copy_warnings(&self) -> &[String] {
+        let Some(copy) = &self.copy else {
+            return &[];
+        };
+        let gets_one = self.needs_copy().is_some() || self.machine() == Some(copy.machine.as_str());
+        match &copy.plan {
+            Some(Ok(plan)) if gets_one => &plan.warnings,
+            _ => &[],
+        }
+    }
+
+    fn copy_problem(&self) -> Option<&str> {
+        let copy = self.copy.as_ref()?;
+        let problem = copy.plan.as_ref()?.as_ref().err()?;
+        (self.needs_copy() == Some(copy.machine.as_str())).then_some(problem.as_str())
     }
 
     pub(super) fn choose(&mut self, field: Field, value: Option<String>) -> Option<Message> {
@@ -187,9 +262,8 @@ impl Compose {
         match place {
             Placement::Primary => "primary".into(),
             Placement::HasCopy => "has copy".into(),
-            // A project is as big for one machine as for another.
-            Placement::WillCopy => match &self.copy {
-                Some(Ok(bytes)) => format!("will copy · {}", size(*bytes)).into(),
+            Placement::WillCopy => match self.copy.as_ref().and_then(|copy| copy.plan.as_ref()) {
+                Some(Ok(plan)) => format!("will copy · {}", size(plan.bytes)).into(),
                 Some(Err(_)) | None => "will copy".into(),
             },
             Placement::Scratch => "".into(),
@@ -310,7 +384,10 @@ impl Compose {
         if let Some(warning) = self.route.as_ref().and_then(|route| route.warning.as_ref()) {
             notes.push(Line::styled(format!("! {warning}"), t.todo_in_progress));
         }
-        if let Some(Err(error)) = &self.copy {
+        for warning in self.copy_warnings() {
+            notes.push(Line::styled(format!("! {warning}"), t.todo_in_progress));
+        }
+        if let Some(error) = self.copy_problem() {
             notes.push(Line::styled(format!("! {error}"), t.error));
         }
         if let Some(problem) = &self.problem {

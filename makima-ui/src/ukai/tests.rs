@@ -5,19 +5,21 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use test_case::test_case;
 use ukai_protocol::{
-    Ask, CopyInfo, EntryInfo, EntryState, MachineChoice, Message, ModelInfo, NodeInfo, Place,
-    Placement, ProjectInfo, Route, ThreadInfo, ThreadState, TransferState,
+    Ask, CopyInfo, CopyPlan, EntryInfo, EntryState, MachineChoice, Message, ModelInfo, NodeInfo,
+    Place, Placement, ProjectInfo, Request, RevocationImpact, Route, ThreadInfo, ThreadState,
+    TransferState,
 };
 
 use super::compose::{Compose, Field, NO_PROJECT, Wish};
 use super::daemon::{Contact, World, telling};
-use super::home::{Answer, DAEMON_LOST, Go, Home, LOOKING, NO_DAEMON};
-use super::parts::percent;
+use super::home::{ASKING_MODELS_AGAIN, Answer, DAEMON_LOST, Go, Home, LOOKING, NO_DAEMON};
+use super::parts::{Fate, Revocation, percent};
 
 const DESK: &str = "desk-id";
 const LAPTOP: &str = "laptop-id";
 const SHOP: &str = "prj_shop";
 const FOLDER: &str = "/work/shop";
+const WARNING: &str = "git is missing there";
 const SMALL: (u16, u16) = (80, 24);
 const BIG: (u16, u16) = (200, 60);
 
@@ -237,6 +239,81 @@ fn a_project_shows_where_it_is_and_what_is_gone() {
 }
 
 #[test]
+fn a_selected_copy_says_where_it_came_from() {
+    let mut screen = Screen::of(world());
+    screen.key(KeyCode::Char('2'));
+    screen.key(KeyCode::Down);
+    assert!(!screen.text().contains("from desk"));
+    screen.key(KeyCode::Down);
+    let about = screen.row("from desk");
+    assert!(about.contains("laptop:/copies/shop · copied "), "{about}");
+}
+
+#[test]
+fn a_revocation_asks_what_happens_to_the_others() {
+    let mut screen = Screen::of(world());
+    screen.home.take(Answer::Impact {
+        node: "stolen".to_owned(),
+        impact: RevocationImpact {
+            introduced: vec![DESK.to_owned()],
+            revoked: vec!["tablet".to_owned()],
+        },
+    });
+    assert!(screen.row("is revoked too").contains("desk"));
+    assert!(screen.row("stays out").contains("tablet"));
+    screen.keys(" ");
+    screen.key(KeyCode::Down);
+    screen.keys(" ");
+    let shown = screen.text();
+    assert!(!shown.contains("is revoked too"), "{shown}");
+    assert!(screen.row("comes back").contains("tablet"));
+    screen.key(KeyCode::Enter);
+    assert!(!screen.text().contains("comes back"));
+}
+
+#[test]
+fn a_revocation_without_consequences_only_asks_for_a_yes() {
+    let mut screen = Screen::of(world());
+    screen.home.take(Answer::Impact {
+        node: DESK.to_owned(),
+        impact: RevocationImpact {
+            introduced: Vec::new(),
+            revoked: Vec::new(),
+        },
+    });
+    let asked = screen.text();
+    assert!(asked.contains("Revoke this machine?") && !asked.contains("Space"));
+}
+
+#[test_case(false, &[], &[] ; "by default")]
+#[test_case(true, &["friend"], &["foe"] ; "toggled")]
+fn a_revocation_sends_what_was_decided(toggles: bool, kept: &[&str], declined: &[&str]) {
+    let fate = |node: &str, was_let_in: bool| Fate {
+        node: node.to_owned(),
+        name: node.to_owned(),
+        was_let_in,
+        kept: !was_let_in,
+    };
+    let fates = vec![fate("friend", true), fate("foe", false)];
+    let mut revocation = Revocation::new("stolen".to_owned(), "stolen", fates);
+    if toggles {
+        for code in [KeyCode::Char(' '), KeyCode::Down, KeyCode::Char(' ')] {
+            revocation.handle_key(code.into());
+        }
+    }
+    let Request::RevokeNode {
+        keep_nodes,
+        decline_revocations,
+        ..
+    } = revocation.request()
+    else {
+        panic!("another request");
+    };
+    assert_eq!(keep_nodes, kept);
+    assert_eq!(decline_revocations, declined);
+}
+
+#[test]
 fn removing_a_copy_names_the_folder_that_goes() {
     let mut screen = Screen::of(world());
     screen.key(KeyCode::Char('2'));
@@ -277,6 +354,24 @@ fn a_plugin_shows_what_is_wrong_with_it() {
     assert!(screen.text().contains("line two"));
 }
 
+#[test_case(EntryState::Inactive, "waiting")]
+#[test_case(EntryState::Loading, "starting")]
+#[test_case(EntryState::Unloading, "stopping")]
+#[test_case(EntryState::Quarantined, "quarantined")]
+fn a_plugin_has_the_state_that_the_command_line_shows(state: EntryState, expected: &str) {
+    let mut world = world();
+    world.plugins.entries = vec![EntryInfo {
+        path: "group/child".to_owned(),
+        package: "mine".to_owned(),
+        state,
+        released: false,
+        diagnostic: None,
+    }];
+    let mut screen = Screen::of(world);
+    screen.key(KeyCode::Char('4'));
+    assert!(screen.row("group/child").contains(expected));
+}
+
 fn route(machine: &str, place: Placement) -> Route {
     Route {
         text: String::new(),
@@ -289,6 +384,17 @@ fn route(machine: &str, place: Placement) -> Route {
             name: machine.to_owned(),
             place,
         }],
+    }
+}
+
+fn plan(bytes: u64) -> CopyPlan {
+    CopyPlan {
+        from: DESK.to_owned(),
+        path: "/copies/shop".to_owned(),
+        files: 1,
+        bytes,
+        warnings: vec![WARNING.to_owned()],
+        confirm: None,
     }
 }
 
@@ -357,7 +463,7 @@ fn the_machine_says_what_it_takes_to_run_there(place: Placement, size: Option<u6
     form.take_route(route(DESK, place));
     assert_eq!(form.needs_copy().is_some(), size.is_some());
     if let Some(size) = size {
-        form.take_copy(Ok(size));
+        form.take_plan(SHOP.to_owned(), DESK.to_owned(), Ok(plan(size)));
     }
     let shown = shown(&mut form, &world);
     let from = shown.find("desk").unwrap();
@@ -367,6 +473,68 @@ fn the_machine_says_what_it_takes_to_run_there(place: Placement, size: Option<u6
         .unwrap_or(text)
         .trim()
         .to_owned()
+}
+
+#[test]
+fn every_machine_without_a_copy_says_how_big_it_would_be() {
+    let mut screen = Screen::of(world());
+    screen.keys("n");
+    let mut route = route(LAPTOP, Placement::Primary);
+    route
+        .machines
+        .extend([DESK, "tablet"].map(|machine| MachineChoice {
+            machine: machine.to_owned(),
+            name: machine.to_owned(),
+            place: Placement::WillCopy,
+        }));
+    screen.home.take(Answer::Routed {
+        asked: 1,
+        route: Ok(route),
+        starts: false,
+    });
+    screen.key(KeyCode::BackTab);
+    screen.key(KeyCode::BackTab);
+    screen.key(KeyCode::Enter);
+    assert_eq!(screen.text().matches("will copy").count(), 2);
+    screen.home.take(Answer::Planned {
+        project: SHOP.to_owned(),
+        machine: DESK.to_owned(),
+        plan: Ok(plan(3 << 20)),
+    });
+    let shown = screen.text();
+    assert_eq!(shown.matches("will copy · 3.0 MiB").count(), 2, "{shown}");
+    assert!(!shown.contains(WARNING), "the primary needs no copy");
+}
+
+#[test]
+fn a_copy_that_needs_no_yes_still_shows_its_warnings() {
+    let mut form = Compose::new(Some(SHOP.to_owned()));
+    form.take_route(route(DESK, Placement::WillCopy));
+    form.take_plan(SHOP.to_owned(), DESK.to_owned(), Ok(plan(1)));
+    assert!(shown(&mut form, &world()).contains(WARNING));
+
+    let mut screen = Screen::of(world());
+    screen.home.take(Answer::Copy {
+        project: SHOP.to_owned(),
+        to: LAPTOP.to_owned(),
+        plan: Ok(plan(1)),
+    });
+    assert!(screen.text().contains(WARNING));
+}
+
+#[test]
+fn the_models_are_asked_for_again_with_a_key() {
+    let mut screen = Screen::of(world());
+    screen.keys("n");
+    screen.key(KeyCode::BackTab);
+    screen.key(KeyCode::Enter);
+    let shown = screen.text();
+    assert!(shown.contains("Ctrl+R refresh"), "{shown}");
+    assert!(!shown.contains(ASKING_MODELS_AGAIN));
+    let refresh = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+    screen.home.handle(Event::Key(refresh));
+    let shown = screen.text();
+    assert!(shown.contains(ASKING_MODELS_AGAIN) && shown.contains("Ctrl+R refresh"));
 }
 
 /// A machine may take seconds to tell its models.

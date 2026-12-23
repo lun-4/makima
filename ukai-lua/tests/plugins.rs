@@ -121,6 +121,12 @@ impl Fixture {
         let echo = NativeMethod::Async(Arc::new(|_, mut arguments| {
             Box::pin(async move { arguments.pop().ok_or_else(String::new) })
         }));
+        let wait = NativeMethod::Async(Arc::new(|caller, _| {
+            Box::pin(async move {
+                caller.cancellation.cancelled().await;
+                Ok(json!(caller.cancellation.is_cancelled()))
+            })
+        }));
         let watch = NativeMethod::Register {
             registry: WATCHERS,
             fields: &["name"],
@@ -132,6 +138,7 @@ impl Fixture {
                 methods: BTreeMap::from([
                     ("note".to_owned(), note),
                     ("echo".to_owned(), echo),
+                    ("wait".to_owned(), wait),
                     ("watch".to_owned(), watch),
                 ]),
                 dimensions: &["lines"],
@@ -604,6 +611,71 @@ fn a_handler_lives_as_long_as_its_owner() {
     fixture.compose(&[journal()]);
     assert!(fixture.host.handlers(WATCHERS, &[]).is_empty());
     assert!(handle(&fixture, "seen").is_err());
+}
+
+/// A run learns from its call alone who it is, what it may do, and that nobody needs it any more.
+#[test]
+fn a_handler_gets_the_call_that_it_runs_in() {
+    let body = "log:watch(context.owner, {
+        name = 'subject',
+        seen = function(self, what, call)
+            local early = call:cancelled()
+            local told = if what == 'wait' then log:wait() else nil
+            return {
+                task = call.task, early = early, late = call:cancelled(), told = told,
+                hello = call:permits(journal, 'lines', 'hello'),
+                bye = call:permits(journal, 'lines', 'bye'),
+                greeter = call:permits(require '@test/greeter', 'methods', 'greet'),
+            }
+        end,
+    })";
+    let mut fixture = Fixture::new(sources(&[("@test/subject", &noting(body))]));
+    fixture.compose(&[journal(), narrowed("test/journal", "lines", "hello")]);
+    let handler = fixture.host.handlers(WATCHERS, &[]).remove(0);
+    let started = |what: &str| {
+        let mut run = fixture.host.handle(&handler, "seen", &json!(what));
+        let done = smol::block_on(smol::future::poll_once(&mut run));
+        (run, done)
+    };
+    let first = started("one").1.unwrap().unwrap().unwrap();
+    let second = started("two").1.unwrap().unwrap().unwrap();
+    assert_ne!(first["task"], second["task"]);
+    for (key, expected) in [
+        ("hello", true),
+        ("bye", false),
+        ("greeter", false),
+        ("late", false),
+    ] {
+        assert_eq!(first[key], expected, "{key}");
+    }
+    let (waits, done) = started("wait");
+    assert!(done.is_none());
+
+    fixture.compose(&[journal()]);
+
+    let told = smol::block_on(waits).unwrap().unwrap();
+    for (key, expected) in [("early", false), ("told", true), ("late", true)] {
+        assert_eq!(told[key], expected, "{key}");
+    }
+}
+
+#[test]
+fn a_resource_is_let_go_with_its_owner() {
+    let body = "
+        local kept, effect = context:resource(context.owner, function()
+            log:note('open one')
+            return 'one', function() log:note('close one') end
+        end)
+        log:note('has ' .. kept)
+        effect:dispose()
+        context:resource(context.owner, function()
+            return 'two', function() log:note('close two') end
+        end)";
+    let mut fixture = Fixture::new(sources(&[("@test/subject", &noting(body))]));
+    fixture.compose(&[journal(), plugin("subject")]);
+    assert_eq!(fixture.lines(), ["open one", "has one", "close one"]);
+    fixture.compose(&[journal()]);
+    assert_eq!(fixture.lines(), ["close two"]);
 }
 
 #[test]

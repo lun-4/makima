@@ -164,11 +164,17 @@ fn find_git_dir(cwd: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Whoever only reads the file does not count. That is also this module, which would never stop
+/// reading after its own reads.
+fn moves_head(event: &Event) -> bool {
+    !event.kind.is_access() && event.paths.iter().any(|path| path.ends_with(HEAD_FILE))
+}
+
 fn watch_branch(dir: &Path) -> Option<BranchWatcher> {
     let git_dir = find_git_dir(dir)?;
     let (tx, rx) = flume::bounded(1);
     let mut watcher = notify::recommended_watcher(move |res: Result<Event, _>| {
-        if res.is_ok_and(|e| e.paths.iter().any(|p| p.ends_with(HEAD_FILE))) {
+        if res.is_ok_and(|event| moves_head(&event)) {
             let _ = tx.try_send(());
         }
     })
@@ -185,6 +191,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use flume::RecvTimeoutError;
+    use notify::EventKind;
+    use notify::event::{AccessKind, AccessMode, ModifyKind, RenameMode};
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -241,6 +249,15 @@ mod tests {
         .unwrap();
 
         assert_eq!(detect_branch(worktree.path()), Some("feature".to_string()));
+    }
+
+    #[test_case(EventKind::Access(AccessKind::Open(AccessMode::Read)), HEAD_FILE => false ; "opened")]
+    #[test_case(EventKind::Access(AccessKind::Close(AccessMode::Read)), HEAD_FILE => false ; "read_to_the_end")]
+    #[test_case(EventKind::Modify(ModifyKind::Any), HEAD_FILE => true ; "written")]
+    #[test_case(EventKind::Modify(ModifyKind::Name(RenameMode::To)), HEAD_FILE => true ; "renamed_into_place")]
+    #[test_case(EventKind::Modify(ModifyKind::Any), "index" => false ; "another_file")]
+    fn only_a_change_of_the_head_is_a_reason_to_read_it(kind: EventKind, file: &str) -> bool {
+        moves_head(&Event::new(kind).add_path(Path::new("/r/.git").join(file)))
     }
 
     fn follow(branches: &mut Branches, dirs: &[&Path]) {

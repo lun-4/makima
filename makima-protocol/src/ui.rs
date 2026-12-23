@@ -79,23 +79,6 @@ pub enum UiAction {
     },
 }
 
-impl UiAction {
-    /// Whether the action travels as a request rather than a notification.
-    pub fn expects_reply(&self) -> bool {
-        match self {
-            Self::Notice { .. }
-            | Self::SetWindowTitle { .. }
-            | Self::MessageLabelChanged { .. }
-            | Self::Builtin { .. } => false,
-            Self::WinRestView { .. }
-            | Self::WinSaveView
-            | Self::OpenListPicker(_)
-            | Self::OpenEditor(_)
-            | Self::Session { .. } => true,
-        }
-    }
-}
-
 /// Viewport of the focused chat transcript, zero-based.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WinView {

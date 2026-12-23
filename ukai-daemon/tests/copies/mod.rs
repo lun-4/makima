@@ -643,3 +643,25 @@ fn a_replaced_transfer_policy_decides() {
     desk_up.stop();
     laptop_up.stop();
 }
+
+/// Files with holes are as big as they say.
+#[test]
+fn transfer_guards_ask_before_more_than_a_gigabyte() {
+    let (desk, laptop) = (Machine::new(), Machine::new());
+    let (desk_up, mut at_desk) = desk.up();
+    let (laptop_up, mut at_laptop) = laptop.up();
+    let folder = desk.folder("app");
+    let project = add(&mut at_desk, &folder).unwrap();
+    join(&mut at_desk, &mut at_laptop);
+    knows(&mut at_laptop, &project);
+    let laptop_id = at_laptop.welcome.node.clone();
+    let big = fs::File::create(format!("{folder}/big")).unwrap();
+    for (bytes, asks) in [(1 << 30, false), ((1 << 30) + 1, true)] {
+        big.set_len(bytes).unwrap();
+        let planned = plan(&mut at_laptop, &project.id, &laptop_id).unwrap();
+        assert_eq!((planned.bytes, planned.confirm.is_some()), (bytes, asks));
+    }
+    drop((at_desk, at_laptop));
+    desk_up.stop();
+    laptop_up.stop();
+}

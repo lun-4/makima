@@ -24,14 +24,14 @@ use makima_storage::store::import_state::StateImportOutcome;
 use makima_storage::store::netfs::{UNKNOWN_MOUNT_WARNING, probe};
 use makima_storage::store::{self, SqliteStore, Store, StoreError, StoreStatus};
 use makima_store_remote::discovery::{
-    self, Discovery, DiscoveryFile, HostId, SERVER_LOCK_FILE, ServerLock, classify,
+    self, Discovery, DiscoveryFile, HostId, SERVER_LOCK_FILE, STORAGE_TOKEN_ENV, ServerLock,
+    classify,
 };
 use makima_store_remote::protocol::STORE_PATH;
 use makima_store_remote::{Endpoint, Rediscover, RemoteStore};
 use tracing::{info, warn};
 
 pub const STORAGE_SERVER_ENV: &str = "MAKIMA_STORAGE_SERVER";
-pub const STORAGE_TOKEN_ENV: &str = "MAKIMA_STORAGE_TOKEN";
 const AUTO: &str = "auto";
 const OFF: &str = "off";
 const WS_SCHEME: &str = "ws://";

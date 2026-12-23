@@ -557,6 +557,13 @@ pub enum UkaiAction {
     },
     /// List the entries of the daemon's composition, with what is wrong with them
     Plugins,
+    /// Run a command of a plugin, or list them all
+    Command {
+        name: Option<String>,
+        /// Passed on as they are, with a space between them
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        arguments: Vec<String>,
+    },
     /// Check ukai.luau and your plugins without running them; needs no daemon
     Check,
     /// Let go of an entry that could not clean up. It stays off until its source or ukai.luau changes
@@ -641,6 +648,14 @@ pub enum ProjectAction {
         /// Copy more than 1 GiB without asking
         #[arg(short = 'y', long)]
         yes: bool,
+    },
+    /// Make a copy the primary; the old primary becomes a copy, and both folders stay
+    MakePrimary {
+        /// Project ID
+        project: String,
+        /// Node ID of the machine that has the copy
+        #[arg(long, value_name = "NODE")]
+        on: String,
     },
     /// Remove a copy; its folder is deleted if ukai made it
     RemoveCopy {

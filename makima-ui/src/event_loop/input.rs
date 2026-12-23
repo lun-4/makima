@@ -1,5 +1,5 @@
 use crossterm::event::{
-    Event, KeyEventKind, MouseButton, MouseEvent as CtMouseEvent, MouseEventKind,
+    Event, KeyEventKind, KeyModifiers, MouseButton, MouseEvent as CtMouseEvent, MouseEventKind,
 };
 
 use crate::app::{App, Msg};
@@ -75,6 +75,10 @@ pub(super) fn scroll_delta(kind: MouseEventKind, lines: u32) -> i32 {
     }
 }
 
+fn is_sideways(mouse: &CtMouseEvent) -> bool {
+    mouse.modifiers.contains(KeyModifiers::SHIFT)
+}
+
 impl EventLoop<'_> {
     /// Handles one input event plus any leftover produced while coalescing
     /// bursts of scroll/drag events.
@@ -124,6 +128,14 @@ impl EventLoop<'_> {
 
     pub(super) fn translate_mouse(&mut self, mouse: CtMouseEvent) -> (Option<Msg>, Option<Event>) {
         match mouse.kind {
+            // Few devices scroll sideways themselves.
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if is_sideways(&mouse) => {
+                let kind = match mouse.kind {
+                    MouseEventKind::ScrollUp => MouseEventKind::ScrollLeft,
+                    _ => MouseEventKind::ScrollRight,
+                };
+                (Some(Msg::Mouse(CtMouseEvent { kind, ..mouse })), None)
+            }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 let scroll_lines = self.focused_app().ui_config.mouse_scroll_lines;
                 let (msg, leftover) = self.aggregate_scroll(mouse, scroll_lines);
@@ -152,7 +164,7 @@ impl EventLoop<'_> {
                     if matches!(
                         m.kind,
                         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                    ) =>
+                    ) && !is_sideways(&m) =>
                 {
                     delta += scroll_delta(m.kind, scroll_lines);
                 }

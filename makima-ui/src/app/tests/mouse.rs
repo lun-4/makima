@@ -327,7 +327,7 @@ fn rendered_upper_surface_blocks_covered_picker_and_wheel(surface: u8) {
             app.permission_prompt.open(
                 makima_config::ToolKey::native(PERM_TOOL),
                 vec![PERM_SCOPE.into()],
-                false,
+                None,
             );
             app.active_input = Some(InputKind::Permission);
         }
@@ -565,7 +565,7 @@ fn click_permission_hint_answers() {
     app.permission_prompt.open(
         makima_config::ToolKey::native("bash"),
         vec!["execute".into()],
-        false,
+        None,
     );
     app.active_input = Some(crate::app::InputKind::Permission);
     render_app(&mut app, 100, 40);

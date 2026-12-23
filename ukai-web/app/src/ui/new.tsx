@@ -14,7 +14,7 @@ import {
 } from "../generated/ukai.ts";
 import { RpcError, textOf } from "../rpc.ts";
 import { isTouch } from "./composer.tsx";
-import { type Option, Pick, type Question, size } from "./parts.tsx";
+import { Completions, type Option, Pick, type Question, size } from "./parts.tsx";
 
 const PLACES: Record<MachineChoice["place"], string> = {
   primary: "primary",
@@ -24,9 +24,39 @@ const PLACES: Record<MachineChoice["place"], string> = {
   offline: "offline",
 };
 /** A whole mention with a blank after it, which leaves the text and becomes a choice. */
-const MENTION = /@(project|node):("[^"]+"|\S+)\s/;
+const MENTION = /@(project|node):("[^"]+"|[^\s"]\S*)\s/;
+/** One that is being typed. */
+const BEGUN = /(?:^|\s)@((?:project|node):"[^"]*|\S*)$/;
 
-type Picking = { title: string; options: Option[]; pick: (key: string) => void; note?: string };
+type Picking = {
+  title: string;
+  options: Option[];
+  pick: (key: string) => void;
+  note?: string;
+  action?: { label: string; run: () => void };
+};
+/** What copying a project takes, which is the same for each machine. */
+type Copying = { project: string; bytes?: number; warnings: string[] };
+type Candidate = { label: string; detail: string; insert: string };
+
+/** Every project and machine as a mention that the daemon understands. */
+function candidates(daemon: Daemon): Candidate[] {
+  const { projects, nodes } = daemon;
+  const mention = (kind: string, detail: string, all: { id: string; name: string }[], { id, name }: { id: string; name: string }) => {
+    // A name that another one has too, or that cannot be quoted, says nothing.
+    const isClear = !name.includes('"') && all.filter((other) => other.name === name).length === 1;
+    const value = !isClear ? id : /\s/.test(name) ? `"${name}"` : name;
+    return { label: `@${kind}:${isClear ? name : `${name} (${id})`}`, detail, insert: `@${kind}:${value}` };
+  };
+  const machines = nodes.filter((node) => !node.client_only);
+  return [
+    ...projects.map((project) => {
+      const { machine, path } = project.primary;
+      return mention("project", `${daemon.machine(machine)}:${path}`, projects, project);
+    }),
+    ...machines.map((node) => mention("node", node.online ? "" : "offline", nodes, node)),
+  ];
+}
 
 export function New(props: {
   daemon: Daemon;
@@ -41,7 +71,10 @@ export function New(props: {
   const [machine, setMachine] = useState<string | null>(null);
   const [model, setModel] = useState<string | null>(null);
   const [route, setRoute] = useState<Route>();
-  const [copy, setCopy] = useState("");
+  const [copying, setCopying] = useState<Copying>();
+  const measured = useRef<string>(undefined);
+  const [begun, setBegun] = useState<{ from: number; choices: Candidate[]; at: number }>();
+  const input = useRef<HTMLTextAreaElement>(null);
   const [problem, setProblem] = useState("");
   const [starting, setStarting] = useState(false);
   const [picking, setPicking] = useState<Picking>();
@@ -73,28 +106,71 @@ export function New(props: {
 
   const place = route?.machines.find((choice) => choice.machine === route.machine);
   const copies = place?.place === "will_copy";
-  useEffect(() => {
-    setCopy("");
-    if (!copies || !route?.project) return;
-    let current = true;
-    const plan = { project: route.project, to: route.machine, from: null };
-    daemon.ask<CopyPlan>("_ukai/transfer/plan", plan).then(
-      ({ bytes }) => current && setCopy(size(bytes)),
-      (error) => current && setCopy(textOf(error)),
+  const plan = copying?.project === route?.project ? copying : undefined;
+  /** Asks what a copy takes, once for each project. */
+  const measure = () => {
+    const of = route?.project;
+    const to = route?.machines.find((choice) => choice.place === "will_copy")?.machine;
+    if (!of || !to || measured.current === of) return;
+    measured.current = of;
+    daemon.ask<CopyPlan>("_ukai/transfer/plan", { project: of, to, from: null }).then(
+      ({ bytes, warnings }) => measured.current === of && setCopying({ project: of, bytes, warnings }),
+      (error) => {
+        if (measured.current !== of) return;
+        measured.current = undefined;
+        setCopying({ project: of, warnings: [`The size of the copy is not known: ${textOf(error)}`] });
+      },
     );
-    return () => {
-      current = false;
-    };
-  }, [daemon, copies, route?.project, route?.machine]);
+  };
+  useEffect(() => {
+    if (copies) measure();
+  }, [copies, route?.project]);
+  const placeOf = ({ place }: MachineChoice) =>
+    place === "will_copy" && plan?.bytes !== undefined ? `${PLACES[place]} · ${size(plan.bytes)}` : PLACES[place];
+  const machines = () =>
+    (route?.machines ?? []).map((choice) => ({
+      key: choice.machine,
+      label: choice.name,
+      detail: placeOf(choice),
+      chosen: choice.machine === route?.machine,
+    }));
+  // The size may come while the machines are on screen.
+  useEffect(() => {
+    setPicking((now) => (now?.title === "Machine" ? { ...now, options: machines() } : now));
+  }, [plan]);
   // Another machine has other models.
   useEffect(() => setModel(null), [route?.machine]);
 
-  const type = (value: string) => {
+  const type = (value: string, caret: number) => {
     setText(value);
-    const mention = MENTION.exec(value);
+    const query = BEGUN.exec(value.slice(0, caret))?.[1];
+    const wanted = query?.replace('"', "").toLowerCase() ?? "";
+    const choices =
+      query === undefined ? [] : candidates(daemon).filter(({ label }) => label.toLowerCase().includes(wanted));
+    setBegun(choices.length ? { from: caret - (query?.length ?? 0) - 1, choices, at: 0 } : undefined);
+    const mention = MENTION.exec(value)?.[0];
     if (!mention) return;
-    const rest = value.slice(0, mention.index) + value.slice(mention.index + mention[0].length);
-    void choose({ project, machine }, mention[0]).then((found) => found && setText(rest));
+    // More may have been typed until the answer comes.
+    void choose({ project, machine }, mention).then((found) => found && setText((now) => now.replace(mention, "")));
+  };
+  const take = ({ insert }: Candidate) => {
+    if (!begun) return;
+    const rest = text.slice(input.current?.selectionStart ?? text.length);
+    const start = `${text.slice(0, begun.from)}${insert} `;
+    type(start + rest.replace(/^\s/, ""), start.length);
+    input.current?.focus();
+  };
+  /** Whether the key was for the list of candidates. */
+  const completes = (key: string): boolean => {
+    if (!begun) return false;
+    const { choices, at } = begun;
+    const step = key === "ArrowDown" ? 1 : key === "ArrowUp" ? -1 : 0;
+    const choice = choices[at];
+    if (step) setBegun({ ...begun, at: (at + step + choices.length) % choices.length });
+    else if (key === "Escape") setBegun(undefined);
+    else if (choice && (key === "Enter" || key === "Tab")) take(choice);
+    else return false;
+    return true;
   };
 
   const start = async (thread: NewThread) => {
@@ -166,31 +242,28 @@ export function New(props: {
       ],
       pick: (id) => void choose({ project: id || null, machine }),
     });
-  const pickMachine = () =>
+  const pickMachine = () => {
+    measure();
     setPicking({
       title: "Machine",
-      options: (route?.machines ?? []).map((choice) => ({
-        key: choice.machine,
-        label: choice.name,
-        detail: PLACES[choice.place],
-        chosen: choice.machine === route?.machine,
-      })),
+      options: machines(),
       pick: (id) => void choose({ project, machine: id }),
     });
-  const pickModel = () => {
+  };
+  const pickModel = (refresh: boolean) => {
     const first = { key: "", label: "The machine's default", chosen: model === null };
-    const show = (options: Option[], note?: string) =>
-      setPicking({
-        title: "Model",
-        options: [first, ...options],
-        pick: (id) => setModel(id || null),
-        ...(note && { note }),
-      });
-    show([], "Asking the machine for its models…");
-    const params = { machine: route?.machine ?? null, refresh: false };
-    const fill = (options: Option[], note?: string) =>
+    const opened: Picking = {
+      title: "Model",
+      options: [first],
+      pick: (id) => setModel(id || null),
+      note: "Asking the machine for its models…",
+    };
+    setPicking(opened);
+    const params = { machine: route?.machine ?? null, refresh };
+    const action = { label: "Refresh", run: () => pickModel(true) };
+    const fill = (options: Option[], note = "") =>
       // Not when the user closed it, or picks something else by now.
-      setPicking((now) => now?.title === "Model" ? { ...now, options: [first, ...options], note: note ?? "" } : now);
+      setPicking((now) => (now === opened ? { ...opened, options: [first, ...options], note, action } : now));
     daemon.ask<ModelInfo[]>("_ukai/models/list", params).then(
       (models) =>
         fill(models.map(({ id, provider }) => ({ key: id, label: id, section: provider, chosen: id === model }))),
@@ -198,7 +271,7 @@ export function New(props: {
     );
   };
 
-  const where = place ? [daemon.machine(place.machine), PLACES[place.place], copy].filter(Boolean).join(" · ") : "…";
+  const where = place ? [daemon.machine(place.machine), placeOf(place)].filter(Boolean).join(" · ") : "…";
   return (
     <section className="new" aria-label="New thread">
       <header className="top">
@@ -214,31 +287,42 @@ export function New(props: {
         <button type="button" onClick={pickMachine} disabled={!route}>
           <span className="dim">Machine</span> {where} ▾
         </button>
-        <button type="button" onClick={pickModel} disabled={!route}>
+        <button type="button" onClick={() => pickModel(false)} disabled={!route}>
           <span className="dim">Model</span> {model ?? "The machine's default"} ▾
         </button>
       </div>
       {route?.warning && <p className="warning">{route.warning}</p>}
+      {copies &&
+        plan?.warnings.map((warning) => (
+          <p key={warning} className="warning">
+            {warning}
+          </p>
+        ))}
       {problem && (
         <p className="problem" role="alert">
           {problem}
         </p>
       )}
       <textarea
+        ref={input}
         data-first
         autoFocus
         rows={5}
         value={text}
         placeholder="What should be done? @project: and @node: choose too."
         aria-label="Message"
-        onChange={(event) => type(event.target.value)}
+        onChange={(event) => type(event.target.value, event.target.selectionStart)}
         onKeyDown={(event) => {
-          if (event.key === "Enter" && !event.shiftKey && !isTouch() && !event.nativeEvent.isComposing) {
+          if (event.nativeEvent.isComposing || event.shiftKey) return;
+          if (completes(event.key)) {
+            event.preventDefault();
+          } else if (event.key === "Enter" && !isTouch()) {
             event.preventDefault();
             void send();
           }
         }}
       />
+      {begun && <Completions choices={begun.choices} at={begun.at} take={take} />}
       <div className="choices">
         <button type="button" className="good" disabled={!text.trim() || starting} onClick={() => void send()}>
           {starting ? "Starting…" : "Start"}
@@ -250,6 +334,7 @@ export function New(props: {
           title={picking.title}
           options={picking.options}
           {...(picking.note && { note: picking.note })}
+          {...(picking.action && { action: picking.action })}
           pick={(key) => {
             setPicking(undefined);
             picking.pick(key);

@@ -83,7 +83,7 @@ fn permission_drawn_on_top_of_model_picker() {
     app.permission_prompt.open(
         makima_config::ToolKey::native(PERM_TOOL),
         vec![PERM_SCOPE.into()],
-        false,
+        None,
     );
     app.active_input = Some(InputKind::Permission);
     assert!(app.permission_active());

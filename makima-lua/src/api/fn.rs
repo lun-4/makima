@@ -294,10 +294,16 @@ impl JobStore {
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
-            // SAFETY: setsid is async-signal-safe, so it is sound to call in pre_exec.
+            // SAFETY: both calls are async-signal-safe, so it is sound to call in pre_exec.
             unsafe {
                 command.pre_exec(|| {
                     rustix::process::setsid()?;
+                    // A process that is killed cannot end its jobs. The kernel does it when the
+                    // thread that started them is gone, which is Lua's and lives as long as the VM.
+                    #[cfg(target_os = "linux")]
+                    rustix::process::set_parent_process_death_signal(Some(
+                        rustix::process::Signal::KILL,
+                    ))?;
                     Ok(())
                 });
             }

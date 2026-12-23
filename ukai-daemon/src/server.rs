@@ -37,7 +37,9 @@ use smol::{
 use thiserror::Error;
 use ukai_client::DaemonFile;
 use ukai_directory::{Directory, NodeId};
-use ukai_net::{Address, Net, NetError, Relay};
+#[cfg(debug_assertions)]
+use ukai_net::Address;
+use ukai_net::{Net, NetError, Relay};
 use ukai_protocol::{
     EVENT, Event, FAILED_CODE, HELLO, Hello, NOT_ADOPTED_CODE, PROTOCOL_VERSION, Push,
     REFUSED_CODE, Refusal, Request, Welcome,
@@ -390,7 +392,7 @@ impl Daemon {
             Arc::clone(&copies),
             threads.clone(),
             scratch,
-        ));
+        )?);
         let fleet = Arc::new(Fleet::new(Parts {
             state: Arc::clone(&node),
             mesh: Arc::clone(&mesh),
@@ -438,17 +440,20 @@ impl Daemon {
     }
 
     /// Where other nodes reach this one.
+    #[cfg(debug_assertions)]
     #[must_use]
     pub fn address(&self) -> Address {
         self.shared.mesh.address()
     }
 
     /// Remembers where a node is, for networks without discovery.
+    #[cfg(debug_assertions)]
     pub fn learn(&self, address: Address) {
         self.shared.mesh.learn(address);
     }
 
-    /// Cuts this machine off from the others, or lets it find them again. For tests.
+    /// Cuts this machine off from the others, or lets it find them again.
+    #[cfg(debug_assertions)]
     pub fn set_reachable(&self, reachable: bool) {
         self.shared.mesh.set_reachable(reachable);
     }
@@ -533,6 +538,8 @@ impl Daemon {
                         supported_schema()
                     );
                     tracing::warn!(found, supported = supported_schema(), "{message}");
+                    // A makima that handed its session over hears nothing from the daemon itself.
+                    self.threads.warn(&message);
                     self.shared
                         .clients
                         .announce(Event::RestartNeeded { message });
@@ -887,6 +894,14 @@ fn perform(request: Request, shared: &Shared) -> Result<Value, RequestError> {
         }
         Request::DeleteThread { machine, thread } => {
             smol::block_on(fleet.delete(&machine, thread)).map_err(of_threads)?;
+            return Ok(Value::Null);
+        }
+        Request::RenameThread {
+            machine,
+            thread,
+            title,
+        } => {
+            smol::block_on(fleet.rename(&machine, thread, title)).map_err(of_threads)?;
             return Ok(Value::Null);
         }
         Request::ReadThread {

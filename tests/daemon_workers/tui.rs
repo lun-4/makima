@@ -1,7 +1,7 @@
 //! The ukai TUI in a real terminal, with threads on this machine and another
 //! one.
 
-use super::super::rc::{ENTER, INTERRUPT};
+use super::super::rc::{ENTER, INTERRUPT, MODEL_ARG};
 use super::super::terminal::Tui;
 use super::*;
 
@@ -199,7 +199,7 @@ fn project_lifecycle() {
     desk.stop();
 }
 
-const PLUGIN: &str = r#"
+const PLUGIN: &str = r##"
 makima.setup({ always_yolo = true })
 makima.api.register_command({
   name = "board", tui_only = true, description = "Opens a window",
@@ -216,22 +216,107 @@ makima.api.register_command({
       end
     end
     local picked = makima.ui.open_list_picker({ "alpha", "beta" }, { title = "Choose one" })
-    assert(makima.ui.post(ctx, "picked number " .. picked.index))
+    makima.ui.toast({ title = "Picked", body = "number " .. picked.index, timeout_ms = 0 })
   end,
 })
-"#;
+makima.api.register_command({
+  name = "note", tui_only = true, description = "Edits a file",
+  handler = function() makima.ui.open_editor(makima.uv.cwd() .. "/note.txt") end,
+})
+makima.api.register_command({
+  name = "paint", tui_only = false, description = "Takes a colour",
+  arguments = { { name = "colour", type = "enum", choices = { "crimson", "teal" } } },
+  handler = function(opts) makima.notify("painted " .. opts.values.colour) end,
+})
+makima.ui.bar.set("mine", { bar = "bottom", side = "left", order = 1, content = "MY-BAR" })
+makima.api.register_command({
+  name = "menu", tui_only = true, description = "Opens a menu",
+  handler = function() assert(makima.ui.action("permission_menu", { anchor = "mine" })) end,
+})
+makima.api.register_command({
+  name = "files", tui_only = true, description = "Opens the file picker",
+  handler = function() assert(makima.ui.action("file_picker")) end,
+})
+"##;
+const ESCAPE: &[u8] = b"\x1b";
+
+/// Stands in for `$EDITOR`.
+fn editor(home: &Home) -> PathBuf {
+    let path = home.place.0.join("editor.sh");
+    fs::write(&path, "printf ' and after' >> \"$1\"\n").unwrap();
+    path
+}
+
+/// Everything that a worker draws and asks, with a model that sees pictures. `folder` is where the
+/// worker is, and `provider` who it asks.
+fn use_everything(tui: &mut Tui, folder: &Path, provider: &Provider) {
+    let command = |tui: &mut Tui, text: &str| {
+        tui.type_keys(text.as_bytes());
+        tui.type_keys(ENTER);
+    };
+    fs::write(folder.join("needle-in-there"), "").unwrap();
+    fs::write(folder.join("note.txt"), "before").unwrap();
+    tui.wait_for_text("MY-BAR");
+    command(tui, "/board");
+    tui.wait_for_text("a window of the worker");
+    tui.type_keys(b"k");
+    tui.wait_for_text("it got k");
+    tui.type_keys(b"q");
+    tui.wait_for_text("Choose one");
+    tui.type_keys(DOWN);
+    tui.type_keys(ENTER);
+    tui.wait_for_text("number 2");
+
+    command(tui, "/note");
+    poll_until("the file to be written back", || {
+        fs::read_to_string(folder.join("note.txt")).unwrap() == "before and after"
+    });
+    // The arguments of a command are completed by the worker.
+    tui.type_keys(b"/paint cr");
+    // What was typed of it is drawn in another style.
+    tui.wait_for_text("imson");
+    tui.type_keys(TAB);
+    tui.type_keys(ENTER);
+    tui.wait_for_text("painted crimson");
+    command(tui, "/menu");
+    tui.wait_for_text("YOLO");
+    tui.type_keys(ESCAPE);
+    // Together with the next key it would be another one.
+    tui.wait_for_frame("YOLO", false);
+
+    command(tui, "/files");
+    tui.wait_for_text("note.txt");
+    tui.type_keys(b"needle");
+    // Enter takes the first row, so the others have to be gone.
+    tui.wait_for_frame("note.txt", false);
+    tui.wait_for_text("-in-there");
+    tui.type_keys(ENTER);
+    let picture = folder.join("pixel.png");
+    fs::write(&picture, super::web::PICTURE).unwrap();
+    tui.type_keys(format!("\x1b[200~{}\x1b[201~", picture.display()).as_bytes());
+    tui.wait_for_text("1 image");
+    command(tui, "look at both");
+    let turn = provider.next_turn();
+    assert!(turn.request.contains("needle-in-there"));
+    assert!(turn.request.contains("data:image/png;base64,iVBOR"));
+    turn.finish("both seen");
+    tui.wait_for_text("both seen");
+}
 
 /// What the thread's worker draws and asks on the other machine works here.
 #[test]
 fn ui_bridge() {
     let (desk, mut laptop) = pair();
     desk.home.set_init(PLUGIN);
+    desk.home.let_it_see();
     let mut new = on(&desk.node);
     new.prompt = Some(PROMPT.to_owned());
     let started = laptop.start(new).unwrap();
     let info = laptop.wait_for("the thread", |laptop| laptop.thread(&started.thread));
-    fs::write(Path::new(&info.cwd).join("needle-in-there"), "").unwrap();
-    let mut tui = open(&laptop);
+    let mut command = laptop.home.command();
+    command.env("TERM", "xterm-256color").arg("ukai");
+    command.env("EDITOR", format!("sh {}", editor(&laptop.home).display()));
+    let mut tui = Tui::open(command);
     tui.wait_for_text(PROMPT);
     tui.type_keys(ENTER);
     tui.wait_for_text(BACK);
@@ -242,17 +327,7 @@ fn ui_bridge() {
     desk.home.provider.next_turn().finish(ANSWER);
     tui.wait_for_text(ANSWER);
     tui.wait_for_text("printed there");
-
-    tui.type_keys(b"/board");
-    tui.type_keys(ENTER);
-    tui.wait_for_text("a window of the worker");
-    tui.type_keys(b"k");
-    tui.wait_for_text("it got k");
-    tui.type_keys(b"q");
-    tui.wait_for_text("Choose one");
-    tui.type_keys(DOWN);
-    tui.type_keys(ENTER);
-    tui.wait_for_text("picked number 2");
+    use_everything(&mut tui, Path::new(&info.cwd), &desk.home.provider);
 
     // Files are those of the other machine.
     tui.type_keys(b"@need");
@@ -262,6 +337,22 @@ fn ui_bridge() {
     quit(tui);
     desk.stop();
     laptop.stop();
+}
+
+/// The same in a makima without any daemon.
+#[test]
+fn ui_bridge_in_makima() {
+    let home = Home::new();
+    home.set_init(PLUGIN);
+    home.let_it_see();
+    let mut command = home.command();
+    command.env("TERM", "xterm-256color").arg(MODEL_ARG);
+    command.env("EDITOR", format!("sh {}", editor(&home).display()));
+    let mut tui = Tui::open(command);
+    use_everything(&mut tui, &home.place.project(), &home.provider);
+    tui.type_keys(INTERRUPT);
+    tui.type_keys(INTERRUPT);
+    assert!(tui.wait().success());
 }
 
 /// A thread whose folder is gone can still be read, and goes on once the folder is back.

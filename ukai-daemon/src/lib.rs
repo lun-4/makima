@@ -37,6 +37,6 @@ pub use self::{
     web::{CONTENT_POLICY, LOGIN_LIFETIME, WRONG_HOST, WRONG_ORIGIN},
     worker::WorkerError,
 };
-pub use starting::{STILL_COPYING, TOO_MANY_PROMPTS};
+pub use starting::{INTERRUPTED, STILL_COPYING, TOO_MANY_PROMPTS};
 pub use ukai_client::{Client, ClientError, DaemonFile, NO_DAEMON, NoDaemon, find};
 pub use ukai_net::{Address, Relay};

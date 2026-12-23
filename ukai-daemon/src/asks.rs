@@ -71,6 +71,10 @@ pub(crate) enum Ask {
     Delete {
         thread: String,
     },
+    Rename {
+        thread: String,
+        title: String,
+    },
     Read {
         thread: String,
         after_ord: Option<u64>,
@@ -105,6 +109,7 @@ impl Ask {
             | Self::Prompt { .. }
             | Self::Stop { .. }
             | Self::Delete { .. }
+            | Self::Rename { .. }
             | Self::Read { .. }
             | Self::Open { .. }
             | Self::Client => THREADS,

@@ -6,6 +6,7 @@ use std::{
     sync::Arc,
 };
 
+use futures_lite::future::or;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value as Json;
 use ukai_lua::{Caller, NativeEntry, NativeMethod};
@@ -39,6 +40,9 @@ pub(super) const POLICIES: &str = "policies";
 pub(super) const COMMANDS: &str = "commands";
 
 const OFFLINE: &str = "it is offline";
+const STOPPED: &str = "the plugin was stopped meanwhile";
+/// Of a key and its value in `ukai/state`.
+const MAX_KEPT_BYTES: usize = 256 * 1024;
 
 /// What the contracts reach.
 #[derive(Clone)]
@@ -103,6 +107,7 @@ impl Backing {
                 }),
                 ("subscribe", listen(WARNINGS)),
             ],
+            "state" => self.plugin_state(),
             "models" => self.models(),
             _ => Vec::new(),
         }
@@ -232,6 +237,38 @@ impl Backing {
             fields: &[],
         };
         vec![("start", start), ("govern", govern)]
+    }
+
+    fn plugin_state(&self) -> Methods {
+        let (read, written) = (Arc::clone(&self.state), Arc::clone(&self.state));
+        let get = asynchronous(move |caller, arguments| {
+            let state = Arc::clone(&read);
+            async move {
+                let key: String = argument(arguments, 0)?;
+                finished(smol::unblock(move || {
+                    let kept = state.plugin_state(&caller.entry, &key);
+                    kept.map_err(|error| error.to_string())
+                }))
+                .await
+            }
+        });
+        let set = asynchronous(move |caller, arguments| {
+            let state = Arc::clone(&written);
+            async move {
+                let key: String = argument(arguments.clone(), 0)?;
+                let value: Json = argument(arguments, 1)?;
+                let bytes = key.len() + value.to_string().len();
+                if bytes > MAX_KEPT_BYTES {
+                    return Err(format!("'{key}' is too big to keep: {bytes} bytes"));
+                }
+                finished(smol::unblock(move || {
+                    let kept = state.set_plugin_state(&caller.entry, &key, &value);
+                    kept.map_err(|error| error.to_string())
+                }))
+                .await
+            }
+        });
+        vec![("get", get), ("set", set)]
     }
 
     fn models(&self) -> Methods {
@@ -381,7 +418,12 @@ where
     F: Future<Output = Result<Json, String>> + Send + 'static,
 {
     NativeMethod::Async(Arc::new(move |caller, arguments| {
-        Box::pin(method(caller, arguments))
+        let cancellation = caller.cancellation.clone();
+        let work = method(caller, arguments);
+        Box::pin(or(work, async move {
+            cancellation.cancelled().await;
+            Err(STOPPED.to_owned())
+        }))
     }))
 }
 

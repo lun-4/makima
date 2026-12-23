@@ -2,6 +2,7 @@ import { type ClipboardEvent, type DragEvent, type KeyboardEvent, useEffect, use
 import type { ContentBlock } from "../generated/makima.ts";
 import { textOf } from "../rpc.ts";
 import { type Choice, type Thread, ranked } from "../thread.ts";
+import { Completions } from "./parts.tsx";
 
 const PICTURES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 const MOST_BYTES = 20 * 1024 * 1024;
@@ -29,6 +30,8 @@ export function Composer({ thread }: { thread: Thread }) {
   const [at, setAt] = useState(0);
   /** Where the text that a choice replaces begins. */
   const [from, setFrom] = useState(0);
+  /** Which earlier message is in the field. It is a new one once it is changed. */
+  const [recall, setRecall] = useState<number>();
   const input = useRef<HTMLTextAreaElement>(null);
   const files = useRef<HTMLInputElement>(null);
   const count = useRef(0);
@@ -43,8 +46,11 @@ export function Composer({ thread }: { thread: Thread }) {
 
   // What a command may be called with comes from the worker, bit by bit.
   const { items } = thread.completion;
+  const isRecalled = recall !== undefined && text === thread.history[recall];
   const command = /^\/(\S+)\s(.*)$/s.exec(text);
-  const offered = command
+  const offered = isRecalled
+    ? []
+    : command
     ? items.slice(0, MOST_CHOICES).map(({ label, insertion, description, descend }) => ({
         label,
         insert: insertion,
@@ -83,10 +89,7 @@ export function Composer({ thread }: { thread: Thread }) {
     if (mention) {
       const query = mention[1] ?? "";
       setFrom(before.length - query.length - 1);
-      thread.complete(query).then(
-        (found) => question === asked.current && setChoices(found),
-        () => {},
-      );
+      thread.complete(query, (found) => question === asked.current && setChoices(found));
       return;
     }
     setChoices([]);
@@ -97,6 +100,11 @@ export function Composer({ thread }: { thread: Thread }) {
     look(value, caret);
   };
 
+  const moveTo = (caret: number) =>
+    requestAnimationFrame(() => {
+      input.current?.focus();
+      input.current?.setSelectionRange(caret, caret);
+    });
   const take = (choice: Choice) => {
     const caret = input.current?.selectionStart ?? text.length;
     const insert = choice.descend || choice.insert.endsWith(" ") ? choice.insert : `${choice.insert} `;
@@ -104,10 +112,38 @@ export function Composer({ thread }: { thread: Thread }) {
     const end = from + insert.length;
     change(value, end);
     if (!choice.descend && !choice.insert.startsWith("/")) setChoices([]);
-    requestAnimationFrame(() => {
-      input.current?.focus();
-      input.current?.setSelectionRange(end, end);
-    });
+    moveTo(end);
+  };
+
+  useEffect(() => {
+    thread.insert = (added) => {
+      const caret = input.current?.selectionStart ?? text.length;
+      const before = text.slice(0, caret);
+      const start = /\S$/.test(before) ? `${before} ${added}` : before + added;
+      change(start + text.slice(caret), start.length);
+      moveTo(start.length);
+    };
+    return () => {
+      thread.insert = undefined;
+    };
+  });
+
+  /** Goes through earlier messages, from an empty field or from another one of them. */
+  const recalls = (event: KeyboardEvent): boolean => {
+    const step = event.key === "ArrowUp" ? -1 : event.key === "ArrowDown" ? 1 : 0;
+    const isHeld = event.shiftKey || event.ctrlKey || event.altKey || event.metaKey;
+    if (!step || isHeld || (text && !isRecalled)) return false;
+    // Within a message of many lines, the arrows move between those first.
+    const caret = input.current?.selectionStart ?? 0;
+    if ((step < 0 ? text.slice(0, caret) : text.slice(caret)).includes("\n")) return false;
+    const next = (isRecalled ? recall : thread.history.length) + step;
+    if (next < 0 || next > thread.history.length) return false;
+    const earlier = thread.history[next] ?? "";
+    setRecall(next);
+    setText(earlier);
+    setChoices([]);
+    moveTo(earlier.length);
+    return true;
   };
 
   const attach = async (added: Iterable<File>) => {
@@ -143,6 +179,7 @@ export function Composer({ thread }: { thread: Thread }) {
     ];
     const name = /^\/(\S+)/.exec(said)?.[1];
     const isCommand = thread.commands.some((info) => info.name.replace(/^\//, "") === name);
+    thread.remember(said);
     if (isCommand) void thread.run(blocks);
     else thread.prompt(blocks);
     for (const picture of pictures) URL.revokeObjectURL(picture.url);
@@ -154,6 +191,10 @@ export function Composer({ thread }: { thread: Thread }) {
 
   const key = (event: KeyboardEvent) => {
     if (event.nativeEvent.isComposing) return;
+    if (recalls(event)) {
+      event.preventDefault();
+      return;
+    }
     if (offered.length && !event.shiftKey) {
       const step = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
       if (step) {
@@ -195,26 +236,7 @@ export function Composer({ thread }: { thread: Thread }) {
 
   return (
     <div className="composer" onDrop={drop} onDragOver={(event) => event.preventDefault()}>
-      {offered.length > 0 && (
-        <div className="completions" role="listbox" aria-label="Completions">
-          {offered.map((choice, index) => (
-            <button
-              key={choice.label}
-              type="button"
-              role="option"
-              aria-selected={index === at}
-              className={index === at ? "option at" : "option"}
-              // The text keeps the focus, and a phone its keyboard.
-              onPointerDown={(event) => event.preventDefault()}
-              onClick={() => take(choice)}
-              ref={(shown) => (index === at ? shown?.scrollIntoView({ block: "nearest" }) : undefined)}
-            >
-              <span>{choice.label}</span>
-              {choice.detail && <span className="dim">{choice.detail}</span>}
-            </button>
-          ))}
-        </div>
-      )}
+      <Completions choices={offered} at={at} take={take} />
       {pictures.length > 0 && (
         <div className="pictures">
           {pictures.map((picture) => (

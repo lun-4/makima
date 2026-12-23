@@ -25,6 +25,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::animation::SPINNER_FRAME;
 use crate::clipboard::ClipboardState;
+use crate::components::keybindings::key;
 use crate::components::list_picker::PickerAction;
 use crate::components::truncate::{ELLIPSIS, ellipsize_end};
 use crate::components::{hint_line, is_alt, is_ctrl};
@@ -33,7 +34,7 @@ use crate::theme;
 
 use super::compose::{self, Compose, Field, Wish};
 use super::daemon::{Contact, Daemon, Heard, World, text_of};
-use super::parts::{Above, Choice, Deed, Purpose, Rows, Wanted, date, size};
+use super::parts::{Above, Choice, Deed, Fate, Purpose, Revocation, Rows, Wanted, date, size};
 use super::reader::{self, Reader};
 use super::transcript::Said;
 use super::views::{self, Spot, Tab};
@@ -58,6 +59,8 @@ pub(super) const DAEMON_LOST: &str = "The daemon of this machine is gone";
 const START_AGAIN: &str = "Start it again with `makima daemon`.";
 const GOES_ON: &str = "This screen goes on by itself once there is one.";
 const THREADS_WAIT: &str = "Its threads stopped with it, and go on when it runs again. Threads on other machines go on without it.";
+const ASKING_MODELS: &str = "Asking for the models...";
+pub(super) const ASKING_MODELS_AGAIN: &str = "Asking the providers for their models...";
 const TICKET_HELP: &str = "Run this on the other machine, with a daemon running there. The ticket works once, for 10 minutes:";
 const REVOKE_HELP: &str = "It is shut out of all your machines for good, for example because it was stolen. What it has open ends at once. It can only come back as a new machine, with a new ticket.";
 const NOT_A_PROJECT: &str = "is not a project yet. Press a to add it.";
@@ -90,7 +93,7 @@ pub(super) enum Answer {
     Planned {
         project: String,
         machine: String,
-        size: Result<u64, String>,
+        plan: Result<CopyPlan, String>,
     },
     /// What was said in a thread whose folder is gone.
     Read {
@@ -406,7 +409,7 @@ impl Home {
         });
     }
 
-    /// Asks the daemon, and says {done} or what went wrong.
+    /// Shows what was said in a thread that cannot run.
     fn read(&mut self, thread: ThreadInfo) {
         self.say(READING);
         let (daemon, tell) = (self.daemon.clone(), self.tell.clone());
@@ -455,6 +458,7 @@ impl Home {
         ));
     }
 
+    /// Asks the daemon, and says {done} or what went wrong.
     fn send(&self, request: Request, done: String) {
         let tell = self.tell.clone();
         self.daemon.ask::<Value>(request, move |answer| {
@@ -505,14 +509,8 @@ impl Home {
             Answer::Planned {
                 project,
                 machine,
-                size,
-            } => {
-                if let Some(form) = &mut self.form
-                    && form.needs_copy() == Some((&project, &machine))
-                {
-                    form.take_copy(size);
-                }
-            }
+                plan,
+            } => self.planned(project, machine, plan),
             Answer::Read { thread, said } => {
                 self.said = None;
                 self.reader = Some(Reader::new(*thread, said));
@@ -531,9 +529,12 @@ impl Home {
                 }
             }
             Answer::Started(StartedThread { thread, .. }) => {
-                self.form = None;
+                let form = self.form.take();
                 self.above = None;
                 self.awaited = Some(thread);
+                if let Some(form) = form {
+                    self.warn(form.copy_warnings());
+                }
             }
             Answer::NotStarted { thread, error } => self.not_started(thread, error),
             Answer::Copy { project, to, plan } => self.copy_planned(project, to, plan),
@@ -595,30 +596,73 @@ impl Home {
             let thread = form.thread(route);
             return self.start(thread);
         }
-        let Some((project, machine)) = form.needs_copy() else {
+        if let Some(machine) = form.needs_copy().map(str::to_owned) {
+            self.plan_copy(machine, None);
+        }
+    }
+
+    /// Asks what a copy of the form's project would send, once per project.
+    fn plan_copy(&mut self, machine: String, from: Option<String>) {
+        let form = self.form.as_mut();
+        let Some(project) = form.and_then(|form| form.asks_plan(&machine)) else {
             return;
         };
-        let (project, machine) = (project.to_owned(), machine.to_owned());
         let request = Request::PlanCopy {
             project: project.clone(),
             to: machine.clone(),
-            from: None,
+            from,
         };
         let tell = self.tell.clone();
         self.daemon.ask(request, move |plan| {
             tell.send(Answer::Planned {
                 project,
                 machine,
-                size: plan
-                    .map(|plan: CopyPlan| plan.bytes)
-                    .map_err(|error| error.to_string()),
+                plan: plan.map_err(|error| error.to_string()),
             });
         });
+    }
+
+    fn planned(&mut self, project: String, machine: String, plan: Result<CopyPlan, String>) {
+        let Some(form) = &mut self.form else {
+            // The thread was started before this was known.
+            let awaited = self.awaited.as_deref();
+            let is_its_copy = awaited.is_some_and(|id| {
+                let thread = self.world.thread(id);
+                thread.is_none_or(|thread| thread.machine == machine)
+            });
+            if let Ok(plan) = plan
+                && is_its_copy
+            {
+                self.warn(&plan.warnings);
+            }
+            return;
+        };
+        form.take_plan(project, machine, plan);
+        if let Some(Above::Pick {
+            picker,
+            purpose: Purpose::Machine,
+        }) = &mut self.above
+        {
+            picker.replace_items(form.machines());
+        }
+        // It may have failed for a machine that is not the chosen one.
+        if let Some(machine) = form.needs_copy().map(str::to_owned) {
+            self.plan_copy(machine, None);
+        }
+    }
+
+    fn warn(&mut self, warnings: &[String]) {
+        if !warnings.is_empty() {
+            self.say(format!("! {}", warnings.join("; ")));
+        }
     }
 
     fn start(&mut self, thread: NewThread) {
         if let Some(form) = &mut self.form {
             form.starting = true;
+        }
+        if let Some(machine) = thread.machine.clone() {
+            self.plan_copy(machine, thread.from.clone());
         }
         let (thread, tell) = (Box::new(thread), self.tell.clone());
         let request = Request::StartThread {
@@ -670,6 +714,12 @@ impl Home {
     }
 
     fn choose_field(&mut self, field: Field) {
+        if field == Field::Machine {
+            let target = self.form.as_ref().and_then(Compose::copy_target);
+            if let Some(machine) = target.map(str::to_owned) {
+                self.plan_copy(machine, None);
+            }
+        }
         let Some(form) = &self.form else {
             return;
         };
@@ -682,18 +732,26 @@ impl Home {
             ),
             Field::Machine => (" Machine ", form.machines(), Purpose::Machine),
             Field::Model => {
-                let machine = form.machine().map(str::to_owned);
-                self.say("Asking for the models...");
-                let request = Request::ListModels {
-                    machine: machine.clone(),
-                    refresh: false,
-                };
-                self.ask(request, |models| Answer::Models { machine, models });
+                self.ask_models(false);
                 // A worker may have to start for the answer, and the user types meanwhile.
                 (" Model ", compose::models(Vec::new()), Purpose::Model)
             }
         };
         self.above = Some(Above::pick(title, choices, purpose));
+    }
+
+    fn ask_models(&mut self, refresh: bool) {
+        let machine = self.form.as_ref().and_then(Compose::machine);
+        let machine = machine.map(str::to_owned);
+        self.say(match refresh {
+            true => ASKING_MODELS_AGAIN,
+            false => ASKING_MODELS,
+        });
+        let request = Request::ListModels {
+            machine: machine.clone(),
+            refresh,
+        };
+        self.ask(request, |models| Answer::Models { machine, models });
     }
 
     // Projects
@@ -720,6 +778,10 @@ impl Home {
                 };
                 let done = format!("Copying to {}", self.world.machine(&to));
                 if plan.confirm.is_none() {
+                    if !plan.warnings.is_empty() {
+                        let text = plan_text(&self.world, &plan, &to);
+                        self.note(" Copying ".to_owned(), text, None);
+                    }
                     return self.send(request, done);
                 }
                 self.above = Some(Above::Confirm {
@@ -856,24 +918,23 @@ impl Home {
 
     fn confirm_revocation(&mut self, node: String, impact: &RevocationImpact) {
         let world = &self.world;
-        let named = |ids: &[String]| {
-            let names: Vec<&str> = ids.iter().map(|id| world.machine(id)).collect();
-            names.join(", ")
+        let name = world.machine(&node).to_owned();
+        let done = format!("Revoked {name}");
+        let fate = |id: &String, was_let_in: bool| Fate {
+            node: id.clone(),
+            name: world.machine(id).to_owned(),
+            was_let_in,
+            kept: !was_let_in,
         };
-        let mut text = vec![world.machine(&node).to_owned(), REVOKE_HELP.to_owned()];
-        if !impact.introduced.is_empty() {
-            text.push(format!(
-                "It let in {}, which go with it. `makima daemon revoke --keep` spares them.",
-                named(&impact.introduced)
-            ));
+        let let_in = impact.introduced.iter().map(|id| fate(id, true));
+        let revoked = impact.revoked.iter().map(|id| fate(id, false));
+        let fates: Vec<Fate> = let_in.chain(revoked).collect();
+        if !fates.is_empty() {
+            let revocation = Revocation::new(node, &name, fates);
+            self.above = Some(Above::Revoke { revocation, done });
+            return;
         }
-        if !impact.revoked.is_empty() {
-            text.push(format!(
-                "It revoked {}, which stay out. `makima daemon revoke --decline` brings them back.",
-                named(&impact.revoked)
-            ));
-        }
-        let done = format!("Revoked {}", world.machine(&node));
+        let text = vec![name, REVOKE_HELP.to_owned()];
         self.above = Some(Above::Confirm {
             title: " Revoke this machine? ",
             text,
@@ -1196,6 +1257,15 @@ impl Home {
     fn handle_above(&mut self, key: KeyEvent, quits: bool) {
         let closes = quits || key.code == KeyCode::Esc;
         match self.above.take() {
+            Some(
+                above @ Above::Pick {
+                    purpose: Purpose::Model,
+                    ..
+                },
+            ) if key::REFRESH.matches(key) => {
+                self.above = Some(above);
+                self.ask_models(true);
+            }
             Some(Above::Pick {
                 mut picker,
                 purpose,
@@ -1206,6 +1276,16 @@ impl Home {
                 _ => self.above = Some(Above::Pick { picker, purpose }),
             },
             _ if closes => {}
+            Some(Above::Revoke {
+                mut revocation,
+                done,
+            }) => {
+                if key.code == KeyCode::Enter {
+                    return self.send(revocation.request(), done);
+                }
+                revocation.handle_key(key);
+                self.above = Some(Above::Revoke { revocation, done });
+            }
             Some(Above::Confirm { title, text, deed }) => match key.code {
                 KeyCode::Enter | KeyCode::Char('y') => self.perform(deed),
                 KeyCode::Char('n') => {}
@@ -1270,6 +1350,9 @@ impl Home {
             Purpose::Model => Field::Model,
             Purpose::SourceOfThread(mut thread) => {
                 thread.from = value;
+                if let Some(form) = &mut self.form {
+                    form.forget_plan();
+                }
                 return self.start(*thread);
             }
             Purpose::SourceOfCopy { project, to } => return self.copy(project, to, value),
@@ -1484,9 +1567,24 @@ impl Home {
         }
         let notes = Paragraph::new(notes).wrap(Wrap { trim: false });
         let height = notes.line_count(area.width) as u16;
-        let [above, list] =
-            Layout::vertical([Constraint::Length(height), Constraint::Min(1)]).areas(area);
+        let about = (self.tab == Tab::Projects)
+            .then(|| views::about_folder(&world, self.selected()))
+            .flatten();
+        let about = Paragraph::new(about.unwrap_or_default())
+            .style(t.item_desc)
+            .wrap(Wrap { trim: false });
+        let about_height = match self.tab {
+            Tab::Projects => about.line_count(area.width) as u16,
+            _ => 0,
+        };
+        let [above, list, below] = Layout::vertical([
+            Constraint::Length(height),
+            Constraint::Min(1),
+            Constraint::Length(about_height),
+        ])
+        .areas(area);
         frame.render_widget(notes, above);
+        frame.render_widget(about, below);
         let len = views::keys(&world, self.tab).len();
         let rows = views::rows(&world, self.tab, Rows::row_width(list, len));
         if rows.is_empty() || (self.tab == Tab::Machines && rows.len() == 1) {

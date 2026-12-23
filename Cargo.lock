@@ -4431,6 +4431,7 @@ dependencies = [
  "test-case",
  "thiserror 2.0.20",
  "tracing",
+ "tracing-subscriber",
  "windows-sys 0.61.2",
 ]
 
@@ -8996,7 +8997,6 @@ dependencies = [
 name = "ukai-client"
 version = "0.7.0"
 dependencies = [
- "flume 0.11.1",
  "makima-protocol",
  "makima-storage",
  "makima-store-remote",
@@ -9031,6 +9031,7 @@ dependencies = [
  "test-case",
  "thiserror 2.0.20",
  "tracing",
+ "tracing-subscriber",
  "ukai-client",
  "ukai-directory",
  "ukai-lua",
@@ -9057,6 +9058,7 @@ name = "ukai-lua"
 version = "0.7.0"
 dependencies = [
  "cordis-runtime",
+ "flume 0.11.1",
  "futures",
  "luau-check",
  "luau-host",
@@ -9111,6 +9113,7 @@ name = "ukai-transfer"
 version = "0.7.0"
 dependencies = [
  "ignore",
+ "rustix 1.1.4",
  "serde",
  "serde_json",
  "tar",

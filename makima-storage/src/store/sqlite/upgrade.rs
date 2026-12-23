@@ -16,9 +16,6 @@ use crate::store::StoreError;
 const WAL_SUFFIX: &str = "-wal";
 /// Followed by the version of the schema that the snapshot has.
 const SNAPSHOT_SUFFIX: &str = ".schema-";
-/// A rewritten table is in the WAL first and in the database after that, while
-/// the pages of the old one are not free yet.
-const COPIES_WRITTEN: u64 = 2;
 pub(super) const NO_SNAPSHOT: &str = "no snapshot taken before the upgrade";
 
 /// What a migration asks of the file system.
@@ -48,7 +45,7 @@ pub(super) fn check_space(
     let Some(path) = file_of(tx).filter(|_| rewritten > 0) else {
         return Ok(());
     };
-    let needed = rewritten * COPIES_WRITTEN;
+    let needed = bytes_needed(rewritten);
     match (disk.free_bytes)(&path) {
         Ok(free) if free < needed => Err(StoreError::NoSpace {
             path: path.display().to_string(),
@@ -61,6 +58,13 @@ pub(super) fn check_space(
             Ok(())
         }
     }
+}
+
+/// A rewritten table is in the WAL first and in the database after that, while
+/// the pages of the old one are not free yet. On top of these two copies btrfs
+/// was seen to need a quarter of each.
+fn bytes_needed(rewritten: u64) -> u64 {
+    rewritten * 5 / 2
 }
 
 /// With its indexes.
@@ -185,9 +189,11 @@ fn free_bytes(path: &Path) -> io::Result<u64> {
     Ok(free)
 }
 
-/// The scenario of the same name in the plan.
 #[cfg(test)]
 mod migration_space {
+    use std::io::{Read, Seek};
+    use std::sync::Arc;
+
     use rusqlite::Connection;
     use tempfile::TempDir;
 
@@ -244,7 +250,7 @@ mod migration_space {
     fn a_large_table_is_only_written_anew_if_it_fits() {
         let (_dir, mut conn) = old_database();
         let full = Disk {
-            free_bytes: |_| Ok(ROWS * ROW_BYTES * COPIES_WRITTEN - 1),
+            free_bytes: |_| Ok(bytes_needed(ROWS * ROW_BYTES) - 1),
             ..copying()
         };
         let refused = migrate_on(&mut conn, &[V1, V2], &full).unwrap_err();
@@ -253,7 +259,7 @@ mod migration_space {
         assert_eq!(rows(&conn), ROWS);
 
         let roomy = Disk {
-            free_bytes: |_| Ok(ROWS * ROW_BYTES * COPIES_WRITTEN * 2),
+            free_bytes: |_| Ok(bytes_needed(ROWS * ROW_BYTES) * 2),
             ..copying()
         };
         migrate_on(&mut conn, &[V1, V2], &roomy).unwrap();
@@ -287,7 +293,16 @@ mod migration_space {
             },
             ..copying()
         };
-        migrate_on(&mut conn, &[V1, V2], &plain).unwrap();
+        let log = Arc::new(tempfile::tempfile().unwrap());
+        let written = tracing_subscriber::fmt().with_writer(Arc::clone(&log));
+        tracing::subscriber::with_default(written.finish(), || {
+            migrate_on(&mut conn, &[V1, V2], &plain).unwrap();
+        });
+        let mut logged = String::new();
+        let mut log = &*log;
+        log.rewind().unwrap();
+        log.read_to_string(&mut logged).unwrap();
+        assert!(logged.contains(NO_SNAPSHOT), "{logged}");
         assert_eq!(user_version(&conn).unwrap(), 2);
         assert!(snapshots(&dir).is_empty());
     }
@@ -304,6 +319,59 @@ mod migration_space {
             assert_eq!(rows(&before), ROWS);
         }
         assert_eq!(rows(&conn), ROWS);
+    }
+
+    /// Whether the estimate is enough on a file system, and whether it clones files. To ask one that
+    /// the tests do not run on, such as APFS or btrfs, run this with `TMPDIR` there and
+    /// `--ignored --nocapture`. It needs 200 MB, and fills the disk for a moment.
+    #[test]
+    #[ignore = "fills the disk"]
+    fn a_real_disk_with_just_enough_room_is_enough() {
+        const BIG_ROWS: u64 = 4_000;
+        const STEP: usize = 1 << 20;
+        let (dir, mut conn) = old_database();
+        for _ in ROWS..BIG_ROWS {
+            conn.execute("INSERT INTO big VALUES (randomblob(?1))", [ROW_BYTES])
+                .unwrap();
+        }
+        conn.pragma_update(None, "wal_checkpoint", "TRUNCATE")
+            .unwrap();
+        let tx = conn.transaction().unwrap();
+        let needed = bytes_needed(table_bytes(&tx, "big").unwrap());
+        drop(tx);
+        let free = || {
+            // btrfs counts what was written or deleted only once it commits.
+            #[cfg(target_os = "linux")]
+            rustix::fs::syncfs(fs::File::open(dir.path()).unwrap()).unwrap();
+            free_bytes(dir.path()).unwrap()
+        };
+        println!("{} free, {needed} needed", free());
+        // One big file would get more blocks from XFS than were asked for.
+        let filler = |number| dir.path().join(format!("filler-{number}"));
+        let mut fillers = (0..).map(filler);
+        while free() > needed + needed / 10 {
+            fs::write(fillers.next().unwrap(), [7; STEP]).unwrap();
+        }
+        let before = free();
+        println!("{before} free with the disk filled");
+        let copy = dir.path().join("too-small");
+        fs::write(&copy, vec![7; (before - needed / 2) as usize]).unwrap();
+        println!("{} free while it is too full", free());
+        let refused = migrate(&mut conn, &[V1, V2]).unwrap_err();
+        assert!(matches!(refused, StoreError::NoSpace { .. }), "{refused}");
+        println!("refused: {refused}");
+        fs::remove_file(copy).unwrap();
+        let before = free();
+        migrate(&mut conn, &[V1, V2]).unwrap();
+        println!(
+            "{before} free before and {} after; snapshot: {:?}",
+            free(),
+            snapshots(&dir)
+        );
+        conn.pragma_update(None, "wal_checkpoint", "TRUNCATE")
+            .unwrap();
+        println!("{} free after the checkpoint", free());
+        assert_eq!(rows(&conn), BIG_ROWS);
     }
 
     #[test]

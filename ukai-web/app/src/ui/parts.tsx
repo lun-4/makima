@@ -73,16 +73,22 @@ export type Question = {
   yes: string;
   /** Asks for a line of text. */
   input?: string;
+  /** That line may stay empty. */
+  optional?: boolean;
+  checks?: { key: string; label: string; on: boolean }[];
   bad?: boolean;
-  then(text: string): void;
+  /** Gets the line, and the keys of the checks that are on. */
+  then(text: string, checked: string[]): void;
 };
 
 export function Confirm({ ask, close }: { ask: Question; close: () => void }) {
+  const { checks = [] } = ask;
   const [text, setText] = useState(ask.input ?? "");
+  const [checked, setChecked] = useState(checks.flatMap(({ key, on }) => (on ? [key] : [])));
   const go = () => {
-    if (ask.input !== undefined && !text.trim()) return;
+    if (ask.input !== undefined && !ask.optional && !text.trim()) return;
     close();
-    ask.then(text.trim());
+    ask.then(text.trim(), checked);
   };
   return (
     <Dialog title={ask.title} close={close}>
@@ -96,6 +102,22 @@ export function Confirm({ ask, close }: { ask: Question; close: () => void }) {
           onChange={(event) => setText(event.target.value)}
           onKeyDown={(event) => event.key === "Enter" && go()}
         />
+      )}
+      {checks.length > 0 && (
+        <div className="checks">
+          {checks.map(({ key, label }) => (
+            <label key={key} className="check">
+              <input
+                type="checkbox"
+                checked={checked.includes(key)}
+                onChange={(event) =>
+                  setChecked(event.target.checked ? [...checked, key] : checked.filter((other) => other !== key))
+                }
+              />
+              {label}
+            </label>
+          ))}
+        </div>
       )}
       <footer>
         <button type="button" onClick={close}>
@@ -111,6 +133,36 @@ export function Confirm({ ask, close }: { ask: Question; close: () => void }) {
 
 export type Option = { key: string; label: string; detail?: string; section?: string; chosen?: boolean };
 
+/** What fits what is being typed. The field itself handles the keys. */
+export function Completions<C extends { label: string; detail?: string }>(props: {
+  choices: C[];
+  at: number;
+  take: (choice: C) => void;
+}) {
+  const { choices, at, take } = props;
+  if (!choices.length) return null;
+  return (
+    <div className="completions" role="listbox" aria-label="Completions">
+      {choices.map((choice, index) => (
+        <button
+          key={choice.label}
+          type="button"
+          role="option"
+          aria-selected={index === at}
+          className={index === at ? "option at" : "option"}
+          // The text keeps the focus, and a phone its keyboard.
+          onPointerDown={(event) => event.preventDefault()}
+          onClick={() => take(choice)}
+          ref={(shown) => (index === at ? shown?.scrollIntoView({ block: "nearest" }) : undefined)}
+        >
+          <span>{choice.label}</span>
+          {choice.detail && <span className="dim">{choice.detail}</span>}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 /** A list to choose from, with a filter. */
 export function Pick(props: {
   title: string;
@@ -118,6 +170,7 @@ export function Pick(props: {
   pick: (key: string) => void;
   close: () => void;
   note?: string;
+  action?: { label: string; run: () => void };
   first?: number;
   moved?: (key: string) => void;
 }) {
@@ -152,15 +205,27 @@ export function Pick(props: {
   return (
     <Dialog title={props.title} close={props.close}>
       <div className="pick" onKeyDown={key}>
-        <input
-          placeholder="Filter"
-          aria-label="Filter"
-          value={wanted}
-          onChange={(event) => {
-            setWanted(event.target.value);
-            setAt(0);
-          }}
-        />
+        <div className="line">
+          <input
+            placeholder="Filter"
+            aria-label="Filter"
+            value={wanted}
+            onChange={(event) => {
+              setWanted(event.target.value);
+              setAt(0);
+            }}
+          />
+          {props.action && (
+            <button
+              type="button"
+              // Enter would choose from the list otherwise.
+              onKeyDown={(event) => event.key === "Enter" && event.stopPropagation()}
+              onClick={props.action.run}
+            >
+              {props.action.label}
+            </button>
+          )}
+        </div>
         {props.note && <p className="dim">{props.note}</p>}
         <div className="options" role="listbox" ref={list}>
           {shown.map((option, index) => {

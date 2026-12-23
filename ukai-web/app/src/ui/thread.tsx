@@ -9,8 +9,10 @@ import { Asks } from "./asks.tsx";
 import { Composer } from "./composer.tsx";
 import { Dialog, Pick, type Question, useSeconds } from "./parts.tsx";
 import { Markdown, Styled } from "./text.tsx";
-import { Bar, Toasts, Windows } from "./windows.tsx";
+import { Bar, Toasts, Windows, keyOf, nameOf } from "./windows.tsx";
 
+/** With Ctrl: the browser's own ways to copy, paste and undo. */
+const OF_THE_BROWSER = "acvxz";
 /** How many entries are drawn at first. A long thread has thousands. */
 const SHOWN = 200;
 const NEAR_END = 80;
@@ -109,7 +111,11 @@ function clip(text: string): string {
   return lines.length > most ? `${shown}\n… ${lines.length - most} more lines` : shown;
 }
 
-const Entry = memo(function Entry({ item }: { item: Exclude<Item, { kind: "tool" }> }) {
+function Writer({ name }: { name: string | undefined }) {
+  return name ? <div className="writer">{name}</div> : null;
+}
+
+const Entry = memo(function Entry({ item, writer }: { item: Exclude<Item, { kind: "tool" }>; writer?: string | undefined }) {
   switch (item.kind) {
     case "user":
       return (
@@ -121,11 +127,16 @@ const Entry = memo(function Entry({ item }: { item: Exclude<Item, { kind: "tool"
         </div>
       );
     case "agent":
-      return <Markdown text={item.text} />;
+      return (
+        <>
+          <Writer name={writer} />
+          <Markdown text={item.text} />
+        </>
+      );
     case "thinking":
       return (
         <details className="thinking">
-          <summary>Thinking</summary>
+          <summary>{writer ?? "Thinking"}</summary>
           <Markdown text={item.text} />
         </details>
       );
@@ -134,8 +145,17 @@ const Entry = memo(function Entry({ item }: { item: Exclude<Item, { kind: "tool"
   }
 });
 
+function isNearEnd(box: HTMLElement): boolean {
+  return box.scrollHeight - box.scrollTop - box.clientHeight < NEAR_END;
+}
+
 function sizeOf(box: HTMLElement): string {
   return `${box.scrollHeight} ${box.clientHeight}`;
+}
+
+/** How high a line of text is, for plugins that count in lines. */
+function lineOf(box: HTMLElement): number {
+  return Number.parseFloat(getComputedStyle(box).lineHeight) || 20;
 }
 
 function Conversation({ thread, children }: { thread: Thread; children: ReactNode }) {
@@ -167,13 +187,39 @@ function Conversation({ thread, children }: { thread: Thread; children: ReactNod
     if (box.firstElementChild) watch.observe(box.firstElementChild);
     return () => watch.disconnect();
   }, []);
+  useEffect(() => {
+    const lines = (pixels: number, line: number) => Math.min(0xffff, Math.max(0, Math.round(pixels / line)));
+    const view: Thread["view"] = {
+      save: () => {
+        const box = scroller.current;
+        if (!box) return { scroll_top: 0, line_count: 0, height: 0, auto_scroll: true };
+        const line = lineOf(box);
+        return {
+          scroll_top: lines(box.scrollTop, line),
+          line_count: lines(box.scrollHeight, line),
+          height: lines(box.clientHeight, line),
+          auto_scroll: follows.current,
+        };
+      },
+      restore: (top) => {
+        const box = scroller.current;
+        if (!box) return;
+        box.scrollTop = Math.min(box.scrollHeight, top * lineOf(box));
+        follows.current = isNearEnd(box);
+      },
+    };
+    thread.view = view;
+    return () => {
+      if (thread.view === view) thread.view = undefined;
+    };
+  }, [thread]);
 
   return (
     <div
       className="conversation"
       ref={scroller}
       onScroll={({ currentTarget: box }) => {
-        if (box.scrollHeight - box.scrollTop - box.clientHeight < NEAR_END) follows.current = true;
+        if (isNearEnd(box)) follows.current = true;
         // Otherwise it moved because something changed its size, and not because the user did.
         else if (sizes.current === sizeOf(box)) follows.current = false;
       }}
@@ -194,7 +240,17 @@ function Conversation({ thread, children }: { thread: Thread; children: ReactNod
               result={thread.journal.results.get(item.id)}
             />
           ) : (
-            <Entry key={item.key} item={item} />
+            <Entry
+              key={item.key}
+              item={item}
+              writer={
+                item.kind === "agent"
+                  ? thread.writer("assistant", item.generation)
+                  : item.kind === "thinking"
+                    ? thread.writer("thinking", item.generation)
+                    : undefined
+              }
+            />
           ),
         )}
         {live?.thinking && !live.text && (
@@ -202,7 +258,12 @@ function Conversation({ thread, children }: { thread: Thread; children: ReactNod
             <Markdown text={live.thinking} />
           </div>
         )}
-        {live?.text && <Markdown text={live.text} />}
+        {live?.text && agent && (
+          <>
+            <Writer name={thread.writer("assistant", thread.journal.generation(agent))} />
+            <Markdown text={live.text} />
+          </>
+        )}
         {coming.map(([id, name]) => (
           <div key={id} className="tool runs">
             <span className="mark">◌</span> <strong>{name}</strong>
@@ -297,6 +358,18 @@ function Menu({ thread }: { thread: Thread }) {
       ];
       const pick = (key: string) => configure({ type: "yolo", enabled: key === "yolo" });
       return <Pick title="Permissions" options={options} pick={pick} close={close} />;
+    }
+    case "keys": {
+      const options = thread.keymaps.map(({ id, key, desc, plugin }) => ({
+        key: String(id),
+        label: desc || nameOf(key),
+        detail: desc ? nameOf(key) : plugin,
+      }));
+      const pick = (id: string) => {
+        close();
+        thread.runKeymap(Number(id));
+      };
+      return <Pick title="Keys of plugins" options={options} pick={pick} close={close} />;
     }
     case "agents": {
       const { journal } = thread;
@@ -404,12 +477,44 @@ function Remedy(props: { thread: Thread; project: ProjectInfo; ask: (question: Q
   );
 }
 
+/** What plugins say about their keys, for example while one of them has a mode of its own. */
+function Hints({ thread }: { thread: Thread }) {
+  const spans = thread.hints.flatMap((entry) => entry.spans);
+  if (!spans.length) return null;
+  return (
+    <p className="hints">
+      <Styled line={{ spans: spans.map(([text, named]) => ({ text, style: { named } })) }} />
+    </p>
+  );
+}
+
+/** A plugin's key works wherever the focus is, but a letter that is typed stays a letter. */
+function useKeymaps(thread: Thread): void {
+  useEffect(() => {
+    const press = (event: globalThis.KeyboardEvent) => {
+      const key = keyOf(event);
+      if (!key || event.defaultPrevented || event.isComposing) return;
+      if (thread.windows.length || thread.menu || thread.editor || thread.readOnly || thread.lost) return;
+      const types = event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLInputElement;
+      if (key.ctrl && !key.alt && OF_THE_BROWSER.includes(event.key)) return;
+      const isPlain = !key.ctrl && !key.alt && !(typeof key.code === "object" && "f" in key.code);
+      if ((types && isPlain) || !thread.press(key)) return;
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    // Before the input gets it.
+    addEventListener("keydown", press, true);
+    return () => removeEventListener("keydown", press, true);
+  }, [thread]);
+}
+
 export function ThreadView(props: {
   thread: Thread;
   back: () => void;
   ask: (question: Question) => void;
 }) {
   const thread = useStore(props.thread);
+  useKeymaps(props.thread);
   const { daemon, journal, info } = thread;
   const title = journal.title || info?.title || "Thread";
   const project = daemon.project(info?.project)?.name;
@@ -430,17 +535,23 @@ export function ThreadView(props: {
             {thread.shown ? (journal.labels.get(thread.shown) ?? "Agent") : `${agents} agents`}
           </button>
         )}
+        {thread.keymaps.length > 0 && !thread.readOnly && (
+          <button type="button" className="quiet" onClick={() => thread.builtin("help")}>
+            Keys
+          </button>
+        )}
       </header>
       <Bar thread={thread} row="top" />
       <Trouble thread={thread} ask={props.ask} />
-      {!thread.ready && !thread.lost && <p className="note">Opening the thread…</p>}
-      <Conversation thread={thread}>{null}</Conversation>
-      <Asks thread={thread} />
-      {!thread.readOnly && <Composer thread={thread} />}
-      <Bar thread={thread} row="bottom" />
       <div className="toasts">
         <Toasts thread={thread} />
       </div>
+      {!thread.ready && !thread.lost && <p className="note">Opening the thread…</p>}
+      <Conversation thread={thread}>{null}</Conversation>
+      <Asks thread={thread} />
+      {!thread.readOnly && <Hints thread={thread} />}
+      {!thread.readOnly && <Composer thread={thread} />}
+      <Bar thread={thread} row="bottom" />
       <Windows thread={thread} />
       <Menu thread={thread} />
       {thread.editor && <Editor thread={thread} />}

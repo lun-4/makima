@@ -21,7 +21,7 @@ use crate::{
 pub const COMPOSITION_FILE: &str = "ukai.luau";
 pub const SPAWNER: &str = "spawner";
 /// Entries that Rust provides and that everything else rests on.
-pub const DAEMON_ENTRIES: [&str; 8] = [
+pub const DAEMON_ENTRIES: [&str; 9] = [
     "workers",
     "directory",
     "nodes",
@@ -30,6 +30,7 @@ pub const DAEMON_ENTRIES: [&str; 8] = [
     "commands",
     "notify",
     "models",
+    "state",
 ];
 const LUAU_ENTRIES: [&str; 3] = ["routing", "transfer-policy", "notifications"];
 pub const PROTECTED: &str = "belongs to the daemon: it can be configured, not replaced or disabled";

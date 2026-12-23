@@ -7,7 +7,7 @@ use makima_protocol::method::{ANSWERED, COMMANDS_LIST, FILES_COMPLETE, JOURNAL_S
 use makima_protocol::rpc::Message as Rpc;
 use makima_protocol::rpc::RequestId;
 use serde::de::DeserializeOwned;
-use ukai_client::{Client as Ukai, ClientError, LocalDoor, News, Thread, answer_session};
+use ukai_client::{Client as Ukai, ClientError, answer_session};
 use ukai_protocol::{
     Ask, CONFIRM_CODE, CopyInfo, CopyPlan, Enrolled, Event, Hello, Message, ModelInfo,
     NewThread as New, NodeInfo, PRIMARY_OFFLINE_CODE, PROTOCOL_VERSION as UKAI_VERSION, Placement,
@@ -15,6 +15,9 @@ use ukai_protocol::{
     ThreadState as State,
 };
 
+use ukai_daemon::INTERRUPTED;
+
+use super::follower::{LocalDoor, News, Thread};
 use super::*;
 
 #[path = "tui.rs"]
@@ -206,7 +209,7 @@ impl Follower {
     }
 
     fn wait_lost(&mut self) {
-        while !matches!(self.next("the link to break"), News::Lost { .. }) {}
+        while !matches!(self.next("the link to break"), News::Lost) {}
     }
 
     /// Waits for a notification other than a record that has `text`.
@@ -769,7 +772,7 @@ fn fan_out() {
     laptop.stop();
 }
 
-fn a_question() -> Value {
+pub(super) fn a_question() -> Value {
     json!({ "questions": [{
         "question": QUESTION_TEXT,
         "header": "Pick",
@@ -1017,14 +1020,35 @@ fn plugins_hear_of_permissions_and_questions_elsewhere() {
 /// Revoking a machine, or the token of a device, ends what it has open at once.
 #[test]
 fn revoke_ends_open_channels() {
-    let (mut desk, mut laptop) = (Machine::new(), Machine::new());
+    let home = Home::new();
+    let providers = home.place.config().join("providers.toml");
+    let patient = fs::read_to_string(&providers)
+        .unwrap()
+        .replace("128000", "100000000");
+    fs::write(providers, patient).unwrap();
+    let (mut desk, mut laptop) = (Machine::with(home), Machine::new());
     let token = join(&mut desk, &mut laptop).device_token.unwrap();
     let mut new = on(&desk.node);
     new.prompt = Some(PROMPT.to_owned());
     let id = desk.start(new).unwrap().thread;
-    let turn = desk.home.provider.next_turn();
     let mut far = laptop.follow(&desk.node, &id, PHONE);
     far.wait_ready();
+    // More than fits on the way to somebody who does not read, and less than the model takes.
+    let big = "x".repeat(8 << 20);
+    desk.home
+        .provider
+        .next_turn()
+        .finish(&format!("{big} {ANSWER}"));
+    far.wait_record(ANSWER);
+    let stalled = connect(&laptop.home.place, "stalled");
+    let (_reader, mut writer) = stalled.open(&desk.node, &id).unwrap();
+    let subscribe =
+        json!({ "jsonrpc": "2.0", "id": 1, "method": SUBSCRIBE, "params": { "session_id": id } });
+    writer
+        .write_all(format!("{subscribe}\n").as_bytes())
+        .unwrap();
+    far.thread.prompt("two").unwrap();
+    let turn = desk.home.provider.next_turn();
     let port = ukai_client::find(&desk.home.place.state()).unwrap().port;
     let hello = Hello {
         protocol_version: UKAI_VERSION,
@@ -1039,7 +1063,7 @@ fn revoke_ends_open_channels() {
             .len(),
         1
     );
-    desk.wait_state(&id, "the client", |thread| thread.attached == 1);
+    desk.wait_state(&id, "both clients", |thread| thread.attached == 2);
 
     desk.ask::<Value>(&Request::RevokeNode {
         node: laptop.node.clone(),
@@ -1120,8 +1144,11 @@ fn ui_bridge() {
     let mut client = laptop.follow(&desk.node, &started.thread, PHONE);
     let (_, commands) = client.wait_method(COMMANDS_LIST);
     assert!(commands.to_string().contains("/compact"));
-    let command = "echo live one; until [ -e go ]; do sleep 0.01; done; \
-                   echo live two; until [ -e end ]; do sleep 0.01; done";
+    let command = format!(
+        "echo live one; {}; echo live two; {}",
+        until_there("go"),
+        until_there("end")
+    );
     turn.call("bash", &json!({ "command": command }));
     let info = laptop.thread(&started.thread).unwrap();
     // The first lines come with the buffer, and the others as what changed in it.
@@ -1143,6 +1170,14 @@ fn ui_bridge() {
         .unwrap()
         .unwrap();
     assert_eq!(rows[0]["id"], info.id);
+    let request = makima_protocol::session::SessionRequest::SetTitle {
+        id: info.id.clone(),
+        title: "called by a plugin".to_owned(),
+    };
+    answer_session(&mut asking, &info, &request).unwrap();
+    laptop.wait_state(&info.id, "the new title", |thread| {
+        thread.title == "called by a plugin"
+    });
     let prompt = Some("from a plugin".to_owned());
     let request = makima_protocol::session::SessionRequest::New {
         prompt,
@@ -1195,6 +1230,61 @@ fn a_thread_deleted_during_its_copy_never_starts() {
     let threads = laptop.threads();
     let ids: Vec<&str> = threads.iter().map(|thread| thread.id.as_str()).collect();
     assert_eq!(ids, [kept.thread.as_str()]);
+    desk.stop();
+    laptop.stop();
+}
+
+/// A daemon that stops before the copy is there finds the thread and its messages again, and goes
+/// on by itself.
+#[test]
+fn a_thread_that_waits_for_its_copy_outlives_the_daemon() {
+    let (mut desk, mut laptop) = pair();
+    let project = desk.add_project("app");
+    laptop.wait_for("the project", |laptop| {
+        (!laptop.projects().is_empty()).then_some(())
+    });
+    let root = laptop.home.place.0.join("projects");
+    let _ = fs::remove_dir_all(&root);
+    // Nothing can be unpacked into a file.
+    fs::write(&root, "").unwrap();
+    let new = New {
+        project: Some(project.id),
+        prompt: Some("first".to_owned()),
+        ..on(&laptop.node)
+    };
+    let started = laptop.start(new).unwrap();
+    laptop.ask::<Value>(&Request::PromptThread {
+        machine: laptop.node.clone(),
+        thread: started.thread.clone(),
+        text: "second".to_owned(),
+    });
+    let Machine {
+        home, host, cli, ..
+    } = laptop;
+    drop(cli);
+    host.stop();
+    fs::remove_file(&root).unwrap();
+
+    // It is there before the machine that has the project is.
+    let mut laptop = {
+        let host = Host::start(&home.place);
+        Machine::on(home, host)
+    };
+    let waits = laptop.thread(&started.thread).unwrap();
+    assert!(matches!(waits.state, State::Failed { reason } if reason == INTERRUPTED));
+    laptop.host.daemon.learn(desk.host.daemon.address());
+    let turn = laptop.home.provider.next_turn();
+    assert!(turn.request.contains("first"));
+    // It may have come in time for the first request.
+    let together = turn.request.contains("second");
+    turn.finish(ANSWER);
+    if !together {
+        let turn = laptop.home.provider.next_turn();
+        assert!(turn.request.contains("second"));
+        turn.finish(ANSWER);
+    }
+    let ids = laptop.threads().into_iter().map(|thread| thread.id);
+    assert_eq!(ids.collect::<Vec<_>>(), [started.thread]);
     desk.stop();
     laptop.stop();
 }

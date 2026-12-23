@@ -32,7 +32,7 @@ export type Spec = {
 
 export type Service = {
   -- Called for every worker, so for every new thread and every thread that continues.
-  read spec: (Service, request: Request) -> Spec,
+  read spec: (Service, request: Request, call: plugin.Call?) -> Spec,
 }
 
 return plugin.contract<<Service>> { name = 'ukai/spawner', version = 1 }

@@ -21,6 +21,9 @@ return plugin.provider<<Settings, spawner.Service>> {
   contract = spawner,
   requires = { rules },
   build = function(context, settings)
+    if settings.wrong == 'build' then
+      error 'cannot start'
+    end
     if settings.stuck then
       context:effect(function()
         return function()
@@ -146,6 +149,16 @@ fn spawner_swap() {
     cli.reload().unwrap();
     let second = host.thread(&home);
     assert_eq!(mark(&host, &second).as_deref(), Some("plugin"));
+    turn.finish(ANSWER);
+    host.wait_idle(&first);
+    // Nothing of what follows concerns the threads that are there.
+    let still_works = || {
+        assert_eq!(host.threads.list().len(), 2);
+        host.prompt(&first, PROMPT);
+        home.provider.next_turn().finish(ANSWER);
+        host.wait_idle(&first);
+        assert_eq!(host.pid(&first), pid);
+    };
 
     for (wrong, why) in [
         ("mounts", "leaves out"),
@@ -157,7 +170,13 @@ fn spawner_swap() {
         cli.reload().unwrap();
         let refused = host.try_thread(&home.place).unwrap_err().to_string();
         assert!(refused.contains(why), "{wrong}: {refused}");
+        still_works();
     }
+    // One that fails when it starts leaves the one before it in place.
+    compose(&home, &replaced("wrong = 'build'", ""));
+    let _ = cli.reload();
+    assert!(cli.entry("spawner").diagnostic.is_some());
+    still_works();
 
     compose(&home, &replaced("stuck = true", ""));
     cli.reload().unwrap();
@@ -168,15 +187,12 @@ fn spawner_swap() {
     assert!(matches!(refused, ThreadError::Spawner(_)));
     assert!(refused.to_string().contains("'spawner'"), "{refused}");
 
-    // Nothing of this concerns the threads that are there.
-    assert_eq!(host.threads.list().len(), 2);
-    turn.finish(ANSWER);
-    host.wait_idle(&first);
-    host.prompt(&first, PROMPT);
-    home.provider.next_turn().finish(ANSWER);
-    host.wait_idle(&first);
-    assert_eq!(host.pid(&first), pid);
+    still_works();
 
+    // What it needs is back, so nothing but the release keeps it from starting.
+    compose(&home, &replaced("stuck = true", ""));
+    let _ = cli.reload();
+    assert_eq!(cli.entry("spawner").state, EntryState::Quarantined);
     cli.release("spawner");
     let released = cli.entry("spawner");
     assert!(
@@ -188,15 +204,26 @@ fn spawner_swap() {
     cli.reload().unwrap();
     assert!(cli.entry("spawner").released, "it came back by itself");
 
+    // Another source, or else another entry in the composition, is a reason to try it again.
     write(
         &home,
         "ukai/marking.luau",
         &SPAWNER.replace("cannot clean up", "still cannot"),
     );
-    compose(&home, &replaced("mark = 'again'", ""));
     cli.reload().unwrap();
     let fourth = host.thread(&home);
-    assert_eq!(mark(&host, &fourth).as_deref(), Some("again"));
+    assert_eq!(mark(&host, &fourth).as_deref(), Some("plugin"));
+    for rest in ["disable = { 'rules' }", ""] {
+        compose(&home, &replaced("stuck = true", rest));
+        let _ = cli.reload();
+        assert_eq!(cli.entry("spawner").state, EntryState::Quarantined);
+    }
+    cli.release("spawner");
+    assert!(cli.entry("spawner").released);
+    compose(&home, &replaced("mark = 'again'", ""));
+    cli.reload().unwrap();
+    let fifth = host.thread(&home);
+    assert_eq!(mark(&host, &fifth).as_deref(), Some("again"));
     assert_eq!(host.pid(&first), pid);
     host.stop();
 }
@@ -319,7 +346,9 @@ return plugin.consumer<<unknown>> {
     local known = context:require(threads)
     local seen: { string } = {}
     known:subscribe(context.owner, function(event: threads.ThreadEvent)
-      table.insert(seen, event.kind .. ' ' .. event.thread.id)
+      if event.kind ~= 'state' then
+        table.insert(seen, event.kind .. ' ' .. event.thread.id)
+      end
     end)
     context:require(commands):register(context.owner, {
       name = 'operate',
@@ -381,6 +410,13 @@ fn a_plugin_operates_threads_within_its_narrowing() {
     poll_until("the news of the turn", || {
         operate("seen").unwrap().unwrap() == format!("finished {session}")
     });
+    let on_the_command_line = |arguments: &[&str]| {
+        let mut command = home.command();
+        let shown = command.args(["ukai", "command"]).args(arguments).output();
+        String::from_utf8(shown.unwrap().stdout).unwrap()
+    };
+    assert_eq!(on_the_command_line(&[]), "operate  Uses threads\n");
+    assert_eq!(on_the_command_line(&["operate", "list"]), "1\n");
     let models = operate("models").unwrap().unwrap();
     assert!(
         models.split(' ').any(|model| model == "mock/slow"),

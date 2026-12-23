@@ -239,7 +239,7 @@ enum End {
 /// can be resumed at once, and exits.
 #[test_case(End::TerminalCloses; "terminal closes")]
 #[test_case(End::TuiIsKilled; "tui is killed")]
-fn worker_goes_with_its_tui(end: End) {
+fn tui_crash(end: End) {
     let home = Home::new();
     let mut tui = open_tui(&home, &["--prompt", PROMPT]);
     let turn = home.provider.next_turn();

@@ -13,5 +13,7 @@ pub use self::{
         Options, Package, Plan,
     },
     modules::{FACADE, NATIVE, SCHEMA, SourceTree, host_modules, resolve},
-    native::{AsyncMethod, Caller, METHODS, NativeEntry, NativeMethod, SyncMethod},
+    native::{
+        AsyncMethod, Caller, Cancellation, METHODS, NativeEntry, NativeMethod, SyncMethod, TaskId,
+    },
 };

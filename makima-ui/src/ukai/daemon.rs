@@ -11,11 +11,12 @@ use std::time::{Duration, Instant};
 use makima_config::{AgentConfig, StorageConfig, UiConfig};
 use makima_domain::id::MakimaId;
 use makima_domain::{LockExt, ModelPolicy};
+use makima_lua::session_snapshot::{SessionSnapshot, messages_json, session_usage};
 use makima_lua::{Frontend, Passage, SessionRequest};
 use makima_storage::StateDir;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
-use ukai_client::{Client, ClientError, answer_session};
+use serde_json::{Value, json};
+use ukai_client::{Client, ClientError, answer_session, find_thread, status_of};
 use ukai_protocol::{
     Event, NodeInfo, PluginsInfo, ProjectInfo, Push, Request, ThreadInfo, TransferState,
 };
@@ -23,7 +24,7 @@ use ukai_protocol::{
 use crate::event_loop::{Link, OpenedThread};
 use crate::workers::{TabWorker, WorkerProcess, WorkerSetup};
 
-use super::transcript::{Said, transcript};
+use super::transcript::{Said, projection, transcript};
 
 /// Until the daemon told what this machine is called.
 const NAMELESS: &str = "ukai";
@@ -31,6 +32,30 @@ const RETRY: Duration = Duration::from_millis(500);
 const WATCHER: &str = "ukai-watch";
 const ERRAND: &str = "ukai-errand";
 const NOT_IN_LIST: &str = "the daemon does not know this thread any more";
+
+/// What plugins get of a session, from the records of a thread.
+fn read_session(
+    client: &mut Client,
+    thread: &ThreadInfo,
+    request: &SessionRequest,
+) -> Result<Value, String> {
+    let records = client.read_thread(&thread.machine, &thread.id);
+    let records = records.map_err(|error| error.to_string())?;
+    let said = projection(&records).map_err(|error| error.to_string())?;
+    if let SessionRequest::Messages { last, .. } = request {
+        let history = said.root_history();
+        let messages = history.map_or(&[][..], |history| history.messages.as_slice());
+        return Ok(messages_json(messages, *last));
+    }
+    let usage = said.usage();
+    Ok(json!(SessionSnapshot {
+        id: thread.id.clone(),
+        title: Some(said.title().to_owned()),
+        status: status_of(thread),
+        updated_at: said.updated_at,
+        usage: session_usage(&usage.tokens, usage.cost, &usage.by_model),
+    }))
+}
 
 #[derive(Clone, Debug, Default)]
 pub(super) enum Contact {
@@ -322,6 +347,10 @@ impl Daemon {
         let mut client =
             Client::connect(&self.state, &self.name()).map_err(|error| error.to_string())?;
         client.wait_forever().map_err(|error| error.to_string())?;
+        if let SessionRequest::Read { id } | SessionRequest::Messages { id, .. } = &request {
+            let thread = find_thread(&mut client, &id.to_string())?;
+            return read_session(&mut client, &thread, &request);
+        }
         let answer = answer_session(&mut client, thread, &request.into())?;
         // Whatever the client has to do itself is done before.
         Ok(answer.unwrap_or(Value::Bool(true)))

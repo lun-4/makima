@@ -156,6 +156,7 @@ export function Asks({ thread }: { thread: Thread }) {
     <section className="ask" aria-label={titles[ask.kind]} key={ask.key}>
       <h3>
         {titles[ask.kind]}
+        {ask.kind === "question" && ask.from && ` from ${ask.from}`}
         {more > 0 && <span className="dim"> and {more} more</span>}
       </h3>
       {ask.kind === "permission" && <Permission thread={thread} ask={ask} />}

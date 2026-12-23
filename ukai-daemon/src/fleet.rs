@@ -4,6 +4,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
+    mem::discriminant,
     path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -31,7 +32,7 @@ use crate::{
     projects,
     server::Clients,
     starting::Starter,
-    state::State,
+    state::{State, StateError},
     threads::{self, Threads},
 };
 
@@ -92,7 +93,31 @@ fn failed(error: impl ToString) -> RpcError {
     RpcError::new(FAILED_CODE, error.to_string())
 }
 
+/// What the other machines told before this daemon started.
+fn heard(state: &State) -> Result<BTreeMap<NodeId, Snapshot>, StateError> {
+    let told = state.heard_threads()?.into_iter();
+    Ok(told
+        .filter_map(|(node, threads)| {
+            let threads = serde_json::from_str(&threads).ok()?;
+            let missing = Vec::new();
+            Some((NodeId::try_from(node).ok()?, Snapshot { threads, missing }))
+        })
+        .collect())
+}
+
+/// As far as it is worth to be kept: whatever a thread does now is over by the time that somebody
+/// reads this.
+fn lasting(threads: &[ThreadInfo]) -> Vec<ThreadInfo> {
+    let resting = |thread: &ThreadInfo| ThreadInfo {
+        state: ThreadState::Resting,
+        attached: 0,
+        ..thread.clone()
+    };
+    threads.iter().map(resting).collect()
+}
+
 impl Fleet {
+    /// Blocks on the disk.
     pub(crate) fn new(parts: Parts) -> Self {
         let Parts {
             state,
@@ -106,6 +131,10 @@ impl Fleet {
             poll,
             happened,
         } = parts;
+        let remote = heard(&state).unwrap_or_else(|error| {
+            tracing::warn!(%error, "threads of machines that are away are not known");
+            BTreeMap::new()
+        });
         Self {
             peers: Peers(Arc::clone(&mesh)),
             state,
@@ -120,7 +149,7 @@ impl Fleet {
             local: Mutex::default(),
             told: Event::new(),
             watchers: Mutex::default(),
-            remote: Mutex::default(),
+            remote: Mutex::new(remote),
             followed: Mutex::default(),
             happened,
         }
@@ -140,7 +169,9 @@ impl Fleet {
             }
         };
         let follow = async {
+            self.starter.resume().await;
             while let Ok(node) = self.mesh.joined().recv_async().await {
+                executor.spawn(self.starter.resume()).detach();
                 if lock(&self.followed).insert(node) {
                     executor.spawn(self.follow(node)).detach();
                 }
@@ -182,12 +213,16 @@ impl Fleet {
         let (state, threads) = (Arc::clone(&self.state), self.threads.clone());
         let (starter, store) = (Arc::clone(&self.starter), Arc::clone(&self.store));
         let now = smol::unblock(move || snapshot(&state, &threads, &starter, &*store)).await;
-        {
+        let (before, now) = {
             let mut local = lock(&self.local);
             if **local == now {
                 return;
             }
-            *local = Arc::new(now);
+            let now = Arc::new(now);
+            (std::mem::replace(&mut *local, Arc::clone(&now)), now)
+        };
+        for thread in changed(&before, &now) {
+            self.tell_plugins(thread, Happening::State);
         }
         self.told.notify(usize::MAX);
         self.clients.threads_changed();
@@ -235,9 +270,14 @@ impl Fleet {
                         .collect();
                     let now = Snapshot { threads, missing };
                     let before = lock(&self.remote).insert(node, now.clone());
+                    let before = before.unwrap_or_default();
+                    self.keep(node, &before, &now).await;
+                    for thread in changed(&before, &now) {
+                        self.tell_plugins(thread, Happening::State);
+                    }
                     // Nobody told of what happened while the link was down.
                     if std::mem::take(&mut just_back) {
-                        for (thread, kind) in missed(&before.unwrap_or_default(), &now) {
+                        for (thread, kind) in missed(&before, &now) {
                             self.tell_plugins(thread, kind);
                         }
                     }
@@ -253,6 +293,22 @@ impl Fleet {
             }
         }
         Ok(())
+    }
+
+    /// Remembers the threads of a node for a daemon that starts while the node is away.
+    async fn keep(&self, node: NodeId, before: &Snapshot, now: &Snapshot) {
+        let threads = lasting(&now.threads);
+        if threads == lasting(&before.threads) {
+            return;
+        }
+        let state = Arc::clone(&self.state);
+        let kept = smol::unblock(move || {
+            let told = serde_json::to_string(&threads)?;
+            state.set_heard_threads(node, &told)
+        });
+        if let Err(error) = kept.await {
+            tracing::warn!(%error, %node, "the threads of a node are not remembered");
+        }
     }
 
     /// Tells another node of this machine's threads until it hangs up.
@@ -408,11 +464,19 @@ impl Fleet {
         }
     }
 
+    pub(crate) async fn rename(&self, machine: &str, thread: String, title: String) -> Answer<()> {
+        if let Some(node) = self.elsewhere(machine)? {
+            return self.ask(node, Ask::Rename { thread, title }).await;
+        }
+        let renamed = self.threads.rename(&thread, title).await;
+        renamed.map_err(failed)
+    }
+
     pub(crate) async fn delete(&self, machine: &str, thread: String) -> Answer<()> {
         if let Some(node) = self.elsewhere(machine)? {
             return self.ask(node, Ask::Delete { thread }).await;
         }
-        if self.starter.forget(&thread) {
+        if self.starter.forget(&thread).await.map_err(failed)? {
             return Ok(());
         }
         self.threads.forget(&thread).await.map_err(failed)?;
@@ -530,6 +594,9 @@ impl Fleet {
             }
             Ask::Stop { thread } => reply(stream.writer, self.stop(&here, thread).await).await,
             Ask::Delete { thread } => reply(stream.writer, self.delete(&here, thread).await).await,
+            Ask::Rename { thread, title } => {
+                reply(stream.writer, self.rename(&here, thread, title).await).await
+            }
             Ask::Read { thread, after_ord } => {
                 let records = self.read(&here, thread, after_ord).await;
                 reply(stream.writer, records).await
@@ -625,6 +692,18 @@ impl Fleet {
         }
         None
     }
+}
+
+/// Threads that are new or do something else than before. How far a copy is does not count.
+fn changed<'a>(
+    before: &'a Snapshot,
+    now: &'a Snapshot,
+) -> impl Iterator<Item = &'a ThreadInfo> + 'a {
+    now.threads.iter().filter(|thread| {
+        let mut before = before.threads.iter();
+        let before = before.find(|other| other.id == thread.id);
+        before.is_none_or(|before| discriminant(&before.state) != discriminant(&thread.state))
+    })
 }
 
 /// What happened in threads between two snapshots, as far as those tell.

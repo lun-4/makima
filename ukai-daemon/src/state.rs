@@ -7,6 +7,7 @@ use std::{
 
 use ed25519_dalek::SigningKey;
 use makima_storage::store::{OwnedSession, StoreError, UkaiStore};
+use serde_json::Value as Json;
 use thiserror::Error;
 use ukai_directory::{Body, Choices, Directory, EntryError, Key, Node, NodeId, SignedEntry};
 
@@ -132,6 +133,47 @@ impl State {
 
     pub(crate) fn disown_session(&self, session_id: &str) -> Result<(), StateError> {
         Ok(self.store.disown_session(session_id)?)
+    }
+
+    pub(crate) fn waiting_threads(&self) -> Result<Vec<(String, String)>, StateError> {
+        Ok(self.store.waiting_threads()?)
+    }
+
+    pub(crate) fn set_waiting_thread(
+        &self,
+        id: &str,
+        thread: Option<&str>,
+    ) -> Result<(), StateError> {
+        Ok(self.store.set_waiting_thread(id, thread)?)
+    }
+
+    /// What each node told last of its threads.
+    pub(crate) fn heard_threads(&self) -> Result<Vec<(String, String)>, StateError> {
+        Ok(self.store.heard_threads()?)
+    }
+
+    pub(crate) fn set_heard_threads(&self, node: NodeId, told: &str) -> Result<(), StateError> {
+        Ok(self.store.set_heard_threads(&node.to_string(), told)?)
+    }
+
+    /// What an entry of the composition keeps under {key}, `null` for nothing.
+    pub(crate) fn plugin_state(&self, entry: &str, key: &str) -> Result<Json, StateError> {
+        let kept = self.store.plugin_state(entry, key)?;
+        Ok(kept
+            .map(|kept| serde_json::from_str(&kept))
+            .transpose()?
+            .unwrap_or_default())
+    }
+
+    /// `null` forgets the key.
+    pub(crate) fn set_plugin_state(
+        &self,
+        entry: &str,
+        key: &str,
+        value: &Json,
+    ) -> Result<(), StateError> {
+        let value = (!value.is_null()).then(|| value.to_string());
+        Ok(self.store.set_plugin_state(entry, key, value.as_deref())?)
     }
 
     /// Lets a device say hello without being a node on the network.

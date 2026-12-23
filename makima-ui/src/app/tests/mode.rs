@@ -182,7 +182,7 @@ fn model_footer_enter_does_not_answer_active_permission_confirmation() {
         shown_key(&answer),
         makima_config::ToolKey::native(PERM_TOOL),
         vec![PERM_SCOPE.into()],
-        false,
+        None,
     );
     app.active_input = Some(InputKind::Permission);
     assert!(app.update(Msg::Key(key(KeyCode::Char('a')))).is_empty());

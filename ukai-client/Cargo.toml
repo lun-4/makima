@@ -7,7 +7,6 @@ description = "Talks to ukai's daemon: finding it, requests, and channels to thr
 license.workspace = true
 
 [dependencies]
-flume = { workspace = true }
 makima-protocol = { workspace = true }
 makima-storage = { workspace = true }
 makima-store-remote = { workspace = true }

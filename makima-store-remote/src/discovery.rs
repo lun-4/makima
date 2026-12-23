@@ -16,6 +16,8 @@ pub const DISCOVERY_FILE: &str = "storage-server.json";
 pub const SERVER_LOCK_FILE: &str = "storage-server.lock";
 /// The server token, kept across restarts; deleting it rotates the token.
 pub const TOKEN_FILE: &str = "storage-server.token";
+/// Has the token for a client that cannot read the file.
+pub const STORAGE_TOKEN_ENV: &str = "MAKIMA_STORAGE_TOKEN";
 
 /// The machine and boot a server runs in. A boot id that no OS provides is
 /// empty, which leaves the server lock as the only liveness signal.

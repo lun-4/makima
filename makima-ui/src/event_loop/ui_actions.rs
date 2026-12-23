@@ -151,8 +151,6 @@ impl EventLoop<'_> {
         .render(action);
     }
 
-    /// The store of a tab's worker went away or came back, or turns the worker
-    /// away.
     fn follow_handover(&mut self, idx: usize, state: &Handover) {
         let worker = self.sessions[idx].ctx.worker.clone();
         if *state == Handover::Done {
@@ -165,6 +163,8 @@ impl EventLoop<'_> {
         }
     }
 
+    /// The store of a tab's worker went away or came back, or turns the worker
+    /// away.
     fn follow_storage(&mut self, idx: usize, state: StorageState) {
         let StorageState {
             disconnected_since_ms,

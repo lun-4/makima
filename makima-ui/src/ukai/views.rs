@@ -311,14 +311,31 @@ fn spot_row(world: &World, spot: Spot<'_>, width: u16) -> Line<'static> {
         }
         Spot::Copy(_, copy) => {
             let at = &copy.place;
-            let mut copied = format!("copied {}", date(copy.copied_at_ms));
-            if width >= WIDE {
-                copied = format!("{copied} from {}", world.machine(&copy.from));
-            }
+            let copied = if width < WIDE {
+                format!("copied {}", date(copy.copied_at_ms))
+            } else {
+                copied_from(world, copy)
+            };
             place("copy", &at.machine, at.path.clone(), copied)
         }
         Spot::Coming(_, machine) => place("copy", machine, String::new(), String::new()),
     }
+}
+
+fn copied_from(world: &World, copy: &CopyInfo) -> String {
+    let source = world.machine(&copy.from);
+    format!("copied {} from {source}", date(copy.copied_at_ms))
+}
+
+/// All of a folder of a project, of which its row may have room for a part only.
+pub(super) fn about_folder(world: &World, selected: usize) -> Option<String> {
+    let (place, copied) = match *spots(world).get(selected)? {
+        Spot::Primary(project) => (&project.primary, String::new()),
+        Spot::Copy(_, copy) => (&copy.place, format!(" · {}", copied_from(world, copy))),
+        Spot::Project(_) | Spot::Coming(..) => return None,
+    };
+    let machine = world.machine(&place.machine);
+    Some(format!("{machine}:{}{copied}", place.path))
 }
 
 fn machine_rows(world: &World, width: u16) -> Vec<Line<'static>> {
@@ -357,12 +374,12 @@ fn plugin_row(entry: &EntryInfo, width: u16) -> Line<'static> {
     let (state, style) = match entry.state {
         EntryState::Disabled => ("disabled", t.tool_dim),
         EntryState::Refused => ("refused", t.error),
-        EntryState::Inactive => ("inactive", t.tool_dim),
-        EntryState::Loading => ("loading", t.active),
+        EntryState::Inactive => ("waiting", t.tool_dim),
+        EntryState::Loading => ("starting", t.active),
         EntryState::Active => ("active", t.todo_completed),
-        EntryState::Unloading => ("unloading", t.active),
+        EntryState::Unloading => ("stopping", t.active),
         EntryState::Failed => ("failed", t.error),
-        EntryState::Quarantined => ("stuck", t.error),
+        EntryState::Quarantined => ("quarantined", t.error),
     };
     let about = match &entry.diagnostic {
         Some(diagnostic) => (diagnostic.replace('\n', " "), t.error),
@@ -372,7 +389,7 @@ fn plugin_row(entry: &EntryInfo, width: u16) -> Line<'static> {
     row(
         vec![
             Cell::fixed(entry.path.clone(), t.item, names),
-            Cell::fixed(state, style, 9),
+            Cell::fixed(state, style, 11),
             Cell::rest(about.0, about.1),
         ],
         width,

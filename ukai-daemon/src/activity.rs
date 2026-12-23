@@ -31,15 +31,11 @@ pub(crate) struct Activity {
 /// Hears what happens in the session it is told.
 type Tell = dyn Fn(&str, Happening) + Send + Sync;
 
-/// Whether calls in the background keep a worker. The plan (S3) names only turns, so one that has
+/// What keeps a worker that nobody is attached to. Calls in the background do not: one that has
 /// nothing but those leaves in the end.
-const BACKGROUND_CALLS_ARE_WORK: bool = false;
-
-/// What keeps a worker that nobody is attached to.
 pub(crate) fn is_work(input: &InputState) -> bool {
     let queued = !input.held && !input.queue.is_empty();
-    let calls = BACKGROUND_CALLS_ARE_WORK && input.background_calls > 0;
-    (input.status != TurnStatus::Idle || queued || calls) && !input.lifecycle.is_over()
+    (input.status != TurnStatus::Idle || queued) && !input.lifecycle.is_over()
 }
 
 struct Doing {

@@ -1,6 +1,10 @@
 //! What was said in a thread, from its records alone. Nothing runs for it.
 
-use makima_agent::journal::{Head, JournalMessage, JournalReplica, ReplicaError};
+use std::sync::Arc;
+
+use makima_agent::journal::{
+    Head, JournalMessage, JournalReplica, ReplicaError, SessionJournalSnapshot,
+};
 use makima_providers::{ContentBlock, Message, Role};
 use serde_json::Value;
 
@@ -20,8 +24,10 @@ pub enum Said {
     },
 }
 
-/// The conversation of the main agent, as far as it is not compacted away.
-pub fn transcript(records: &[(u64, String)]) -> Result<Vec<Said>, ReplicaError> {
+/// A session as its records tell it.
+pub(super) fn projection(
+    records: &[(u64, String)],
+) -> Result<Arc<SessionJournalSnapshot>, ReplicaError> {
     let mut replica = JournalReplica::default();
     replica.receive(JournalMessage::Start { after_ord: None })?;
     for (ord, record) in records {
@@ -33,7 +39,12 @@ pub fn transcript(records: &[(u64, String)]) -> Result<Vec<Said>, ReplicaError> 
         log_version: None,
         next_ord: None,
     }))?;
-    let projection = replica.projection()?;
+    replica.projection()
+}
+
+/// The conversation of the main agent, as far as it is not compacted away.
+pub fn transcript(records: &[(u64, String)]) -> Result<Vec<Said>, ReplicaError> {
+    let projection = projection(records)?;
     let messages = projection.root_history().map(|history| &history.messages);
     Ok(messages
         .into_iter()

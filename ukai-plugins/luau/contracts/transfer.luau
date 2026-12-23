@@ -46,8 +46,8 @@ export type Decision = {
 
 -- Asked about every copy. The first refusal counts.
 export type Policy = {
-  read send: ((Policy, Sending) -> Verdict)?,
-  read receive: ((Policy, Receiving) -> Decision)?,
+  read send: ((Policy, Sending, call: plugin.Call) -> Verdict)?,
+  read receive: ((Policy, Receiving, call: plugin.Call) -> Decision)?,
 }
 
 export type Service = {

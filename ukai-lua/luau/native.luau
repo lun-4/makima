@@ -8,7 +8,7 @@ export type Native = {
   read own: (activation: number, owner: unknown) -> (),
   read effect: (activation: number, kind: 'inverse' | 'drain', run: () -> ()) -> number,
   read take: (activation: number, effect: number) -> (() -> ())?,
-  read spawn: (activation: number, task: () -> ()) -> number,
+  read spawn: (activation: number, task: (call: any) -> ()) -> number,
   read read: (activation: number, contract: string, field: unknown) -> unknown,
   read publish: (activation: number, contract: string, service: unknown) -> (),
   read child: (activation: number, definition: unknown) -> (),

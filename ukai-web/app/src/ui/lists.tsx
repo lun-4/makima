@@ -1,5 +1,7 @@
+import { useState } from "react";
 import type { Daemon } from "../daemon.ts";
 import type {
+  CommandInfo,
   CopyInfo,
   Invitation,
   NodeInfo,
@@ -7,7 +9,7 @@ import type {
   RevocationImpact,
   ThreadInfo,
 } from "../generated/ukai.ts";
-import { type Question, age } from "./parts.tsx";
+import { Pick, type Question, age } from "./parts.tsx";
 import { relocation } from "./thread.tsx";
 
 type Ask = (question: Question) => void;
@@ -226,25 +228,37 @@ export function Projects(props: {
 }
 
 export function Machines({ daemon, ask }: { daemon: Daemon; ask: Ask }) {
+  const [commands, setCommands] = useState<CommandInfo[]>();
   const revoke = async (node: NodeInfo) => {
     try {
-      const impact = await daemon.ask<RevocationImpact>("_ukai/nodes/impact", { node: node.id });
-      const names = (ids: string[]) => ids.map((id) => daemon.machine(id)).join(", ");
+      const { introduced, revoked } = await daemon.ask<RevocationImpact>("_ukai/nodes/impact", { node: node.id });
+      // A machine that was shut out before may have no name here.
+      const named = (id: string) => `${daemon.machine(id)} (${id.slice(0, 8)})`;
+      // To keep a machine is also to decline that it was revoked, so nobody is asked twice.
+      const out = revoked.filter((id) => !introduced.includes(id));
       ask({
         title: `Revoke ${node.name}?`,
         text: [
           "It is shut out of all your machines for good. What it has open ends at once.",
-          ...(impact.introduced.length ? [`These came in through it and go with it: ${names(impact.introduced)}.`] : []),
-          ...(impact.revoked.length ? [`It revoked ${names(impact.revoked)}, which stays so.`] : []),
+          ...(introduced.length ? ["What came in through it goes with it, unless you keep it."] : []),
+          ...(out.length ? ["What it revoked stays out, unless you let it back in."] : []),
+        ],
+        checks: [
+          ...introduced.map((id) => ({ key: id, label: `Keep ${named(id)}`, on: false })),
+          ...out.map((id) => ({ key: id, label: `Keep ${named(id)} out`, on: true })),
         ],
         yes: "Revoke",
         bad: true,
-        then: () =>
+        then: (_, checked) => {
+          const keep_nodes = introduced.filter((id) => checked.includes(id));
+          const back = out.filter((id) => !checked.includes(id));
+          const decline_revocations = [...back, ...revoked.filter((id) => keep_nodes.includes(id))];
           void daemon.tell(
             "_ukai/nodes/revoke",
-            { node: node.id, keep_nodes: [], decline_revocations: [] },
+            { node: node.id, keep_nodes, decline_revocations },
             `${node.name} is shut out`,
-          ),
+          );
+        },
       });
     } catch (error) {
       daemon.complain(error);
@@ -275,6 +289,30 @@ export function Machines({ daemon, ask }: { daemon: Daemon; ask: Ask }) {
     } catch (error) {
       daemon.complain(error);
     }
+  };
+  const listCommands = async () => {
+    try {
+      const found = await daemon.ask<CommandInfo[]>("_ukai/commands/list", {});
+      if (found.length) setCommands(found);
+      else daemon.say("No plugin of the daemon has a command.");
+    } catch (error) {
+      daemon.complain(error);
+    }
+  };
+  const run = (name: string) => {
+    const description = commands?.find((command) => command.name === name)?.description ?? "";
+    setCommands(undefined);
+    ask({
+      title: name,
+      text: [description, "Arguments, if it takes any:"].filter(Boolean),
+      input: "",
+      optional: true,
+      yes: "Run",
+      then: (text) =>
+        void daemon
+          .ask<string | null>("_ukai/commands/run", { name, arguments: text })
+          .then((shown) => daemon.say(shown || "Done"), daemon.complain),
+    });
   };
   const forget = () =>
     ask({
@@ -315,6 +353,9 @@ export function Machines({ daemon, ask }: { daemon: Daemon; ask: Ask }) {
         <button type="button" onClick={() => void phone()}>
           Add a phone
         </button>
+        <button type="button" onClick={() => void listCommands()}>
+          Commands
+        </button>
         <button type="button" className="quiet" onClick={forget}>
           Forget this browser
         </button>
@@ -323,6 +364,14 @@ export function Machines({ daemon, ask }: { daemon: Daemon; ask: Ask }) {
         Others see this browser as
         <input defaultValue={daemon.name} onBlur={(event) => daemon.rename(event.target.value)} />
       </label>
+      {commands && (
+        <Pick
+          title="Commands"
+          options={commands.map(({ name, description }) => ({ key: name, label: name, detail: description }))}
+          pick={run}
+          close={() => setCommands(undefined)}
+        />
+      )}
     </div>
   );
 }

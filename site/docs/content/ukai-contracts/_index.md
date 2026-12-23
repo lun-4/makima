@@ -22,6 +22,7 @@ What [ukai plugins](/docs/ukai-plugins/) can use, and the entries that run unles
 | `commands` | Built in. Commands that clients show and run. |
 | `notify` | Built in. Tells the user something, also on a phone. |
 | `models` | Built in. The models that a machine's providers offer. |
+| `state` | Built in. What a plugin keeps over restarts of the daemon, on this machine. Every entry has its own. |
 | `spawner` | Built in. Decides how a worker is started, for example in a sandbox. Replace the entry `spawner` to provide it. |
 | `routing` | What clients suggest for a new thread: the machine with the project's primary, or this one. |
 | `transfer-policy` | What may be copied between machines, what a copy is called, and when to ask first. |
@@ -91,7 +92,7 @@ export type Spec = {
 
 export type Service = {
   -- Called for every worker, so for every new thread and every thread that continues.
-  read spec: (Service, request: Request) -> Spec,
+  read spec: (Service, request: Request, call: plugin.Call?) -> Spec,
 }
 ```
 
@@ -159,8 +160,9 @@ export type NewThread = {
   read model: string?,
 }
 
--- `permission` and `question` wait for the user. `finished` ends a turn.
-export type Happening = 'permission' | 'question' | 'finished'
+-- `permission` and `question` wait for the user. `finished` ends a turn. `state` comes whenever
+-- the thread's `state` is another one, also beside the others.
+export type Happening = 'permission' | 'question' | 'finished' | 'state'
 
 export type ThreadEvent = {
   read thread: Thread,
@@ -175,7 +177,7 @@ export type Service = {
   -- Returns once the message is with the agent.
   read prompt: (Service, thread: string, text: string) -> (),
   -- Calls `handler` until the owner's activation ends.
-  read subscribe: (Service, owner: plugin.Owner, handler: (ThreadEvent) -> ()) -> (),
+  read subscribe: (Service, owner: plugin.Owner, handler: (ThreadEvent, call: plugin.Call) -> ()) -> (),
 }
 ```
 
@@ -243,7 +245,7 @@ export type NodeEvent = {
 export type Service = {
   read list: (Service) -> { Node },
   -- Calls `handler` when a machine comes or goes.
-  read subscribe: (Service, owner: plugin.Owner, handler: (NodeEvent) -> ()) -> (),
+  read subscribe: (Service, owner: plugin.Owner, handler: (NodeEvent, call: plugin.Call) -> ()) -> (),
 }
 ```
 
@@ -296,8 +298,8 @@ export type Decision = {
 
 -- Asked about every copy. The first refusal counts.
 export type Policy = {
-  read send: ((Policy, Sending) -> Verdict)?,
-  read receive: ((Policy, Receiving) -> Decision)?,
+  read send: ((Policy, Sending, call: plugin.Call) -> Verdict)?,
+  read receive: ((Policy, Receiving, call: plugin.Call) -> Decision)?,
 }
 
 export type Service = {
@@ -320,7 +322,7 @@ export type Command = {
   read name: string,
   read description: string,
   -- Gets what the user typed after the name, and returns what to show.
-  read run: (Command, arguments: string) -> string?,
+  read run: (Command, arguments: string, call: plugin.Call) -> string?,
 }
 
 export type Service = {
@@ -351,7 +353,22 @@ export type Service = {
   -- Without a client, the newest one per thread waits for the next that connects.
   read push: (Service, push: Push) -> (),
   -- Calls `handler` with warnings of the daemon, such as that it has to be restarted.
-  read subscribe: (Service, owner: plugin.Owner, handler: (Warning) -> ()) -> (),
+  read subscribe: (Service, owner: plugin.Owner, handler: (Warning, call: plugin.Call) -> ()) -> (),
+}
+```
+
+### `ukai/state`
+
+What a plugin keeps over restarts of the daemon, on this machine. Every entry has its own.
+
+`narrow` can limit: `methods`.
+
+```luau
+export type Service = {
+  -- `nil` for a key that was never set.
+  read get: (Service, key: string) -> unknown,
+  -- Returns once it is on the disk. A value is plain data of 256 KiB at most, and `nil` forgets the key.
+  read set: (Service, key: string, value: unknown) -> (),
 }
 ```
 
@@ -398,6 +415,6 @@ export type Defaults = {
 }
 
 export type Service = {
-  read defaults: (Service, place: Where) -> Defaults,
+  read defaults: (Service, place: Where, call: plugin.Call?) -> Defaults,
 }
 ```

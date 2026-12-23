@@ -939,6 +939,57 @@ fn close_ends_backoff(error: StoreError) {
     });
 }
 
+/// Whoever only asks how it went, such as a checkpoint, does not wait until the store is back.
+#[test]
+fn a_drain_during_backoff_hears_of_the_failure() {
+    smol::block_on(async {
+        const NEVER_TOLD: &str = "the drain waited for the retry";
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session();
+        let inner: Arc<dyn Store> = Arc::new(SqliteStore::open(tmp.path()).unwrap());
+        let (gate, _appends) = failing_appends(usize::MAX, injected());
+        let writer = SessionWriter::spawn(
+            HANG_GUARD,
+            ENDLESS_BACKOFF,
+            Target {
+                store: Arc::new(GateStore::new(inner, gate)),
+                state: None,
+                session: session.clone(),
+            },
+        );
+        writer.append(Vec::new()).await.unwrap();
+        assert!(writer.append(vec![output("retried")]).await.is_err());
+
+        let told = or(writer.drained(), async {
+            smol::Timer::after(HANG_GUARD).await;
+            panic!("{NEVER_TOLD}");
+        });
+        assert!(told.await.is_err());
+        assert_eq!(writer.status().unsaved_records, 1);
+        writer.close().await.unwrap();
+    });
+}
+
+/// The writer's thread may be on its way out still.
+#[test]
+fn whatever_comes_right_after_a_close_is_refused() {
+    const ROUNDS: usize = 100;
+    const NEVER_ANSWERED: &str = "an append after the close got no answer";
+    smol::block_on(async {
+        let tmp = tempfile::tempdir().unwrap();
+        for _ in 0..ROUNDS {
+            let (writer, _store) = gated_writer(tmp.path(), &session(), |_| Ok(()));
+            writer.append(Vec::new()).await.unwrap();
+            writer.close().await.unwrap();
+            let refused = or(writer.append(vec![output("late")]), async {
+                smol::Timer::after(HANG_GUARD).await;
+                panic!("{NEVER_ANSWERED}");
+            });
+            assert_eq!(refused.await.unwrap_err().message.as_ref(), CLOSED);
+        }
+    });
+}
+
 #[test]
 fn stalled_write_is_flagged_until_it_completes() {
     smol::block_on(async {

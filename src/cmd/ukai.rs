@@ -28,9 +28,10 @@ use ukai_daemon::{
 };
 use ukai_plugins::{Sources, check_config};
 use ukai_protocol::{
-    CONFIRM_CODE, CopyInfo, CopyPlan, EntryInfo, EntryState, Event, Invitation, Message, ModelInfo,
-    NewThread, NodeInfo, PRIMARY_OFFLINE_CODE, Place, PluginsInfo, ProjectInfo, Remedy, Request,
-    RevocationImpact, Route, StartedThread, ThreadInfo, ThreadState, TransferState,
+    CONFIRM_CODE, CommandInfo, CopyInfo, CopyPlan, EntryInfo, EntryState, Event, Invitation,
+    Message, ModelInfo, NewThread, NodeInfo, PRIMARY_OFFLINE_CODE, Place, PluginsInfo, ProjectInfo,
+    Remedy, Request, RevocationImpact, Route, StartedThread, ThreadInfo, ThreadState,
+    TransferState,
 };
 
 use super::storage::{SHUTDOWN_SIGNALS, Serving, format_size, is_yes, prepare_serve};
@@ -263,6 +264,21 @@ pub fn run(
             print_lines(&mut out, models.iter().map(|model| model.id.clone()))?;
         }
         UkaiAction::Plugins => plugins(&mut client, out)?,
+        UkaiAction::Command { name: None, .. } => {
+            let commands: Vec<CommandInfo> = client.request(&Request::ListCommands {})?;
+            let line = |CommandInfo { name, description }| format!("{name}  {description}");
+            print_lines(&mut out, commands.into_iter().map(line))?;
+        }
+        UkaiAction::Command {
+            name: Some(name),
+            arguments,
+        } => {
+            // A plugin may take its time.
+            client.wait_forever()?;
+            let arguments = arguments.join(" ");
+            let shown: Option<String> = client.request(&Request::RunCommand { name, arguments })?;
+            print_lines(&mut out, shown)?;
+        }
         UkaiAction::ForceRelease { entry } => {
             client.wait_forever()?;
             client.request::<Value>(&Request::ForceRelease { entry })?;
@@ -411,6 +427,17 @@ fn start_thread(
     input: &mut dyn BufRead,
     mut out: &mut dyn Write,
 ) -> Result<StartedThread> {
+    if let (Some(project), Some(to)) = (&new.project, &new.machine) {
+        let plan = client.request(&Request::PlanCopy {
+            project: project.clone(),
+            to: to.clone(),
+            from: new.from.clone(),
+        });
+        // Without one there is nothing to copy, or the start says what is wrong.
+        if let Ok(plan) = plan {
+            print_warnings(&plan);
+        }
+    }
     loop {
         let thread = Box::new(new.clone());
         let error = match client.request(&Request::StartThread { thread }) {
@@ -434,7 +461,7 @@ fn start_thread(
         }
         let plan: CopyPlan = serde_json::from_value(error.data.unwrap_or_default())?;
         let to = new.machine.clone().unwrap_or_default();
-        print_lines(&mut out, plan_lines(&plan, &to, &nodes))?;
+        writeln!(out, "{}", plan_line(&plan, &to, &nodes))?;
         writeln!(out, "{}", plan.confirm.unwrap_or_default())?;
         if !confirm(COPY_PROMPT, input, out)? {
             bail!(NOT_COPIED_ERR);
@@ -455,7 +482,7 @@ fn machine_of(client: &mut Client, thread: &str) -> Result<ThreadInfo> {
 fn thread_line(thread: &ThreadInfo, nodes: &[NodeInfo]) -> String {
     let state = match &thread.state {
         _ if !thread.online => "offline".to_owned(),
-        _ if thread.folder_missing => "folder gone".to_owned(),
+        _ if thread.folder_missing => "folder is gone".to_owned(),
         ThreadState::Copying { bytes, total } => {
             let percent = (bytes * 100).checked_div(*total).unwrap_or(0).min(100);
             format!("copying {percent}%")
@@ -691,7 +718,8 @@ fn project(
                 }
                 planned => planned?,
             };
-            print_lines(&mut out, plan_lines(&plan, &to, &nodes))?;
+            writeln!(out, "{}", plan_line(&plan, &to, &nodes))?;
+            print_warnings(&plan);
             if let Some(reason) = &plan.confirm
                 && !yes
             {
@@ -706,6 +734,12 @@ fn project(
                 from: Some(plan.from),
             })?;
             follow(client, &id, out)?;
+        }
+        ProjectAction::MakePrimary { project, on } => {
+            let machine = on;
+            let changed: ProjectInfo =
+                client.request(&Request::MakePrimary { project, machine })?;
+            print_lines(&mut out, project_lines(&changed, &nodes))?;
         }
         ProjectAction::RemoveCopy { project, on } => {
             let projects: Vec<ProjectInfo> = client.request(&Request::ListProjects {})?;
@@ -776,17 +810,21 @@ fn follow(client: &mut Client, id: &str, out: &mut dyn Write) -> Result<()> {
     }
 }
 
-fn plan_lines(plan: &CopyPlan, to: &str, nodes: &[NodeInfo]) -> Vec<String> {
-    let mut lines = vec![format!(
+fn plan_line(plan: &CopyPlan, to: &str, nodes: &[NodeInfo]) -> String {
+    format!(
         "copying {} files, {}, from {} to {}:{}",
         plan.files,
         format_size(plan.bytes),
         name_of(&plan.from, nodes),
         name_of(to, nodes),
         plan.path,
-    )];
-    lines.extend(plan.warnings.iter().map(|text| format!("warning: {text}")));
-    lines
+    )
+}
+
+fn print_warnings(plan: &CopyPlan) {
+    for warning in &plan.warnings {
+        eprintln!("warning: {warning}");
+    }
 }
 
 /// The copies that may stand in for the primary.
@@ -1032,6 +1070,20 @@ mod tests {
                 assert!(path.starts_with(fs::canonicalize(laptop.path()).unwrap()));
                 assert_eq!(fs::read(path.join("a")).unwrap(), b"a");
                 assert!(list().contains("  copied "));
+
+                let other = nodes.lines().find(|line| !line.contains("this machine"));
+                let from = first_word(other.unwrap());
+                for (machine, primary) in [(&on, &path), (&from, &folder)] {
+                    let make_primary = ProjectAction::MakePrimary {
+                        project: project.clone(),
+                        on: machine.clone(),
+                    };
+                    let made = output(on_project(make_primary), at_laptop).unwrap();
+                    let line = made.lines().find(|line| line.contains("  primary  "));
+                    let name = primary.file_name().unwrap().to_str().unwrap();
+                    assert!(line.unwrap().ends_with(name), "{made}");
+                    assert_eq!(list(), made);
+                }
 
                 let remove = |answer: &str| {
                     let (project, on) = (project.clone(), on.clone());

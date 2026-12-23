@@ -16,6 +16,16 @@ export type StoredMessage = {
   kind?: string;
 };
 
+/** What was spent, on one model or on all. */
+export type Spent = {
+  input?: number;
+  output?: number;
+  cache_creation?: number;
+  cache_read?: number;
+  cost?: number;
+};
+type ModelSpent = Spent & { provider: string; id: string };
+
 export type JournalRecord =
   | { t: "group"; records: JournalRecord[] }
   | { t: "msg"; id: string; agent: string; d: StoredMessage }
@@ -25,18 +35,42 @@ export type JournalRecord =
   | { t: "agent"; d: { id: string; parent?: string | null; label?: string | null } }
   | { t: "post"; d: { agent?: string | null; post: { text: string; level?: string } } }
   | { t: "title"; title: string }
-  | { t: "header" | "state" | "history" | "out" | "usage" | "meta" | "draft" };
+  | { t: "usage" | "meta"; token_usage?: Spent | null; usage_by_model?: ModelSpent[] }
+  | { t: "state"; d: { agent?: string | null; generation: number; change: StateChange } }
+  | { t: "header" | "history" | "out" | "draft" };
+
+/** How an agent was set up from some generation on. */
+export type AgentConfig = {
+  model: { provider: string; id: string };
+  thinking?: { kind: string; level?: string; tokens?: number } | null;
+  fast: boolean;
+  mode: { id: string };
+};
+/** Only what is needed here. */
+type StateChange = {
+  kind: string;
+  turn?: string;
+  input?: unknown;
+  promoted?: string;
+  preambles?: string[];
+} & Partial<AgentConfig>;
 
 export type Picture = { type: string; data: string };
 export type Item = { key: string } & (
   | { kind: "user"; text: string; pictures: Picture[] }
-  | { kind: "agent"; text: string }
-  | { kind: "thinking"; text: string }
+  | { kind: "agent"; text: string; generation: number | undefined }
+  | { kind: "thinking"; text: string; generation: number | undefined }
   | { kind: "tool"; id: string; name: string; input: unknown }
   | { kind: "note"; text: string }
 );
 
-type Entry = { before: Entry | undefined; items: Item[]; length: number };
+type Entry = {
+  before: Entry | undefined;
+  items: Item[];
+  length: number;
+  /** As the model gets it. `null` where a compaction made it forget everything before. */
+  message: StoredMessage | null | undefined;
+};
 export type Result = { content: string; is_error: boolean };
 
 const SUMMARIZED = "Everything above was summarized for the model.";
@@ -50,18 +84,22 @@ class Conversation {
     return this.#last?.length ?? 0;
   }
 
-  add(id: string, items: Item[]): void {
-    this.#last = { before: this.#last, items, length: this.length + 1 };
-    this.#known.set(id, this.#last);
-  }
-
-  /** A message that a fork may go back to and that is not shown again. */
-  alias(id: string): void {
+  add(id: string, items: Item[], message?: StoredMessage | null): void {
+    this.#last = { before: this.#last, items, length: this.length + 1, message };
     this.#known.set(id, this.#last);
   }
 
   goBack(to: string | null | undefined): void {
     this.#last = to ? this.#known.get(to) : undefined;
+  }
+
+  /** The newest {most} messages that the model gets, the oldest first. */
+  messages(most: number): StoredMessage[] {
+    const found: StoredMessage[] = [];
+    for (let at = this.#last; at && at.message !== null && found.length < most; at = at.before) {
+      if (at.message) found.push(at.message);
+    }
+    return found.reverse();
   }
 
   items(): Item[] {
@@ -83,8 +121,24 @@ export class Journal {
   root: string | undefined;
   title = "";
   labels = new Map<string, string>();
+  parents = new Map<string, string>();
   results = new Map<string, Result>();
+  #spent: { total: Spent; models: ModelSpent[] } = { total: {}, models: [] };
   #conversations = new Map<string, Conversation>();
+  /** The generation that each turn was let in with, by turn. */
+  #admitted = new Map<string, number>();
+  /** That of the turn an agent is in, or was in last. */
+  #generations = new Map<string, number>();
+  #configs = new Map<string, [number, AgentConfig][]>();
+
+  /** Tells which setup the newest answer of an agent has. A change counts from the next turn on. */
+  generation(agent: string): number | undefined {
+    return this.#generations.get(agent) ?? this.#configs.get(agent)?.at(-1)?.[0];
+  }
+
+  config(agent: string, generation: number): AgentConfig | undefined {
+    return this.#configs.get(agent)?.findLast(([since]) => since <= generation)?.[1];
+  }
 
   /** Every agent that said something, the main one first. */
   agents(): string[] {
@@ -94,6 +148,26 @@ export class Journal {
 
   items(agent: string | undefined): Item[] {
     return (agent !== undefined && this.#conversations.get(agent)?.items()) || [];
+  }
+
+  messages(agent: string | undefined, most = Infinity): StoredMessage[] {
+    return (agent !== undefined && this.#conversations.get(agent)?.messages(most)) || [];
+  }
+
+  /** In the shape that `makima.session.read` gives to plugins. */
+  usage(): { total: Spent; models: ModelSpent[] } {
+    const { total, models } = this.#spent;
+    const tokens = (of: Spent) =>
+      (of.input ?? 0) + (of.output ?? 0) + (of.cache_creation ?? 0) + (of.cache_read ?? 0);
+    const costs = models.flatMap(({ cost }) => cost ?? []);
+    return {
+      total: {
+        ...{ input: 0, output: 0, cache_creation: 0, cache_read: 0 },
+        ...total,
+        ...(costs.length > 0 && { cost: costs.reduce((sum, cost) => sum + cost) }),
+      },
+      models: models.toSorted((one, other) => tokens(other) - tokens(one)),
+    };
   }
 
   #of(agent: string): Conversation {
@@ -120,20 +194,25 @@ export class Journal {
       case "compaction": {
         const conversation = this.#of(record.agent);
         const key = `compacted ${conversation.length}`;
-        conversation.add(key, [{ key, kind: "note", text: SUMMARIZED }]);
-        for (const id of record.ids ?? []) conversation.alias(id);
+        conversation.add(key, [{ key, kind: "note", text: SUMMARIZED }], null);
+        // A fork may go back to them. They are not shown again.
+        for (const [index, message] of record.messages.entries()) {
+          conversation.add(record.ids?.[index] ?? `${key} ${index}`, [], message);
+        }
         return [record.agent];
       }
       case "fork": {
         const conversation = this.#of(record.agent);
         conversation.goBack(record.target);
-        conversation.add(record.note_id, []);
+        const content: Block[] = [{ type: "text", text: record.note }];
+        conversation.add(record.note_id, [], { role: "user", content, kind: "observation" });
         return [record.agent];
       }
       case "agent": {
         const { id, parent, label } = record.d;
         if (!parent) this.root = id;
         if (label) this.labels.set(id, label);
+        if (parent) this.parents.set(id, parent);
         return [];
       }
       case "post": {
@@ -145,11 +224,31 @@ export class Journal {
         }
         return [];
       }
+      case "state":
+        this.#setUp(record.d);
+        return [];
       case "title":
         this.title = record.title;
         return [];
+      case "usage":
+      case "meta":
+        this.#spent = { total: record.token_usage ?? {}, models: record.usage_by_model ?? [] };
+        return [];
       default:
         return [];
+    }
+  }
+
+  #setUp({ agent, generation, change }: Extract<JournalRecord, { t: "state" }>["d"]): void {
+    if (!agent) return;
+    const { kind, turn, model, mode } = change;
+    if (kind === "admitted" && turn) this.#admitted.set(turn, generation);
+    else if (kind === "turn_input" && turn && !change.input && !change.promoted && !change.preambles?.length) {
+      const since = this.#admitted.get(turn);
+      if (since !== undefined) this.#generations.set(agent, since);
+    } else if (kind === "config" && model && mode) {
+      const config = { model, mode, thinking: change.thinking ?? null, fast: change.fast ?? false };
+      this.#configs.set(agent, [...(this.#configs.get(agent) ?? []), [generation, config]]);
     }
   }
 
@@ -160,12 +259,12 @@ export class Journal {
         this.results.set(block.tool_use_id, { content, is_error });
       }
     }
-    this.#of(agent).add(id, shown(id, message));
+    this.#of(agent).add(id, shown(id, message, this.generation(agent)), message);
     return message.role === "assistant" ? [agent] : [];
   }
 }
 
-function shown(id: string, message: StoredMessage): Item[] {
+function shown(id: string, message: StoredMessage, generation: number | undefined): Item[] {
   const content = message.content ?? [];
   if (message.role === "user") {
     if (message.kind === "observation" || message.display_text === "") return [];
@@ -180,9 +279,9 @@ function shown(id: string, message: StoredMessage): Item[] {
     const key = `${id} ${index}`;
     switch (block.type) {
       case "text":
-        return block.text.trim() ? [{ key, kind: "agent", text: block.text }] : [];
+        return block.text.trim() ? [{ key, kind: "agent", text: block.text, generation }] : [];
       case "thinking":
-        return block.thinking.trim() ? [{ key, kind: "thinking", text: block.thinking }] : [];
+        return block.thinking.trim() ? [{ key, kind: "thinking", text: block.thinking, generation }] : [];
       case "tool_use":
         return [{ key, kind: "tool", id: block.id, name: block.name, input: block.input }];
       default:

@@ -6,7 +6,7 @@ mod plugins;
 use std::{
     collections::BTreeMap,
     fs,
-    io::{Read, Write},
+    io::{Read, Seek, Write},
     net::Ipv4Addr,
     path::PathBuf,
     sync::{
@@ -258,6 +258,8 @@ fn a_second_daemon_is_refused_and_a_restarted_one_keeps_node_token_and_projects(
     let token = find(&machine.state()).unwrap().token;
     drop(client);
     running.stop();
+    // The directory is no part of the sessions' database.
+    fs::remove_file(machine.state().path().join("makima.db")).unwrap();
 
     let running = machine.start().unwrap();
     let mut client = machine.client();
@@ -332,12 +334,17 @@ fn a_newer_schema_warns_clients_attached_now_and_later() {
 #[test]
 fn migration_detect() {
     let machine = Machine::new();
+    let log = Arc::new(tempfile::tempfile().unwrap());
+    let written = tracing_subscriber::fmt().with_writer(Arc::clone(&log));
+    tracing::subscriber::set_global_default(written.finish()).unwrap();
     let store = Arc::new(SqliteStore::open(machine.state().path()).unwrap());
     let running = machine
         .start_with(Arc::clone(&store) as Arc<_>, Duration::from_millis(1))
         .unwrap();
-    let mut early = machine.client();
-    assert_eq!(nodes(&mut early).len(), 1);
+    let mut early = [machine.client(), machine.client()];
+    for client in &mut early {
+        assert_eq!(nodes(client).len(), 1);
+    }
 
     let newer = SqliteStore::open(machine.state().path()).unwrap();
     newer.pretend_newer_schema().unwrap();
@@ -346,11 +353,16 @@ fn migration_detect() {
         let event = client.next_event().unwrap();
         assert!(matches!(event, Event::RestartNeeded { .. }), "{event:?}");
     };
-    warned(&mut early);
+    early.iter_mut().for_each(warned);
     let mut late = machine.client();
     warned(&mut late);
     drop((early, late));
     running.stop();
+    let mut logged = String::new();
+    let mut log = &*log;
+    log.rewind().unwrap();
+    log.read_to_string(&mut logged).unwrap();
+    assert!(logged.contains("restart the daemon"), "{logged}");
 }
 
 #[test]
@@ -414,7 +426,7 @@ fn revoke(client: &mut Client, node: &str) {
 }
 
 #[test]
-fn a_ticket_enrolls_one_node_and_projects_spread() {
+fn enroll_spends_a_ticket_and_projects_spread() {
     let (desk, laptop, tablet) = (Machine::new(), Machine::new(), Machine::new());
     let (desk_up, mut at_desk) = desk.up();
     let (laptop_up, mut at_laptop) = laptop.up();
@@ -526,7 +538,7 @@ fn nodes_that_share_a_member_find_each_other() {
 }
 
 #[test]
-fn a_revoked_node_is_cut_off_also_by_a_daemon_that_was_away() {
+fn revoke_reaches_a_daemon_that_was_away() {
     let (desk, laptop, phone) = (Machine::new(), Machine::new(), Machine::new());
     let (desk_up, mut at_desk) = desk.up();
     let (laptop_up, mut at_laptop) = laptop.up();
@@ -554,6 +566,51 @@ fn a_revoked_node_is_cut_off_also_by_a_daemon_that_was_away() {
     assert!(refused.to_string().contains(REVOKED), "{refused}");
     drop((at_desk, at_laptop, at_phone));
     for running in [desk_up, laptop_up, phone_up] {
+        running.stop();
+    }
+}
+
+/// Whoever a revoked node let in stays if the user says so, also for a machine that comes later.
+#[test]
+fn revoke_spares_a_node_that_the_user_keeps() {
+    let (desk, phone, tablet) = (Machine::new(), Machine::new(), Machine::new());
+    let (desk_up, mut at_desk) = desk.up();
+    let (phone_up, mut at_phone) = phone.up();
+    let (tablet_up, mut at_tablet) = tablet.up();
+    join(&mut at_desk, &mut at_phone);
+    join(&mut at_phone, &mut at_tablet);
+    let project = add(&mut at_phone, &phone.folder("kept")).unwrap();
+    let (phone_id, tablet_id) = (
+        at_phone.welcome.node.clone(),
+        at_tablet.welcome.node.clone(),
+    );
+    wait_until(&mut at_desk, |client| {
+        nodes(client).len() == 3 && !projects(client).is_empty()
+    });
+    at_desk
+        .request::<Value>(&Request::RevokeNode {
+            node: phone_id.clone(),
+            keep_nodes: vec![tablet_id.clone()],
+            decline_revocations: Vec::new(),
+        })
+        .unwrap();
+    // It is not known here where the tablet is, as the phone had let it in.
+    desk_up.learn.send(tablet_up.address.clone()).unwrap();
+    wait_until(&mut at_desk, |client| sees_online(client, &tablet_id, true));
+
+    let laptop = Machine::new();
+    let (laptop_up, mut at_laptop) = laptop.up();
+    join(&mut at_desk, &mut at_laptop);
+    laptop_up.learn.send(tablet_up.address.clone()).unwrap();
+    wait_until(&mut at_laptop, |client| {
+        sees_online(client, &tablet_id, true)
+    });
+    assert_eq!(projects(&mut at_laptop), [project]);
+    assert!(nodes(&mut at_laptop).iter().all(|node| node.id != phone_id));
+    let refused = enroll(&mut at_phone, &ticket(&mut at_laptop)).unwrap_err();
+    assert!(refused.to_string().contains(REVOKED), "{refused}");
+    drop((at_desk, at_phone, at_tablet, at_laptop));
+    for running in [desk_up, phone_up, tablet_up, laptop_up] {
         running.stop();
     }
 }

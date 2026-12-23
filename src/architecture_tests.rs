@@ -840,6 +840,7 @@ fn shared_cordis_crates_depend_on_no_workspace_crate() {
 }
 
 /// iroh needs tokio and everything else runs on smol, so both stay behind ukai-net's channels.
+/// `ukai-web/net` has them too, but it runs in browsers and is a workspace of its own.
 #[test]
 fn only_ukai_net_depends_on_tokio() {
     for entry in fs::read_dir(".").unwrap() {

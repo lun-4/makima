@@ -59,18 +59,3 @@ pub struct FilesExist {
     /// One per path that was asked for: whether it is a file or a directory.
     pub exist: Vec<bool>,
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AttachParams {
-    pub media_type: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub file_name: Option<String>,
-    /// Base64.
-    pub data: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AttachResult {
-    /// What a prompt's ACP resource link names.
-    pub uri: String,
-}

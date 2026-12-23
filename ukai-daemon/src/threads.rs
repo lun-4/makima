@@ -1,8 +1,7 @@
 //! The threads of this machine: sessions that run in workers of the daemon.
 //!
 //! Each has at most one worker. The one that is there is used, and otherwise the next message or
-//! client starts one, which continues from the journal. `_ukai/threads/*` will be a thin layer on
-//! [`Threads`].
+//! client starts one, which continues from the journal.
 
 use std::{
     collections::BTreeMap,
@@ -333,7 +332,12 @@ impl Threads {
         } = new;
         let activity = self.activity();
         let worker = self
-            .launch(&cwd, None, project.as_deref(), Arc::clone(&activity))
+            .launch(
+                &cwd,
+                Some(&id.to_string()),
+                project.as_deref(),
+                Arc::clone(&activity),
+            )
             .await?;
         let started = self.open_new(&worker, id, model).await;
         let (session_id, lease) = match started {
@@ -401,6 +405,28 @@ impl Threads {
         let worker = self.ensure(&thread).await?;
         thread.activity.touch();
         Ok(worker.prompt(session_id, text).await?)
+    }
+
+    /// Only the worker of a session writes into it, so there has to be one.
+    pub(crate) async fn rename(&self, session_id: &str, title: String) -> Result<(), ThreadError> {
+        let thread = self.find(session_id)?;
+        let _gate = thread.gate.lock().await;
+        let worker = self.ensure(&thread).await?;
+        thread.activity.touch();
+        worker.rename(session_id, title).await?;
+        self.0.changed.notify(usize::MAX);
+        Ok(())
+    }
+
+    /// Shows a warning in every thread that runs.
+    pub(crate) fn warn(&self, text: &str) {
+        for thread in self.all() {
+            if let Some(worker) = thread.running()
+                && let Err(error) = worker.warn(&thread.session_id(), text)
+            {
+                tracing::debug!(%error, "a worker was not warned");
+            }
+        }
     }
 
     /// Connects a client, which the others know as `client`, to a thread.
@@ -870,11 +896,13 @@ fn launch_request(
         .chain(["worker", "--owned"].map(OsStr::new))
         .map(|argument| argument.to_string_lossy().into_owned())
         .collect();
-    let offload = workers.state.join(SESSIONS_DIR).join(OFFLOAD_DIR);
-    // A new session gets its id from the worker.
-    let offload = session_id.map_or_else(|| offload.clone(), |id| offload.join(id));
     let mut paths = workers.paths.clone();
-    paths.extend([cwd.to_owned(), offload]);
+    paths.push(cwd.to_owned());
+    // A worker that only lists models has no session.
+    paths.extend(session_id.map(|id| {
+        let offload = workers.state.join(SESSIONS_DIR).join(OFFLOAD_DIR);
+        offload.join(id)
+    }));
     LaunchRequest {
         argv,
         env: workers.env.clone(),

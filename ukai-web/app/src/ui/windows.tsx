@@ -48,6 +48,12 @@ export function keyOf(event: {
   return { code, ...held, ...(event.shiftKey && { shift: true }) };
 }
 
+/** A key as people write it, such as `Ctrl+Y`. */
+export function nameOf({ code, ctrl, alt, shift }: KeyEvent): string {
+  const name = typeof code === "string" ? code.replaceAll("_", " ") : "f" in code ? `F${code.f}` : code.char;
+  return [ctrl && "Ctrl", alt && "Alt", shift && "Shift", name === " " ? "Space" : name].filter(Boolean).join("+");
+}
+
 const TOUCH_KEYS: [string, string][] = [
   ["Escape", "Esc"],
   ["Tab", "Tab"],

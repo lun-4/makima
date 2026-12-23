@@ -254,6 +254,17 @@ impl<'t> EventLoop<'t> {
             | SessionRequest::ListAll
             | SessionRequest::Live
             | SessionRequest::Delete { .. } => false,
+            // The tab knows itself best.
+            SessionRequest::Read { id } | SessionRequest::Messages { id, .. }
+                if self.position(*id).is_none() =>
+            {
+                false
+            }
+            SessionRequest::SetTitle { id, .. }
+                if !id.parse().is_ok_and(|id| self.position(id).is_some()) =>
+            {
+                false
+            }
             SessionRequest::Read { .. }
             | SessionRequest::Messages { .. }
             | SessionRequest::SetTitle { .. }

@@ -40,8 +40,9 @@ export type NewThread = {
   read model: string?,
 }
 
--- `permission` and `question` wait for the user. `finished` ends a turn.
-export type Happening = 'permission' | 'question' | 'finished'
+-- `permission` and `question` wait for the user. `finished` ends a turn. `state` comes whenever
+-- the thread's `state` is another one, also beside the others.
+export type Happening = 'permission' | 'question' | 'finished' | 'state'
 
 export type ThreadEvent = {
   read thread: Thread,
@@ -56,7 +57,7 @@ export type Service = {
   -- Returns once the message is with the agent.
   read prompt: (Service, thread: string, text: string) -> (),
   -- Calls `handler` until the owner's activation ends.
-  read subscribe: (Service, owner: plugin.Owner, handler: (ThreadEvent) -> ()) -> (),
+  read subscribe: (Service, owner: plugin.Owner, handler: (ThreadEvent, call: plugin.Call) -> ()) -> (),
 }
 
 return plugin.contract<<Service>> { name = 'ukai/threads', version = 1 }

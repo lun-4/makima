@@ -1942,7 +1942,12 @@ fn postcommit_cancel_keeps_selected_build_runtime(fresh: bool) {
         );
         approve(event_loop, index, fresh);
         pump_until(event_loop, |event_loop| {
-            event_loop.sessions[index].app.root_mode() == Mode::Build && !recorded.is_empty()
+            // The model may be asked before the approval is answered here. Until then the key would
+            // take the approval back, which is too late, and the turn would go on.
+            event_loop.sessions[index].pending_approval.is_none()
+                && event_loop.sessions[index].app.root_mode() == Mode::Build
+                && event_loop.sessions[index].app.status == Status::Streaming
+                && !recorded.is_empty()
         });
         let (model, _, _, _) = recorded.recv_timeout(WAIT).unwrap();
         assert_eq!(model, model_id(TARGET_MODEL));

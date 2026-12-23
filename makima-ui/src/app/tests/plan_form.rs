@@ -765,7 +765,7 @@ fn plan_picker_yields_to_blocking_overlay(surface: BlockingSurface) {
             app.permission_prompt.open(
                 makima_config::ToolKey::native("bash"),
                 vec!["execute".into()],
-                false,
+                None,
             );
             app.active_input = Some(InputKind::Permission);
         }
@@ -1692,7 +1692,7 @@ fn ctrl_c_denies_permission_prompt() {
     app.permission_prompt.open(
         makima_config::ToolKey::native("bash"),
         vec!["execute".into()],
-        false,
+        None,
     );
     app.active_input = Some(InputKind::Permission);
     assert!(app.permission_prompt.is_open());
@@ -1842,7 +1842,7 @@ fn permission_prompt_takes_bottom_precedence_over_below_split() {
     app.permission_prompt.open(
         makima_config::ToolKey::native("bash"),
         vec!["ls".into()],
-        false,
+        None,
     );
     app.active_input = Some(InputKind::Permission);
 
@@ -1982,7 +1982,8 @@ fn normalized_focused_render_matrix(width: u16, height: u16) {
                             }
                             RenderSurface::Permission => {
                                 let mut demand = bash_perm_demand();
-                                demand.perm.as_mut().unwrap().is_subagent = child;
+                                demand.perm.as_mut().unwrap().asker =
+                                    child.then(|| "subtask".to_owned());
                                 assert!(!app.begin_input_demand(demand));
                                 assert!(app.permission_active());
                             }

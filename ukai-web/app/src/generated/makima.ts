@@ -308,10 +308,6 @@ export type FilesExistParams = { dir: string; paths: Array<string> };
 
 export type FilesExist = { exist: Array<boolean> };
 
-export type AttachParams = { media_type: string; file_name?: string; data: string };
-
-export type AttachResult = { uri: string };
-
 export type ClientNotice = { session_id: string; text: string; level: NoticeLevel; key?: string; agent_id?: string; timeout_ms?: number };
 
 export type WorkerNotice = { session_id?: MakimaId; level: NoticeLevel; text: string };
@@ -695,8 +691,6 @@ export const FILES_CANCEL = "_makima/files/cancel";
 export const FILES_COMPLETE = "_makima/files/complete";
 
 export const FILES_EXIST = "_makima/files/exist";
-
-export const ATTACH = "_makima/attach";
 
 export const STATE_GET = "_makima/state/get";
 

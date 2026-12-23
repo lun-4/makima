@@ -213,6 +213,63 @@ fn grants() {
     up.stop();
 }
 
+const KEEPER: &str = "--!strict
+local plugin = require '@ukai-plugin'
+local commands = require '@ukai-contracts/commands'
+local state = require '@ukai-contracts/state'
+
+return plugin.consumer<<{ read name: string }>> {
+  name = 'keeper',
+  requires = { commands, state },
+  init = function(context, settings)
+    local kept = context:require(state)
+    context:require(commands):register(context.owner, {
+      name = settings.name,
+      description = 'Keeps a word',
+      run = function(_self: commands.Command, arguments: string): string
+        if arguments == 'forget' then
+          kept:set('word', nil)
+        elseif arguments == 'flood' then
+          kept:set('word', string.rep('x', 300000))
+        elseif arguments ~= '' then
+          kept:set('word', { said = arguments })
+        end
+        local word = kept:get 'word' :: { said: string }?
+        return if word then word.said else 'nothing'
+      end,
+    })
+  end,
+}
+";
+
+#[test]
+fn what_a_plugin_keeps_outlives_the_daemon_and_is_its_own() {
+    let machine = Machine::new();
+    machine.plugin("keeper", KEEPER);
+    let entry =
+        |id: &str| format!("{{ id = '{id}', package = 'keeper', config = {{ name = '{id}' }} }}");
+    let grant = |id: &str| format!("{id} = {{ 'ukai/commands', 'ukai/state' }}");
+    machine.compose(&added(
+        &[entry("one"), entry("two")].join(", "),
+        &format!("grants = {{ {}, {} }}", grant("one"), grant("two")),
+    ));
+    let (up, mut client) = machine.up();
+    assert_eq!(run(&mut client, "one", "").unwrap(), "nothing");
+    assert_eq!(run(&mut client, "one", "hello").unwrap(), "hello");
+    assert_eq!(run(&mut client, "two", "").unwrap(), "nothing");
+    drop(client);
+    up.stop();
+
+    let (up, mut client) = machine.up();
+    assert_eq!(run(&mut client, "one", "").unwrap(), "hello");
+    let refused = run(&mut client, "one", "flood").unwrap_err().to_string();
+    assert!(refused.contains("too big"), "{refused}");
+    assert_eq!(run(&mut client, "one", "").unwrap(), "hello");
+    assert_eq!(run(&mut client, "one", "forget").unwrap(), "nothing");
+    drop(client);
+    up.stop();
+}
+
 #[test]
 fn group_include() {
     let machine = Machine::with_counter();

@@ -220,8 +220,7 @@ pub const SPLASH_TAKEN: &str = "_makima/ui/splash/taken";
 /// Client notification: [`SplashHide`](crate::splash::SplashHide).
 pub const SPLASH_HIDE: &str = "_makima/ui/splash/hide";
 
-/// Worker request or notification, as
-/// [`UiAction::expects_reply`](crate::ui::UiAction::expects_reply) says.
+/// Worker request where [`UiAction`](crate::ui::UiAction) names an answer, and else a notification.
 pub const UI_ACTION: &str = "_makima/ui/action";
 /// Client notification: [`PickerEventParams`](crate::ui::PickerEventParams).
 pub const PICKER_EVENT: &str = "_makima/ui/picker/event";
@@ -281,8 +280,6 @@ pub const FILES_COMPLETE: &str = "_makima/files/complete";
 /// Client request, answered with a [`FilesExist`](crate::files::FilesExist):
 /// [`FilesExistParams`](crate::files::FilesExistParams).
 pub const FILES_EXIST: &str = "_makima/files/exist";
-/// Client request: [`AttachParams`](crate::files::AttachParams).
-pub const ATTACH: &str = "_makima/attach";
 
 /// Client request, answered with a [`StateValue`](crate::state::StateValue):
 /// [`StateGetParams`](crate::state::StateGetParams).

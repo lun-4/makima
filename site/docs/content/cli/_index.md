@@ -159,6 +159,7 @@ makima ukai project list
 makima ukai project relocate <ID> <PATH>
 makima ukai project remove <ID>
 makima ukai project copy <ID> --to <NODE> [--from <NODE>] [--yes]
+makima ukai project make-primary <ID> --on <NODE>
 makima ukai project remove-copy <ID> --on <NODE>
 makima ukai thread list
 makima ukai thread start <MESSAGE> [--project ID] [--on NODE] [--model PROVIDER/MODEL] [--from NODE] [--yes]
@@ -168,6 +169,7 @@ makima ukai thread stop <ID>
 makima ukai thread delete <ID>
 makima ukai models [--on NODE] [--refresh]
 makima ukai plugins
+makima ukai command [NAME] [ARGUMENTS]...
 makima ukai check
 makima ukai reload-plugins [--watch]
 makima ukai force-release <ENTRY>
@@ -205,11 +207,13 @@ Every enrolled machine is fully trusted. `revoke` shuts one out for good, for ex
 
 `ukai` talks to the daemon of this machine. A project is a folder your machines share: `add` records one (the current directory by default), `relocate` follows a folder you moved, and `remove` forgets the record and leaves every folder alone.
 
-`copy` brings a project to another machine, straight from its primary, the folder you added. It takes what git would keep: tracked files, plus untracked ones that no ignore rule matches, so a `.env` travels unless you ignore it. `.git/` and `.jj/` go along whole. You see the size first, and Makima asks before it sends more than 1 GiB; `--yes` skips the question, and the entry `transfer-policy` sets the limit. If you commit in the middle of a copy, it starts over, and after three restarts it gives up. The copy shows up in its place only once all of it has arrived.
+`copy` brings a project to another machine, straight from its primary, the folder you added. It takes what git would keep: tracked files, plus untracked ones that no ignore rule matches, so a `.env` travels unless you ignore it. `.git/` and `.jj/` go along whole, apart from their `*.lock` files, which belong to whatever runs on the machine that has them. You see the size first, and Makima asks before it sends more than 1 GiB; `--yes` skips the question, and the entry `transfer-policy` sets the limit. If you commit in the middle of a copy, it starts over, and after three restarts it gives up. The copy shows up in its place only once all of it has arrived.
 
 Copies land in `projects/` in the [data directory](/docs/configuration/#directory-layout) of the machine that gets them, or in the `--projects-dir` its daemon was started with. A copy is not kept in sync: run `git pull` in it. If the primary is offline, `copy` lists the other copies, and `--from` picks one of them. It may be older than the primary.
 
 Give `copy` the root of a repository. A folder inside one, a git worktree, or a second jj workspace has its history somewhere else, so it is refused.
+
+`make-primary` turns a copy into the primary, for example when you moved to another machine for good. The old primary becomes a copy, and both folders stay as they are: what differs between them is up to you.
 
 `remove-copy` shows the path and asks before it deletes the folder. Folders that ukai did not make itself, such as a former primary, only leave the list and stay on disk.
 
@@ -223,7 +227,7 @@ makima ukai thread start "@project:shop @node:desk run the tests and fix what fa
 
 `@project:` and `@node:` take a name or an ID, in quotes if the name has spaces, and the model never sees them. `--project` and `--on` do the same with IDs. A project's threads start where its primary is, unless you say otherwise; the entry `routing` decides that. Without a project, the thread gets an empty folder of its own under `scratch/`, next to the folder where copies land.
 
-If the machine has no copy of the project, the copy comes first, as with `project copy`: you are asked before a big one, and if the primary is offline you pick another copy with `--from`. You can send messages in the meantime, and they wait for the copy. If the copy fails, the next message tries again. If the daemon stops during the copy, the thread is gone with its messages, so start it again.
+If the machine has no copy of the project, the copy comes first, as with `project copy`: you are asked before a big one, and if the primary is offline you pick another copy with `--from`. You can send messages in the meantime, and they wait for the copy. If the copy fails, the next message tries again. If the daemon stops during the copy, the thread and its messages wait in its database, and the copy starts over once the daemon and the other machine are back.
 
 `list` shows the threads of all your machines and what they are doing. A machine that is away shows up as `offline`, with its threads as last heard; a lost connection takes about 20 seconds to notice. `stop` ends the process behind a thread, and the next message starts it again. `models` lists what the providers of a machine offer.
 
@@ -241,7 +245,7 @@ A thread that asks for approval waits, and `list` says `waits for you`. Run `mak
 
 #### Plugins of the daemon
 
-`plugins` lists the entries that the daemon runs, with their state and what is wrong with them. `check` looks at `ukai.luau` and your plugins without a daemon, and exits with 1 if it finds a problem. `reload-plugins` reads all of it again, and with `--watch` whenever a file changes. `force-release` lets go of an entry that could not clean up. See [ukai Plugins](/docs/ukai-plugins/).
+`plugins` lists the entries that the daemon runs, with their state and what is wrong with them. `check` looks at `ukai.luau` and your plugins without a daemon, and exits with 1 if it finds a problem. `reload-plugins` reads all of it again, and with `--watch` whenever a file changes. `command` lists the commands that plugins registered, and with a name it runs one. `force-release` lets go of an entry that could not clean up. See [ukai Plugins](/docs/ukai-plugins/).
 
 ### `makima mcp`
 

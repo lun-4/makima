@@ -22,9 +22,11 @@ test *ARGS:
 test-socket *ARGS:
     MAKIMA_TEST_WIRE_SOCKET=1 cargo nextest run --workspace -E 'test(/wire::/) | (package(makima-ui) & test(/event_loop::/))' {{ARGS}}
 
-# clippy, then Luau's type checker over ukai's bundled plugins and the drift check of their contracts.
-lint:
+clippy:
     cargo clippy --all --tests --benches -- -D warnings
+
+# clippy, then Luau's type checker over ukai's bundled plugins and the drift check of their contracts.
+lint: clippy
     cargo nextest run -p ukai-plugins -E 'test(bundled) | test(generated)'
 
 lint-fix:
@@ -72,6 +74,7 @@ machete:
 bench *ARGS:
     cargo bench -p makima-lua {{ARGS}}
 
-# Full CI check (`test` covers `gen-docs-check` through makima-docgen's `committed_docs_match_sources`)
+# Full CI check (`test` covers `gen-docs-check` through makima-docgen's `committed_docs_match_sources`,
+# and what `lint` does after clippy)
 # The tests of the web client need an installed Chromium or Chrome, and fail without one.
-ci: fmt-check lint pylint web-test test test-socket machete
+ci: fmt-check clippy pylint web-test test test-socket machete

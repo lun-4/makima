@@ -10,6 +10,11 @@ use crate::{
     revocation::{Revocations, revoked},
 };
 
+fn rank(entry: &Entry) -> (bool, Stamp, NodeId) {
+    let by_another = !matches!(entry.key, Key::Node { node } if node == entry.author);
+    (by_another, entry.stamp, entry.author)
+}
+
 /// The newest stamp of every author for every key.
 pub type Digest = Vec<(Key, NodeId, Stamp)>;
 
@@ -96,7 +101,9 @@ impl Directory {
         Ok(signed)
     }
 
-    /// The entries that count, one per key: the newest whose author is not in `revoked`.
+    /// The entries that count, one per key: the newest whose author is not in `revoked`. Every node
+    /// also writes about itself, which only counts while nobody else introduced it: by its own
+    /// word it would get away when its introducer is revoked.
     fn winners<'a>(
         &'a self,
         revoked: &'a BTreeSet<NodeId>,
@@ -107,7 +114,7 @@ impl Directory {
                 continue;
             }
             let winner = winners.entry(key).or_insert(&held.entry);
-            if (winner.stamp, winner.author) < (held.entry.stamp, *author) {
+            if rank(winner) < rank(&held.entry) {
                 *winner = &held.entry;
             }
         }

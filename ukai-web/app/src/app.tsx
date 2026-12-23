@@ -118,9 +118,9 @@ function Gate({ reason }: { reason: string }) {
   return (
     <main className="gate">
       <h1>ukai</h1>
-      <p role="alert">{reason ? "This browser is not logged in." : reason}</p>
+      {reason && <p role="alert">{reason}</p>}
       <p>
-        Run <code>makima ukai web</code> and open the address that it prints.
+        This browser is not logged in. Run <code>makima ukai web</code> and open the address that it prints.
       </p>
     </main>
   );
@@ -155,6 +155,25 @@ function useThread(id: string | undefined): Thread | undefined {
   return thread?.id === id ? thread : undefined;
 }
 
+/** What the open thread wants of the page around it. */
+function Following({ thread, go }: { thread: Thread; go: (view: View) => void }) {
+  const { wants, windowTitle, info } = useStore(thread);
+  useEffect(() => {
+    if (!wants) return;
+    thread.wants = undefined;
+    const project = thread.info?.project ?? null;
+    go({ tab: "threads", open: wants === "new" ? { new: project } : wants });
+  });
+  const title = windowTitle || info?.title;
+  useEffect(() => {
+    document.title = title ? `${title} · ukai` : "ukai";
+    return () => {
+      document.title = "ukai";
+    };
+  }, [title]);
+  return null;
+}
+
 function App() {
   useStore(daemon);
   const [view, go] = useView();
@@ -162,13 +181,6 @@ function App() {
   const [copying, setCopying] = useState<ProjectInfo>();
   const open = view.open;
   const thread = useThread(open && "thread" in open ? open.thread : undefined);
-  const wants = thread?.wants;
-  useEffect(() => {
-    if (!thread || !wants) return;
-    thread.wants = undefined;
-    const project = thread.info?.project ?? null;
-    go({ tab: "threads", open: wants === "new" ? { new: project } : wants });
-  });
   useEffect(() => {
     const wake = () => {
       if (document.visibilityState !== "visible") return;
@@ -188,10 +200,6 @@ function App() {
     const timer = setTimeout(() => daemon.hush(), said.bad ? 15_000 : 6000);
     return () => clearTimeout(timer);
   }, [said]);
-  const title = open && "thread" in open ? daemon.thread(open.thread)?.title : undefined;
-  useEffect(() => {
-    document.title = title ? `${title} · ukai` : "ukai";
-  }, [title]);
 
   if (daemon.contact.kind === "out") return <Gate reason={daemon.contact.reason} />;
   if (daemon.contact.kind === "looking") {
@@ -287,6 +295,7 @@ function App() {
           {!open && <p className="empty">Open a thread, or start a new one.</p>}
         </main>
       </div>
+      {thread && <Following key={thread.id} thread={thread} go={go} />}
       {said && (
         <div className={said.bad ? "said bad" : "said"} role={said.bad ? "alert" : "status"}>
           <span className="pre">{said.text}</span>

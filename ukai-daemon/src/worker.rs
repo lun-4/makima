@@ -28,18 +28,21 @@ use makima_domain::id::AgentId;
 use makima_protocol::{
     acp::{ContentBlock, PromptMeta, PromptParams, SESSION_PROMPT, SESSION_REQUEST_PERMISSION},
     config::{ConfigureChange, ConfigureParams, Configured},
+    frontend::ClientNotice,
     hello::{ClientId, ClientsParams, HelloParams, HelloResult, PROTOCOL_VERSION, WorkerToken},
-    input::{AdmissionOutcome, Admitted, InputState},
+    input::{AdmissionOutcome, Admitted, InputState, TitleParams},
     launch::{Launched, Listening},
     method::{
-        ANSWERED, ASK_WITHDRAWN, CLIENTS, HELLO, QUESTION, SESSION_ACTIVATE, SESSION_ADMITTED,
-        SESSION_CONFIGURE, SESSION_INPUT, SESSION_OPEN, SESSION_STATE, SESSION_SYNC, SHUTDOWN,
-        SUBSCRIBE,
+        ANSWERED, ASK_WITHDRAWN, CLIENTS, HELLO, NOTIFY, QUESTION, SESSION_ACTIVATE,
+        SESSION_ADMITTED, SESSION_CONFIGURE, SESSION_INPUT, SESSION_OPEN, SESSION_STATE,
+        SESSION_SYNC, SESSION_TITLE, SHUTDOWN, SUBSCRIBE,
     },
     rpc::{CodecError, Message, Notification, Request, RequestId, RpcError, encode_notification},
     session::{OpenParams, OpenedSession, SessionState, ShutdownResult},
     subscribe::{SessionParams, SubscribeParams, SubscribeResult},
+    ui::NoticeLevel,
 };
+use makima_store_remote::discovery::STORAGE_TOKEN_ENV;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use smol::{
@@ -56,8 +59,6 @@ use crate::{
     process::{Stranger, detach},
 };
 
-/// The variable that a worker reads the token of the store from.
-const STORE_TOKEN_ENV: &str = "MAKIMA_STORAGE_TOKEN";
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 /// Shorter than an adopted worker waits for the daemon's answer.
 const ADOPT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -281,6 +282,28 @@ impl Worker {
         self.control.request(method, params).await
     }
 
+    /// Clients of the worker show this until the user takes it away.
+    pub(crate) fn warn(&self, session_id: &str, text: &str) -> Result<(), WorkerError> {
+        let notice = ClientNotice {
+            session_id: session_id.to_owned(),
+            text: text.to_owned(),
+            level: NoticeLevel::Warn,
+            key: None,
+            agent_id: None,
+            timeout_ms: Some(0),
+        };
+        self.control.notify(NOTIFY, &notice)
+    }
+
+    pub(crate) async fn rename(&self, session_id: &str, title: String) -> Result<(), WorkerError> {
+        let renamed = TitleParams {
+            session_id: session_id.to_owned(),
+            title,
+        };
+        self.control.notify(SESSION_TITLE, &renamed)?;
+        self.settle(session_id).await
+    }
+
     /// Opens a connection of its own for a client.
     pub(crate) async fn connect(
         &self,
@@ -351,7 +374,7 @@ fn command(spec: &LaunchSpec, store_token: &str) -> Command {
     command
         .args(&spec.argv[1..])
         .envs(&spec.env)
-        .env(STORE_TOKEN_ENV, store_token)
+        .env(STORAGE_TOKEN_ENV, store_token)
         .current_dir(&spec.cwd);
     detach(&mut command);
     command.into()

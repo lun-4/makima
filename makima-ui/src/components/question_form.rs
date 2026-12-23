@@ -22,7 +22,7 @@ use crate::markdown::paint_semantic;
 use crate::text_buffer::{EditResult, TextBuffer, is_newline_key};
 use crate::theme::{self, Theme};
 
-const TITLE: &str = " Question ";
+const TITLE: &str = "Question";
 const CUSTOM_LABEL: &str = "Type your own answer";
 const SINGLE_HINT: &str = "  (single answer)";
 const MULTIPLE_HINT: &str = "  (multiple answers)";
@@ -321,6 +321,7 @@ impl Viewport {
 
 /// The form of the `question` tool.
 pub struct QuestionForm {
+    title: String,
     questions: Vec<Question>,
     /// One list per question, empty while it has no answer.
     answers: Vec<Vec<String>>,
@@ -336,7 +337,8 @@ pub struct QuestionForm {
 }
 
 impl QuestionForm {
-    pub fn new(questions: &Value) -> Result<Self, String> {
+    /// {asker} is the subagent that asks, `None` for the main agent.
+    pub fn new(questions: &Value, asker: Option<&str>) -> Result<Self, String> {
         let questions: Vec<Question> = questions
             .as_array()
             .ok_or(NOT_AN_ARRAY)?
@@ -347,6 +349,10 @@ impl QuestionForm {
             return Err(NO_QUESTIONS.to_owned());
         }
         Ok(Self {
+            title: match asker {
+                Some(asker) => format!(" {TITLE} from {asker} "),
+                None => format!(" {TITLE} "),
+            },
             answers: vec![Vec::new(); questions.len()],
             questions,
             mode: Mode::Selecting,
@@ -473,7 +479,7 @@ impl QuestionForm {
         let pairs: Vec<_> = hints.iter().map(|hint| (hint.label, hint.desc)).collect();
         let footer = hint_footer(&pairs);
         let footer_width = footer.width();
-        let block = panel_block(TITLE)
+        let block = panel_block(&self.title)
             .style(Style::new().bg(t.background))
             .title_bottom(footer.right_aligned());
         let inner = block.inner(area);

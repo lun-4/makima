@@ -1,6 +1,6 @@
 //! Contracts that Rust provides.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, convert::Infallible, future::pending, sync::Arc};
 
 use cordis_runtime::{ActivationId, ContractKey, Narrowing};
 use futures::future::BoxFuture;
@@ -9,9 +9,40 @@ use serde_json::Value as Json;
 /// The narrowing dimension that every contract has: the methods an entry may use.
 pub const METHODS: &str = "methods";
 
-/// Who calls a native method, and what the composition allows it right now.
+/// Tells the calls of a host apart, in both directions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TaskId(pub(crate) u64);
+
+/// Whether the plugin that called is stopped meanwhile.
+#[derive(Clone, Debug, Default)]
+pub struct Cancellation(pub(crate) Option<flume::Receiver<Infallible>>);
+
+impl Cancellation {
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(flume::Receiver::is_disconnected)
+    }
+
+    /// Never returns for the daemon itself.
+    pub async fn cancelled(&self) {
+        match &self.0 {
+            // Nothing is ever sent, so this ends with the plugin.
+            Some(ends) => {
+                let _ = ends.recv_async().await;
+            }
+            None => pending().await,
+        }
+    }
+}
+
+/// The call that a native method carries out: who it is for, and what the composition allows them
+/// right now. There is no other way to ask for it, so a method that waited cannot mix up two.
 #[derive(Clone, Debug)]
 pub struct Caller {
+    pub task: TaskId,
+    pub cancellation: Cancellation,
     /// `None` for the daemon itself.
     pub activation: Option<ActivationId>,
     pub entry: String,
@@ -19,8 +50,10 @@ pub struct Caller {
 }
 
 impl Caller {
-    pub(crate) fn host() -> Self {
+    pub(crate) fn host(task: TaskId) -> Self {
         Self {
+            task,
+            cancellation: Cancellation::default(),
             activation: None,
             entry: String::new(),
             narrowing: Narrowing::default(),

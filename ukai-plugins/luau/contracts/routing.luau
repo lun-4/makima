@@ -16,7 +16,7 @@ export type Defaults = {
 }
 
 export type Service = {
-  read defaults: (Service, place: Where) -> Defaults,
+  read defaults: (Service, place: Where, call: plugin.Call?) -> Defaults,
 }
 
 return plugin.contract<<Service>> { name = 'ukai/routing', version = 1 }

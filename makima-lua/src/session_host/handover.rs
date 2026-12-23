@@ -435,6 +435,7 @@ mod tests {
     use std::sync::Mutex;
 
     use makima_storage::StateDir;
+    use makima_storage::store::fault::FaultStore;
     use makima_storage::store::{SqliteStore, install};
     use tempfile::TempDir;
 
@@ -604,6 +605,26 @@ mod tests {
             assert!(!custody.owner_left());
         });
         assert!(matches!(switched, Switched::Lost(_)));
+    }
+
+    /// The worker did not notice yet that the owner's connection is gone. A tool that waits would
+    /// start the moment this says that all went well.
+    #[test]
+    fn a_daemon_that_died_after_it_said_yes_has_the_worker_leave() {
+        let fixture = Fixture::new();
+        let daemons = Arc::new(FaultStore::new(Arc::clone(&fixture.new)));
+        let fake = Fake {
+            store: Arc::clone(&daemons) as Arc<dyn Store>,
+            answer: Mutex::new(Some(Ok(()))),
+            meanwhile: Box::new(move || daemons.fail_reads(Some(StoreError::Disconnected))),
+        };
+        let adoption = Adoption {
+            lease: fixture.lease.clone(),
+            cwd: String::new(),
+        };
+        let store = fixture.state.swap_store().unwrap();
+        let switched = switch(&store, &fake, &adoption, &fixture.custody);
+        assert!(matches!(switched, Switched::Lost(reason) if reason == DAEMON_LEFT));
     }
 
     #[test]

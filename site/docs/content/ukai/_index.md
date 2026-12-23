@@ -18,23 +18,69 @@ You start a refactoring on your laptop, and it would run ten times faster on the
  └─────────────┘                 └─────────────────────┘
 ```
 
-## Set it up
+## From nothing to a thread on the desk
 
-Every machine runs a daemon. Keep it alive with your own supervisor, for example a systemd user unit:
+You need two machines, here a laptop and a desk, and about five minutes.
+
+**1. On both machines**, [install Makima](/docs/quick-start/) in the same version, and log in to a provider. API keys never travel: a thread uses those of the machine it runs on.
+
+```bash
+makima auth login
+```
+
+**2. On both machines**, start the daemon and leave it running:
 
 ```bash
 makima daemon
 ```
 
-Then open the TUI on one of them:
+It stays in the foreground. To have it always, give it to your own supervisor, for example as a systemd user unit in `~/.config/systemd/user/makima-daemon.service`:
 
-```bash
-makima ukai
+```ini
+[Service]
+ExecStart=%h/.local/bin/makima daemon
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
 ```
 
-To let another machine in, go to **Machines**, press `t`, and run the command it shows on the other machine. All your machines trust each other fully, so only let in what is yours.
+```bash
+systemctl --user enable --now makima-daemon
+loginctl enable-linger    # it goes on after you log out
+```
 
-To share a folder, start `makima ukai` in it and press `a`. It is a project now, and this folder is its primary: the one that counts, and that copies are made from.
+**3. On the laptop**, ask for a ticket. It works once and for 10 minutes:
+
+```bash
+makima daemon enroll --print-ticket
+```
+
+**4. On the desk**, use it:
+
+```bash
+makima daemon enroll <TICKET>
+```
+
+In the TUI, `t` under **Machines** makes the ticket and `e` takes it. The two know each other now, and find each other again after a restart and in another network. All your machines trust each other fully, so only let in what is yours.
+
+**5. On the laptop**, open the TUI in the folder you work on, and press `a`:
+
+```bash
+cd ~/code/shop && makima ukai
+```
+
+The folder is a project now, and it is the project's *primary*: the one that counts, and that copies are made from.
+
+**6.** Press `n`, and write:
+
+```
+@node:desk run the tests and fix what fails
+```
+
+`Enter` starts it. The project is copied to the desk, and the thread opens as soon as the copy is there. Close the laptop if you like.
+
+The work happens in the copy on the desk, and nothing comes back by itself. Let the thread push a branch, or fetch from the desk with git.
 
 ## Start a thread
 
@@ -46,7 +92,9 @@ Press `n` and write. Three fields above the message say where it goes:
 
 `Tab` goes to the fields, and `Enter` opens one. Or stay in the text: type `@`, and pick a project or a machine. The mention leaves the message, and the model never sees it.
 
-If the machine has no copy yet, the project is copied first, and the thread opens once it is there. You are asked before a big copy. If the primary is offline, you pick another copy to start from, which may be older.
+If the machine has no copy yet, the project is copied first, and the thread opens once it is there. You are asked before a big copy. If the primary is offline, you pick another copy to start from, which may be older. If a daemon stops during the copy, the thread waits with your messages, and goes on once both machines are back.
+
+`Ctrl+R` in the list of models asks the providers again. Otherwise the list may be an hour old.
 
 A thread stays on its machine and in its project for good. The row at the top says which.
 
@@ -57,6 +105,7 @@ A thread looks and works like a session of `makima`: the same input, commands, p
 | Key | |
 |---|---|
 | `Alt+Q` | Back to the threads. Whatever the thread does goes on |
+| `Shift` + mouse wheel | Moves a plugin window sideways that is wider than your terminal |
 | `Ctrl+C` | As always: clears the input, cancels the turn, and with nothing left to do goes back to the threads |
 
 Several of your machines can look at one thread. A permission or a question shows up on all of them, and the first answer counts. The others see who gave it, as in `answered on laptop`.
@@ -68,8 +117,8 @@ When the connection breaks, the row at the top says so, and for how long. What y
 Hints at the bottom show the keys of each list. `1` to `4` or `Tab` switch between them, and `q` quits.
 
 - **Threads**, newest first. `!` marks one that waits for you. Threads on a machine that is offline are grey, and open once it is back.
-- **Projects**, with their folders on each machine. If you moved the primary, press `l` and say where it is now. If the folder of a copy is gone, press `c` on it to copy it again. `x` on a copy shows the folder and asks before it deletes it. `x` on a project only forgets it.
-- **Machines**. `r` revokes one for good, for example a stolen laptop or a lost phone. It tells you first which others go with it.
+- **Projects**, with their folders on each machine. If you moved the primary, press `l` and say where it is now. If the folder of a copy is gone, press `c` on it to copy it again. `x` on a copy shows the folder and asks before it deletes it. `p` on a copy makes it the primary, and the old primary becomes a copy. `x` on a project only forgets it.
+- **Machines**. `r` revokes one for good, for example a stolen laptop or a lost phone. It tells you first which others go with it: every machine that it had let in. `Space` keeps one of them.
 - **Plugins** of this machine's daemon, with what is wrong with them. See [ukai Plugins](/docs/ukai-plugins/).
 
 If the folder of a thread is gone, you can still open the thread and read it, but nothing can run there. The thread says what helps: `l` if you moved the project, `c` to copy it again. After that it goes on where it stopped.
@@ -82,7 +131,7 @@ On the machine itself, no setup is needed. Run this and open the address it prin
 makima ukai web
 ```
 
-The address works once and for two minutes. After that this browser stays logged in, and `http://127.0.0.1:7745` is enough. You get the same threads, permissions, commands and plugin windows as in the TUI. `makima ukai web --log-out` ends all browser sessions of this machine at once.
+The address works once and for two minutes. After that this browser stays logged in, and `http://127.0.0.1:7745` is enough. You get the same threads, permissions, commands and plugin windows as in the TUI. Keys that plugins bind work too, apart from those the browser keeps for itself, such as `Ctrl+T`. **Keys** at the top of a thread lists them, so a phone can use them as well. `makima ukai web --log-out` ends all browser sessions of this machine at once.
 
 Only this machine can open the page. There is no way to serve it to your network: for that, make your phone one of your devices.
 
@@ -119,9 +168,19 @@ A few things to know about it:
 - The phone needs a relay, so it does not work with `--relay off`. The relay sees who talks to whom and how much, but not what.
 - If the browser's data is deleted, the key is gone too. Revoke the old entry and scan a new code.
 
+## What it does not do
+
+- **Copies are not kept in sync.** A copy is made once. After that it is a folder of its own, so use git between them.
+- **A thread never moves.** To go on elsewhere, start another one there.
+- **A machine that is off is off.** You see its threads in the list as they were, but you cannot read them until it is back.
+- **Nobody shares.** There are no accounts and no read-only access: whoever is in, is you.
+- **Versions should match.** Machines with very different versions of makima refuse to talk, and say so.
+- **A killed thread may leave something running.** If the system kills the process of a thread, for example because memory ran out, on Linux the command of a running tool ends with it. What that command had started may go on, and on macOS so does the command. In every other case all of it ends.
+- **A sleeping phone hears nothing.** The page shows what waits for you once you open it. It sends no push notifications.
+
 ## Good to know
 
 - `ui` settings in `init.lua` do not count here, because this TUI runs no plugins of its own. The theme is the one you picked last with `/theme` in `makima`.
-- API keys stay on each machine. A thread uses those of the machine it runs on, so run `makima auth login` there once.
+- "no provider configured on desk" means that nobody logged in there yet: run `makima auth login` on that machine.
 - Hand a running `makima` session to the daemon with [`/rc`](/docs/cli/#hand-a-session-to-the-daemon-with-rc), and it shows up as a thread.
 - Everything here also works from [scripts](/docs/cli/#threads-on-any-machine).

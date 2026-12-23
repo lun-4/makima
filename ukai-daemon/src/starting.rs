@@ -1,15 +1,19 @@
 //! Starting threads on this machine: where they work, and the copy that has to be there first.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     fs, io,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use event_listener::Event;
 use makima_domain::{ModelId, id::MakimaId};
 use makima_protocol::rpc::RpcError;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
 use ukai_protocol::{CONFIRM_CODE, CopyInfo, CopyPlan, NewThread, ThreadState, TransferState};
@@ -17,7 +21,7 @@ use ukai_protocol::{CONFIRM_CODE, CopyInfo, CopyPlan, NewThread, ThreadState, Tr
 use crate::{
     copies::{Copies, CopyError},
     projects,
-    state::State,
+    state::{State, StateError},
     threads::{self, ThreadError, Threads},
 };
 
@@ -25,6 +29,8 @@ use crate::{
 const MAX_PROMPTS: usize = 64;
 pub const TOO_MANY_PROMPTS: &str = "too many messages wait for the copy of the project already";
 pub const STILL_COPYING: &str = "the project of this thread is still being copied";
+pub const INTERRUPTED: &str =
+    "the daemon stopped before the copy was done; it goes on once the other machine is there";
 
 #[derive(Debug, Error)]
 pub(crate) enum StartError {
@@ -50,6 +56,8 @@ pub(crate) enum StartError {
     Copy(#[from] CopyError),
     #[error(transparent)]
     Thread(#[from] ThreadError),
+    #[error(transparent)]
+    State(#[from] StateError),
 }
 
 impl From<StartError> for RpcError {
@@ -81,8 +89,20 @@ struct Pending {
     /// In seconds since 1970.
     since: u64,
     state: Mutex<ThreadState>,
-    /// The messages so far. `None` once the thread itself takes them.
-    prompts: Mutex<Option<Vec<String>>>,
+    /// The messages so far. `None` once the thread itself takes them, or is deleted.
+    prompts: Mutex<Option<VecDeque<String>>>,
+    /// An earlier daemon stopped during the copy, so it is tried again without a message.
+    resumes: AtomicBool,
+}
+
+/// A [`Pending`] as `ukai.db` has it.
+#[derive(Deserialize, Serialize)]
+struct Stored {
+    project: String,
+    model: Option<ModelId>,
+    from: Option<String>,
+    since: u64,
+    prompts: VecDeque<String>,
 }
 
 impl Pending {
@@ -95,13 +115,55 @@ impl Pending {
         if prompts.len() >= MAX_PROMPTS {
             return Err(StartError::TooManyPrompts);
         }
-        prompts.push(text.to_owned());
+        prompts.push_back(text.to_owned());
         Ok(true)
+    }
+
+    /// Whether the last copy failed. Another one is on its way after this.
+    fn tries_again(&self) -> bool {
+        let mut state = lock(&self.state);
+        let failed = matches!(*state, ThreadState::Failed { .. });
+        if failed {
+            *state = ThreadState::Copying { bytes: 0, total: 0 };
+        }
+        failed
     }
 }
 
-/// Kept in memory only: a daemon that stops in the middle of a copy forgets the thread, which has
-/// said nothing yet.
+fn restored(state: &State) -> Result<BTreeMap<String, Arc<Pending>>, StateError> {
+    let mut all = BTreeMap::new();
+    for (id, stored) in state.waiting_threads()? {
+        let Stored {
+            project,
+            model,
+            from,
+            since,
+            prompts,
+        } = match serde_json::from_str(&stored) {
+            Ok(stored) => stored,
+            Err(error) => {
+                tracing::error!(%error, thread = id, "a thread that waited for its copy is lost");
+                continue;
+            }
+        };
+        let pending = Pending {
+            project,
+            model,
+            from,
+            since,
+            state: Mutex::new(ThreadState::Failed {
+                reason: INTERRUPTED.to_owned(),
+            }),
+            prompts: Mutex::new(Some(prompts)),
+            resumes: AtomicBool::new(true),
+        };
+        all.insert(id, Arc::new(pending));
+    }
+    Ok(all)
+}
+
+/// Whoever hears that a thread waits, or that it has a message, finds it again after the daemon
+/// stopped, since both are in `ukai.db` before that is said.
 pub(crate) struct Starter {
     state: Arc<State>,
     copies: Arc<Copies>,
@@ -117,20 +179,60 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Starter {
+    /// Blocks on the disk.
     pub(crate) fn new(
         state: Arc<State>,
         copies: Arc<Copies>,
         threads: Threads,
         scratch: PathBuf,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, StateError> {
+        Ok(Self {
             changed: threads.changes(),
+            pending: Mutex::new(restored(&state)?),
             state,
             copies,
             threads,
             scratch,
-            pending: Mutex::default(),
+        })
+    }
+
+    /// Goes on with what an earlier daemon left, as far as the other machines are there.
+    pub(crate) async fn resume(self: &Arc<Self>) {
+        let all = lock(&self.pending).clone();
+        for (id, pending) in all {
+            if pending.resumes.load(Ordering::Acquire) && pending.tries_again() {
+                let copied = self.copy_again(&id, &pending).await;
+                let waits = matches!(copied, Err(StartError::Offline { .. }));
+                pending.resumes.store(waits, Ordering::Release);
+                if waits {
+                    *lock(&pending.state) = ThreadState::Failed {
+                        reason: INTERRUPTED.to_owned(),
+                    };
+                    self.changed.notify(usize::MAX);
+                }
+            }
         }
+    }
+
+    /// Writes down what a thread waits with, or that it waits no more.
+    async fn keep(&self, id: &str, pending: &Arc<Pending>) -> Result<(), StateError> {
+        let (state, id) = (Arc::clone(&self.state), id.to_owned());
+        let pending = Arc::clone(pending);
+        smol::unblock(move || {
+            // Held until it is written, so that the last one to write has the last word.
+            let prompts = lock(&pending.prompts);
+            let stored = prompts.as_ref().map(|prompts| {
+                serde_json::to_string(&Stored {
+                    project: pending.project.clone(),
+                    model: pending.model.clone(),
+                    from: pending.from.clone(),
+                    since: pending.since,
+                    prompts: prompts.clone(),
+                })
+            });
+            state.set_waiting_thread(&id, stored.transpose()?.as_deref())
+        })
+        .await
     }
 
     /// Threads that wait for their copy, as id, project, since when, and state.
@@ -232,7 +334,9 @@ impl Starter {
             since: (self.state.now)() / 1000,
             state: Mutex::new(ThreadState::Copying { bytes: 0, total: 0 }),
             prompts: Mutex::new(Some(prompt.into_iter().collect())),
+            resumes: AtomicBool::new(false),
         });
+        self.keep(&id, &pending).await?;
         lock(&self.pending).insert(id.clone(), Arc::clone(&pending));
         self.changed.notify(usize::MAX);
         self.wait_for_copy(id.clone(), pending, news);
@@ -317,7 +421,12 @@ impl Starter {
     }
 
     /// Starts the thread in its copy, and gives it the messages that came meanwhile.
-    async fn begin(&self, id: &str, pending: &Pending, cwd: PathBuf) -> Result<(), ThreadError> {
+    async fn begin(
+        &self,
+        id: &str,
+        pending: &Arc<Pending>,
+        cwd: PathBuf,
+    ) -> Result<(), ThreadError> {
         {
             let all = lock(&self.pending);
             if !all.contains_key(id) {
@@ -325,32 +434,43 @@ impl Starter {
             }
             *lock(&pending.state) = ThreadState::Working;
         }
-        let known = id.parse();
-        let id = known.map_err(|_| ThreadError::Unknown(id.to_owned()))?;
-        let new = threads::NewThread {
-            project: Some(pending.project.clone()),
-            cwd,
-            model: pending.model.clone(),
-        };
-        let id = self.threads.start_as(id, new).await?;
+        // An earlier daemon may have come this far and stopped before every message was out.
+        if self.threads.check_known(id).is_err() {
+            let known = id.parse();
+            let new = threads::NewThread {
+                project: Some(pending.project.clone()),
+                cwd,
+                model: pending.model.clone(),
+            };
+            let id = known.map_err(|_| ThreadError::Unknown(id.to_owned()))?;
+            self.threads.start_as(id, new).await?;
+        }
         loop {
-            let prompts = {
+            let prompt = {
                 let mut waiting = lock(&pending.prompts);
-                let prompts = waiting.as_mut().map(std::mem::take).unwrap_or_default();
-                if prompts.is_empty() {
+                let prompt = waiting.as_ref().and_then(VecDeque::front).cloned();
+                if prompt.is_none() {
                     // From here on they go to the thread itself.
                     *waiting = None;
-                    break;
                 }
-                prompts
+                prompt
             };
-            for prompt in prompts {
-                if let Err(error) = self.threads.prompt(&id, prompt).await {
+            let is_last = prompt.is_none();
+            if let Some(prompt) = prompt {
+                if let Err(error) = self.threads.prompt(id, prompt).await {
                     tracing::error!(%error, thread = id, "a message that waited is lost");
                 }
+                lock(&pending.prompts).as_mut().map(VecDeque::pop_front);
+            }
+            // A daemon that dies right before this sends the message twice, and never not at all.
+            if let Err(error) = self.keep(id, pending).await {
+                tracing::error!(%error, thread = id, "a thread that waited is still on record");
+            }
+            if is_last {
+                break;
             }
         }
-        lock(&self.pending).remove(&id);
+        lock(&self.pending).remove(id);
         self.changed.notify(usize::MAX);
         Ok(())
     }
@@ -364,32 +484,36 @@ impl Starter {
         if !pending.queue(&text)? {
             return Ok(self.threads.prompt(id, text).await?);
         }
-        let again = {
-            let mut state = lock(&pending.state);
-            let failed = matches!(*state, ThreadState::Failed { .. });
-            if failed {
-                *state = ThreadState::Copying { bytes: 0, total: 0 };
-            }
-            failed
-        };
-        if !again {
-            return Ok(());
+        let mut taken = self.keep(id, &pending).await.map_err(StartError::from);
+        if taken.is_ok() && pending.tries_again() {
+            taken = self.copy_again(id, &pending).await;
         }
+        if taken.is_err() {
+            lock(&pending.prompts).as_mut().map(VecDeque::pop_back);
+            self.keep(id, &pending).await?;
+        }
+        taken
+    }
+
+    /// The user agreed to the copy the first time.
+    async fn copy_again(
+        self: &Arc<Self>,
+        id: &str,
+        pending: &Arc<Pending>,
+    ) -> Result<(), StartError> {
         self.changed.notify(usize::MAX);
         let starter = Arc::clone(self);
         let (project, from) = (pending.project.clone(), pending.from.clone());
-        // The user agreed the first time.
         let started = smol::unblock(move || starter.copy(&project, from, true)).await;
         match started {
             Ok(news) => {
-                self.wait_for_copy(id.to_owned(), pending, news);
+                self.wait_for_copy(id.to_owned(), Arc::clone(pending), news);
                 Ok(())
             }
             Err(error) => {
                 *lock(&pending.state) = ThreadState::Failed {
                     reason: error.to_string(),
                 };
-                lock(&pending.prompts).as_mut().map(Vec::pop);
                 self.changed.notify(usize::MAX);
                 Err(error)
             }
@@ -413,15 +537,22 @@ impl Starter {
     }
 
     /// Forgets a thread that never started. Its copy goes on, for the project's sake.
-    pub(crate) fn forget(&self, id: &str) -> bool {
-        let known = {
+    pub(crate) async fn forget(&self, id: &str) -> Result<bool, StateError> {
+        let forgotten = {
             let mut all = lock(&self.pending);
             let starts = |pending: &Arc<Pending>| *lock(&pending.state) == ThreadState::Working;
-            !all.get(id).is_some_and(starts) && all.remove(id).is_some()
+            if all.get(id).is_some_and(starts) {
+                None
+            } else {
+                all.remove(id)
+            }
         };
-        if known {
-            self.changed.notify(usize::MAX);
-        }
-        known
+        let Some(pending) = forgotten else {
+            return Ok(false);
+        };
+        lock(&pending.prompts).take();
+        self.changed.notify(usize::MAX);
+        self.keep(id, &pending).await?;
+        Ok(true)
     }
 }

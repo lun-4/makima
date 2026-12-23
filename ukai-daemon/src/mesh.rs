@@ -217,6 +217,7 @@ impl Mesh {
     }
 
     /// Behaves as if the network was gone, until it is back.
+    #[cfg(debug_assertions)]
     pub(crate) fn set_reachable(&self, reachable: bool) {
         let mut connected = lock(&self.connected);
         self.unreachable.store(!reachable, Ordering::Release);
@@ -231,6 +232,7 @@ impl Mesh {
         self.net.address()
     }
 
+    #[cfg(debug_assertions)]
     pub(crate) fn learn(&self, address: Address) {
         self.net.learn(address);
     }

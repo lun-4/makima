@@ -41,6 +41,7 @@ export type Requests = {
   "_ukai/threads/prompt": { machine: string; thread: string; text: string };
   "_ukai/threads/stop": { machine: string; thread: string };
   "_ukai/threads/delete": { machine: string; thread: string };
+  "_ukai/threads/rename": { machine: string; thread: string; title: string };
   "_ukai/threads/read": { machine: string; thread: string; after_ord: number | null };
   "_ukai/threads/route": { message: Message };
   "_ukai/thread/open": { machine: string; thread: string };

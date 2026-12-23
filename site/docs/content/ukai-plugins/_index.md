@@ -136,11 +136,35 @@ A module returns `plugin.provider`, which serves a contract, or `plugin.consumer
 Every side effect goes through the context, so that ukai can undo it when the plugin is replaced, disabled or reloaded:
 
 - `context:effect(acquire)` runs `acquire` and keeps the function it returns. That one runs at the end, newest first.
+- `context:resource(owner, acquire)` does the same for something you use meanwhile: `acquire` returns it together with its inverse. With the `context.owner` of another plugin, it ends when that one does.
 - `context:drain(finish)` waits for `finish` before anything is undone.
 - `context:spawn(task)` runs something beside the rest. It may wait, and it is cancelled at the end.
 - Methods that register a handler take `context.owner`, and forget the handler with it.
 
 `init` and `build` cannot wait. Methods that ask the machine for something, such as `threads:start`, do wait: call them from a handler or a task. Lists answer at once.
+
+Handlers and tasks get a `call` as their last argument, which you may leave out. `call.task` tells runs apart in a log. `call:cancelled()` says whether your plugin was stopped while the handler waited. `call:permits(contract, dimension, value)` says what `narrow` left you, for example before you offer something that would be refused:
+
+```luau
+run = function(_self: commands.Command, arguments: string, call: plugin.Call): string?
+  if not call:permits(threads, 'projects', arguments) then
+    return 'not for this project'
+  end
+  return known:start { project = arguments }
+end
+```
+
+To remember something over a restart of the daemon, use `ukai/state`. Every entry has its own keys, on this machine only, and a value is plain data:
+
+```luau
+local kept = context:require(state)
+context:spawn(function()
+  local before = kept:get 'runs' :: number?
+  kept:set('runs', (before or 0) + 1)
+end)
+```
+
+Both wait for the disk, so call them from a handler or a task.
 
 Describe settings with `@ukai-schema`. It fills in defaults, refuses a misspelled setting, and tells the type checker what you get:
 
@@ -178,6 +202,20 @@ return plugin.consumer<<schema.Output<typeof(settings)>>> {
 }
 ```
 
+`ukai.luau` can have the same check. `plugin.configure` takes the plugin and then its settings, and `makima ukai check` reports a wrong name or type where you wrote it:
+
+```luau
+--!strict
+local plugin = require '@ukai-plugin'
+
+return plugin.compose {
+  add = { { id = 'busy', package = 'busy', config = plugin.configure(require '@user/busy') { name = 'load' } } },
+  grants = { busy = { 'ukai/commands', 'ukai/threads' } },
+}
+```
+
+`schema.Input<typeof(settings)>` is the type of what may be written there, and `schema.Output<typeof(settings)>` of what the plugin gets, with the defaults filled in.
+
 ### While you work on it
 
 ```bash
@@ -207,7 +245,7 @@ Two things to know about replacing `spawner` and `transfer-policy`:
 
 `threads` and `models` reach every machine you enrolled. Three things to plan for:
 
-- `threads:list` answers with what this daemon last heard. A machine it has not heard from since it started is under `missing`.
+- `threads:list` answers with what this daemon last heard. It leaves out the threads of machines that are offline, and names those machines under `missing`.
 - Starting a thread on a machine that is offline, or listing its models, raises an error.
 - When a link comes back, you hear of the questions and approvals that came up in between, and of the threads that finished. You hear only of where a thread stands now: if it went from one approval to another during the outage, you do not hear of the second.
 

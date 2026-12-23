@@ -22,6 +22,18 @@ export type Owner = {
   read active: (Owner) -> boolean,
 }
 
+-- What a handler, a task and a method that ukai calls get last: the run that they are in. Nothing outside of it says
+-- so, because several runs of one plugin may wait at the same time.
+export type Call = {
+  -- Tells runs apart, for example in a log.
+  read task: number,
+  -- Whether the plugin was stopped or replaced while this waited, so that nobody needs the rest.
+  read cancelled: (Call) -> boolean,
+  -- Whether the composition lets the plugin use `value` with a contract that it requires, as in
+  -- `call:permits(threads, 'projects', id)`.
+  read permits: <T>(Call, contract: Contract<T>, dimension: string, value: string) -> boolean,
+}
+
 export type Context = {
   read owner: Owner,
   read require: <T>(Context, Contract<T>) -> T,
@@ -29,11 +41,13 @@ export type Context = {
   read effect: (Context, acquire: () -> () -> ()) -> Effect,
   -- As `effect`, on behalf of `owner`: the inverse runs when that activation ends.
   read acquire: (Context, owner: Owner, acquire: () -> () -> ()) -> Effect,
+  -- As `acquire`, for something that is used meanwhile: `acquire` returns it and its inverse.
+  read resource: <T>(Context, owner: Owner, acquire: () -> (T, () -> ())) -> (T, Effect),
   -- Awaited before any inverse runs, within a deadline.
   read drain: (Context, finish: () -> ()) -> Effect,
   -- Starts a task that may yield. It is cancelled at unload, and an error while loading fails the activation.
-  read spawn: (Context, task: () -> ()) -> Effect,
-  read child: (Context, Definition) -> (),
+  read spawn: (Context, task: (call: Call) -> ()) -> Effect,
+  read child: <C>(Context, Definition<C>) -> (),
   read active: (Context) -> boolean,
 }
 
@@ -43,11 +57,15 @@ export type Publish = <T>(Contract<T>, T) -> ()
 type AnyContract = { read name: string, read version: number, read witness: (never) -> unknown }
 
 -- As in `@ukai-schema`. `parse` checks settings, and says with its second argument where a problem is.
-export type Schema<S> = {
+export type Schema<S, I = unknown> = {
   read parse: (value: unknown, at: string?) -> S,
+  -- Only carries the type of what `ukai.luau` may say.
+  read accepts: ((given: I) -> ())?,
 }
 
-export type Definition = {
+-- `C` is what `plugin.configure` takes for it.
+export type Definition<C = unknown> = {
+  read accepts: ((given: C) -> ())?,
   read name: string,
   read requires: { AnyContract },
   read provides: { AnyContract },
@@ -56,29 +74,29 @@ export type Definition = {
   read start: (activation: number, settings: unknown) -> (),
 }
 
-export type Spec<S> = {
+export type Spec<S, C = unknown> = {
   read name: string,
   read requires: { AnyContract }?,
   read provides: { AnyContract }?,
   -- Two activations cannot run at once, so a replacement stops this one first.
   read exclusive: boolean?,
-  read schema: Schema<S>?,
+  read schema: Schema<S, C>?,
   read init: (Context, S, Publish) -> (),
 }
 
-export type ProviderSpec<S, T> = {
+export type ProviderSpec<S, T, C = unknown> = {
   read name: string,
   read contract: Contract<T>,
   read requires: { AnyContract }?,
   read exclusive: boolean?,
-  read schema: Schema<S>?,
+  read schema: Schema<S, C>?,
   read build: (Context, S) -> T,
 }
 
-export type ConsumerSpec<S> = {
+export type ConsumerSpec<S, C = unknown> = {
   read name: string,
   read requires: { AnyContract }?,
-  read schema: Schema<S>?,
+  read schema: Schema<S, C>?,
   read init: (Context, S) -> (),
 }
 
@@ -151,6 +169,13 @@ local function contextFor(activation: number, requires: { AnyContract }): Contex
   }
   activations[owner] = activation
   native.own(activation, owner)
+  local function ownedBy(target: Owner): number
+    local owning = activations[target]
+    if owning == nil then
+      error('acquire: the owner is not a context owner', 3)
+    end
+    return owning
+  end
   local services: { [string]: unknown } = {}
   for _, contract in requires do
     services[keyOf(contract)] = serviceProxy(activation, keyOf(contract))
@@ -168,19 +193,24 @@ local function contextFor(activation: number, requires: { AnyContract }): Contex
       return acquireOn(activation, acquire)
     end,
     acquire = function(_self: Context, target: Owner, acquire: () -> () -> ()): Effect
-      local owning = activations[target]
-      if owning == nil then
-        error('acquire: the owner is not a context owner', 2)
-      end
-      return acquireOn(owning, acquire)
+      return acquireOn(ownedBy(target), acquire)
+    end,
+    resource = function<T>(_self: Context, target: Owner, acquire: () -> (T, () -> ())): (T, Effect)
+      local value: T
+      local effect = acquireOn(ownedBy(target), function()
+        local acquired, inverse = acquire()
+        value = acquired
+        return inverse
+      end)
+      return value, effect
     end,
     drain = function(_self: Context, finish: () -> ()): Effect
       return effectHandle(activation, native.effect(activation, 'drain', finish))
     end,
-    spawn = function(_self: Context, task: () -> ()): Effect
+    spawn = function(_self: Context, task: (call: Call) -> ()): Effect
       return effectHandle(activation, native.spawn(activation, task))
     end,
-    child = function(_self: Context, definition: Definition): ()
+    child = function<C>(_self: Context, definition: Definition<C>): ()
       if not definitions[definition] then
         error('child: not a plugin definition', 2)
       end
@@ -196,7 +226,7 @@ local function identity(value: unknown): unknown
   return value
 end
 
-function plugin.define<S>(spec: Spec<S>): Definition
+function plugin.define<S, C>(spec: Spec<S, C>): Definition<C>
   if type(spec.name) ~= 'string' or spec.name == '' then
     error('define: name is a non-empty string', 2)
   end
@@ -206,7 +236,8 @@ function plugin.define<S>(spec: Spec<S>): Definition
   local requires = table.freeze(table.clone(spec.requires or {}))
   local provides = table.freeze(table.clone(spec.provides or {}))
   local schema = spec.schema
-  local definition: Definition = table.freeze {
+  local definition: Definition<C> = table.freeze {
+    accepts = if schema then schema.accepts else nil,
     name = spec.name,
     requires = requires,
     provides = provides,
@@ -223,7 +254,7 @@ function plugin.define<S>(spec: Spec<S>): Definition
   return definition
 end
 
-function plugin.provider<S, T>(spec: ProviderSpec<S, T>): Definition
+function plugin.provider<S, T, C>(spec: ProviderSpec<S, T, C>): Definition<C>
   return plugin.define {
     name = spec.name,
     requires = spec.requires,
@@ -236,7 +267,7 @@ function plugin.provider<S, T>(spec: ProviderSpec<S, T>): Definition
   }
 end
 
-function plugin.consumer<S>(spec: ConsumerSpec<S>): Definition
+function plugin.consumer<S, C>(spec: ConsumerSpec<S, C>): Definition<C>
   return plugin.define {
     name = spec.name,
     requires = spec.requires,
@@ -283,6 +314,15 @@ export type Composition = {
 -- Returns its argument, so that the type checker knows what it is.
 function plugin.compose(composition: Composition): Composition
   return composition
+end
+
+-- Settings for an entry that runs `target`, as in `plugin.configure(require '@user/busy') { name = 'x' }`. The type
+-- checker compares them with the schema there, and a wrong one raises here.
+function plugin.configure<C>(target: Definition<C>): (config: C) -> C
+  return function(config: C): C
+    target.parse(config)
+    return config
+  end
 end
 
 -- As `compose`, for a file that is included.
