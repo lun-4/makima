@@ -11,7 +11,7 @@ use std::ops::Range;
 
 use makima_highlight::{CodeHighlighter, StyledSegment, TAB_SPACES};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 use crate::{
     Block, Cell, Emphasis, InlineLine, InlineSpan, Marker, Row, SpanKind, code_lines, parse,
@@ -740,16 +740,18 @@ fn clusters(text: &str) -> impl Iterator<Item = (&str, usize)> {
     })
 }
 
-fn fit_width(text: &str, max_width: usize) -> usize {
+/// The bytes of `text` that fit in `max_width` columns, and the columns they take up.
+fn fit_width(text: &str, max_width: usize) -> (usize, usize) {
+    let mut len = 0;
     let mut width = 0;
-    for (i, ch) in text.char_indices() {
-        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if width + cw > max_width {
-            return i;
+    for (cluster, columns) in clusters(text) {
+        if width + columns > max_width {
+            break;
         }
-        width += cw;
+        len += cluster.len();
+        width += columns;
     }
-    text.len()
+    (len, width)
 }
 
 fn wrap_code_lines(lines: &mut Vec<Line>, start: usize, width: u16) {
@@ -785,7 +787,7 @@ fn split_line_with_bar(line: Line, width: usize) -> Vec<Line> {
         let mut text = span.text.as_str();
 
         while !text.is_empty() {
-            let fits = fit_width(text, remaining);
+            let (fits, columns) = fit_width(text, remaining);
             if fits == 0 {
                 if current_spans.len() > 1 {
                     result.push(Line {
@@ -796,9 +798,11 @@ fn split_line_with_bar(line: Line, width: usize) -> Vec<Line> {
                     remaining = cont_avail;
                     continue;
                 }
-                let ch_len = text.chars().next().map_or(1, char::len_utf8);
-                current_spans.push(span.take_front(text, ch_len));
-                text = &text[ch_len..];
+                let cluster_len = clusters(text)
+                    .next()
+                    .map_or(1, |(cluster, _)| cluster.len());
+                current_spans.push(span.take_front(text, cluster_len));
+                text = &text[cluster_len..];
                 result.push(Line {
                     kind: LineKind::Code,
                     spans: mem::take(&mut current_spans),
@@ -808,7 +812,7 @@ fn split_line_with_bar(line: Line, width: usize) -> Vec<Line> {
                 continue;
             }
             current_spans.push(span.take_front(text, fits));
-            remaining -= text[..fits].width();
+            remaining -= columns;
             text = &text[fits..];
             if !text.is_empty() {
                 result.push(Line {
@@ -1547,7 +1551,12 @@ mod tests {
     fn rows_end_between_grapheme_clusters(cluster: &str) {
         const CLUSTERS: usize = 30;
         let run = cluster.repeat(CLUSTERS);
-        for markdown in [run.clone(), format!("> {run}"), format!("|{run}|\n|-|")] {
+        for markdown in [
+            run.clone(),
+            format!("> {run}"),
+            format!("|{run}|\n|-|"),
+            format!("```\n{run}\n```"),
+        ] {
             for width in 9..20 {
                 let lines = render(&markdown, width);
                 let rows = lines_text(&lines);
