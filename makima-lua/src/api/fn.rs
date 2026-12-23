@@ -482,11 +482,22 @@ impl JobStore {
     }
 
     pub fn drain_events(&self, owner: &JobOwner, buf: &mut Vec<(u32, JobEvent)>) {
-        self.drain_matching(buf, |job| job.owner == *owner);
+        self.drain_batch(owner, usize::MAX, buf);
+    }
+
+    /// Takes up to {max_per_job} events of each job and leaves the rest
+    /// queued in order.
+    pub fn drain_batch(
+        &self,
+        owner: &JobOwner,
+        max_per_job: usize,
+        buf: &mut Vec<(u32, JobEvent)>,
+    ) {
+        self.drain_matching(max_per_job, buf, |job| job.owner == *owner);
     }
 
     pub fn drain_plugin_events(&self, buf: &mut Vec<(u32, JobEvent)>) {
-        self.drain_matching(buf, |job| {
+        self.drain_matching(usize::MAX, buf, |job| {
             matches!(
                 job.owner,
                 JobOwner::Plugin(_) | JobOwner::PluginCandidate { .. }
@@ -497,11 +508,17 @@ impl JobStore {
     /// Takes only the events queued when the drain starts: a reader the
     /// drain wakes refills the queue, and taking those too would grow {buf}
     /// past the queue's bound.
-    fn drain_matching(&self, buf: &mut Vec<(u32, JobEvent)>, wanted: impl Fn(&JobMeta) -> bool) {
+    fn drain_matching(
+        &self,
+        max_per_job: usize,
+        buf: &mut Vec<(u32, JobEvent)>,
+        wanted: impl Fn(&JobMeta) -> bool,
+    ) {
         buf.clear();
         for (&id, job) in self.jobs.iter().filter(|(_, job)| wanted(job)) {
             if let Some(ref events) = job.event_rx {
-                buf.extend((0..events.len()).map_while(|_| events.try_recv().map(|e| (id, e))));
+                let take = events.len().min(max_per_job);
+                buf.extend((0..take).map_while(|_| events.try_recv().map(|e| (id, e))));
             }
         }
     }
@@ -1404,6 +1421,32 @@ mod tests {
                 .then_some(())
         });
         assert!(buf.iter().all(|(job_id, _)| *job_id != id));
+    }
+
+    #[test]
+    fn drain_batch_leaves_the_rest_queued_in_order() {
+        const BATCH: usize = 2;
+        let mut store = make_store();
+        let id = start_echo(&mut store);
+        let (sender, events, queue) = job_queue();
+        for line in ["1", "2", "3"] {
+            assert!(sender.send(JobEvent::Stdout(line.into())));
+        }
+        let job = store.jobs.get_mut(&id).unwrap();
+        (job.event_rx, job._queue) = (Some(events), queue);
+
+        let mut buf = Vec::new();
+        let mut batch = || {
+            store.drain_batch(&task_owner(1), BATCH, &mut buf);
+            buf.iter()
+                .map(|(_, event)| match event {
+                    JobEvent::Stdout(line) => line.text.clone(),
+                    _ => panic!("expected a line"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(batch(), ["1", "2"]);
+        assert_eq!(batch(), ["3"]);
     }
 
     #[test]

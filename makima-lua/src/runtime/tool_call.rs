@@ -25,12 +25,21 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const MUTABLE_PATH_UNAVAILABLE: &str = "mutable_path callback is unavailable";
 const MUTABLE_PATH_INVALID_RESULT: &str = "mutable_path callback must return a string or nil";
 const NIL_WITHOUT_FINISH_MSG: &str =
     "handler returned nil without calling ctx:finish() or starting jobs";
+/// Events of one job delivered between two looks at the clock and the kill
+/// flag. The rest stay queued, so no event is held across a pause, where
+/// another waiter on the job could overtake it.
+const DELIVERY_BATCH: usize = 64;
+/// How long a job that never runs dry may keep the Lua thread.
+const DELIVERY_SLICE: Duration = Duration::from_millis(10);
+/// The pause after it. The executor polls the loop that takes new requests
+/// only when it runs out of ready tasks, so a bare yield would not do.
+const DELIVERY_PAUSE: Duration = Duration::from_millis(1);
 
 /// The context a mutable_path callback receives.
 #[derive(Serialize)]
@@ -220,6 +229,7 @@ pub(super) async fn dispatch_async(
     }
 
     let mut event_buf = Vec::new();
+    let mut slice_start = Instant::now();
 
     loop {
         // No grace here: the handler already returned, so there is no Lua
@@ -244,7 +254,9 @@ pub(super) async fn dispatch_async(
             Err(flume::TryRecvError::Empty) => {}
         }
 
-        with_jobs(lua, |store| store.drain_events(&owner, &mut event_buf));
+        with_jobs(lua, |store| {
+            store.drain_batch(&owner, DELIVERY_BATCH, &mut event_buf);
+        });
 
         if event_buf.is_empty() {
             if with_jobs(lua, |store| store.is_empty(&owner)) {
@@ -255,6 +267,7 @@ pub(super) async fn dispatch_async(
                 };
             }
             smol::Timer::after(DISPATCH_POLL_INTERVAL).await;
+            slice_start = Instant::now();
             continue;
         }
 
@@ -262,6 +275,10 @@ pub(super) async fn dispatch_async(
             if let Err(e) = deliver_job_event(lua, job_id, &event) {
                 return ToolCallReply::err(format!("job callback error: {}", strip_traceback(&e)));
             }
+        }
+        if slice_start.elapsed() >= DELIVERY_SLICE {
+            smol::Timer::after(DELIVERY_PAUSE).await;
+            slice_start = Instant::now();
         }
     }
 }

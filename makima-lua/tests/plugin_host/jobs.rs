@@ -563,3 +563,65 @@ fn jobwait_drains_a_job_past_its_queue_bound() {
     let expected = PAST_BOUND_LINES * (PADDED_LINE_BYTES + 1) - 1;
     assert_eq!(out, expected.to_string());
 }
+
+#[cfg(unix)]
+const FLOOD_STARTED: &str = "flooding";
+#[cfg(unix)]
+const PONG: &str = "pong";
+#[cfg(unix)]
+const CANCELLED: &str = "cancelled";
+
+/// The flood ends only once the other tool has answered, so a delivery loop
+/// that never pauses hangs here, for nextest's slow-timeout to report. The
+/// callback is slow on purpose: lines are always waiting for it.
+#[cfg(unix)]
+#[test]
+fn a_flooding_job_lets_other_tools_run_and_can_be_cancelled() {
+    let reg = fresh_registry();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"
+        makima.api.register_tool({{
+            name = "flood",
+            description = "prints forever",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function(_, ctx)
+                local started = false
+                makima.fn.jobstart("yes", {{
+                    on_exit = function() ctx:finish("the flood ended") end,
+                    on_stdout = function()
+                        if not started then
+                            started = true
+                            makima.notify("{FLOOD_STARTED}")
+                        end
+                        for _ = 1, 1000 do end
+                    end,
+                }})
+            end,
+        }})
+        makima.api.register_tool({{
+            name = "ping",
+            description = "answers at once",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function() return "{PONG}" end,
+        }})"#
+    );
+    host.load_source("flood_plugin", &src).unwrap();
+    let rx = host.ui_action_rx();
+    let (trigger, cancel) = CancelToken::new();
+    let flood = std::thread::spawn({
+        let reg = Arc::clone(&reg);
+        let mut ctx = makima_agent::tools::test_support::stub_ctx(&AgentMode::Build);
+        ctx.cancel = cancel;
+        move || exec_with_ctx(&reg, "flood", json!({}), &ctx)
+    });
+    let started = rx.recv().unwrap();
+    assert!(matches!(started, makima_lua::UiAction::Notice { text, .. } if text == FLOOD_STARTED));
+
+    assert_eq!(exec_tool(&reg, "ping", json!({})).as_deref(), Ok(PONG));
+
+    trigger.cancel();
+    assert_eq!(flood.join().unwrap(), Err(CANCELLED.to_owned()));
+}
