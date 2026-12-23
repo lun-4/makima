@@ -1166,8 +1166,13 @@ impl CommandPalette {
             .argument_command(&input)
             .is_some_and(|(command, _)| command.spec().name.as_ref() == "/model")
         {
-            self.cancel_arguments();
+            // The rows stay up until the new ones come, and a row the user moved
+            // to stays highlighted.
+            let moved = self.argument_selection() != 0;
             self.sync_arguments(&input, cursor, &mode);
+            if let Some(pending) = &mut self.pending_arguments {
+                pending.snapshot_applied = moved;
+            }
         }
     }
 

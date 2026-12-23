@@ -588,15 +588,16 @@ fn model_popup_ends_with_the_last_used_model() {
 
 #[test_case(|event_loop, _| event_loop.sync_model_discovery() ; "model_discovery")]
 #[test_case(|event_loop, model| event_loop.sessions[0].app.record_recent_model(model) ; "recent_models")]
-fn accepted_model_runs_after_a_refresh(refresh: fn(&mut EventLoop<'_>, &ModelId)) {
+fn refresh_between_keys_keeps_the_chosen_model(refresh: fn(&mut EventLoop<'_>, &ModelId)) {
     with_model_popup(|event_loop, last_run, switched| {
-        event_loop.handle_input(Event::Key(key(KeyCode::Up)));
-        event_loop.handle_input(Event::Key(key(KeyCode::Enter)));
-        refresh(event_loop, switched);
-        pump_until(event_loop, |event_loop| {
-            let palette = &event_loop.sessions[0].app.command_palette;
-            !palette.is_active() || palette.has_argument_selectable()
-        });
+        for code in [KeyCode::Up, KeyCode::Enter] {
+            event_loop.handle_input(Event::Key(key(code)));
+            refresh(event_loop, switched);
+            pump_until(event_loop, |event_loop| {
+                let palette = &event_loop.sessions[0].app.command_palette;
+                !palette.is_active() || palette.has_argument_selectable()
+            });
+        }
         event_loop.handle_input(Event::Key(key(KeyCode::Enter)));
 
         assert_eq!(event_loop.sessions[0].app.input_box.buffer.value(), "");
