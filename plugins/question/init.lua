@@ -109,7 +109,7 @@ makima.api.register_tool({
           body = QuestionHelpers.render_card(questions, nil, opts),
         }
       end
-      return answered(questions, payload.answers or {}, nil, opts)
+      return answered(questions, payload.answers or {}, payload.feedback, opts)
     end
     if mode == "headless" then
       return {

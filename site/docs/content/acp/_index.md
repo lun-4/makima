@@ -41,7 +41,7 @@ The `model` value is a `provider/model-id` spec, same format as `makima --model`
 - Model switching uses the editor's model selector. All configured providers appear. Providers such as OpenRouter add discovered models in the background. A model change and any required Fast disablement appear as one update.
 - Modes switch between build mode and plan mode. Build mode has full tool access. Plan mode limits writes to the plan file.
 - Tool permission prompts appear in the editor. The user can allow or reject the operation once or always.
-- The `question` tool becomes an ACP elicitation form. If the client does not support elicitation, Makima removes the tool and the model asks in plain text.
+- The `question` tool becomes an ACP elicitation form. Its last field is optional and takes feedback on the form as a whole. If the client does not support elicitation, Makima removes the tool and the model asks in plain text.
 - Tool progress streams during execution, including sub-agents and batched calls.
 - Prompts can include images and editor-attached files.
 - The editor receives the target-scoped command list. The list updates when plugin or MCP registrations change. An available leading slash command runs before model input. Unknown and unavailable slash-prefixed text is rejected with an error. Prefix a literal message that starts with `/` with another slash to send it as text: `//lmao` sends `/lmao`. Agent-turn commands preserve images and text resources. Local commands reject non-text content.

@@ -5,6 +5,12 @@ const QUESTION_ANSWERS: &str = r#"{"answers":[["a"],["x","y"]]}"#;
 
 const QUESTION_ANSWER_TEXT: &str = "Q1: a\nQ2: x, y";
 
+const QUESTION_ANSWERS_WITH_FEEDBACK: &str =
+    r#"{"answers":[["a"],["x","y"]],"feedback":"Do not start yet"}"#;
+
+const QUESTION_FEEDBACK_TEXT: &str =
+    "Q1: a\nQ2: x, y\n\nThe user sent this message along with the answers:\nDo not start yet";
+
 const QUESTION_DISMISSAL: &str = r#"{"dismissed":true}"#;
 
 const QUESTION_DISMISSED_TEXT: &str = "(question dismissed by user)";
@@ -202,6 +208,7 @@ fn call_tool_resolves_lua_tool_and_reports_unknown() {
 }
 
 #[test_case::test_case(QUESTION_ANSWERS, QUESTION_ANSWER_TEXT; "answered")]
+#[test_case::test_case(QUESTION_ANSWERS_WITH_FEEDBACK, QUESTION_FEEDBACK_TEXT; "answered_with_feedback")]
 #[test_case::test_case(QUESTION_DISMISSAL, QUESTION_DISMISSED_TEXT; "dismissed")]
 fn question_tool_uses_the_host_reply(payload: &str, expected: &str) {
     let (reg, _host) = builtins_host();
