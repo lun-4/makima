@@ -14,6 +14,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use makima_commands::{SlashClass, classify_input};
 use makima_storage::input_history::InputHistory;
 use makima_storage::ordered_saves::OrderedSaves;
+use makima_storage::store::HistoryEntry;
 use std::cell::{RefCell, RefMut};
 use std::collections::HashSet;
 use std::mem;
@@ -36,7 +37,7 @@ use crate::selection::LineBreaks;
 const CHEVRON: &str = super::CHEVRON;
 const NEWLINE_PAD: &str = "  ";
 /// Input history saves of every tab, in submission order.
-static HISTORY_SAVES: LazyLock<OrderedSaves> = LazyLock::new(OrderedSaves::default);
+pub(crate) static HISTORY_SAVES: LazyLock<OrderedSaves> = LazyLock::new(OrderedSaves::default);
 const PREFIX_WIDTH: u16 = 2;
 const PLACEHOLDER_SUGGESTIONS: &[&str] = &[
     "research how something works",
@@ -404,6 +405,7 @@ impl InputBox {
 
     /// Starts over with `s`, so undo cannot reach the text it replaces.
     pub fn set_input(&mut self, s: String) {
+        self.follow_cursor = true;
         self.preferred_column = None;
         self.buffer = TextBuffer::new(s);
     }
@@ -416,22 +418,15 @@ impl InputBox {
             .edit(EditKind::Single, |buf| buf.replace_text(text, cursor));
     }
 
+    /// The index can lie past the end: undo brings back one from before an
+    /// entry was deleted.
     pub fn history_up(&mut self) {
-        if self.history.is_empty() {
-            return;
+        let len = self.history.len();
+        let newer = self.history_index.map_or(len, |index| index.min(len));
+        if let Some(older) = newer.checked_sub(1) {
+            self.show_entry(older);
+            self.buffer.move_to_end();
         }
-        let new_index = match self.history_index {
-            None => {
-                self.draft = self.buffer.value();
-                self.history.len() - 1
-            }
-            Some(0) => return,
-            Some(i) => i - 1,
-        };
-        self.history_index = Some(new_index);
-        let entry = self.history.get(new_index).unwrap().to_string();
-        self.set_input(entry);
-        self.buffer.move_to_end();
     }
 
     pub fn history_down(&mut self) {
@@ -439,13 +434,52 @@ impl InputBox {
             return;
         };
         if i + 1 < self.history.len() {
-            self.history_index = Some(i + 1);
-            let entry = self.history.get(i + 1).unwrap().to_string();
-            self.set_input(entry);
+            self.show_entry(i + 1);
         } else {
             self.history_index = None;
             let draft = mem::take(&mut self.draft);
             self.set_input(draft);
+        }
+    }
+
+    fn show_entry(&mut self, index: usize) {
+        let Some(entry) = self.history.get(index).map(str::to_owned) else {
+            return;
+        };
+        if self.history_index.replace(index).is_none() {
+            self.draft = self.buffer.value();
+        }
+        self.set_input(entry);
+    }
+
+    /// Whether the stored history has yet to load. Replacing entries before
+    /// then would store them again, as if just submitted.
+    pub(crate) fn history_loading(&self) -> bool {
+        self.stored_history.is_some()
+    }
+
+    /// Goes to the entry with `id` as the up arrow would. `stored` is a reading
+    /// of the store, so the entry and its neighbours can be from another tab.
+    pub(crate) fn recall(&mut self, id: u64, stored: &[HistoryEntry]) -> bool {
+        let Some(index) = stored.iter().position(|entry| entry.id == id) else {
+            return false;
+        };
+        self.history.refresh(stored);
+        self.show_entry(index);
+        self.buffer.move_to_end();
+        true
+    }
+
+    /// Drops a deleted entry, but leaves its text in the input. A tab can have
+    /// it twice: the store keeps one of two equal prompts when the one sent
+    /// between them was not saved.
+    pub(crate) fn forget(&mut self, id: u64) {
+        while let Some(removed) = self.history.remove(id) {
+            if let Some(index) = &mut self.history_index
+                && removed < *index
+            {
+                *index -= 1;
+            }
         }
     }
 
@@ -1682,6 +1716,75 @@ abcdef"
         assert_eq!(input.buffer.value(), "");
     }
 
+    /// Entries with the ids 1, 2 and so on.
+    fn stored(texts: &[&str]) -> Vec<HistoryEntry> {
+        (1..)
+            .zip(texts)
+            .map(|(id, text)| HistoryEntry {
+                id,
+                text: (*text).into(),
+                sent_at_ms: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn recall_goes_to_an_entry_as_the_up_arrow_would() {
+        const DRAFT: &str = "draft";
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        type_text(&mut input, DRAFT);
+        input.attach_image(test_image());
+        let stored = stored(&["a", "b", "c\nc"]);
+
+        assert!(input.recall(2, &stored));
+        assert_eq!(input.buffer.value(), "b");
+        assert!(input.recall(3, &stored), "also from one entry to another");
+        assert_eq!(input.buffer.value(), "c\nc");
+        assert!(input.is_at_last_line());
+        assert!(!input.recall(4, &stored));
+        assert_eq!(input.buffer.value(), "c\nc");
+
+        input.history_up();
+        assert_eq!(input.buffer.value(), "b");
+        input.history_down();
+        input.history_down();
+        assert_eq!(input.buffer.value(), DRAFT);
+        assert_eq!(input.take_pending_images().len(), 1);
+    }
+
+    #[test_case(1, "b", "c" ; "older")]
+    #[test_case(3, "b", "d" ; "shown")]
+    #[test_case(4, "b", "c" ; "newer")]
+    fn forget_keeps_the_place_in_the_history(id: u64, older: &str, newer: &str) {
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        assert!(input.recall(3, &stored(&["a", "b", "c", "d"])));
+
+        input.forget(id);
+
+        assert_eq!(input.buffer.value(), "c");
+        input.history_up();
+        assert_eq!(input.buffer.value(), older);
+        input.history_down();
+        assert_eq!(input.buffer.value(), newer);
+    }
+
+    #[test_case(&[3], "b" ; "newest_entry")]
+    #[test_case(&[1, 2, 3], "c" ; "every_entry")]
+    fn undo_can_return_to_a_deleted_entry(deleted: &[u64], older: &str) {
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        assert!(input.recall(3, &stored(&["a", "b", "c"])));
+        input.clear();
+        for id in deleted {
+            input.forget(*id);
+        }
+
+        input.handle_key(key::UNDO.to_key_event());
+
+        assert_eq!(input.buffer.value(), "c");
+        input.history_up();
+        assert_eq!(input.buffer.value(), older);
+    }
+
     #[test]
     fn cursor_adds_extra_wrap_row_at_boundary() {
         let width: u16 = 12;
@@ -1792,6 +1895,21 @@ abcdef"
         input.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
         let _ = render_input(&mut input, 40, 6);
         assert!(input.scroll_y() > 0);
+    }
+
+    #[test]
+    fn recall_shows_the_cursor_in_a_scrolled_input() {
+        let text = "line\n".repeat(30);
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        input.set_input(text.clone());
+        let _ = render_input(&mut input, 40, 6);
+        input.scroll_to_line(0);
+
+        assert!(input.recall(1, &stored(&[&text])));
+
+        let _ = render_input(&mut input, 40, 6);
+        assert!(input.scroll_y() > 0);
+        assert_eq!(input.scroll_y(), input.max_scroll());
     }
 
     #[test_case(false; "text")]

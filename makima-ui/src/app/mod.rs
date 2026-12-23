@@ -114,7 +114,7 @@ use makima_storage::StateDir;
 use makima_storage::input_history::InputHistory;
 use makima_storage::ordered_saves::OrderedSaves;
 use makima_storage::session_state::StoredAgentLifecycle;
-use makima_storage::store::StoreStatus;
+use makima_storage::store::{HistoryEntry, StoreStatus};
 
 use crate::theme::ThemesProvider;
 #[cfg(test)]
@@ -191,6 +191,9 @@ impl makima_providers::provider::Provider for DetachedProvider {
         Box::pin(async { std::future::pending().await })
     }
 }
+pub(crate) const INPUT_WAITING_ERR: &str = "the prompt in the input waits for its agent to wake";
+pub(crate) const HISTORY_LOADING_ERR: &str = "the input history is still loading";
+pub(crate) const UNKNOWN_PROMPT_ERR: &str = "no such prompt in the latest list";
 pub(crate) const NOTHING_TO_TRUST_MSG: &str = "nothing to trust in this folder";
 const TRUSTED_PREFIX: &str = "Trusted this folder: ";
 
@@ -2533,8 +2536,43 @@ impl App {
             BuiltinAction::ThinkingMenu => self.toggle_thinking_menu(anchor),
             BuiltinAction::PermissionMenu => self.toggle_permission_menu(anchor),
             BuiltinAction::ResumeAutoScroll => self.active_chat().enable_auto_scroll(),
+            BuiltinAction::HistoryPrev => return self.browse_history(InputBox::history_up),
+            BuiltinAction::HistoryNext => return self.browse_history(InputBox::history_down),
         }
         vec![]
+    }
+
+    fn browse_history(&mut self, step: fn(&mut InputBox)) -> Vec<Action> {
+        if self.input_wake_pending {
+            return vec![];
+        }
+        step(&mut self.input_box);
+        self.sync_recalled_input()
+    }
+
+    /// Puts the prompt with `id` in `listed` in the input, as the up arrow
+    /// would.
+    pub(crate) fn recall_prompt(
+        &mut self,
+        id: u64,
+        listed: &[HistoryEntry],
+    ) -> Result<Vec<Action>, &'static str> {
+        if self.input_wake_pending {
+            return Err(INPUT_WAITING_ERR);
+        }
+        self.input_box.poll_history();
+        if self.input_box.history_loading() {
+            return Err(HISTORY_LOADING_ERR);
+        }
+        if !self.input_box.recall(id, listed) {
+            return Err(UNKNOWN_PROMPT_ERR);
+        }
+        Ok(self.sync_recalled_input())
+    }
+
+    fn sync_recalled_input(&mut self) -> Vec<Action> {
+        let text = self.input_box.buffer.value();
+        self.handle_input_action(InputAction::PaletteSync(text))
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Vec<Action> {

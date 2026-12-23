@@ -1,0 +1,88 @@
+use makima_storage::store::HistoryEntry;
+use test_case::test_case;
+
+use super::*;
+
+const OLDER: &str = "older\nprompt";
+const NEWER: &str = "newer\nprompt";
+const DRAFT: &str = "a draft\nof two lines";
+const COMMAND: &str = "/help";
+const ID: u64 = 1;
+
+fn listed(text: &str) -> [HistoryEntry; 1] {
+    [HistoryEntry {
+        id: ID,
+        text: text.into(),
+        sent_at_ms: None,
+    }]
+}
+
+fn step(app: &mut App, action: BuiltinAction) -> String {
+    assert!(app.run_anchored_builtin(action, None).is_empty());
+    app.input_box.buffer.value()
+}
+
+#[test]
+fn history_actions_move_by_whole_prompts() {
+    let mut app = test_app();
+    for entry in [OLDER, NEWER] {
+        app.input_box.record_and_discard(entry.into());
+    }
+    app.update(Msg::Paste(DRAFT.into()));
+
+    for (action, expected) in [
+        (BuiltinAction::HistoryNext, DRAFT),
+        (BuiltinAction::HistoryPrev, NEWER),
+        (BuiltinAction::HistoryPrev, OLDER),
+        (BuiltinAction::HistoryNext, NEWER),
+        (BuiltinAction::HistoryNext, DRAFT),
+    ] {
+        assert_eq!(step(&mut app, action), expected);
+    }
+}
+
+#[test_case(|app| { step(app, BuiltinAction::HistoryPrev); } ; "history_prev")]
+#[test_case(|app| { app.recall_prompt(ID, &listed(COMMAND)).unwrap(); } ; "recall")]
+fn a_command_put_in_the_input_closes_the_palette(put: fn(&mut App)) {
+    let mut app = test_app();
+    app.wait_for_stored_state();
+    app.input_box.record_and_discard(COMMAND.into());
+    for c in "/he".chars() {
+        app.update(Msg::Key(key(KeyCode::Char(c))));
+    }
+    settle_command_palette(&mut app);
+    assert!(app.command_palette.is_active());
+
+    put(&mut app);
+
+    assert_eq!(app.input_box.buffer.value(), COMMAND);
+    assert!(!app.command_palette.is_active());
+}
+
+#[test]
+fn a_prompt_waiting_for_its_agent_stays_in_the_input() {
+    let mut app = test_app();
+    app.input_box.record_and_discard(OLDER.into());
+    app.update(Msg::Paste(DRAFT.into()));
+    app.input_wake_pending = true;
+
+    assert_eq!(step(&mut app, BuiltinAction::HistoryPrev), DRAFT);
+    let refused = app.recall_prompt(ID, &listed(OLDER)).err();
+
+    assert_eq!(refused, Some(INPUT_WAITING_ERR));
+    assert_eq!(app.input_box.buffer.value(), DRAFT);
+}
+
+#[test]
+fn recall_needs_the_stored_history_to_have_loaded() {
+    let mut app = test_app();
+    let (loaded, stored) = flume::bounded(1);
+    app.input_box.load_history(stored);
+    let refused = app.recall_prompt(ID, &listed(OLDER)).err();
+    assert_eq!(refused, Some(HISTORY_LOADING_ERR));
+
+    loaded.send(InputHistory::default()).unwrap();
+    app.recall_prompt(ID, &listed(OLDER)).unwrap();
+
+    assert_eq!(app.input_box.buffer.value(), OLDER);
+}

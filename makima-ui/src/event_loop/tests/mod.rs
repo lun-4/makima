@@ -59,6 +59,7 @@ mod config;
 mod discovery;
 mod focus;
 mod input;
+mod input_history;
 mod lock;
 mod models;
 mod notify;
@@ -545,6 +546,7 @@ fn event_loop_on<'t>(
         openings: Vec::new(),
         storage: (StoreStatus::Connected, None),
         opening_sessions: HashMap::new(),
+        listed_prompts: Arc::default(),
         toast_timers: ToastTimers::default(),
         views: PublishedViews::default(),
     }

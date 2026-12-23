@@ -1650,6 +1650,54 @@ fn tool_handlers_cannot_reach_other_sessions_or_focus(call: &str, expected: &str
     assert_eq!(out, expected);
 }
 
+const INPUT_HISTORY_PLUGIN: &str = r#"
+makima.api.register_tool({
+    name = "use_input_history",
+    description = "calls one makima.input_history function",
+    schema = {
+        type = "object",
+        properties = { call = { type = "string" } },
+        required = { "call" },
+    },
+    handler = function(input, ctx)
+        local calls = {
+            list = function() return makima.input_history.list() end,
+            recall = function() return makima.input_history.recall(ctx, 1) end,
+            recall_in_front = function() return makima.input_history.recall(nil, 1) end,
+            remove = function() return makima.input_history.remove(1) end,
+        }
+        local _, err = calls[input.call]()
+        return tostring(err)
+    end,
+})
+"#;
+
+#[test_case::test_case("list" ; "list")]
+#[test_case::test_case("recall" ; "recall")]
+#[test_case::test_case("recall_in_front" ; "recall_in_front")]
+#[test_case::test_case("remove" ; "remove")]
+fn tool_handlers_cannot_use_the_input_history(call: &str) {
+    let (reg, host) = builtins_host();
+    host.load_source("input_history_tool", INPUT_HISTORY_PLUGIN)
+        .unwrap();
+    let out = exec_tool_in_session(
+        &reg,
+        "use_input_history",
+        json!({ "call": call }),
+        MakimaId::generate(),
+    );
+    assert_eq!(out, AgentApiError::DelegatedInputHistory.message());
+    let asked_the_ui = host.ui_action_rx().try_iter().any(|action| {
+        matches!(
+            action,
+            UiAction::ListInputHistory { .. }
+                | UiAction::RecallInputHistory { .. }
+                | UiAction::RemoveInputHistory { .. }
+        )
+    });
+    assert!(!asked_the_ui, "a refused call reached the UI");
+}
+
 /// Installs an idle root as {host}'s orchestration root whose plugin-requested
 /// commands go to {runner}, and returns its manager.
 fn install_command_root(host: &PluginHost, runner: CommandRunner) -> AgentManagerHandle {

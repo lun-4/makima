@@ -1,0 +1,227 @@
+use std::cell::Cell;
+
+use crossterm::event::KeyCode;
+use makima_agent::AgentRef;
+use makima_storage::store::fault::FaultStore;
+use makima_storage::store::{HistoryEntry, install};
+use test_case::test_case;
+
+use super::views::spawn_child_chat;
+use super::*;
+use crate::app::UNKNOWN_PROMPT_ERR;
+use crate::components::key;
+
+const CAP: usize = 100;
+const DRAFT: &str = "draft";
+
+/// Two tabs that opened on a store holding {prompts}.
+fn with_tabs(prompts: &[&str], test: impl FnOnce(&mut EventLoop<'_>)) {
+    let second = Cell::new(None);
+    with_event_loop_runtime(
+        |harness| {
+            for prompt in prompts {
+                send_elsewhere(&harness.ctx().storage, prompt);
+            }
+            second.set(Some(harness.runtime(harness.session())));
+            harness.runtime(harness.session())
+        },
+        |event_loop| {
+            event_loop.sessions.extend(second.take());
+            for runtime in &mut event_loop.sessions {
+                runtime.app.wait_for_stored_state();
+            }
+            test(event_loop);
+        },
+    );
+}
+
+/// What another makima on the same store leaves there.
+fn send_elsewhere(storage: &StateDir, prompt: &str) {
+    let store = storage.store().unwrap();
+    store.push_input_history(prompt, CAP).unwrap();
+}
+
+fn call<T>(
+    event_loop: &mut EventLoop<'_>,
+    action: impl FnOnce(flume::Sender<Result<T, String>>) -> UiAction,
+) -> Result<T, String> {
+    let (reply_tx, reply) = flume::bounded(1);
+    let ui = ForbidStoreCalls::on_this_thread();
+    event_loop.render(action(reply_tx));
+    drop(ui);
+    pump_until(event_loop, |_| !reply.is_empty());
+    reply.recv().unwrap()
+}
+
+fn list(event_loop: &mut EventLoop<'_>) -> Result<Arc<Vec<HistoryEntry>>, String> {
+    call(event_loop, |reply_tx| UiAction::ListInputHistory {
+        reply_tx,
+    })
+}
+
+fn listed_id(event_loop: &mut EventLoop<'_>, prompt: &str) -> u64 {
+    let listed = list(event_loop).unwrap();
+    listed
+        .iter()
+        .find(|entry| entry.text == prompt)
+        .expect("a listed prompt")
+        .id
+}
+
+fn recall(event_loop: &mut EventLoop<'_>, target: Option<AgentRef>, id: u64) -> Result<(), String> {
+    call(event_loop, |reply_tx| UiAction::RecallInputHistory {
+        target,
+        id,
+        reply_tx,
+    })
+}
+
+fn remove(event_loop: &mut EventLoop<'_>, id: u64) -> Result<bool, String> {
+    call(event_loop, |reply_tx| UiAction::RemoveInputHistory {
+        id,
+        reply_tx,
+    })
+}
+
+fn input(event_loop: &EventLoop<'_>, tab: usize) -> String {
+    event_loop.sessions[tab].app.input_box.buffer.value()
+}
+
+fn press(event_loop: &mut EventLoop<'_>, tab: usize, code: KeyCode) -> String {
+    event_loop.sessions[tab].app.update(Msg::Key(key(code)));
+    input(event_loop, tab)
+}
+
+/// The list also has what was sent in this tab a moment ago, and in another
+/// makima since this one started.
+#[test]
+fn arrows_go_on_from_a_prompt_recalled_from_the_shared_list() {
+    const HERE: &str = "sent here";
+    const ELSEWHERE: &str = "sent elsewhere";
+    const EARLIER: &str = "sent before the start";
+    with_tabs(&[EARLIER], |event_loop| {
+        send_elsewhere(&event_loop.ctx.storage, ELSEWHERE);
+        let input_box = &mut event_loop.sessions[0].app.input_box;
+        input_box.record_and_discard(HERE.into());
+        input_box.set_input(DRAFT.into());
+
+        let id = listed_id(event_loop, ELSEWHERE);
+        assert_eq!(input(event_loop, 0), DRAFT);
+        recall(event_loop, None, id).unwrap();
+
+        assert_eq!(input(event_loop, 0), ELSEWHERE);
+        assert_eq!(input(event_loop, 1), "");
+        for (code, expected) in [
+            (KeyCode::Up, EARLIER),
+            (KeyCode::Down, ELSEWHERE),
+            (KeyCode::Down, HERE),
+            (KeyCode::Down, DRAFT),
+        ] {
+            assert_eq!(press(event_loop, 0, code), expected);
+        }
+    });
+}
+
+#[test_case(|event_loop| event_loop.sessions[0].handles.manager_and_root().1 ; "main_chat")]
+#[test_case(spawn_child_chat ; "subagent_chat")]
+fn recall_fills_the_input_of_the_tab_that_asked(agent: fn(&mut EventLoop<'_>) -> AgentId) {
+    const PROMPT: &str = "stored";
+    with_tabs(&[PROMPT], |event_loop| {
+        let id = listed_id(event_loop, PROMPT);
+        let agent = agent(event_loop);
+        let (manager, _) = event_loop.sessions[0].handles.manager_and_root();
+        let target = manager.lookup(agent).unwrap();
+        event_loop.focused = 1;
+
+        recall(event_loop, Some(target), id).unwrap();
+
+        assert_eq!(input(event_loop, 0), PROMPT);
+        assert_eq!(input(event_loop, 1), "");
+    });
+}
+
+#[test]
+fn a_deleted_prompt_is_gone_from_every_tab_and_the_store() {
+    const DELETED: &str = "deleted";
+    with_tabs(&["a", DELETED, "b"], |event_loop| {
+        let id = listed_id(event_loop, DELETED);
+        assert_eq!(press(event_loop, 0, KeyCode::Up), "b");
+
+        assert_eq!(remove(event_loop, id), Ok(true));
+
+        assert_eq!(press(event_loop, 0, KeyCode::Up), "a");
+        assert_eq!(press(event_loop, 1, KeyCode::Up), "b");
+        assert_eq!(press(event_loop, 1, KeyCode::Up), "a");
+        assert_eq!(
+            recall(event_loop, None, id),
+            Err(UNKNOWN_PROMPT_ERR.to_owned())
+        );
+        assert_eq!(remove(event_loop, id), Ok(false));
+        let left: Vec<_> = list(event_loop)
+            .unwrap()
+            .iter()
+            .map(|entry| entry.text.clone())
+            .collect();
+        assert_eq!(left, ["a", "b"]);
+    });
+}
+
+/// Runs {test} with a store that fails when told to.
+fn with_fault_store(
+    event_loop: &mut EventLoop<'_>,
+    test: impl FnOnce(&mut EventLoop<'_>, &FaultStore),
+) {
+    let storage = event_loop.ctx.storage.clone();
+    let store = storage.store().unwrap();
+    let fault = Arc::new(FaultStore::new(Arc::clone(&store)));
+    install(&storage, Arc::clone(&fault) as Arc<dyn Store>);
+    test(event_loop, &fault);
+    install(&storage, store);
+}
+
+#[test]
+fn a_store_that_is_away_is_reported_and_loses_nothing() {
+    const KEPT: &str = "kept";
+    with_tabs(&[KEPT], |event_loop| {
+        let id = listed_id(event_loop, KEPT);
+        with_fault_store(event_loop, |event_loop, store| {
+            store.fail_reads(Some(StoreError::Disconnected));
+            store.fail_writes(Some(StoreError::Disconnected));
+
+            let away = StoreError::Disconnected.to_string();
+            assert_eq!(list(event_loop).unwrap_err(), away);
+            assert_eq!(remove(event_loop, id), Err(away));
+            recall(event_loop, None, id).unwrap();
+
+            assert_eq!(input(event_loop, 0), KEPT);
+        });
+    });
+}
+
+/// The store never got the prompt between the two, so it has them as one.
+#[test]
+fn deleting_a_prompt_drops_both_times_it_was_sent_around_an_unsaved_one() {
+    const DELETED: &str = "deleted";
+    const UNSAVED: &str = "unsaved";
+    with_tabs(&[], |event_loop| {
+        with_fault_store(event_loop, |event_loop, store| {
+            for (prompt, failure) in [
+                (DELETED, None),
+                (UNSAVED, Some(StoreError::Disconnected)),
+                (DELETED, None),
+            ] {
+                store.fail_writes(failure);
+                let input_box = &mut event_loop.sessions[0].app.input_box;
+                input_box.record_and_discard(prompt.into());
+                list(event_loop).unwrap();
+            }
+
+            let id = listed_id(event_loop, DELETED);
+            assert_eq!(remove(event_loop, id), Ok(true));
+
+            for _ in 0..2 {
+                assert_eq!(press(event_loop, 0, KeyCode::Up), UNSAVED);
+            }
+        });
+    });
+}

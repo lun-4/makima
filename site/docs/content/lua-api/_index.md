@@ -109,6 +109,7 @@ The rules:
 | [`makima.host`](#makima-host) | Actions on the host machine: opening a browser, reading the keyring. |
 | [`makima.image`](#makima-image) | Small building blocks for working with images: probe metadata, decode |
 | [`makima.image.Image`](#makima-image-Image) | A decoded image you can inspect, resize, and re-encode. |
+| [`makima.input_history`](#makima-input_history) | The prompts and slash commands the user sent. |
 | [`makima.interpreter`](#makima-interpreter) | Run Python code in a memory-safe, time-limited sandbox. |
 | [`makima.json`](#makima-json) | JSON encoding, decoding, and schema validation. |
 | [`makima.json.SchemaValidator`](#makima-json-SchemaValidator) | A compiled JSON Schema validator. |
@@ -4464,6 +4465,98 @@ local bytes = img:encode("png")
 ```
 
 
+## makima.input_history {#makima-input_history}
+
+The prompts and slash commands the user sent.
+
+The up arrow in the input goes through the same ones.
+[`storage.input_history_size`](/docs/configuration/#storage) sets how
+many are kept.
+
+Every function returns `nil, "no interactive UI attached"` without a
+UI. Tool handlers cannot use them, since the history holds prompts from
+every session and project.
+
+---
+
+### `makima.input_history.list()` {#makima-input_history-list}
+
+```lua
+makima.input_history.list()
+```
+
+Lists the stored prompts of every session and project, newest first. Read
+in the background, so a slow disk never blocks the UI.
+
+`time` is when the prompt was sent, a timestamp for `makima.time.ago`. It
+is nil for a prompt from an older makima, which kept no times.
+
+**Returns:** (`table?`, `string?`) Array of `{id, text, time}`, or nil and an error.
+
+**Example:**
+
+```lua
+local prompts = assert(makima.input_history.list())
+makima.notify(#prompts .. " prompts in the history")
+```
+
+---
+
+### `makima.input_history.recall()` {#makima-input_history-recall}
+
+```lua
+makima.input_history.recall({ctx?}, {id})
+```
+
+Puts the prompt with {id} in the input without sending it, as if the user
+had reached it with the up arrow: the arrow keys go on from it, and the
+text it replaces comes back after the newest prompt.
+
+**Parameters:**
+
+- `{ctx?}` ([`LuaCtx?`](#LuaCtx)) Trusted context. The prompt goes to the input of its session. A command or keymap gets nil while the chat in front has no running agent; pass that on and the prompt goes to the session in front.
+- `{id}` (`integer`) Prompt id from the latest `list()`.
+
+**Returns:** (`boolean?`, `string?`) True once the prompt is in the input, or nil and an error.
+
+**Example:**
+
+```lua
+makima.keymap.set("n", "<C-y>", function(_, ctx)
+  local prompts = assert(makima.input_history.list())
+  for _, prompt in ipairs(prompts) do
+    if prompt.text:find("deploy", 1, true) then
+      assert(makima.input_history.recall(ctx, prompt.id))
+      break
+    end
+  end
+end)
+```
+
+---
+
+### `makima.input_history.remove()` {#makima-input_history-remove}
+
+```lua
+makima.input_history.remove({id})
+```
+
+Deletes the prompt with {id} from the history of every session.
+
+**Parameters:**
+
+- `{id}` (`integer`) Prompt id from `list()`.
+
+**Returns:** (`boolean?`, `string?`) Whether there was such a prompt, or nil and an error.
+
+**Example:**
+
+```lua
+local prompts = assert(makima.input_history.list())
+assert(makima.input_history.remove(prompts[1].id))
+```
+
+
 ## makima.interpreter {#makima-interpreter}
 
 Run Python code in a memory-safe, time-limited sandbox.
@@ -8174,8 +8267,11 @@ Valid names: `"file_picker"`, `"search"`, `"tasks"`, `"help"`,
 `"plan_toggle"`, `"plan_editor"`, `"plan_submit"`, `"edit_input"`,
 `"pop_queue"`, `"prev_chat"`, `"next_chat"`, `"model_picker"`,
 `"show_all_thinking"`, `"collapse_all_thinking"`, `"mode_menu"`,
-`"thinking_menu"`, `"permission_menu"`, `"resume_auto_scroll"`. The
-thinking actions affect the focused chat's transcript.
+`"thinking_menu"`, `"permission_menu"`, `"resume_auto_scroll"`,
+`"history_prev"`, `"history_next"`. The thinking actions affect the
+focused chat's transcript. The history actions replace the input with the
+prompt sent before or after the one it shows, like the up and down arrows
+from the first and last line.
 
 The menu actions open the menu next to `opts.anchor`, one of your
 `makima.ui.bar` items. When that item is not on screen, or you name

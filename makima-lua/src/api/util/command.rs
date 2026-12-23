@@ -7,6 +7,7 @@ use arc_swap::ArcSwap;
 use makima_agent::{AgentRef, SharedBuf};
 use makima_commands::{ArgumentValue, CommandArguments, ModelQuery, PositionalArgument};
 use makima_domain::id::MakimaId;
+use makima_storage::store::HistoryEntry;
 use mlua::{Lua, RegistryKey, Result as LuaResult, Value};
 use serde::Serialize;
 use strum::{EnumString, VariantNames};
@@ -540,6 +541,8 @@ pub enum BuiltinAction {
     ThinkingMenu,
     PermissionMenu,
     ResumeAutoScroll,
+    HistoryPrev,
+    HistoryNext,
 }
 
 pub enum UiAction {
@@ -591,6 +594,20 @@ pub enum UiAction {
     },
     WinRestView {
         scroll_top: u16,
+    },
+    /// Answers with the stored prompts, oldest first.
+    ListInputHistory {
+        reply_tx: flume::Sender<Result<Arc<Vec<HistoryEntry>>, String>>,
+    },
+    /// Without a target, the input of the focused session gets the prompt.
+    RecallInputHistory {
+        target: Option<AgentRef>,
+        id: u64,
+        reply_tx: flume::Sender<Result<(), String>>,
+    },
+    RemoveInputHistory {
+        id: u64,
+        reply_tx: flume::Sender<Result<bool, String>>,
     },
     /// `anchor` is the handle of the bar item a menu opens next to.
     Builtin {
@@ -648,6 +665,8 @@ mod tests {
     #[test_case("thinking_menu", BuiltinAction::ThinkingMenu ; "thinking_menu")]
     #[test_case("permission_menu", BuiltinAction::PermissionMenu ; "permission_menu")]
     #[test_case("resume_auto_scroll", BuiltinAction::ResumeAutoScroll ; "resume_auto_scroll")]
+    #[test_case("history_prev", BuiltinAction::HistoryPrev ; "history_prev")]
+    #[test_case("history_next", BuiltinAction::HistoryNext ; "history_next")]
     fn builtin_action_parses_from_lua_name(name: &str, expected: BuiltinAction) {
         assert_eq!(name.parse::<BuiltinAction>(), Ok(expected));
     }

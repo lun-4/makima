@@ -585,8 +585,11 @@ fn set_window_title(
 /// `"plan_toggle"`, `"plan_editor"`, `"plan_submit"`, `"edit_input"`,
 /// `"pop_queue"`, `"prev_chat"`, `"next_chat"`, `"model_picker"`,
 /// `"show_all_thinking"`, `"collapse_all_thinking"`, `"mode_menu"`,
-/// `"thinking_menu"`, `"permission_menu"`, `"resume_auto_scroll"`. The
-/// thinking actions affect the focused chat's transcript.
+/// `"thinking_menu"`, `"permission_menu"`, `"resume_auto_scroll"`,
+/// `"history_prev"`, `"history_next"`. The thinking actions affect the
+/// focused chat's transcript. The history actions replace the input with the
+/// prompt sent before or after the one it shows, like the up and down arrows
+/// from the first and last line.
 ///
 /// The menu actions open the menu next to `opts.anchor`, one of your
 /// `makima.ui.bar` items. When that item is not on screen, or you name
