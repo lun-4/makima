@@ -539,10 +539,16 @@ fn saved_provider_preparation_failure_uses_startup_without_retrying() {
     });
 }
 
-/// The popup reads the recents the model picker does, so its order survives a
-/// restart and follows a switch that lands while it is open.
-#[test]
-fn model_popup_ends_with_the_last_used_model() {
+fn popup_ends_with(event_loop: &EventLoop<'_>, model: &ModelId) -> bool {
+    let palette = &event_loop.sessions[0].app.command_palette;
+    let rows = palette.argument_match_items();
+    rows.last()
+        .is_some_and(|row| *row.insertion == *model.to_string())
+}
+
+/// Runs {test} with the `/model ` popup open. {test} gets the model an earlier
+/// run stored as recent, which is the last row, and one that was never used.
+fn with_model_popup(test: impl FnOnce(&mut EventLoop<'_>, &ModelId, &ModelId)) {
     let models = ["last-run", "switched", "unused"].map(|id| ModelId::new(TEST_MODEL_PROVIDER, id));
     let [last_run, switched, _] = &models;
     let infos = models
@@ -550,12 +556,6 @@ fn model_popup_ends_with_the_last_used_model() {
         .map(|model| ModelInfo::id_only(model.id.to_string()))
         .collect();
     let providers = Arc::new(offline_registry(vec![(TEST_MODEL_PROVIDER, infos)]));
-    let popup_ends_with = |event_loop: &EventLoop<'_>, model: &ModelId| {
-        let palette = &event_loop.sessions[0].app.command_palette;
-        let rows = palette.argument_match_items();
-        rows.last()
-            .is_some_and(|row| *row.insertion == *model.to_string())
-    };
     with_event_loop_runtime_providers(
         &providers,
         |harness| {
@@ -569,11 +569,39 @@ fn model_popup_ends_with_the_last_used_model() {
             pump_until(event_loop, |event_loop| {
                 popup_ends_with(event_loop, last_run)
             });
-
-            event_loop.handle_action(0, Action::ChangeModel(switched.clone()));
-            pump_until(event_loop, |event_loop| {
-                popup_ends_with(event_loop, switched)
-            });
+            test(event_loop, last_run, switched);
         },
     );
+}
+
+/// The popup reads the recents the model picker does, so its order survives a
+/// restart and follows a switch that lands while it is open.
+#[test]
+fn model_popup_ends_with_the_last_used_model() {
+    with_model_popup(|event_loop, _, switched| {
+        event_loop.handle_action(0, Action::ChangeModel(switched.clone()));
+        pump_until(event_loop, |event_loop| {
+            popup_ends_with(event_loop, switched)
+        });
+    });
+}
+
+#[test_case(|event_loop, _| event_loop.sync_model_discovery() ; "model_discovery")]
+#[test_case(|event_loop, model| event_loop.sessions[0].app.record_recent_model(model) ; "recent_models")]
+fn accepted_model_runs_after_a_refresh(refresh: fn(&mut EventLoop<'_>, &ModelId)) {
+    with_model_popup(|event_loop, last_run, switched| {
+        event_loop.handle_input(Event::Key(key(KeyCode::Up)));
+        event_loop.handle_input(Event::Key(key(KeyCode::Enter)));
+        refresh(event_loop, switched);
+        pump_until(event_loop, |event_loop| {
+            let palette = &event_loop.sessions[0].app.command_palette;
+            !palette.is_active() || palette.has_argument_selectable()
+        });
+        event_loop.handle_input(Event::Key(key(KeyCode::Enter)));
+
+        assert_eq!(event_loop.sessions[0].app.input_box.buffer.value(), "");
+        pump_until(event_loop, |event_loop| {
+            event_loop.sessions[0].config().unwrap().model.id == *last_run
+        });
+    });
 }

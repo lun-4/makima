@@ -1021,6 +1021,8 @@ impl CommandPalette {
         } else if exact {
             self.confirm_close(input)
         } else {
+            // A later refresh would reopen the popup on the input from before.
+            self.latest_argument_context = None;
             self.accepted_argument_input = Some((text.clone(), range.0));
             self.accepted_argument_command = typed_command;
             CommandAction::AcceptArgument {
