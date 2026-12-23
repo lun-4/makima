@@ -89,6 +89,7 @@ A few rules keep this working:
 - `storage-server.json` is readable only by its owner. When the VM user has a different uid and cannot read it, copy the token from the host into `MAKIMA_STORAGE_TOKEN` in the VM.
 - `auth/`, `plans/`, and `sessions/offload/` stay plain files, and VMs read and write them on the mount as before.
 - Containers share the host's kernel, so they open `makima.db` locally and need no server.
+- One message can take up to 32 MiB on its way to the server. When its images are larger than that together, the session stores smaller copies of the largest ones.
 - Use this only on networks you trust. The connection has no TLS, and the token travels in clear text.
 
 ### Choosing the mode yourself

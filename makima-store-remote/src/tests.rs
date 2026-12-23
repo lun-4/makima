@@ -840,6 +840,31 @@ fn new_session_larger_than_a_message_is_published_whole() {
     running.stop();
 }
 
+/// A record of the size the client says it can write comes back as well, with
+/// what JSON escaping adds to it on the way.
+#[test]
+fn record_at_the_write_limit_round_trips() {
+    const QUOTED: &str = "a\"";
+    let harness = Harness::new();
+    let running = harness.start();
+    let client = harness.client();
+    let lease = publish(&client);
+    let payload = QUOTED.repeat(client.max_write_bytes() / QUOTED.len());
+
+    client
+        .append(&lease, SESSION, 1, vec![record("msg", payload.clone())])
+        .unwrap();
+
+    let page = client.records(SESSION, Some(0), usize::MAX).unwrap();
+    assert_eq!(page.records.len(), 1);
+    assert!(
+        page.records[0].payload == payload,
+        "stored record differs from the one sent"
+    );
+    drop(client);
+    running.stop();
+}
+
 #[test]
 fn oversized_request_is_too_large_without_a_round_trip() {
     let harness = Harness::new();

@@ -44,6 +44,9 @@ const SEND_TIMEOUT: Duration = REMOTE_CALL_TIMEOUT;
 #[cfg(test)]
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Leaves room for JSON escaping, which can double a payload on its way into
+/// a message.
+const MAX_PAYLOAD_BYTES: usize = MAX_MESSAGE_BYTES / 2;
 /// How long dropping the store waits for its thread before leaving it to end
 /// on its own.
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -588,6 +591,10 @@ impl Store for RemoteStore {
             base_ord,
             records,
         })
+    }
+
+    fn max_write_bytes(&self) -> usize {
+        MAX_PAYLOAD_BYTES
     }
 
     fn publish_stage(

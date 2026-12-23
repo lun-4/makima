@@ -229,6 +229,9 @@ pub trait Store: Send + Sync {
         base_ord: u64,
         records: Vec<RecordIn>,
     ) -> Result<AppendAck, StoreError>;
+    /// The most payload bytes one journal write can carry. A larger one fails
+    /// however often it is retried.
+    fn max_write_bytes(&self) -> usize;
     /// Stages `records` of a v4 rewrite of a v2 or v3 journal at `base_ord`,
     /// dropping whatever was staged from there on. Against a journal that
     /// already holds these records as v4 it acks without writing.

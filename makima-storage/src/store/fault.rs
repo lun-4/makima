@@ -90,6 +90,10 @@ impl Store for FaultStore {
         self.write()?.append(lease, session_id, base_ord, records)
     }
 
+    fn max_write_bytes(&self) -> usize {
+        self.inner.max_write_bytes()
+    }
+
     fn publish_stage(
         &self,
         lease: &LeaseToken,

@@ -47,6 +47,9 @@ pub const LOCAL_HOLDER: &str = "local";
 const DELETE_CHUNK_ROWS: usize = 5000;
 /// A delete refreshes its row every chunk; one this quiet was interrupted.
 const ABANDONED_AFTER: Duration = Duration::from_secs(60);
+/// SQLite refuses a row over 1,000,000,000 bytes, and a journal row holds a
+/// little more than its payload.
+const MAX_PAYLOAD_BYTES: usize = 999_000_000;
 const REWRITE_CHUNK: ChunkLimits = ChunkLimits {
     bytes: WRITE_CHUNK_BYTES,
     rows: DELETE_CHUNK_ROWS,
@@ -609,6 +612,10 @@ impl Store for SqliteStore {
         records: Vec<RecordIn>,
     ) -> Result<AppendAck, StoreError> {
         self.write(|tx| journal::append(tx, lease, session_id, base_ord, &records))
+    }
+
+    fn max_write_bytes(&self) -> usize {
+        MAX_PAYLOAD_BYTES
     }
 
     fn publish_stage(

@@ -306,6 +306,25 @@ fn decide(data: Arc<str>, declared: ImageMediaType, bounds: &Bounds) -> Result<F
     ))
 }
 
+/// `source` in at most `max_len` base64 characters, as large and as sharp as
+/// that allows. `None` when the pixels cannot be read or nothing fits. Decodes
+/// and encodes on the calling thread.
+pub fn compress_image(source: &ImageSource, max_len: usize) -> Option<ImageSource> {
+    let bounds = Bounds {
+        edge: u32::MAX,
+        bytes: raw_len(max_len),
+    };
+    match decide(Arc::clone(&source.data), source.media_type, &bounds) {
+        Ok(Fix::Keep) => Some(source.clone()),
+        Ok(Fix::Replace(compressed)) => Some(compressed),
+        Ok(Fix::Drop) => None,
+        Err(error) => {
+            warn!(%error, media_type = source.media_type.mime(), "cannot compress an image");
+            None
+        }
+    }
+}
+
 /// What has to happen to `source` before it can go on the wire to a model with
 /// these `limits`. The verdict rides on the image itself, so every clone shares
 /// it and history hands it back for free on every later request of this
@@ -645,6 +664,16 @@ mod tests {
             *source.data == formerly_sent(&payload),
             "the payload must not change"
         );
+    }
+
+    #[test]
+    fn compressing_keeps_what_fits_and_shrinks_what_does_not() {
+        let source = noise_png();
+        let kept = compress_image(&source, source.data.len()).unwrap();
+        assert!(Arc::ptr_eq(&kept.data, &source.data));
+        assert!(compress_image(&source, LIGHT).unwrap().data.len() <= LIGHT);
+        let unreadable = ImageSource::new(ImageMediaType::Png, Arc::from(NOT_AN_IMAGE));
+        assert!(compress_image(&unreadable, LIGHT).is_none());
     }
 
     /// Truncating the payload to a header proves the megabytes behind it are
