@@ -1,9 +1,13 @@
 //! `ctx:offload_log()`: a session offload artifact a tool streams output into
 //! while it runs. Writes only queue bytes; the disk work happens on the
 //! blocking pool, one batch at a time, so a line callback never waits on it.
+//! Only `close` waits, so a reply that names the log never names a file
+//! still filling.
 
 use std::mem;
 use std::sync::{Arc, Mutex};
+
+use event_listener::{Event, Listener};
 
 use makima_agent::tools::offload::{MAX_OFFLOAD_FILE_BYTES, OffloadLog};
 use makima_domain::LockExt;
@@ -22,6 +26,8 @@ pub(crate) struct LuaOffloadLog {
 struct Shared {
     state: Mutex<State>,
     log: Mutex<OffloadLog>,
+    /// Notified once a closed log has written everything and closed its file.
+    finished: Event,
 }
 
 #[derive(Default)]
@@ -32,6 +38,7 @@ struct State {
     accepted: usize,
     flushing: bool,
     closed: bool,
+    finished: bool,
     error: Option<String>,
 }
 
@@ -42,6 +49,7 @@ impl LuaOffloadLog {
             shared: Arc::new(Shared {
                 state: Mutex::default(),
                 log: Mutex::new(log),
+                finished: Event::new(),
             }),
         }
     }
@@ -49,7 +57,7 @@ impl LuaOffloadLog {
     /// Starts a flush unless one runs: the running one takes whatever is
     /// pending when it looks again.
     fn kick(&self, state: &mut State) {
-        if state.flushing {
+        if state.flushing || state.finished {
             return;
         }
         state.flushing = true;
@@ -68,6 +76,8 @@ impl Shared {
                     if state.closed {
                         drop(state);
                         self.log.lock_unpoisoned().close();
+                        self.state.lock_unpoisoned().finished = true;
+                        self.finished.notify(usize::MAX);
                     }
                     return;
                 }
@@ -111,17 +121,27 @@ fn write(_lua: &Lua, this: &LuaOffloadLog, text: LuaString) -> LuaResult<Pair<bo
     Ok((Some(true), None))
 }
 
-/// Write out what is queued and close the file. Later writes fail. Safe to
-/// call more than once.
+/// Write out what is queued and close the file, waiting until it is on disk,
+/// so the path can go into a reply. Later writes fail. Safe to call more
+/// than once.
 ///
 /// @example
 /// log:close()
 #[lua_fn]
 fn close(_lua: &Lua, this: &LuaOffloadLog) -> LuaResult<()> {
-    let mut state = this.shared.state.lock_unpoisoned();
-    state.closed = true;
-    this.kick(&mut state);
-    Ok(())
+    {
+        let mut state = this.shared.state.lock_unpoisoned();
+        state.closed = true;
+        this.kick(&mut state);
+    }
+    loop {
+        // Listen before looking, so a flush that ends in between still wakes us.
+        let finished = this.shared.finished.listen();
+        if this.shared.state.lock_unpoisoned().finished {
+            return Ok(());
+        }
+        finished.wait();
+    }
 }
 
 fn offload_log_fields<F: UserDataFields<LuaOffloadLog>>(fields: &mut F) {
@@ -140,11 +160,9 @@ mod tests {
     use std::fs;
 
     use makima_agent::tools::offload::{OFFLOAD_LOG_CUT_PREFIX, OffloadStore};
-    use mlua::AnyUserData;
     use tempfile::TempDir;
 
     use super::*;
-    use crate::test_support::poll_until;
 
     const LINE: &str = "line\n";
 
@@ -158,14 +176,8 @@ mod tests {
         (lua, path)
     }
 
-    fn wait_for_file(path: &str, expected: &[u8]) {
-        poll_until("offload log flushed", || {
-            (fs::read(path).ok()? == expected).then_some(())
-        });
-    }
-
     #[test]
-    fn writes_reach_the_file_in_order() {
+    fn close_returns_with_every_write_on_disk() {
         let dir = TempDir::new().unwrap();
         let (lua, path) = lua_with_log(&dir);
         let lua_path: String = lua
@@ -173,7 +185,7 @@ mod tests {
             .eval()
             .unwrap();
         assert_eq!(lua_path, path);
-        wait_for_file(&path, LINE.repeat(3).as_bytes());
+        assert_eq!(fs::read(&path).unwrap(), LINE.repeat(3).as_bytes());
     }
 
     #[test]
@@ -197,11 +209,6 @@ mod tests {
         lua.load("assert(log:write(CHUNK)) assert(log:write(CHUNK)) log:close()")
             .exec()
             .unwrap();
-        let handle: AnyUserData = lua.globals().get("log").unwrap();
-        let shared = Arc::clone(&handle.borrow::<LuaOffloadLog>().unwrap().shared);
-        poll_until("offload log flushed", || {
-            (!shared.state.lock_unpoisoned().flushing).then_some(())
-        });
         let file = fs::read(&path).unwrap();
         let footer = String::from_utf8(file[MAX_OFFLOAD_FILE_BYTES..].to_vec()).unwrap();
         assert!(

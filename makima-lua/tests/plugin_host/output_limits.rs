@@ -812,7 +812,7 @@ fn cancelled_bash_large_output_keeps_partial_marker_last() {
         "{}\n{BASH_PARTIAL_PROBE}\n",
         "q".repeat(BASH_CANCEL_OUTPUT_BYTES)
     );
-    wait_for_offloaded(dir.path(), |saved| saved == expected);
+    assert_eq!(only_offloaded(dir.path()), expected);
 }
 
 const CODE_EXECUTION_BLOCKED_TOOL: &str = "blocked_interpreter_child";
@@ -927,7 +927,8 @@ fn code_execution_cancel_deferred_output_offloads() {
             .rsplit_once('\n')
             .map_or(output.as_str(), |(_, marker)| marker),
     );
-    wait_for_in_memory_offload(&fs, format!("{CODE_EXECUTION_CANCEL_BODY}\n").as_bytes());
+    let (_, saved) = only_in_memory_offload(&fs);
+    assert_eq!(saved, format!("{CODE_EXECUTION_CANCEL_BODY}\n").as_bytes());
     let buf = recv_live_buf(&events_rx, "interpreter-cancel-output").unwrap();
     assert_eq!(
         buf.take().text().matches(BASH_PARTIAL_MARKER_HEAD).count(),
@@ -1064,7 +1065,8 @@ fn bash_large_output_offloads_into_in_memory_store() {
     .unwrap_err();
     assert!(err.contains("Exit code: 3"), "{err}");
     let expected: String = (1..=SEQ_LINES).map(|i| format!("{i}\n")).collect();
-    let saved = wait_for_in_memory_offload(&fs, expected.as_bytes());
+    let (saved, content) = only_in_memory_offload(&fs);
+    assert!(content == expected.as_bytes(), "the log lost lines");
     assert!(saved.starts_with(&store_dir), "{}", saved.display());
     assert!(!saved.exists(), "nothing may reach the disk");
     assert!(err.contains(&saved.display().to_string()), "{err}");

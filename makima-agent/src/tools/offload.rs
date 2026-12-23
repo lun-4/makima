@@ -322,7 +322,8 @@ impl OffloadLog {
         let quota_room =
             usize::try_from(MAX_OFFLOAD_SESSION_BYTES.saturating_sub(used)).unwrap_or(usize::MAX);
         let room = file_room.min(quota_room);
-        let (kept, footer) = if bytes.len() <= room {
+        let cut = bytes.len() > room;
+        let (kept, footer) = if !cut {
             (bytes, None)
         } else {
             let reason = if file_room <= quota_room {
@@ -330,12 +331,14 @@ impl OffloadLog {
             } else {
                 OffloadError::Quota.to_string()
             };
-            let kept = &bytes[..char_floor(bytes, room)];
-            let footer = format!(
-                "\n{OFFLOAD_LOG_CUT_PREFIX}{} bytes: {reason}; later output was not saved]\n",
-                self.written + kept.len()
-            );
-            (kept, Some(footer))
+            // The footer counts against the quota too, so it is reserved
+            // first and left out when not even it fits.
+            let footer_bytes = cut_footer(self.written + room, &reason).len();
+            let content_room = room.min(quota_room.saturating_sub(footer_bytes));
+            let kept = &bytes[..char_floor(bytes, content_room)];
+            let footer = (quota_room >= footer_bytes)
+                .then(|| cut_footer(self.written + kept.len(), &reason));
+            (kept, footer)
         };
         let file = match self.file.take() {
             Some(file) => file,
@@ -347,13 +350,17 @@ impl OffloadLog {
         if let Some(footer) = footer {
             file.write_all(footer.as_bytes())?;
             added += footer.len();
-            self.capped = true;
         }
+        self.capped = cut;
         file.flush()?;
         self.written += kept.len();
         *usage = Some(used.saturating_add(added as u64));
         Ok(())
     }
+}
+
+fn cut_footer(saved: usize, reason: &str) -> String {
+    format!("\n{OFFLOAD_LOG_CUT_PREFIX}{saved} bytes: {reason}; later output was not saved]\n")
 }
 
 /// The longest prefix of {bytes} within {max} that does not split a UTF-8
@@ -963,8 +970,11 @@ mod tests {
     const QUOTA_WRITES: usize = 3;
     const CUT_BYTES: usize = 48;
     const LOG_LINE: &[u8] = b"line\n";
-    /// Room left under the session quota in the quota test.
-    const QUOTA_ROOM: usize = 3;
+    /// Room left under the session quota: enough for the cut footer and a
+    /// few bytes of output.
+    const QUOTA_ROOM: usize = 256;
+    /// Room under the quota too small for even the cut footer.
+    const TINY_QUOTA_ROOM: u64 = 3;
     #[cfg(unix)]
     const EXTERNAL_MODE: u32 = 0o755;
     #[cfg(unix)]
@@ -1624,19 +1634,18 @@ mod tests {
     }
 
     /// The append that passes a cap keeps what fits, ends the file with a
-    /// footer, and every later append is a no-op.
+    /// footer, and every later append is a no-op. Under the quota the footer
+    /// fits in what is left, so the cut never pushes the session past it.
     #[test_case(LogCap::File ; "per_file_limit")]
     #[test_case(LogCap::Quota ; "session_quota")]
     fn log_stops_at_a_cap_with_a_footer(cap: LogCap) {
-        let (reserved, kept, reason) = match cap {
+        let (reserved, reason) = match cap {
             LogCap::File => (
                 0,
-                MAX_OFFLOAD_FILE_BYTES,
                 format!("per-file limit of {MAX_OFFLOAD_FILE_BYTES} bytes"),
             ),
             LogCap::Quota => (
                 MAX_OFFLOAD_SESSION_BYTES - QUOTA_ROOM as u64,
-                QUOTA_ROOM,
                 OffloadError::Quota.to_string(),
             ),
         };
@@ -1648,10 +1657,24 @@ mod tests {
         log.append(LOG_LINE).unwrap();
 
         assert_eq!(log_file(&backend), file, "a capped log must not grow");
+        let kept = file.iter().position(|byte| *byte == b'\n').unwrap();
         assert!(file[..kept].iter().all(|byte| *byte == b'x'));
         let footer = String::from_utf8(file[kept..].to_vec()).unwrap();
         assert!(footer.starts_with(&format!("\n{OFFLOAD_LOG_CUT_PREFIX}{kept} bytes")));
         assert!(footer.contains(&reason), "{footer}");
+        match cap {
+            LogCap::File => assert_eq!(kept, MAX_OFFLOAD_FILE_BYTES),
+            LogCap::Quota => assert!(file.len() <= QUOTA_ROOM, "{} bytes", file.len()),
+        }
+    }
+
+    #[test]
+    fn log_without_room_for_its_footer_stops_silently() {
+        let (backend, store) = memory_store(MAX_OFFLOAD_SESSION_BYTES - TINY_QUOTA_ROOM);
+        let mut log = Arc::new(store).log().unwrap();
+        log.append(&[b'x'; QUOTA_ROOM]).unwrap();
+        log.append(LOG_LINE).unwrap();
+        assert!(log_file(&backend).is_empty());
     }
 
     #[test]

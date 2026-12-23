@@ -140,7 +140,7 @@ fn bash_flood_replies_with_head_and_tail_and_logs_every_line() {
     assert!(output.ends_with(&format!("\n{FLOOD_LINES}")));
     assert!(output.len() <= ctx.config.max_output_bytes + MARKER_SLACK_BYTES);
     let expected: String = (1..=FLOOD_LINES).map(|n| format!("{n}\n")).collect();
-    wait_for_offloaded(dir.path(), |saved| saved == expected);
+    assert!(only_offloaded(dir.path()) == expected, "the log lost lines");
     let log = std::fs::read_dir(dir.path())
         .unwrap()
         .next()

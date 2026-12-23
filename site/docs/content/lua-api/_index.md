@@ -3585,7 +3585,6 @@ makima.fn.jobstart({cmd}, {opts?})
 ```
 
 Run a shell command in the background. The command runs through
-Run a shell command in the background. The command runs through
 `bash -c` on Unix, and on Windows through whatever `agent.shell` selects
 (Git Bash by default). You get back a job id that you can pass to
 `jobstop` or `jobwait` to control the process.
@@ -6077,8 +6076,9 @@ log:write(line .. "\n")
 OffloadLog:close()
 ```
 
-Write out what is queued and close the file. Later writes fail. Safe to
-call more than once.
+Write out what is queued and close the file, waiting until it is on disk,
+so the path can go into a reply. Later writes fail. Safe to call more
+than once.
 
 **Example:**
 

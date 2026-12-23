@@ -817,7 +817,6 @@ pub(crate) fn kill_process_group(pid: u32) {
 }
 
 /// Run a shell command in the background. The command runs through
-/// Run a shell command in the background. The command runs through
 /// `bash -c` on Unix, and on Windows through whatever `agent.shell` selects
 /// (Git Bash by default). You get back a job id that you can pass to
 /// `jobstop` or `jobwait` to control the process.

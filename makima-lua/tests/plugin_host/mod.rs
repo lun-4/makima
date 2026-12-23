@@ -692,9 +692,8 @@ mod nested_bash {
 
         let model = dispatch_bash_probe(&ctx, "bash");
         assert!(model.contains(&RTK_REWRITTEN_START.to_string()), "{model}");
-        wait_for_offloaded(model_dir.path(), |saved| {
-            saved.contains(&seq_output(RTK_REWRITTEN_START))
-        });
+        let saved = only_offloaded(model_dir.path());
+        assert!(saved.contains(&seq_output(RTK_REWRITTEN_START)), "{saved}");
 
         let nested_dir = tempfile::tempdir().unwrap();
         ctx.offload = Some(disk_store(nested_dir.path()));
@@ -704,27 +703,20 @@ mod nested_bash {
     }
 }
 
-/// Waits until the one file offloaded under {dir} holds content {done}
-/// accepts. An offload log flushes off the Lua thread, so it may still be
-/// filling when the reply lands.
+/// The one file offloaded under {dir}. An offload log is complete once the
+/// reply that names it lands.
 #[cfg(unix)]
-fn wait_for_offloaded(dir: &Path, done: impl Fn(&str) -> bool) {
-    poll_until_within(HANG_GUARD, "offload log never held the output", || {
-        let files: Vec<_> = std::fs::read_dir(dir).unwrap().collect();
-        assert!(files.len() <= 1, "expected one offloaded file");
-        let saved = std::fs::read_to_string(files.first()?.as_ref().unwrap().path()).ok()?;
-        done(&saved).then_some(())
-    });
+fn only_offloaded(dir: &Path) -> String {
+    let files: Vec<_> = std::fs::read_dir(dir).unwrap().collect();
+    assert_eq!(files.len(), 1, "expected one offloaded file");
+    std::fs::read_to_string(files[0].as_ref().unwrap().path()).unwrap()
 }
 
-/// [`wait_for_offloaded`] for a store in an `InMemoryFs`.
-fn wait_for_in_memory_offload(fs: &InMemoryFs, expected: &[u8]) -> PathBuf {
-    poll_until_within(HANG_GUARD, "offload log never held the output", || {
-        let files = fs.files();
-        assert!(files.len() <= 1, "expected one offloaded file");
-        let (path, saved) = files.into_iter().next()?;
-        (saved == expected).then_some(path)
-    })
+/// [`only_offloaded`] for a store in an `InMemoryFs`, with its path.
+fn only_in_memory_offload(fs: &InMemoryFs) -> (PathBuf, Vec<u8>) {
+    let mut files = fs.files();
+    assert_eq!(files.len(), 1, "expected one offloaded file");
+    files.remove(0)
 }
 
 mod bash;
