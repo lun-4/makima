@@ -12,10 +12,17 @@ const LUA_CONTEXT_BINDS: &[(&str, &str, &str)] = &[
     ("Session Picker", "`Ctrl+N`", "New session"),
     ("Session Picker", "`Ctrl+R`", "Rename session"),
     ("Session Picker", "`Ctrl+D`", "Delete session (press twice)"),
+    ("Prompt History", "`Ctrl+R`", "Next older match"),
+    ("Prompt History", "`Ctrl+D`", "Delete prompt (press twice)"),
 ];
 
 // Built-in plugins own these globally, so they never reach `KEYBINDS`.
-const PLUGIN_BINDS: &[(&str, &str)] = &[("`Ctrl+P`", "Browse sessions")];
+const PLUGIN_BINDS: &[(&str, &str)] = &[
+    ("`Ctrl+P`", "Browse sessions"),
+    ("`Ctrl+R`", "Browse prompt history"),
+    ("`Alt+P`", "Previous prompt, however many lines it has"),
+    ("`Alt+N`", "Next prompt, or back to your draft"),
+];
 
 // Mouse has no crossterm KeyEvent to read from, so the contract lives here.
 const MOUSE_BINDS: &[(&str, &str)] = &[

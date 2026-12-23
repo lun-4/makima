@@ -106,6 +106,7 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "glob",
     "goal",
     "grep",
+    "history",
     "index",
     "list",
     "memory",

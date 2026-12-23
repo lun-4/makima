@@ -1,16 +1,20 @@
 use std::cell::Cell;
 
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use makima_agent::AgentRef;
+use makima_lua::test_support::PluginHostTestExt;
 use makima_storage::store::fault::FaultStore;
 use makima_storage::store::{HistoryEntry, install};
 use test_case::test_case;
 
+use super::bars::{draw, load_builtins, row};
 use super::views::spawn_child_chat;
 use super::*;
 use crate::app::UNKNOWN_PROMPT_ERR;
 use crate::components::key;
 
+const HISTORY_PLUGIN: &str = "history";
+const SCREEN_WIDTH: u16 = 80;
 const CAP: usize = 100;
 const DRAFT: &str = "draft";
 
@@ -224,4 +228,73 @@ fn deleting_a_prompt_drops_both_times_it_was_sent_around_an_unsaved_one() {
             }
         });
     });
+}
+
+/// Runs the loop, and what the plugin asks of it, until {done} holds.
+fn run_until(
+    event_loop: &mut EventLoop<'_>,
+    plugin_actions: &flume::Receiver<UiAction>,
+    done: impl Fn(&mut App) -> bool,
+) {
+    let deadline = Instant::now() + PUMP_TIMEOUT;
+    while !done(&mut event_loop.sessions[0].app) {
+        assert!(Instant::now() < deadline, "the plugin never got there");
+        for action in plugin_actions.try_iter() {
+            event_loop.render(action);
+        }
+        pump_until(event_loop, |_| true);
+    }
+}
+
+#[test]
+fn plugin_keys_list_filter_recall_and_step() {
+    const MATCHED: &str = "fix this\nin login.rs";
+    const NEWEST: &str = "write docs";
+    let mut harness = RuntimeHarness::new();
+    load_builtins(&mut harness, &[HISTORY_PLUGIN]);
+    run_event_loop_with_host(
+        harness,
+        |harness| {
+            harness.ctx.as_mut().unwrap().keymap_reader = harness._host.keymap_reader();
+            for prompt in [MATCHED, NEWEST] {
+                send_elsewhere(&harness.ctx().storage, prompt);
+            }
+            harness.runtime(harness.session())
+        },
+        |event_loop, host| {
+            host.event_handle()
+                .install_orchestration_services(event_loop.orchestration.clone());
+            host.wait_for_worker_barrier_for_test();
+            let plugin_actions = host.ui_action_rx();
+            let app = &mut event_loop.sessions[0].app;
+            app.wait_for_stored_state();
+            app.input_box.set_input(DRAFT.into());
+
+            event_loop.handle_input(Event::Key(KeyEvent::new(
+                KeyCode::Char('r'),
+                KeyModifiers::CONTROL,
+            )));
+            run_until(event_loop, &plugin_actions, |app| {
+                let screen = draw(app, SCREEN_WIDTH);
+                (0..screen.area.height).any(|y| row(&screen, y).contains(NEWEST))
+            });
+            for c in "login".chars() {
+                event_loop.handle_input(Event::Key(key(KeyCode::Char(c))));
+            }
+            event_loop.handle_input(Event::Key(key(KeyCode::Enter)));
+            run_until(event_loop, &plugin_actions, |app| {
+                app.input_box.buffer.value() == MATCHED
+            });
+
+            for (letter, expected) in [('n', NEWEST), ('n', DRAFT), ('p', NEWEST)] {
+                event_loop.handle_input(Event::Key(KeyEvent::new(
+                    KeyCode::Char(letter),
+                    KeyModifiers::ALT,
+                )));
+                run_until(event_loop, &plugin_actions, |app| {
+                    app.input_box.buffer.value() == expected
+                });
+            }
+        },
+    );
 }

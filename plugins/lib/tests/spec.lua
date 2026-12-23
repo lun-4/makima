@@ -1715,6 +1715,90 @@ case("list_picker_age_stays_separated_from_full_label", function()
   assert(makima.ui.display_width(span_text(lines[1])) <= 16)
 end)
 
+case("list_picker_row_of_unknown_age_is_laid_out_like_the_others", function()
+  local ListPicker = require("makima.list_picker")
+  local long = string.rep("é", 100)
+  local lines = ListPicker._render_lines({
+    { label = long, detail = "+3 lines", age = false },
+    { label = long, age = false },
+  }, 1, 40, "", makima.time.at(LIST_PICKER_NOW))
+  assert(span_text(lines[1]):find("é… %+3 lines  $"), "a cut label leaves room for the detail")
+  assert(span_text(lines[2]):find("é…%s+$"), "a cut label is marked")
+  for _, line in ipairs(lines) do
+    eq(makima.ui.display_width(span_text(line)), 40)
+  end
+end)
+
+local CTRL_D = { type = "key", key = "ctrl+d" }
+local ENTER = { type = "key", key = "enter" }
+
+case("list_picker_next_keys_move_like_down", function()
+  local next_key = { type = "key", key = "ctrl+r" }
+  local opts = { next_keys = { "ctrl+r" } }
+  eq(list_picker_probe({ next_key, ENTER }, { "a", "b" }, opts).index, 2)
+  eq(list_picker_probe({ next_key, next_key, ENTER }, { "a", "b" }, opts).index, 1, "wraps like down")
+end)
+
+case("list_picker_filters_on_filter_text_instead_of_the_label", function()
+  local items = {
+    { label = "first", filter_text = "first line\nNEEDLE" },
+    { label = "needle" },
+    { label = "needle", filter_text = "other" },
+    { label = "first", filter_text = "first needle", section = "Group" },
+  }
+  local ListPicker = require("makima.list_picker")
+  local _, indices = ListPicker._filter_items(items, "needle")
+  eq(table.concat(indices, ","), "1,2,4")
+  _, indices = ListPicker._filter_items(items, "group needle")
+  eq(table.concat(indices, ","), "4", "the section is searched as well")
+end)
+
+case("list_picker_on_delete_drops_the_row_and_keeps_the_filter", function()
+  local items = { "other", "match a", "match b", "match c" }
+  local deleted = {}
+  local result, snapshots = list_picker_probe(
+    { { type = "paste", text = "match" }, { type = "key", key = "down" }, CTRL_D, CTRL_D, ENTER },
+    items,
+    {
+      on_delete = function(index)
+        deleted[#deleted + 1] = items[index]
+        return true
+      end,
+    }
+  )
+  eq(table.concat(deleted, ","), "match b")
+  eq(result.type, "choice")
+  eq(items[result.index], "match c", "the cursor stays where the deleted row was")
+  local last = {}
+  for i, line in ipairs(snapshots[#snapshots]) do
+    last[i] = span_text(line):match("^%s*(.-)%s*$")
+  end
+  eq(table.concat(last, "|"), "match a|match c|❯ match")
+end)
+
+case("list_picker_on_delete_can_refuse", function()
+  local items = { "kept" }
+  local result = list_picker_probe({ CTRL_D, CTRL_D, ENTER }, items, {
+    on_delete = function()
+      return false
+    end,
+  })
+  eq(result.type, "choice")
+  eq(#items, 1)
+end)
+
+case("list_picker_closes_once_every_item_is_deleted", function()
+  local function still_open()
+    error("the picker waits for a key with no item left")
+  end
+  local result = list_picker_probe({ CTRL_D, CTRL_D, still_open }, { "only" }, {
+    on_delete = function()
+      return true
+    end,
+  })
+  eq(result.type, "close")
+end)
+
 case("list_picker_static_items_keep_blocking_recv", function()
   local _, _, timeouts = list_picker_probe({
     { type = "close" },

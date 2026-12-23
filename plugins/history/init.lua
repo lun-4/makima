@@ -1,0 +1,95 @@
+-- /history and Ctrl+R list the prompts sent earlier, newest first. Alt+P and
+-- Alt+N go one whole prompt back or forward without the list.
+
+local ListPicker = require("makima.list_picker")
+
+local COMMAND = "/history"
+local EMPTY_MSG = "No prompts yet"
+local FOOTER = {
+  { "Enter", "use" },
+  { "Ctrl+R", "older" },
+  { "Ctrl+D", "delete" },
+  { "Esc", "cancel" },
+}
+
+local function to_item(prompt)
+  local first_line = prompt.text:match("^[^\n]*"):gsub("%c", " ")
+  local _, more = prompt.text:gsub("\n", "")
+  return {
+    id = prompt.id,
+    label = first_line,
+    detail = more > 0 and "+" .. more .. (more == 1 and " line" or " lines") or nil,
+    age = prompt.time or false,
+    filter_text = prompt.text,
+  }
+end
+
+local function browse(ctx)
+  local prompts, err = makima.input_history.list()
+  if not prompts then
+    makima.notify(err)
+    return
+  end
+  local items = {}
+  for _, prompt in ipairs(prompts) do
+    -- A typed command goes into the history, and so does this one.
+    if prompt.text ~= COMMAND then
+      items[#items + 1] = to_item(prompt)
+    end
+  end
+  if #items == 0 then
+    makima.notify(EMPTY_MSG)
+    return
+  end
+  local picked = ListPicker.open(items, {
+    title = " Prompt history ",
+    footer = FOOTER,
+    next_keys = { "ctrl+r" },
+    on_delete = function(index)
+      local _, remove_err = makima.input_history.remove(items[index].id)
+      if remove_err then
+        makima.notify(remove_err)
+      end
+      return not remove_err
+    end,
+  })
+  if picked.type == "choice" then
+    local _, recall_err = makima.input_history.recall(ctx, items[picked.index].id)
+    if recall_err then
+      makima.notify(recall_err)
+    end
+  end
+end
+
+-- A press can arrive before the window of an earlier one is up, for example over
+-- a slow connection. It must not open a second list.
+local browsing = false
+
+local function open(_, ctx)
+  if browsing then
+    return
+  end
+  browsing = true
+  local ok, err = pcall(browse, ctx)
+  browsing = false
+  if not ok then
+    error(err, 0)
+  end
+end
+
+makima.api.register_command({
+  name = "/history",
+  description = "Browse and reuse earlier prompts",
+  tui_only = true,
+  handler = open,
+})
+
+makima.keymap.set("n", "<C-r>", open, { desc = "Browse prompt history" })
+
+makima.keymap.set("n", "<M-p>", function()
+  makima.ui.action("history_prev")
+end, { desc = "Previous prompt" })
+
+makima.keymap.set("n", "<M-n>", function()
+  makima.ui.action("history_next")
+end, { desc = "Next prompt" })

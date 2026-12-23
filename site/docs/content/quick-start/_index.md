@@ -96,6 +96,7 @@ Type what you want done, press Enter, watch it work. Worth knowing on day one:
 - **Sessions.** `/new` starts a second session while the first keeps working in the background; `/sessions` jumps between them. Tomorrow, `makima -l` resumes where you left off, `makima sessions --json` lists stored sessions, and `makima -c` opens the session picker for this directory (or `makima -c <ID>` jumps straight in).
 - **Your shell.** Prefix input with `!` to run a command yourself (`!cargo test`). `!!` hides command and output from the agent.
 - `Esc Esc` [cancels active work](/docs/agent-work/#cancellation) on the viewed agent or opens its [rewind picker](/docs/agent-work/#rewind) if it is idle.
+- **Earlier prompts.** `Ctrl+R` lists what you sent before, in any session. Type to filter, and Enter puts the prompt back in the input. See [Prompt history](/docs/commands/#prompt-history).
 - **Undo.** `Alt+Z` takes back your last edit in the input, such as a paste in the wrong place or a deleted line. It also brings back a prompt you cleared with `Ctrl+C` by accident.
 - **Help.** `Ctrl+H` lists every keybinding, or see [Keybindings](/docs/keybindings/).
 

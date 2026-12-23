@@ -4477,6 +4477,8 @@ Every function returns `nil, "no interactive UI attached"` without a
 UI. Tool handlers cannot use them, since the history holds prompts from
 every session and project.
 
+The bundled `history` plugin builds `/history` on it.
+
 ---
 
 ### `makima.input_history.list()` {#makima-input_history-list}
@@ -9414,14 +9416,21 @@ function M.trim(text)
 function ListPicker.render_header(win, lines, input, prefix, inner)
 
 -- Open a fuzzy-filter picker in a floating window and block until the user
--- decides. {items} is a list of strings or { label, detail?, age? } tables,
--- where `age` is a timestamp from `makima.time.now` or `makima.time.at` and
--- refreshes once per displayed second while the dialog is open.
+-- decides. {items} is a list of strings or
+-- { label, detail?, age?, filter_text? } tables, where `age` is a timestamp
+-- from `makima.time.now` or `makima.time.at` and refreshes once per displayed
+-- second while the dialog is open. Set `age` to false when the time is not
+-- known, and the row still lines up with the ones that have an age. The filter
+-- searches `filter_text` instead of the label, for a label that shows only a
+-- part of it.
 -- {opts}:
 -- title, footer, cursor (initial index), submit_keys (extra submit keys
--- besides enter), action_keys (keys that close the picker and report
+-- besides enter), next_keys (extra keys that move to the next row besides
+-- down), action_keys (keys that close the picker and report
 -- themselves, like { "R" } for a refresh binding. Use uppercase keys, since
--- lowercase ones keep feeding the filter). Returns
+-- lowercase ones keep feeding the filter), on_delete (function called with the
+-- index of the item to delete. The picker then stays open, and removes the item
+-- from {items} when the function returns true). Returns
 -- { type = "choice"|"delete", index }, { type = "key", key, index? } or
 -- { type = "close" }.
 function ListPicker.open(items, opts)

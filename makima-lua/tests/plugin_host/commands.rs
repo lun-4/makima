@@ -164,6 +164,12 @@ fn bundled_commands_project_complete_metadata() {
                 true
             ),
             (
+                "/history".into(),
+                "Browse and reuse earlier prompts".into(),
+                None,
+                true
+            ),
+            (
                 "/memory".into(),
                 "View, edit, and delete memory files".into(),
                 None,

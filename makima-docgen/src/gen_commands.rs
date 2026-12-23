@@ -253,6 +253,19 @@ pub fn generate() -> color_eyre::Result<String> {
     );
 
     doc_line!(out);
+    doc_line!(out, "## Prompt history");
+    doc_line!(out);
+    doc_line!(
+        out,
+        "`/history`, or `Ctrl+R`, lists the prompts you sent before, newest first, from every session and directory. Type to filter: the whole prompt is searched, not only the line on screen. `Ctrl+R` goes to the next older match, and `Enter` puts the prompt in the input so you can edit it before you send it. From there the arrow keys go on to the prompts around it, and your draft comes back after the newest one. `Alt+P` and `Alt+N` move by one prompt without the list."
+    );
+    doc_line!(out);
+    doc_line!(
+        out,
+        "`Ctrl+D` twice deletes a prompt from the history. The session where you sent it keeps it, and so does the [archive](/docs/storage/#free-the-archive) if the prompt is from before Makima 0.7. Prompts that old show no age, because the time was not saved. `input_history_size` sets how many prompts are kept, see [Configuration](/docs/configuration/#storage)."
+    );
+
+    doc_line!(out);
     doc_line!(out, "## Modes and toggles");
     doc_line!(out);
     doc_line!(

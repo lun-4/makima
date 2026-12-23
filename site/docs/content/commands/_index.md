@@ -46,6 +46,7 @@ Bundled Lua plugins register these commands at startup. Plugin commands have hig
 | `/automode` | Toggle bash auto mode (classifier gates every bash command) | none |  | all |
 | `/build` | Switch to build mode (full tool access) | none |  | all |
 | `/goal` | Show, set, pause, resume, or clear the root session goal | raw (optional) | [objective] | TUI only |
+| `/history` | Browse and reuse earlier prompts | none |  | TUI only |
 | `/memory` | View, edit, and delete memory files | none |  | TUI only |
 | `/options` | Browse and change session options | none |  | TUI only |
 | `/plan` | Switch to plan mode (analyse and write only the plan file) | none |  | all |
@@ -90,6 +91,12 @@ Completion callbacks receive the typed argument name as `ctx.argument`, its type
 ## Sessions
 
 Sessions run concurrently. `/new` starts a fresh session while the old one keeps working in the background, and `/sessions` shows the live status of each (working, needs input, idle) so you can jump between them. The picker lists this directory's sessions; a session open in another terminal is greyed out and cannot be opened from here. When a background session finishes or needs input, Makima shows a toast. `/rename` renames the current session; in the session picker, `Ctrl+N` / `Ctrl+R` / `Ctrl+D` create, rename, and delete. Deleting the current session moves you to another one and keeps the picker open.
+
+## Prompt history
+
+`/history`, or `Ctrl+R`, lists the prompts you sent before, newest first, from every session and directory. Type to filter: the whole prompt is searched, not only the line on screen. `Ctrl+R` goes to the next older match, and `Enter` puts the prompt in the input so you can edit it before you send it. From there the arrow keys go on to the prompts around it, and your draft comes back after the newest one. `Alt+P` and `Alt+N` move by one prompt without the list.
+
+`Ctrl+D` twice deletes a prompt from the history. The session where you sent it keeps it, and so does the [archive](/docs/storage/#free-the-archive) if the prompt is from before Makima 0.7. Prompts that old show no age, because the time was not saved. `input_history_size` sets how many prompts are kept, see [Configuration](/docs/configuration/#storage).
 
 ## Modes and toggles
 

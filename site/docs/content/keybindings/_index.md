@@ -97,6 +97,8 @@ Some pickers add extra bindings on top of the defaults:
 | Session Picker | `Ctrl+N` | New session |
 | Session Picker | `Ctrl+R` | Rename session |
 | Session Picker | `Ctrl+D` | Delete session (press twice) |
+| Prompt History | `Ctrl+R` | Next older match |
+| Prompt History | `Ctrl+D` | Delete prompt (press twice) |
 
 ## Mouse
 
@@ -120,6 +122,9 @@ Built-in plugins register these themselves, and your own plugins can add more wi
 | Key | Action |
 |-----|--------|
 | `Ctrl+P` | Browse sessions |
+| `Ctrl+R` | Browse prompt history |
+| `Alt+P` | Previous prompt, however many lines it has |
+| `Alt+N` | Next prompt, or back to your draft |
 
 ## Context Inheritance
 

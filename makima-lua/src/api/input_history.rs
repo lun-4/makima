@@ -144,6 +144,8 @@ lua_table! {
     /// Every function returns `nil, "no interactive UI attached"` without a
     /// UI. Tool handlers cannot use them, since the history holds prompts from
     /// every session and project.
+    ///
+    /// The bundled `history` plugin builds `/history` on it.
     "makima.input_history" => pub(crate) fn create_input_history_table(tx: Option<flume::Sender<UiAction>>),
     DOCS [list(tx), recall(tx), remove(tx)]
 }
