@@ -6,7 +6,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use event_listener::{Event, Listener};
 use makima_agent::shell::{ResolvedShell, command};
@@ -49,6 +49,11 @@ const STDOUT_STREAM: &str = "stdout";
 const STDERR_STREAM: &str = "stderr";
 const UTF8_CONTINUATION_MASK: u8 = 0xC0;
 const UTF8_CONTINUATION_BITS: u8 = 0x80;
+/// How long a job that never runs dry may keep the Lua thread.
+const DELIVERY_SLICE: Duration = Duration::from_millis(10);
+/// The pause after it. The executor polls the loop that takes new requests
+/// only when it runs out of ready tasks, so a bare yield would not do.
+const DELIVERY_PAUSE: Duration = Duration::from_millis(1);
 const DEFAULT_JOBWAIT_MS: u64 = 30_000;
 const DEFAULT_TOPLINE: i64 = 1;
 const JOBSTART_OPTS_TYPE: &str = "jobstart options";
@@ -959,14 +964,20 @@ fn jobstop(lua: &Lua, #[ctx] plugin: Arc<str>, job_id: u32) -> LuaResult<()> {
 /// table with `stdout`, `stderr`, and `exit_code`.
 ///
 /// Nil without an error means the timeout passed first and the job is still
-/// running. The next `jobwait` returns the output read so far too. Nil plus
-/// an error means this call cannot wait for the job: the id is unknown, the
+/// running. The next `jobwait` returns the output read so far too. Output
+/// that is already waiting when the timeout passes is still read, so an exit
+/// that is already there is returned even with a timeout of 0. Nil plus an
+/// error means this call cannot wait for the job: the id is unknown, the
 /// job has ended and its exit was already delivered to `on_exit` or an
 /// earlier `jobwait`, or another `jobwait` is already waiting for it.
 ///
 /// While waiting, the job's `on_stdout`, `on_stderr`, and `on_exit`
 /// callbacks fire as events arrive (like Neovim), so you can stream
 /// output into a buffer while parked here.
+///
+/// The output is collected in memory without a limit, until the job exits.
+/// For a command that may print a lot, use the callbacks without `jobwait`
+/// and keep only what you need.
 ///
 /// @param job_id integer Job id returned by `jobstart`.
 /// @param timeout_ms integer? Maximum wait in milliseconds (default 30000).
@@ -994,6 +1005,7 @@ async fn jobwait(
             .ok_or(UNKNOWN_JOB_ERR)
     );
 
+    let started = Instant::now();
     let timeout = Duration::from_millis(timeout_ms.unwrap_or(DEFAULT_JOBWAIT_MS));
     let deadline = smol::Timer::after(timeout);
     futures_lite::pin!(deadline);
@@ -1004,13 +1016,20 @@ async fn jobwait(
     })
     .unwrap_or_default();
 
+    let mut slice = DeliverySlice::start();
+    // Events still to take once the timeout has passed: those that waited in
+    // the queue then, an exit included. A flood would never let the timer run.
+    let mut overtime = None;
     let exit_code = loop {
-        let event =
+        let event = if overtime == Some(0) {
+            None
+        } else {
             futures_lite::future::or(async { Some(receiver.get().recv_async().await) }, async {
                 (&mut deadline).await;
                 None
             })
-            .await;
+            .await
+        };
 
         let Some(event) = event else {
             with_jobs(&lua, |store| {
@@ -1029,6 +1048,11 @@ async fn jobwait(
             JobEvent::Stderr(line) => stderr_lines.push(line.text),
             JobEvent::Exit(code) => break code,
         }
+        overtime = match overtime {
+            Some(left) => Some(left - 1),
+            None => (started.elapsed() >= timeout).then(|| receiver.get().len()),
+        };
+        slice.pause_if_spent().await;
     };
 
     Ok((
@@ -1039,6 +1063,23 @@ async fn jobwait(
         }),
         None,
     ))
+}
+
+/// Paces a loop that delivers job events, so that a job which prints faster
+/// than its callbacks run leaves the Lua thread to others now and then.
+pub(crate) struct DeliverySlice(Instant);
+
+impl DeliverySlice {
+    pub(crate) fn start() -> Self {
+        Self(Instant::now())
+    }
+
+    pub(crate) async fn pause_if_spent(&mut self) {
+        if self.0.elapsed() >= DELIVERY_SLICE {
+            smol::Timer::after(DELIVERY_PAUSE).await;
+            *self = Self::start();
+        }
+    }
 }
 
 /// Fire the job's Lua callback for {event} (if any) and mark the job
@@ -1255,6 +1296,26 @@ mod tests {
             wait_for_job(&lua, id, None),
             (None, Some(UNKNOWN_JOB_ERR.to_owned()))
         );
+    }
+
+    #[test]
+    fn jobwait_without_a_timeout_left_still_returns_a_queued_exit() {
+        const EVENTS: usize = 3;
+        let lua = Lua::new();
+        let (id, _) = start_plugin_job(&lua, "echo one; echo two; exit 3").unwrap();
+        let id = id.expect("job started");
+        poll_until("the exit is queued", || {
+            with_jobs(&lua, |store| {
+                (store.jobs[&id].event_rx.as_ref()?.len() == EVENTS).then_some(())
+            })
+        });
+
+        let (result, err) = wait_for_job(&lua, id, Some(0));
+
+        let result = result.expect("the job had already exited");
+        assert_eq!(result.get::<String>("stdout").unwrap(), "one\ntwo");
+        assert_eq!(result.get::<i32>("exit_code").unwrap(), 3);
+        assert_eq!(err, None);
     }
 
     #[test]
@@ -1898,6 +1959,33 @@ mod tests {
                 .collect();
             assert!(stdout == expected, "lines were lost or reordered");
             assert!(matches!(events.last(), Some(JobEvent::Exit(0))));
+        }
+
+        /// The flood is four queues long and starts with a full one, so no
+        /// machine is fast enough to reach its exit before the timeout.
+        #[test]
+        fn jobwait_times_out_during_a_flood_and_loses_no_output() {
+            /// Short, so the reader refills the queue faster than it drains.
+            const LINE_BYTES: usize = 256;
+            let lines = 4 * JOB_QUEUE_BYTES / LINE_BYTES;
+            let cmd = format!("seq -f %0{LINE_BYTES}g 1 {lines}");
+            let lua = Lua::new();
+            let (id, queued) = with_jobs(&lua, |store| {
+                let (id, _) = start_blocked(store, plugin_owner(), &cmd);
+                (id, store.jobs[&id].event_rx.as_ref().unwrap().len())
+            });
+
+            assert_eq!(wait_for_job(&lua, id, Some(0)), (None, None));
+            let kept = with_jobs(&lua, |store| store.jobs[&id].waited_lines.0.len());
+            // The queue counts a line just before it holds it.
+            assert!(
+                (queued..=queued + 1).contains(&kept),
+                "{kept} lines read of the {queued} that were waiting"
+            );
+
+            let (result, _) = wait_for_job(&lua, id, Some(u32::MAX.into()));
+            let stdout: String = result.unwrap().get("stdout").unwrap();
+            assert_eq!(stdout.len(), lines * (LINE_BYTES + 1) - 1);
         }
 
         #[test]

@@ -612,33 +612,46 @@ const PONG: &str = "pong";
 #[cfg(unix)]
 const CANCELLED: &str = "cancelled";
 
-/// The flood ends only once the other tool has answered, so a delivery loop
-/// that never pauses hangs here, for nextest's slow-timeout to report. The
-/// callback is slow on purpose: lines are always waiting for it.
 #[cfg(unix)]
-#[test]
-fn a_flooding_job_lets_other_tools_run_and_can_be_cancelled() {
+const FLOOD_STOPPED: &str = "the flood was stopped";
+
+/// Starts a tool whose job prints forever, in the background, and returns once
+/// its lines arrive. After starting the job the tool runs {wait}, and
+/// {on_answer} runs for a line that arrives after the `ping` tool answered.
+/// The callback is slow on purpose: lines are always waiting for it.
+#[cfg(unix)]
+fn start_flood(
+    wait: &str,
+    on_answer: &str,
+) -> (
+    Arc<ToolRegistry>,
+    PluginHost,
+    makima_agent::CancelTrigger,
+    std::thread::JoinHandle<Result<String, String>>,
+) {
     let reg = fresh_registry();
     let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
         r#"
+        local started, answered = false, false
         makima.api.register_tool({{
             name = "flood",
             description = "prints forever",
             schema = {MINIMAL_SCHEMA},
             audiences = {{ "main" }},
             handler = function(_, ctx)
-                local started = false
-                assert(makima.fn.jobstart("yes", {{
+                local id = assert(makima.fn.jobstart("yes", {{
                     on_exit = function() ctx:finish("the flood ended") end,
                     on_stdout = function()
                         if not started then
                             started = true
                             makima.notify("{FLOOD_STARTED}")
                         end
+                        if answered then {on_answer} end
                         for _ = 1, 1000 do end
                     end,
                 }}))
+                {wait}
             end,
         }})
         makima.api.register_tool({{
@@ -646,7 +659,10 @@ fn a_flooding_job_lets_other_tools_run_and_can_be_cancelled() {
             description = "answers at once",
             schema = {MINIMAL_SCHEMA},
             audiences = {{ "main" }},
-            handler = function() return "{PONG}" end,
+            handler = function()
+                answered = true
+                return "{PONG}"
+            end,
         }})"#
     );
     host.load_source("flood_plugin", &src).unwrap();
@@ -660,9 +676,33 @@ fn a_flooding_job_lets_other_tools_run_and_can_be_cancelled() {
     });
     let started = rx.recv().unwrap();
     assert!(matches!(started, makima_lua::UiAction::Notice { text, .. } if text == FLOOD_STARTED));
+    (reg, host, trigger, flood)
+}
+
+/// The flood ends only after the other tool has answered, so a loop that
+/// never pauses hangs here, for nextest's slow-timeout to report.
+#[cfg(unix)]
+#[test]
+fn a_flooding_job_lets_other_tools_run_and_can_be_cancelled() {
+    let (reg, _host, trigger, flood) = start_flood("", "");
 
     assert_eq!(exec_tool(&reg, "ping", json!({})).as_deref(), Ok(PONG));
 
     trigger.cancel();
     assert_eq!(flood.join().unwrap(), Err(CANCELLED.to_owned()));
+}
+
+/// Hangs like the test above when `jobwait` never pauses.
+#[cfg(unix)]
+#[test]
+fn jobwait_on_a_flooding_job_lets_other_tools_run() {
+    let (reg, _host, _trigger, flood) = start_flood(
+        &format!("makima.fn.jobwait(id, {PAST_BOUND_WAIT_MS})"),
+        &format!("error('{FLOOD_STOPPED}')"),
+    );
+
+    assert_eq!(exec_tool(&reg, "ping", json!({})).as_deref(), Ok(PONG));
+
+    let err = flood.join().unwrap().unwrap_err();
+    assert!(err.contains(FLOOD_STOPPED), "{err}");
 }

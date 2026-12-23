@@ -3684,14 +3684,20 @@ Wait for a job to finish and collect its output. Returns a result
 table with `stdout`, `stderr`, and `exit_code`.
 
 Nil without an error means the timeout passed first and the job is still
-running. The next `jobwait` returns the output read so far too. Nil plus
-an error means this call cannot wait for the job: the id is unknown, the
+running. The next `jobwait` returns the output read so far too. Output
+that is already waiting when the timeout passes is still read, so an exit
+that is already there is returned even with a timeout of 0. Nil plus an
+error means this call cannot wait for the job: the id is unknown, the
 job has ended and its exit was already delivered to `on_exit` or an
 earlier `jobwait`, or another `jobwait` is already waiting for it.
 
 While waiting, the job's `on_stdout`, `on_stderr`, and `on_exit`
 callbacks fire as events arrive (like Neovim), so you can stream
 output into a buffer while parked here.
+
+The output is collected in memory without a limit, until the job exits.
+For a command that may print a lot, use the callbacks without `jobwait`
+and keep only what you need.
 
 Requires the `run` [plugin permission](#plugin-permissions).
 
