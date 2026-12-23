@@ -9,7 +9,6 @@ M.NO_MATCH = "old_string not found in file"
 M.MULTIPLE_MATCHES = "old_string matches multiple locations; add surrounding context to make it unique"
 M.EMPTY_OLD_STRING = "old_string must not be empty"
 
-local SINGLE_CANDIDATE_THRESHOLD = 0.0
 local MULTI_CANDIDATE_THRESHOLD = 0.3
 local CONTEXT_AWARE_LINE_MIN = 3
 local CONTEXT_AWARE_MATCH_RATIO = 0.5
@@ -42,19 +41,15 @@ local UNICODE_SPACES = {
 }
 
 local function join_slice(lines, start, count)
-  local block = {}
-  for j = 0, count - 1 do
-    block[#block + 1] = lines[start + j]
-  end
-  return table.concat(block, "\n")
+  return table.concat(lines, "\n", start, start + count - 1)
 end
 
-local function table_slice(lines, start, count)
-  local block = {}
-  for j = 0, count - 1 do
-    block[#block + 1] = lines[start + j]
+local function trim_all(lines)
+  local trimmed = {}
+  for i, line in ipairs(lines) do
+    trimmed[i] = trim(line)
   end
-  return block
+  return trimmed
 end
 
 local function indent_of(line)
@@ -194,31 +189,14 @@ local function normalize_whitespace(s)
   return trim((s:gsub(UNICODE_SPACE_CANDIDATE, UNICODE_SPACES):gsub("%s+", " ")))
 end
 
-local function strip_common_indent(lines)
-  local min_indent = math.huge
-  for _, l in ipairs(lines) do
-    local trimmed = trim(l)
-    if trimmed ~= "" then
-      local indent = #l - #l:match("^%s*(.*)")
-      if indent < min_indent then
-        min_indent = indent
-      end
+local function join_normalized(normalized_lines, start, count)
+  local parts = {}
+  for i = start, start + count - 1 do
+    if normalized_lines[i] ~= "" then
+      parts[#parts + 1] = normalized_lines[i]
     end
   end
-  if min_indent == math.huge then
-    min_indent = 0
-  end
-
-  local result = {}
-  for _, l in ipairs(lines) do
-    local trimmed = trim(l)
-    if trimmed == "" then
-      result[#result + 1] = l
-    else
-      result[#result + 1] = l:sub(min_indent + 1)
-    end
-  end
-  return table.concat(result, "\n")
+  return table.concat(parts, " ")
 end
 
 local function codepoints(s)
@@ -266,8 +244,7 @@ local function levenshtein(a, b)
   return prev[b_len]
 end
 
-local function substring_whitespace_match(line, normalized_find)
-  local normalized_line = normalize_whitespace(line)
+local function substring_whitespace_match(line, normalized_line, normalized_find)
   if not normalized_line:find(normalized_find, 1, true) or normalized_line == normalized_find then
     return nil
   end
@@ -289,26 +266,55 @@ local function substring_whitespace_match(line, normalized_find)
   return nil
 end
 
-local function middle_similarity(block, search)
-  local block_mid = math.max(0, #block - 2)
-  local search_mid = math.max(0, #search - 2)
-  local lines_to_check = math.min(block_mid, search_mid)
-  if lines_to_check == 0 then
-    return 1.0
-  end
-
+-- How alike the lines between the anchors are, from 0 to 1, as far as both
+-- blocks go. With {lengths_only} it is the most the line lengths allow, which
+-- costs no comparison.
+local function middle_similarity(trimmed_content, first, last, trimmed_search, lengths_only)
+  local lines_to_check = math.min(last - first, #trimmed_search - 1) - 1
   local total = 0
   for j = 1, lines_to_check do
-    local a = trim(block[j + 1])
-    local b = trim(search[j + 1])
-    local max_len = math.max(utf8.len(a) or #a, utf8.len(b) or #b)
-    if max_len == 0 then
+    local a = trimmed_content[first + j]
+    local b = trimmed_search[1 + j]
+    if a == b then
       total = total + 1.0
     else
-      total = total + (1.0 - levenshtein(a, b) / max_len)
+      local a_len, b_len = utf8.len(a) or #a, utf8.len(b) or #b
+      local distance = lengths_only and math.abs(a_len - b_len) or levenshtein(a, b)
+      total = total + (1.0 - distance / math.max(a_len, b_len))
     end
   end
   return total / lines_to_check
+end
+
+-- The candidate whose middle is most like the one of {trimmed_search}, the
+-- first in the file if several are, or nil if none is close enough. A lone
+-- candidate wins whatever its middle looks like.
+local function best_candidate(candidates, trimmed_content, trimmed_search)
+  if #candidates == 1 then
+    return candidates[1]
+  end
+
+  -- Comparing two lines costs the product of their lengths, but the lengths
+  -- alone tell the most a block can score. So the most promising block goes
+  -- first, and the search ends where no other can beat the best.
+  for _, c in ipairs(candidates) do
+    c.limit = middle_similarity(trimmed_content, c.first, c.last, trimmed_search, true)
+  end
+  table.sort(candidates, function(a, b)
+    return a.limit > b.limit
+  end)
+
+  local best, best_sim = nil, MULTI_CANDIDATE_THRESHOLD
+  for _, c in ipairs(candidates) do
+    if c.limit < best_sim then
+      break
+    end
+    local sim = middle_similarity(trimmed_content, c.first, c.last, trimmed_search)
+    if sim > best_sim or (sim == best_sim and (not best or c.first < best.first)) then
+      best, best_sim = c, sim
+    end
+  end
+  return best
 end
 
 local function exact(_content, find)
@@ -325,13 +331,12 @@ local function line_trimmed(content, find)
     return {}
   end
 
+  local trimmed_content, trimmed_search = trim_all(content_lines), trim_all(search_lines)
   local results = {}
   for i = 1, #content_lines - #search_lines + 1 do
     local all_match = true
     for j = 1, #search_lines do
-      local cl = trim(content_lines[i + j - 1])
-      local sl = trim(search_lines[j])
-      if cl ~= sl then
+      if trimmed_content[i + j - 1] ~= trimmed_search[j] then
         all_match = false
         break
       end
@@ -343,47 +348,8 @@ local function line_trimmed(content, find)
   return results
 end
 
-local function indentation_flexible(content, find)
-  local find_lines = split_lines(find)
-  local content_lines = split_lines(content)
-  if #find_lines == 0 or #find_lines > #content_lines then
-    return {}
-  end
-
-  local normalized_find = strip_common_indent(find_lines)
-  local results = {}
-
-  for i = 1, #content_lines - #find_lines + 1 do
-    local block = table_slice(content_lines, i, #find_lines)
-    if strip_common_indent(block) == normalized_find then
-      results[#results + 1] = table.concat(block, "\n")
-    end
-  end
-  return results
-end
-
-local function trimmed_boundary(content, find)
-  local trimmed = trim(find)
-  if trimmed == find then
-    return {}
-  end
-
-  local results = {}
-  if content:find(trimmed, 1, true) then
-    results[#results + 1] = trimmed
-  end
-
-  local find_lines = split_lines(find)
-  local content_lines = split_lines(content)
-  if #find_lines > 1 and #find_lines <= #content_lines then
-    for i = 1, #content_lines - #find_lines + 1 do
-      local joined = join_slice(content_lines, i, #find_lines)
-      if trim(joined) == trimmed then
-        results[#results + 1] = joined
-      end
-    end
-  end
-  return results
+local function trimmed_boundary(_content, find)
+  return { trim(find) }
 end
 
 local function block_anchor(content, find)
@@ -396,77 +362,51 @@ local function block_anchor(content, find)
     return {}
   end
 
-  local first_trimmed = trim(search_lines[1])
-  local last_trimmed = trim(search_lines[#search_lines])
+  local trimmed_content, trimmed_search = trim_all(content_lines), trim_all(search_lines)
+  local first_trimmed, last_trimmed = trimmed_search[1], trimmed_search[#trimmed_search]
+
+  local next_last = {}
+  for i = #content_lines, 1, -1 do
+    next_last[i] = trimmed_content[i] == last_trimmed and i or next_last[i + 1]
+  end
 
   local candidates = {}
   for i = 1, #content_lines do
-    if trim(content_lines[i]) == first_trimmed then
-      local tail_start = i + 2
-      if tail_start <= #content_lines then
-        for j = tail_start, #content_lines do
-          if trim(content_lines[j]) == last_trimmed then
-            candidates[#candidates + 1] = { i, j }
-            break
-          end
-        end
-      end
+    local last = trimmed_content[i] == first_trimmed and next_last[i + 2]
+    if last then
+      candidates[#candidates + 1] = { first = i, last = last }
     end
   end
 
-  if #candidates == 0 then
-    return {}
-  end
-
-  if #candidates == 1 then
-    local c = candidates[1]
-    local count = c[2] - c[1] + 1
-    local block = table_slice(content_lines, c[1], count)
-    local sim = middle_similarity(block, search_lines)
-    if sim >= SINGLE_CANDIDATE_THRESHOLD then
-      return { table.concat(block, "\n") }
-    end
-    return {}
-  end
-
-  local best_block, best_sim = nil, -1.0
-  for _, c in ipairs(candidates) do
-    local count = c[2] - c[1] + 1
-    local block = table_slice(content_lines, c[1], count)
-    local sim = middle_similarity(block, search_lines)
-    if sim > best_sim then
-      best_block, best_sim = block, sim
-    end
-  end
-
-  if best_sim >= MULTI_CANDIDATE_THRESHOLD then
-    return { table.concat(best_block, "\n") }
-  end
-  return {}
+  local best = best_candidate(candidates, trimmed_content, trimmed_search)
+  return best and { join_slice(content_lines, best.first, best.last - best.first + 1) } or {}
 end
 
 local function whitespace_normalized(content, find)
   local normalized_find = normalize_whitespace(find)
   local content_lines = split_lines(content)
+  local normalized_lines = {}
   local results = {}
 
-  for _, line in ipairs(content_lines) do
-    if normalize_whitespace(line) == normalized_find then
+  for i, line in ipairs(content_lines) do
+    local normalized_line = normalize_whitespace(line)
+    normalized_lines[i] = normalized_line
+    if normalized_line == normalized_find then
       results[#results + 1] = line
     else
-      local matched = substring_whitespace_match(line, normalized_find)
+      local matched = substring_whitespace_match(line, normalized_line, normalized_find)
       if matched then
         results[#results + 1] = matched
       end
     end
   end
 
-  local find_lines = split_lines(find)
-  if #find_lines > 1 and #find_lines <= #content_lines then
-    for i = 1, #content_lines - #find_lines + 1 do
-      local joined = join_slice(content_lines, i, #find_lines)
-      if normalize_whitespace(joined) == normalized_find then
-        results[#results + 1] = joined
+  local count = #split_lines(find)
+  if count > 1 and count <= #content_lines then
+    for i = 1, #content_lines - count + 1 do
+      local starts_alike = normalized_find:sub(1, #normalized_lines[i]) == normalized_lines[i]
+      if starts_alike and join_normalized(normalized_lines, i, count) == normalized_find then
+        results[#results + 1] = join_slice(content_lines, i, count)
       end
     end
   end
@@ -483,10 +423,15 @@ local function escape_normalized(content, unescaped_find)
   local content_lines = split_lines(content)
   local find_lines = split_lines(unescaped_find)
   if #find_lines > 1 and #find_lines <= #content_lines then
+    -- The newline stays on the line: after a lone backslash it belongs to the
+    -- escape.
+    local first_line = find_lines[1] .. "\n"
     for i = 1, #content_lines - #find_lines + 1 do
-      local joined = join_slice(content_lines, i, #find_lines)
-      if unescape(joined) == unescaped_find then
-        results[#results + 1] = joined
+      if unescape(content_lines[i] .. "\n") == first_line then
+        local joined = join_slice(content_lines, i, #find_lines)
+        if unescape(joined) == unescaped_find then
+          results[#results + 1] = joined
+        end
       end
     end
   end
@@ -504,18 +449,19 @@ local function context_aware(content, find)
     return {}
   end
 
-  local first_trimmed = trim(find_lines[1])
-  local last_trimmed = trim(find_lines[#find_lines])
+  local trimmed_content, trimmed_find = trim_all(content_lines), trim_all(find_lines)
+  local first_trimmed = trimmed_find[1]
+  local last_trimmed = trimmed_find[#trimmed_find]
   local results = {}
 
   for i = 1, #content_lines do
-    if trim(content_lines[i]) == first_trimmed then
+    if trimmed_content[i] == first_trimmed then
       local e = i + #find_lines - 1
-      if e <= #content_lines and trim(content_lines[e]) == last_trimmed then
+      if e <= #content_lines and trimmed_content[e] == last_trimmed then
         local matching, total = 0, 0
         for k = 2, #find_lines - 1 do
-          local bl = trim(content_lines[i + k - 1])
-          local fl = trim(find_lines[k])
+          local bl = trimmed_content[i + k - 1]
+          local fl = trimmed_find[k]
           if bl ~= "" or fl ~= "" then
             total = total + 1
             if bl == fl then
@@ -534,7 +480,7 @@ local function context_aware(content, find)
   return results
 end
 
-local REPLACERS = { exact, line_trimmed, block_anchor, whitespace_normalized, indentation_flexible }
+local REPLACERS = { exact, line_trimmed, block_anchor, whitespace_normalized }
 local LATE_REPLACERS = { trimmed_boundary, context_aware }
 
 -- An empty candidate matches at every offset and would splice forever, so it
@@ -615,14 +561,17 @@ function M.replace(content, old_string, new_string, replace_all, max_line_bytes)
     return nil, M.EMPTY_OLD_STRING
   end
 
-  local any_found = false
+  -- A line that repeats all over the file comes back from every matcher, once
+  -- per copy. What was ambiguous stays ambiguous, so only the first copy pays
+  -- for a scan of the file.
+  local ambiguous = {}
 
   local function try_match(candidates, find, replacement, guarded)
     for _, matched in ipairs(candidates) do
-      local admitted = not (guarded and max_line_bytes) or covers_long_lines(matched, find, max_line_bytes)
+      local admitted = not ambiguous[matched]
+        and (not (guarded and max_line_bytes) or covers_long_lines(matched, find, max_line_bytes))
       local at = admitted and occurrences(content, matched) or {}
       if #at > 0 then
-        any_found = true
         if replace_all or #at == 1 then
           local text = replacement
           if all_start_a_line(content, at) then
@@ -630,6 +579,7 @@ function M.replace(content, old_string, new_string, replace_all, max_line_bytes)
           end
           return splice(content, at, #matched, text)
         end
+        ambiguous[matched] = true
       end
     end
     return nil
@@ -659,7 +609,7 @@ function M.replace(content, old_string, new_string, replace_all, max_line_bytes)
     end
   end
 
-  if any_found then
+  if next(ambiguous) then
     return nil, M.MULTIPLE_MATCHES
   end
   return nil, M.NO_MATCH
