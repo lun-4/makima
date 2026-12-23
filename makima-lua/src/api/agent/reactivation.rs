@@ -13,7 +13,7 @@ use makima_agent::plan_state;
 use makima_agent::session::options::SessionOptionError;
 use makima_agent::tools::{
     Deadline, RequestTools, ToolAudience, ToolContext, ToolFilter, TurnToolBindings, TurnToolRoute,
-    is_tool_enabled,
+    is_builtin_tool, is_tool_enabled,
 };
 use makima_providers::{ModelError, ModelSelection, ModelSelectionPatch, ModelSettings};
 use makima_storage::session_state::{
@@ -205,13 +205,14 @@ pub(super) async fn prepare(
 /// record itself keeps them, so a later run without the block restores them.
 ///
 /// An allowlist and the model's capabilities speak only about registry tools,
-/// so MCP and host tools stay, as they do at dispatch. A denylisted tool goes
-/// even when its plugin is gone, or its absence would fail the restore.
+/// so MCP and host tools stay, as they do at dispatch. A blocked built-in or
+/// denylisted tool goes even when its plugin is gone, or its absence would fail
+/// the restore.
 fn permitted_spec(spec: &StoredAgentSpec, template: &ToolContext) -> StoredAgentSpec {
     let filter = ToolFilter::from_config(&template.config, &template.model, &[]);
     let permits = |name: &str| {
         is_tool_enabled(&template.config.disabled_tools, name)
-            && (filter.matches(name) || !template.registry.has(name))
+            && (filter.matches(name) || !(template.registry.has(name) || is_builtin_tool(name)))
     };
     let mut spec = spec.clone();
     spec.tools
@@ -356,7 +357,8 @@ mod tests {
     use makima_agent::tools::registry::{ToolRegistry, ToolSource};
     use makima_agent::tools::test_support::{mock_off_tool, mock_tool, stub_ctx};
     use makima_agent::tools::{
-        READ_TOOL_NAME, ToolAudience, ToolFilter, TurnToolBindings, TurnToolRoute, local_tool,
+        BASH_TOOL_NAME, READ_TOOL_NAME, ToolAudience, ToolFilter, TurnToolBindings, TurnToolRoute,
+        local_tool,
     };
     use makima_agent::{AgentId, AgentMode};
     use makima_providers::{ModelInfo, test_util::offline_registry};
@@ -590,7 +592,7 @@ mod tests {
         assert!(template.tool_filter.matches(MCP_TOOL) && !template.tool_filter.matches(GONE));
     }
 
-    #[test_case::test_case(&[], &[TOOL, GONE], &[READ_TOOL_NAME, MCP_LIKE_TOOL, MCP_TOOL, structured_output::TOOL_NAME]; "denylist")]
+    #[test_case::test_case(&[], &[TOOL, GONE], &[READ_TOOL_NAME, MCP_LIKE_TOOL, BASH_TOOL_NAME, MCP_TOOL, structured_output::TOOL_NAME]; "denylist")]
     #[test_case::test_case(&[READ_TOOL_NAME], &[], &[READ_TOOL_NAME, GONE, MCP_TOOL, structured_output::TOOL_NAME]; "allowlist")]
     fn permitted_spec_leaves_out_blocked_tools(allowed: &[&str], denied: &[&str], kept: &[&str]) {
         let mut template = stub_ctx(&AgentMode::Build);
@@ -609,8 +611,8 @@ mod tests {
         let owned = |names: &[&str]| names.iter().map(|name| (*name).into()).collect();
         template.config.allowed_tools = owned(allowed);
         template.config.disabled_tools = owned(denied);
-        let unregistered = [GONE, MCP_TOOL, structured_output::TOOL_NAME];
-        let saved = [registered, unregistered]
+        let unregistered = [GONE, BASH_TOOL_NAME, MCP_TOOL, structured_output::TOOL_NAME];
+        let saved = [&registered[..], &unregistered]
             .concat()
             .iter()
             .map(|name| json!({"name": name}))
