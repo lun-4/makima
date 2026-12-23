@@ -31,7 +31,7 @@ use makima_agent::{
     BackendResult, DoneReason, GraphLifecycle, ManagerError, SessionMailbox, TurnContext,
     TurnOutcome, WorkKind,
 };
-use makima_agent::{SnapshotLine, SpanStyle, ToolOutput};
+use makima_agent::{SnapshotLine, SnapshotSpan, SpanStyle, ToolOutput};
 use makima_config::{
     DefaultEffect, Effect, PermissionRule, PermissionsConfig, ProjectConfig, ToolKey,
     ToolOutputLines,
@@ -1632,6 +1632,65 @@ fn read_renders_identically_live_and_restored(limit: usize, path_key: &str) {
         restored.spans, live.spans,
         "restored read view must match the live one, colors included"
     );
+}
+
+const OPEN_MODULE_DOCSTRING: &str = "\"\"\"Say what it does.\n\n";
+const REST_OF_MODULE_DOCSTRING: &str = "It says yes.\n\"\"\"\nanswer = \"yes\"\n";
+const OPEN_DOCSTRING: &str = "def late():\n    \"\"\"Say what it does.\n";
+const REST_OF_DOCSTRING: &str = "\n    It says yes.\n    \"\"\"\n    return \"yes\"\n";
+const LINE_COMMENT: &str = "# Say what it does.\n";
+const TOP_LEVEL_CODE: &str = "answer = \"yes\"\n";
+const EDITED_SOURCE: &str = "edited = 1\n";
+const DOCSTRING_LINE: &str = "    Say it again.\n";
+/// Takes more than the 4 KiB that read saves from above a window.
+const LONG_DOCSTRING_LINES: usize = 300;
+
+fn long_docstring() -> String {
+    let lines = DOCSTRING_LINE.repeat(LONG_DOCSTRING_LINES);
+    format!("early = \"\"\"\n{lines}\"\"\"\n")
+}
+
+fn without_gutter(lines: &[SnapshotLine]) -> Vec<&[SnapshotSpan]> {
+    lines.iter().map(|line| &line.spans[1..]).collect()
+}
+
+/// Only the text above a window tells whether it opens inside a string or a
+/// comment. By the time of a restore the file can be different or gone, so
+/// that text is saved with the read: `near`, but not `far`.
+#[test_case::test_case("", OPEN_MODULE_DOCSTRING, REST_OF_MODULE_DOCSTRING ; "inside_a_module_docstring")]
+#[test_case::test_case("", LINE_COMMENT, TOP_LEVEL_CODE ; "below_a_line_comment")]
+#[test_case::test_case(&long_docstring(), OPEN_DOCSTRING, REST_OF_DOCSTRING ; "inside_a_docstring_far_down")]
+#[test_case::test_case(&long_docstring(), "", TOP_LEVEL_CODE ; "below_a_long_docstring")]
+fn read_window_has_the_colors_of_the_whole_file(far: &str, near: &str, window: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("main.py");
+    std::fs::write(&path, format!("{far}{near}{window}")).unwrap();
+    let reg = Arc::new(ToolRegistry::new());
+    let host = PluginHost::with_all_builtins(BUNDLE, Arc::clone(&reg)).unwrap();
+    let lines_above = far.lines().count() + near.lines().count();
+    let input_from =
+        |offset: usize| json!({ "path": path.to_str().unwrap(), "offset": offset, "limit": 0 });
+    let input = input_from(lines_above + 1);
+
+    let whole = exec_live_with(&host, &reg, READ_TOOL, input_from(1), |ctx| {
+        ctx.tool_output_lines.read += lines_above;
+    });
+    let live = exec_live(&host, &reg, READ_TOOL, input.clone());
+    let state = live.state.unwrap();
+    assert_eq!(state["above"].as_str().unwrap_or_default(), near);
+    assert_eq!(
+        without_gutter(&live.spans),
+        without_gutter(&whole.spans)[lines_above..]
+    );
+
+    let restored_spans = || {
+        let (input, state) = (input.clone(), Some(state.clone()));
+        restore(&host, READ_TOOL, input, &live.output, state, Vec::new()).spans
+    };
+    std::fs::write(&path, EDITED_SOURCE).unwrap();
+    assert_eq!(restored_spans(), live.spans, "after the file was edited");
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(restored_spans(), live.spans, "after the file was deleted");
 }
 
 const GREP_TOOL: &str = "grep";

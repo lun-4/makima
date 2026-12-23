@@ -12,7 +12,8 @@
 //! session comes back in the mode it was saved in, and one resumed with
 //! continuation opted out settles its interrupted turns once, without a request.
 //! Each frontend, and the subcommands that load plugins, log what the plugins
-//! log while they load.
+//! log while they load. The commands a print run starts do not inherit the
+//! package env that `cargo run` gives makima.
 //!
 //! The TUI cannot join without a pty. Its in-process tests in makima-ui check
 //! the same scenarios at the provider:
@@ -170,16 +171,29 @@ const SSE_REPLY: &str = concat!(
     "\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n",
     "data: [DONE]\n\n",
 );
-const SSE_TOOL_CALL: &str = concat!(
-    "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,",
-    "\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",",
-    "\"type\":\"function\",\"function\":{\"name\":\"bash\",",
-    "\"arguments\":\"{\\\"command\\\":\\\"touch asked\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
-    "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,",
-    "\"delta\":{},\"finish_reason\":\"tool_calls\"}],",
-    "\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n",
-    "data: [DONE]\n\n",
-);
+macro_rules! sse_bash_call {
+    ($command:literal) => {
+        concat!(
+            "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,",
+            "\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",",
+            "\"type\":\"function\",\"function\":{\"name\":\"bash\",",
+            "\"arguments\":\"{\\\"command\\\":\\\"",
+            $command,
+            "\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,",
+            "\"delta\":{},\"finish_reason\":\"tool_calls\"}],",
+            "\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n",
+            "data: [DONE]\n\n",
+        )
+    };
+}
+const SSE_TOOL_CALL: &str = sse_bash_call!("touch asked");
+const ENV_PROMPT: &str = "print the cargo env";
+const SSE_ENV_CALL: &str = sse_bash_call!("echo pkg=${CARGO_PKG_VERSION:-unset} cargo=$CARGO");
+const CARGO_PKG_VERSION_ENV: &str = "CARGO_PKG_VERSION";
+const CARGO_ENV: &str = "CARGO";
+const CARGO_PATH: &str = "/usr/bin/cargo";
+const ENV_OUTPUT: &str = "pkg=unset cargo=/usr/bin/cargo";
 
 #[derive(Debug, Clone, Copy)]
 enum Frontend {
@@ -912,6 +926,38 @@ fn closed_input_waits_for_background_subagents(frontend: Frontend) {
     let bodies: Vec<_> = bodies.try_iter().collect();
     assert_eq!(bodies.len(), 2, "{bodies:?}");
     assert_eq!(last_user_text(&bodies[0]), BACKGROUND_PROMPT);
+}
+
+/// `cargo run` hands makima its package env; the commands makima runs must
+/// not inherit it, or a `cargo` among them rebuilds what watches it. `CARGO`
+/// itself stays.
+#[test]
+fn commands_do_not_inherit_cargo_package_env() {
+    let (base_url, bodies) = mock_server();
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &base_url, BLANK);
+    let work = home.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let spec = format!("{PROVIDER}/{MODEL}");
+    let args = ["--print", "--yolo", "-m", &spec, "-p", ENV_PROMPT]
+        .map(str::to_owned)
+        .to_vec();
+
+    let output = makima_command(home.path(), &work, args)
+        .env(CARGO_PKG_VERSION_ENV, env!("CARGO_PKG_VERSION"))
+        .env(CARGO_ENV, CARGO_PATH)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let bodies: Vec<_> = bodies.try_iter().collect();
+    let tool_result = bodies
+        .iter()
+        .flat_map(|body| body["messages"].as_array().into_iter().flatten())
+        .find(|message| message["role"] == "tool")
+        .map(|message| content_text(&message["content"]))
+        .unwrap_or_default();
+    assert!(tool_result.contains(ENV_OUTPUT), "{bodies:?}");
 }
 
 /// A message sent while a turn waits on a permission answer joins that turn,
@@ -1812,17 +1858,18 @@ fn makima_command(home: &Path, work: &Path, args: Vec<String>) -> Command {
     command
 }
 
-/// A tool call for a request that ends on {ASK_PROMPT}, text otherwise.
+/// A tool call for a request that ends on {ASK_PROMPT} or {ENV_PROMPT},
+/// text otherwise.
 fn reply_to(body: &Value) -> &'static str {
     let last = body["messages"]
         .as_array()
         .and_then(|messages| messages.last());
     match last {
-        Some(message)
-            if message["role"] == "user" && content_text(&message["content"]) == ASK_PROMPT =>
-        {
-            SSE_TOOL_CALL
-        }
+        Some(message) if message["role"] == "user" => match content_text(&message["content"]) {
+            text if text == ASK_PROMPT => SSE_TOOL_CALL,
+            text if text == ENV_PROMPT => SSE_ENV_CALL,
+            _ => SSE_REPLY,
+        },
         _ => SSE_REPLY,
     }
 }
