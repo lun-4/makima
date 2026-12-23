@@ -3,6 +3,7 @@ mod tree;
 use super::*;
 use crate::BUNDLE;
 use crate::components::scrollbar::SCROLLBAR_THUMB;
+use crate::components::tool_display::CHIP_SEPARATOR;
 use crate::repaint::expect::{OWED, QUIET};
 use crate::selection::{Selection, SelectionZone};
 use crate::theme::InMemoryThemesProvider;
@@ -11,7 +12,7 @@ use makima_agent::{
     AgentEvent, GrepFileEntry, GrepMatchGroup, SnapshotLine, SnapshotSpan, SpanStyle, ToolInput,
     ToolOutput,
 };
-use makima_lua::test_support::EventHandleTestExt;
+use makima_lua::test_support::{EventHandleTestExt, HANG_GUARD};
 use makima_lua::{PluginHost, RestoreItem};
 use ratatui::backend::TestBackend;
 use serde_json::{Value, json};
@@ -3232,7 +3233,6 @@ fn plugin_labels_render_and_select_by_display_width() {
     use makima_agent::tools::ToolRegistry;
     use makima_agent::{AgentMode, ModeDef, ModeId};
     use makima_domain::ModelId;
-    use makima_lua::test_support::HANG_GUARD;
     use makima_storage::session_state::{StateChange, StoredAgentConfig};
 
     let host = makima_lua::PluginHost::new(crate::BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
@@ -3293,7 +3293,7 @@ fn plugin_labels_render_and_select_by_display_width() {
     let summary_row = thinking_row + heights[2] + heights[3];
     assert_eq!(
         line_text(&panel, 0),
-        format!("{WIDE_ASSISTANT_LABEL}> {LABELLED_TEXT}")
+        format!("{WIDE_ASSISTANT_LABEL}{CHIP_SEPARATOR}{LABELLED_TEXT}")
     );
     assert!(
         line_text(&panel, thinking_row).starts_with(&format!("{LABELLED_MODEL}[thinking]> ...")),
@@ -3303,7 +3303,8 @@ fn plugin_labels_render_and_select_by_display_width() {
         format!("{}{UNLABELLED_TEXT}", assistant_style().prefix)
     );
     let area = Rect::new(0, 0, 80, 24);
-    let world = GUTTER + (format!("{WIDE_ASSISTANT_LABEL}> ").width() + "Hello ".len()) as u16;
+    let world = GUTTER
+        + (format!("{WIDE_ASSISTANT_LABEL}{CHIP_SEPARATOR}").width() + "Hello ".len()) as u16;
     let sel = make_sel(area, (0, world), (0, world + 4));
     assert_eq!(panel.extract_selection_text(&sel, area), "world");
 
@@ -3316,7 +3317,7 @@ fn plugin_labels_render_and_select_by_display_width() {
     settle(&mut panel, &mut labels);
     assert_eq!(
         line_text(&panel, 0),
-        format!("{RELABELLED}> {LABELLED_TEXT}")
+        format!("{RELABELLED}{CHIP_SEPARATOR}{LABELLED_TEXT}")
     );
 }
 
@@ -3325,11 +3326,18 @@ fn row_from(terminal: &ratatui::Terminal<TestBackend>, x: u16, y: u16) -> String
     (x..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
 }
 
-/// Only the glyph may change when a reply is done.
+/// Holds chips and spinners at their first step, because no time has passed since
+/// a start that is still to come.
+fn hold_animation(panel: &mut MessagesPanel) {
+    panel.started_at = Instant::now() + HANG_GUARD;
+}
+
+/// A chip only stops pulsing when its reply is done.
 #[test]
 fn finished_reply_keeps_the_shape_of_its_chip() {
     let _guard = theme::theme_test_guard();
     let mut panel = panel_with_tools(&[]);
+    hold_animation(&mut panel);
     panel.streaming_text.set_buffer("an answer");
     let running = render(&mut panel, 80, 4);
     panel.flush();
@@ -3337,14 +3345,10 @@ fn finished_reply_keeps_the_shape_of_its_chip() {
 
     let chip = theme::current().assistant_prefix.fg.expect("a color");
     let (before, after) = (running.backend().buffer(), finished.backend().buffer());
-    assert_ne!(before[(0, 0)].symbol(), after[(0, 0)].symbol());
     for x in 0..GUTTER {
         assert_eq!((before[(x, 0)].bg, after[(x, 0)].bg), (chip, chip));
     }
-    assert_eq!(
-        row_from(&running, GUTTER, 0),
-        row_from(&finished, GUTTER, 0)
-    );
+    assert_eq!(row_from(&running, 0, 0), row_from(&finished, 0, 0));
 }
 
 #[test]

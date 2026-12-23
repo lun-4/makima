@@ -4,10 +4,11 @@ use std::collections::HashSet;
 
 use makima_domain::calls::ChildCalls;
 
-use super::mark::GUTTER;
 use super::segment::RowName;
 use super::{DisplayMessage, loaded_instructions};
 
+/// Columns that each level of calls starts right of the one above.
+pub(super) const INDENT: u16 = 2;
 /// Deeper calls line up with these, or a narrow terminal has no room for them.
 const MAX_INDENTED_LEVELS: u16 = 2;
 
@@ -51,7 +52,7 @@ impl Rows<'_> {
     fn push(&mut self, name: Option<RowName>, level: u16) {
         self.rows.push(Row {
             name,
-            indent: level.min(MAX_INDENTED_LEVELS) * GUTTER,
+            indent: level.min(MAX_INDENTED_LEVELS) * INDENT,
             step: false,
         });
     }

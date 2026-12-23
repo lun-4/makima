@@ -1,6 +1,6 @@
 //! The status gutter and label chip that open every message and tool call.
 //!
-//! Both are painted while drawing. The laid out lines keep the plain `label> `
+//! Both are painted while drawing. The laid out lines keep the plain `label > `
 //! text, which is as wide as its chip, so wrapping, search and copying never
 //! see the chip.
 
@@ -9,16 +9,21 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 
 use super::{DisplayMessage, DisplayRole, message_prefix, message_style};
-use crate::animation::spinner_frame;
+use crate::animation::{pulse, spinner_frame};
 use crate::components::ToolStatus;
-use crate::components::tool_display::{CALL_DONE_GLYPH, LABEL_SEPARATOR, status_style};
-use crate::theme;
+use crate::components::tool_display::{CHIP_SEPARATOR, status_style};
+use crate::theme::{self, dim_style};
 
-/// Columns left of the transcript text: the status glyph and a space.
-pub(super) const GUTTER: u16 = 2;
+/// Columns left of the transcript text. They are the left edge of a chip. A
+/// spinner turns there while work without a chip runs.
+pub(super) const GUTTER: u16 = 1;
 
 const POWERLINE_ARROW: &str = "\u{e0b0}";
 const PLAIN_ARROW: &str = ">";
+
+/// How far a chip fades into the background at the low point of its pulse. Much
+/// further, and its label is hard to read.
+const PULSE_DEPTH: f32 = 0.35;
 
 /// The part of `area` that holds text, right of the gutter.
 pub(super) fn content_area(area: Rect) -> Rect {
@@ -33,6 +38,7 @@ pub(super) fn content_area(area: Rect) -> Rect {
 #[derive(Clone, Copy)]
 pub(super) struct Marks {
     spinner: char,
+    chip_dim: f32,
     chip_end: &'static str,
 }
 
@@ -40,6 +46,7 @@ impl Marks {
     pub fn new(elapsed_ms: u128, powerline_arrows: bool) -> Self {
         Self {
             spinner: spinner_frame(elapsed_ms),
+            chip_dim: pulse(elapsed_ms) * PULSE_DEPTH,
             chip_end: if powerline_arrows {
                 POWERLINE_ARROW
             } else {
@@ -72,10 +79,17 @@ impl Marks {
         )
     }
 
+    /// Running work shows as a pulse of the whole chip, because a glyph on its
+    /// fill is hard to see in a small font. Without a chip it shows as a spinner.
     fn mark(self, style: Style, running: bool, chip: bool) -> Mark {
+        let style = if running && chip {
+            dim_style(style, self.chip_dim)
+        } else {
+            style
+        };
         Mark {
             color: style.fg.unwrap_or(theme::current().foreground),
-            spinner: running.then_some(self.spinner),
+            spinner: (running && !chip).then_some(self.spinner),
             chip_end: chip.then_some(self.chip_end),
         }
     }
@@ -89,20 +103,15 @@ pub(super) struct Mark {
 }
 
 impl Mark {
-    /// The glyph sits on the chip, which keeps its shape when the spinner
-    /// settles into the dot.
     pub fn gutter(self) -> Line<'static> {
         let style = match self.chip_end {
             Some(_) => self.chip_style(),
             None => Style::new().fg(self.color),
         };
-        Line::from(match self.spinner {
-            Some(frame) => Span::styled(format!("{frame} "), style),
-            None => Span::styled(CALL_DONE_GLYPH, style),
-        })
+        Line::from(Span::styled(self.spinner.unwrap_or(' ').to_string(), style))
     }
 
-    /// Turns the `label> ` span that opens {line} into a chip.
+    /// Turns the `label > ` span that opens {line} into a chip.
     pub fn paint_label(self, line: &mut Line<'static>) {
         let Some(chip_end) = self.chip_end else {
             return;
@@ -110,8 +119,8 @@ impl Mark {
         let Some(label) = line
             .spans
             .first()
-            .and_then(|span| span.content.strip_suffix(LABEL_SEPARATOR))
-            .map(str::to_owned)
+            .and_then(|span| span.content.strip_suffix(CHIP_SEPARATOR))
+            .map(|label| format!("{label} "))
         else {
             return;
         };
@@ -135,7 +144,8 @@ impl Mark {
 #[cfg(test)]
 mod tests {
     use super::{GUTTER, Mark, Marks, PLAIN_ARROW, POWERLINE_ARROW, content_area};
-    use crate::components::tool_display::{CALL_DONE_GLYPH, LABEL_SEPARATOR};
+    use crate::animation::{PULSE_PERIOD_MS, spinner_frame};
+    use crate::components::tool_display::{CHIP_SEPARATOR, status_style};
     use crate::components::{DisplayMessage, DisplayRole, ToolStatus};
     use crate::theme;
     use crate::wrap::total_rows;
@@ -150,7 +160,7 @@ mod tests {
 
     fn labelled() -> Vec<Line<'static>> {
         vec![Line::from(vec![
-            Span::raw(format!("{LABEL}{LABEL_SEPARATOR}")),
+            Span::raw(format!("{LABEL}{CHIP_SEPARATOR}")),
             Span::raw(BODY),
         ])]
     }
@@ -159,16 +169,16 @@ mod tests {
         span.style.bg == Some(mark.color) && span.style.fg == Some(theme::current().background)
     }
 
-    #[test_case(ToolStatus::InProgress, false; "running")]
-    #[test_case(ToolStatus::Success, true; "success")]
-    #[test_case(ToolStatus::Error, true; "error")]
-    fn chip_fills_the_gutter(status: ToolStatus, has_dot: bool) {
+    #[test_case(ToolStatus::InProgress; "running")]
+    #[test_case(ToolStatus::Success; "success")]
+    #[test_case(ToolStatus::Error; "error")]
+    fn chip_fills_the_gutter(status: ToolStatus) {
         let _guard = theme::theme_test_guard();
         let mark = Marks::new(0, true).tool(status);
         let gutter = mark.gutter();
         assert_eq!(gutter.width(), usize::from(GUTTER));
         assert!(gutter.spans.iter().all(|span| is_filled(span, mark)));
-        assert_eq!(gutter.spans[0].content == CALL_DONE_GLYPH, has_dot);
+        assert_eq!(gutter.spans[0].content, " ");
     }
 
     #[test]
@@ -196,7 +206,7 @@ mod tests {
         mark.paint_label(&mut painted[0]);
 
         let spans = &painted[0].spans;
-        assert_eq!(spans[0].content, LABEL);
+        assert_eq!(spans[0].content, format!("{LABEL} "));
         assert!(is_filled(&spans[0], mark));
         assert!(!spans[0].style.add_modifier.contains(Modifier::REVERSED));
         assert_eq!(spans[1].content, chip_end);
@@ -204,6 +214,25 @@ mod tests {
         for width in 1..=WIDEST {
             assert_eq!(total_rows(&painted, width), total_rows(&plain, width));
         }
+    }
+
+    #[test_case(ToolStatus::InProgress, true; "running")]
+    #[test_case(ToolStatus::Success, false; "success")]
+    #[test_case(ToolStatus::Error, false; "error")]
+    fn only_a_running_chip_pulses(status: ToolStatus, pulses: bool) {
+        let _guard = theme::theme_test_guard();
+        let [rest, low] =
+            [0, PULSE_PERIOD_MS / 2].map(|elapsed| Marks::new(elapsed, true).tool(status).color);
+        assert_eq!(Some(rest), status_style(status).fg);
+        assert_eq!(rest != low, pulses);
+    }
+
+    #[test_case(DisplayRole::Assistant, ' '; "chip")]
+    #[test_case(DisplayRole::Thinking, spinner_frame(0); "no_chip")]
+    fn only_work_without_a_chip_spins(role: DisplayRole, glyph: char) {
+        let _guard = theme::theme_test_guard();
+        let gutter = Marks::new(0, true).streaming(&role).gutter();
+        assert_eq!(gutter.spans[0].content, glyph.to_string());
     }
 
     #[test_case(DisplayRole::User, true; "user")]
@@ -218,8 +247,8 @@ mod tests {
         assert_eq!(is_filled(&mark.gutter().spans[0], mark), chip);
     }
 
-    #[test_case(Rect::new(3, 1, 10, 5) => Rect::new(5, 1, 8, 5); "roomy")]
-    #[test_case(Rect::new(0, 0, 1, 5) => Rect::new(2, 0, 0, 5); "narrower_than_gutter")]
+    #[test_case(Rect::new(3, 1, 10, 5) => Rect::new(4, 1, 9, 5); "roomy")]
+    #[test_case(Rect::new(0, 0, 1, 5) => Rect::new(1, 0, 0, 5); "as_narrow_as_the_gutter")]
     fn content_sits_right_of_gutter(area: Rect) -> Rect {
         content_area(area)
     }

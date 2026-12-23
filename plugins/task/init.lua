@@ -22,9 +22,9 @@ local RETENTION_LIMIT_ERR = "retention_limit:"
 local RETENTION_LIMIT_HINT =
   ". Ask the user to free finished tasks with /task-retire <task_id> (task_list shows the ids) or raise agent.max_retained_agents."
 local DETAILS_HINT = "Details (click to expand)"
--- Sized for the narrowest body, that of a call two calls deep: the chip (2),
+-- Sized for the narrowest body, that of a call two calls deep: the gutter (1),
 -- two indents (2 + 2) and the column the transcript keeps for its scrollbar.
-local BODY_CHROME_COLS = 7
+local BODY_CHROME_COLS = 6
 local MIN_MD_WIDTH = 20
 local WAITING_TEXT = "Waiting for the subagent…"
 local ACTIVITY_EVENTS = { "ToolStart", "ToolDone" }

@@ -34,9 +34,13 @@ pub struct RenderCtx<'a> {
     pub tool_output_lines: &'a ToolOutputLines,
 }
 
-pub(crate) const LABEL_SEPARATOR: &str = "> ";
-/// Opens what is done, where a spinner turned before.
-pub(crate) const CALL_DONE_GLYPH: &str = "● ";
+/// Follows a label without a chip.
+const LABEL_SEPARATOR: &str = "> ";
+/// Follows a label that is drawn as a chip, and is as wide as what the chip adds
+/// to it: a space, the arrow and another space.
+pub(crate) const CHIP_SEPARATOR: &str = " > ";
+/// Takes the place of the spinner that a plugin drew, once the call is done.
+const CALL_DONE_GLYPH: &str = "● ";
 /// Spans of this style show the live spinner.
 pub(crate) const SPINNER_STYLE: &str = "spinner";
 pub(crate) const SPINNER_STYLE_PREFIX: &str = "spinner:";
@@ -48,27 +52,32 @@ const INSTRUCTIONS_TOOL: &str = "load";
 const UNNAMED_TOOL: &str = "?";
 const THINKING_EXPAND_HINT: &str = " (click to expand)";
 
+const USER_LABEL: &str = "you";
 const THINKING_LABEL: &str = "thinking";
 const CLOSED_MARKER: &str = "▸";
 const OPEN_MARKER: &str = "▾";
 const ELLIPSIS: &str = "…";
 
 static ASSISTANT_PREFIX: OnceLock<Arc<str>> = OnceLock::new();
-static USER_PREFIX: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from("you> "));
+static USER_PREFIX: LazyLock<Arc<str>> = LazyLock::new(|| chip_prefix(USER_LABEL));
 static THINKING_PREFIX: LazyLock<Arc<str>> = LazyLock::new(|| label_prefix(THINKING_LABEL));
 
 pub fn label_prefix(label: &str) -> Arc<str> {
     Arc::from(format!("{label}{LABEL_SEPARATOR}"))
 }
 
+pub fn chip_prefix(label: &str) -> Arc<str> {
+    Arc::from(format!("{label}{CHIP_SEPARATOR}"))
+}
+
 /// The assistant label when no plugin policy answers: the configured
 /// `identity_name`, lowercased. Static per process, so the first call wins.
 pub fn init_assistant_label(identity_name: &str) {
-    let _ = ASSISTANT_PREFIX.set(label_prefix(&identity_name.to_lowercase()));
+    let _ = ASSISTANT_PREFIX.set(chip_prefix(&identity_name.to_lowercase()));
 }
 
 pub fn assistant_prefix() -> Arc<str> {
-    Arc::clone(ASSISTANT_PREFIX.get_or_init(|| label_prefix(DEFAULT_IDENTITY_NAME)))
+    Arc::clone(ASSISTANT_PREFIX.get_or_init(|| chip_prefix(DEFAULT_IDENTITY_NAME)))
 }
 
 pub fn thinking_prefix() -> Arc<str> {
@@ -449,7 +458,7 @@ impl ToolLineBuilder {
         linked: bool,
     ) {
         let mut spans = vec![Span::styled(
-            format!("{tool_name}{LABEL_SEPARATOR}"),
+            format!("{tool_name}{CHIP_SEPARATOR}"),
             theme::current().tool_prefix,
         )];
         let header_start = spans.len();

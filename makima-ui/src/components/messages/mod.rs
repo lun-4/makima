@@ -1257,8 +1257,8 @@ impl MessagesPanel {
             || (self.streaming_thinking.is_animating()
                 && (!self.streaming_thinking_collapsed() || self.thinking_lines != 0));
         Cadence::any([
-            // A running tool and a streaming reply draw a spinner. Output
-            // arriving is data, and `tick` reports that separately.
+            // A running tool and a streaming reply pulse, and thinking spins.
+            // Output arriving is data, and `tick` reports that separately.
             Cadence::when(
                 self.in_progress_count() > 0
                     || !self.streaming_thinking.is_empty()
@@ -2300,8 +2300,8 @@ fn message_prefix<'a>(msg: &'a DisplayMessage, style: &'a RoleStyle) -> &'a str 
     }
 }
 
-/// Carries the role prefix so a query can hit either the prose or the "you>"
-/// and "thinking>" markers the reader sees. Collapsed thinking needs no case of
+/// Carries the role prefix so a query can hit either the prose or the "you"
+/// and "thinking" markers the reader sees. Collapsed thinking needs no case of
 /// its own: its indicator is drawn from the same prefix.
 fn message_search_text(msg: &DisplayMessage) -> String {
     let style = message_style(&msg.role);

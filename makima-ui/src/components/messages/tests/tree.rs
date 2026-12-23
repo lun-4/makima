@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::call_rows::{CallRows, ToolUse};
+use crate::components::messages::rows::INDENT;
 use crate::components::tool_display::status_style;
 use makima_domain::calls::ChildCalls;
 use makima_lua::test_support::{RequestProbe, probed_event_handle};
@@ -112,6 +113,7 @@ fn a_call_wears_its_own_status_at_its_own_depth() {
     let _guard = theme::theme_test_guard();
     let theme = theme::current();
     let mut panel = panel_with_outer(ChildCalls::Result);
+    hold_animation(&mut panel);
     add_call(&mut panel, OUTER, "passed", "");
     start_call(&mut panel, OUTER, "failed");
     end_call(&mut panel, "failed", "", true);
@@ -126,14 +128,15 @@ fn a_call_wears_its_own_status_at_its_own_depth() {
     let text = buffer_text(&terminal);
     let buf = terminal.backend().buffer();
     for (id, indent, style) in [
-        ("passed", GUTTER, theme.tool_success),
-        ("failed", GUTTER, theme.tool_error),
-        ("running", GUTTER, status_style(ToolStatus::InProgress)),
-        ("deep", GUTTER * 2, theme.tool_success),
+        ("passed", INDENT, theme.tool_success),
+        ("failed", INDENT, theme.tool_error),
+        ("running", INDENT, status_style(ToolStatus::InProgress)),
+        ("deep", INDENT * 2, theme.tool_success),
     ] {
         let color = style.fg.expect("a color");
         let row = row_of(&text, id);
-        let chip_end = indent + GUTTER + BASH_TOOL_NAME.len() as u16;
+        let label = format!("{BASH_TOOL_NAME} ");
+        let chip_end = indent + GUTTER + label.len() as u16;
         assert_ne!(buf[(indent - 1, row)].bg, color, "{id} left of its chip");
         for x in indent..chip_end {
             assert_eq!(buf[(x, row)].bg, color, "{id} (x={x})");
