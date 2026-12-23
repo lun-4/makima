@@ -330,14 +330,17 @@ mod tests {
         assert_eq!(fs::read_to_string(copy.path()).unwrap(), BEFORE);
     }
 
-    /// They have the same name, and the same in them.
-    #[test_case(Some(FILE), Some(NAMESAKE), true ; "another folder")]
-    #[test_case(None, None, true ; "nobody knows which")]
-    #[test_case(Some(FILE), Some(FILE), false ; "another session")]
+    /// They have the same name, and the same in them, or what the user wrote.
+    #[test_case(Some(FILE), Some(NAMESAKE), true, BEFORE ; "another folder")]
+    #[test_case(None, None, true, BEFORE ; "nobody knows which")]
+    #[test_case(Some(FILE), Some(FILE), false, BEFORE ; "another session")]
+    #[test_case(Some(FILE), Some(NAMESAKE), true, AFTER ; "another folder that has the text")]
+    #[test_case(None, None, true, AFTER ; "nobody knows which has the text")]
     fn an_edit_does_not_go_to_another_file(
         first: Option<&str>,
         second: Option<&str>,
         same_session: bool,
+        content: &str,
     ) {
         let session = MakimaId::generate();
         let lost = edit_in_vain(session, first);
@@ -345,8 +348,8 @@ mod tests {
             true => session,
             false => MakimaId::generate(),
         };
-        let (copy, told) = open(session, second, BEFORE);
-        assert_eq!(fs::read_to_string(copy.path()).unwrap(), BEFORE);
+        let (copy, told) = open(session, second, content);
+        assert_eq!(fs::read_to_string(copy.path()).unwrap(), content);
         assert!(next_notice(&told).is_none());
         assert_eq!(fs::read_to_string(&lost).unwrap(), AFTER);
         forget(&lost);

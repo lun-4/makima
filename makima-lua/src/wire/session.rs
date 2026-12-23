@@ -26,6 +26,7 @@ use makima_agent::{
 };
 use makima_commands::CommandError;
 use makima_domain::LockExt;
+use makima_domain::id::MakimaId;
 use makima_domain::{ModelId, ModelSelectionPatch};
 use makima_protocol::acp::{SESSION_CANCEL, SESSION_PROMPT};
 use makima_protocol::aside::{AsideNews, AsideParams};
@@ -2420,9 +2421,11 @@ impl SessionClient {
         self.tell(SHELL_CANCEL, &ShellCancel { session_id, id });
     }
 
-    pub fn set_draft(&self, draft: Option<String>, images: Option<Vec<Value>>) {
+    /// {images} is `None` for those that were given to the draft {id} last.
+    pub fn set_draft(&self, id: MakimaId, draft: Option<String>, images: Option<Vec<Value>>) {
         let params = DraftParams {
             session_id: self.0.session_id.clone(),
+            id,
             draft,
             images,
         };

@@ -14,6 +14,7 @@ use makima_agent::{
     SnapshotLine, SubagentInfo, ToolDoneEvent, ToolOutput, ToolRun, ToolStartEvent,
     TurnCompleteEvent, TurnId, TurnOutcome,
 };
+use makima_domain::id::MakimaId;
 use makima_domain::{ModelId, ModelSettings};
 use makima_providers::{Message as ModelMessage, TokenUsage};
 use serde_json::json;
@@ -470,7 +471,7 @@ fn records_without_an_event_wake_the_frontend_once() {
     let _ = open.client.sync().recv();
     assert!(open.client.take_changed());
     assert!(!open.client.take_changed());
-    journal.set_draft(Some(TEXT.into()), None);
+    journal.set_draft(MakimaId::generate(), Some(TEXT.into()), None);
     let _ = open.client.sync().recv();
     assert!(!open.client.take_changed(), "the frontend typed it");
 }

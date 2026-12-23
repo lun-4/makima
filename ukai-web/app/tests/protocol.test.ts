@@ -476,6 +476,33 @@ test("an edit does not go to another file of the same name and content", async (
   }
 });
 
+test("another file that has the text already is no sign that it was saved", async () => {
+  for (const [first, second] of [["/a/notes.md", "/b/notes.md"], [undefined, undefined]]) {
+    const { thread, said, opened, lose, back } = await editing();
+    opened("1", "TODO", first);
+    thread.write("done");
+    await lose();
+    await back();
+    opened("2", "done", second);
+    assert.deepEqual(thread.editor?.earlier, [{ name: first ?? "notes.md", text: "done" }]);
+    assert.equal(thread.hasUnsaved, true);
+    thread.closeEditor();
+    assert.deepEqual(said, [`${first ?? "notes.md"} was not saved:\ndone`]);
+    thread.leave();
+  }
+  // In the same file it is one.
+  const { thread, said, opened, lose, back } = await editing();
+  opened("1", "TODO", "/a/notes.md");
+  thread.write("done");
+  await lose();
+  await back();
+  opened("2", "done", "/a/notes.md");
+  assert.equal(thread.hasUnsaved, false);
+  thread.closeEditor();
+  assert.deepEqual(said, []);
+  thread.leave();
+});
+
 test("a second editor waits for the first, and both are answered", async () => {
   const { thread, results, opened, lose } = await editing();
   opened("1", "one", "/a");

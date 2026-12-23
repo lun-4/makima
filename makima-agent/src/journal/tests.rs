@@ -53,10 +53,10 @@ fn live_projection_matches_log_replay(clear_draft: bool) {
         let journal = SessionJournal::from_session(&stored).unwrap();
         journal.bind_writer(writer).unwrap();
         let before = journal.projection();
-        journal.set_draft(Some(FIRST.into()), None);
+        journal.set_draft(MakimaId::generate(), Some(FIRST.into()), None);
         let typed = journal.projection();
         assert!(before.draft().is_none());
-        journal.set_draft(Some(FIRST.into()), None);
+        journal.set_draft(MakimaId::generate(), Some(FIRST.into()), None);
         assert!(Arc::ptr_eq(&typed, &journal.projection()));
         let mut history = before.root_history().unwrap().clone();
         history.messages = Arc::new(vec![Message::user(SECOND.into())]);
@@ -120,7 +120,7 @@ fn live_projection_matches_log_replay(clear_draft: bool) {
             },
         );
         if clear_draft {
-            journal.set_draft(None, None);
+            journal.set_draft(MakimaId::generate(), None, None);
         }
         let live = journal.projection();
         assert_eq!(

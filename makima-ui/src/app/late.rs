@@ -162,6 +162,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use makima_agent::journal::Draft;
+    use makima_domain::id::MakimaId;
     use makima_providers::ImageMediaType;
 
     use super::super::tests::test_app;
@@ -216,7 +217,11 @@ mod tests {
 
         let mut again = test_app();
         let journal = again.journal().unwrap();
-        journal.set_draft(Some(draft.clone()), Some(kept.images().to_vec()));
+        journal.set_draft(
+            MakimaId::generate(),
+            Some(draft.clone()),
+            Some(kept.images().to_vec()),
+        );
         again.restore_resumed_session();
         assert_eq!(again.input_box.buffer.value(), draft);
         assert_eq!(again.input_box.pending_images().len(), 1);

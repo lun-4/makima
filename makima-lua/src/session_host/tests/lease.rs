@@ -245,7 +245,7 @@ fn draining_the_writer_keeps_the_lock_until_it_is_released() {
         panic!("runtime must retain its held lease");
     };
     let journal = runtime.session.manager.journal();
-    journal.set_draft(Some(FINAL_DRAFT.into()), None);
+    journal.set_draft(MakimaId::generate(), Some(FINAL_DRAFT.into()), None);
     let writer = runtime.checkpoint.clone();
 
     release(runtime);
@@ -291,7 +291,7 @@ fn nothing_is_saved_after_an_in_flight_heartbeat(beat: LockBeat, timeout: Durati
 
     let writer = fixture.live(id, |runtime| {
         let journal = runtime.session.manager.journal();
-        journal.set_draft(Some(UNSAVED.into()), None);
+        journal.set_draft(MakimaId::generate(), Some(UNSAVED.into()), None);
         runtime.checkpoint.clone()
     });
     shut_down(&fixture.host);

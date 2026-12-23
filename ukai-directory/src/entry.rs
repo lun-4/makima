@@ -165,7 +165,7 @@ impl Entry {
                 Err(EntryError::SelfRevocation)
             }
             _ if self.stamp.wall_ms > LATEST_WALL_MS => Err(EntryError::FarFuture),
-            (Key::Node { .. }, Body::Node(_) | Body::Tombstone)
+            (Key::Node { .. }, Body::Node(_))
             | (Key::Project { .. }, Body::Project(_) | Body::Tombstone)
             | (Key::Copy { .. }, Body::Copy(_) | Body::Tombstone)
             | (Key::Revocation { .. }, Body::Revocation { .. })

@@ -392,7 +392,6 @@ fn a_revoked_node_is_out_everywhere_and_cannot_come_back() {
     let mut phone = desk.enroll(2);
     let mut laptop = desk.enroll(3);
     desk.revoke(2, &Choices::default());
-    phone.write(node(2), Body::Tombstone, NOW * 9);
     let comeback = Body::Node(Node {
         name: "me again".to_owned(),
         introduced_by: id(2),
@@ -915,8 +914,11 @@ fn forged_entries_are_refused() {
     assert!(matches!(forged(&entry, 2), EntryError::BadSignature));
     entry.author = id(2);
     assert!(matches!(forged(&entry, 2), EntryError::ForgedIntroduction));
-    entry.body = at(1, "/x");
-    assert!(matches!(forged(&entry, 2), EntryError::WrongBody));
+    // A node leaves by a revocation, and by nothing else.
+    for body in [at(1, "/x"), Body::Tombstone] {
+        entry.body = body;
+        assert!(matches!(forged(&entry, 2), EntryError::WrongBody));
+    }
 }
 
 #[derive(Clone, Debug)]

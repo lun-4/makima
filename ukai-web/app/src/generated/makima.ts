@@ -409,7 +409,7 @@ export type ShellNews =
   | { type: "output"; content: string }
   | { type: "done"; output: string; is_error: boolean };
 
-export type DraftParams = { session_id: string; draft?: string; images?: Array<unknown> };
+export type DraftParams = { session_id: string; id: MakimaId; draft?: string; images?: Array<unknown> };
 
 export type TitleParams = { session_id: string; title: string };
 

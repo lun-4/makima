@@ -17,7 +17,7 @@ use makima_storage::store::StoreError;
 use makima_storage::test_util::test_record;
 use proptest::collection::vec;
 use proptest::prelude::{Just, ProptestConfig, Strategy, any, prop_oneof, proptest};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
 
@@ -85,6 +85,7 @@ fn op() -> impl Strategy<Value = Op> {
 
 struct Fixture {
     journal: Arc<SessionJournal>,
+    writers: [MakimaId; 2],
     writer: Option<SessionWriter>,
     /// The root first.
     agents: Vec<AgentId>,
@@ -100,6 +101,7 @@ impl Fixture {
         let journal = SessionJournal::from_session(&session).unwrap();
         let mut fixture = Self {
             journal: Arc::default(),
+            writers: [MakimaId::generate(), MakimaId::generate()],
             writer: None,
             histories: agents
                 .iter()
@@ -189,9 +191,16 @@ impl Fixture {
             }
             Op::Revise { agent, title } => self.revise(agent, title).await,
             Op::Title(title) => self.journal.set_title(format!("title {title}")),
-            Op::Draft(draft) => self
-                .journal
-                .set_draft(draft.map(|draft| format!("draft {draft}")), None),
+            // Two clients that take turns.
+            Op::Draft(draft) => {
+                let number = usize::from(draft.unwrap_or_default());
+                let images = (number % 3 == 0).then(|| vec![json!(number)]);
+                self.journal.set_draft(
+                    self.writers[number % 2],
+                    draft.map(|draft| format!("draft {draft}")),
+                    images,
+                );
+            }
             Op::Output(id) => self.journal.record_tool_output(
                 &id.to_string(),
                 &ToolOutput::Plain("done".to_owned().into()),

@@ -1069,14 +1069,13 @@ export class Thread extends Store {
       return;
     }
     const { editor: before } = this;
-    const isUnsaved = before !== undefined && ![before.file.content, file.content].includes(before.text);
     // The name and the content of two files may be the same.
     const isSame =
-      file.path !== undefined &&
-      before?.file.path === file.path &&
-      before.file.session_id === file.session_id &&
-      before.file.content === file.content;
-    const goesOn = isUnsaved && isSame;
+      file.path !== undefined && before?.file.path === file.path && before.file.session_id === file.session_id;
+    const isWritten = before !== undefined && before.text !== before.file.content;
+    // Only in that same file its text tells that it was saved after all.
+    const isUnsaved = isWritten && !(isSame && before.text === file.content);
+    const goesOn = isUnsaved && isSame && before.file.content === file.content;
     this.editor = {
       file,
       reply,
@@ -1085,7 +1084,7 @@ export class Thread extends Store {
       isDone: false,
       earlier: [
         ...(before?.earlier ?? []),
-        ...(isUnsaved && !isSame ? [{ name: fileOf(before.file), text: before.text }] : []),
+        ...(isUnsaved && !goesOn ? [{ name: fileOf(before.file), text: before.text }] : []),
       ],
       problem: goesOn ? `This is what you wrote into ${fileOf(file)} before, which was not saved yet.` : undefined,
     };

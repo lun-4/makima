@@ -1888,7 +1888,8 @@ fn compacted_history_metadata_round_trips_and_survives_draft_update() {
 
     let draft = SessionRecord::<Value, Value, Value>::Draft {
         text: Some(PENDING_DRAFT.into()),
-        images: None,
+        images: Vec::new(),
+        keeps_images: false,
     };
     append_jsonl(&dir, session.id, &encode_records(&[draft]).unwrap());
 
@@ -2635,12 +2636,14 @@ fn ui_records_restore_independent_fields_and_refresh_session_listing(clear: bool
     let mut updates: Vec<SessionRecord<Value, Value, Value>> = vec![
         SessionRecord::Draft {
             text: Some(DRAFT.into()),
-            images: Some(vec![serde_json::json!({ "data": DRAFT })]),
+            images: vec![serde_json::json!({ "data": DRAFT })],
+            keeps_images: false,
         },
         // The text changed, and the images did not.
         SessionRecord::Draft {
             text: Some(DRAFT.into()),
-            images: None,
+            images: Vec::new(),
+            keeps_images: true,
         },
         SessionRecord::Title {
             title: TITLE.into(),
@@ -2649,7 +2652,8 @@ fn ui_records_restore_independent_fields_and_refresh_session_listing(clear: bool
     if clear {
         updates.push(SessionRecord::Draft {
             text: None,
-            images: Some(Vec::new()),
+            images: Vec::new(),
+            keeps_images: false,
         });
     }
     append_jsonl(&dir, session.id, &encode_records(&updates).unwrap());
@@ -2659,6 +2663,15 @@ fn ui_records_restore_independent_fields_and_refresh_session_listing(clear: bool
         (!clear).then_some(DRAFT)
     );
     assert_eq!(restored.meta.draft_images.is_empty(), clear);
+    // A record that says nothing of images has none, also one of an older makima.
+    append_jsonl(
+        &dir,
+        session.id,
+        format!("{{\"t\":\"draft\",\"text\":\"{PROMPT}\"}}\n").as_bytes(),
+    );
+    let by_an_older_one = TestSession::load(session.id, &dir).unwrap();
+    assert_eq!(by_an_older_one.meta.input_draft.as_deref(), Some(PROMPT));
+    assert!(by_an_older_one.meta.draft_images.is_empty());
     assert_eq!(restored.title, TITLE);
     assert_eq!(restored.messages(), session.messages());
     assert_eq!(restored.state(), session.state());

@@ -420,9 +420,12 @@ pub enum SessionRecord<M, U, T> {
     #[serde(rename = "draft")]
     Draft {
         text: Option<String>,
-        /// Absent when they are the ones of the draft before.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        images: Option<Vec<serde_json::Value>>,
+        /// Absent for none, as in records from before there were any.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<serde_json::Value>,
+        /// They are the ones of the record before, which are not written again.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keeps_images: bool,
     },
     #[serde(rename = "title")]
     Title { title: String },
@@ -1366,9 +1369,13 @@ where
                     tool_outputs.insert(out_id, Arc::new(d));
                 }
                 SessionRecord::Post { d } => posts.push(d),
-                SessionRecord::Draft { text, images } => {
+                SessionRecord::Draft {
+                    text,
+                    images,
+                    keeps_images,
+                } => {
                     meta.input_draft = text;
-                    if let Some(images) = images {
+                    if !keeps_images {
                         meta.draft_images = images;
                     }
                 }

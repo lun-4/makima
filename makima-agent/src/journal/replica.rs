@@ -303,15 +303,20 @@ impl SessionJournalSnapshot {
                     };
                 });
                 if let Some(draft) = input_draft {
-                    self.update_draft(Some(&draft), Some(&[]));
+                    self.update_draft(Some(&draft), Some(Arc::default()));
                 }
             }
             SessionRecord::Out { id, d } => {
                 Arc::make_mut(&mut self.tool_outputs).insert(id, Arc::new(d));
             }
             SessionRecord::Post { d } => Arc::make_mut(&mut self.posts).push(d),
-            SessionRecord::Draft { text, images } => {
-                self.update_draft(text.as_deref(), images.as_deref());
+            SessionRecord::Draft {
+                text,
+                images,
+                keeps_images,
+            } => {
+                let changed = (!keeps_images).then(|| images.into());
+                self.update_draft(text.as_deref(), changed);
             }
             SessionRecord::Title { title } => self.title = Some(Arc::from(title)),
             SessionRecord::Usage {

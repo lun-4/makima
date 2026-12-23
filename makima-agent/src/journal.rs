@@ -58,6 +58,8 @@ mod replica_tests;
 
 const CONVERSION_RETRY_DELAYS: [Duration; 2] =
     [Duration::from_millis(100), Duration::from_millis(200)];
+/// Clients that never come back leave them behind.
+const MOST_GIVEN_IMAGES: usize = 8;
 const CONVERSION_FAILED: &str = "turn result could not be saved: ";
 
 fn context_address(source: &str) -> String {
@@ -261,6 +263,14 @@ pub struct SessionJournalSnapshot {
     prepared_installed: Option<Arc<AtomicBool>>,
 }
 
+/// The images that somebody gave to a draft of theirs. They are large, and the
+/// text changes with every key, so they are only named after that.
+#[derive(Clone)]
+struct GivenImages {
+    draft: MakimaId,
+    images: Arc<[serde_json::Value]>,
+}
+
 /// A message that the user has not sent. It may be nothing but images.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Draft {
@@ -290,10 +300,10 @@ impl Draft {
     }
 
     /// {images} is `None` when they stay as they are.
-    fn change(&mut self, text: Option<&str>, images: Option<&[serde_json::Value]>) {
+    fn change(&mut self, text: Option<&str>, images: Option<Arc<[serde_json::Value]>>) {
         self.text = text.unwrap_or_default().into();
         if let Some(images) = images {
-            self.images = images.into();
+            self.images = images;
         }
     }
 
@@ -350,7 +360,7 @@ impl SessionJournalSnapshot {
         Some(&self.draft).filter(|draft| !draft.is_empty())
     }
 
-    fn update_draft(&mut self, text: Option<&str>, images: Option<&[serde_json::Value]>) {
+    fn update_draft(&mut self, text: Option<&str>, images: Option<Arc<[serde_json::Value]>>) {
         self.draft.change(text, images);
         self.draft_changed = true;
     }
@@ -658,6 +668,8 @@ pub(crate) struct JournalState {
     captured_unwritten: usize,
     compaction_watchers: Vec<flume::Sender<HistorySnapshot>>,
     feeds: Vec<flume::Sender<Arc<JournalSessionRecord>>>,
+    /// Of the drafts that were written last, by whichever client.
+    given_images: VecDeque<GivenImages>,
 }
 
 /// An owned publication lane, acquired before reading runtime state that the
@@ -842,7 +854,7 @@ impl JournalPrepared {
             let snapshot = Arc::make_mut(&mut state.ready);
             Arc::make_mut(&mut snapshot.context_events).push(event.clone());
             if let Some(draft) = event["input_draft"].as_str() {
-                snapshot.update_draft(Some(draft), Some(&[]));
+                snapshot.update_draft(Some(draft), Some(Arc::default()));
             }
             state.staged[index].histories.remove(agent);
             state.emitted_histories.insert(
@@ -949,6 +961,7 @@ impl Default for SessionJournal {
                 captured_unwritten: 0,
                 compaction_watchers: Vec::new(),
                 feeds: Vec::new(),
+                given_images: VecDeque::new(),
             }),
             writer_error: Mutex::default(),
             conversion_changed: Event::new(),
@@ -1279,20 +1292,49 @@ impl SessionJournal {
         }
     }
 
-    /// {images} is `None` when they stay as they are: they are large, and the
-    /// text changes with every key.
-    pub fn set_draft(&self, text: Option<String>, images: Option<Vec<serde_json::Value>>) {
+    /// Puts the draft {id} of one client in place of whichever there is. {images}
+    /// is `None` for those that were given to {id} last, and never means the
+    /// ones of another draft: when they are not known any more, there are none.
+    pub fn set_draft(
+        &self,
+        id: MakimaId,
+        text: Option<String>,
+        images: Option<Vec<serde_json::Value>>,
+    ) {
         let text = text.filter(|text| !text.is_empty());
         let mut state = self.lock();
+        let given = &mut state.given_images;
+        let known = given.iter().position(|given| given.draft == id);
+        let known = known.and_then(|at| given.remove(at));
+        let images: Arc<[serde_json::Value]> = match images {
+            Some(images) => images.into(),
+            None => known.map_or_else(Arc::default, |known| known.images),
+        };
+        if !images.is_empty() {
+            if given.len() == MOST_GIVEN_IMAGES {
+                given.pop_front();
+            }
+            given.push_back(GivenImages {
+                draft: id,
+                images: Arc::clone(&images),
+            });
+        }
+        let keeps_images = !images.is_empty() && state.ready.draft.images == images;
+        let changed = (!keeps_images).then_some(images);
         let mut draft = state.ready.draft.clone();
-        draft.change(text.as_deref(), images.as_deref());
+        draft.change(text.as_deref(), changed.clone());
         if state.ready.draft == draft {
             return;
         }
         let snapshot = Arc::make_mut(&mut state.ready);
-        snapshot.update_draft(text.as_deref(), images.as_deref());
+        snapshot.update_draft(text.as_deref(), changed.clone());
         snapshot.updated_at = now_epoch();
-        self.push_record(&mut state, SessionRecord::Draft { text, images });
+        let record = SessionRecord::Draft {
+            text,
+            images: changed.map(|images| images.to_vec()).unwrap_or_default(),
+            keeps_images,
+        };
+        self.push_record(&mut state, record);
     }
 
     pub fn usage(&self) -> SessionUsage {

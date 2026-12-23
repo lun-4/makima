@@ -1,7 +1,7 @@
 //! How the agents of a session stand towards new input, and what a client does
 //! about it besides prompting.
 
-use makima_domain::id::AgentId;
+use makima_domain::id::{AgentId, MakimaId};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -186,9 +186,12 @@ pub enum ShellNews {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftParams {
     pub session_id: String,
+    /// Which draft this is. Every client makes one up for its own.
+    pub id: MakimaId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<String>,
-    /// Handed back as they are when the session opens again. Absent when they stay as they are.
+    /// Handed back as they are when the session opens again. Absent for those that were given to
+    /// `id` last, and never the ones of another draft.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<Vec<Value>>,
 }

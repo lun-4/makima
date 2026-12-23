@@ -45,7 +45,11 @@ const NOT_KEPT: &str = "This was not sent and could not be kept";
 pub(super) struct KeptDraft {
     text: String,
     images: Vec<ImageSource>,
-    is_own: bool,
+    /// Since this client wrote it, with the images. What it only found is of
+    /// somebody else.
+    own: Option<MakimaId>,
+    /// The session had it since. Whatever is there later is newer.
+    has_arrived: bool,
     may_be_lost: bool,
 }
 
@@ -71,12 +75,22 @@ impl App {
     }
 
     pub(crate) fn refresh_session_projection(&mut self) -> bool {
-        let Some(client) = &self.session_client else {
-            return self.refresh_from_fixture();
+        let changed = match &self.session_client {
+            Some(client) => {
+                self.message_labels.release();
+                let changed = client.refresh(&mut self.state.projection);
+                self.message_labels.hold(&self.state.projection);
+                changed
+            }
+            None => self.refresh_from_fixture(),
         };
-        self.message_labels.release();
-        let changed = client.refresh(&mut self.state.projection);
-        self.message_labels.hold(&self.state.projection);
+        if changed && !self.kept_draft.has_arrived {
+            let draft = self.state.projection.draft();
+            let (text, images) =
+                draft.map_or(("", 0), |draft| (draft.text(), draft.images().len()));
+            let kept = &self.kept_draft;
+            self.kept_draft.has_arrived = text == kept.text && images == kept.images.len();
+        }
         changed
     }
 
@@ -136,21 +150,26 @@ impl App {
         let KeptDraft {
             text,
             images: kept,
+            own,
             may_be_lost,
             ..
         } = &self.kept_draft;
         let is_same = |(one, two): (&ImageSource, &ImageSource)| Arc::ptr_eq(&one.data, &two.data);
         let has_images = images.len() == kept.len() && images.iter().zip(kept).all(is_same);
-        let writes_images = *may_be_lost || !has_images && (with_images || images.is_empty());
-        if !writes_images && text.split('\n').eq(self.draft_lines()) {
+        let changes_images = !has_images && (with_images || images.is_empty());
+        let is_changed = changes_images || !text.split('\n').eq(self.draft_lines());
+        if !is_changed && !may_be_lost {
             return;
         }
+        // Another client may have put its draft there since this one looked.
+        let writes_images = changes_images || *may_be_lost || own.is_none();
+        let id = own.unwrap_or_else(MakimaId::generate);
         let text = self.draft_lines().collect::<Vec<_>>().join("\n");
         let draft = (!text.is_empty()).then(|| text.clone());
         let written = writes_images.then(|| images.iter().map(|image| json!(image)).collect());
         match &self.session_client {
-            Some(client) => client.set_draft(draft, written),
-            None => self.save_fixture_draft(draft, written),
+            Some(client) => client.set_draft(id, draft, written),
+            None => self.save_fixture_draft(id, draft, written),
         }
         self.kept_draft = KeptDraft {
             text,
@@ -159,14 +178,19 @@ impl App {
             } else {
                 mem::take(&mut self.kept_draft.images)
             },
-            is_own: true,
+            own: Some(id),
+            has_arrived: false,
             may_be_lost: false,
         };
     }
 
-    /// What this client wrote may have got lost with the connection.
+    /// What this client wrote last may have got lost with the connection, unless
+    /// it was seen there.
     pub(crate) fn doubt_draft(&mut self) {
-        self.kept_draft.may_be_lost = self.kept_draft.is_own;
+        let KeptDraft {
+            own, has_arrived, ..
+        } = &self.kept_draft;
+        self.kept_draft.may_be_lost = own.is_some() && !has_arrived;
     }
 
     fn restore_draft(&mut self) {
@@ -204,12 +228,12 @@ impl App {
     }
 
     #[cfg(not(test))]
-    fn save_fixture_draft(&self, _: Option<String>, _: Option<Vec<Value>>) {}
+    fn save_fixture_draft(&self, _: MakimaId, _: Option<String>, _: Option<Vec<Value>>) {}
 
     #[cfg(test)]
-    fn save_fixture_draft(&self, draft: Option<String>, images: Option<Vec<Value>>) {
+    fn save_fixture_draft(&self, id: MakimaId, draft: Option<String>, images: Option<Vec<Value>>) {
         if let Some(journal) = self.journal() {
-            journal.set_draft(draft, images);
+            journal.set_draft(id, draft, images);
         }
     }
 
@@ -596,7 +620,9 @@ mod tests {
     use makima_agent::permissions::PermissionSnapshot;
     use makima_agent::{AgentId, HistorySnapshot, SubagentInfo, ToolOutput};
     use makima_domain::{Post, PostLevel};
-    use makima_providers::{ContentBlock, Effort, Message, ModelSettings, Role, ThinkingConfig};
+    use makima_providers::{
+        ContentBlock, Effort, ImageMediaType, Message, ModelSettings, Role, ThinkingConfig,
+    };
     use std::sync::Arc;
 
     use crate::model_id;
@@ -608,7 +634,8 @@ mod tests {
     use makima_storage::sessions::{StoredEffect, StoredRule};
 
     use super::{
-        CLOSED_AGENT_TEXT, DORMANT_AGENT_TEXT, DisplayRole, RETIRED_AGENT_TEXT, session_has_content,
+        CLOSED_AGENT_TEXT, DORMANT_AGENT_TEXT, DisplayRole, ImageSource, MakimaId,
+        RETIRED_AGENT_TEXT, json, session_has_content,
     };
 
     const TRANSCRIPT: &str = "configured-child";
@@ -843,7 +870,8 @@ mod tests {
         let mut app = super::super::tests::test_app();
         app.persist_input();
         let journal = app.journal().unwrap();
-        journal.set_draft(Some(TRANSCRIPT.into()), None);
+        let other = MakimaId::generate();
+        journal.set_draft(other, Some(TRANSCRIPT.into()), None);
         app.refresh_session_projection();
         app.persist_input();
         assert!(app.leave_input(true).is_empty());
@@ -853,13 +881,72 @@ mod tests {
         app.input_box.set_input("mine".into());
         app.persist_input();
         // As if that got lost on the way.
-        journal.set_draft(None, None);
+        journal.set_draft(other, None, None);
         app.persist_input();
         assert!(journal.projection().draft().is_none());
         app.doubt_draft();
         app.persist_input();
         let kept = journal.projection();
         assert_eq!(kept.draft().map(Draft::text), Some("mine"));
+
+        // The other one goes on writing, and then the connection breaks.
+        app.refresh_session_projection();
+        journal.set_draft(other, Some("newer".into()), None);
+        app.doubt_draft();
+        app.persist_input();
+        let kept = journal.projection();
+        assert_eq!(kept.draft().map(Draft::text), Some("newer"));
+    }
+
+    fn screenshot(data: &str) -> ImageSource {
+        ImageSource::new(ImageMediaType::Png, data.into())
+    }
+
+    /// Two clients show the same thread, and both write.
+    #[test]
+    fn a_draft_never_has_the_image_of_another_client() {
+        let mut app = super::super::tests::test_app();
+        let journal = app.journal().unwrap();
+        let other = MakimaId::generate();
+        let theirs = vec![json!(screenshot("dGhlaXJz"))];
+        let mine = screenshot("bWluZQ==");
+        let kept = |text: &str| {
+            let snapshot = journal.projection();
+            let draft = snapshot.draft().unwrap();
+            assert_eq!(draft.text(), text);
+            draft.images().to_vec()
+        };
+        journal.set_draft(other, Some("caption".into()), Some(theirs.clone()));
+        app.input_box.set_input("unrelated".into());
+        app.persist_input();
+        assert!(
+            kept("unrelated").is_empty(),
+            "it was sent with the next one"
+        );
+        assert!(app.leave_input(true).is_empty());
+        assert!(kept("unrelated").is_empty());
+
+        // Neither loses its own when they take turns, which are not sent again.
+        app.input_box.attach_image(mine.clone());
+        assert!(app.leave_input(true).is_empty());
+        journal.set_draft(other, Some("caption 2".into()), Some(theirs.clone()));
+        app.input_box.set_input("mine".into());
+        app.persist_input();
+        assert_eq!(kept("mine"), [json!(mine)]);
+        journal.set_draft(other, Some("caption 3".into()), None);
+        assert_eq!(kept("caption 3"), theirs);
+
+        // And what this client found is not what it writes over later.
+        let mut late = super::super::tests::test_app();
+        let journal = late.journal().unwrap();
+        journal.set_draft(other, Some("found".into()), Some(vec![json!(mine)]));
+        late.refresh_session_projection();
+        late.restore_draft();
+        journal.set_draft(other, Some("caption".into()), Some(theirs));
+        late.input_box.set_input("found, and changed".into());
+        late.persist_input();
+        let snapshot = journal.projection();
+        assert_eq!(snapshot.draft().unwrap().images(), [json!(mine)]);
     }
 
     #[test]

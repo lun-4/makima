@@ -1001,10 +1001,12 @@ impl SessionInput {
             SESSION_DRAFT => {
                 let DraftParams {
                     session_id: _,
+                    id,
                     draft,
                     images,
                 } = from_value(params)?;
-                self.root.manager().journal().set_draft(draft, images);
+                let journal = self.root.manager().journal();
+                journal.set_draft(id, draft, images);
             }
             SESSION_TITLE => {
                 let TitleParams {
