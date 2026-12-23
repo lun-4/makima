@@ -128,9 +128,10 @@ fn check_disallowed_tools(cli: &Cli, registry: &ToolRegistry) -> Result<()> {
         .map(String::as_str)
         .filter(|name| {
             !name.is_empty()
-                && *name != TOOL_SEARCH_TOOL_NAME
                 && blocked_mcp_key(name).is_none()
-                && !tool_name_forms(name).iter().any(|form| registry.has(form))
+                && !tool_name_forms(name)
+                    .iter()
+                    .any(|form| form == TOOL_SEARCH_TOOL_NAME || registry.has(form))
         })
         .collect();
     if unknown.is_empty() {
@@ -567,6 +568,7 @@ mod tests {
     #[test_case("srv.*,mcp__srv" ; "mcp_server")]
     #[test_case("mcp__my_srv__get" ; "mcp_server_checked_apart")]
     #[test_case(TOOL_SEARCH_TOOL_NAME ; "tool_search")]
+    #[test_case("ToolSearch" ; "tool_search_pascal_case")]
     fn known_disallowed_tools_pass(names: &str) {
         check_disallowed(names).unwrap();
     }
