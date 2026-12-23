@@ -59,6 +59,8 @@ struct JobMeta {
     pid: u32,
     callbacks: JobCallbacks,
     event_rx: Option<flume::Receiver<JobEvent>>,
+    /// Stdout and stderr lines a timed-out `jobwait` read, for the next one.
+    waited_lines: (Vec<String>, Vec<String>),
 }
 
 /// A child no thread waits for yet. Dropping it kills and reaps the child, so
@@ -392,6 +394,7 @@ impl JobStore {
                 pid,
                 callbacks,
                 event_rx: Some(event_rx),
+                waited_lines: Default::default(),
             },
         );
 
@@ -622,6 +625,9 @@ pub(crate) fn kill_process_group(pid: u32) {
 /// command that names a missing program does start: the shell reports it on
 /// stderr and exits with a nonzero code.
 ///
+/// The call returns two values, so put the id in a local before you pass it
+/// to `table.insert`.
+///
 /// @param cmd string|string[] Shell command to run, or array of arguments.
 /// @param opts table? Optional settings:
 ///   `cwd` (string?) working directory (tilde is expanded).
@@ -695,9 +701,10 @@ fn jobstop(lua: &Lua, #[ctx] plugin: Arc<str>, job_id: u32) -> LuaResult<()> {
 /// table with `stdout`, `stderr`, and `exit_code`.
 ///
 /// Nil without an error means the timeout passed first and the job is still
-/// running. Nil plus an error means there is no job to wait for: the id is
-/// unknown, or the job has ended and its exit was already delivered to
-/// `on_exit` or an earlier `jobwait`.
+/// running. The next `jobwait` returns the output read so far too. Nil plus
+/// an error means this call cannot wait for the job: the id is unknown, the
+/// job has ended and its exit was already delivered to `on_exit` or an
+/// earlier `jobwait`, or another `jobwait` is already waiting for it.
 ///
 /// While waiting, the job's `on_stdout`, `on_stderr`, and `on_exit`
 /// callbacks fire as events arrive (like Neovim), so you can stream
@@ -733,8 +740,11 @@ async fn jobwait(
     let deadline = smol::Timer::after(timeout);
     futures_lite::pin!(deadline);
 
-    let mut stdout_lines = Vec::new();
-    let mut stderr_lines = Vec::new();
+    let (mut stdout_lines, mut stderr_lines) = with_jobs(&lua, |store| {
+        let job = store.jobs.get_mut(&job_id);
+        job.map(|job| std::mem::take(&mut job.waited_lines))
+    })
+    .unwrap_or_default();
 
     let exit_code = loop {
         let event =
@@ -745,6 +755,11 @@ async fn jobwait(
             .await;
 
         let Some(event) = event else {
+            with_jobs(&lua, |store| {
+                if let Some(job) = store.jobs.get_mut(&job_id) {
+                    job.waited_lines = (stdout_lines, stderr_lines);
+                }
+            });
             return Ok((None, None));
         };
         let event = try_pair!(event);
@@ -876,7 +891,7 @@ lua_table! {
     ///
     /// ```lua
     /// local id = assert(makima.fn.jobstart("git status", {
-    ///   on_exit = function(code) print("done: " .. code) end,
+    ///   on_exit = function(_, code) print("done: " .. code) end,
     /// }))
     /// ```
     "makima.fn" => pub(crate) fn create_fn_table(
@@ -994,6 +1009,7 @@ mod tests {
                     pid: 0,
                     callbacks: JobCallbacks::default(),
                     event_rx: Some(event_rx),
+                    waited_lines: Default::default(),
                 },
             );
         });
@@ -1412,6 +1428,7 @@ mod tests {
                         ..JobCallbacks::default()
                     },
                     event_rx: None,
+                    waited_lines: Default::default(),
                 },
             );
         });
@@ -1443,6 +1460,7 @@ mod tests {
                     ..JobCallbacks::default()
                 },
                 event_rx: None,
+                waited_lines: Default::default(),
             },
         );
         assert_eq!(Arc::strong_count(&capture), 2);

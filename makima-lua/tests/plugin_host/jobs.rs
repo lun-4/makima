@@ -75,6 +75,45 @@ fn jobwait_fires_callbacks_while_waiting() {
     assert_eq!(out, "a,b exit=7 stdout=a,b");
 }
 
+/// Opening a FIFO blocks until its other end opens too, so the job stops
+/// between its lines until the second job lets it go on.
+#[cfg(unix)]
+#[test]
+fn jobwait_returns_output_read_before_earlier_timeouts() {
+    let reg = fresh_registry();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let gate = dir.path().join("gate").display().to_string();
+    let src = format!(
+        r#"makima.api.register_tool({{
+            name = "job_timeouts",
+            description = "times out twice before the job ends",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function(input, ctx)
+                local seen = 0
+                local function count() seen = seen + 1 end
+                local id = assert(makima.fn.jobstart(
+                    "mkfifo '{gate}'; echo a; echo b >&2; read _ < '{gate}'; echo c; echo d >&2",
+                    {{ on_stdout = count, on_stderr = count }}
+                ))
+                local function time_out()
+                    local result, err = makima.fn.jobwait(id, 1)
+                    assert(result == nil and err == nil)
+                end
+                repeat time_out() until seen == 2
+                time_out()
+                assert(makima.fn.jobwait(assert(makima.fn.jobstart("echo > '{gate}'"))))
+                local result = assert(makima.fn.jobwait(id))
+                return (result.stdout .. "|" .. result.stderr):gsub("\n", ",")
+            end
+        }})"#,
+    );
+    host.load_source("job_timeouts", &src).unwrap();
+    let out = exec_tool(&reg, "job_timeouts", serde_json::json!({})).unwrap();
+    assert_eq!(out, "a,c|b,d");
+}
+
 #[test]
 fn jobstart_invalid_cwd_errors_with_expanded_path() {
     let reg = fresh_registry();

@@ -3550,7 +3550,7 @@ whether programs are installed.
 
 ```lua
 local id = assert(makima.fn.jobstart("git status", {
-  on_exit = function(code) print("done: " .. code) end,
+  on_exit = function(_, code) print("done: " .. code) end,
 }))
 ```
 
@@ -3571,6 +3571,9 @@ When the process cannot start, for example because `cwd` or the program
 of an argument array does not exist, you get nil plus an error. A shell
 command that names a missing program does start: the shell reports it on
 stderr and exits with a nonzero code.
+
+The call returns two values, so put the id in a local before you pass it
+to `table.insert`.
 
 Requires the `run` [plugin permission](#plugin-permissions).
 
@@ -3635,9 +3638,10 @@ Wait for a job to finish and collect its output. Returns a result
 table with `stdout`, `stderr`, and `exit_code`.
 
 Nil without an error means the timeout passed first and the job is still
-running. Nil plus an error means there is no job to wait for: the id is
-unknown, or the job has ended and its exit was already delivered to
-`on_exit` or an earlier `jobwait`.
+running. The next `jobwait` returns the output read so far too. Nil plus
+an error means this call cannot wait for the job: the id is unknown, the
+job has ended and its exit was already delivered to `on_exit` or an
+earlier `jobwait`, or another `jobwait` is already waiting for it.
 
 While waiting, the job's `on_stdout`, `on_stderr`, and `on_exit`
 callbacks fire as events arrive (like Neovim), so you can stream
