@@ -86,6 +86,8 @@ A server name holds only letters, digits and `-`, so `mcp__my_srv__get` names no
 
 `--allowed-tools` lets every MCP tool through, whatever it lists.
 
+Both lists hold for every agent in the run, subagents restored from a saved session included. The session keeps the tools a subagent was saved with, so a later run without the flag gives them back.
+
 ### Permission modes (SDK)
 
 | Mode | Effect |
