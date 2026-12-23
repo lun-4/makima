@@ -11,7 +11,7 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, bail, eyre};
 
 use makima_agent::mcp::config::load_config as load_mcp_config;
-use makima_agent::mcp::{TOOL_SEARCH_TOOL_NAME, blocked_mcp_key, check_blocked_servers};
+use makima_agent::mcp::{TOOL_SEARCH_TOOL_NAME, blocked_mcp_key, check_configured_servers};
 use makima_agent::model_tiers;
 use makima_agent::tools::ToolRegistry;
 use makima_config::project::ProjectConfig;
@@ -28,7 +28,6 @@ use crate::storage_setup::open_store_or_warn;
 use crate::{logging, update};
 
 const CWD_ERR: &str = "cannot read the current directory (was it deleted?)";
-const MCP_CONFIG_ERR: &str = "MCP config error";
 const UNMATCHED_RULE_WARNING: &str = "permission rule matches no tool in this project";
 const UNKNOWN_DISALLOWED_ERR: &str =
     "--disallowed-tools names a tool that no loaded plugin provides";
@@ -159,15 +158,8 @@ fn check_disallowed_servers(
     project_config: &ProjectConfig,
 ) -> Result<()> {
     let (config, config_errors) = load_mcp_config(cwd, project_config.clone());
-    check_blocked_servers(&agent.disabled_tools, config.mcp.keys().map(String::as_str)).map_err(
-        |error| {
-            if config_errors.is_empty() {
-                eyre!(error)
-            } else {
-                eyre!("{error}\n{MCP_CONFIG_ERR}: {config_errors}")
-            }
-        },
-    )
+    check_configured_servers(&agent.disabled_tools, &config, &config_errors)
+        .map_err(|error| eyre!(error))
 }
 
 pub fn dispatch(mut cli: Cli) -> Result<()> {
@@ -336,7 +328,7 @@ mod tests {
     use clap::Parser;
     use test_case::test_case;
 
-    use makima_agent::mcp::UNKNOWN_SERVER_ERR;
+    use makima_agent::mcp::{MCP_CONFIG_ERR, UNKNOWN_SERVER_ERR};
     use makima_config::locations::PROJECT_DIR;
     use makima_config::{GatedFile, PluginsConfig, RawConfig};
     use makima_lua::ui_sink::{HeadlessUi, HostUi};

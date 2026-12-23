@@ -51,7 +51,8 @@ use self::config::{
 };
 pub(crate) use self::disallowed::is_blocked;
 pub use self::disallowed::{
-    UNKNOWN_SERVER_ERR, UNKNOWN_TOOL_WARNING, blocked_mcp_key, check_blocked_servers,
+    MCP_CONFIG_ERR, UNKNOWN_SERVER_ERR, UNKNOWN_TOOL_WARNING, blocked_mcp_key,
+    check_configured_servers,
 };
 use self::error::McpError;
 use self::http::HttpTransport;
@@ -942,7 +943,7 @@ pub async fn start_with_extra_and_commands(
             }
         }
     }
-    check_blocked_servers(blocked, config.mcp.keys().map(String::as_str))?;
+    check_configured_servers(blocked, &config, &config_errors)?;
     Ok((
         start_with_config_inner(config, Some(registry)),
         config_errors,

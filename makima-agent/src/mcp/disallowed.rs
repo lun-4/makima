@@ -6,7 +6,7 @@
 use makima_config::is_valid_server_name;
 use tracing::warn;
 
-use super::config::McpServerStatus;
+use super::config::{McpConfig, McpConfigErrors, McpServerStatus};
 use super::{McpHandle, SEPARATOR, WIRE_SEPARATOR};
 
 /// Claude Code's spelling: `mcp__server__tool`, or `mcp__server` for the whole server.
@@ -14,6 +14,7 @@ const CLAUDE_CODE_PREFIX: &str = "mcp__";
 const WHOLE_SERVER: &str = "*";
 const NO_SERVERS: &str = "none";
 const SERVER_NAME_HINT: &str = "Server names hold only ASCII letters, digits and '-'";
+pub const MCP_CONFIG_ERR: &str = "MCP config error";
 pub const UNKNOWN_SERVER_ERR: &str =
     "--disallowed-tools names an MCP server that is not configured";
 pub const UNKNOWN_TOOL_WARNING: &str =
@@ -29,9 +30,10 @@ pub fn blocked_mcp_key(name: &str) -> Option<String> {
         Some(rest) => rest
             .split_once(WIRE_SEPARATOR)
             .unwrap_or((rest, WHOLE_SERVER)),
-        None => name
-            .split_once(SEPARATOR)
-            .or_else(|| name.split_once(WIRE_SEPARATOR))?,
+        None => [SEPARATOR, WIRE_SEPARATOR]
+            .into_iter()
+            .filter_map(|separator| name.split_once(separator))
+            .min_by_key(|(server, _)| server.len())?,
     };
     is_mcp_pair(server, tool).then(|| format!("{server}{SEPARATOR}{tool}"))
 }
@@ -65,10 +67,27 @@ fn key_server(key: &str) -> Option<&str> {
         .map(|(server, _)| server)
 }
 
+/// Fails on a key in `blocked` whose server `config` does not configure. A
+/// broken `mcp.toml` may be why a server is missing, so `config_errors`
+/// come along in the error.
+pub fn check_configured_servers(
+    blocked: &[String],
+    config: &McpConfig,
+    config_errors: &McpConfigErrors,
+) -> Result<(), String> {
+    check_blocked_servers(blocked, config.mcp.keys().map(String::as_str)).map_err(|error| {
+        if config_errors.is_empty() {
+            error
+        } else {
+            format!("{error}\n{MCP_CONFIG_ERR}: {config_errors}")
+        }
+    })
+}
+
 /// Fails on a key in `blocked` whose server is not one of `servers`. A
 /// disabled server counts, so blocking its tools stays valid once it is
 /// turned on. Entries that are no MCP key are skipped.
-pub fn check_blocked_servers<'a>(
+fn check_blocked_servers<'a>(
     blocked: &[String],
     servers: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), String> {
@@ -157,6 +176,8 @@ mod tests {
     #[test_case("srv__get", "srv.get" ; "wire")]
     #[test_case("mcp__srv__get", "srv.get" ; "claude_code")]
     #[test_case("srv__get__all", "srv.get__all" ; "wire_tool_with_separator")]
+    #[test_case("srv__tool.with.dots", "srv.tool.with.dots" ; "wire_tool_with_dots")]
+    #[test_case("srv.tool__x", "srv.tool__x" ; "qualified_tool_with_separator")]
     #[test_case("srv.*", "srv.*" ; "qualified_server")]
     #[test_case("srv__*", "srv.*" ; "wire_server")]
     #[test_case("mcp__srv", "srv.*" ; "claude_code_server")]

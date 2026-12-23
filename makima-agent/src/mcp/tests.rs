@@ -6,9 +6,14 @@ use super::*;
 use crate::test_util::HANG_GUARD;
 use async_lock::Mutex as AsyncMutex;
 use config::{RawServerConfig, RawStdioFields, RawTransport};
+use makima_config::GatedFile;
+use makima_config::locations::PROJECT_DIR;
 use makima_providers::Role;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use test_case::test_case;
+
+const BROKEN_MCP_TOML: &str = "[mcp.srv\n";
+const BLOCKED_TOOL: &str = "srv.get";
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
@@ -916,4 +921,26 @@ fn is_valid_tool_name_enforces_wire_format() {
     assert!(!is_valid_tool_name("tool!"));
     assert!(!is_valid_tool_name("*"));
     assert!(!is_valid_tool_name(&"a".repeat(65)));
+}
+
+/// A broken `mcp.toml` loses its servers, so the error names the cause too,
+/// as the startup check of the CLI does.
+#[test]
+fn unknown_server_after_the_merge_carries_the_config_error() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(PROJECT_DIR)).unwrap();
+    let project = ProjectConfig::for_project(dir.path());
+    std::fs::write(project.gated_path(GatedFile::Mcp).unwrap(), BROKEN_MCP_TOML).unwrap();
+    let started = smol::block_on(start_with_extra_and_commands(
+        dir.path(),
+        project,
+        Vec::new(),
+        CommandRegistry::new(),
+        &[BLOCKED_TOOL.to_owned()],
+    ));
+    let Err(message) = started else {
+        panic!("an unknown server must fail the start");
+    };
+    assert!(message.contains(UNKNOWN_SERVER_ERR), "{message}");
+    assert!(message.contains(MCP_CONFIG_ERR), "{message}");
 }
