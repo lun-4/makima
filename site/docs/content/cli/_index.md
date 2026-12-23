@@ -80,7 +80,11 @@ ACP applies the global flags too, so `makima --allowed-tools read,grep --yolo ac
 
 `--allowed-tools` knows only the built-in tools. `--disallowed-tools` takes any tool that a loaded plugin provides, your own plugins included, because Makima checks it after the plugins have loaded. Any other name stops the run, so a script never carries on with a tool it meant to block. That includes Claude Code tools Makima does not have, such as `NotebookEdit`, and the tool of a plugin you turned off: after `plugins.webfetch = { enabled = false }`, drop `webfetch` from the list.
 
-`--disallowed-tools` cannot block MCP tools yet, and their names are an error too. Use a [deny rule](/docs/permissions/#mcp-tool-permissions) to refuse their calls instead.
+`--disallowed-tools` blocks MCP tools too. Name one as `server.tool`, `server__tool`, or `mcp__server__tool` (the Claude Code form), and a whole server as `server.*` or `mcp__server`. The model is not offered a blocked tool, [`tool_search`](/docs/mcp/) does not find it, and nobody can call it: not the model, not a subagent, not a `code_execution` script. You can block `tool_search` itself, and then every MCP tool is sent upfront instead of deferred.
+
+A server name holds only letters, digits and `-`, so `mcp__my_srv__get` names no server: write the server as `mcp.toml` names it. Naming a server that no `mcp.toml` configures stops Makima at startup. A disabled server counts as configured. A server lists its tools only once it connects, so a tool name it does not publish is reported then: as a warning in the TUI, and in the log for `--print` and ACP. ACP clients bring their own servers, so ACP checks the server names for each new session, and the session fails to open on an unknown one.
+
+`--allowed-tools` lets every MCP tool through, whatever it lists.
 
 ### Permission modes (SDK)
 

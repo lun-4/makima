@@ -48,6 +48,7 @@ use test_case::test_case;
 use super::content::UNSUPPORTED_CONTENT_BLOCK;
 use super::mcp_servers::injected_servers;
 use super::*;
+use makima_agent::mcp::UNKNOWN_SERVER_ERR;
 use makima_agent::mcp::config::RawTransport;
 use makima_agent::session::SessionEventPump;
 use makima_agent::test_util::{GateCall, HANG_GUARD, gated_writer};
@@ -103,6 +104,9 @@ const DISCOVERY_PROVIDER: &str = "acp-test";
 const DISCOVERY_MODEL_ID: &str = "acp-discovery-refresh-test";
 const DISCOVERED_WINDOW: u32 = 524_000;
 const NEW_SESSION_REQUEST: i64 = 91;
+const INJECTED_SERVER: &str = "injected";
+const BLOCKED_INJECTED_TOOL: &str = "injected.get";
+const UNREACHABLE_SERVER_URL: &str = "http://127.0.0.1:9";
 const RESET_STATE_KEY: &str = "acp/reset-state";
 const RESET_STATE_VALUE: &str = "previous session value";
 static MANAGED_PLUGIN_TEST: Mutex<()> = Mutex::new(());
@@ -2464,6 +2468,44 @@ fn closing_a_session_releases_its_orchestration() {
         close_session(&mut srv).await;
         host.wait_for_worker_barrier_for_test();
         assert_eq!(Arc::strong_count(&orchestration), 1);
+    });
+}
+
+/// A client brings its servers with each session, so only the merge can tell
+/// whether `--disallowed-tools` names a server this session has.
+#[test_case(true ; "injected_server_is_known")]
+#[test_case(false ; "unknown_server_fails_the_session")]
+fn new_session_checks_disallowed_servers_after_the_merge(inject: bool) {
+    configure_test_paths();
+    smol::block_on(async {
+        let cwd = TempDir::new().unwrap();
+        let mut params = test_params(test_model(SPAWN_TEST_SPEC), cwd.path().to_path_buf());
+        params.config.disabled_tools = vec![BLOCKED_INJECTED_TOOL.into()];
+        let servers = if inject {
+            serde_json::json!([{
+                "type": "http",
+                "name": INJECTED_SERVER,
+                "url": UNREACHABLE_SERVER_URL,
+                "headers": []
+            }])
+        } else {
+            serde_json::json!([])
+        };
+        let (mut srv, _, _out_rx, _) = server_awaiting_answer();
+        let request = serde_json::json!({
+            "params": { "cwd": cwd.path(), "mcpServers": servers }
+        });
+        let result = new_session(&mut srv, &request, &params).await;
+        if inject {
+            result.unwrap();
+            close_session(&mut srv).await;
+        } else {
+            let error = result.unwrap_err();
+            let data = error.data.unwrap();
+            let message = data.as_str().unwrap();
+            assert!(message.contains(UNKNOWN_SERVER_ERR), "{message}");
+            assert!(message.contains(BLOCKED_INJECTED_TOOL), "{message}");
+        }
     });
 }
 

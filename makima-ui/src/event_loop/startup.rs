@@ -1,10 +1,13 @@
+use std::collections::HashSet;
 use std::sync::{Arc, Once};
 
 use color_eyre::Result;
 use color_eyre::eyre::{Report, eyre};
 use makima_agent::McpConfigErrors;
+use makima_agent::mcp::UNKNOWN_TOOL_WARNING;
 use makima_agent::session::PrepareOptions;
 use makima_providers::{Model, PreparedProvider};
+use tracing::warn;
 
 use crate::AppSession;
 use crate::agent::pending::PendingProvider;
@@ -21,6 +24,7 @@ use super::spawn::SpawnCtx;
 const NO_SESSIONS_ERR: &str = "event loop needs at least one session";
 const RELOAD_ACTION: &str = "reload the open sessions";
 const MCP_CONFIG_ERROR_KEY: &str = "mcp_config_error";
+const MCP_UNKNOWN_DISALLOWED_KEY: &str = "mcp_unknown_disallowed";
 const STARTUP_NOTICE_KEY: &str = "startup_notice";
 const STARTUP_WARNINGS_KEY: &str = "startup_warnings";
 const WARNING_SEPARATOR: &str = "; ";
@@ -169,6 +173,33 @@ pub(super) fn flash_notices(
     }
 }
 
+/// Warns about the blocked MCP tools that a connected server turned out not to
+/// publish, each name once however often its server reconnects. Returns
+/// whether it raised a notice.
+pub(super) fn notice_unknown_blocked_tools(
+    app: &mut App,
+    unknown: &[&str],
+    reported: &mut HashSet<String>,
+) -> bool {
+    let fresh: Vec<&str> = unknown
+        .iter()
+        .copied()
+        .filter(|tool| !reported.contains(*tool))
+        .collect();
+    if fresh.is_empty() {
+        return false;
+    }
+    for tool in &fresh {
+        reported.insert((*tool).to_owned());
+        warn!(tool, "{UNKNOWN_TOOL_WARNING}");
+    }
+    app.notify(
+        Notice::warn(format!("{UNKNOWN_TOOL_WARNING}: '{}'", fresh.join("', '")))
+            .key(MCP_UNKNOWN_DISALLOWED_KEY),
+    );
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -180,6 +211,42 @@ mod tests {
     const STARTUP_NOTICE: &str = "resumed";
     const FIRST_WARNING: &str = "first";
     const SECOND_WARNING: &str = "second";
+    const UNKNOWN_TOOL: &str = "srv.missing";
+    const OTHER_UNKNOWN_TOOL: &str = "srv.gone";
+
+    #[test]
+    fn unknown_blocked_tools_are_noticed_once_per_name() {
+        let mut app = crate::app::tests::test_app();
+        let mut reported = HashSet::new();
+        assert!(notice_unknown_blocked_tools(
+            &mut app,
+            &[UNKNOWN_TOOL],
+            &mut reported
+        ));
+        assert!(!notice_unknown_blocked_tools(
+            &mut app,
+            &[UNKNOWN_TOOL],
+            &mut reported
+        ));
+        assert!(notice_unknown_blocked_tools(
+            &mut app,
+            &[UNKNOWN_TOOL, OTHER_UNKNOWN_TOOL],
+            &mut reported
+        ));
+        let shown: Vec<_> = app
+            .notices()
+            .iter()
+            .map(|notice| (notice.key, notice.level, notice.text.clone()))
+            .collect();
+        assert_eq!(
+            shown,
+            [UNKNOWN_TOOL, OTHER_UNKNOWN_TOOL].map(|tool| (
+                Some(MCP_UNKNOWN_DISALLOWED_KEY),
+                NoticeLevel::Warn,
+                format!("{UNKNOWN_TOOL_WARNING}: '{tool}'")
+            ))
+        );
+    }
 
     #[test]
     fn flash_notices_keep_each_kind_apart() {

@@ -1,0 +1,219 @@
+//! MCP names in `--disallowed-tools`. Every spelling the flag accepts blocks
+//! under one key: `server.tool` for a tool, `server.*` for a whole server.
+//! `tools::ToolFilter` holds the keys, so whatever it filters (the offer, the
+//! `tool_search` catalog and dispatch) treats every spelling alike.
+
+use makima_config::is_valid_server_name;
+use tracing::warn;
+
+use super::config::McpServerStatus;
+use super::{McpHandle, SEPARATOR, WIRE_SEPARATOR};
+
+/// Claude Code's spelling: `mcp__server__tool`, or `mcp__server` for the whole server.
+const CLAUDE_CODE_PREFIX: &str = "mcp__";
+const WHOLE_SERVER: &str = "*";
+const NO_SERVERS: &str = "none";
+const SERVER_NAME_HINT: &str = "Server names hold only ASCII letters, digits and '-'";
+pub const UNKNOWN_SERVER_ERR: &str =
+    "--disallowed-tools names an MCP server that is not configured";
+pub const UNKNOWN_TOOL_WARNING: &str =
+    "--disallowed-tools names a tool that its MCP server does not publish";
+
+/// The key that `name` blocks under when it names an MCP tool (`server.tool`,
+/// `server__tool`, `mcp__server__tool`) or a whole server (`server.*`,
+/// `server__*`, `mcp__server`, `mcp__server__*`). `None` for any other name.
+/// A server part with `_` still makes a key, so that it fails as an unknown
+/// server; any other character outside a server name makes it no MCP name.
+pub fn blocked_mcp_key(name: &str) -> Option<String> {
+    let (server, tool) = match name.strip_prefix(CLAUDE_CODE_PREFIX) {
+        Some(rest) => rest
+            .split_once(WIRE_SEPARATOR)
+            .unwrap_or((rest, WHOLE_SERVER)),
+        None => name
+            .split_once(SEPARATOR)
+            .or_else(|| name.split_once(WIRE_SEPARATOR))?,
+    };
+    let server_like = server
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    (server_like && !server.is_empty() && !tool.is_empty())
+        .then(|| format!("{server}{SEPARATOR}{tool}"))
+}
+
+/// Whether `blocked` holds the key of `qualified` (`server.tool`, or
+/// `tool_search`) or the key of its whole server.
+pub(crate) fn is_blocked(blocked: &[String], qualified: &str) -> bool {
+    let server = qualified.split_once(SEPARATOR).map(|(server, _)| server);
+    blocked.iter().any(|key| {
+        key == qualified || server.is_some_and(|server| whole_server(key) == Some(server))
+    })
+}
+
+fn whole_server(key: &str) -> Option<&str> {
+    key.strip_suffix(WHOLE_SERVER)?.strip_suffix(SEPARATOR)
+}
+
+fn key_server(key: &str) -> Option<&str> {
+    key.split_once(SEPARATOR).map(|(server, _)| server)
+}
+
+/// Fails on a key in `blocked` whose server is not one of `servers`. A
+/// disabled server counts, so blocking its tools stays valid once it is
+/// turned on. Entries that are no MCP key are skipped.
+pub fn check_blocked_servers<'a>(
+    blocked: &[String],
+    servers: impl IntoIterator<Item = &'a str>,
+) -> Result<(), String> {
+    let mut known: Vec<&str> = servers.into_iter().collect();
+    let mut unknown: Vec<&str> = blocked
+        .iter()
+        .map(String::as_str)
+        .filter(|key| key_server(key).is_some_and(|server| !known.contains(&server)))
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    unknown.sort_unstable();
+    unknown.dedup();
+    known.sort_unstable();
+    let known = if known.is_empty() {
+        NO_SERVERS.to_owned()
+    } else {
+        known.join(", ")
+    };
+    let mut message = format!(
+        "{UNKNOWN_SERVER_ERR}: '{}'. Configured servers: {known}",
+        unknown.join("', '")
+    );
+    if unknown
+        .iter()
+        .filter_map(|key| key_server(key))
+        .any(|server| !is_valid_server_name(server))
+    {
+        message.push_str(". ");
+        message.push_str(SERVER_NAME_HINT);
+    }
+    Err(message)
+}
+
+impl McpHandle {
+    /// The `server.tool` keys in `blocked` whose server runs without
+    /// publishing that tool. A server's tools are known only once it
+    /// connects, so this is the check startup could not make.
+    pub fn unknown_blocked_tools<'a>(&self, blocked: &'a [String]) -> Vec<&'a str> {
+        let state = self.published.load();
+        let running = |server: &str| {
+            state
+                .snapshot
+                .infos
+                .iter()
+                .any(|info| info.name == server && info.status == McpServerStatus::Running)
+        };
+        let mut unknown: Vec<&str> = blocked
+            .iter()
+            .map(String::as_str)
+            .filter(|key| {
+                whole_server(key).is_none()
+                    && key_server(key).is_some_and(&running)
+                    && !state.index.tools.contains_key(*key)
+            })
+            .collect();
+        unknown.sort_unstable();
+        unknown.dedup();
+        unknown
+    }
+
+    /// Logs the unknown blocked tools once the first connect pass is over,
+    /// for front ends that have nowhere else to show them.
+    pub async fn warn_unknown_blocked_tools(&self, blocked: &[String]) {
+        self.ready().await;
+        for tool in self.unknown_blocked_tools(blocked) {
+            warn!(tool, "{UNKNOWN_TOOL_WARNING}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::super::test_support::stub_session;
+    use super::*;
+
+    const SERVER: &str = "srv";
+    const OTHER_SERVER: &str = "other";
+    const STUB_TOOL: &str = "stub.get";
+    const STUB_MISSING_TOOL: &str = "stub.missing";
+
+    #[test_case("srv.get", "srv.get" ; "qualified")]
+    #[test_case("srv__get", "srv.get" ; "wire")]
+    #[test_case("mcp__srv__get", "srv.get" ; "claude_code")]
+    #[test_case("srv__get__all", "srv.get__all" ; "wire_tool_with_separator")]
+    #[test_case("srv.*", "srv.*" ; "qualified_server")]
+    #[test_case("srv__*", "srv.*" ; "wire_server")]
+    #[test_case("mcp__srv", "srv.*" ; "claude_code_server")]
+    #[test_case("mcp__srv__*", "srv.*" ; "claude_code_server_star")]
+    #[test_case("mcp__my_srv__get", "my_srv.get" ; "claude_code_invalid_server")]
+    fn mcp_names_normalize_to_one_key(name: &str, key: &str) {
+        assert_eq!(blocked_mcp_key(name).as_deref(), Some(key));
+    }
+
+    #[test_case("bash" ; "native")]
+    #[test_case("code_execution" ; "snake_case")]
+    #[test_case("tool_search" ; "tool_search")]
+    #[test_case("mcp__" ; "empty_prefix")]
+    #[test_case("srv." ; "empty_tool")]
+    #[test_case("__get" ; "empty_server")]
+    #[test_case("Bash(./run.sh:*)" ; "claude_code_rule")]
+    fn other_names_have_no_key(name: &str) {
+        assert_eq!(blocked_mcp_key(name), None);
+    }
+
+    #[test_case(&["srv.get"], "srv.get", true ; "tool")]
+    #[test_case(&["srv.*"], "srv.get", true ; "whole_server")]
+    #[test_case(&["srv.other"], "srv.get", false ; "other_tool")]
+    #[test_case(&["other.*"], "srv.get", false ; "other_server")]
+    #[test_case(&["sr.*"], "srv.get", false ; "server_prefix")]
+    #[test_case(&["tool_search"], "tool_search", true ; "search")]
+    #[test_case(&["srv.*"], "tool_search", false ; "server_spares_search")]
+    fn blocked_keys_match(blocked: &[&str], qualified: &str, expected: bool) {
+        let blocked: Vec<String> = blocked.iter().map(|key| (*key).to_owned()).collect();
+        assert_eq!(is_blocked(&blocked, qualified), expected);
+    }
+
+    #[test_case(&["srv.get", "srv.*", "bash"] ; "known_server")]
+    #[test_case(&["other.get"] ; "second_server")]
+    fn known_servers_pass(blocked: &[&str]) {
+        let blocked: Vec<String> = blocked.iter().map(|key| (*key).to_owned()).collect();
+        check_blocked_servers(&blocked, [SERVER, OTHER_SERVER]).unwrap();
+    }
+
+    #[test_case(&["nope.get", "srv.get"], "'nope.get'", false ; "unknown")]
+    #[test_case(&["my_srv.get"], "'my_srv.get'", true ; "invalid_server_name")]
+    fn unknown_servers_fail(blocked: &[&str], rejected: &str, hint: bool) {
+        let blocked: Vec<String> = blocked.iter().map(|key| (*key).to_owned()).collect();
+        let message = check_blocked_servers(&blocked, [SERVER]).unwrap_err();
+        assert!(
+            message.starts_with(&format!("{UNKNOWN_SERVER_ERR}: {rejected}.")),
+            "{message}"
+        );
+        assert!(message.contains(SERVER), "{message}");
+        assert_eq!(message.contains(SERVER_NAME_HINT), hint, "{message}");
+    }
+
+    #[test]
+    fn unknown_blocked_tools_are_the_ones_a_running_server_lacks() {
+        let mcp = stub_session(&[(STUB_TOOL, "")]);
+        let blocked: Vec<String> = [
+            STUB_TOOL,
+            STUB_MISSING_TOOL,
+            STUB_MISSING_TOOL,
+            "stub.*",
+            "other.missing",
+            "bash",
+        ]
+        .map(str::to_owned)
+        .into();
+        assert_eq!(mcp.unknown_blocked_tools(&blocked), [STUB_MISSING_TOOL]);
+    }
+}

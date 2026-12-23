@@ -719,8 +719,9 @@ impl FrontendServices for AcpServices<'_> {
                 self.servers,
                 project.clone(),
                 self.params,
+                &params.config.disabled_tools,
             )
-            .await;
+            .await?;
             params.project_config = project;
             params.permissions_config = permissions;
             Ok(())

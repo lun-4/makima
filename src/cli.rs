@@ -5,6 +5,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use color_eyre::Result;
 use color_eyre::eyre::bail;
 
+use makima_agent::mcp::blocked_mcp_key;
 use makima_agent::tools::{all_builtin_tool_names, is_builtin_tool};
 use makima_config::AgentConfig;
 use makima_config::project::TrustMode;
@@ -117,7 +118,9 @@ pub struct Cli {
     #[arg(long, value_delimiter = ',', visible_alias = "allowedTools")]
     pub allowed_tools: Vec<String>,
 
-    /// Disallowed tools (comma-separated).
+    /// Disallowed tools (comma-separated). Name an MCP tool as `server.tool`,
+    /// `server__tool` or `mcp__server__tool`, and a whole server as `server.*`
+    /// or `mcp__server`.
     #[arg(long, value_delimiter = ',', visible_alias = "disallowedTools")]
     pub disallowed_tools: Vec<String>,
 
@@ -235,7 +238,8 @@ impl Cli {
 
     /// `--allowed-tools` replaces the allowlist and rejects an unknown name;
     /// `--disallowed-tools` adds to the denylist unchecked, because plugins
-    /// have yet to register their tools.
+    /// have yet to register their tools and MCP servers have yet to list
+    /// theirs. An MCP name goes in as its one key, whichever way it is spelled.
     pub fn apply_tool_flags(&self, agent: &mut AgentConfig) -> Result<()> {
         if !self.allowed_tools.is_empty() {
             agent.allowed_tools = self
@@ -244,11 +248,12 @@ impl Cli {
                 .map(|t| normalize_tool_name(t))
                 .collect::<Result<Vec<_>>>()?;
         }
-        agent.disabled_tools.extend(
-            self.disallowed_tools
-                .iter()
-                .flat_map(|name| tool_name_forms(name)),
-        );
+        agent
+            .disabled_tools
+            .extend(self.disallowed_tools.iter().flat_map(|name| {
+                blocked_mcp_key(name)
+                    .map_or_else(|| Vec::from(tool_name_forms(name)), |key| vec![key])
+            }));
         Ok(())
     }
 

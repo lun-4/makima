@@ -14,6 +14,11 @@ use makima_config::{GatedFile, ProjectConfig, expand_env, is_valid_server_name};
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const MAX_TIMEOUT_MS: u64 = 300_000;
+/// `mcp__` starts Claude Code's spelling of an MCP tool in `--disallowed-tools`,
+/// so a server of this name could not be told apart from it.
+const RESERVED_SERVER_NAME: &str = "mcp";
+const RESERVED_SERVER_ERR: &str =
+    "is reserved, since `mcp__` in --disallowed-tools starts Claude Code's spelling of a tool";
 
 #[derive(Debug, Clone)]
 pub enum McpConfigError {
@@ -293,6 +298,11 @@ pub fn parse_server(name: String, server: RawServerConfig) -> Result<ServerConfi
             "server name '{name}' conflicts with built-in tool"
         )));
     }
+    if name == RESERVED_SERVER_NAME {
+        return Err(McpError::Config(format!(
+            "server name '{name}' {RESERVED_SERVER_ERR}"
+        )));
+    }
     if server.timeout == 0 || server.timeout > MAX_TIMEOUT_MS {
         return Err(McpError::Config(format!(
             "server '{name}' timeout must be 1..={MAX_TIMEOUT_MS}"
@@ -510,6 +520,7 @@ mod tests {
     #[test_case("srv",       stdio_raw(&[]),            "empty command"        ; "empty_command")]
     #[test_case("bash",      stdio_raw(&["echo"]),      "conflicts with built-in" ; "builtin_name_collision")]
     #[test_case("bad name!", stdio_raw(&["echo"]),      "ASCII alphanumeric"   ; "invalid_server_name")]
+    #[test_case(RESERVED_SERVER_NAME, stdio_raw(&["echo"]), RESERVED_SERVER_ERR ; "reserved_name")]
     #[test_case("srv",       http_raw("ftp://bad.com"), "http://"              ; "invalid_http_url")]
     fn parse_server_rejects(name: &str, cfg: RawServerConfig, expected_msg: &str) {
         let err = parse_server(name.into(), cfg).unwrap_err();

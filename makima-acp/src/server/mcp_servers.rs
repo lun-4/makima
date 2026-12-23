@@ -65,22 +65,29 @@ pub(super) fn pairs<T>(
 }
 
 /// MCP is per session: its effective cwd selects project config and the client may inject servers.
-/// Returns as soon as the config is read, the first prompt waits for the tools.
+/// Returns as soon as the config is read, the first prompt waits for the tools. Fails when
+/// `blocked` names a server this session has not got, which only the merge can tell.
 pub(super) async fn start_mcp(
     cwd: &Path,
     servers: &[McpServer],
     project_config: ProjectConfig,
     params: &AcpParams,
-) -> Option<McpHandle> {
+    blocked: &[String],
+) -> Result<Option<McpHandle>, String> {
     let (handle, errors) = mcp::start_with_extra_and_commands(
         cwd,
         project_config,
         injected_servers(servers),
         params.command_registry.clone(),
+        blocked,
     )
-    .await;
+    .await?;
     if !errors.is_empty() {
         warn!(%errors, "MCP config errors");
     }
-    handle
+    if let Some(handle) = handle.clone() {
+        let blocked = blocked.to_vec();
+        smol::spawn(async move { handle.warn_unknown_blocked_tools(&blocked).await }).detach();
+    }
+    Ok(handle)
 }

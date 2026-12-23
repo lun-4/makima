@@ -5,16 +5,17 @@ mod tui;
 
 use std::env;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use color_eyre::Result;
-use color_eyre::eyre::{Context, bail};
+use color_eyre::eyre::{Context, bail, eyre};
 
-use makima_agent::mcp::{TOOL_SEARCH_TOOL_NAME, internal_tool_name};
+use makima_agent::mcp::config::load_config as load_mcp_config;
+use makima_agent::mcp::{TOOL_SEARCH_TOOL_NAME, blocked_mcp_key, check_blocked_servers};
 use makima_agent::model_tiers;
 use makima_agent::tools::ToolRegistry;
 use makima_config::project::ProjectConfig;
-use makima_config::{Config, PermissionsConfig, is_valid_server_name, load_permissions};
+use makima_config::{AgentConfig, Config, PermissionsConfig, load_permissions};
 use makima_lua::{PluginError, PluginHost};
 use makima_storage::StateDir;
 use tracing::warn;
@@ -30,7 +31,6 @@ const CWD_ERR: &str = "cannot read the current directory (was it deleted?)";
 const UNMATCHED_RULE_WARNING: &str = "permission rule matches no tool in this project";
 const UNKNOWN_DISALLOWED_ERR: &str =
     "--disallowed-tools names a tool that no loaded plugin provides";
-const MCP_DISALLOWED_ERR: &str = "--disallowed-tools does not support MCP tools yet";
 
 fn startup_cwd() -> Result<PathBuf> {
     env::current_dir().context(CWD_ERR)
@@ -116,44 +116,49 @@ fn unmatched_permission_rules(permissions: &PermissionsConfig) -> Vec<String> {
 
 /// Fails on a `--disallowed-tools` name that no loaded plugin registered, so a
 /// script cannot carry on with a tool it meant to block. A tool that its plugin
-/// registered as off passes, being blocked already. Call once every plugin has
-/// registered its tools.
+/// registered as off passes, being blocked already. MCP names and
+/// `tool_search` pass here; [`check_disallowed_servers`] checks their server.
+/// Call once every plugin has registered its tools.
 fn check_disallowed_tools(cli: &Cli, registry: &ToolRegistry) -> Result<()> {
-    let (mcp, unknown): (Vec<&str>, Vec<&str>) = cli
+    let unknown: Vec<&str> = cli
         .disallowed_tools
         .iter()
         .map(String::as_str)
         .filter(|name| {
-            !name.is_empty() && !tool_name_forms(name).iter().any(|form| registry.has(form))
+            !name.is_empty()
+                && *name != TOOL_SEARCH_TOOL_NAME
+                && blocked_mcp_key(name).is_none()
+                && !tool_name_forms(name).iter().any(|form| registry.has(form))
         })
-        .partition(|name| {
-            *name == TOOL_SEARCH_TOOL_NAME
-                || internal_tool_name(name)
-                    .split_once('.')
-                    .is_some_and(|(server, _)| is_valid_server_name(server))
-        });
-    let mut errors = Vec::new();
-    if !unknown.is_empty() {
-        let tools = registry.iter();
-        let mut available: Vec<&str> = tools
-            .iter()
-            .filter(|entry| entry.tool.enabled_by_default())
-            .map(|entry| entry.name())
-            .collect();
-        available.sort_unstable();
-        errors.push(format!(
-            "{UNKNOWN_DISALLOWED_ERR}: '{}'. Available tools: {}",
-            unknown.join("', '"),
-            available.join(", ")
-        ));
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
     }
-    if !mcp.is_empty() {
-        errors.push(format!("{MCP_DISALLOWED_ERR}: '{}'", mcp.join("', '")));
-    }
-    if !errors.is_empty() {
-        bail!(errors.join("\n"));
-    }
-    Ok(())
+    let tools = registry.iter();
+    let mut available: Vec<&str> = tools
+        .iter()
+        .filter(|entry| entry.tool.enabled_by_default())
+        .map(|entry| entry.name())
+        .collect();
+    available.sort_unstable();
+    bail!(
+        "{UNKNOWN_DISALLOWED_ERR}: '{}'. Available tools: {}",
+        unknown.join("', '"),
+        available.join(", ")
+    )
+}
+
+/// Fails on an MCP tool in `disabled_tools` whose server no `mcp.toml` for
+/// `cwd` configures, disabled servers included. The tools of a server are
+/// known only once it connects, so they are checked in the session.
+fn check_disallowed_servers(
+    agent: &AgentConfig,
+    cwd: &Path,
+    project_config: &ProjectConfig,
+) -> Result<()> {
+    let (config, _) = load_mcp_config(cwd, project_config.clone());
+    check_blocked_servers(&agent.disabled_tools, config.mcp.keys().map(String::as_str))
+        .map_err(|error| eyre!(error))
 }
 
 pub fn dispatch(mut cli: Cli) -> Result<()> {
@@ -322,8 +327,11 @@ mod tests {
     use clap::Parser;
     use test_case::test_case;
 
-    use makima_config::{PluginsConfig, RawConfig};
+    use makima_agent::mcp::UNKNOWN_SERVER_ERR;
+    use makima_config::locations::PROJECT_DIR;
+    use makima_config::{GatedFile, PluginsConfig, RawConfig};
     use makima_lua::ui_sink::{HeadlessUi, HostUi};
+    use std::fs;
 
     const ALLOWED: &str = "Read";
     const ALLOWED_NORMALIZED: &str = "read";
@@ -340,6 +348,9 @@ mod tests {
     const BACKGROUND_TIMEOUT: &str = "0";
     const BACKGROUND_TIMEOUT_VALUE: u64 = 0;
     const INVALID_STORAGE_SERVER: &str = "http://not-a-ws-url";
+    const MCP_SERVER: &str = "srv";
+    const PROJECT_MCP: &str =
+        "[mcp.srv]\ncommand = [\"srv\"]\n\n[mcp.off]\ncommand = [\"off\"]\nenabled = false\n";
 
     /// One entry per run path, as `(global flags, subcommand)`: ACP is the only
     /// mode behind a subcommand, so its global flags must come before it.
@@ -389,6 +400,15 @@ mod tests {
                 "{global:?}"
             );
         }
+    }
+
+    #[test_case("srv.get", "srv.get" ; "qualified")]
+    #[test_case("srv__get", "srv.get" ; "wire")]
+    #[test_case("mcp__srv__get", "srv.get" ; "claude_code")]
+    #[test_case("mcp__srv", "srv.*" ; "claude_code_server")]
+    fn mcp_disallowed_tools_go_in_as_one_key(name: &str, key: &str) {
+        let config = overridden(&[], &[], &["--disallowed-tools", name]);
+        assert_eq!(config.agent.disabled_tools, [key]);
     }
 
     #[test]
@@ -523,6 +543,10 @@ mod tests {
     #[test_case(OFF_TOOL ; "registered_as_off")]
     #[test_case("Bash,TaskSpawn" ; "pascal_case")]
     #[test_case("" ; "empty")]
+    #[test_case("srv.get,srv__get,mcp__srv__get" ; "mcp_tool")]
+    #[test_case("srv.*,mcp__srv" ; "mcp_server")]
+    #[test_case("mcp__my_srv__get" ; "mcp_server_checked_apart")]
+    #[test_case(TOOL_SEARCH_TOOL_NAME ; "tool_search")]
     fn known_disallowed_tools_pass(names: &str) {
         check_disallowed(names).unwrap();
     }
@@ -532,18 +556,45 @@ mod tests {
     #[test_case("WebFetch,Task", UNKNOWN_DISALLOWED_ERR, "WebFetch', 'Task" ; "pascal_case_of_no_tool")]
     #[test_case("providers", UNKNOWN_DISALLOWED_ERR, "providers" ; "plugin_without_tools")]
     #[test_case("Bash(./run.sh:*)", UNKNOWN_DISALLOWED_ERR, "Bash(./run.sh:*)" ; "claude_code_rule")]
-    #[test_case("srv.get", MCP_DISALLOWED_ERR, "srv.get" ; "mcp_qualified")]
-    #[test_case("srv__get", MCP_DISALLOWED_ERR, "srv__get" ; "mcp_wire")]
-    #[test_case("mcp__my_srv__get", MCP_DISALLOWED_ERR, "mcp__my_srv__get" ; "mcp_claude_code")]
-    #[test_case(TOOL_SEARCH_TOOL_NAME, MCP_DISALLOWED_ERR, TOOL_SEARCH_TOOL_NAME ; "mcp_search")]
     #[test_case("srv__get,Bogus", UNKNOWN_DISALLOWED_ERR, "Bogus" ; "unknown_beside_mcp")]
-    #[test_case("Bogus,srv__get", MCP_DISALLOWED_ERR, "srv__get" ; "mcp_beside_unknown")]
     fn other_disallowed_tools_fail(names: &str, error: &str, rejected: &str) {
         let message = check_disallowed(names).unwrap_err().to_string();
         assert!(
             message.contains(&format!("{error}: '{rejected}'")),
             "{message}"
         );
+    }
+
+    /// Runs the server check with a project `mcp.toml` that configures
+    /// {MCP_SERVER} and, turned off, `off`.
+    fn check_servers(names: &str) -> Result<()> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        fs::create_dir(dir.path().join(PROJECT_DIR)).expect("project dir");
+        let project = ProjectConfig::for_project(dir.path());
+        let mcp_file = project.gated_path(GatedFile::Mcp).expect("trusted project");
+        fs::write(&mcp_file, PROJECT_MCP).expect("mcp.toml");
+        let config = overridden(&[], &[], &["--disallowed-tools", names]);
+        check_disallowed_servers(&config.agent, dir.path(), &project)
+    }
+
+    #[test_case("srv.get,srv__get,mcp__srv__get" ; "tool")]
+    #[test_case("srv.*,srv__*,mcp__srv,mcp__srv__*" ; "whole_server")]
+    #[test_case("off.get" ; "disabled_server")]
+    #[test_case("Bash,tool_search" ; "not_mcp")]
+    fn disallowed_tools_of_configured_servers_pass(names: &str) {
+        check_servers(names).unwrap();
+    }
+
+    #[test_case("nope.get", "nope.get" ; "unknown_server")]
+    #[test_case("mcp__my_srv__get", "my_srv.get" ; "underscore_in_server")]
+    #[test_case("mcp__nope", "nope.*" ; "unknown_whole_server")]
+    fn disallowed_tools_of_unknown_servers_fail(names: &str, rejected: &str) {
+        let message = check_servers(names).unwrap_err().to_string();
+        assert!(
+            message.contains(&format!("{UNKNOWN_SERVER_ERR}: '{rejected}'")),
+            "{message}"
+        );
+        assert!(message.contains(MCP_SERVER), "{message}");
     }
 
     #[test]

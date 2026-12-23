@@ -492,7 +492,7 @@ mod tests {
                 },
             )
             .unwrap();
-        template.tool_filter = Arc::new(ToolFilter::Only(Vec::new()));
+        template.tool_filter = Arc::new(ToolFilter::only(Vec::new()));
         let definitions = vec![
             json!({"name": TOOL, "description": SAVED_DESCRIPTION, "input_schema": {"type": "object", "properties": {"old_field": {"type": "string"}}}}),
         ];
