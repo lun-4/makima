@@ -9189,6 +9189,7 @@ dependencies = [
 name = "ukai-core"
 version = "0.7.0"
 dependencies = [
+ "makima-domain",
  "makima-protocol",
  "makima-storage",
  "proptest",

@@ -13,8 +13,10 @@ function shown(item: Item): unknown[] {
       return [item.kind, item.text, item.pictures.map(({ type, data }) => [type, data])];
     case "tool":
       return [item.kind, item.id, item.name, item.input];
-    default:
+    case "note":
       return [item.kind, item.text];
+    default:
+      return [item.kind, item.text, item.generation ?? null];
   }
 }
 

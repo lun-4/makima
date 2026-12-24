@@ -17,10 +17,10 @@ use ukai_json::from_str;
 use crate::{
     out::Out,
     values::Raw,
-    view::{Agent, Item},
+    view::Agent,
     wire::{
-        AgentRecord, Block, Change as StateChange, JobCall, JobResult, Maybe, Message, Picture,
-        Record,
+        AgentRecord, Block, Change as StateChange, JobCall, JobResult, Maybe, Message, ModeName,
+        ModelName, Picture, Record, Thinking,
     },
 };
 
@@ -43,8 +43,17 @@ pub(crate) enum Piece {
         text: String,
         pictures: Vec<Picture>,
     },
-    /// Never one of a user or a call.
-    Said(Item),
+    /// Of the agent.
+    Answer {
+        text: String,
+        is_thinking: bool,
+        /// Of the setup that the agent had.
+        generation: Option<u64>,
+    },
+    Note {
+        text: String,
+        is_error: bool,
+    },
     Call(ToolCall),
 }
 
@@ -91,6 +100,15 @@ struct Job {
     call: String,
     has_receipt: bool,
     is_over: bool,
+}
+
+/// How an agent is set up.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Config {
+    pub(crate) model: ModelName,
+    pub(crate) thinking: Option<Thinking>,
+    pub(crate) is_fast: bool,
+    pub(crate) mode: ModeName,
 }
 
 /// What records did, besides new items at the end.
@@ -163,13 +181,19 @@ pub(crate) struct Journal {
     is_root_sure: bool,
     title: Option<String>,
     labels: BTreeMap<String, String>,
-    /// Agents that another one started.
-    children: BTreeSet<String>,
+    /// Agents that another one started, with that one.
+    parents: BTreeMap<String, String>,
     /// In the order they began.
     conversations: Vec<Conversation>,
     outcomes: BTreeMap<String, Outcome>,
     /// Calls that are over, maybe without an outcome yet.
     ended: BTreeSet<String>,
+    /// How agents were set up, by the generation it began with, the oldest first.
+    configs: BTreeMap<String, Vec<(u64, Config)>>,
+    /// The generation that each turn was let in with, by turn.
+    admitted: BTreeMap<String, u64>,
+    /// That of the turn an agent is in, or was in last.
+    generations: BTreeMap<String, u64>,
     /// Until they are over and have their receipt, by the ids that the journal gives them.
     jobs: BTreeMap<String, Job>,
 }
@@ -201,6 +225,26 @@ impl Journal {
         self.labels.insert(agent.to_owned(), name.to_owned());
     }
 
+    pub(crate) fn label(&self, agent: &str) -> Option<&str> {
+        self.labels.get(agent).map(String::as_str)
+    }
+
+    pub(crate) fn parent(&self, agent: &str) -> Option<&str> {
+        self.parents.get(agent).map(String::as_str)
+    }
+
+    /// Tells which setup the newest answer of an agent has. A change counts from the next turn on.
+    pub(crate) fn generation(&self, agent: &str) -> Option<u64> {
+        let newest = || self.configs.get(agent)?.last().map(|(since, _)| *since);
+        self.generations.get(agent).copied().or_else(newest)
+    }
+
+    pub(crate) fn config(&self, agent: &str, generation: u64) -> Option<&Config> {
+        let mut configs = self.configs.get(agent)?.iter();
+        let config = configs.rfind(|(since, _)| *since <= generation)?;
+        Some(&config.1)
+    }
+
     fn conversation(&self, agent: &str) -> Option<&Conversation> {
         self.conversations.iter().find(|it| it.agent == agent)
     }
@@ -226,7 +270,7 @@ impl Journal {
     pub(crate) fn picture(&self, agent: &str, item: usize, picture: usize) -> Option<&Picture> {
         match self.pieces(agent, item).next()? {
             Piece::User { pictures, .. } => pictures.get(picture),
-            Piece::Said(_) | Piece::Call(_) => None,
+            Piece::Answer { .. } | Piece::Note { .. } | Piece::Call(_) => None,
         }
     }
 
@@ -313,16 +357,9 @@ impl Journal {
                 self.of(&agent).add(None, vec![note]);
             }
             Record::State { state } => {
-                let (agent, result) = match (state.agent, state.change) {
-                    (Some(agent), StateChange::Turn { result }) => (agent, result),
-                    (_, StateChange::Job { id, call, result }) => {
-                        return self.work_on(id, call, result, change);
-                    }
-                    _ => return,
-                };
-                let failure = result.outcome.reason().map(str::to_owned);
-                self.of(&agent).failure.clone_from(&failure);
-                change.turns.push((agent, failure));
+                if let Some(agent) = state.agent {
+                    self.stand(agent, state.generation, state.change, change);
+                }
             }
             Record::Out { call } => {
                 self.ended.insert(call.clone());
@@ -330,6 +367,47 @@ impl Journal {
             }
             Record::Title { title } => self.title = Some(title),
             Record::Unknown => {}
+        }
+    }
+
+    fn stand(&mut self, agent: String, generation: u64, now: StateChange, change: &mut Change) {
+        match now {
+            StateChange::Turn { result } => {
+                let failure = result.outcome.reason().map(str::to_owned);
+                self.of(&agent).failure.clone_from(&failure);
+                change.turns.push((agent, failure));
+            }
+            StateChange::Job { id, call, result } => self.work_on(id, call, result, change),
+            StateChange::Admitted { turn } => {
+                self.admitted.insert(turn, generation);
+            }
+            StateChange::TurnInput {
+                turn,
+                input,
+                promoted,
+                preambles,
+            } => {
+                let begins = input.is_none() && promoted.is_none() && preambles.is_empty();
+                if let Some(since) = self.admitted.get(&turn).filter(|_| begins) {
+                    self.generations.insert(agent, *since);
+                }
+            }
+            StateChange::Config {
+                model,
+                thinking,
+                is_fast,
+                mode,
+            } => {
+                let config = Config {
+                    model,
+                    thinking,
+                    is_fast,
+                    mode,
+                };
+                let configs = self.configs.entry(agent).or_default();
+                configs.push((generation, config));
+            }
+            StateChange::Unknown => {}
         }
     }
 
@@ -374,8 +452,8 @@ impl Journal {
 
     fn meet(&mut self, AgentRecord { id, parent, label }: AgentRecord) {
         self.labels.extend(label.map(|label| (id.clone(), label)));
-        if parent.is_some() {
-            self.children.insert(id);
+        if let Some(parent) = parent {
+            self.parents.insert(id, parent);
         } else if !self.is_root_sure {
             self.is_root_sure = true;
             self.lead(id);
@@ -399,7 +477,7 @@ impl Journal {
 
     fn of(&mut self, agent: &str) -> &mut Conversation {
         let is_led = self.is_root_sure || self.root().is_some_and(|root| root != NAMELESS);
-        if !is_led && !self.children.contains(agent) {
+        if !is_led && !self.parents.contains_key(agent) {
             self.lead(agent.to_owned());
         }
         let place = self.conversations.iter().position(|it| it.agent == agent);
@@ -430,10 +508,11 @@ impl Journal {
             }
         }
         let is_answer = message.role == ASSISTANT;
+        let generation = self.generation(agent);
         let conversation = self.of(agent);
         if is_answer {
             conversation.failure = None;
-            conversation.add(id, answered(message.content));
+            conversation.add(id, answered(message.content, generation));
             change.spoke.push(agent.to_owned());
         } else {
             conversation.add(id, asked(message).into_iter().collect());
@@ -443,17 +522,18 @@ impl Journal {
 }
 
 fn note(text: String, is_error: bool) -> Piece {
-    Piece::Said(Item::Note { text, is_error })
+    Piece::Note { text, is_error }
 }
 
-fn answered(content: Vec<Block>) -> Vec<Piece> {
+fn answered(content: Vec<Block>, generation: Option<u64>) -> Vec<Piece> {
+    let answer = |text, is_thinking| Piece::Answer {
+        text,
+        is_thinking,
+        generation,
+    };
     let pieces = content.into_iter().filter_map(|block| match block {
-        Block::Text { text } if !text.trim().is_empty() => {
-            Some(Piece::Said(Item::Agent { text, writer: None }))
-        }
-        Block::Thinking { text } if !text.trim().is_empty() => {
-            Some(Piece::Said(Item::Thinking { text, writer: None }))
-        }
+        Block::Text { text } if !text.trim().is_empty() => Some(answer(text, false)),
+        Block::Thinking { text } if !text.trim().is_empty() => Some(answer(text, true)),
         Block::Call { id, name, input } => Some(Piece::Call(ToolCall { id, name, input })),
         _ => None,
     });
@@ -581,10 +661,10 @@ mod tests {
         let word = |piece: &Piece| match piece {
             Piece::User { text, pictures } if pictures.is_empty() => format!("user:{text}"),
             Piece::User { text, pictures } => format!("user:{text}+{}", pictures.len()),
-            Piece::Said(Item::Agent { text, .. }) => format!("agent:{text}"),
-            Piece::Said(Item::Thinking { text, .. }) => format!("thinking:{text}"),
-            Piece::Said(Item::Note { is_error, .. }) => format!("note:{is_error}"),
-            Piece::Said(other) => unreachable!("{other:?} is a piece of its own"),
+            Piece::Answer {
+                text, is_thinking, ..
+            } => format!("{}:{text}", if *is_thinking { "thinking" } else { "agent" }),
+            Piece::Note { is_error, .. } => format!("note:{is_error}"),
             Piece::Call(call) => format!("call:{}", call.id),
         };
         journal.pieces(agent, 0).map(word).collect()

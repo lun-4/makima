@@ -9,21 +9,22 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     mem,
+    ops::Not,
 };
 
-use makima_protocol::method::{TOOL_BODY, TOOL_BUF_RESYNC, TOOL_HEADERS};
+use makima_protocol::method::{TOOL_BODY, TOOL_BUF_RESYNC, TOOL_CLICK, TOOL_HEADERS};
 use serde::Serialize;
 use ukai_json::{FromJson, Read, Reader, from_str};
 
 use crate::{
     connection::Call,
-    part::json,
-    thread::journal::{Change, Journal, Outcome, Piece, ToolCall},
+    thread::{
+        buffer::Followed,
+        journal::{Change, Journal, Outcome, Piece, ToolCall},
+    },
     values::Raw,
     view::{Item, ThreadPart, ToolState},
-    wire::{
-        Body, Buffer, BufferNews, BufferUpdate, Happening, Headers, Line, Maybe, Splice, ToolRun,
-    },
+    wire::{Body, Buffer, BufferNews, Happening, Headers, Maybe, ToolRun},
 };
 
 const SHOWN_LINES: usize = 5;
@@ -38,14 +39,12 @@ struct Seen {
     header: Option<String>,
     annotation: Option<String>,
     /// What it draws while it runs.
-    buffer: Option<Buffer>,
+    buffer: Followed,
     /// What it prints, if it draws nothing.
     output: Option<String>,
     /// Once it is over.
     has_failed: Option<bool>,
     duration_ms: Option<u64>,
-    /// A snapshot is on its way, and no diff fits before it.
-    is_resyncing: bool,
     is_header_asked: bool,
 }
 
@@ -55,6 +54,8 @@ struct Looked {
     agent: String,
     /// As the worker drew it once the call was over.
     body: Option<Buffer>,
+    /// Since the call was over, the oldest first. They change what is drawn.
+    clicks: Vec<Clicked>,
     is_changed: bool,
 }
 
@@ -70,6 +71,8 @@ pub(crate) struct Calls {
 struct BodyParams<'a> {
     id: &'a str,
     agent: &'a str,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    clicks: &'a [Clicked],
 }
 
 #[derive(Serialize)]
@@ -86,11 +89,25 @@ struct ResyncParams<'a> {
     agent: Option<&'a str>,
 }
 
-/// In the shape of `makima_protocol::buffer::BufferSnapshot`.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Clicked {
+    Header,
+    /// Counts from 1.
+    Body(u32),
+}
+
 #[derive(Serialize)]
-struct Styled<'a> {
-    version: u64,
-    lines: Vec<&'a Raw>,
+struct ClickParams<'a> {
+    id: &'a str,
+    target: Clicked,
+    agent: &'a str,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    clicks: &'a [Clicked],
+    #[serde(skip_serializing_if = "Not::not")]
+    detached: bool,
+    /// Bodies come in names of colours, so there is only one.
+    theme: u64,
 }
 
 impl Calls {
@@ -129,7 +146,7 @@ impl Calls {
                 seen.annotation = annotation.or(seen.annotation.take());
             }
             Happening::CallPrinted { id, content } => self.seen(id).output = Some(content),
-            Happening::CallShows { id, buffer } => self.seen(id).draw(buffer),
+            Happening::CallShows { id, buffer } => self.seen(id).buffer.draw(buffer),
             Happening::CallDrawn { id, snapshot } => {
                 let body = Some(snapshot);
                 self.drawn(&id, Body { body });
@@ -173,31 +190,13 @@ impl Calls {
         if part != BODY {
             return None;
         }
-        let seen = self.seen(id.clone());
-        match update {
-            BufferUpdate::Snapshot { version, lines } => seen.draw(Buffer { version, lines }),
-            BufferUpdate::Diff {
-                base,
-                version,
-                splices,
-            } if !seen.is_resyncing => {
-                let buffer = seen.buffer.as_mut().filter(|it| it.version == base);
-                if let Some(buffer) = buffer.filter(|it| do_fit(&splices, it.lines.len())) {
-                    buffer.version = version;
-                    splice(&mut buffer.lines, splices);
-                } else {
-                    seen.is_resyncing = true;
-                    let params = ResyncParams {
-                        session_id: session,
-                        id: &id,
-                        agent: agent.as_deref(),
-                    };
-                    return Some(Call::new(TOOL_BUF_RESYNC, &params));
-                }
-            }
-            BufferUpdate::Diff { .. } | BufferUpdate::Unknown => {}
-        }
-        None
+        let params = ResyncParams {
+            session_id: session,
+            id: &id,
+            agent: agent.as_deref(),
+        };
+        let does_fit = !self.seen(id.clone()).buffer.update(update);
+        (!does_fit).then(|| Call::new(TOOL_BUF_RESYNC, &params))
     }
 
     /// After every record.
@@ -260,8 +259,34 @@ impl Calls {
         let params = BodyParams {
             id: call,
             agent: &looked.agent,
+            clicks: &looked.clicks,
         };
         (!is_drawn).then(|| Call::new(TOOL_BODY, &params))
+    }
+
+    /// On the header of a call whose body is on screen, or on a line of that. What it did comes as a
+    /// change of the buffer while the call runs, and as `TOOL_REDRAWN` after that.
+    pub(crate) fn click(
+        &mut self,
+        journal: &Journal,
+        call: &str,
+        line: Option<u32>,
+    ) -> Option<Call> {
+        let is_over = self.is_over(journal, call);
+        let looked = self.looked.get_mut(call)?;
+        let target = line.map_or(Clicked::Header, Clicked::Body);
+        if is_over {
+            looked.clicks.push(target);
+        }
+        let params = ClickParams {
+            id: call,
+            target,
+            agent: &looked.agent,
+            clicks: &looked.clicks,
+            detached: is_over,
+            theme: 0,
+        };
+        Some(Call::new(TOOL_CLICK, &params))
     }
 
     /// The answer to that, by the call, or `TOOL_REDRAWN`.
@@ -277,7 +302,7 @@ impl Calls {
     /// The link is gone, with everything that was asked.
     pub(crate) fn lost(&mut self) {
         for seen in self.seen.values_mut() {
-            seen.is_resyncing = false;
+            seen.buffer.lost();
             seen.is_header_asked = false;
         }
     }
@@ -300,7 +325,7 @@ impl Calls {
     }
 
     fn buffer(&self, call: &str) -> Option<&Buffer> {
-        self.seen.get(call)?.buffer.as_ref()
+        self.seen.get(call)?.buffer.get()
     }
 
     fn is_over(&self, journal: &Journal, call: &str) -> bool {
@@ -314,7 +339,20 @@ impl Calls {
                 text: text.clone(),
                 pictures: u32::try_from(pictures.len()).unwrap_or(u32::MAX),
             },
-            Piece::Said(item) => item.clone(),
+            Piece::Answer {
+                text, is_thinking, ..
+            } => {
+                let (text, writer) = (text.clone(), None);
+                if *is_thinking {
+                    Item::Thinking { text, writer }
+                } else {
+                    Item::Agent { text, writer }
+                }
+            }
+            Piece::Note { text, is_error } => Item::Note {
+                text: text.clone(),
+                is_error: *is_error,
+            },
             Piece::Call(call) => self.call(journal, call),
         }
     }
@@ -365,65 +403,24 @@ impl Calls {
         let buffer = looked.body.as_ref().filter(|_| is_over);
         let outcome = journal.outcome(call).filter(|_| buffer.is_none());
         let buffer = buffer.or_else(|| self.buffer(call).filter(|_| outcome.is_none()));
-        let buffer = buffer.filter(|buffer| !is_blank(buffer));
+        let buffer = buffer.filter(|buffer| !buffer.is_blank());
         let printed = || self.seen.get(call).map(Seen::printed);
-        let text = buffer.map(plain);
+        let text = buffer.map(Buffer::plain);
         let text = text.or_else(|| journal.outcome(call).map(|outcome| outcome.content.clone()));
         ThreadPart::Body {
             call: call.to_owned(),
             text: text.or_else(printed).unwrap_or_default(),
-            styled: buffer.filter(|_| self.is_rich).and_then(styled),
+            styled: buffer.filter(|_| self.is_rich).and_then(Buffer::styled),
         }
     }
 }
 
 impl Seen {
-    fn draw(&mut self, buffer: Buffer) {
-        self.buffer = Some(buffer);
-        self.is_resyncing = false;
-    }
-
     fn printed(&self) -> String {
-        let drawn = self.buffer.as_ref().filter(|buffer| !is_blank(buffer));
-        let drawn = drawn.map(plain);
+        let drawn = self.buffer.get().filter(|buffer| !buffer.is_blank());
+        let drawn = drawn.map(Buffer::plain);
         drawn.or_else(|| self.output.clone()).unwrap_or_default()
     }
-}
-
-/// They are in ascending order and do not overlap, all in line numbers of the buffer.
-fn do_fit(splices: &[Splice], lines: usize) -> bool {
-    let mut least = 0;
-    splices.iter().all(|splice| {
-        let start = u64::from(splice.start);
-        let is_behind = start >= least;
-        least = start + u64::from(splice.delete);
-        is_behind && usize::try_from(least).is_ok_and(|end| end <= lines)
-    })
-}
-
-fn splice(lines: &mut Vec<Line>, splices: Vec<Splice>) {
-    // Backwards, so that the line numbers of the splices that are left stay right.
-    for splice in splices.into_iter().rev() {
-        let start = splice.start as usize;
-        lines.splice(start..start + splice.delete as usize, splice.insert);
-    }
-}
-
-fn is_blank(buffer: &Buffer) -> bool {
-    buffer.lines.iter().all(|line| line.text.trim().is_empty())
-}
-
-fn plain(buffer: &Buffer) -> String {
-    let lines: Vec<&str> = buffer.lines.iter().map(|line| line.text.as_str()).collect();
-    lines.join("\n")
-}
-
-fn styled(buffer: &Buffer) -> Option<Raw> {
-    let styled = Styled {
-        version: buffer.version,
-        lines: buffer.lines.iter().map(|line| &line.styled).collect(),
-    };
-    from_str(&json(&styled)).ok()
 }
 
 fn last_lines(text: &str) -> Vec<String> {
@@ -469,7 +466,9 @@ fn summary(input: &Raw) -> String {
 
 #[cfg(test)]
 mod tests {
-    use makima_protocol::tool::{ToolBodyParams, ToolBufResync, ToolHeadersParams};
+    use makima_protocol::tool::{
+        ToolBodyParams, ToolBufResync, ToolClick, ToolClickTarget, ToolHeadersParams,
+    };
     use serde_json::{Value, json};
     use test_case::test_case;
 
@@ -578,6 +577,40 @@ mod tests {
         assert_eq!(header, "Run tests · exit 1");
         assert_eq!((state, duration), (ToolState::Failed, Some(1500)));
         assert_eq!(shown, ["a", "b"]);
+    }
+
+    #[test_case(false ; "while_it_runs")]
+    #[test_case(true ; "once_it_is_over")]
+    fn a_click_goes_to_the_worker(is_over: bool) {
+        let (mut calls, mut journal) = (Calls::new(true), journal(&json!({})));
+        assert_eq!(calls.click(&journal, CALL, None), None);
+        shows(&mut calls, &["a"]);
+        calls.look(&journal, AGENT, CALL, true);
+        if is_over {
+            apply(&mut journal, &result("", false));
+        }
+        calls.click(&journal, CALL, None);
+        let sent = calls.click(&journal, CALL, Some(2)).unwrap();
+        let clicks = vec![ToolClickTarget::Header, ToolClickTarget::Body(2)];
+        let clicks = if is_over { clicks } else { Vec::new() };
+        let expected = ToolClick {
+            id: CALL.to_owned(),
+            target: ToolClickTarget::Body(2),
+            agent: AGENT.parse().ok(),
+            clicks: clicks.clone(),
+            detached: is_over,
+            theme: 0,
+        };
+        assert_eq!(sent, Call::new(TOOL_CLICK, &expected));
+        // After a lost link they are done again.
+        if let Some((_, asked)) = calls.ask_again(&journal).pop() {
+            let params = ToolBodyParams {
+                id: CALL.to_owned(),
+                agent: AGENT.parse().ok(),
+                clicks,
+            };
+            assert_eq!(asked, Call::new(TOOL_BODY, &params));
+        }
     }
 
     #[test_case(&json!({ "t": "out", "id": CALL, "d": {} }), ToolState::Done ; "its_output")]
@@ -730,15 +763,13 @@ mod tests {
         calls.recorded(&change);
         assert_eq!(body(&mut calls, &journal).unwrap().0, "the result");
         let (call, asked) = calls.ask_again(&journal).remove(0);
+        assert_eq!(call, CALL);
         let params = ToolBodyParams {
             id: CALL.to_owned(),
             agent: AGENT.parse().ok(),
             clicks: Vec::new(),
         };
-        assert_eq!(
-            (call.as_str(), asked),
-            (CALL, Call::new(TOOL_BODY, &params))
-        );
+        assert_eq!(asked, Call::new(TOOL_BODY, &params));
         let answer = json!({ "body": { "version": 0, "lines": lines(&["drawn"]) } });
         let answer: Body = from_str(&answer.to_string()).unwrap();
         calls.drawn(CALL, answer);

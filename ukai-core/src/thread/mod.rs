@@ -16,6 +16,7 @@
 //! - `Leave` ends it once no message waits for its confirmation. The draft stays in the core.
 
 mod asks;
+mod buffer;
 mod calls;
 mod commands;
 mod composer;
@@ -25,6 +26,7 @@ mod live;
 mod queue;
 mod setup;
 mod surfaces;
+mod writers;
 
 #[cfg(test)]
 #[path = "../../tests/thread/journals.rs"]

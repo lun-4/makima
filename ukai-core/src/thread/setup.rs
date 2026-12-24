@@ -1,2 +1,442 @@
 //! Model, mode, thinking and permissions of the agent on screen, and the view that plugins get of
 //! this client (`VIEWS`), which among others fills their bars.
+//!
+//! In: what the worker says of the setup, and what turns cost. Out:
+//! [`Setup`](crate::view::Setup), and `VIEWS` whenever it is another one. Only a
+//! [rich](crate::Screen::is_rich) screen tells plugins what it shows.
+#![allow(dead_code, reason = "`mod.rs` is not built yet")]
+
+use std::{collections::BTreeMap, mem};
+
+use makima_protocol::method::{SESSION_CONFIGURE, VIEWS};
+use serde::Serialize;
+use ukai_json::from_str;
+
+use crate::{
+    connection::Call,
+    part::json,
+    thread::journal::Journal,
+    values::Raw,
+    view::{Setup, ThreadPart},
+    wire::{AgentSetup, ConfigNews, Happening, Models, Modes, SessionNews, Thinking},
+};
+
+const NOTHING_LISTED: &str = "[]";
+const MAIN: &str = "Main";
+const CANNOT_THINK: &str = "no";
+/// Plugins put it into "(… to see tasks)", and that can be clicked.
+const TASKS_KEY: &str = "tap";
+
+pub(crate) struct Setups {
+    is_rich: bool,
+    /// Of agents that run.
+    configs: BTreeMap<String, Raw>,
+    allows_everything: bool,
+    modes: Raw,
+    models: Raw,
+    /// Of the main agent, in tokens.
+    context: Context,
+    /// Of all agents since the thread was opened.
+    cost: f64,
+    told: Option<Setup>,
+    /// In JSON, as the worker of this link knows them.
+    told_views: String,
+}
+
+#[derive(Serialize)]
+struct ConfigureParams<'a> {
+    session_id: &'a str,
+    agent: &'a str,
+    change: &'a Raw,
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+struct Context {
+    size: u32,
+    window: u32,
+}
+
+/// In the shape of `makima_protocol::view::ViewSnapshot`.
+#[derive(Serialize)]
+struct Views<'a> {
+    sessions: [SessionView<'a>; 1],
+    agents: [AgentView<'a>; 1],
+}
+
+#[derive(Serialize)]
+struct SessionView<'a> {
+    session_id: &'a str,
+    focused: bool,
+    title: &'a str,
+    displayed_agent: &'a str,
+    active_agent: &'a str,
+    yolo: bool,
+    restricted: bool,
+    storage: StorageView,
+    cwd: &'a str,
+    chat_count: usize,
+    running_tasks: usize,
+    tasks_key: &'a str,
+    restoring: bool,
+    closed: bool,
+}
+
+#[derive(Serialize)]
+struct StorageView {
+    connected: bool,
+}
+
+#[derive(Serialize)]
+struct AgentView<'a> {
+    session_id: &'a str,
+    agent: &'a str,
+    name: &'a str,
+    subagent: bool,
+    finished: bool,
+    status: AgentStatus,
+    model: ModelView,
+    thinking: Thinking,
+    thinking_supported: bool,
+    fast: bool,
+    workflow: bool,
+    mode: ModeView<'a>,
+    context: Context,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cost: Option<f64>,
+    auto_scroll: bool,
+    closed: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum AgentStatus {
+    Idle,
+    Streaming,
+}
+
+#[derive(Serialize)]
+struct ModelView {
+    id: String,
+    switch_queued: bool,
+}
+
+#[derive(Serialize)]
+struct ModeView<'a> {
+    id: &'a str,
+    label: &'a str,
+}
+
+impl Setups {
+    /// `is_rich` as in [`Screen`](crate::Screen).
+    pub(crate) fn new(is_rich: bool) -> Self {
+        let nothing = || from_str(NOTHING_LISTED).unwrap_or_default();
+        Self {
+            is_rich,
+            configs: BTreeMap::new(),
+            allows_everything: false,
+            modes: nothing(),
+            models: nothing(),
+            context: Context::default(),
+            cost: 0.0,
+            told: None,
+            told_views: String::new(),
+        }
+    }
+
+    /// `SESSION_CONFIG`.
+    pub(crate) fn configured(&mut self, journal: &Journal, news: ConfigNews) {
+        let ConfigNews { agent, config } = news;
+        let Some(config) = config else {
+            self.configs.remove(&agent);
+            return;
+        };
+        if journal.root() == Some(&agent)
+            && let Ok(AgentSetup { model, .. }) = from_str(config.text())
+        {
+            self.context.window = model.context_window;
+        }
+        self.configs.insert(agent, config);
+    }
+
+    /// `SESSION_STATE`.
+    pub(crate) fn stands(&mut self, news: &SessionNews) {
+        self.allows_everything = news.allows_everything;
+    }
+
+    /// `MODES_LIST`.
+    pub(crate) fn have_modes(&mut self, Modes { modes }: Modes) {
+        self.modes = modes;
+    }
+
+    /// `MODELS_LIST`.
+    pub(crate) fn have_models(&mut self, Models { models }: Models) {
+        self.models = models;
+    }
+
+    /// `SESSION_EVENT`, by `agent`.
+    pub(crate) fn happened(&mut self, journal: &Journal, agent: &str, happening: &Happening) {
+        let (size, window, cost) = match happening {
+            Happening::AnswerDone {
+                context_size,
+                context_window,
+                cost,
+            } => (context_size, Some(*context_window), cost),
+            Happening::Compacted {
+                context_size, cost, ..
+            } => (context_size, None, cost),
+            _ => return,
+        };
+        let cost = cost
+            .as_ref()
+            .and_then(|cost| cost.text().parse::<f64>().ok());
+        self.cost += cost.unwrap_or_default();
+        if journal.root() == Some(agent) {
+            self.context.size = size.unwrap_or(self.context.size);
+            self.context.window = window.unwrap_or(self.context.window);
+        }
+    }
+
+    /// Where the agent works.
+    pub(crate) fn cwd(&self, agent: &str) -> Option<String> {
+        self.setup(agent).map(|setup| setup.cwd)
+    }
+
+    fn setup(&self, agent: &str) -> Option<AgentSetup> {
+        from_str(self.configs.get(agent)?.text()).ok()
+    }
+
+    /// The link is gone, and the next worker knows nothing of this client.
+    pub(crate) fn lost(&mut self) {
+        self.told_views.clear();
+    }
+
+    /// What the user changes, in the shape of `makima_protocol::config::ConfigureChange`.
+    pub(crate) fn configure(session: &str, agent: &str, change: &Raw) -> Call {
+        let params = ConfigureParams {
+            session_id: session,
+            agent,
+            change,
+        };
+        Call::new(SESSION_CONFIGURE, &params)
+    }
+
+    /// A notice to the worker if plugins would see something else than before. For after every
+    /// input, while the link is ready.
+    pub(crate) fn views(
+        &mut self,
+        session: &str,
+        journal: &Journal,
+        is_working: bool,
+    ) -> Option<Call> {
+        let root = journal.root().filter(|_| self.is_rich)?;
+        let setup = self.setup(root)?;
+        let AgentSetup {
+            model,
+            settings,
+            has_workflow,
+            mode,
+            cwd,
+        } = &setup;
+        let agent = AgentView {
+            session_id: session,
+            agent: root,
+            name: MAIN,
+            subagent: false,
+            finished: false,
+            status: if is_working {
+                AgentStatus::Streaming
+            } else {
+                AgentStatus::Idle
+            },
+            model: ModelView {
+                id: format!("{}/{}", model.id.provider, model.id.id),
+                switch_queued: false,
+            },
+            thinking: settings.thinking.thinking(),
+            thinking_supported: model.thinking.as_ref().is_some_and(|it| it != CANNOT_THINK),
+            fast: settings.is_fast,
+            workflow: *has_workflow,
+            mode: ModeView {
+                id: &mode.id,
+                label: mode.label.as_ref().unwrap_or(&mode.id),
+            },
+            context: self.context,
+            cost: (self.cost > 0.0).then_some(self.cost),
+            auto_scroll: true,
+            closed: false,
+        };
+        let session = SessionView {
+            session_id: session,
+            focused: true,
+            title: journal.title().unwrap_or_default(),
+            displayed_agent: root,
+            active_agent: root,
+            yolo: self.allows_everything,
+            restricted: false,
+            storage: StorageView { connected: true },
+            cwd,
+            chat_count: journal.agents().len(),
+            running_tasks: 0,
+            tasks_key: TASKS_KEY,
+            restoring: false,
+            closed: false,
+        };
+        let views = Views {
+            sessions: [session],
+            agents: [agent],
+        };
+        let text = json(&views);
+        let is_new = mem::replace(&mut self.told_views, text.clone()) != text;
+        is_new.then(|| Call::new(VIEWS, &views))
+    }
+
+    /// How `agent`, which is on screen, is set up, if that is not what the screen has.
+    pub(crate) fn show(&mut self, agent: &str, parts: &mut Vec<ThreadPart>) {
+        let setup = Setup {
+            config: self.configs.get(agent).cloned(),
+            allows_everything: self.allows_everything,
+            modes: self.modes.clone(),
+            models: self.models.clone(),
+        };
+        if self.told.as_ref() != Some(&setup) {
+            self.told = Some(setup.clone());
+            parts.push(ThreadPart::Setup(setup));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use makima_domain::ThinkingConfig;
+    use makima_protocol::view::{AgentStatus as Shown, ViewSnapshot};
+    use serde_json::{Value, json};
+    use test_case::test_case;
+
+    use super::*;
+    use crate::out::Out;
+
+    const SESSION: &str = "session";
+    const AGENT: &str = "CiM7WjYTqWDzhkpJRaNin";
+    const OTHER: &str = "CiM72kr4c6mc7jweUKkGA";
+    const TITLE: &str = "a title";
+
+    fn known<T: for<'json> ukai_json::FromJson<'json>>(value: &Value) -> T {
+        from_str(&value.to_string()).unwrap()
+    }
+
+    fn journal() -> Journal {
+        let mut journal = Journal::default();
+        for record in [
+            json!({ "t": "agent", "d": { "id": AGENT } }),
+            json!({ "t": "title", "title": TITLE }),
+        ] {
+            journal.read(&mut Out::default(), &record.to_string());
+        }
+        journal
+    }
+
+    fn config(agent: &str, thinking: &Value) -> ConfigNews {
+        let model = json!({ "id": { "provider": "mock", "id": "slow" }, "context_window": 128, "thinking": "yes", "vision": false });
+        let config = json!({ "generation": 0, "model": model, "settings": { "thinking": thinking, "fast": true },
+            "workflow": false, "mode": { "id": "build", "label": "[BUILD]" }, "cwd": "/tmp" });
+        known(&json!({ "session_id": SESSION, "agent": agent, "config": config }))
+    }
+
+    fn setups(is_rich: bool, thinking: &Value) -> Setups {
+        let mut setups = Setups::new(is_rich);
+        setups.configured(&journal(), config(AGENT, thinking));
+        setups
+    }
+
+    fn shown(setups: &mut Setups, agent: &str) -> Option<Setup> {
+        let mut parts = Vec::new();
+        setups.show(agent, &mut parts);
+        parts.pop().map(|part| match part {
+            ThreadPart::Setup(setup) => setup,
+            other => panic!("{other:?}"),
+        })
+    }
+
+    /// As the worker reads it.
+    fn views(setups: &Setups) -> ViewSnapshot {
+        serde_json::from_str(&setups.told_views).unwrap()
+    }
+
+    #[test_case(&json!("off"), ThinkingConfig::Off ; "off")]
+    #[test_case(&json!("adaptive"), ThinkingConfig::Adaptive ; "adaptive")]
+    #[test_case(&json!("high"), ThinkingConfig::Effort(makima_domain::Effort::High) ; "a_level")]
+    #[test_case(&json!(7), ThinkingConfig::Budget(7) ; "a_budget")]
+    fn plugins_see_how_the_main_agent_thinks(setting: &Value, expected: ThinkingConfig) {
+        let mut setups = setups(true, setting);
+        assert!(setups.views(SESSION, &journal(), true).is_some());
+        let ViewSnapshot { sessions, agents } = views(&setups);
+        assert_eq!(agents[0].thinking, expected);
+        assert_eq!(agents[0].status, Shown::Streaming);
+        assert_eq!(agents[0].model.id, "mock/slow");
+        assert_eq!(
+            (sessions[0].title.as_str(), sessions[0].cwd.as_str()),
+            (TITLE, "/tmp")
+        );
+    }
+
+    #[test]
+    fn plugins_hear_only_what_is_new_and_all_of_it_on_a_new_link() {
+        let (mut setups, journal) = (setups(true, &json!("off")), journal());
+        assert!(setups.views(SESSION, &journal, false).is_some());
+        assert_eq!(setups.views(SESSION, &journal, false), None);
+        let done = |cost: f64| {
+            known(
+                &json!({ "type": "turn_complete", "context_size": 5, "context_window": 200, "cost": cost }),
+            )
+        };
+        setups.happened(&journal, AGENT, &done(0.25));
+        setups.happened(&journal, OTHER, &done(0.5));
+        assert!(setups.views(SESSION, &journal, false).is_some());
+        let agent = views(&setups).agents.remove(0);
+        assert_eq!((agent.context.size, agent.context.window), (5, 200));
+        assert_eq!(agent.cost, Some(0.75));
+        setups.lost();
+        assert!(setups.views(SESSION, &journal, false).is_some());
+    }
+
+    #[test]
+    fn a_plain_screen_tells_plugins_nothing() {
+        let mut setups = setups(false, &json!("off"));
+        assert_eq!(setups.views(SESSION, &journal(), false), None);
+    }
+
+    #[test]
+    fn the_setup_of_the_agent_on_screen_is_shown() {
+        let mut setups = setups(false, &json!("off"));
+        setups.stands(&known(&json!({ "yolo": true })));
+        let modes = json!([{ "id": "build", "label": "[BUILD]" }]);
+        setups.have_modes(known(&json!({ "modes": modes })));
+        let setup = shown(&mut setups, AGENT).unwrap();
+        assert!(setup.allows_everything && setup.config.is_some());
+        assert_eq!(setup.modes, known(&modes));
+        assert_eq!(setup.models.text(), NOTHING_LISTED);
+        assert_eq!(shown(&mut setups, AGENT), None);
+        assert_eq!(shown(&mut setups, OTHER).unwrap().config, None);
+        let gone = json!({ "session_id": SESSION, "agent": AGENT });
+        setups.configured(&journal(), known(&gone));
+        assert_eq!(shown(&mut setups, AGENT), None);
+        assert_eq!(setups.cwd(AGENT), None);
+    }
+
+    #[test]
+    fn a_change_goes_to_the_agent() {
+        use makima_protocol::config::{ConfigureChange, ConfigureParams as Params};
+        let change = ConfigureChange::Yolo {
+            enabled: Some(true),
+        };
+        let raw = from_str(&json(&change)).unwrap();
+        let params = Params {
+            session_id: SESSION.to_owned(),
+            agent: AGENT.parse().unwrap(),
+            incarnation: None,
+            change,
+        };
+        let expected = Call::new(SESSION_CONFIGURE, &params);
+        assert_eq!(Setups::configure(SESSION, AGENT, &raw), expected);
+    }
+}

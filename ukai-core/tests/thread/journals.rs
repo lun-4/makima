@@ -29,7 +29,6 @@ use super::{
 };
 use crate::{
     out::Out,
-    view::Item,
     wire::{Maybe, Record},
 };
 
@@ -87,6 +86,11 @@ enum Step {
     Meet(usize, Option<&'static str>),
     Out(u8),
     Title(&'static str),
+    /// A change of the setup, with its generation.
+    Configure(usize, u64),
+    /// A turn of this number is let in, or begins if nothing is left of its input.
+    Admit(usize, u8, u64),
+    Begin(usize, u8, bool),
     Unknown,
     Group(Vec<Step>),
 }
@@ -138,6 +142,9 @@ fn step() -> impl Strategy<Value = Step> {
             .prop_map(|(agent, label)| Step::Meet(agent, label)),
         1 => (0..MOST_CALLS).prop_map(Step::Out),
         1 => text().prop_map(Step::Title),
+        2 => (agent(), 0..9_u64).prop_map(|(agent, since)| Step::Configure(agent, since)),
+        2 => (agent(), 0..3_u8, 0..9_u64).prop_map(|(agent, turn, since)| Step::Admit(agent, turn, since)),
+        2 => (agent(), 0..3_u8, any::<bool>()).prop_map(|(agent, turn, is_left)| Step::Begin(agent, turn, is_left)),
         1 => Just(Step::Unknown),
     ];
     single.prop_recursive(2, 8, 4, |step| vec(step, 0..4).prop_map(Step::Group))
@@ -250,6 +257,22 @@ impl Writer {
             }
             Step::Out(call) => json!({ "t": "out", "id": call_id(*call), "d": { "Plain": {} } }),
             Step::Title(title) => json!({ "t": "title", "title": title }),
+            Step::Configure(agent, since) => {
+                let model = json!({ "provider": "mock", "id": "slow" });
+                let change = json!({ "kind": "config", "model": model, "thinking": null, "fast": false,
+                    "mode": { "id": "build" } });
+                state(*agent, *since, change)
+            }
+            Step::Admit(agent, turn, since) => {
+                let change = json!({ "kind": "admitted", "turn": turn.to_string() });
+                state(*agent, *since, change)
+            }
+            Step::Begin(agent, turn, is_left) => {
+                let input = is_left.then(|| json!({}));
+                let change =
+                    json!({ "kind": "turn_input", "turn": turn.to_string(), "input": input });
+                state(*agent, 0, change)
+            }
             Step::Unknown | Step::Meet(..) => json!({ "t": UNKNOWN }),
             Step::Group(steps) => {
                 let records: Vec<Value> = steps.iter().map(|step| self.record(step)).collect();
@@ -257,6 +280,10 @@ impl Writer {
             }
         }
     }
+}
+
+fn state(agent: usize, generation: u64, change: Value) -> Value {
+    json!({ "t": "state", "d": { "agent": AGENTS[agent], "generation": generation, "change": change } })
 }
 
 fn put(object: &mut Value, key: &str, value: Option<Value>) {
@@ -289,10 +316,15 @@ fn shown(piece: &Piece) -> Value {
             let pictures = pictures.iter().map(|it| json!([it.media_type, it.data]));
             json!(["user", text, pictures.collect::<Vec<_>>()])
         }
-        Piece::Said(Item::Agent { text, .. }) => json!(["agent", text]),
-        Piece::Said(Item::Thinking { text, .. }) => json!(["thinking", text]),
-        Piece::Said(Item::Note { text, .. }) => json!(["note", text]),
-        Piece::Said(other) => unreachable!("{other:?} is a piece of its own"),
+        Piece::Answer {
+            text,
+            is_thinking,
+            generation,
+        } => {
+            let kind = if *is_thinking { "thinking" } else { "agent" };
+            json!([kind, text, generation])
+        }
+        Piece::Note { text, .. } => json!(["note", text]),
         Piece::Call(call) => json!(["tool", call.id, call.name, call.input]),
     }
 }
