@@ -138,9 +138,10 @@ fn row(
     };
     let call: Option<Box<dyn ToolInvocation>> =
         input.and_then(|input| registry.get(tool).and_then(|entry| entry.try_parse(input)));
-    let mut annotation = end.annotation.or_else(|| end.output.as_ref()?.annotation());
-    if let Some(start) = call.as_deref().and_then(|call| call.start_annotation()) {
-        append_annotation(&mut annotation, &start);
+    let mut annotation = call.as_deref().and_then(|call| call.start_annotation());
+    let ended = end.annotation.or_else(|| end.output.as_ref()?.annotation());
+    if let Some(ended) = ended {
+        append_annotation(&mut annotation, &ended);
     }
     DisplayMessage {
         tool_raw_input: input.cloned().map(Arc::new),

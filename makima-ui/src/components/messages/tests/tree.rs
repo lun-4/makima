@@ -420,6 +420,55 @@ fn a_stream_retry_ends_the_calls_of_the_turn(background: bool, expected: ToolSta
     }
 }
 
+/// A tool can note the size of the input when a call starts, and that of the
+/// output comes after it.
+#[test]
+fn a_saved_call_has_its_notes_in_the_order_they_came() {
+    const SIZE: &str = "2 lines";
+    const NOTED: &str = "noted";
+    const PLUGIN: &str = r#"makima.api.register_tool({
+        name = "noted",
+        description = "probe",
+        schema = {
+            type = "object",
+            properties = { edits = { type = "array", items = { type = "string" } } },
+        },
+        start_annotation = "edits",
+        handler = function() end,
+    })"#;
+    let registry = ToolRegistry::global();
+    let host = PluginHost::new(BUNDLE, Arc::clone(registry)).unwrap();
+    host.load_source(NOTED, PLUGIN).unwrap();
+    let input = json!({ "edits": ["one", "two"] });
+    let call = registry.get(NOTED).unwrap().try_parse(&input);
+    let edits = call.unwrap().start_annotation();
+    assert!(edits.is_some());
+    let mut live = panel_with_tools(&[]);
+    live.tool_start(ToolStartEvent {
+        annotation: edits,
+        ..start(OUTER, NOTED)
+    });
+    live.tool_done(ToolDoneEvent {
+        annotation: Some(SIZE.into()),
+        ..done(OUTER)
+    });
+
+    let mut saved = SavedCalls::default();
+    saved.apply(OUTER, CallOp::Opened(CallStart::default()));
+    let end = CallEnd {
+        annotation: Some(SIZE.into()),
+        ..CallEnd::of(done(OUTER).output)
+    };
+    saved.apply(OUTER, CallOp::Ended(end));
+    let restored = CallRows::finished(&saved).of_history(ToolUse {
+        id: OUTER,
+        tool: NOTED,
+        input: &input,
+        result: None,
+    });
+    assert_eq!(restored.annotation, live.messages[0].annotation);
+}
+
 /// Whether the events of a call or the record of a session built it, a row is
 /// the same.
 #[test_case(ChildCalls::Result ; "shown")]
