@@ -882,7 +882,8 @@ impl<'h> Agent<'h> {
             }
         }
         if let Some(mcp) = &self.mcp {
-            self.turn_bindings.extend_mcp_tools(mcp, tools.to_mut());
+            self.turn_bindings
+                .extend_mcp_tools(mcp, &ctx.tool_filter, tools.to_mut());
         }
         if let Some(names) = &def.tools {
             tools = Cow::Owned(filter_tools(&tools, names));
