@@ -13,25 +13,14 @@ use serde_json::{Map, Value as Json};
 use ukai_lua::{Package, Plan};
 
 use crate::{
+    contracts::{DAEMON_ENTRIES, Spawner},
     files::{BUNDLED, Sources},
     luau::List,
 };
 
 /// In the config directory. No other file can grant anything, and no project has one.
 pub const COMPOSITION_FILE: &str = "ukai.luau";
-pub const SPAWNER: &str = "spawner";
-/// Entries that Rust provides and that everything else rests on.
-pub const DAEMON_ENTRIES: [&str; 9] = [
-    "workers",
-    "directory",
-    "nodes",
-    "threads",
-    "transfer",
-    "commands",
-    "notify",
-    "models",
-    "state",
-];
+pub const SPAWNER: &str = Spawner::NAME;
 const TRANSFER_POLICY: &str = "transfer-policy";
 const LUAU_ENTRIES: [&str; 3] = ["routing", TRANSFER_POLICY, "notifications"];
 pub const PROTECTED: &str = "belongs to the daemon: it can be configured, not replaced or disabled";
@@ -112,7 +101,7 @@ pub fn defaults() -> Vec<(String, Package)> {
 }
 
 fn default_entries() -> Vec<Item> {
-    let native = DAEMON_ENTRIES.into_iter().chain([SPAWNER]);
+    let native = DAEMON_ENTRIES.iter().copied().chain([SPAWNER]);
     let native =
         native.map(|name| Entry::plugin(name, Package::Native(name.to_owned()), no_settings()));
     let luau = LUAU_ENTRIES.into_iter().map(|name| {
@@ -279,7 +268,7 @@ fn entry(added: Added, folder: &Path, sources: &Sources) -> Result<Item, String>
     if package.is_none() && config.is_some() {
         return wrong("only a plugin has a `config`");
     }
-    let projects = projects.unwrap_or_default().0;
+    let selectors = projects.unwrap_or_default().0;
     let body = match (package, entries, include) {
         (Some(package), None, None) => Body::Plugin {
             package: package_named(&package, sources)?,
@@ -287,7 +276,7 @@ fn entry(added: Added, folder: &Path, sources: &Sources) -> Result<Item, String>
             fallback: None,
         },
         (None, Some(children), None) => Body::Group {
-            projects,
+            selectors,
             entries: children
                 .0
                 .into_iter()
@@ -296,7 +285,7 @@ fn entry(added: Added, folder: &Path, sources: &Sources) -> Result<Item, String>
         },
         (None, None, Some(file)) => Body::Include {
             source: included(&file, folder)?,
-            projects,
+            selectors,
         },
         _ => return wrong("has one of `package`, `entries` and `include`"),
     };

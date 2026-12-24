@@ -14,13 +14,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+use cordis_runtime::ContractKey;
 use futures_lite::FutureExt;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value as Json;
 use smol::Timer;
-use ukai_plugins::SPAWNER;
 use ukai_plugins::contracts::{
-    Decision, Defaults, Happening, Receiving, Request, Sending, Spec, Thread, Verdict, Where,
+    self, Decision, Defaults, Happening, Hook, Policy, Question, Receiving, Request, Sending,
+    Thread, Where,
 };
 use ukai_protocol::{CommandInfo, PluginsInfo};
 
@@ -31,9 +32,6 @@ pub(crate) use self::backing::{Backing, thread_of};
 const THREAD_NAME: &str = "ukai-plugins";
 pub const PLUGINS_GONE: &str = "the plugin host does not run any more";
 pub const PLUGINS_STUCK: &str = "the plugins did not answer in time";
-/// The `ukai/transfer` hooks of a policy.
-const SEND: &str = "send";
-const RECEIVE: &str = "receive";
 
 /// Tells the time that deadlines of plugins are measured with.
 pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
@@ -109,7 +107,7 @@ pub(crate) struct Served<T> {
 enum Command {
     /// Of what serves the contract for the project's threads.
     Call {
-        contract: &'static str,
+        contract: ContractKey,
         method: &'static str,
         project: Option<String>,
         argument: Json,
@@ -216,17 +214,11 @@ impl Plugins {
         request: &LaunchRequest,
     ) -> Result<Served<LaunchSpec>, String> {
         let project = request.project.clone();
-        let request = json(&Request::from(request))?;
+        let question = contracts::Spawner::spec();
         let Served { entry, value } = self
-            .ask(|reply| Command::Call {
-                contract: SPAWNER,
-                method: "spec",
-                project,
-                argument: request,
-                reply,
-            })
-            .await??;
-        let spec = parsed::<Spec>(value, "the spec");
+            .question(&question, project, &Request::from(request))
+            .await?;
+        let spec = question.read(value, "the spec");
         let spec = spec.map_err(|error| format!("'{entry}': {error}"))?;
         Ok(Served {
             entry,
@@ -239,17 +231,27 @@ impl Plugins {
         let place = Where {
             project: project.clone(),
         };
-        let argument = json(&place)?;
-        let defaults = self
-            .ask(|reply| Command::Call {
-                contract: "routing",
-                method: "defaults",
-                project,
-                argument,
-                reply,
-            })
-            .await??;
-        parsed(defaults.value, "the answer of `routing`")
+        let question = contracts::Routing::defaults();
+        let defaults = self.question(&question, project, &place).await?;
+        question.read(defaults.value, "the answer of `routing`")
+    }
+
+    /// Asks whoever serves the contract for `project`.
+    async fn question<A: Serialize, R: DeserializeOwned>(
+        &self,
+        question: &Question<A, R>,
+        project: Option<String>,
+        argument: &A,
+    ) -> Result<Served<Json>, String> {
+        let argument = json(argument)?;
+        self.ask(|reply| Command::Call {
+            contract: question.key(),
+            method: question.method,
+            project,
+            argument,
+            reply,
+        })
+        .await?
     }
 
     /// Programs that may start workers, as the composition says now.
@@ -258,16 +260,16 @@ impl Plugins {
         allowed.clone()
     }
 
-    async fn govern<T: DeserializeOwned>(
+    async fn govern<A: Serialize, R: DeserializeOwned>(
         &self,
-        hook: &'static str,
+        hook: Hook<A, R>,
         project: &str,
-        argument: &impl Serialize,
-    ) -> Result<Vec<T>, String> {
+        argument: &A,
+    ) -> Result<Vec<R>, String> {
         let (project, argument) = (project.to_owned(), json(argument)?);
         let answers = self
             .ask(|reply| Command::Govern {
-                hook,
+                hook: hook.name,
                 project,
                 argument,
                 reply,
@@ -281,7 +283,7 @@ impl Plugins {
 
     /// Whether a folder of this machine may be sent. The error is the reason why not. Blocks.
     pub(crate) fn may_send(&self, sending: &Sending) -> Result<(), String> {
-        let verdicts = self.govern::<Verdict>(SEND, &sending.project, sending);
+        let verdicts = self.govern(Policy::SEND, &sending.project, sending);
         let mut verdicts = smol::block_on(verdicts)?.into_iter();
         verdicts
             .find_map(|verdict| verdict.reject)
@@ -291,7 +293,7 @@ impl Plugins {
     /// What the policies say about a copy for this machine. The error is the reason for a refusal.
     /// Blocks.
     pub(crate) fn may_receive(&self, receiving: &Receiving) -> Result<Decision, String> {
-        let decisions = self.govern::<Decision>(RECEIVE, &receiving.project, receiving);
+        let decisions = self.govern(Policy::RECEIVE, &receiving.project, receiving);
         let mut all = Decision {
             reject: None,
             folder: None,

@@ -3,11 +3,9 @@
 use thiserror::Error;
 
 use crate::{
-    composition::{Body, Entry},
+    composition::{Body, Entry, PATH_SEPARATOR},
     narrowing::Layer,
 };
-
-const PATH_SEPARATOR: char = '/';
 
 /// Entries are addressed by path, as in `sandboxing/audit-log`.
 #[derive(Clone, Debug, PartialEq)]

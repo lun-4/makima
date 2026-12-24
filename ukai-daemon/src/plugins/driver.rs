@@ -19,16 +19,17 @@ use serde_json::{Value as Json, json};
 use smol::Timer;
 use ukai_lua::{Handler, Host, Options, Package};
 use ukai_plugins::{
-    COMPOSITION_FILE, DAEMON_ENTRIES, GUARD, Sources, allowed_launchers,
-    contracts::{MACHINES, NodeEvent, PROJECTS, ThreadEvent, Warning, named},
+    COMPOSITION_FILE, GUARD, Sources, allowed_launchers,
+    contracts::{
+        self, DAEMON_ENTRIES, Listens, MACHINES, NodeEvent, PROJECTS, Registry, ThreadEvent,
+        Warning,
+    },
     fail_safe, recompose,
 };
 use ukai_protocol::{CommandInfo, EntryInfo, EntryState, Event, PluginsInfo};
 
 use super::{
-    Command, News, PluginOptions, Reply, Served, Unstarted,
-    backing::{self, Backing},
-    guards::Guards,
+    Command, News, PluginOptions, Reply, Served, Unstarted, backing::Backing, guards::Guards,
 };
 
 const MEMORY_LIMIT: usize = 256 << 20;
@@ -37,6 +38,11 @@ const GONE: &str = "it is gone, and it may have named a spawner or a transfer po
 pub(super) const STILL_THERE: &str =
     "ukai.luau is there, so it decides. Take the entry out of it instead";
 const LEFT_OVER: &str = "left the composition and could not be cleaned up; force-release it";
+
+const COMMANDS: &str = contracts::Commands::register().name;
+const NAME: &str = contracts::Command::NAME;
+const DESCRIPTION: &str = contracts::Command::DESCRIPTION;
+const RUN: &str = contracts::Command::RUN.name;
 
 /// What a handler did wrong, by entry.
 type Complaint = (String, String);
@@ -243,14 +249,11 @@ impl Driver {
     fn answer(&mut self, command: Command) {
         match command {
             Command::Call {
-                contract,
+                ref contract,
                 ref project,
                 ..
             } if self.host.is_moving()
-                && self
-                    .host
-                    .provider(&key(contract), project.as_deref())
-                    .is_err() =>
+                && self.host.provider(contract, project.as_deref()).is_err() =>
             {
                 self.waiting.push(command);
             }
@@ -261,12 +264,12 @@ impl Driver {
                 argument,
                 reply,
             } => {
-                let entry = match self.provider(contract, project.as_deref()) {
+                let entry = match self.provider(&contract, project.as_deref()) {
                     Ok(entry) => entry,
                     Err(error) => return drop(reply.send(Err(error))),
                 };
                 let host = &self.host;
-                let called = host.call(&key(contract), project.as_deref(), method, &argument);
+                let called = host.call(&contract, project.as_deref(), method, &argument);
                 let call = async move { called.await.map_err(|error| error.to_string()) };
                 let limit = self.options.limits.call;
                 let answer = async move {
@@ -294,17 +297,17 @@ impl Driver {
                 reply,
             } => match self.command(&name) {
                 Some(command) => {
-                    let run = self.host.handle(&command, "run", &json!(arguments));
+                    let run = self.host.handle(&command, RUN, &json!(arguments));
                     let run = async move { Ok(run.await?.unwrap_or_default()) };
                     self.reply_with(self.options.limits.work, run.boxed_local(), reply);
                 }
                 None => drop(reply.send(Err(format!("no command '{name}'")))),
             },
             Command::Commands(reply) => {
-                let commands = self.host.handlers(backing::COMMANDS, &[]).into_iter();
+                let commands = self.host.handlers(COMMANDS, &[]).into_iter();
                 let named = |mut command: Handler| {
-                    let name = command.fields.remove("name").unwrap_or_default();
-                    let description = command.fields.remove("description").unwrap_or_default();
+                    let name = command.fields.remove(NAME).unwrap_or_default();
+                    let description = command.fields.remove(DESCRIPTION).unwrap_or_default();
                     (name, description)
                 };
                 let commands: BTreeMap<String, String> = commands.map(named).collect();
@@ -326,8 +329,8 @@ impl Driver {
     }
 
     /// The entry that answers for a contract, or why none does.
-    fn provider(&self, contract: &str, project: Option<&str>) -> Result<String, String> {
-        let provider = self.host.provider(&key(contract), project);
+    fn provider(&self, contract: &ContractKey, project: Option<&str>) -> Result<String, String> {
+        let provider = self.host.provider(contract, project);
         let provider = provider.map_err(|error| error.to_string())?;
         let entries = self.host.entries();
         let entry = entries.iter().find(|entry| entry.path == provider);
@@ -390,13 +393,8 @@ impl Driver {
 
     fn command(&self, name: &str) -> Option<Handler> {
         // An entry has two of them while it is replaced, and the newest counts.
-        let mut commands = self.host.handlers(backing::COMMANDS, &[]).into_iter();
-        commands.rfind(|command| {
-            command
-                .fields
-                .get("name")
-                .is_some_and(|known| known == name)
-        })
+        let mut commands = self.host.handlers(COMMANDS, &[]).into_iter();
+        commands.rfind(|command| command.fields.get(NAME).is_some_and(|known| known == name))
     }
 
     fn govern(&self, hook: &'static str, project: &str, argument: &Json, reply: Reply<Vec<Json>>) {
@@ -406,7 +404,7 @@ impl Driver {
         }
         let policies = self
             .host
-            .handlers(backing::POLICIES, &[(PROJECTS, project)]);
+            .handlers(contracts::Transfer::govern().name, &[(PROJECTS, project)]);
         let asked: Vec<_> = policies
             .into_iter()
             .map(|policy| (self.host.handle(&policy, hook, argument), policy.entry))
@@ -432,7 +430,7 @@ impl Driver {
     /// An entry that should have a say in copies and does not run. Copies wait for the user then,
     /// since nobody knows what it would have refused.
     fn absent_policy(&self) -> Option<String> {
-        let transfer = named("transfer")?.key();
+        let transfer = contracts::Transfer::key();
         self.host.entries().into_iter().find_map(|entry| {
             let governs = entry.requires.iter().any(|slot| slot.contract == transfer);
             let runs = entry.state == Some(LifecycleState::Active);
@@ -505,17 +503,17 @@ impl Driver {
     fn spread(&mut self, news: News) {
         match news {
             News::Warning(text) => {
-                self.notify(backing::WARNINGS, &[], &json!(Warning { text }));
+                self.notify(&contracts::Notify::subscribe(), &[], &Warning { text });
             }
             News::Directory => {
-                self.notify(backing::DIRECTORY, &[], &Json::Null);
+                self.notify(&contracts::Directory::subscribe(), &[], &());
                 let online = self.backing.online();
                 let before = std::mem::replace(&mut self.online, online.clone());
                 for node in before.symmetric_difference(&online) {
                     if let Some(node) = self.backing.node(node) {
                         let about = [(MACHINES, node.id.as_str())];
-                        let event = json!(NodeEvent { node: node.clone() });
-                        self.notify(backing::NODES, &about, &event);
+                        let event = NodeEvent { node: node.clone() };
+                        self.notify(&contracts::Nodes::subscribe(), &about, &event);
                     }
                 }
             }
@@ -525,17 +523,18 @@ impl Driver {
                 let machine = thread.machine.clone();
                 let about = [(PROJECTS, project.as_str()), (MACHINES, machine.as_str())];
                 self.notify(
-                    backing::THREADS,
+                    &contracts::Threads::subscribe(),
                     &about,
-                    &json!(ThreadEvent { thread, kind }),
+                    &ThreadEvent { thread, kind },
                 );
             }
         }
     }
 
-    fn notify(&self, registry: &str, about: &[(&str, &str)], event: &Json) {
-        for handler in self.host.handlers(registry, about) {
-            let handled = self.host.handle(&handler, "", event);
+    fn notify<L: Listens>(&self, registry: &Registry<L>, about: &[(&str, &str)], event: &L::Event) {
+        let event = json!(event);
+        for handler in self.host.handlers(registry.name, about) {
+            let handled = self.host.handle(&handler, "", &event);
             let limit = self.options.limits.work;
             self.running.push(
                 async move {
@@ -633,10 +632,6 @@ fn decides(entry: &EntryStatus<Package>) -> bool {
     let slots = entry.requires.iter().chain(&entry.provides);
     !DAEMON_ENTRIES.contains(&entry.path.as_str())
         && GUARD.is_exact(slots.map(|slot| &slot.contract))
-}
-
-fn key(contract: &str) -> ContractKey {
-    ContractKey::new(format!("{}{contract}", GUARD.contracts), 1)
 }
 
 fn read(path: &Path) -> Result<Option<String>, String> {

@@ -11,8 +11,7 @@ mod outline;
 pub use self::{
     check::{CheckConfigError, CheckReport, check, check_config},
     composition::{
-        COMPOSITION_FILE, DAEMON_ENTRIES, GRANTS_IN_INCLUDE, PROTECTED, SPAWNER, defaults,
-        evaluate, fail_safe,
+        COMPOSITION_FILE, GRANTS_IN_INCLUDE, PROTECTED, SPAWNER, defaults, evaluate, fail_safe,
     },
     files::{BUNDLED, PLUGIN_DIR, ReadError, Sources, USER, bundled},
     luau::{List, LuauType, Types},

@@ -1,9 +1,11 @@
 //! The contracts of ukai. `luau/contracts/` is generated from here.
 
-use std::collections::BTreeMap;
+use std::{cell::Cell, collections::BTreeMap, marker::PhantomData};
 
 use cordis_runtime::ContractKey;
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value as Json;
+use ukai_lua::{Caller, NativeMethod};
 
 use crate::luau::{List, LuauType, Types, comments, shared};
 
@@ -306,22 +308,155 @@ impl Contract {
     }
 }
 
-fn of<T: LuauType>(types: &mut Types) -> String {
-    T::luau(types)
+/// What the daemon asks whoever provides a contract: a method that takes an `A` and answers an `R`.
+pub struct Question<A, R> {
+    pub method: &'static str,
+    key: fn() -> ContractKey,
+    types: PhantomData<fn(A) -> R>,
+}
+
+impl<A, R: DeserializeOwned> Question<A, R> {
+    #[must_use]
+    pub fn key(&self) -> ContractKey {
+        (self.key)()
+    }
+
+    /// Reads what came back. `what` is how an error names it.
+    pub fn read(&self, answer: Json, what: &str) -> Result<R, String> {
+        parsed(answer, what)
+    }
+}
+
+impl<A: DeserializeOwned + 'static, R: Serialize + 'static> Question<A, R> {
+    /// The methods of a contract that has this question alone, answered by the daemon itself.
+    fn answered_by(
+        &self,
+        answer: impl Fn(A) -> Result<R, String> + Send + Sync + 'static,
+    ) -> Methods {
+        let method = NativeMethod::sync(move |_, arguments| {
+            json(&answer(Arguments::new(arguments).take()?)?)
+        });
+        [(self.method.to_owned(), method)].into()
+    }
+}
+
+/// What plugins registered with one method of a contract.
+pub struct Registry<H> {
+    pub name: &'static str,
+    handler: PhantomData<fn() -> H>,
+}
+
+/// What a plugin registers: a function, or a table with functions and `FIELDS`, which are strings.
+pub trait Handler: LuauType {
+    const FIELDS: &'static [&'static str] = &[];
+}
+
+/// A function that hears of an event and answers nothing.
+pub trait Listens: Handler {
+    type Event: Serialize;
+}
+
+/// Hears that something happened.
+pub struct Signal;
+
+impl LuauType for Signal {
+    fn luau(_: &mut Types) -> String {
+        "() -> ()".to_owned()
+    }
+}
+
+impl Handler for Signal {}
+
+impl Listens for Signal {
+    type Event = ();
+}
+
+pub struct Listener<T>(PhantomData<T>);
+
+impl<T: LuauType> LuauType for Listener<T> {
+    fn luau(types: &mut Types) -> String {
+        format!("({}, call: plugin.Call) -> ()", T::luau(types))
+    }
+}
+
+impl<T: LuauType> Handler for Listener<T> {}
+
+impl<T: LuauType + Serialize> Listens for Listener<T> {
+    type Event = T;
+}
+
+/// A function in a table that a plugin registered, which takes an `A` and answers an `R`.
+pub struct Hook<A, R> {
+    pub name: &'static str,
+    types: PhantomData<fn(A) -> R>,
+}
+
+impl<A, R> Hook<A, R> {
+    const fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            types: PhantomData,
+        }
+    }
+}
+
+impl<A: LuauType, R: LuauType> Hook<A, R> {
+    /// As a field of the table type `table`.
+    fn luau(&self, table: &str, types: &mut Types) -> String {
+        let (argument, answer) = (A::luau(types), R::luau(types));
+        let name = self.name;
+        format!("  read {name}: (({table}, {argument}, call: plugin.Call) -> {answer})?,\n")
+    }
+}
+
+/// Has a say in copies.
+pub struct Policy;
+
+impl Policy {
+    pub const SEND: Hook<Sending, Verdict> = Hook::new("send");
+    pub const RECEIVE: Hook<Receiving, Decision> = Hook::new("receive");
+}
+
+impl LuauType for Policy {
+    fn luau(types: &mut Types) -> String {
+        let hooks = Self::SEND.luau("Policy", types) + &Self::RECEIVE.luau("Policy", types);
+        types.declare(
+            "Policy",
+            &["Asked about every copy. The first refusal counts."],
+            |_| format!("{{\n{hooks}}}"),
+        )
+    }
+}
+
+impl Handler for Policy {}
+
+pub struct Command;
+
+impl Command {
+    pub const NAME: &'static str = "name";
+    pub const DESCRIPTION: &'static str = "description";
+    pub const RUN: Hook<String, Option<String>> = Hook::new("run");
+}
+
+impl LuauType for Command {
+    fn luau(types: &mut Types) -> String {
+        types.declare("Command", &["A command that clients show."], |_| {
+            let fields = Self::FIELDS.iter();
+            let fields: String = fields.map(|field| format!("  read {field}: string,\n")).collect();
+            let run = Self::RUN.name;
+            format!(
+                "{{\n{fields}  -- Gets what the user typed after the name, and returns what to show.\n  read {run}: (Command, arguments: string, call: plugin.Call) -> string?,\n}}"
+            )
+        })
+    }
+}
+
+impl Handler for Command {
+    const FIELDS: &'static [&'static str] = &[Self::NAME, Self::DESCRIPTION];
 }
 
 fn owner(_: &mut Types) -> String {
     "plugin.Owner".to_owned()
-}
-
-/// A function that only hears that something happened.
-fn signal(_: &mut Types) -> String {
-    "() -> ()".to_owned()
-}
-
-/// A function that gets a `T` and answers nothing.
-fn listener<T: LuauType>(types: &mut Types) -> String {
-    format!("({}, call: plugin.Call) -> ()", T::luau(types))
 }
 
 /// The last parameter of a method that plugins provide and the daemon calls.
@@ -329,175 +464,365 @@ fn call(_: &mut Types) -> String {
     "plugin.Call?".to_owned()
 }
 
-fn policy(types: &mut Types) -> String {
-    let (sending, verdict) = (Sending::luau(types), Verdict::luau(types));
-    let (receiving, decision) = (Receiving::luau(types), Decision::luau(types));
-    types.declare("Policy", &["Asked about every copy. The first refusal counts."], |_| {
-        format!(
-            "{{\n  read send: ((Policy, {sending}, call: plugin.Call) -> {verdict})?,\n  read receive: ((Policy, {receiving}, call: plugin.Call) -> {decision})?,\n}}"
-        )
-    })
+type Methods = BTreeMap<String, NativeMethod>;
+
+/// What a plugin gave to a method, by position.
+struct Arguments {
+    given: Vec<Json>,
+    taken: Cell<usize>,
 }
 
-fn command(types: &mut Types) -> String {
-    types.declare("Command", &["A command that clients show."], |_| {
-        "{\n  read name: string,\n  read description: string,\n  -- Gets what the user typed after the name, and returns what to show.\n  read run: (Command, arguments: string, call: plugin.Call) -> string?,\n}"
-            .to_owned()
-    })
+impl Arguments {
+    fn new(given: Vec<Json>) -> Self {
+        Self {
+            given,
+            taken: Cell::new(0),
+        }
+    }
+
+    fn take<T: DeserializeOwned>(&self) -> Result<T, String> {
+        let at = self.taken.get();
+        self.taken.set(at + 1);
+        let given = self.given.get(at).cloned().unwrap_or_default();
+        parsed(given, &format!("argument {}", at + 1))
+    }
 }
 
-macro_rules! methods {
-    ($($(#[doc = $doc:literal])* $name:ident($($param:ident: $kind:expr),*) -> $returns:ty;)*) => {
-        vec![$(Method {
-            name: stringify!($name),
-            docs: &[$($doc),*],
-            params: vec![$((stringify!($param), $kind)),*],
-            returns: of::<$returns>,
-        }),*]
+fn json(value: &impl Serialize) -> Result<Json, String> {
+    serde_json::to_value(value).map_err(|error| error.to_string())
+}
+
+fn parsed<T: DeserializeOwned>(value: Json, what: &str) -> Result<T, String> {
+    serde_json::from_value(value).map_err(|error| format!("{what} is not as declared: {error}"))
+}
+
+/// Declares a contract: its marker, and with `for` the trait that the daemon implements. The kind of
+/// a method says how it is carried out:
+///
+/// - `sync` answers at once and must not block, so `init` may use it.
+/// - `async` may wait. It is dropped when the plugin that called is stopped.
+/// - `register` keeps a [`Handler`] until its owner's activation ends.
+/// - `ask` is for a plugin to answer. The daemon asks it with a [`Question`].
+macro_rules! contract {
+    ($(#[doc = $doc:literal])* $reach:ident $marker:ident = $text:literal for $Host:ident $dimensions:tt {
+        $($(#[doc = $about:literal])* $kind:ident $name:ident($($param:ident: $type:ty),*) $(-> $returns:ty)?;)*
+    }) => {
+        $(#[doc = $doc])*
+        pub trait $Host: Clone + Send + Sync + 'static {
+            $(declared! { $kind $(#[doc = $about])* $name($($param: $type),*) $(-> $returns)? })*
+
+            #[doc(hidden)]
+            fn methods(&self) -> Methods {
+                [$((
+                    stringify!($name).to_owned(),
+                    carried_out!(self, $Host, $marker, $kind $name($($param: $type),*)),
+                )),*]
+                .into()
+            }
+        }
+
+        contract! {
+            $(#[doc = $doc])* $reach $marker = $text $dimensions {
+                $($(#[doc = $about])* $kind $name($($param: $type),*) $(-> $returns)?;)*
+            }
+        }
     };
+    ($(#[doc = $doc:literal])* $reach:ident $marker:ident = $text:literal [$($dimension:expr),*] {
+        $($(#[doc = $about:literal])* $kind:ident $name:ident($($param:ident: $type:ty),*) $(-> $returns:ty)?;)*
+    }) => {
+        $(#[doc = $doc])*
+        pub enum $marker {}
+
+        impl $marker {
+            /// Its module, and its name after `ukai/`.
+            pub const NAME: &'static str = $text;
+            pub const FULL_NAME: &'static str = concat!("ukai/", $text);
+            pub const VERSION: Version = FIRST;
+
+            #[must_use]
+            pub fn key() -> ContractKey {
+                ContractKey::new(Self::FULL_NAME, Self::VERSION.major)
+            }
+
+            $(typed! { $text $kind $name($($param: $type),*) $(-> $returns)? })*
+
+            fn contract() -> Contract {
+                Contract {
+                    name: Self::NAME,
+                    docs: const { &[$($doc.trim_ascii()),*] },
+                    version: Self::VERSION,
+                    crosses_machines: crosses!($reach),
+                    dimensions: &[$($dimension),*],
+                    methods: vec![$(Method {
+                        name: stringify!($name),
+                        docs: &[$($about),*],
+                        params: params!($kind $($param: $type),*),
+                        returns: returns!($($returns)?),
+                    }),*],
+                }
+            }
+        }
+    };
+}
+
+macro_rules! crosses {
+    (across) => {
+        true
+    };
+    (here) => {
+        false
+    };
+}
+
+/// A method of a contract as the daemon implements it.
+macro_rules! declared {
+    (sync $(#[doc = $about:literal])* $name:ident($($param:ident: $type:ty),*) -> $returns:ty) => {
+        $(#[doc = $about])*
+        fn $name(&self, caller: &Caller, $($param: $type),*) -> Result<$returns, String>;
+    };
+    (async $(#[doc = $about:literal])* $name:ident($($param:ident: $type:ty),*) -> $returns:ty) => {
+        $(#[doc = $about])*
+        fn $name(
+            &self,
+            caller: Caller,
+            $($param: $type),*
+        ) -> impl Future<Output = Result<$returns, String>> + Send;
+    };
+    (register $($rest:tt)*) => {};
+}
+
+/// The same method as the plugin host calls it.
+macro_rules! carried_out {
+    ($host:ident, $Host:ident, $marker:ident, sync $name:ident($($param:ident: $type:ty),*)) => {{
+        let host = $host.clone();
+        NativeMethod::sync(move |caller, arguments| {
+            let arguments = Arguments::new(arguments);
+            $(let $param: $type = arguments.take()?;)*
+            drop(arguments);
+            json(&<Self as $Host>::$name(&host, caller, $($param),*)?)
+        })
+    }};
+    ($host:ident, $Host:ident, $marker:ident, async $name:ident($($param:ident: $type:ty),*)) => {{
+        let host = $host.clone();
+        NativeMethod::cancellable(move |caller, arguments| {
+            let host = host.clone();
+            async move {
+                let arguments = Arguments::new(arguments);
+                $(let $param: $type = arguments.take()?;)*
+                drop(arguments);
+                json(&<Self as $Host>::$name(&host, caller, $($param),*).await?)
+            }
+        })
+    }};
+    ($host:ident, $Host:ident, $marker:ident, register $name:ident($param:ident: $type:ty)) => {
+        NativeMethod::Register {
+            registry: $marker::$name().name,
+            fields: <$type as Handler>::FIELDS,
+        }
+    };
+}
+
+/// What the daemon uses a contract with.
+macro_rules! typed {
+    ($text:literal ask $name:ident($param:ident: $type:ty) -> $returns:ty) => {
+        #[must_use]
+        pub const fn $name() -> Question<$type, $returns> {
+            Question {
+                method: stringify!($name),
+                key: Self::key,
+                types: PhantomData,
+            }
+        }
+    };
+    ($text:literal register $name:ident($param:ident: $type:ty)) => {
+        #[must_use]
+        pub const fn $name() -> Registry<$type> {
+            Registry {
+                name: concat!($text, ".", stringify!($name)),
+                handler: PhantomData,
+            }
+        }
+    };
+    ($($other:tt)*) => {};
+}
+
+macro_rules! params {
+    (register $param:ident: $type:ty) => {
+        vec![("owner", owner), (stringify!($param), <$type as LuauType>::luau)]
+    };
+    (ask $param:ident: $type:ty) => {
+        vec![(stringify!($param), <$type as LuauType>::luau), ("call", call)]
+    };
+    ($kind:ident $($param:ident: $type:ty),*) => {
+        vec![$((stringify!($param), <$type as LuauType>::luau)),*]
+    };
+}
+
+macro_rules! returns {
+    () => {
+        <() as LuauType>::luau
+    };
+    ($type:ty) => {
+        <$type as LuauType>::luau
+    };
+}
+
+const FIRST: Version = Version { major: 1, minor: 0 };
+
+contract! {
+    /// Decides how a worker is started, for example in a sandbox. Replace the entry `spawner` to provide it.
+    here Spawner = "spawner" [] {
+        /// Called for every worker, so for every new thread and every thread that continues.
+        ask spec(request: Request) -> Spec;
+    }
+}
+
+contract! {
+    /// The worker processes of this machine. Starting a thread starts one.
+    here Workers = "workers" for WorkersHost [PROJECTS] {
+        sync list() -> List<Worker>;
+        /// Ends the worker of a thread. The next message starts another one.
+        async stop(thread: String) -> ();
+    }
+}
+
+contract! {
+    /// The threads of your machines.
+    across Threads = "threads" for ThreadsHost [PROJECTS, MACHINES] {
+        /// Threads of machines that are offline are not in it.
+        sync list() -> ThreadList;
+        /// Returns the thread's id.
+        async start(thread: NewThread) -> String;
+        /// Returns once the message is with the agent.
+        async prompt(thread: String, text: String) -> ();
+        /// Calls `handler` until the owner's activation ends.
+        register subscribe(handler: Listener<ThreadEvent>);
+    }
+}
+
+contract! {
+    /// The machines and projects that all your machines know.
+    here Directory = "directory" for DirectoryHost [PROJECTS] {
+        sync nodes() -> List<Node>;
+        sync projects() -> List<Project>;
+        /// Calls `handler` after something changed.
+        register subscribe(handler: Signal);
+    }
+}
+
+contract! {
+    /// The machines that can be reached right now.
+    here Nodes = "nodes" for NodesHost [MACHINES] {
+        sync list() -> List<Node>;
+        /// Calls `handler` when a machine comes or goes.
+        register subscribe(handler: Listener<NodeEvent>);
+    }
+}
+
+contract! {
+    /// Copies of projects between machines.
+    across Transfer = "transfer" for TransferHost [PROJECTS] {
+        /// Returns the id of the copy, which goes on by itself.
+        async start(copy: NewCopy) -> String;
+        /// Asks `policy` about every copy until the owner's activation ends.
+        register govern(policy: Policy);
+    }
+}
+
+contract! {
+    /// Commands that clients show and run.
+    here Commands = "commands" for CommandsHost [] {
+        register register(command: Command);
+    }
+}
+
+contract! {
+    /// Tells the user something, also on a phone.
+    here Notify = "notify" for NotifyHost [] {
+        /// Without a client, the newest one per thread waits for the next that connects.
+        sync push(push: Push) -> ();
+        /// Calls `handler` with warnings of the daemon, such as that it has to be restarted.
+        register subscribe(handler: Listener<Warning>);
+    }
+}
+
+contract! {
+    /// What a plugin keeps over restarts of the daemon, on this machine. Every entry has its own.
+    here State = "state" for StateHost [] {
+        /// `nil` for a key that was never set.
+        async get(key: String) -> Json;
+        /// Returns once it is on the disk. A value is plain data of 256 KiB at most, and `nil` forgets the key.
+        async set(key: String, value: Json) -> ();
+    }
+}
+
+contract! {
+    /// The models that a machine's providers offer.
+    across Models = "models" for ModelsHost [MACHINES] {
+        async list(query: ModelsQuery) -> List<Model>;
+    }
+}
+
+contract! {
+    /// Decides what a client suggests for a new thread. Replace the entry `routing` to provide it.
+    here Routing = "routing" [] {
+        ask defaults(place: Where) -> Defaults;
+    }
 }
 
 /// Contracts that decide what is allowed: how a worker is locked up, and which copies are made.
 /// Where the user named a package for that, nothing else does it in its place.
-pub const EXACT: [&str; 2] = ["ukai/spawner", "ukai/transfer"];
-
-const FIRST: Version = Version { major: 1, minor: 0 };
+pub const EXACT: [&str; 2] = [Spawner::FULL_NAME, Transfer::FULL_NAME];
 
 /// Every contract, in the order of the reference.
 #[must_use]
 pub fn all() -> Vec<Contract> {
-    let here = |name, docs, dimensions, methods| Contract {
-        name,
-        docs,
-        version: FIRST,
-        crosses_machines: false,
-        dimensions,
-        methods,
-    };
-    let across = |name, docs, dimensions, methods| Contract {
-        crosses_machines: true,
-        ..here(name, docs, dimensions, methods)
-    };
     vec![
-        here(
-            "spawner",
-            &[
-                "Decides how a worker is started, for example in a sandbox. Replace the entry `spawner` to provide it.",
-            ],
-            &[],
-            methods! {
-                /// Called for every worker, so for every new thread and every thread that continues.
-                spec(request: of::<Request>, call: call) -> Spec;
-            },
-        ),
-        here(
-            "workers",
-            &["The worker processes of this machine. Starting a thread starts one."],
-            &[PROJECTS],
-            methods! {
-                list() -> List<Worker>;
-                /// Ends the worker of a thread. The next message starts another one.
-                stop(thread: of::<String>) -> ();
-            },
-        ),
-        across(
-            "threads",
-            &["The threads of your machines."],
-            &[PROJECTS, MACHINES],
-            methods! {
-                /// Threads of machines that are offline are not in it.
-                list() -> ThreadList;
-                /// Returns the thread's id.
-                start(thread: of::<NewThread>) -> String;
-                /// Returns once the message is with the agent.
-                prompt(thread: of::<String>, text: of::<String>) -> ();
-                /// Calls `handler` until the owner's activation ends.
-                subscribe(owner: owner, handler: listener::<ThreadEvent>) -> ();
-            },
-        ),
-        here(
-            "directory",
-            &["The machines and projects that all your machines know."],
-            &[PROJECTS],
-            methods! {
-                nodes() -> List<Node>;
-                projects() -> List<Project>;
-                /// Calls `handler` after something changed.
-                subscribe(owner: owner, handler: signal) -> ();
-            },
-        ),
-        here(
-            "nodes",
-            &["The machines that can be reached right now."],
-            &[MACHINES],
-            methods! {
-                list() -> List<Node>;
-                /// Calls `handler` when a machine comes or goes.
-                subscribe(owner: owner, handler: listener::<NodeEvent>) -> ();
-            },
-        ),
-        across(
-            "transfer",
-            &["Copies of projects between machines."],
-            &[PROJECTS],
-            methods! {
-                /// Returns the id of the copy, which goes on by itself.
-                start(copy: of::<NewCopy>) -> String;
-                /// Asks `policy` about every copy until the owner's activation ends.
-                govern(owner: owner, policy: policy) -> ();
-            },
-        ),
-        here(
-            "commands",
-            &["Commands that clients show and run."],
-            &[],
-            methods! {
-                register(owner: owner, command: command) -> ();
-            },
-        ),
-        here(
-            "notify",
-            &["Tells the user something, also on a phone."],
-            &[],
-            methods! {
-                /// Without a client, the newest one per thread waits for the next that connects.
-                push(push: of::<Push>) -> ();
-                /// Calls `handler` with warnings of the daemon, such as that it has to be restarted.
-                subscribe(owner: owner, handler: listener::<Warning>) -> ();
-            },
-        ),
-        here(
-            "state",
-            &[
-                "What a plugin keeps over restarts of the daemon, on this machine. Every entry has its own.",
-            ],
-            &[],
-            methods! {
-                /// `nil` for a key that was never set.
-                get(key: of::<String>) -> Json;
-                /// Returns once it is on the disk. A value is plain data of 256 KiB at most, and `nil` forgets the key.
-                set(key: of::<String>, value: of::<Json>) -> ();
-            },
-        ),
-        across(
-            "models",
-            &["The models that a machine's providers offer."],
-            &[MACHINES],
-            methods! {
-                list(query: of::<ModelsQuery>) -> List<Model>;
-            },
-        ),
-        here(
-            "routing",
-            &[
-                "Decides what a client suggests for a new thread. Replace the entry `routing` to provide it.",
-            ],
-            &[],
-            methods! {
-                defaults(place: of::<Where>, call: call) -> Defaults;
-            },
-        ),
+        Spawner::contract(),
+        Workers::contract(),
+        Threads::contract(),
+        Directory::contract(),
+        Nodes::contract(),
+        Transfer::contract(),
+        Commands::contract(),
+        Notify::contract(),
+        State::contract(),
+        Models::contract(),
+        Routing::contract(),
     ]
+}
+
+macro_rules! daemon_entries {
+    ($($marker:ident: $Host:ident),* $(,)?) => {
+        /// Entries that Rust provides and that everything else rests on, in the order of the default
+        /// composition.
+        pub const DAEMON_ENTRIES: &[&str] = &[$($marker::NAME),*];
+
+        /// What the entries of the daemon do, by name: its own, and with `spec` the spawner that
+        /// runs unless the user replaced it.
+        pub fn methods<H: $($Host +)*>(
+            host: &H,
+            spec: impl Fn(Request) -> Result<Spec, String> + Send + Sync + 'static,
+        ) -> BTreeMap<&'static str, Methods> {
+            [
+                (Spawner::NAME, Spawner::spec().answered_by(spec)),
+                $(($marker::NAME, $Host::methods(host))),*
+            ]
+            .into()
+        }
+    };
+}
+
+daemon_entries! {
+    Workers: WorkersHost,
+    Directory: DirectoryHost,
+    Nodes: NodesHost,
+    Threads: ThreadsHost,
+    Transfer: TransferHost,
+    Commands: CommandsHost,
+    Notify: NotifyHost,
+    Models: ModelsHost,
+    State: StateHost,
 }
 
 /// The contract with this name after `ukai/`.

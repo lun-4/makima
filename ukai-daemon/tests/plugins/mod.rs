@@ -270,6 +270,62 @@ fn what_a_plugin_keeps_outlives_the_daemon_and_is_its_own() {
     up.stop();
 }
 
+const PROBE: &str = "--!strict
+local plugin = require '@ukai-plugin'
+local commands = require '@ukai-contracts/commands'
+local nodes = require '@ukai-contracts/nodes'
+local transfer = require '@ukai-contracts/transfer'
+
+return plugin.consumer<<unknown>> {
+  name = 'probe',
+  requires = { commands, nodes, transfer },
+  init = function(context)
+    local copies = context:require(transfer)
+    context:require(commands):register(context.owner, {
+      name = 'probe',
+      description = 'Asks for things',
+      run = function(_self: commands.Command, arguments: string): string
+        if arguments == 'copy' then
+          return copies:start { project = 'prj_gone', to = 'nowhere' }
+        elseif arguments == 'wrong' then
+          return (copies :: any):start 'a word'
+        end
+        return tostring(#context:require(nodes):list())
+      end,
+    })
+  end,
+}
+";
+
+#[test]
+fn what_a_plugin_asks_for_is_read_and_narrowed() {
+    const NOT_ALLOWED: &str = "is narrowed, and 'prj_gone' is not in its projects";
+    let machine = Machine::new();
+    machine.plugin("probe", PROBE);
+    let probe = "{ id = 'probe', package = 'probe' }";
+    let grants = "grants = { probe = { 'ukai/commands', 'ukai/nodes', 'ukai/transfer' } }";
+    machine.compose(&added(probe, grants));
+    let (up, mut client) = machine.up();
+    let refusal = |client: &mut Client, arguments: &str| {
+        let refused = run(client, "probe", arguments);
+        refused.unwrap_err().to_string()
+    };
+    assert_eq!(run(&mut client, "probe", "").unwrap(), "1");
+    let wrong = refusal(&mut client, "wrong");
+    assert!(wrong.contains("argument 1 is not as declared"), "{wrong}");
+    let unknown = refusal(&mut client, "copy");
+    assert!(!unknown.contains(NOT_ALLOWED), "{unknown}");
+
+    let narrow = "narrow = { probe = { ['ukai/nodes'] = { machines = { 'other' } }, ['ukai/transfer'] = { projects = { 'prj_other' } } } }";
+    machine.compose(&added(probe, &format!("{grants}, {narrow}")));
+    reload(&mut client).unwrap();
+    assert_eq!(run(&mut client, "probe", "").unwrap(), "0");
+    let narrowed = refusal(&mut client, "copy");
+    assert!(narrowed.contains(NOT_ALLOWED), "{narrowed}");
+    drop(client);
+    up.stop();
+}
+
 #[test]
 fn group_include() {
     let machine = Machine::with_counter();

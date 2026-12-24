@@ -7,8 +7,8 @@ use serde_json::Value as Json;
 use ukai_lua::{ComposeError, Guard, Host, NativeEntry};
 
 use crate::{
-    composition::{DAEMON_ENTRIES, SPAWNER, evaluate},
-    contracts::{AUTHORITY, EXACT, named},
+    composition::{SPAWNER, evaluate},
+    contracts::{AUTHORITY, DAEMON_ENTRIES, EXACT, Workers, named},
     files::{BUNDLED, Sources},
     luau::List,
 };
@@ -20,7 +20,6 @@ pub const GUARD: Guard = Guard {
     trusted: BUNDLED,
     exact: &EXACT,
 };
-const WORKERS: &str = "workers";
 
 /// The settings of the entry `workers`.
 #[derive(Clone, Debug, Deserialize)]
@@ -54,7 +53,7 @@ fn no_settings(config: &Json) -> Result<(), String> {
 /// What the composition says about launchers. Nothing is allowed while there is none.
 #[must_use]
 pub fn allowed_launchers(host: &Host) -> Vec<String> {
-    host.settings_of(WORKERS)
+    host.settings_of(Workers::NAME)
         .and_then(|config| serde_json::from_value::<WorkersConfig>(config).ok())
         .map(|config| config.allowed_launchers.0)
         .unwrap_or_default()
@@ -63,7 +62,7 @@ pub fn allowed_launchers(host: &Host) -> Vec<String> {
 /// The native entries by name, without methods.
 #[must_use]
 pub fn outline() -> BTreeMap<String, NativeEntry> {
-    let names = DAEMON_ENTRIES.into_iter().chain([SPAWNER]);
+    let names = DAEMON_ENTRIES.iter().copied().chain([SPAWNER]);
     names
         .filter_map(named)
         .map(|contract| {
@@ -72,7 +71,7 @@ pub fn outline() -> BTreeMap<String, NativeEntry> {
                 methods: BTreeMap::new(),
                 dimensions: contract.dimensions,
                 validate: match contract.name {
-                    WORKERS => Arc::new(check_workers),
+                    Workers::NAME => Arc::new(check_workers),
                     _ => Arc::new(no_settings),
                 },
             };

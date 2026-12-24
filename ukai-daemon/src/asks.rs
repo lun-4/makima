@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 use ukai_directory::NodeId;
 use ukai_net::{ByteReader, ByteStream, ByteWriter};
-use ukai_plugins::contracts::Happening;
+use ukai_plugins::contracts::{self, Happening};
 use ukai_protocol::{FAILED_CODE, NewThread, ThreadInfo};
 
 use crate::mesh::{Mesh, MeshError};
@@ -19,9 +19,6 @@ use crate::mesh::{Mesh, MeshError};
 const MAX_LINE_BYTES: u64 = 64 << 20;
 const BUFFER_BYTES: usize = 64 << 10;
 const LINE_END: u8 = b'\n';
-const THREADS: &str = "threads";
-const TRANSFER: &str = "transfer";
-const MODELS: &str = "models";
 
 /// The first line of a stream between nodes. Its JSON is a promise to nodes of other versions.
 #[derive(Debug, Deserialize, Serialize)]
@@ -110,8 +107,8 @@ impl Ask {
                 | Errand::Remove { .. }
                 | Errand::Measure { .. }
                 | Errand::Relocate { .. },
-            ) => TRANSFER,
-            Self::Once(Errand::Models { .. }) => MODELS,
+            ) => contracts::Transfer::NAME,
+            Self::Once(Errand::Models { .. }) => contracts::Models::NAME,
             Self::Watch
             | Self::Open { .. }
             | Self::Client
@@ -122,7 +119,7 @@ impl Ask {
                 | Errand::Delete { .. }
                 | Errand::Rename { .. }
                 | Errand::Read { .. },
-            ) => THREADS,
+            ) => contracts::Threads::NAME,
         }
     }
 }

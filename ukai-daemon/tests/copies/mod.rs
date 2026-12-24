@@ -659,6 +659,36 @@ fn a_replaced_transfer_policy_decides() {
     laptop_up.stop();
 }
 
+/// The machine with the project has a say too, whoever asks for the copy.
+#[test]
+fn a_policy_refuses_to_send() {
+    const WHY: &str = "this one stays here";
+    let (desk, laptop) = (Machine::new(), Machine::new());
+    let receives = POLICY.split_once("      receive = ").unwrap().0;
+    desk.plugin(
+        "mine",
+        &format!(
+            "{receives}      send = function(): transfer.Verdict return {{ reject = '{WHY}' }} end,\n    }})\n  end,\n}}\n"
+        ),
+    );
+    desk.compose(&format!(
+        "return {{ replace = {{ ['transfer-policy'] = 'mine' }}, grants = {{ ['transfer-policy'] = {{ {GRANT} }} }} }}"
+    ));
+    let (desk_up, mut at_desk) = desk.up();
+    let (laptop_up, mut at_laptop) = laptop.up();
+    let project = add(&mut at_desk, &repository(&desk)).unwrap();
+    join(&mut at_desk, &mut at_laptop);
+    knows(&mut at_laptop, &project);
+    let laptop_id = at_laptop.welcome.node.clone();
+    let id = copy(&mut at_laptop, &project.id, &laptop_id, None).unwrap();
+    let failed = failure(&mut at_laptop, &id);
+    assert!(failed.contains(WHY), "{failed}");
+    assert!(names(&laptop.projects()).is_empty());
+    drop((at_desk, at_laptop));
+    desk_up.stop();
+    laptop_up.stop();
+}
+
 const GRANT: &str = "'ukai/transfer'";
 
 /// Whatever becomes of a policy of the user, the one that came with makima permits nothing for it.

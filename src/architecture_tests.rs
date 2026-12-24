@@ -220,7 +220,8 @@ const WIRE_ENDS: &[(&str, &str, &str, &str)] = &[
 ];
 const PLUGIN_BUNDLE_CRATE: &str = "makima-plugins";
 const ROOT_MANIFEST: &str = "Cargo.toml";
-const SHARED_CORDIS_CRATES: &[&str] = &["cordis-graph", "luau-check", "luau-host"];
+const SHARED_CORDIS_CRATES: &[&str] =
+    &["cordis-graph", "cordis-runtime", "luau-check", "luau-host"];
 const CORDIS_CRATES: &[&str] = &["cordis-graph", "cordis-runtime"];
 const LUA_CRATES: &[&str] = &["mlua", "luau-host", "luau-check", "makima-lua"];
 const MAKIMA_LUA_MANIFEST: &str = "makima-lua/Cargo.toml";
@@ -913,13 +914,14 @@ fn makima_protocol_depends_only_on_makima_domain() {
 
 /// These crates are shared with other Cordis hosts and move to their own repository later.
 #[test]
-fn shared_cordis_crates_depend_on_no_workspace_crate() {
+fn shared_cordis_crates_depend_only_on_each_other() {
     let workspace = fs::read_to_string(ROOT_MANIFEST).unwrap();
     for name in SHARED_CORDIS_CRATES {
         let manifest = fs::read_to_string(format!("{name}/Cargo.toml")).unwrap();
         for dependency in production_dependencies(&manifest) {
             assert!(
-                !workspace.contains(&format!("\n{dependency} = {{ path =")),
+                SHARED_CORDIS_CRATES.contains(&dependency.as_str())
+                    || !workspace.contains(&format!("\n{dependency} = {{ path =")),
                 "{name} depends on the workspace crate {dependency}"
             );
         }

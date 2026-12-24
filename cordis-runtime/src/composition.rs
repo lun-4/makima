@@ -10,7 +10,7 @@ use thiserror::Error;
 
 use crate::narrowing::{Layer, Narrowing};
 
-const PATH_SEPARATOR: char = '/';
+pub(crate) const PATH_SEPARATOR: char = '/';
 
 /// What a package says about itself before it runs.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -49,14 +49,14 @@ pub enum Body<P, C> {
         fallback: Option<(P, C)>,
     },
     Group {
-        /// Project ids whose threads run in this group's realm.
-        projects: Vec<String>,
+        /// Names by which the host looks contracts up in this group's realms.
+        selectors: Vec<String>,
         entries: Vec<Entry<P, C>>,
     },
     /// A group whose entries come from another file.
     Include {
         source: String,
-        projects: Vec<String>,
+        selectors: Vec<String>,
     },
 }
 
@@ -86,7 +86,7 @@ impl<P, C> Entry<P, C> {
         Self::new(
             id,
             Body::Group {
-                projects: Vec::new(),
+                selectors: Vec::new(),
                 entries,
             },
         )
@@ -121,7 +121,7 @@ fn expand_within<P, C, E>(
         .into_iter()
         .map(|mut entry| {
             entry.body = match entry.body {
-                Body::Include { source, projects } => {
+                Body::Include { source, selectors } => {
                     if let Some(start) = including.iter().position(|open| *open == source) {
                         let mut cycle = including[start..].to_vec();
                         cycle.push(source);
@@ -134,10 +134,10 @@ fn expand_within<P, C, E>(
                     including.push(source);
                     let entries = expand_within(entries, load, including)?;
                     including.pop();
-                    Body::Group { projects, entries }
+                    Body::Group { selectors, entries }
                 }
-                Body::Group { projects, entries } => Body::Group {
-                    projects,
+                Body::Group { selectors, entries } => Body::Group {
+                    selectors,
                     entries: expand_within(entries, load, including)?,
                 },
                 plugin @ Body::Plugin { .. } => plugin,
@@ -159,9 +159,9 @@ pub enum CompositionError {
         first: String,
         second: String,
     },
-    #[error("groups '{first}' and '{second}' both select project '{project}'")]
-    DuplicateProject {
-        project: String,
+    #[error("groups '{first}' and '{second}' both select '{selector}'")]
+    DuplicateSelector {
+        selector: String,
         first: String,
         second: String,
     },
@@ -236,6 +236,15 @@ impl<P: PartialEq, C: PartialEq> Resolved<P, C> {
 /// Isolated contracts and the realm each one resolves in. Anything else uses the root realm.
 pub(crate) type Realms = BTreeMap<String, Realm>;
 
+/// Where `realms` have each contract.
+pub(crate) fn slots(realms: &Realms, contracts: Vec<ContractKey>) -> Vec<Slot> {
+    let slot = |contract: ContractKey| {
+        let realm = realms.get(contract.name()).cloned();
+        Slot::new(realm.unwrap_or_default(), contract)
+    };
+    contracts.into_iter().map(slot).collect()
+}
+
 #[derive(Clone, Debug, Default)]
 struct Selection {
     realms: Realms,
@@ -247,7 +256,7 @@ struct Selection {
 pub struct Composition<P, C> {
     pub(crate) entries: Vec<Resolved<P, C>>,
     pub(crate) idle: Vec<Idle<P>>,
-    projects: BTreeMap<String, Selection>,
+    selections: BTreeMap<String, Selection>,
     pub(crate) realm_owners: BTreeMap<u64, String>,
 }
 
@@ -256,7 +265,7 @@ impl<P, C> Default for Composition<P, C> {
         Self {
             entries: Vec::new(),
             idle: Vec::new(),
-            projects: BTreeMap::new(),
+            selections: BTreeMap::new(),
             realm_owners: BTreeMap::new(),
         }
     }
@@ -298,11 +307,11 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Composition<P, C> {
         &self.idle
     }
 
-    /// The realm in which threads of `project` resolve `contract`.
+    /// The realm in which `selector` resolves `contract`.
     #[must_use]
-    pub fn realm_of(&self, project: Option<&str>, contract: &str) -> Realm {
-        project
-            .and_then(|project| self.projects.get(project))
+    pub fn realm_of(&self, selector: Option<&str>, contract: &str) -> Realm {
+        selector
+            .and_then(|selector| self.selections.get(selector))
             .and_then(|selection| selection.realms.get(contract))
             .cloned()
             .unwrap_or_default()
@@ -426,16 +435,16 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Flattening<'_, P, C> {
                     config,
                     fallback,
                 } => self.plugin(path, package, config, fallback.clone(), &place)?,
-                Body::Group { projects, entries } => {
-                    for project in projects {
-                        if let Some(first) = selected.insert(project, path.clone()) {
-                            return Err(CompositionError::DuplicateProject {
-                                project: project.clone(),
+                Body::Group { selectors, entries } => {
+                    for selector in selectors {
+                        if let Some(first) = selected.insert(selector, path.clone()) {
+                            return Err(CompositionError::DuplicateSelector {
+                                selector: selector.clone(),
                                 first,
                                 second: path,
                             });
                         }
-                        self.select(project, &place);
+                        self.select(selector, &place);
                     }
                     self.walk(entries, &path, &place)?;
                 }
@@ -499,17 +508,17 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Flattening<'_, P, C> {
         Realm::Local(id)
     }
 
-    /// The innermost group that names a project wins.
-    fn select(&mut self, project: &str, place: &Place) {
+    /// The innermost group with a selector wins.
+    fn select(&mut self, selector: &str, place: &Place) {
         let selection = Selection {
             realms: place.realms.clone(),
             depth: place.depth,
         };
-        let current = self.composition.projects.get(project);
+        let current = self.composition.selections.get(selector);
         if current.is_none_or(|current| current.depth < selection.depth) {
             self.composition
-                .projects
-                .insert(project.to_owned(), selection);
+                .selections
+                .insert(selector.to_owned(), selection);
         }
     }
 
@@ -561,21 +570,12 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Flattening<'_, P, C> {
             refused,
             lineage,
         } = (self.declare)(path, package, config)?;
-        let slots = |contracts: Vec<ContractKey>| {
-            contracts
-                .into_iter()
-                .map(|contract| {
-                    let realm = place.realms.get(contract.name()).cloned();
-                    Slot::new(realm.unwrap_or_default(), contract)
-                })
-                .collect()
-        };
         let spec = Resolved {
             path: path.to_owned(),
             package: package.clone(),
             config: config.clone(),
-            requires: slots(requires),
-            provides: slots(provides),
+            requires: slots(&place.realms, requires),
+            provides: slots(&place.realms, provides),
             exclusive,
             authority,
             narrowing: place.narrowing.clone(),

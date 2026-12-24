@@ -123,7 +123,13 @@ impl Package {
 #[derive(Debug, Error)]
 pub enum ComposeError {
     #[error(transparent)]
-    Composition(#[from] CompositionError),
+    Composition(CompositionError),
+    #[error("groups '{first}' and '{second}' both select project '{project}'")]
+    DuplicateProject {
+        project: String,
+        first: String,
+        second: String,
+    },
     #[error(transparent)]
     Runtime(#[from] RuntimeError),
     #[error("entry '{entry}' {NARROWING_UNKNOWN}: {what}")]
@@ -131,6 +137,24 @@ pub enum ComposeError {
     /// The composition could not be worked out.
     #[error("{0}")]
     Evaluation(String),
+}
+
+impl From<CompositionError> for ComposeError {
+    /// ukai selects a realm by project, which is a word of its users.
+    fn from(error: CompositionError) -> Self {
+        match error {
+            CompositionError::DuplicateSelector {
+                selector,
+                first,
+                second,
+            } => Self::DuplicateProject {
+                project: selector,
+                first,
+                second,
+            },
+            error => Self::Composition(error),
+        }
+    }
 }
 
 #[derive(Debug, Error)]

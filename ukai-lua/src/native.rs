@@ -3,11 +3,12 @@
 use std::{collections::BTreeMap, convert::Infallible, future::pending, sync::Arc};
 
 use cordis_runtime::{ActivationId, ContractKey, Narrowing};
-use futures::future::BoxFuture;
+use futures::future::{BoxFuture, Either, select};
 use serde_json::Value as Json;
 
 /// The narrowing dimension that every contract has: the methods an entry may use.
 pub const METHODS: &str = "methods";
+const STOPPED: &str = "the plugin was stopped meanwhile";
 
 /// Tells the calls of a host apart, in both directions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -86,6 +87,23 @@ impl NativeMethod {
         method: impl Fn(&Caller, Vec<Json>) -> Result<Json, String> + Send + Sync + 'static,
     ) -> Self {
         Self::Sync(Arc::new(method))
+    }
+
+    /// The work of `method` is dropped when the plugin that called is stopped.
+    pub fn cancellable<F>(method: impl Fn(Caller, Vec<Json>) -> F + Send + Sync + 'static) -> Self
+    where
+        F: Future<Output = Result<Json, String>> + Send + 'static,
+    {
+        Self::Async(Arc::new(move |caller, arguments| {
+            let cancellation = caller.cancellation.clone();
+            let work = Box::pin(method(caller, arguments));
+            Box::pin(async move {
+                match select(work, Box::pin(cancellation.cancelled())).await {
+                    Either::Left((answer, _)) => answer,
+                    Either::Right(_) => Err(STOPPED.to_owned()),
+                }
+            })
+        }))
     }
 }
 

@@ -293,6 +293,7 @@ fn an_entry_of_the_user_needs_a_grant() {
 #[test_case("return { add = { { id = 'x', include = 'bad.luau' } } }", GRANTS_IN_INCLUDE ; "grants_in_an_include")]
 #[test_case("return { add = { { id = 'x', include = 'gone.luau' } } }", "no such file" ; "missing_include")]
 #[test_case("return { add = { { id = 'x', include = 'a.luau' } } }", "cycle" ; "includes_in_a_circle")]
+#[test_case("return { add = { { id = 'x', projects = { 'prj_1' }, entries = {} }, { id = 'y', projects = { 'prj_1' }, entries = {} } } }", "groups 'x' and 'y' both select project 'prj_1'" ; "a_project_selected_twice")]
 #[test_case("return {", COMPOSITION_FILE ; "syntax_error")]
 fn a_wrong_composition_changes_nothing(text: &str, why: &str) {
     let mut config = Config::new(&[

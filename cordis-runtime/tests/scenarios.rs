@@ -203,7 +203,7 @@ fn selecting(id: &str, project: &str, entries: Vec<Plugin>) -> Plugin {
     Entry::new(
         id,
         Body::Group {
-            projects: vec![project.to_owned()],
+            selectors: vec![project.to_owned()],
             entries,
         },
     )
@@ -442,8 +442,8 @@ fn preflight_refuses_a_broken_composition() {
             selecting("two", "prj_1", vec![]),
         ])
         .unwrap_err(),
-        CompositionError::DuplicateProject {
-            project: "prj_1".to_owned(),
+        CompositionError::DuplicateSelector {
+            selector: "prj_1".to_owned(),
             first: "one".to_owned(),
             second: "two".to_owned(),
         }
@@ -857,7 +857,7 @@ fn includes_expand_into_groups_and_report_cycles() {
             id,
             Body::Include {
                 source: source.to_owned(),
-                projects: vec![],
+                selectors: vec![],
             },
         )
     };

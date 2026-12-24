@@ -12,7 +12,7 @@ use cordis_graph::{
 use thiserror::Error;
 
 use crate::{
-    composition::{Composition, Declaration, IdleReason, Realms, Resolved},
+    composition::{Composition, Declaration, IdleReason, Realms, Resolved, slots},
     narrowing::Narrowing,
 };
 
@@ -434,18 +434,9 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
             (None, Some(other)) => (other.entry.clone(), other.realms.clone()),
             (None, None) => return Err(RuntimeError::ActivationEnded),
         };
-        let slots = |contracts: Vec<ContractKey>| -> Vec<Slot> {
-            contracts
-                .into_iter()
-                .map(|contract| {
-                    let realm = realms.get(contract.name()).cloned();
-                    Slot::new(realm.unwrap_or_default(), contract)
-                })
-                .collect()
-        };
         let instance = self.graph.install(
-            slots(declaration.requires),
-            slots(declaration.provides),
+            slots(&realms, declaration.requires),
+            slots(&realms, declaration.provides),
             Some(owner),
         )?;
         self.others.insert(
@@ -1004,14 +995,14 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
         self.graph.is_empty()
     }
 
-    /// The activation that serves `contract` for threads of `project`. It never looks outside the
-    /// project's realm.
+    /// The activation that serves `contract` for `selector`. It never looks outside the selector's
+    /// realm.
     pub fn resolve(
         &self,
         contract: &ContractKey,
-        project: Option<&str>,
+        selector: Option<&str>,
     ) -> Result<ActivationId, ResolveError> {
-        let realm = self.composition.realm_of(project, contract.name());
+        let realm = self.composition.realm_of(selector, contract.name());
         let slot = Slot::new(realm, contract.clone());
         self.graph
             .active_provider(&slot)
