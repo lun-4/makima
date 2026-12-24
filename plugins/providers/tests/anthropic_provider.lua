@@ -404,6 +404,15 @@ t.case("a_bedrock_request_names_the_full_id", function()
   t.eq(makima.json.decode(ctx.requests[1].body).max_tokens, 64000)
 end)
 
+t.case("bedrock_has_no_fast_mode", function()
+  local _, _, direct = prepared({ [KEY_ENV] = "k" }, "claude-opus-5")
+  t.eq(direct.supports_fast, true)
+  for _, id in ipairs({ "claude-opus-5", "us.anthropic.claude-opus-5" }) do
+    local _, _, model = prepared(BEDROCK_ENV, id)
+    t.eq(model.supports_fast, false, id)
+  end
+end)
+
 t.case("bedrock_describes_the_model_anthropic_model_names", function()
   local function described(id, override, env)
     env = table.clone(env or BEDROCK_ENV)
