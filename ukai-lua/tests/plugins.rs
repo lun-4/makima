@@ -262,6 +262,24 @@ fn a_changed_helper_reloads_its_importers_and_a_broken_one_changes_nothing() {
 }
 
 #[test]
+fn a_plugin_that_never_ran_can_be_repaired_after_two_bad_edits() {
+    let broken = |reason: &str| LOUD.replace("return {", &format!("error('{reason}') return {{"));
+    let entries = [plugin("loud")];
+    let mut fixture = Fixture::new(sources(&[("@test/loud", &broken("first"))]));
+    fixture.compose(&entries);
+    for source in [broken("second").as_str(), LOUD] {
+        assert!(fixture.greet("test/greeter").is_err());
+        let changed = sources(&[("@test/loud", source)]);
+        fixture
+            .host
+            .reload(changed, |_| Ok(plan(&entries)))
+            .unwrap();
+        fixture.settle();
+    }
+    assert_eq!(fixture.greet("test/greeter").unwrap(), "HELLO luna");
+}
+
+#[test]
 fn effects_unwind_in_reverse_after_drains() {
     let body = "
         context:effect(function() return function() log:note('first') end end)

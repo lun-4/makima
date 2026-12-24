@@ -349,6 +349,13 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
             return self.supersede(&path, spec);
         }
         let old = fiber.current.instance;
+        // One that never ran has nothing to hand over, and the graph may have dropped it already.
+        if !matches!(
+            self.graph.state(old),
+            Ok(LifecycleState::Active | LifecycleState::Unloading | LifecycleState::Quarantined)
+        ) {
+            return self.supersede(&path, spec);
+        }
         let previous = self
             .serves(old)
             .then(|| Box::new(fiber.current.spec.clone()));

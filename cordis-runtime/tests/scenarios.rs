@@ -312,6 +312,25 @@ fn a_replacement_whose_init_raises_keeps_the_previous_source() {
     assert!(host.compose(&next).is_empty(), "retried a known failure");
 }
 
+#[test_case(true, &[] ; "init_raises")]
+#[test_case(false, &["missing"] ; "provider_is_missing")]
+fn an_entry_that_never_ran_can_be_repaired_after_two_bad_edits(broken: bool, requires: &[&str]) {
+    let mut host = Host::new();
+    host.package("clock", requires, &["clock"])
+        .package("clock-2", requires, &["clock"])
+        .package("clock-3", &[], &["clock"]);
+    if broken {
+        host.broken_init.extend(["clock", "clock-2"]);
+    }
+    for package in ["clock", "clock-2"] {
+        host.compose(&[Entry::plugin("clock", package, 0)]);
+        assert_eq!(host.serving("clock", None), None);
+    }
+    host.compose(&[Entry::plugin("clock", "clock-3", 0)]);
+    assert_eq!(host.serving("clock", None), Some("clock-3"));
+    assert_eq!(host.state("clock"), LifecycleState::Active);
+}
+
 #[test]
 fn an_exclusive_replacement_that_fails_starts_the_previous_source_again() {
     let mut host = Host::new();
