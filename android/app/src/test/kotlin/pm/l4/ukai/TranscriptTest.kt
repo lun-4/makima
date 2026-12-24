@@ -62,4 +62,10 @@ class TranscriptTest {
         assertTrue(told.hasNews)
         assertEquals(Follow(), told.scrolled(byUser = true, atEnd = true))
     }
+
+    @Test
+    fun an_end_that_comes_nearer_by_itself_does_not_take_the_reader_along() {
+        val reading = Follow().scrolled(byUser = true, atEnd = false)
+        assertEquals(reading, reading.scrolled(byUser = false, atEnd = true))
+    }
 }

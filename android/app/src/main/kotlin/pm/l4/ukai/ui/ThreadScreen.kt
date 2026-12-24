@@ -163,8 +163,10 @@ private fun FollowEnd(list: LazyListState, follow: Follow, change: (Follow) -> U
     }
     val now = rememberUpdatedState(follow)
     LaunchedEffect(list) {
+        var wasScrolling = false
         snapshotFlow { list.isScrollInProgress to !list.canScrollForward }.collect { (isScrolling, isAtEnd) ->
-            val next = now.value.scrolled(isScrolling, isAtEnd)
+            val next = now.value.scrolled(byUser = isScrolling || wasScrolling, isAtEnd)
+            wasScrolling = isScrolling
             if (next != now.value) change(next)
         }
     }

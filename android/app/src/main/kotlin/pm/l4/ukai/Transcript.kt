@@ -51,9 +51,10 @@ fun rows(items: List<Item>, foldNewest: Boolean): List<Row> {
  */
 data class Follow(val isFollowing: Boolean = true, val hasNews: Boolean = false) {
     fun scrolled(byUser: Boolean, atEnd: Boolean): Follow = when {
+        // The end can also come nearer by itself, when live text goes before it is there for good.
+        !byUser -> this
         atEnd -> Follow()
-        byUser -> copy(isFollowing = false)
-        else -> this
+        else -> copy(isFollowing = false)
     }
 
     fun grew(): Follow = if (isFollowing) this else copy(hasNews = true)
