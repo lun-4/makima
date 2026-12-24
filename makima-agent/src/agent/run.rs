@@ -546,17 +546,12 @@ impl<'h> Agent<'h> {
                 .as_ref()
                 .and_then(|snapshot| snapshot.mcp_startup_notice)
             {
-                let notice = format!(
-                    "[system: {count} MCP servers are not ready; MCP tools are unavailable for this turn]"
-                );
-                user_message.content.push(ContentBlock::Text {
-                    text: notice.clone(),
-                });
                 user_message.display_text = Some(if message.is_empty() {
-                    format!("{IMAGE_PLACEHOLDER}\n{notice}")
+                    IMAGE_PLACEHOLDER.into()
                 } else {
-                    format!("{message}\n{notice}")
+                    message.clone()
                 });
+                append_mcp_notice(&mut user_message, count);
             }
             messages.push(user_message);
         }
@@ -1640,6 +1635,17 @@ impl<'h> Agent<'h> {
     }
 }
 
+fn append_mcp_notice(message: &mut Message, count: usize) {
+    let notice = format!(
+        "[system: {count} MCP servers are not ready; MCP tools are unavailable for this turn]"
+    );
+    if let Some(display) = &mut message.display_text {
+        display.push('\n');
+        display.push_str(&notice);
+    }
+    message.content.push(ContentBlock::Text { text: notice });
+}
+
 fn consume_presented_inputs(
     history: &mut HistoryBatch<'_>,
     event_tx: &EventSender,
@@ -1676,16 +1682,7 @@ fn consume_presented_inputs(
             ..Message::user_with_images(wrapped, input.images)
         };
         if let Some(count) = presented.mcp_startup_notice {
-            let notice = format!(
-                "[system: {count} MCP servers are not ready; MCP tools are unavailable for this turn]"
-            );
-            message.content.push(ContentBlock::Text {
-                text: notice.clone(),
-            });
-            if let Some(display) = &mut message.display_text {
-                display.push('\n');
-                display.push_str(&notice);
-            }
+            append_mcp_notice(&mut message, count);
         }
         messages.push(message);
         if let Some((turn, id)) = joined {

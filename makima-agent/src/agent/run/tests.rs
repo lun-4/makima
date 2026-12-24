@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 use arc_swap::ArcSwap;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
-    ContentBlock, ConversationLink, ConversationRelation, Invocation, Message, Model,
-    ModelSettings, PreparedProvider, ProviderEvent, RequestDelivery, RetryKind, Role, StopReason,
-    StreamResponse, TokenUsage,
+    ContentBlock, ConversationLink, ConversationRelation, ImageMediaType, ImageSource, Invocation,
+    Message, Model, ModelSettings, PreparedProvider, ProviderEvent, RequestDelivery, RetryKind,
+    Role, StopReason, StreamResponse, TokenUsage,
 };
 use makima_storage::test_util::test_record;
 use serde_json::Value;
@@ -1445,8 +1445,20 @@ fn default_input() -> AgentInput {
     }
 }
 
-#[test]
-fn startup_notice_is_appended_to_user_turn_for_model_and_display() {
+const STARTUP_NOTICE: &str =
+    "[system: 2 MCP servers are not ready; MCP tools are unavailable for this turn]";
+
+fn image() -> ImageSource {
+    ImageSource::new(ImageMediaType::Png, Arc::from("abc123"))
+}
+
+#[test_case("hello", Vec::new(), "hello" ; "text")]
+#[test_case("", vec![image()], IMAGE_PLACEHOLDER ; "image_only")]
+fn startup_notice_is_appended_to_user_turn_for_model_and_display(
+    text: &str,
+    images: Vec<ImageSource>,
+    shown: &str,
+) {
     smol::block_on(async {
         let mut history = History::new(Vec::new());
         let (mut agent, _event_rx) = make_agent(
@@ -1455,20 +1467,62 @@ fn startup_notice_is_appended_to_user_turn_for_model_and_display() {
         );
         admit(&mut agent);
         agent.admission.as_mut().unwrap().mcp_startup_notice = Some(2);
+        let input = AgentInput {
+            message: text.into(),
+            images,
+            ..default_input()
+        };
 
-        agent.run(TurnId::generate(), default_input()).await;
+        agent.run(TurnId::generate(), input).await;
         drop(agent);
 
         let message = history.as_slice().first().unwrap();
         assert_eq!(
             message.user_text(),
-            Some(
-                "hello\n[system: 2 MCP servers are not ready; MCP tools are unavailable for this turn]"
-            )
+            Some(format!("{shown}\n{STARTUP_NOTICE}").as_str())
         );
         assert!(matches!(
             message.content.last(),
-            Some(ContentBlock::Text { text }) if text == "[system: 2 MCP servers are not ready; MCP tools are unavailable for this turn]"
+            Some(ContentBlock::Text { text }) if text == STARTUP_NOTICE
+        ));
+    });
+}
+
+#[test]
+fn startup_notice_is_appended_to_a_joined_instruction() {
+    smol::block_on(async {
+        let mut history = History::new(Vec::new());
+        let mut actor_history = ActorHistory::new(&mut history);
+        let mut batch = actor_history.input_batch().await;
+        let (event_tx, _events) = flume::unbounded();
+        let presented = crate::PresentedInput {
+            input: AgentInput {
+                message: STEERING_MESSAGE.into(),
+                ..default_input()
+            },
+            already_displayed: true,
+            mcp_startup_notice: Some(2),
+        };
+
+        consume_presented_inputs(
+            &mut batch,
+            &EventSender::new(event_tx),
+            None,
+            [(presented, None)],
+            || {},
+        )
+        .unwrap();
+        drop(batch);
+
+        let message = history.as_slice().first().unwrap();
+        assert_eq!(
+            message.user_text(),
+            Some(format!("{STEERING_MESSAGE}\n{STARTUP_NOTICE}").as_str())
+        );
+        assert!(matches!(
+            message.content.as_slice(),
+            [ContentBlock::Text { text }, ContentBlock::Text { text: notice }]
+                if text.contains(STEERING_MESSAGE) && notice == STARTUP_NOTICE
         ));
     });
 }
