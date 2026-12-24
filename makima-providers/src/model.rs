@@ -17,7 +17,7 @@ use serde_json::Value;
 
 use crate::image::ImageLimits;
 use crate::model_tiers::ModelTiers;
-use crate::pricing::PricingSchedule;
+use crate::pricing::{FLAT_RATE, PricingSchedule};
 use crate::types::ThinkingConfigExt;
 
 const PER_MILLION: f64 = 1_000_000.0;
@@ -142,9 +142,8 @@ impl ModelInfo {
     }
 }
 
-/// Cache rates are missing on purpose: they derive from `input` with the same
-/// multipliers as standard pricing, so storing them would just invite the two
-/// copies to drift apart.
+/// Cache rates are missing on purpose: they rise with `input` from the standard
+/// ones, so storing them would just invite the two copies to drift apart.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FastPricing {
     pub input: f64,
@@ -163,10 +162,6 @@ impl ModelPricing {
     pub fn is_zero(&self) -> bool {
         self.input == 0.0 && self.output == 0.0 && self.cache_write == 0.0 && self.cache_read == 0.0
     }
-
-    /// Cache multipliers applied on top of the fast input rate.
-    const CACHE_WRITE_MULTIPLIER: f64 = 1.25;
-    const CACHE_READ_MULTIPLIER: f64 = 0.10;
 }
 
 /// Ordering is a cost guarantee (a subagent may never run on a pricier tier
@@ -600,12 +595,19 @@ impl TokenUsage {
     /// schedule.
     pub(crate) fn cost(&self, pricing: &ModelPricing, fast: bool) -> f64 {
         let (input, output, cache_write, cache_read) = match &pricing.fast {
-            Some(f) if fast => (
-                f.input,
-                f.output,
-                f.input * ModelPricing::CACHE_WRITE_MULTIPLIER,
-                f.input * ModelPricing::CACHE_READ_MULTIPLIER,
-            ),
+            Some(f) if fast => {
+                let premium = if pricing.input > 0.0 {
+                    f.input / pricing.input
+                } else {
+                    FLAT_RATE
+                };
+                (
+                    f.input,
+                    f.output,
+                    pricing.cache_write * premium,
+                    pricing.cache_read * premium,
+                )
+            }
             _ => (
                 pricing.input,
                 pricing.output,
@@ -734,15 +736,17 @@ mod tests {
         assert!((cost - expected).abs() < 1e-10);
     }
 
-    #[test]
-    fn fast_mode_applies_premium_rates() {
+    #[test_case(5.00, 0.50, 30.00 => 30.0 + 150.0 + 37.5 + 3.0 ; "a_cache_read_costs_a_tenth_of_input")]
+    #[test_case(5.00, 0.25, 30.00 => 30.0 + 150.0 + 37.5 + 1.5 ; "a_cache_read_costs_a_twentieth_of_input")]
+    #[test_case(0.00, 0.50, 30.00 => 30.0 + 150.0 + 6.25 + 0.5 ; "free_input_leaves_the_cache_rates")]
+    fn fast_mode_applies_premium_rates(input: f64, cache_read: f64, fast_input: f64) -> f64 {
         let pricing = ModelPricing {
-            input: 5.00,
+            input,
             output: 25.00,
             cache_write: 6.25,
-            cache_read: 0.50,
+            cache_read,
             fast: Some(FastPricing {
-                input: 30.00,
+                input: fast_input,
                 output: 150.00,
             }),
         };
@@ -752,10 +756,7 @@ mod tests {
             cache_creation: 1_000_000,
             cache_read: 1_000_000,
         };
-        let fast = usage.cost(&pricing, true);
-        let expected = 30.0 + 150.0 + 37.5 + 3.0;
-        assert!((fast - expected).abs() < 1e-10);
-        assert!(fast > usage.cost(&pricing, false));
+        usage.cost(&pricing, true)
     }
 
     #[test]

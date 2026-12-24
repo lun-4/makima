@@ -120,7 +120,7 @@ t.case("build_request", function()
   t.same(body.tools[2], { name = "b", input_schema = {}, cache_control = EPHEMERAL })
   t.eq(body.tools[1].cache_control, nil)
   t.eq(
-    anthropic.beta_header(request("claude-sonnet-4-5-1m", nil, { fast = true })),
+    anthropic.beta_header(request("claude-opus-5-1m", nil, { fast = true })),
     "fast-mode-2026-02-01,context-1m-2025-08-07"
   )
   t.eq(anthropic.beta_header(request("claude-sonnet-4-5")), nil)

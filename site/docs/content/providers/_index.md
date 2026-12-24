@@ -63,12 +63,16 @@ Local servers list a host variable instead, and the `base_url` saved by `makima 
 | medium | claude-sonnet-4-5 | $3.00 / $15.00 | 200K ctx / 64K out |
 | medium | claude-sonnet-4 | $3.00 / $15.00 | 200K ctx / 64K out |
 | strong | **claude-opus-5** (default) | $5.00 / $25.00 | 200K ctx / 128K out |
+| strong | claude-opus-5-5 | $4.00 / $20.00 | 200K ctx / 128K out |
+| strong | claude-opus-5-6 | $4.00 / $20.00 | 200K ctx / 128K out |
 | strong | claude-opus-4-8 | $5.00 / $25.00 | 200K ctx / 128K out |
 | strong | claude-opus-4-7 | $5.00 / $25.00 | 200K ctx / 128K out |
 | strong | claude-opus-4-6 | $5.00 / $25.00 | 200K ctx / 128K out |
 | strong | claude-opus-4-5 | $5.00 / $25.00 | 200K ctx / 64K out |
 | strong | claude-fable-5 | $10.00 / $50.00 | 200K ctx / 128K out |
+| strong | claude-fable-5-2 | $8.00 / $40.00 | 200K ctx / 128K out |
 | strong | claude-opus-4-0 | $15.00 / $75.00 | 200K ctx / 32K out |
+| strong | claude-mythos-5-2 | $8.00 / $40.00 | 200K ctx / 128K out |
 | strong | claude-opus-4-1 | $15.00 / $75.00 | 200K ctx / 32K out |
 
 Add `-1m` to a Claude model, like `claude-sonnet-4-6-1m`, to use the 1M token context window. Claude 4 models before 4.6 have a 200K window and refuse it.

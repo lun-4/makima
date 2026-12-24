@@ -165,17 +165,49 @@ t.case("keys_rotate_and_reload", function()
 end)
 
 t.case("fast_mode_only_on_capable_models", function()
-  local sent = stream({ [KEY_ENV] = "k" }, "claude-opus-4-8", { fast = true })
-  t.eq(makima.json.decode(sent.body).speed, "fast")
-  t.eq(header(sent.headers, "anthropic-beta"), FAST_BETA)
-  sent = stream({ [KEY_ENV] = "k" }, "claude-sonnet-4-5", { fast = true })
-  t.eq(makima.json.decode(sent.body).speed, nil)
-  t.eq(header(sent.headers, "anthropic-beta"), nil)
+  for id, beta in pairs({
+    ["claude-opus-5"] = FAST_BETA,
+    ["claude-opus-5-5"] = false,
+    ["claude-fable-5-2"] = false,
+    ["claude-mythos-5-2"] = false,
+  }) do
+    local sent = stream({ [KEY_ENV] = "k" }, id, { fast = true })
+    t.eq(makima.json.decode(sent.body).speed, "fast", id)
+    t.eq(header(sent.headers, "anthropic-beta") or false, beta, id)
+  end
+  for _, id in ipairs({
+    "claude-opus-5-6",
+    "claude-opus-4-8",
+    "claude-opus-4-7",
+    "claude-fable-5",
+    "claude-fable-5-1",
+    "claude-sonnet-4-5",
+  }) do
+    local sent = stream({ [KEY_ENV] = "k" }, id, { fast = true })
+    t.eq(makima.json.decode(sent.body).speed, nil, id)
+    t.eq(header(sent.headers, "anthropic-beta"), nil, id)
+  end
+end)
+
+t.case("models_around_fast_mode_have_their_own_price", function()
+  for id, expected in pairs({
+    ["claude-opus-5"] = { 5.00, 25.00, 6.25, 0.50, 10.00, 50.00 },
+    ["claude-opus-5-5"] = { 4.00, 20.00, 5.00, 0.20, 8.00, 40.00 },
+    ["claude-opus-5-6"] = { 4.00, 20.00, 5.00, 0.20 },
+    ["claude-opus-4-8"] = { 5.00, 25.00, 6.25, 0.50 },
+    ["claude-fable-5-2"] = { 8.00, 40.00, 10.00, 0.20, 16.00, 80.00 },
+    ["claude-mythos-5-2"] = { 8.00, 40.00, 10.00, 0.20, 16.00, 80.00 },
+  }) do
+    local _, _, model = prepared({ [KEY_ENV] = "k" }, id)
+    local price = model.pricing
+    local fast = price.fast or {}
+    t.same({ price.input, price.output, price.cache_write, price.cache_read, fast.input, fast.output }, expected, id)
+  end
 end)
 
 t.case("long_context_strips_the_suffix_and_adds_the_beta", function()
-  local sent = stream({ [KEY_ENV] = "k" }, "claude-opus-4-8-1m", { fast = true })
-  t.eq(makima.json.decode(sent.body).model, "claude-opus-4-8")
+  local sent = stream({ [KEY_ENV] = "k" }, "claude-opus-5-1m", { fast = true })
+  t.eq(makima.json.decode(sent.body).model, "claude-opus-5")
   t.eq(header(sent.headers, "anthropic-beta"), FAST_BETA .. "," .. LONG_CONTEXT_BETA)
 end)
 
@@ -233,7 +265,7 @@ t.case("prepare_describes_snapshots_long_context_and_unknown_models", function()
   t.eq(snapshot.max_output_tokens, 64000)
   t.eq(snapshot.pricing.input, 3.00)
   t.eq(snapshot.tier, "medium")
-  local _, _, long = prepared({ [KEY_ENV] = "k" }, "claude-opus-4-8-1m")
+  local _, _, long = prepared({ [KEY_ENV] = "k" }, "claude-opus-5-1m")
   t.eq(long.context_window, codec.LONG_CONTEXT_WINDOW)
   t.eq(long.supports_fast, true)
   t.eq(long.pricing.fast.output, 50.00)

@@ -19,6 +19,8 @@ local EPHEMERAL = { type = "ephemeral" }
 local CACHED_TAIL_MESSAGES = 2
 local LONG_CONTEXT_SUFFIX = "%-1m$"
 local FAST_BETA = "fast-mode-2026-02-01"
+-- The one model whose fast mode still asks for `FAST_BETA`.
+local FAST_BETA_MODEL = "claude-opus-5"
 local UNPARSED_ERROR_STATUS = 400
 local OPUS = "opus"
 local ADAPTIVE_SINCE = { 5, 0 }
@@ -185,11 +187,12 @@ function M.build_request(request)
 end
 
 function M.beta_header(request)
+  local model_id, long_context = M.strip_long_context(request.model.id)
   local betas = {}
-  if request.fast then
+  if request.fast and model_id:match("[^/]*$") == FAST_BETA_MODEL then
     betas[#betas + 1] = FAST_BETA
   end
-  if select(2, M.strip_long_context(request.model.id)) then
+  if long_context then
     betas[#betas + 1] = M.LONG_CONTEXT_BETA
   end
   return #betas > 0 and table.concat(betas, ",") or nil

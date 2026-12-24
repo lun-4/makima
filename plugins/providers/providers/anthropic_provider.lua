@@ -76,7 +76,9 @@ You need `AWS_REGION` and one of these for auth:
 
 `ANTHROPIC_MODEL` overrides the model, `-1m` included, and `ANTHROPIC_BEDROCK_BASE_URL` the endpoint. Makima still shows the model you picked, with the limits and the price of the one it calls. These names match Claude Code, so a Bedrock setup from there works here as is.]]
 
--- The first row of a tier is its default.
+-- The first row of a tier is its default. An id without a row takes the row it
+-- starts with, so a model that has no fast mode needs one next to a model that
+-- does: https://platform.claude.com/docs/en/build-with-claude/fast-mode
 M.def = {
   id = "anthropic",
   display_name = "Anthropic",
@@ -111,13 +113,29 @@ M.def = {
     { id = "claude-sonnet-4-5", tier = "medium", max_output_tokens = 64000, max_image_edge = 1568, pricing = SONNET },
     { id = "claude-sonnet-4", tier = "medium", max_output_tokens = 64000, max_image_edge = 1568, pricing = SONNET },
     { id = "claude-opus-5", tier = "strong", supports_fast = true, pricing = FAST_OPUS },
-    { id = "claude-opus-4-8", tier = "strong", supports_fast = true, pricing = FAST_OPUS },
+    {
+      id = "claude-opus-5-5",
+      tier = "strong",
+      supports_fast = true,
+      pricing = pricing(4.00, 20.00, 5.00, 0.20, { input = 8.00, output = 40.00 }),
+    },
+    -- Fast mode on Google Cloud only.
+    { id = "claude-opus-5-6", tier = "strong", pricing = pricing(4.00, 20.00, 5.00, 0.20) },
+    -- Fast mode withdrawn on 2026-11-30.
+    { id = "claude-opus-4-8", tier = "strong", pricing = OPUS },
     -- Fast mode withdrawn on 2026-07-24.
     { id = "claude-opus-4-7", tier = "strong", pricing = OPUS },
     -- Fast mode withdrawn on 2026-06-29.
     { id = "claude-opus-4-6", tier = "strong", max_image_edge = 1568, pricing = OPUS },
     { id = "claude-opus-4-5", tier = "strong", max_output_tokens = 64000, max_image_edge = 1568, pricing = OPUS },
     { id = "claude-fable-5", tier = "strong", pricing = pricing(10.00, 50.00, 12.50, 1.00) },
+    {
+      id = "claude-fable-5-2",
+      aliases = { "claude-mythos-5-2" },
+      tier = "strong",
+      supports_fast = true,
+      pricing = pricing(8.00, 40.00, 10.00, 0.20, { input = 16.00, output = 80.00 }),
+    },
     {
       id = "claude-opus-4-0",
       aliases = { "claude-opus-4-1" },
