@@ -110,7 +110,7 @@ impl SessionRuntime {
     ) -> Self {
         app.login_picker.use_browser_of(&ctx.env);
         if resumed {
-            app.phase = Phase::Unshown;
+            app.hold_draft();
         }
         Self {
             id,
@@ -211,9 +211,8 @@ impl SessionRuntime {
     /// from here on comes after what was restored, and nothing they went on
     /// with is counted as interrupted.
     pub(super) fn activate_deferred(&mut self) {
-        let restores = self.app.phase == Phase::Unshown;
+        let restores = !self.app.is_shown();
         if restores {
-            self.app.phase = Phase::Live;
             self.app.restore_resumed_session();
         }
         self.app.join_run();

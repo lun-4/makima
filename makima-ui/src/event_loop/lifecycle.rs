@@ -11,6 +11,7 @@ use tracing::warn;
 
 use crate::app::{LOCK_LOST_ERR, Notice, Phase};
 use crate::components::SessionReplacementKind;
+use crate::components::input::Submission;
 
 use super::runtime::install_runtime;
 use super::spawn::TabCtx;
@@ -18,7 +19,6 @@ use super::ui_actions::name_window;
 use super::{EventLoop, InternalEvent, Place, RuntimeTarget, SessionRuntime, assign_session_focus};
 
 pub(super) const RUNTIME_GONE_ERR: &str = "session closed while its model was preparing";
-pub(super) const DRAFT_CARRIED: &str = "Kept your unsent prompt in the new session";
 
 /// What a session is being opened for.
 pub(super) enum Opening {
@@ -370,15 +370,8 @@ impl EventLoop<'_> {
         runtime: SessionRuntime,
         kind: Option<&SessionReplacementKind>,
     ) -> Result<(), Refusal> {
-        let draft = self.sessions[idx].app.input_box.buffer.value().to_owned();
         let old = install_runtime(&mut self.sessions[idx], runtime);
-        self.finish_replacement(idx, old, kind)?;
-        let app = &mut self.sessions[idx].app;
-        if !draft.is_empty() && app.input_box.buffer.value().is_empty() {
-            app.input_box.set_input(draft);
-            app.notify(Notice::info(DRAFT_CARRIED));
-        }
-        Ok(())
+        Ok(self.finish_replacement(idx, old, kind)?)
     }
 
     /// Focuses {runtime} in a tab of its own, or the tab that already shows
@@ -391,16 +384,22 @@ impl EventLoop<'_> {
         self.set_focused(idx);
     }
 
-    /// Everything after the runtime at {idx} replaced {old}: the old session
-    /// closes off the loop, a linked session submits its implementation
-    /// prompt, and a reset tells plugins.
+    /// Everything after the runtime at {idx} replaced {old}: what was typed
+    /// goes along, the old session closes off the loop, a linked session
+    /// submits its implementation prompt, and a reset tells plugins.
     pub(super) fn finish_replacement(
         &mut self,
         idx: usize,
-        old: SessionRuntime,
+        mut old: SessionRuntime,
         kind: Option<&SessionReplacementKind>,
     ) -> Result<(), String> {
-        self.sessions[idx].activate_deferred();
+        let runtime = &mut self.sessions[idx];
+        runtime.activate_deferred();
+        if let Some(SessionReplacementKind::Linked { .. }) = kind {
+            runtime.app.input_box.replace(Submission::empty());
+        }
+        runtime.app.take_over_input(&mut old.app);
+        runtime.app.persist_input();
         let ended = old.id();
         // The worker itself retires a session that goes on in its own place.
         if ended != self.sessions[idx].id() {
@@ -410,8 +409,6 @@ impl EventLoop<'_> {
         match kind {
             Some(SessionReplacementKind::Linked { draft, .. }) => {
                 let runtime = &mut self.sessions[idx];
-                runtime.app.input_box.set_input(String::new());
-                runtime.app.persist_input();
                 runtime.submit_text(draft.clone())?;
                 let model = runtime.app.root_config().model.id.clone();
                 runtime.app.record_recent_model(&model);

@@ -5,8 +5,9 @@ use std::mem;
 use makima_lua::{Unanswered, WORKER_GONE};
 use makima_providers::ImageSource;
 
-use super::session::{MAYBE_SENT, with_images};
+use super::composer::{MAYBE_SENT, with_images};
 use super::{App, Notice};
+use crate::components::input::Submission;
 
 const WORKER_BUSY: &str = "The session worker is busy. This goes on once it has answered.";
 const WORKER_BUSY_KEY: &str = "worker_busy";
@@ -102,21 +103,20 @@ impl App {
         if unsent.is_empty() {
             return delivered;
         }
-        let typed = Sent {
-            text: self.input_box.buffer.value(),
-            images: self.input_box.take_pending_images(),
-            is_delivered: false,
-        };
+        let typed = self.input_box.typed();
         let mut texts = Vec::with_capacity(unsent.len() + 1);
-        for Sent { text, images, .. } in unsent.into_iter().chain([typed]) {
+        let mut images = Vec::new();
+        let unsent = unsent.into_iter().map(|sent| (sent.text, sent.images));
+        for (text, attached) in unsent.chain([(typed.text, typed.images)]) {
             if !text.is_empty() {
                 texts.push(text);
             }
-            for image in images {
-                self.input_box.attach_image(image);
-            }
+            images.extend(attached);
         }
-        self.input_box.set_input(texts.join("\n"));
+        self.show_typed(Submission {
+            text: texts.join("\n"),
+            images,
+        });
         delivered
     }
 
@@ -148,10 +148,7 @@ impl App {
             let images = with_images(images.len());
             return self.notify(Notice::error(format!("{error}. {fate}{images}:\n{text}")));
         }
-        self.input_box.set_input(text);
-        for image in images {
-            self.input_box.attach_image(image);
-        }
+        self.show_typed(Submission { text, images });
         self.notify(Notice::error(match is_gone {
             true => format!("{error}. {MAYBE_SENT}"),
             false => error.to_owned(),

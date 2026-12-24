@@ -650,8 +650,7 @@ fn rewind_runtime(harness: &mut RuntimeHarness, fail_fork: bool) -> SessionRunti
             .journal()
             .replace_writer_for_test(writer);
     }
-    runtime.app.restore_display();
-    runtime.app.phase = Phase::Live;
+    runtime.app.restore_resumed_session();
     runtime
 }
 

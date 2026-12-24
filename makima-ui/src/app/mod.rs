@@ -4,6 +4,7 @@
 //! the cancel fence write it. Everything else only reads it.
 
 mod btw;
+mod composer;
 mod image_paste;
 pub(crate) mod late;
 pub(crate) mod mode;
@@ -136,6 +137,8 @@ use crate::chat::{COMPLETION_PREVIEW_CHARS, COMPLETION_TRUNCATED};
 #[cfg(test)]
 pub(crate) use queue::QueuedMessage;
 
+#[cfg(test)]
+pub(crate) use composer::DRAFT_CARRIED;
 pub(crate) use mode::{Mode, PlanState, PlanTrigger};
 #[cfg(test)]
 use mouse::EDGE_SCROLL_LINES;
@@ -514,7 +517,8 @@ pub struct App {
     pub(crate) models: ModelFacts,
     /// Feeds the projection; a fixture without one reads its own journal.
     pub(crate) session_client: Option<SessionClient>,
-    kept_draft: session::KeptDraft,
+    /// None until the session is on screen.
+    kept_draft: Option<composer::KeptDraft>,
     pub(crate) image_paste_rx: Vec<flume::Receiver<Result<ImageSource, String>>>,
     /// The stored recent models while they load off the UI thread.
     stored_recents: Option<flume::Receiver<Vec<ModelId>>>,
@@ -732,7 +736,7 @@ impl App {
             theme_provider,
             models,
             session_client: None,
-            kept_draft: session::KeptDraft::default(),
+            kept_draft: Some(composer::KeptDraft::default()),
             image_paste_rx: vec![],
             stored_recents: Some(stored_recents),
             trust_grant: None,

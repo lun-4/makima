@@ -121,6 +121,7 @@ impl App {
         }
         self.reset_ui_chrome();
         self.restore_display();
+        self.restore_draft();
         self.session_client = None;
     }
 

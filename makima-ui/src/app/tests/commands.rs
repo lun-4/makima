@@ -1446,7 +1446,7 @@ fn alt_o_opens_editor_for_input() {
 }
 
 #[test_case(Phase::Ended, crate::app::LOCK_LOST_ERR; "ended")]
-#[test_case(Phase::Replacing { rewinds: false }, crate::app::REPLACEMENT_IN_PROGRESS; "replacement")]
+#[test_case(Phase::Replacing { rewinds: None }, crate::app::REPLACEMENT_IN_PROGRESS; "replacement")]
 fn a_confirmed_command_waits_like_a_typed_one(phase: Phase, reason: &str) {
     const COMMAND: &str = "/help";
     let mut app = test_app();

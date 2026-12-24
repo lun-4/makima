@@ -444,7 +444,7 @@ fn replacement_restore_effects_activate_once_after_publication() {
             event_loop.input = InputReader::from_receiver(input_rx);
             let runtime = &mut event_loop.sessions[0];
             assert!(runtime.handles.queue.is_empty());
-            assert_eq!(runtime.app.phase, Phase::Unshown);
+            assert!(!runtime.app.is_shown());
             let header = BufferSnapshot::plain_text(HEADER.into());
             runtime
                 .app
@@ -464,7 +464,7 @@ fn replacement_restore_effects_activate_once_after_publication() {
             assert_eq!(runtime.app.input_box.buffer.value(), DRAFT);
             let (manager, root_id) = runtime.handles.manager_and_root();
             assert!(manager.actor(root_id).unwrap().latest_ticket().is_none());
-            assert_eq!(runtime.app.phase, Phase::Live);
+            assert!(runtime.app.is_shown());
             assert!(runtime.app.chats[0].has_tool(TOOL_ID));
             while let Some(wake) = event_loop.next_wake(Duration::ZERO) {
                 let restored = matches!(&wake, Wake::Agent(0, event)
@@ -501,7 +501,7 @@ fn a_draft_of_nothing_but_an_image_comes_back_every_time() {
         assert_eq!(stored.meta.draft_images.len(), 1, "visit {visit}");
         release_runtime(runtime);
         runtime = harness.ctx().spawn_runtime(stored, None).unwrap();
-        assert_eq!(runtime.app.phase, Phase::Unshown, "visit {visit}");
+        assert!(!runtime.app.is_shown(), "visit {visit}");
         runtime.activate_deferred();
         assert_eq!(runtime.app.input_box.pending_images().len(), 1);
         // Typing does not cost the image, whatever becomes of this process.
@@ -525,7 +525,7 @@ fn empty_history_replacement_restores_and_checkpoints_draft() {
     session.meta.input_draft = Some(DRAFT.into());
     let mut runtime = harness.ctx().spawn_runtime(session, None).unwrap();
 
-    assert_eq!(runtime.app.phase, Phase::Unshown);
+    assert!(!runtime.app.is_shown());
     runtime.activate_deferred();
     assert_eq!(runtime.app.input_box.buffer.value(), DRAFT);
 

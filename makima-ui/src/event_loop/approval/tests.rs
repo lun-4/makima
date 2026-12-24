@@ -1077,7 +1077,11 @@ fn managed_child_approval(
             event_loop.sessions[index].end_plan_approval();
             assert!(event_loop.sessions[index].pending_approval.is_some());
         }
+        let input = &mut event_loop.sessions[index].app.input_box;
+        input.set_input(DRAFT.into());
         event_loop.complete_plan_approval(index, news);
+        let input = &event_loop.sessions[index].app.input_box;
+        assert_eq!(input.buffer.value(), DRAFT, "typed while it was approved");
         assert!(event_loop.sessions[index].pending_approval.is_none());
         assert_pending_fast(event_loop, index, Some(&pending_fast_model));
         if fail_checkpoint {

@@ -1,3 +1,4 @@
+use super::phase::Rewind;
 use super::{App, Notice};
 use crate::components::Action;
 use crate::components::list_picker::{PickerAction, PickerItem};
@@ -83,14 +84,14 @@ impl App {
             self.notify(Notice::warn(NO_REWIND_SESSION));
             return vec![];
         }
-        self.phase.rewind();
+        self.phase.rewind(Rewind::Looks);
         vec![Action::BeginRewind]
     }
 
     pub(super) fn handle_rewind_key(&mut self, key: KeyEvent) -> Vec<Action> {
         match self.rewind_picker.handle_key(key) {
             PickerAction::Select(entry) => {
-                self.phase.rewind();
+                self.phase.rewind(Rewind::Commits);
                 vec![Action::CommitRewind(entry.index)]
             }
             PickerAction::Close => {

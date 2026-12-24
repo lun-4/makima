@@ -402,8 +402,19 @@ impl InputBox {
         &self.pending_images
     }
 
-    pub(crate) fn replace_pending_images(&mut self, images: Vec<ImageSource>) {
-        self.pending_images = images;
+    /// All that is in the box, as it is.
+    pub(crate) fn typed(&self) -> Submission {
+        Submission {
+            text: self.buffer.value(),
+            images: self.pending_images.clone(),
+        }
+    }
+
+    /// Starts over with {typed}, and the caret behind it.
+    pub(crate) fn replace(&mut self, typed: Submission) {
+        self.set_input(typed.text);
+        self.buffer.move_to_end();
+        self.pending_images = typed.images;
     }
 
     pub(crate) fn take_pending_images(&mut self) -> Vec<ImageSource> {

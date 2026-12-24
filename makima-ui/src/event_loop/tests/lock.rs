@@ -1,6 +1,7 @@
 use super::*;
+use crate::app::DRAFT_CARRIED;
 use crate::app::{Msg, Phase, REPLACEMENT_IN_PROGRESS};
-use crate::event_loop::lifecycle::{DRAFT_CARRIED, RUNTIME_GONE_ERR};
+use crate::event_loop::lifecycle::RUNTIME_GONE_ERR;
 use crate::event_loop::lock::{LOCK_LOST_MSG, SESSION_DELETED_MSG};
 use crate::model_id;
 use test_case::test_case;

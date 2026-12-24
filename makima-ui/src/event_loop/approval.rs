@@ -122,9 +122,7 @@ impl SessionRuntime {
                 messages: history.messages.clone(),
                 draft: Message::user(String::new()),
             };
-            let draft = self.app.input_box.buffer.value().to_owned();
             self.app.apply_history_change(change);
-            self.app.input_box.set_input(draft);
         }
         if target == self.handles.root {
             self.follow_config();

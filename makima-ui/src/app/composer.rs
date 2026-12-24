@@ -1,0 +1,894 @@
+//! What the user typed and has not sent, and how it becomes the draft of the session.
+//!
+//! Everything that replaces the text or pictures in the input box goes through [`App::show_typed`],
+//! and everything that writes the draft through [`App::keep_draft`].
+
+use std::sync::Arc;
+
+use makima_agent::journal::SessionJournalSnapshot;
+use makima_domain::id::MakimaId;
+use makima_providers::ImageSource;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::components::input::Submission;
+use crate::repaint::Dirty;
+
+use super::late::Sent;
+use super::{App, Notice};
+
+pub(super) const MAYBE_SENT: &str = "This may not have arrived. Look before you send it again";
+const KEPT_AS_DRAFT: &str = "This was not sent yet, and is the draft of its session now";
+const IMAGE_NOT_KEPT: &str =
+    "An image that you pasted was not read in time, and is not in the draft";
+const NOT_KEPT: &str = "This was not sent and could not be kept";
+const REPLACED: &str = "This was not sent, and another client wrote its own draft since";
+const MADE_WAY: &str = "This made way for the prompt that you went back to";
+pub(crate) const DRAFT_CARRIED: &str = "Kept your unsent prompt in the new session";
+
+/// The draft as this client wrote it last, or found it.
+#[derive(Default)]
+pub(super) struct KeptDraft {
+    text: String,
+    images: Vec<ImageSource>,
+    /// Since this client wrote it, with the images. What it only found is of
+    /// somebody else.
+    own: Option<MakimaId>,
+    /// The session had it since. Whatever is there later is newer.
+    has_arrived: bool,
+    may_be_lost: bool,
+}
+
+impl KeptDraft {
+    /// Tells by the text and the number of images: the session does not say
+    /// which client a draft is of.
+    fn is_in(&self, session: &SessionJournalSnapshot) -> bool {
+        let draft = session.draft();
+        let (text, images) = draft.map_or(("", 0), |draft| (draft.text(), draft.images().len()));
+        text == self.text && images == self.images.len()
+    }
+}
+
+pub(super) fn with_images(count: usize) -> String {
+    match count {
+        0 => String::new(),
+        count => format!(" (with images: {count})"),
+    }
+}
+
+fn maybe_sent(Sent { text, images, .. }: Sent) -> String {
+    format!("{MAYBE_SENT}{}:\n{text}", with_images(images.len()))
+}
+
+impl App {
+    /// Whether an image that the user pasted is not here yet.
+    pub(crate) fn reads_images(&self) -> bool {
+        !self.image_paste_rx.is_empty()
+    }
+
+    pub(crate) fn has_images(&self) -> bool {
+        self.reads_images() || !self.input_box.pending_images().is_empty()
+    }
+
+    /// For a session that is open and not on screen yet: its draft is not in
+    /// the empty input box, which must not be taken for it.
+    pub(crate) fn hold_draft(&mut self) {
+        self.kept_draft = None;
+    }
+
+    pub(crate) fn is_shown(&self) -> bool {
+        self.kept_draft.is_some()
+    }
+
+    pub(super) fn restore_draft(&mut self) {
+        let projection = self.session_projection();
+        let Some(draft) = projection.draft() else {
+            self.kept_draft.get_or_insert_default();
+            return;
+        };
+        let images = draft.images().iter().filter_map(|image| {
+            ImageSource::deserialize(image)
+                .inspect_err(
+                    |error| tracing::warn!(%error, "an image of the draft is not readable"),
+                )
+                .ok()
+        });
+        let found = Submission {
+            text: draft.text().to_owned(),
+            images: images.collect(),
+        };
+        self.kept_draft = Some(KeptDraft {
+            text: found.text.clone(),
+            images: found.images.clone(),
+            ..KeptDraft::default()
+        });
+        self.show_typed(found);
+    }
+
+    pub(super) fn show_typed(&mut self, typed: Submission) {
+        self.refresh_at_ref_labels(&typed.text);
+        self.input_box.replace(typed);
+        self.pending_dirty |= Dirty::YES;
+    }
+
+    /// Keeps what is typed, after what was sent and only this client knows of.
+    ///
+    /// Compares with what this client kept last, and not with the draft of the
+    /// session: another client that shows it writes one too, and one that types
+    /// nothing must not empty that.
+    pub(crate) fn persist_input(&mut self) {
+        self.keep_draft(false);
+    }
+
+    /// {with_images} is for when they are not here much longer. They are large,
+    /// so they are not kept with every key.
+    pub(super) fn keep_draft(&mut self, with_images: bool) {
+        if !self.phase.has_draft() {
+            return;
+        }
+        let Some(kept) = &self.kept_draft else {
+            return;
+        };
+        let images: Vec<ImageSource> = self
+            .late
+            .unsent()
+            .flat_map(|sent| &sent.images)
+            .chain(self.input_box.pending_images())
+            .cloned()
+            .collect();
+        let is_same = |one: &ImageSource, two: &ImageSource| Arc::ptr_eq(&one.data, &two.data);
+        let has_images = images.len() == kept.images.len()
+            && images
+                .iter()
+                .zip(&kept.images)
+                .all(|(one, two)| is_same(one, two));
+        // One that was sent or taken out must not be sent with the draft.
+        let is_gone = |known: &ImageSource| !images.iter().any(|image| is_same(image, known));
+        let changes_images = !has_images && (with_images || kept.images.iter().any(is_gone));
+        let is_changed = changes_images || !kept.text.split('\n').eq(self.draft_lines());
+        if !is_changed && !kept.may_be_lost {
+            return;
+        }
+        // Another client may have put its draft there since this one looked.
+        let writes_images = changes_images || kept.may_be_lost || kept.own.is_none();
+        let id = kept.own.unwrap_or_else(MakimaId::generate);
+        let text = self.draft_lines().collect::<Vec<_>>().join("\n");
+        let draft = (!text.is_empty()).then(|| text.clone());
+        let written = writes_images.then(|| images.iter().map(|image| json!(image)).collect());
+        match &self.session_client {
+            Some(client) => client.set_draft(id, draft, written),
+            None => self.save_fixture_draft(id, draft, written),
+        }
+        let known = self.kept_draft.take().unwrap_or_default().images;
+        self.kept_draft = Some(KeptDraft {
+            text,
+            images: if writes_images { images } else { known },
+            own: Some(id),
+            has_arrived: false,
+            may_be_lost: false,
+        });
+    }
+
+    /// Looks whether what this client wrote last is in the session by now.
+    pub(super) fn follow_draft(&mut self) {
+        if let Some(kept) = &mut self.kept_draft {
+            kept.has_arrived |= kept.is_in(&self.state.projection);
+        }
+    }
+
+    /// What this client wrote last may have got lost with the connection, unless
+    /// it was seen there.
+    pub(crate) fn doubt_draft(&mut self) {
+        if let Some(kept) = &mut self.kept_draft {
+            kept.may_be_lost = kept.own.is_some() && !kept.has_arrived;
+        }
+    }
+
+    fn draft_lines(&self) -> impl Iterator<Item = &str> {
+        let unsent = self.late.unsent();
+        let is_empty = matches!(self.input_box.buffer.lines(), [only] if only.is_empty());
+        let shows_typed = !is_empty || unsent.clone().next().is_none();
+        let typed = shows_typed.then(|| self.input_box.buffer.lines());
+        let typed = typed.into_iter().flatten().map(String::as_str);
+        unsent.flat_map(|sent| sent.text.split('\n')).chain(typed)
+    }
+
+    #[cfg(not(test))]
+    fn save_fixture_draft(&self, _: MakimaId, _: Option<String>, _: Option<Vec<Value>>) {}
+
+    #[cfg(test)]
+    fn save_fixture_draft(&self, id: MakimaId, draft: Option<String>, images: Option<Vec<Value>>) {
+        if let Some(journal) = self.journal() {
+            journal.set_draft(id, draft, images);
+        }
+    }
+
+    /// The fork put {prompt} into the session as the draft of this client,
+    /// without images. The ones that are pasted here stay.
+    pub(super) fn show_rewound(&mut self, prompt: String) {
+        let Submission { text, images } = self.input_box.typed();
+        if !text.trim().is_empty() && text != prompt {
+            self.notify(Notice::info(format!("{MADE_WAY}:\n{text}")));
+        }
+        self.kept_draft = Some(KeptDraft {
+            text: prompt.clone(),
+            own: Some(MakimaId::generate()),
+            has_arrived: true,
+            ..KeptDraft::default()
+        });
+        self.show_typed(Submission {
+            text: prompt,
+            images,
+        });
+    }
+
+    /// For when the tab goes. Everything that did not reach the worker becomes
+    /// the draft, with its images, which are too large to be kept with every
+    /// key. Hands out what the user has to know: a message that may have
+    /// arrived or not is no draft, or it would be sent twice.
+    ///
+    /// {is_connected} is false for a session that goes on without this client,
+    /// and that it does not reach now.
+    pub(crate) fn leave_input(&mut self, is_connected: bool) -> Vec<String> {
+        if !self.is_shown() {
+            return Vec::new();
+        }
+        self.take_late_answers();
+        let _ = self.poll_image_paste();
+        let unsent = self.late.unsent().map(|sent| sent.text.as_str());
+        let unsent = unsent.collect::<Vec<_>>().join("\n");
+        let mut told: Vec<String> = self.take_back_sent().into_iter().map(maybe_sent).collect();
+        if self.reads_images() {
+            told.push(IMAGE_NOT_KEPT.to_owned());
+        }
+        if !is_connected || !self.phase.has_draft() {
+            told.extend(self.not_kept());
+            return told;
+        }
+        self.keep_draft(true);
+        self.refresh_session_projection();
+        let is_replaced = |kept: &KeptDraft| {
+            kept.own.is_some() && kept.has_arrived && !kept.is_in(&self.state.projection)
+        };
+        if self.kept_draft.as_ref().is_some_and(is_replaced) {
+            told.extend(self.typed_after(REPLACED));
+        } else if !unsent.is_empty() {
+            told.push(format!("{KEPT_AS_DRAFT}:\n{unsent}"));
+        }
+        told
+    }
+
+    /// What is typed, for when no draft can be kept.
+    pub(crate) fn not_kept(&self) -> Option<String> {
+        self.typed_after(NOT_KEPT)
+    }
+
+    fn typed_after(&self, fate: &str) -> Option<String> {
+        let Submission { text, images } = self.input_box.typed();
+        let images = with_images(images.len());
+        (!self.input_box.is_empty()).then(|| format!("{fate}{images}:\n{text}"))
+    }
+
+    /// Goes on with what was typed in {old}, whose tab this session has now,
+    /// unless it has a draft of its own. {old} keeps it too, as its draft: it
+    /// was typed there. Only what a lost worker leaves behind can go nowhere
+    /// else, and is newer than what its session had.
+    pub(crate) fn take_over_input(&mut self, old: &mut Self) {
+        let is_over = old.phase.is_over();
+        if is_over {
+            old.take_late_answers();
+            for sent in old.take_back_sent() {
+                self.notify(Notice::warn(maybe_sent(sent)));
+            }
+        }
+        let is_same_session = self.state.projection.id == old.state.projection.id;
+        if !is_same_session && !self.input_box.is_empty() {
+            return;
+        }
+        self.image_paste_rx.append(&mut old.image_paste_rx);
+        let typed = old.input_box.typed();
+        if !typed.is_empty() && typed != self.input_box.typed() {
+            self.show_typed(typed);
+            self.notify(Notice::info(DRAFT_CARRIED));
+        }
+        if is_over {
+            old.input_box.discard();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::mem;
+    use std::sync::Mutex;
+
+    use makima_agent::journal::Draft;
+    use makima_domain::LockExt;
+    use makima_lua::{Unanswered, WORKER_GONE};
+    use makima_providers::ImageMediaType;
+    use test_case::test_case;
+
+    use super::super::phase::{Phase, Rewind};
+    use super::super::tests::test_app;
+    use super::*;
+
+    const TRANSCRIPT: &str = "typed by another client";
+
+    /// Two clients show the same thread, and one of them types.
+    #[test]
+    fn a_client_that_types_nothing_leaves_the_draft_of_another_alone() {
+        let mut app = test_app();
+        app.persist_input();
+        let journal = app.journal().unwrap();
+        let other = MakimaId::generate();
+        journal.set_draft(other, Some(TRANSCRIPT.into()), None);
+        app.refresh_session_projection();
+        app.persist_input();
+        assert!(app.leave_input(true).is_empty());
+        let kept = journal.projection();
+        assert_eq!(kept.draft().map(Draft::text), Some(TRANSCRIPT));
+
+        app.input_box.set_input("mine".into());
+        app.persist_input();
+        // As if that got lost on the way.
+        journal.set_draft(other, None, None);
+        app.persist_input();
+        assert!(journal.projection().draft().is_none());
+        app.doubt_draft();
+        app.persist_input();
+        let kept = journal.projection();
+        assert_eq!(kept.draft().map(Draft::text), Some("mine"));
+
+        // The other one goes on writing, and then the connection breaks.
+        app.refresh_session_projection();
+        journal.set_draft(other, Some("newer".into()), None);
+        app.doubt_draft();
+        app.persist_input();
+        let kept = journal.projection();
+        assert_eq!(kept.draft().map(Draft::text), Some("newer"));
+    }
+
+    fn screenshot(data: &str) -> ImageSource {
+        ImageSource::new(ImageMediaType::Png, data.into())
+    }
+
+    /// Two clients show the same thread, and both write.
+    #[test]
+    fn a_draft_never_has_the_image_of_another_client() {
+        let mut app = test_app();
+        let journal = app.journal().unwrap();
+        let other = MakimaId::generate();
+        let theirs = vec![json!(screenshot("dGhlaXJz"))];
+        let mine = screenshot("bWluZQ==");
+        let kept = |text: &str| {
+            let snapshot = journal.projection();
+            let draft = snapshot.draft().unwrap();
+            assert_eq!(draft.text(), text);
+            draft.images().to_vec()
+        };
+        journal.set_draft(other, Some("caption".into()), Some(theirs.clone()));
+        app.input_box.set_input("unrelated".into());
+        app.persist_input();
+        assert!(
+            kept("unrelated").is_empty(),
+            "it was sent with the next one"
+        );
+        assert!(app.leave_input(true).is_empty());
+        assert!(kept("unrelated").is_empty());
+
+        // Neither loses its own when they take turns, which are not sent again.
+        app.input_box.attach_image(mine.clone());
+        assert!(app.leave_input(true).is_empty());
+        journal.set_draft(other, Some("caption 2".into()), Some(theirs.clone()));
+        app.input_box.set_input("mine".into());
+        app.persist_input();
+        assert_eq!(kept("mine"), [json!(mine)]);
+        journal.set_draft(other, Some("caption 3".into()), None);
+        assert_eq!(kept("caption 3"), theirs);
+
+        // And what this client found is not what it writes over later.
+        let mut late = test_app();
+        let journal = late.journal().unwrap();
+        journal.set_draft(other, Some("found".into()), Some(vec![json!(mine)]));
+        late.refresh_session_projection();
+        late.restore_draft();
+        journal.set_draft(other, Some("caption".into()), Some(theirs));
+        late.input_box.set_input("found, and changed".into());
+        late.persist_input();
+        let snapshot = journal.projection();
+        assert_eq!(snapshot.draft().unwrap().images(), [json!(mine)]);
+    }
+
+    /// Another client wrote since, and this one missed events.
+    #[test]
+    fn a_redraw_leaves_what_is_typed_and_writes_nothing() {
+        let mut app = test_app();
+        let journal = app.journal().unwrap();
+        app.input_box.set_input("mine".into());
+        app.input_box.attach_image(screenshot("bWluZQ=="));
+        app.persist_input();
+        app.refresh_session_projection();
+        journal.set_draft(MakimaId::generate(), Some(TRANSCRIPT.into()), None);
+        app.redraw_session();
+        app.persist_input();
+        assert_eq!(app.input_box.buffer.value(), "mine");
+        assert_eq!(app.input_box.pending_images().len(), 1);
+        let kept = journal.projection();
+        assert_eq!(kept.draft().map(Draft::text), Some(TRANSCRIPT));
+    }
+
+    /// It opened and is not on screen, and what was to take its tab did not come.
+    #[test]
+    fn a_draft_that_was_never_shown_outlives_a_replacement_that_failed() {
+        let mut app = test_app();
+        let journal = app.journal().unwrap();
+        journal.set_draft(MakimaId::generate(), Some(TRANSCRIPT.into()), None);
+        app.hold_draft();
+        app.phase.replace();
+        app.persist_input();
+        app.phase.end_replacement();
+        app.persist_input();
+        assert!(app.leave_input(true).is_empty());
+        assert_eq!(app.phase, Phase::Live);
+        let kept = journal.projection();
+        assert_eq!(kept.draft().map(Draft::text), Some(TRANSCRIPT));
+
+        app.restore_resumed_session();
+        assert_eq!(app.input_box.buffer.value(), TRANSCRIPT);
+    }
+
+    #[test_case(Rewind::Looks; "nothing is taken back yet")]
+    #[test_case(Rewind::Commits; "the draft makes way")]
+    fn leaving_during_a_rewind_loses_nothing(stage: Rewind) {
+        let mut app = test_app();
+        app.input_box.set_input("mine".into());
+        app.input_box.attach_image(screenshot("bWluZQ=="));
+        app.phase.rewind(stage);
+        let told = app.leave_input(true).join("\n");
+        let kept = app.journal().unwrap().projection();
+        match stage {
+            Rewind::Looks => {
+                assert_eq!(told, "");
+                let kept = kept.draft().unwrap();
+                assert_eq!((kept.text(), kept.images().len()), ("mine", 1));
+            }
+            Rewind::Commits => {
+                assert!(told.contains("mine") && told.contains("images: 1"));
+                assert!(kept.draft().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn an_image_that_was_sent_leaves_the_draft_also_when_another_is_pasted() {
+        let mut app = test_app();
+        app.input_box.attach_image(screenshot("c2VudA=="));
+        app.keep_draft(true);
+        app.input_box.take_pending_images();
+        app.input_box.attach_image(screenshot("bmV4dA=="));
+        app.input_box.set_input("next".into());
+        app.persist_input();
+        let kept = app.journal().unwrap().projection();
+        let images = kept.draft().unwrap().images();
+        assert_eq!(images, [json!(screenshot("bmV4dA=="))]);
+    }
+
+    #[test]
+    fn what_was_typed_before_a_rewind_is_shown_and_its_image_stays() {
+        const PROMPT: &str = "went back to this";
+        let mut app = test_app();
+        app.input_box.set_input("mine".into());
+        app.input_box.attach_image(screenshot("bWluZQ=="));
+        app.finish_root_rewind(PROMPT.into());
+        assert_eq!(app.input_box.buffer.value(), PROMPT);
+        assert_eq!(app.input_box.pending_images().len(), 1);
+        assert!(app.last_notice().unwrap().contains("mine"));
+    }
+
+    #[test]
+    fn who_leaves_hears_that_another_client_wrote_over_the_draft() {
+        let mut app = test_app();
+        app.input_box.set_input("mine".into());
+        app.persist_input();
+        app.refresh_session_projection();
+        let journal = app.journal().unwrap();
+        journal.set_draft(MakimaId::generate(), Some(TRANSCRIPT.into()), None);
+        let told = app.leave_input(true).join("\n");
+        assert!(told.contains(REPLACED) && told.contains("mine"), "{told}");
+        let kept = journal.projection();
+        assert_eq!(kept.draft().map(Draft::text), Some(TRANSCRIPT));
+    }
+
+    /// The next session in the tab gets it all, also an image still being read.
+    #[test_case(Phase::Live, true; "typed in the session before")]
+    #[test_case(Phase::WorkerLost { restarts: true }, false; "typed after the worker was lost")]
+    fn what_is_typed_goes_along_into_the_next_session(phase: Phase, stays: bool) {
+        const SAVED: &str = "saved before";
+        const TYPED: &str = "saved before, and more";
+        let (mut old, mut next) = (test_app(), test_app());
+        if !stays {
+            next.state.projection = old.session_projection();
+            next.input_box.set_input(SAVED.into());
+        }
+        old.input_box.set_input(TYPED.into());
+        old.input_box.attach_image(screenshot("bWluZQ=="));
+        let (read, reading) = flume::bounded(1);
+        old.image_paste_rx.push(reading);
+        old.phase = phase;
+
+        next.take_over_input(&mut old);
+
+        assert_eq!(next.last_notice(), Some(DRAFT_CARRIED));
+        read.send(Ok(screenshot("bGF0ZQ=="))).unwrap();
+        let _ = next.poll_image_paste();
+        assert_eq!(next.input_box.buffer.value(), TYPED);
+        assert_eq!(next.input_box.pending_images().len(), 2);
+        assert!(old.leave_input(true).is_empty());
+        let kept = old.journal().unwrap().projection();
+        let images = kept.draft().map(|draft| draft.images().len());
+        assert_eq!(images, stays.then_some(1));
+    }
+
+    #[test]
+    fn a_session_with_a_draft_of_its_own_keeps_it() {
+        let (mut old, mut next) = (test_app(), test_app());
+        next.input_box.set_input(TRANSCRIPT.into());
+        old.input_box.set_input("mine".into());
+        old.phase.replace();
+        next.take_over_input(&mut old);
+        assert_eq!(next.input_box.buffer.value(), TRANSCRIPT);
+        assert!(old.leave_input(true).is_empty());
+        let kept = old.journal().unwrap().projection();
+        assert_eq!(kept.draft().map(Draft::text), Some("mine"));
+    }
+
+    const REFUSED: &str = "refused";
+
+    type Step = (&'static str, fn(&mut User));
+
+    const STEPS: &[Step] = &[
+        ("writes", User::write),
+        ("writes", User::write),
+        ("pastes an image", User::paste_image),
+        ("the image is read", User::finish_image),
+        ("the image is read", User::finish_image),
+        ("sends", User::send),
+        ("sends", User::send),
+        ("is answered", User::answer),
+        ("is answered", User::answer),
+        ("another client writes", User::other_writes),
+        ("the connection breaks or is back", User::connect),
+        ("rewinds", User::rewind),
+        ("rewinds", User::rewind),
+        ("leaves and comes back", User::leave_and_come_back),
+    ];
+
+    struct Waiting {
+        reply: flume::Sender<Result<(), String>>,
+        sent: Submission,
+        is_delivered: bool,
+    }
+
+    /// One user of a session into which another client writes too, over a
+    /// connection that breaks. No text and no image is given twice.
+    struct User {
+        seed: u64,
+        random: fastrand::Rng,
+        app: App,
+        texts: Vec<String>,
+        images: Vec<String>,
+        given: usize,
+        sent: Arc<Mutex<Vec<Submission>>>,
+        waiting: Vec<Waiting>,
+        reading: Vec<(flume::Sender<Result<ImageSource, String>>, String)>,
+        /// On earlier visits, and on leaving.
+        shown: String,
+        is_cut: bool,
+        other: MakimaId,
+        network: MakimaId,
+        did: Vec<&'static str>,
+    }
+
+    fn words(text: &str) -> impl Iterator<Item = String> {
+        text.split_whitespace().map(str::to_owned)
+    }
+
+    fn names<'a>(
+        images: impl IntoIterator<Item = &'a ImageSource>,
+    ) -> impl Iterator<Item = String> {
+        images.into_iter().map(|image| image.data.to_string())
+    }
+
+    impl User {
+        fn new(seed: u64) -> Self {
+            Self {
+                seed,
+                random: fastrand::Rng::with_seed(seed),
+                app: test_app(),
+                texts: Vec::new(),
+                images: Vec::new(),
+                given: 0,
+                sent: Arc::default(),
+                waiting: Vec::new(),
+                reading: Vec::new(),
+                shown: String::new(),
+                is_cut: false,
+                other: MakimaId::generate(),
+                network: MakimaId::generate(),
+                did: Vec::new(),
+            }
+        }
+
+        fn name(&mut self, kind: &str) -> String {
+            self.given += 1;
+            format!("{kind}{}", self.given)
+        }
+
+        fn draft(&self) -> Submission {
+            let kept = self.app.journal().unwrap().projection();
+            let read = |image: &Value| ImageSource::deserialize(image).unwrap();
+            kept.draft()
+                .map_or_else(Submission::empty, |draft| Submission {
+                    text: draft.text().to_owned(),
+                    images: draft.images().iter().map(read).collect(),
+                })
+        }
+
+        fn write_as(&self, client: MakimaId, draft: &Submission) {
+            let images = draft.images.iter().map(|image| json!(image)).collect();
+            let journal = self.app.journal().unwrap();
+            journal.set_draft(client, Some(draft.text.clone()), Some(images));
+        }
+
+        /// Without a connection, what the app writes gets lost.
+        fn with_app(&mut self, act: impl FnOnce(&mut App)) {
+            let before = self.draft();
+            act(&mut self.app);
+            if self.is_cut {
+                self.write_as(self.network, &before);
+            }
+        }
+
+        fn frame(&mut self) {
+            self.with_app(|app| {
+                app.take_late_answers();
+                let _ = app.poll_image_paste();
+                app.persist_input();
+            });
+            self.waiting
+                .retain(|waiting| !waiting.reply.is_disconnected());
+            self.reading.retain(|(read, _)| !read.is_disconnected());
+            if !self.is_cut {
+                self.app.refresh_session_projection();
+            }
+        }
+
+        fn write(&mut self) {
+            if !self.app.phase.is_rewinding() {
+                let text = self.name("text");
+                let _ = self.app.input_box.handle_paste(&format!(" {text} "));
+                self.texts.push(text);
+            }
+        }
+
+        fn paste_image(&mut self) {
+            if !self.app.phase.is_rewinding() {
+                let image = self.name("image");
+                let (read, reading) = flume::bounded(1);
+                self.app.image_paste_rx.push(reading);
+                self.images.push(image.clone());
+                self.reading.push((read, image));
+            }
+        }
+
+        fn finish_image(&mut self) {
+            if let Some((read, image)) = self.random.choice(&self.reading) {
+                let _ = read.try_send(Ok(screenshot(image)));
+            }
+        }
+
+        fn send(&mut self) {
+            let Submission { text, images } = self.app.input_box.typed();
+            let sent = Submission {
+                text: text.trim().to_owned(),
+                images,
+            };
+            if self.app.phase.is_rewinding() || self.app.reads_images() || sent.is_empty() {
+                return;
+            }
+            let is_delivered = self.random.bool();
+            let (reply, late) = Unanswered::late_for_test();
+            self.waiting.push(Waiting {
+                reply,
+                sent: sent.clone(),
+                is_delivered,
+            });
+            let all = Arc::clone(&self.sent);
+            self.with_app(move |app| {
+                let on_its_way = Sent {
+                    text: sent.text.clone(),
+                    images: sent.images.clone(),
+                    is_delivered,
+                };
+                let taken = sent.clone();
+                app.once_taken(Err(late), on_its_way, move |app, answer| match answer {
+                    Ok(()) => all.lock_unpoisoned().push(taken),
+                    Err(error) => app.give_back(taken.text, taken.images, &error),
+                });
+                app.accept_submission(&sent);
+            });
+        }
+
+        fn answer(&mut self) {
+            if self.is_cut || self.app.phase == Phase::Rewinding(Rewind::Commits) {
+                return;
+            }
+            let answer = self.random.u8(..3);
+            if let Some(waiting) = self.random.choice(&self.waiting) {
+                let _ = waiting.reply.try_send(match answer {
+                    0 => Err(REFUSED.to_owned()),
+                    1 if waiting.is_delivered => Err(WORKER_GONE.to_owned()),
+                    _ => Ok(()),
+                });
+            }
+        }
+
+        /// The app saw by then what it wrote itself, if that arrived.
+        fn other_writes(&mut self) {
+            self.frame();
+            let text = self.name("other");
+            let images = vec![screenshot(&self.name("their-image"))];
+            self.write_as(self.other, &Submission { text, images });
+        }
+
+        /// Not between an answer and the draft that follows from it: nobody can
+        /// tell the session then.
+        fn connect(&mut self) {
+            self.frame();
+            self.is_cut = !self.is_cut;
+            if !self.is_cut {
+                self.app.doubt_draft();
+                self.app.redraw_session();
+                self.frame();
+            }
+        }
+
+        fn rewind(&mut self) {
+            match self.app.phase {
+                _ if self.is_cut => {}
+                Phase::Rewinding(Rewind::Commits) => {
+                    self.app.phase.end_rewind();
+                    if let Some(prompt) = self.fork() {
+                        self.app.finish_root_rewind(prompt);
+                    }
+                }
+                Phase::Rewinding(Rewind::Looks) if self.random.bool() => {
+                    self.app.phase.end_rewind();
+                }
+                Phase::Rewinding(Rewind::Looks) => self.app.phase.rewind(Rewind::Commits),
+                _ => self.app.phase.rewind(Rewind::Looks),
+            }
+        }
+
+        /// As the worker does it, unless that fails.
+        fn fork(&mut self) -> Option<String> {
+            let prompt = self.random.bool().then(|| self.name("prompt"))?;
+            self.texts.push(prompt.clone());
+            let draft = Submission {
+                text: prompt.clone(),
+                images: Vec::new(),
+            };
+            self.write_as(MakimaId::generate(), &draft);
+            Some(prompt)
+        }
+
+        /// Whoever comes back finds the draft, whose ever it is, and goes on
+        /// with it.
+        fn leave_and_come_back(&mut self) {
+            let told = self.app.leave_input(!self.is_cut).join("\n");
+            self.reading.retain(|(read, _)| !read.is_disconnected());
+            for (_, unread) in mem::take(&mut self.reading) {
+                assert!(told.contains(IMAGE_NOT_KEPT), "{}", self.story());
+                self.images.retain(|image| *image != unread);
+            }
+            self.shown += &told;
+            self.shown += "\n";
+            self.waiting.clear();
+            if self.app.phase == Phase::Rewinding(Rewind::Commits) {
+                self.fork();
+            }
+            let found = self.draft();
+            self.check(&found);
+
+            for notice in self.app.notices() {
+                self.shown += &notice.text;
+                self.shown += "\n";
+            }
+            self.app = test_app();
+            self.app.hold_draft();
+            self.write_as(MakimaId::generate(), &found);
+            self.app.restore_resumed_session();
+            assert!(self.app.input_box.typed() == found, "{}", self.story());
+            for text in words(&found.text) {
+                if !self.texts.contains(&text) {
+                    self.texts.push(text);
+                }
+            }
+            for image in names(&found.images) {
+                if !self.images.contains(&image) {
+                    self.images.push(image);
+                }
+            }
+            self.is_cut = false;
+            self.other = MakimaId::generate();
+            self.write();
+            self.frame();
+        }
+
+        fn story(&self) -> String {
+            format!("user {}: {:?}", self.seed, self.did)
+        }
+
+        /// {held} is what the user finds here, or on coming back.
+        fn check(&self, held: &Submission) {
+            let story = self.story();
+            let notices = self.app.notices().iter().map(|notice| &*notice.text);
+            let shown = notices.fold(self.shown.clone(), |shown, notice| shown + notice + "\n");
+            let sent = self.sent.lock_unpoisoned();
+            let waiting = self.waiting.iter().map(|waiting| &waiting.sent);
+            let kept: Vec<&Submission> = sent.iter().chain(waiting).chain([held]).collect();
+
+            let texts: Vec<String> = kept.iter().flat_map(|kept| words(&kept.text)).collect();
+            for text in &self.texts {
+                let count = texts.iter().filter(|kept| *kept == text).count();
+                assert!(count < 2, "{text} is there {count} times. {story}");
+                let is_shown = words(&shown).any(|shown| shown == *text);
+                assert!(count == 1 || is_shown, "{text} is lost. {story}");
+            }
+            let images: Vec<String> = kept.iter().flat_map(|kept| names(&kept.images)).collect();
+            let mut gone = 0;
+            for image in &self.images {
+                let count = images.iter().filter(|kept| *kept == image).count();
+                assert!(count < 2, "{image} is there {count} times. {story}");
+                let is_read = self.reading.iter().all(|(_, reading)| reading != image);
+                gone += usize::from(count == 0 && is_read);
+            }
+            // Images are shown by their number.
+            let counts = shown.split("with images: ").skip(1);
+            let counts = counts.filter_map(|rest| rest.split(')').next()?.parse::<usize>().ok());
+            assert!(gone <= counts.sum(), "{gone} images are lost. {story}");
+
+            let draft = self.draft();
+            let texts = words(&draft.text).map(|text| self.texts.contains(&text));
+            let images = names(&draft.images).map(|image| self.images.contains(&image));
+            let mine: Vec<bool> = texts.chain(images).collect();
+            let is_of_one = mine.iter().all(|one| *one == mine[0]);
+            assert!(is_of_one, "a draft of two clients: {}. {story}", draft.text);
+        }
+
+        fn act(&mut self) {
+            let (name, step) = STEPS[self.random.usize(..STEPS.len())];
+            self.did.push(name);
+            step(self);
+            // Some things happen before the next frame.
+            if self.random.u8(..4) > 0 {
+                self.frame();
+                self.check(&self.app.input_box.typed());
+            }
+        }
+    }
+
+    /// Everything that the user gave is sent, on its way, in the input box or
+    /// the draft, and only once; or else it was shown.
+    #[test]
+    fn nothing_that_the_user_gave_is_lost_or_there_twice() {
+        const USERS: u64 = 12;
+        const STEPS_EACH: usize = 80;
+        for seed in 0..USERS {
+            let mut user = User::new(seed);
+            for _ in 0..STEPS_EACH {
+                user.act();
+            }
+        }
+    }
+}
