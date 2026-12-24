@@ -684,6 +684,10 @@ impl Chat {
         self.messages_panel.set_tool_turn_usage(tool_id, usage);
     }
 
+    pub fn messages(&self) -> &[DisplayMessage] {
+        self.messages_panel.messages()
+    }
+
     pub fn load_messages(&mut self, msgs: Vec<DisplayMessage>) {
         self.messages_panel.load_messages(msgs);
     }

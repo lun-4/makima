@@ -18,6 +18,7 @@ use makima_storage::sessions::{ContextEntry, StoredMode, StoredPost, context_ent
 use crate::AppSession;
 use makima_providers::ModelSettings;
 
+use super::shell::keep_shell_rows;
 use super::{App, Notice};
 
 #[cfg(test)]
@@ -199,6 +200,7 @@ impl App {
             target,
             (&history.ids, &notes),
         );
+        let display = keep_shell_rows(self.chats[index].messages(), display);
         self.chats[index].load_messages(display);
         self.chats[index].retry_info = None;
         self.fire_restore_items(items);

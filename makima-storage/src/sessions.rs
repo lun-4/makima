@@ -700,7 +700,14 @@ pub fn context_entries(
                     serde_json::from_value(event["ids"].clone()).map_err(StorageError::from)?;
                 if let Some(messages) = event["messages"].as_array() {
                     for (id, d) in ids.into_iter().zip(messages) {
-                        nodes.push((head, ContextEntry::Message { id, d: d.clone() }));
+                        // The note of a rewind stays one while its id does.
+                        let entry = lines
+                            .get(&id)
+                            .map(|line| &nodes[*line].1)
+                            .filter(|entry| matches!(entry, ContextEntry::Note { .. }))
+                            .cloned()
+                            .unwrap_or_else(|| ContextEntry::Message { id, d: d.clone() });
+                        nodes.push((head, entry));
                         head = Some(nodes.len() - 1);
                         lines.insert(id, nodes.len() - 1);
                     }

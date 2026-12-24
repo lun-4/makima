@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::shell::ShellEvent;
 use test_case::test_case;
 
 const OLD_ANSWER: &str = "old answer";
@@ -216,6 +217,38 @@ fn a_failed_resend_shows_the_old_answer_again() {
     assert_eq!(app.chats[0].message_count(), 2);
     assert_eq!(app.chats[0].last_message_text(), OLD_ANSWER);
     assert_eq!(app.chats[0].context_size, ANSWERED_TOKENS);
+}
+
+/// Only the chat has the rows of a `!` command, so a redraw keeps them, and
+/// the output of one that still runs arrives in its row.
+#[test]
+fn a_resend_keeps_the_rows_of_a_running_shell_command() {
+    const PROMPT: &str = "prompt whose request goes out again";
+    const COMMAND: &str = "! make";
+    const OUTPUT: &str = "built";
+    let mut app = streaming_app();
+    let agent = AgentId::generate();
+    app.chats[0].agent_id = Some(agent);
+    app.main_chat().push_user_message(PROMPT);
+    app.main_chat().push_user_message(COMMAND);
+    let id = app.shell.reserve_for(agent);
+    app.handle_shell_event(ShellEvent::Start {
+        id: id.clone(),
+        command: "make".into(),
+    });
+    app.update(agent_msg(AgentEvent::HistoryRewound {
+        history: HistorySnapshot::new(vec![Message::user(PROMPT.into())]),
+        context_size: 0,
+    }));
+    app.handle_shell_event(ShellEvent::Done {
+        id,
+        output: OUTPUT.into(),
+        is_error: false,
+    });
+    assert_eq!(app.chats[0].message_count(), 3);
+    assert_eq!(app.chats[0].message_at(1).unwrap().text, COMMAND);
+    assert!(app.chats[0].last_message_text().contains(OUTPUT));
+    assert_eq!(app.chats[0].in_progress_count(), 0);
 }
 
 /// Esc can overtake the redraw a resend asks for. The cut is saved, so the
