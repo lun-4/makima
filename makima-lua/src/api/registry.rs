@@ -197,7 +197,7 @@ impl PluginRegistrations {
     pub(crate) fn discard(self, lua: &Lua) {
         lua.remove_app_data::<PendingSlotStore>();
         for tool in self.tools.lock_unpoisoned().drain(..) {
-            release_keys(lua, tool.into_keys());
+            release_keys(lua, tool.keys.into_keys());
         }
         let commands = std::mem::take(&mut *self.commands.lock_unpoisoned());
         release_keys(

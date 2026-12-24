@@ -12,7 +12,7 @@ use super::gate::{
     validate_fs_mutation,
 };
 use super::hooks::run_pre_tool_call_hook;
-use super::plugins::{PluginMap, PluginOwner, ToolKeys};
+use super::plugins::{PluginMap, PluginOwner};
 use super::request::Request;
 use super::restore::RestoreReply;
 use super::task::{
@@ -29,7 +29,7 @@ use super::*;
 use crate::agent_errors::AgentApiError;
 use crate::api::autocmd::{AutocmdEntry, AutocmdStore, next_autocmd_id};
 use crate::api::r#fn::{JobCallbacks, JobOwner, JobSpawn};
-use crate::api::tool::ToolCallReply;
+use crate::api::tool::{ToolCallReply, ToolKeys};
 use crate::api::ui::buf::{BufHandle, BufferStore};
 use crate::api::util::command::CommandHandlerMap;
 use crate::api::util::ctx::LuaCtx;
@@ -462,10 +462,10 @@ fn tool_reply_waits_for_abandoned_blocking_mutation(deadline: bool) {
     let plugins: PluginMap = Rc::new(RefCell::new(HashMap::from([(
         Arc::from(PLUGIN),
         PluginOwner {
+            generation: GENERATION,
             tools: HashMap::from([(
                 Arc::from(PLUGIN),
                 ToolKeys {
-                    generation: GENERATION,
                     handler: lua.create_registry_value(handler).unwrap(),
                     header: None,
                     restore: None,
@@ -571,10 +571,10 @@ fn parked_mutable_path_deadline_stops_the_live_callback() {
     let plugins: PluginMap = Rc::new(RefCell::new(HashMap::from([(
         Arc::from(PLUGIN),
         PluginOwner {
+            generation: GENERATION,
             tools: HashMap::from([(
                 Arc::from(PLUGIN),
                 ToolKeys {
-                    generation: GENERATION,
                     handler: lua.create_registry_value(handler).unwrap(),
                     header: None,
                     restore: None,

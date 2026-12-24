@@ -29,9 +29,7 @@ use crate::api::session_option::{
 use crate::api::slot::{LayeredTools, SlotStore};
 use crate::api::store::Store;
 use crate::api::timer::TimerStore;
-use crate::api::tool::{
-    LocalCallbacks, LuaTool, MutablePathSpec, PermissionScopeSpec, resolve_rules,
-};
+use crate::api::tool::{LocalCallbacks, LuaTool, ToolKeys, resolve_rules};
 use crate::api::ui::HintStore;
 use crate::api::ui::bar::{BarStore, BarWriter};
 use crate::api::ui::toast::{ToastStore, ToastWriter};
@@ -80,37 +78,8 @@ const SPLASH_CODEGEN_MAX_STEPS: usize = 8;
 const LUA_MEMORY_LIMIT: usize = 512 * 1024 * 1024;
 static NEXT_HOST_ID: AtomicU64 = AtomicU64::new(1);
 
-pub(super) struct ToolKeys {
-    pub(super) generation: u64,
-    pub(super) handler: RegistryKey,
-    pub(super) header: Option<RegistryKey>,
-    pub(super) restore: Option<RegistryKey>,
-    pub(super) start: Option<RegistryKey>,
-    pub(super) permission_scopes: Option<RegistryKey>,
-    pub(super) mutable_path: Option<RegistryKey>,
-    pub(super) describe: Option<RegistryKey>,
-    pub(super) lifecycle: Option<RegistryKey>,
-}
-
-impl ToolKeys {
-    pub(super) fn into_keys(self) -> impl Iterator<Item = RegistryKey> {
-        std::iter::once(self.handler).chain(
-            [
-                self.header,
-                self.restore,
-                self.start,
-                self.permission_scopes,
-                self.mutable_path,
-                self.describe,
-                self.lifecycle,
-            ]
-            .into_iter()
-            .flatten(),
-        )
-    }
-}
-
 pub(super) struct PluginOwner {
+    pub(super) generation: u64,
     pub(super) tools: HashMap<Arc<str>, ToolKeys>,
     pub(super) permissions: PluginPermissions,
 }
@@ -391,8 +360,8 @@ impl LuaRuntime {
             let plugins = self.plugins.borrow();
             let key = plugins
                 .get(&plugin)
-                .and_then(|entry| entry.tools.get(tool))
-                .filter(|keys| keys.generation == generation)
+                .filter(|owner| owner.generation == generation)
+                .and_then(|owner| owner.tools.get(tool))
                 .and_then(|keys| keys.lifecycle.as_ref())
                 .ok_or("tool lifecycle generation is unavailable")?;
             self.lua.registry_value(key).map_err(|e| e.to_string())?
@@ -441,8 +410,8 @@ impl LuaRuntime {
                 .plugins
                 .borrow()
                 .get(plugin)
-                .and_then(|owner| owner.tools.get(entry.name()))
-                .map(|keys| keys.generation);
+                .filter(|owner| owner.tools.contains_key(entry.name()))
+                .map(|owner| owner.generation);
             if let Some(generation) = generation
                 && let Err(error) = self.tool_lifecycle(
                     plugin.clone(),
@@ -790,31 +759,9 @@ impl LuaRuntime {
         self.promote_candidate_jobs(&name, generation);
         self.warm_tools.borrow_mut().clear();
 
-        let tools = std::mem::take(&mut *registrations.tools.lock_unpoisoned());
-        let keys: HashMap<Arc<str>, ToolKeys> = tools
+        let tools = std::mem::take(&mut *registrations.tools.lock_unpoisoned())
             .into_iter()
-            .map(|t| {
-                (
-                    t.name,
-                    ToolKeys {
-                        generation,
-                        handler: t.handler_key,
-                        header: t.header_key,
-                        restore: t.restore_key,
-                        start: t.start_key,
-                        permission_scopes: match t.permission_scopes {
-                            Some(PermissionScopeSpec::Callback(k)) => Some(k),
-                            _ => None,
-                        },
-                        mutable_path: match t.mutable_path {
-                            Some(MutablePathSpec::Callback(k)) => Some(k),
-                            _ => None,
-                        },
-                        describe: t.describe_key,
-                        lifecycle: t.lifecycle_key,
-                    },
-                )
-            })
+            .map(|tool| (tool.name, tool.keys))
             .collect();
 
         let declared = std::mem::take(&mut *registrations.rules.lock_unpoisoned());
@@ -823,7 +770,8 @@ impl LuaRuntime {
         self.plugins.borrow_mut().insert(
             name,
             PluginOwner {
-                tools: keys,
+                generation,
+                tools,
                 permissions: permissions.clone(),
             },
         );
@@ -855,19 +803,16 @@ impl LuaRuntime {
                     tx: self.tx.clone(),
                     plugin: Arc::clone(name),
                     generation,
-                    has_header_fn: t.header_key.is_some(),
-                    has_start_fn: t.start_key.is_some(),
-                    permission_scope_kind: t
-                        .permission_scopes
-                        .as_ref()
-                        .map(PermissionScopeSpec::kind),
+                    has_header_fn: t.keys.header.is_some(),
+                    has_start_fn: t.keys.start.is_some(),
+                    permission_scope_kind: t.permission_scope_kind.clone(),
                     permission: t.permission,
-                    mutable_path: t.mutable_path.as_ref().map(MutablePathSpec::kind),
+                    mutable_path: t.mutable_path.clone(),
                     timeout: t.timeout,
                     start_annotation: t.start_annotation.clone(),
                     examples: t.examples.clone(),
-                    has_describe_fn: t.describe_key.is_some(),
-                    has_lifecycle_controller: t.lifecycle_key.is_some(),
+                    has_describe_fn: t.keys.describe.is_some(),
+                    has_lifecycle_controller: t.keys.lifecycle.is_some(),
                 });
                 (
                     tool,
