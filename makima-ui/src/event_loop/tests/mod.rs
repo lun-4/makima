@@ -549,6 +549,7 @@ fn event_loop_on<'t>(
         listed_prompts: Arc::default(),
         toast_timers: ToastTimers::default(),
         views: PublishedViews::default(),
+        reported_blocked_tools: Default::default(),
     }
 }
 

@@ -297,6 +297,42 @@ case("tool_view_no_truncation_within_limit", function()
   eq(buf.lines[5], "line5")
 end)
 
+case("tool_view_stream_redraws_less_than_once_per_line", function()
+  local appends = 1000
+  local buf, redraws = mock_buf(), 0
+  local set_lines = buf.set_lines
+  function buf:set_lines(lines)
+    redraws = redraws + 1
+    set_lines(self, lines)
+  end
+  local run, sleep = makima.async.run, makima.async.sleep
+  local scheduled = {}
+  makima.async.run = function(fn)
+    scheduled[#scheduled + 1] = fn
+  end
+  makima.async.sleep = function() end
+  local ok, err = pcall(function()
+    local view = ToolView.new(buf, { max_lines = 5, keep = "tail" })
+    view:stream()
+    for i = 1, appends do
+      view:append("line " .. i)
+    end
+    assert(redraws < appends / 2, redraws .. " redraws for " .. appends .. " lines")
+    assert(#scheduled >= 1, "a trailing redraw is scheduled")
+    local before = redraws
+    scheduled[#scheduled]()
+    eq(redraws, before + 1, "the trailing redraw runs")
+    eq(buf.lines[#buf.lines], "line " .. appends, "the trailing redraw shows the last line")
+    local queued = #scheduled
+    view:append("after")
+    assert(#scheduled == queued + 1 or redraws > before + 1, "a later line schedules again")
+    view:finish()
+    eq(buf.lines[#buf.lines], "after", "finish shows the last line")
+  end)
+  makima.async.run, makima.async.sleep = run, sleep
+  assert(ok, err)
+end)
+
 case("tool_view_toggle_expands_all_lines", function()
   local buf = mock_buf()
   local view = ToolView.new(buf, { max_lines = 3, keep = "tail" })
@@ -470,6 +506,33 @@ case("tool_view_max_line_bytes_utf8_safe", function()
   local view = ToolView.new(buf, { max_lines = 3, keep = "tail", max_line_bytes = 10 })
   view:append("éééééééééé")
   eq(buf.lines[1], string.rep("é", 5) .. "[line truncated]")
+end)
+
+-- Distinct lines, since equal strings are stored once.
+case("tool_view_keeps_long_lines_cut_in_memory", function()
+  local line_bytes, lines = 1024 * 1024, 200
+  local view = ToolView.new(mock_buf(), { max_lines = 80, keep = "tail", max_line_bytes = 1000 })
+  local before = gcinfo()
+  for i = 1, lines do
+    view:append(i .. string.rep("x", line_bytes))
+  end
+  local grown_kib = gcinfo() - before
+  assert(grown_kib < lines * line_bytes / 1024 / 2, grown_kib .. " KiB held for a view of cut lines")
+end)
+
+-- A cut line is longer than the cap by its marker, so it must be cut once.
+case("tool_view_cuts_a_stored_line_once", function()
+  local cut = string.rep("é", 4) .. "[line truncated]"
+  local buf = mock_buf()
+  local view = ToolView.new(buf, { max_lines = 1, keep = "head", max_line_bytes = 9 })
+  view:append(string.rep("é", 10))
+  view:append("short")
+  view:toggle()
+  eq(buf.lines[1], cut)
+  view:update_line(1, { { string.rep("é", 10), "keyword" } })
+  view:toggle()
+  eq(buf.lines[1][1][1], cut)
+  eq(buf.lines[1][1][2], "keyword")
 end)
 
 case("tool_view_max_line_bytes_default_off", function()
@@ -1834,6 +1897,273 @@ case("output_limits_compact_mode_applies_model_caps", function()
   eq(lines, 7, "agent-wide line cap")
   eq(bytes, 10, "tool byte override")
   eq(output_limits.line_bytes(compact), 120, "agent-wide line-byte cap")
+end)
+
+local function collect(max_lines, max_bytes, lines, ctx)
+  local collector = require("makima.output_limits").collector(max_lines, max_bytes, ctx)
+  for _, line in ipairs(lines) do
+    collector:append(line)
+  end
+  return collector
+end
+
+-- A ctx whose offload log keeps its writes in memory, {limit} bytes of them
+-- at most. {close_err} fails its close.
+local function log_ctx(err, close_err, limit)
+  local log = { path = "/offload/log.txt", written = {}, saved_bytes = 0, closed = false }
+  function log:write(text)
+    self.written[#self.written + 1] = text
+    self.saved_bytes = math.min(self.saved_bytes + #text, limit or math.huge)
+    return true
+  end
+  function log:close()
+    self.closed = true
+    if close_err then
+      return nil, close_err
+    end
+    return true
+  end
+  local ctx = {}
+  function ctx:output_hooked()
+    return false
+  end
+  function ctx:offload_log()
+    if err then
+      return nil, err
+    end
+    return log
+  end
+  return ctx, log
+end
+
+case("collector_keeps_every_line_while_it_fits", function()
+  local collector = collect(3, 1000, { "a", "b", "c" })
+  eq(collector:result(), "a\nb\nc")
+  assert(not collector:truncated(), "three lines fit three")
+end)
+
+local INSPECTION_ADVICE = "; inspect with read or grep; use bash for long lines"
+
+-- Lines the marker takes with the blank line on each side of it.
+local MARKER_LINES = 3
+
+case("collector_keeps_head_and_tail_and_counts_the_drop", function()
+  local collector = collect(4 + MARKER_LINES, 1000, { "a", "b", "c", "d", "e", "f", "g", "h" })
+  eq(collector:result(), "a\nb\n\n[truncated 4 lines, 9 bytes]\n\ng\nh")
+end)
+
+case("collector_tail_drops_lines_over_its_byte_budget", function()
+  local collector = collect(1000, 60, { "a", string.rep("x", 50), "b", string.rep("y", 50), "c" })
+  eq(collector:result(), "a\n\n[truncated 3 lines, 105 bytes]\n\nc")
+end)
+
+case("collector_retention_stays_within_limits", function()
+  local max_bytes = 500
+  local collector = require("makima.output_limits").collector(20, max_bytes)
+  for i = 1, 5000 do
+    collector:append(string.rep(string.char(97 + i % 26), i % 9 == 1 and 900 or (i * 7) % 40))
+    local held = 0
+    for _, lines in ipairs({ collector.lines or {}, collector.head or {}, collector.tail or {} }) do
+      for _, line in pairs(lines) do
+        held = held + #line
+      end
+    end
+    assert(held <= max_bytes, held .. " bytes held after line " .. i)
+  end
+end)
+
+case("collector_gives_a_single_long_line_the_whole_budget", function()
+  local max_bytes = 200
+  local result = collect(1000, max_bytes, { string.rep("q", 500) }):result()
+  local kept, marker = result:match("^(q+)%[line cut: first %d+ of 500 bytes%]\n\n(.*)$")
+  assert(kept, result)
+  eq(marker, "[truncated " .. 500 - #kept .. " bytes]")
+  assert(#kept > max_bytes / 2, #kept .. " bytes kept")
+  eq(makima.text.truncation_marker(result:match("^[^\n]*")), "preview")
+end)
+
+case("collector_keeps_the_end_of_a_long_last_line", function()
+  local json = string.rep("x", 500) .. "the end"
+  local result = collect(1000, 200, { "status", json }):result()
+  local kept = result:match("^status\n\n%[truncated %d+ bytes%]\n\n(x+the end)%[line cut: last %d+ of 507 bytes%]$")
+  assert(kept, result)
+  assert(result:find("last " .. #kept .. " of", 1, true), result)
+  assert(result:find("[truncated " .. #json + 1 - #kept .. " bytes]", 1, true), result)
+  eq(makima.text.truncation_marker(result:match("[^\n]*$")), "preview")
+end)
+
+case("collector_cuts_a_first_and_a_last_line_that_are_long", function()
+  local result = collect(1000, 300, { string.rep("a", 400), "mid", string.rep("z", 400) }):result()
+  assert(
+    result:match("^a+%[line cut: first %d+ of 400 bytes%]\n\n%[truncated 1 lines, %d+ bytes%]\n\nz+%[line cut: last"),
+    result
+  )
+end)
+
+-- The reader skipped the end of such a line, so its start is all there is.
+case("collector_keeps_the_start_of_a_last_line_the_reader_cut", function()
+  local collector = collect(1000, 200, { "status" })
+  local bytes = collector.max_line_bytes + 600
+  collector:append(string.rep("x", collector.max_line_bytes) .. "...", bytes)
+  local kept = collector:result():match("\n\n(x+)%[line cut: first %d+ of " .. bytes .. " bytes%]$")
+  assert(kept, collector:result())
+  assert(collector:result():find("[truncated " .. bytes + 1 - #kept .. " bytes]", 1, true), collector:result())
+end)
+
+-- The reader replaces a byte that is not UTF-8 with three, so a whole line can
+-- be longer than the length the reader read.
+case("collector_shows_a_line_with_replaced_bytes_whole", function()
+  local collector = require("makima.output_limits").collector(5, 1000)
+  for _, line in ipairs({ "\u{fffd}a", "b", "c", "d", "e", "\u{fffd}z" }) do
+    collector:append(line, utf8.len(line))
+  end
+  eq(collector:result(), "\u{fffd}a\n\n[truncated 4 lines, 9 bytes]\n\n\u{fffd}z")
+end)
+
+case("collector_reply_stays_within_its_limits", function()
+  local trailer = "Exit code: 3"
+  local shapes = {
+    many = { 60, 6 },
+    long = { 7, 900 },
+    one = { 1, 5000 },
+    two = { 2, 700 },
+  }
+  for name, shape in pairs(shapes) do
+    for _, max_lines in ipairs({ 2, 3, 4, 5, 8, 2000 }) do
+      for max_bytes = 140, 280 do
+        local lines = {}
+        for i = 1, shape[1] do
+          lines[i] = string.rep("é", shape[2] // 2) .. i
+        end
+        local collector = collect(max_lines, max_bytes, lines, (log_ctx()))
+        local output, limits = collector:reply(trailer)
+        local where = ("%s, %d lines, %d bytes: %s"):format(name, max_lines, max_bytes, output)
+        eq(limits, nil, where)
+        assert(#output <= max_bytes, where)
+        assert(select(2, output:gsub("\n", "")) + 1 <= max_lines, where)
+        assert(utf8.len(output), "a cut split a character: " .. where)
+        assert(not output:find(" 0 of ", 1, true), "a cut line shows nothing: " .. where)
+        eq(output:sub(-#trailer - 1), "\n" .. trailer, where)
+      end
+    end
+  end
+end)
+
+case("collector_shows_the_head_when_a_tail_does_not_fit", function()
+  eq(collect(3, 1000, { "a", "b", "c", "d" }):result(), "a\n\n[truncated 3 lines, 6 bytes]")
+end)
+
+case("collector_zero_line_budget_keeps_only_the_marker", function()
+  eq(collect(0, 1000, { "a", "b" }):result(), "[truncated 2 lines, 3 bytes]")
+end)
+
+case("collector_full_mode_caps_lines", function()
+  local output_limits = require("makima.output_limits")
+  local collector = output_limits.collector(nil, nil)
+  for _ = 1, output_limits.FULL_OUTPUT_MAX_LINES + 1 do
+    collector:append("")
+  end
+  assert(collector:truncated(), "full mode stops at its line ceiling")
+end)
+
+case("collector_logs_every_line_once_it_cuts", function()
+  local ctx, log = log_ctx()
+  local lines = { "a", "b", "c", "d", "e" }
+  local collector = collect(#lines, 1000, lines, ctx)
+  eq(#log.written, 0, "no log while the output fits")
+  collector:append("f")
+  collector:append("g")
+  collector:close()
+  eq(table.concat(log.written), "a\nb\nc\nd\ne\nf\ng\n")
+  assert(log.closed, "close closes the log")
+  eq(
+    collector:result(),
+    "a\n\n[truncated 5 lines, 11 bytes; full output in " .. log.path .. INSPECTION_ADVICE .. "]\n\ng"
+  )
+end)
+
+-- What the marker says about the log after seven bytes of output.
+local function log_note(ctx)
+  local collector = collect(1, 1000, { "aaa", "bbb" }, ctx)
+  collector:close()
+  return collector:result():match("^%[truncated 2 lines, 7 bytes; (.*)%]$")
+end
+
+local QUOTA_ERR = "session offload quota reached"
+
+case("collector_names_a_complete_log", function()
+  eq(log_note((log_ctx())), "full output in /offload/log.txt" .. INSPECTION_ADVICE)
+end)
+
+case("collector_counts_what_a_cut_log_misses", function()
+  eq(
+    log_note((log_ctx(nil, nil, 5))),
+    "5 bytes of the output saved to /offload/log.txt, 3 bytes not saved" .. INSPECTION_ADVICE
+  )
+end)
+
+case("collector_counts_what_a_failed_log_misses", function()
+  eq(
+    log_note((log_ctx(nil, QUOTA_ERR, 5))),
+    "5 bytes of the output saved to /offload/log.txt, 3 bytes not saved (" .. QUOTA_ERR .. ")" .. INSPECTION_ADVICE
+  )
+end)
+
+case("collector_calls_a_log_with_replaced_bytes_complete", function()
+  local collector = require("makima.output_limits").collector(1, 1000, (log_ctx()))
+  for _, line in ipairs({ "\u{fffd}", "\u{fffd}" }) do
+    collector:append(line, utf8.len(line))
+  end
+  assert(collector:result():find("; full output in ", 1, true), collector:result())
+end)
+
+case("collector_names_no_file_when_nothing_was_saved", function()
+  eq(log_note((log_ctx(nil, QUOTA_ERR, 0))), "full output not saved: " .. QUOTA_ERR)
+end)
+
+case("collector_names_a_log_it_could_not_open", function()
+  local err = "no offload store"
+  local collector = collect(1, 1000, { "a", "b" }, log_ctx(err))
+  eq(collector:result(), "[truncated 2 lines, 3 bytes; full output not saved: " .. err .. "]")
+end)
+
+case("collector_keeps_everything_for_an_output_hook", function()
+  local ctx, log = log_ctx()
+  function ctx:output_hooked()
+    return true
+  end
+  local collector = collect(2, 3, { "aaaa", "bbbb", "cccc" }, ctx)
+  local output, limits = collector:reply("trailer")
+  eq(output, "aaaa\nbbbb\ncccc")
+  eq(limits.max_lines, 2, "the host limits what the hook returns")
+  eq(limits.max_bytes, 3)
+  eq(limits.trailer, "trailer")
+  eq(collector.max_line_bytes, nil, "the hook gets its lines whole")
+  eq(#log.written, 0)
+end)
+
+local TIMEOUT_MARKER = "[timed out after 30s, output above is partial]"
+
+case("partial_cut_leaves_an_uncut_collector_to_the_host_limits", function()
+  local partial = require("makima.partial")
+  local reply = partial.cut(partial_view(), collect(5, 1000, { "a", "b" }), "timeout", 30, os.time())
+  eq(reply.llm_output, "a\nb")
+  eq(reply.output_limits.trailer, TIMEOUT_MARKER)
+  eq(reply.output_limits.max_lines, 5)
+end)
+
+case("partial_cut_appends_the_marker_to_a_cut_collector", function()
+  local partial = require("makima.partial")
+  local collector = collect(6, 1000, { "a", "b", "c", "d", "e", "f", "g" })
+  local reply = partial.cut(partial_view(), collector, "timeout", 30, os.time())
+  eq(reply.llm_output, "a\n\n[truncated 5 lines, 11 bytes]\n\ng\n" .. TIMEOUT_MARKER)
+  eq(reply.output_limits, nil, "limiting it again would save the cut text")
+end)
+
+case("partial_cut_of_an_empty_collector_claims_no_output", function()
+  local partial = require("makima.partial")
+  local reply = partial.cut(partial_view(), collect(5, 1000, {}), "timeout", 30, os.time())
+  eq(reply.output_limits.trailer, "[timed out after 30s, no output before the cut]")
 end)
 
 if #failures > 0 then

@@ -41,6 +41,10 @@ const LOAD_ATTEMPTS: usize = 3;
 /// Payload bytes one journal write call carries at most, so a remote request
 /// stays far below its message cap even when JSON escaping doubles it.
 pub const WRITE_BATCH_BYTES: usize = 8 << 20;
+/// Payload bytes a record may have in any store. The local one could hold far
+/// more, but a session saved there is also read through a storage server, and
+/// one record has to fit in its reply with what JSON escaping adds.
+pub const MAX_RECORD_BYTES: usize = 32 << 20;
 
 /// Identity of one claimed session lease. Appends and plugin state writes
 /// carry it, and the store refuses them once another owner holds the session.
@@ -238,6 +242,11 @@ pub trait Store: Send + Sync {
         base_ord: u64,
         records: Vec<RecordIn>,
     ) -> Result<AppendAck, StoreError>;
+    /// The most payload bytes one journal write should carry. It is the same
+    /// for every store, so whatever one saves another can read.
+    fn max_write_bytes(&self) -> usize {
+        MAX_RECORD_BYTES
+    }
     /// Stages `records` of a v4 rewrite of a v2 or v3 journal at `base_ord`,
     /// dropping whatever was staged from there on. Against a journal that
     /// already holds these records as v4 it acks without writing.
