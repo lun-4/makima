@@ -355,7 +355,11 @@ impl Lister<'_> {
             })
             .build();
         for entry in walk {
-            let entry = entry.map_err(|error| SendError::Walk(error.to_string()))?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if error.io_error().is_some_and(is_gone) => continue,
+                Err(error) => return Err(SendError::Walk(error.to_string())),
+            };
             if entry.depth() == 0 {
                 continue;
             }

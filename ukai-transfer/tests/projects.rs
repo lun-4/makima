@@ -535,6 +535,31 @@ fn a_file_deleted_during_the_copy_is_left_out() {
     assert_eq!(names(&desk.receive(&stream).unwrap()), ["b"]);
 }
 
+/// Lists nothing in one of two repositories, and deletes the other.
+const DELETING_GIT: &str = r#"#!/bin/sh
+case "$PWD" in
+*/one) rm -rf ../two ;;
+*/two) rm -rf ../one ;;
+esac
+"#;
+
+#[test]
+fn a_folder_deleted_during_the_listing_is_left_out() {
+    let desk = Desk::new();
+    desk.write(&[("one/.git/HEAD", ""), ("two/.git/HEAD", "")]);
+    let program = desk.temp.path().join("git");
+    // Written by another process: a program that this one still has open does not start.
+    let written = Command::new("sh")
+        .args(["-c", r#"printf %s "$1" > "$0" && chmod +x "$0""#])
+        .arg(&program)
+        .arg(DELETING_GIT)
+        .status()
+        .unwrap();
+    assert!(written.success());
+    let source = Source::open(&desk.app(), program.as_os_str()).unwrap();
+    assert_eq!(source.plan().unwrap().files, 1);
+}
+
 #[test]
 fn folders_closed_to_writing_are_copied_and_can_be_deleted() {
     let desk = Desk::new();
