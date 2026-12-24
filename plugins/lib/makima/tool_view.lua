@@ -15,6 +15,9 @@ local tool_text = require("makima.tool_text")
 local ToolView = {}
 ToolView.__index = ToolView
 
+-- How often a streaming view redraws, in seconds: often enough to look live.
+local STREAM_FLUSH_INTERVAL = 0.05
+
 local function format_line_nr(fmt, idx)
   return { string.format(fmt, idx), "line_nr" }
 end
@@ -99,7 +102,8 @@ end
 
 -- opts: max_lines (default 80) shown while collapsed, keep "head"|"tail"
 -- (default "tail"), max_expand_lines (default 2000) kept for expansion,
--- max_line_bytes (optional) per-line byte cap applied at render time.
+-- max_line_bytes (optional) per-line byte cap. Lines are cut before they are
+-- stored, so a view holds no more of them than it can show.
 function ToolView.new(buf, opts)
   local self = setmetatable({}, ToolView)
   self.buf = buf
@@ -152,6 +156,7 @@ function ToolView:clear()
 end
 
 function ToolView:append(line)
+  line = truncate_line(line, self.max_line_bytes)
   local all_idx
   if #self.all_lines < self.max_expand_lines then
     self.all_lines[#self.all_lines + 1] = line
@@ -167,7 +172,7 @@ function ToolView:append(line)
       if all_idx then
         self.ring_map[self.ring_count] = all_idx
       end
-      self:flush()
+      self:changed()
     else
       self.skipped = self.skipped + 1
     end
@@ -186,7 +191,40 @@ function ToolView:append(line)
       self.ring_start = (self.ring_start % self.max) + 1
       self.skipped = self.skipped + 1
     end
-    self:flush()
+    self:changed()
+  end
+end
+
+-- A redraw costs every visible line, so a view fed by a running command
+-- redraws at most once per STREAM_FLUSH_INTERVAL instead of on every append,
+-- and one trailing redraw shows the lines that came after the last. Call it
+-- from a handler, not from restore, which redraws once at `finish`.
+function ToolView:stream()
+  self.flush_interval = STREAM_FLUSH_INTERVAL
+end
+
+function ToolView:changed()
+  if not self.flush_interval then
+    return self:flush()
+  end
+  self.dirty = true
+  if os.clock() - (self.flushed_at or -math.huge) >= self.flush_interval then
+    return self:flush()
+  end
+  if self.redraw_scheduled then
+    return
+  end
+  -- A wait that fails clears the flag too, so later appends schedule again.
+  self.redraw_scheduled = true
+  local started = pcall(makima.async.run, function()
+    local slept = pcall(makima.async.sleep, math.ceil(self.flush_interval * 1000))
+    self.redraw_scheduled = false
+    if slept and self.dirty then
+      self:flush()
+    end
+  end)
+  if not started then
+    self.redraw_scheduled = false
   end
 end
 
@@ -261,7 +299,7 @@ function ToolView:flush()
 
   if self.expanded then
     for _, line in ipairs(self.all_lines) do
-      lines[#lines + 1] = truncate_line(line, self.max_line_bytes)
+      lines[#lines + 1] = line
     end
     if self.all_skipped > 0 then
       lines[#lines + 1] = { { self.all_skipped .. " lines omitted", "dim" } }
@@ -273,25 +311,28 @@ function ToolView:flush()
       or nil
 
     if self.keep == "tail" and notice then
-      lines[#lines + 1] = truncate_line(notice, self.max_line_bytes)
+      lines[#lines + 1] = notice
     end
 
     for i = 0, self.ring_count - 1 do
       -- Modulo only after the ring wrapped: `x % math.huge` is NaN in Luau,
       -- and uncapped views (max_lines = math.huge) never wrap.
       local idx = self.ring_start == 1 and (i + 1) or (((self.ring_start - 1 + i) % self.max) + 1)
-      lines[#lines + 1] = truncate_line(self.ring[idx], self.max_line_bytes)
+      lines[#lines + 1] = self.ring[idx]
     end
 
     if self.keep == "head" and notice then
-      lines[#lines + 1] = truncate_line(notice, self.max_line_bytes)
+      lines[#lines + 1] = notice
     end
   end
 
   self.buf:set_lines(lines)
+  self.dirty = false
+  self.flushed_at = os.clock()
 end
 
 function ToolView:update_line(all_idx, line)
+  line = truncate_line(line, self.max_line_bytes)
   self.all_lines[all_idx] = line
   for ri = 1, self.ring_count do
     if self.ring_map[ri] == all_idx then
@@ -303,7 +344,8 @@ end
 
 -- Call once after the last append so the collapsed notice renders.
 function ToolView:finish()
-  if self.keep == "head" and self.skipped > 0 then
+  self.redraw_scheduled = false
+  if self.dirty or (self.keep == "head" and self.skipped > 0) then
     self:flush()
   end
 end

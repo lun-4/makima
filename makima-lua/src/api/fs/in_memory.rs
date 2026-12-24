@@ -1,6 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
-use std::io::{Error as IoError, ErrorKind, Result as IoResult};
+use std::io::{Error as IoError, ErrorKind, Result as IoResult, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -132,6 +132,23 @@ impl OffloadBackend for InMemoryOffloadBackend {
         Ok(true)
     }
 
+    fn create_writer(&self, name: &str) -> IoResult<Box<dyn Write + Send>> {
+        let mut inner = self.fs.inner.write().unwrap();
+        let path = self.dir.join(name);
+        if inner.entries.contains_key(&path) {
+            return Err(IoError::from(ErrorKind::AlreadyExists));
+        }
+        create_dir_all(&mut inner, &self.dir)?;
+        let seq = InMemoryFs::bump_seq(&mut inner);
+        inner
+            .entries
+            .insert(path.clone(), Entry::File(Vec::new(), seq));
+        Ok(Box::new(InMemoryAppender {
+            fs: Arc::clone(&self.fs),
+            path,
+        }))
+    }
+
     fn total_bytes(&self) -> IoResult<u64> {
         let inner = self.fs.inner.read().unwrap();
         Ok(inner
@@ -153,6 +170,27 @@ impl OffloadBackend for InMemoryOffloadBackend {
 
     fn path(&self, name: &str) -> PathBuf {
         self.dir.join(name)
+    }
+}
+
+/// Appends to one offload file of an `InMemoryFs`, waking its waiters.
+struct InMemoryAppender {
+    fs: Arc<InMemoryFs>,
+    path: PathBuf,
+}
+
+impl Write for InMemoryAppender {
+    fn write(&mut self, buf: &[u8]) -> IoResult<usize> {
+        match self.fs.inner.write().unwrap().entries.get_mut(&self.path) {
+            Some(Entry::File(bytes, _)) => bytes.extend_from_slice(buf),
+            _ => return Err(IoError::from(ErrorKind::NotFound)),
+        }
+        self.fs.written.notify(usize::MAX);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> IoResult<()> {
+        Ok(())
     }
 }
 

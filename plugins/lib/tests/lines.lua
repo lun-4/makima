@@ -42,6 +42,7 @@ end)
 
 case("trim", function()
   eq(text_lines.trim("  a b \t\n"), "a b")
+  eq(text_lines.trim(" a "), "a")
   eq(text_lines.trim(" \n "), "")
 end)
 

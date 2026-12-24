@@ -817,7 +817,7 @@ async fn agent_replace_history(
 /// `structured_output` stays in the sent tools but the fork cannot call it,
 /// so a fork never reports into its source's turn. A durable fork saves its system prompt and tools; on
 /// reactivation each tool is bound to its current registration and tools
-/// that no longer exist are dropped.
+/// that no longer exist, or that the configuration now blocks, are dropped.
 /// @param ctx LuaCtx Invocation context; the fork is a child of its agent.
 /// @param opts table? `temporary` (boolean, default false) as for `makima.agent.spawn`.
 /// @return (Agent?, string?) The fork.
@@ -981,7 +981,8 @@ impl SendOptions {
 /// there is none; `"queue"` queues a distinct turn behind admitted work.
 /// Wait for the result with `AgentTurn:wait`.
 /// A dormant agent is reactivated from its saved configuration and capabilities
-/// before admission. Reactivation can fail with `not_restorable`,
+/// before admission, without the tools that the configuration now blocks.
+/// Reactivation can fail with `not_restorable`,
 /// `provider_unavailable`, `model_unavailable`, `tool_unavailable`,
 /// `mcp_unavailable`, or `tool_completion_pending` while earlier writes settle.
 /// A failed reactivation admits no turn.
@@ -1259,6 +1260,7 @@ fn agent_close(lua: &Lua, this: &LuaAgent, ctx: UserDataRef<LuaCtx>) -> mlua::Re
 }
 
 /// Retire a quiescent leaf, preserving its retained results and transcript.
+/// A close still under way is waited for.
 /// @param ctx LuaCtx Invocation context.
 /// @return (boolean?, string?) Success or a retirement error.
 #[lua_fn(name = "retire")]
