@@ -1764,9 +1764,9 @@ The returned table is the model, as `makima.model.info` describes it.
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Agent context.
 - `{opts?}` (`table?`) Optional fields:
   - `tier` (`string?`) target tier, one of `"weak"`, `"medium"`, `"strong"`.
-    Clamped to the parent tier so you cannot escalate. The agent's own
-    provider is tried first, then the model the user assigned to the tier,
-    then the providers you are logged in to. When none has the tier, the
+    Clamped to the parent tier so you cannot escalate. The model the user
+    assigned to the tier is tried first, then the agent's own provider,
+    then the other providers you are logged in to. When none has the tier, the
     next one up is tried, and at last you get the agent's own model. The
     user gets a notice when an assigned model, or a provider whose login
     check failed, had to be passed over.

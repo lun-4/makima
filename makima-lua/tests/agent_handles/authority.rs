@@ -558,10 +558,11 @@ fn subagent_tier_skips_a_logged_out_provider(reassigned: bool) {
 }
 
 /// The user assigned weak to a model of {provider}, whose check says {state}
-/// when it is {LOGGED_IN}. Only a provider known to be logged out loses it.
+/// when it is {LOGGED_IN}. Only a provider known to be logged out loses it,
+/// and then to the weak model of {OWN}.
 #[test_case::test_case(LOGGED_IN, AuthState::Saved, LOGGED_IN, None; "logged_in")]
 #[test_case::test_case(LOGGED_IN, AuthState::Failed, LOGGED_IN, None; "check_failed")]
-#[test_case::test_case(LOGGED_OUT, AuthState::Saved, LOGGED_IN, Some("not logged in to logged-out"); "logged_out")]
+#[test_case::test_case(LOGGED_OUT, AuthState::Saved, OWN, Some("not logged in to logged-out"); "logged_out")]
 fn subagent_tier_follows_the_users_assignment(
     provider: &str,
     state: AuthState,
@@ -577,7 +578,10 @@ fn subagent_tier_follows_the_users_assignment(
         },
     );
     resolve_on_own_provider(
-        vec![tiered(STRONG_ID, ModelTier::Strong)],
+        vec![
+            tiered(STRONG_ID, ModelTier::Strong),
+            tiered(WEAK_ID, ModelTier::Weak),
+        ],
         state,
         tiers,
         &format!(

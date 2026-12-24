@@ -19,7 +19,7 @@ Type to filter the list and use Up and Down to move. Tab moves to the options th
 
 Options the highlighted model does not support are hidden. If you set one and then move to a model without it, it is left out, and it comes back when you move to a model that has it.
 
-Press `!`, `@`, `#`, or `$` on any row of the model list to assign it to strong, medium, weak, or compaction. Press the same key again to remove the assignment. Your overrides are saved in `makima.db` in the state directory (see [Storage](/docs/storage/)) and apply across sessions. A subagent that asks for a tier looks at its own provider first, so an override on another provider counts only when its own has no model for the tier. Such an override is skipped, with a notice, only when you are not logged in to its provider. When the login check is slow or fails, the assigned model is still used.
+Press `!`, `@`, `#`, or `$` on any row of the model list to assign it to strong, medium, weak, or compaction. Press the same key again to remove the assignment. Your overrides are saved in `makima.db` in the state directory (see [Storage](/docs/storage/)) and apply across sessions. A subagent that asks for a tier below its parent's gets the model you assigned to it, from any provider. Without one, it gets a model of its parent's provider, then one of the other providers you are logged in to. An assigned model is skipped, with a notice, only when you are not logged in to its provider or your model policy excludes it. When the login check is slow or fails, it is still used.
 
 ## Auth Reloading
 

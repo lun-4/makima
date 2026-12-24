@@ -144,7 +144,7 @@ Commits 2 to 5 change shared signatures, so they may not build alone; say so in 
 - **AC.11** Production code cannot build a model list from anything but the registry's function.
 - **AC.12** Docs match the behaviour and generated docs are current.
 - **AC.13** An SDK `set_model` with a bare id still resolves while that provider's check is pending.
-- **AC.14** A subagent tier resolves to the agent's own provider first, then to a logged-in one, and never to another provider that is logged out, even when the user's tier override points there. It respects the user's other tier assignments and never exceeds the parent's tier.
+- **AC.14** A subagent tier resolves to the model the user assigned to it, then to the agent's own provider, then to a logged-in one, and never to another provider that is logged out, even when the user's tier override points there. It respects the user's other tier assignments and never exceeds the parent's tier.
 - **AC.15** When no logged-in provider has the tier, the subagent uses the parent's model. An unavailable exact `model` still errors.
 
 ## Test Strategy
@@ -209,6 +209,7 @@ After implementation and `just ci`: dispatch a `general` subagent to review the 
 
 - **Decided:** `makima models` and ACP follow the rule, through one shared implementation.
 - **Decided:** the tier fallback is in scope, and a tier no logged-in provider has uses the parent's model.
+- **Decided after the review:** the model the user assigned to a tier comes before the agent's own provider (see #89). One function, `search_tier`, replaces `fallback_for_tier` and the separate lookup on the agent's provider in Phase 5, step 7.
 - **A cheaper tier can cost more than expected.** With one logged-in provider and no weak model there, a "weak" subagent runs on the parent's model. The same happens for a moment at startup, while checks are pending. The log line shows it.
 - **Transient failures hide a provider.** `claude-agent` checks by starting Claude Code, so a timeout reads as `failed`. The next refresh or picker open re-checks it. This matches the issue's rule.
 - **More Claude Code starts.** Each refresh now probes status as well as models, though never twice at once. A success is cached for 60 s (`PROBE_TTL_SECS`), a failure is not. If it is noticeable, share one probe between the two in `claude_agent.lua`.

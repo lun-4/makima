@@ -220,10 +220,8 @@ fn session_model_preparer(
 }
 
 /// The model for {tier}, or for the next tier that has one, but never above
-/// {own}, the agent's model, which is the last resort. Each tier looks on the
-/// agent's provider first, which is in use whatever its auth check says, then
-/// on any other. The second value tells the user why the model is not the one
-/// that comes first.
+/// {own}, the agent's model, which is the last resort. The second value tells
+/// the user why the model is not the one that comes first.
 async fn model_for_tier(
     providers: &ProviderRegistry,
     policy: &ModelPolicy,
@@ -234,14 +232,13 @@ async fn model_for_tier(
     let mut passed_over = Vec::new();
     let mut found = None;
     for step in tier.up_to(own.tier) {
-        found = providers.allowed_id_for_tier(&own.id.provider, step, policy);
-        if found.is_none() {
-            let fallback = providers.fallback_for_tier(step, policy, deadline).await;
-            found = fallback.model;
-            for reason in fallback.passed_over {
-                if !passed_over.contains(&reason) {
-                    passed_over.push(reason);
-                }
+        let search = providers
+            .search_tier(&own.id.provider, step, policy, deadline)
+            .await;
+        found = search.model;
+        for reason in search.passed_over {
+            if !passed_over.contains(&reason) {
+                passed_over.push(reason);
             }
         }
         if found.is_some() {
@@ -299,9 +296,9 @@ fn resolve_ctx<'a>(lua: &Lua, ctx: &'a LuaCtx) -> Result<&'a AgentContext, Strin
 /// @param ctx LuaCtx Agent context.
 /// @param opts table? Optional fields:
 ///   `tier` (string?) - target tier, one of `"weak"`, `"medium"`, `"strong"`.
-///     Clamped to the parent tier so you cannot escalate. The agent's own
-///     provider is tried first, then the model the user assigned to the tier,
-///     then the providers you are logged in to. When none has the tier, the
+///     Clamped to the parent tier so you cannot escalate. The model the user
+///     assigned to the tier is tried first, then the agent's own provider,
+///     then the other providers you are logged in to. When none has the tier, the
 ///     next one up is tried, and at last you get the agent's own model. The
 ///     user gets a notice when an assigned model, or a provider whose login
 ///     check failed, had to be passed over.
