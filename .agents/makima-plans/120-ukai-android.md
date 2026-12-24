@@ -82,6 +82,7 @@ Names may follow Rust and Kotlin habits. A change of meaning is written here fir
 - `ThreadHandle::close` is `leave` in Kotlin, through `android/uniffi.toml`: UniFFI makes every object `AutoCloseable` with a `close()` of its own. Nothing to do in `ukai-phone`.
 - The app uses the generated types as they are, also in its fake core, which implements `CoreInterface` and extends `ThreadHandle(NoHandle)`. So a change of the interface shows as a compile error there.
 - When the machine cannot be reached, `enroll` says "cannot reach the node: deadline has elapsed". The user knows no node and no deadline: "The machine does not answer. Is it on, and online?" would do.
+- After a thread is opened again, a call of `bash` has only `bash` as its header. The app then shows the first line of its output. The description of the call would be better.
 - `Item.Tool.state`, `ThreadStatus.queued`, `Started.next`, `CopyPlan`: good as committed, nothing to change.
 
 ## The UI
@@ -100,16 +101,28 @@ One idea leads it: **a phone is for answering, a desk is for reading.** Most vis
 
 **Look.** Dark first, with a light theme. The colours come from makima's default theme (near-black warm background, soft red accent, peach for what waits), not from Material You. One accent colour, used only for what needs you. No elevation shadows; borders and tint. Edge to edge, predictive back, large text and TalkBack labels work. Motion only where something changes state.
 
+**What changed while building it.**
+
+- An ask takes no answer in its first half second: it can take the place of another one right under the finger. "More choices" turns into "Fewer choices" and stays where it is, for the same reason.
+- New threads begin in a bar at the bottom that looks like the field of a thread, not in a floating button.
+- What failed has a cross and not a red dot, which said too little beside the pulse of what works.
+- Calls of the newest turn fold only while the reader is at the end, or the text would move away under them.
+- A code that is typed or pasted counts once "Use this code" is tapped: its beginning looks like a whole code already.
+- A mention that is picked from the list becomes a choice and leaves the text at once.
+- What is written and not sent is kept for each thread, also when Android ends the app in the background.
+
 ## Not in this version
 
 Notifications while the app is asleep (needs a foreground service or a push service: decide later), images, plugin windows, editor, file completion, revoking, copying projects on their own. The app says in its settings that it hears nothing while it is closed.
 
 ## Building
 
-- Everything heavy on kotys. Toolchain of the heart-rate app, read only: `H=/run/media/root/home_is_real/data/hr-target` (JDK 21, SDK, Gradle 8.10.2). Our own files go to `/home/luna/android/`: NDK r30, system image, `GRADLE_USER_HOME`, `ANDROID_USER_HOME` with the debug keystore, AVD. Nothing is ever written under `/run/media/root/`.
+- Everything heavy on kotys. JDK 21 and Gradle 8.10.2 come from the heart-rate app, read only: `H=/run/media/root/home_is_real/data/hr-target`. Our own files go to `/home/luna/android/`: `env.sh` (use it, not that of `$H`, which writes there), an SDK of our own with NDK r30 and the system image, `GRADLE_USER_HOME`, `ANDROID_USER_HOME` with the debug keystore, AVD (`emu.sh` starts it; adb on port 5137). Nothing is ever written under `/run/media/root/`.
 - Rust through `MIRROR=ukai-android .ssh/safe-run.sh`, for `aarch64-linux-android` and, for the emulator, `x86_64-linux-android`.
 - Gradle 8.10.2, AGP 8.7.3, Kotlin 2.2.21, compile and target SDK 35, min SDK 28. Codes are read with CameraX and ZXing, without Google Play services.
-- One script `android/build.sh` does all of it and leaves the APK in `android/dist/` (ignored by git).
+- One script `android/build.sh` does all of it and leaves the APK in `android/dist/` (ignored by git): `MIRROR=ukai-android .ssh/safe-run.sh remote env UKAI_ANDROID_ENV=/home/luna/android/env.sh android/build.sh`.
+- A debug build shows itself without a machine: `am start -n pm.l4.ukai/.MainActivity --ez fake true`, with `--es scene lost` and `--es show thread:build` for more (`Start.kt`).
+- The run against a real daemon used a scripted model on localhost: the OpenAI login on kotys has run out.
 
 ## Done when
 
