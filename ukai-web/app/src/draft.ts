@@ -5,6 +5,8 @@ import { textOf } from "./rpc.ts";
 
 const PICTURES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 const MOST_BYTES = 20 * 1024 * 1024;
+/** In base64. A worker takes no message above 128 MB, and the text needs some room as well. */
+const MOST_TOGETHER = 120 * 1024 * 1024;
 
 export type Picture = { id: number; name: string; type: string; data: string; url: string };
 
@@ -54,8 +56,7 @@ export class Draft {
     this.desk.changed();
     for (const file of all) {
       try {
-        const picture = await this.#read(file);
-        this.pictures = [...this.pictures, picture];
+        await this.#read(file);
       } catch (error) {
         this.#keep(textOf(error));
       }
@@ -65,7 +66,7 @@ export class Draft {
     }
   }
 
-  async #read(file: File): Promise<Picture> {
+  async #read(file: File): Promise<void> {
     const { name, type, size } = file;
     if (!PICTURES.includes(type)) throw new Error(`${name} is no PNG, JPEG, GIF or WebP image`);
     if (size > MOST_BYTES) throw new Error(`${name} is larger than 20 MB`);
@@ -76,7 +77,10 @@ export class Draft {
       throw new Error(`${name} cannot be read: ${textOf(error)}`);
     }
     const data = base64(new Uint8Array(bytes));
-    return { id: ++this.#count, name, type, data, url: URL.createObjectURL(file) };
+    const together = this.pictures.reduce((sum, picture) => sum + picture.data.length, data.length);
+    if (together > MOST_TOGETHER) throw new Error(`${name} does not fit: the images are too large together`);
+    const picture = { id: ++this.#count, name, type, data, url: URL.createObjectURL(file) };
+    this.pictures = [...this.pictures, picture];
   }
 
   remove(gone: Picture): void {

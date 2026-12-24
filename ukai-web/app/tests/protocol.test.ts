@@ -234,6 +234,24 @@ test("a message does not go out without an image that cannot be read", async () 
   }
 });
 
+test("an image that is too large beside the others is refused", async () => {
+  const { draft, said } = writing();
+  const large = { id: 0, name: "large", type: "image/png", url: "", data: "A".repeat(120 * 1024 * 1024 - 4) };
+  draft.pictures = [large];
+  const add = async (name: string) => {
+    const { file, read } = slowly(name);
+    read();
+    await draft.add([file]);
+    return draft.pictures.map(({ name }) => name);
+  };
+  // One byte is four letters of base64.
+  assert.deepEqual(await add("fits"), ["large", "fits"]);
+  assert.deepEqual(await add("more"), ["large", "fits"]);
+  assert.deepEqual(said, ["more does not fit: the images are too large together"]);
+  draft.remove(large);
+  assert.deepEqual(await add("more"), ["fits", "more"]);
+});
+
 test("a message that cannot go out any more stays", async () => {
   const { draft, said } = writing(false);
   const one = slowly("one");
