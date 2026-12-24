@@ -6643,6 +6643,32 @@ fn stable_submission_removal_preserves_promoted_input_and_metadata() {
     });
 }
 
+#[test_case("", Vec::new(), true ; "without_content")]
+#[test_case("", vec![test_image()], false ; "with_an_image")]
+#[test_case("text", Vec::new(), false ; "with_text")]
+fn a_submission_without_content_is_not_shown(text: &str, images: Vec<ImageSource>, hidden: bool) {
+    smol::block_on(async {
+        let (_start, rx) = flume::bounded(1);
+        let (actor, task) = AgentActorHandle::spawn_inner(
+            AgentId::generate(),
+            Vec::new(),
+            None,
+            Box::new(ScriptedBackend::new()),
+            None,
+            None,
+            Some(rx),
+        );
+        let mut input = input(text);
+        input.images = images;
+        actor
+            .submit(input, None, text.into(), Default::default())
+            .unwrap();
+        assert_eq!(actor.pending_submissions()[0].already_displayed, hidden);
+        actor.close();
+        task.await;
+    });
+}
+
 #[test]
 fn queued_submissions_do_not_cross_compact_boundary() {
     smol::block_on(async {

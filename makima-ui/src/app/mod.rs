@@ -3079,8 +3079,7 @@ impl App {
         self.close_all_overlays();
         self.input_queue.clear();
         self.active_input = None;
-        self.main_chat()
-            .push(DisplayMessage::new(DisplayRole::Error, CANCEL_MSG.into()));
+        self.main_chat().show_cancel_notice(CANCEL_MSG);
         self.status = Status::Idle;
         vec![Action::CancelAgent]
     }
@@ -3206,6 +3205,18 @@ impl App {
                     current_run_id = self.run_id,
                     "tool render event dropped: stale presentation"
                 );
+            }
+            // The history keeps the input a cancelled run had taken, so the
+            // chat shows it too.
+            if let AgentEvent::QueueItemConsumed {
+                text,
+                images,
+                already_displayed: false,
+                ..
+            } = envelope.event
+                && presentation.is_some_and(|run_id| self.queue.was_cancelled(run_id))
+            {
+                self.main_chat().show_cancelled_input(text, images);
             }
             return vec![];
         }
