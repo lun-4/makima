@@ -1089,8 +1089,9 @@ impl<'h> Agent<'h> {
                 return Ok(TurnProgress::Continue);
             }
 
-            // A compaction's helper keeps a truncated reply: continuing would
-            // resend it as assistant prefill, which some providers reject.
+            // A compaction's helper keeps a truncated reply. Its strategy reads
+            // the stop reason and decides, as a fork of a full window has no
+            // room to go on.
             if stop_reason == Some(StopReason::MaxTokens)
                 && self.num_turns <= self.config.max_continuation_turns
                 && !self.serves_compaction()
