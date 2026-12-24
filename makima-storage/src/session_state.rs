@@ -26,6 +26,21 @@ pub struct StoredStateRecord {
     pub change: StateChange,
 }
 
+impl StoredStateRecord {
+    /// The policy generation this record shows in use, which `generation` is
+    /// only for some changes: history records hold the history epoch there.
+    fn policy_generation(&self) -> Option<u64> {
+        match &self.change {
+            StateChange::TurnInput {
+                policy_generation: Some(generation),
+                ..
+            } => Some(*generation),
+            StateChange::Config(_) => Some(self.generation),
+            change => change.admitted_turn().map(|_| self.generation),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StateChange {
@@ -55,6 +70,12 @@ pub enum StateChange {
         /// be traced back to the turn that produced it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after_message: Option<MakimaId>,
+        /// The policy generation the turn runs under from this input on. It
+        /// can be newer than the one it was admitted at, and changes when a
+        /// turn continues after a restart. The record's own `generation` is
+        /// the history epoch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        policy_generation: Option<u64>,
     },
     JoinedInput {
         turn: TurnId,
@@ -113,6 +134,23 @@ pub enum StateChange {
         #[serde(flatten)]
         op: StoredCallOp,
     },
+}
+
+impl StateChange {
+    /// The turn this record admits. A turn that consumes preambles is admitted
+    /// by its input record alone.
+    pub fn admitted_turn(&self) -> Option<TurnId> {
+        match self {
+            Self::Admitted { turn, .. } => Some(*turn),
+            Self::TurnInput {
+                turn,
+                input: Some(_),
+                preambles,
+                ..
+            } if !preambles.is_empty() => Some(*turn),
+            _ => None,
+        }
+    }
 }
 
 fn plugin_value<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
@@ -523,7 +561,6 @@ pub struct StoredPluginValue {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredJoinedInput {
     pub input: Value,
-    pub mcp_startup_notice: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -532,8 +569,10 @@ pub struct StoredScopeState {
     /// The hold keeps every origin waiting, see `StateChange::InputHold`.
     pub hold_every_origin: bool,
     pub preambles: Vec<(MakimaId, String)>,
-    /// The policy generation of `config`. Other records carry the generation
-    /// they ran under, which can be older, so only configs set it.
+    /// The highest policy generation any config was recorded at, or any turn
+    /// was admitted at or ran under. An unchanged config writes no record, so
+    /// turns can run past `config`'s own generation, and a restored agent
+    /// must not reuse theirs.
     pub generation: u64,
     pub config: Option<StoredAgentConfig>,
     pub rules: Vec<StoredRule>,
@@ -820,6 +859,9 @@ impl SessionStateReducer {
     fn apply_change(&mut self, record: &StoredStateRecord) -> Result<(), StateFoldError> {
         let seq = record.seq;
         let mut scope = self.scopes.get(&record.agent).cloned().unwrap_or_default();
+        if let Some(generation) = record.policy_generation() {
+            scope.generation = scope.generation.max(generation);
+        }
         match &record.change {
             StateChange::InputHold { held, every_origin } => {
                 scope.input_held = *held;
@@ -873,7 +915,6 @@ impl SessionStateReducer {
             }
             StateChange::Config(config) => {
                 scope.config = Some(Arc::new(config.clone()));
-                scope.generation = record.generation;
             }
             StateChange::Rules { rules, yolo } => {
                 scope.rules = Arc::new(rules.clone());
@@ -1166,6 +1207,36 @@ mod tests {
         SessionStateView::fold(state, &[]).unwrap()
     }
 
+    #[test_case(json!({"kind":"admitted", "turn":TurnId::generate(), "origin":"user"}); "admission")]
+    #[test_case(json!({"kind":"turn_input", "turn":TurnId::generate(), "input":{}, "preambles":[MakimaId::generate()]}); "admission_with_preambles")]
+    fn scope_generation_covers_every_turn_and_never_rolls_back(admission: Value) {
+        const CONFIG: u64 = 1;
+        const ADMITTED: u64 = 3;
+        const RAN: u64 = 4;
+        const HISTORY_EPOCH: u64 = 9;
+        let agent = AgentId::generate();
+        let at = |seq, generation, change| StoredStateRecord {
+            generation,
+            ..state(seq, Some(agent), change)
+        };
+        let mut stored_config = config();
+        stored_config["kind"] = json!("config");
+        let old_anchor = json!({"kind":"turn_input", "turn":TurnId::generate(), "input":null});
+        let mut anchor = old_anchor.clone();
+        anchor["policy_generation"] = json!(RAN);
+        let records = [
+            at(1, CONFIG, stored_config.clone()),
+            at(2, ADMITTED, admission),
+            at(3, HISTORY_EPOCH, old_anchor),
+            at(4, HISTORY_EPOCH, anchor),
+            at(5, CONFIG, stored_config),
+        ];
+        let generations: Vec<_> = (1..=records.len())
+            .map(|len| fold(&records[..len]).scopes[&Some(agent)].generation)
+            .collect();
+        assert_eq!(generations, [CONFIG, ADMITTED, ADMITTED, RAN, RAN]);
+    }
+
     #[test_case(false; "consumed")]
     #[test_case(true; "terminal")]
     fn admitted_input_survives_roundtrip_until_consumed_or_terminal(terminal: bool) {
@@ -1209,18 +1280,20 @@ mod tests {
     fn turn_input_anchor_round_trips_and_stays_off_the_wire_when_absent(
         after_message: Option<MakimaId>,
     ) {
+        const RAN: u64 = 1;
+        let policy_generation = after_message.map(|_| RAN);
         let change = StateChange::TurnInput {
             turn: TurnId::generate(),
             input: None,
             promoted: None,
             preambles: Vec::new(),
             after_message,
+            policy_generation,
         };
         let encoded = serde_json::to_value(&change).unwrap();
-        assert_eq!(
-            encoded.get("after_message").is_some(),
-            after_message.is_some()
-        );
+        for field in ["after_message", "policy_generation"] {
+            assert_eq!(encoded.get(field).is_some(), after_message.is_some());
+        }
         assert_eq!(
             serde_json::from_value::<StateChange>(encoded).unwrap(),
             change

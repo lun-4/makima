@@ -653,6 +653,7 @@ pub fn run(params: HeadlessParams, prompt_arg: Option<String>) -> Result<()> {
         &cwd,
         project_config.clone(),
         command_registry.clone(),
+        &config.disabled_tools,
     ));
 
     let terminal_result_emitted = std::cell::Cell::new(false);

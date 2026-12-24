@@ -562,8 +562,9 @@ fn dispatch(
         Request::PublishSession {
             lease,
             head,
+            staged,
             records,
-        } => reply(store.publish_session(&lease, head, records)?),
+        } => reply(store.publish_session(&lease, head, staged, records)?),
         Request::Append {
             lease,
             session_id,

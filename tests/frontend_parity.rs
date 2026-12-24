@@ -12,7 +12,8 @@
 //! session comes back in the mode it was saved in, and one resumed with
 //! continuation opted out settles its interrupted turns once, without a request.
 //! Each frontend, and the subcommands that load plugins, log what the plugins
-//! log while they load.
+//! log while they load. The commands a print run starts do not inherit the
+//! package env that `cargo run` gives makima.
 //!
 //! The TUI cannot join without a pty. Its in-process tests in makima-ui check
 //! the same scenarios at the provider:
@@ -41,6 +42,7 @@ use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
+use makima_agent::mcp::unknown_tools_warning;
 use makima_agent::permissions::PERMISSION_DENIED_PREFIX;
 use makima_agent::tools::{BASH_TOOL_NAME, TASK_SPAWN_TOOL_NAME};
 use makima_agent::{AgentInput, AgentMode, ModeDef, ModeId, ToolOutput};
@@ -136,6 +138,25 @@ const RESUME_TOOL: &str = "parity_resume_command";
 const RESUME_COMMAND: &str = "/parity_resumed";
 const DISALLOWED_TOOLS_FLAG: &str = "--disallowed-tools";
 const UNKNOWN_TOOL: &str = "not_a_tool";
+const MCP_FILE: &str = "mcp.toml";
+const MCP_UNKNOWN_TOOL: &str = "srv.typo";
+const MCP_TOOL: &str = "srv__get";
+/// An MCP server `srv` that publishes `get`.
+const MCP_CONFIG: &str = r#"
+[mcp.srv]
+command = ["sh", "-c", '''
+while read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -n "$id" ] || continue
+  case $line in
+    *'"initialize"'*) result='{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"srv","version":"1"}}' ;;
+    *'"tools/list"'*) result='{"tools":[{"name":"get","inputSchema":{"type":"object"}}]}' ;;
+    *) result='{}' ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+''']
+"#;
 const RESUME_OUTPUT: &str = "resumed command ran";
 const HELD_PROMPT: &str = "held prompt";
 const PLAN_CONTENT: &str = "Implement the saved plan.";
@@ -153,16 +174,29 @@ const SSE_REPLY: &str = concat!(
     "\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n",
     "data: [DONE]\n\n",
 );
-const SSE_TOOL_CALL: &str = concat!(
-    "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,",
-    "\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",",
-    "\"type\":\"function\",\"function\":{\"name\":\"bash\",",
-    "\"arguments\":\"{\\\"command\\\":\\\"touch asked\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
-    "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,",
-    "\"delta\":{},\"finish_reason\":\"tool_calls\"}],",
-    "\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n",
-    "data: [DONE]\n\n",
-);
+macro_rules! sse_bash_call {
+    ($command:literal) => {
+        concat!(
+            "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,",
+            "\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",",
+            "\"type\":\"function\",\"function\":{\"name\":\"bash\",",
+            "\"arguments\":\"{\\\"command\\\":\\\"",
+            $command,
+            "\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,",
+            "\"delta\":{},\"finish_reason\":\"tool_calls\"}],",
+            "\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n",
+            "data: [DONE]\n\n",
+        )
+    };
+}
+const SSE_TOOL_CALL: &str = sse_bash_call!("touch asked");
+const ENV_PROMPT: &str = "print the cargo env";
+const SSE_ENV_CALL: &str = sse_bash_call!("echo pkg=${CARGO_PKG_VERSION:-unset} cargo=$CARGO");
+const CARGO_PKG_VERSION_ENV: &str = "CARGO_PKG_VERSION";
+const CARGO_ENV: &str = "CARGO";
+const CARGO_PATH: &str = "/usr/bin/cargo";
+const ENV_OUTPUT: &str = "pkg=unset cargo=/usr/bin/cargo";
 
 #[derive(Debug, Clone, Copy)]
 enum Frontend {
@@ -241,6 +275,53 @@ fn unknown_disallowed_tool_stops_startup(frontend: Frontend) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
     assert!(stderr.contains(UNKNOWN_TOOL), "{stderr}");
+}
+
+/// Only a connected server can tell that it lacks a blocked tool, so the run
+/// goes on, but the user has to see the warning: on stderr, or in the session
+/// of an ACP client.
+#[test_case(Frontend::Print ; "print")]
+#[test_case(Frontend::Sdk ; "sdk")]
+#[test_case(Frontend::Acp ; "acp")]
+fn unknown_tool_of_a_connected_server_is_reported(frontend: Frontend) {
+    let (base_url, bodies) = mock_server();
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &base_url, BLANK);
+    let config = home.path().join(".config").join(APP_DIR);
+    std::fs::write(config.join(MCP_FILE), MCP_CONFIG).unwrap();
+    let work = home.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+
+    let args = with_flags(&[DISALLOWED_TOOLS_FLAG, MCP_UNKNOWN_TOOL], frontend);
+    let mut child = spawn_makima(home.path(), &work, args);
+    let stderr = drain(child.stderr.take().unwrap());
+    let mut stdin = child.stdin.take().unwrap();
+    let warning = unknown_tools_warning(&[MCP_UNKNOWN_TOOL]);
+    match frontend {
+        Frontend::Print => {}
+        Frontend::Sdk => send(&mut stdin, sdk_user(PROMPT)),
+        Frontend::Acp => {
+            let (responses, _) = acp_prompt(&mut child, &mut stdin, &work);
+            expect(&responses, |message| {
+                let update = &message["params"]["update"];
+                update["sessionUpdate"] == "agent_message_chunk"
+                    && update["content"]["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(&warning))
+            });
+        }
+    }
+    drop(stdin);
+    let body = bodies.recv_timeout(TIMEOUT);
+    let _ = child.kill();
+    let _ = child.wait();
+    let stderr = stderr.join().unwrap();
+    let body = body.unwrap_or_else(|_| panic!("{NO_REQUEST}; makima stderr:\n{stderr}"));
+    // The first turn of an ACP session does not wait for the servers.
+    if !matches!(frontend, Frontend::Acp) {
+        assert!(tool_names(&body).contains(&MCP_TOOL), "{body}");
+        assert_eq!(stderr.matches(&warning).count(), 1, "{stderr}");
+    }
 }
 
 /// The providers plugin leaves out a `providers.toml` section it cannot
@@ -851,6 +932,38 @@ fn closed_input_waits_for_background_subagents(frontend: Frontend) {
     assert_eq!(last_user_text(&bodies[0]), BACKGROUND_PROMPT);
 }
 
+/// `cargo run` hands makima its package env; the commands makima runs must
+/// not inherit it, or a `cargo` among them rebuilds what watches it. `CARGO`
+/// itself stays.
+#[test]
+fn commands_do_not_inherit_cargo_package_env() {
+    let (base_url, bodies) = mock_server();
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &base_url, BLANK);
+    let work = home.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let spec = format!("{PROVIDER}/{MODEL}");
+    let args = ["--print", "--yolo", "-m", &spec, "-p", ENV_PROMPT]
+        .map(str::to_owned)
+        .to_vec();
+
+    let output = makima_command(home.path(), &work, args)
+        .env(CARGO_PKG_VERSION_ENV, env!("CARGO_PKG_VERSION"))
+        .env(CARGO_ENV, CARGO_PATH)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let bodies: Vec<_> = bodies.try_iter().collect();
+    let tool_result = bodies
+        .iter()
+        .flat_map(|body| body["messages"].as_array().into_iter().flatten())
+        .find(|message| message["role"] == "tool")
+        .map(|message| content_text(&message["content"]))
+        .unwrap_or_default();
+    assert!(tool_result.contains(ENV_OUTPUT), "{bodies:?}");
+}
+
 /// A message sent while a turn waits on a permission answer joins that turn,
 /// as typing does in the TUI, and the one turn answers both messages.
 #[test_case(Frontend::Sdk ; "sdk_message_joins_the_running_turn")]
@@ -1220,6 +1333,7 @@ fn eof_preserves_held_input(frontend: Frontend) {
             promoted: None,
             preambles: Vec::new(),
             after_message: None,
+            policy_generation: None,
         },
         StateChange::InputHold {
             held: true,
@@ -1749,17 +1863,18 @@ fn makima_command(home: &Path, work: &Path, args: Vec<String>) -> Command {
     command
 }
 
-/// A tool call for a request that ends on {ASK_PROMPT}, text otherwise.
+/// A tool call for a request that ends on {ASK_PROMPT} or {ENV_PROMPT},
+/// text otherwise.
 fn reply_to(body: &Value) -> &'static str {
     let last = body["messages"]
         .as_array()
         .and_then(|messages| messages.last());
     match last {
-        Some(message)
-            if message["role"] == "user" && content_text(&message["content"]) == ASK_PROMPT =>
-        {
-            SSE_TOOL_CALL
-        }
+        Some(message) if message["role"] == "user" => match content_text(&message["content"]) {
+            text if text == ASK_PROMPT => SSE_TOOL_CALL,
+            text if text == ENV_PROMPT => SSE_ENV_CALL,
+            _ => SSE_REPLY,
+        },
         _ => SSE_REPLY,
     }
 }

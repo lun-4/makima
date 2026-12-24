@@ -992,6 +992,7 @@ impl Worker {
                 level: NoticeLevel::Error,
                 key: None,
                 agent_id: None,
+                turn_id: None,
                 timeout_ms: None,
             },
         );

@@ -806,7 +806,8 @@ fn from_lua_value_table_with_body_and_header(agent: Option<&str>) {
     t.set("agent", agent).unwrap();
     let reply = reply_from_lua(&lua, &LuaValue::Table(t));
     assert_eq!(reply.result, Ok("text".to_string()));
-    assert_eq!(reply.snapshot.unwrap().first_line_text(), "body line");
+    let body = reply.live_buf.unwrap().take();
+    assert_eq!(body.first_line_text(), "body line");
     assert_eq!(reply.header.unwrap().first_line_text(), "hdr line");
     assert_eq!(reply.agent.as_deref(), agent);
 }
@@ -819,7 +820,7 @@ fn from_lua_value_missing_llm_output_still_extracts_body() {
         .unwrap();
     let reply = reply_from_lua(&lua, &LuaValue::Table(t));
     assert!(reply.result.is_err());
-    assert!(reply.snapshot.is_some());
+    assert!(reply.live_buf.is_some());
 }
 
 #[test]

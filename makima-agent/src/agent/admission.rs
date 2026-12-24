@@ -11,12 +11,12 @@ use super::instructions::{Instructions, load_instructions};
 use super::turn_types::{ResolvedPromptInputs, TurnAdmissionSnapshot, TurnPromptInputs};
 use crate::actor::{ActorError, AdmissionPreparation, EffectiveAgentConfig, PreparedReadiness};
 use crate::context::{ContextBinding, ContextPolicy, ContextUpdate, RootContext};
-use crate::mcp::McpSession;
 use crate::mcp::protocol::{PromptMessage, PromptRole};
+use crate::mcp::{McpSession, McpSnapshot, prompt_command};
 use crate::prompt::ResolvedSlots;
 use crate::state::{StateAccess, StateError};
 use crate::tools::{LocalTools, ToolRegistry, TurnToolBindings};
-use crate::{AgentError, AgentInput, AgentMode, ModeRegistry};
+use crate::{AgentError, AgentInput, AgentMode, McpPromptRef, ModeRegistry};
 
 pub const PROMPT_SLOTS_CLOSED: &str =
     "the Lua plugin runtime stopped before returning prompt slots";
@@ -94,10 +94,6 @@ impl TurnSetup {
         let mode_def = config
             .and_then(|config| config.mode_def.clone())
             .unwrap_or_else(|| self.modes.current(mode));
-        let mcp_startup_notice = self.mcp.as_ref().and_then(|mcp| {
-            let count = mcp.connecting_count();
-            (count > 0).then_some(count)
-        });
         TurnAdmissionSnapshot {
             mode_def: Some(Arc::new(mode_def)),
             prompt_inputs: config.map(|config| Arc::new(self.prompt_inputs(input, config))),
@@ -106,7 +102,6 @@ impl TurnSetup {
                 &self.local_tools,
                 self.mcp.as_ref(),
             )),
-            mcp_startup_notice,
         }
     }
 
@@ -117,40 +112,20 @@ impl TurnSetup {
         } else {
             Instructions::default()
         };
-        let binding = input
-            .prompt
-            .as_ref()
-            .and_then(|prompt| self.mcp.as_ref()?.prompt_binding(&prompt.qualified_name));
         let (tx, rx) = flume::bounded(1);
         let slot_request = self.slots.request();
-        let prompt = input.prompt.clone();
-        let pinned = binding.clone();
-        let mcp = self.mcp.clone();
         smol::spawn(async move {
-            let messages = async {
-                match (prompt, pinned, mcp) {
-                    (Some(prompt), Some(binding), Some(mcp)) => mcp
-                        .get_bound_prompt(&binding, &prompt.arguments)
-                        .await
-                        .map(|messages| Some(messages.into_iter().map(prompt_message).collect()))
-                        .map_err(|error| error.to_string()),
-                    (Some(prompt), _, _) => Err(unknown_prompt(&prompt.qualified_name)),
-                    (None, _, _) => Ok(None),
-                }
-            };
-            let (messages, (slots, slots_error)) =
-                futures_lite::future::zip(messages, PromptSlotSource::collect(slot_request)).await;
-            let _ = tx.send(messages.map(|mcp_messages| ResolvedPromptInputs {
-                slots,
-                slots_error,
-                mcp_messages,
-            }));
+            let (slots, slots_error) = PromptSlotSource::collect(slot_request).await;
+            let _ = tx.send(ResolvedPromptInputs { slots, slots_error });
         })
         .detach();
         TurnPromptInputs {
             cwd,
             instructions,
-            mcp_prompt: binding,
+            mcp_prompt: input
+                .prompt
+                .as_ref()
+                .and_then(|prompt| self.mcp.as_ref()?.prompt_binding(&prompt.qualified_name)),
             resolved: Some(rx),
             ready: None,
             context: self.instructions.then(PromptContext::default),
@@ -166,6 +141,33 @@ impl TurnSetup {
     /// implementation handoff must not silently start with wrong prompt slots.
     pub fn readiness() -> PreparedReadiness {
         Arc::new(|snapshot| Box::pin(prepare_prompt_inputs(snapshot)))
+    }
+}
+
+impl TurnAdmissionSnapshot {
+    /// Waits for all that the first request needs: every MCP server that
+    /// still connects, then the prompt slots and the MCP prompt in {input}.
+    /// An admission without prompt inputs has no slots.
+    pub async fn resolve(
+        &mut self,
+        input: &mut AgentInput,
+        mcp: Option<&McpSession>,
+    ) -> Result<Option<Arc<ResolvedSlots>>, AgentError> {
+        self.wait_for_mcp(mcp).await;
+        match &self.prompt_inputs {
+            Some(inputs) => inputs.resolve(input, mcp).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Waits until every MCP server has connected or failed. An admission
+    /// made before that lacks the tools of the late servers and takes them now.
+    async fn wait_for_mcp(&mut self, mcp: Option<&McpSession>) {
+        let Some(mcp) = mcp else { return };
+        mcp.ready().await;
+        if self.bindings.connecting_mcp_servers().is_some() {
+            Arc::make_mut(&mut self.bindings).refresh_mcp(mcp);
+        }
     }
 }
 
@@ -189,8 +191,7 @@ pub(crate) async fn resolve_prompt_inputs(
                 receiver
                     .recv_async()
                     .await
-                    .map_err(|_| ActorError::InvalidConfig(PROMPT_INPUTS_CLOSED.into()))?
-                    .map_err(ActorError::InvalidConfig)?,
+                    .map_err(|_| ActorError::InvalidConfig(PROMPT_INPUTS_CLOSED.into()))?,
             );
         }
         if strict
@@ -239,55 +240,60 @@ impl TurnPromptInputs {
         self.context.as_ref()?.update.clone()
     }
 
-    /// Waits for the slots and MCP prompt admitted with this turn and expands
-    /// the prompt into the input's preamble.
-    pub async fn resolve(
+    /// Expands the MCP prompt in {input} into its preamble and waits for the
+    /// slots admitted with this turn.
+    async fn resolve(
         &self,
         input: &mut AgentInput,
         mcp: Option<&McpSession>,
     ) -> Result<Arc<ResolvedSlots>, AgentError> {
         if let Some(prompt) = &input.prompt {
-            let current = self
-                .mcp_prompt
-                .as_ref()
-                .zip(mcp)
-                .is_some_and(|(binding, mcp)| mcp.prompt_is_current(binding));
-            if !current {
-                return Err(mcp_prompt_error(if self.mcp_prompt.is_some() {
-                    format!(
-                        "MCP prompt is no longer available: {}",
-                        prompt.qualified_name
-                    )
-                } else {
-                    unknown_prompt(&prompt.qualified_name)
-                }));
-            }
+            let messages = self
+                .prompt_messages(prompt, mcp)
+                .await
+                .map_err(mcp_prompt_error)?;
+            input.preamble.extend(messages);
         }
         let resolved = match (&self.ready, &self.resolved) {
             (Some(ready), _) => ready.clone(),
             (None, Some(receiver)) => receiver
                 .recv_async()
                 .await
-                .map_err(|error| prompt_inputs_error(error.to_string()))?
-                .map_err(prompt_inputs_error)?,
+                .map_err(|error| prompt_inputs_error(error.to_string()))?,
             (None, None) => ResolvedPromptInputs {
                 slots: Arc::default(),
                 slots_error: None,
-                mcp_messages: None,
             },
         };
-        input
-            .preamble
-            .extend(resolved.mcp_messages.unwrap_or_default());
         if let Some(error) = &resolved.slots_error {
             warn!(%error, "using empty prompt slots after collection failed");
         }
         Ok(resolved.slots)
     }
-}
 
-fn unknown_prompt(name: &str) -> String {
-    format!("unknown MCP prompt: {name}")
+    async fn prompt_messages(
+        &self,
+        prompt: &McpPromptRef,
+        mcp: Option<&McpSession>,
+    ) -> Result<Vec<Message>, String> {
+        let name = &prompt.qualified_name;
+        let mcp = mcp.ok_or_else(|| McpSnapshot::default().missing_prompt(name))?;
+        let binding = match &self.mcp_prompt {
+            Some(admitted) if !mcp.prompt_is_current(admitted) => {
+                return Err(format!("{} is no longer available", prompt_command(name)));
+            }
+            Some(admitted) => admitted.clone(),
+            // A restored turn is admitted before its server connects.
+            None => mcp
+                .prompt_binding(name)
+                .ok_or_else(|| mcp.reader().load().missing_prompt(name))?,
+        };
+        let messages = mcp
+            .get_bound_prompt(&binding, &prompt.arguments)
+            .await
+            .map_err(|error| format!("{} failed: {error}", prompt_command(name)))?;
+        Ok(messages.into_iter().map(prompt_message).collect())
+    }
 }
 
 fn mcp_prompt_error(message: String) -> AgentError {
@@ -332,13 +338,12 @@ mod tests {
 
     use super::{
         PROMPT_SLOTS_CLOSED, PromptSlotSource, TurnSetup, mcp_prompt_error, resolve_prompt_inputs,
-        unknown_prompt,
     };
     use crate::actor::{ActorError, AgentContextSnapshot, EffectiveAgentConfig};
     use crate::agent::{InstructionSource, Instructions, TurnAdmissionSnapshot};
     use crate::context::{CONTEXT_CHANGED_NOTICE, ContextPolicy, ContextUpdate, RootContext};
     use crate::journal::{JournalCommit, SessionJournal};
-    use crate::mcp::test_support::stub_prompt_session;
+    use crate::mcp::test_support::{gated, stub_prompt_session};
     use crate::prompt::{PromptId, PromptSource, ResolvedSlots, Slot, SlotEntry};
     use crate::state::StateAccess;
     use crate::tools::{LocalTools, NullProvider, ToolRegistry};
@@ -348,7 +353,6 @@ mod tests {
     };
 
     const PROMPT: &str = "srv.review";
-    const MISSING_PROMPT: &str = "srv.missing";
     const PROMPT_TEXT: &str = "review the diff";
     const CWD: &str = "/tmp/admitted";
     const MODEL: &str = "anthropic/claude-sonnet-4-20250514";
@@ -409,19 +413,58 @@ mod tests {
     }
 
     #[test]
-    fn unknown_mcp_prompt_fails_the_turn() {
-        let mut input = prompted(MISSING_PROMPT);
+    fn a_prompt_admitted_early_waits_for_its_server() {
+        smol::block_on(async {
+            let (mcp, publish, _commands) = gated(&stub_prompt_session(PROMPT, PROMPT_TEXT));
+            let setup = TurnSetup {
+                mcp: Some(mcp),
+                ..setup(PromptSlotSource::default())
+            };
+            let mut input = prompted(PROMPT);
+            let mut snapshot = setup.snapshot(&input, Some(&config()));
+            {
+                let mut resolve = Box::pin(snapshot.resolve(&mut input, setup.mcp.as_ref()));
+                assert!(poll_once(&mut resolve).await.is_none());
+                publish();
+                resolve.await.unwrap();
+            }
+            assert_eq!(input.preamble[0].user_text(), Some(PROMPT_TEXT));
+        });
+    }
+
+    #[test]
+    fn a_prompt_lookup_ends_with_its_turn() {
+        smol::block_on(async {
+            let (mcp, _publish, commands) = gated(&stub_prompt_session(PROMPT, PROMPT_TEXT));
+            let setup = TurnSetup {
+                mcp: Some(mcp),
+                ..setup(PromptSlotSource::default())
+            };
+            let mut input = prompted(PROMPT);
+            let mut snapshot = setup.snapshot(&input, Some(&config()));
+            assert!(
+                poll_once(Box::pin(snapshot.resolve(&mut input, setup.mcp.as_ref())))
+                    .await
+                    .is_none()
+            );
+            drop(setup);
+            // Every lookup needs a handle, and the channel closes with the last.
+            assert!(commands.is_disconnected());
+        });
+    }
+
+    #[test_case("stub.missing", "/stub:missing is not available: the MCP server 'stub' has no such prompt"; "unknown_prompt")]
+    #[test_case("gone.hello", "/gone:hello is not available: the MCP server 'gone' is not configured"; "unknown_server")]
+    fn an_mcp_prompt_that_is_not_there_fails_the_turn(name: &str, reason: &str) {
+        let mut input = prompted(name);
         let setup = setup(PromptSlotSource::default());
-        let inputs = setup
-            .snapshot(&input, Some(&config()))
-            .prompt_inputs
-            .unwrap();
-        let Err(error) = smol::block_on(inputs.resolve(&mut input, setup.mcp.as_ref())) else {
-            panic!("an unknown MCP prompt must fail the turn");
+        let mut snapshot = setup.snapshot(&input, Some(&config()));
+        let Err(error) = smol::block_on(snapshot.resolve(&mut input, setup.mcp.as_ref())) else {
+            panic!("an MCP prompt that is not there must fail the turn");
         };
         assert_eq!(
             error.to_string(),
-            mcp_prompt_error(unknown_prompt(MISSING_PROMPT)).to_string()
+            mcp_prompt_error(reason.into()).to_string()
         );
         assert!(input.preamble.is_empty());
     }

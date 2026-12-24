@@ -26,7 +26,7 @@ use super::{
     JournalChange, JournalCommit, JournalMessage, JournalReplica, JournalSubscription,
     SessionJournal, SessionJournalSnapshot,
 };
-use crate::message_labels::MessageGenerations;
+use crate::message_labels::MessageConfigs;
 use crate::session::writer::{Record, SessionWriter, StoredSession};
 use crate::test_util::{GateCall, GateStore};
 use crate::{HistorySnapshot, Post, ToolOutput};
@@ -303,6 +303,7 @@ impl Fixture {
             promoted: None,
             preambles: with_context.then_some(id).into_iter().collect(),
             after_message: None,
+            policy_generation: None,
         };
         self.change_agent(agent, vec![admission, input]);
     }
@@ -492,12 +493,12 @@ fn assert_same(live: &SessionJournalSnapshot, replica: &SessionJournalSnapshot) 
             context_entries(replica.context_events(), *agent).unwrap()
         );
         let [live, replica] = [live, replica].map(|side| {
-            let labels = MessageGenerations::project(side);
+            let labels = MessageConfigs::project(side);
             side.histories
                 .get(agent)
                 .into_iter()
                 .flat_map(|history| history.ids.iter())
-                .map(|id| labels.generation(*agent, *id))
+                .map(|id| labels.message(*agent, *id))
                 .collect::<Vec<_>>()
         });
         assert_eq!(live, replica);

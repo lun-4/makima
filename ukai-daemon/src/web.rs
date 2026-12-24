@@ -174,7 +174,10 @@ fn reply_to(head: &Head, address: SocketAddr) -> Reply {
     }
     let path = if path == "/" { HOME } else { path };
     ukai_web::asset(path.trim_start_matches('/')).map_or_else(
-        || refused("404 Not Found", "there is no such file"),
+        || match ukai_web::check_page() {
+            Ok(()) => refused("404 Not Found", "there is no such file"),
+            Err(why) => refused("503 Service Unavailable", why),
+        },
         Reply::File,
     )
 }
@@ -302,6 +305,7 @@ mod tests {
     const PORT: u16 = 7745;
 
     fn status(request: &str) -> &'static str {
+        ukai_web::check_page().unwrap();
         let request = request.replace('\n', "\r\n") + "\r\n\r\n";
         let head = Head::parse(request.as_bytes()).unwrap().unwrap();
         match reply_to(&head, (Ipv4Addr::LOCALHOST, PORT).into()) {

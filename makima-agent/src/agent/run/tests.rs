@@ -27,7 +27,7 @@ use crate::agent::{
 };
 use crate::context::ContextPolicy;
 use crate::journal::{JournalCommit, SessionJournal};
-use crate::mcp::tool_names;
+use crate::mcp::{test_support::gated_session, tool_names};
 use crate::permissions::PermissionManager;
 use crate::prompt::{PromptId, ResolvedSlots, Slot, SlotEntry};
 use crate::session::AnswerRouter;
@@ -297,7 +297,6 @@ fn admit(agent: &mut Agent<'_>) {
             agent.mcp.as_ref(),
         )),
         prompt_inputs: Some(Arc::new(prompt_inputs)),
-        mcp_startup_notice: None,
     });
 }
 
@@ -377,7 +376,6 @@ impl TurnInbox for FinishRaceInbox {
                     text: input.message.clone(),
                     images: input.images.clone(),
                     already_displayed: true,
-                    mcp_startup_notice: None,
                 };
                 (presentation, input)
             })
@@ -482,7 +480,6 @@ fn input_gate_precedes_consumption(joined: bool) {
                 text: input.message,
                 images: input.images,
                 already_displayed: false,
-                mcp_startup_notice: None,
             })
         }
         fn drain_instructions(&self) -> Vec<AgentInput> {
@@ -823,7 +820,6 @@ fn steering_capture_freshness(observation_only: bool) {
                         text: input.message.clone(),
                         images: input.images.clone(),
                         already_displayed: true,
-                        mcp_startup_notice: None,
                     };
                     (presentation, input)
                 })
@@ -1445,28 +1441,27 @@ fn default_input() -> AgentInput {
     }
 }
 
-const STARTUP_NOTICE: &str =
-    "[system: 2 MCP servers are not ready; MCP tools are unavailable for this turn]";
-
 fn image() -> ImageSource {
     ImageSource::new(ImageMediaType::Png, Arc::from("abc123"))
 }
 
 #[test_case("hello", Vec::new(), "hello" ; "text")]
 #[test_case("", vec![image()], IMAGE_PLACEHOLDER ; "image_only")]
-fn startup_notice_is_appended_to_user_turn_for_model_and_display(
+fn connecting_server_notice_reaches_model_and_display(
     text: &str,
     images: Vec<ImageSource>,
     shown: &str,
 ) {
     smol::block_on(async {
+        let (connecting, _publish, _commands) = gated_session(&[]);
+        let notice = format!("[system: 1 {MCP_SERVERS_NOT_READY}]");
         let mut history = History::new(Vec::new());
         let (mut agent, _event_rx) = make_agent(
             MockProvider::replying(vec![text_response(StopReason::EndTurn)]),
             &mut history,
         );
+        agent.mcp = Some(connecting);
         admit(&mut agent);
-        agent.admission.as_mut().unwrap().mcp_startup_notice = Some(2);
         let input = AgentInput {
             message: text.into(),
             images,
@@ -1477,52 +1472,10 @@ fn startup_notice_is_appended_to_user_turn_for_model_and_display(
         drop(agent);
 
         let message = history.as_slice().first().unwrap();
-        assert_eq!(
-            message.user_text(),
-            Some(format!("{shown}\n{STARTUP_NOTICE}").as_str())
-        );
+        assert_eq!(message.user_text(), Some(&*format!("{shown}\n{notice}")));
         assert!(matches!(
             message.content.last(),
-            Some(ContentBlock::Text { text }) if text == STARTUP_NOTICE
-        ));
-    });
-}
-
-#[test]
-fn startup_notice_is_appended_to_a_joined_instruction() {
-    smol::block_on(async {
-        let mut history = History::new(Vec::new());
-        let mut actor_history = ActorHistory::new(&mut history);
-        let mut batch = actor_history.input_batch().await;
-        let (event_tx, _events) = flume::unbounded();
-        let presented = crate::PresentedInput {
-            input: AgentInput {
-                message: STEERING_MESSAGE.into(),
-                ..default_input()
-            },
-            already_displayed: true,
-            mcp_startup_notice: Some(2),
-        };
-
-        consume_presented_inputs(
-            &mut batch,
-            &EventSender::new(event_tx),
-            None,
-            [(presented, None)],
-            || {},
-        )
-        .unwrap();
-        drop(batch);
-
-        let message = history.as_slice().first().unwrap();
-        assert_eq!(
-            message.user_text(),
-            Some(format!("{STEERING_MESSAGE}\n{STARTUP_NOTICE}").as_str())
-        );
-        assert!(matches!(
-            message.content.as_slice(),
-            [ContentBlock::Text { text }, ContentBlock::Text { text: notice }]
-                if text.contains(STEERING_MESSAGE) && notice == STARTUP_NOTICE
+            Some(ContentBlock::Text { text }) if *text == notice
         ));
     });
 }
@@ -2173,6 +2126,25 @@ fn turn_counting(
         let (turns, reason) = run_agent(provider, max_turns).await;
         assert_eq!(turns, expected_turns);
         assert_eq!(reason, expected_reason);
+    });
+}
+
+/// Claude 4.6 and later refuse a request that ends with the assistant.
+#[test]
+fn truncated_reply_is_continued_by_a_user_message() {
+    smol::block_on(async {
+        let provider = MockProvider::replying(vec![
+            text_response(StopReason::MaxTokens),
+            text_response(StopReason::EndTurn),
+        ]);
+        let captured = provider.requests.clone();
+        run_agent(provider, None).await;
+        let captured = sent_messages(&captured);
+        assert_eq!(captured.len(), 2);
+        let last = captured[1].last().unwrap();
+        assert!(matches!(last.role, Role::User));
+        assert!(last.is_synthetic());
+        assert!(matches!(&last.content[0], ContentBlock::Text { text } if text == CONTINUE_PROMPT));
     });
 }
 
@@ -3052,7 +3024,8 @@ fn pre_turn_check_uses_prepared_model_window() {
         });
         let (mut agent, events) = make_agent(provider, &mut history);
         let strategy = ScriptedStrategy::install(&agent.registry);
-        agent.context_size = estimate_message_tokens(agent.history.as_slice());
+        agent.context_size =
+            estimate_message_tokens(agent.history.as_slice(), &agent.model.image_limits);
         assert!(
             !agent.over_threshold(),
             "under the configured model's window"
@@ -3686,7 +3659,11 @@ fn mode_allowlist_filters_mcp_tools() {
         .mcp
         .as_ref()
         .unwrap()
-        .search_tools("probe", crate::tools::CallOrigin::Model)
+        .search_tools(
+            &crate::tools::ToolFilter::All,
+            "probe",
+            crate::tools::CallOrigin::Model,
+        )
         .unwrap();
     let tools = agent.request_tools().unwrap();
     let names: Vec<&str> = tools
@@ -3722,7 +3699,11 @@ fn plan_mode_advertises_mcp_search_and_loaded_tools() {
         .mcp
         .as_ref()
         .unwrap()
-        .search_tools("probe", crate::tools::CallOrigin::Model)
+        .search_tools(
+            &crate::tools::ToolFilter::All,
+            "probe",
+            crate::tools::CallOrigin::Model,
+        )
         .unwrap();
     let tools = agent.request_tools().unwrap();
     let names = tool_names(&tools);

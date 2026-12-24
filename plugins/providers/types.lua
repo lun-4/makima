@@ -24,6 +24,8 @@ export type PricingSchedule = {
 -- Absent fields stay unknown.
 export type ModelDescriptor = {
   id: string,
+  -- Other ids for the model, which no list shows but a user may still name.
+  unlisted_ids: { string }?,
   context_window: number?,
   max_output_tokens: number?,
   pricing: Pricing?,
@@ -31,6 +33,10 @@ export type ModelDescriptor = {
   supports_thinking: boolean?,
   requires_thinking: boolean?,
   supports_vision: boolean?,
+  max_image_edge: number?,
+  max_image_bytes: number?,
+  max_images: number?,
+  max_request_image_bytes: number?,
   -- "pending" while discovery has not said yet; the host keeps a /fast wish.
   supports_fast: (boolean | "pending")?,
   supports_tool_examples: boolean?,
@@ -214,6 +220,13 @@ export type Provider = {
   id: string,
   display_name: string,
   models: { ModelDescriptor }?,
+  -- For every model whose descriptor leaves them out.
+  defaults: {
+    max_image_edge: number?,
+    max_image_bytes: number?,
+    max_images: number?,
+    max_request_image_bytes: number?,
+  }?,
   auth: { AuthMethod }?,
   aliases: { { id: string, label: string, method: string } }?,
   config: { ConfigField }?,

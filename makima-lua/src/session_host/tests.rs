@@ -6,6 +6,9 @@ mod provider;
 use std::ops::Deref;
 use std::sync::Arc;
 
+use makima_agent::McpHandle;
+use makima_agent::mcp::test_support::gated_session;
+use makima_agent::mcp::unknown_tools_warning;
 use makima_agent::session::writer::StoredSession;
 use makima_agent::test_util::{GateCall, GateStore};
 use makima_agent::tools::ToolRegistry;
@@ -23,7 +26,7 @@ use tempfile::TempDir;
 
 use super::lock::release_lock_state;
 use super::runtime::{PreparedSessionRuntime, ProviderSource, SessionRuntime, publish_claimed};
-use super::{AGENT_SHUTDOWN_TIMEOUT, HostCtx, SessionHost};
+use super::{AGENT_SHUTDOWN_TIMEOUT, HostCtx, SessionHost, report_unknown_blocked_tools};
 use crate::PluginHost;
 use crate::bundle::BUNDLE;
 use crate::orchestration::ModelCatalog;
@@ -250,4 +253,23 @@ pub(crate) fn hold_next_claim(
 /// Shuts the host down as its worker does.
 fn shut_down(host: &SessionHost) -> makima_protocol::session::ShutdownResult {
     block_on_bounded(host.shutdown(async {}))
+}
+
+#[test]
+fn a_blocked_tool_that_its_server_lacks_is_told_once_the_server_is_there() {
+    const KNOWN: &str = "stub.get";
+    const UNKNOWN: &str = "stub.missing";
+    let (mcp, publish, _commands) = gated_session(&[(KNOWN, "")]);
+    let (notices, told) = flume::unbounded();
+    let blocked = [KNOWN, UNKNOWN].map(str::to_owned).to_vec();
+    let _watch = smol::spawn(report_unknown_blocked_tools(
+        McpHandle::clone(&mcp),
+        blocked,
+        Arc::new(ToolRegistry::new()),
+        notices,
+    ));
+    assert!(told.is_empty(), "the server still connects");
+    publish();
+    let notice = block_on_bounded(told.recv_async()).unwrap();
+    assert_eq!(notice.text, unknown_tools_warning(&[UNKNOWN]));
 }

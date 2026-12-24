@@ -29,11 +29,12 @@ use std::time::Duration;
 
 use makima_agent::headless::default_model_preparer;
 use makima_agent::journal::SessionJournalSnapshot;
+use makima_agent::mcp::{UNKNOWN_TOOL_WARNING, unknown_tools_warning};
 use makima_agent::permissions::PermissionManager;
 use makima_agent::session::coordinator::ModelPreparer;
 use makima_agent::session::defaults::usable_model;
 use makima_agent::session::{SessionHandle, SessionPersistence};
-use makima_agent::tools::FileWriteLocks;
+use makima_agent::tools::{FileWriteLocks, ToolRegistry};
 use makima_agent::{AgentConfig, McpCommand, McpHandle, ModeId, mcp};
 use makima_commands::CommandRegistry;
 use makima_config::{ProjectConfig, SessionDefaults, ToolOutputLines};
@@ -287,11 +288,14 @@ impl SessionHost {
         let (model_slot, provider_changes) = ProviderSlot::new(model, provider);
         let catalog = ModelCatalog::offline(Arc::clone(&providers), &model_policy);
         let (mcp_handle, mcp_config_errors) =
-            smol::block_on(mcp::start(&cwd, project_config.clone()));
+            smol::block_on(mcp::start(&cwd, project_config.clone(), commands.clone()));
         let orchestration = Arc::new(
             AgentOrchestration::new(catalog.models()).with_capabilities(catalog.capabilities()),
         );
         catalog.attach(&orchestration);
+        let blocked_in = mcp_handle.clone();
+        let blocked = config.disabled_tools.clone();
+        let tools = Arc::clone(events.tool_registry());
         let host = Self::with_ctx(Some(HostCtx {
             events,
             orchestration,
@@ -333,6 +337,10 @@ impl SessionHost {
             Err(error) => warn!(%error, "storage status is not watched"),
         }
         host.watch(beat_leases(host.downgrade()));
+        if let Some(mcp) = blocked_in {
+            let notices = host.0.notices.0.clone();
+            host.watch(report_unknown_blocked_tools(mcp, blocked, tools, notices));
+        }
         if let Some(pending) = pending {
             host.prepare_startup_model(pending);
         }
@@ -523,6 +531,28 @@ async fn beat_leases(host: WeakSessionHost) {
             Some(host) => host.beat(),
             None => return,
         }
+    }
+}
+
+/// Tells the user about the tools in {blocked} that a connected server turned
+/// out not to publish, each name once however often its server reconnects.
+async fn report_unknown_blocked_tools(
+    mcp: McpHandle,
+    blocked: Vec<String>,
+    tools: Arc<ToolRegistry>,
+    notices: flume::Sender<WorkerNotice>,
+) {
+    let mut reported = HashSet::new();
+    loop {
+        let changed = mcp.changed();
+        let mut fresh = mcp.unknown_blocked_tools(&blocked, &tools);
+        fresh.retain(|tool| reported.insert((*tool).to_owned()));
+        if !fresh.is_empty() {
+            warn!(tools = ?fresh, "{UNKNOWN_TOOL_WARNING}");
+            let text = unknown_tools_warning(&fresh);
+            let _ = notices.send(notice(None, NoticeLevel::Warn, text));
+        }
+        changed.await;
     }
 }
 

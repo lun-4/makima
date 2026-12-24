@@ -49,7 +49,10 @@ end
 
 -- {text} without surrounding whitespace.
 function M.trim(text)
-  return (text:match("^%s*(.-)%s*$"))
+  -- `^%s*(.-)%s*$` would scan a run of spaces inside {text} again from each
+  -- space in it.
+  local first = text:find("%S")
+  return first and text:match(".*%S", first) or ""
 end
 
 return M

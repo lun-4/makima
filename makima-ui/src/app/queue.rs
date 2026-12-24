@@ -113,8 +113,12 @@ impl MessageQueue {
         self.cancelled_through = self.cancelled_through.max(run_id);
     }
 
+    pub(crate) fn was_cancelled(&self, run_id: u64) -> bool {
+        run_id <= self.cancelled_through
+    }
+
     pub(crate) fn accepts_actor_presentation(&self, run_id: u64) -> bool {
-        run_id > self.cancelled_through
+        !self.was_cancelled(run_id)
             && self
                 .current_run_id()
                 .is_some_and(|allocated| run_id <= allocated)

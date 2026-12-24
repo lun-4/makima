@@ -63,6 +63,16 @@ cargo install --locked --git https://github.com/lun-4/makima.git makima
 
 Add `--tag v0.7.0` to build a release instead of the latest commit.
 
+A makima from `cargo install` has no web client for [ukai](/docs/ukai/#in-a-browser). To have it, build from a clone:
+
+```sh
+git clone https://github.com/lun-4/makima && cd makima
+just web-all
+cargo build --release
+```
+
+`just web-all` needs node and a few wasm tools, and [CONTRIBUTING.md](https://github.com/lun-4/makima/blob/mistress/CONTRIBUTING.md) lists them. The prebuilt binaries and the Nix package have the web client already.
+
 ### With Nix
 
 ```sh
@@ -111,7 +121,7 @@ Main and subagent views use the same input and controls. Messages sent during wo
 -- ~/.config/makima/init.lua
 makima.setup({
     provider = {
-        default_model = "anthropic/claude-sonnet-4-6",
+        default_model = "anthropic/claude-sonnet-5-6",
     },
 })
 ```

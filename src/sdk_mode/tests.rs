@@ -161,7 +161,7 @@ fn replace_stored_journal(
             payload: record.to_string(),
         })
         .collect();
-    store.publish_session(&lease, head, records).unwrap();
+    store.publish_session(&lease, head, 0, records).unwrap();
     store.release(&lease).unwrap();
 }
 

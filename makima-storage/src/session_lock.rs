@@ -497,6 +497,7 @@ mod tests {
                     log_version: 4,
                     created_at: 0,
                 },
+                0,
                 vec![RecordIn {
                     kind: "header".into(),
                     payload: "{}".into(),

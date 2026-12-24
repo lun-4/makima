@@ -12,6 +12,7 @@ use makima_agent::{
     ActorBackend, AgentId, AgentLimits, AgentManagerHandle, AgentRef, Envelope, EventSender,
 };
 use makima_config::ClockFormat;
+use makima_domain::id::TurnId;
 use makima_domain::{ModelId, ModelSelection, ModelSettings};
 use makima_protocol::method::{
     FILES_CANCEL, METHODS, Route, SPLASH_HIDE, SPLASH_SHOW, SPLASH_TAKEN, UNSUBSCRIBE, WIN_EVENT,
@@ -119,6 +120,7 @@ fn notice() -> HostNotice {
         level: NoticeLevel::Error,
         key: Some(EVENT.into()),
         agent_id: Some(AgentId::generate().to_string()),
+        turn_id: Some(TurnId::generate().to_string()),
         timeout_ms: Some(0),
     }
 }

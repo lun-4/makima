@@ -28,11 +28,13 @@ use makima_agent::template::Vars;
 pub use makima_agent::test_util::MockBackend;
 use makima_agent::tools::offload::OffloadStore;
 use makima_agent::tools::test_support::stub_ctx;
-use makima_agent::tools::{DescriptionContext, RequestTools, ToolContext, ToolRegistry};
+use makima_agent::tools::{
+    DescriptionContext, RequestTools, ToolContext, ToolFilter, ToolRegistry,
+};
 use makima_agent::{
-    ActorBackend, AgentEvent, AgentInput, AgentLimits, AgentManagerHandle, AgentMode, AgentRef,
-    BackendResult, DoneReason, Envelope, EventSender, McpSession, SessionMailbox, SharedMessages,
-    ToolOutput, TurnCancellationReason, TurnOutcome, modes,
+    ActorBackend, AgentConfig, AgentEvent, AgentInput, AgentLimits, AgentManagerHandle, AgentMode,
+    AgentRef, BackendResult, DoneReason, Envelope, EventSender, McpSession, SessionMailbox,
+    SharedMessages, ToolOutput, TurnCancellationReason, TurnOutcome, modes,
 };
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::orchestration::{AgentOrchestration, TrustedTarget, child_persistence};
@@ -360,9 +362,10 @@ fn scripted_root(turn: RootTurn) -> MockBackend {
 }
 
 #[derive(Default)]
-struct RestartOptions {
-    mcp: Option<McpSession>,
-    root_turn: Option<RootTurn>,
+pub struct RestartOptions {
+    pub config: AgentConfig,
+    pub mcp: Option<McpSession>,
+    pub root_turn: Option<RootTurn>,
 }
 
 pub type TestSession = Session<Message, TokenUsage, ToolOutput>;
@@ -501,26 +504,14 @@ impl RestartHost {
         provider: Arc<dyn Provider>,
         providers: Arc<ProviderRegistry>,
     ) -> Self {
-        Self::open_with_provider_registry_and_mcp(
-            state_dir, session_id, fs, plugins, provider, providers, None,
-        )
-    }
-
-    pub fn open_with_provider_registry_and_mcp(
-        state_dir: &Path,
-        session_id: MakimaId,
-        fs: Arc<InMemoryFs>,
-        plugins: Vec<String>,
-        provider: Arc<dyn Provider>,
-        providers: Arc<ProviderRegistry>,
-        mcp: Option<McpSession>,
-    ) -> Self {
-        let options = RestartOptions {
-            mcp,
-            ..Default::default()
-        };
         Self::open_with_options(
-            state_dir, session_id, fs, plugins, provider, providers, options,
+            state_dir,
+            session_id,
+            fs,
+            plugins,
+            provider,
+            providers,
+            RestartOptions::default(),
         )
     }
 
@@ -549,14 +540,18 @@ impl RestartHost {
         )
     }
 
-    fn open_with_options(
+    pub fn open_with_options(
         state_dir: &Path,
         session_id: MakimaId,
         fs: Arc<InMemoryFs>,
         plugins: Vec<String>,
         provider: Arc<dyn Provider>,
         providers: Arc<ProviderRegistry>,
-        RestartOptions { mcp, root_turn }: RestartOptions,
+        RestartOptions {
+            config: agent_config,
+            mcp,
+            root_turn,
+        }: RestartOptions,
     ) -> Self {
         let state = StateDir::from_path(state_dir.into());
         let mut session = TestSession::load(session_id, &state).unwrap();
@@ -707,6 +702,8 @@ impl RestartHost {
         context.opts.fast = config.fast;
         context.opts.thinking = config.thinking;
         context.workflow = config.workflow;
+        context.tool_filter = Arc::new(ToolFilter::from_config(&agent_config, &context.model, &[]));
+        context.config = agent_config;
         let coordinator = SessionCoordinatorHandle::register(SessionCoordinatorParams {
             session_id,
             catalog: host.event_handle().session_option_catalog(),
@@ -896,6 +893,11 @@ impl RestartHost {
         self.restart_host(state_dir)
     }
 
+    pub fn restart_host_with_config(mut self, state_dir: &Path, config: AgentConfig) -> Self {
+        self.root.template.config = config;
+        self.restart_host(state_dir)
+    }
+
     pub fn restart_host(self, state_dir: &Path) -> Self {
         if let Some(coordinator) = &self.shutdown.coordinator {
             smol::block_on(bounded(
@@ -909,6 +911,7 @@ impl RestartHost {
         let provider = self.provider.clone();
         let providers = self.providers.clone();
         let options = RestartOptions {
+            config: self.root.template.config.clone(),
             mcp: self.root.template.mcp.clone(),
             root_turn: self.root_turn.clone(),
         };
@@ -956,7 +959,7 @@ fn republish(state: &StateDir, seed: &TestSession, published: &[u8]) {
         created_at: seed.created_at,
     };
     store
-        .publish_session(&lease, head, journal_records(published).unwrap())
+        .publish_session(&lease, head, 0, journal_records(published).unwrap())
         .unwrap();
     store.release(&lease).unwrap();
 }

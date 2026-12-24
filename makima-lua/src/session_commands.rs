@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use makima_agent::command::command_input;
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::{
-    Admission, AgentInput, AgentRef, ImageMediaType, ImageSource, SubmissionPresentation,
-    SubmitOptions, SubmitWhen, TurnAdmissionOptions, TurnOrigin, TurnProvenance,
+    Admission, AgentInput, AgentRef, ImageMediaType, ImageSource, McpSnapshot,
+    SubmissionPresentation, SubmitOptions, SubmitWhen, TurnAdmissionOptions, TurnOrigin,
+    TurnProvenance,
 };
 use makima_commands::{
     AgentTurn, BuiltinOperation, CommandAttachment, CommandContent, CommandError, CommandFuture,
@@ -194,6 +195,16 @@ impl Seat {
 
     pub(crate) fn orchestration(&self) -> &AgentOrchestration {
         &self.commands.0.orchestration
+    }
+
+    /// What the user reads of {error}.
+    pub(crate) fn explain(&self, error: &CommandError) -> String {
+        let control = self.commands.0.control.as_ref();
+        let mcp = control.and_then(|control| control.mcp.as_ref());
+        match mcp {
+            Some(mcp) => explain(error, &mcp.reader().load()),
+            None => error.to_string(),
+        }
     }
 
     /// How arguments complete for {agent}.
@@ -588,11 +599,18 @@ impl Commands {
                 config.model.supports_fast() || config.model.fast_pending(),
             ),
             HostContextRequest::Models => {
-                let models = self
+                let template = &pinned.template;
+                let listed = self
                     .orchestration
-                    .model_ids(&pinned.template.model_policy)
+                    .model_ids(&template.model_policy)
                     .ok_or(CommandError::StaleTarget)?;
-                HostContextResponse::Models(models.into())
+                HostContextResponse::Models {
+                    listed: listed.into(),
+                    unlisted: template
+                        .providers
+                        .unlisted_ids(&template.model_policy)
+                        .into(),
+                }
             }
             HostContextRequest::SessionId | HostContextRequest::ThemeNames => {
                 HostContextResponse::Unavailable
@@ -655,6 +673,16 @@ impl CommandHost for SessionHost {
             });
         commands.serve(seat, pinned, request)
     }
+}
+
+/// The prompts of an MCP server are commands only while it runs, so an unknown
+/// one may have a reason.
+fn explain(error: &CommandError, mcp: &McpSnapshot) -> String {
+    let missing_prompt = match error {
+        CommandError::UnknownCommand(name) => mcp.missing_command(name),
+        _ => None,
+    };
+    missing_prompt.unwrap_or_else(|| error.to_string())
 }
 
 /// What a command's outcome leads to for the client that hears of it.
@@ -747,6 +775,7 @@ fn producer_error(error: impl ToString) -> CommandError {
 #[cfg(test)]
 mod tests {
     use std::future::pending;
+    use std::path::PathBuf;
 
     use arc_swap::ArcSwapOption;
     use makima_agent::actor::ActorHistory;
@@ -754,7 +783,8 @@ mod tests {
     use makima_agent::tools::cli_tool_ctx;
     use makima_agent::{
         ActorBackend, AgentManagerHandle, AgentMode, BackendResult, CompactionOutcome,
-        EffectiveAgentConfig, ModeId, ModeRegistry, RunSettings, TurnContext, WorkKind,
+        EffectiveAgentConfig, McpServerInfo, McpServerStatus, ModeId, ModeRegistry, RunSettings,
+        TurnContext, WorkKind,
     };
     use makima_providers::provider::{BoxFuture, unconfigured};
     use makima_providers::{Model, ModelId};
@@ -926,6 +956,31 @@ mod tests {
             panic!("the command had no client");
         };
         assert!(error.to_string().contains(NO_CLIENT_ATTACHED));
+    }
+
+    #[test_case("/test-srv:hello", McpServerStatus::Connecting, "/test-srv:hello is not available: the MCP server 'test-srv' is still connecting"; "still_connecting")]
+    #[test_case("/test-srv:hello", McpServerStatus::Failed("no such file".into()), "/test-srv:hello is not available: the MCP server 'test-srv' did not start: no such file"; "failed")]
+    #[test_case("/other:hello", McpServerStatus::Connecting, "unknown command /other:hello"; "not_an_mcp_server")]
+    fn a_prompt_that_is_not_there_yet_says_why(typed: &str, status: McpServerStatus, told: &str) {
+        let mcp = McpSnapshot {
+            infos: vec![McpServerInfo {
+                name: "test-srv".into(),
+                transport_kind: "stdio",
+                tool_count: 2,
+                prompt_count: 0,
+                status,
+                config_path: PathBuf::new(),
+                url: None,
+                oauth: None,
+            }],
+            prompts: Vec::new(),
+            pids: Vec::new(),
+            generation: 0,
+        };
+        assert_eq!(
+            explain(&CommandError::UnknownCommand(typed.into()), &mcp),
+            told
+        );
     }
 
     #[test]

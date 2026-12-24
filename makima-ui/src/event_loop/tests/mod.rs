@@ -766,6 +766,7 @@ fn session_control(event_loop: &EventLoop<'_>, idx: usize, port: &LuaPort) -> Se
         model_policy: Arc::clone(&ctx.model_policy),
         modes: port.host_for_test().mode_registry(),
         storage: ctx.storage.clone(),
+        mcp: ctx.mcp_handle.clone(),
         lifetime: CancelToken::none(),
         events: runtime.handles.session.agent_sender().downgrade(),
         linked: ctx.linked.clone(),

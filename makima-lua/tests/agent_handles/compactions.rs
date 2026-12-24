@@ -914,7 +914,7 @@ fn instruct_request_reuses_parent_prefix(path: CachePath, retry: CacheRetry) {
         CacheChange::None,
     )));
     let shared: Vec<Message> = serde_json::from_value(baseline["messages"].clone()).unwrap();
-    let tokens = f64::from(makima_providers::tokens::estimate_message_tokens(&shared));
+    let tokens = f64::from(estimate_message_tokens(&shared, &ImageLimits::default()));
     let target = f64::from(CACHE_FIXTURE_HISTORY_TOKENS);
     assert!(
         (tokens - target).abs() <= target * CACHE_FIXTURE_TOLERANCE,
