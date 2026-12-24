@@ -1270,8 +1270,7 @@ impl App {
         if self.status != Status::Streaming && self.plan_form_active() {
             return Some(Notification::PlanReady);
         }
-        self.question_active()
-            .then_some(Notification::QuestionRequested)
+        (self.question_active() || self.question_waits()).then_some(Notification::QuestionRequested)
     }
 
     pub fn tick_error_expiry(&mut self) -> Dirty {
@@ -3522,9 +3521,9 @@ impl App {
             .open(buf, config, open_focus, event_tx, cmd_rx);
         if is_input_demand && !defer {
             self.transition_plan(PlanTrigger::InteractivePrompt);
-            if self.ui_config.bell.ask {
-                self.pending_bell = true;
-            }
+        }
+        if is_input_demand && (!defer || self.question_waits()) && self.ui_config.bell.ask {
+            self.pending_bell = true;
         }
         !defer
     }
@@ -3996,6 +3995,19 @@ impl App {
         self.permission_active() || self.question_active()
     }
 
+    /// A question never takes the keys from a popup the user is in: Esc or
+    /// Enter meant for the popup would dismiss or answer it.
+    fn waits_for_popup(&self, kind: InputKind) -> bool {
+        kind == InputKind::Question && self.float_mgr.popup_focused()
+    }
+
+    /// A question shows as soon as the focused popup closes.
+    pub(crate) fn question_waits(&self) -> bool {
+        self.input_queue
+            .iter()
+            .any(|demand| !demand.hold_until_submit && self.waits_for_popup(demand.kind))
+    }
+
     /// Time until the deferral window (2s after the last keystroke) elapses.
     pub(crate) fn defer_remaining(&self) -> Duration {
         self.last_input
@@ -4008,7 +4020,11 @@ impl App {
     /// active immediately. For a Permission the prompt is opened here on the
     /// active path; for a Question the caller owns opening the float.
     pub(crate) fn begin_input_demand(&mut self, demand: InputDemand) -> bool {
-        if self.is_busy() || self.any_input_active() || !self.input_queue.is_empty() {
+        if self.is_busy()
+            || self.any_input_active()
+            || !self.input_queue.is_empty()
+            || self.waits_for_popup(demand.kind)
+        {
             self.input_queue.push_back(demand);
             return true;
         }
@@ -4049,7 +4065,8 @@ impl App {
             let ready = if hold_until_submit {
                 released
             } else {
-                !self.is_busy() || (blocked_by_modal && !self.has_blocking_modal())
+                !self.waits_for_popup(kind)
+                    && (!self.is_busy() || (blocked_by_modal && !self.has_blocking_modal()))
             };
             if !ready {
                 return Dirty::NO;
@@ -4191,7 +4208,10 @@ impl App {
     /// True when the agent is parked on user input. Drives the `needs_input`
     /// session status.
     pub(crate) fn awaiting_input(&self) -> bool {
-        self.permission_active() || !self.pending_auth.is_empty() || self.question_active()
+        self.permission_active()
+            || !self.pending_auth.is_empty()
+            || self.question_active()
+            || self.question_waits()
     }
 
     pub fn has_modal_overlay(&self) -> bool {
@@ -4333,9 +4353,13 @@ impl App {
             self.command_palette.cadence(),
             Cadence::any(self.chats.iter().map(Chat::cadence)),
             Cadence::when(self.message_labels.is_pending(), Cadence::PENDING),
-            // Wake precisely at the 2s idle mark to promote a queued demand.
+            // Wake precisely at the 2s idle mark to promote a queued demand,
+            // unless its head waits for the user rather than the clock.
             Cadence::when(
-                !self.input_queue.is_empty() && !self.any_input_active(),
+                !self.any_input_active()
+                    && self.input_queue.front().is_some_and(|demand| {
+                        !demand.hold_until_submit && !self.waits_for_popup(demand.kind)
+                    }),
                 Cadence::after(self.defer_remaining()),
             ),
         ])

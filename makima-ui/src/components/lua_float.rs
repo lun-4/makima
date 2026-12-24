@@ -352,6 +352,13 @@ impl FloatManager {
         self.focused_id.is_some()
     }
 
+    /// Whether a free-standing window, not a split, has the keys.
+    pub fn popup_focused(&self) -> bool {
+        self.windows
+            .iter()
+            .any(|w| Some(w.id) == self.focused_id && w.config.split == Split::None)
+    }
+
     pub fn handle_key(&mut self, key_event: KeyEvent) -> bool {
         let Some(fid) = self.focused_id else {
             return false;
