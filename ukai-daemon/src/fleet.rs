@@ -504,19 +504,14 @@ impl Fleet {
     }
 
     async fn delete(&self, thread: String) -> Answer<()> {
-        let waited = self.starter.forget(&thread).await.map_err(failed)?;
-        // One whose messages wait may have begun all the same.
-        if waited && self.threads.check_known(&thread).is_err() {
-            return Ok(());
-        }
         let (store, session) = (Arc::clone(&self.store), thread.clone());
         let delete = move |lease: Option<&LeaseToken>| match store.delete_session(&session, lease) {
             // Nothing was said in it yet, or an earlier try came this far.
             Err(StoreError::NotFound(_)) => Ok(()),
             deleted => deleted,
         };
-        let forgotten = self.threads.forget(&thread, delete).await;
-        forgotten.map_err(failed)
+        let deleted = self.starter.delete(&thread, delete).await;
+        deleted.map_err(failed)
     }
 
     async fn read(&self, thread: String, after_ord: Option<u64>) -> Answer<Records> {

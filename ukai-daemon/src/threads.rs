@@ -30,7 +30,7 @@ use makima_storage::{
     halt::halt_at,
     paths::canonicalize_clean,
     sessions::{OFFLOAD_DIR, SESSIONS_DIR},
-    store::{LeaseToken, OwnedSession, StoreError},
+    store::{LeaseToken, OwnedSession},
 };
 use makima_store_remote::Endpoint;
 use smol::{Timer, lock::Mutex as AsyncMutex};
@@ -652,13 +652,14 @@ impl Threads {
         Arc::new(activity(state, changed, happened))
     }
 
-    /// Ends the worker of a thread, has `delete` delete its session, and lets go of it. `delete`
-    /// gets the lease on record, which a worker that crashed or was killed did not release. When it
-    /// fails, the thread stays and can be deleted again.
+    /// Ends the worker of a thread, has `delete` delete what is on the disk, and lets go of it. No
+    /// message reaches the thread meanwhile. `delete` gets the lease on record, which a worker that
+    /// crashed or was killed did not release. When it fails, the thread stays and can be deleted
+    /// again.
     pub(crate) async fn forget(
         &self,
         session_id: &str,
-        delete: impl FnOnce(Option<&LeaseToken>) -> Result<(), StoreError> + Send + 'static,
+        delete: impl FnOnce(Option<&LeaseToken>) -> Result<(), ThreadError> + Send + 'static,
     ) -> Result<(), ThreadError> {
         let thread = self.find(session_id)?;
         let _gate = thread.gate.lock().await;
@@ -670,12 +671,7 @@ impl Threads {
         thread.worker.lock_unpoisoned().take();
         self.0.changed.notify(usize::MAX);
         let lease = thread.owned.lock_unpoisoned().lease.clone();
-        let (state, id) = (Arc::clone(&self.0.state), session_id.to_owned());
-        smol::unblock(move || {
-            delete(lease.as_ref())?;
-            state.disown_session(&id)
-        })
-        .await?;
+        smol::unblock(move || delete(lease.as_ref())).await?;
         // Whoever still tries to continue it stops.
         thread.owned.lock_unpoisoned().lease = None;
         self.0.threads.lock_unpoisoned().remove(session_id);

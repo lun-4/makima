@@ -13,6 +13,7 @@ use std::{
 use event_listener::Event;
 use makima_domain::{LockExt, ModelId, id::MakimaId};
 use makima_protocol::rpc::RpcError;
+use makima_storage::store::{LeaseToken, StoreError};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use ukai_client::Failure;
@@ -460,8 +461,9 @@ impl Starter {
         cwd: PathBuf,
     ) -> Result<(), ThreadError> {
         {
-            let all = self.pending.lock_unpoisoned();
-            if !all.contains_key(id) {
+            // Held meanwhile, as `disown` does.
+            let prompts = pending.prompts.lock_unpoisoned();
+            if prompts.is_none() {
                 return Ok(());
             }
             *pending.state.lock_unpoisoned() = ThreadState::Working;
@@ -588,27 +590,49 @@ impl Starter {
         }
     }
 
-    /// Forgets a thread that never started, or the messages that wait for one that did. Its copy goes
-    /// on, for the project's sake. `false` when there are none, or while the thread starts.
-    pub(crate) async fn forget(&self, id: &str) -> Result<bool, StateError> {
-        let forgotten = {
-            let mut all = self.pending.lock_unpoisoned();
-            let starts = |pending: &Arc<Pending>| {
-                *pending.state.lock_unpoisoned() == ThreadState::Working && !self.has_begun(id)
-            };
-            if all.get(id).is_some_and(starts) {
-                None
-            } else {
-                all.remove(id)
-            }
+    /// Deletes a thread, whether it has begun or not. `delete_journal` comes first, then every record
+    /// of the thread in one step, then what is in memory. Wherever that breaks off, also with the
+    /// daemon, the thread is still there with what waits for it, and can be deleted again. The copy
+    /// goes on, for the project's sake.
+    pub(crate) async fn delete(
+        self: &Arc<Self>,
+        id: &str,
+        delete_journal: impl FnOnce(Option<&LeaseToken>) -> Result<(), StoreError> + Send + 'static,
+    ) -> Result<(), ThreadError> {
+        let (starter, thread) = (Arc::clone(self), id.to_owned());
+        if !self.has_begun(id) {
+            return smol::unblock(move || starter.disown(&thread, false)).await;
+        }
+        let delete = move |lease: Option<&LeaseToken>| {
+            delete_journal(lease).map_err(StateError::from)?;
+            starter.disown(&thread, true)
         };
-        let Some(pending) = forgotten else {
-            return Ok(false);
+        self.threads.forget(id, delete).await
+    }
+
+    /// Forgets a thread and its messages on the disk and then here. Refuses one that began, or is
+    /// about to, when the caller thinks it has not `begun`: that one has a journal. Blocks.
+    fn disown(&self, id: &str, begun: bool) -> Result<(), ThreadError> {
+        let pending = self.pending.lock_unpoisoned().get(id).cloned();
+        // Held until all is done, so that nobody writes them down again or begins the thread.
+        let mut prompts = pending
+            .as_ref()
+            .map(|pending| pending.prompts.lock_unpoisoned());
+        let begins = || {
+            pending.as_ref().is_none_or(|pending| {
+                *pending.state.lock_unpoisoned() == ThreadState::Working || self.has_begun(id)
+            })
         };
-        pending.prompts.lock_unpoisoned().take();
+        if !begun && begins() {
+            return Err(ThreadError::Unknown(id.to_owned()));
+        }
+        self.state.disown_session(id)?;
+        if let Some(prompts) = prompts.as_deref_mut() {
+            *prompts = None;
+        }
+        self.pending.lock_unpoisoned().remove(id);
         self.changed.notify(usize::MAX);
-        self.keep(id, &pending).await?;
-        Ok(true)
+        Ok(())
     }
 }
 

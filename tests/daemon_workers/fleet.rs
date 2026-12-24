@@ -1498,6 +1498,35 @@ fn a_thread_deleted_while_its_messages_go_out_leaves_none() {
     machine.stop();
 }
 
+/// Another makima has the session, so the thread stays, and so does what waits for it.
+#[test]
+fn a_deletion_that_fails_keeps_the_waiting_messages() {
+    let (mut machine, thread, store) = with_a_message_left("wrong = 'build'");
+    wait_not_taken(&mut machine, &thread);
+    let sessions = SqliteStore::open(machine.home.place.state().path()).unwrap();
+    let taken = sessions.take_over_lease(&thread, process::id()).unwrap();
+    let waiting = store.waiting_threads().unwrap();
+    let refused = machine.try_ask::<Value>(&Request::DeleteThread {
+        machine: machine.node.clone(),
+        thread: thread.clone(),
+    });
+    let refused = refused.unwrap_err().to_string();
+    assert_eq!(refused, StoreError::OpenElsewhere.to_string());
+    assert_eq!(store.waiting_threads().unwrap(), waiting);
+
+    sessions.release(&taken).unwrap();
+    plugins::compose(&machine.home, &plugins::replaced("", ""));
+    machine.ask::<Value>(&Request::PromptThread {
+        machine: machine.node.clone(),
+        thread,
+        text: "second".to_owned(),
+    });
+    let turn = machine.home.provider.next_turn();
+    assert!(turn.request.contains("first"), "{}", turn.request);
+    turn.finish(ANSWER);
+    machine.stop();
+}
+
 /// `ukai.db` cannot be written for a while.
 #[test]
 fn a_deletion_that_is_tried_again_leaves_no_messages_behind() {
