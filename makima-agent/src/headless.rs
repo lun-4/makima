@@ -21,8 +21,8 @@ use tracing::warn;
 
 use crate::actor::{
     ActorError, ActorHistory, AdmissionPreparation, AgentActorHandle, AgentContextSnapshot,
-    CompactionHandle, ConfigCommit, PreparedReadiness, TerminalCheckpoint, TurnAdmissionOptions,
-    TurnOrigin, TurnProvenance, run_correlation,
+    CompactionHandle, ConfigCommit, PreparedReadiness, SubmissionPresentation, TerminalCheckpoint,
+    TurnAdmissionOptions, TurnOrigin, TurnProvenance, run_correlation,
 };
 use crate::agent::History;
 use crate::agent::compaction::{
@@ -432,7 +432,8 @@ pub struct RootSubmission {
 
 impl RootSubmission {
     /// Joins the root's compatible turn in flight, or starts one, and returns
-    /// the ticket and presentation of the turn that carries {input}.
+    /// the ticket and presentation of the turn that carries {input}. The
+    /// frontend shows {input} itself.
     pub fn submit(self, input: AgentInput) -> Result<(TurnTicket, u64), ActorError> {
         self.actor.submit_presented(
             input,
@@ -441,6 +442,10 @@ impl RootSubmission {
             TurnAdmissionOptions {
                 provenance: TurnProvenance {
                     origin: TurnOrigin::User,
+                    ..Default::default()
+                },
+                presentation: SubmissionPresentation {
+                    already_displayed: true,
                     ..Default::default()
                 },
                 ..Default::default()

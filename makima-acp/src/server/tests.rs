@@ -32,7 +32,8 @@ use makima_providers::model::Model;
 use makima_providers::provider::Provider;
 use makima_providers::test_util::noise_image;
 use makima_providers::{
-    AgentError, ModelTiers, PreparedProvider, ProviderBackend, ProviderRegistry, RegisteredProvider,
+    AgentError, ImageMediaType, ModelTiers, PreparedProvider, ProviderBackend, ProviderRegistry,
+    RegisteredProvider,
 };
 use makima_providers::{
     ContentBlock as MsgBlock, FastSupport, Invocation, InvocationPurpose, ModelInfo,
@@ -1434,7 +1435,7 @@ fn acp_restored_root_protocol(scenario: RestoredRootScenario) {
 }
 
 /// A saved session whose root was asked {input} and never started on it.
-fn session_with_queued_input(cwd: &Path, input: &AgentInput) -> (StoredSession, TurnId) {
+fn session_with_queued_input(cwd: &Path, input: &AgentInput) -> StoredSession {
     let mut seed = StoredSession::new(model_id(SPAWN_TEST_SPEC), &cwd.to_string_lossy());
     seed.bind_root_id(AgentId::generate()).unwrap();
     let turn = TurnId::generate();
@@ -1459,7 +1460,7 @@ fn session_with_queued_input(cwd: &Path, input: &AgentInput) -> (StoredSession, 
             change,
         });
     }
-    (seed, turn)
+    seed
 }
 
 fn load_request(id: i64, session: MakimaId, cwd: &Path) -> String {
@@ -1472,22 +1473,37 @@ fn load_request(id: i64, session: MakimaId, cwd: &Path) -> String {
     .to_string()
 }
 
-/// The next chunk of a message, as its kind and text.
-async fn next_chunk(out: &Receiver<Value>) -> (String, String) {
+/// A server without a session, and what it sends.
+fn disconnected_server(params: &AcpParams) -> (Server, Receiver<Value>) {
+    let (out_tx, out_rx) = flume::unbounded();
+    let server = Server {
+        out_tx,
+        catalog: ModelCatalog::default(),
+        session: None,
+        elicitation: false,
+        supports_boolean: false,
+        lua_event_handle: params.lua_event_handle.clone(),
+        dispatch: None,
+    };
+    (server, out_rx)
+}
+
+/// The text of the next {kind}, without the notice about continued turns.
+async fn next_chunk_of(out: &Receiver<Value>, kind: &str) -> String {
     within(
         async {
             loop {
                 let frame = out.recv_async().await.unwrap();
                 let update = &frame["params"]["update"];
-                if let (Some(kind), Some(text)) = (
-                    update["sessionUpdate"].as_str(),
-                    update["content"]["text"].as_str(),
-                ) {
-                    return (kind.to_owned(), text.to_owned());
+                if update["sessionUpdate"] == kind
+                    && let Some(text) = update["content"]["text"].as_str()
+                    && !text.starts_with("continuing ")
+                {
+                    return text.to_owned();
                 }
             }
         },
-        "the client got no message",
+        "the client got no such message",
     )
     .await
 }
@@ -1513,26 +1529,91 @@ fn a_restored_prompt_that_cannot_run_reports_why(admission_fails: bool, reason: 
             qualified_name: "gone.hello".into(),
             arguments: HashMap::new(),
         }));
-        let (mut seed, _) = session_with_queued_input(cwd, &input);
+        let mut seed = session_with_queued_input(cwd, &input);
         seed.save(&params.storage).unwrap();
-        let (out_tx, out_rx) = flume::unbounded();
-        let mut server = Server {
-            out_tx,
-            catalog: ModelCatalog::default(),
-            session: None,
-            elicitation: false,
-            supports_boolean: false,
-            lua_event_handle: params.lua_event_handle.clone(),
-            dispatch: None,
-        };
+        let (mut server, out_rx) = disconnected_server(&params);
         handle_line(&mut server, &load_request(LOAD_ID, seed.id, cwd), &params).await;
-        let failure = loop {
-            let (kind, text) = next_chunk(&out_rx).await;
-            if text.contains(reason) {
-                break kind;
+        assert_eq!(
+            next_chunk_of(&out_rx, "user_message_chunk").await,
+            "/gone:hello you"
+        );
+        let failure = next_chunk_of(&out_rx, "agent_message_chunk").await;
+        assert!(failure.contains(reason), "{failure}");
+        close_session(&mut server).await;
+    });
+}
+
+/// The client has no other way to learn a message that waited in a saved
+/// session. It shows its own prompts itself.
+#[test]
+fn only_a_restored_message_is_sent_to_the_client() {
+    const LOAD_ID: i64 = 1;
+    const PROMPT_ID: i64 = 2;
+    const RESTORED: &str = "asked before the crash";
+    const LIVE: &str = "asked by this client";
+    smol::block_on(async {
+        let directory = TempDir::new().unwrap();
+        let cwd = directory.path();
+        let (requests, _received) = flume::unbounded();
+        let (release, permits) = flume::unbounded();
+        let providers = spawn_test_providers(Arc::new(ParkedProvider {
+            requests,
+            release: permits,
+            isolated_release: None,
+        }));
+        let mut params = test_params(
+            providers.model(&model_id(SPAWN_TEST_SPEC)).unwrap(),
+            cwd.into(),
+        );
+        params.providers = providers;
+        let image = ImageSource::new(ImageMediaType::Png, Arc::from("b64data"));
+        let input = AgentInput::new(RESTORED.into(), vec![image]);
+        let mut seed = session_with_queued_input(cwd, &input);
+        seed.save(&params.storage).unwrap();
+        let (mut server, out_rx) = disconnected_server(&params);
+        handle_line(&mut server, &load_request(LOAD_ID, seed.id, cwd), &params).await;
+        let mut updates = Vec::new();
+        let mut until_reply = async || {
+            loop {
+                let frame = within(out_rx.recv_async(), "the turn never answered")
+                    .await
+                    .unwrap();
+                let update = &frame["params"]["update"];
+                let content = &update["content"];
+                match update["sessionUpdate"].as_str() {
+                    Some("user_message_chunk") => {
+                        updates.push(content["text"].as_str().unwrap_or("image").to_owned());
+                    }
+                    Some("agent_message_chunk") if content["text"] == PARKED_REPLY => {
+                        updates.push(PARKED_REPLY.to_owned());
+                        return;
+                    }
+                    _ => {}
+                }
             }
         };
-        assert_eq!(failure, "agent_message_chunk");
+        release.send(Ok(())).unwrap();
+        until_reply().await;
+        handle_line(
+            &mut server,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": PROMPT_ID,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": seed.id.to_string(),
+                    "prompt": [{ "type": "text", "text": LIVE }]
+                }
+            })
+            .to_string(),
+            &params,
+        )
+        .await;
+        let dispatched = (&mut server.dispatch.as_mut().unwrap().future).await;
+        respond_dispatch(&mut server, dispatched).await;
+        release.send(Ok(())).unwrap();
+        until_reply().await;
+        assert_eq!(updates, [RESTORED, "image", PARKED_REPLY, PARKED_REPLY]);
         close_session(&mut server).await;
     });
 }

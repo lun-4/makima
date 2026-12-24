@@ -254,6 +254,17 @@ pub(super) fn start_event_pump(
                         continue;
                     }
                 }
+                AgentEvent::QueueItemConsumed {
+                    text,
+                    images,
+                    already_displayed: false,
+                    ..
+                } => {
+                    for update in translate::user_message(&text, &images) {
+                        session_update(&out_tx, &sid, update);
+                    }
+                    continue;
+                }
                 AgentEvent::ControlComplete { .. } => {
                     tool_inputs.clear();
                     finish_primary_run(&pending, run_id, None, |request_id| {

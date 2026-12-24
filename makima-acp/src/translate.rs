@@ -8,7 +8,9 @@ use agent_client_protocol_schema::{
 use makima_agent::DoneReason;
 use makima_agent::tools::ToolRegistry;
 use makima_agent::types::{ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent};
-use makima_providers::{ContentBlock as MsgBlock, ImageMediaType, Message, Role as MsgRole};
+use makima_providers::{
+    ContentBlock as MsgBlock, ImageMediaType, ImageSource, Message, Role as MsgRole,
+};
 
 const MIN_FENCE_LEN: usize = 3;
 const WRITE_TOOL: &str = "write";
@@ -78,6 +80,28 @@ pub fn text_delta(text: &str) -> SessionUpdate {
     SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
         text.to_string(),
     ))))
+}
+
+fn user_text(text: &str) -> SessionUpdate {
+    SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+        text.to_string(),
+    ))))
+}
+
+fn user_image(image: &ImageSource) -> SessionUpdate {
+    SessionUpdate::UserMessageChunk(ContentChunk::new(ContentBlock::Image(ImageContent::new(
+        image.data.to_string(),
+        mime_type(&image.media_type),
+    ))))
+}
+
+/// A message the client has not shown yet, in the order a replay sends it.
+pub fn user_message(text: &str, images: &[ImageSource]) -> Vec<SessionUpdate> {
+    let text = Some(text).filter(|text| !text.trim().is_empty());
+    text.map(user_text)
+        .into_iter()
+        .chain(images.iter().map(user_image))
+        .collect()
 }
 
 /// A failed turn as a message of its own, apart from the reply after it.
@@ -440,11 +464,7 @@ fn replay_user(msg: &Message, updates: &mut Vec<SessionUpdate>) {
     if msg.is_observation() {
         return;
     }
-    if let Some(text) = msg.user_text() {
-        updates.push(SessionUpdate::UserMessageChunk(ContentChunk::new(
-            ContentBlock::Text(TextContent::new(text.to_string())),
-        )));
-    }
+    updates.extend(msg.user_text().map(user_text));
     for block in &msg.content {
         match block {
             MsgBlock::ToolResult {
@@ -452,14 +472,7 @@ fn replay_user(msg: &Message, updates: &mut Vec<SessionUpdate>) {
                 content,
                 is_error,
             } => updates.push(replay_tool_result(tool_use_id, content, *is_error)),
-            MsgBlock::Image { source } => {
-                updates.push(SessionUpdate::UserMessageChunk(ContentChunk::new(
-                    ContentBlock::Image(ImageContent::new(
-                        source.data.to_string(),
-                        mime_type(&source.media_type),
-                    )),
-                )));
-            }
+            MsgBlock::Image { source } => updates.push(user_image(source)),
             _ => {}
         }
     }
@@ -539,7 +552,6 @@ mod tests {
     use std::sync::Arc;
 
     use makima_domain::ModelId;
-    use makima_providers::ImageSource;
     use serde_json::json;
     use test_case::test_case;
 
