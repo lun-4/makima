@@ -97,15 +97,11 @@ fun HomeScreen(client: Client, list: LazyListState, actions: HomeActions) {
                 }
                 item(key = "filters") { Filters(world, project, machine, { project = it }, { machine = it }) }
                 items(others, key = { it.id }) { thread -> ThreadRow(world, thread, now, actions, Modifier.animateItem()) }
-                if (others.isEmpty()) {
+                val isFiltered = project != null || machine != null
+                if (others.isEmpty() && (isFiltered || waiting.isEmpty())) {
                     item(key = "none") {
-                        val isFiltered = project != null || machine != null
                         Text(
-                            when {
-                                isFiltered -> "No other threads here."
-                                waiting.isEmpty() -> "No threads yet. Say below what should be done."
-                                else -> "Nothing else."
-                            },
+                            if (isFiltered) "No other threads here." else "No threads yet. Say below what should be done.",
                             Modifier.padding(horizontal = SIDE, vertical = 24.dp),
                             color = Look.colors.dim,
                         )

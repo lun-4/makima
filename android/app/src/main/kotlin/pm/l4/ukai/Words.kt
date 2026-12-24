@@ -1,6 +1,7 @@
 package pm.l4.ukai
 
 import java.util.Locale
+import net.ln4.ukai.core.Item
 import net.ln4.ukai.core.Machine
 import net.ln4.ukai.core.Placement
 import net.ln4.ukai.core.Thread
@@ -106,6 +107,10 @@ fun stateWords(thread: Thread): String = when {
     thread.state is ThreadState.WaitsForAnswer -> "asks a question"
     else -> "at rest"
 }
+
+/** A call that has no header of its own says what its output begins with. */
+fun shownHeader(tool: Item.Tool): String =
+    tool.header.takeUnless { it.isBlank() || it == tool.name } ?: tool.lines.firstOrNull { line -> line.any(Char::isLetterOrDigit) }.orEmpty()
 
 fun placementWords(place: Placement, copyBytes: ULong?): String? = when (place) {
     Placement.PRIMARY, Placement.SCRATCH -> null

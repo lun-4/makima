@@ -66,6 +66,7 @@ import pm.l4.ukai.Row as Line
 import pm.l4.ukai.duration
 import pm.l4.ukai.placeOf
 import pm.l4.ukai.rows
+import pm.l4.ukai.shownHeader
 import pm.l4.ukai.shownTitle
 import pm.l4.ukai.span
 import pm.l4.ukai.textOf
@@ -285,14 +286,14 @@ private fun Call(tool: Item.Tool, thread: OpenThread, isOpen: Boolean, toggle: (
                 .clip(BLOCK)
                 .clickable(onClickLabel = if (isOpen) "Fold" else "Show the output", onClick = toggle)
                 .padding(vertical = 7.dp)
-                .semantics(mergeDescendants = true) { if (hasFailed) contentDescription = "Failed: ${tool.name} ${tool.header}" },
+                .semantics(mergeDescendants = true) { if (hasFailed) contentDescription = "Failed: ${tool.name} ${shownHeader(tool)}" },
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (isRunning) Alive(8.dp)
             Text(tool.name, style = Look.mono, color = ink, fontWeight = FontWeight.Bold)
             Text(
-                tool.header,
+                shownHeader(tool),
                 Modifier.weight(1f),
                 style = Look.small,
                 color = if (hasFailed) colors.failed else colors.text,

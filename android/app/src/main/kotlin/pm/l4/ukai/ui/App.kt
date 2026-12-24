@@ -57,6 +57,7 @@ private const val SLIDE_MS = 220
 /** How far a back gesture moves the screen before it is let go. */
 private const val PEEK = 0.25f
 private const val NOTICE_MS = 5000L
+private const val TROUBLE_MS = 12_000L
 private const val ASK_SHARE = 0.34f
 /** An ask that comes right after the one just answered is shown in the same sheet. */
 private const val LINGER_MS = 700L
@@ -221,7 +222,6 @@ private fun Held(navigation: Navigation, thread: Thread, back: () -> Unit) {
     }
 }
 
-/** Trouble stays until it is tapped away. */
 @Composable
 private fun NoticeView(notice: Notice?, opened: String?, hush: () -> Unit, modifier: Modifier, open: (String) -> Unit) {
     val colors = Look.colors
@@ -229,10 +229,8 @@ private fun NoticeView(notice: Notice?, opened: String?, hush: () -> Unit, modif
     LaunchedEffect(notice) {
         if (notice == null) return@LaunchedEffect
         shown = notice
-        if (!notice.isError) {
-            delay(NOTICE_MS)
-            hush()
-        }
+        delay(if (notice.isError) TROUBLE_MS else NOTICE_MS)
+        hush()
     }
     AnimatedVisibility(notice != null, modifier.statusBarsPadding().padding(12.dp), enter = fadeIn(), exit = fadeOut()) {
         val said = shown ?: return@AnimatedVisibility

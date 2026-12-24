@@ -18,22 +18,15 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
-import com.google.zxing.BinaryBitmap
-import com.google.zxing.DecodeHintType
-import com.google.zxing.PlanarYUVLuminanceSource
-import com.google.zxing.ReaderException
-import com.google.zxing.common.HybridBinarizer
-import com.google.zxing.qrcode.QRCodeReader
 import java.util.concurrent.Executors
-
-private val HINTS = mapOf(DecodeHintType.TRY_HARDER to true)
+import pm.l4.ukai.codeIn
 
 /** The camera, reading QR codes. [found] is called on the main thread, once for each picture with a code. */
 @Composable
 fun Scanner(modifier: Modifier, failed: (Exception) -> Unit, found: (String) -> Unit) {
     val context = LocalContext.current
     val owner = LocalLifecycleOwner.current
-    val view = remember { PreviewView(context) }
+    val view = remember { PreviewView(context).apply { implementationMode = PreviewView.ImplementationMode.COMPATIBLE } }
     val worker = remember { Executors.newSingleThreadExecutor() }
     val tell by rememberUpdatedState(found)
     val main = remember { ContextCompat.getMainExecutor(context) }
@@ -64,12 +57,6 @@ fun Scanner(modifier: Modifier, failed: (Exception) -> Unit, found: (String) -> 
 
 private fun codeIn(picture: ImageProxy): String? {
     val plane = picture.planes[0]
-    val bytes = ByteArray(plane.buffer.remaining()).also(plane.buffer::get)
-    val rows = minOf(picture.height, bytes.size / plane.rowStride)
-    val light = PlanarYUVLuminanceSource(bytes, plane.rowStride, rows, 0, 0, picture.width, rows, false)
-    return try {
-        QRCodeReader().decode(BinaryBitmap(HybridBinarizer(light)), HINTS).text
-    } catch (_: ReaderException) {
-        null
-    }
+    val light = ByteArray(plane.buffer.remaining()).also(plane.buffer::get)
+    return codeIn(light, plane.rowStride, picture.width)
 }
