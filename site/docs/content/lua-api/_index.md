@@ -2377,7 +2377,7 @@ A failed reactivation admits no turn.
 
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
 - `{message}` (`string`) User message text.
-- `{opts}` (`table`) Required `when` ("idle", "join" or "queue"). `existing_only` (join only) joins compatible work or returns busy without starting a turn. `after_turn` (idle only) must match the latest terminal turn, including failure or cancellation. `images` is a list of `{ media_type, data }` images to send with the text, `data` in base64.
+- `{opts}` (`table`) Required `when` ("idle", "join" or "queue"). `existing_only` (join only) joins compatible work or returns busy without starting a turn. `after_turn` (idle only) must match the latest terminal turn, including failure or cancellation. `images` is a list of `{ media_type, data }` images to send with the text, `data` in base64, each at most 20 MB before encoding.
 
 **Returns:** ([`AgentTurn?`](#makima-agent-AgentTurn), `string?`) Exact-turn ticket, or an admission error. Bounded inbox rejection does not cancel accepted work.
 

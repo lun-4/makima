@@ -55,7 +55,7 @@ use crate::api::env::host_state_dir;
 use crate::api::session_option::{ensure_validation_not_in_progress, validate_option_value};
 use crate::api::util::convert::{json_to_lua, messages_from_lua};
 use crate::api::util::ctx::{AgentContext, LuaCtx};
-use crate::api::util::image::LuaImage;
+use crate::api::util::image::LuaImages;
 use crate::api::util::lua_serde::{LuaJson, from_lua, from_lua_serde, into_lua_serde, to_lua};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::api::util::selection::selection_from_lua;
@@ -162,7 +162,7 @@ struct SendOptions {
     existing_only: Option<bool>,
     after_turn: Option<TurnId>,
     #[serde(default)]
-    images: Vec<LuaImage>,
+    images: LuaImages,
 }
 
 #[derive(Deserialize)]
@@ -1022,7 +1022,7 @@ impl SendOptions {
 /// A failed reactivation admits no turn.
 /// @param ctx LuaCtx Invocation context.
 /// @param message string User message text.
-/// @param opts table Required `when` ("idle", "join" or "queue"). `existing_only` (join only) joins compatible work or returns busy without starting a turn. `after_turn` (idle only) must match the latest terminal turn, including failure or cancellation. `images` is a list of `{ media_type, data }` images to send with the text, `data` in base64.
+/// @param opts table Required `when` ("idle", "join" or "queue"). `existing_only` (join only) joins compatible work or returns busy without starting a turn. `after_turn` (idle only) must match the latest terminal turn, including failure or cancellation. `images` is a list of `{ media_type, data }` images to send with the text, `data` in base64, each at most 20 MB before encoding.
 /// @return (AgentTurn?, string?) Exact-turn ticket, or an admission error. Bounded inbox rejection does not cancel accepted work.
 #[lua_fn(name = "send")]
 async fn agent_send(
@@ -1035,12 +1035,7 @@ async fn agent_send(
     let options = opts.admission()?;
     compaction_guard(&ctx, Some(this.id))?;
     try_pair!(authorize(&lua, &ctx, &this));
-    let images = try_pair!(
-        opts.images
-            .into_iter()
-            .map(LuaImage::into_source)
-            .collect::<Result<_, _>>()
-    );
+    let images = try_pair!(opts.images.into_sources());
     let agent = (*this).clone();
     drop(this);
     let context = (*ctx).clone();

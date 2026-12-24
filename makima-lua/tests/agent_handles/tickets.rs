@@ -112,18 +112,22 @@ fn turn_wait_timeout_keeps_the_ticket_recoverable(timeout: u64) {
     });
 }
 
-#[test_case::test_case("image/bmp", TINY_PNG, "unsupported image media_type"; "unsupported_media_type")]
-#[test_case::test_case("image/png", "!!!not base64!!!", "not valid base64"; "data_not_base64")]
-fn send_admits_no_turn_with_a_bad_image(media_type: &str, data: &str, expected: &str) {
+#[test_case::test_case(r#"{ { media_type = "image/bmp", data = PNG } }"#, "unsupported image media_type"; "unsupported_media_type")]
+#[test_case::test_case(r#"{ { media_type = "image/png", data = "!!!not base64!!!" } }"#, "not valid base64"; "data_not_base64")]
+#[test_case::test_case(r#"{ { media_type = "image/png", data = string.rep("AAAA", 20 * 1024 * 1024 / 3 + 1) } }"#, "exceeds 20MB limit"; "too_large")]
+#[test_case::test_case(r#"{ media_type = "image/png", data = PNG }"#, "a list of images"; "one_image_instead_of_a_list")]
+fn send_admits_no_turn_with_a_bad_image(images: &str, expected: &str) {
     smol::block_on(async {
         let fixture = Fixture::start(
             "bad_image",
             &format!(
                 r#"
+            local PNG = "{TINY_PNG}"
             local child = assert(makima.agent.spawn(ctx, {{ inherit_provider = true, silent = true, tools = {{}} }}))
-            local turn, err = child:send(ctx, "what is this?", {{
-                when = "idle", images = {{ {{ media_type = "{media_type}", data = "{data}" }} }},
-            }})
+            local ok, turn, err = pcall(child.send, child, ctx, "what is this?", {{ when = "idle", images = {images} }})
+            if not ok then
+                turn, err = nil, tostring(turn)
+            end
             assert(turn == nil and err:find("{expected}", 1, true), err)
             local status = assert(child:status(ctx))
             assert(status.queued == 0 and status.active_turn == nil)
