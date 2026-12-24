@@ -1,0 +1,17 @@
+{
+  "about": "a question shows its choices, and is answered or dismissed",
+  "behaviour": ["asks-2"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "id": "ask-5", "method": "_makima/question", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "ask": {"agent_id": "CiM7WjYTqWDzhkpJRaNin", "ask_id": "CiM7WkHN7fLLE6aTi8PKe"}, "id": "call_2", "questions": [{"multiple": false, "header": "Pick", "options": [{"description": "the left one", "label": "left"}, {"description": "the right one", "label": "right"}], "question": "Which one?"}]}}},
+    {"see": {"thread": {"asks": [{"kind": "question", "questions": [{"text": "Which one?", "takes_many": false, "options": [{"label": "left", "description": "the left one"}, {"label": "right"}]}]}]}}},
+    {"user": "answer", "answers": [["right"]]},
+    {"on": "thread", "expect": {"id": "ask-5", "result": {"answer": {"answers": [["right"]]}}}},
+    {"see": {"thread": {"asks": []}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "id": "ask-6", "method": "_makima/question", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "ask": {"agent_id": "CiM7WjYTqWDzhkpJRaNin", "ask_id": "CiM7Xe2rNjNpNFQWF6aEJ"}, "id": "call_2", "questions": [{"question": 7, "multiSelect": true, "options": ["x", {"label": 3}, {"label": "a", "description": ""}]}, null]}}},
+    {"see": {"thread": {"asks": [{"questions": [{"text": "", "takes_many": true, "options": [{"label": "a"}]}, {"text": "", "takes_many": false, "options": []}]}]}}},
+    {"user": "answer", "answers": null},
+    {"on": "thread", "expect": {"id": "ask-6", "result": {"answer": {"dismissed": true}}}}
+  ]
+}

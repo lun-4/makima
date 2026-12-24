@@ -1,0 +1,13 @@
+{
+  "about": "a machine with another version of ukai says which one to update",
+  "behaviour": ["enrol-5"],
+  "over": "net",
+  "steps": [
+    {"user": "enroll", "code": "ukai11c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3e145edc9aab9a1b76149ea6352dbe6f0https://relay.example/,192.168.1.2:4000", "name": "phone"},
+    {"dial": "1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3"},
+    {"link": "1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3", "up": "desk"},
+    {"on": "desk", "expect": {"type": "hello", "version": 2, "client_only": true}},
+    {"on": "desk", "say": {"type": "hello", "version": 1, "name": "desk", "secret": null, "contracts": {"models": {"major": 1, "minor": 0}, "threads": {"major": 1, "minor": 0}, "transfer": {"major": 1, "minor": 0}}, "client_only": false}},
+    {"see": {"enrolled": false, "code": {"problem": {"has": "desk has an older version of ukai"}}}}
+  ]
+}

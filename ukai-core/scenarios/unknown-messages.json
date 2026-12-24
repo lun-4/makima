@@ -1,0 +1,15 @@
+{
+  "about": "what this client does not know is passed over, and a question is refused",
+  "behaviour": ["link-10"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": [
+      {"jsonrpc": "2.0", "method": "_makima/from/the/future", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj"}},
+      {"jsonrpc": "2.0", "id": 7, "method": "_makima/from/the/future", "params": {}}
+    ]},
+    {"on": "thread", "expect": {"id": 7, "error": {"code": -32601}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/event", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "event": {"type": "text_delta", "text": "Hello "}, "work": {"agent": "CiM7WjYTqWDzhkpJRaNin", "kind": {"type": "turn", "operation": 1, "turn": "CiM7WjdgVi2FZwx1Na9Wg"}, "presentation": 1}}}},
+    {"see": {"thread": {"live": {"text": "Hello "}}}}
+  ]
+}

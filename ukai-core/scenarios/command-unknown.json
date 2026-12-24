@@ -1,0 +1,14 @@
+{
+  "about": "a command that does not exist does not go to the model, and is back in the field",
+  "behaviour": ["slash-1", "slash-2"],
+  "fails_today": {"web": "goes to the model as a message", "app": "goes to the model as a message"},
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "whenever": {"method": "_makima/commands/run"}, "error": {"code": -32603, "message": "unknown command /compcat"}},
+    {"user": "send", "text": "/compcat"},
+    {"on": "thread", "never": {"method": "session/prompt"}},
+    {"see": {"notices": [{"text": {"has": "unknown command /compcat"}, "is_error": true}]}},
+    {"see": {"thread": {"draft": {"text": "/compcat"}}}}
+  ]
+}

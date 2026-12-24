@@ -1,0 +1,15 @@
+{
+  "about": "a compaction that failed says why, and a cancelled one says nothing",
+  "behaviour": ["fail-4"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/input", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "lifecycle": "live", "incarnation": {"generation": 1, "reservation": 1}, "status": "idle", "presentation": 1, "background_calls": 0}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/event", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "event": {"type": "compaction_done", "status": "failed", "error": "too long", "reported": true}, "work": {"agent": "CiM7WjYTqWDzhkpJRaNin", "kind": {"type": "compact", "operation": 6}, "presentation": 9}}}},
+    {"see": {"thread": {"failure": "The compaction failed: too long"}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/event", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "event": {"type": "compaction_started", "strategy": "summary", "context_size": 121, "context_window": 128000}, "work": {"agent": "CiM7WjYTqWDzhkpJRaNin", "kind": {"type": "compact", "operation": 6}, "presentation": 9}}}},
+    {"see": {"thread": {"failure": null}}},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/event", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "event": {"type": "compaction_done", "status": "cancelled", "reported": true}, "work": {"agent": "CiM7WjYTqWDzhkpJRaNin", "kind": {"type": "compact", "operation": 6}, "presentation": 9}}}},
+    {"see": {"thread": {"failure": null}}}
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "about": "a device that forgets everything has to be let in again",
+  "behaviour": ["enrol-8"],
+  "over": "net",
+  "stored": {"key": "0707070707070707070707070707070707070707070707070707070707070707", "first": "1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3", "relay": "https://relay.example/", "machines": ["1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3"]},
+  "steps": [
+    {"include": "parts/phone.json"},
+    {"user": "forget"},
+    {"see": {"enrolled": false}},
+    {"wait": 5000},
+    {"no_dial": true},
+    {"user": "restart"},
+    {"see": {"enrolled": false}},
+    {"no_dial": true}
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "about": "a draft outlives the client",
+  "behaviour": ["draft-2"],
+  "fails_today": {"web": "it is gone with the page", "app": "only while Android keeps the state of the app"},
+  "taste": "or it lives as long as the page, as the docs say today",
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"user": "type", "text": "half a thought"},
+    {"user": "restart"},
+    {"include": "parts/lists.json"},
+    {"user": "open", "thread": "CiM7Wiw1Z99zn1uHHFCRj"},
+    {"see": {"thread": {"draft": {"text": "half a thought"}}}}
+  ]
+}

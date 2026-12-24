@@ -1,0 +1,20 @@
+{
+  "about": "a device that was shut out stops for good and says so",
+  "behaviour": ["link-6", "link-8"],
+  "over": "net",
+  "stored": {"key": "0707070707070707070707070707070707070707070707070707070707070707", "first": "1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3", "relay": "https://relay.example/", "machines": ["1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3", "0053c945073362625b4d531f6cd32042918ec553a257f1720479b210402c2420"]},
+  "steps": [
+    {"dial": "1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3"},
+    {"link": "1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3", "up": "desk"},
+    {"on": "desk", "expect": {"type": "hello", "version": 2, "client_only": true, "secret": null}},
+    {"on": "desk", "say": {"type": "hello", "version": 2, "name": "desk", "secret": null, "contracts": {"models": {"major": 1, "minor": 0}, "threads": {"major": 1, "minor": 0}, "transfer": {"major": 1, "minor": 0}}, "client_only": false}},
+    {"on": "desk", "expect": {"type": "welcome"}},
+    {"on": "desk", "say": {"type": "refused", "reason": "this node was revoked"}},
+    {"see": {"contact": {"state": "refused", "reason": "this node was revoked"}}},
+    {"wait": 20000},
+    {"no_dial": true},
+    {"user": "awake"},
+    {"no_dial": true},
+    {"see": {"contact": {"state": "refused"}}}
+  ]
+}

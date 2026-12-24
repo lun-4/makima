@@ -1,0 +1,13 @@
+{
+  "about": "what was not sent is there again when the thread is",
+  "behaviour": ["draft-1"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"user": "type", "text": "half a thought"},
+    {"user": "leave"},
+    {"on": "thread", "closed": true},
+    {"user": "open", "thread": "CiM7Wiw1Z99zn1uHHFCRj"},
+    {"see": {"thread": {"draft": {"text": "half a thought"}}}}
+  ]
+}

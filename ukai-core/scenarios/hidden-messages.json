@@ -1,0 +1,16 @@
+{
+  "about": "only what a user would see is shown, as the user typed it",
+  "behaviour": ["items-1"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": [
+      {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "live": true, "record": {"t": "msg", "id": "CiM7WuT2kB4DR6vSDvnTB", "agent": "CiM7WjYTqWDzhkpJRaNin", "d": {"role": "user", "content": [{"type": "text", "text": "for the model"}], "display_text": "typed"}}}},
+      {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "live": true, "record": {"t": "msg", "id": "CiM7WrQiMmFj7prZzvH4f", "agent": "CiM7WjYTqWDzhkpJRaNin", "d": {"role": "user", "content": [{"type": "text", "text": "[Cancelled by user]"}], "display_text": ""}}}},
+      {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "live": true, "record": {"t": "msg", "id": "CiM7X1YPJ6SfZscuceJUi", "agent": "CiM7WjYTqWDzhkpJRaNin", "d": {"role": "user", "content": [{"type": "text", "text": "noticed"}], "kind": "observation"}}}},
+      {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "live": true, "record": {"t": "msg", "id": "CiM7XAnGUCkvETU7VDbqZ", "agent": "CiM7WjYTqWDzhkpJRaNin", "d": {"role": "user", "content": [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aW1n"}}, {"type": "text", "text": "look"}]}}}},
+      {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "live": true, "record": {"t": "msg", "id": "CiM7XKrDhM67eL9jCYkaA", "agent": "CiM7WjYTqWDzhkpJRaNin", "d": {"role": "assistant", "content": [{"type": "thinking", "thinking": "hm"}, {"type": "text", "text": "  "}, {"type": "text", "text": "seen"}]}}}}
+    ]},
+    {"see": {"thread": {"items": [{"user": "a question for the model"}, {"user": "typed"}, {"user": "look", "pictures": 1}, {"thinking": "hm"}, {"agent": "seen"}]}}}
+  ]
+}

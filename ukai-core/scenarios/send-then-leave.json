@@ -1,0 +1,17 @@
+{
+  "about": "the stream of a thread that is left stays until the worker has what was sent",
+  "behaviour": ["send-8"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"user": "send", "text": "the last one"},
+    {"on": "thread", "expect": {"method": "session/prompt", "params": {"sessionId": "CiM7Wiw1Z99zn1uHHFCRj", "prompt": [{"type": "text", "text": "the last one"}]}}, "as": "prompt"},
+    {"user": "leave"},
+    {"on": "thread", "closed": false},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/admitted", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "request": {"$id": "prompt"}, "agent": "CiM7WjYTqWDzhkpJRaNin", "outcome": {"admitted": {"presentation": 3, "starting": false}}}}},
+    {"on": "thread", "closed": true},
+    {"user": "open", "thread": "CiM7Wiw1Z99zn1uHHFCRj"},
+    {"see": {"thread": {"draft": {"text": ""}}}},
+    {"see": {"notices": []}}
+  ]
+}

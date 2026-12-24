@@ -1,0 +1,10 @@
+{
+  "about": "a rewind to before the first message leaves an empty thread",
+  "behaviour": ["items-2"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "live": true, "record": {"t": "fork", "agent": "CiM7WjYTqWDzhkpJRaNin", "note_id": "CiM7Xb2HVi8J2EGme8weB", "note": "This conversation was rewound. Current mode: build.\nFiles may differ from what the conversation says. Files, tasks, mode, and session state have not been restored.\n\nExisting subagents:\nNo subagents.", "conversation": {"id": "CiM7Xb2HVi8J2EFuCaNMV"}, "input_draft": "after the compaction"}}}},
+    {"see": {"thread": {"items": []}}}
+  ]
+}

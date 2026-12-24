@@ -1,0 +1,12 @@
+{
+  "about": "blanks are no message, and are taken off the ends of one",
+  "behaviour": ["send-7"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"user": "send", "text": "  \n "},
+    {"on": "thread", "never": {"method": "session/prompt"}},
+    {"user": "send", "text": "  hi \n"},
+    {"on": "thread", "expect": {"method": "session/prompt", "params": {"sessionId": "CiM7Wiw1Z99zn1uHHFCRj", "prompt": [{"type": "text", "text": "hi"}]}}, "as": "prompt"}
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "about": "the user is asked before a big copy, and the thread starts once they agree",
+  "behaviour": ["start-2"],
+  "steps": [
+    {"on": "main", "expect": {"method": "_ukai/nodes/list", "params": {}}, "as": "nodes"},
+    {"on": "main", "answer": "nodes", "result": [{"id": "0053c945073362625b4d531f6cd32042918ec553a257f1720479b210402c2420", "name": "desk", "online": true, "this": false, "client_only": false}, {"id": "5c1f0a7178d24cb7e63a1f5f239b500c5bdda7dc01a52c1f5c2ae4c3dd5a3561", "name": "laptop", "online": true, "this": true, "client_only": false}]},
+    {"on": "main", "expect": {"method": "_ukai/projects/list", "params": {}}, "as": "projects"},
+    {"on": "main", "answer": "projects", "result": [{"id": "prj_9f378f13baa4", "name": "app", "primary": {"machine": "0053c945073362625b4d531f6cd32042918ec553a257f1720479b210402c2420", "path": "/tmp/.tmpLx5MPZ/project"}, "copies": [], "missing": []}]},
+    {"on": "main", "expect": {"method": "_ukai/threads/list", "params": {}}, "as": "threads"},
+    {"on": "main", "answer": "threads", "result": []},
+    {"user": "write_new", "text": "@project:app fix it", "machine": "5c1f0a7178d24cb7e63a1f5f239b500c5bdda7dc01a52c1f5c2ae4c3dd5a3561"},
+    {"user": "start"},
+    {"on": "route", "expect": {"method": "_ukai/threads/route", "params": {"message": {"text": "@project:app fix it", "machine": "5c1f0a7178d24cb7e63a1f5f239b500c5bdda7dc01a52c1f5c2ae4c3dd5a3561", "machine_chosen": true}}}, "as": "route"},
+    {"on": "route", "answer": "route", "result": {"text": "fix it", "project": "prj_9f378f13baa4", "machine": "5c1f0a7178d24cb7e63a1f5f239b500c5bdda7dc01a52c1f5c2ae4c3dd5a3561", "machine_chosen": true, "warning": null, "machines": [{"machine": "0053c945073362625b4d531f6cd32042918ec553a257f1720479b210402c2420", "name": "desk", "place": "primary"}, {"machine": "5c1f0a7178d24cb7e63a1f5f239b500c5bdda7dc01a52c1f5c2ae4c3dd5a3561", "name": "laptop", "place": "will_copy"}]}},
+    {"on": "begin", "expect": {"method": "_ukai/threads/start", "params": {"thread": {"machine": "5c1f0a7178d24cb7e63a1f5f239b500c5bdda7dc01a52c1f5c2ae4c3dd5a3561", "project": "prj_9f378f13baa4", "prompt": "fix it", "confirmed": false}}}, "as": "begin"},
+    {"on": "begin", "answer": "begin", "error": {"code": -32004, "message": "the project has to be copied first: that is a lot: 0.0 GiB", "data": {"from": "0053c945073362625b4d531f6cd32042918ec553a257f1720479b210402c2420", "path": "/tmp/.tmpCVeMy2/projects/app-9f378f13", "files": 1, "bytes": 16, "warnings": [], "confirm": "that is a lot: 0.0 GiB"}}},
+    {"see": {"new_thread": {"text": "@project:app fix it", "question": {"copy": {"files": 1, "bytes": 16, "from": "0053c945073362625b4d531f6cd32042918ec553a257f1720479b210402c2420"}}}}},
+    {"user": "agree"},
+    {"on": "agreed", "expect": {"method": "_ukai/threads/start", "params": {"thread": {"machine": "5c1f0a7178d24cb7e63a1f5f239b500c5bdda7dc01a52c1f5c2ae4c3dd5a3561", "project": "prj_9f378f13baa4", "prompt": "fix it", "confirmed": true}}}, "as": "agreed"},
+    {"on": "agreed", "answer": "agreed", "result": {"machine": "5c1f0a7178d24cb7e63a1f5f239b500c5bdda7dc01a52c1f5c2ae4c3dd5a3561", "thread": "CiM73mwLUTy5no5v7mUTY"}},
+    {"see": {"new_thread": null}}
+  ]
+}

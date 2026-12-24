@@ -1,0 +1,10 @@
+{
+  "about": "a text without a code says so",
+  "behaviour": ["enrol-1", "enrol-2"],
+  "fails_today": {"web": "only keeps the button off"},
+  "over": "net",
+  "steps": [
+    {"user": "read_code", "text": "hello"},
+    {"see": {"code": {"ok": false, "problem": {"has": "not a code"}}}}
+  ]
+}

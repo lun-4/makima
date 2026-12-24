@@ -1,0 +1,221 @@
+# ukai-core: what it does
+
+One behaviour for the page and the app, checked against `47c464bf2`. Each line has an id, and the scenarios in `ukai-core/scenarios/` name the ids they cover. `120-ukai-core.md` has the interface, `120-ukai-shared-core.md` the study that this began with.
+
+Where clients differ today, the line says how: **W** is the web page, **A** the Android app, **T** the TUI. The TUI is the reference where it does the same thing. **ASK LUNA** marks what is taste, with my choice first. The questions are together at the end.
+
+## Enrolment
+
+- **enrol-1** A code is found anywhere in a text: alone, in an address, in a command.
+- **enrol-2** A text without a code says so, and one of an older makima says to update that. *W only keeps the button off.*
+- **enrol-3** The key for a code is made once, and stored before the first dial. The same code goes with the same key again, also after a restart: the machine may have let it in without us hearing of it. Nothing counts as enrolled before both sides welcomed each other.
+- **enrol-4** Hello, hello, welcome, welcome. This device says that it only asks (`client_only`). A refusal is shown in the words of the machine.
+- **enrol-5** With another version of the peer protocol, the text names the machine and says which side to update.
+- **enrol-6** Once let in, it connects by itself.
+- **enrol-7** The directory is carried between machines: the newest entry of each author about each thing. Stored.
+- **enrol-8** To forget deletes the key and everything known, and dials nobody.
+
+## Link
+
+- **link-1** The machine that worked last is tried first. After 3 seconds, or at once when it fails, the next one is tried beside it. The first that answers is used. *W waits 15 seconds for each in turn.*
+- **link-2** The relay and addresses of a code belong to the machine that made it, whichever is tried first. A relay that is not n0's counts for all machines. *W gives the relay to whichever machine worked last, so the first one may not be found again. New.*
+- **link-3** Pauses between tries: 250, 500, 1000, 2000, then 3000 ms. They start anew once one worked.
+- **link-4** While there is no link, everything stays on screen, with the reason and since when. The time does not start anew with each try.
+- **link-5** When the user or the network comes back, a lost link is tried at once. One that looks alive has 4 seconds to answer.
+- **link-6** A revoked device says so and never tries again.
+- **link-7** All machines that the directory lists are remembered. An empty list does not erase them.
+- **link-8** A daemon that refuses this client (`-32001`) ends it as well: only a new login helps.
+- **link-9** A line that is no JSON costs only itself. *W loses what came in the same chunk.*
+- **link-10** An unknown notice is passed over. An unknown request is refused with `-32601`, so that nobody waits for it.
+
+## Lists
+
+- **lists-1** Connected means that machines, projects and threads are all there.
+- **lists-2** An event asks for a list again. There is one request for each list at a time, and one more after it if something changed meanwhile. *W asks once for each event.*
+- **lists-3** Copies on their way and the warning are forgotten with the connection. The daemon tells again what still holds.
+- **lists-4** News are told as `title: body`, or the title alone. Not over the thread that they are about. *T drops those. W and A show them, and A leaves ": " behind an empty body.*
+- **lists-5** An error in place of a list changes nothing. *A gives up the whole link. New.*
+- **lists-6** To stop or delete a thread goes to its machine. An error is told.
+
+## Start
+
+- **start-1** The daemon says where a message goes and takes the mentions out (`route`). Then the thread starts with exactly that, and opens.
+- **start-2** `-32004` is a question about the copy. A yes sends the same again with `confirmed`.
+- **start-3** `-32002` offers the other copies. Without any, it is only a reason. *A offers a choice of nothing. New.*
+- **start-4** Whatever fails, the text stays, with the reason.
+- **start-5** A thread that is not in the list yet is opening for 2 seconds, then it is not there. *W says at once that it is not there.*
+
+## Follow
+
+- **follow-1** Ready is the answer to the subscription, not the open stream.
+- **follow-2** A replay goes on after a record only if all records up to it are known to be saved. Otherwise it starts over.
+- **follow-3** A replay from the start takes the place of what is shown once it is complete. If it breaks off, the user keeps seeing what was there. *W shows an empty thread meanwhile, and half of one after a break. New.*
+- **follow-4** After the log was rewritten (another `log_version`), what the journal has now is what is shown.
+- **follow-5** A link may break at any point: while opening, in a replay, in a resume, while live. The next try goes on from the same rules.
+- **follow-6** A thread on a machine that is off can be opened. It says `desk is offline` and opens once that is back. **ASK LUNA (3).** *A does this, W greys it out, T refuses with the reason.*
+- **follow-7** When another client closed the session (`unsubscribed`), the thread is opened again. *W looks connected and hears nothing more.*
+- **follow-8** A deleted thread says that it is not there.
+- **follow-9** If the daemon cannot open it, its reason is shown, and it is tried again.
+
+## Items
+
+- **items-1** Only what a user would see: `display_text` if there is one, nothing of observations and empty texts. Pictures count.
+- **items-2** A fork goes back to its target. Without a target the thread is empty.
+- **items-3** A compaction leaves a note and keeps what was said. A fork may go to what it kept.
+- **items-4** An error that a plugin posts looks like one. *W drops the level.*
+- **items-5** The first agent without a parent is the main one.
+- **items-6** A call is over with `tool_done`, its result or its `out` record, whichever comes first. *W waits for the result, so of several calls all seem to run until the last is done. A does not read `out`, so one that ended while the link was gone seems to run. New for A.*
+- **items-7** The header is the first of these: from the worker, unless it is only the tool's name; what the agent says in `description`; the first text of the input. *W reads "bash bash": once a finished call is on screen it asks for headers and takes them over the better ones. In the recording the worker answered with the bare name for each of its `bash` calls, so this does not need a worker that lacks the tool, as the study thought.*
+- **items-8** A running call shows its last lines. A diff that does not fit asks for a snapshot. *W shows the first 12 lines if there is no buffer.*
+- **items-9** A record that cannot be read costs only itself. *W loses the rest of the chunk.*
+- **items-10** Messages of old logs without an agent are of the main one. *W loses them.*
+- **items-11** A lost background job failed.
+
+## Live text
+
+- **live-1** Shows as it comes, with calls that the model still writes. The record takes its place. *A does not show such calls.*
+- **live-2** A retry voids text, thoughts and calls of that try. *T does this. W shows "Hello worHello world", with the old calls. A too, without calls.*
+- **live-3** The line about the retry goes with the next text. *W keeps it.*
+- **live-4** After a lost link the text stays, and `…` on a line of its own marks what was missed. A record that comes with the replay ends both. *W drops the beginning without a sign.*
+- **live-5** An idle agent has no live text.
+- **live-6** After a stop, events up to the fence of `session/cancelled` count for nothing. *T does this, W and A show them. No recorded late event had text, but the protocol says that whatever is up to the fence may still arrive.*
+
+## Asks
+
+- **asks-1** A permission shows tool and scopes. Six answers: once, this thread, this project, always, no, no with advice.
+- **asks-2** Questions are read whatever their shape. They can be dismissed.
+- **asks-3** A refused login waits until the user says that it was renewed.
+- **asks-4** Answered elsewhere: the ask goes, and a notice says `answered on laptop`. *W writes it under the thread until the next ask.*
+- **asks-5** Withdrawn: it goes without a word.
+- **asks-6** Asks stay on screen while the link is gone and can be answered. The answer is given when the worker asks again, also if it was on its way when the link broke. **ASK LUNA (4).** *T does this. W and A take the ask away and ask again.*
+- **asks-7** One that did not come again was settled meanwhile. The worker sends asks after the answer to the subscription, so the client sends `session/sync` after it, as T does: with that answer, all asks are there.
+- **asks-8** The oldest first. One that comes again keeps its place. *W and A put it last.*
+- **asks-9** An ask of another agent names it.
+
+## Send
+
+- **send-1** The text leaves the field when it is sent. The worker has it with `session/admitted`, and not with the answer, which comes when the turn ends.
+- **send-2** A refused message is back in the field with its pictures, and the reason is a notice. *W has the text in a notice that goes after 15 seconds, and loses the pictures.*
+- **send-3** A link that breaks before that gives it back with a warning that it may have arrived. After that it takes nothing back. Nothing is ever sent again by itself.
+- **send-4** Without a worker (opening, lost, no folder) nothing is sent, and the text stays.
+- **send-5** What comes back goes before what was written since, with an empty line between. **ASK LUNA (1).** *A does this. T and W put it into a notice.*
+- **send-6** A turn that fails does not give the message back.
+- **send-7** Blanks at the ends go. Nothing is no message, but pictures alone are one.
+- **send-8** To leave a thread closes its stream once the worker has what was sent. If the link breaks before, it is the draft of that thread, and a notice says so. *W: notice only.*
+
+## Pictures
+
+- **image-1** They go before the text.
+- **image-2** They come back with their message, from a refusal and from the queue. *W loses them in a refusal. A has none.*
+- **image-3** PNG, JPEG, GIF and WebP up to 20 MB, 120 MB of base64 in one message, and only for a model with `vision`.
+- **image-4** A message waits for pictures that are still read. If one cannot be read, it does not go out.
+
+## Queue and stop
+
+- **queue-1** Listed in the order of the worker, without what is `already_displayed`, with the words of `makima-protocol/src/queue.rs`.
+- **queue-2** Delete. If it was too late, a notice says so.
+- **queue-3** Edit takes it back with its pictures, only into an empty field. *A loses the pictures.*
+- **queue-4** If the link breaks while something is taken back, it is in the field anyway: twice is better than not at all. *W may lose it.*
+- **stop-1** A stop takes the waiting messages out first, then cancels, without waiting for the answers. The worker throws away what waits. **ASK LUNA (5).** *A does this. W and T lose the messages.*
+- **stop-2** They come back in the order they waited. One that went in already is stopped with its turn, without a word. *A may turn the order around when the link breaks: it goes through a `HashMap`. New.*
+- **stop-3** Nothing is stopped without a link.
+
+## Drafts, history
+
+- **draft-1** Each thread has its own, with pictures, while the client runs.
+- **draft-2** The text outlives the client, on this device. **ASK LUNA (2).** *W keeps it until the page goes, as the docs say. T shares it with all clients through the session.*
+- **history-1** What was sent is pushed into the history of the worker's machine and can be recalled. *A does neither.*
+
+## Slash commands
+
+- **slash-1** A text that begins with `/` never goes to the model as it is. *W and A send `/compcat` as a message.*
+- **slash-2** An unknown command is back in the field, with `unknown command /compcat`. *T only tells.*
+- **slash-3** `//x` reaches the model as `/x`. *W and A send both slashes.*
+- **slash-4** What a command answers is a notice, also of commands that plugins ran.
+- **slash-5** One that ran and failed gives a notice, and does not come back.
+- **slash-6** It is confirmed by a `session/sync` behind it, since its own answer comes when it ends.
+
+**For the interface:** its plan refuses unknown commands in the core "until the worker decides". The worker decides already. Recorded: `commands/run` with `/compcat` answers `unknown command /compcat`, with `/ compact` it answers `unknown command /`, and with `//literal` it prompts with `/literal`. So everything that begins with `/` can go there, and an old or missing list of commands does no harm. The answer to the sync can come before that error, so "not confirmed yet" does not tell a refusal from a failure. That the name is not in the list does. The scenarios accept both ways.
+
+## Failures
+
+- **fail-1** Why the last turn failed stays until the agent writes, calls or compacts, or the user sends something, a command too. *W keeps it after a command.*
+- **fail-2** The end of a background job does not take it away. *W does.*
+- **fail-3** It is told once, in the thread. *W adds a notice for each message that was in the turn.*
+- **fail-4** A failed compaction counts. A cancelled one does not.
+- **fail-5** It is known to who was not there: the journal has it, in the `state` record with `change.kind` `turn`. *Nobody reads that. The study says it is known only to who was there, which is wrong, so no new field of `InputState` is needed.*
+- **fail-6** A `control_error` is a notice.
+
+## Folder gone
+
+- **folder-1** It is read page by page through the daemon.
+- **folder-2** Live text, "Working" and the queue go. *W keeps them.*
+- **folder-3** Once the folder is back, the thread opens.
+- **folder-4** Nothing can be sent, and the text stays.
+
+## Other agents, requests of the worker
+
+- **agents-1** Every agent has its own items, live text, state, queue and failure. *A knows only the main one.*
+- **agents-2** Messages and stops are for the agent on screen.
+- **agents-3** One that has ended refuses, and the message is back.
+- **plugin-1** The worker asks its client to list, rename, start or read threads, and gets an answer. *A refuses, so `/rename` fails there. New.*
+- **plugin-2** Notices of plugins are told, errors as such.
+
+## What the study said
+
+Confirmed by playing or reading: all of its list but these.
+
+- **3** is gone: since `47c464bf2` the page deletes and edits what waits.
+- **14** is worse than said, see items-7.
+- **20 and 21** need nothing new in the worker, see slash.
+- **"Why the last turn failed"** is in the journal, see fail-5.
+- **6**: T does not only send the answer again, it also keeps the ask on screen.
+- New: link-2, lists-5, start-3, follow-3, items-6 for A, stop-2, fail-5, plugin-1.
+
+Found bugs worth a fix in today's clients, if the core takes long: stop-1 and send-2 in W, live-2 in both, items-7 in W.
+
+## The scenarios
+
+122 files. A client passes one if every step holds. Today's page passes 75 of them. `fails_today` names who does not and how. For `web` this was played, for `app` only read. All 122 passed on a throwaway page that was patched to do what this says, so no two of them contradict each other.
+
+The messages are recordings of real daemons and workers (`tests/daemon_workers`), some with one field changed. Records, ids and order are as they came. The Rust types read all of them and write them back the same, but for the four that are unknown on purpose (`from_the_future`). That check was a throwaway test.
+
+| Field | |
+|---|---|
+| `about`, `behaviour` | one sentence, and the ids above |
+| `over: "net"` | the client dials machines. Otherwise it has a daemon that takes its streams |
+| `stored` | what an enrolled device kept: `key`, `first`, `relay`, `machines` |
+| `fails_today`, `taste` | see above |
+| `steps` | one after the other. After each, everything that follows from it has happened |
+
+Every step is one of these. Time passes only with `wait`.
+
+| Step | |
+|---|---|
+| `{"include": file}` | the steps in that file |
+| `{"user": ..}` | what the user does. `Action` in `ukai-web/app/tests/client.ts` lists them |
+| `{"wait": ms}` | |
+| `{"see": view}`, `{"see_no": path}` | a part of what the user sees. Fields that are not named may be anything. A list has exactly these entries. `{"has": text}` is a text with that in it. `notices` are all since the last look at them |
+| `{"on": s, "expect": m, "as": a}` | the client sent a message with these fields on stream `s`, and not those in `without`. It is used up. The order among several does not count. The first one gives a new stream its name |
+| `{"on": s, "expect_one": [..]}`, `"never": m`, `"skip": true` | exactly one of these was sent, nothing like `m` was sent on any stream, forget what was sent so far |
+| `{"on": s, "answer": a, "result": ..}` or `"error"` | answers the message called `a` |
+| `{"on": s, "whenever": m, "result": ..}` or `"error"` | answers each such message by itself from now on |
+| `{"on": s, "say": m or [..]}` | the other end says this. `{"$id": a}` in it is the id of the message called `a` |
+| `{"on": s, "raw": line, "then": m}` | a line as it is, and a message in the same chunk |
+| `{"on": s, "cut": reason}`, `"closed": bool` | the stream ends, or whether the client closed it |
+| `{"daemon": "gone"}`, `"back"` | all streams and links end, and no new one opens until it is back |
+| `{"hello": ..}` | the answer to each `_ukai/hello` from now on. At first that is `parts/welcome.json` |
+| `{"dial": node, "relay": r}`, `{"only_dial": node}`, `{"no_dial": true}` | what is being dialed |
+| `{"link": node, "up": s}` or `"fails": reason` | the dial is answered. `s` is the stream on which nodes greet each other |
+| `{"image": name, "is": "read"}` or `"failed"` | a picture that was still being read |
+| `{"keys": n}` | the client has used so many keys |
+
+`node --test ukai-web/app/tests/*.test.ts` plays them. `client.ts` there is the only file that knows today's page, and `world.ts` has the daemon, the network and time. A scenario that is marked and passes makes the run fail, so marks cannot get old. The form for a new thread is a React component and cannot run there, so `client.ts` stands in for it: the `start-*` scenarios show that they can be played, and nothing about the page.
+
+## Questions for luna
+
+1. **A message comes back while you write another one** (send-5). It goes before what you write, as in the app. Or it stays in a notice, as in the TUI. I would take the first: text in a notice gets lost.
+2. **Drafts** (draft-2). They outlive the client, on that device only. Or they end with the page, as the docs say today. Or they are shared with all clients, as in the TUI. I would take the first, and change the docs.
+3. **A thread on a machine that is off** (follow-6). It opens, says so and waits. Or it cannot be opened, as on the page. I would take the first.
+4. **Asks during a lost link** (asks-6). They stay, and your answer goes out when the link is back, as in the TUI. That can be minutes later. Or they go and come again. I would take the first: it is what you decided, and it only counts if the same ask still waits.
+5. **Stop with messages waiting** (stop-1). They come back into the field, as in the app. The TUI throws them away. I would do the same in the TUI.

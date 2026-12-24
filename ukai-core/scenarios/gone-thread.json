@@ -1,0 +1,15 @@
+{
+  "about": "a thread that nobody has says so",
+  "behaviour": ["start-5", "follow-8"],
+  "steps": [
+    {"on": "main", "expect": {"method": "_ukai/nodes/list", "params": {}}, "as": "nodes"},
+    {"on": "main", "answer": "nodes", "result": [{"id": "c1fd498ceeef99e2024e9a8680517cb62361ac8aad38630b16375e2d5d538832", "name": "desk", "online": true, "this": true, "client_only": false}]},
+    {"on": "main", "expect": {"method": "_ukai/projects/list", "params": {}}, "as": "projects"},
+    {"on": "main", "answer": "projects", "result": []},
+    {"on": "main", "expect": {"method": "_ukai/threads/list", "params": {}}, "as": "threads"},
+    {"on": "main", "answer": "threads", "result": []},
+    {"user": "open", "thread": "CiM7Wiw1Z99zn1uHHFCRj"},
+    {"wait": 2500},
+    {"see": {"thread": {"link": {"state": "lost", "reason": {"has": "not there"}}}}}
+  ]
+}
