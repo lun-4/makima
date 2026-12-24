@@ -5,10 +5,12 @@ use super::*;
 use crate::chat::Chat;
 use crate::components::{DisplayMessage, DisplayRole, ToolStatus};
 use makima_agent::tools::ToolRegistry;
+use makima_agent::{SnapshotSpan, SpanStyle};
 use makima_lua::test_support::{InMemoryFs, PluginHostTestExt, run_command};
 use makima_providers::StopReason;
 use ratatui::layout::Rect;
 use std::collections::VecDeque;
+use test_case::test_case;
 
 const PROMPT: &str = "go";
 const ANSWER: &str = "all done";
@@ -499,5 +501,42 @@ fn listed_steps_have_their_headers_after_a_restart() {
         for header in ["notes.txt:1", "notes.txt:2"] {
             assert!(listed.contains(header), "no {header} in {listed}");
         }
+    });
+}
+
+/// The coloring of a body often begins after the end of its call, and of the
+/// batch around it.
+#[test_case(false ; "of_the_model")]
+#[test_case(true ; "in_a_batch")]
+fn a_read_gets_its_colors(in_batch: bool) {
+    const READ: &str = "read";
+    let harness = RuntimeHarness::new();
+    let session = harness.session();
+    let path = std::path::Path::new(&session.cwd).join("main.rs");
+    let input = json!({ "path": path, "offset": 1, "limit": 0 });
+    let call = if in_batch {
+        batch_of("t1", json!([{ "tool": READ, "parameters": input }]))
+    } else {
+        reply(
+            ContentBlock::tool_use("t1", READ, input),
+            StopReason::ToolUse,
+        )
+    };
+    let plugins = Plugins::load(Scripted::new([call, says(ANSWER)], []));
+    plugins
+        .fs
+        .seed(&path, b"fn main() { let x = 1; }\n".to_vec());
+    let colored = |event_loop: &EventLoop<'_>| {
+        let call = event_loop.sessions[0].app.chats[0].message_at(1)?;
+        let read = if in_batch { call.calls.first()? } else { call };
+        let mut spans = read.render_snapshot.as_ref()?.lines.iter();
+        spans.find_map(|line| {
+            let colored = |span: &SnapshotSpan| matches!(&span.style, SpanStyle::Inline(style) if style.fg.is_some());
+            line.spans.iter().any(colored).then_some(())
+        })
+    };
+    plugins.run(harness, session, |event_loop| {
+        plugins.prompt(event_loop);
+        pump_until(event_loop, |event_loop| colored(event_loop).is_some());
     });
 }

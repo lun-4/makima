@@ -47,7 +47,8 @@ use makima_agent::cancel::{CancelToken, CancelTrigger};
 use makima_agent::tools::hook::{HOOK_FAILED_REJECTION, PreToolVerdict};
 use makima_agent::tools::{Deadline, ToolRegistry};
 use makima_agent::{
-    AgentId, CallFeed, EventSender, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle,
+    AgentId, CallFeed, CallOrigin, CallScope, EventSender, SharedBuf, SnapshotLine, SnapshotSpan,
+    SpanStyle, ToolDoneEvent,
 };
 use makima_commands::{
     CommandArguments, CommandBehavior, CommandCompletion, CommandDocs, CommandError, CommandFuture,
@@ -188,6 +189,52 @@ fn presentation_worker_keeps_caller_cancellation_after_handler_retirement() {
     drop(parent);
     caller.cancel();
     assert!(task.cancel.is_cancelled());
+}
+
+/// The end of a call cancels it, and can come before the coloring of its body
+/// has begun. A call that is stopped leaves nothing to color.
+#[test_case(true ; "finished")]
+#[test_case(false ; "stopped")]
+fn queued_work_of_a_finished_call_still_runs(finished: bool) {
+    const CALL: &str = "call";
+    let lua = enqueue_test_lua();
+    let (_trigger, cancel) = CancelToken::new();
+    let call = CallScope::stub(
+        CALL,
+        CALL,
+        CallOrigin::Model,
+        &EventSender::unheard(),
+        &cancel,
+    );
+    let live = Some(Arc::clone(call.feed()));
+    let parent = TaskScope::new(&lua, TaskCell::new(call.cancel().clone(), None, live));
+    let ran = Arc::new(AtomicBool::new(false));
+    let runs = Arc::clone(&ran);
+    let work = lua
+        .create_function(move |_, ()| {
+            runs.store(true, Ordering::Release);
+            Ok(())
+        })
+        .unwrap();
+    enqueue_async_task(&lua, lua.create_registry_value(work).unwrap()).unwrap();
+    let task = lua.app_data_ref::<SpawnQueue>().unwrap().rx.recv().unwrap();
+    drop(parent);
+    if finished {
+        call.settle(ToolDoneEvent::error(CALL, CALL));
+    }
+    call.end();
+    assert!(task.cancel.is_cancelled());
+
+    let ex = Rc::new(smol::LocalExecutor::new());
+    let gate = Rc::new(InflightGate::new(lua.clone()));
+    let callbacks = Rc::new(InflightGate::new(lua.clone()));
+    smol::block_on(ex.run(async {
+        spawn_async_task(&lua, &ex, &gate, &callbacks, task);
+        while !ex.is_empty() {
+            smol::future::yield_now().await;
+        }
+    }));
+    assert_eq!(ran.load(Ordering::Acquire), finished);
 }
 
 #[test]

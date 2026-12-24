@@ -9,6 +9,7 @@ use crate::agent_errors::AgentApiError;
 use crate::api::registry::release_keys;
 use crate::api::util::ctx::LuaCtx;
 use crate::orchestration::{PluginAuthority, TrustedTarget, plugin_authority};
+use makima_agent::calls::CallStatus;
 use makima_agent::cancel::CancelToken;
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::{CallFeed, CurrentManagedTurn, SharedBuf};
@@ -283,7 +284,14 @@ pub(super) fn spawn_async_task(
     callbacks: &Rc<InflightGate>,
     mut task: PendingAsyncTask,
 ) {
-    if task.cancel.is_cancelled() {
+    // A call that ends cancels its work as well. What it drew last, such as the
+    // coloring of its body, can still wait here then. It gets the same time to
+    // finish as work that has already begun.
+    let finished = task
+        .live_ctx
+        .as_ref()
+        .is_some_and(|live| live.status() == CallStatus::Ended);
+    if task.cancel.is_cancelled() && !finished {
         tracing::debug!(
             tool_id = task.live_ctx.as_ref().map(|live| live.call().id.as_str()),
             "async.run: cancelled before spawn"
