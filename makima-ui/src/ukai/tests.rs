@@ -20,6 +20,7 @@ const LAPTOP: &str = "laptop-id";
 const SHOP: &str = "prj_shop";
 const FOLDER: &str = "/work/shop";
 const WARNING: &str = "git is missing there";
+const QUESTION: &str = "more than 1 GiB";
 const SMALL: (u16, u16) = (80, 24);
 const BIG: (u16, u16) = (200, 60);
 
@@ -559,6 +560,32 @@ fn a_copy_that_needs_no_yes_still_shows_its_warnings() {
         plan: Ok(plan(1)),
     });
     assert!(screen.text().contains(WARNING));
+}
+
+/// The next key would answer a question that the user has not even seen.
+#[test_case("m" ; "in a prompt")]
+#[test_case("n" ; "in a form")]
+fn a_late_question_waits_until_the_user_is_done_typing(opens: &str) {
+    let mut screen = Screen::of(world());
+    screen.keys(opens);
+    screen.keys("hell");
+    screen.home.take(Answer::Copy {
+        project: SHOP.to_owned(),
+        to: LAPTOP.to_owned(),
+        plan: Ok(CopyPlan {
+            confirm: Some(QUESTION.to_owned()),
+            ..plan(1)
+        }),
+    });
+    screen.keys("y");
+    let shown = screen.text();
+    assert!(
+        shown.contains("helly") && !shown.contains(QUESTION),
+        "{shown}"
+    );
+    screen.key(KeyCode::Esc);
+    screen.home.catch_up();
+    assert!(screen.text().contains(QUESTION));
 }
 
 #[test]

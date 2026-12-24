@@ -466,6 +466,18 @@ pub(super) enum Above {
 }
 
 impl Above {
+    pub(super) fn note(
+        title: impl Into<String>,
+        text: Vec<String>,
+        copies: Option<String>,
+    ) -> Self {
+        Self::Note {
+            title: title.into(),
+            text,
+            copies,
+        }
+    }
+
     pub(super) fn prompt(title: String, hint: &'static str, text: String, wanted: Wanted) -> Self {
         let mut text = TextBuffer::new(text);
         text.move_to_end();

@@ -1,5 +1,6 @@
 //! The screens around a thread: what they show, and what each key does.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -166,6 +167,8 @@ pub(super) struct Home {
     tab: Tab,
     lists: [Rows; Tab::ALL.len()],
     above: Option<Above>,
+    /// Boxes of late answers, which wait until the user is done typing.
+    held: VecDeque<Above>,
     form: Option<Compose>,
     reader: Option<Reader>,
     /// Counts the questions of the form, whose last answer alone counts.
@@ -204,6 +207,7 @@ impl Home {
             tab: Tab::default(),
             lists: Default::default(),
             above: None,
+            held: VecDeque::new(),
             form: None,
             reader: None,
             asked: 0,
@@ -246,11 +250,20 @@ impl Home {
     }
 
     fn note(&mut self, title: String, text: Vec<String>, copies: Option<String>) {
-        self.above = Some(Above::Note {
-            title,
-            text,
-            copies,
-        });
+        self.above = Some(Above::note(title, text, copies));
+    }
+
+    /// Opens {above} once no other box and no form is open, as a key may be
+    /// meant for those.
+    fn show(&mut self, above: Above) {
+        self.held.push_back(above);
+        self.show_held();
+    }
+
+    fn show_held(&mut self) {
+        if self.above.is_none() && self.form.is_none() {
+            self.above = self.held.pop_front();
+        }
     }
 
     fn say(&mut self, text: impl Into<String>) {
@@ -273,6 +286,7 @@ impl Home {
         while let Ok(answer) = self.answers.try_recv() {
             self.take(answer);
         }
+        self.show_held();
         self.open_awaited();
         self.go()
     }
@@ -498,17 +512,17 @@ impl Home {
         match answer {
             Answer::Done(text) => self.say(text),
             Answer::Failed(text) => self.complain(text),
-            Answer::Note { title, text } => self.note(title, text, None),
+            Answer::Note { title, text } => self.show(Above::note(title, text, None)),
             Answer::Ticket(ticket) => {
                 let command = format!("makima daemon enroll {ticket}");
                 let text = vec![TICKET_HELP.to_owned(), String::new(), command.clone()];
-                self.note(" Let a machine in ".to_owned(), text, Some(command));
+                self.show(Above::note(" Let a machine in ", text, Some(command)));
             }
             Answer::Invitation(Invitation { ticket, url }) => {
                 self.said = None;
                 let opens = url.is_some();
                 let text = url.unwrap_or(ticket);
-                self.above = Some(Above::Code { text, opens });
+                self.show(Above::Code { text, opens });
             }
             Answer::Impact {
                 node,
@@ -561,7 +575,7 @@ impl Home {
                     label: command.name,
                 });
                 let picked = Above::pick(" Command ", choices.collect(), Purpose::Command);
-                self.above = Some(picked);
+                self.show(picked);
             }
         }
     }
@@ -791,13 +805,14 @@ impl Home {
                 if plan.confirm.is_none() {
                     if !plan.warnings.is_empty() {
                         let text = plan_text(&self.world, &plan, &to);
-                        self.note(" Copying ".to_owned(), text, None);
+                        self.show(Above::note(" Copying ", text, None));
                     }
                     return self.send(request, done);
                 }
-                self.above = Some(Above::Confirm {
+                let text = plan_text(&self.world, &plan, &to);
+                self.show(Above::Confirm {
                     title: " Copy it? ",
-                    text: plan_text(&self.world, &plan, &to),
+                    text,
                     deed: Deed::Send { request, done },
                 });
             }
@@ -812,7 +827,7 @@ impl Home {
                 }
                 self.complain(error.message);
                 let purpose = Purpose::SourceOfCopy { project, to };
-                self.above = Some(Above::pick(SOURCES, choices, purpose));
+                self.show(Above::pick(SOURCES, choices, purpose));
             }
             Err(error) => self.complain(error.to_string()),
         }
@@ -966,11 +981,10 @@ impl Home {
         }
         if !fates.is_empty() {
             let revocation = Revocation::new(node, &name, fates);
-            self.above = Some(Above::Revoke { revocation, done });
-            return;
+            return self.show(Above::Revoke { revocation, done });
         }
         let text = vec![name, REVOKE_HELP.to_owned()];
-        self.above = Some(Above::Confirm {
+        self.show(Above::Confirm {
             title: " Revoke this machine? ",
             text,
             deed: Deed::Send {
