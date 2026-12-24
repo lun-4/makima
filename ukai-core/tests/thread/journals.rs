@@ -5,10 +5,13 @@
 //! the main one is known, a second agent without a parent, and records that cannot be read.
 
 use std::{
+    collections::BTreeSet,
+    fs,
     io::Write as _,
     process::{Command, Stdio},
 };
 
+use makima_storage::sessions::SessionRecord;
 use proptest::{
     collection::vec,
     prelude::*,
@@ -17,13 +20,18 @@ use proptest::{
     test_runner::TestRunner,
 };
 use serde_json::{Map, Value, json};
+use ukai_json::from_str;
 
 use super::{
     calls::Calls,
     items::{Items, tests::Screen},
     journal::{Journal, Piece},
 };
-use crate::{out::Out, view::Item};
+use crate::{
+    out::Out,
+    view::Item,
+    wire::{Maybe, Record},
+};
 
 const JOURNALS: usize = 3_000;
 const MOST_STEPS: usize = 40;
@@ -34,6 +42,10 @@ const TEXTS: [&str; 6] = ["", " \n", "one", "é 😀", "two\nlines", "\u{a0}"];
 const LEVELS: [&str; 3] = ["info", "warn", "error"];
 const UNKNOWN: &str = "from_the_future";
 const NODE: &str = "node";
+const SCENARIOS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/scenarios");
+/// How many kinds of records the core reads.
+const KINDS: usize = 10;
+const ID: &str = "CiM7WjYTqWDzhkpJRaNin";
 const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/thread/journals.ts");
 const NEEDS_NODE: &str =
     "this test reads journals with the page's code, and needs node 22.18 or newer";
@@ -361,4 +373,57 @@ fn a_screen_that_is_told_in_steps_has_everything() {
         assert_eq!(on_screen, expected, "{}", json!(records));
         assert_eq!(step(&mut items, &journal, &mut calls).0, 0);
     }
+}
+
+/// All records in what was recorded, also those in groups.
+fn recorded(value: &Value, found: &mut Vec<Value>) {
+    match value {
+        Value::Object(fields) => {
+            found.extend(fields.get("record").cloned());
+            found.extend(
+                fields
+                    .get("records")
+                    .into_iter()
+                    .flat_map(|it| it.as_array().cloned())
+                    .flatten(),
+            );
+            fields.values().for_each(|value| recorded(value, found));
+        }
+        Value::Array(items) => items.iter().for_each(|item| recorded(item, found)),
+        _ => {}
+    }
+}
+
+/// The type that writes journals has every field that the core reads.
+#[test]
+fn records_are_read_as_written() {
+    type Written = SessionRecord<Value, Value, Value>;
+    // The only kind that no recording has.
+    let state = json!({ "seq": 0, "agent": ID, "generation": 0, "change": { "kind": "input_hold", "held": true } });
+    let messages = json!([[ID, { "role": "user", "content": [] }]]);
+    let mut found = vec![json!({ "t": "input", "d": state, "messages": messages })];
+    for entry in fs::read_dir(SCENARIOS).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            let text = fs::read_to_string(path).unwrap();
+            recorded(&serde_json::from_str(&text).unwrap(), &mut found);
+        }
+    }
+    let mut kinds = BTreeSet::new();
+    for record in &found {
+        // The type makes up ids that old messages lack, and leaves out the usual level.
+        let is_old = record["t"] == "msg" && record["agent"].is_null();
+        if is_old || record["d"]["post"]["level"] == LEVELS[0] {
+            continue;
+        }
+        let Ok(written) = serde_json::from_value::<Written>(record.clone()) else {
+            continue;
+        };
+        let written = serde_json::to_string(&written).unwrap();
+        let read: Maybe<Record> = from_str(&written).unwrap();
+        assert_eq!(read, from_str(&record.to_string()).unwrap(), "{written}");
+        let is_known = !matches!(read, Maybe(None | Some(Record::Unknown)));
+        kinds.extend(is_known.then(|| record["t"].to_string()));
+    }
+    assert_eq!(kinds.len(), KINDS, "{kinds:?}");
 }

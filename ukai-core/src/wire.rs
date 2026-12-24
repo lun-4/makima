@@ -539,7 +539,18 @@ record! {
 mod tests {
     use std::fmt::Debug;
 
-    use makima_protocol::rpc::RpcError;
+    use makima_protocol::{
+        acp::{PermissionParams, PermissionToolCall},
+        ask::{self, Answered, AuthRequiredParams},
+        buffer::{self, BufferDiff, BufferSnapshot, Span, Style},
+        event::{
+            self, CompactionStatus, SessionEvent, SessionEventParams, ToolFinished, ToolStarted,
+            WorkKind,
+        },
+        rpc::RpcError,
+        subscribe::JournalEvent,
+        tool::{ToolBody, ToolBufUpdate, ToolHeader, ToolHeaders, ToolPart},
+    };
     use serde::Serialize;
     use serde_json::{json, to_string, to_value};
     use test_case::test_case;
@@ -646,6 +657,283 @@ mod tests {
     #[test_case(Event::DirectoryChanged, News::DirectoryChanged ; "known")]
     #[test_case(Event::ThreadsChanged, News::Unknown ; "unknown")]
     fn news_are_read_as_written(written: Event, expected: News) {
+        assert_read(&written, expected);
+    }
+
+    const AGENT: &str = "CiM7WjYTqWDzhkpJRaNin";
+    const CALL: &str = "call_1";
+
+    fn styled_line() -> buffer::Line {
+        let spans = [("a", Style::Named("dim".to_owned())), ("é", Style::Default)];
+        let spans = spans.map(|(text, style)| Span {
+            text: text.to_owned(),
+            style,
+        });
+        buffer::Line {
+            spans: spans.into(),
+        }
+    }
+
+    fn line() -> Line {
+        let written = to_string(&styled_line()).unwrap();
+        Line {
+            text: "aé".to_owned(),
+            styled: from_str(&written).unwrap(),
+        }
+    }
+
+    fn snapshot() -> BufferSnapshot {
+        BufferSnapshot {
+            version: 3,
+            lines: vec![styled_line().into()],
+        }
+    }
+
+    fn finished() -> ToolFinished {
+        ToolFinished {
+            id: CALL.to_owned(),
+            tool: NAME.to_owned(),
+            output: json!({ "Plain": { "text": "" } }),
+            is_error: true,
+            annotation: Some(MESSAGE.to_owned()),
+            written_path: None,
+            run: Some(event::ToolRun {
+                input: json!({}),
+                duration_us: 7,
+            }),
+        }
+    }
+
+    fn started() -> ToolStarted {
+        ToolStarted {
+            id: CALL.to_owned(),
+            tool: NAME.to_owned(),
+            summary: MESSAGE.to_owned(),
+            header: None,
+            annotation: None,
+            input: None,
+            raw_input: None,
+            output: None,
+        }
+    }
+
+    fn buffer() -> Buffer {
+        Buffer {
+            version: 3,
+            lines: vec![line()],
+        }
+    }
+
+    #[test_case(SessionEvent::TextDelta { text: NAME.to_owned() }, Happening::Text { text: NAME.to_owned() } ; "text")]
+    #[test_case(SessionEvent::ThinkingDelta { text: NAME.to_owned() }, Happening::Thinking { text: NAME.to_owned() } ; "thinking")]
+    #[test_case(SessionEvent::ToolPending { id: CALL.to_owned(), name: NAME.to_owned() }, Happening::CallComing { id: CALL.to_owned(), name: NAME.to_owned() } ; "a_call_that_comes")]
+    #[test_case(SessionEvent::ToolStart(started()), Happening::CallStarted { id: CALL.to_owned(), summary: MESSAGE.to_owned(), annotation: None } ; "a_call_that_starts")]
+    #[test_case(SessionEvent::ToolOutput { id: CALL.to_owned(), content: NAME.to_owned() }, Happening::CallPrinted { id: CALL.to_owned(), content: NAME.to_owned() } ; "output")]
+    #[test_case(SessionEvent::LiveToolBuf { id: CALL.to_owned(), buffer: snapshot() }, Happening::CallShows { id: CALL.to_owned(), buffer: buffer() } ; "a_buffer")]
+    #[test_case(SessionEvent::ToolSnapshot { id: CALL.to_owned(), snapshot: snapshot(), theme: None }, Happening::CallDrawn { id: CALL.to_owned(), snapshot: buffer() } ; "a_body")]
+    #[test_case(SessionEvent::ToolDone(finished()), Happening::CallDone { id: CALL.to_owned(), is_error: true, annotation: Some(MESSAGE.to_owned()), run: Some(ToolRun { duration_us: 7 }) } ; "a_call_that_ends")]
+    #[test_case(SessionEvent::BackgroundDone(finished()), Happening::JobDone { id: CALL.to_owned(), is_error: true, annotation: Some(MESSAGE.to_owned()), run: Some(ToolRun { duration_us: 7 }) } ; "a_job_that_ends")]
+    #[test_case(SessionEvent::BackgroundLost { id: CALL.to_owned(), tool: NAME.to_owned(), reason: MESSAGE.to_owned() }, Happening::JobLost { id: CALL.to_owned(), reason: MESSAGE.to_owned() } ; "a_job_that_is_lost")]
+    #[test_case(SessionEvent::CompactionStarted { strategy: NAME.to_owned(), context_size: 1, context_window: 2 }, Happening::Compacting ; "a_compaction")]
+    #[test_case(SessionEvent::CompactionDone { status: CompactionStatus::Failed, context_size: None, summary: None, error: Some(MESSAGE.to_owned()), cost: None, reported: true }, Happening::Compacted { status: "failed".to_owned(), error: Some(MESSAGE.to_owned()) } ; "a_compaction_that_ends")]
+    #[test_case(SessionEvent::Retry { attempt: 2, message: MESSAGE.to_owned(), delay_ms: 1 }, Happening::Retry { attempt: 2, message: MESSAGE.to_owned() } ; "a_retry")]
+    #[test_case(SessionEvent::ControlError { message: MESSAGE.to_owned() }, Happening::Refused { message: MESSAGE.to_owned() } ; "a_refusal")]
+    #[test_case(SessionEvent::QueueSettled, Happening::Unknown ; "nothing_to_show")]
+    fn events_are_read_as_written(event: SessionEvent, expected: Happening) {
+        let written = SessionEventParams {
+            session_id: String::new(),
+            event,
+            work: Some(event::Work {
+                agent: AGENT.parse().unwrap(),
+                kind: WorkKind::Control { operation: 1 },
+                presentation: 5,
+            }),
+            subagent: Some(event::SubagentEntry::Known(AGENT.parse().unwrap())),
+        };
+        let expected = Happened {
+            event: expected,
+            work: Some(Work {
+                agent: AGENT.to_owned(),
+                presentation: 5,
+            }),
+            subagent: Some(SubagentEntry {
+                described: None,
+                known: Some(AGENT.to_owned()),
+            }),
+        };
+        assert_read(&written, expected);
+    }
+
+    #[test]
+    fn changes_of_a_buffer_are_read_as_written() {
+        let splice = buffer::Splice {
+            start: 1,
+            delete: 2,
+            insert: vec![styled_line().into()],
+        };
+        let written = ToolBufUpdate {
+            session_id: String::new(),
+            id: CALL.to_owned(),
+            agent: AGENT.parse().ok(),
+            part: ToolPart::Body,
+            update: buffer::BufferUpdate::Diff(BufferDiff {
+                base: 3,
+                version: 4,
+                splices: vec![splice],
+            }),
+        };
+        let splice = Splice {
+            start: 1,
+            delete: 2,
+            insert: vec![line()],
+        };
+        let expected = BufferNews {
+            id: CALL.to_owned(),
+            agent: Some(AGENT.to_owned()),
+            part: "body".to_owned(),
+            update: BufferUpdate::Diff {
+                base: 3,
+                version: 4,
+                splices: vec![splice],
+            },
+        };
+        assert_read(&written, expected);
+    }
+
+    fn key() -> ask::AnswerKey {
+        ask::AnswerKey {
+            agent_id: AGENT.parse().unwrap(),
+            ask_id: AGENT.parse().unwrap(),
+        }
+    }
+
+    fn read_key() -> AnswerKey {
+        AnswerKey {
+            agent_id: AGENT.to_owned(),
+            ask_id: AGENT.to_owned(),
+        }
+    }
+
+    fn subagent() -> event::Subagent {
+        event::Subagent {
+            agent: AGENT.parse().unwrap(),
+            parent: None,
+            tool_call: CALL.to_owned(),
+            name: NAME.to_owned(),
+            prompt: None,
+            model: None,
+            settings: None,
+        }
+    }
+
+    fn read_subagent() -> Subagent {
+        Subagent {
+            agent: AGENT.to_owned(),
+            name: NAME.to_owned(),
+        }
+    }
+
+    #[test]
+    fn asks_are_read_as_written() {
+        let written = PermissionParams {
+            session_id: String::new(),
+            tool_call: PermissionToolCall {
+                tool_call_id: CALL.to_owned(),
+                title: MESSAGE.to_owned(),
+            },
+            options: Vec::new(),
+            meta: ask::PermissionMeta {
+                ask: key(),
+                tool: NAME.to_owned(),
+                scopes: vec![MESSAGE.to_owned()],
+                subagent: Some(Box::new(subagent())),
+            },
+        };
+        let expected = PermissionAsk {
+            call: PermissionCall {
+                title: MESSAGE.to_owned(),
+            },
+            meta: PermissionMeta {
+                ask: read_key(),
+                tool: NAME.to_owned(),
+                scopes: vec![MESSAGE.to_owned()],
+                subagent: Some(read_subagent()),
+            },
+        };
+        assert_read(&written, expected);
+        let written = AuthRequiredParams {
+            session_id: String::new(),
+            ask: key(),
+            subagent: Some(Box::new(subagent())),
+        };
+        let expected = LoginAsk {
+            ask: read_key(),
+            subagent: Some(read_subagent()),
+        };
+        assert_read(&written, expected);
+        let written = Answered {
+            session_id: String::new(),
+            ask: key(),
+            client: NAME.to_owned(),
+        };
+        let expected = AskOver {
+            ask: read_key(),
+            client: Some(NAME.to_owned()),
+        };
+        assert_read(&written, expected);
+    }
+
+    #[test]
+    fn a_subagent_is_known_by_its_first_event() {
+        let written = event::SubagentEntry::New(Box::new(subagent()));
+        let expected = SubagentEntry {
+            described: Some(read_subagent()),
+            known: None,
+        };
+        assert_read(&written, expected);
+    }
+
+    #[test]
+    fn headers_and_bodies_are_read_as_written() {
+        let header = ToolHeader {
+            id: CALL.to_owned(),
+            text: NAME.to_owned(),
+            annotation: Some(MESSAGE.to_owned()),
+        };
+        let expected = Header {
+            id: CALL.to_owned(),
+            text: NAME.to_owned(),
+            annotation: Some(MESSAGE.to_owned()),
+        };
+        let written = ToolHeaders {
+            headers: vec![header],
+        };
+        let headers = vec![expected];
+        assert_read(&written, Headers { headers });
+        let written = ToolBody {
+            body: Some(snapshot()),
+            header: None,
+            agent: None,
+        };
+        let body = Some(buffer());
+        assert_read(&written, Body { body });
+    }
+
+    #[test_case(None, true ; "live")]
+    #[test_case(Some(7), false ; "in_a_replay")]
+    fn an_entry_of_a_journal_is_read_as_written(ord: Option<u64>, live: bool) {
+        let written = JournalEvent {
+            session_id: String::new(),
+            ord,
+            live,
+            record: json!({ "t": "title", "title": NAME }),
+        };
+        let title = NAME.to_owned();
+        let expected = Entry {
+            ord,
+            is_live: live,
+            record: Maybe(Some(Record::Title { title })),
+        };
         assert_read(&written, expected);
     }
 }

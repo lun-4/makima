@@ -29,3 +29,6 @@ mod surfaces;
 #[cfg(test)]
 #[path = "../../tests/thread/journals.rs"]
 mod journals;
+#[cfg(test)]
+#[path = "../../tests/thread/played.rs"]
+mod played;
