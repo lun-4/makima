@@ -252,9 +252,9 @@ makima.api.register_tool({{
     schema = {MINIMAL_SCHEMA},
     audiences = {{ "main" }},
     handler = function(input, ctx)
-        makima.fn.jobstart("echo hi", {{
+        assert(makima.fn.jobstart("echo hi", {{
             on_exit = function(job_id, code) ctx:finish("ok1") end
-        }})
+        }}))
     end
 }})
 makima.api.register_tool({{

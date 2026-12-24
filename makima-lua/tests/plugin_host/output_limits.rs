@@ -652,6 +652,8 @@ const BASH_TIMEOUT_SECS: u64 = 5;
 #[cfg(unix)]
 const BASH_CANCEL_OUTPUT_BYTES: usize = 60 * 1024;
 
+/// Only the text the hook returned is saved. A hook that threw would leave
+/// the sentinel in it.
 #[cfg(unix)]
 #[test]
 fn timed_out_bash_keeps_hooked_partial_output_offloaded() {
@@ -693,11 +695,96 @@ fn timed_out_bash_keeps_hooked_partial_output_offloaded() {
     assert!(done.is_error, "{output}");
     let trailer = format!("[timed out after {BASH_TIMEOUT_SECS}s, output above is partial]");
     assert!(output.ends_with(&trailer), "{output}");
-    let files: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
-    assert_eq!(files.len(), 1);
-    let saved = std::fs::read_to_string(files[0].as_ref().unwrap().path()).unwrap();
+    let saved = only_offloaded(dir.path());
     assert!(saved.contains(BASH_TIMEOUT_REDACTED), "{saved}");
     assert!(!saved.contains(BASH_TIMEOUT_SENTINEL), "{saved}");
+}
+
+#[cfg(unix)]
+const HOOK_NEEDLE: &str = "needle-in-the-middle";
+#[cfg(unix)]
+const HOOK_FOUND: &str = "the hook found it";
+#[cfg(unix)]
+const HOOK_MISSED: &str = "the hook missed it";
+
+/// The limits apply to what an output hook returns, so the hook itself gets
+/// every line whole, and none of the raw output is saved on the way.
+#[cfg(unix)]
+#[test_case::test_case("bash", json!({ "command": format!("seq 1 {SEQ_LINES}; echo {HOOK_NEEDLE}; seq 1 {SEQ_LINES}") }) ; "bash_middle_line")]
+#[test_case::test_case("bash", json!({ "command": format!("head -c 2000000 /dev/zero | tr '\\0' x; echo {HOOK_NEEDLE}") }) ; "bash_end_of_a_long_line")]
+#[test_case::test_case("code_execution", json!({ "code": format!("for half in range(2):\n    for i in range({SEQ_LINES}):\n        print(i)\n    print('{HOOK_NEEDLE}' if half == 0 else 'end')") }) ; "code_execution_middle_line")]
+fn output_hook_gets_the_whole_output(tool: &str, input: Value) {
+    let (reg, host) = builtins_host();
+    host.load_source(
+        "needle_hook",
+        &format!(
+            r#"
+            makima.api.set_slot("tool.{tool}.output", function(prev, out, ctx)
+                local found = out.text:find("{HOOK_NEEDLE}", 1, true)
+                out.text = found and "{HOOK_FOUND}" or "{HOOK_MISSED}"
+                return prev(out, ctx)
+            end)
+        "#
+        ),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ctx, _session) = offload_ctx(&host, &disk_store(dir.path()));
+    ctx.registry = Arc::clone(&reg);
+    ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
+
+    let done = block_on(tool_dispatch::run(
+        OFFLOAD_HOOK_ID.to_owned(),
+        tool,
+        &input,
+        &ctx,
+        CallOrigin::Nested,
+    ));
+
+    assert_eq!(done.output.as_text(), HOOK_FOUND);
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+const HOOK_PROBE_TOOL: &str = "hook_probe";
+const HOOK_PROBE_LAYER: &str = r#"
+    makima.api.set_slot("tool.hook_probe.output", function(prev, out, ctx)
+        return prev(out, ctx)
+    end)
+"#;
+
+#[test_case::test_case("", "false, nil" ; "unhooked")]
+#[test_case::test_case(HOOK_PROBE_LAYER, &format!("true, {OUTPUT_HOOKED_MSG}") ; "hooked")]
+fn a_call_knows_its_output_hook_and_may_not_log_past_it(layer: &str, expected: &str) {
+    let reg = fresh_registry();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"makima.api.register_tool({{
+            name = "{HOOK_PROBE_TOOL}",
+            description = "reports its output hook",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function(_, ctx)
+                local _, err = ctx:offload_log()
+                return tostring(ctx:output_hooked()) .. ", " .. tostring(err)
+            end,
+        }})
+        {layer}"#
+    );
+    host.load_source("hook_probe", &src).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ctx, _session) = offload_ctx(&host, &disk_store(dir.path()));
+    ctx.registry = Arc::clone(&reg);
+    ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
+
+    let done = block_on(tool_dispatch::run(
+        OFFLOAD_HOOK_ID.to_owned(),
+        HOOK_PROBE_TOOL,
+        &json!({}),
+        &ctx,
+        CallOrigin::Nested,
+    ));
+
+    assert_eq!(done.output.as_text(), expected);
 }
 
 #[test]
@@ -713,7 +800,13 @@ fn bash_zero_output_override_finishes_on_exit() {
         &ctx,
     )
     .unwrap();
-    assert_eq!(output, FILE_TRUNCATED_MARKER);
+    let probe_bytes = BASH_PARTIAL_PROBE.len();
+    assert_eq!(
+        output,
+        format!(
+            "[truncated 1 lines, {probe_bytes} bytes; full output not saved: {NO_OFFLOAD_STORE_MSG}]"
+        )
+    );
 }
 
 #[test]
@@ -802,13 +895,11 @@ fn cancelled_bash_large_output_keeps_partial_marker_last() {
         err.rsplit_once('\n')
             .map_or(err.as_str(), |(_, marker)| marker),
     );
-    assert_eq!(
-        std::fs::read_to_string(only_offloaded_file(dir.path())).unwrap(),
-        format!(
-            "{}\n{BASH_PARTIAL_PROBE}",
-            "q".repeat(BASH_CANCEL_OUTPUT_BYTES)
-        )
+    let expected = format!(
+        "{}\n{BASH_PARTIAL_PROBE}\n",
+        "q".repeat(BASH_CANCEL_OUTPUT_BYTES)
     );
+    assert_eq!(only_offloaded(dir.path()), expected);
 }
 
 const CODE_EXECUTION_BLOCKED_TOOL: &str = "blocked_interpreter_child";
@@ -923,9 +1014,8 @@ fn code_execution_cancel_deferred_output_offloads() {
             .rsplit_once('\n')
             .map_or(output.as_str(), |(_, marker)| marker),
     );
-    let files = fs.files();
-    assert_eq!(files.len(), 1);
-    assert_eq!(files[0].1, CODE_EXECUTION_CANCEL_BODY.as_bytes());
+    let (_, saved) = only_in_memory_offload(&fs);
+    assert_eq!(saved, format!("{CODE_EXECUTION_CANCEL_BODY}\n").as_bytes());
     let buf = recv_live_buf(&events_rx, "interpreter-cancel-output").unwrap();
     assert_eq!(
         buf.take().text().matches(BASH_PARTIAL_MARKER_HEAD).count(),
@@ -945,14 +1035,14 @@ makima.api.register_tool({
         body = { type = "string" }, is_error = { type = "boolean" }, trailer = { type = "string" },
     } },
     handler = function(input, ctx)
-        makima.fn.jobstart("true", {
+        assert(makima.fn.jobstart("true", {
             on_exit = function()
                 ctx:finish({
                     llm_output = input.body, is_error = input.is_error,
                     output_limits = { max_lines = 0, trailer = input.trailer },
                 })
             end,
-        })
+        }))
         return nil
     end,
 })
@@ -1062,13 +1152,9 @@ fn bash_large_output_offloads_into_in_memory_store() {
     .unwrap_err();
     assert!(err.contains("Exit code: 3"), "{err}");
     let expected: String = (1..=SEQ_LINES).map(|i| format!("{i}\n")).collect();
-    let files = fs.files();
-    assert_eq!(files.len(), 1);
-    let saved = &files[0].0;
+    let (saved, content) = only_in_memory_offload(&fs);
+    assert!(content == expected.as_bytes(), "the log lost lines");
     assert!(saved.starts_with(&store_dir), "{}", saved.display());
     assert!(!saved.exists(), "nothing may reach the disk");
-    assert_eq!(
-        String::from_utf8(files[0].1.clone()).unwrap(),
-        expected.trim_end()
-    );
+    assert!(err.contains(&saved.display().to_string()), "{err}");
 }
