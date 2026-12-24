@@ -74,7 +74,7 @@ You need `AWS_REGION` and one of these for auth:
 | Container credentials | `AWS_CONTAINER_CREDENTIALS_FULL_URI` |
 | Gateway proxy | `CLAUDE_CODE_SKIP_BEDROCK_AUTH=1` + `ANTHROPIC_BEDROCK_BASE_URL` (skips signing, for a proxy that handles auth) |
 
-`ANTHROPIC_MODEL` overrides the model and `ANTHROPIC_BEDROCK_BASE_URL` the endpoint. These names match Claude Code, so a Bedrock setup from there works here as is.]]
+`ANTHROPIC_MODEL` overrides the model, `-1m` included, and `ANTHROPIC_BEDROCK_BASE_URL` the endpoint. Makima still shows the model you picked, with the limits and the price of the one it calls. These names match Claude Code, so a Bedrock setup from there works here as is.]]
 
 -- The first row of a tier is its default.
 M.def = {
@@ -418,12 +418,20 @@ function M.provider()
     return compat.merge(M.def, rows)
   end
 
+  -- The descriptor keeps the id the user chose, with the limits and the price of
+  -- the model that Bedrock is told to call instead.
   function spec.prepare(ctx, info, config)
-    local refused = refuse(info.id)
+    local called = info
+    if bedrock.enabled() then
+      local _, named = bedrock.called(info.id)
+      called = named == info.id and info or { id = named }
+    end
+    local refused = refuse(called.id)
     if refused then
       return nil, refused
     end
-    local model = compat.describe(M.def, info)
+    local model = compat.describe(M.def, called)
+    model.id = info.id
     local instance, err
     if bedrock.enabled() then
       instance, err = bedrock.instance(ctx)

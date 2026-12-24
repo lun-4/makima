@@ -7,6 +7,7 @@ local REGION = "us-east-1"
 local HOST = "bedrock-runtime.us-east-1.amazonaws.com"
 local BEDROCK_MODEL = "anthropic.claude-3-5-sonnet-20241022-v2:0"
 local MODEL_URL = "https://" .. HOST .. "/model/anthropic.claude-3-5-sonnet-20241022-v2%3A0/invoke-with-response-stream"
+local INFERENCE_PROFILE = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile"
 local CONTAINER_URL = "http://169.254.170.23/v1/credentials"
 local NOW = 1704067200
 local NOW_STAMP = "20240101T000000Z"
@@ -232,6 +233,26 @@ t.case("model_and_endpoint_overrides", function()
     url = bedrock.build_request(request("claude-sonnet-4-5"), REGION)
   end)
   t.eq(url, "http://localhost:8080/model/claude-sonnet-4-5/invoke-with-response-stream")
+end)
+
+t.case("the_body_is_built_for_the_model_called", function()
+  local function body(chosen, override)
+    local result
+    t.with_env({ ANTHROPIC_MODEL = override }, function()
+      local call = request(chosen)
+      call.thinking = { kind = "effort", level = "high" }
+      result = select(2, bedrock.build_request(call, REGION))
+      t.eq(call.model.id, chosen)
+    end)
+    return result
+  end
+  local adaptive = { type = "adaptive", display = "summarized" }
+  for _, override in ipairs({ "us.anthropic.claude-opus-4-8", INFERENCE_PROFILE .. "/us.anthropic.claude-opus-4-8" }) do
+    t.same(body("claude-sonnet-4-5", override).thinking, adaptive, override)
+  end
+  t.eq(body("claude-opus-4-8", "us.anthropic.claude-sonnet-4-5-20250929-v1:0").thinking.type, "enabled")
+  -- This ARN names no model, so the chosen one says what it can do.
+  t.same(body("claude-opus-4-8", INFERENCE_PROFILE .. "/abc123").thinking, adaptive)
 end)
 
 t.case("amz_timestamp", function()

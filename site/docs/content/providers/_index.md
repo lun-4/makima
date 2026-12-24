@@ -87,7 +87,7 @@ You need `AWS_REGION` and one of these for auth:
 | Container credentials | `AWS_CONTAINER_CREDENTIALS_FULL_URI` |
 | Gateway proxy | `CLAUDE_CODE_SKIP_BEDROCK_AUTH=1` + `ANTHROPIC_BEDROCK_BASE_URL` (skips signing, for a proxy that handles auth) |
 
-`ANTHROPIC_MODEL` overrides the model and `ANTHROPIC_BEDROCK_BASE_URL` the endpoint. These names match Claude Code, so a Bedrock setup from there works here as is.
+`ANTHROPIC_MODEL` overrides the model, `-1m` included, and `ANTHROPIC_BEDROCK_BASE_URL` the endpoint. Makima still shows the model you picked, with the limits and the price of the one it calls. These names match Claude Code, so a Bedrock setup from there works here as is.
 
 ### OpenAI
 

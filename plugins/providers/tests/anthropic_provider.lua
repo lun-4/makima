@@ -264,6 +264,56 @@ t.case("image_limits_follow_the_model_and_the_endpoint", function()
   t.same(limits(BEDROCK_ENV, "claude-opus-4-8"), { 2576, 3750000, 100, 15000000 })
 end)
 
+t.case("bedrock_describes_the_model_anthropic_model_names", function()
+  local function described(id, override, env)
+    env = table.clone(env or BEDROCK_ENV)
+    env.ANTHROPIC_MODEL = override
+    return env, prepared(env, id)
+  end
+  local env, ctx, instance, haiku = described("claude-opus-4-8-1m", "us.anthropic.claude-haiku-4-5-20251001-v1:0")
+  t.eq(haiku.id, "claude-opus-4-8-1m")
+  t.eq(haiku.max_output_tokens, 64000)
+  t.eq(haiku.context_window, codec.CONTEXT_WINDOW)
+  t.eq(haiku.max_image_edge, 1568)
+  t.eq(haiku.max_images, 100)
+  t.eq(haiku.max_image_bytes, 3750000)
+  t.eq(haiku.pricing.input, 1.00)
+  t.with_env(env, function()
+    instance.stream(ctx, request(haiku.id, { model = haiku }), t.recorder())
+  end)
+  t.has(ctx.requests[1].url, "/model/us.anthropic.claude-haiku-4-5-20251001-v1%3A0/")
+  local body = makima.json.decode(ctx.requests[1].body)
+  t.eq(body.max_tokens, 64000)
+  t.eq(body.anthropic_beta, nil)
+
+  local _, _, _, opus = described("claude-haiku-4-5", "global.anthropic.claude-opus-4-8-1m")
+  t.eq(opus.max_output_tokens, 128000)
+  t.eq(opus.context_window, codec.LONG_CONTEXT_WINDOW)
+  t.eq(opus.max_images, 600)
+
+  local arn = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123"
+  local _, _, _, unnamed = described("claude-haiku-4-5", arn)
+  t.eq(unnamed.max_output_tokens, 64000)
+
+  local _, _, _, direct = described("claude-haiku-4-5", "claude-opus-4-8", { [KEY_ENV] = "k" })
+  t.eq(direct.max_output_tokens, 64000)
+  t.eq(direct.pricing.input, 1.00)
+end)
+
+t.case("bedrock_refuses_long_context_by_the_model_called", function()
+  local env = table.clone(BEDROCK_ENV)
+  env.ANTHROPIC_MODEL = "us.anthropic.claude-haiku-4-5-20251001-v1:0-1m"
+  t.with_env(env, function()
+    local instance, err = spec.prepare(t.provider_ctx({}), { id = "claude-opus-4-8" }, {})
+    t.eq(instance, nil)
+    t.has(err.message, "claude-haiku-4-5-20251001-v1:0 has no 1M context window")
+  end)
+  env.ANTHROPIC_MODEL = "us.anthropic.claude-opus-4-8"
+  t.with_env(env, function()
+    assert(spec.prepare(t.provider_ctx({}), { id = "claude-haiku-4-5-1m" }, {}))
+  end)
+end)
+
 t.case("curated_models_cover_every_tier", function()
   local tiers = {}
   for _, model in ipairs(spec.models) do

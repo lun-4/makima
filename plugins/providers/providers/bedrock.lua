@@ -27,6 +27,8 @@ local REFRESH_MARGIN_SECS = 300
 local MILLIS = 1000
 local SECONDS_PER_DAY = 86400
 local STATUS_DETAIL = "via Bedrock"
+-- The model's own name in a Bedrock id or ARN.
+local CLAUDE_NAME = "claude%-[^/]*$"
 
 function M.enabled()
   return util.env("CLAUDE_CODE_USE_BEDROCK") == ENABLED
@@ -172,12 +174,24 @@ local function has_examples(tools)
   return false
 end
 
--- The invoke URL and body for {request}. `ANTHROPIC_MODEL` replaces the model
--- id sent, and `ANTHROPIC_BEDROCK_BASE_URL` the regional endpoint. Fast mode
--- exists only on the direct API, so `speed` is never sent.
+-- What a request for model {id} calls: the id to send, which `ANTHROPIC_MODEL`
+-- replaces, and the id that tells what that model can do. An ARN may name no
+-- model, which leaves {id} to tell it.
+function M.called(id)
+  local override = util.env("ANTHROPIC_MODEL")
+  return override or id, override and override:match(CLAUDE_NAME) or id
+end
+
+-- The invoke URL and body for {request}, built for the model it calls (see
+-- `M.called`). `ANTHROPIC_BEDROCK_BASE_URL` replaces the regional endpoint.
+-- Fast mode exists only on the direct API, so `speed` is never sent.
 function M.build_request(request, region)
-  local model_id, long_context = anthropic.strip_long_context(util.env("ANTHROPIC_MODEL") or request.model.id)
-  local body = anthropic.build_body(request)
+  local sent, named = M.called(request.model.id)
+  local model_id, long_context = anthropic.strip_long_context(sent)
+  local called = table.clone(request)
+  called.model = table.clone(request.model)
+  called.model.id = named
+  local body = anthropic.build_body(called)
   body.anthropic_version = API_VERSION
   local betas = {}
   if has_examples(request.tools) then
