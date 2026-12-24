@@ -107,6 +107,11 @@ pub enum Event {
         entry: String,
         reason: String,
     },
+    /// Work beside an activation raised. The entry keeps running.
+    TaskFailed {
+        entry: String,
+        reason: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1162,6 +1167,15 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
             state: self.graph.state(instance)?,
             released: fiber.released,
         })
+    }
+
+    /// Reports work of a live activation that raised. One that is ending breaks its own tasks, so
+    /// those are not reported.
+    pub fn task_failed(&mut self, activation: ActivationId, reason: String) {
+        if let Ok(instance) = self.live_instance(activation) {
+            let entry = self.entry_of(instance);
+            self.events.push(Event::TaskFailed { entry, reason });
+        }
     }
 
     pub fn take_events(&mut self) -> Vec<Event> {

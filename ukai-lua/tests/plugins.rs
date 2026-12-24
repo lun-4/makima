@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use cordis_runtime::{ContractKey, Entry, Event, Layer, Limits};
+use cordis_runtime::{ContractKey, Entry, Event, Layer, LifecycleState, Limits};
 use futures::FutureExt;
 use luau_check::{Definitions, Diagnostic, ModuleResolver, check};
 use serde_json::{Value, json};
@@ -463,6 +463,20 @@ fn cleanup_can_use_a_provider_that_is_leaving_too() {
     fixture.compose(&[journal(), plugin("subject")]);
     fixture.compose(&[]);
     assert_eq!(fixture.lines(), ["bye"]);
+}
+
+#[test]
+fn a_task_that_raises_is_reported_and_its_entry_goes_on() {
+    let body = "context:spawn(function() error('no luck') end)";
+    let mut fixture = Fixture::new(sources(&[("@test/subject", &noting(body))]));
+    fixture.compose(&[journal(), plugin("subject")]);
+    assert!(fixture.host.take_events().iter().any(|event| matches!(
+        event,
+        Event::TaskFailed { entry, reason } if entry == "subject" && reason.contains("no luck")
+    )));
+    let entries = fixture.host.entries();
+    let subject = entries.iter().find(|entry| entry.path == "subject");
+    assert_eq!(subject.unwrap().state, Some(LifecycleState::Active));
 }
 
 #[test]

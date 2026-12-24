@@ -44,7 +44,7 @@ const NAME: &str = contracts::Command::NAME;
 const DESCRIPTION: &str = contracts::Command::DESCRIPTION;
 const RUN: &str = contracts::Command::RUN.name;
 
-/// What a handler did wrong, by entry.
+/// What a handler or a task did wrong, by entry.
 type Complaint = (String, String);
 
 pub(super) fn run(unstarted: Unstarted, backing: Backing) {
@@ -229,8 +229,14 @@ impl Driver {
         let events = self.host.take_events();
         for event in &events {
             report(event);
-            if let Happened::Active { entry } = event {
-                self.complaints.remove(entry);
+            match event {
+                Happened::Active { entry } => {
+                    self.complaints.remove(entry);
+                }
+                Happened::TaskFailed { entry, reason } => {
+                    self.complaints.insert(entry.clone(), reason.clone());
+                }
+                _ => {}
             }
         }
         if !events.is_empty() {
@@ -678,6 +684,9 @@ fn report(event: &Happened) {
         }
         Happened::Blocked { entry, reason } => {
             tracing::warn!(entry, reason, "plugin entry cannot start");
+        }
+        Happened::TaskFailed { entry, reason } => {
+            tracing::warn!(entry, reason, "a task of a plugin entry failed");
         }
     }
 }

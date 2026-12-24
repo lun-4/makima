@@ -667,6 +667,9 @@ impl Host {
             };
             live.tasks.remove(&effect);
             if !live.loading {
+                if let Err(reason) = result {
+                    state.runtime.task_failed(id, reason);
+                }
                 return Ok(());
             }
         }
