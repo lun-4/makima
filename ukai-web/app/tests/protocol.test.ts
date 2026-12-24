@@ -204,6 +204,7 @@ function writing(isConnected = true) {
   const draft = new Draft({
     say: (text) => said.push(text),
     changed: () => {},
+    agent: () => undefined,
     send: (text: string, pictures: Picture[]) => {
       if (isConnected) sent.push([text, pictures.map(({ name }) => name)]);
       return isConnected ? undefined : "not connected";
@@ -225,6 +226,20 @@ test("a message waits for the images that are still being read", async () => {
   await added;
   assert.deepEqual(sent, [["look", ["one", "two"]]]);
   assert.deepEqual([draft.held, draft.pictures, draft.sent], [undefined, [], 1]);
+});
+
+test("an image that comes after a message was sent is no part of it", async () => {
+  const { draft, sent, said } = writing();
+  const one = slowly("one");
+  const added = draft.add([one.file]);
+  draft.send("look");
+  const late = slowly("late");
+  late.read();
+  await draft.add([late.file]);
+  one.read();
+  await added;
+  assert.deepEqual([sent, draft.pictures, draft.reading], [[["look", ["one"]]], [], 0]);
+  assert.match(said[0] ?? "", /still waits for its images/);
 });
 
 test("an image alone is a message too", async () => {
@@ -466,6 +481,47 @@ test("a message is kept while the thread is being opened", async () => {
   await new Promise(setImmediate);
   assert.match(said.at(-1) ?? "", /no. This was not sent:\nearly/);
   thread.leave();
+});
+
+test("a message that the worker refused gives its text back", async () => {
+  const { thread, said, next, open, peer } = followed();
+  await open();
+  thread.draft.send("for nobody");
+  const prompt = await next("session/prompt");
+  peer()?.notice("_makima/session/admitted", {
+    session_id: "t",
+    request: 3,
+    agent: "child",
+    outcome: { refused: "the agent has ended" },
+  });
+  prompt.failed(new RpcError(-1000, "the agent has ended"));
+  await new Promise(setImmediate);
+  assert.deepEqual(said, ["the agent has ended. This was not sent:\nfor nobody"]);
+  thread.leave();
+});
+
+test("a message is for the agent that the user wrote it to", async () => {
+  const { thread, follow, asked, open } = followed();
+  const agents = () => asked.flatMap(({ method, params }) =>
+    method === "session/prompt" ? [(params as { _meta: { agent?: string } })._meta.agent] : [],
+  );
+  await open();
+  thread.shown = "child";
+  const one = slowly("one");
+  const added = thread.draft.add([one.file]);
+  thread.draft.send("look");
+  thread.shown = undefined;
+  one.read();
+  await added;
+  assert.deepEqual(agents(), ["child"]);
+
+  thread.shown = "child";
+  thread.draft.text = "not sent";
+  thread.leave();
+  const again = follow();
+  assert.deepEqual([again.draft.text, again.shown], ["not sent", "child"]);
+  again.draft.text = "";
+  again.leave();
 });
 
 test("a folder is chosen so that what is in it can be chosen next", async () => {

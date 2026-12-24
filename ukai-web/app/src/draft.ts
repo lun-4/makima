@@ -13,8 +13,10 @@ export type Picture = { id: number; name: string; type: string; data: string; ur
 export type Desk = {
   say(text: string, bad: boolean): void;
   changed(): void;
+  /** Whom the user writes to, unless that is the main agent. */
+  agent(): string | undefined;
   /** Tells why it cannot go out now, if it cannot. */
-  send(text: string, pictures: Picture[]): string | undefined;
+  send(text: string, pictures: Picture[], agent: string | undefined): string | undefined;
 };
 
 function base64(bytes: Uint8Array): string {
@@ -34,6 +36,8 @@ export class Draft {
   pictures: Picture[] = [];
   /** The text of a message that goes out once every image is read. */
   held: string | undefined;
+  /** Whom it is for, once it is held or its thread is left. */
+  agent: string | undefined;
   /** How many messages went out, for the field to know when it is to be empty. */
   sent = 0;
   /** How many images are still being read. */
@@ -51,6 +55,7 @@ export class Draft {
   }
 
   async add(files: Iterable<File>): Promise<void> {
+    if (this.held !== undefined) return this.desk.say("The message before this one still waits for its images", true);
     const all = [...files];
     this.reading += all.length;
     this.desk.changed();
@@ -92,6 +97,7 @@ export class Draft {
   /** Sends the message, now or once its images are read. */
   send(text: string): void {
     if (this.held !== undefined) return;
+    this.agent = this.desk.agent();
     if (this.reading) this.held = text;
     else if (text || this.pictures.length) this.#deliver(text);
     this.desk.changed();
@@ -104,7 +110,7 @@ export class Draft {
   }
 
   #deliver(text: string): void {
-    const refusal = this.desk.send(text, this.pictures);
+    const refusal = this.desk.send(text, this.pictures, this.agent);
     if (refusal !== undefined) return this.#keep(refusal);
     this.held = undefined;
     this.text = "";

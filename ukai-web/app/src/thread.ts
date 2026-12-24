@@ -273,10 +273,12 @@ export class Thread extends Store {
         this.changed();
         this.#closeOnceSent();
       },
-      send: (text, pictures) => this.#send(text, pictures),
+      agent: () => this.shown,
+      send: (text, pictures, agent) => this.#send(text, pictures, agent),
     };
     this.draft = daemon.drafts.get(this.id) ?? new Draft(desk);
     this.draft.desk = desk;
+    this.shown = this.draft.agent;
     daemon.drafts.delete(this.id);
     void this.#run();
   }
@@ -299,6 +301,7 @@ export class Thread extends Store {
     const { draft } = this;
     // What was not sent is there again when the thread is.
     if (draft.held === undefined && !draft.isEmpty) {
+      draft.agent = this.shown;
       this.daemon.drafts.set(this.id, draft);
       this.draft = new Draft(draft.desk);
     }
@@ -324,7 +327,7 @@ export class Thread extends Store {
     return this.#isOpen ? undefined : OPENING;
   }
 
-  #send(text: string, pictures: Picture[]): string | undefined {
+  #send(text: string, pictures: Picture[], agent: AgentId | undefined): string | undefined {
     const closed = this.#closedFor;
     if (closed) return closed;
     const blocks: ContentBlock[] = [
@@ -333,8 +336,8 @@ export class Thread extends Store {
     ];
     const name = /^\/(\S+)/.exec(text)?.[1];
     this.remember(text);
-    if (this.commands.some((info) => info.name.replace(/^\//, "") === name)) this.run(blocks);
-    else this.prompt(blocks);
+    if (this.commands.some((info) => info.name.replace(/^\//, "") === name)) this.run(blocks, agent);
+    else this.prompt(blocks, agent);
     return undefined;
   }
 
@@ -533,8 +536,8 @@ export class Thread extends Store {
         break;
       case SESSION_ADMITTED: {
         const { outcome, request } = params;
-        if (typeof request === "number") this.#confirm(request);
-        if ("refused" in outcome) this.daemon.say(outcome.refused, true);
+        // A refused one is answered with an error, and that gives the text back.
+        if (typeof request === "number" && "admitted" in outcome) this.#confirm(request);
         break;
       }
       case ANSWERED: {
@@ -901,8 +904,7 @@ export class Thread extends Store {
     if (this.#sent.delete(id)) this.#closeOnceSent();
   }
 
-  prompt(blocks: ContentBlock[]): void {
-    const agent = this.shown;
+  prompt(blocks: ContentBlock[], agent: AgentId | undefined): void {
     const closed = this.#closedFor;
     if (closed || !this.#rpc) return this.daemon.say(closed ?? "not connected", true);
     if (agent ?? this.journal.root) this.failures.delete(agent ?? this.journal.root ?? "");
@@ -918,8 +920,8 @@ export class Thread extends Store {
     answer.catch((error) => this.#giveBack(id, error, text)).finally(() => this.#confirm(id));
   }
 
-  run(blocks: ContentBlock[]): void {
-    const agent = this.agent;
+  run(blocks: ContentBlock[], chosen: AgentId | undefined): void {
+    const agent = chosen ?? this.journal.root;
     const closed = this.#closedFor;
     if (closed || !this.#rpc) return this.daemon.say(closed ?? "not connected", true);
     const { id, answer } = this.#rpc.ask(COMMANDS_RUN, {
