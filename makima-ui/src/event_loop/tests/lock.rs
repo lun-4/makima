@@ -94,7 +94,7 @@ fn shutdown_reports_unsaved_records_for_after_the_tui(retiring: bool) {
     let mut harness = RuntimeHarness::new();
     let runtime = harness.runtime(harness.session());
     let old = runtime.id();
-    harness.ctx().host.stick_writer_for_test(old, stuck);
+    harness.ctx().host().stick_writer_for_test(old, stuck);
     let notice = format!("of session {old} were not saved");
     let mut terminal = test_tty();
     let mut event_loop = event_loop_on(&mut harness, runtime, &mut terminal);
@@ -145,7 +145,7 @@ fn lost_session_says_why_and_is_resumable_only_if_it_exists(deleted: bool) {
             .unwrap();
     }
 
-    harness.ctx().host.beat_for_test(id, |mut lease| {
+    harness.ctx().host().beat_for_test(id, |mut lease| {
         let beat = lease.heartbeat();
         (lease, beat)
     });
@@ -226,7 +226,10 @@ fn open_held_implementation(
         model: event_loop.ctx.model_slot.load().model.clone(),
         provider: Arc::new(StubProvider),
     };
-    event_loop.ctx.host.keep_linked_for_test(session, provider);
+    event_loop
+        .ctx
+        .host()
+        .keep_linked_for_test(session, provider);
     let kind = SessionReplacementKind::Linked {
         id,
         draft: draft.unwrap_or_default().into(),

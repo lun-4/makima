@@ -318,7 +318,7 @@ fn restored_plan_prepares_saved_path_before_actor_admission(blocked: bool) {
     const PLAN: &str = "restored-plan.md";
     const CONTENT: &str = "approved plan restored before admission";
     let harness = RuntimeHarness::new();
-    let host = &harness.ctx().host;
+    let host = harness.ctx().host();
     let mut session = host.rooted_for_test(harness.session());
     let root = session.root_agent_id().unwrap();
     let mut stored = session.latest_state().unwrap().scopes[&Some(root)]
@@ -626,7 +626,7 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(
     with_event_loop_runtime_providers(
         &providers,
         |harness| {
-            let host = &harness.ctx().host;
+            let host = harness.ctx().host();
             let mut session = host.rooted_for_test(harness.session());
             let root = session.root_agent_id().unwrap();
             let mut stored = session.latest_state().unwrap().scopes[&Some(root)]

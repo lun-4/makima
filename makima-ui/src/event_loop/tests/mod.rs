@@ -112,6 +112,8 @@ use makima_storage::model::read_model;
 use makima_storage::session_state::{StateChange, StoredStateRecord, StoredTurnOrigin};
 use makima_storage::sessions::{HistorySnapshot, read_prefs};
 
+const NO_FIXTURE: &str = "the tab's worker is a real process";
+
 /// Reads like the worker's session, for tests that look past the client.
 impl Deref for SessionRuntime {
     type Target = LiveSession;
@@ -121,25 +123,49 @@ impl Deref for SessionRuntime {
     }
 }
 
+/// The worker's side of a [`TabCtx`], for tests that look past the client.
+#[derive(Clone)]
+pub(super) struct WorkerFixture {
+    host: SessionHost,
+    /// What {host} prepares models with, for tests to replace.
+    preparer: Arc<Mutex<ModelPreparer>>,
+}
+
 /// What the worker opens sessions with.
 impl Deref for TabCtx {
     type Target = HostCtx;
 
     fn deref(&self) -> &HostCtx {
-        self.host.ctx_for_test()
+        self.host().ctx_for_test()
     }
 }
 
 /// Test entry points that leave a runtime running, as the event loop does
 /// once it holds a tab.
 impl TabCtx {
+    fn worker_fixture(&self) -> &WorkerFixture {
+        self.fixture.as_ref().expect(NO_FIXTURE)
+    }
+
+    pub(in crate::event_loop) fn host(&self) -> &SessionHost {
+        &self.worker_fixture().host
+    }
+
+    fn set_host(&mut self, host: SessionHost) {
+        self.fixture.as_mut().expect(NO_FIXTURE).host = host;
+    }
+
+    fn preparer(&self) -> &Mutex<ModelPreparer> {
+        &self.worker_fixture().preparer
+    }
+
     pub(in crate::event_loop) fn spawn_runtime(
         &self,
         session: AppSession,
         provider: Option<PreparedProvider>,
     ) -> color_eyre::Result<SessionRuntime> {
         let opened = self
-            .host
+            .host()
             .open_seed_for_test(session, provider)
             .map_err(|refusal| eyre!(refusal.message))?;
         let attached = smol::block_on(self.clone().attach(opened));
@@ -177,9 +203,9 @@ impl EventLoop<'_> {
     pub(in crate::event_loop) fn use_plugins_of(&mut self, events: makima_lua::EventHandle) {
         let ctx = HostCtx {
             events: events.clone(),
-            ..self.ctx.host.ctx_for_test().clone()
+            ..self.ctx.host().ctx_for_test().clone()
         };
-        self.ctx.host = SessionHost::for_test(ctx);
+        self.ctx.set_host(SessionHost::for_test(ctx));
         self.ctx.lua_event_handle = port_on(&self.ctx, events);
     }
 
@@ -404,7 +430,7 @@ const PUMP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Has the loop hear how the worker's store is, once that changed.
 pub(super) fn follow_store(event_loop: &mut EventLoop<'_>) {
-    let state = event_loop.ctx.host.storage_for_test();
+    let state = event_loop.ctx.host().storage_for_test();
     let StorageState {
         disconnected_since_ms,
         refusal,
@@ -433,8 +459,8 @@ pub(super) fn replace_runtime(event_loop: &mut EventLoop<'_>, idx: usize, runtim
 /// Puts {seed} in place of {current}, whose session it is, as after a worker
 /// that died.
 pub(super) fn reopen(ctx: &TabCtx, current: &mut SessionRuntime, seed: AppSession) {
-    ctx.host.release_for_test(seed.id);
-    let opened = ctx.host.open_seed_for_test(seed, None).unwrap();
+    ctx.host().release_for_test(seed.id);
+    let opened = ctx.host().open_seed_for_test(seed, None).unwrap();
     let attached = smol::block_on(ctx.clone().attach(opened));
     let runtime = *attached.map_err(|refusal| refusal.message).unwrap();
     drop(install_runtime(current, runtime));
@@ -475,13 +501,13 @@ pub(super) fn live_agent(event_loop: &EventLoop<'_>, idx: usize) -> Option<Agent
 
 /// {ctx}'s sessions behind the plugin host of {events}.
 pub(super) fn port_on(ctx: &TabCtx, events: makima_lua::EventHandle) -> LuaPort {
-    LuaPort::direct_on(events, ctx.host.clone())
+    LuaPort::direct_on(events, ctx.host().clone())
 }
 
 /// Limits the agents of session {idx} to {policy}.
 pub(super) fn limit_models(event_loop: &EventLoop<'_>, idx: usize, policy: Arc<ModelPolicy>) {
     let id = event_loop.sessions[idx].id();
-    event_loop.ctx.host.set_model_policy_for_test(id, policy);
+    event_loop.ctx.host().set_model_policy_for_test(id, policy);
 }
 
 /// The right to write {runtime}'s session.
@@ -539,7 +565,7 @@ pub(super) fn pump_until(
         while let Ok(event) = event_loop.internal_rx.try_recv() {
             event_loop.handle_internal(event);
         }
-        while let Some(notice) = event_loop.ctx.host.try_notice_for_test() {
+        while let Some(notice) = event_loop.ctx.host().try_notice_for_test() {
             event_loop.render_in(event_loop.focused, UiAction::WorkerNotice(notice));
         }
         follow_store(event_loop);
@@ -964,13 +990,13 @@ pub(super) fn probe(event_loop: &EventLoop<'_>, act: ProbeFor) -> Probe {
 
 /// What {ctx} prepares models with now.
 pub(super) fn preparer(ctx: &TabCtx) -> ModelPreparer {
-    Arc::clone(&*ctx.preparer.lock().unwrap())
+    Arc::clone(&*ctx.preparer().lock().unwrap())
 }
 
 /// Prepares models with {prepare} from now on, also for sessions that are
 /// open already.
 pub(super) fn set_preparer(ctx: &TabCtx, prepare: ModelPreparer) {
-    *ctx.preparer.lock().unwrap() = prepare;
+    *ctx.preparer().lock().unwrap() = prepare;
 }
 
 struct RuntimeHarness {
@@ -1043,7 +1069,7 @@ impl RuntimeHarness {
                     prepare(model)
                 }
             }),
-            storage: storage.clone(),
+            storage,
             permissions,
             commands: command_runtime.registry.clone(),
             ..HostCtx::for_test(
@@ -1058,8 +1084,6 @@ impl RuntimeHarness {
             )
         });
         let ctx = TabCtx {
-            preparer,
-            storage,
             config: AgentConfig::default(),
             ui_config: UiConfig::default(),
             env: ClientEnv::default(),
@@ -1074,7 +1098,10 @@ impl RuntimeHarness {
             command_runtime,
             trust_question: None,
             worker: WorkerLink::unattached(flume::unbounded().1),
-            host: sessions,
+            fixture: Some(WorkerFixture {
+                host: sessions,
+                preparer,
+            }),
         };
         Self {
             _temp_dir: temp_dir,
@@ -1095,18 +1122,18 @@ impl RuntimeHarness {
     /// open yet.
     fn change_host(&mut self, change: impl FnOnce(&mut HostCtx)) {
         let ctx = self.ctx.as_mut().unwrap();
-        let mut host = ctx.host.ctx_for_test().clone();
+        let mut host = ctx.host().ctx_for_test().clone();
         change(&mut host);
         let events = host.events.clone();
-        ctx.host = SessionHost::for_test(host);
-        ctx.lua_event_handle = LuaPort::direct_on(events, ctx.host.clone());
+        ctx.set_host(SessionHost::for_test(host));
+        ctx.lua_event_handle = LuaPort::direct_on(events, ctx.host().clone());
     }
 
     /// Has the tabs reach the worker over the loopback, for as long as that
     /// lives.
     fn connect_loopback(&mut self) -> Loopback {
         let ctx = self.ctx.as_mut().unwrap();
-        let end = HostEnd::from(&self._host).with_sessions(ctx.host.clone());
+        let end = HostEnd::from(&self._host).with_sessions(ctx.host().clone());
         let loopback = Loopback::spawn(end).unwrap();
         ctx.lua_event_handle = loopback.port();
         loopback

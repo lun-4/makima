@@ -625,7 +625,7 @@ fn a_new_provider_is_announced_without_the_loop() {
                 provider: Arc::new(StubProvider),
             });
             let id = event_loop.sessions[0].id();
-            let sessions = &event_loop.ctx.host;
+            let sessions = event_loop.ctx.host();
             sessions.refresh_model_for_test(id, expected, replacement);
             let announced = poll_until(PUMP_TIMEOUT, || {
                 bar_texts(host, WATCHER).contains_key(ITEM).then_some(())

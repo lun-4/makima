@@ -4,21 +4,15 @@ use color_eyre::Result;
 use color_eyre::eyre::eyre;
 
 use makima_agent::AgentConfig;
-#[cfg(test)]
-use makima_agent::session::coordinator::ModelPreparer;
 use makima_config::UiConfig;
 use makima_config::env::ClientEnv;
 use makima_config::project::TrustQuestion;
 use makima_domain::{ModelId, ModelPolicy};
-#[cfg(test)]
-use makima_lua::session_host::SessionHost;
 use makima_lua::session_host::{Refusal, session_has_content};
 use makima_lua::{
     BarReader, CloseReason, HintReader, KeymapReader, LuaPort, McpReader, OpenParams,
     OpenedSession, SessionClient, ToastReader, ToolHeader,
 };
-#[cfg(test)]
-use makima_storage::StateDir;
 use tracing::warn;
 
 use crate::agent::RuntimeChannels;
@@ -30,15 +24,14 @@ use crate::components::arg_completion::ThemeCompletion;
 use crate::workers::{TabWorker, WorkerLink, WorkerSetup};
 
 use super::SessionRuntime;
+#[cfg(test)]
+use super::tests::WorkerFixture;
 
 const NO_CONFIG_ERR: &str = "the worker did not describe the session it opened";
 
 /// What a tab is made with: its worker, and what that read for the tab.
 #[derive(Clone)]
 pub(super) struct TabCtx {
-    /// The worker's, for tests that look past the client.
-    #[cfg(test)]
-    pub(super) storage: StateDir,
     pub(super) config: AgentConfig,
     pub(super) ui_config: UiConfig,
     pub(super) env: ClientEnv,
@@ -53,18 +46,8 @@ pub(super) struct TabCtx {
     pub(super) command_runtime: Arc<CommandRuntime>,
     pub(super) trust_question: Option<TrustQuestion>,
     pub(super) worker: WorkerLink,
-    /// The worker's sessions, for tests that look past the client.
     #[cfg(test)]
-    pub(super) host: SessionHost,
-    /// What {host} prepares models with, for tests to replace.
-    #[cfg(test)]
-    pub(super) preparer: Arc<std::sync::Mutex<ModelPreparer>>,
-}
-
-/// Tests make a context around a worker they can look into.
-#[cfg(test)]
-fn no_fixture() -> (StateDir, SessionHost, Arc<std::sync::Mutex<ModelPreparer>>) {
-    unimplemented!("a test has no worker process")
+    pub(super) fixture: Option<WorkerFixture>,
 }
 
 /// A session this client follows, before it has a tab.
@@ -104,8 +87,6 @@ impl TabCtx {
             notice,
             warnings,
         } = setup;
-        #[cfg(test)]
-        let (storage, host, preparer) = no_fixture();
         let surfaces = frontend.surfaces();
         let port = frontend.port();
         port.set_clock_format(crate::clock::resolved(ui_config.clock_format));
@@ -113,8 +94,6 @@ impl TabCtx {
             crate::theme::default_provider().clone(),
         ));
         let ctx = Self {
-            #[cfg(test)]
-            storage,
             config,
             ui_config,
             env,
@@ -130,9 +109,7 @@ impl TabCtx {
             trust_question,
             worker: WorkerLink::new(frontend, process),
             #[cfg(test)]
-            host,
-            #[cfg(test)]
-            preparer,
+            fixture: None,
         };
         let greeting = Greeting {
             needs_login,
@@ -235,7 +212,7 @@ impl TabCtx {
             events: client,
             root,
             #[cfg(test)]
-            live: LiveSession::of(&self.host, session_id),
+            live: LiveSession::of(self.host(), session_id),
         };
         handles.apply_to_app(&mut app);
         Ok(SessionRuntime::new(

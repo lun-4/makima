@@ -584,7 +584,7 @@ fn model_spec_requests_follow_the_pinned_target_policy() {
         let policy = Arc::new(ModelPolicy::new(&[], &[EXCLUDED.into()]).unwrap());
         event_loop
             .ctx
-            .host
+            .host()
             .set_model_policy_for_test(second.id(), policy);
         event_loop.sessions.push(second);
         event_loop.set_focused(1);

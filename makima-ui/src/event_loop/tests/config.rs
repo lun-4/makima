@@ -159,7 +159,10 @@ fn child_config_adapter_rejects_closed_or_replaced_incarnation(
             |_| Ok::<Box<dyn ActorBackend>, String>(Box::new(ForwardedCommandBackend)),
         ))
         .unwrap();
-        let reserve = event_loop.ctx.host.config_mutations_for_test(runtime.id());
+        let reserve = event_loop
+            .ctx
+            .host()
+            .config_mutations_for_test(runtime.id());
         if close_before_reservation {
             child.close_subtree().unwrap();
             assert!(reserve(&child, CheckpointPublication::default()).is_err());
@@ -1314,7 +1317,7 @@ fn reset_preserves_outgoing_yolo(startup_yolo: bool, current_yolo: bool) {
         effect: makima_storage::sessions::StoredEffect::Allow,
     }];
     let ctx = harness.ctx();
-    let opened = ctx.host.open_changed_for_test(replacement, |options| {
+    let opened = ctx.host().open_changed_for_test(replacement, |options| {
         options.permission_base = Some(Arc::clone(&runtime.session.permissions));
     });
     let attached = smol::block_on(ctx.clone().attach(opened.unwrap()));

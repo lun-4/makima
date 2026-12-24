@@ -299,7 +299,7 @@ fn serve(
     gone: Option<flume::Receiver<Infallible>>,
 ) -> ServedWorker {
     let ctx = harness.ctx.as_mut().unwrap();
-    let end = HostEnd::from(&harness._host).with_sessions(ctx.host.clone());
+    let end = HostEnd::from(&harness._host).with_sessions(ctx.host().clone());
     let leaving = Leaving {
         alone_for: HANG_GUARD,
         now,
@@ -308,7 +308,7 @@ fn serve(
     let served = ServedWorker::start_until(end, leaving).unwrap();
     let frontend = Frontend::connect(served.address().clone(), "test", gone).unwrap();
     let port = frontend.port();
-    ctx.lua_event_handle = port.knowing(harness._host.event_handle(), ctx.host.clone());
+    ctx.lua_event_handle = port.knowing(harness._host.event_handle(), ctx.host().clone());
     ctx.worker = WorkerLink::new(frontend, Arc::new(Killed));
     served
 }

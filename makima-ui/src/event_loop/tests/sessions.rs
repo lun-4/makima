@@ -224,7 +224,7 @@ fn background_deletion_drains_in_flight_offload_persistence(lose_ownership: bool
         })));
         let opened = event_loop
             .ctx
-            .host
+            .host()
             .open_changed_for_test(session, |options| {
                 options.offload = Some(Arc::clone(&store));
             })
@@ -418,7 +418,7 @@ fn background_deletion_lease_failure_cancels_and_drains_active_turn() {
         assert!(!dropped.load(Ordering::Acquire));
         let (beating_tx, beating) = flume::bounded(1);
         let (lose, lost) = flume::bounded::<()>(1);
-        event_loop.ctx.host.beat_for_test(id, move |lease| {
+        event_loop.ctx.host().beat_for_test(id, move |lease| {
             beating_tx.send(()).unwrap();
             lost.recv().unwrap();
             (lease, Ok(session_lock::LockBeat::Lost))

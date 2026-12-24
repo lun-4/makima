@@ -40,7 +40,7 @@ fn tab_opened_during_an_outage_shows_it(replace: bool) {
     const REFUSAL: &str = "protocol mismatch";
     with_event_loop(|event_loop| {
         let fault = Arc::new(FaultStore::new(event_loop.ctx.storage.store().unwrap()));
-        event_loop.ctx.host.follow_store_for_test(fault.clone());
+        event_loop.ctx.host().follow_store_for_test(fault.clone());
         fault.set_status(Some(StoreStatus::Disconnected {
             since_ms: OUTAGE_SINCE_MS,
         }));
@@ -71,7 +71,7 @@ fn storage_refusal_shows_why_storage_is_disconnected() {
     const REFUSAL: &str = "storage token rejected";
     with_bars(|event_loop, host| {
         let fault = Arc::new(FaultStore::new(event_loop.ctx.storage.store().unwrap()));
-        event_loop.ctx.host.follow_store_for_test(fault.clone());
+        event_loop.ctx.host().follow_store_for_test(fault.clone());
         fault.set_status(Some(StoreStatus::Disconnected {
             since_ms: OUTAGE_SINCE_MS,
         }));
@@ -98,7 +98,7 @@ fn storage_status_transition_marks_dirty() {
     with_bars(|event_loop, host| {
         let fault = Arc::new(FaultStore::new(event_loop.ctx.storage.store().unwrap()));
         store::install(&event_loop.ctx.storage, fault.clone());
-        event_loop.ctx.host.follow_store_for_test(fault.clone());
+        event_loop.ctx.host().follow_store_for_test(fault.clone());
         assert!(!shows_outage(event_loop, host));
 
         fault.set_status(Some(StoreStatus::Disconnected {

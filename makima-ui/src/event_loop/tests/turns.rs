@@ -640,7 +640,7 @@ fn rewind_runtime(harness: &mut RuntimeHarness, fail_fork: bool) -> SessionRunti
         });
         let writer = SessionWriter::with_store(Arc::new(store), &stored);
         writer.bind_publication_guard(Some(lease_guard(&runtime)));
-        ctx.host.with_runtime(runtime.id(), |live| {
+        ctx.host().with_runtime(runtime.id(), |live| {
             live.checkpoint = SessionPersistence::from_writer(Arc::new(writer.clone()));
         });
         runtime
@@ -1116,7 +1116,7 @@ fn recovered_turn_waits_for_committed_startup_model_fallback(startup_pending: bo
             let mut saved_model = Model::from_id(model_id(PREPARED_MODEL));
             saved_model.pricing.input = SAVED_INPUT_PRICE;
             let opened = ctx
-                .host
+                .host()
                 .open_waiting_for_test(
                     session,
                     PreparedProvider {
@@ -1159,7 +1159,7 @@ fn recovered_turn_waits_for_committed_startup_model_fallback(startup_pending: bo
                 &event_loop.ctx,
                 sync_preparer(|_| Err(Arc::from(RESTORE_FAILURE))),
             );
-            let host = event_loop.ctx.host.clone();
+            let host = event_loop.ctx.host().clone();
             host.await_provider_for_test(session, waiter);
             // Only that is rendered, as the session's own events are read below.
             let warned = poll_until(PUMP_TIMEOUT, || host.try_notice_for_test());

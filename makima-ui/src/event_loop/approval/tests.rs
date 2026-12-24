@@ -1411,7 +1411,7 @@ fn hold_preparation(event_loop: &EventLoop<'_>) -> Held {
 /// Has another process take the session, and the tab hear of it.
 fn lose_lease(event_loop: &mut EventLoop<'_>, index: usize) {
     let id = event_loop.sessions[index].id();
-    event_loop.ctx.host.lose_lease_for_test(id, false);
+    event_loop.ctx.host().lose_lease_for_test(id, false);
     let heard = poll_until(WAIT, || {
         event_loop.sessions[index].follow_end().then_some(())
     });
@@ -1426,7 +1426,7 @@ fn hook_child_checkpoint(
 ) {
     let orchestration: &Arc<AgentOrchestration> = &event_loop.ctx.orchestration;
     let id = event_loop.sessions[index].id();
-    let reserve = event_loop.ctx.host.config_mutations_for_test(id);
+    let reserve = event_loop.ctx.host().config_mutations_for_test(id);
     let hook = Arc::new(Mutex::new(Some(hook)));
     let (manager, root) = event_loop.sessions[index].handles.manager_and_root();
     let target = manager.lookup(root).unwrap();
@@ -2097,7 +2097,7 @@ fn inflight_heartbeat_does_not_abort(fresh: bool) {
         let (entered, entry) = flume::bounded(1);
         let (release, gate) = flume::bounded(1);
         let id = event_loop.sessions[index].id();
-        event_loop.ctx.host.beat_for_test(id, move |lease| {
+        event_loop.ctx.host().beat_for_test(id, move |lease| {
             entered.send(()).unwrap();
             gate.recv().unwrap();
             (lease, Ok(session_lock::LockBeat::Held))
@@ -2123,7 +2123,7 @@ fn lock_lost_while_waiting_keeps_lock_lost_message(fresh: bool) {
         let (entered, entry) = flume::bounded(1);
         let (release, gate) = flume::bounded(1);
         let id = event_loop.sessions[index].id();
-        event_loop.ctx.host.beat_for_test(id, move |lease| {
+        event_loop.ctx.host().beat_for_test(id, move |lease| {
             entered.send(()).unwrap();
             gate.recv().unwrap();
             (lease, Ok(session_lock::LockBeat::Lost))
