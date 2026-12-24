@@ -1,0 +1,29 @@
+[package]
+name = "ukai-phone"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "ukai's client for a phone app, without its screens"
+license.workspace = true
+
+[lib]
+crate-type = ["lib", "cdylib"]
+
+[features]
+# The program that writes the Kotlin side.
+bindgen = ["uniffi/cli"]
+
+[[bin]]
+name = "uniffi-bindgen"
+required-features = ["bindgen"]
+
+[dependencies]
+thiserror = { workspace = true }
+uniffi = { workspace = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { workspace = true }
+ukai-net = { workspace = true }
+
+[dev-dependencies]
+test-case = { workspace = true }

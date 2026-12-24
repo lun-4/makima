@@ -23,6 +23,10 @@ use tokio::{
 
 pub use self::streams::{ByteReader, ByteStream, ByteWriter, Streams};
 
+/// See [`iroh::dns::install_android_jni_context`].
+#[cfg(target_os = "android")]
+pub use iroh::dns::install_android_jni_context as install_android_context;
+
 const ALPN: &[u8] = b"ukai/1";
 const THREAD_NAME: &str = "ukai-net";
 const WORKER_THREADS: usize = 2;
