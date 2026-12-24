@@ -1,0 +1,3 @@
+# On top of ukai-phone/uniffi.toml. Every object of the Kotlin side has a `close` of its own already.
+[crates.ukai_phone.bindings.kotlin.rename]
+"ThreadHandle.close" = "leave"

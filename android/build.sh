@@ -31,14 +31,13 @@ fi
 cargo build --locked -p ukai-phone --lib
 rm -rf "$out/generated"
 cargo run --locked -q -p ukai-phone --features bindgen --bin uniffi-bindgen -- \
-  generate --no-format --language kotlin --out-dir "$out/generated" \
+  generate --no-format --language kotlin --config android/uniffi.toml --out-dir "$out/generated" \
   "$rust_out/debug/libukai_phone.so"
 
 if [ -z "$only_bindings" ]; then
   while read -r target abi; do
     cargo build --locked --release -p ukai-phone --lib --target "$target"
     install -D "$rust_out/$target/release/libukai_phone.so" "$out/jniLibs/$abi/libukai_phone.so"
-    "$llvm/llvm-strip" --strip-unneeded "$out/jniLibs/$abi/libukai_phone.so"
   done <<'TARGETS'
 aarch64-linux-android arm64-v8a
 x86_64-linux-android x86_64
