@@ -19,3 +19,4 @@ ukai-protocol = { workspace = true }
 
 [dev-dependencies]
 test-case = { workspace = true }
+ukai-core = { path = ".", features = ["test-support"] }

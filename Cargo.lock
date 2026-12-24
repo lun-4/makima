@@ -9193,6 +9193,7 @@ dependencies = [
  "serde",
  "serde_json",
  "test-case",
+ "ukai-core",
  "ukai-json",
  "ukai-protocol",
 ]
