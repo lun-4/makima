@@ -63,6 +63,8 @@ const LATE_REPORTS_NOTE: &str = "[system: work you started finished after your l
 type CompletionCheck = Arc<dyn Fn() -> Result<Option<String>, String> + Send + Sync>;
 type CompletionExhausted = Arc<dyn Fn() -> String + Send + Sync>;
 const NUDGE_PROMPT: &str = "You just executed tool calls but returned an empty response. Please process the tool results above and continue with the task.";
+const CONTINUE_PROMPT: &str =
+    "Your previous response was cut off at the output token limit. Continue from where it stopped.";
 /// A model that stalls once often stalls again on the retry, so it gets
 /// plenty of chances before the turn ends empty handed.
 const MAX_NUDGES: u32 = 20;
@@ -1097,6 +1099,12 @@ impl<'h> Agent<'h> {
                     self.num_turns,
                     "response truncated (max_tokens), re-prompting"
                 );
+                self.history
+                    .push(Message::synthetic(CONTINUE_PROMPT.into()))
+                    .await
+                    .map_err(|error| AgentError::Config {
+                        message: error.to_string(),
+                    })?;
                 return Ok(TurnProgress::Continue);
             }
         }
