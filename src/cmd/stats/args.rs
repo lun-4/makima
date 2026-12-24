@@ -70,7 +70,7 @@ pub struct StatsOptions {
     #[arg(long, global = true)]
     pub no_cost: bool,
     /// Only sessions of this directory, or whose directory contains this text
-    #[arg(long, global = true, value_name = "DIR")]
+    #[arg(short, long, global = true, value_name = "DIR")]
     pub project: Option<String>,
     /// Group by project directory
     #[arg(long, global = true)]

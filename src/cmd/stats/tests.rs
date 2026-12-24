@@ -396,6 +396,19 @@ fn options_work_on_both_sides_of_the_report() {
     assert_eq!(before["totals"]["inputTokens"], 2_000_060);
 }
 
+/// `-p` in front of the command still is the prompt of a chat.
+#[test_case(&["makima", "stats", "-p", "site"], None ; "after_the_command")]
+#[test_case(&["makima", "stats", "weekly", "-p", "site"], None ; "after_the_report")]
+#[test_case(&["makima", "-p", "hi", "stats", "-p", "site"], Some("hi") ; "next_to_a_prompt")]
+fn short_p_is_the_project(args: &[&str], prompt: Option<&str>) {
+    let cli = Cli::try_parse_from(args).unwrap();
+    assert_eq!(cli.prompt.as_deref(), prompt);
+    let Some(Command::Stats(stats)) = cli.command else {
+        panic!("{args:?} is not a stats command");
+    };
+    assert_eq!(stats.options.project.as_deref(), Some("site"));
+}
+
 #[test_case(&["--provider", ACME], &[10, 20, 2_000_000] ; "provider")]
 #[test_case(&["--project", "site"], &[10, 20] ; "part_of_a_directory")]
 #[test_case(&["--project", API], &[2_000_000, 40] ; "whole_directory")]

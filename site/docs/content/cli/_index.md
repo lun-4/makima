@@ -178,8 +178,8 @@ Below 100 columns the table drops the cache and total columns, and when that is 
 | `--order asc\|desc` | Oldest first is the default, and for `session` the most expensive first, or the most tokens with `--no-cost` |
 | `-z`, `--timezone ZONE` | Where days begin: a name like `Europe/Berlin`, `UTC` or `local` (the default) |
 | `--start-of-week DAY` | The first day of a week, for `weekly`. `monday` is the default |
-| `--project DIR` | Only sessions whose directory contains this text. `.`, `..` and `~` name a directory and all below it |
-| `--instances` | Group by project directory. Not for `session` |
+| `-p`, `--project DIR` | Only sessions whose directory contains this text. `.`, `..` and `~` name a directory and all below it |
+| `--instances` | Group by project directory. Not for `session`. There is no `-i`, which `ccusage` uses for this and for `--id` |
 | `--provider ID` | Only usage of this provider |
 | `--id ID` | Only this session, for `session`. The JSON is then the session itself, without a list |
 | `--compact` | Use the narrow table at any width |
