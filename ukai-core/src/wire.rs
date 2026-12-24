@@ -4,7 +4,12 @@
 //! there, and what is read is declared here, for the own reader, [`ukai_json`]. Whatever is
 //! here has a test that the protocol's type is read or written the same.
 
-use ukai_json::{record, tagged};
+use std::{borrow::Cow, collections::BTreeMap};
+
+use serde::Serialize;
+use ukai_json::{RawRef, record, tagged};
+
+use crate::{stored::SignedEntry, values::Raw};
 
 pub(crate) const LIST_NODES: &str = "_ukai/nodes/list";
 
@@ -14,6 +19,20 @@ record! {
     pub(crate) struct Failure {
         pub(crate) code: i64,
         pub(crate) message: String,
+        #[allow(dead_code, reason = "the form for a new thread will read it")]
+        pub(crate) data: Option<Raw>,
+    }
+}
+
+impl Failure {
+    /// No daemon said it.
+    pub(crate) fn here(message: &str) -> Self {
+        const NO_CODE: i64 = 0;
+        Self {
+            code: NO_CODE,
+            message: message.to_owned(),
+            data: None,
+        }
     }
 }
 
@@ -45,6 +64,55 @@ tagged! {
     #[derive(Debug, Eq, PartialEq)]
     pub(crate) enum News by "type" {
         "directory_changed" => DirectoryChanged,
+    }
+}
+
+// Of `Peer` in `ukai-daemon/src/mesh.rs`, for `peer.rs`.
+
+tagged! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) enum PeerHeard by "type" {
+        "hello" => Hello { version: u32, name: String },
+        "welcome" => Welcome,
+        "refused" => Refused { reason: String },
+        "digest" => Digest,
+        "entries" => Entries { entries: Vec<SignedEntry> },
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum PeerSaid<'a> {
+    Hello {
+        version: u32,
+        name: &'a str,
+        secret: Option<&'a str>,
+        contracts: BTreeMap<String, ()>,
+        client_only: bool,
+    },
+    Welcome {},
+    Digest {
+        digest: [(); 0],
+    },
+    Entries {
+        entries: Vec<SignedEntry>,
+    },
+}
+
+record! {
+    /// What decides between two of `ukai_directory::Entry`. The rest may be newer than this client.
+    pub(crate) struct EntryHead<'a> {
+        pub(crate) key: RawRef<'a>,
+        pub(crate) author: Cow<'a, str>,
+        pub(crate) stamp: Stamp,
+    }
+}
+
+record! {
+    #[derive(Eq, Ord, PartialEq, PartialOrd)]
+    pub(crate) struct Stamp {
+        pub(crate) wall_ms: u64,
+        pub(crate) counter: u64,
     }
 }
 
@@ -86,9 +154,11 @@ mod tests {
     fn a_failure_is_read_as_written(data: Option<serde_json::Value>) {
         let mut error = RpcError::new(REFUSED_CODE, MESSAGE);
         error.data = data;
+        let written = error.data.as_ref().map(|data| to_string(data).unwrap());
         let expected = Failure {
             code: REFUSED_CODE,
             message: MESSAGE.to_owned(),
+            data: written.map(|data| from_str(&data).unwrap()),
         };
         assert_read(&error, expected);
     }
@@ -147,6 +217,13 @@ mod tests {
             is_client,
         };
         assert_read(&[written], vec![expected]);
+    }
+
+    #[test_case(json!({ "type": "welcome", "device_token": TOKEN }), PeerHeard::Welcome ; "a_welcome")]
+    #[test_case(json!({ "type": "digest", "digest": [[{ "kind": "node" }, NODE, {}]] }), PeerHeard::Digest ; "a_digest")]
+    #[test_case(json!({ "type": NAME, "digest": [] }), PeerHeard::Unknown ; "something_new")]
+    fn a_machine_is_understood(said: serde_json::Value, expected: PeerHeard) {
+        assert_read(&said, expected);
     }
 
     #[test_case(Event::DirectoryChanged, News::DirectoryChanged ; "known")]

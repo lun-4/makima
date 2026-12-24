@@ -1,21 +1,65 @@
 use std::mem;
 
 use crate::{
+    connection::Call,
     effect::{Effect, Via},
-    values::{QuestionId, Raw, SaveId, StreamId},
+    questions::{Answered, Asked, Asker},
+    values::{AskId, LinkId, QuestionId, Raw, SaveId, StreamId},
     view::Notice,
 };
 
-/// Collects what is to be done, and names streams and saves.
+/// Collects what is to be done, and names links, streams, saves and asks.
 #[derive(Default)]
 pub(crate) struct Out {
     effects: Vec<Effect>,
     notices: Vec<Notice>,
+    asked: Vec<Asked>,
+    answered: Vec<Answered>,
+    last_link: u32,
     last_stream: u32,
     last_save: u32,
+    last_ask: AskId,
 }
 
 impl Out {
+    /// Asks the daemon on a connection of its own. The answer comes to
+    /// [`Part::answered`](crate::part::Part::answered) of the asker with this id, maybe within the
+    /// same input. Exactly one comes. Who asks again after a failure waits first.
+    pub(crate) fn ask(&mut self, asker: Asker, call: Call) -> AskId {
+        self.last_ask = self.last_ask.next();
+        let id = self.last_ask;
+        self.asked.push(Asked { id, asker, call });
+        id
+    }
+
+    pub(crate) fn take_asked(&mut self) -> Vec<Asked> {
+        mem::take(&mut self.asked)
+    }
+
+    /// For the part that asked.
+    pub(crate) fn pass_on(&mut self, answered: Answered) {
+        self.answered.push(answered);
+    }
+
+    pub(crate) fn take_answered(&mut self) -> Vec<Answered> {
+        mem::take(&mut self.answered)
+    }
+
+    pub(crate) fn dial(&mut self, node: &str, places: Vec<String>) -> LinkId {
+        self.last_link += 1;
+        let link = LinkId(self.last_link);
+        self.effects.push(Effect::Dial {
+            link,
+            node: node.to_owned(),
+            places,
+        });
+        link
+    }
+
+    pub(crate) fn hang_up(&mut self, link: LinkId) {
+        self.effects.push(Effect::HangUp { link });
+    }
+
     pub(crate) fn open(&mut self, via: Via) -> StreamId {
         self.last_stream += 1;
         let stream = StreamId(self.last_stream);

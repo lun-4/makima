@@ -14,11 +14,9 @@ use ukai_protocol::{EVENT, REFUSED_CODE};
 
 use crate::{
     connection::{Call, Connection, Heard},
-    input::Start,
     known::Known,
     part::{Part, Turn, read},
     questions::BROKEN,
-    ticket::Ticket,
     time::{Pauses, Time},
     values::{Raw, StreamId},
     view::{Contact, Machine, View},
@@ -27,7 +25,6 @@ use crate::{
 
 /// How long a connection may take to show that it is alive after the device woke up.
 const ALIVE_LIMIT: Duration = Duration::from_secs(4);
-const NO_ANSWER: &str = "Your machine does not answer";
 const NEWS: &str = "an event of the daemon";
 const NODES: &str = "the list of machines";
 
@@ -60,35 +57,26 @@ impl List {
 pub(crate) struct Daemon {
     is_awake: bool,
     contact: Contact,
+    shown_contact: Option<Contact>,
     connection: Option<Connection<About>>,
     nodes: List,
     pauses: Pauses,
     try_at: Option<Time>,
     alive_by: Option<Time>,
-    has_new_contact: bool,
     has_new_machines: bool,
 }
 
 impl Daemon {
-    pub(crate) fn new(start: &Start, known: &Known) -> Self {
-        let contact = if known.is_served || known.stored.device.is_some() {
-            Contact::Connecting
-        } else {
-            let ticket = Ticket::find(&start.text, start.screen.needs_relay);
-            Contact::Out {
-                has_ticket: ticket.is_ok(),
-                problem: None,
-            }
-        };
+    pub(crate) fn new() -> Self {
         Self {
             is_awake: false,
-            contact,
+            contact: Contact::Connecting,
+            shown_contact: None,
             connection: None,
             nodes: List::default(),
             pauses: Pauses::default(),
             try_at: None,
             alive_by: None,
-            has_new_contact: true,
             has_new_machines: false,
         }
     }
@@ -108,18 +96,13 @@ impl Daemon {
         self.hang_up(turn);
         self.try_at = None;
         if !self.is_over() {
-            self.set_contact(Contact::Connecting);
+            self.contact = Contact::Connecting;
         }
     }
 
     /// Whether only the user can change something.
     fn is_over(&self) -> bool {
-        matches!(self.contact, Contact::Out { .. } | Contact::Refused { .. })
-    }
-
-    fn set_contact(&mut self, contact: Contact) {
-        self.has_new_contact |= self.contact != contact;
-        self.contact = contact;
+        matches!(self.contact, Contact::Refused { .. })
     }
 
     fn connect(&mut self, turn: &mut Turn<'_>) {
@@ -146,8 +129,12 @@ impl Daemon {
             Contact::Lost { since, .. } => since,
             _ => turn.now,
         };
-        self.set_contact(Contact::Lost { since, reason });
-        self.try_at = Some(turn.now.after(self.pauses.next()));
+        self.contact = Contact::Lost { since, reason };
+        // Without a way, the network part pauses and tries.
+        self.try_at = match turn.known.way {
+            Ok(_) => Some(turn.now.after(self.pauses.next())),
+            Err(_) => None,
+        };
     }
 
     fn list_nodes(&mut self, turn: &mut Turn<'_>) {
@@ -192,9 +179,9 @@ impl Daemon {
         } else if error.code == REFUSED_CODE {
             self.hang_up(turn);
             turn.known.stored.token = None;
-            self.set_contact(Contact::Refused {
+            self.contact = Contact::Refused {
                 reason: error.message,
-            });
+            };
         } else {
             self.lost(turn, error.message);
         }
@@ -215,6 +202,7 @@ impl Daemon {
                 if let Some(nodes) = read::<Option<Vec<Node>>>(turn.out, NODES, &answer).flatten() {
                     self.has_new_machines |= turn.known.nodes != nodes;
                     turn.known.nodes = nodes;
+                    turn.known.learn_machines();
                 }
                 if self.nodes.answered() {
                     self.list_nodes(turn);
@@ -222,10 +210,10 @@ impl Daemon {
             }
         }
         self.pauses.worked();
-        self.set_contact(Contact::Connected {
+        self.contact = Contact::Connected {
             machine: turn.known.answering.clone().unwrap_or_default(),
-            is_direct: turn.known.is_served,
-        });
+            is_direct: turn.known.is_direct,
+        };
     }
 
     fn is_mine(&self, stream: StreamId) -> bool {
@@ -237,13 +225,24 @@ impl Daemon {
 impl Part for Daemon {
     fn moved(&mut self, turn: &mut Turn<'_>) {
         self.connection = None;
-        if !self.is_awake || self.is_over() {
+        self.alive_by = None;
+        if !self.is_awake || self.is_over() || turn.known.standing.is_some() {
             return;
         }
         match turn.known.way.clone() {
             Ok(_) => self.connect(turn),
             Err(reason) => self.lost(turn, reason),
         }
+    }
+
+    fn forgot(&mut self, turn: &mut Turn<'_>) {
+        self.hang_up(turn);
+        self.try_at = None;
+        self.pauses.worked();
+        self.contact = Contact::Connecting;
+        self.has_new_machines |= !turn.known.nodes.is_empty();
+        turn.known.nodes.clear();
+        turn.known.answering = None;
     }
 
     fn received(&mut self, turn: &mut Turn<'_>, stream: StreamId, bytes: &[u8]) -> bool {
@@ -275,12 +274,7 @@ impl Part for Daemon {
 
     fn late(&mut self, turn: &mut Turn<'_>) {
         if self.alive_by.is_some_and(|at| at <= turn.now) {
-            let name = turn.known.answering.as_deref();
-            let name = name.and_then(|id| turn.known.machine_name(id));
-            let reason = match name {
-                Some(name) => format!("{name} does not answer"),
-                None => NO_ANSWER.to_owned(),
-            };
+            let reason = turn.known.silence_of(turn.known.answering.as_deref());
             self.lost(turn, reason);
         } else {
             self.connect(turn);
@@ -288,8 +282,13 @@ impl Part for Daemon {
     }
 
     fn show(&mut self, known: &Known, views: &mut Vec<View>) {
-        if std::mem::take(&mut self.has_new_contact) {
-            views.push(View::Contact(self.contact.clone()));
+        let mut contact = known.standing.as_ref().unwrap_or(&self.contact).clone();
+        if let Contact::Connected { is_direct, .. } = &mut contact {
+            *is_direct = known.is_direct;
+        }
+        if self.shown_contact.as_ref() != Some(&contact) {
+            views.push(View::Contact(contact.clone()));
+            self.shown_contact = Some(contact);
         }
         if std::mem::take(&mut self.has_new_machines) {
             let machines = known.nodes.iter().map(|node| Machine {

@@ -5,9 +5,10 @@ use crate::{
     effect::{Effect, Via},
     input::{Input, Start},
     known::Known,
+    network::Network,
     out::Out,
     part::{Part, Turn},
-    questions::{Asker, Questions},
+    questions::{Answered, Asker, Questions},
     stored::{SLOT, Stored},
     time::Time,
     values::SaveId,
@@ -20,6 +21,7 @@ const NOT_BUILT: &str = "not built yet";
 pub struct Core {
     known: Known,
     out: Out,
+    network: Network,
     daemon: Daemon,
     questions: Questions,
     /// As the parts know it.
@@ -29,6 +31,8 @@ pub struct Core {
     /// Slots that are to be deleted once `moving` is safe.
     old_slots: Vec<String>,
     moving: Option<SaveId>,
+    /// The one that the network part waits for.
+    network_save: Option<SaveId>,
     /// The screen has not drawn what it was shown last.
     is_drawing: bool,
     wake_at: Option<Time>,
@@ -44,9 +48,10 @@ impl Core {
             out.notice(text, true);
         }
         let saved = (!loaded.is_moved).then(|| loaded.stored.clone());
-        let known = Known::new(start, loaded.stored);
+        let mut known = Known::new(start, loaded.stored);
         Self {
-            daemon: Daemon::new(start, &known),
+            network: Network::new(start, &mut known),
+            daemon: Daemon::new(),
             questions: Questions::default(),
             way: known.way.clone(),
             known,
@@ -54,6 +59,7 @@ impl Core {
             saved,
             old_slots: loaded.old_slots,
             moving: None,
+            network_save: None,
             is_drawing: false,
             wake_at: None,
         }
@@ -62,6 +68,10 @@ impl Core {
     /// What there is to do after `input`, in this order.
     pub fn handle(&mut self, now: Time, input: Input) -> Vec<Effect> {
         self.take(now, input);
+        if self.network.deadline().is_some_and(|at| at <= now) {
+            let mut turn = turn_of(now, &mut self.known, &mut self.out);
+            self.network.late(&mut turn);
+        }
         let has_moved = self.way != self.known.way;
         self.way.clone_from(&self.known.way);
         let (mut turn, parts) = self.split(now);
@@ -73,22 +83,47 @@ impl Core {
                 part.late(&mut turn);
             }
         }
+        self.pass_on(now);
         self.save();
         self.show();
         self.tell_deadline(now);
         self.out.take()
     }
 
+    /// Between the parts that ask the daemon and [`Questions`], until nobody asks more.
+    fn pass_on(&mut self, now: Time) {
+        loop {
+            let asked = self.out.take_asked();
+            let answered = self.out.take_answered();
+            if asked.is_empty() && answered.is_empty() {
+                return;
+            }
+            for asked in asked {
+                let mut turn = turn_of(now, &mut self.known, &mut self.out);
+                self.questions.ask(&mut turn, asked);
+            }
+            for Answered { id, asker, answer } in answered {
+                let (mut turn, parts) = self.split(now);
+                for part in parts {
+                    if part.answered(&mut turn, &asker, id, &answer) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     /// Every part, with what they have at hand.
-    fn split(&mut self, now: Time) -> (Turn<'_>, [&mut dyn Part; 2]) {
+    fn split(&mut self, now: Time) -> (Turn<'_>, [&mut dyn Part; 3]) {
         let Self {
             known,
             out,
+            network,
             daemon,
             questions,
             ..
         } = self;
-        (Turn { now, known, out }, [daemon, questions])
+        (Turn { now, known, out }, [network, daemon, questions])
     }
 
     fn take(&mut self, now: Time, input: Input) {
@@ -108,20 +143,33 @@ impl Core {
                     }
                 }
             }
-            Input::Awake => self
-                .daemon
-                .awake(&mut turn_of(now, &mut self.known, &mut self.out)),
-            Input::Asleep => self
-                .daemon
-                .asleep(&mut turn_of(now, &mut self.known, &mut self.out)),
+            Input::Awake => {
+                let mut turn = turn_of(now, &mut self.known, &mut self.out);
+                self.network.awake(&mut turn);
+                self.daemon.awake(&mut turn);
+            }
+            Input::Asleep => {
+                let mut turn = turn_of(now, &mut self.known, &mut self.out);
+                self.network.asleep(&mut turn);
+                self.daemon.asleep(&mut turn);
+            }
             Input::Joined { node } => self.known.node = Some(node),
-            Input::Saved { save, problem } => self.was_saved(save, problem),
+            Input::Saved { save, problem } => self.was_saved(now, save, problem),
             Input::Drawn => self.is_drawing = false,
             // Its timer is gone, also when it came too early.
             Input::Tick => self.wake_at = None,
             Input::Act(action) => self.act(now, action),
-            Input::LinkUp { .. } | Input::LinkPath { .. } | Input::LinkLost { .. } => {
-                self.out.log(NOT_BUILT.to_owned());
+            Input::LinkUp { link } => {
+                let mut turn = turn_of(now, &mut self.known, &mut self.out);
+                self.network.link_up(&mut turn, link);
+            }
+            Input::LinkPath { link, is_direct } => {
+                let mut turn = turn_of(now, &mut self.known, &mut self.out);
+                self.network.link_path(&mut turn, link, is_direct);
+            }
+            Input::LinkLost { link, reason } => {
+                let mut turn = turn_of(now, &mut self.known, &mut self.out);
+                self.network.link_lost(&mut turn, link, reason);
             }
         }
     }
@@ -134,14 +182,24 @@ impl Core {
                 params,
             } => {
                 let asker = question.map_or(Asker::Nobody, Asker::Screen);
-                let mut turn = turn_of(now, &mut self.known, &mut self.out);
-                let call = Call::new(&method, &params);
-                self.questions.ask(&mut turn, asker, call);
+                self.out.ask(asker, Call::new(&method, &params));
             }
-            Action::Enroll { .. }
-            | Action::Rename { .. }
-            | Action::Forget
-            | Action::Revoke(_)
+            Action::Enroll { ticket, name, key } => {
+                let mut turn = turn_of(now, &mut self.known, &mut self.out);
+                if self.network.enroll(&mut turn, &ticket, &name, key) {
+                    self.forget(now);
+                }
+            }
+            Action::Rename { name } => {
+                let mut turn = turn_of(now, &mut self.known, &mut self.out);
+                self.network.rename(&mut turn, &name);
+            }
+            Action::Forget => {
+                let mut turn = turn_of(now, &mut self.known, &mut self.out);
+                self.network.forget(&mut turn);
+                self.forget(now);
+            }
+            Action::Revoke(_)
             | Action::NewThread(_)
             | Action::Open { .. }
             | Action::Leave { .. }
@@ -149,19 +207,40 @@ impl Core {
         }
     }
 
+    fn forget(&mut self, now: Time) {
+        let (mut turn, parts) = self.split(now);
+        for part in parts {
+            part.forgot(&mut turn);
+        }
+    }
+
     /// Whatever the parts changed goes out once.
     fn save(&mut self) {
-        if self.saved.as_ref() == Some(&self.known.stored) {
+        let is_awaited = std::mem::take(&mut self.known.must_save);
+        let stored = &self.known.stored;
+        if !is_awaited && self.saved.as_ref() == Some(stored) {
             return;
         }
-        let save = self.out.save(SLOT, Some(self.known.stored.text()));
-        self.saved = Some(self.known.stored.clone());
+        let has_any = *stored != Stored::default();
+        let save = self.out.save(SLOT, has_any.then(|| stored.text()));
+        self.saved = Some(stored.clone());
+        if is_awaited {
+            self.network_save = Some(save);
+        }
         if !self.old_slots.is_empty() {
             self.moving = Some(save);
         }
     }
 
-    fn was_saved(&mut self, save: SaveId, problem: Option<String>) {
+    fn was_saved(&mut self, now: Time, save: SaveId, problem: Option<String>) {
+        if self
+            .network_save
+            .take_if(|awaited| *awaited == save)
+            .is_some()
+        {
+            let mut turn = turn_of(now, &mut self.known, &mut self.out);
+            self.network.saved(&mut turn, problem.as_deref());
+        }
         if let Some(problem) = problem {
             let text = format!("What this device knows was not stored: {problem}");
             return self.out.notice(text, true);
@@ -178,6 +257,7 @@ impl Core {
             return;
         }
         let mut views = Vec::new();
+        self.network.show(&self.known, &mut views);
         self.daemon.show(&self.known, &mut views);
         self.questions.show(&self.known, &mut views);
         views.extend(self.out.take_notices().into_iter().map(View::Notice));

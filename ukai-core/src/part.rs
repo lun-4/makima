@@ -3,9 +3,11 @@ use ukai_json::FromJson;
 use crate::{
     known::Known,
     out::Out,
+    questions::Asker,
     time::Time,
-    values::{Raw, StreamId},
+    values::{AskId, Raw, StreamId},
     view::View,
+    wire::Failure,
 };
 
 /// What a part has at hand while it handles something.
@@ -26,6 +28,21 @@ pub(crate) trait Part {
 
     /// As [`Self::received`]. The stream is gone already.
     fn closed(&mut self, turn: &mut Turn<'_>, stream: StreamId, reason: Option<&str>) -> bool;
+
+    /// Whether `asker` is this part. `ask` is what [`Out::ask`] gave it.
+    fn answered(
+        &mut self,
+        _turn: &mut Turn<'_>,
+        _asker: &Asker,
+        _ask: AskId,
+        _answer: &Result<Raw, Failure>,
+    ) -> bool {
+        false
+    }
+
+    /// The user forgot everything, or begins as another device. Nothing that came from a daemon
+    /// counts any more, and [`Self::show`] says so. Streams have to be closed.
+    fn forgot(&mut self, _turn: &mut Turn<'_>) {}
 
     /// When it wants [`Self::late`].
     fn deadline(&self) -> Option<Time>;

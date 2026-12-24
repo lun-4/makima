@@ -1,6 +1,7 @@
-use crate::{effect::Via, input::Start, stored::Stored, wire::Node};
+use crate::{effect::Via, input::Start, stored::Stored, view::Contact, wire::Node};
 
 pub(crate) const NOT_CONNECTED: &str = "not connected";
+const NO_ANSWER: &str = "Your machine does not answer";
 const LOGIN: &str = "login=";
 
 /// What more than one part needs. Everybody reads it, and one part writes it.
@@ -11,8 +12,15 @@ pub(crate) struct Known {
     /// Where new streams to the daemon go, or why there is no way. Written by the network part. All
     /// parts [hear](crate::part::Part::moved) when it changes.
     pub(crate) way: Result<Via, String>,
+    /// Whether the way goes there without a relay. Written by the network part, as the next one.
+    pub(crate) is_direct: bool,
+    /// What the user sees in place of the contact with a daemon, while this device is none of the
+    /// user's.
+    pub(crate) standing: Option<Contact>,
     /// Written by any part. [`Core`](crate::Core) saves it once the input is handled.
     pub(crate) stored: Stored,
+    /// Save it even if nothing changed: the network part waits until it is safe.
+    pub(crate) must_save: bool,
     /// Lets a browser in once. Written by the daemon part.
     pub(crate) code: Option<String>,
     /// This device, once it is on the network. Written by the network part.
@@ -33,7 +41,10 @@ impl Known {
             } else {
                 Err(NOT_CONNECTED.to_owned())
             },
+            is_direct: start.is_served,
+            standing: None,
             stored,
+            must_save: false,
             code: login_code(&start.text),
             node: None,
             nodes: Vec::new(),
@@ -55,6 +66,26 @@ impl Known {
     pub(crate) fn machine_name(&self, id: &str) -> Option<&str> {
         let node = self.nodes.iter().find(|node| node.id == id);
         node.map(|node| node.name.as_str())
+    }
+
+    pub(crate) fn silence_of(&self, machine: Option<&str>) -> String {
+        match machine.and_then(|id| self.machine_name(id)) {
+            Some(name) => format!("{name} does not answer"),
+            None => NO_ANSWER.to_owned(),
+        }
+    }
+
+    /// Remembers where else to turn when the machine of the link is away. The order stays.
+    pub(crate) fn learn_machines(&mut self) {
+        let machines = self.nodes.iter().filter(|node| !node.is_client);
+        let mut machines: Vec<String> = machines.map(|node| node.id.clone()).collect();
+        if let Some(device) = &mut self.stored.device
+            && !machines.is_empty()
+        {
+            let place = |id: &String| device.machines.iter().position(|known| known == id);
+            machines.sort_by_key(|id| place(id).unwrap_or(usize::MAX));
+            device.machines = machines;
+        }
     }
 }
 

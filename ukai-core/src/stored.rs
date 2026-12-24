@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use ukai_json::record;
 
 use crate::{
     part::json,
@@ -59,10 +60,13 @@ pub(crate) struct Device {
     pub(crate) directory: BTreeMap<String, SignedEntry>,
 }
 
-#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
-pub(crate) struct SignedEntry {
-    payload: String,
-    signature: String,
+record! {
+    /// Of `ukai_directory::SignedEntry`. Machines check the signature.
+    #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+    pub(crate) struct SignedEntry {
+        pub(crate) payload: String,
+        pub(crate) signature: String,
+    }
 }
 
 /// The machine lets a key in with a ticket, and may do so without this device hearing of it. So the
@@ -70,8 +74,8 @@ pub(crate) struct SignedEntry {
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Enrolling {
     /// Its secret.
-    ticket: String,
-    key: Key,
+    pub(crate) ticket: String,
+    pub(crate) key: Key,
 }
 
 pub(crate) struct Loaded {

@@ -20,6 +20,16 @@ pub struct StreamId(pub u32);
 #[serde(transparent)]
 pub struct SaveId(pub u32);
 
+/// Something that a part asked the daemon.
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct AskId(u32);
+
+impl AskId {
+    pub(crate) fn next(self) -> Self {
+        Self(self.0 + 1)
+    }
+}
+
 /// Something that the shell waits for. The shell makes it up, and uses none twice.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
