@@ -323,7 +323,6 @@ impl ActorState {
             text: input.message.clone(),
             images: input.images.clone(),
             already_displayed: presentation.already_displayed,
-            mcp_startup_notice: presentation.mcp_startup_notice,
         }
     }
 

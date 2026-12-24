@@ -49,6 +49,7 @@ const ADMITTED_INSTRUCTIONS: &str = "admitted instructions";
 const ADMITTED_IDENTITY: &str = "admitted identity";
 const MCP_TOOL: &str = "stub.tool";
 const MCP_WIRE_TOOL: &str = "stub__tool";
+const FIRST_MESSAGE: &str = "hello";
 const OUTPUT_LINES: usize = 12;
 const CHANGED_CWD: &str = "/tmp/changed";
 const PRESENTATION: u64 = 1;
@@ -416,7 +417,7 @@ fn side_question_follows_the_agent_request(tools_changed: bool) {
 }
 
 fn first_input() -> AgentInput {
-    AgentInput::new("hello".into(), Vec::new())
+    AgentInput::new(FIRST_MESSAGE.into(), Vec::new())
 }
 
 /// Spawns a headless session on {provider} and admits its first turn.
@@ -960,6 +961,20 @@ fn session_mcp_lifecycle(shared: bool) {
         let request = requests.try_recv().unwrap();
         let tools = extract_tool_names(&request.tools);
         assert!(tools.iter().any(|tool| tool == MCP_WIRE_TOOL), "{tools:?}");
+        assert_eq!(
+            request.messages.last().unwrap().user_text(),
+            Some(FIRST_MESSAGE)
+        );
+        let notice = handle
+            .event_rx
+            .drain()
+            .find_map(|envelope| match envelope.event {
+                AgentEvent::QueueItemConsumed {
+                    mcp_startup_notice, ..
+                } => Some(mcp_startup_notice),
+                _ => None,
+            });
+        assert_eq!(notice, Some(None));
         let InteractiveHandle { input_tx, task, .. } = handle;
         drop(input_tx);
         if !shared {

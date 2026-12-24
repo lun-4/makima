@@ -1155,7 +1155,6 @@ fn empty_snapshot() -> crate::agent::TurnAdmissionSnapshot {
         mode_def: None,
         prompt_inputs: None,
         bindings: Arc::default(),
-        mcp_startup_notice: None,
     }
 }
 
@@ -1578,7 +1577,6 @@ fn cancelled_preparation_does_not_block_successors() {
                 mode_def: None,
                 prompt_inputs: None,
                 bindings: Arc::default(),
-                mcp_startup_notice: None,
             }
         }));
         let (actor, task) = spawn(backend);

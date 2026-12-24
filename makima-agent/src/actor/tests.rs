@@ -2357,7 +2357,6 @@ fn admission_preparation_does_not_hold_actor_state_lock() {
             mode_def: None,
             prompt_inputs: None,
             bindings: Arc::default(),
-            mcp_startup_notice: None,
         }
     }));
     let (handle, task) = spawn(backend);
@@ -2399,7 +2398,6 @@ fn pending_cancellation_publishes_end_before_single_idle(
                 mode_def: None,
                 prompt_inputs: None,
                 bindings: Arc::default(),
-                mcp_startup_notice: None,
             }
         }));
         let (handle, task) = spawn(backend);
@@ -2617,7 +2615,6 @@ fn queued_turn_keeps_admitted_mode_and_tool_binding() {
                     &crate::tools::LocalTools::default(),
                     None,
                 )),
-                mcp_startup_notice: None,
             }
         }));
         let (handle, task) = spawn(backend);
@@ -5864,7 +5861,6 @@ impl ActorBackend for PolicyProbe {
             mode_def: None,
             prompt_inputs: None,
             bindings: Arc::default(),
-            mcp_startup_notice: None,
         }))
     }
 }
@@ -6521,7 +6517,6 @@ fn prepared_initial_submission_cannot_be_removed_and_constrained_join_uses_reser
                 mode_def: None,
                 prompt_inputs: None,
                 bindings: Arc::default(),
-                mcp_startup_notice: None,
             }
         }));
         let (_start, rx) = flume::bounded(1);
@@ -6581,7 +6576,6 @@ fn stable_submission_removal_preserves_promoted_input_and_metadata() {
         const NEXT: &str = "next";
         const LAST: &str = "last";
         const PREAMBLE: &str = "context";
-        const NOTICE: usize = 3;
         let (_start, rx) = flume::bounded(1);
         let (actor, task) = AgentActorHandle::spawn_inner(
             AgentId::generate(),
@@ -6606,7 +6600,6 @@ fn stable_submission_removal_preserves_promoted_input_and_metadata() {
                 super::TurnAdmissionOptions {
                     presentation: super::SubmissionPresentation {
                         already_displayed: true,
-                        mcp_startup_notice: Some(NOTICE),
                         ..Default::default()
                     },
                     ..Default::default()
@@ -6628,7 +6621,6 @@ fn stable_submission_removal_preserves_promoted_input_and_metadata() {
         assert_eq!(remaining.text, NEXT);
         assert_eq!(remaining.images, vec![test_image()]);
         assert!(remaining.already_displayed);
-        assert_eq!(remaining.mcp_startup_notice, Some(NOTICE));
         let source = super::inbox::ActorTurnInbox::source(&actor.inner, first.turn_id(), None);
         let events = actor.subscribe_events();
         let consumed = source.take_initial_submission().unwrap();

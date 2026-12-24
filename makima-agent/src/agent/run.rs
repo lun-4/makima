@@ -32,7 +32,7 @@ use crate::actor::{ActorHistory, CompactionSettler, HistoryBatch, TurnContext, T
 use crate::cancel::{CancelToken, ReasonedCancelToken};
 use crate::context::RootContext;
 use crate::manager::TemporaryUsage;
-use crate::mcp::McpSession;
+use crate::mcp::{MCP_SERVERS_NOT_READY, McpSession};
 use crate::permissions::PermissionManager;
 use crate::session::AnswerRouter;
 use crate::tools::offload::OffloadStore;
@@ -532,6 +532,7 @@ impl<'h> Agent<'h> {
             preamble,
             prompt: _,
         } = input;
+        let connecting_mcp_servers = self.turn_bindings.connecting_mcp_servers();
         let mut initial = self.history.input_batch().await;
         let mut messages = preamble;
         if let Some(mailbox) = &self.mailbox {
@@ -539,14 +540,8 @@ impl<'h> Agent<'h> {
         }
         if !message.trim().is_empty() || !images.is_empty() {
             let mut user_message = Message::user_with_images(message.clone(), images);
-            if let Some(count) = self
-                .admission
-                .as_ref()
-                .and_then(|snapshot| snapshot.mcp_startup_notice)
-            {
-                let notice = format!(
-                    "[system: {count} MCP servers are not ready; MCP tools are unavailable for this turn]"
-                );
+            if let Some(count) = connecting_mcp_servers {
+                let notice = format!("[system: {count} {MCP_SERVERS_NOT_READY}]");
                 user_message.content.push(ContentBlock::Text {
                     text: notice.clone(),
                 });
@@ -570,7 +565,7 @@ impl<'h> Agent<'h> {
             let _ = self.event_tx.send(AgentEvent::QueueItemConsumed {
                 text: submission.text,
                 images: submission.images,
-                mcp_startup_notice: submission.mcp_startup_notice,
+                mcp_startup_notice: connecting_mcp_servers,
                 already_displayed: submission.already_displayed,
             });
         }
@@ -1545,7 +1540,6 @@ impl<'h> Agent<'h> {
                     crate::PresentedInput {
                         input,
                         already_displayed: presentation.already_displayed,
-                        mcp_startup_notice: presentation.mcp_startup_notice,
                     },
                     presentation.journal_id.map(|id| (presentation.turn_id, id)),
                 )
@@ -1615,7 +1609,6 @@ impl<'h> Agent<'h> {
                             crate::PresentedInput {
                                 input,
                                 already_displayed: true,
-                                mcp_startup_notice: None,
                             },
                             None,
                         )
@@ -1684,7 +1677,7 @@ fn consume_presented_inputs(
             .send(AgentEvent::QueueItemConsumed {
                 text: input.message.clone(),
                 images: input.images.clone(),
-                mcp_startup_notice: presented.mcp_startup_notice,
+                mcp_startup_notice: None,
                 already_displayed: presented.already_displayed,
             })
             .is_err();
@@ -1696,27 +1689,14 @@ fn consume_presented_inputs(
             "<user-interrupt>\n{INTERRUPT_NOTE}\n\n{}\n</user-interrupt>",
             input.message
         );
-        let mut message = Message {
+        messages.push(Message {
             display_text: Some(if input.message.is_empty() && !input.images.is_empty() {
                 IMAGE_PLACEHOLDER.into()
             } else {
                 input.message
             }),
             ..Message::user_with_images(wrapped, input.images)
-        };
-        if let Some(count) = presented.mcp_startup_notice {
-            let notice = format!(
-                "[system: {count} MCP servers are not ready; MCP tools are unavailable for this turn]"
-            );
-            message.content.push(ContentBlock::Text {
-                text: notice.clone(),
-            });
-            if let Some(display) = &mut message.display_text {
-                display.push('\n');
-                display.push_str(&notice);
-            }
-        }
-        messages.push(message);
+        });
         if let Some((turn, id)) = joined {
             history.append_joined_input(turn, id, messages);
         } else {

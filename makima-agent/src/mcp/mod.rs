@@ -67,6 +67,9 @@ use crate::tools::{CallOrigin, ToolFilter, ToolRegistry};
 
 const SEPARATOR: &str = ".";
 const WIRE_SEPARATOR: &str = "__";
+/// Follows the number of servers whose tools a turn goes without.
+pub const MCP_SERVERS_NOT_READY: &str =
+    "MCP servers are not ready; their tools are unavailable for this turn";
 pub const UNKNOWN_MCP: &str = "unknown_mcp";
 /// Below this many deferrable tools, a search round-trip plus its
 /// prompt-cache miss cost more than a handful of upfront definitions.
@@ -238,6 +241,17 @@ struct ToolRef {
 pub struct McpPublishedBinding {
     published: Arc<ArcSwap<McpPublishedState>>,
     state: Arc<McpPublishedState>,
+}
+
+impl McpPublishedBinding {
+    pub(crate) fn connecting_count(&self) -> usize {
+        self.state
+            .snapshot
+            .infos
+            .iter()
+            .filter(|info| info.status == McpServerStatus::Connecting)
+            .count()
+    }
 }
 
 #[derive(Clone)]
@@ -770,16 +784,6 @@ impl McpHandle {
             })
             .detach();
         }
-    }
-
-    pub fn connecting_count(&self) -> usize {
-        self.published
-            .load()
-            .snapshot
-            .infos
-            .iter()
-            .filter(|info| info.status == McpServerStatus::Connecting)
-            .count()
     }
 
     pub fn reader(&self) -> McpSnapshotReader {

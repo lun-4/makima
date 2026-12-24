@@ -327,7 +327,6 @@ impl App {
             presentation: SubmissionPresentation {
                 id: reserved,
                 already_displayed: starting && display.is_some(),
-                ..Default::default()
             },
             ..Default::default()
         };

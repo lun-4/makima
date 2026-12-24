@@ -74,6 +74,7 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind as CrosstermKeyEventKind, KeyModifiers, MouseEvent,
 };
 use makima_agent::actor::EffectiveAgentConfig;
+use makima_agent::mcp::MCP_SERVERS_NOT_READY;
 use makima_agent::permissions::PermissionManager;
 #[cfg(test)]
 use makima_agent::permissions::PermissionSnapshot;
@@ -3418,8 +3419,7 @@ impl App {
             already_displayed,
         } = result
         {
-            let notice = mcp_startup_notice
-                .map(|count| format!("{count} MCP servers are not ready; no MCP tools exposed"));
+            let notice = mcp_startup_notice.map(|count| format!("{count} {MCP_SERVERS_NOT_READY}"));
             if !already_displayed {
                 self.chats[chat_idx].show_user_message_with_notice(text, images, notice);
             } else if let Some(notice) = notice {

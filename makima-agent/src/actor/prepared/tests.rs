@@ -121,7 +121,6 @@ fn nondurable_context_commit_is_atomic(action: &str) {
                 mode_def: None,
                 bindings: Arc::new(TurnToolBindings::default()),
                 prompt_inputs: Some(Arc::new(prompt)),
-                mcp_startup_notice: None,
             },
             true,
             ContextPolicy::Admission,

@@ -31,7 +31,6 @@ pub struct TurnAdmissionSnapshot {
     pub mode_def: Option<Arc<ModeDef>>,
     pub bindings: Arc<TurnToolBindings>,
     pub prompt_inputs: Option<Arc<TurnPromptInputs>>,
-    pub mcp_startup_notice: Option<usize>,
 }
 
 #[derive(Clone)]
