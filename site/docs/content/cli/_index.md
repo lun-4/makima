@@ -128,7 +128,7 @@ makima models
 makima models --refresh    # refetch the models.dev catalog
 ```
 
-One spec per line, warnings on stderr. Only providers you are logged in to are listed, the same models `/model` offers; [`makima auth status`](#makima-auth) shows the rest. Each provider's models print as soon as it answers, so the order can differ between runs and a provider that is down holds back only its own. Built-in and custom providers are listed live, catalog-backed providers from the models.dev cache, which expires after 24 hours and supplies model pricing and context windows. `--refresh` refetches it and asks every provider to skip its caches. Startup reads only the cache and never waits on the network, so a provider new to the catalog shows up from the next start. When the refetch fails, the cached catalog stays in place, the list still prints, and stderr gets a warning.
+One spec per line, warnings on stderr. Only providers you are logged in to are listed, the same models `/model` offers; [`makima auth status`](#makima-auth) shows the rest. When a login check fails, a warning says why. Each provider's models print as soon as it answers, so the order can differ between runs and a provider that is down holds back only its own. Built-in and custom providers are listed live, catalog-backed providers from the models.dev cache, which expires after 24 hours and supplies model pricing and context windows. `--refresh` refetches it and asks every provider to skip its caches. Startup reads only the cache and never waits on the network, so a provider new to the catalog shows up from the next start. When the refetch fails, the cached catalog stays in place, the list still prints, and stderr gets a warning.
 
 ### `makima sessions`
 

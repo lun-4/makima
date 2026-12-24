@@ -21,11 +21,13 @@ use crate::error::AgentError;
 use crate::login::{AuthSpec, AuthState, AuthStatus, InteractionService};
 use crate::model::{Model, ModelDefaults, ModelError, ModelInfo, ModelReport, ModelTier};
 use crate::model_tiers::ModelTiers;
-use crate::provider::{BoxFuture, ModelBatch, Provider};
+use crate::provider::{BoxFuture, FailedCheck, ModelBatch, Provider};
 
 /// Above the 30 s Claude Code allows its own start.
 const AUTH_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 const AUTH_CHECK_TIMED_OUT: &str = "auth status check timed out";
+const AUTH_CHECK_FAILED: &str = "auth status check failed";
+const AUTH_CHECK_PENDING: &str = "auth status check still running";
 
 pub trait ProviderBackend: Send + Sync {
     /// Builds the provider for one model. The returned model may differ from
@@ -114,8 +116,8 @@ type PendingCheck = Shared<Task<AuthStatus>>;
 /// What the last auth check said, and the one running now.
 #[derive(Default)]
 struct AuthCheck {
-    /// False until a check says otherwise.
-    usable: bool,
+    /// `None` until a check lands.
+    last: Option<AuthStatus>,
     /// Which checks may still record; [`Entry::accept`] retires older ones.
     generation: u64,
     /// `Some` exactly while a check that may record is running.
@@ -167,7 +169,7 @@ impl Entry {
     pub fn accept(&self, status: &AuthStatus) {
         let superseded = {
             let mut check = self.auth_check.lock_unpoisoned();
-            check.usable = status.state.is_usable();
+            check.last = Some(status.clone());
             check.retire()
         };
         drop(superseded);
@@ -193,18 +195,19 @@ impl Entry {
             };
             let status = smol::future::or(backend.auth_status(None), expired)
                 .await
-                .unwrap_or_else(|error| {
-                    warn!(provider = %provider, %error, "auth status check failed");
-                    AuthStatus {
-                        state: AuthState::Failed,
-                        detail: Some(error.to_string()),
-                    }
+                .unwrap_or_else(|error| AuthStatus {
+                    state: AuthState::Failed,
+                    detail: Some(error.to_string()),
                 });
+            if status.state == AuthState::Failed {
+                let reason = status.detail.as_deref().unwrap_or_default();
+                warn!(%provider, reason, AUTH_CHECK_FAILED);
+            }
             if let Some(recorder) = recorder.upgrade() {
                 let finished = {
                     let mut check = recorder.lock_unpoisoned();
                     (check.generation == generation).then(|| {
-                        check.usable = status.state.is_usable();
+                        check.last = Some(status.clone());
                         check.pending.take()
                     })
                 };
@@ -218,7 +221,30 @@ impl Entry {
     }
 
     fn is_usable(&self) -> bool {
-        self.auth_check.lock_unpoisoned().usable
+        let check = self.auth_check.lock_unpoisoned();
+        check
+            .last
+            .as_ref()
+            .is_some_and(|last| last.state.is_usable())
+    }
+
+    /// What {status} says about the provider, when its check failed.
+    fn failure(&self, status: &AuthStatus) -> Option<String> {
+        (status.state == AuthState::Failed).then(|| {
+            let reason = status.detail.as_deref().unwrap_or(AUTH_CHECK_FAILED);
+            format!("{}: {reason}", self.display_name)
+        })
+    }
+
+    /// Why the provider may be missing from the list although the user is
+    /// logged in: its last check failed, or its first one is still running.
+    fn uncertainty(&self) -> Option<String> {
+        let check = self.auth_check.lock_unpoisoned();
+        match &check.last {
+            Some(last) => self.failure(last),
+            None => (check.pending.is_some())
+                .then(|| format!("{}: {AUTH_CHECK_PENDING}", self.display_name)),
+        }
     }
 
     /// Takes over the discovered models, or keeps the current ones and
@@ -513,6 +539,15 @@ impl ProviderRegistry {
             .collect()
     }
 
+    /// Why providers with models {policy} allows may be missing from
+    /// [`Self::listed_models`] although the user is logged in to them.
+    pub fn uncertain_providers(&self, policy: &ModelPolicy) -> Vec<String> {
+        self.entries()
+            .filter(|(provider, entry)| entry.ids(provider).iter().any(|id| policy.allows(id)))
+            .filter_map(|(_, entry)| entry.uncertainty())
+            .collect()
+    }
+
     /// Checks every provider's auth, joining the checks already running, and
     /// returns the statuses in registration order. {on_landed} runs as each
     /// lands. Dropping the future stops none of the checks.
@@ -569,13 +604,15 @@ impl ProviderRegistry {
         for (provider, entry) in self.entries() {
             let discovery = entry.backend.discover(refresh);
             let answered = discovery.is_none();
+            let was_usable = entry.is_usable();
             let check = self.check(provider, entry);
             landings.push(Box::pin(async move {
-                check.await;
+                let reason = entry.failure(&check.await);
                 ModelBatch {
                     provider: Arc::clone(provider),
                     answered,
                     warnings: Vec::new(),
+                    failed_check: reason.map(|reason| FailedCheck { reason, was_usable }),
                 }
             }));
             if let Some(discovery) = discovery {
@@ -584,6 +621,7 @@ impl ProviderRegistry {
                         provider: Arc::clone(provider),
                         answered: true,
                         warnings: entry.apply_discovery(provider, discovery.await),
+                        failed_check: None,
                     }
                 }));
             }
@@ -613,6 +651,7 @@ mod tests {
     const DISCOVERED: &str = "discovered";
     const CONTEXT_WINDOW: u32 = 42_000;
     const DISCOVERY_FAILURE: &str = "listing failed";
+    const CHECK_FAILURE: &str = "too old";
     const REGISTERED_FIRST: &str = "zeta";
     const REGISTERED_SECOND: &str = "alpha";
     /// Two providers land a check and a discovery each, one check gated.
@@ -959,6 +998,53 @@ mod tests {
         smol::block_on(registry.check_auth(|| {}));
         assert_eq!(auth.checks(), 2);
         assert!(listed(&registry).is_empty());
+    }
+
+    #[test]
+    fn a_failed_check_says_why_and_whether_the_provider_was_usable() {
+        let auth = FakeAuth::new(AuthState::Configured);
+        let registry = unchecked(&auth);
+        let failures = || {
+            let mut failures = Vec::new();
+            smol::block_on(registry.fetch_all(false, |batch| {
+                failures.extend(
+                    batch
+                        .failed_check
+                        .map(|failed| (failed.reason, failed.was_usable)),
+                );
+            }));
+            failures
+        };
+        assert_eq!(failures(), []);
+        auth.fail(CHECK_FAILURE);
+        let reason = format!("{FAKE}: {CHECK_FAILURE}");
+        assert_eq!(failures(), [(reason.clone(), true)]);
+        assert_eq!(failures(), [(reason, false)]);
+        auth.set(AuthState::Missing);
+        assert_eq!(failures(), []);
+    }
+
+    #[test]
+    fn uncertain_providers_failed_or_are_still_checked() {
+        let auth = FakeAuth::new(AuthState::Configured);
+        let registry = unchecked(&auth);
+        let uncertain = || registry.uncertain_providers(&ModelPolicy::default());
+        assert!(uncertain().is_empty());
+        auth.hold();
+        let check = registry.check_auth(|| {});
+        assert_eq!(uncertain(), [format!("{FAKE}: {AUTH_CHECK_PENDING}")]);
+        auth.release();
+        smol::block_on(check);
+        assert!(uncertain().is_empty());
+
+        auth.fail(CHECK_FAILURE);
+        smol::block_on(registry.check_auth(|| {}));
+        assert_eq!(uncertain(), [format!("{FAKE}: {CHECK_FAILURE}")]);
+        let elsewhere = policy(&["elsewhere/*"]);
+        assert!(registry.uncertain_providers(&elsewhere).is_empty());
+        auth.set(AuthState::Missing);
+        smol::block_on(registry.check_auth(|| {}));
+        assert!(uncertain().is_empty());
     }
 
     #[test]

@@ -104,9 +104,10 @@ impl makima_commands::CommandHost for RecordingCommandHost {
             }
             HostRequest::Context(request) => Box::pin(async move {
                 let response = match request {
-                    HostContextRequest::Models => {
-                        HostContextResponse::Models(Arc::from([ModelId::new("openai", "gpt-5")]))
-                    }
+                    HostContextRequest::Models => HostContextResponse::Models {
+                        listed: Arc::from([ModelId::new("openai", "gpt-5")]),
+                        uncertain: Arc::default(),
+                    },
                     HostContextRequest::ThemeNames => {
                         HostContextResponse::Values(Arc::from([Arc::from("dark")]))
                     }

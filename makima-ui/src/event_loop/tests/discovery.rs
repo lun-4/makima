@@ -7,12 +7,13 @@ use crossterm::event::KeyCode;
 use makima_agent::session::options::MODEL_OPTION_ID;
 use makima_commands::{CompletionResult, HostContextResponse, HostResponse};
 use makima_domain::ModelPolicy;
+use makima_lua::orchestration::ModelCatalog;
 use makima_providers::login::{AuthSpec, AuthState, AuthStatus, InteractionService};
 use makima_providers::provider::{self, BoxFuture};
 use makima_providers::test_util::{FakeAuth, unchecked_registry};
 use makima_providers::{
-    AgentError, Model, ModelInfo, ModelTiers, PreparedProvider, ProviderBackend, ProviderRegistry,
-    RegisteredProvider,
+    AgentError, Model, ModelInfo, ModelTier, ModelTiers, PreparedProvider, ProviderBackend,
+    ProviderRegistry, RegisteredProvider,
 };
 use makima_providers::{
     ModelCapabilities, ModelSelection, ModelSelectionPatch, ModelSettings, ThinkingSupport,
@@ -23,6 +24,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use test_case::test_case;
 
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -326,8 +328,9 @@ fn logged_out_provider_is_hidden_from_every_tui_list() {
             let app = &event_loop.sessions[0].app;
             let target = &app.command_target;
             let pinned = runtime.target_admission(target).unwrap();
-            let Ok(HostResponse::Context(HostContextResponse::Models(fragments))) =
-                target_models(&pinned)
+            let Ok(HostResponse::Context(HostContextResponse::Models {
+                listed: fragments, ..
+            })) = target_models(&pinned)
             else {
                 panic!("models request failed");
             };
@@ -359,6 +362,36 @@ fn logged_out_provider_is_hidden_from_every_tui_list() {
         smol::block_on(providers.check_auth(|| {}));
         assert_eq!(listed(event_loop), [true; 4]);
     });
+}
+
+#[test_case(LOGGED_OUT, false, false, true; "current_model")]
+#[test_case(PROVIDER, true, false, true; "listed_until_now")]
+#[test_case(PROVIDER, false, true, true; "holds_a_tier")]
+#[test_case(PROVIDER, false, false, false; "nobody_misses_it")]
+fn a_failed_check_is_shown_to_those_who_miss_the_provider(
+    current: &str,
+    listed: bool,
+    holds_tier: bool,
+    shown: bool,
+) {
+    let auth = FakeAuth::new(AuthState::Missing);
+    if listed {
+        auth.set(AuthState::Configured);
+    }
+    let providers = two_providers(&auth);
+    if holds_tier {
+        let model = model_id(LOGGED_OUT_MODEL);
+        providers.tiers().assign(model, ModelTier::Weak);
+    }
+    auth.fail(FAILURE_MESSAGE);
+    let catalog = ModelCatalog::new(providers, Arc::default());
+    let (landed, warnings) = flume::unbounded();
+    let _discovery = catalog.discover(current.to_owned(), move |warnings| {
+        let _ = landed.send(warnings);
+    });
+    let warnings: Vec<_> = warnings.iter().flatten().collect();
+    let expected = shown.then(|| format!("{LOGGED_OUT}: {FAILURE_MESSAGE}"));
+    assert_eq!(warnings, Vec::from_iter(expected));
 }
 
 #[test]

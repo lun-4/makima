@@ -11,6 +11,7 @@ M.TOOL_PREFIX = "mcp__" .. M.SERVER_NAME .. "__"
 M.MINIMUM_VERSION = { 2, 1, 345 }
 M.clock = os.clock
 M.PROBE_TIMEOUT = "Claude Code probe timed out"
+M.START_FAILED = "could not start Claude Code: "
 M.READY_TIMEOUT_SECS = 30
 M.CONTROL_TIMEOUT_SECS = 60
 M.STOP_TIMEOUT_SECS = 5
@@ -253,7 +254,7 @@ function M.start(launch, environ)
     owner = "plugin",
   })
   if not process then
-    return nil, "could not start Claude Code: " .. tostring(err)
+    return nil, M.START_FAILED .. tostring(err)
   end
   return setmetatable({
     process = process,

@@ -338,7 +338,8 @@ async fn print_models(
     let mut reading = Ok(true);
     providers
         .fetch_all(refresh, |batch| {
-            for warning in batch.warnings {
+            let failed = batch.failed_check.map(|failed| failed.reason);
+            for warning in batch.warnings.into_iter().chain(failed) {
                 eprintln!("warning: {warning}");
             }
             if batch.answered {

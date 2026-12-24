@@ -322,7 +322,12 @@ pub enum HostContextRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostContextResponse {
     Values(Arc<[Arc<str>]>),
-    Models(Arc<[ModelId]>),
+    /// `uncertain` says why a provider the user may be logged in to is not in
+    /// `listed`.
+    Models {
+        listed: Arc<[ModelId]>,
+        uncertain: Arc<[String]>,
+    },
     WorkingDirectory(PathBuf),
     FastModeSupported(bool),
     SessionId(Arc<str>),

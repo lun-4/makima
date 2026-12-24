@@ -143,7 +143,9 @@ impl ModelCatalog {
     }
 
     /// Checks and discovers every provider. {applied} gets the warnings of
-    /// what landed as soon as [`Self::listed`] reflects it. The attached
+    /// what landed as soon as [`Self::listed`] reflects it. A failed check is
+    /// one of them only where the user misses the provider: its models were
+    /// listed until now, it is {active}, or it holds a tier. The attached
     /// agents and sessions follow, one burst at a time, and stop with the
     /// discovery. {active} names the provider [`Discovery::wait_active`]
     /// waits for.
@@ -157,7 +159,15 @@ impl ModelCatalog {
         let task = smol::spawn(async move {
             let (landed, landings) = flume::unbounded();
             let providers = Arc::clone(&publisher.providers);
-            let fetch = providers.fetch_all(false, move |batch| {
+            let tiers = providers.tiers().clone();
+            let current = active.clone();
+            let fetch = providers.fetch_all(false, move |mut batch| {
+                let missed = batch.failed_check.take().filter(|failed| {
+                    failed.was_usable
+                        || *batch.provider == *current
+                        || tiers.uses_provider(&batch.provider)
+                });
+                batch.warnings.extend(missed.map(|failed| failed.reason));
                 let _ = landed.send(Landing::from(batch));
             });
             let mut ready = Some(ready);

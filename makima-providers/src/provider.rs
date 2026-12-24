@@ -111,4 +111,13 @@ pub struct ModelBatch {
     /// discovery.
     pub answered: bool,
     pub warnings: Vec<String>,
+    /// Set when the auth check landed and failed.
+    pub failed_check: Option<FailedCheck>,
+}
+
+pub struct FailedCheck {
+    /// Names the provider and says why.
+    pub reason: String,
+    /// The provider's models were listed until now.
+    pub was_usable: bool,
 }

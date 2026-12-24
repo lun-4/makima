@@ -27,7 +27,7 @@ const NOISE_SEED: u64 = 0x2545_f491_4f6c_dd1d;
 pub struct FakeAuth(Arc<FakeAuthState>);
 
 struct FakeAuthState {
-    state: Mutex<AuthState>,
+    status: Mutex<AuthStatus>,
     gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     release_on_prepare: AtomicBool,
     checks: AtomicUsize,
@@ -36,7 +36,7 @@ struct FakeAuthState {
 impl FakeAuth {
     pub fn new(state: AuthState) -> Self {
         Self(Arc::new(FakeAuthState {
-            state: Mutex::new(state),
+            status: Mutex::new(status(state)),
             gate: Mutex::default(),
             release_on_prepare: AtomicBool::new(false),
             checks: AtomicUsize::new(0),
@@ -44,7 +44,15 @@ impl FakeAuth {
     }
 
     pub fn set(&self, state: AuthState) {
-        *self.0.state.lock_unpoisoned() = state;
+        *self.0.status.lock_unpoisoned() = status(state);
+    }
+
+    /// Makes the checks fail for {reason}.
+    pub fn fail(&self, reason: &str) {
+        *self.0.status.lock_unpoisoned() = AuthStatus {
+            state: AuthState::Failed,
+            detail: Some(reason.to_owned()),
+        };
     }
 
     /// Holds back every check started from now on, until [`Self::release`].
@@ -70,18 +78,22 @@ impl FakeAuth {
     /// One check, which reads the state as it starts.
     pub fn check(&self) -> BoxFuture<'static, Result<AuthStatus, AgentError>> {
         self.0.checks.fetch_add(1, Ordering::SeqCst);
-        let state = *self.0.state.lock_unpoisoned();
+        let status = self.0.status.lock_unpoisoned().clone();
         let gate = self.0.gate.lock_unpoisoned();
         let gate = gate.as_ref().map(|(_, released)| released.clone());
         Box::pin(async move {
             if let Some(released) = gate {
                 let _ = released.recv_async().await;
             }
-            Ok(AuthStatus {
-                state,
-                detail: None,
-            })
+            Ok(status)
         })
+    }
+}
+
+fn status(state: AuthState) -> AuthStatus {
+    AuthStatus {
+        state,
+        detail: None,
     }
 }
 

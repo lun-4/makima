@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use color_eyre::Result;
 
+use makima_agent::command::models_response;
 use makima_agent::session::options::{FAST_OPTION_ID, WORKFLOW_OPTION_ID};
 use makima_agent::session::{OpenSessionError, set_title};
 use makima_commands::{
@@ -430,8 +431,9 @@ impl EventLoop<'_> {
 /// The models {target} may use, which `/model` fragments resolve among.
 pub(super) fn target_models(target: &PinnedCommandTarget) -> Result<HostResponse, CommandError> {
     target.validate().map_err(|_| CommandError::StaleTarget)?;
-    Ok(HostResponse::Context(HostContextResponse::Models(
-        target.template.listed_models().into(),
+    Ok(HostResponse::Context(models_response(
+        &target.template.providers,
+        &target.template.model_policy,
     )))
 }
 

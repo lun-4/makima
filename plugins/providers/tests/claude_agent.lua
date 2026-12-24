@@ -1251,6 +1251,26 @@ t.case("auth_status_follows_the_login", function()
   end)
 end)
 
+t.case("only_a_default_claude_that_is_not_installed_counts_as_missing", function()
+  local spawn, executable = claude_code.spawn, makima.fn.executable
+  local installed = 0
+  claude_code.spawn = function()
+    return nil, "no such file"
+  end
+  makima.fn.executable = function()
+    return installed
+  end
+  local function status(config)
+    return claude_agent.provider().auth_status(t.provider_ctx({}), config)
+  end
+  local failed = { state = "failed", detail = claude_code.START_FAILED .. "no such file" }
+  t.same(status({}), { state = "missing", detail = claude_agent.NOT_INSTALLED })
+  t.same(status({ command = "/opt/claude" }), failed)
+  installed = 1
+  t.same(status({}), failed)
+  claude_code.spawn, makima.fn.executable = spawn, executable
+end)
+
 t.case("plan_usage_lists_plan_windows_then_model_windows_then_credits", function()
   local plan = convert.plan_usage({
     subscription_type = "pro",

@@ -83,6 +83,7 @@ const LIST_COMMAND: &str = "/parity_list";
 const LISTED: [&str; 2] = ["mock/thinker", "mock/other"];
 const LOGGED_OUT_FRAGMENT_COMMAND: &str = "/model claude-opus";
 const NO_MODEL_MATCHES: &str = "no model matches";
+const CLAUDE_FAILURE: &str = "initialize: Claude Code exited with code 1";
 const PARITY_THINKING_COMMAND: &str = "/parity_thinking";
 const PLUGIN_THINKING_COMMAND: &str = "/parity_plugin_thinking";
 const UI_ANSWER: &str = "ui answered: ";
@@ -746,6 +747,32 @@ fn models_subcommand_lists_what_the_frontends_list() {
     assert!(output.status.success(), "{stderr}");
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert_eq!(stdout.lines().collect::<Vec<_>>(), LISTED, "{stderr}");
+}
+
+/// Claude Agent asks the configured executable whether it is logged in, and
+/// `false` exits without an answer.
+#[test]
+fn models_command_and_log_say_why_a_check_failed() {
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), DEAD_PROXY, BLANK);
+    let providers = home.path().join(".config").join(APP_DIR);
+    let mut providers = OpenOptions::new()
+        .append(true)
+        .open(providers.join("providers.toml"))
+        .unwrap();
+    write!(providers, "\n[claude-agent]\ncommand = \"false\"\n").unwrap();
+
+    let args = vec![MODELS_COMMAND.to_owned()];
+    let output = makima_command(home.path(), home.path(), args)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    let warning = format!("warning: Claude Agent: {CLAUDE_FAILURE}");
+    assert!(stderr.contains(&warning), "{stderr}");
+    let log = home.path().join(LOGS_DIR).join(APP_DIR).join(LOG_FILE);
+    let log = std::fs::read_to_string(log).unwrap_or_default();
+    assert!(log.contains(CLAUDE_FAILURE), "{log}");
 }
 
 /// The bundled providers describe many models matching the fragment, all

@@ -13,7 +13,7 @@ Makima talks to LLM providers over their HTTP APIs. Every provider is registered
 
 `/model` without arguments and Ctrl+M open the model picker. The plan form's `Implementation model` row opens the same picker.
 
-The list holds the models of the providers you are logged in to. Opening the picker checks the logins again, and `makima auth status` shows the providers that are left out. A full `provider/id` still works as an argument, and the model an agent already runs on stays in its list.
+The list holds the models of the providers you are logged in to. Opening the picker checks the logins again, and `makima auth status` shows the providers that are left out. When a check fails, a notice says why if you would miss the provider: its models were listed until now, your current model runs on it, or you gave one of its models a tier. A full `provider/id` still works as an argument, and the model an agent already runs on stays in its list.
 
 Type to filter the list and use Up and Down to move. Tab moves to the options the highlighted model supports, such as thinking and fast mode. Each option starts at `Use current`, which keeps the agent's value. Type a value, or cycle through the choices with Up and Down for thinking or Space, Left and Right for fast. Enter applies the model and its options together, and Esc cancels everything.
 

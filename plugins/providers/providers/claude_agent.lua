@@ -19,6 +19,7 @@ local MANUAL_DELIVERY = CONTRACT.delivery.manual
 
 M.ID = "claude-agent"
 M.STATE_DIR = "claude-agent"
+M.NOT_INSTALLED = "Claude Code is not installed"
 M.CACHE_FILE = "claude-agent-models.json"
 M.WINDOWS_FILE = "claude-agent-windows.json"
 M.RECORDS_DIR = "conversations"
@@ -345,9 +346,18 @@ function M.provider(cache, windows_cache)
     return entry
   end
 
+  -- Whether {err} only says that this machine has no Claude Code.
+  local function not_installed(config, err)
+    return command(config) == nil
+      and err:sub(1, #claude_code.START_FAILED) == claude_code.START_FAILED
+      and makima.fn.executable(claude_code.COMMAND) == 0
+  end
+
   function spec.auth_status(_, config)
     local account, err = shared(config).status()
-    if err then
+    if err and not_installed(config, err) then
+      return { state = "missing", detail = M.NOT_INSTALLED }
+    elseif err then
       return { state = "failed", detail = err }
     elseif not account then
       return { state = "missing", detail = conversations.NOT_LOGGED_IN }
