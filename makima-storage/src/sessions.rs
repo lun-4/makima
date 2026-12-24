@@ -108,6 +108,9 @@ pub enum SessionError {
          they must be recorded as root input before the log is rewritten"
     )]
     LegacyQueueNotAdopted { session_id: MakimaId },
+    /// Nothing is published yet, so the next attempt stages everything again.
+    #[error("the records staged for new session {session_id} were lost or replaced")]
+    PublicationConflict { session_id: MakimaId },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -495,7 +498,16 @@ pub fn initialize_session<M: Serialize, U: Serialize, T: Serialize>(
     records.iter_mut().try_for_each(fit)?;
     Ok(match head {
         Some(head) => rewrite_legacy(store, lease, &id, head, records)?,
-        None => publish_new_session(store, lease, new_session(session)?, records)?,
+        None => {
+            publish_new_session(store, lease, new_session(session)?, records).map_err(|error| {
+                match error {
+                    StoreError::AppendConflict { .. } => SessionError::PublicationConflict {
+                        session_id: session.id,
+                    },
+                    error => error.into(),
+                }
+            })?
+        }
     })
 }
 
