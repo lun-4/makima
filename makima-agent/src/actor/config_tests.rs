@@ -1791,7 +1791,7 @@ fn only_a_change_by_the_user_separates_messages(by_user: bool, joins: bool) {
         gate.open();
         assert_eq!(meanwhile.turn_id() == running.turn_id(), joins);
         assert_eq!(after.turn_id() == running.turn_id(), joins);
-        running.wait().await;
+        after.wait().await;
         actor.close();
         task.await;
     });
@@ -1822,6 +1822,7 @@ fn a_message_joins_a_waiting_turn_across_a_refresh() {
         assert_ne!(separate.turn_id(), waiting.turn_id());
         drop((refresh, change));
         gate.open();
+        separate.wait().await;
         actor.close();
         task.await;
     });
