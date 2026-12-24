@@ -49,7 +49,7 @@ fn permission_promotes_after_idle() {
 fn permission_promotes_on_modal_close() {
     let mut app = test_app();
     app.run_builtin(BuiltinAction::ModelPicker);
-    assert!(app.has_blocking_modal());
+    assert!(app.has_modal_overlay());
     keep_typing(&mut app);
     let mut demand = bash_perm_demand();
     demand.blocked_by_modal = true;
@@ -186,10 +186,7 @@ fn question_deferred_behind_focused_popup_waits_for_idle() {
     app.float_mgr
         .open(popup_buf, popup_config, true, popup_tx, popup_cmd_rx);
     assert!(app.float_mgr.is_focused(), "popup is focused");
-    assert!(
-        app.has_blocking_modal(),
-        "focused popup is a blocking modal"
-    );
+    assert!(app.has_modal_overlay(), "focused popup is a blocking modal");
 
     // Question arrives while the user is busy: it is queued behind the modal.
     keep_typing(&mut app);
@@ -200,7 +197,7 @@ fn question_deferred_behind_focused_popup_waits_for_idle() {
         "the in-use popup keeps its focus, not defocused"
     );
     assert!(
-        app.has_blocking_modal(),
+        app.has_modal_overlay(),
         "modal still present while deferred"
     );
     assert!(!app.question_active(), "question is not active yet");

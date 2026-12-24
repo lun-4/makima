@@ -1,4 +1,5 @@
 use super::{RuntimeHarness, limit_models, pump_until, run_event_loop};
+use crate::components::picker::Picker;
 use crate::components::{Action, key, model_picker::ModelPickerAction};
 use crate::event_loop::EventLoop;
 use crate::model_id;

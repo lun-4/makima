@@ -1,8 +1,8 @@
 use crossterm::event::KeyEvent;
 use ratatui::layout::{Position, Rect};
+use strum::VariantArray;
 
-/// One UI surface family that owns a vertical scrollbar.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, VariantArray)]
 pub enum PickerId {
     Rewind,
     Model,
@@ -13,6 +13,49 @@ pub enum PickerId {
     Lua,
     Search,
     File,
+}
+
+/// Every picker once. The length makes the compiler ask for a new one.
+type PickerOrder = [PickerId; PickerId::VARIANTS.len()];
+
+/// Which picker goes first when more than one is open.
+impl PickerId {
+    /// Bottom to top.
+    pub const DRAW_ORDER: PickerOrder = [
+        Self::Search,
+        Self::Rewind,
+        Self::Task,
+        Self::Lua,
+        Self::File,
+        Self::Theme,
+        Self::Model,
+        Self::Login,
+        Self::Mcp,
+    ];
+
+    pub const KEY_ORDER: PickerOrder = [
+        Self::Rewind,
+        Self::Lua,
+        Self::Search,
+        Self::File,
+        Self::Task,
+        Self::Theme,
+        Self::Model,
+        Self::Login,
+        Self::Mcp,
+    ];
+
+    pub const PASTE_ORDER: PickerOrder = [
+        Self::Rewind,
+        Self::Lua,
+        Self::Search,
+        Self::File,
+        Self::Task,
+        Self::Theme,
+        Self::Model,
+        Self::Mcp,
+        Self::Login,
+    ];
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

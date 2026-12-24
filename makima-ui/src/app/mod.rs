@@ -57,6 +57,7 @@ use crate::components::menu::{Menu, MenuAction, MenuItem, MenuKind};
 use crate::components::messages::labels::MessageLabels;
 use crate::components::model_picker::{ModelPicker, ModelPickerAction};
 use crate::components::permission_prompt::PermissionPrompt;
+use crate::components::picker::Picker;
 use crate::components::plan_form::{PlanForm, PlanFormAction};
 use crate::components::question_form::{QuestionAction, QuestionForm};
 use crate::components::scrollbar;
@@ -1466,24 +1467,7 @@ impl App {
         match owner {
             ScrollOwner::Messages => Some(self.chats[self.resolve_render_chat()].content_len()),
             ScrollOwner::Input => Some(self.input_box.content_len()),
-            ScrollOwner::Picker(picker) => match picker {
-                PickerId::Model => self.model_picker.content_len(),
-                PickerId::Rewind => self.rewind_picker.content_len(),
-                PickerId::Task => self
-                    .task_picker
-                    .is_open()
-                    .then(|| self.task_picker.content_len())
-                    .flatten(),
-                PickerId::Theme => self.theme_picker.content_len(),
-                PickerId::Login => self.login_picker.content_len(),
-                PickerId::Mcp => self.mcp_picker.content_len(),
-                PickerId::Lua => self.lua_picker.content_len(),
-                PickerId::Search => self
-                    .search_modal
-                    .is_open()
-                    .then(|| self.search_modal.content_len()),
-                PickerId::File => self.file_picker.content_len(),
-            },
+            ScrollOwner::Picker(picker) => self.picker(picker).content_len(),
             ScrollOwner::Help => self
                 .help_modal
                 .is_open()
@@ -1504,17 +1488,7 @@ impl App {
         match owner {
             ScrollOwner::Messages => self.chats[self.resolve_render_chat()].scroll_top(),
             ScrollOwner::Input => self.input_box.scroll_y(),
-            ScrollOwner::Picker(picker) => match picker {
-                PickerId::Model => self.model_picker.scroll_line().unwrap_or(0),
-                PickerId::Rewind => self.rewind_picker.scroll_line(),
-                PickerId::Task => self.task_picker.scroll_line(),
-                PickerId::Theme => self.theme_picker.scroll_line().unwrap_or(0),
-                PickerId::Login => self.login_picker.scroll_line().unwrap_or(0),
-                PickerId::Mcp => self.mcp_picker.scroll_line().unwrap_or(0),
-                PickerId::Lua => self.lua_picker.scroll_line().unwrap_or(0),
-                PickerId::Search => self.search_modal.scroll_line(),
-                PickerId::File => self.file_picker.scroll_line(),
-            },
+            ScrollOwner::Picker(picker) => self.picker(picker).scroll_line().unwrap_or(0),
             ScrollOwner::Help => self.help_modal.scroll_line(),
             ScrollOwner::Btw => self.btw_modal.scroll_line(),
             ScrollOwner::Float(id) => self.float_mgr.scroll_line(id).unwrap_or(0),
@@ -1530,17 +1504,7 @@ impl App {
         match owner {
             ScrollOwner::Messages => self.chats[chat].scroll_to_line(line),
             ScrollOwner::Input => self.input_box.scroll_to_line(line),
-            ScrollOwner::Picker(picker) => match picker {
-                PickerId::Model => self.model_picker.scroll_to_line(line),
-                PickerId::Rewind => self.rewind_picker.scroll_to_line(line),
-                PickerId::Task => self.task_picker.scroll_to_line(line),
-                PickerId::Theme => self.theme_picker.scroll_to_line(line),
-                PickerId::Login => self.login_picker.scroll_to_line(line),
-                PickerId::Mcp => self.mcp_picker.scroll_to_line(line),
-                PickerId::Lua => self.lua_picker.scroll_to_line(line),
-                PickerId::Search => self.search_modal.scroll_to_line(line),
-                PickerId::File => self.file_picker.scroll_to_line(line),
-            },
+            ScrollOwner::Picker(picker) => self.picker_mut(picker).scroll_to_line(line),
             ScrollOwner::Help => self.help_modal.scroll_to_line(line),
             ScrollOwner::Btw => self.btw_modal.scroll_to_line(line),
             ScrollOwner::Float(id) => self.float_mgr.scroll_to_line(id, line),
@@ -1584,17 +1548,7 @@ impl App {
                 _ => vec![],
             },
             ClickTarget::PickerInput(picker) => {
-                match picker {
-                    PickerId::Model => self.model_picker.click_input(pos),
-                    PickerId::Rewind => self.rewind_picker.click_input(pos),
-                    PickerId::Task => self.task_picker.click_input(pos),
-                    PickerId::Theme => self.theme_picker.click_input(pos),
-                    PickerId::Login => self.login_picker.click_input(pos),
-                    PickerId::Mcp => self.mcp_picker.click_input(pos),
-                    PickerId::Lua => self.lua_picker.click_input(pos),
-                    PickerId::Search => self.search_modal.click_input(pos),
-                    PickerId::File => self.file_picker.click_input(pos),
-                };
+                self.picker_mut(picker).click_input(pos);
                 vec![]
             }
             ClickTarget::ToastClose(id) => {
@@ -1656,7 +1610,7 @@ impl App {
                 }
             }
             ClickTarget::PickerRow { picker, index } => {
-                if self.select_picker_row(picker, index) {
+                if self.picker_mut(picker).select(index) {
                     self.handle_picker_key(
                         picker,
                         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
@@ -1799,20 +1753,6 @@ impl App {
         }
     }
 
-    fn select_picker_row(&mut self, picker: PickerId, index: usize) -> bool {
-        match picker {
-            PickerId::Model => self.model_picker.select(index),
-            PickerId::Rewind => self.rewind_picker.select(index),
-            PickerId::Task => self.task_picker.select(index),
-            PickerId::Theme => self.theme_picker.select(index),
-            PickerId::Login => self.login_picker.click_row(index),
-            PickerId::Mcp => self.mcp_picker.select(index),
-            PickerId::Lua => self.lua_picker.select(index),
-            PickerId::Search => self.search_modal.select(index),
-            PickerId::File => self.file_picker.select(index),
-        }
-    }
-
     fn apply_menu_action(&mut self, action: MenuAction) -> Vec<Action> {
         match action {
             MenuAction::Permission(enabled) => vec![Action::SetYolo(Some(enabled))],
@@ -1893,15 +1833,7 @@ impl App {
 
     fn scroll_surface(&mut self, surface: Surface, delta: i32) {
         match surface {
-            Surface::Picker(PickerId::Model) => self.model_picker.scroll(delta),
-            Surface::Picker(PickerId::Rewind) => self.rewind_picker.scroll(delta),
-            Surface::Picker(PickerId::Task) => self.task_picker.scroll(delta),
-            Surface::Picker(PickerId::Theme) => self.theme_picker.scroll(delta),
-            Surface::Picker(PickerId::Login) => self.login_picker.scroll(delta),
-            Surface::Picker(PickerId::Mcp) => self.mcp_picker.scroll(delta),
-            Surface::Picker(PickerId::Lua) => self.lua_picker.scroll(delta),
-            Surface::Picker(PickerId::Search) => self.search_modal.scroll(delta),
-            Surface::Picker(PickerId::File) => self.file_picker.scroll(delta),
+            Surface::Picker(picker) => self.picker_mut(picker).scroll(delta),
             Surface::Help => self.help_modal.scroll(delta),
             Surface::Btw => self.btw_modal.scroll(delta),
             Surface::Float(id) => self.float_mgr.scroll_window(id, delta),
@@ -2325,24 +2257,11 @@ impl App {
             return Some(vec![]);
         }
 
-        if self.task_picker.is_open() {
-            return Some(self.handle_picker_key(PickerId::Task, key));
-        }
-
-        if self.theme_picker.is_open() {
-            return Some(self.handle_picker_key(PickerId::Theme, key));
-        }
-
-        if self.model_picker.is_open() {
-            return Some(self.handle_picker_key(PickerId::Model, key));
-        }
-
-        if self.login_picker.is_open() {
-            return Some(self.handle_picker_key(PickerId::Login, key));
-        }
-
-        if self.mcp_picker.is_open() {
-            return Some(self.handle_picker_key(PickerId::Mcp, key));
+        let open = PickerId::KEY_ORDER
+            .into_iter()
+            .find(|id| self.picker(*id).is_open());
+        if let Some(picker) = open {
+            return Some(self.handle_picker_key(picker, key));
         }
 
         if key::PLAN_TOGGLE.matches(key) && self.plan_toggle_ready() {
@@ -3637,7 +3556,7 @@ impl App {
             AskedFor::Permission { tool, scopes } => {
                 let demand = InputDemand {
                     kind: InputKind::Permission,
-                    blocked_by_modal: self.has_blocking_modal(),
+                    blocked_by_modal: self.has_modal_overlay(),
                     hold_until_submit: false,
                     perm: Some(PermissionPayload {
                         ask,
@@ -3697,7 +3616,7 @@ impl App {
     fn begin_question(&mut self, question: Option<Box<OpenQuestion>>) -> bool {
         let defer = self.begin_input_demand(InputDemand {
             kind: InputKind::Question,
-            blocked_by_modal: self.has_blocking_modal(),
+            blocked_by_modal: self.has_modal_overlay(),
             hold_until_submit: false,
             perm: None,
             question,
@@ -3934,54 +3853,51 @@ impl App {
         self.notify(Notice::info(format!("cd {}", path.display())));
     }
 
-    fn overlays(&self) -> [&dyn Overlay; 13] {
-        [
+    fn picker(&self, id: PickerId) -> &dyn Picker {
+        match id {
+            PickerId::Rewind => &self.rewind_picker,
+            PickerId::Model => &self.model_picker,
+            PickerId::Task => &self.task_picker,
+            PickerId::Theme => &self.theme_picker,
+            PickerId::Login => &self.login_picker,
+            PickerId::Mcp => &self.mcp_picker,
+            PickerId::Lua => &self.lua_picker,
+            PickerId::Search => &self.search_modal,
+            PickerId::File => &self.file_picker,
+        }
+    }
+
+    fn picker_mut(&mut self, id: PickerId) -> &mut dyn Picker {
+        match id {
+            PickerId::Rewind => &mut self.rewind_picker,
+            PickerId::Model => &mut self.model_picker,
+            PickerId::Task => &mut self.task_picker,
+            PickerId::Theme => &mut self.theme_picker,
+            PickerId::Login => &mut self.login_picker,
+            PickerId::Mcp => &mut self.mcp_picker,
+            PickerId::Lua => &mut self.lua_picker,
+            PickerId::Search => &mut self.search_modal,
+            PickerId::File => &mut self.file_picker,
+        }
+    }
+
+    fn overlays(&self) -> impl Iterator<Item = &dyn Overlay> {
+        let others: [&dyn Overlay; 4] = [
             &self.help_modal,
             &self.btw_modal,
             &self.float_mgr,
-            &self.search_modal,
-            &self.file_picker,
-            &self.rewind_picker,
-            &self.task_picker,
-            &self.lua_picker,
-            &self.theme_picker,
-            &self.model_picker,
-            &self.login_picker,
-            &self.mcp_picker,
             &self.permission_prompt,
-        ]
-    }
-
-    /// What closes without a word. The permission prompt and the question form
-    /// do not: an agent waits for their answer.
-    fn closable_overlays(&mut self) -> [&mut dyn Overlay; 12] {
-        [
-            &mut self.help_modal,
-            &mut self.btw_modal,
-            &mut self.float_mgr,
-            &mut self.search_modal,
-            &mut self.file_picker,
-            &mut self.rewind_picker,
-            &mut self.task_picker,
-            &mut self.lua_picker,
-            &mut self.theme_picker,
-            &mut self.model_picker,
-            &mut self.login_picker,
-            &mut self.mcp_picker,
-        ]
+        ];
+        let pickers = PickerId::DRAW_ORDER
+            .into_iter()
+            .map(move |id| self.picker(id) as &dyn Overlay);
+        others.into_iter().chain(pickers)
     }
 
     /// Last user keystroke/paste is recent enough that stealing focus would
     /// interrupt mid-typing.
     pub(crate) fn is_busy(&self) -> bool {
         self.last_input.is_some_and(|t| t.elapsed() < INPUT_DEFER)
-    }
-
-    /// A modal overlay (e.g. the `/model` picker) is open. Neither the
-    /// permission prompt (non-modal) nor a deferred question float
-    /// (`focused_id == None`, so not `Overlay::is_open`) self-counts.
-    pub(crate) fn has_blocking_modal(&self) -> bool {
-        self.has_modal_overlay()
     }
 
     /// Clears a stale `active_input` once the active surface closed on its own
@@ -4074,7 +3990,7 @@ impl App {
             let ready = if hold_until_submit {
                 released
             } else {
-                !self.is_busy() || (blocked_by_modal && !self.has_blocking_modal())
+                !self.is_busy() || (blocked_by_modal && !self.has_modal_overlay())
             };
             if !ready {
                 return Dirty::NO;
@@ -4207,7 +4123,7 @@ impl App {
     }
 
     pub fn any_overlay_open(&self) -> bool {
-        self.form_active() || self.overlays().iter().any(|o| o.is_open())
+        self.form_active() || self.overlays().any(|o| o.is_open())
     }
 
     /// Derived fresh every time rather than snapshotted on open: output can
@@ -4227,18 +4143,31 @@ impl App {
         self.permission_active() || !self.pending_auth.is_empty() || self.question_active()
     }
 
+    /// A modal overlay (e.g. the `/model` picker) is open. Neither the
+    /// permission prompt (non-modal) nor a deferred question float
+    /// (`focused_id == None`, so not `Overlay::is_open`) self-counts.
     pub fn has_modal_overlay(&self) -> bool {
-        self.form_active() || self.overlays().iter().any(|o| o.is_open() && o.is_modal())
+        self.form_active() || self.overlays().any(|o| o.is_open() && o.is_modal())
     }
 
+    /// Closes what closes without a word. The permission prompt and the
+    /// question form do not: an agent waits for their answer.
     pub fn close_all_overlays(&mut self) {
         self.rewind_offer = None;
         self.close_model_picker();
         self.close_command_palette();
         self.file_completion.close();
-        self.closable_overlays()
-            .iter_mut()
-            .for_each(|overlay| overlay.close());
+        let others: [&mut dyn Overlay; 3] = [
+            &mut self.help_modal,
+            &mut self.btw_modal,
+            &mut self.float_mgr,
+        ];
+        for overlay in others {
+            overlay.close();
+        }
+        for id in PickerId::DRAW_ORDER {
+            self.picker_mut(id).close();
+        }
     }
 
     pub(crate) fn reconcile_bar(&mut self) -> Dirty {
@@ -4363,7 +4292,7 @@ impl App {
                 self.middle_scroll.is_some(),
                 Cadence::after(MIDDLE_SCROLL_INTERVAL),
             ),
-            Cadence::any(self.overlays().into_iter().map(Overlay::cadence)),
+            Cadence::any(self.overlays().map(Overlay::cadence)),
             self.bar_cadence(),
             self.selection_state
                 .as_ref()
@@ -4426,25 +4355,15 @@ impl App {
         if self.float_mgr.handle_paste(text) {
             return;
         }
-        if self.search_modal.is_open() {
-            self.search_modal.handle_paste(text);
+        if self.search_modal.handle_paste(text) {
             self.refresh_search_matches();
             return;
         }
-        macro_rules! try_picker {
-            ($picker:expr) => {
-                if $picker.handle_paste(text) {
-                    return;
-                }
-            };
+        for id in PickerId::PASTE_ORDER {
+            if self.picker_mut(id).handle_paste(text) {
+                return;
+            }
         }
-        try_picker!(self.file_picker);
-        try_picker!(self.rewind_picker);
-        try_picker!(self.task_picker);
-        try_picker!(self.theme_picker);
-        try_picker!(self.model_picker);
-        try_picker!(self.mcp_picker);
-        try_picker!(self.login_picker);
         if self.input_wake_pending || self.attach_pasted_images(text) {
             return;
         }

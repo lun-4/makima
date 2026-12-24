@@ -49,6 +49,7 @@ use crate::AppSession;
 use crate::app::mode::{Mode, PlanState};
 use crate::components::keybindings::key;
 use crate::components::model_picker::{ModelPicker, ModelPickerAction};
+use crate::components::picker::Picker;
 use crate::components::{self, Action, DisplayRole, Status};
 use crate::model_facts::ModelFacts;
 use crate::model_id;

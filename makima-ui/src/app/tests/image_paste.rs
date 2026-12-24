@@ -1,5 +1,6 @@
 use super::*;
 use makima_lua::orchestration::ListedModel;
+use makima_lua::{LoginNews, LoginPrompt};
 use test_case::test_case;
 
 #[test_case(Status::Idle      ; "idle")]
@@ -192,6 +193,22 @@ fn confirmed_local_builtin_rejects_pending_images() {
     |app: &mut App| { app.update(Msg::Key(kb::SEARCH.to_key_event())); },
     ""
     ; "routed_to_search_modal"
+)]
+#[test_case(
+    |app: &mut App| {
+        app.login_picker.hear_for_test(LoginNews::Asked {
+            question: 1,
+            prompt: LoginPrompt::Input { prompt: "Key".into(), secret: false, default: None },
+        });
+        app.update(Msg::Key(key(KeyCode::Enter)));
+    },
+    ""
+    ; "kept_by_waiting_login"
+)]
+#[test_case(
+    |app: &mut App| { app.login_picker.hear_for_test(LoginNews::Failed { message: "refused".into() }); },
+    ""
+    ; "kept_by_finished_login"
 )]
 #[test_case(
     |_: &mut App| {},

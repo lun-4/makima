@@ -6,6 +6,7 @@ use crate::components::coherent_completion::Published;
 use crate::components::keybindings::key;
 use crate::components::list_view::{ListViewport, SearchLine, match_row, no_matches_line};
 use crate::components::modal::{Modal, ModalSize};
+use crate::components::picker::{Picker, PickerList};
 use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u16};
 use crate::text_buffer::TextBuffer;
 use crate::theme;
@@ -91,10 +92,6 @@ impl SearchModal {
 
     pub fn is_open(&self) -> bool {
         self.open
-    }
-
-    pub fn handle_paste(&mut self, text: &str) {
-        self.search.insert_text(text);
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> SearchAction {
@@ -333,6 +330,57 @@ impl Overlay for SearchModal {
 
     fn close(&mut self) {
         self.close()
+    }
+}
+
+impl PickerList for SearchModal {
+    fn hits(&self) -> Vec<HitTarget> {
+        self.hits()
+    }
+
+    fn select(&mut self, index: usize) -> bool {
+        self.select(index)
+    }
+
+    fn click_input(&mut self, pos: Position) -> bool {
+        self.click_input(pos)
+    }
+
+    fn scroll(&mut self, delta: i32) {
+        self.scroll(delta);
+    }
+
+    fn content_len(&self) -> Option<u16> {
+        self.open.then(|| self.content_len())
+    }
+
+    fn scroll_line(&self) -> u16 {
+        self.scroll_line()
+    }
+
+    fn scroll_to_line(&mut self, line: u16) {
+        self.scroll_to_line(line);
+    }
+}
+
+impl Picker for SearchModal {
+    fn list(&self) -> Option<&dyn PickerList> {
+        Some(self)
+    }
+
+    fn list_mut(&mut self) -> Option<&mut dyn PickerList> {
+        Some(self)
+    }
+
+    fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
+        self.view(frame, area)
+    }
+
+    fn handle_paste(&mut self, text: &str) -> bool {
+        if self.open {
+            self.search.insert_text(text);
+        }
+        self.open
     }
 }
 

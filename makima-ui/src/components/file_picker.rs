@@ -22,6 +22,7 @@ use crate::components::list_view::{
     ListViewport, SearchLine, indented, match_row, no_matches_line,
 };
 use crate::components::modal::{Modal, ModalSize};
+use crate::components::picker::{Picker, PickerList};
 use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u16};
 use crate::repaint::{Cadence, Dirty};
 use crate::text_buffer::TextBuffer;
@@ -387,6 +388,54 @@ impl Overlay for FilePickerModal {
 
     fn cadence(&self) -> Cadence {
         self.cadence()
+    }
+}
+
+impl PickerList for FilePickerModal {
+    fn hits(&self) -> Vec<HitTarget> {
+        self.hits()
+    }
+
+    fn select(&mut self, index: usize) -> bool {
+        self.select(index)
+    }
+
+    fn click_input(&mut self, pos: Position) -> bool {
+        self.click_input(pos)
+    }
+
+    fn scroll(&mut self, delta: i32) {
+        self.scroll(delta);
+    }
+
+    fn content_len(&self) -> Option<u16> {
+        self.content_len()
+    }
+
+    fn scroll_line(&self) -> u16 {
+        self.scroll_line()
+    }
+
+    fn scroll_to_line(&mut self, line: u16) {
+        self.scroll_to_line(line);
+    }
+}
+
+impl Picker for FilePickerModal {
+    fn list(&self) -> Option<&dyn PickerList> {
+        Some(self)
+    }
+
+    fn list_mut(&mut self) -> Option<&mut dyn PickerList> {
+        Some(self)
+    }
+
+    fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
+        self.view(frame, area)
+    }
+
+    fn handle_paste(&mut self, text: &str) -> bool {
+        self.handle_paste(text)
     }
 }
 

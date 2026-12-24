@@ -2949,6 +2949,7 @@ mod image_paste;
 mod input_demand;
 mod mode;
 mod mouse;
+mod pickers;
 mod plan_form;
 mod question;
 mod queue;

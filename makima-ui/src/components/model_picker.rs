@@ -15,6 +15,7 @@ use crate::click::{ClickTarget, HitTarget, PickerId};
 use crate::components::Overlay;
 use crate::components::keybindings::key;
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
+use crate::components::picker::{Picker, PickerList};
 use crate::model_facts::ModelFacts;
 use crate::repaint::{Cadence, Dirty, Watch};
 use crate::text_buffer::{EditResult, TextBuffer};
@@ -363,26 +364,6 @@ impl ModelPicker {
         self.draft = None;
     }
 
-    pub fn select(&mut self, index: usize) -> bool {
-        let selected = self.track_anchor(|p| p.picker.select(index));
-        if selected && let Some(draft) = self.draft.as_mut() {
-            draft.focus = None;
-        }
-        selected
-    }
-
-    pub fn click_input(&mut self, pos: Position) -> bool {
-        let clicked = self.picker.click_input(pos);
-        if clicked && let Some(draft) = self.draft.as_mut() {
-            draft.focus = None;
-        }
-        clicked
-    }
-
-    pub fn scroll(&mut self, delta: i32) {
-        self.picker.scroll(delta);
-    }
-
     fn track_anchor<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let entry = |picker: &Self| {
             picker
@@ -397,28 +378,6 @@ impl ModelPicker {
             self.anchor = after;
         }
         result
-    }
-
-    pub fn handle_paste(&mut self, text: &str) -> bool {
-        if !self.is_open() {
-            return false;
-        }
-        match self.focus() {
-            Some(option) => {
-                if option.accepts_free_input()
-                    && let Some(draft) = self.draft.as_mut()
-                {
-                    let text: String = text
-                        .chars()
-                        .filter(|character| !character.is_control())
-                        .collect();
-                    draft.editor_mut(option).insert_text(&text);
-                    draft.error = None;
-                }
-                true
-            }
-            None => self.track_anchor(|picker| picker.picker.handle_paste(text)),
-        }
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> ModelPickerAction {
@@ -636,13 +595,62 @@ impl ModelPicker {
         ));
         lines
     }
+}
 
-    pub fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
+impl Overlay for ModelPicker {
+    fn is_open(&self) -> bool {
+        self.is_open()
+    }
+
+    fn close(&mut self) {
+        self.close()
+    }
+
+    fn cadence(&self) -> Cadence {
+        Cadence::any([
+            self.picker.cadence(),
+            Cadence::when(self.is_open() && self.models.is_waiting(), Cadence::PENDING),
+        ])
+    }
+}
+
+impl Picker for ModelPicker {
+    fn list(&self) -> Option<&dyn PickerList> {
+        Some(&self.picker)
+    }
+
+    fn list_mut(&mut self) -> Option<&mut dyn PickerList> {
+        Some(&mut self.picker)
+    }
+
+    fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
         let footer = self.footer_lines();
         self.picker.view_with_footer_lines(frame, area, footer)
     }
 
-    pub fn hits(&self) -> Vec<HitTarget> {
+    fn handle_paste(&mut self, text: &str) -> bool {
+        if !self.is_open() {
+            return false;
+        }
+        match self.focus() {
+            Some(option) => {
+                if option.accepts_free_input()
+                    && let Some(draft) = self.draft.as_mut()
+                {
+                    let text: String = text
+                        .chars()
+                        .filter(|character| !character.is_control())
+                        .collect();
+                    draft.editor_mut(option).insert_text(&text);
+                    draft.error = None;
+                }
+                true
+            }
+            None => self.track_anchor(|picker| picker.picker.handle_paste(text)),
+        }
+    }
+
+    fn hits(&self) -> Vec<HitTarget> {
         let mut hits = self.picker.hits();
         if let Some(area) = self.picker.footer_area() {
             let lines = self.footer_lines();
@@ -680,33 +688,20 @@ impl ModelPicker {
         hits
     }
 
-    pub fn scroll_line(&self) -> Option<u16> {
-        self.is_open().then(|| self.picker.scroll_line())
+    fn select(&mut self, index: usize) -> bool {
+        let selected = self.track_anchor(|p| p.picker.select(index));
+        if selected && let Some(draft) = self.draft.as_mut() {
+            draft.focus = None;
+        }
+        selected
     }
 
-    pub fn content_len(&self) -> Option<u16> {
-        self.is_open().then(|| self.picker.content_len()).flatten()
-    }
-
-    pub fn scroll_to_line(&mut self, line: u16) {
-        self.picker.scroll_to_line(line);
-    }
-}
-
-impl Overlay for ModelPicker {
-    fn is_open(&self) -> bool {
-        self.is_open()
-    }
-
-    fn close(&mut self) {
-        self.close()
-    }
-
-    fn cadence(&self) -> Cadence {
-        Cadence::any([
-            self.picker.cadence(),
-            Cadence::when(self.is_open() && self.models.is_waiting(), Cadence::PENDING),
-        ])
+    fn click_input(&mut self, pos: Position) -> bool {
+        let clicked = self.picker.click_input(pos);
+        if clicked && let Some(draft) = self.draft.as_mut() {
+            draft.focus = None;
+        }
+        clicked
     }
 }
 
@@ -733,6 +728,7 @@ mod tests {
     use crate::click::ClickTarget;
     use crate::components::key;
     use crate::components::keybindings::key as kb;
+    use crate::components::picker::Picker;
     use crate::model_facts::ModelFacts;
     use crate::model_id;
     use crate::repaint::Dirty;

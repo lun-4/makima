@@ -12,13 +12,14 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use flume::Sender;
 use makima_lua::{LuaPort, PickerConfig, PickerEvent, PickerItemSpec, PickerResult};
 use ratatui::Frame;
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::Rect;
 
-use crate::click::{HitTarget, PickerId};
+use crate::click::PickerId;
 use crate::components::Overlay;
 use crate::components::keybindings::key_display;
 use crate::components::list_picker::{ClockSample, ListPicker, PickerAction, PickerItem};
 use crate::components::lua_float::hint_footer;
+use crate::components::picker::{Picker, PickerList};
 use crate::repaint::{Cadence, Dirty};
 
 /// The fixed delete key of the plugin dialog (old-Lua parity; not a config
@@ -149,21 +150,9 @@ impl LuaPicker {
         self.picker.is_open()
     }
 
-    pub fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
-        self.picker.view(frame, area)
-    }
-
     #[cfg(test)]
     pub fn view_at(&mut self, frame: &mut Frame, area: Rect, now: &ClockSample) -> Rect {
         self.picker.view_at(frame, area, now)
-    }
-
-    pub fn handle_paste(&mut self, text: &str) -> bool {
-        let changed = self.picker.handle_paste(text);
-        if changed {
-            self.reset_timeout();
-        }
-        changed
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> LuaPickerAction {
@@ -252,37 +241,6 @@ impl LuaPicker {
             self.event_handle.picker_event(id, PickerEvent::Done);
         }
     }
-    pub fn select(&mut self, index: usize) -> bool {
-        self.picker.select(index)
-    }
-
-    pub fn click_input(&mut self, pos: Position) -> bool {
-        self.picker.click_input(pos)
-    }
-
-    pub fn scroll(&mut self, delta: i32) {
-        self.picker.scroll(delta);
-    }
-
-    pub fn hits(&self) -> Vec<HitTarget> {
-        if self.is_open() {
-            self.picker.hits()
-        } else {
-            Vec::new()
-        }
-    }
-
-    pub fn scroll_line(&self) -> Option<u16> {
-        self.is_open().then(|| self.picker.scroll_line())
-    }
-
-    pub fn content_len(&self) -> Option<u16> {
-        self.is_open().then(|| self.picker.content_len()).flatten()
-    }
-
-    pub fn scroll_to_line(&mut self, line: u16) {
-        self.picker.scroll_to_line(line);
-    }
 }
 
 impl Overlay for LuaPicker {
@@ -305,12 +263,35 @@ impl Overlay for LuaPicker {
     }
 }
 
+impl Picker for LuaPicker {
+    fn list(&self) -> Option<&dyn PickerList> {
+        Some(&self.picker)
+    }
+
+    fn list_mut(&mut self) -> Option<&mut dyn PickerList> {
+        Some(&mut self.picker)
+    }
+
+    fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
+        self.picker.view(frame, area)
+    }
+
+    fn handle_paste(&mut self, text: &str) -> bool {
+        let changed = self.picker.handle_paste(text);
+        if changed {
+            self.reset_timeout();
+        }
+        changed
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use makima_lua::test_support;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::layout::Position;
 
     const EXPECT_CONFIRM_FLASH: &str = "Press Ctrl+D again to delete";
 

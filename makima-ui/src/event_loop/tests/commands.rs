@@ -11,6 +11,7 @@ use makima_providers::{
 use test_case::test_case;
 
 use super::*;
+use crate::components::picker::Picker;
 use crate::model_id;
 use crate::repaint::Cadence;
 

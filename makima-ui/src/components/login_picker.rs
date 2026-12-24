@@ -19,6 +19,7 @@ use crate::components::Overlay;
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
 use crate::components::list_view::SearchLine;
 use crate::components::modal::{Modal, ModalSize};
+use crate::components::picker::{Picker, PickerList};
 use crate::repaint::Dirty;
 use crate::text_buffer::TextBuffer;
 use crate::theme;
@@ -185,6 +186,11 @@ impl LoginPicker {
         (dirty, action)
     }
 
+    #[cfg(test)]
+    pub(crate) fn hear_for_test(&mut self, news: LoginNews) {
+        let _ = self.handle_news(news);
+    }
+
     fn next_news(&mut self) -> Option<LoginNews> {
         match self.login.as_ref()?.try_next() {
             Ok(news) => Some(news),
@@ -264,16 +270,6 @@ impl LoginPicker {
         }
     }
 
-    pub fn handle_paste(&mut self, text: &str) -> bool {
-        match &mut self.step {
-            Step::Input { input, .. } => {
-                input.insert_text(text);
-                true
-            }
-            _ => false,
-        }
-    }
-
     pub fn handle_key(&mut self, key: KeyEvent) -> LoginPickerAction {
         let (action, answer) = self.step_key(key);
         if let Some((question, answer)) = answer {
@@ -345,53 +341,30 @@ impl LoginPicker {
             _ => None,
         }
     }
+}
 
-    pub fn scroll(&mut self, delta: i32) {
-        if let Some(picker) = self.choice_picker_mut() {
-            picker.scroll(delta);
-        }
+impl Overlay for LoginPicker {
+    fn is_open(&self) -> bool {
+        !matches!(self.step, Step::Closed)
     }
 
-    pub fn click_input(&mut self, pos: Position) -> bool {
-        let area = self.input_area;
-        match &mut self.step {
-            Step::Choice { picker, .. } => picker.click_input(pos),
-            Step::Input { input, .. } => SearchLine::chevron().click(input, area, pos),
-            _ => false,
-        }
+    fn close(&mut self) {
+        self.login = None;
+        self.step = Step::Closed;
+    }
+}
+
+impl Picker for LoginPicker {
+    fn list(&self) -> Option<&dyn PickerList> {
+        self.choice_picker().map(|picker| picker as &dyn PickerList)
     }
 
-    pub fn click_row(&mut self, index: usize) -> bool {
+    fn list_mut(&mut self) -> Option<&mut dyn PickerList> {
         self.choice_picker_mut()
-            .is_some_and(|picker| picker.select(index))
+            .map(|picker| picker as &mut dyn PickerList)
     }
 
-    pub fn hits(&self) -> Vec<HitTarget> {
-        match &self.step {
-            Step::Choice { picker, .. } => picker.hits(),
-            Step::Input { .. } => vec![HitTarget {
-                rect: self.input_area,
-                target: ClickTarget::PickerInput(PickerId::Login),
-            }],
-            _ => Vec::new(),
-        }
-    }
-
-    pub fn scroll_line(&self) -> Option<u16> {
-        self.choice_picker().map(ListPicker::scroll_line)
-    }
-
-    pub fn content_len(&self) -> Option<u16> {
-        self.choice_picker().and_then(ListPicker::content_len)
-    }
-
-    pub fn scroll_to_line(&mut self, line: u16) {
-        if let Some(picker) = self.choice_picker_mut() {
-            picker.scroll_to_line(line);
-        }
-    }
-
-    pub fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
+    fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
         self.input_area = Rect::default();
         match &mut self.step {
             Step::Closed => Rect::default(),
@@ -431,16 +404,37 @@ impl LoginPicker {
             }
         }
     }
-}
 
-impl Overlay for LoginPicker {
-    fn is_open(&self) -> bool {
-        !matches!(self.step, Step::Closed)
+    fn handle_paste(&mut self, text: &str) -> bool {
+        match &mut self.step {
+            Step::Closed => false,
+            Step::Choice { picker, .. } => picker.handle_paste(text),
+            Step::Input { input, .. } => {
+                input.insert_text(text);
+                true
+            }
+            Step::Waiting | Step::Done { .. } => true,
+        }
     }
 
-    fn close(&mut self) {
-        self.login = None;
-        self.step = Step::Closed;
+    fn hits(&self) -> Vec<HitTarget> {
+        match &self.step {
+            Step::Choice { picker, .. } => picker.hits(),
+            Step::Input { .. } => vec![HitTarget {
+                rect: self.input_area,
+                target: ClickTarget::PickerInput(PickerId::Login),
+            }],
+            _ => Vec::new(),
+        }
+    }
+
+    fn click_input(&mut self, pos: Position) -> bool {
+        let area = self.input_area;
+        match &mut self.step {
+            Step::Choice { picker, .. } => picker.click_input(pos),
+            Step::Input { input, .. } => SearchLine::chevron().click(input, area, pos),
+            _ => false,
+        }
     }
 }
 

@@ -1,5 +1,4 @@
 use crate::click::{ClickTarget, HitTarget, PickerId, ScrollOwner, Surface};
-use crate::components::Overlay;
 use crate::components::bar::{self, BarRows};
 use crate::components::input::Placeholder;
 use crate::components::keybindings::key;
@@ -479,68 +478,21 @@ impl App {
         let mut rects = Vec::new();
         let full = frame.area();
 
-        if self.search_modal.is_open() {
-            let rect = self.search_modal.view(frame, layout.msg_area);
-            self.hits
-                .surface(Surface::Picker(PickerId::Search), rect, true);
-            rects.push(rect);
-            let hits = self.search_modal.hits();
-            self.absorb_hits(hits);
-        }
-
-        if self.rewind_picker.is_open() {
-            let rect = self.rewind_picker.view(frame, full);
-            self.hits
-                .surface(Surface::Picker(PickerId::Rewind), rect, true);
-            rects.push(rect);
-            let hits = self.rewind_picker.hits();
-            self.absorb_hits(hits);
-        }
-
-        if self.task_picker.is_open() {
-            let rect = self.task_picker.view(frame, full);
-            self.hits
-                .surface(Surface::Picker(PickerId::Task), rect, true);
-            rects.push(rect);
-            let hits = self.task_picker.hits();
-            self.absorb_hits(hits);
-        }
-
-        if self.lua_picker.is_open() {
-            let rect = self.lua_picker.view(frame, full);
-            self.hits
-                .surface(Surface::Picker(PickerId::Lua), rect, true);
-            rects.push(rect);
-            let hits = self.lua_picker.hits();
-            self.absorb_hits(hits);
-        }
-
-        if self.file_picker.is_open() {
-            let rect = self.file_picker.view(frame, full);
-            self.hits
-                .surface(Surface::Picker(PickerId::File), rect, true);
-            rects.push(rect);
-            let hits = self.file_picker.hits();
-            self.absorb_hits(hits);
-        }
-
-        macro_rules! render_if_open {
-            ($overlay:expr, $id:ident) => {
-                if $overlay.is_open() {
-                    let rect = $overlay.view(frame, full);
-                    self.hits
-                        .surface(Surface::Picker(PickerId::$id), rect, true);
-                    rects.push(rect);
-                    let hits = $overlay.hits();
-                    self.absorb_hits(hits);
-                }
+        for id in PickerId::DRAW_ORDER {
+            let picker = self.picker_mut(id);
+            if !picker.is_open() {
+                continue;
+            }
+            let area = match id {
+                PickerId::Search => layout.msg_area,
+                _ => full,
             };
+            let rect = picker.view(frame, area);
+            let hits = picker.hits();
+            self.hits.surface(Surface::Picker(id), rect, true);
+            rects.push(rect);
+            self.absorb_hits(hits);
         }
-
-        render_if_open!(self.theme_picker, Theme);
-        render_if_open!(self.model_picker, Model);
-        render_if_open!(self.login_picker, Login);
-        render_if_open!(self.mcp_picker, Mcp);
 
         rects
     }
