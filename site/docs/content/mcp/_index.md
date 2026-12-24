@@ -68,7 +68,7 @@ One option lives at the top level of `mcp.toml`, outside any server:
 
 ## Startup
 
-Servers start with the session, all at the same time. You can type right away. Your first message waits until every enabled server has connected or failed, so the first request already has all their tools. Subagents and forks wait the same way. Cancel the turn to end the wait.
+Servers start with the session, all at the same time. You can type right away. Your first message waits until every enabled server has connected or failed, so the first request already has all their tools. Subagents and forks wait the same way. Cancel the turn to end the wait. What you wrote stays in the conversation, so the model still knows it when you go on.
 
 A server that fails or needs a login does not hold up the message any longer. Its tools are missing until it connects.
 

@@ -174,9 +174,24 @@ impl TurnSetup {
 }
 
 impl TurnAdmissionSnapshot {
+    /// Waits for all that the first request needs: every MCP server that
+    /// still connects, then the prompt slots and the MCP prompt in {input}.
+    /// An admission without prompt inputs has no slots.
+    pub async fn resolve(
+        &mut self,
+        input: &mut AgentInput,
+        mcp: Option<&McpSession>,
+    ) -> Result<Option<Arc<ResolvedSlots>>, AgentError> {
+        self.wait_for_mcp(mcp).await;
+        match &self.prompt_inputs {
+            Some(inputs) => inputs.resolve(input, mcp).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// Waits until every MCP server has connected or failed. An admission
     /// made before that lacks the tools of the late servers and takes them now.
-    pub async fn wait_for_mcp(&mut self, mcp: Option<&McpSession>) {
+    async fn wait_for_mcp(&mut self, mcp: Option<&McpSession>) {
         let Some(mcp) = mcp else { return };
         mcp.ready().await;
         if self.bindings.connecting_mcp_servers().is_some() {

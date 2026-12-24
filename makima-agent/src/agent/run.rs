@@ -134,6 +134,8 @@ pub struct Agent<'h> {
     /// Where an assembly without a managed turn finds the agent's attachments.
     attachment_manager: Option<AgentManagerHandle>,
     admission: Option<TurnAdmissionSnapshot>,
+    /// Why the turn ends before its first request.
+    setup_error: Option<AgentError>,
     completion_check: Option<CompletionCheck>,
     completion_exhausted: Option<CompletionExhausted>,
     defer_outcome: bool,
@@ -290,6 +292,7 @@ impl<'h> Agent<'h> {
             managed_turn: params.managed_turn,
             attachment_manager: None,
             admission: None,
+            setup_error: None,
             completion_check: None,
             completion_exhausted: None,
             defer_outcome: false,
@@ -393,6 +396,18 @@ impl<'h> Agent<'h> {
 
     pub fn with_admission(mut self, admission: Option<TurnAdmissionSnapshot>) -> Self {
         self.admission = admission;
+        self
+    }
+
+    /// Ends the turn with {error} before its first request, and so without
+    /// tools. Its input still goes to the history.
+    pub fn with_setup_error(mut self, error: Option<AgentError>) -> Self {
+        if error.is_some()
+            && let Some(admission) = &mut self.admission
+        {
+            admission.bindings = Arc::default();
+        }
+        self.setup_error = error;
         self
     }
 
@@ -631,8 +646,15 @@ impl<'h> Agent<'h> {
     }
 
     /// Prepares the provider before the pre-turn check, so the check uses
-    /// the window of the model the turn sends to.
+    /// the window of the model the turn sends to. Fails for a turn that its
+    /// setup or a cancel has stopped already.
     async fn prepare_turn(&mut self) -> Result<(), AgentError> {
+        if self.cancel.is_cancelled() {
+            return Err(AgentError::Cancelled);
+        }
+        if let Some(error) = self.setup_error.take() {
+            return Err(error);
+        }
         if self.prepare_model().await? {
             self.event_tx.send(AgentEvent::ModelSwitched {
                 model: self.model.id.clone(),

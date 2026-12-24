@@ -1195,6 +1195,40 @@ fn a_subagent_waits_for_the_mcp_tools() {
 }
 
 #[test]
+fn a_subagent_keeps_the_input_of_a_cancelled_wait() {
+    const FIRST: &str = "go";
+    const JOINED: &str = "and this";
+    block_on_bounded(async {
+        let (mcp, _publish, _commands) = gated_session(&[]);
+        let provider = Arc::new(StreamOnceProvider::new_replies(Vec::new()));
+        let (actor, state, session, _events) =
+            session_fixture(provider.clone(), None, None, AgentId::generate(), Some(mcp));
+        let events = actor.subscribe_events();
+        let submit = |message: &str| {
+            actor
+                .submit(
+                    AgentInput::new(message.into(), Vec::new()),
+                    None,
+                    String::new(),
+                    SubmitWhen::Join.into(),
+                )
+                .unwrap()
+        };
+        let ticket = submit(FIRST);
+        while !matches!(events.recv_async().await.unwrap(), ActorEvent::Start { .. }) {}
+        assert_eq!(submit(JOINED).turn_id(), ticket.turn_id());
+        actor.cancel_turn(ticket.turn_id()).unwrap();
+        assert!(matches!(ticket.wait().await, TurnOutcome::Cancelled { .. }));
+        let history = state.relay_snapshot.lock().unwrap().clone();
+        let shown: Vec<_> = history.messages.iter().map(Message::user_text).collect();
+        assert_eq!(shown, [Some(FIRST), Some(JOINED), None]);
+        assert!(provider.tools.lock().unwrap().is_empty());
+        drop(session);
+        actor.shutdown();
+    });
+}
+
+#[test]
 fn lua_backend_prepares_mode_at_admission() {
     let provider: Arc<dyn Provider> = Arc::new(StreamOnceProvider::new_replies(vec![]));
     let (actor, state, session, _events) = session_with_provider(provider, None);
