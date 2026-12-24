@@ -1181,6 +1181,43 @@ t.case("each_model_has_the_levels_claude_code_reports_and_is_sent_them", functio
   end
 end)
 
+t.case("a_model_without_effort_levels_offers_only_on_and_off", function()
+  local haiku = { value = "claude-haiku-4-5-20251001", supportsThinkingOff = true }
+  local opus = { value = "claude-opus-4-6", supportedEffortLevels = { "low", "high" }, supportsThinkingOff = true }
+  local path = makima.fs.joinpath(t.mktmpdir("claude_agent"), claude_agent.CACHE_FILE)
+  local function discovered(rows)
+    local models
+    with_fakes({ fake_claude({}, { models = rows }) }, function()
+      models = assert(claude_agent.provider(path).discover(t.provider_ctx({}), {}))
+    end)
+    t.same(claude_agent.provider(path).models, models)
+    return models
+  end
+  -- A release that reports no levels at all says nothing about this model.
+  t.eq(offered(discovered({ haiku })[1]), "off adaptive low medium high xhigh max")
+
+  local models = discovered({ haiku, opus })
+  t.eq(offered(models[1]), "off adaptive")
+  t.eq(offered(models[2]), "off adaptive low high")
+  for arg, setting in pairs({
+    ["--thinking=adaptive"] = { kind = "effort", level = "high" },
+    ["--max-thinking-tokens=2048"] = { kind = "budget", tokens = 2048 },
+  }) do
+    local fake = fake_claude({
+      function(f)
+        f:text_reply("m1", "done")
+      end,
+    })
+    with_fakes({ fake }, function()
+      local model = { id = models[1].id, provider_data = models[1].provider_data }
+      local sent = request("c1", { user("one") }, { model = model, thinking = setting })
+      assert(new_conversations():step(sent, t.recorder(), delivered))
+    end)
+    t.eq(has_arg(fake, arg), true, arg)
+    t.eq(table.concat(fake.argv, " "):find("--effort", 1, true), nil, arg)
+  end
+end)
+
 -- The host refuses a provider whose descriptors lack a level, so a cache another
 -- version wrote must not decide them.
 t.case("cached_models_have_their_levels_worked_out_again", function()

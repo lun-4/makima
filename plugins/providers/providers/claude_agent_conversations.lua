@@ -79,11 +79,15 @@ function M.uuid(seed)
 end
 
 -- How Claude Code takes thinking for {model}, whose `provider_data` keeps what
--- it reported: the `efforts` the model has, and whether it `always_thinks`.
+-- it reported: the `efforts` the model has, or that it takes `no_effort`, and
+-- whether it `always_thinks`.
 function M.dialect(model)
   local reported = type(model.provider_data) == "table" and model.provider_data or {}
   local efforts = levels.parse_levels(type(reported.efforts) == "table" and reported.efforts or {})
-  local dialect = { supported = #efforts > 0 and efforts or EFFORTS }
+  local dialect = {}
+  if not reported.no_effort then
+    dialect.supported = #efforts > 0 and efforts or EFFORTS
+  end
   if reported.always_thinks then
     dialect.off = false
   end

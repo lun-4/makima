@@ -75,15 +75,21 @@ function M.cached_models(path)
   return models
 end
 
+local function efforts_of(row)
+  return (thinking.parse_levels(type(row.supportedEffortLevels) == "table" and row.supportedEffortLevels or {}))
+end
+
 -- What {row} says about the model's thinking, for `conversations.dialect`, or
--- nil when it says nothing.
-local function reported_thinking(row)
-  local declared = type(row.supportedEffortLevels) == "table" and row.supportedEffortLevels or {}
-  local efforts = thinking.parse_levels(declared)
-  local always_thinks = row.supportsThinkingOff == false
-  if #efforts > 0 or always_thinks then
-    return { efforts = #efforts > 0 and efforts or nil, always_thinks = always_thinks }
-  end
+-- nil when it says nothing. Claude Code leaves the effort levels out for a model
+-- without any, which counts only when {reports_effort}: other rows have them.
+local function reported_thinking(row, reports_effort)
+  local efforts = efforts_of(row)
+  local reported = {
+    efforts = #efforts > 0 and efforts or nil,
+    no_effort = #efforts == 0 and reports_effort or nil,
+    always_thinks = row.supportsThinkingOff == false or nil,
+  }
+  return next(reported) and reported or nil
 end
 
 -- A descriptor for a model {row} of Claude Code's `initialize` answer, with
@@ -93,7 +99,8 @@ end
 -- it until the user picks another. Only aliases get a tier, so each tier's
 -- default is the newest model of its family. Without a reported window, the
 -- `[1m]` suffix decides.
-function M.describe(row, context_window)
+-- {reports_effort} says whether any row of the answer has effort levels.
+function M.describe(row, context_window, reports_effort)
   local value = row.value
   if type(value) ~= "string" or value == CLAUDE_DEFAULT then
     return nil
@@ -117,7 +124,7 @@ function M.describe(row, context_window)
     context_window = reported or (long and codec.LONG_CONTEXT_WINDOW or codec.CONTEXT_WINDOW),
     supports_thinking = row.supportsAdaptiveThinking ~= false,
     supports_vision = true,
-    provider_data = reported_thinking(row),
+    provider_data = reported_thinking(row, reports_effort),
   })
 end
 
@@ -298,9 +305,13 @@ function M.provider(cache)
       makima.log.debug("claude-agent: model discovery failed: " .. tostring(err))
       return M.cached_models(cache)
     end
+    local reports_effort = false
+    for _, row in ipairs(found.models) do
+      reports_effort = reports_effort or #efforts_of(row) > 0
+    end
     local models, seen = {}, {}
     for _, row in ipairs(found.models) do
-      local model = M.describe(row, found.windows[row.value])
+      local model = M.describe(row, found.windows[row.value], reports_effort)
       if model and not seen[model.id] then
         seen[model.id] = true
         models[#models + 1] = model
