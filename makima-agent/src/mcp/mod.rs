@@ -1529,17 +1529,14 @@ pub mod test_support {
     use super::error::McpError;
     use super::transport::{self, McpTransport};
     use super::{
-        McpHandle, McpManagerInner, McpPromptDef, McpPublishedState, McpSession, McpToolDef,
-        SEPARATOR, ServerEntry, publish,
+        McpCommand, McpHandle, McpManagerInner, McpPromptDef, McpPublishedState, McpSession,
+        McpSnapshot, McpToolDef, SEPARATOR, ServerEntry, publish,
     };
-
-    #[cfg(test)]
-    use super::{McpCommand, McpSnapshot};
-    #[cfg(test)]
     use flume::Receiver;
 
-    #[cfg(test)]
-    pub(crate) fn gated_session(
+    /// A session whose one server connects, and publishes `tools`, once the
+    /// returned closure runs. The receiver gets the commands sent to it.
+    pub fn gated_session(
         tools: &[(&str, &str)],
     ) -> (McpSession, impl FnOnce(), Receiver<McpCommand>) {
         let published = stub_session(tools).handle.published.load_full();

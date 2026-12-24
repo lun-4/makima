@@ -66,6 +66,16 @@ One option lives at the top level of `mcp.toml`, outside any server:
 |-------|------|---------|-------|
 | `defer_tools` | usize | 10 | Defer tools only when more than this many exist |
 
+## Startup
+
+Servers start with the session, all at the same time. You can type right away. Your first message waits until every enabled server has connected or failed, so the first request already has all their tools. Subagents and forks wait the same way. Cancel the turn to end the wait.
+
+A server that fails or needs a login does not hold up the message any longer. Its tools are missing until it connects.
+
+`timeout` limits each step of a connection, not the whole connection. A stdio server has three steps and an HTTP server four. With the default of 30 seconds, a server that never answers holds up the first message for 30 seconds. One that is slow at every step can take 90 seconds over stdio and 120 over HTTP, and an OAuth token refresh adds to that. Give a slow server a lower `timeout`, or turn it off with `enabled = false`.
+
+Later messages do not wait. If you turn a server on or reconnect it, a message you send before it is ready goes out without its tools. Makima then tells both you and the model.
+
 ## Tool search
 
 Every tool definition a server exposes costs context window space, on every request. Take Datadog's MCP server: with all toolsets on it ships over 100 tools, when a task often needs three.

@@ -2,8 +2,10 @@ use makima_agent::SubmitWhen;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures_lite::future::poll_once;
-use makima_agent::actor::ActorLifecycle;
+use makima_agent::actor::{ActorEvent, ActorLifecycle};
 use makima_agent::cancel::CancelToken;
+use makima_agent::mcp::test_support::gated_session;
+use makima_agent::mcp::{McpSession, wire_tool_name};
 use makima_agent::permissions::{PermissionAnswer, PermissionManager};
 use makima_agent::session::AnswerRouter;
 use makima_agent::tools::test_support::stub_ctx;
@@ -404,12 +406,14 @@ fn canned_state() -> (
 /// A provider whose turns answer with one canned reply.
 pub(super) struct StreamOnceProvider {
     replies: Mutex<Vec<StreamResponse>>,
+    tools: Mutex<Vec<Value>>,
 }
 
 impl StreamOnceProvider {
     pub(super) fn new_replies(replies: Vec<StreamResponse>) -> Self {
         Self {
             replies: Mutex::new(replies),
+            tools: Mutex::default(),
         }
     }
 }
@@ -420,7 +424,7 @@ impl Provider for StreamOnceProvider {
         _model: &'a Model,
         _messages: &'a [Message],
         _system: &'a str,
-        _tools: &'a Value,
+        tools: &'a Value,
         _event_tx: &'a flume::Sender<ProviderEvent>,
         _opts: ModelSettings,
         _session_id: Option<&'a SessionRef>,
@@ -428,6 +432,7 @@ impl Provider for StreamOnceProvider {
         _delivery: RequestDelivery,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
+            self.tools.lock().unwrap().push(tools.clone());
             let mut replies = self.replies.lock().unwrap();
             assert!(!replies.is_empty(), "no more canned replies");
             Ok(replies.remove(0))
@@ -458,7 +463,7 @@ pub(super) fn session_with_provider_for_agent(
     BackendFixture,
     flume::Receiver<Envelope>,
 ) {
-    session_fixture(provider, None, None, agent_id)
+    session_fixture(provider, None, None, agent_id, None)
 }
 
 fn session_with_provider_and_parent(
@@ -471,7 +476,13 @@ fn session_with_provider_and_parent(
     BackendFixture,
     flume::Receiver<Envelope>,
 ) {
-    session_fixture(provider, relay_gate, parent_raw_tx, AgentId::generate())
+    session_fixture(
+        provider,
+        relay_gate,
+        parent_raw_tx,
+        AgentId::generate(),
+        None,
+    )
 }
 
 fn session_fixture(
@@ -479,6 +490,7 @@ fn session_fixture(
     relay_gate: Option<flume::Receiver<()>>,
     parent_raw_tx: Option<flume::Sender<Envelope>>,
     agent_id: AgentId,
+    mcp: Option<McpSession>,
 ) -> (
     Arc<AgentActorHandle>,
     Arc<LuaActorState>,
@@ -535,7 +547,7 @@ fn session_fixture(
             thinking: ThinkingConfig::Off,
             fast: false,
         },
-        mcp: None,
+        mcp,
         chip_event_tx: EventSender::new(chip_raw_tx),
         ui_id: ui_id.clone(),
         parent_event_tx: EventSender::with_identity(
@@ -1149,6 +1161,37 @@ fn status_stays_running_while_turn_is_active_or_queued() {
         "a second admission waits behind the running turn"
     );
     drop(sess);
+}
+
+#[test]
+fn a_subagent_waits_for_the_mcp_tools() {
+    const TOOL: &str = "stub.tool";
+    block_on_bounded(async {
+        let (mcp, publish, _commands) = gated_session(&[(TOOL, "")]);
+        let provider = Arc::new(StreamOnceProvider::new_replies(vec![canned_reply("done")]));
+        let (actor, _state, session, _events) =
+            session_fixture(provider.clone(), None, None, AgentId::generate(), Some(mcp));
+        let events = actor.subscribe_events();
+        let ticket = admit(&actor, "go");
+        while !matches!(events.recv_async().await.unwrap(), ActorEvent::Start { .. }) {}
+        publish();
+        assert!(matches!(ticket.wait().await, TurnOutcome::Completed { .. }));
+        let requests = provider.tools.lock().unwrap();
+        let [tools] = requests.as_slice() else {
+            panic!("expected one request, got {requests:?}");
+        };
+        let wire_name = wire_tool_name(TOOL);
+        assert!(
+            tools
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["name"] == wire_name),
+            "{tools}"
+        );
+        drop(session);
+        actor.shutdown();
+    });
 }
 
 #[test]

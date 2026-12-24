@@ -928,7 +928,7 @@ fn admitted_prompt_inputs_survive_cwd_change() {
     });
 }
 
-#[test_case(false; "owned_shutdown")]
+#[test_case(false; "owned_waits_and_shuts_mcp_down")]
 #[test_case(true; "shared_waits_and_leaves_mcp_running")]
 fn session_mcp_lifecycle(shared: bool) {
     smol::block_on(async {
@@ -947,26 +947,19 @@ fn session_mcp_lifecycle(shared: bool) {
             None,
         );
         let ticket = bounded(handle.input_tx.admit(first_input())).await.unwrap();
-        if shared {
-            loop {
-                if matches!(
-                    bounded(handle.event_rx.recv_async()).await.unwrap().event,
-                    AgentEvent::ModelSwitched { .. }
-                ) {
-                    break;
-                }
-            }
-            assert!(requests.is_empty());
-        }
-        if shared {
-            publish();
-        }
+        while !matches!(
+            bounded(handle.event_rx.recv_async()).await.unwrap().event,
+            AgentEvent::ModelSwitched { .. }
+        ) {}
+        assert!(requests.is_empty());
+        publish();
         assert!(matches!(
             bounded(ticket.wait()).await,
             TurnOutcome::Completed { .. }
         ));
-        let tools = extract_tool_names(&requests.try_recv().unwrap().tools);
-        assert_eq!(tools.iter().any(|tool| tool == MCP_WIRE_TOOL), shared);
+        let request = requests.try_recv().unwrap();
+        let tools = extract_tool_names(&request.tools);
+        assert!(tools.iter().any(|tool| tool == MCP_WIRE_TOOL), "{tools:?}");
         let InteractiveHandle { input_tx, task, .. } = handle;
         drop(input_tx);
         if !shared {
@@ -977,6 +970,83 @@ fn session_mcp_lifecycle(shared: bool) {
         }
         bounded(task).await;
         assert!(commands.is_empty());
+    });
+}
+
+#[test_case(false; "cancelled_turn")]
+#[test_case(true; "closed_session")]
+fn owned_session_stops_waiting_for_mcp(close: bool) {
+    smol::block_on(async {
+        let (mcp, publish, commands) = gated_session(&[(MCP_TOOL, MCP_TOOL)]);
+        let (provider, requests) = recording();
+        let mut params = interactive_params(MakimaId::generate(), Vec::new());
+        params.mcp_handle = Some(McpHandle::clone(&mcp));
+        let handle = spawn_nonpersistent_with_binding(
+            params,
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
+            None,
+        );
+        let ticket = bounded(handle.input_tx.admit(first_input())).await.unwrap();
+        while !matches!(
+            bounded(handle.event_rx.recv_async()).await.unwrap().event,
+            AgentEvent::ModelSwitched { .. }
+        ) {}
+        if !close {
+            handle
+                .cancellation
+                .cancel(CancelScope::Turn(ticket.clone()))
+                .unwrap();
+            assert!(matches!(
+                bounded(ticket.wait()).await,
+                TurnOutcome::Cancelled {
+                    reason: TurnCancellationReason::User,
+                    ..
+                }
+            ));
+            assert!(requests.is_empty());
+            publish();
+            let next = bounded(handle.input_tx.admit(first_input())).await.unwrap();
+            assert!(matches!(
+                bounded(next.wait()).await,
+                TurnOutcome::Completed { .. }
+            ));
+            assert_eq!(requests.len(), 1);
+        }
+        let InteractiveHandle { input_tx, task, .. } = handle;
+        drop(input_tx);
+        let McpCommand::Shutdown { ack } = bounded(commands.recv_async()).await.unwrap() else {
+            panic!("expected MCP shutdown");
+        };
+        assert_eq!(requests.is_empty(), close);
+        ack.send(()).unwrap();
+        bounded(task).await;
+    });
+}
+
+#[test]
+fn idle_assembly_waits_for_mcp() {
+    smol::block_on(async {
+        let (mcp, publish, _commands) = gated_session(&[(MCP_TOOL, MCP_TOOL)]);
+        let options = HeadlessBackendOptions {
+            mcp: Some(mcp),
+            ..Default::default()
+        };
+        let (backend, config, _events, _requests) =
+            tui_backend(FrontendProfile::default(), options);
+        let admission = backend.setup.snapshot(&first_input(), Some(&config));
+        let mut assembly = backend.request_assembler().unwrap()(RequestAssembly {
+            agent_id: backend.params.agent_id,
+            policy: Arc::new(config),
+            admission,
+            managed_turn: None,
+            manager: None,
+        });
+        assert!(future::poll_once(&mut assembly).await.is_none());
+        publish();
+        let tools = extract_tool_names(&bounded(assembly).await.unwrap().schemas);
+        assert!(tools.iter().any(|tool| tool == MCP_WIRE_TOOL), "{tools:?}");
     });
 }
 

@@ -941,7 +941,11 @@ impl HeadlessRequestSource {
         .with_mcp(self.setup.mcp)
     }
 
-    async fn assemble(self, assembly: RequestAssembly) -> Result<RequestInputs, AgentError> {
+    async fn assemble(self, mut assembly: RequestAssembly) -> Result<RequestInputs, AgentError> {
+        assembly
+            .admission
+            .wait_for_mcp(self.setup.mcp.as_ref())
+            .await;
         let prompt_inputs =
             assembly
                 .admission
@@ -1057,7 +1061,16 @@ impl ActorBackend for HeadlessBackend {
                     context_window: config.model.context_window,
                 });
             }
-            let initialized = context.cancel.race(self.initialize_mcp()).await;
+            let initialized = context
+                .cancel
+                .race(async {
+                    let initialized = self.initialize_mcp().await;
+                    if initialized && let Some(admission) = &mut context.admission {
+                        admission.wait_for_mcp(self.setup.mcp.as_ref()).await;
+                    }
+                    initialized
+                })
+                .await;
             if context.cancel.is_cancelled() {
                 return self.cancel_setup(&context, turn_id);
             }
@@ -1073,14 +1086,6 @@ impl ActorBackend for HeadlessBackend {
             let Some(config) = &context.policy else {
                 return self.setup_failed(&context, turn_id, fail(NO_TURN_CONFIG));
             };
-            // Turns admitted during startup captured an incomplete MCP catalog.
-            if matches!(self.mcp_lifecycle, McpLifecycle::Shared { .. })
-                && let Some(mcp) = &self.setup.mcp
-                && let Some(admission) = &mut context.admission
-                && admission.mcp_startup_notice.is_some()
-            {
-                Arc::make_mut(&mut admission.bindings).refresh_mcp(mcp);
-            }
             let prompt_inputs = context
                 .admission
                 .as_ref()

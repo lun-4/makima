@@ -244,8 +244,9 @@ impl LuaActorState {
 
     pub(super) async fn assemble(
         &self,
-        assembly: RequestAssembly,
+        mut assembly: RequestAssembly,
     ) -> Result<RequestInputs, makima_agent::AgentError> {
+        assembly.admission.wait_for_mcp(self.mcp.as_ref()).await;
         let params = self
             .params
             .get()
@@ -450,7 +451,7 @@ impl ActorBackend for LuaActorBackend {
     fn run_turn<'a>(
         &'a mut self,
         mut history: ActorHistory<'a>,
-        context: TurnContext,
+        mut context: TurnContext,
         mut input: AgentInput,
         _work: WorkKind,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
@@ -492,6 +493,13 @@ impl ActorBackend for LuaActorBackend {
                 .get()
                 .expect("session parameters must be initialized before admission")
                 .clone();
+            if let Some(admission) = &mut context.admission {
+                // A cancelled wait ends the turn where a cancelled turn ends below.
+                let _ = context
+                    .cancel
+                    .race(admission.wait_for_mcp(state.mcp.as_ref()))
+                    .await;
+            }
             let prompt_inputs = context
                 .admission
                 .as_ref()

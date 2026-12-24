@@ -169,6 +169,18 @@ impl TurnSetup {
     }
 }
 
+impl TurnAdmissionSnapshot {
+    /// Waits until every MCP server has connected or failed. An admission
+    /// made before that lacks the tools of the late servers and takes them now.
+    pub async fn wait_for_mcp(&mut self, mcp: Option<&McpSession>) {
+        let Some(mcp) = mcp else { return };
+        mcp.ready().await;
+        if self.mcp_startup_notice.is_some() {
+            Arc::make_mut(&mut self.bindings).refresh_mcp(mcp);
+        }
+    }
+}
+
 async fn prepare_prompt_inputs(
     snapshot: TurnAdmissionSnapshot,
 ) -> Result<TurnAdmissionSnapshot, ActorError> {
