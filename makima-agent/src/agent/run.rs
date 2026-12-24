@@ -28,7 +28,9 @@ use super::request_inputs::{
 use super::streaming::{Conversation, StreamError, end_conversation_detached, stream_with_retry};
 use super::tool_dispatch::{self, RecentCalls};
 use super::turn_types::{AgentParams, AgentRunParams, TurnAdmissionSnapshot};
-use crate::actor::{ActorHistory, CompactionSettler, HistoryBatch, TurnContext, TurnInbox};
+use crate::actor::{
+    ActorError, ActorHistory, CompactionSettler, HistoryBatch, TurnContext, TurnInbox,
+};
 use crate::cancel::{CancelToken, ReasonedCancelToken};
 use crate::context::RootContext;
 use crate::manager::TemporaryUsage;
@@ -436,10 +438,12 @@ impl<'h> Agent<'h> {
             Ok(()) => self.prepare_turn().await,
             Err(error) => Err(error),
         };
+        if ready.is_ok()
+            && let Some(end) = resend
+        {
+            ready = self.rewind_to_request(end).await;
+        }
         if ready.is_ok() {
-            if let Some(end) = resend {
-                self.rewind_to_request(end).await;
-            }
             ready = match self.compact_before_turn().await {
                 Ok(()) => self.check_replacement_size(),
                 failed => failed,
@@ -564,11 +568,18 @@ impl<'h> Agent<'h> {
     }
 
     /// Drops what followed the request a resend repeats: its answer, and
-    /// what a cancel appended.
-    async fn rewind_to_request(&mut self, end: MakimaId) {
+    /// what a cancel appended. Fails when a compaction took the request away
+    /// while the resend waited for its turn.
+    async fn rewind_to_request(&mut self, end: MakimaId) -> Result<(), AgentError> {
+        if !self.history.snapshot().ids.contains(&end) {
+            return Err(AgentError::Config {
+                message: ActorError::RequestGone.to_string(),
+            });
+        }
         let ended = self.history.input_batch().await.rewind_to(end);
         self.rollback_len = self.history.len().saturating_sub(1);
         self.show_rewound(ended);
+        Ok(())
     }
 
     /// A resend saves the transcript in one record, together with the first

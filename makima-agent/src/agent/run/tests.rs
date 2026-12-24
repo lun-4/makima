@@ -4011,6 +4011,34 @@ fn a_resend_too_large_to_save_is_refused(image: bool) {
     });
 }
 
+/// A resend can wait behind a held input while a compaction takes its request
+/// away. Nothing is left to repeat then, so no request goes out.
+#[test]
+fn a_resend_whose_request_is_gone_is_refused() {
+    smol::block_on(async {
+        let mut history = History::new(vec![
+            Message::user("question".into()),
+            reply_text("answer".into()),
+        ]);
+        let before = history.snapshot().ids.to_vec();
+        let provider = MockProvider::repeating(|| text_response(StopReason::EndTurn));
+        let requests = provider.requests.clone();
+        let (mut agent, _events) = make_agent(provider, &mut history);
+
+        let gone = resend(MakimaId::generate());
+        let outcome = run_admitted(&mut agent, TurnId::generate(), gone).await;
+        drop(agent);
+
+        let refusal = ActorError::RequestGone.to_string();
+        assert!(
+            matches!(&outcome, TurnOutcome::Failed { failure, .. } if failure.user_message.contains(&refusal)),
+            "{outcome:?}"
+        );
+        assert!(requests.is_empty());
+        assert_eq!(history.snapshot().ids[..], before);
+    });
+}
+
 /// When a resend is cancelled after its model is ready.
 #[derive(Clone, Copy)]
 enum CancelledResend {
