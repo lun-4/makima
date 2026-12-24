@@ -25,3 +25,7 @@ mod live;
 mod queue;
 mod setup;
 mod surfaces;
+
+#[cfg(test)]
+#[path = "../../tests/thread/journals.rs"]
+mod journals;
