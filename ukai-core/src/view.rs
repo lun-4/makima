@@ -2,7 +2,7 @@
 //! texts, lists, and enums with named fields. What comes from a protocol and only a rich
 //! [`Screen`](crate::Screen) draws is [`Raw`].
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{action::PermissionChoice, time::Time, values::Raw};
 
@@ -34,7 +34,7 @@ pub enum View {
     Go(Place),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Contact {
     /// This is none of the user's devices yet.
@@ -62,7 +62,7 @@ pub enum Contact {
     },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Notice {
     pub text: String,
     pub is_error: bool,
@@ -70,14 +70,14 @@ pub struct Notice {
     pub thread: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Place {
     Thread { thread: String },
     NewThread,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Machine {
     pub id: String,
     pub name: String,
@@ -89,7 +89,7 @@ pub struct Machine {
     pub is_this_device: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Revocation {
     pub machine: String,
     pub name: String,
@@ -97,14 +97,14 @@ pub struct Revocation {
     pub fates: Vec<Fate>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Fate {
     pub key: String,
     pub label: String,
     pub is_kept: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Project {
     pub id: String,
     pub name: String,
@@ -117,7 +117,7 @@ pub struct Project {
     pub missing: Vec<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ProjectCopy {
     pub machine: String,
     pub path: String,
@@ -127,14 +127,14 @@ pub struct ProjectCopy {
     pub is_made_by_ukai: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Copying {
     pub machine: String,
     pub bytes: u64,
     pub total: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Thread {
     pub id: String,
     pub machine: String,
@@ -151,7 +151,7 @@ pub struct Thread {
     pub jobs: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThreadState {
     Copying {
@@ -171,7 +171,7 @@ pub enum ThreadState {
 
 /// A field that the core may write into. The screen replaces what it has only when `revision` is
 /// another one.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Field {
     pub revision: u32,
     pub text: String,
@@ -180,13 +180,13 @@ pub struct Field {
 }
 
 /// Something that may be meant by what is typed: a command, a file, a project or a machine.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Choice {
     pub label: String,
     pub detail: String,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct NewThread {
     pub field: Field,
     pub choices: Vec<Choice>,
@@ -207,14 +207,14 @@ pub struct NewThread {
     pub question: Option<StartQuestion>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct MachineChoice {
     pub machine: String,
     pub name: String,
     pub placement: Placement,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Placement {
     Primary,
@@ -228,14 +228,14 @@ pub enum Placement {
     Offline,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Model {
     /// As in `provider/model`.
     pub id: String,
     pub provider: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StartQuestion {
     /// The project has to be copied first.
@@ -472,4 +472,29 @@ pub struct Surface {
     pub id: u64,
     /// Absent once it is gone.
     pub state: Option<Raw>,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{from_str, to_string};
+
+    use super::*;
+
+    #[test]
+    fn a_form_comes_out_of_json_as_it_went_in() {
+        let form = NewThread {
+            machines: vec![MachineChoice {
+                machine: String::new(),
+                name: String::new(),
+                placement: Placement::WillCopy { bytes: None },
+            }],
+            models: Some(Vec::new()),
+            question: Some(StartQuestion::ChooseSource {
+                reason: String::new(),
+                copies: Vec::new(),
+            }),
+            ..NewThread::default()
+        };
+        assert_eq!(from_str(&to_string(&form).unwrap()).ok(), Some(form));
+    }
 }

@@ -1,4 +1,12 @@
-use crate::{effect::Via, input::Start, stored::Stored, view::Contact, wire::Node};
+use std::collections::BTreeSet;
+
+use crate::{
+    effect::Via,
+    input::Start,
+    stored::Stored,
+    view::{Contact, Project, Thread},
+    wire::Node,
+};
 
 pub(crate) const NOT_CONNECTED: &str = "not connected";
 const NO_ANSWER: &str = "Your machine does not answer";
@@ -25,10 +33,15 @@ pub(crate) struct Known {
     pub(crate) code: Option<String>,
     /// This device, once it is on the network. Written by the network part.
     pub(crate) node: Option<String>,
-    /// Written by the daemon part, as the next one.
+    /// Written by the daemon part, as the next three.
     pub(crate) nodes: Vec<Node>,
+    pub(crate) projects: Vec<Project>,
+    pub(crate) threads: Vec<Thread>,
     /// The machine that answers.
     pub(crate) answering: Option<String>,
+    /// The ids of threads that are on screen, which tell their news themselves. Written by the
+    /// thread part.
+    pub(crate) open_threads: BTreeSet<String>,
 }
 
 impl Known {
@@ -48,7 +61,10 @@ impl Known {
             code: login_code(&start.text),
             node: None,
             nodes: Vec::new(),
+            projects: Vec::new(),
+            threads: Vec::new(),
             answering: None,
+            open_threads: BTreeSet::new(),
         }
     }
 

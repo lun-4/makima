@@ -123,7 +123,8 @@ impl Core {
             questions,
             ..
         } = self;
-        (Turn { now, known, out }, [network, daemon, questions])
+        let parts: [&mut dyn Part; 3] = [network, daemon, questions];
+        (Turn { now, known, out }, parts)
     }
 
     fn take(&mut self, now: Time, input: Input) {
@@ -295,6 +296,7 @@ mod tests {
         replay::Replay,
         values::{LinkId, QuestionId, StreamId},
         view::Contact,
+        wire::{LIST_NODES, LIST_PROJECTS, LIST_THREADS},
     };
 
     const MAIN: StreamId = StreamId(1);
@@ -336,6 +338,11 @@ mod tests {
         names.iter().map(node).collect()
     }
 
+    /// What the daemon says to the first question for each list.
+    fn lists(names: &[&str]) -> [Value; 3] {
+        [nodes(names), json!([]), json!([])]
+    }
+
     fn contact(effects: &[Effect]) -> Option<Contact> {
         Replay::views(effects)
             .into_iter()
@@ -359,8 +366,10 @@ mod tests {
         replay.give(Input::Awake);
         replay.give(Input::Drawn);
         replay.says(MAIN, &welcome(None));
-        replay.says(MAIN, &answer(2, nodes(&["desk"])));
-        replay.give(Input::Drawn);
+        for (id, list) in (2..).zip(lists(&["desk"])) {
+            replay.says(MAIN, &answer(id, list));
+            replay.give(Input::Drawn);
+        }
         replay
     }
 
@@ -376,11 +385,14 @@ mod tests {
 
         let effects = replay.says(MAIN, &welcome(None));
         let asked = Replay::written(&effects, MAIN);
-        assert_eq!(asked[0]["method"], "_ukai/nodes/list");
+        let methods: Vec<&Value> = asked.iter().map(|asked| &asked["method"]).collect();
+        assert_eq!(methods, [LIST_NODES, LIST_PROJECTS, LIST_THREADS]);
 
         // The screen is still busy with what came first.
-        let effects = replay.says(MAIN, &answer(2, nodes(&["desk", "laptop"])));
-        assert_eq!(Replay::views(&effects), []);
+        for (id, list) in (2..).zip(lists(&["desk", "laptop"])) {
+            let effects = replay.says(MAIN, &answer(id, list));
+            assert_eq!(Replay::views(&effects), []);
+        }
         let effects = replay.give(Input::Drawn);
         assert!(matches!(
             contact(&effects),
@@ -393,10 +405,10 @@ mod tests {
     #[test]
     fn a_change_that_comes_while_a_list_is_asked_for_is_seen() {
         let mut replay = connected();
-        let changed = json!({ "jsonrpc": "2.0", "method": "_ukai/event", "params": { "type": "directory_changed" } });
+        let changed = json!({ "jsonrpc": "2.0", "method": "_ukai/event", "params": { "type": "threads_changed" } });
         assert_eq!(Replay::written(&replay.says(MAIN, &changed), MAIN).len(), 1);
         assert_eq!(Replay::written(&replay.says(MAIN, &changed), MAIN).len(), 0);
-        let effects = replay.says(MAIN, &answer(3, nodes(&["desk"])));
+        let effects = replay.says(MAIN, &answer(5, json!([])));
         assert_eq!(Replay::written(&effects, MAIN).len(), 1);
     }
 
@@ -413,7 +425,7 @@ mod tests {
         let mut replay = connected();
         replay.give(Input::Awake);
         let error = json!({ "code": 1, "message": BROKEN });
-        let failed = json!({ "jsonrpc": "2.0", "id": 3, "error": error });
+        let failed = json!({ "jsonrpc": "2.0", "id": 5, "error": error });
         let effects = replay.says(MAIN, &failed);
         assert_eq!(Replay::views(&effects), []);
         assert!(!effects.contains(&Effect::Close { stream: MAIN }));

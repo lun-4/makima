@@ -1,30 +1,10 @@
 # Scenarios that the core does not pass yet, by the step that they belong to.
 
-# Step 1a: the link. They pass once step 1b has all three lists.
-daemon-refuses.json
-directory-is-carried.json
-enrol.json
-forget.json
-next-machine-at-once.json
-next-machine.json
-nobody-answers.json
-pauses.json
-wake-dead-link.json
-wake.json
-
-# Step 1b: lists and the form for a new thread
-copies.json
-list-fails.json
-lists-one-at-a-time.json
-lists.json
-news.json
-not-listed-yet.json
+# Step 1b: the form for a new thread
 start-copy.json
 start-no-copy.json
 start-other-copy.json
 start-refused.json
-start.json
-threads-stop-and-delete.json
 
 # Step 1c: items, live text, asks and failures. They need an open thread, too.
 answered-elsewhere.json
@@ -89,6 +69,8 @@ lost-in-first-replay.json
 lost-record-came.json
 lost-while-opening.json
 lost-while-writing.json
+news.json
+not-listed-yet.json
 offline-thread.json
 open-refused.json
 plugin-notice.json
@@ -112,6 +94,7 @@ send-unconfirmed.json
 send-while-lost.json
 send-while-opening.json
 send.json
+start.json
 stop-and-lose.json
 stop-too-late.json
 stop.json
