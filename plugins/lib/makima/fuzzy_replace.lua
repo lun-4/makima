@@ -165,10 +165,6 @@ local function reindent(matched, find, replacement)
   return table.concat(out, "\n")
 end
 
-local function escape_pattern(s)
-  return (s:gsub("[%(%)%.%%%+%-%*%?%[%]%^%$]", "%%%0"))
-end
-
 local ESCAPE_MAP = {
   n = "\n",
   t = "\t",
@@ -244,6 +240,24 @@ local function levenshtein(a, b)
   return prev[b_len]
 end
 
+-- Where {words} end in {line} if the first one is at {start} and only
+-- whitespace is between them, or nil. One pattern for all of them would be too
+-- complex for Luau past 200 words.
+local function words_end(line, words, start)
+  local last = start + #words[1] - 1
+  for i = 2, #words do
+    local _, gap_end = line:find("^%s+", last + 1)
+    if not gap_end then
+      return nil
+    end
+    last = gap_end + #words[i]
+    if line:sub(gap_end + 1, last) ~= words[i] then
+      return nil
+    end
+  end
+  return last
+end
+
 local function substring_whitespace_match(line, normalized_line, normalized_find)
   if not normalized_line:find(normalized_find, 1, true) or normalized_line == normalized_find then
     return nil
@@ -254,14 +268,13 @@ local function substring_whitespace_match(line, normalized_line, normalized_find
     return nil
   end
 
-  local escaped = {}
-  for _, w in ipairs(words) do
-    escaped[#escaped + 1] = escape_pattern(w)
-  end
-  local pattern = table.concat(escaped, "%s+")
-  local s, e = line:find(pattern)
-  if s then
-    return line:sub(s, e)
+  local start = line:find(words[1], 1, true)
+  while start do
+    local last = words_end(line, words, start)
+    if last then
+      return line:sub(start, last)
+    end
+    start = line:find(words[1], start + 1, true)
   end
   return nil
 end
