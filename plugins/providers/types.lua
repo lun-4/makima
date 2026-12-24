@@ -24,6 +24,8 @@ export type PricingSchedule = {
 -- Absent fields stay unknown.
 export type ModelDescriptor = {
   id: string,
+  -- Other ids for the model, which no list shows but a user may still name.
+  unlisted_ids: { string }?,
   context_window: number?,
   max_output_tokens: number?,
   pricing: Pricing?,

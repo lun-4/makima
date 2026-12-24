@@ -102,6 +102,8 @@ const SAVED_PLAN_CONTENT: &str = "saved legacy plan content";
 const THINKING_MODEL_ID: &str = "acp-load-thinker";
 const LIFECYCLE_STRESS_ITERATIONS: usize = 64;
 const SPAWN_TEST_SPEC: &str = "acp-test/acp-end-turn-test";
+const REFUSED_SPEC: &str = "acp-test/refused";
+const REFUSAL: &str = "this model has no such window";
 const DISCOVERY_PROVIDER: &str = "acp-test";
 const DISCOVERY_MODEL_ID: &str = "acp-discovery-refresh-test";
 const DISCOVERED_WINDOW: u32 = 524_000;
@@ -1000,7 +1002,14 @@ impl ProviderBackend for FixedProviderBackend {
         _: ModelInfo,
     ) -> BoxFuture<'static, Result<PreparedProvider, makima_agent::AgentError>> {
         let provider = Arc::clone(&self.0);
-        Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+        Box::pin(async move {
+            if model.id == model_id(REFUSED_SPEC) {
+                return Err(makima_agent::AgentError::Config {
+                    message: REFUSAL.into(),
+                });
+            }
+            Ok(PreparedProvider { model, provider })
+        })
     }
     fn discover(
         &self,
@@ -6917,6 +6926,56 @@ fn load_uses_explicit_model_over_folded_root_model_and_options() {
         let config = view.scopes[&Some(root_id)].config.as_ref().unwrap();
         assert_eq!(config.model, model_id(OFFLINE_SPEC));
         assert_eq!(config.options.values[MODEL_OPTION_ID], OFFLINE_SPEC);
+        close_session(&mut srv).await;
+    });
+}
+
+#[test]
+fn a_saved_session_opens_on_a_refused_model_so_another_can_be_picked() {
+    smol::block_on(async {
+        let tmp = TempDir::new().unwrap();
+        let providers = spawn_test_providers(Arc::new(EndTurnProvider));
+        let mut params = test_params(
+            providers.model(&model_id(SPAWN_TEST_SPEC)).unwrap(),
+            tmp.path().to_path_buf(),
+        );
+        params.providers = providers;
+        let mut seed = StoredSession::new(model_id(REFUSED_SPEC), &tmp.path().to_string_lossy());
+        seed.save(&params.storage).unwrap();
+        let (out_tx, out_rx) = flume::unbounded();
+        let mut srv = Server {
+            out_tx,
+            catalog: ModelCatalog::offline(Arc::clone(&params.providers), &params.model_policy),
+            session: None,
+            elicitation: false,
+            supports_boolean: false,
+            lua_event_handle: params.lua_event_handle.clone(),
+            dispatch: None,
+        };
+        load_session(
+            &mut srv,
+            &serde_json::json!({ "params": { "sessionId": seed.id.to_string(), "cwd": tmp.path(), "mcpServers": [] } }),
+            &params,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            out_rx
+                .drain()
+                .any(|update| update.to_string().contains(REFUSAL)),
+            "the client is told why the model cannot be used"
+        );
+        let session = srv.session.as_ref().unwrap();
+        let root = session.handle.root().clone();
+        let model = || root.effective_config().unwrap().unwrap().model.id.clone();
+        assert_eq!(model(), model_id(REFUSED_SPEC));
+        session
+            .coordinator()
+            .set_option(MODEL_OPTION_ID, SPAWN_TEST_SPEC)
+            .await
+            .unwrap();
+        assert_eq!(model(), model_id(SPAWN_TEST_SPEC));
         close_session(&mut srv).await;
     });
 }

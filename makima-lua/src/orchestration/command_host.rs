@@ -76,13 +76,12 @@ impl PinnedCommandHost {
                 ))
             }),
             HostRequest::Context(HostContextRequest::Models) => Box::pin(async move {
-                let models = target
-                    .template
-                    .providers
-                    .offline_ids(&target.template.model_policy);
-                Ok(HostResponse::Context(HostContextResponse::Models(
-                    models.into(),
-                )))
+                let (providers, policy) =
+                    (&target.template.providers, &target.template.model_policy);
+                Ok(HostResponse::Context(HostContextResponse::Models {
+                    listed: providers.offline_ids(policy).into(),
+                    unlisted: providers.unlisted_ids(policy).into(),
+                }))
             }),
             request @ HostRequest::Builtin(BuiltinOperation::ReloadContext) => {
                 self.session.request_for_actor(

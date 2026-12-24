@@ -17,6 +17,8 @@ M.NO_CREDENTIALS =
 
 local API_VERSION = "bedrock-2023-05-31"
 local TOOL_EXAMPLES_BETA = "tool-examples-2025-10-29"
+-- Regions where no documentation says that Bedrock knows `anthropic.BINDING_BETA`.
+local GOVCLOUD = "^us%-gov%-"
 local SERVICE = "bedrock"
 local JSON_TYPE = "application/json"
 local ENABLED = "1"
@@ -172,25 +174,38 @@ local function has_examples(tools)
   return false
 end
 
--- The invoke URL and body for {request}. `ANTHROPIC_MODEL` replaces the model
--- id sent, and `ANTHROPIC_BEDROCK_BASE_URL` the regional endpoint. Fast mode
--- exists only on the direct API, so `speed` is never sent.
+-- What a request for model {id} calls: the id to send, which `ANTHROPIC_MODEL`
+-- replaces, and the id that tells what that model can do. An ARN may name no
+-- model, which leaves {id} to tell it.
+function M.called(id)
+  local override = util.env("ANTHROPIC_MODEL")
+  return override or id, override and anthropic.claude_name(override) or id
+end
+
+-- The invoke URL and body for {request}, built for the model it calls (see
+-- `M.called`). `ANTHROPIC_BEDROCK_BASE_URL` replaces the regional endpoint.
+-- Fast mode exists only on the direct API, so `speed` is never sent.
 function M.build_request(request, region)
-  local model_id, long_context = anthropic.strip_long_context(util.env("ANTHROPIC_MODEL") or request.model.id)
-  local body = anthropic.build_body(request)
+  local sent, named = M.called(request.model.id)
+  local model_id = anthropic.strip_long_context(sent)
+  local called = table.clone(request)
+  called.model = table.clone(request.model)
+  called.model.id = named
+  local body = anthropic.build_body(called)
   body.anthropic_version = API_VERSION
+  local gateway = util.env("ANTHROPIC_BEDROCK_BASE_URL")
   local betas = {}
   if has_examples(request.tools) then
     betas[#betas + 1] = TOOL_EXAMPLES_BETA
   end
-  if long_context then
-    betas[#betas + 1] = anthropic.LONG_CONTEXT_BETA
+  -- Decided by the id sent: an ARN that names no model may call one that
+  -- refuses the setting, and so may a gateway.
+  if not gateway and not region:find(GOVCLOUD) and anthropic.binds_thinking(sent) then
+    betas[#betas + 1] = anthropic.BINDING_BETA
+    anthropic.drop_stale_thinking(body)
   end
-  if #betas > 0 then
-    body.anthropic_beta = betas
-  end
-  local base = util.env("ANTHROPIC_BEDROCK_BASE_URL")
-    or string.format("https://bedrock-runtime.%s.amazonaws.com", region)
+  body.anthropic_beta = #betas > 0 and betas or nil
+  local base = gateway or string.format("https://bedrock-runtime.%s.amazonaws.com", region)
   return base .. "/model/" .. http.urlencode(model_id) .. "/invoke-with-response-stream", body
 end
 
@@ -258,19 +273,21 @@ function M.instance(ctx)
       end
     end
     local url, body = M.build_request(request, credentials.region)
-    local encoded = assert(makima.json.encode(body))
-    local response, send_err = http.send(call_ctx, {
-      url = url,
-      method = "POST",
-      headers = M.headers(credentials, url, encoded),
-      body = encoded,
-    })
-    if not response then
-      return nil, send_err
-    end
-    local result, stream_err = eventstream.stream(response, emit)
-    response:close()
-    return result, stream_err
+    return anthropic.resend_stale(body, function()
+      local encoded = assert(makima.json.encode(body))
+      local response, send_err = http.send(call_ctx, {
+        url = url,
+        method = "POST",
+        headers = M.headers(credentials, url, encoded),
+        body = encoded,
+      })
+      if not response then
+        return nil, send_err
+      end
+      local result, stream_err = eventstream.stream(response, emit)
+      response:close()
+      return result, stream_err
+    end)
   end
 
   return instance

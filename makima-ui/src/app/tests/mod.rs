@@ -52,7 +52,6 @@ use makima_lua::{
     AgentStatus, AgentView, BarReader, BuiltinAction, CommandArgumentItem, HintReader,
     KeymapReader, NoticeLevel, SessionView, ToastReader,
 };
-use makima_providers::PreparedProvider;
 use makima_providers::model::FastSupport;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::test_util::offline_ids;
@@ -61,6 +60,7 @@ use makima_providers::{
     ModelIdPatch, ModelSelectionPatch, ModelSettings, ModelSettingsPatch, ProviderEvent,
     RequestDelivery, Role, StopReason, StreamResponse, ThinkingConfig, ThinkingSupport, TokenUsage,
 };
+use makima_providers::{IMAGE_PLACEHOLDER, PreparedProvider};
 use makima_storage::session_state::{
     StateChange, StoredAgentLifecycle, StoredDoneReason, StoredPayload, StoredStateRecord,
     StoredTurnOrigin, StoredTurnOutcome, StoredTurnProvenance, StoredTurnResult, StoredTurnStatus,

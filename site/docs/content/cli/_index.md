@@ -238,7 +238,7 @@ Uses the same install locations as the install scripts.
 
 ```bash
 makima acp
-makima acp -m anthropic/claude-sonnet-4-6
+makima acp -m anthropic/claude-sonnet-5-6
 makima acp --yolo
 makima --no-jit acp
 ```
@@ -273,7 +273,7 @@ Debug helper for inspecting the prompt and tool surface the agent sees. `--plan`
 cd ~/code/my-app && makima
 
 # One-shot with YOLO and a model pin
-makima --print --yolo -m anthropic/claude-sonnet-4-6 -p "summarize the architecture"
+makima --print --yolo -m anthropic/claude-sonnet-5-6 -p "summarize the architecture"
 
 # Resume yesterday's session
 makima -l
