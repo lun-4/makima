@@ -56,6 +56,10 @@ web:
 web-net:
     ukai-web/net/build.sh
 
+# The Android app. android/README.md says what it needs.
+android *ARGS:
+    android/build.sh {{ARGS}}
+
 # What the page does without a browser. Needs node and nothing installed.
 web-test:
     node --test ukai-web/app/tests/*.test.ts
