@@ -78,7 +78,7 @@ impl SessionWriter {
     }
 
     /// Resolves once every record queued before it is saved, or with the error
-    /// of the first write that fails. [`Self::settle`] waits for a retry.
+    /// of the next write that fails. [`Self::settle`] waits for the retries.
     pub async fn drain(&self) -> Result<(), CheckpointError> {
         self.append(Vec::new()).await?;
         Ok(())

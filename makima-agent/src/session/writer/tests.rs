@@ -373,7 +373,7 @@ fn failed_receipt_retains_records_and_retries() {
         assert!(journal.persistence_error().is_some());
 
         release_retry.send(()).unwrap();
-        writer.settle().await.unwrap();
+        writer.append(Vec::new()).await.unwrap();
         assert!(writer.status().error.is_none());
         assert!(journal.persistence_error().is_none());
         let records = stored_records(&*store, &session, 0);
