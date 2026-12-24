@@ -1,17 +1,18 @@
 use super::{
-    ABANDONED, CLOSED, DELETED, INITIAL_BACKOFF, MAX_INITIALIZE_ATTEMPTS, OUTCOME_UNKNOWN, Record,
-    STALLED, SessionWriter, StoredSession, Target, WriterStatus, forget,
+    ABANDONED, CLOSED, DELETED, INITIAL_BACKOFF, MAX_INITIALIZE_ATTEMPTS, OUTCOME_UNKNOWN,
+    PANICKED, Record, STALLED, SessionWriter, StoredSession, Target, WriterStatus, forget,
 };
 use crate::ToolOutput;
 use crate::journal::{JournalChange, JournalCommit, SessionJournal};
 use crate::test_util::{GateCall, GateStore, HANG_GUARD, gated_writer, poll_until, stored_records};
-use futures_lite::future::or;
+use futures_lite::future::{or, poll_once};
 use makima_domain::conversation::ConversationState;
 use makima_domain::id::{AgentId, MakimaId};
 use makima_domain::{ModelId, Post, PostLevel, StoredTokenUsage};
 use makima_providers::test_util::noise_image;
 use makima_providers::{ContentBlock, ImageSource, Message, TokenUsage, compress_image};
 use makima_storage::StateDir;
+use makima_storage::checkpoint::CheckpointError;
 use makima_storage::session_lock::{self, LockBeat, STALE_AFTER};
 use makima_storage::session_state::StateChange;
 use makima_storage::sessions::{LegacyPlan, SESSIONS_DIR, SessionMeta, StoredPost, load_jsonl};
@@ -255,6 +256,76 @@ fn atomic_write_of_unknown_outcome_fails_after_bounded_attempts() {
     });
 }
 
+/// The error a drain of `writer` is answered with while the store fails.
+async fn drain_error(writer: &SessionWriter) -> CheckpointError {
+    const NEVER_ANSWERED: &str = "the drain was never answered";
+    or(writer.drain(), async {
+        smol::Timer::after(HANG_GUARD).await;
+        panic!("{NEVER_ANSWERED}");
+    })
+    .await
+    .unwrap_err()
+}
+
+/// The write already failed, or is being retried, when the drain arrives, so
+/// the drain is not answered along with it.
+#[test_case(false; "plain")]
+#[test_case(true; "atomic")]
+fn drain_behind_a_retried_write_reports_the_failure(atomic: bool) {
+    smol::block_on(async {
+        const NEVER_SENT: &str = "the write never reached the store";
+        let tmp = tempfile::tempdir().unwrap();
+        let (gate, appends) = failing_appends(usize::MAX, StoreError::Disconnected);
+        let (writer, _store) = gated_writer(tmp.path(), &session(), gate);
+        writer.append(Vec::new()).await.unwrap();
+        let _receipt = match atomic {
+            true => writer.append_fork(fork()),
+            false => writer.append(vec![output("unsaved")]),
+        };
+        poll_until(HANG_GUARD, || {
+            (appends.load(Ordering::SeqCst) > 0).then_some(())
+        })
+        .await
+        .expect(NEVER_SENT);
+
+        let error = drain_error(&writer).await.to_string();
+
+        assert!(
+            error.contains(&StoreError::Disconnected.to_string()),
+            "{error}"
+        );
+        assert_eq!(writer.status().unsaved_records, 1, "the record is kept");
+        writer.close().await.unwrap();
+    });
+}
+
+/// After an atomic write of unknown outcome the writer reads the journal head
+/// until the store answers. A drain that waits for it reports the failure.
+#[test]
+fn drain_while_the_journal_head_is_unreadable_reports_the_failure() {
+    smol::block_on(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let broken = Arc::new(AtomicBool::new(false));
+        let gate_broken = Arc::clone(&broken);
+        let (writer, _store) = gated_writer(tmp.path(), &session(), move |call| match call {
+            GateCall::Head | GateCall::Append(_) if gate_broken.load(Ordering::SeqCst) => {
+                Err(injected())
+            }
+            _ => Ok(()),
+        });
+        writer.append(Vec::new()).await.unwrap();
+        broken.store(true, Ordering::SeqCst);
+        let error = writer.append_fork(fork()).await.unwrap_err();
+        assert!(error.message.contains(OUTCOME_UNKNOWN), "{error:?}");
+
+        let error = drain_error(&writer).await.to_string();
+
+        assert!(error.contains(INJECTED), "{error}");
+        broken.store(false, Ordering::SeqCst);
+        writer.append(vec![output("after")]).await.unwrap();
+    });
+}
+
 #[test]
 fn synchronous_receipt_wait_does_not_need_the_global_executor() {
     const ID: &str = "synchronous";
@@ -359,7 +430,7 @@ fn plain_appends_retry_past_attempt_limit(error: StoreError) {
         writer.append(Vec::new()).await.unwrap();
 
         assert!(writer.append(vec![output(QUEUED)]).await.is_err());
-        writer.append(Vec::new()).await.unwrap();
+        writer.settle().await.unwrap();
 
         assert_eq!(appends.load(Ordering::SeqCst), FAILED_APPENDS + 1);
         let records = stored_records(&*store, &session, 0);
@@ -425,7 +496,7 @@ fn writer_retries_remote_timeout(committed: bool) {
 
         writer.append_fork(fork()).await.unwrap();
         assert!(writer.append(vec![output(PLAIN)]).await.is_err());
-        writer.append(Vec::new()).await.unwrap();
+        writer.settle().await.unwrap();
 
         assert_eq!(appends.load(Ordering::SeqCst), 2 * (TIMEOUTS + 1));
         let records = stored_records(&*store, &session, published);
@@ -643,6 +714,61 @@ fn initialization_stops_retrying_after_max_attempts() {
         assert_eq!(status.unsaved_records, 2);
         assert!(status.error.unwrap().message.contains(ABANDONED));
         writer.close().await.unwrap();
+    });
+}
+
+/// A session too large for one call is staged first. When its staged records
+/// are gone by the time it is published, the next attempt stages them again.
+#[test_case(1, None; "lost_once")]
+#[test_case(usize::MAX, Some(ABANDONED); "lost_every_time")]
+fn publication_without_its_staged_records_is_attempted_again(
+    losses: usize,
+    gives_up: Option<&str>,
+) {
+    smol::block_on(async {
+        let (tmp, dir) = state();
+        let mut session = session();
+        for _ in 0..QUEUED_BIG_APPENDS {
+            session.push_message(Message::user("x".repeat(BIG_OUTPUT_BYTES)));
+        }
+        let lease = session_lock::claim(&dir, &session.id).unwrap().unwrap();
+        let inner: Arc<dyn Store> = Arc::new(SqliteStore::open(tmp.path()).unwrap());
+        let publications = Arc::new(AtomicUsize::new(0));
+        let (staging, token, counted) = (
+            Arc::clone(&inner),
+            lease.lease().clone(),
+            Arc::clone(&publications),
+        );
+        let gate = move |call: GateCall<'_>| {
+            if let GateCall::Publish(_) = call
+                && counted.fetch_add(1, Ordering::SeqCst) < losses
+            {
+                staging.publish_stage(&token, &token.session_id, 0, Vec::new())?;
+            }
+            Ok(())
+        };
+        let store = Arc::new(GateStore::new(inner, gate));
+        let writer = SessionWriter::with_store(Arc::clone(&store) as Arc<dyn Store>, &session);
+        writer.bind_publication_guard(Some(lease.publication_guard()));
+
+        assert!(writer.append(vec![output("first")]).await.is_err());
+        let settled = writer.settle().await;
+
+        if let Some(reason) = gives_up {
+            assert!(settled.unwrap_err().message.contains(reason));
+            assert_eq!(
+                publications.load(Ordering::SeqCst),
+                MAX_INITIALIZE_ATTEMPTS as usize
+            );
+            return;
+        }
+        settled.unwrap();
+        assert_eq!(publications.load(Ordering::SeqCst), losses + 1);
+        let records = stored_records(&*store, &session, 0);
+        let messages = records.iter().filter(|record| record["t"] == "msg");
+        assert_eq!(messages.count(), QUEUED_BIG_APPENDS);
+        assert_eq!(outputs(&records).len(), 1);
+        assert!(writer.status().error.is_none());
     });
 }
 
@@ -984,6 +1110,64 @@ fn atomic_outcome_is_read_from_the_records_it_wrote(committed: bool) {
     });
 }
 
+/// Once a close is acknowledged, a request is refused at once even while the
+/// actor is still winding down, instead of waiting for a reply forever.
+#[test]
+fn request_after_a_close_is_refused_before_the_actor_is_gone() {
+    smol::block_on(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = Target {
+            store: Arc::new(SqliteStore::open(tmp.path()).unwrap()),
+            state: None,
+            session: session(),
+        };
+        let (writer, mut actor) = SessionWriter::unstarted(HANG_GUARD, INITIAL_BACKOFF, &target);
+        let closed = writer.close();
+        assert!(!actor.receive().await);
+        closed.await.unwrap();
+
+        let refused = poll_once(writer.append(vec![output("late")])).await;
+
+        let error = refused.expect("answered at once").unwrap_err();
+        assert!(error.message.contains(CLOSED), "{error:?}");
+        assert_eq!(writer.status().unsaved_records, 0);
+    });
+}
+
+/// A store call that panics takes the actor down with it. What was queued
+/// behind the call is answered, and the writer reports why it stopped.
+#[test]
+fn requests_queued_behind_a_panicking_store_call_are_answered() {
+    smol::block_on(async {
+        const NEVER_ANSWERED: &str = "a request behind the panic was never answered";
+        let tmp = tempfile::tempdir().unwrap();
+        let (entered, entering) = flume::bounded(1);
+        let (release, released) = flume::bounded::<()>(1);
+        let (writer, _store) = gated_writer(tmp.path(), &session(), move |call| {
+            if let GateCall::Append(_) = call {
+                entered.send(()).unwrap();
+                released.recv().unwrap();
+                panic!("{INJECTED}");
+            }
+            Ok(())
+        });
+        let writing = writer.append(vec![output("writing")]);
+        entering.recv_async().await.unwrap();
+        let queued = writer.append(vec![output("queued")]);
+        release.send(()).unwrap();
+
+        for receipt in [writing, queued, writer.close()] {
+            let answer = or(receipt, async {
+                smol::Timer::after(HANG_GUARD).await;
+                panic!("{NEVER_ANSWERED}")
+            });
+            assert!(answer.await.unwrap_err().message.contains(CLOSED));
+        }
+        let error = writer.status().error.expect("the stop is reported");
+        assert!(error.message.contains(PANICKED), "{error:?}");
+    });
+}
+
 /// Another makima deletes a session while its owner stalls past staleness,
 /// taking the stale lease over first. The owner's next beat is lost, and
 /// its writer drops what it could not save instead of retrying forever.
@@ -1251,6 +1435,7 @@ fn publish_legacy(dir: &StateDir, session: &mut StoredSession) {
                 log_version: LEGACY_VERSION,
                 created_at: session.created_at,
             },
+            0,
             records,
         )
         .unwrap();

@@ -50,8 +50,7 @@ pub(crate) async fn start_mcp(
     commands: CommandRegistry,
     blocked: &[String],
 ) -> Option<McpHandle> {
-    let (handle, errors) =
-        makima_agent::mcp::start_with_commands(cwd, project_config, commands).await;
+    let (handle, errors) = makima_agent::mcp::start(cwd, project_config, commands).await;
     if let Some(handle) = &handle
         && let Some(warning) = handle
             .blocked_tools_warning(blocked, ToolRegistry::global())

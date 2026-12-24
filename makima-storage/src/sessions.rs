@@ -108,6 +108,9 @@ pub enum SessionError {
          they must be recorded as root input before the log is rewritten"
     )]
     LegacyQueueNotAdopted { session_id: MakimaId },
+    /// Nothing is published yet, so the next attempt stages everything again.
+    #[error("the records staged for new session {session_id} were lost or replaced")]
+    PublicationConflict { session_id: MakimaId },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -495,7 +498,16 @@ pub fn initialize_session<M: Serialize, U: Serialize, T: Serialize>(
     records.iter_mut().try_for_each(fit)?;
     Ok(match head {
         Some(head) => rewrite_legacy(store, lease, &id, head, records)?,
-        None => publish_new_session(store, lease, new_session(session)?, records)?,
+        None => {
+            publish_new_session(store, lease, new_session(session)?, records).map_err(|error| {
+                match error {
+                    StoreError::AppendConflict { .. } => SessionError::PublicationConflict {
+                        session_id: session.id,
+                    },
+                    error => error.into(),
+                }
+            })?
+        }
     })
 }
 
@@ -516,7 +528,7 @@ pub fn publish_new_session(
         store.publish_stage(lease, &head.id, staged, chunk)?;
         staged += len;
     }
-    store.publish_session(lease, head, last)
+    store.publish_session(lease, head, staged, last)
 }
 
 /// Stages the rewrite in calls of at most `WRITE_BATCH_BYTES` of payload,
@@ -2727,7 +2739,7 @@ where
                 store.delete_session(&id, Some(lease))?;
                 store.claim(&id, lease.pid, Some(lease))?;
             }
-            store.publish_session(lease, head, records).map(drop)
+            store.publish_session(lease, head, 0, records).map(drop)
         };
         match session_lock::held(dir, &self.id) {
             Some(lease) => replace(&lease)?,

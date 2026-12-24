@@ -542,7 +542,6 @@ fn running_root_app() -> (App, flume::Receiver<AgentInput>) {
                 presentation: SubmissionPresentation {
                     id: Some(run_id),
                     already_displayed: true,
-                    ..Default::default()
                 },
                 ..Default::default()
             },

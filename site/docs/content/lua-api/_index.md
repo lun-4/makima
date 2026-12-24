@@ -384,7 +384,7 @@ info, 3 as warn and 4 as error. 5 (OFF) drops the notice.
 
 - `{msg}` (`string`) Notice text.
 - `{level?}` (`string|integer?`) Optional. "info" (the default), "warn" or "error"; "trace" and "debug" show as info. Or a `vim.log.levels` number from 0 to 5. Any other value raises an error.
-- `{opts?}` (`table?`) Optional. `title` (string) labels the notice. `key` (string), `timeout_ms` (integer), `session_id` (string) and `agent_id` (string) are hints for the handler. Other keys reach the handler untouched.
+- `{opts?}` (`table?`) Optional. `title` (string) labels the notice. `key` (string), `timeout_ms` (integer), `session_id` (string), `agent_id` (string) and `turn_id` (string) are hints for the handler. Other keys reach the handler untouched.
 
 **Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error when the calling invocation has expired.
 

@@ -906,6 +906,7 @@ fn publish_legacy_queue(storage: &StateDir, version: u32, in_meta: bool) -> Maki
                 log_version: version,
                 created_at: 1,
             },
+            0,
             journal_records(&encode_records(&records).unwrap()).unwrap(),
         )
         .unwrap();
