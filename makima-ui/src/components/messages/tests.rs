@@ -6,21 +6,26 @@ use crate::repaint::expect::{OWED, QUIET};
 use crate::selection::{Selection, SelectionZone};
 use crate::theme::InMemoryThemesProvider;
 use makima_agent::EventSender;
+use makima_agent::session::SessionEventPump;
+use makima_agent::test_util::MockBackend;
 use makima_agent::tools::{
     BASH_TOOL_NAME, BATCH_TOOL_NAME, GREP_TOOL_NAME, TASK_SPAWN_TOOL_NAME, ToolRegistry,
 };
 use makima_agent::{
-    AgentEvent, GrepFileEntry, GrepMatchGroup, SnapshotLine, SnapshotSpan, SpanStyle, ToolInput,
-    ToolOutput,
+    AgentEvent, AgentLimits, AgentManagerHandle, GrepFileEntry, GrepMatchGroup, SnapshotLine,
+    SnapshotSpan, SpanStyle, ToolInput, ToolOutput,
 };
 use makima_lua::test_support::EventHandleTestExt;
-use makima_lua::{PluginHost, RestoreItem};
+use makima_lua::{PluginHost, RestoreItem, SessionSource};
+use makima_providers::{ContentBlock, Message, Role};
 use ratatui::backend::TestBackend;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::time::Duration;
 use test_case::test_case;
 use unicode_width::UnicodeWidthStr;
+
+const NO_INPUT: &str = "the call has an input to save";
 
 fn snap_line(text: &str) -> SnapshotLine {
     SnapshotLine {
@@ -90,14 +95,38 @@ fn finish_with_live_buf(
     buf
 }
 
-/// Runs a call that the host hears of too, so it can draw the body again.
+/// Runs a call that a session of the host has saved, so the host can draw the
+/// body again.
 fn finish(panel: &mut MessagesPanel, start: ToolStartEvent, done: ToolDoneEvent) {
-    for event in [
-        AgentEvent::ToolStart(Box::new(start.clone())),
-        AgentEvent::ToolDone(Box::new(done.clone())),
-    ] {
-        panel.lua_event_handle.log_tool_event_for_test(&event);
-    }
+    let input = start.raw_input.clone().expect(NO_INPUT);
+    let history = vec![
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(
+                start.id.as_str(),
+                &*start.tool,
+                input,
+            )],
+            ..Default::default()
+        },
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: done.id.clone(),
+                content: done.output.as_text(),
+                is_error: done.is_error,
+            }],
+            ..Default::default()
+        },
+    ];
+    let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
+    let root =
+        smol::block_on(manager.create_root(history, None, Box::new(MockBackend::STRICT))).unwrap();
+    let (_stream, raw) = flume::unbounded();
+    panel.lua_event_handle.sessions_for_test().serve(
+        start.id.clone(),
+        SessionSource::new(root, &SessionEventPump::new(raw)),
+    );
     panel.tool_start(start);
     panel.tool_done(done);
 }

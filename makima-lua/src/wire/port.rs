@@ -10,8 +10,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-#[cfg(debug_assertions)]
-use makima_agent::AgentEvent;
 use makima_agent::AgentId;
 use makima_config::{ClockFormat, ToolOutputLines};
 use makima_domain::LockExt;
@@ -95,9 +93,6 @@ trait Route: Send + Sync {
     fn patience(&self) -> Duration {
         PATIENCE
     }
-
-    #[cfg(debug_assertions)]
-    fn log_tool_event(&self, _: &AgentEvent) {}
 }
 
 struct WireRoute {
@@ -237,12 +232,6 @@ impl LuaPort {
             sessions,
             ..self
         }
-    }
-
-    /// Makes the host know a tool call that no session of it made.
-    #[cfg(debug_assertions)]
-    pub fn log_tool_event_for_test(&self, event: &AgentEvent) {
-        self.route.log_tool_event(event);
     }
 
     #[cfg(debug_assertions)]

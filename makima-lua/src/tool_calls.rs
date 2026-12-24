@@ -378,9 +378,6 @@ pub struct ToolBodyRequest {
 pub(crate) struct ToolCalls {
     sessions: Vec<OpenSession>,
     output_lines: ToolOutputLines,
-    /// Calls of tests that open no session.
-    #[cfg(debug_assertions)]
-    pub(crate) loose: ToolCallLog,
 }
 
 impl ToolCalls {
@@ -427,20 +424,11 @@ impl ToolCalls {
             clicks,
             theme,
         } = request;
-        let found = self
+        let (call, root) = self
             .sessions
             .iter()
             .filter(|session| agent.is_none_or(|agent| session.has(agent)))
-            .find_map(|session| Some((session.find(*agent, id)?, Some(&session.root))));
-        #[cfg(debug_assertions)]
-        let found = found.or_else(|| {
-            Some((
-                self.loose
-                    .find(id, &SessionJournal::default().projection())?,
-                None,
-            ))
-        });
-        let (call, root) = found?;
+            .find_map(|session| Some((session.find(*agent, id)?, &session.root)))?;
         Some(RestoreItem {
             tool: call.tool,
             tool_use_id: id.clone(),
@@ -451,7 +439,7 @@ impl ToolCalls {
             theme_gen: Some(*theme),
             clicks: clicks.clone(),
             state: call.state,
-            state_target: root.map(|root| match agent {
+            state_target: Some(match agent {
                 Some(agent) => root.manager().reference(*agent),
                 None => root.clone(),
             }),

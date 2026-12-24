@@ -287,9 +287,14 @@ pub struct RequestProbe(flume::Receiver<Request>);
 
 impl RequestProbe {
     /// Next request as `(kind, clicks)`: `"click"` carries no clicks,
-    /// `"click_fallback"` and `"restore"` carry their restore item's.
+    /// `"click_fallback"` and `"restore"` carry their restore item's. Skips
+    /// the news of a session that a fixture opened.
     pub fn try_recv(&self) -> Option<(&'static str, Vec<usize>)> {
-        Some(match self.0.try_recv().ok()? {
+        let request = self
+            .0
+            .try_iter()
+            .find(|request| !matches!(request, Request::ObserveAgents { .. }))?;
+        Some(match request {
             Request::ClickRegion { .. } => ("bar_click", Vec::new()),
             Request::ToastEvent { .. } => ("toast_event", Vec::new()),
             Request::Notify { .. } => ("notify", Vec::new()),

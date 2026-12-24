@@ -5,8 +5,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use makima_agent::AgentEvent;
-use makima_agent::journal::SessionJournal;
 use makima_domain::LockExt;
 use makima_protocol::files::FilesCancel;
 use makima_protocol::method::{FILES_CANCEL, FILES_LIST, PLAN_EDIT, TOOL_CLICK, read};
@@ -144,11 +142,5 @@ impl Route for DirectRoute {
 
     fn patience(&self) -> Duration {
         PATIENCE
-    }
-
-    fn log_tool_event(&self, event: &AgentEvent) {
-        let bridge = self.bridge.lock_unpoisoned();
-        let journal = SessionJournal::default().projection();
-        bridge.calls.loose.record(event, &journal);
     }
 }
