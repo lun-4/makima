@@ -114,6 +114,15 @@ impl Pending {
         Ok(true)
     }
 
+    /// Takes a message back that [`Self::queue`] kept. Others may have come after it.
+    fn refuse(&self, text: &str) {
+        if let Some(prompts) = &mut *self.prompts.lock_unpoisoned()
+            && let Some(at) = prompts.iter().rposition(|waiting| waiting == text)
+        {
+            prompts.remove(at);
+        }
+    }
+
     /// Whether the last try failed. Another one is on its way after this, as `state` says.
     fn tries_again(&self, state: ThreadState) -> bool {
         let mut now = self.state.lock_unpoisoned();
@@ -524,11 +533,7 @@ impl Starter {
             }
         }
         if taken.is_err() {
-            pending
-                .prompts
-                .lock_unpoisoned()
-                .as_mut()
-                .map(VecDeque::pop_back);
+            pending.refuse(&text);
             self.keep(id, &pending).await?;
         }
         taken
@@ -617,7 +622,10 @@ mod tests {
     use test_case::test_case;
     use ukai_protocol::Place;
 
-    use super::{CopyError, CopyInfo, CopyPlan, RpcError, StartError};
+    use super::{
+        AtomicBool, CopyError, CopyInfo, CopyPlan, Mutex, Pending, RpcError, StartError,
+        ThreadState, VecDeque,
+    };
 
     fn plan() -> Box<CopyPlan> {
         Box::new(CopyPlan {
@@ -651,6 +659,25 @@ mod tests {
             from: "n".to_owned(),
             created_by_ukai: true,
         }
+    }
+
+    /// Two clients write at the same time, and the try of the first one fails.
+    #[test]
+    fn a_refused_message_leaves_those_that_came_after_it() {
+        let pending = Pending {
+            project: String::new(),
+            model: None,
+            from: None,
+            since: 0,
+            state: Mutex::new(ThreadState::Working),
+            prompts: Mutex::new(Some(VecDeque::new())),
+            resumes: AtomicBool::new(false),
+        };
+        for text in ["refused", "accepted"] {
+            assert!(pending.queue(text).unwrap());
+        }
+        pending.refuse("refused");
+        assert_eq!(pending.prompts.into_inner().unwrap().unwrap(), ["accepted"]);
     }
 
     /// Clients of other versions act on the code and the data. The order of keys is left out: it
