@@ -37,14 +37,23 @@ context_window = 262144
 supports_vision = true
 ```
 
-Upstream fields apply to every model from that upstream; entries under `models` win field by field. Fields: `context_window`, `max_output_tokens`, `supports_thinking`, `supports_vision`, `base` (routes an upstream through a built-in provider, like `llama-cpp`, `google` or `anthropic`) and `path_prefix`. Quote model ids that contain dots, since TOML reads a bare dotted key as nested tables.
+Upstream fields apply to every model from that upstream; entries under `models` win field by field. Fields: `context_window`, `max_output_tokens`, `supports_thinking`, `supports_vision`, `max_image_edge`, `max_image_bytes`, `max_images` and `max_request_image_bytes` (see [Custom provider](#custom-provider)), `base` (routes an upstream through a built-in provider, like `llama-cpp`, `google` or `anthropic`) and `path_prefix`. Quote model ids that contain dots, since TOML reads a bare dotted key as nested tables.
 
 Makima sends `/v1` (or `/v1beta` for Gemini routes, nothing for Anthropic and Z.AI) and Aperture appends it to the upstream's base URL. If an upstream base URL already carries its own path, set `path_prefix = ""` for it.]]
 local MODELS_PATH = "/v1/models"
 local BASE_URL_KEY = "base_url"
 local HOST_PROMPT = "Aperture host URL"
 local PER_MILLION = 1000000
-local OVERRIDABLE = { "context_window", "max_output_tokens", "supports_thinking", "supports_vision" }
+local OVERRIDABLE = {
+  "context_window",
+  "max_output_tokens",
+  "supports_thinking",
+  "supports_vision",
+  "max_image_edge",
+  "max_image_bytes",
+  "max_images",
+  "max_request_image_bytes",
+}
 -- The gateway serves a plain chat completions route for upstreams without one.
 local GENERIC = { id = M.ID, include_stream_usage = true }
 

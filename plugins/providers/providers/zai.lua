@@ -121,6 +121,8 @@ M.def = {
       context_window = 1000000,
       max_output_tokens = 131072,
       supports_vision = true,
+      -- https://docs.z.ai/api-reference/llm/chat-completion
+      max_image_edge = 6000,
       pricing = pricing(0.15, 0.50, 0.03),
     },
     {

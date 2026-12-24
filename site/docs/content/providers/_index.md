@@ -298,7 +298,7 @@ context_window = 262144
 supports_vision = true
 ```
 
-Upstream fields apply to every model from that upstream; entries under `models` win field by field. Fields: `context_window`, `max_output_tokens`, `supports_thinking`, `supports_vision`, `base` (routes an upstream through a built-in provider, like `llama-cpp`, `google` or `anthropic`) and `path_prefix`. Quote model ids that contain dots, since TOML reads a bare dotted key as nested tables.
+Upstream fields apply to every model from that upstream; entries under `models` win field by field. Fields: `context_window`, `max_output_tokens`, `supports_thinking`, `supports_vision`, `max_image_edge`, `max_image_bytes`, `max_images` and `max_request_image_bytes` (see [Custom provider](#custom-provider)), `base` (routes an upstream through a built-in provider, like `llama-cpp`, `google` or `anthropic`) and `path_prefix`. Quote model ids that contain dots, since TOML reads a bare dotted key as nested tables.
 
 Makima sends `/v1` (or `/v1beta` for Gemini routes, nothing for Anthropic and Z.AI) and Aperture appends it to the upstream's base URL. If an upstream base URL already carries its own path, set `path_prefix = ""` for it.
 
@@ -478,7 +478,16 @@ pricing_output = 1.5
 | `discover_models` | Also list the server's models (default false) |
 | `models` | Declared models, which win over discovered metadata field by field |
 
-Model fields: `id` (required), `tier` (`weak`, `medium`, `strong` or `compaction`, default `medium`), `context_window`, `max_output_tokens`, `supports_tool_examples`, `supports_thinking`, `requires_thinking` (for APIs that refuse thinking off; raises it to minimal effort, compaction included), `thinking_fields` (how the model spells each thinking mode, see below), `supports_vision` (false turns off image input and `view_image`), and `pricing_input`, `pricing_output`, `pricing_cache_write`, `pricing_cache_read`, `pricing_fast_input`, `pricing_fast_output` in USD per 1M tokens.
+Model fields: `id` (required), `tier` (`weak`, `medium`, `strong` or `compaction`, default `medium`), `context_window`, `max_output_tokens`, `supports_tool_examples`, `supports_thinking`, `requires_thinking` (for APIs that refuse thinking off; raises it to minimal effort, compaction included), `thinking_fields` (how the model spells each thinking mode, see below), `supports_vision` (false turns off image input and `view_image`), `max_image_edge`, `max_image_bytes`, `max_images` and `max_request_image_bytes` (the images one request may carry, see below), and `pricing_input`, `pricing_output`, `pricing_cache_write`, `pricing_cache_read`, `pricing_fast_input`, `pricing_fast_output` in USD per 1M tokens.
+
+`max_image_edge` is the longest side of an image in pixels (1568 when you leave it out), `max_image_bytes` its size in bytes before base64 (3145728, or 3 MiB) and `max_images` the number of images in one request (100). `max_request_image_bytes` is the size of all images in one request together, counted in base64 as they are sent (no limit). Set it when a server limits the size of the whole request, and leave room for the text. Makima scales a larger image down and leaves out the oldest images when there are too many. Only the request changes: the session keeps every image as it came, so a switch to another model starts from the original again. A local server that takes one small image at a time looks like this:
+
+```toml
+[[my-proxy.models]]
+id = "qwen-3-vl"
+max_image_edge = 1024
+max_images = 1
+```
 
 An `openai` model is sent `reasoning_effort`, plus `thinking = { type = "disabled" }` when thinking is off. When an endpoint wants something else, `thinking_fields` replaces both. Each key is a thinking mode, and its table is merged into the request body:
 

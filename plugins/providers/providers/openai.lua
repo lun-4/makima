@@ -131,6 +131,9 @@ M.def = {
     max_output_tokens = 100000,
     supports_thinking = true,
     supports_vision = true,
+    -- What every model takes, and what OpenAI's own Codex sends by default:
+    -- https://developers.openai.com/api/docs/guides/images-vision.
+    max_image_edge = 2048,
     supports_tool_examples = true,
   },
   -- The levels a ChatGPT plan's listing declares, else the platform API's.

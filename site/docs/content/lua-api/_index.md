@@ -1351,12 +1351,15 @@ an id another plugin already owns fails and names both plugins.
   (`{ windows = { { start, end } }, weekdays_only?, multiplier }`, whole
   UTC hours that scale `pricing` by `multiplier`), `supports_thinking`,
   `requires_thinking`, `thinking_levels`, `supports_vision`,
-  `supports_fast`, `supports_tool_examples`, `tier`, `free` (offered at no
-  charge, marked in the model picker) and `provider_data`. The first
-  descriptor with a tier is that tier's default. `supports_fast` may be
-  `"pending"` while the provider cannot tell before its discovery answers:
-  a saved or typed `/fast` then waits for the model prepared after
-  discovery.
+  `max_image_edge` (the longest side of an image, in pixels),
+  `max_image_bytes` (its size before base64), `max_images` (images in one
+  request), `max_request_image_bytes` (all images of one request together,
+  in base64 as they are sent), `supports_fast`, `supports_tool_examples`,
+  `tier`, `free` (offered at no charge, marked in the model picker) and
+  `provider_data`. The first descriptor with a tier is that tier's default.
+  `supports_fast` may be `"pending"` while the provider cannot tell before
+  its discovery answers: a saved or typed `/fast` then waits for the model
+  prepared after discovery.
   `thinking_levels` says what `stream` sends for each thinking setting:
   `off`, `adaptive`, `minimal`, `low`, `medium`, `high`, `xhigh` and
   `max`, every one required, each `"off"`, `"adaptive"` (the request
@@ -1365,6 +1368,16 @@ an id another plugin already owns fails and names both plugins.
   is ranked against where levels go out by name; without it a budget goes
   out as typed. Frontends offer the settings that go out as themselves or
   as a token count, and every setting without `thinking_levels`.
+  `defaults` (table) Optional. `max_image_edge`, `max_image_bytes`,
+  `max_images` and `max_request_image_bytes` for every model whose
+  descriptor leaves them out. What neither declares is 1568 pixels, 3 MiB,
+  100 images and no limit for all images together. The host shrinks an
+  image over the limits and leaves out the oldest images that a request has
+  no room for, in the request alone: the session keeps every image as it
+  came, so another model gets its own limits from the original. Past
+  `max_request_image_bytes` several images leave at once, so that the next
+  ones do not change the start of the request, which is what a provider
+  caches.
   `prepare` (function) Required. `prepare(ctx, model, config)` returns an
   instance for one model descriptor, optionally followed by an adjusted
   descriptor with the same id, or nil plus an error. `config` is the
@@ -2226,7 +2239,7 @@ Snapshots are bounded history views, not an archive immune to compaction.
 ### `Agent:history()` {#Agent-history}
 
 ```lua
-Agent:history({ctx})
+Agent:history({ctx}, {opts?})
 ```
 
 Read the whole history as provider messages, uncapped. A ctx of this
@@ -2239,6 +2252,7 @@ A compaction strategy's ctx sees the history the compaction started from.
 **Parameters:**
 
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
+- `{opts?}` (`table?`) `image_data` (boolean, default true): `false` leaves the `source.data` of every image empty. A session keeps images as they came, and all of them together may not fit in the memory of the plugin VM.
 
 **Returns:** (`table?`, `string?`) Array of messages `{ role, content, display_text?, kind? }`; content is an array of blocks tagged by `type` (text, thinking, tool_use, tool_result, image, ...). The same shape `Agent:replace_history` and spawn's `messages` accept.
 
@@ -5096,13 +5110,14 @@ an error.
 
 
 **Returns:** (`table|nil`, `string|nil`) The model: `{provider, id, tier,
-  thinking_support, thinking_levels, vision, fast_support, tool_examples,
-  pricing, pricing_schedule, context_window, max_output_tokens, free}`, or
-  nil and an error. `thinking_support` is `"no"`, `"yes"` or `"required"`;
-  `makima.model.resolve_thinking` reads `thinking_levels`; `fast_support` is
-  a boolean or `"pending"`. Fields the provider leaves unknown are nil.
-  `pricing` is `{input, output, cache_write, cache_read, fast}` in USD per
-  million tokens.
+  thinking_support, thinking_levels, vision, max_image_edge,
+  max_image_bytes, max_images, max_request_image_bytes, fast_support,
+  tool_examples, pricing, pricing_schedule, context_window,
+  max_output_tokens, free}`, or nil and an error. `thinking_support` is
+  `"no"`, `"yes"` or `"required"`; `makima.model.resolve_thinking` reads
+  `thinking_levels`; `fast_support` is a boolean or `"pending"`. Fields the
+  provider leaves unknown are nil. `pricing` is `{input, output,
+  cache_write, cache_read, fast}` in USD per million tokens.
 
 **Example:**
 

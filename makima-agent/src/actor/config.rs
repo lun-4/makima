@@ -172,7 +172,7 @@ pub struct ConfigCommit {
 pub async fn rediscovered_model(providers: &ProviderRegistry, model: &Model) -> Option<Model> {
     let resolved = providers.model(&model.id).ok()?;
     let refined = providers.prepare(resolved).await.ok()?.model;
-    (!same_model(&refined, model)).then_some(refined)
+    (refined != *model).then_some(refined)
 }
 
 impl ConfigChange {
@@ -324,36 +324,9 @@ impl ConfigChange {
     }
 }
 
-fn same_model(left: &Model, right: &Model) -> bool {
-    left.id == right.id
-        && left.tier == right.tier
-        && left.tool_examples == right.tool_examples
-        && left.thinking_support == right.thinking_support
-        && left.thinking_levels == right.thinking_levels
-        && left.provider_data == right.provider_data
-        && left.vision == right.vision
-        && left.fast_support == right.fast_support
-        && left.max_output_tokens == right.max_output_tokens
-        && left.context_window == right.context_window
-        && left.pricing.input == right.pricing.input
-        && left.pricing.output == right.pricing.output
-        && left.pricing.cache_write == right.pricing.cache_write
-        && left.pricing.cache_read == right.pricing.cache_read
-        && left
-            .pricing
-            .fast
-            .as_ref()
-            .map(|pricing| (pricing.input, pricing.output))
-            == right
-                .pricing
-                .fast
-                .as_ref()
-                .map(|pricing| (pricing.input, pricing.output))
-}
-
 pub(super) fn equivalent(left: &EffectiveAgentConfig, right: &EffectiveAgentConfig) -> bool {
     Arc::ptr_eq(&left.provider, &right.provider)
-        && same_model(&left.model, &right.model)
+        && left.model == right.model
         && left.fast == right.fast
         && left.workflow == right.workflow
         && left.compaction == right.compaction

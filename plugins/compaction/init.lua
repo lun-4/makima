@@ -82,7 +82,7 @@ end
 
 local function summary(agent, ctx, opts)
   local config = must(agent:config(ctx))
-  local messages = strip.for_summary(must(agent:history(ctx)))
+  local messages = strip.for_summary(must(agent:history(ctx, { image_data = false })))
   local overflow
   for _ = 1, SUMMARY_ATTEMPTS do
     local summarizer = must(makima.agent.spawn(ctx, {

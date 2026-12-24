@@ -182,8 +182,16 @@ t.case("overrides_win_over_routed_tables", function()
   t.eq(model.context_window, OVERRIDDEN_CONTEXT)
   t.eq(model.supports_vision, false)
   t.eq(model.supports_thinking, false)
-  local qwen = described("ollama/qwen3", overrides("ollama", { models = { qwen3 = { supports_thinking = true } } }))
+  local qwen = described(
+    "ollama/qwen3",
+    overrides(
+      "ollama",
+      { max_images = 1, max_request_image_bytes = 4000000, models = { qwen3 = { supports_thinking = true } } }
+    )
+  )
   t.eq(qwen.supports_thinking, true)
+  t.eq(qwen.max_images, 1)
+  t.eq(qwen.max_request_image_bytes, 4000000)
   local gemma = described("ikora-openai/gemma4", overrides("ikora-openai", { base = "llama-cpp" }))
   t.eq(gemma.supports_thinking, true)
 end)

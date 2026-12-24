@@ -444,6 +444,7 @@ pub(crate) fn test_model() -> makima_providers::Model {
         thinking_support: Some(makima_providers::ThinkingSupport::Yes),
         thinking_levels: None,
         vision: Some(true),
+        image_limits: makima_providers::ImageLimits::default(),
         fast_support: None,
         pricing: test_pricing(),
         pricing_schedule: None,
