@@ -47,12 +47,7 @@ fn models_discovered_refreshes_live_context_window(
             discover_window(&models, &providers, discovered);
 
             event_loop.sync_orchestration();
-            smol::block_on(
-                event_loop
-                    .ctx
-                    .catalog
-                    .apply(Vec::new(), Some(DISCOVERY_PROVIDER.into())),
-            );
+            smol::block_on(event_loop.ctx.catalog.apply(DISCOVERY_PROVIDER));
             event_loop.handle_internal(InternalEvent::ModelsDiscovered);
             let mut awaiting = refreshed;
             while awaiting {
@@ -104,12 +99,7 @@ fn busy_discovery_refresh_applies_once_released(idle_guard: bool) {
                     .reserve_transaction(CheckpointPublication::default())
                     .unwrap()
             });
-            let mut refresh = Box::pin(
-                event_loop
-                    .ctx
-                    .catalog
-                    .apply(Vec::new(), Some(DISCOVERY_PROVIDER.into())),
-            );
+            let mut refresh = Box::pin(event_loop.ctx.catalog.apply(DISCOVERY_PROVIDER));
 
             assert!(smol::block_on(futures_lite::future::poll_once(&mut refresh)).is_none());
             drop((guard, lease));
@@ -127,7 +117,7 @@ fn discover_window(models: &DiscoveredModels, providers: &ProviderRegistry, mode
         context_window: Some(DISCOVERED_WINDOW),
         ..makima_providers::ModelInfo::id_only(model_id.into())
     }];
-    smol::block_on(providers.fetch_all(&ModelPolicy::default(), false, |_| {}));
+    smol::block_on(providers.fetch_all(false, |_| {}));
 }
 
 #[test]

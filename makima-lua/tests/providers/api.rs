@@ -186,6 +186,13 @@ const ECHO_INSTANCE: &str = r#"
     }
 "#;
 
+/// The models listed once every provider has answered.
+fn discovered(providers: &ProviderRegistry, refresh: bool) -> Vec<ModelId> {
+    makima_storage::paths::init_shared_for_test();
+    smol::block_on(bounded(providers.fetch_all(refresh, |_| {})));
+    providers.listed_models(&Default::default())
+}
+
 fn registry(host: &PluginHost) -> Arc<ProviderRegistry> {
     host.provider_registry(Timeouts::default(), ModelTiers::default())
         .unwrap()
@@ -766,13 +773,8 @@ fn provider_config_is_nonfatal_after_startup() {
     std::fs::write(dir.path().join(PROVIDERS_FILE), "[broken\n").unwrap();
     let providers = registry(&host);
 
-    let mut batches = Vec::new();
-    smol::block_on(bounded(providers.fetch_all(
-        &Default::default(),
-        false,
-        |batch| batches.extend(batch.models),
-    )));
-    assert!(batches.is_empty());
+    let listed = discovered(&providers, false);
+    assert!(listed.is_empty());
 }
 
 #[test]
@@ -788,14 +790,9 @@ fn prepare_and_discover_read_the_provider_config_at_call_time() {
     );
     config.save_to(&dir.path().join(PROVIDERS_FILE)).unwrap();
 
-    let mut batches = Vec::new();
-    smol::block_on(bounded(providers.fetch_all(
-        &Default::default(),
-        false,
-        |batch| batches.extend(batch.models),
-    )));
+    let listed = discovered(&providers, false);
     let id = ModelId::new(PROVIDER, CONFIGURED_URL);
-    assert!(batches.contains(&id), "{batches:?}");
+    assert!(listed.contains(&id), "{listed:?}");
 
     let model = providers.model(&id).unwrap();
     let prepared = smol::block_on(bounded(providers.prepare(model))).unwrap();
@@ -814,11 +811,7 @@ fn an_image_limit_comes_from_the_model_then_the_provider_then_the_host(
     let host = host();
     host.load_source(PLUGIN, LIMITS_SOURCE).unwrap();
     let providers = registry(&host);
-    smol::block_on(bounded(providers.fetch_all(
-        &Default::default(),
-        false,
-        |_| {},
-    )));
+    smol::block_on(bounded(providers.fetch_all(false, |_| {})));
     let model = providers.model(&ModelId::new(PROVIDER, id)).unwrap();
     let prepared = smol::block_on(bounded(providers.prepare(model))).unwrap();
     let undeclared = ImageLimits::default();
@@ -839,14 +832,9 @@ fn discover_receives_the_refresh_request(refresh: bool) {
     let host = host();
     host.load_source(PLUGIN, REFRESH_SOURCE).unwrap();
     let providers = registry(&host);
-    let mut batches = Vec::new();
-    smol::block_on(bounded(providers.fetch_all(
-        &Default::default(),
-        refresh,
-        |batch| batches.extend(batch.models),
-    )));
+    let listed = discovered(&providers, refresh);
     let id = ModelId::new(PROVIDER, refresh.to_string());
-    assert!(batches.contains(&id), "{batches:?}");
+    assert!(listed.contains(&id), "{listed:?}");
 }
 
 #[test]

@@ -130,6 +130,22 @@ t.case("opencode_go_reads_free_models_from_zen_section", function()
   zen_section = {}
 end)
 
+t.case("free_models_count_as_configured", function()
+  local free = { state = "configured", detail = "free models" }
+  local function status(member, config, saved)
+    return opencode.provider(cache(), member).auth_status(t.provider_ctx({}, saved), config or {})
+  end
+  t.with_env({}, function()
+    t.eq(status(opencode.ZEN).state, "missing")
+    t.same(status(opencode.ZEN, { enable_free_models = true }), free)
+    t.eq(status(opencode.ZEN, { enable_free_models = true }, { api_key = "saved-key-1" }).state, "saved")
+    t.eq(status(opencode.GO, { enable_free_models = true }).state, "missing")
+    zen_section = { enable_free_models = true }
+    t.same(status(opencode.GO), free)
+    zen_section = {}
+  end)
+end)
+
 t.case("descriptors_mark_free_models", function()
   local found = discover(opencode.ZEN, { OPENCODE_API_KEY = "k" }, { enable_free_models = true })
   t.eq(found[1].free, true)

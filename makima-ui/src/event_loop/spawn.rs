@@ -277,7 +277,7 @@ impl SpawnCtx {
                     skip_startup_if_children_continue: true,
                 },
                 options: self.lua_event_handle.session_option_catalog(),
-                model_options: self.catalog.snapshot(),
+                model_options: self.catalog.listed(),
                 prepare,
                 services: &mut UiSessionServices,
             },
@@ -306,7 +306,7 @@ impl SpawnCtx {
             &self.config,
             prepared.stored().expect("persistent session seed").clone(),
             self.storage.clone(),
-            self.catalog.models(),
+            self.catalog.clone(),
             self.mcp_handle
                 .as_ref()
                 .map(McpHandle::reader)

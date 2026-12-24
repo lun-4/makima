@@ -199,7 +199,7 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
                 AuthAction::Logout { provider } => {
                     subcmd::auth_logout(&provider, &storage, &providers)?
                 }
-                AuthAction::Status => subcmd::auth_status(&storage, &providers)?,
+                AuthAction::Status => subcmd::auth_status(&providers)?,
             }
         }
         Some(Command::Index { path }) => {

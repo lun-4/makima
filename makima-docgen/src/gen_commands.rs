@@ -233,7 +233,7 @@ pub fn generate() -> color_eyre::Result<String> {
     doc_line!(out);
     doc_line!(
         out,
-        "- **`/model <model>`**: a full `provider/id` works even if it is not in the list of discovered models. A fragment selects a model if it has exactly one fuzzy match in that list. Zero or multiple matches show a notice and keep the current model."
+        "- **`/model <model>`**: a full `provider/id` works even if it is not in the list, which holds the models of the providers you are logged in to. A fragment selects a model if it has exactly one fuzzy match in that list. Zero or multiple matches show a notice and keep the current model. When nothing matches, the notice also names the providers whose login check failed or is still running."
     );
     doc_line!(
         out,

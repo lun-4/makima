@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use makima_domain::id::MakimaId;
 use makima_lua_macro::{lua_class, lua_fn, lua_table};
 use mlua::{Function, Lua, RegistryKey, Result as LuaResult, Value};
 use serde::de::{self, Unexpected, Visitor};
@@ -316,6 +317,24 @@ fn notify(
 pub(crate) fn warn_host(lua: &Lua, msg: String) {
     tracing::warn!("{msg}");
     deliver_host(lua, msg, NoticeLevel::Warn, None);
+}
+
+/// [`warn_host`] about one session. It replaces only an open notice with the
+/// same {key}.
+pub(crate) fn warn_session(lua: &Lua, session_id: Option<MakimaId>, key: &str, text: String) {
+    let Some(session_id) = session_id else {
+        return warn_host(lua, text);
+    };
+    tracing::warn!("{text}");
+    let notice = HostNotice {
+        text,
+        level: NoticeLevel::Warn,
+        key: Some(key.to_owned()),
+        agent_id: None,
+        turn_id: None,
+        timeout_ms: None,
+    };
+    deliver_host_notice(lua, session_id.to_string(), notice);
 }
 
 /// Delivers a frontend's {notice} about session {session_id}.

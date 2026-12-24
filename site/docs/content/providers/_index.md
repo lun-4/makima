@@ -13,11 +13,13 @@ Makima talks to LLM providers over their HTTP APIs. Every provider is registered
 
 `/model` without arguments and Ctrl+M open the model picker. The plan form's `Implementation model` row opens the same picker.
 
+The list holds the models of the providers you are logged in to. Opening the picker checks the logins again, and `makima auth status` shows the providers that are left out. When a check fails, a notice says why if you would miss the provider: its models were listed until now, your current model runs on it, or you gave one of its models a tier. A full `provider/id` still works as an argument, and the model an agent already runs on stays in its list. So does a model you gave a tier, so that you can take the tier away.
+
 Type to filter the list and use Up and Down to move. Tab moves to the options the highlighted model supports, such as thinking and fast mode. Each option starts at `Use current`, which keeps the agent's value. Type a value, or cycle through the choices with Up and Down for thinking or Space, Left and Right for fast. Enter applies the model and its options together, and Esc cancels everything.
 
 Options the highlighted model does not support are hidden. If you set one and then move to a model without it, it is left out, and it comes back when you move to a model that has it.
 
-Press `!`, `@`, `#`, or `$` on any row of the model list to assign it to strong, medium, weak, or compaction. Press the same key again to remove the assignment. Your overrides are saved in `makima.db` in the state directory (see [Storage](/docs/storage/)) and apply across sessions.
+Press `!`, `@`, `#`, or `$` on any row of the model list to assign it to strong, medium, weak, or compaction. Press the same key again to remove the assignment. Your overrides are saved in `makima.db` in the state directory (see [Storage](/docs/storage/)) and apply across sessions. A subagent that asks for a tier below its parent's gets the model you assigned to it, from any provider. Without one, it gets a model of its parent's provider, then one of the other providers you are logged in to. An assigned model is skipped, with a notice, only when you are not logged in to its provider or your model policy excludes it. When the login check is slow or fails, it is still used.
 
 ## Auth Reloading
 
@@ -289,7 +291,7 @@ With a ChatGPT login the model list comes from the Codex backend's own `/models`
 | medium | gemini-3.7-flash | $0.75 / $3.75 | 1048K ctx / 65K out |
 | strong | **gemini-2.5-pro** (default) | $1.25 / $10.00 | 1048K ctx / 65K out |
 
-Authenticates with Application Default Credentials: an `authorized_user` file from `gcloud auth application-default login`, or the metadata server of the machine Makima runs on. Service account files are rejected. The project comes from `GOOGLE_CLOUD_PROJECT` or `project` in `providers.toml`, the location from `GOOGLE_CLOUD_LOCATION` or `location` (default `global`).
+Authenticates with Application Default Credentials: an `authorized_user` file from `gcloud auth application-default login`, or the metadata server of the machine Makima runs on. Service account files are rejected. Without an ADC file you count as logged in only while the metadata server answers, so a project alone lists no models. The project comes from `GOOGLE_CLOUD_PROJECT` or `project` in `providers.toml`, the location from `GOOGLE_CLOUD_LOCATION` or `location` (default `global`).
 
 ### Aperture
 

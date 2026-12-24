@@ -15,7 +15,7 @@ use makima_agent::cancel::CancelToken;
 use makima_config::providers::{self, ProvidersConfig};
 use makima_domain::Timeouts;
 use makima_domain::id::SessionRef;
-use makima_providers::login::{AuthStatus, InteractionService};
+use makima_providers::login::{AuthState, AuthStatus, InteractionService};
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
     AgentError, ApiPrice, ConversationEnd, Invocation, Message, Model, ModelDefaults, ModelInfo,
@@ -23,6 +23,7 @@ use makima_providers::{
     ProviderUsage, RegisteredProvider, RequestDelivery, RequestDeliveryMarker, RetryKind,
     StopReason, StreamResponse, ThinkingConfig, TokenUsage,
 };
+use makima_storage::auth::load_credentials;
 use mlua::{
     AnyUserData, FromLua, Function, IntoLuaMulti, Lua, MultiValue, RegistryKey, Value as LuaValue,
 };
@@ -31,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::warn;
 
-use crate::api::env::host_providers_file;
+use crate::api::env::{host_providers_file, host_state_dir};
 use crate::api::provider::{ProviderSpec, ProviderStore};
 use crate::api::util::lua_serde::{error_text, from_lua, from_lua_data, table_expected, to_lua};
 use crate::api::util::memory::unlimited;
@@ -345,6 +346,27 @@ impl LuaBackend {
             .await
         })
     }
+
+    /// The status of a provider without an `auth_status`: its credentials
+    /// file decides. One with no login method has nothing to log in to.
+    async fn default_auth_status(&self) -> Result<AuthStatus, AgentError> {
+        let state_dir = invoke(&self.requests, |lua| {
+            Box::pin(async move { Ok(host_state_dir(&lua).map_err(config_error)) })
+        })
+        .await?;
+        let id = Arc::clone(&self.callbacks.id);
+        let saved = smol::unblock(move || load_credentials(&state_dir, &id)).await;
+        Ok(AuthStatus {
+            state: if saved.is_some() {
+                AuthState::Saved
+            } else if self.callbacks.logins.is_empty() {
+                AuthState::Configured
+            } else {
+                AuthState::Missing
+            },
+            detail: None,
+        })
+    }
 }
 
 impl ProviderBackend for LuaBackend {
@@ -468,14 +490,22 @@ impl ProviderBackend for LuaBackend {
 
     fn auth_status(
         &self,
-        config: Value,
-    ) -> Option<BoxFuture<'static, Result<AuthStatus, AgentError>>> {
-        self.callbacks.auth_status.as_ref()?;
-        Some(self.call_callback(
-            |callbacks| callbacks.auth_status.as_ref(),
-            move |lua| config_arg(lua, &config),
-            |_, status| Ok(Ok(from_lua(status.unwrap_or(LuaValue::Nil))?)),
-        ))
+        config: Option<Value>,
+    ) -> BoxFuture<'static, Result<AuthStatus, AgentError>> {
+        let backend = self.clone();
+        Box::pin(async move {
+            if backend.callbacks.auth_status.is_none() {
+                return backend.default_auth_status().await;
+            }
+            let config = config.unwrap_or_else(|| backend.callbacks.config());
+            backend
+                .call_callback(
+                    |callbacks| callbacks.auth_status.as_ref(),
+                    move |lua| config_arg(lua, &config),
+                    |_, status| Ok(Ok(from_lua(status.unwrap_or(LuaValue::Nil))?)),
+                )
+                .await
+        })
     }
 
     fn logout(&self) -> Option<BoxFuture<'static, Result<(), AgentError>>> {
