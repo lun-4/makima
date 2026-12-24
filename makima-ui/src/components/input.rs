@@ -12,7 +12,7 @@ use crate::theme;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use makima_commands::{SlashClass, classify_input};
-use makima_storage::input_history::InputHistory;
+use makima_storage::input_history::{InputHistory, Prompt};
 use makima_storage::ordered_saves::OrderedSaves;
 use makima_storage::store::HistoryEntry;
 use std::cell::{RefCell, RefMut};
@@ -20,6 +20,7 @@ use std::collections::HashSet;
 use std::mem;
 use std::ops::Range;
 use std::path::Path;
+use std::sync::Arc;
 
 use makima_providers::ImageSource;
 
@@ -101,7 +102,9 @@ pub struct InputBox {
     history: InputHistory,
     /// The stored history while it loads off the UI thread.
     stored_history: Option<flume::Receiver<InputHistory>>,
-    history_index: Option<usize>,
+    /// The prompt the history last put in the input. It stays the place to go
+    /// on from when it is edited or deleted.
+    recalled: Option<Arc<Prompt>>,
     draft: String,
     scroll_y: u16,
     follow_cursor: bool,
@@ -187,7 +190,7 @@ impl InputBox {
         };
         if let Some(cleared) = cleared {
             self.pending_images.splice(0..0, cleared.images);
-            self.history_index = cleared.history_index;
+            self.recalled = cleared.recalled;
             self.draft = cleared.draft;
         }
         InputAction::PaletteSync(self.buffer.value())
@@ -243,7 +246,7 @@ impl InputBox {
             at_ref_labels: Vec::new(),
             history,
             stored_history: None,
-            history_index: None,
+            recalled: None,
             draft: String::new(),
             scroll_y: 0,
             follow_cursor: true,
@@ -359,12 +362,10 @@ impl InputBox {
     }
 
     pub(crate) fn holds_recalled_command(&self) -> bool {
-        self.history_index
-            .and_then(|index| self.history.get(index))
-            .is_some_and(|entry| {
-                matches!(classify_input(entry), SlashClass::Command(_))
-                    && entry == self.buffer.value()
-            })
+        self.recalled.as_ref().is_some_and(|prompt| {
+            matches!(classify_input(prompt.text()), SlashClass::Command(_))
+                && prompt.text() == self.buffer.value()
+        })
     }
 
     #[cfg(test)]
@@ -382,14 +383,14 @@ impl InputBox {
     pub fn clear(&mut self) {
         self.buffer.clear_undoable(ClearedInput {
             images: mem::take(&mut self.pending_images),
-            history_index: self.history_index.take(),
+            recalled: self.recalled.take(),
             draft: mem::take(&mut self.draft),
         });
     }
 
     pub fn discard(&mut self) {
         self.pending_images.clear();
-        self.history_index = None;
+        self.recalled = None;
         self.draft.clear();
         self.buffer.clear();
         self.scroll_y = 0;
@@ -418,35 +419,29 @@ impl InputBox {
             .edit(EditKind::Single, |buf| buf.replace_text(text, cursor));
     }
 
-    /// The index can lie past the end: undo brings back one from before an
-    /// entry was deleted.
     pub fn history_up(&mut self) {
-        let len = self.history.len();
-        let newer = self.history_index.map_or(len, |index| index.min(len));
-        if let Some(older) = newer.checked_sub(1) {
+        if let Some(older) = self.history.older(self.recalled.as_deref()) {
             self.show_entry(older);
             self.buffer.move_to_end();
         }
     }
 
     pub fn history_down(&mut self) {
-        let Some(i) = self.history_index else {
+        let Some(shown) = &self.recalled else {
             return;
         };
-        if i + 1 < self.history.len() {
-            self.show_entry(i + 1);
+        if let Some(newer) = self.history.newer(shown) {
+            self.show_entry(newer);
         } else {
-            self.history_index = None;
+            self.recalled = None;
             let draft = mem::take(&mut self.draft);
             self.set_input(draft);
         }
     }
 
-    fn show_entry(&mut self, index: usize) {
-        let Some(entry) = self.history.get(index).map(str::to_owned) else {
-            return;
-        };
-        if self.history_index.replace(index).is_none() {
+    fn show_entry(&mut self, prompt: Arc<Prompt>) {
+        let entry = prompt.text().to_owned();
+        if self.recalled.replace(prompt).is_none() {
             self.draft = self.buffer.value();
         }
         self.set_input(entry);
@@ -461,26 +456,18 @@ impl InputBox {
     /// Goes to the entry with `id` as the up arrow would. `stored` is a reading
     /// of the store, so the entry and its neighbours can be from another tab.
     pub(crate) fn recall(&mut self, id: u64, stored: &[HistoryEntry]) -> bool {
-        let Some(index) = stored.iter().position(|entry| entry.id == id) else {
+        self.history.refresh(stored);
+        let Some(prompt) = self.history.by_id(id) else {
             return false;
         };
-        self.history.refresh(stored);
-        self.show_entry(index);
+        self.show_entry(prompt);
         self.buffer.move_to_end();
         true
     }
 
-    /// Drops a deleted entry, but leaves its text in the input. A tab can have
-    /// it twice: the store keeps one of two equal prompts when the one sent
-    /// between them was not saved.
+    /// Drops a deleted entry, but leaves its text in the input.
     pub(crate) fn forget(&mut self, id: u64) {
-        while let Some(removed) = self.history.remove(id) {
-            if let Some(index) = &mut self.history_index
-                && removed < *index
-            {
-                *index -= 1;
-            }
-        }
+        self.history.remove(id);
     }
 
     fn visual_cursor_y(&self, width: u16) -> u16 {
@@ -760,13 +747,9 @@ impl InputBox {
     fn adopt_history(&mut self, loaded: InputHistory) {
         self.stored_history = None;
         let early = mem::replace(&mut self.history, loaded);
-        for entry in (0..early.len()).filter_map(|index| early.get(index)) {
-            if let Some(save) = self.history.push(entry.to_owned()) {
-                HISTORY_SAVES.queue(move || save.save());
-            }
+        if let Some(save) = self.history.append(early) {
+            HISTORY_SAVES.queue(move || save.save());
         }
-        let shift = self.history.len().saturating_sub(early.len());
-        self.history_index = self.history_index.map(|index| index + shift);
     }
 
     pub fn scroll(&mut self, delta: i32) {
@@ -1194,6 +1177,27 @@ mod tests {
         assert_eq!(reloaded.get(0), Some(EARLY));
     }
 
+    #[test]
+    fn a_prompt_recalled_before_the_history_loaded_keeps_its_place() {
+        const EARLY: &str = "early";
+        const STORED: &str = "stored";
+        let (stored_tx, stored) = flume::bounded(1);
+        let mut input = InputBox::new(InputHistory::default(), 5);
+        input.load_history(stored);
+        input.record_and_discard(EARLY.into());
+        input.history_up();
+        let mut loaded = InputHistory::default();
+        let _ = loaded.push(STORED.into());
+        stored_tx.send(loaded).unwrap();
+        input.wait_for_history();
+
+        assert_eq!(input.buffer.value(), EARLY);
+        input.history_up();
+        assert_eq!(input.buffer.value(), STORED);
+        input.history_down();
+        assert_eq!(input.buffer.value(), EARLY);
+    }
+
     #[test_case(false; "text_only")]
     #[test_case(true; "with_image")]
     fn large_input_saturates_rendered_ranges(with_image: bool) {
@@ -1281,7 +1285,7 @@ abcdef"
             (input.buffer.y(), input.buffer.x()),
             (expected.y(), expected.x())
         );
-        assert_eq!(input.history_index, None);
+        assert!(input.recalled.is_none());
     }
 
     #[test_case(KeyModifiers::CONTROL; "ctrl")]
@@ -1752,20 +1756,24 @@ abcdef"
         assert_eq!(input.take_pending_images().len(), 1);
     }
 
-    #[test_case(1, "b", "c" ; "older")]
+    #[test_case(1, "b", "d" ; "older")]
     #[test_case(3, "b", "d" ; "shown")]
-    #[test_case(4, "b", "c" ; "newer")]
+    #[test_case(4, "b", "draft" ; "newer")]
     fn forget_keeps_the_place_in_the_history(id: u64, older: &str, newer: &str) {
-        let mut input = InputBox::new(InputHistory::default(), 20);
-        assert!(input.recall(3, &stored(&["a", "b", "c", "d"])));
+        for (step, expected) in [
+            (InputBox::history_up as fn(&mut InputBox), older),
+            (InputBox::history_down, newer),
+        ] {
+            let mut input = InputBox::new(InputHistory::default(), 20);
+            type_text(&mut input, "draft");
+            assert!(input.recall(3, &stored(&["a", "b", "c", "d"])));
 
-        input.forget(id);
+            input.forget(id);
 
-        assert_eq!(input.buffer.value(), "c");
-        input.history_up();
-        assert_eq!(input.buffer.value(), older);
-        input.history_down();
-        assert_eq!(input.buffer.value(), newer);
+            assert_eq!(input.buffer.value(), "c");
+            step(&mut input);
+            assert_eq!(input.buffer.value(), expected);
+        }
     }
 
     #[test_case(&[3], "b" ; "newest_entry")]

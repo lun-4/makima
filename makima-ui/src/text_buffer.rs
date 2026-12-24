@@ -1,9 +1,11 @@
 use std::collections::VecDeque;
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use makima_providers::ImageSource;
+use makima_storage::input_history::Prompt;
 
 use crate::highlight::TAB_SPACES;
 
@@ -58,7 +60,7 @@ pub enum EditKind {
 /// What the chat input holds besides its text. Undoing a clear hands it back.
 pub struct ClearedInput {
     pub images: Vec<ImageSource>,
-    pub history_index: Option<usize>,
+    pub recalled: Option<Arc<Prompt>>,
     pub draft: String,
 }
 
