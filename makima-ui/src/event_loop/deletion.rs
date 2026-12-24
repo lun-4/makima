@@ -1,15 +1,16 @@
 use color_eyre::eyre::eyre;
+use makima_agent::tools::offload::OffloadStore;
 use makima_domain::id::MakimaId;
 use makima_lua::UiReply;
-use makima_storage::StateDir;
 use makima_storage::session_lock::{ClaimedSessionLock, LockHeartbeat, SessionPublicationGuard};
+use makima_storage::sessions::SessionError;
+use makima_storage::{StateDir, StorageError};
 use serde_json::json;
 use tracing::warn;
 
 use super::{
-    AGENT_SHUTDOWN_TIMEOUT, LOCK_LOST_MSG, LOCK_LOST_REPLACEMENT_ERR,
-    LOCK_UNAVAILABLE_REPLACEMENT_ERR, LockSettlement, SessionRuntime, bounded_session_op,
-    claim_lock, settle_lock_state,
+    AGENT_SHUTDOWN_TIMEOUT, LOCK_LOST_MSG, LOCK_LOST_REPLACEMENT_ERR, LockSettlement,
+    SessionRuntime, bounded_session_op, claim_lock, settle_lock_state,
 };
 
 /// Deletes session {id}, stopping {runtime} first when it is open here. The
@@ -20,7 +21,7 @@ pub(super) async fn delete_session(
     id: MakimaId,
 ) -> UiReply {
     let session_lock = runtime.as_mut().and_then(|rt| rt.session_lock.take());
-    let store = runtime.as_ref().and_then(|rt| rt.handles.offload.clone());
+    let offload = runtime.as_ref().and_then(|rt| rt.handles.offload.clone());
     let lock_dir = storage.clone();
     let lease = smol::unblock(move || {
         match settle_lock_state(session_lock, AGENT_SHUTDOWN_TIMEOUT) {
@@ -60,43 +61,11 @@ pub(super) async fn delete_session(
     }
     let guard = lease.publication_guard();
     let reply = smol::unblock(move || {
-        if let Some(store) = &store {
-            store.close_and_drain();
-        }
-        delete_stored_session(&storage, id, &guard).map(|()| json!(true))
+        delete_stored_session(&storage, id, &guard, offload.as_deref()).map(|()| json!(true))
     })
     .await;
     smol::unblock(move || drop(lease)).await;
     reply
-}
-
-/// Stops {runtime}, opened for a new tab that was then rejected, and deletes
-/// the session it created.
-pub(super) async fn discard_session(
-    runtime: SessionRuntime,
-    storage: StateDir,
-) -> Result<(), String> {
-    let id = runtime.id();
-    let SessionRuntime {
-        app,
-        handles,
-        coordinator,
-        session_lock,
-        ..
-    } = runtime;
-    coordinator.retire();
-    drop(app);
-    handles.suspend().await;
-    match settle_lock_state(session_lock, AGENT_SHUTDOWN_TIMEOUT) {
-        LockSettlement::Held(lease) => {
-            smol::unblock(move || {
-                let lease = renew_during_deletion(lease);
-                delete_stored_session(&storage, id, &lease.publication_guard())
-            })
-            .await
-        }
-        _ => Err(LOCK_UNAVAILABLE_REPLACEMENT_ERR.into()),
-    }
 }
 
 /// Keeps {lease} fresh on a background thread while a deletion runs; the
@@ -109,14 +78,22 @@ fn renew_during_deletion(mut lease: ClaimedSessionLock) -> LockHeartbeat {
 }
 
 /// Forgets session {id} and deletes it from the store, as long as {guard}'s
-/// lease still owns the session. Blocks on the store.
+/// lease still owns the session. One that is open here has an {offload} store,
+/// which closes, and need not be saved yet. Blocks on the store.
 fn delete_stored_session(
     storage: &StateDir,
     id: MakimaId,
     guard: &SessionPublicationGuard,
+    offload: Option<&OffloadStore>,
 ) -> Result<(), String> {
+    if let Some(offload) = offload {
+        offload.close_and_drain();
+    }
     if !guard.owned().map_err(|error| error.to_string())? {
         return Err(LOCK_LOST_REPLACEMENT_ERR.to_owned());
     }
-    makima_agent::session::writer::delete(storage, id).map_err(|error| error.to_string())
+    match makima_agent::session::writer::delete(storage, id) {
+        Err(SessionError::Storage(StorageError::NotFound(_))) if offload.is_some() => Ok(()),
+        deleted => deleted.map_err(|error| error.to_string()),
+    }
 }

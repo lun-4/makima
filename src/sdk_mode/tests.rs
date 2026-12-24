@@ -516,16 +516,9 @@ fn sdk_legacy_v2_plan_resume_preserves_saved_path_and_written_state_before_idle_
     let fresh_config = fresh.root.target.effective_config().unwrap().unwrap();
     assert_eq!(fresh_config.model.id.to_string(), RESET_MODEL);
     assert_eq!(fresh_config.mode, AgentMode::Build);
-    let mut replacement = StoredSession::load(fresh.handle.session_id.id(), &storage).unwrap();
-    fresh
-        .handle
-        .manager
-        .journal()
-        .snapshot()
-        .apply_to(&mut replacement)
-        .unwrap();
+    let fresh_state = fresh.handle.projection().fold().unwrap();
     assert!(
-        makima_agent::plan_state::plan_entries(&replacement.latest_state().unwrap())
+        makima_agent::plan_state::plan_entries(&fresh_state)
             .unwrap()
             .is_empty()
     );

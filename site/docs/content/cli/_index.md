@@ -50,7 +50,7 @@ ACP applies the global flags too, so `makima --allowed-tools read,grep --yolo ac
 | `--image <PATH>` | Attach an image in `--print` mode (repeatable). Paths must be png, jpeg, gif, or webp |
 | `-m`, `--model <SPEC>` | Model as `provider/model-id`. Fallback: last used → `provider.default_model` in config → the strong default (else medium) of the first provider in `makima auth status` order that has credentials |
 | `--verbose` | Full turn-by-turn messages in `--print` output |
-| `-c`, `--continue [ID]` | Continue a specific session by ID (TUI / SDK). With no ID (TUI only), opens the session picker with this directory's sessions. A following positional is taken as the ID, so run `--continue` alone to open the picker. Resuming a session stored under another directory, or one open in another terminal, is an error. In `--print` mode an ID is ignored (print mode always starts a new session) and a bare flag is an error |
+| `-c`, `--continue [ID]` | Continue a specific session by ID (TUI / SDK). With no ID (TUI only), opens the session picker with this directory's sessions. A following positional is taken as the ID, so run `--continue` alone to open the picker. Resuming a session stored under another directory, or one open in another terminal, is an error. A session is saved with its first message, so one that was never prompted cannot be continued. In `--print` mode an ID is ignored (print mode always starts a new session) and a bare flag is an error |
 | `-l`, `--last` | Continue the most recent session in this directory (TUI / SDK only). Errors the same way if it is open in another terminal |
 | `--output-format <text\|json\|stream-json>` | Output shape for `--print` (default `text`) |
 | `--input-format <text\|stream-json>` | With `--print`, `stream-json` enters SDK mode |
@@ -65,7 +65,7 @@ ACP applies the global flags too, so `makima --allowed-tools read,grep --yolo ac
 | `--exit-on-done` | Exit when the agent finishes (TUI automation wrappers) |
 | `--allowed-tools <LIST>` | Comma-separated allow list (PascalCase or snake_case) |
 | `--disallowed-tools <LIST>` | Comma-separated deny list |
-| `--session-id <ID>` | Session id for SDK mode |
+| `--session-id <ID>` | Session id for SDK mode. Continues that session, or starts it when it is not saved yet |
 | `--fork-session` | Load a session's history under a new id (SDK) |
 | `--max-turns <N>` | Cap agent turns (`--print` and SDK) |
 | `--background-timeout <SECS>` | Seconds a headless run waits for background calls while no agent runs a turn; `0` waits without a limit. See [Headless](/docs/headless/#waiting-for-background-calls) |

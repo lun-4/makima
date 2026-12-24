@@ -13,6 +13,7 @@ use makima_domain::ModelId;
 use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_providers::{Message, TokenUsage};
 use makima_storage::StateDir;
+use makima_storage::plans::PLAN_STATE_KEY;
 use makima_storage::session_state::{
     MAX_INLINE_TURN_RESULT_BYTES, ParentLink, StateChange, StoredAgentConfig, StoredDelivery,
     StoredDeliveryOp, StoredModeSnapshot, StoredOptions, StoredPayload, StoredTurnOrigin,
@@ -20,6 +21,7 @@ use makima_storage::session_state::{
 use makima_storage::sessions::{DEFAULT_TITLE, Session, context_entries};
 use makima_storage::test_util::test_record;
 use serde_json::json;
+use std::mem;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -161,6 +163,122 @@ fn live_projection_matches_log_replay(clear_draft: bool) {
             serde_json::to_value(&*live.tool_outputs).unwrap(),
             serde_json::to_value(&*replayed.tool_outputs).unwrap()
         );
+    });
+}
+
+/// What a session can hold.
+#[derive(Clone, Copy)]
+enum Holding {
+    Nothing,
+    Draft,
+    QueuedPrompt,
+    PlanSlot,
+    ClearedPluginState,
+    PluginState,
+    CommandOutput,
+    Post,
+    ChildAgent,
+    Message,
+}
+
+#[test_case(Holding::Nothing, false; "nothing")]
+#[test_case(Holding::Draft, false; "draft")]
+#[test_case(Holding::QueuedPrompt, true; "queued_prompt")]
+#[test_case(Holding::PlanSlot, false; "plan_slot")]
+#[test_case(Holding::ClearedPluginState, false; "cleared_plugin_state")]
+#[test_case(Holding::PluginState, true; "plugin_state")]
+#[test_case(Holding::CommandOutput, true; "command_output")]
+#[test_case(Holding::Post, true; "post")]
+#[test_case(Holding::ChildAgent, true; "child_agent")]
+#[test_case(Holding::Message, true; "message")]
+fn content_is_what_cannot_be_entered_again(holding: Holding, expected: bool) {
+    let mut session = StoredSession::new(ModelId::new("test", "test"), "/test");
+    let root = AgentId::generate();
+    session.bind_root_id(root).unwrap();
+    let journal = SessionJournal::from_session(&session).unwrap();
+    let mut commit = JournalCommit::default();
+    let state = |change| JournalChange {
+        agent: Some(root),
+        generation: 0,
+        change,
+    };
+    let plugin = |key: &str, value| {
+        state(StateChange::Plugin {
+            key: key.into(),
+            version: 1,
+            value,
+        })
+    };
+    match holding {
+        Holding::Nothing => {}
+        Holding::Draft => journal.set_draft(Some(FIRST.into())),
+        Holding::QueuedPrompt => commit.changes.push(admitted(root)),
+        Holding::PlanSlot => commit.changes.push(plugin(PLAN_STATE_KEY, Some(json!({})))),
+        Holding::ClearedPluginState => {
+            commit.changes.push(plugin(SLOT, Some(json!(FIRST))));
+            journal.commit(mem::take(&mut commit)).unwrap();
+            commit.changes.push(plugin(SLOT, None));
+        }
+        Holding::PluginState => commit.changes.push(plugin(SLOT, Some(json!(FIRST)))),
+        Holding::CommandOutput => commit.changes.push(state(StateChange::Preamble {
+            id: MakimaId::generate(),
+            message: FIRST.into(),
+        })),
+        Holding::Post => journal.record_post(
+            root,
+            Post {
+                text: FIRST.into(),
+                level: Default::default(),
+                agent: None,
+            },
+        ),
+        Holding::ChildAgent => commit
+            .agents
+            .push(test_record(AgentId::generate(), Some(root))),
+        Holding::Message => {
+            let history = HistorySnapshot::new(vec![Message::user(FIRST.into())]);
+            commit.histories.insert(root, history);
+        }
+    }
+    journal.commit(commit).unwrap();
+    assert_eq!(journal.projection().has_content(), expected);
+}
+
+/// A spawned child goes straight to the writer, past the journal's own queue.
+#[test]
+fn held_records_are_saved_before_a_child_agent() {
+    smol::block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(dir.path().to_path_buf());
+        let mut session = StoredSession::new(ModelId::new("test", "test"), "/test");
+        let root = AgentId::generate();
+        let child = AgentId::generate();
+        session.bind_root_id(root).unwrap();
+        let writer = SessionWriter::open_session(&storage, &session).unwrap();
+        let journal = SessionJournal::from_session(&session).unwrap();
+        journal.hold(Vec::new());
+        journal.bind_writer(writer.clone()).unwrap();
+        journal.set_draft(Some(FIRST.into()));
+        assert_eq!(writer.status().unsaved_records, 0);
+        let (revision, saved) = journal
+            .begin_agent_revision(JournalCommit {
+                agents: vec![test_record(child, Some(root))],
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        journal
+            .finish_agent_revision(revision, saved.await)
+            .unwrap();
+        let kinds: Vec<_> = stored_records(&*storage.store().unwrap(), &session, 0)
+            .iter()
+            .map(|record| record["t"].clone())
+            .collect();
+        assert!(
+            kinds.ends_with(&[json!("draft"), json!("agent")]),
+            "{kinds:?}"
+        );
+        writer.close().await.unwrap();
     });
 }
 

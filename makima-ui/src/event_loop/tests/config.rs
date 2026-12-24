@@ -1135,26 +1135,15 @@ fn startup_publishes_complete_options_before_first_turn(resumed: bool, replace: 
         })
         .collect();
     smol::block_on(catalog.replace_plugin_options(PLUGIN, definitions)).unwrap();
-    let mut current = replace.then(|| harness.runtime(harness.session()));
-    let session = if resumed {
-        let prepared = current.is_none().then(|| harness.prepare());
-        let (mut session, guard) = if let Some(current) = &current {
-            (
-                AppSession::load(current.id(), &harness.ctx().storage).unwrap(),
-                current
-                    .session_lock
-                    .as_ref()
-                    .unwrap()
-                    .publication_guard()
-                    .unwrap(),
-            )
-        } else {
-            let prepared = prepared.as_ref().unwrap();
-            (
-                prepared.prepared.stored().unwrap().clone(),
-                prepared.lease.as_ref().unwrap().publication_guard(),
-            )
-        };
+    let mut current = resumed.then(|| harness.runtime(harness.session_with_message()));
+    let session = if let Some(saved) = &current {
+        let mut session = AppSession::load(saved.id(), &harness.ctx().storage).unwrap();
+        let guard = saved
+            .session_lock
+            .as_ref()
+            .unwrap()
+            .publication_guard()
+            .unwrap();
         let root = session.root_agent_id().unwrap();
         let folded = session.latest_state().unwrap();
         let mut stored = folded.scopes[&Some(root)].config.clone().unwrap();
@@ -1174,11 +1163,13 @@ fn startup_publishes_complete_options_before_first_turn(resumed: bool, replace: 
             change: StateChange::Config(stored),
         });
         harness.append_fixture(&session, guard);
-        drop(prepared);
         AppSession::load(session.id, &harness.ctx().storage).unwrap()
     } else {
-        harness.session()
+        harness.session_with_message()
     };
+    if !replace && let Some(saved) = current.take() {
+        release_runtime(saved);
+    }
     let prepared = match &current {
         Some(current) => harness
             .ctx()
@@ -1266,7 +1257,9 @@ fn startup_yolo_seeds_new_session_and_coordinator() {
     harness.set_startup_yolo();
 
     let runtime = harness
-        .prepare()
+        .ctx()
+        .prepare_runtime(harness.session_with_message())
+        .unwrap()
         .activate(&harness.ctx().model_slot, None)
         .unwrap();
 
@@ -1312,7 +1305,9 @@ fn startup_yolo_seed_applies_without_marking_session() {
     });
 
     let runtime = harness
-        .prepare()
+        .ctx()
+        .prepare_runtime(harness.session_with_message())
+        .unwrap()
         .activate(&harness.ctx().model_slot, None)
         .unwrap();
 
@@ -1463,7 +1458,7 @@ fn queued_relative_directory_uses_fifo_predecessor() {
 /// it has to fire once per real move and never on a rejected one.
 #[test]
 fn cwd_changed_fires_only_when_the_move_succeeds() {
-    with_event_loop(|event_loop| {
+    with_saved_event_loop(|event_loop| {
         let host = PluginHost::with_command_registry(
             BUNDLE,
             Arc::new(ToolRegistry::new()),
@@ -1656,7 +1651,7 @@ fn session_model_picker_commits_provider_and_options_together(thinking: &str, fa
         }
     }
 
-    with_event_loop(|event_loop| {
+    with_saved_event_loop(|event_loop| {
         let (requests, received) = flume::unbounded();
         let provider: Arc<dyn Provider> = Arc::new(RecordingProvider(requests));
         event_loop.ctx.prepare_provider = sync_preparer(move |model| {
