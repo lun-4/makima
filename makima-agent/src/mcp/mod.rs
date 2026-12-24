@@ -1543,7 +1543,14 @@ pub mod test_support {
     pub fn gated_session(
         tools: &[(&str, &str)],
     ) -> (McpSession, impl FnOnce(), Receiver<McpCommand>) {
-        let published = stub_session(tools).handle.published.load_full();
+        gated(&stub_session(tools))
+    }
+
+    /// [`gated_session`] that publishes what `connected` has.
+    pub(crate) fn gated(
+        connected: &McpSession,
+    ) -> (McpSession, impl FnOnce() + use<>, Receiver<McpCommand>) {
+        let published = connected.handle.published.load_full();
         let mut session = stub_session(&[]);
         let mut infos = session.reader().load().infos.clone();
         infos[0].status = McpServerStatus::Connecting;

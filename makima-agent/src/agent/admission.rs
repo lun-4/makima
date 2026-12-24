@@ -123,15 +123,24 @@ impl TurnSetup {
         let mcp = self.mcp.clone();
         smol::spawn(async move {
             let messages = async {
-                match (prompt, pinned, mcp) {
-                    (Some(prompt), Some(binding), Some(mcp)) => mcp
-                        .get_bound_prompt(&binding, &prompt.arguments)
-                        .await
-                        .map(|messages| Some(messages.into_iter().map(prompt_message).collect()))
-                        .map_err(|error| error.to_string()),
-                    (Some(prompt), _, _) => Err(unknown_prompt(&prompt.qualified_name)),
-                    (None, _, _) => Ok(None),
-                }
+                let Some(prompt) = prompt else {
+                    return Ok(None);
+                };
+                let unknown = || unknown_prompt(&prompt.qualified_name);
+                let mcp = mcp.ok_or_else(unknown)?;
+                let binding = match pinned {
+                    Some(binding) => binding,
+                    // A restored turn is admitted before its server connects.
+                    None => {
+                        mcp.ready().await;
+                        mcp.prompt_binding(&prompt.qualified_name)
+                            .ok_or_else(unknown)?
+                    }
+                };
+                mcp.get_bound_prompt(&binding, &prompt.arguments)
+                    .await
+                    .map(|messages| Some(messages.into_iter().map(prompt_message).collect()))
+                    .map_err(|error| error.to_string())
             };
             let (messages, (slots, slots_error)) =
                 futures_lite::future::zip(messages, PromptSlotSource::collect(slot_request)).await;
@@ -253,22 +262,14 @@ impl TurnPromptInputs {
         input: &mut AgentInput,
         mcp: Option<&McpSession>,
     ) -> Result<Arc<ResolvedSlots>, AgentError> {
-        if let Some(prompt) = &input.prompt {
-            let current = self
-                .mcp_prompt
-                .as_ref()
-                .zip(mcp)
-                .is_some_and(|(binding, mcp)| mcp.prompt_is_current(binding));
-            if !current {
-                return Err(mcp_prompt_error(if self.mcp_prompt.is_some() {
-                    format!(
-                        "MCP prompt is no longer available: {}",
-                        prompt.qualified_name
-                    )
-                } else {
-                    unknown_prompt(&prompt.qualified_name)
-                }));
-            }
+        if let Some(prompt) = &input.prompt
+            && let Some(binding) = &self.mcp_prompt
+            && !mcp.is_some_and(|mcp| mcp.prompt_is_current(binding))
+        {
+            return Err(mcp_prompt_error(format!(
+                "MCP prompt is no longer available: {}",
+                prompt.qualified_name
+            )));
         }
         let resolved = match (&self.ready, &self.resolved) {
             (Some(ready), _) => ready.clone(),
@@ -276,7 +277,7 @@ impl TurnPromptInputs {
                 .recv_async()
                 .await
                 .map_err(|error| prompt_inputs_error(error.to_string()))?
-                .map_err(prompt_inputs_error)?,
+                .map_err(mcp_prompt_error)?,
             (None, None) => ResolvedPromptInputs {
                 slots: Arc::default(),
                 slots_error: None,
@@ -345,7 +346,7 @@ mod tests {
     use crate::agent::{InstructionSource, Instructions, TurnAdmissionSnapshot};
     use crate::context::{CONTEXT_CHANGED_NOTICE, ContextPolicy, ContextUpdate, RootContext};
     use crate::journal::{JournalCommit, SessionJournal};
-    use crate::mcp::test_support::stub_prompt_session;
+    use crate::mcp::test_support::{gated, stub_prompt_session};
     use crate::prompt::{PromptId, PromptSource, ResolvedSlots, Slot, SlotEntry};
     use crate::state::StateAccess;
     use crate::tools::{LocalTools, NullProvider, ToolRegistry};
@@ -413,6 +414,29 @@ mod tests {
         smol::block_on(inputs.resolve(&mut input, setup.mcp.as_ref())).unwrap();
         assert_eq!(input.preamble.len(), 1);
         assert_eq!(input.preamble[0].user_text(), Some(PROMPT_TEXT));
+    }
+
+    #[test]
+    fn a_prompt_admitted_early_waits_for_its_server() {
+        smol::block_on(async {
+            let (mcp, publish, _commands) = gated(&stub_prompt_session(PROMPT, PROMPT_TEXT));
+            let setup = TurnSetup {
+                mcp: Some(mcp),
+                ..setup(PromptSlotSource::default())
+            };
+            let mut input = prompted(PROMPT);
+            let inputs = setup
+                .snapshot(&input, Some(&config()))
+                .prompt_inputs
+                .unwrap();
+            {
+                let mut resolve = Box::pin(inputs.resolve(&mut input, setup.mcp.as_ref()));
+                assert!(poll_once(&mut resolve).await.is_none());
+                publish();
+                resolve.await.unwrap();
+            }
+            assert_eq!(input.preamble[0].user_text(), Some(PROMPT_TEXT));
+        });
     }
 
     #[test]
