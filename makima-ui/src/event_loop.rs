@@ -826,6 +826,8 @@ impl<'t> EventLoop<'t> {
         })));
         let mut deleted = Vec::new();
         let mut kept = Vec::new();
+        let focused = &self.sessions[self.focused].ctx.worker;
+        let mut focused_kept = false;
         for (ended, (title, ctx)) in ended.into_iter().zip(&workers) {
             let result = match ended {
                 Ok(result) => result,
@@ -841,13 +843,10 @@ impl<'t> EventLoop<'t> {
             deleted.extend(result.deleted);
             if result.kept {
                 ctx.worker.release();
+                focused_kept |= ctx.worker.is_same(focused);
                 kept.push(title.clone());
             }
         }
-        let focused = &self.sessions[self.focused].ctx.worker;
-        let focused_kept = workers
-            .iter()
-            .any(|(title, ctx)| ctx.worker.is_same(focused) && kept.contains(title));
         let worker_ms = started.elapsed().as_millis() as u64;
         let deadline = Instant::now() + SAVE_TIMEOUT;
         let mut tabs = Vec::with_capacity(self.sessions.len());

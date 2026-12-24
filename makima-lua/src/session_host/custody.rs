@@ -117,7 +117,7 @@ impl Custody {
         matches!(*self.keeper.lock_unpoisoned(), Keeper::Daemon)
     }
 
-    pub(crate) fn owner_came(&self) {
+    pub fn owner_came(&self) {
         let mut keeper = self.keeper.lock_unpoisoned();
         if matches!(*keeper, Keeper::Launcher) {
             self.set(&mut keeper, Keeper::Daemon);

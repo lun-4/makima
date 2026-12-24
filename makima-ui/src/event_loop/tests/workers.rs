@@ -3,6 +3,7 @@
 
 use std::convert::Infallible;
 
+use makima_lua::session_host::Custody;
 use makima_lua::{CloseReason, Frontend, Handover, Leaving, ServedWorker, Unanswered};
 use test_case::test_case;
 
@@ -289,23 +290,63 @@ fn a_worker_that_goes_after_its_session_ended_is_no_news() {
     });
 }
 
-/// Runs {test} on a tab whose worker was lost. Its session holds something.
-fn with_lost_worker(exit_on_done: bool, test: impl FnOnce(&mut EventLoop<'_>)) {
-    let mut harness = RuntimeHarness::new();
+/// Puts a worker of its own behind the tabs of {harness}, which goes once {now}
+/// closes. {gone} tells its client that the process is over.
+fn serve(
+    harness: &mut RuntimeHarness,
+    custody: Arc<Custody>,
+    now: flume::Receiver<Infallible>,
+    gone: Option<flume::Receiver<Infallible>>,
+) -> ServedWorker {
     let ctx = harness.ctx.as_mut().unwrap();
     let end = HostEnd::from(&harness._host).with_sessions(ctx.host.clone());
-    let (alive, now) = flume::bounded::<Infallible>(0);
     let leaving = Leaving {
         alone_for: HANG_GUARD,
         now,
-        custody: Arc::default(),
+        custody,
     };
     let served = ServedWorker::start_until(end, leaving).unwrap();
-    let (running, gone) = flume::bounded(0);
-    let frontend = Frontend::connect(served.address().clone(), "test", Some(gone)).unwrap();
+    let frontend = Frontend::connect(served.address().clone(), "test", gone).unwrap();
     let port = frontend.port();
     ctx.lua_event_handle = port.knowing(harness._host.event_handle(), ctx.host.clone());
     ctx.worker = WorkerLink::new(frontend, Arc::new(Killed));
+    served
+}
+
+#[test]
+fn a_tab_is_resumable_although_a_daemon_keeps_one_of_the_same_title() {
+    let mut daemons = RuntimeHarness::new();
+    let custody = Arc::<Custody>::default();
+    custody.owner_came();
+    let (alive, now) = flume::bounded(0);
+    let _served = serve(&mut daemons, custody, now, None);
+    let kept = daemons.runtime(daemons.session());
+    let title = kept.app.title();
+
+    let own = RuntimeHarness::new();
+    let mut session = own.session();
+    session.push_message(Message::user("still here".into()));
+    session.save(&own.ctx().storage).unwrap();
+    let focused = own.runtime(session);
+    let id = focused.id();
+    assert_eq!(focused.app.title(), title);
+
+    let mut terminal = test_tty();
+    let mut event_loop = event_loop_on(&mut daemons, kept, &mut terminal);
+    event_loop.focused = event_loop.push_runtime(focused);
+    let report = event_loop.shutdown();
+    drop(alive);
+
+    assert_eq!(report.kept, [title]);
+    assert_eq!(report.resumable().map(|(session, _)| session), Some(id));
+}
+
+/// Runs {test} on a tab whose worker was lost. Its session holds something.
+fn with_lost_worker(exit_on_done: bool, test: impl FnOnce(&mut EventLoop<'_>)) {
+    let mut harness = RuntimeHarness::new();
+    let (alive, now) = flume::bounded(0);
+    let (running, gone) = flume::bounded(0);
+    let _served = serve(&mut harness, Arc::default(), now, Some(gone));
     let runtime = *smol::block_on(harness.ctx().open(OpenParams {
         session: OpenSession::New {
             model: None,
