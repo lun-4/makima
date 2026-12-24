@@ -1680,12 +1680,16 @@ fn handle_incoming_response(srv: &Server, raw: &Value) {
 /// A response we cannot read still has to answer the tool, or it waits on an
 /// elicitation that will never come.
 fn elicitation_answer(raw: &Value) -> String {
-    match raw
-        .get("result")
-        .map(|result| serde_json::from_value::<CreateElicitationResponse>(result.clone()))
+    let mut result = raw.get("result").cloned().unwrap_or_default();
+    // The schema has no null, but a client may send one for a field left empty.
+    if let Some(content) = result.get_mut("content").and_then(Value::as_object_mut)
+        && content.get(elicitation::FEEDBACK_KEY) == Some(&Value::Null)
     {
-        Some(Ok(resp)) => elicitation::response_payload(resp),
-        _ => elicitation::DISMISSED.into(),
+        content.remove(elicitation::FEEDBACK_KEY);
+    }
+    match serde_json::from_value::<CreateElicitationResponse>(result) {
+        Ok(resp) => elicitation::response_payload(resp),
+        Err(_) => elicitation::DISMISSED.into(),
     }
 }
 
