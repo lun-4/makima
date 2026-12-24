@@ -160,6 +160,26 @@ fn agent_name_is_cut_only_when_the_row_is_full(length: usize, shown: usize) {
 }
 
 #[test]
+fn wheel_scrolls_a_request_that_does_not_fit() {
+    const TAIL: &str = "tail-of-the-command";
+    let mut app = test_app();
+    let mut demand = bash_perm_demand();
+    demand.perm.as_mut().unwrap().scopes = vec![format!("{}{TAIL}", "word ".repeat(1_000))];
+    assert!(!app.begin_input_demand(demand));
+    let rows = rendered_rows(&mut app, 80, 24);
+    assert!(!rows.concat().contains(TAIL), "{rows:#?}");
+
+    app.update(Msg::Scroll {
+        column: 40,
+        row: 12,
+        delta: -1_000,
+    });
+
+    let rows = rendered_rows(&mut app, 80, 24);
+    assert!(rows.concat().contains(TAIL), "{rows:#?}");
+}
+
+#[test]
 fn permission_drawn_on_top_of_model_picker() {
     let mut app = app_with_tall_model_picker();
     app.permission_prompt.open(

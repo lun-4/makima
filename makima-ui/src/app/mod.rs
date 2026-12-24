@@ -1883,6 +1883,7 @@ impl App {
             Surface::Picker(PickerId::File) => self.file_picker.scroll(delta),
             Surface::Help => self.help_modal.scroll(delta),
             Surface::Btw => self.btw_modal.scroll(delta),
+            Surface::Permission => self.permission_prompt.scroll(delta),
             Surface::Float(id) => self.float_mgr.scroll_window(id, delta),
             _ => {}
         }

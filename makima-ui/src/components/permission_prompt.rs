@@ -15,6 +15,7 @@ use crate::click::{ClickTarget, HitTarget};
 use crate::components::Overlay;
 use crate::components::is_ctrl;
 use crate::components::keybindings::key;
+use crate::components::scrollbar::saturating_u16;
 use crate::components::truncate::{self, drawn_width};
 use crate::text_buffer::TextBuffer;
 use crate::theme;
@@ -28,6 +29,11 @@ const MODEL_ASKER_LABEL: &str = "agent named by the model: ";
 const BLANK_NAME: &str = "(blank)";
 /// Characters that take columns, draw nothing and are not whitespace.
 const BLANKS: [char; 3] = ['\u{115f}', '\u{2800}', '\u{1d159}'];
+
+/// One row of the request and the mark that says how much is missing.
+const MIN_BODY_ROWS: u16 = 2;
+/// The body starts and ends with a blank row.
+const BLANK_ROWS: u16 = 2;
 
 const HINT_ALLOW_ROW: &[(&str, &str)] = &[
     ("y", "Allow"),
@@ -132,6 +138,10 @@ pub enum PermissionPrompt {
         allow_scopes: Vec<String>,
         state: PromptState,
         buffer: TextBuffer,
+        /// Rows of a request that does not fit above the ones on screen.
+        scroll: u16,
+        /// Rows of the request the last frame showed.
+        page: u16,
     },
 }
 
@@ -203,6 +213,8 @@ impl PermissionPrompt {
             state: PromptState::Normal,
             buffer: TextBuffer::new(String::new()),
             guidance: None,
+            scroll: 0,
+            page: 0,
         };
     }
 
@@ -220,8 +232,22 @@ impl PermissionPrompt {
         }
     }
 
+    /// Scrolls the request {delta} rows up; the next frame stops at its ends.
+    pub(crate) fn scroll(&mut self, delta: i32) {
+        if let Self::Open { scroll, .. } = self {
+            let target = i32::from(*scroll).saturating_sub(delta);
+            *scroll = saturating_u16(usize::try_from(target).unwrap_or(0));
+        }
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent) -> Option<PermissionAnswer> {
-        let Self::Open { state, buffer, .. } = self else {
+        let Self::Open {
+            state,
+            buffer,
+            page,
+            ..
+        } = self
+        else {
             return None;
         };
         if is_ctrl(&key) && key.code == KeyCode::Char('c') {
@@ -253,6 +279,18 @@ impl PermissionPrompt {
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
         {
             return None;
+        }
+        let page = i32::from(*page);
+        match key.code {
+            KeyCode::PageUp => {
+                self.scroll(page);
+                return None;
+            }
+            KeyCode::PageDown => {
+                self.scroll(-page);
+                return None;
+            }
+            _ => {}
         }
         let confirm_answer = match *state {
             PromptState::ConfirmAllowAlwaysLocal => Some(PermissionAnswer::AllowAlwaysLocal),
@@ -467,23 +505,36 @@ impl PermissionPrompt {
         };
         let body_rows = Paragraph::new(body.clone())
             .wrap(Wrap { trim: false })
-            .line_count(inner.width) as u16;
-        let body_h = body_rows.min(inner.height);
+            .line_count(inner.width);
+        let rows = self.hint_rows();
+        let hints = place_hints(&rows, inner.width);
+        let room = inner
+            .height
+            .saturating_sub(hints_height(&hints))
+            .max(MIN_BODY_ROWS)
+            .min(inner.height);
+        let fitted = self.fit_body(saturating_u16(body_rows), room);
         let body_area = Rect {
-            x: inner.x,
-            y: inner.y,
-            width: inner.width,
-            height: body_h,
+            height: fitted.shown,
+            ..inner
         };
         frame.render_widget(
             Paragraph::new(body)
                 .style(Style::new().fg(t.foreground))
-                .wrap(Wrap { trim: false }),
+                .wrap(Wrap { trim: false })
+                .scroll((fitted.above, 0)),
             body_area,
         );
+        let mut hints_top = body_area.bottom();
+        if let Some(mark) = fitted.mark {
+            let line = Line::styled(format!("{INDENT}{mark}"), t.status_notice);
+            frame
+                .buffer_mut()
+                .set_line(inner.x, hints_top, &line, inner.width);
+            hints_top += 1;
+        }
 
-        let rows = self.hint_rows();
-        let cell_hits = render_hints(frame, inner, body_area.bottom(), &rows);
+        let cell_hits = render_hints(frame, inner, hints_top, &rows, hints);
         let mut hits = Vec::new();
         for (row, cells) in rows.iter().enumerate() {
             for (cell, hint) in cells.iter().enumerate() {
@@ -514,12 +565,15 @@ impl PermissionPrompt {
         } = self
             && *state == PromptState::DenyEditing
         {
-            let start = guidance_start.unwrap_or(0);
+            // Without its first row on screen a click cannot be placed in it.
+            let start = guidance_start
+                .and_then(|start| start.checked_sub(fitted.above))
+                .unwrap_or(fitted.shown);
             let rect = Rect::new(
                 inner.x,
                 inner.y.saturating_add(start),
                 inner.width,
-                body_h.saturating_sub(start),
+                fitted.shown.saturating_sub(start),
             );
             *guidance_hit = (rect.height > 0).then(|| Box::new(GuidanceHit { rect }));
             if rect.height > 0 {
@@ -581,9 +635,59 @@ impl PermissionPrompt {
         let asker = asker.map(|asker| asker.row(inner_width));
         let body_rows = Paragraph::new(self.body_lines(asker))
             .wrap(Wrap { trim: false })
-            .line_count(inner_width) as u16;
-        body_rows + self.hint_rows().len() as u16 + 3
+            .line_count(inner_width);
+        let hints = place_hints(&self.hint_rows(), inner_width);
+        saturating_u16(body_rows).saturating_add(hints_height(&hints) + 3)
     }
+
+    /// Fits a body of {rows} rows into {room}. Its blank rows go first. When
+    /// that is not enough, a mark takes the last row: it counts the rows that
+    /// are missing, and those above once the end is on screen. The guidance is
+    /// the last row, so the end shows while it is edited.
+    fn fit_body(&mut self, rows: u16, room: u16) -> FittedBody {
+        let content = rows.saturating_sub(BLANK_ROWS);
+        if content <= room {
+            let blank = rows > room;
+            return FittedBody {
+                above: u16::from(blank),
+                shown: if blank { content } else { rows },
+                mark: None,
+            };
+        }
+        let shown = room.saturating_sub(1);
+        let missing = content - shown;
+        let Self::Open {
+            state,
+            scroll,
+            page,
+            ..
+        } = self
+        else {
+            unreachable!("only an open prompt is drawn");
+        };
+        *page = shown;
+        *scroll = (*scroll).min(missing);
+        let (above, mark) = if *state == PromptState::DenyEditing {
+            (missing, format!("… {missing} rows above"))
+        } else if *scroll == missing {
+            (missing, format!("… {missing} rows above (PageUp)"))
+        } else {
+            let below = missing - *scroll;
+            (*scroll, format!("… {below} more rows (PageDown)"))
+        };
+        FittedBody {
+            above: above + 1,
+            shown,
+            mark: Some(mark),
+        }
+    }
+}
+
+struct FittedBody {
+    /// Rows of the body above the first one shown.
+    above: u16,
+    shown: u16,
+    mark: Option<String>,
 }
 
 fn request_row(label: &str, value: &str) -> Line<'static> {
@@ -595,47 +699,71 @@ fn request_row(label: &str, value: &str) -> Line<'static> {
     ])
 }
 
+/// Where a hint goes, below and to the right of the first one, with the row and
+/// cell that name it.
+type PlacedHint = ((usize, usize), Rect);
+
+/// Places {rows} in {width} columns. The cells of a column line up, and one
+/// that no longer fits starts a new row. A row with a single cell has nothing
+/// to line up with.
+fn place_hints(rows: &[Vec<HintCell>], width: u16) -> Vec<PlacedHint> {
+    let cell_width = |cell: &HintCell| saturating_u16(cell.key.len() + cell.desc.len() + 3);
+    let column_width = |column: usize| {
+        rows.iter()
+            .filter(|row| row.len() > 1)
+            .filter_map(|row| row.get(column))
+            .map(cell_width)
+            .max()
+            .unwrap_or(0)
+    };
+    let mut placed = Vec::new();
+    let mut y = 0;
+    for (row_index, row) in rows.iter().enumerate() {
+        let mut x = 0;
+        for (cell_index, cell) in row.iter().enumerate() {
+            let own = cell_width(cell).min(width);
+            if x > 0 && x + own > width {
+                y += 1;
+                x = 0;
+            }
+            placed.push(((row_index, cell_index), Rect::new(x, y, own, 1)));
+            x += column_width(cell_index);
+        }
+        y += 1;
+    }
+    placed
+}
+
+fn hints_height(hints: &[PlacedHint]) -> u16 {
+    hints.last().map_or(0, |(_, rect)| rect.bottom())
+}
+
+/// Draws the {hints} that fit into {inner} from the row {top} on, and returns
+/// where they went.
 fn render_hints(
     frame: &mut Frame,
     inner: Rect,
     top: u16,
     rows: &[Vec<HintCell>],
-) -> Vec<((usize, usize), Rect)> {
+    mut hints: Vec<PlacedHint>,
+) -> Vec<PlacedHint> {
     let t = theme::current();
-    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
-    let mut widths = vec![0usize; cols];
-    for row in rows {
-        for (i, cell) in row.iter().enumerate() {
-            widths[i] = widths[i].max(cell.key.len() + cell.desc.len() + 3);
+    hints.retain_mut(|((row, cell), rect)| {
+        rect.x += inner.x;
+        rect.y += top;
+        if rect.y >= inner.bottom() {
+            return false;
         }
-    }
-    let mut hits = Vec::new();
-    for (row_index, row) in rows.iter().enumerate() {
-        let y = top.saturating_add(row_index as u16);
-        if y >= inner.bottom() {
-            break;
-        }
-        let mut x = inner.x;
-        for (cell_index, cell) in row.iter().enumerate() {
-            let width = widths[cell_index] as u16;
-            let right = x.saturating_add(width).min(inner.right());
-            if right <= x {
-                break;
-            }
-            let rect = Rect::new(x, y, right - x, 1);
-            let spans = vec![
-                Span::raw("  "),
-                Span::styled(format!("{} ", cell.key), t.keybind_key),
-                Span::styled(cell.desc, t.tool_dim),
-            ];
-            frame.render_widget(Paragraph::new(Line::from(spans)), rect);
-            if x.saturating_add(width) <= inner.right() {
-                hits.push(((row_index, cell_index), rect));
-            }
-            x = x.saturating_add(width);
-        }
-    }
-    hits
+        let cell = &rows[*row][*cell];
+        let spans = vec![
+            Span::raw("  "),
+            Span::styled(format!("{} ", cell.key), t.keybind_key),
+            Span::styled(cell.desc, t.tool_dim),
+        ];
+        frame.render_widget(Paragraph::new(Line::from(spans)), *rect);
+        true
+    });
+    hints
 }
 
 #[cfg(test)]
@@ -834,6 +962,128 @@ mod tests {
         let lines = prompt.body_lines(None);
         let guide = &lines[lines.len() - 2];
         assert!(guide.spans.iter().any(|span| span.content == "e\u{301}"));
+    }
+
+    /// Asks for `SCOPES` numbered urls, one row each, which stay as they are in
+    /// an always-allow rule and so add no rows of their own.
+    fn long_prompt() -> PermissionPrompt {
+        let mut prompt = PermissionPrompt::new();
+        let scopes = (0..SCOPES).map(|index| format!("url-{index:02}"));
+        prompt.open(ToolKey::native("webfetch"), scopes.collect());
+        prompt
+    }
+
+    /// The rows of {prompt} in a panel {width} columns wide with room for
+    /// {height} rows.
+    fn panel(prompt: &mut PermissionPrompt, width: u16, height: u16) -> Vec<String> {
+        let area = Rect::new(0, 0, width, prompt.height(width, None).min(height));
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                prompt.view(frame, area, None);
+            })
+            .unwrap();
+        let cells = terminal.backend().buffer().content();
+        cells
+            .chunks(usize::from(width))
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect()
+    }
+
+    fn visible_scopes(rows: &[String]) -> Vec<usize> {
+        (0..SCOPES)
+            .filter(|index| rows.concat().contains(&format!("url-{index:02}")))
+            .collect()
+    }
+
+    const SCOPES: usize = 40;
+    const NORMAL_HINTS: &[&str] = &[
+        "y Allow",
+        "a Always (project)",
+        "A Always (all projects)",
+        "s Session",
+        "n Deny",
+        "d Deny-always (project)",
+        "D Deny-always (all)",
+        "defer, keep typing",
+    ];
+    const CONFIRM_HINTS: &[&str] = &["Enter / y Confirm", "any Cancel"];
+    const EDITING_HINTS: &[&str] = &["Enter Deny", "Esc Cancel"];
+
+    #[test_case(None, NORMAL_HINTS ; "asking")]
+    #[test_case(Some('A'), CONFIRM_HINTS ; "confirming")]
+    #[test_case(Some('n'), EDITING_HINTS ; "editing")]
+    fn answer_keys_show_at_every_size(press: Option<char>, hints: &[&str]) {
+        for (width, height) in [(120, 30), (80, 20), (80, 8), (60, 9), (40, 12)] {
+            for mut prompt in [open_prompt(), long_prompt()] {
+                press.map(|char| prompt.handle_key(key(KeyCode::Char(char))));
+                let rows = panel(&mut prompt, width, height);
+                for hint in hints {
+                    assert!(
+                        rows.iter().any(|row| row.contains(hint)),
+                        "{hint} at {width}x{height}: {rows:#?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A request that does not fit says how many rows are missing, and
+    /// PageDown shows all of them before the count turns around.
+    #[test_case(80, 20 ; "usual")]
+    #[test_case(80, 8 ; "short")]
+    #[test_case(40, 9 ; "narrow_and_short")]
+    fn cut_request_counts_what_is_missing_and_scrolls(width: u16, height: u16) {
+        let mut prompt = long_prompt();
+        let mut rows = panel(&mut prompt, width, height);
+        let mut seen = visible_scopes(&rows);
+        loop {
+            let missing = SCOPES - seen.last().map_or(0, |last| last + 1);
+            if missing == 0 {
+                break;
+            }
+            let mark = format!("… {missing} more rows (PageDown)");
+            assert!(rows.concat().contains(&mark), "{mark}: {rows:#?}");
+            prompt.handle_key(key(KeyCode::PageDown));
+            rows = panel(&mut prompt, width, height);
+            let shown = visible_scopes(&rows);
+            assert!(shown.last() > seen.last(), "{rows:#?}");
+            seen.extend(shown);
+        }
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen, Vec::from_iter(0..SCOPES));
+        assert!(rows.concat().contains("rows above (PageUp)"), "{rows:#?}");
+
+        for _ in 0..SCOPES {
+            prompt.handle_key(key(KeyCode::PageUp));
+            rows = panel(&mut prompt, width, height);
+        }
+        assert!(rows.concat().contains("tool  webfetch"), "{rows:#?}");
+    }
+
+    /// The blank rows around a request go before any of it does.
+    #[test]
+    fn request_that_fits_without_its_blank_rows_is_not_cut() {
+        const BLANK_ROWS: u16 = 3;
+        let mut prompt = open_prompt();
+        let height = prompt.height(80, None) - BLANK_ROWS;
+        let rows = panel(&mut prompt, 80, height);
+        assert!(!rows.concat().contains('…'), "{rows:#?}");
+        for text in ["tool  bash", "scope execute", "defer, keep typing"] {
+            assert!(rows.concat().contains(text), "{text}: {rows:#?}");
+        }
+    }
+
+    #[test]
+    fn guidance_stays_visible_below_a_cut_request() {
+        const GUIDANCE: &str = "use the local copy";
+        let mut prompt = long_prompt();
+        prompt.handle_key(key(KeyCode::Char('n')));
+        prompt.handle_paste(GUIDANCE);
+        let rows = panel(&mut prompt, 80, 10);
+        assert!(rows.concat().contains(GUIDANCE), "{rows:#?}");
+        assert!(rows.concat().contains("rows above"), "{rows:#?}");
     }
 
     #[test]
