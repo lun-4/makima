@@ -13,11 +13,12 @@ use makima_agent::plan_state;
 use makima_agent::session::options::SessionOptionError;
 use makima_agent::tools::{
     Deadline, RequestTools, ToolAudience, ToolContext, ToolFilter, TurnToolBindings, TurnToolRoute,
-    is_builtin_tool, is_tool_enabled,
+    is_builtin_tool,
 };
 use makima_providers::{ModelError, ModelSelection, ModelSelectionPatch, ModelSettings};
 use makima_storage::session_state::{
     SessionStateView, StoredAgentConfig, StoredAgentRecord, StoredAgentSpec, StoredForkInputs,
+    StoredForkTool, StoredToolRoute,
 };
 use mlua::Lua;
 use serde_json::Value;
@@ -205,20 +206,26 @@ pub(super) async fn prepare(
 /// record itself keeps them, so a later run without the block restores them.
 ///
 /// An allowlist and the model's capabilities speak only about registry tools,
-/// so MCP and host tools stay, as they do at dispatch. A blocked built-in or
-/// denylisted tool goes even when its plugin is gone, or its absence would fail
-/// the restore.
+/// so only the denylist takes MCP and host tools away, as at dispatch. A
+/// blocked tool goes even when its plugin or MCP server is gone, or its absence
+/// would fail the restore. A fork's `tool_search` stays, because its catalog
+/// needs more than a yes or no: [`RequestInputs::restored`] renews it.
 fn permitted_spec(spec: &StoredAgentSpec, template: &ToolContext) -> StoredAgentSpec {
     let filter = ToolFilter::from_config(&template.config, &template.model, &[]);
     let permits = |name: &str| {
-        is_tool_enabled(&template.config.disabled_tools, name)
-            && (filter.matches(name) || !(template.registry.has(name) || is_builtin_tool(name)))
+        if template.registry.has(name) || is_builtin_tool(name) {
+            filter.matches(name)
+        } else {
+            filter.matches_mcp(&internal_tool_name(name))
+        }
     };
     let mut spec = spec.clone();
     spec.tools
         .retain(|definition| definition_name(definition).is_none_or(permits));
     if let Some(fork) = &mut spec.fork {
-        fork.tools.retain(|tool| permits(&tool.descriptor.name));
+        fork.tools.retain(|StoredForkTool { descriptor, .. }| {
+            descriptor.route == StoredToolRoute::ToolSearch || permits(&descriptor.name)
+        });
     }
     spec
 }
@@ -240,6 +247,7 @@ fn restore_fork_tools(
     let inputs = RequestInputs::restored(
         spec.system.clone(),
         &fork.tools,
+        &ToolFilter::from_config(&template.config, &template.model, &[]),
         Arc::clone(&template.turn_bindings),
         Arc::clone(&template.local_tools),
         template.mcp.clone(),
@@ -378,6 +386,8 @@ mod tests {
     const GONE: &str = "gone_tool";
     const ROOT_LOCAL: &str = "root_local";
     const MCP_TOOL: &str = "server__lookup";
+    const MCP_KEY: &str = "server.lookup";
+    const MCP_SERVER_KEY: &str = "server.*";
     const MCP_LIKE_TOOL: &str = "plugin__tool";
     const SERVER: &str = "server";
     const SAVED_DESCRIPTION: &str = "saved description";
@@ -519,7 +529,7 @@ mod tests {
                 },
             )
             .unwrap();
-        template.tool_filter = Arc::new(ToolFilter::Only(Vec::new()));
+        template.tool_filter = Arc::new(ToolFilter::only(Vec::new()));
         let definitions = vec![
             json!({"name": TOOL, "description": SAVED_DESCRIPTION, "input_schema": {"type": "object", "properties": {"old_field": {"type": "string"}}}}),
         ];
@@ -593,6 +603,9 @@ mod tests {
     }
 
     #[test_case::test_case(&[], &[TOOL, GONE], &[READ_TOOL_NAME, MCP_LIKE_TOOL, BASH_TOOL_NAME, MCP_TOOL, structured_output::TOOL_NAME]; "denylist")]
+    #[test_case::test_case(&[], &[MCP_KEY], &[READ_TOOL_NAME, TOOL, MCP_LIKE_TOOL, GONE, BASH_TOOL_NAME, structured_output::TOOL_NAME]; "mcp_tool")]
+    #[test_case::test_case(&[READ_TOOL_NAME], &[MCP_SERVER_KEY, "plugin.*"], &[READ_TOOL_NAME, GONE, structured_output::TOOL_NAME]; "allowlist_and_mcp_servers")]
+    #[test_case::test_case(&[], &["plugin.*"], &[READ_TOOL_NAME, TOOL, MCP_LIKE_TOOL, GONE, BASH_TOOL_NAME, MCP_TOOL, structured_output::TOOL_NAME]; "server_named_like_a_plugin_tool")]
     #[test_case::test_case(&[READ_TOOL_NAME], &[], &[READ_TOOL_NAME, GONE, MCP_TOOL, structured_output::TOOL_NAME]; "allowlist")]
     fn permitted_spec_leaves_out_blocked_tools(allowed: &[&str], denied: &[&str], kept: &[&str]) {
         let mut template = stub_ctx(&AgentMode::Build);
