@@ -19,6 +19,7 @@ mod asks;
 mod calls;
 mod commands;
 mod composer;
+mod items;
 mod journal;
 mod live;
 mod queue;

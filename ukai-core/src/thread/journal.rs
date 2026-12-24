@@ -59,6 +59,8 @@ pub(crate) struct Outcome {
 pub(crate) struct Change {
     /// Agents whose live text is over: it is in a record now, or was taken back.
     pub(crate) spoke: Vec<String>,
+    /// Agents that got a message. What they write from now on begins after it.
+    pub(crate) heard: Vec<String>,
     /// Calls that are not as they were.
     pub(crate) calls: Vec<String>,
     /// Agents that went back, with how many items are as they were.
@@ -274,7 +276,7 @@ impl Journal {
                 else {
                     return;
                 };
-                let failure = result.outcome.reason();
+                let failure = result.outcome.reason().map(str::to_owned);
                 self.of(&agent).failure.clone_from(&failure);
                 change.turns.push((agent, failure));
             }
@@ -350,6 +352,7 @@ impl Journal {
             change.spoke.push(agent.to_owned());
         } else {
             conversation.add(id, asked(message).into_iter().collect());
+            change.heard.push(agent.to_owned());
         }
     }
 }
@@ -526,13 +529,9 @@ mod tests {
         assert_eq!(journal.outcome("c1"), None);
         // The message with the result shows nothing itself.
         let change = apply(&mut journal, &message("3", "user", result));
-        let calls = vec!["c1".to_owned()];
         assert_eq!(
-            change,
-            Change {
-                calls,
-                ..Change::default()
-            }
+            (change.calls, change.spoke),
+            (vec!["c1".to_owned()], vec![])
         );
         assert!(journal.outcome("c1").unwrap().is_error);
         apply(&mut journal, &text("4", ASSISTANT, "done"));
@@ -570,7 +569,7 @@ mod tests {
             text("2", ASSISTANT, "one"), { "t": "msg", "d": 7 }, text("3", "user", "two"),
         ] });
         let mut journal = journal([text("1", "user", "hello")]);
-        assert_eq!(apply(&mut journal, &group), spoke());
+        assert_eq!(apply(&mut journal, &group).spoke, [ROOT]);
         assert_eq!(
             words(&journal, ROOT),
             ["user:hello", "agent:one", "user:two"]

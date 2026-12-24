@@ -267,8 +267,271 @@ record! {
 }
 
 impl TurnOutcome {
-    pub(crate) fn reason(self) -> Option<String> {
-        self.failure.map(|failure| failure.user_message)
+    pub(crate) fn reason(&self) -> Option<&str> {
+        let failure = self.failure.as_ref();
+        failure.map(|failure| failure.user_message.as_str())
+    }
+}
+
+record! {
+    /// Of `makima_protocol::event::SessionEventParams`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Happened {
+        pub(crate) event: Happening,
+        pub(crate) work: Option<Work>,
+        pub(crate) subagent: Option<SubagentEntry>,
+    }
+}
+
+impl Happened {
+    /// Who did it. Without a name it was the main agent.
+    #[allow(dead_code, reason = "`thread/mod.rs` is not built yet")]
+    pub(crate) fn agent(&self) -> Option<&str> {
+        let subagent = self.subagent.as_ref().and_then(|entry| {
+            let described = entry.described.as_ref().map(|it| &it.agent);
+            described.or(entry.known.as_ref())
+        });
+        let agent = subagent.or(self.work.as_ref().map(|work| &work.agent));
+        agent.map(String::as_str)
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Work {
+        pub(crate) agent: String,
+        pub(crate) presentation: u64,
+    }
+}
+
+record! {
+    /// It has one of both.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct SubagentEntry {
+        pub(crate) described = "new": Option<Subagent>,
+        pub(crate) known: Option<String>,
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Subagent {
+        pub(crate) agent: String,
+        pub(crate) name: String,
+    }
+}
+
+tagged! {
+    /// Of `makima_protocol::event::SessionEvent`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) enum Happening by "type" {
+        "text_delta" => Text { text: String },
+        "thinking_delta" => Thinking { text: String },
+        "tool_pending" => CallComing { id: String, name: String },
+        "tool_start" => CallStarted { id: String, summary: String, annotation: Option<String> },
+        "tool_output" => CallPrinted { id: String, content: String },
+        "live_tool_buf" => CallShows { id: String, buffer: Buffer },
+        "tool_snapshot" => CallDrawn { id: String, snapshot: Buffer },
+        "tool_done" => CallDone {
+            id: String,
+            is_error: bool,
+            annotation: Option<String>,
+            run: Option<ToolRun>,
+        },
+        "background_done" => JobDone {
+            id: String,
+            is_error: bool,
+            annotation: Option<String>,
+            run: Option<ToolRun>,
+        },
+        "background_lost" => JobLost { id: String, reason: String },
+        "turn_complete" => AnswerDone,
+        "turn_outcome" => TurnDone { outcome: TurnOutcome },
+        "compaction_started" => Compacting,
+        "compaction_done" => Compacted { status: String, error: Option<String> },
+        "retry" => Retry { attempt: u32, message: String },
+        "control_error" => Refused { message: String },
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct ToolRun {
+        pub(crate) duration_us: u64,
+    }
+}
+
+/// Of `makima_protocol::buffer::Line`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Line {
+    pub(crate) text: String,
+    pub(crate) styled: Raw,
+}
+
+record! {
+    struct Spans<'a> {
+        spans: Vec<Span<'a>>,
+    }
+}
+
+record! {
+    struct Span<'a> {
+        text: Cow<'a, str>,
+    }
+}
+
+impl<'json> FromJson<'json> for Line {
+    fn read(reader: &mut Reader<'json>) -> Read<Self> {
+        let raw = RawRef::<'json>::read(reader)?;
+        let Spans { spans } = from_str(raw.text())?;
+        Ok(Self {
+            text: spans.into_iter().map(|span| span.text).collect(),
+            styled: raw.into(),
+        })
+    }
+}
+
+record! {
+    /// Of `makima_protocol::buffer::BufferSnapshot`.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub(crate) struct Buffer {
+        pub(crate) version: u64,
+        pub(crate) lines: Vec<Line>,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::tool::ToolBufUpdate`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct BufferNews {
+        pub(crate) id: String,
+        pub(crate) agent: Option<String>,
+        pub(crate) part: String,
+        pub(crate) update: BufferUpdate,
+    }
+}
+
+tagged! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) enum BufferUpdate by "type" {
+        "snapshot" => Snapshot { version: u64, lines: Vec<Line> },
+        "diff" => Diff { base: u64, version: u64, splices: Vec<Splice> },
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Splice {
+        pub(crate) start: u32,
+        pub(crate) delete: u32,
+        pub(crate) insert: Vec<Line>,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::tool::ToolHeaders`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Headers {
+        pub(crate) headers: Vec<Header>,
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Header {
+        pub(crate) id: String,
+        pub(crate) text: String,
+        pub(crate) annotation: Option<String>,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::tool::ToolBody`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Body {
+        pub(crate) body: Option<Buffer>,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::ask::AnswerKey`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct AnswerKey {
+        pub(crate) agent_id: String,
+        pub(crate) ask_id: String,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::acp::PermissionParams`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct PermissionAsk {
+        pub(crate) call = "toolCall": PermissionCall,
+        pub(crate) meta = "_meta": PermissionMeta,
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct PermissionCall {
+        pub(crate) title: String,
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct PermissionMeta {
+        pub(crate) ask: AnswerKey,
+        pub(crate) tool: String,
+        pub(crate) scopes: Vec<String>,
+        pub(crate) subagent: Option<Subagent>,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::ask::QuestionParams`. A plugin may have written the questions, so
+    /// nothing about their shape is sure.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct QuestionAsk {
+        pub(crate) ask: AnswerKey,
+        pub(crate) subagent: Option<Subagent>,
+        pub(crate) questions: Maybe<Vec<Maybe<Asked>>> = default,
+    }
+}
+
+record! {
+    #[derive(Debug, Default, Eq, PartialEq)]
+    pub(crate) struct Asked {
+        pub(crate) question: Maybe<String> = default,
+        pub(crate) multi_select = "multiSelect": Maybe<bool> = default,
+        pub(crate) multiple: Maybe<bool> = default,
+        pub(crate) options: Maybe<Vec<Maybe<AskedOption>>> = default,
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct AskedOption {
+        pub(crate) label: String,
+        pub(crate) description: Maybe<String> = default,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::ask::AuthRequiredParams`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct LoginAsk {
+        pub(crate) ask: AnswerKey,
+        pub(crate) subagent: Option<Subagent>,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::ask::Answered`, and of `Withdrawn`, which names no client.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct AskOver {
+        pub(crate) ask: AnswerKey,
+        pub(crate) client: Option<String>,
     }
 }
 
