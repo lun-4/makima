@@ -60,6 +60,8 @@ pub trait ThreadListener: Send + Sync {
     fn link(&self, link: ThreadLink);
     /// Once for each [`send`](crate::ThreadHandle::send).
     fn sent(&self, id: u64, outcome: Sent);
+    /// A message that waited for the turn which the user stopped. It is the user's again.
+    fn unqueued(&self, text: String);
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]

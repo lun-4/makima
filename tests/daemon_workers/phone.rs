@@ -169,6 +169,7 @@ impl App {
             status: ThreadStatus::default(),
             link: None,
             sent: Vec::new(),
+            unqueued: Vec::new(),
         }
     }
 }
@@ -180,6 +181,7 @@ enum Seen {
     Status(ThreadStatus),
     Link(ThreadLink),
     Sent(u64, Sent),
+    Unqueued(String),
 }
 
 struct Reader(flume::Sender<Seen>);
@@ -208,6 +210,10 @@ impl ThreadListener for Reader {
     fn sent(&self, id: u64, outcome: Sent) {
         let _ = self.0.send(Seen::Sent(id, outcome));
     }
+
+    fn unqueued(&self, text: String) {
+        let _ = self.0.send(Seen::Unqueued(text));
+    }
 }
 
 /// A thread on the screen of the app.
@@ -220,6 +226,7 @@ struct Open {
     status: ThreadStatus,
     link: Option<ThreadLink>,
     sent: Vec<(u64, Sent)>,
+    unqueued: Vec<String>,
 }
 
 impl Open {
@@ -246,6 +253,7 @@ impl Open {
                 Seen::Status(status) => self.status = status,
                 Seen::Link(link) => self.link = Some(link),
                 Seen::Sent(id, outcome) => self.sent.push((id, outcome)),
+                Seen::Unqueued(text) => self.unqueued.push(text),
             }
         }
     }
@@ -455,7 +463,15 @@ fn a_phone_works_with_a_thread() {
     let turn = laptop.home.provider.next_turn();
     assert!(turn.request.contains("one more thing"));
     open.wait_working(true);
+    let waits = open.handle.send("said too early".to_owned());
+    assert_eq!(open.wait_sent(waits), Sent::Taken);
+    open.wait_for("the message to queue", |open| {
+        (open.status.queued == ["said too early"]).then_some(())
+    });
     open.handle.cancel();
+    open.wait_for("the message to come back", |open| {
+        (open.unqueued == ["said too early"]).then_some(())
+    });
     open.wait_working(false);
     laptop.host.wait_idle(&id);
     // Too late, and nobody hears it.
@@ -464,6 +480,7 @@ fn a_phone_works_with_a_thread() {
     assert_eq!(open.wait_sent(next), Sent::Taken);
     let turn = laptop.home.provider.next_turn();
     assert!(turn.request.contains("go on") && !turn.request.contains("said after the end"));
+    assert!(!turn.request.contains("said too early"));
     turn.finish("the end");
     open.wait_said("the end");
     assert_eq!(open.count("said after the end"), 0);

@@ -25,11 +25,11 @@ use makima_protocol::{
     input::{AdmissionOutcome, InputState, TurnStatus},
     method::{
         ANSWERED, APPEARANCE, ASK_WITHDRAWN, AUTH_REQUIRED, COMMANDS_LIST, COMMANDS_NEWS,
-        COMMANDS_RUN, JOURNAL, JOURNAL_SAVED, JOURNAL_START, Method, QUESTION, SESSION_ADMITTED,
-        SESSION_EVENT, SESSION_INPUT, SESSION_SYNC, SUBSCRIBE, TOOL_BODY, TOOL_BUF,
-        TOOL_BUF_RESYNC, TOOL_HEADERS, UI_ACTION, UNSUBSCRIBED, read,
+        COMMANDS_RUN, JOURNAL, JOURNAL_SAVED, JOURNAL_START, Method, QUESTION, QUEUE_REMOVE,
+        SESSION_ADMITTED, SESSION_EVENT, SESSION_INPUT, SESSION_SYNC, SUBSCRIBE, TOOL_BODY,
+        TOOL_BUF, TOOL_BUF_RESYNC, TOOL_HEADERS, UI_ACTION, UNSUBSCRIBED, read,
     },
-    queue::QueueEntryKind,
+    queue::{QueueEntryKind, QueueRemoveParams, QueueRemoveResult},
     rpc::{METHOD_NOT_FOUND, Message, Notification, Request, RequestId, Response, RpcError},
     subscribe::{SessionParams, SubscribeParams, SubscribeResult},
     tool::{
@@ -65,8 +65,7 @@ const GONE: &str = "the thread is not there any more";
 const NOT_CONNECTED: &str = "not connected";
 const OPENING: &str = "the thread is still being opened";
 const READ_ONLY: &str = "the folder of the thread is gone, so nothing can run there";
-const MAYBE_LOST: &str =
-    "The link broke, and this may not have arrived. Look before you send it again";
+const MAYBE_LOST: &str = "the link broke, and it may have arrived. Look before you send it again";
 const NOT_HERE: &str = "a phone cannot do that";
 const CLOSED_THERE: &str = "the thread was closed there";
 const COMPACT: &str = "/compact";
@@ -185,6 +184,8 @@ enum Pending {
         call: String,
         reply: Sender<String>,
     },
+    /// The text of the message that is to leave the queue.
+    Unqueue(String),
 }
 
 struct Waiting {
@@ -283,7 +284,7 @@ impl Follower {
                 pauses.worked();
             }
             if let Err(failure) = ended {
-                self.tell_lost(failure.to_string());
+                self.tell_lost(self.hub.sentence(&failure));
                 self.rest(pauses.next()).await;
             }
         }
@@ -296,8 +297,13 @@ impl Follower {
             self.give_back(id, text, MAYBE_LOST.to_owned());
         }
         for (_, pending) in mem::take(&mut self.pending) {
-            if let Pending::Body { call, reply } = pending {
-                let _ = reply.send(self.calls.text(&call, &self.journal));
+            match pending {
+                Pending::Body { call, reply } => {
+                    let _ = reply.send(self.calls.text(&call, &self.journal));
+                }
+                // Twice is better than not at all.
+                Pending::Unqueue(text) => self.listener.unqueued(text),
+                _ => {}
             }
         }
         let had_asks = !mem::take(&mut self.waiting).is_empty();
@@ -609,6 +615,7 @@ impl Follower {
                 Ok(())
             }
             Command::Cancel => {
+                self.unqueue(wire).await?;
                 let input = self.input.as_ref();
                 let cancel = CancelParams {
                     session_id: self.id.clone(),
@@ -654,6 +661,28 @@ impl Follower {
                 Ok(())
             }
         }
+    }
+
+    /// Whatever waits would end with the turn, and nobody would have it.
+    async fn unqueue(&mut self, wire: &mut Wire) -> Result<(), Failure> {
+        let Some(input) = &self.input else {
+            return Ok(());
+        };
+        let agent = input.agent;
+        // The newest first, as each text that comes back goes before the others.
+        for entry in input.queue.clone().into_iter().rev() {
+            let QueueEntryKind::Message { text, .. } = entry.kind else {
+                continue;
+            };
+            let remove = QueueRemoveParams {
+                session_id: self.id.clone(),
+                agent,
+                id: entry.id,
+            };
+            let id = wire.ask::<QUEUE_REMOVE>(&remove).await?;
+            self.pending.insert(id, Pending::Unqueue(text));
+        }
+        Ok(())
     }
 
     fn agent(&self) -> Option<AgentId> {
@@ -1005,6 +1034,11 @@ impl Follower {
                 },
             },
             Pending::Sync(request) => self.confirm(request),
+            Pending::Unqueue(text) => match response.into_result::<QueueRemoveResult>() {
+                Ok(QueueRemoveResult { removed: Some(_) }) => self.listener.unqueued(text),
+                Ok(QueueRemoveResult { removed: None }) => {}
+                Err(error) => tracing::debug!(%error, "a message stays in the queue"),
+            },
             Pending::Headers => {
                 let headers: Result<ToolHeaders, _> = response.into_result();
                 for header in headers.unwrap_or_default().headers {

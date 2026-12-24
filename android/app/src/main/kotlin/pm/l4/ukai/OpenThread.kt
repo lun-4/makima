@@ -63,9 +63,11 @@ class OpenThread(val id: String, private val client: Client) : ThreadListener {
         if (outgoing.any { it.id == id }) outgoing = outgoing.filter { it.id != id } else early += id
         if (outcome is Sent.Returned) {
             client.drafts.giveBack(this.id, outcome.text)
-            client.notice("Not sent: ${outcome.reason}", true, this.id)
+            client.notice("Your message is back: ${outcome.reason}.", true, this.id)
         }
     }
+
+    override fun unqueued(text: String) = client.onMain { client.drafts.giveBack(id, text) }
 
     /** Sends the draft. */
     fun send() {

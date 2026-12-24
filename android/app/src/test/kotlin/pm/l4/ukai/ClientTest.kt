@@ -23,9 +23,11 @@ import net.ln4.ukai.core.Project
 import net.ln4.ukai.core.Route
 import net.ln4.ukai.core.Sent
 import net.ln4.ukai.core.Started
+import net.ln4.ukai.core.Thread
 import net.ln4.ukai.core.ThreadHandle
 import net.ln4.ukai.core.ThreadLink
 import net.ln4.ukai.core.ThreadListener
+import net.ln4.ukai.core.ThreadState
 import net.ln4.ukai.core.Ticket
 import net.ln4.ukai.core.World
 import org.junit.Assert.assertEquals
@@ -85,7 +87,7 @@ class ClientTest {
         thread.close()
         thread.sent(1UL, Sent.Returned("first", "too late"))
         assertEquals("first\n\nsecond", client.drafts[THREAD])
-        assertEquals(Notice("Not sent: too late", true, THREAD), client.notice)
+        assertEquals(Notice("Your message is back: too late.", true, THREAD), client.notice)
         assertTrue(thread.outgoing.isEmpty())
     }
 
@@ -178,6 +180,32 @@ class ClientTest {
         form.type(TextFieldValue("mail a@d"))
         form.type(TextFieldValue("mail a@d", TextRange(8)))
         assertTrue(form.mentions(world).isEmpty())
+    }
+
+    @Test
+    fun messages_that_waited_come_back_in_their_order() = runTest {
+        val client = client()
+        val thread = OpenThread(THREAD, client)
+        client.drafts[THREAD] = "third"
+        thread.unqueued("second")
+        thread.unqueued("first")
+        assertEquals("first\n\nsecond\n\nthird", client.drafts[THREAD])
+        assertNull(client.notice)
+    }
+
+    @Test
+    fun a_thread_waits_since_it_asked_and_not_since_its_turn_began() {
+        val begun = 1_000UL
+        fun world(vararg states: ThreadState) =
+            World(emptyList(), emptyList(), states.mapIndexed { at, state -> Thread("$at", "m", null, "", "", begun, state, true, false, 0UL) }, null)
+        val asks = ThreadState.WaitsForPermission
+        // Nobody knows how long the first has waited. The second begins while the phone looks on.
+        val first = waitingSince(emptyMap(), world(asks, ThreadState.Working), wasWatching = false, nowMs = 60_000)
+        assertEquals(mapOf("0" to begun), first)
+        val second = waitingSince(first, world(asks, asks), wasWatching = true, nowMs = 70_000)
+        assertEquals(mapOf("0" to begun, "1" to 70_000UL), second)
+        val answered = waitingSince(second, world(ThreadState.Working, asks), wasWatching = true, nowMs = 80_000)
+        assertEquals(90_000UL, waitingSince(answered, world(asks, asks), wasWatching = true, nowMs = 90_000)["0"])
     }
 
     @Test
