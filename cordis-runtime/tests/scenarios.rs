@@ -373,6 +373,19 @@ fn a_cancelled_or_late_load_never_publishes() {
 }
 
 #[test]
+fn a_load_that_finishes_at_its_deadline_is_too_late() {
+    let mut host = Host::new();
+    host.package("models", &[], &["models"]);
+    host.slow.insert("models");
+    host.compose(&[plugin("models")]);
+    let load = host.pending.remove("models").unwrap();
+    host.now = host.runtime.next_deadline().unwrap();
+    host.runtime.finish_load(load, Ok(()), host.now).unwrap();
+    assert_eq!(order(&host.settle()), ["cancel models", "models"]);
+    assert_eq!(host.state("models"), LifecycleState::Failed);
+}
+
+#[test]
 fn realms_bind_one_contract_differently() {
     let mut host = Host::new();
     for package in ["native", "container", "shared"] {

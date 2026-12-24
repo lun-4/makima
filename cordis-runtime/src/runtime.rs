@@ -564,6 +564,18 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
             .min()
     }
 
+    fn expire_load(&mut self, activation: ActivationId, now: Instant) -> Result<(), RuntimeError> {
+        let instance = self.activation_mut(activation)?.instance;
+        self.graph.expire_load(instance, activation)?;
+        self.steps.push_back(Step::CancelLoad { activation });
+        self.end(
+            activation,
+            Outcome::Rollback(LoadOutcome::Failed),
+            now,
+            Some(LOAD_TIMED_OUT.to_owned()),
+        )
+    }
+
     fn expire(&mut self, now: Instant) -> Result<bool, RuntimeError> {
         let expired =
             self.activations
@@ -580,19 +592,11 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
         let Some((activation, loading)) = expired else {
             return Ok(false);
         };
-        let live = self.activation_mut(activation)?;
-        let instance = live.instance;
         if loading {
-            self.graph.expire_load(instance, activation)?;
-            self.steps.push_back(Step::CancelLoad { activation });
-            self.end(
-                activation,
-                Outcome::Rollback(LoadOutcome::Failed),
-                now,
-                Some(LOAD_TIMED_OUT.to_owned()),
-            )?;
+            self.expire_load(activation, now)?;
             return Ok(true);
         }
+        let live = self.activation_mut(activation)?;
         let late = match &mut live.phase {
             Phase::Ending(ending) => std::mem::take(&mut ending.draining),
             Phase::Loading { .. } | Phase::Active => BTreeSet::new(),
@@ -673,8 +677,11 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
     ) -> Result<(), RuntimeError> {
         let live = self.activation_mut(activation)?;
         let instance = live.instance;
-        if !matches!(live.phase, Phase::Loading { .. }) {
+        let Phase::Loading { deadline } = live.phase else {
             return Err(RuntimeError::ActivationEnded);
+        };
+        if result.is_ok() && deadline <= now {
+            return self.expire_load(activation, now);
         }
         if let Err(reason) = result {
             return self.end(
