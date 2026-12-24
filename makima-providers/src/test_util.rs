@@ -161,6 +161,27 @@ pub fn offline_registry(providers: Vec<(&str, Vec<ModelInfo>)>) -> ProviderRegis
     registry
 }
 
+/// [`offline_registry`] of one provider whose display name is not its id.
+pub fn named_registry(id: &str, display_name: &str, models: Vec<ModelInfo>) -> ProviderRegistry {
+    let auth = FakeAuth::new(AuthState::Configured);
+    let mut provider = offline_provider(id, auth, models);
+    provider.display_name = display_name.into();
+    let registry = ProviderRegistry::new(vec![provider], ModelTiers::default());
+    smol::block_on(registry.check_auth(|| {}));
+    registry
+}
+
+fn offline_provider(id: &str, auth: FakeAuth, models: Vec<ModelInfo>) -> RegisteredProvider {
+    RegisteredProvider {
+        id: id.into(),
+        display_name: id.into(),
+        models,
+        backend: Arc::new(OfflineBackend(auth)),
+        auth: AuthSpec::default(),
+        docs: None,
+    }
+}
+
 /// [`offline_registry`] with each provider's auth given, and not yet checked.
 pub fn unchecked_registry(
     providers: Vec<(&str, FakeAuth, Vec<ModelInfo>)>,
@@ -169,14 +190,7 @@ pub fn unchecked_registry(
     ProviderRegistry::new(
         providers
             .into_iter()
-            .map(|(id, auth, models)| RegisteredProvider {
-                id: id.into(),
-                display_name: id.into(),
-                models,
-                backend: Arc::new(OfflineBackend(auth)),
-                auth: AuthSpec::default(),
-                docs: None,
-            })
+            .map(|(id, auth, models)| offline_provider(id, auth, models))
             .collect(),
         tiers,
     )
