@@ -767,7 +767,7 @@ impl LuaRuntime {
         let declared = std::mem::take(&mut *registrations.rules.lock_unpoisoned());
         let rules = resolve_rules(&self.registry, &name, permissions, declared);
         self.plugin_rules.replace(&name, rules);
-        self.plugins.borrow_mut().insert(
+        let replaced = self.plugins.borrow_mut().insert(
             name,
             PluginOwner {
                 generation,
@@ -775,6 +775,8 @@ impl LuaRuntime {
                 permissions: permissions.clone(),
             },
         );
+        let replaced = replaced.into_iter().flat_map(|owner| owner.tools);
+        release_keys(&self.lua, replaced.flat_map(|(_, keys)| keys.into_keys()));
 
         Ok(())
     }

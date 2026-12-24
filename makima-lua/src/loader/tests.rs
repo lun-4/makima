@@ -1715,15 +1715,16 @@ fn autocmd_successful_replacement_omits_old_listener_and_keeps_others() {
     );
 }
 
-#[test_case("handler")]
-#[test_case("header")]
-#[test_case("restore")]
-#[test_case("start")]
-#[test_case("permission_scopes")]
-#[test_case("mutable_path")]
-#[test_case("describe")]
-#[test_case("lifecycle")]
-fn failed_load_releases_tool_callback(callback: &str) {
+#[test_case("handler", true)]
+#[test_case("header", true)]
+#[test_case("restore", true)]
+#[test_case("start", true)]
+#[test_case("permission_scopes", true)]
+#[test_case("mutable_path", true)]
+#[test_case("describe", true)]
+#[test_case("lifecycle", true)]
+#[test_case("handler", false ; "handler of a replaced copy")]
+fn a_tool_that_goes_releases_its_callbacks(callback: &str, fails: bool) {
     let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
     let actions = host.ui_action_rx();
     let source = format!(
@@ -1731,24 +1732,34 @@ fn failed_load_releases_tool_callback(callback: &str) {
         local win
         win = makima.ui.open_win(makima.ui.buf(), {{}})
         local spec = {{
-            name = "rejected_tool",
-            description = "Rejected tool",
+            name = "leaving_tool",
+            description = "Leaving tool",
             schema = {{ type = "object", properties = {{}}, additionalProperties = false }},
             enabled_by_default = false,
             handler = function() end,
         }}
         spec.{callback} = function() win:set_cursor(2) end
         makima.api.register_tool(spec)
-        error("{REJECTED_LOAD}")
+        if {fails} then error("{REJECTED_LOAD}") end
         "#
     );
-    let error = host.load_source("tool_callbacks", &source).unwrap_err();
-    assert!(error.to_string().contains(REJECTED_LOAD), "{error}");
+    let loaded = host.load_source("tool_callbacks", &source);
+    if fails {
+        let error = loaded.unwrap_err();
+        assert!(error.to_string().contains(REJECTED_LOAD), "{error}");
+    } else {
+        loaded.unwrap();
+    }
     let window = loop {
         if let UiAction::OpenWin { cmd_rx, .. } = actions.recv_timeout(HANG_GUARD).unwrap() {
             break cmd_rx;
         }
     };
+    if !fails {
+        host.collect_garbage_for_test().unwrap();
+        assert!(window.is_empty(), "the live {callback} holds the window");
+        host.load_source("tool_callbacks", "").unwrap();
+    }
     host.collect_garbage_for_test().unwrap();
     assert!(
         matches!(window.try_recv(), Ok(WinCommand::Close)),
