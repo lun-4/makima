@@ -250,13 +250,15 @@ impl UkaiStore {
         })
     }
 
+    /// Forgets a session of the daemon together with the messages that wait for it, or neither.
     pub fn disown_session(&self, session_id: &str) -> Result<(), StoreError> {
         self.write(|tx| {
             tx.execute(
                 "DELETE FROM owned_sessions WHERE session_id = ?1",
                 [session_id],
-            )
-            .map(drop)
+            )?;
+            tx.execute("DELETE FROM waiting_threads WHERE id = ?1", [session_id])
+                .map(drop)
         })
     }
 
@@ -304,6 +306,19 @@ impl UkaiStore {
             "SELECT id, thread FROM waiting_threads ORDER BY id",
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
+    }
+
+    /// Whether every attempt to forget a waiting thread fails from now on.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fail_forgetting_waiting_threads(&self, fails: bool) -> Result<(), StoreError> {
+        let sql = match fails {
+            true => {
+                "CREATE TRIGGER out_of_order BEFORE DELETE ON waiting_threads
+                 BEGIN SELECT RAISE(ABORT, 'out of order'); END"
+            }
+            false => "DROP TRIGGER out_of_order",
+        };
+        self.write(|tx| tx.execute_batch(sql))
     }
 
     /// Keeps what another node told last of its threads, for while it is away.
@@ -576,6 +591,22 @@ mod tests {
         store.set_plugin_state("e", "k", None).unwrap();
         assert!(store.owned_sessions().unwrap().is_empty());
         assert_eq!(store.plugin_state("e", "k").unwrap(), None);
+    }
+
+    #[test]
+    fn a_session_is_disowned_with_its_waiting_messages_or_not_at_all() {
+        let (_dir, store) = store();
+        store.own_session(&owned(None)).unwrap();
+        store.set_waiting_thread(SESSION, Some("waits")).unwrap();
+        store.fail_forgetting_waiting_threads(true).unwrap();
+        assert!(store.disown_session(SESSION).is_err());
+        assert_eq!(store.owned_sessions().unwrap(), [owned(None)]);
+        assert_eq!(store.waiting_threads().unwrap().len(), 1);
+
+        store.fail_forgetting_waiting_threads(false).unwrap();
+        store.disown_session(SESSION).unwrap();
+        assert!(store.owned_sessions().unwrap().is_empty());
+        assert!(store.waiting_threads().unwrap().is_empty());
     }
 
     #[test]

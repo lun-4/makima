@@ -1425,19 +1425,21 @@ fn with_a_message_left(spawner: &str) -> (Machine, String, UkaiStore) {
     (Machine::on(home, host), thread, store)
 }
 
+/// Waits until the message could not go out, as the spawner does not start.
+fn wait_not_taken(machine: &mut Machine, thread: &str) {
+    machine.wait_state(
+        thread,
+        "the reason",
+        |thread| matches!(&thread.state, State::Failed { reason } if reason.contains("cannot start")),
+    );
+}
+
 /// No worker starts.
 #[test_case(false ; "and goes on")]
 #[test_case(true ; "and is deleted")]
 fn a_message_that_is_not_taken_waits(deletes: bool) {
     let (mut machine, thread, store) = with_a_message_left("wrong = 'build'");
-    let fails = |machine: &mut Machine| {
-        machine.wait_for("the reason", |machine| {
-            let state = machine.thread(&thread)?.state;
-            matches!(state, State::Failed { reason } if reason.contains("cannot start"))
-                .then_some(())
-        });
-    };
-    fails(&mut machine);
+    wait_not_taken(&mut machine, &thread);
     let node = machine.node.clone();
     let say = |machine: &mut Machine, text: &str| {
         machine.ask::<Value>(&Request::PromptThread {
@@ -1447,7 +1449,7 @@ fn a_message_that_is_not_taken_waits(deletes: bool) {
         });
     };
     say(&mut machine, "second");
-    fails(&mut machine);
+    wait_not_taken(&mut machine, &thread);
     assert_eq!(store.waiting_threads().unwrap().len(), 1);
     if deletes {
         machine.ask::<Value>(&Request::DeleteThread {
@@ -1493,6 +1495,27 @@ fn a_thread_deleted_while_its_messages_go_out_leaves_none() {
     });
     assert!(store.waiting_threads().unwrap().is_empty());
     assert!(machine.threads().is_empty());
+    machine.stop();
+}
+
+/// `ukai.db` cannot be written for a while.
+#[test]
+fn a_deletion_that_is_tried_again_leaves_no_messages_behind() {
+    let (mut machine, thread, store) = with_a_message_left("wrong = 'build'");
+    wait_not_taken(&mut machine, &thread);
+    let delete = Request::DeleteThread {
+        machine: machine.node.clone(),
+        thread: thread.clone(),
+    };
+    store.fail_forgetting_waiting_threads(true).unwrap();
+    assert!(machine.try_ask::<Value>(&delete).is_err());
+    assert!(machine.thread(&thread).is_some());
+
+    store.fail_forgetting_waiting_threads(false).unwrap();
+    machine.ask::<Value>(&delete);
+    assert!(machine.threads().is_empty());
+    assert!(store.waiting_threads().unwrap().is_empty());
+    assert!(store.owned_sessions().unwrap().is_empty());
     machine.stop();
 }
 
