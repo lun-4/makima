@@ -277,6 +277,26 @@ t.case("a_request_follows_the_plan_listing_that_answers_after_prepare", function
   t.eq(sent.reasoning.effort, "max")
 end)
 
+-- A login in one tab saves other credentials, and discovery then refreshes the
+-- models of every tab, but only that tab gets a new instance.
+t.case("a_request_goes_out_as_the_account_its_listing_is_for", function()
+  local id = "gpt-7-nova"
+  local ctx, instance = prepared({}, { id = id, provider_data = plan_data(true, ACCOUNT) }, tokens(), {
+    responses_sse("ok"),
+    responses_sse("ok"),
+  })
+  ctx.saved = tokens({ access = "access-2", account_id = OTHER_ACCOUNT })
+  local _, refreshed = spec.prepare(ctx, { id = id, provider_data = plan_data(true, OTHER_ACCOUNT) }, {})
+  t.eq(refreshed.supports_fast, true)
+  local after = request(id, { fast = true })
+  after.model.provider_data = refreshed.provider_data
+  assert(instance.stream(ctx, after, t.recorder()))
+  local sent = ctx.requests[1]
+  t.eq(body(sent).service_tier, "priority")
+  t.eq(header(sent.headers, "authorization"), "Bearer access-2")
+  t.eq(header(sent.headers, "chatgpt-account-id"), OTHER_ACCOUNT)
+end)
+
 t.case("fast_off_keeps_the_body_unchanged", function()
   local info = { id = "gpt-7-nova", provider_data = plan_data(true, ACCOUNT) }
   local fast_ctx = stream({}, info, tokens(), { responses_sse("ok") }, { fast = true })

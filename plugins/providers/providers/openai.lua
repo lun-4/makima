@@ -545,6 +545,19 @@ function M.parse_usage(body)
   return { plan = plan, limits = limits }
 end
 
+-- Moves an instance to the saved login when {model}'s listing is for that
+-- account. A login in another tab refreshes the model but not the instance.
+local function follow_account(ctx, state, model)
+  local plan = model.provider_data
+  local account = type(plan) == "table" and plan.account_id
+  if account and state.tokens and state.tokens.account_id ~= account then
+    local saved = oauth_tokens((ctx.credentials:read()))
+    if saved and saved.account_id == account then
+      state.tokens = saved
+    end
+  end
+end
+
 -- Plan models and models the backend declared speak Responses, with the
 -- declared effort levels; everything else speaks Chat Completions.
 local function stream(state, config, model, ctx, request, emit)
@@ -555,6 +568,7 @@ local function stream(state, config, model, ctx, request, emit)
       return http.post_stream(ctx, state.base .. CHAT_PATH, headers(state), body, chat.stream, emit)
     end)
   end
+  follow_account(ctx, state, model)
   local max = thinking.max_budget(request.model)
   local body = responses.build_request(request, responses.reasoning(request.thinking, M.def.thinking(model), max))
   return authorized(ctx, config, state, function()
