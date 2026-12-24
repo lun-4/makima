@@ -768,13 +768,13 @@ impl Follower {
                     return Ok(());
                 };
                 self.cursor.started(start.after_ord);
+                self.has_missed = start.after_ord.is_some() || self.live != Live::default();
+                // The beginning of an answer is still good, unless its record comes now.
                 if start.after_ord.is_none() {
                     self.journal = Journal::default();
                     self.news.items = Some(0);
                     self.clear_live();
                 }
-                // The beginning of an answer is still good, unless its record comes now.
-                self.has_missed = start.after_ord.is_some();
             }
             JOURNAL => {
                 if let Some(event) = known::<JOURNAL>(params) {

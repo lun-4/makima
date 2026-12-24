@@ -511,7 +511,8 @@ fn a_phone_catches_up_after_a_lost_link() {
     let turn = desk.home.provider.next_turn();
     let mut open = app.open(&id);
     open.wait_link(&ThreadLink::Ready);
-    // In the middle of an answer, what was missed is marked until the whole of it comes.
+    // In the middle of an answer, what was missed is marked until the whole of it comes. What came
+    // before it goes when the link broke before the machine had saved the last record.
     turn.say("before, ");
     open.wait_for("the stream", |open| {
         (open.live.text == "before, ").then_some(())
@@ -527,7 +528,7 @@ fn a_phone_catches_up_after_a_lost_link() {
         open.live.text.ends_with("after, ").then_some(())
     });
     assert!(
-        open.live.text.starts_with("before, \n…\n"),
+        ["before, \n…\nafter, ", "\n…\nafter, "].contains(&open.live.text.as_str()),
         "{:?}",
         open.live
     );
