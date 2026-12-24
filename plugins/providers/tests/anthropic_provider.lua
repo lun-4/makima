@@ -1,12 +1,15 @@
 local anthropic = require("providers.anthropic_provider")
 local codec = require("providers.anthropic")
 local http = require("providers.http")
+local stale = require("tests.support.stale_thinking")
 local t = require("makima.test_helpers")
 
 local KEY_ENV = "ANTHROPIC_API_KEY"
 local ORIGIN = "https://api.anthropic.com"
 local PROXY = "https://proxy.example.invalid"
 local FAST_BETA = "fast-mode-2026-02-01"
+local BINDING_BETA = "thinking-binding-controls-2026-08-01"
+local DROP_BLOCK = { prefix_mismatch_behavior = "drop_block" }
 local OAUTH_BETA = "oauth-2025-04-20"
 local RESET_MS = 1770415200000
 local WEEK_RESET_MS = 1770595200000
@@ -166,9 +169,9 @@ end)
 t.case("fast_mode_only_on_capable_models", function()
   for id, beta in pairs({
     ["claude-opus-5"] = FAST_BETA,
-    ["claude-opus-5-5"] = false,
-    ["claude-fable-5-2"] = false,
-    ["claude-mythos-5-2"] = false,
+    ["claude-opus-5-5"] = BINDING_BETA,
+    ["claude-fable-5-2"] = BINDING_BETA,
+    ["claude-mythos-5-2"] = BINDING_BETA,
   }) do
     local sent = stream({ [KEY_ENV] = "k" }, id, { fast = true })
     t.eq(makima.json.decode(sent.body).speed, "fast", id)
@@ -184,7 +187,34 @@ t.case("fast_mode_only_on_capable_models", function()
   }) do
     local sent = stream({ [KEY_ENV] = "k" }, id, { fast = true })
     t.eq(makima.json.decode(sent.body).speed, nil, id)
+    t.eq((header(sent.headers, "anthropic-beta") or ""):find(FAST_BETA, 1, true), nil, id)
+  end
+end)
+
+-- With thinking off, `adaptive` is what these models do without the field, and
+-- no `display` keeps the summary away.
+t.case("the_api_drops_thinking_that_a_changed_prefix_outdated", function()
+  for _, id in ipairs({ "claude-opus-5-6", "claude-sonnet-5-6-1m", "claude-haiku-5-5", "claude-opus-7" }) do
+    local sent = stream({ [KEY_ENV] = "k" }, id)
+    t.eq(header(sent.headers, "anthropic-beta"), BINDING_BETA, id)
+    t.same(makima.json.decode(sent.body).thinking, { type = "adaptive", block_binding = DROP_BLOCK }, id)
+    sent = stream({ [KEY_ENV] = "k" }, id, { thinking = { kind = "effort", level = "low" } })
+    local body = makima.json.decode(sent.body)
+    t.same(body.thinking, { type = "adaptive", display = "summarized", block_binding = DROP_BLOCK }, id)
+    t.same(body.output_config, { effort = "low" }, id)
+  end
+  for _, id in ipairs({ "claude-opus-5", "claude-opus-4-8", "claude-haiku-4-5" }) do
+    local sent = stream({ [KEY_ENV] = "k" }, id)
     t.eq(header(sent.headers, "anthropic-beta"), nil, id)
+    t.eq(makima.json.decode(sent.body).thinking, nil, id)
+  end
+end)
+
+t.case("stale_thinking_is_resent_without_it_where_the_beta_does_not_arrive", function()
+  for _, config in ipairs({ { base_url = PROXY }, { headers = { ["Anthropic-Beta"] = OAUTH_BETA } } }) do
+    local ctx, instance = prepared({ [KEY_ENV] = "k" }, "claude-opus-5-6", config, { stale.refusal(), sse_text("ok") })
+    stale.check_resend(ctx, instance, request("claude-opus-5-6"))
+    t.eq(header(ctx.requests[1].headers, "anthropic-beta"), config.headers and OAUTH_BETA)
   end
 end)
 

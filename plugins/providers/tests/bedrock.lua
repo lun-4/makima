@@ -1,6 +1,7 @@
 local bedrock = require("providers.bedrock")
 local http = require("providers.http")
 local sigv4 = require("providers.sigv4")
+local stale = require("tests.support.stale_thinking")
 local t = require("makima.test_helpers")
 
 local REGION = "us-east-1"
@@ -255,6 +256,33 @@ t.case("the_body_is_built_for_the_model_called", function()
   t.same(body("claude-opus-4-8", INFERENCE_PROFILE .. "/abc123").thinking, adaptive)
 end)
 
+t.case("the_api_drops_stale_thinking_where_bedrock_takes_the_beta", function()
+  local function sent(override, region, base)
+    local body
+    t.with_env({ ANTHROPIC_MODEL = override, ANTHROPIC_BEDROCK_BASE_URL = base }, function()
+      body = select(2, bedrock.build_request(request("claude-opus-5-6", { { input_examples = {} } }), region or REGION))
+    end)
+    return body
+  end
+  local drop = { type = "adaptive", block_binding = { prefix_mismatch_behavior = "drop_block" } }
+  for _, id in ipairs({ "global.anthropic.claude-opus-5-6", INFERENCE_PROFILE .. "/us.anthropic.claude-haiku-5-5" }) do
+    local body = sent(id)
+    t.same(body.anthropic_beta, { "tool-examples-2025-10-29", "thinking-binding-controls-2026-08-01" }, id)
+    t.same(body.thinking, drop, id)
+  end
+  -- An older model refuses the setting, and the second id names no model.
+  for _, case in ipairs({
+    { "us.anthropic.claude-opus-4-6-v1" },
+    { INFERENCE_PROFILE .. "/abc123" },
+    { "us.anthropic.claude-opus-5-6", "us-gov-west-1" },
+    { "us.anthropic.claude-opus-5-6", REGION, "http://localhost:8080" },
+  }) do
+    local body = sent(table.unpack(case))
+    t.same(body.anthropic_beta, { "tool-examples-2025-10-29" }, case[1])
+    t.eq(body.thinking, nil, case[1])
+  end
+end)
+
 t.case("amz_timestamp", function()
   t.eq(bedrock.amz_timestamp(NOW), NOW_STAMP)
   t.eq(bedrock.amz_timestamp(NOW + 3723), "20240101T010203Z")
@@ -272,6 +300,16 @@ local function streamed(env, responses)
   t.eq(result.message.content[1].text, "ok")
   return ctx.requests
 end
+
+t.case("stale_thinking_is_resent_without_it_and_signed_again", function()
+  local env = { AWS_REGION = REGION, ANTHROPIC_MODEL = INFERENCE_PROFILE .. "/abc123" }
+  env.AWS_ACCESS_KEY_ID, env.AWS_SECRET_ACCESS_KEY = "AKID", "SECRET"
+  local ctx = t.provider_ctx({ stale.refusal(), eventstream_text("ok") })
+  t.with_env(env, function()
+    stale.check_resend(ctx, assert(bedrock.instance(ctx)), request("claude-opus-5-6"))
+  end)
+  assert(ctx.requests[1].headers.Authorization ~= ctx.requests[2].headers.Authorization)
+end)
 
 t.case("signs_the_exact_bytes_sent", function()
   local env = { AWS_REGION = REGION, ANTHROPIC_MODEL = BEDROCK_MODEL }

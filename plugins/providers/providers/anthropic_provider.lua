@@ -15,8 +15,8 @@ local M = {}
 local MESSAGES_PATH = "/v1/messages"
 local MODELS_PATH = "/v1/models?limit=1000"
 local USAGE_PATH = "/api/oauth/usage"
+local BETA_HEADER = "anthropic-beta"
 local OAUTH_BETA = "oauth-2025-04-20"
-local JSON_TYPE = "application/json"
 local AUTHORIZATION = "authorization"
 local LONG_CONTEXT_SUFFIX = "-1m"
 -- https://platform.claude.com/docs/en/build-with-claude/vision gives a size in
@@ -338,7 +338,7 @@ function M.fetch_usage(ctx, api)
   if not authorized(api.headers()) then
     return nil
   end
-  local body, err = api.get_json(ctx, api.base .. USAGE_PATH, { ["anthropic-beta"] = OAUTH_BETA })
+  local body, err = api.get_json(ctx, api.base .. USAGE_PATH, { [BETA_HEADER] = OAUTH_BETA })
   if err then
     return nil, err
   end
@@ -350,21 +350,15 @@ end
 function M.stream(api, model, ctx, request, emit)
   -- A stale fast flag must never bill an ineligible model at the fast rate.
   request.fast = request.fast and model.supports_fast == true
-  local response, err = http.send(ctx, {
-    url = api.base .. MESSAGES_PATH,
-    method = "POST",
-    headers = api.headers(codec.headers({
-      ["Content-Type"] = JSON_TYPE,
-      ["anthropic-beta"] = codec.beta_header(request),
-    })),
-    body = assert(makima.json.encode(codec.build_request(request))),
-  })
-  if not response then
-    return nil, err
+  -- A gateway may refuse a beta it does not know.
+  local binding = api.base == M.def.base_url and codec.binds_thinking(request.model.id)
+  local headers = api.headers(codec.headers({ [BETA_HEADER] = codec.beta_header(request, binding) }))
+  local body = codec.build_request(request)
+  -- A configured header replaces ours.
+  if binding and (headers[BETA_HEADER] or ""):find(codec.BINDING_BETA, 1, true) then
+    codec.drop_stale_thinking(body)
   end
-  local result, stream_err = codec.stream(response, emit)
-  response:close()
-  return result, stream_err
+  return codec.post(ctx, api.base .. MESSAGES_PATH, headers, body, emit)
 end
 
 -- The Messages API over a gateway or custom {client}, which wants the bare
