@@ -571,6 +571,7 @@ impl Drop for CallGuard {
 mod tests {
     use super::*;
     use crate::AgentEvent;
+    use crate::calls::StartedCall;
     use test_case::test_case;
 
     const CALL_ID: &str = "toolu_1";
@@ -689,6 +690,41 @@ mod tests {
             ),
             "{told:?}"
         );
+    }
+
+    /// A task of the call can come late, when a cancel settled it already.
+    #[test_case(|feed| feed.start(started()) ; "start")]
+    #[test_case(CallFeed::execute ; "execution")]
+    #[test_case(|feed| feed.show_body(Arc::default()) ; "body")]
+    fn an_ended_call_does_not_go_on(late: fn(&CallFeed)) {
+        let (events, told) = flume::unbounded();
+        let call = ModelCall {
+            events: EventSender::new(events),
+            ..ModelCall::stub(CALL_ID, TOOL)
+        };
+        let scope = CallScope::new(call, &CancelToken::none());
+        scope.settle(ToolDoneEvent::error(CALL_ID, ""));
+        late(scope.feed());
+
+        let told: Vec<_> = told.drain().map(|envelope| envelope.event).collect();
+        assert!(
+            matches!(told.as_slice(), [AgentEvent::ToolDone(_)]),
+            "{told:?}"
+        );
+        let view = scope.feed().view();
+        assert_eq!(view.status, CallStatus::Ended);
+        assert!(view.body.is_none());
+    }
+
+    fn started() -> StartedCall {
+        StartedCall {
+            tool: TOOL.into(),
+            summary: String::new(),
+            input: Arc::default(),
+            header: None,
+            annotation: None,
+            output: None,
+        }
     }
 
     #[test]

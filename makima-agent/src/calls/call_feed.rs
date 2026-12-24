@@ -202,18 +202,18 @@ impl CallFeed {
     }
 
     pub(crate) fn start(&self, start: StartedCall) {
-        let event = ToolStartEvent {
-            call: self.call.clone(),
-            tool: Arc::clone(&start.tool),
-            summary: start.summary.clone(),
-            render_header: start.header.clone(),
-            annotation: start.annotation.clone(),
-            input: None,
-            raw_input: Some(Value::clone(&start.input)),
-            output: start.output.clone(),
-            children: self.view.lock_unpoisoned().children,
-        };
-        self.change(|view| {
+        self.go_on("start", |view| {
+            let event = ToolStartEvent {
+                call: self.call.clone(),
+                tool: Arc::clone(&start.tool),
+                summary: start.summary.clone(),
+                render_header: start.header.clone(),
+                annotation: start.annotation.clone(),
+                input: None,
+                raw_input: Some(Value::clone(&start.input)),
+                output: start.output.clone(),
+                children: view.children,
+            };
             view.status = CallStatus::Started;
             view.tool = start.tool;
             view.summary = start.summary;
@@ -221,18 +221,17 @@ impl CallFeed {
             view.header = start.header;
             view.annotation = start.annotation;
             view.output = start.output;
+            AgentEvent::ToolStart(Box::new(event))
         });
-        self.send("start", AgentEvent::ToolStart(Box::new(event)));
     }
 
     pub(crate) fn execute(&self) {
-        self.change(|view| view.status = CallStatus::Executing);
-        self.send(
-            "execution_start",
+        self.go_on("execution_start", |view| {
+            view.status = CallStatus::Executing;
             AgentEvent::ToolExecutionStart {
                 call: self.call.clone(),
-            },
-        );
+            }
+        });
     }
 
     pub fn show_body(&self, body: Arc<SharedBuf>) {
@@ -240,14 +239,13 @@ impl CallFeed {
         if *cleared {
             return;
         }
-        self.change(|view| view.body = Some(Arc::clone(&body)));
-        self.send(
-            "live_buf",
+        self.go_on("live_buf", |view| {
+            view.body = Some(Arc::clone(&body));
             AgentEvent::LiveToolBuf {
                 call: self.call.clone(),
                 body,
-            },
-        );
+            }
+        });
     }
 
     /// Sends the current lines of {buf}. The caller of the tool and the Lua
@@ -347,6 +345,16 @@ impl CallFeed {
     pub(crate) fn end(&self, done: ToolDoneEvent) {
         self.change(|view| view.status = CallStatus::Ended);
         self.send("done", AgentEvent::ToolDone(Box::new(done)));
+    }
+
+    /// What only a call that goes on can do. It is told under the lock of the
+    /// view, so it cannot follow the end.
+    fn go_on(&self, what: &str, step: impl FnOnce(&mut CallView) -> AgentEvent) {
+        let mut view = self.view.lock_unpoisoned();
+        if view.status != CallStatus::Ended {
+            let event = step(&mut view);
+            self.send(what, event);
+        }
     }
 
     fn change(&self, change: impl FnOnce(&mut CallView)) {
