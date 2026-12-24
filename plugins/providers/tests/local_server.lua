@@ -171,6 +171,13 @@ t.case("auth_status_counts_a_configured_host", function()
       { state = "env", detail = "via OLLAMA_API_KEY" }
     )
   end)
+  -- Only Ollama has a cloud that a key alone reaches.
+  t.with_env({ OLLAMA_API_KEY = "k", LLAMA_CPP_API_KEY = "k" }, function()
+    t.eq(ollama_spec.auth_status(t.provider_ctx({}), {}).state, "env")
+    local ctx = t.provider_ctx({})
+    t.same(llama_spec.auth_status(ctx, {}), { state = "missing", detail = "LLAMA_CPP_HOST not set" })
+    t.eq(select(2, llama_spec.prepare(ctx, { id = "m" }, {})).message, "LLAMA_CPP_HOST not set")
+  end)
   for spec, host_env in pairs({ [ollama_spec] = "OLLAMA_HOST", [llama_spec] = "LLAMA_CPP_HOST" }) do
     t.with_env({ [host_env] = HOST }, function()
       t.same(spec.auth_status(t.provider_ctx({}), {}), { state = "env", detail = "via " .. host_env })
