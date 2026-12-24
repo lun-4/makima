@@ -102,6 +102,11 @@ function AnswerWindow:scroll_to(top)
   self.win:set_cursor(top + self.height - 1)
 end
 
+-- {key} without its modifiers.
+local function bare(key)
+  return key:match("[^+]+$") or key
+end
+
 function AnswerWindow:handle_key(key)
   local half = math.max(math.floor(self.height / 2), 1)
   local steps = {
@@ -114,8 +119,9 @@ function AnswerWindow:handle_key(key)
     ["ctrl+g"] = -self.end_top,
     ["ctrl+alt+g"] = self.end_top,
   }
-  if steps[key] then
-    self:scroll_to((self.top or self.end_top) + steps[key])
+  local step = steps[key] or steps[bare(key)]
+  if step then
+    self:scroll_to((self.top or self.end_top) + step)
   end
 end
 
@@ -132,7 +138,7 @@ function AnswerWindow:poll(timeout_ms)
   elseif event.type == "scroll" then
     self:stay_at(event.top)
   elseif event.type == "key" then
-    if CLOSE_KEYS[event.key] then
+    if CLOSE_KEYS[bare(event.key)] then
       self:close()
       return false
     end

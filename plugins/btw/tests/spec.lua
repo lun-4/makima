@@ -126,6 +126,19 @@ case("the_view_follows_the_end_until_the_user_scrolls_up", function()
   end)
 end)
 
+case("arrow_keys_scroll_with_any_modifier", function()
+  on_screen({ key("shift+up"), key("alt+up"), key("shift+down") }, function(screen)
+    local window = AnswerWindow.open(QUESTION)
+    window:show(numbered(10))
+    local offsets = { screen.offset }
+    for _ = 1, 3 do
+      window:poll()
+      offsets[#offsets + 1] = screen.offset - offsets[1]
+    end
+    eq(table.concat(offsets, " ", 2), "-1 -2 -1")
+  end)
+end)
+
 case("the_view_stays_where_the_mouse_left_it", function()
   local events = {
     { type = "scroll", top = 4 },
@@ -157,7 +170,9 @@ case("a_resize_wraps_the_answer_again", function()
 end)
 
 case("only_the_close_keys_close_the_window", function()
-  for name, open in pairs({ esc = false, enter = false, space = false, x = true, down = true }) do
+  local keys = { esc = false, enter = false, space = false, x = true, down = true, ["+"] = true, ["ctrl+u"] = true }
+  keys["shift+enter"], keys["alt+esc"] = false, false
+  for name, open in pairs(keys) do
     on_screen({ key(name) }, function(screen)
       eq(AnswerWindow.open(QUESTION):poll(), open, name)
       eq(screen.closed, not open or nil, name)
