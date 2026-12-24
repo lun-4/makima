@@ -56,6 +56,11 @@ const SMALL_FRAME: usize = 1 << 10;
 const SMALL_QUEUE: usize = 4 << 20;
 const BIG_NOTICE: usize = 1 << 20;
 const SHORT: Duration = Duration::from_millis(200);
+/// Bytes per second.
+const SLOW_LINK: usize = 128 << 10;
+/// Takes a slow link about four times [`SLOW_SILENCE`].
+const LONG_TEXT: usize = 200 << 10;
+const SLOW_SILENCE: Duration = Duration::from_millis(400);
 const CLOSED: &str = "nobody is at the other end";
 const STILL_OPEN: &str = "the worker keeps the connection";
 
@@ -198,6 +203,8 @@ pub(super) struct Cable {
     plugged: Arc<AtomicBool>,
     /// How often something from the client got lost, while that is set.
     losing: Arc<Mutex<Option<usize>>>,
+    /// It brings [`SLOW_LINK`] each way.
+    slow: Arc<AtomicBool>,
     streams: Arc<Mutex<Vec<TcpStream>>>,
 }
 
@@ -208,10 +215,12 @@ impl Cable {
             port: listener.local_addr().unwrap().port(),
             plugged: Arc::new(AtomicBool::new(true)),
             losing: Arc::default(),
+            slow: Arc::default(),
             streams: Arc::default(),
         };
         let (plugged, streams) = (Arc::clone(&cable.plugged), Arc::clone(&cable.streams));
         let losing = Arc::clone(&cable.losing);
+        let slow = Arc::clone(&cable.slow);
         thread::spawn(move || {
             for client in listener.incoming() {
                 let client = client.unwrap();
@@ -223,9 +232,11 @@ impl Cable {
                 let mut sent = client.try_clone().unwrap();
                 let mut to_worker = worker.try_clone().unwrap();
                 let losing = Arc::clone(&losing);
+                let slow_up = Arc::clone(&slow);
                 thread::spawn(move || {
                     let mut bytes = [0; SMALL_FRAME];
                     while let Ok(read @ 1..) = sent.read(&mut bytes) {
+                        pace(&slow_up, read);
                         if let Some(lost) = &mut *losing.lock_unpoisoned() {
                             *lost += 1;
                         } else if to_worker.write_all(&bytes[..read]).is_err() {
@@ -236,8 +247,15 @@ impl Cable {
                 });
                 let mut told = worker.try_clone().unwrap();
                 let mut to_client = client.try_clone().unwrap();
+                let slow_down = Arc::clone(&slow);
                 thread::spawn(move || {
-                    let _ = io::copy(&mut told, &mut to_client);
+                    let mut bytes = [0; SMALL_FRAME];
+                    while let Ok(read @ 1..) = told.read(&mut bytes) {
+                        pace(&slow_down, read);
+                        if to_client.write_all(&bytes[..read]).is_err() {
+                            break;
+                        }
+                    }
                     let _ = to_client.shutdown(Shutdown::Write);
                 });
                 streams.extend([client, worker]);
@@ -276,6 +294,13 @@ impl Cable {
             token: worker.token.clone(),
         };
         Frontend::connect(address, name, None).unwrap()
+    }
+}
+
+/// Takes as long as a slow link does for {bytes}.
+fn pace(slow: &AtomicBool, bytes: usize) {
+    if slow.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_secs(1) * bytes as u32 / SLOW_LINK as u32);
     }
 }
 
@@ -995,6 +1020,41 @@ fn a_passage_that_falls_silent_counts_as_lost() {
     *cable.losing.lock_unpoisoned() = None;
     tunnel.wait_told(false);
     client.sync().recv_timeout(HANG_GUARD).unwrap();
+}
+
+/// A line that takes longer than the client's patience is no silence, whichever
+/// way it goes.
+#[test_case(false ; "a_long_record_comes")]
+#[test_case(true ; "a_long_prompt_goes")]
+fn a_long_line_on_a_slow_passage_arrives(up: bool) {
+    let sessions = Sessions::new();
+    let address = sessions.served.address();
+    let cable = Cable::to(address.port);
+    let tunnel = Tunnel::through(&cable, &address);
+    let limits = WireLimits {
+        silence: SLOW_SILENCE,
+        ..WireLimits::default()
+    };
+    let phone = Frontend::through_within(Arc::clone(&tunnel) as _, limits).unwrap();
+    let id = sessions.open(&phone);
+    let client = follow(&phone, &id.to_string());
+    let text = "x".repeat(LONG_TEXT);
+
+    cable.slow.store(true, Ordering::Release);
+    if up {
+        let root = client.projection().unwrap().root_agent_id().unwrap();
+        let long = Prompt {
+            text,
+            ..prompt(root)
+        };
+        client.prompt(long).unwrap();
+        client.sync().recv_timeout(HANG_GUARD).unwrap();
+    } else {
+        sessions.post(id, &text);
+        client.sync().recv_timeout(HANG_GUARD).unwrap();
+        assert_eq!(posts(&client), [text]);
+    }
+    assert!(tunnel.told.lock_unpoisoned().is_empty(), "it was cut");
 }
 
 /// The call that lets the agents run may be lost with the connection.

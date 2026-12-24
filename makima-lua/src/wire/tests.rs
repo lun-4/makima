@@ -761,6 +761,7 @@ fn a_diff_that_does_not_fit_waits_for_a_fresh_snapshot(bad: BufferUpdate) {
         lines: worker,
         out,
         sent: None,
+        received: Arc::default(),
     };
     thread::spawn(move || {
         smol::block_on(Client::new(peer, None, to_ui, detached).serve());
@@ -912,6 +913,7 @@ fn a_new_subscription_hears_nothing_of_the_one_before() {
         lines: worker,
         out,
         sent: None,
+        received: Arc::default(),
     };
     let (opened, port) = flume::bounded(1);
     thread::spawn(move || {

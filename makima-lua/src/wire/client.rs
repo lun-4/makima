@@ -1,11 +1,13 @@
 //! The client's side: rebuilds each [`UiAction`] with buffers and channels of
 //! its own, and sends back what the UI does with them.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::mem;
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use makima_agent::journal::Cursor;
@@ -65,6 +67,9 @@ const REDIAL_DELAYS: [Duration; 7] = [
     Duration::from_millis(3200),
 ];
 
+/// Bytes per second. Over a slower link a large message may count as lost.
+const SLOWEST_LINK: f64 = 65_536.0;
+
 const NO_SIGN_OF_LIFE: &str = "it does not answer";
 const HUNG_UP: &str = "the connection was lost";
 
@@ -75,6 +80,9 @@ pub(super) struct Client {
     /// Since when an answer is due from a worker behind a passage without a
     /// word from it.
     silent: Option<Silent>,
+    /// When the slowest link has brought the worker all that was sent. What is
+    /// written to the socket may still wait in buffers on the way.
+    delivered: Cell<Instant>,
     /// See [`WireLimits::silence`](super::socket::WireLimits::silence).
     patience: Duration,
     /// Since the worker last had everything again.
@@ -116,6 +124,8 @@ struct Silent {
     since: Instant,
     /// It was asked for a sign of life.
     asked: bool,
+    /// See [`Peer::received`].
+    received: u64,
 }
 
 /// What came of an attempt to get back to a worker.
@@ -185,6 +195,7 @@ impl Client {
                 .map_or(Duration::MAX, |dialer| dialer.limits.silence),
             dialer: dialer.map(Arc::new),
             silent: None,
+            delivered: Cell::new(Instant::now()),
             redials: 0,
             ui,
             detached,
@@ -252,6 +263,10 @@ impl Client {
                     }
                     self.resume()
                 }
+                Wake::Silent if self.is_receiving() => {
+                    self.listen(false);
+                    Ok(())
+                }
                 Wake::Silent if self.silent.is_some_and(|silent| silent.asked) => {
                     if !self.reconnect(NO_SIGN_OF_LIFE).await {
                         return;
@@ -280,11 +295,23 @@ impl Client {
         }
     }
 
-    fn ask_for_a_sign(&mut self) -> Result<(), CodecError> {
+    fn listen(&mut self, asked: bool) {
         self.silent = Some(Silent {
             since: Instant::now(),
-            asked: true,
+            asked,
+            received: self.worker.received.load(Ordering::Relaxed),
         });
+    }
+
+    /// A part of a long line came since the client began to listen.
+    fn is_receiving(&self) -> bool {
+        let received = self.worker.received.load(Ordering::Relaxed);
+        self.silent
+            .is_some_and(|silent| silent.received != received)
+    }
+
+    fn ask_for_a_sign(&mut self) -> Result<(), CodecError> {
+        self.listen(true);
         let (reply, _) = flume::bounded(1);
         self.request(HostRequest::sync::<SYNC>(&(), reply)?)
     }
@@ -304,10 +331,7 @@ impl Client {
         if !(minds && is_due) {
             self.silent = None;
         } else if heard || self.silent.is_none() {
-            self.silent = Some(Silent {
-                since: Instant::now(),
-                asked: false,
-            });
+            self.listen(false);
         }
     }
 
@@ -392,6 +416,7 @@ impl Client {
                 Some(Ok(worker)) => {
                     tracing::info!(attempt = self.redials, "connected to the worker again");
                     self.worker = worker;
+                    self.delivered.set(Instant::now());
                     return true;
                 }
                 Some(Err(error @ DialError::Refused(_))) => {
@@ -488,6 +513,7 @@ impl Client {
 
     async fn next_wake(&mut self) -> Wake {
         let (silent, patience) = (self.silent, self.patience);
+        let delivered = self.delivered.get();
         let Self {
             worker,
             detached,
@@ -518,7 +544,7 @@ impl Client {
                             let Some(silent) = silent else {
                                 return pending().await;
                             };
-                            Timer::at(silent.since + patience).await;
+                            Timer::at(silent.since.max(delivered) + patience).await;
                             Wake::Silent
                         },
                     ),
@@ -530,6 +556,9 @@ impl Client {
 
     /// A worker that is gone shows up as the end of its lines.
     fn send(&self, line: String) {
+        let takes = Duration::from_secs_f64(line.len() as f64 / SLOWEST_LINK);
+        self.delivered
+            .set(self.delivered.get().max(Instant::now()) + takes);
         self.worker.out.send(line);
     }
 

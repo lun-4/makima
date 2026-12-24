@@ -3,7 +3,7 @@
 
 use std::convert::Infallible;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use event_listener::Event;
 use futures_lite::future::{or, pending};
@@ -199,6 +199,8 @@ pub(super) struct Peer {
     /// Closes with the connection, once a closed `out` is empty. `None` where
     /// nothing has to carry it.
     pub(super) sent: Option<flume::Receiver<Infallible>>,
+    /// The bytes that came so far, those of a line that is not whole yet too.
+    pub(super) received: Arc<AtomicU64>,
 }
 
 /// The two ends of a connection inside one process. It is never cut.
@@ -217,6 +219,7 @@ pub(super) fn in_process(id: ClientId, name: &str) -> (Connection, Peer) {
         lines: from_worker,
         out: to_worker,
         sent: None,
+        received: Arc::default(),
     };
     (connection, peer)
 }

@@ -6,6 +6,7 @@ use std::convert::Infallible;
 use std::io;
 use std::net::{Ipv4Addr, TcpListener as StdListener, TcpStream as StdStream};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use futures_lite::future::{or, pending};
@@ -47,10 +48,11 @@ pub struct WireLimits {
     /// A peer that takes nothing for so long, while something waits for it,
     /// is dropped.
     pub stall_timeout: Duration,
-    /// How long a worker behind a [`Passage`] may say nothing while an answer is
-    /// due. Then it is asked for a sign of life, and after the same time again
-    /// the connection counts as lost: the network may take far longer to
-    /// notice, and the frontend waits meanwhile.
+    /// How long a worker behind a [`Passage`] may send nothing while an answer is
+    /// due, on top of what a slow link takes for what it was sent. Then it is
+    /// asked for a sign of life, and after the same time again the connection
+    /// counts as lost: the network may take far longer to notice, and the
+    /// frontend waits meanwhile.
     pub silence: Duration,
     /// How long a connection that ends waits for the peer to hang up too.
     pub linger: Duration,
@@ -212,7 +214,7 @@ impl Door {
         drop(slot);
         tracing::info!(client = id.0, name, owner, "client connected");
         let limits = self.limits;
-        let (lines, out, carrying) = carry(reader, writer, limits);
+        let (lines, out, carrying) = carry(reader, writer, limits, Arc::default());
         let unclaimed = out.clone();
         let connection = Connection {
             id,
@@ -241,7 +243,7 @@ impl Door {
         writer: &mut (impl AsyncWrite + Unpin),
         id: ClientId,
     ) -> io::Result<Option<Admitted>> {
-        let hello = match read_frame(reader, MAX_HELLO_BYTES).await {
+        let hello = match read_frame(reader, MAX_HELLO_BYTES, &AtomicU64::default()).await {
             Ok(Some(line)) => self.admit(&line),
             Ok(None) => return Err(io::ErrorKind::UnexpectedEof.into()),
             Err(FrameError::Io(error)) => return Err(error),
@@ -384,7 +386,7 @@ impl Dialer {
         let answer = timed(hello_timeout, async {
             writer.write_all(line.as_bytes()).await?;
             writer.flush().await?;
-            read_frame(&mut reader, MAX_HELLO_BYTES)
+            read_frame(&mut reader, MAX_HELLO_BYTES, &AtomicU64::default())
                 .await
                 .map_err(io::Error::other)?
                 .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, HUNG_UP))
@@ -400,7 +402,8 @@ impl Dialer {
     }
 
     fn peer(&self, reader: impl AsyncBufRead + Unpin + Send + 'static, writer: TcpStream) -> Peer {
-        let (lines, out, carrying) = carry(reader, writer, self.limits);
+        let received = Arc::<AtomicU64>::default();
+        let (lines, out, carrying) = carry(reader, writer, self.limits, Arc::clone(&received));
         let (sending, sent) = flume::bounded(0);
         smol::spawn(async move {
             carrying.await;
@@ -411,16 +414,18 @@ impl Dialer {
             lines,
             out,
             sent: Some(sent),
+            received,
         }
     }
 }
 
 /// Brings lines from {reader} and to {writer} while the future runs. It ends
-/// with the connection.
+/// with the connection. {received} counts the bytes as they come.
 fn carry<R, W>(
     mut reader: R,
     mut writer: W,
     limits: WireLimits,
+    received: Arc<AtomicU64>,
 ) -> (Lines, Outbound, impl Future<Output = ()> + Send + 'static)
 where
     R: AsyncBufRead + Unpin + Send + 'static,
@@ -431,7 +436,7 @@ where
     let refusing = out.clone();
     let carrying = async move {
         let reading = async {
-            let ended = read_lines(&mut reader, &read, limits.frame_bytes).await;
+            let ended = read_lines(&mut reader, &read, limits.frame_bytes, &received).await;
             let Err(error) = ended else {
                 return;
             };
@@ -464,9 +469,10 @@ async fn read_lines(
     reader: &mut (impl AsyncBufRead + Unpin),
     lines: &flume::Sender<String>,
     limit: usize,
+    received: &AtomicU64,
 ) -> Result<(), FrameError> {
     loop {
-        let line = match read_frame(reader, limit).await {
+        let line = match read_frame(reader, limit, received).await {
             Ok(Some(line)) => line,
             // A peer that was killed.
             Ok(None) | Err(FrameError::Io(_)) => return Ok(()),
@@ -484,6 +490,7 @@ async fn read_lines(
 async fn read_frame(
     reader: &mut (impl AsyncBufRead + Unpin),
     limit: usize,
+    received: &AtomicU64,
 ) -> Result<Option<String>, FrameError> {
     let mut line = Vec::new();
     loop {
@@ -499,6 +506,7 @@ async fn read_frame(
         line.extend_from_slice(part);
         let taken = part.len() + usize::from(end.is_some());
         reader.consume(taken);
+        received.fetch_add(taken as u64, Ordering::Relaxed);
         if end.is_some() {
             return String::from_utf8(line)
                 .map(Some)
