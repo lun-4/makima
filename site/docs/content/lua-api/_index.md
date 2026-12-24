@@ -3838,11 +3838,15 @@ if err then return end
 ### `makima.fs.read()` {#makima-fs-read}
 
 ```lua
-makima.fs.read({path})
+makima.fs.read({path}, {opts?})
 ```
 
-Read the entire file at {path} as a UTF-8 string.
-If the file contains bytes that are not valid UTF-8, this function throws.
+Read the file at {path} as a UTF-8 string. Pass {opts} to read only some
+lines, such as the end of a log.
+Returns nil plus an error message if the text read is over 128 MiB, not
+valid UTF-8, or more than the plugin VM has room for. Skipped lines do not
+count, so tailing a huge log works. They do count in a file that reports no
+size, such as a device, because it may never end.
 Use `read_bytes` for binary files.
 
 Requires the `fs_read` [plugin permission](#plugin-permissions).
@@ -3850,6 +3854,7 @@ Requires the `fs_read` [plugin permission](#plugin-permissions).
 **Parameters:**
 
 - `{path}` (`string`) Absolute or relative file path. `~/` is expanded to the home directory.
+- `{opts?}` (`table?`) `offset` is the 1-based line to start at (default 1, and `0` means 1). A negative value counts back from the end, so `-50` reads the last 50 lines; a trailing newline does not open a new line. An offset past the end returns an empty string. `limit` is the max number of lines, `0` or omitted reads to the end. Lines keep their `\n`.
 
 **Returns:** (`string?`, `string?`) File contents, or nil plus an error message.
 
@@ -3861,6 +3866,7 @@ if err then
   makima.log.warn("could not read config: " .. err)
   return
 end
+local tail = makima.fs.read("server.log", { offset = -50 })
 ```
 
 ---
@@ -3868,17 +3874,21 @@ end
 ### `makima.fs.read_bytes()` {#makima-fs-read_bytes}
 
 ```lua
-makima.fs.read_bytes({path})
+makima.fs.read_bytes({path}, {opts?})
 ```
 
-Read the entire file at {path} as raw bytes, returned as a Luau buffer.
-Useful for binary files or when you need to pass the data to `makima.base64.encode`.
+Read the file at {path} as raw bytes in a Luau buffer. Pass {opts} to read
+a byte range.
+Returns nil plus an error message if the bytes read are over 128 MiB or
+more than the plugin VM has room for.
+Use it for binary files or data headed for `makima.base64.encode`.
 
 Requires the `fs_read` [plugin permission](#plugin-permissions).
 
 **Parameters:**
 
 - `{path}` (`string`) Absolute or relative file path. `~/` is expanded to the home directory.
+- `{opts?}` (`table?`) `offset` is the 0-based byte to start at (default 0). A negative value counts back from the end, so `-1024` reads the last 1024 bytes. `len` is the max number of bytes, omitted reads to the end.
 
 **Returns:** (`buffer?`, `string?`) File bytes as a Luau buffer, or nil plus an error message.
 
@@ -3888,6 +3898,7 @@ Requires the `fs_read` [plugin permission](#plugin-permissions).
 local buf, err = makima.fs.read_bytes("image.png")
 if err then return end
 local encoded = makima.base64.encode(buf)
+local header = makima.fs.read_bytes("image.png", { len = 8 })
 ```
 
 ---
@@ -9582,6 +9593,28 @@ function M.cut(view, out, reason, timeout_secs, started_at, limits)
 --
 -- Ported from polytoken's default plan specification (plan_spec_default.md);
 -- keep in sync with upstream.
+```
+
+### `require("makima.regular_file")`
+
+```lua
+-- Keeps the file tools away from paths that are neither a file nor a
+-- directory. Opening a FIFO blocks until something writes to it, so a tool
+-- that reads one hangs until the user cancels it.
+
+local M = {}
+
+-- Why {path} cannot be read as a file, or nil. {meta} is what
+-- `makima.fs.metadata` returned for it. A missing path and a directory pass:
+-- each tool has its own answer to those.
+function M.check(path, meta)
+  if meta and not meta.is_file and not meta.is_dir then
+    return path .. " is not a regular file"
+  end
+  return nil
+end
+
+return M
 ```
 
 ### `require("makima.scroll")`

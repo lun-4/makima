@@ -1,6 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
-use std::io::{Error as IoError, ErrorKind, Result as IoResult, Write};
+use std::io::{Cursor, Error as IoError, ErrorKind, Result as IoResult, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -13,9 +13,10 @@ use makima_agent::{GrepFileEntry, GrepLine, GrepMatchGroup};
 use makima_storage::paths::expand_tilde;
 use regex::Regex;
 
+use super::window::{read_binary, read_text};
 use super::{
-    BoxFuture, DIR_MISSING_PREFIX, DIR_NOT_A_DIR_PREFIX, FsBackend, FsError, FsMeta,
-    TYPE_DIRECTORY, TYPE_FILE,
+    BoxFuture, ByteWindow, DIR_MISSING_PREFIX, DIR_NOT_A_DIR_PREFIX, FsBackend, FsError, FsMeta,
+    LineWindow, TYPE_DIRECTORY, TYPE_FILE,
 };
 
 /// Hermetic test backend: a deliberately dumb `BTreeMap` model. No symlinks,
@@ -98,6 +99,14 @@ impl InMemoryFs {
             smol::block_on(self.mkdir(dir, true)).unwrap();
         }
         smol::block_on(self.write(path.to_path_buf(), content)).unwrap();
+    }
+
+    fn with_file<T>(&self, path: &Path, read: impl FnOnce(&[u8]) -> IoResult<T>) -> IoResult<T> {
+        match self.inner.read().unwrap().entries.get(path) {
+            Some(Entry::File(bytes, _)) => read(bytes),
+            Some(Entry::Dir) => Err(IoError::new(ErrorKind::IsADirectory, "is a directory")),
+            None => Err(IoError::from(ErrorKind::NotFound)),
+        }
     }
 
     fn bump_seq(inner: &mut Inner) -> u64 {
@@ -256,26 +265,19 @@ fn resolve_root(path: Option<&str>) -> Result<PathBuf, FsError> {
 }
 
 impl FsBackend for InMemoryFs {
-    fn read(&self, path: PathBuf) -> BoxFuture<'_, IoResult<String>> {
+    fn read(&self, path: PathBuf, window: LineWindow) -> BoxFuture<'_, IoResult<String>> {
         Box::pin(async move {
-            let inner = self.inner.read().unwrap();
-            match inner.entries.get(&path) {
-                Some(Entry::File(bytes, _)) => String::from_utf8(bytes.clone())
-                    .map_err(|_| IoError::new(ErrorKind::InvalidData, "non-utf8 content")),
-                Some(Entry::Dir) => Err(IoError::new(ErrorKind::IsADirectory, "is a directory")),
-                None => Err(IoError::from(ErrorKind::NotFound)),
-            }
+            self.with_file(&path, |bytes| {
+                read_text(Cursor::new(bytes), bytes.len() as u64, &window)
+            })
         })
     }
 
-    fn read_bytes(&self, path: PathBuf) -> BoxFuture<'_, IoResult<Vec<u8>>> {
+    fn read_bytes(&self, path: PathBuf, window: ByteWindow) -> BoxFuture<'_, IoResult<Vec<u8>>> {
         Box::pin(async move {
-            let inner = self.inner.read().unwrap();
-            match inner.entries.get(&path) {
-                Some(Entry::File(bytes, _)) => Ok(bytes.clone()),
-                Some(Entry::Dir) => Err(IoError::new(ErrorKind::IsADirectory, "is a directory")),
-                None => Err(IoError::from(ErrorKind::NotFound)),
-            }
+            self.with_file(&path, |bytes| {
+                read_binary(Cursor::new(bytes), bytes.len() as u64, &window)
+            })
         })
     }
 
@@ -575,6 +577,27 @@ mod tests {
     }
 
     #[test]
+    fn reads_apply_the_window() {
+        let fs = InMemoryFs::new();
+        let path = PathBuf::from("/t/log.txt");
+        fs.seed(&path, b"alpha\nbravo\ncharlie".to_vec());
+
+        let tail = LineWindow {
+            offset: -2,
+            limit: Some(1),
+        };
+        assert_eq!(
+            smol::block_on(fs.read(path.clone(), tail)).unwrap(),
+            "bravo\n"
+        );
+        let bytes = ByteWindow {
+            offset: -3,
+            len: Some(2),
+        };
+        assert_eq!(smol::block_on(fs.read_bytes(path, bytes)).unwrap(), b"li");
+    }
+
+    #[test]
     fn offload_total_bytes_counts_only_direct_files_and_reserves_directory_names() {
         const BODY: &[u8] = b"saved";
         let fs = Arc::new(InMemoryFs::new());
@@ -596,11 +619,12 @@ mod tests {
         smol::block_on(fs.write(PathBuf::from("/t/note.md"), b"hello-makima".to_vec())).unwrap();
 
         assert_eq!(
-            smol::block_on(fs.read(PathBuf::from("/t/note.md"))).unwrap(),
+            smol::block_on(fs.read(PathBuf::from("/t/note.md"), LineWindow::default())).unwrap(),
             "hello-makima"
         );
         assert_eq!(
-            smol::block_on(fs.read_bytes(PathBuf::from("/t/note.md"))).unwrap(),
+            smol::block_on(fs.read_bytes(PathBuf::from("/t/note.md"), ByteWindow::default()))
+                .unwrap(),
             b"hello-makima"
         );
 
@@ -622,13 +646,13 @@ mod tests {
         let fs = seeded();
 
         assert_eq!(
-            smol::block_on(fs.read(PathBuf::from("/t/missing")))
+            smol::block_on(fs.read(PathBuf::from("/t/missing"), LineWindow::default()))
                 .unwrap_err()
                 .kind(),
             ErrorKind::NotFound
         );
         assert_eq!(
-            smol::block_on(fs.read(PathBuf::from(ROOT)))
+            smol::block_on(fs.read(PathBuf::from(ROOT), LineWindow::default()))
                 .unwrap_err()
                 .kind(),
             ErrorKind::IsADirectory
@@ -636,13 +660,14 @@ mod tests {
 
         smol::block_on(fs.write(PathBuf::from("/t/bin.dat"), vec![0xff, 0xfe])).unwrap();
         assert_eq!(
-            smol::block_on(fs.read(PathBuf::from("/t/bin.dat")))
+            smol::block_on(fs.read(PathBuf::from("/t/bin.dat"), LineWindow::default()))
                 .unwrap_err()
                 .kind(),
             ErrorKind::InvalidData
         );
         assert_eq!(
-            smol::block_on(fs.read_bytes(PathBuf::from("/t/bin.dat"))).unwrap(),
+            smol::block_on(fs.read_bytes(PathBuf::from("/t/bin.dat"), ByteWindow::default()))
+                .unwrap(),
             vec![0xff, 0xfe]
         );
 
