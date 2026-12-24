@@ -387,6 +387,18 @@ mod tests {
             msg(START_MS + DAY_MS),
         ];
         publish(&store, LEGACY_VERSION, &legacy);
+        let total = |tokens: u32, by_model: Value| {
+            let mut row = meta(START_SECS + 5 * DAY_MS / 1000, by_model);
+            row["token_usage"] = json!({"input_tokens": tokens});
+            row
+        };
+        let split_later = [
+            header(LEGACY_VERSION),
+            total(7, json!({})),
+            turn(START_MS + 3 * DAY_MS),
+            total(9, json!({"large": {"input": 2}})),
+        ];
+        publish(&store, LEGACY_VERSION, &split_later);
 
         let picked = read_spending(dir.path()).unwrap();
         let mut whole = read_store(&store).unwrap();
@@ -395,7 +407,17 @@ mod tests {
         assert_eq!(picked, whole);
         assert_eq!(
             days_and_tokens(&picked),
-            [(1, 10), (1, 5), (0, 3), (1, 3), (2, 3), (0, 5), (1, 3)]
+            [
+                (1, 10),
+                (1, 5),
+                (0, 3),
+                (1, 3),
+                (2, 3),
+                (0, 5),
+                (1, 3),
+                (5, 7),
+                (3, 2)
+            ]
         );
         let last = picked.sessions[2].spends.last().unwrap();
         assert_eq!(last.model, ModelId::new("zenith", "large"));

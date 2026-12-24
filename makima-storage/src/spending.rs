@@ -144,8 +144,15 @@ impl JournalSpending {
     /// Whether the oldest usage came as one lump in a `meta` record, which is
     /// what rewriting a journal leaves. Its finished turns then tell the days.
     pub fn lump_ord(&self) -> Option<u64> {
-        let first = self.snapshots.iter().find(|snapshot| !snapshot.is_zero())?;
+        let first = self
+            .first_split()
+            .or_else(|| self.snapshots.iter().find(|snapshot| !snapshot.is_zero()))?;
         first.updated_at_ms.map(|_| first.ord)
+    }
+
+    fn first_split(&self) -> Option<&Snapshot> {
+        let mut snapshots = self.snapshots.iter();
+        snapshots.find(|snapshot| !snapshot.by_model.is_empty())
     }
 
     /// The `ord` of every snapshot that has to be dated by its neighbours.
@@ -275,30 +282,64 @@ impl JournalSpending {
         shares
     }
 
-    pub fn finish(mut self) -> (Vec<Spend>, Vec<f64>) {
-        // Totals without models are from before usage was split by model. A
-        // later snapshot that has models counts the same tokens again.
-        if self.snapshots.iter().any(|row| !row.by_model.is_empty()) {
-            self.snapshots.retain(|row| !row.by_model.is_empty());
+    fn time_of(&self, snapshot: &Snapshot) -> Option<u64> {
+        snapshot
+            .updated_at_ms
+            .or_else(|| self.time_near(snapshot.ord))
+    }
+
+    /// When {snapshot} was spent: at {at}, unless it is the {lump}.
+    fn shares(&self, snapshot: &Snapshot, lump: Option<u64>, at: u64) -> Vec<(u64, u64)> {
+        let shares = match lump {
+            Some(ord) if ord == snapshot.ord => self.lump_shares(ord),
+            _ => Vec::new(),
+        };
+        if shares.is_empty() {
+            return vec![(at, 1)];
         }
+        shares
+    }
+
+    /// What the total of the first snapshot with models has beyond them, and
+    /// when it was spent. In the summer of 2026 makima started an empty split
+    /// for a session that already had a total.
+    fn unsplit_rest(&self, lump: Option<u64>) -> Option<(TokenTotals, Vec<(u64, u64)>)> {
+        let split = self.first_split()?;
+        let models = split.by_model.iter();
+        let rest = models.fold(split.total, |rest, (_, usage)| {
+            rest.zip_with((*usage).into(), u64::saturating_sub)
+        });
+        if rest == TokenTotals::default() {
+            return None;
+        }
+        let mut before = self.snapshots.iter().rev();
+        let dated = before
+            .find(|snapshot| snapshot.ord < split.ord && !snapshot.is_zero())
+            .unwrap_or(split);
+        let at = self.time_of(dated).unwrap_or(self.created_at_ms);
+        Some((rest, self.shares(dated, lump, at)))
+    }
+
+    pub fn finish(mut self) -> (Vec<Spend>, Vec<f64>) {
         let lump = self.lump_ord();
         let mut ledger = Ledger {
             provider_unknown: self.legacy.is_some(),
             ..Ledger::default()
         };
+        if let Some(model) = &self.model
+            && let Some((rest, shares)) = self.unsplit_rest(lump)
+        {
+            spend(&mut ledger.spends, model, rest, None, &shares);
+        }
+        // Totals without models are from before usage was split by model. With
+        // the rest, the snapshots that have models count the same tokens.
+        if self.first_split().is_some() {
+            self.snapshots.retain(|row| !row.by_model.is_empty());
+        }
         let mut last_at = self.created_at_ms;
         for snapshot in mem::take(&mut self.snapshots) {
-            last_at = snapshot
-                .updated_at_ms
-                .or_else(|| self.time_near(snapshot.ord))
-                .unwrap_or(last_at);
-            let mut shares = match lump {
-                Some(ord) if ord == snapshot.ord => self.lump_shares(ord),
-                _ => Vec::new(),
-            };
-            if shares.is_empty() {
-                shares.push((last_at, 1));
-            }
+            last_at = self.time_of(&snapshot).unwrap_or(last_at);
+            let shares = self.shares(&snapshot, lump, last_at);
             if snapshot.by_model.is_empty() {
                 if let Some(model) = &self.model {
                     ledger.advance(model, snapshot.total, None, &shares);
@@ -373,22 +414,7 @@ impl Ledger {
                     .unpriced
                     .extend(self.spends.len()..self.spends.len() + shares.len());
             }
-            let whole: u64 = shares.iter().map(|(_, weight)| weight).sum();
-            let mut from = 0;
-            for (at_ms, weight) in shares {
-                let to = from + weight;
-                self.spends.push(Spend {
-                    at_ms: *at_ms,
-                    model: model.clone(),
-                    tokens: added.zip_with(added, |tokens, _| {
-                        portion(tokens, to, whole) - portion(tokens, from, whole)
-                    }),
-                    cost: billed.map_or(SpendCost::Unrecorded, |billed| {
-                        SpendCost::Recorded(billed * *weight as f64 / whole as f64)
-                    }),
-                });
-                from = to;
-            }
+            spend(&mut self.spends, model, added, billed, shares);
         }
         if let Some(settled) = settled {
             let settlement = SpendCost::Settled(self.settlements.len());
@@ -397,6 +423,32 @@ impl Ledger {
             }
             self.settlements.push(settled);
         }
+    }
+}
+
+/// Adds what was {billed} for {tokens}, split over {shares}.
+fn spend(
+    spends: &mut Vec<Spend>,
+    model: &ModelId,
+    tokens: TokenTotals,
+    billed: Option<f64>,
+    shares: &[(u64, u64)],
+) {
+    let whole: u64 = shares.iter().map(|(_, weight)| weight).sum();
+    let mut from = 0;
+    for (at_ms, weight) in shares {
+        let to = from + weight;
+        spends.push(Spend {
+            at_ms: *at_ms,
+            model: model.clone(),
+            tokens: tokens.zip_with(tokens, |tokens, _| {
+                portion(tokens, to, whole) - portion(tokens, from, whole)
+            }),
+            cost: billed.map_or(SpendCost::Unrecorded, |billed| {
+                SpendCost::Recorded(billed * *weight as f64 / whole as f64)
+            }),
+        });
+        from = to;
     }
 }
 
@@ -950,6 +1002,59 @@ mod tests {
             row(1, 60, by_model.unwrap_or(json!({}))),
         ];
         assert_eq!(tokens_by_hour(&records), expected);
+    }
+
+    /// A session from before the split went on with an empty split for a
+    /// while, so its first one can lack what the total before it has.
+    #[test_case(100, &[(1, 60), (2, 40), (3, 5)] ; "old_part_left_out")]
+    #[test_case(40, &[(2, 40), (3, 5)] ; "everything_included")]
+    #[test_case(30, &[(2, 40), (3, 5)] ; "total_below_the_split")]
+    fn a_split_is_completed_from_its_total(total: u32, expected: &[(u64, u64)]) {
+        let row = |hours: u64, total: u32, by_model| {
+            let mut row = meta(START_SECS + hours * HOUR_SECS, by_model);
+            row["token_usage"] = json!({"input_tokens": total});
+            row
+        };
+        let split = |input| json!({OTHER_MODEL: {"input": input}});
+        let records = [
+            header(2),
+            row(0, 50, json!({})),
+            row(1, 60, json!({})),
+            row(2, total, split(40)),
+            row(3, total + 5, split(45)),
+        ];
+        assert_eq!(tokens_by_hour(&records), expected);
+    }
+
+    /// The rest has no price of its own, so one that settles later is not for
+    /// it, and it belongs to the header's model even if the split has that.
+    #[test]
+    fn the_rest_of_a_lump_goes_to_the_model_of_the_header() {
+        let (first, second) = (id_at(START_MS), id_at(START_MS + 24 * HOUR_MS));
+        let mut lump = meta(
+            START_SECS + 25 * HOUR_SECS,
+            json!([total(PROVIDER, MODEL, 8, None)]),
+        );
+        lump["token_usage"] = json!({"input_tokens": 108});
+        let records = [
+            header(LOG_FORMAT_VERSION),
+            turn(first, 10),
+            turn(second, 30),
+            lump,
+            usage(&[total(PROVIDER, MODEL, 9, Some(9.0))]),
+            msg(START_MS + 48 * HOUR_MS),
+        ];
+        let model = format!("{PROVIDER}/{MODEL}");
+        assert_eq!(
+            spent(&records),
+            [
+                (0, model.clone(), 25, SpendCost::Unrecorded),
+                (24, model.clone(), 75, SpendCost::Unrecorded),
+                (0, model.clone(), 2, SpendCost::Settled(0)),
+                (24, model.clone(), 6, SpendCost::Settled(0)),
+                (48, model, 1, SpendCost::Settled(0)),
+            ]
+        );
     }
 
     #[test_case(json!("not an object") ; "wrong_shape")]

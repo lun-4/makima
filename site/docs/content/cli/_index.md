@@ -193,7 +193,7 @@ The command only reads. It is safe to run while Makima works, and it never migra
 - `--print` runs with plain text input are not stored, so they are not counted. Neither are `/btw` questions, nor responses that failed or were cancelled.
 - Claude Agent reports the input of only the last response when Claude answers several times in one step. Its input, cache and cost are a bit low.
 - A session keeps running totals without a time. `stats` dates each step by the message next to it, which is usually exact to a few seconds.
-- A session from before December 2026 that you opened again has one total for its old part. `stats` spreads it over the turns that finished, or puts it on the day the session was last used. The sum is right, the days and models per day are approximate.
+- A session from before December 2026 that you opened again has one total for its old part. `stats` spreads it over the turns that finished, or puts it on the day the session was last used. The sum is right, the days and models per day are approximate. What a session spent before Makima counted per model goes to the model it started with.
 - When you reopen a session whose model had no price and has one now, Makima records one cost for all its old tokens. `stats` shares it between the days by their tokens.
 - Each directory counts by itself, so two worktrees of a repository are two projects.
 - Sessions that wait for a migration are not counted, and a warning says how many.
