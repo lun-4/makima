@@ -587,3 +587,46 @@ fn what_a_hook_adds_to_the_input_is_not_saved(nested: bool) {
         assert!(format!("{calls:?}").contains(INNER));
     });
 }
+
+/// A tool gets all of what a call returned, and whoever looks on gets no more of
+/// it than the model would.
+#[test_case(false ; "of_the_model")]
+#[test_case(true ; "nested")]
+fn only_the_caller_gets_all_of_a_long_output(nested: bool) {
+    const LINES: usize = 10_000;
+    smol::block_on(async {
+        let mut fixture = fixture(Ending::Success);
+        let text = format!("{REPLY}\n").repeat(LINES);
+        let long = text.clone();
+        let reply = local_tool(ToolAudience::all(), move |_, _| {
+            let long = long.clone();
+            Box::pin(async move { Ok(long) })
+        });
+        fixture.ctx.local_tools = Arc::new(HashMap::from([(RUN.to_owned(), reply)]));
+        fixture.ctx.turn_bindings = Arc::new(TurnToolBindings::capture(
+            &fixture.ctx.registry,
+            &fixture.ctx.local_tools,
+            None,
+        ));
+        let outer = stub_call(OUTER, &fixture.ctx.event_tx);
+        let ctx = fixture.ctx.for_child(Arc::clone(&outer));
+        let input = json!({});
+        let call = if nested {
+            nested_call(&ctx, RUN, &input)
+        } else {
+            outer
+        };
+        let returned = run(RUN, &input, &ctx.for_child(Arc::clone(&call))).await;
+        assert_eq!(returned.output.as_text(), text);
+
+        let told = fixture.told(call.id()).await;
+        let Some(AgentEvent::ToolDone(done)) = told.last() else {
+            panic!("no end: {told:?}");
+        };
+        let shown = done.output.as_text().lines().count();
+        let limit = ctx.config.max_output_lines;
+        assert_eq!(shown, if nested { limit } else { LINES });
+        let annotation = done.annotation.clone().or_else(|| done.output.annotation());
+        assert_eq!(annotation, Some(format!("{LINES} lines")));
+    });
+}

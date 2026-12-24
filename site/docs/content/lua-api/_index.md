@@ -1040,7 +1040,7 @@ of the model);
 `"ToolStart"` adds `summary`, the tool's header summary, which may span
 several lines (a one-line header takes the first);
 `"ToolDone"` adds `is_error` and `bytes`, the size of the text the model
-reads. A call that ran also has `input` (the input the tool received) and
+reads, or for a call that another call made, of the text that frontends show. A call that ran also has `input` (the input the tool received) and
 `duration_ms` (the execution alone, without the wait for a permission or a
 file lock). A call that never started, like a denied one, has neither.
 `background` is true for a call that ended in the background, after its turn

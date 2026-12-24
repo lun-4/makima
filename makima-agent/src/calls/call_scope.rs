@@ -14,6 +14,7 @@ use thiserror::Error;
 use super::CallSaver;
 use super::call_feed::{Answers, CallFeed, CallRef, CallStatus, CallView};
 use crate::cancel::{CancelToken, CancelTrigger};
+use crate::tools::offload::OutputLimits;
 use crate::types::{AgentId, EventSender, ToolDoneEvent};
 
 const CALL_CANCELLED: &str = "cancelled";
@@ -110,6 +111,8 @@ pub struct ModelCall {
     /// Gets the result if the call moves. Without one it cannot move.
     pub agent: Option<AgentId>,
     pub saver: Option<Arc<CallSaver>>,
+    /// How much of what a call under it returned others get to see.
+    pub limits: OutputLimits,
     pub events: EventSender,
     /// Hears the id of the call when it moves.
     pub moves: Option<flume::Sender<String>>,
@@ -128,6 +131,7 @@ impl ModelCall {
             },
             agent: None,
             saver: None,
+            limits: OutputLimits::default(),
             events: EventSender::unheard(),
             moves: None,
         }
@@ -163,6 +167,7 @@ pub struct CallScope {
     spec: CallSpec,
     feed: Arc<CallFeed>,
     saver: Option<Arc<CallSaver>>,
+    limits: OutputLimits,
     agent: Option<AgentId>,
     run: CancelToken,
     cancel: CancelToken,
@@ -178,6 +183,7 @@ impl CallScope {
             spec,
             agent,
             saver,
+            limits,
             events,
             moves,
         } = call;
@@ -187,6 +193,7 @@ impl CallScope {
         }
         Self {
             saver,
+            limits,
             agent,
             moves,
             ..Self::with_feed(MakimaId::generate(), CallOrigin::Model, spec, feed, run)
@@ -208,6 +215,7 @@ impl CallScope {
             spec,
             feed: Arc::new(feed),
             saver: None,
+            limits: OutputLimits::default(),
             agent: None,
             run: run.clone(),
             cancel,
@@ -256,6 +264,7 @@ impl CallScope {
                 },
             }),
             saver: parent.saver.clone().filter(|_| public),
+            limits: parent.limits.clone(),
             ..Self::with_feed(key, CallOrigin::Nested, spec, feed, run)
         });
         // Held until the call is announced, so its caller cannot end it first.
@@ -480,6 +489,7 @@ impl CallScope {
         for child in open {
             child.settle(child.cancelled());
         }
+        self.cut(&mut done);
         if let Some(saver) = &self.saver {
             saver.ended(&done, self.feed.view().usage);
         }
@@ -491,6 +501,22 @@ impl CallScope {
             family.children.retain(|child| child.key != key);
         }
         self.feed.end(done);
+    }
+
+    /// The call that made this one has all of its text already, which can be any
+    /// length. Everybody else gets as much of it as a model would.
+    fn cut(&self, done: &mut ToolDoneEvent) {
+        if self.caller.is_none() {
+            return;
+        }
+        let size = done.output.annotation();
+        if done
+            .output
+            .text_mut()
+            .is_some_and(|text| self.limits.cut(text))
+        {
+            done.annotation = done.annotation.take().or(size);
+        }
     }
 
     /// Refuses any later move, which decides who the result answers.

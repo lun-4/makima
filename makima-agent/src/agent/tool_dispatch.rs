@@ -1351,6 +1351,7 @@ async fn execute_tool_calls(
                 spec: call_spec(&ctx.registry, &name, &input),
                 agent,
                 saver: saver(),
+                limits: OutputLimits::from_config(&ctx.config),
                 events: ctx.event_tx.clone(),
                 moves: Some(move_tx.clone()),
             },

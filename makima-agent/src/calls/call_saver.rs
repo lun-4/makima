@@ -10,16 +10,13 @@ use serde::Serialize;
 
 use super::{CallRef, CallSpec};
 use crate::journal::SessionJournal;
-use crate::tools::offload::OutputLimits;
-use crate::tools::truncation::truncate_output;
-use crate::types::{AgentId, ToolDoneEvent, ToolOutput};
+use crate::types::{AgentId, ToolDoneEvent};
 
 /// Every call has its record. The inputs and outputs of nested ones share an
 /// allowance, since a script can make any number of calls.
 pub struct CallSaver {
     journal: Arc<SessionJournal>,
     agent: Option<AgentId>,
-    limits: OutputLimits,
     nested_bytes_left: AtomicUsize,
 }
 
@@ -32,7 +29,6 @@ impl CallSaver {
         Arc::new(Self {
             journal,
             agent,
-            limits: OutputLimits::from_config(config),
             nested_bytes_left: AtomicUsize::new(config.max_nested_output_bytes),
         })
     }
@@ -51,14 +47,9 @@ impl CallSaver {
     }
 
     pub(crate) fn ended(&self, done: &ToolDoneEvent, usage: Option<String>) {
-        let output = if done.call.is_nested() {
-            // The calling tool got all of the text; this is what a reader gets.
-            Some(self.cut(done.output.clone())).filter(|output| self.affords(output))
-        } else {
-            Some(done.output.clone())
-        };
+        let saved = !done.call.is_nested() || self.affords(&done.output);
         let end = CallEnd {
-            output,
+            output: saved.then(|| done.output.clone()),
             is_error: done.is_error,
             cut_short: done.cut_short,
             annotation: done.annotation.clone(),
@@ -70,19 +61,6 @@ impl CallSaver {
             written_path: done.written_path.clone(),
         };
         self.journal.record_call(&done.call.id, CallOp::Ended(end));
-    }
-
-    fn cut(&self, mut output: ToolOutput) -> ToolOutput {
-        if let ToolOutput::Plain(body) | ToolOutput::Markdown(body) | ToolOutput::ReadDir(body) =
-            &mut output
-        {
-            let OutputLimits {
-                max_lines,
-                max_bytes,
-            } = self.limits;
-            body.text = truncate_output(std::mem::take(&mut body.text), max_lines, max_bytes);
-        }
-        output
     }
 
     /// Takes {value} out of the allowance, if it still fits.
@@ -116,6 +94,8 @@ mod tests {
     use super::*;
     use crate::calls::ModelCall;
     use crate::cancel::CancelToken;
+    use crate::tools::offload::OutputLimits;
+    use crate::types::ToolOutput;
     use crate::{CallScope, EventSender};
 
     const SCRIPT: &str = "script";
@@ -146,6 +126,7 @@ mod tests {
         let script = Arc::new(CallScope::new(
             ModelCall {
                 saver: Some(CallSaver::new(Arc::clone(&journal), None, &config)),
+                limits: OutputLimits::from_config(&config),
                 ..ModelCall::stub(SCRIPT, SCRIPT)
             },
             &run,
@@ -168,10 +149,8 @@ mod tests {
         assert_eq!(nested.len(), CALLS);
         assert!(nested.iter().all(|call| call.end.is_some()));
         let first = nested[0].output().unwrap().as_text();
-        assert_eq!(
-            first.lines().filter(|line| *line == LINE).count(),
-            LINES_SAVED
-        );
+        assert!(first.starts_with(LINE));
+        assert_eq!(first.lines().count(), LINES_SAVED);
         assert!(nested[CALLS - 1].output().is_none());
         let saved: usize = nested
             .iter()

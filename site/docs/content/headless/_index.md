@@ -121,7 +121,7 @@ Claude Code's messages show the calls that a model makes, and not the ones that 
 | `kind` | what sort of tool it says it is: `read`, `edit`, `execute` and so on. Missing if it does not say |
 | `status` | `pending`, then `started`, then `completed` or `failed` |
 | `input` | what the call runs with, in the `started` message |
-| `output` | the text that the tool returned, in the last message |
+| `output` | the text that the tool returned, in the last message. For a call inside another it is cut to `agent.max_output_lines` and `agent.max_output_bytes`, because a script gets outputs of any length |
 | `duration_ms` | how long the tool ran, without the wait for a permission. Missing for a call that never ran |
 | `parent_tool_use_id` | the call that spawned the agent, for a call of a subagent |
 
