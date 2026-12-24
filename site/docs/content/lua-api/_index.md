@@ -2313,7 +2313,7 @@ that no longer exist, or that the configuration now blocks, are dropped.
 **Parameters:**
 
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context; the fork is a child of its agent.
-- `{opts?}` (`table?`) `temporary` (boolean, default false) as for `makima.agent.spawn`.
+- `{opts?}` (`table?`) `temporary` (boolean, default false) as for `makima.agent.spawn`. `max_continuation_turns` (integer, temporary forks only) replaces the `agent.max_continuation_turns` setting: how often a reply cut at the output limit is sent back to be continued. With 0 a reply without tool calls ends the turn as it is, even when it is cut or empty.
 
 **Returns:** ([`Agent?`](#makima-agent-Agent), `string?`) The fork.
 

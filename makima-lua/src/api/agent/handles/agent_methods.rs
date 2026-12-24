@@ -126,10 +126,11 @@ enum Continuation {
     Custom(String),
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct ForkOpts {
     #[serde(default)]
     temporary: bool,
+    max_continuation_turns: Option<u32>,
     #[serde(flatten)]
     unknown: BTreeMap<String, IgnoredAny>,
 }
@@ -841,7 +842,7 @@ async fn agent_replace_history(
 /// reactivation each tool is bound to its current registration and tools
 /// that no longer exist, or that the configuration now blocks, are dropped.
 /// @param ctx LuaCtx Invocation context; the fork is a child of its agent.
-/// @param opts table? `temporary` (boolean, default false) as for `makima.agent.spawn`.
+/// @param opts table? `temporary` (boolean, default false) as for `makima.agent.spawn`. `max_continuation_turns` (integer, temporary forks only) replaces the `agent.max_continuation_turns` setting: how often a reply cut at the output limit is sent back to be continued. With 0 a reply without tool calls ends the turn as it is, even when it is cut or empty.
 /// @return (Agent?, string?) The fork.
 #[lua_fn(name = "fork")]
 async fn agent_fork(
@@ -850,18 +851,20 @@ async fn agent_fork(
     ctx: UserDataRef<LuaCtx>,
     opts: Option<ForkOpts>,
 ) -> mlua::Result<Pair<LuaAgent>> {
-    let temporary = match opts {
-        Some(opts) => {
-            if let Some(key) = opts.unknown.keys().next() {
-                return Err(mlua::Error::runtime(format!(
-                    "{}: {key}",
-                    AgentApiError::UnknownForkOption
-                )));
-            }
-            opts.temporary
-        }
-        None => false,
-    };
+    let ForkOpts {
+        temporary,
+        max_continuation_turns,
+        unknown,
+    } = opts.unwrap_or_default();
+    if let Some(key) = unknown.keys().next() {
+        return Err(mlua::Error::runtime(format!(
+            "{}: {key}",
+            AgentApiError::UnknownForkOption
+        )));
+    }
+    if max_continuation_turns.is_some() && !temporary {
+        return Err(mlua::Error::runtime(AgentApiError::DurableForkContinuation));
+    }
     compaction_guard(&ctx, None)?;
     let active = try_pair!(authorize(&lua, &ctx, &this));
     try_pair!(validate_plugin_effect(&lua));
@@ -898,7 +901,17 @@ async fn agent_fork(
         }
     };
     let source = agent.manager.reference(agent.id);
-    let session = try_pair!(build_fork(&lua, &context, &source, seed, temporary).await);
+    let session = try_pair!(
+        build_fork(
+            &lua,
+            &context,
+            &source,
+            seed,
+            temporary,
+            max_continuation_turns
+        )
+        .await
+    );
     let fork = try_pair!(lookup(session.agent.manager(), session.agent_id, &lua));
     retain_session(&lua, session, owner);
     Ok((Some(fork), None))

@@ -82,7 +82,7 @@ makima.api.register_command({
   arguments = { raw = true, required = true, name = "question" },
   handler = function(opts, ctx)
     local agent = must(must(ctx, NO_AGENT):agent())
-    local fork = must(agent:fork(ctx, { temporary = true }))
+    local fork = must(agent:fork(ctx, { temporary = true, max_continuation_turns = 0 }))
     if makima.ui.session_views() then
       show_answer(fork, ctx, opts)
       return

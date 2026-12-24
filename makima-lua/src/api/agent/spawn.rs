@@ -1062,6 +1062,7 @@ pub(super) async fn build_session(
         lineage: None,
         mcp: child_template.mcp.as_ref().map(McpSession::fresh),
         frozen: None,
+        max_continuation_turns: None,
     };
     let session = try_pair!(
         open_session(
@@ -1087,6 +1088,8 @@ pub(super) struct SessionSeed {
     pub(super) lineage: Option<ConversationLink>,
     pub(super) mcp: Option<McpSession>,
     pub(super) frozen: Option<Arc<RequestInputs>>,
+    /// Replaces the setting of the same name.
+    pub(super) max_continuation_turns: Option<u32>,
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1138,13 +1141,17 @@ pub(super) async fn open_session(
         seed.lineage,
         publication,
         |agent_id| {
-            agent_params(
+            let mut params = agent_params(
                 &parent.context,
                 agent_id,
                 child.model,
                 child.provider,
                 audience,
-            )
+            );
+            if let Some(turns) = seed.max_continuation_turns {
+                params.config.max_continuation_turns = turns;
+            }
+            params
         },
     )
     .await?;
@@ -1206,6 +1213,7 @@ pub(in crate::api::agent) async fn build_fork(
     source: &AgentRef,
     seed: ForkSeed,
     temporary: bool,
+    max_continuation_turns: Option<u32>,
 ) -> Result<LuaSession, String> {
     let mut parent = SessionParent::resolve(lua, ctx)?;
     parent.ensure_root_context(lua, ctx).await?;
@@ -1327,6 +1335,7 @@ pub(in crate::api::agent) async fn build_fork(
         lineage,
         mcp: inputs.mcp.clone(),
         frozen: Some(inputs),
+        max_continuation_turns,
     };
     open_session(
         lua,

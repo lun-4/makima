@@ -4,7 +4,7 @@ use makima_agent::test_util::TINY_PNG;
 use makima_agent::{AgentEvent, Envelope, TurnTicket, UNAVAILABLE_RESULT};
 use makima_commands::{CommandAttachment, CommandError, CommandFuture};
 use makima_lua::test_support::{PluginHostTestExt, background_reply};
-use makima_providers::{ConversationEnd, ImageMediaType, ImageSource};
+use makima_providers::{ConversationEnd, ImageMediaType, ImageSource, StopReason};
 use test_case::test_case;
 
 const PROMPT: &str = "fix the build";
@@ -387,6 +387,42 @@ fn btw_failure_is_the_reply(response: Result<StreamResponse, AgentError>, expect
         }
         assert_eq!(answer(reply).await, Err(expected.into()));
         assert!(session.messages().is_empty());
+        shutdown_manager(&session.manager).await;
+    });
+}
+
+/// A question is one request, whatever comes back. The agent loop would send
+/// a cut answer back to be continued, and tell a model that stays silent after
+/// tool calls to go on with the task.
+#[test_case(ANSWER, StopReason::MaxTokens, Ok(ANSWER); "cut at the output limit")]
+#[test_case("", StopReason::EndTurn, Err(NO_ANSWER); "silent after tool calls")]
+fn btw_takes_the_first_reply(text: &str, stop_reason: StopReason, expected: Result<&str, &str>) {
+    smol::block_on(async {
+        let session = Session::open().await;
+        let turn = session.send(PROMPT);
+        let first = session.request("turn request").await;
+        first.reply.send(tool_calls(&[FIRST_CALL])).unwrap();
+        session.tool_started().await;
+        session.gate("open").await;
+        let next = session.request("request after the tool").await;
+        next.reply.send(support::canned_reply(FINAL_REPLY)).unwrap();
+        bounded_at("turn", turn.wait()).await;
+
+        let reply = smol::spawn(session.ask(&[]).await);
+        let request = session.request("btw request").await;
+        request
+            .reply
+            .send(StreamResponse {
+                stop_reason: Some(stop_reason),
+                ..support::canned_reply(text)
+            })
+            .unwrap();
+        let asked_again = async { Err(session.request("another request").await.messages) };
+        let answer = async { Ok(answer(reply).await) };
+        assert_eq!(
+            futures_lite::future::or(answer, asked_again).await,
+            Ok(expected.map(str::to_owned).map_err(str::to_owned))
+        );
         shutdown_manager(&session.manager).await;
     });
 }

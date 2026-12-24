@@ -397,6 +397,8 @@ fn fork_reuses_source_request_and_dispatches_pinned_bindings() {
             local child = assert(makima.agent.spawn(ctx, {{ inherit_provider = true, silent = true }}))
             local ok, err = pcall(child.fork, child, ctx, {{ durable = true }})
             assert(not ok and tostring(err):find("{UNKNOWN_FORK_OPTION}", 1, true), tostring(err))
+            ok, err = pcall(child.fork, child, ctx, {{ max_continuation_turns = 0 }})
+            assert(not ok and tostring(err):find("{DURABLE_FORK_CONTINUATION}", 1, true), tostring(err))
             assert(assert(assert(child:send(ctx, "{PROMPT} " .. child:id(), {{ when = "idle" }})):wait(ctx)).text == "{FIRST_REPLY}")
             local fork = assert(child:fork(ctx))
             assert(assert(assert(fork:send(ctx, "{HANDOFF}", {{ when = "idle" }})):wait(ctx)).text == "{SECOND_REPLY}")
@@ -1488,5 +1490,7 @@ const EMPTY_HISTORY: &str = AgentApiError::EmptyHistory.message();
 const SHOW_TEMPORARY_AGENT: &str = AgentApiError::ShowTemporaryAgent.message();
 
 const UNKNOWN_FORK_OPTION: &str = AgentApiError::UnknownForkOption.message();
+
+const DURABLE_FORK_CONTINUATION: &str = AgentApiError::DurableForkContinuation.message();
 
 const UNKNOWN_SPAWN_OPTION: &str = AgentApiError::UnknownSpawnOption.message();
