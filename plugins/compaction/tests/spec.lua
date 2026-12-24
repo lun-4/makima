@@ -27,6 +27,12 @@ local FULL_REQUEST = 40423
 local TYPICAL_REQUEST = 35056
 local BIG_ROUND_REQUEST = 37500
 local TOOL_ABORTED = "tool call aborted"
+local TOOL_RESULT_BUDGET = 64 * 1024
+local COLLAPSED = "[tool result]"
+local RESULT = "what the tool call returned"
+local SHORT_RESULT = "ok"
+-- Bytes of a small result that is still longer than the placeholder.
+local SMALL = 100
 
 local strategies = {}
 makima.compaction = {
@@ -95,7 +101,8 @@ local function world(history, replies)
   makima.agent.spawn = function(ctx, opts)
     eq(ctx, CTX)
     local recorded = table.clone(opts)
-    recorded.messages = table.clone(opts.messages)
+    -- A copy of every block: a retry edits these in place.
+    recorded.messages = makima.json.decode(assert(makima.json.encode(opts.messages)))
     table.insert(log.spawns, recorded)
     return child("summary")
   end
@@ -103,7 +110,8 @@ local function world(history, replies)
   function agent:config()
     return { model = MODEL }
   end
-  function agent:history()
+  function agent:history(_, opts)
+    log.history_opts = opts
     return table.clone(history)
   end
   function agent:fork(_, opts)
@@ -134,7 +142,7 @@ local function texts(messages)
   return table.concat(out, " ")
 end
 
-local function tool_round(id)
+local function tool_round(id, result)
   return {
     {
       role = "assistant",
@@ -143,7 +151,7 @@ local function tool_round(id)
         { type = "tool_use", id = id, name = "read", input = {} },
       },
     },
-    { role = "user", content = { { type = "tool_result", tool_use_id = id, content = "result " .. id } } },
+    { role = "user", content = { { type = "tool_result", tool_use_id = id, content = result or "result " .. id } } },
   }
 end
 
@@ -169,16 +177,106 @@ case("summary_sends_stripped_history_without_tools", function()
   eq(
     texts(spawned.messages),
     "user[text:look,text:[image]] "
-      .. "assistant[tool_use:t1] user[tool_result:[tool result]] "
+      .. "assistant[tool_use:t1] user[tool_result:result t1] "
       .. "assistant[tool_use:t2] user[tool_result:result t2] "
       .. "assistant[tool_use:t3] user[tool_result:result t3] "
       .. "assistant[tool_use:t4] user[tool_result:result t4]"
   )
   eq(history[1].content[2].type, "image", "the agent's history is not changed")
+  -- Hundreds of megabytes of it would not fit in the memory of the VM.
+  same(log.history_opts, { image_data = false })
   eq(#log.sends, 1)
   eq(log.sends[1].message, prompts.summary_user(INSTRUCTIONS))
   th.has(log.sends[1].message, "Additional instructions:\n" .. INSTRUCTIONS)
   same(log.replaced, checkpoint(SUMMARY))
+end)
+
+--- A history with one tool round per entry of {rounds}, oldest first: the
+--- sizes in bytes of the results its parallel calls got.
+local function sized_history(rounds)
+  local history = { text("user", "u1") }
+  for _, sizes in ipairs(rounds) do
+    local calls, results = {}, {}
+    for i, size in ipairs(sizes) do
+      local id = #history .. "." .. i
+      table.insert(calls, { type = "tool_use", id = id, name = "read", input = {} })
+      table.insert(results, { type = "tool_result", tool_use_id = id, content = string.rep("x", size) })
+    end
+    table.insert(history, { role = "assistant", content = calls })
+    table.insert(history, { role = "user", content = results })
+  end
+  return history
+end
+
+--- Whether each tool result of {messages} is still there, oldest first.
+local function kept_results(messages)
+  local kept = {}
+  for _, message in ipairs(messages) do
+    for _, block in ipairs(message.content) do
+      if block.type == "tool_result" then
+        table.insert(kept, block.content ~= COLLAPSED)
+      end
+    end
+  end
+  return kept
+end
+
+local BUDGET_CASES = {
+  {
+    name = "keeps_every_result_that_fits",
+    rounds = { { SMALL }, { SMALL, SMALL }, { TOOL_RESULT_BUDGET - 3 * SMALL } },
+    kept = { true, true, true, true },
+  },
+  {
+    name = "collapses_the_oldest_past_it",
+    rounds = { { SMALL, SMALL }, { TOOL_RESULT_BUDGET - SMALL } },
+    kept = { false, true, true },
+  },
+  {
+    name = "is_not_spent_on_an_oversized_result",
+    rounds = { { SMALL }, { SMALL, TOOL_RESULT_BUDGET + 1 } },
+    kept = { true, true, false },
+  },
+  {
+    name = "spares_a_result_as_short_as_the_placeholder",
+    rounds = { { #COLLAPSED }, { TOOL_RESULT_BUDGET } },
+    kept = { true, true },
+  },
+}
+
+for _, c in ipairs(BUDGET_CASES) do
+  case("summary_tool_result_budget_" .. c.name, function()
+    local agent, log = world(sized_history(c.rounds), { completed(SUMMARY) })
+    assert(run("summary", agent))
+    same(kept_results(log.spawns[1].messages), c.kept)
+  end)
+end
+
+case("summary_collapses_tool_results_before_dropping_a_round", function()
+  local last_round = "user[text:u2] assistant[text:a2]"
+  local function whole(result)
+    return "user[text:u1] assistant[tool_use:t1] user[tool_result:" .. result .. "] assistant[text:a1] " .. last_round
+  end
+  for _, c in ipairs({
+    { result = RESULT, sent = { whole(RESULT), whole(COLLAPSED), last_round } },
+    -- Collapsing this one frees nothing, so the round goes right away.
+    { result = SHORT_RESULT, sent = { whole(SHORT_RESULT), last_round } },
+  }) do
+    local call, answer = table.unpack(tool_round("t1", c.result))
+    local replies = table.create(#c.sent - 1, failed("context_overflow", OVERFLOW))
+    table.insert(replies, completed(SUMMARY))
+    local agent, log = world(
+      { text("user", "u1"), call, answer, text("assistant", "a1"), text("user", "u2"), text("assistant", "a2") },
+      replies
+    )
+    assert(run("summary", agent))
+    local sent = {}
+    for _, spawned in ipairs(log.spawns) do
+      table.insert(sent, texts(spawned.messages))
+    end
+    same(sent, c.sent)
+    same(log.replaced, checkpoint(SUMMARY))
+  end
 end)
 
 case("summary_drops_oldest_round_on_overflow", function()
@@ -196,14 +294,41 @@ case("summary_drops_oldest_round_on_overflow", function()
   )
 end)
 
+local function text_rounds(count)
+  local history = {}
+  for i = 1, count do
+    table.insert(history, text("user", "u" .. i))
+    table.insert(history, text("assistant", "a" .. i))
+  end
+  return history
+end
+
 case("summary_gives_up_after_three", function()
   local overflow = failed("context_overflow", OVERFLOW)
-  local agent, log = world({ text("user", "u1") }, { overflow, overflow, overflow })
+  local agent, log = world(text_rounds(4), { overflow, overflow, overflow })
   local ok, err = run("summary", agent)
   eq(ok, false)
   eq(err, OVERFLOW)
   eq(#log.spawns, 3)
   eq(log.replaced, nil)
+end)
+
+case("summary_fails_rather_than_drop_the_only_round", function()
+  local overflow = failed("context_overflow", OVERFLOW)
+  local call, answer = table.unpack(tool_round("t1", RESULT))
+  for _, c in ipairs({
+    { history = text_rounds(1), spawns = 1 },
+    { history = { text("user", "u1"), call, answer, text("assistant", "a1") }, spawns = 2 },
+  }) do
+    local replies = table.create(c.spawns, overflow)
+    table.insert(replies, completed(SUMMARY))
+    local agent, log = world(c.history, replies)
+    local ok, err = run("summary", agent)
+    eq(ok, false)
+    eq(err, OVERFLOW)
+    eq(#log.spawns, c.spawns)
+    eq(log.replaced, nil)
+  end
 end)
 
 case("setup_error_raises_failed_with_message", function()
@@ -362,7 +487,7 @@ end)
 
 case("auto_summarizes_once_after_the_instruct_fallback_failed", function()
   local overflow = failed("context_overflow", OVERFLOW)
-  local agent, log = world({ text("user", "u1") }, { truncated(INCOMPLETE), overflow, overflow, overflow })
+  local agent, log = world(text_rounds(4), { truncated(INCOMPLETE), overflow, overflow, overflow })
   local ok, err = run("auto", agent, { context_window = SMALL_WINDOW, request_tokens = TYPICAL_REQUEST })
   eq(ok, false)
   eq(err, OVERFLOW)

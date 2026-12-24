@@ -1,6 +1,6 @@
--- Drives the view_image handler on its error paths and the pass-through
--- path. Downscaling and gif re-encoding are covered by the view_image tests
--- in makima-lua/tests/plugin_host/dispatch.rs.
+-- Drives the view_image handler on its error paths and a small image. Larger
+-- files and other formats are covered by the view_image tests in
+-- makima-lua/tests/plugin_host/dispatch.rs.
 
 local shorten_path = require("makima.shorten_path")
 local th = require("makima.test_helpers")

@@ -927,7 +927,8 @@ impl<'h> Agent<'h> {
             }
         }
         if let Some(mcp) = &self.mcp {
-            self.turn_bindings.extend_mcp_tools(mcp, tools.to_mut());
+            self.turn_bindings
+                .extend_mcp_tools(mcp, &ctx.tool_filter, tools.to_mut());
         }
         if let Some(names) = &def.tools {
             tools = Cow::Owned(filter_tools(&tools, names));
@@ -1105,8 +1106,10 @@ impl<'h> Agent<'h> {
             if !self.cancel.is_cancelled() {
                 self.mark_request();
             }
-            self.context_size +=
-                estimate_message_tokens(&self.history.as_slice()[history_len_before..]);
+            self.context_size += estimate_message_tokens(
+                &self.history.as_slice()[history_len_before..],
+                &self.model.image_limits,
+            );
             // Tools the round changed reach the next request: count them
             // in the measured size before deciding whether to compact.
             self.reconcile_request_tools().await;
@@ -1438,10 +1441,13 @@ impl<'h> Agent<'h> {
                         .context_size
                         .saturating_add(estimate_message_tokens(
                             &self.history.as_slice()[measurement.tip.len..],
+                            &inputs.model.image_limits,
                         ))
                 }
-                None => estimate_message_tokens(self.history.as_slice())
-                    .saturating_add(inputs.overhead_tokens()),
+                None => {
+                    estimate_message_tokens(self.history.as_slice(), &inputs.model.image_limits)
+                        .saturating_add(inputs.overhead_tokens())
+                }
             },
         )
     }

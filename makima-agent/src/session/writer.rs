@@ -5,6 +5,8 @@
 //! identical records are re-sent until the store acknowledges them: appends
 //! are idempotent, so a retry after an unknown outcome cannot duplicate them.
 
+mod oversize;
+
 use crate::{ToolOutput, journal::SessionJournal};
 use event_listener::EventListener;
 use makima_domain::LockExt;
@@ -37,6 +39,8 @@ use std::{
     time::Duration,
 };
 use tracing::warn;
+
+use self::oversize::fit_images;
 
 #[cfg(not(test))]
 const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
@@ -594,7 +598,9 @@ impl Actor {
             let result = self
                 .stalled(smol::unblock(move || {
                     with_lease(&*store, state.as_ref(), id, lease.as_ref(), |lease| {
-                        initialize_session(&*store, lease, &session)
+                        initialize_session(&*store, lease, &session, |record| {
+                            fit_images(id, slice::from_mut(record), store.max_write_bytes())
+                        })
                     })
                 }))
                 .await;
@@ -711,7 +717,7 @@ impl Actor {
                 Err(error) => self.reject(records.len(), reply, &error),
             }
         }
-        match journal_records(&bytes) {
+        match self.store_records(&bytes, atomic) {
             Ok(records) => Some(Batch {
                 atomic,
                 lease,
@@ -727,6 +733,17 @@ impl Actor {
                 None
             }
         }
+    }
+
+    /// Splits `bytes` into records the store can take. An `atomic` batch has to
+    /// fit in one call, any other may go one record at a time.
+    fn store_records(&self, bytes: &[u8], atomic: bool) -> Result<Vec<RecordIn>, SessionError> {
+        let mut records = journal_records(bytes)?;
+        let per_call = if atomic { records.len().max(1) } else { 1 };
+        for call in records.chunks_mut(per_call) {
+            fit_images(self.session_id, call, self.store.max_write_bytes())?;
+        }
+        Ok(records)
     }
 
     fn reject(&self, count: usize, reply: Reply, error: impl ToString) {

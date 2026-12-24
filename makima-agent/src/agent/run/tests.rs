@@ -2958,7 +2958,8 @@ fn pre_turn_check_uses_prepared_model_window() {
         });
         let (mut agent, events) = make_agent(provider, &mut history);
         let strategy = ScriptedStrategy::install(&agent.registry);
-        agent.context_size = estimate_message_tokens(agent.history.as_slice());
+        agent.context_size =
+            estimate_message_tokens(agent.history.as_slice(), &agent.model.image_limits);
         assert!(
             !agent.over_threshold(),
             "under the configured model's window"
@@ -3592,7 +3593,11 @@ fn mode_allowlist_filters_mcp_tools() {
         .mcp
         .as_ref()
         .unwrap()
-        .search_tools("probe", crate::tools::CallOrigin::Model)
+        .search_tools(
+            &crate::tools::ToolFilter::All,
+            "probe",
+            crate::tools::CallOrigin::Model,
+        )
         .unwrap();
     let tools = agent.request_tools().unwrap();
     let names: Vec<&str> = tools
@@ -3628,7 +3633,11 @@ fn plan_mode_advertises_mcp_search_and_loaded_tools() {
         .mcp
         .as_ref()
         .unwrap()
-        .search_tools("probe", crate::tools::CallOrigin::Model)
+        .search_tools(
+            &crate::tools::ToolFilter::All,
+            "probe",
+            crate::tools::CallOrigin::Model,
+        )
         .unwrap();
     let tools = agent.request_tools().unwrap();
     let names = tool_names(&tools);

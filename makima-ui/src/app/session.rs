@@ -409,13 +409,18 @@ impl App {
             return;
         };
         let draft = change.draft.user_text().unwrap_or("").to_owned();
+        let config = self
+            .chat_config(index)
+            .unwrap_or_else(|| self.root_config());
+        let limits = &config.model.image_limits;
         let previous_history = self.state.projection.histories.get(&change.agent_id);
-        let previous_tokens =
-            previous_history.map_or(0, |history| estimate_message_tokens(&history.messages));
+        let previous_tokens = previous_history.map_or(0, |history| {
+            estimate_message_tokens(&history.messages, limits)
+        });
         let context_size = self.chats[index]
             .context_size
             .saturating_sub(previous_tokens)
-            .saturating_add(estimate_message_tokens(&change.messages));
+            .saturating_add(estimate_message_tokens(&change.messages, limits));
         self.refresh_session_projection();
         let target = self
             .root_agent

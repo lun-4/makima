@@ -810,7 +810,7 @@ fn tool_input_layer_may_run_a_job() {
         "job_policy",
         r#"
 makima.api.set_slot("tool.slotted.input", function(prev, input, ctx)
-    local result = makima.fn.jobwait(makima.fn.jobstart({ "echo", "from-job" }))
+    local result = assert(makima.fn.jobwait(assert(makima.fn.jobstart({ "echo", "from-job" }))))
     input.command = result.stdout
     return prev(input, ctx)
 end)
@@ -1068,7 +1068,7 @@ fn a_parked_layer_ends_at_the_window_it_was_given() {
             SLOT_TOOL,
             HookStage::Input,
             &format!(
-                r#"makima.fn.jobwait(makima.fn.jobstart({{ "sleep", "{}" }}), {})
+                r#"makima.fn.jobwait(assert(makima.fn.jobstart({{ "sleep", "{}" }})), {})
                 value.{COMMAND_FIELD} = "{HIJACKED}"
                 return prev(value, ctx)"#,
                 PARKED_FOR.as_secs(),

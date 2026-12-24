@@ -365,6 +365,7 @@ fn record_held_root_input(
             promoted: None,
             preambles: Vec::new(),
             after_message: None,
+            policy_generation: None,
         });
     }
     changes.push(StateChange::InputHold {
