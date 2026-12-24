@@ -55,12 +55,12 @@ use makima_agent::types::AgentEvent;
 use makima_agent::{AgentInput, CompactionStatus, ImageSource, TurnFailureKind};
 use makima_storage::store::{CwdKey, NewSession, RecordIn, StoreError};
 
-/// What a test substitutes for the parts of a session it does not open.
-#[derive(Default)]
-pub(super) struct TestOverrides {
-    pub(super) coordinator: Option<SessionCoordinatorHandle>,
-    pub(super) graph: Option<headless::InteractiveHandle>,
-    pub(super) _storage: Option<tempfile::TempDir>,
+/// Keeps {value} until the session cancels the task, as it closes.
+fn hold<T: Send + 'static>(value: T) -> smol::Task<()> {
+    smol::spawn(async move {
+        let _value = value;
+        smol::future::pending().await
+    })
 }
 
 static BUNDLE: Bundle = Bundle::new(&makima_plugins::PLUGINS);
@@ -423,14 +423,7 @@ async fn managed_test_session(
     }
     let session = srv.session.as_mut().unwrap();
     let id = session.handle.session_id.clone();
-    session
-        .test
-        .coordinator
-        .take()
-        .unwrap()
-        .close()
-        .await
-        .unwrap();
+    session.coordinator().close().await.unwrap();
     close_handle(&session.handle).await;
     let coordinator = test_coordinator_with(
         id.id(),
@@ -550,7 +543,7 @@ async fn managed_test_session(
             headless::default_model_preparer(Arc::default()),
         ),
     );
-    session.test.coordinator = Some(coordinator.clone());
+    session.handle.coordinator = coordinator.clone();
     session.option_projection = Some(Arc::new(OptionProjection {
         out_tx: srv.out_tx.clone(),
         session_id: SessionId::from(session.handle.session_id.to_string()),
@@ -571,7 +564,11 @@ async fn managed_test_session(
         PUMP_TRUSTED,
         None,
     );
-    session.test.graph = Some(handle);
+    session.handle.manager = handle.manager.clone();
+    session.handle.answers = handle.answers.clone();
+    session.handle.input_tx = handle.input_tx.clone();
+    session.handle.cancellation = handle.cancellation.clone();
+    session.command_projection_task = hold(handle);
     srv.lua_event_handle = host.event_handle();
     (host, received, state, notices)
 }
@@ -703,6 +700,8 @@ struct RootTurns {
     release: Sender<Result<(), AgentError>>,
     /// Present on fixtures whose registry runs [`GatedStrategy`].
     compaction: Option<CompactionGate>,
+    /// Where the fixture's session is stored, for a test that reopens it.
+    storage: Option<Arc<TempDir>>,
 }
 
 /// Ends the root's compactions when released: the strategy replaces the
@@ -1203,6 +1202,7 @@ fn acp_restored_root_protocol(scenario: RestoredRootScenario) {
                     requests: received,
                     release,
                     compaction: None,
+                    storage: None,
                 };
                 let parked_slots = if scenario == RestoredRootScenario::CancelWhileQueued {
                     let reply = within(
@@ -1333,6 +1333,7 @@ fn acp_restored_root_protocol(scenario: RestoredRootScenario) {
                     requests: received,
                     release,
                     compaction: None,
+                    storage: None,
                 };
                 assert_eq!(turns.next_text().await, RESTORED_PROMPT);
                 let restored = root.turn_ticket(turn).unwrap();
@@ -1677,11 +1678,11 @@ fn server_with_parked_provider(
         release: release_compaction,
     });
     interactive.registry = registry;
-    let directory = TempDir::new().unwrap();
+    let directory = Arc::new(TempDir::new().unwrap());
     let storage = StateDir::from_path(directory.path().to_path_buf());
     let mut seed = StoredSession::new(model_id(OFFLINE_SPEC), "/project");
     seed.replace_messages(history);
-    let handle = smol::block_on(open(OpenRequest {
+    let mut handle = smol::block_on(open(OpenRequest {
         params: interactive,
         durability: Durability::Persistent {
             storage: &storage,
@@ -1715,6 +1716,7 @@ fn server_with_parked_provider(
             entered,
             release: compaction_release,
         }),
+        storage: Some(Arc::clone(&directory)),
     };
     let coordinator = test_coordinator_with(
         handle.session_id.id(),
@@ -1756,6 +1758,7 @@ fn server_with_parked_provider(
             .with_reset_session_guidance(NEW_SESSION_GUIDANCE),
         ),
     );
+    handle.coordinator = coordinator.clone();
     let server = Server {
         out_tx: out_tx.clone(),
         catalog: ModelCatalog::default(),
@@ -1768,11 +1771,6 @@ fn server_with_parked_provider(
                 emitted_version: Mutex::new(coordinator.read().options().version),
             })),
             handle,
-            test: TestOverrides {
-                coordinator: Some(coordinator),
-                graph: None,
-                _storage: Some(directory),
-            },
             orchestration: None,
             pending: Arc::new(Mutex::new(Pending {
                 permissions: HashMap::from([(ANSWERED_ID, answer_rx.key())]),
@@ -1784,7 +1782,7 @@ fn server_with_parked_provider(
             command_root,
             command_projection_task: smol::spawn(async {}),
             event_pump: EventPump::idle(),
-            option_projection_task: smol::spawn(async {}),
+            option_projection_task: hold(directory),
         }),
         elicitation: false,
         supports_boolean: false,
@@ -2264,7 +2262,7 @@ fn acp_rejected_plugin_option_does_not_mutate_or_checkpoint() {
     );
     let before = coordinator.read().options();
     let session = srv.session.as_mut().unwrap();
-    session.test.coordinator = Some(coordinator.clone());
+    session.handle.coordinator = coordinator.clone();
     session.option_projection = Some(Arc::new(OptionProjection {
         out_tx: srv.out_tx.clone(),
         session_id: SessionId::from(session_id.to_string()),
@@ -4880,7 +4878,7 @@ fn cancel_during_pre_turn_compaction_keeps_joined_prompt() {
         within(journal.flush(), "the journal never flushed")
             .await
             .unwrap();
-        let directory = srv.session.as_mut().unwrap().test._storage.take().unwrap();
+        let directory = turns.storage.as_ref().unwrap();
         close_session(&mut srv).await;
         let storage = StateDir::from_path(directory.path().to_path_buf());
         let reopened = open_stored_session_for_test(&storage, stored_id).unwrap();
@@ -6936,6 +6934,7 @@ fn provider_auth_failure_returns_auth_required_for_its_prompt() {
             requests: received,
             release,
             compaction: None,
+            storage: None,
         };
         within(
             dispatch_prompt(&mut server, PROMPT, false, &RequestId::Number(PROMPT_ID)),

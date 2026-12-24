@@ -254,8 +254,6 @@ impl OptionProjection {
 
 struct SessionState {
     handle: SessionHandle,
-    #[cfg(test)]
-    test: tests::TestOverrides,
     orchestration: Option<Arc<AgentOrchestration>>,
     pending: PendingState,
     command_registry: makima_commands::CommandRegistry,
@@ -271,42 +269,22 @@ struct SessionState {
 
 impl SessionState {
     fn manager(&self) -> &AgentManagerHandle {
-        #[cfg(test)]
-        if let Some(graph) = &self.test.graph {
-            return &graph.manager;
-        }
         &self.handle.manager
     }
 
     fn answers(&self) -> &AnswerRouter {
-        #[cfg(test)]
-        if let Some(graph) = &self.test.graph {
-            return &graph.answers;
-        }
         &self.handle.answers
     }
 
     fn input_tx(&self) -> &InteractiveInputSender {
-        #[cfg(test)]
-        if let Some(graph) = &self.test.graph {
-            return &graph.input_tx;
-        }
         &self.handle.input_tx
     }
 
     fn cancellation(&self) -> &SessionCancellation {
-        #[cfg(test)]
-        if let Some(graph) = &self.test.graph {
-            return &graph.cancellation;
-        }
         &self.handle.cancellation
     }
 
     fn coordinator(&self) -> &SessionCoordinatorHandle {
-        #[cfg(test)]
-        if let Some(coordinator) = &self.test.coordinator {
-            return coordinator;
-        }
         &self.handle.coordinator
     }
 }
@@ -908,21 +886,6 @@ async fn close_session(srv: &mut Server) {
     state
         .answers()
         .refuse_permissions(permission_answers.into_values());
-    #[cfg(test)]
-    if let Some(coordinator) = &state.test.coordinator
-        && let Err(error) = coordinator.close().await
-    {
-        warn!(%error, "failed to close test coordinator");
-    }
-    #[cfg(test)]
-    if let Some(graph) = state.test.graph {
-        graph
-            .manager
-            .suspend(headless::SESSION_SHUTDOWN_TIMEOUT)
-            .await;
-        graph.manager.journal().invalidate_state_access();
-        graph.task.cancel().await;
-    }
     close_handle(&state.handle).await;
     state.command_projection_task.cancel().await;
     state.event_pump.finish().await;
@@ -1007,8 +970,6 @@ fn install_session(
     );
     let session = srv.session.insert(SessionState {
         handle,
-        #[cfg(test)]
-        test: Default::default(),
         orchestration: Some(Arc::clone(&bound.orchestration)),
         pending,
         command_registry,
