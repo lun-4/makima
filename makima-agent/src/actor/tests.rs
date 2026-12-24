@@ -4,6 +4,8 @@
 
 #[path = "config_tests.rs"]
 mod config_tests;
+#[path = "removal_tests.rs"]
+mod removal_tests;
 
 use crate::SubmitWhen;
 use crate::test_util::HANG_GUARD;
@@ -6503,7 +6505,7 @@ fn constrained_join_waits_for_ordered_policy(reject: bool) {
 }
 
 #[test]
-fn prepared_initial_submission_cannot_be_removed_and_constrained_join_uses_reserved_policy() {
+fn constrained_join_uses_the_reserved_policy_and_outlives_the_prepared_initial_submission() {
     smol::block_on(async {
         const FIRST: &str = "prepared first";
         const NEXT: &str = "constrained next";
@@ -6554,16 +6556,17 @@ fn prepared_initial_submission_cannot_be_removed_and_constrained_join_uses_reser
             .unwrap();
         assert_eq!(joined.turn_id(), first.turn_id());
         let initial = actor.pending_submissions()[0].clone();
-        assert!(actor.remove_submission(initial.id).is_none());
         release_tx.send(()).unwrap();
-        until(|| actor.inner.queue.has_prepared_turn(first.turn_id())).await;
-        assert!(actor.remove_submission(initial.id).is_none());
-        let pending = actor.pending_submissions();
-        assert_eq!(pending.len(), 2);
-        assert_eq!(pending[0].id, initial.id);
-        assert_eq!(pending[0].text, FIRST);
-        assert_eq!(pending[1].text, NEXT);
-        assert!(actor.remove_submission(pending[1].id).is_some());
+        until(|| actor.inner.queue.contains_turn(first.turn_id())).await;
+        assert_eq!(actor.remove_submission(initial.id).unwrap().text, FIRST);
+        let [next] = &actor.pending_submissions()[..] else {
+            panic!("the constrained message must stay queued");
+        };
+        assert_eq!(next.text, NEXT);
+        assert_eq!(next.turn_id, joined.turn_id());
+        assert!(joined.peek().is_none());
+        assert!(actor.remove_submission(next.id).is_some());
+        assert!(matches!(joined.wait().await, TurnOutcome::Cancelled { .. }));
         actor.close();
         task.await;
     });

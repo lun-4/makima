@@ -91,7 +91,12 @@ pub(super) fn retire_turn(
         history_ready.then_some((history.epoch, history.messages.len())),
     );
     state.latest = Some(outcome.clone());
-    state.settled = Some(settled);
+    // A turn cancelled while it waited showed nothing, so an idle report still
+    // names the work that did.
+    if settle_runner || state.settled.is_none() || !matches!(outcome, TurnOutcome::Cancelled { .. })
+    {
+        state.settled = Some(settled);
+    }
     if history_ready {
         state.latest_history_turn = Some((turn_id, history.epoch, history.messages.len()));
     }

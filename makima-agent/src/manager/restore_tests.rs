@@ -43,18 +43,21 @@ use super::{
 use crate::SubmitWhen;
 use crate::{
     ActorBackend, ActorLifecycle, AgentId, AgentInput, AgentMode, BackendResult, History,
-    HistorySnapshot, ModeDef, ModeId, ReasonedCancelToken, RunSettings, TurnContext, TurnId,
-    WorkKind,
+    HistorySnapshot, ModeDef, ModeId, ModeRegistry, ReasonedCancelToken, RunSettings, TurnContext,
+    TurnId, WorkKind,
     actor::{
-        ActiveCancel, ActorCheckpoint, ActorHistory, ChildDelivery, EffectiveAgentConfig,
-        TurnAdmissionOptions, TurnOrigin, TurnProvenance, TurnResult, graph_quiescence_barrier,
+        ActiveCancel, ActorCheckpoint, ActorHistory, AgentActorHandle, ChildDelivery,
+        EffectiveAgentConfig, TurnAdmissionOptions, TurnOrigin, TurnProvenance, TurnResult,
+        graph_quiescence_barrier,
     },
+    agent::{PromptSlotSource, TurnSetup},
     journal::{
         JournalChange, JournalCommit, JournalIncarnation, SessionJournal, SessionJournalSnapshot,
     },
     message_labels::MessageConfigs,
     session::writer::SessionWriter,
     test_util::{HANG_GUARD, MockBackend, poll_until},
+    tools::ToolRegistry,
 };
 use crate::{CompactionOutcome, ConfigChange, ConfigPatch};
 
@@ -3026,6 +3029,145 @@ fn restored_queued_input_is_listed_before_it_runs(child: bool) {
             ));
         }
         assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+    });
+}
+
+/// Every frontend opens a saved session through this recovery, so none of
+/// them can bring a removed message back.
+#[test]
+fn removed_messages_stay_removed_after_a_reopen() {
+    const RUNNING: &str = "running";
+    const ALONE: &str = "removed with its turn";
+    const FIRST: &str = "removed before a joined message";
+    const JOINED: &str = "joined";
+    const QUEUED_TURNS: usize = 2;
+    smol::block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let state = StateDir::from_path(directory.path().to_path_buf());
+        let records = records();
+        let id = records[0].id;
+        let mut stored = StoredSession::new(ModelId::parse(MODEL).unwrap(), ".");
+        stored.bind_root_id(id).unwrap();
+        journal(&records)
+            .checkpoint_snapshot()
+            .unwrap()
+            .apply_to(&mut stored)
+            .unwrap();
+        let journal = Arc::new(SessionJournal::from_session(&stored).unwrap());
+        journal
+            .bind_writer(SessionWriter::open_session(&state, &stored).unwrap())
+            .unwrap();
+        let manager = restore(&journal, AgentLimits::default()).unwrap();
+        let backend = |ran: flume::Sender<String>, holds: bool| {
+            MockBackend::STRICT
+                .with_setup(TurnSetup {
+                    registry: Arc::new(ToolRegistry::new()),
+                    local_tools: Arc::default(),
+                    mcp: None,
+                    slots: PromptSlotSource::default(),
+                    modes: Arc::new(ModeRegistry::builtin()),
+                    instructions: false,
+                })
+                .with_turn(move |_, context, input, _| {
+                    ran.send(input.message).unwrap();
+                    Box::pin(async move {
+                        if holds {
+                            context.cancel.cancelled().await;
+                        }
+                        BackendResult::EnteredRun(crate::TurnOutcome::completed(
+                            context.agent_id,
+                            context.turn_id.unwrap(),
+                            TokenUsage::default(),
+                            0,
+                            crate::DoneReason::EndTurn,
+                        ))
+                    })
+                })
+        };
+        let queued = |actor: &AgentActorHandle| -> Vec<_> {
+            actor
+                .pending_queue()
+                .into_iter()
+                .filter_map(|entry| match entry {
+                    crate::PendingQueueEntry::Message(message) => Some((message.id, message.text)),
+                    crate::PendingQueueEntry::Compact { .. } => None,
+                })
+                .collect()
+        };
+        let (ran_tx, ran) = flume::unbounded();
+        manager
+            .ensure_resident_with(id, |_| async {
+                Ok(ResidentAgent {
+                    backend: Box::new(backend(ran_tx, true)),
+                    ..resident()
+                })
+            })
+            .await
+            .unwrap();
+        let actor = manager.actor(id).unwrap();
+        for (text, when) in [
+            (RUNNING, SubmitWhen::Queue),
+            (ALONE, SubmitWhen::Queue),
+            (FIRST, SubmitWhen::Join),
+            (JOINED, SubmitWhen::Join),
+        ] {
+            actor
+                .submit(
+                    AgentInput::new(text.into(), Vec::new()),
+                    None,
+                    String::new(),
+                    TurnAdmissionOptions {
+                        when,
+                        provenance: TurnProvenance {
+                            origin: TurnOrigin::User,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(ran.recv_async().await.unwrap(), RUNNING);
+        poll_until(HANG_GUARD, || {
+            (actor.inner.queue.len() == QUEUED_TURNS).then_some(())
+        })
+        .await
+        .unwrap();
+        for (submission, _) in queued(&actor)
+            .into_iter()
+            .filter(|(_, text)| [ALONE, FIRST].contains(&text.as_str()))
+        {
+            assert!(actor.remove_submission(submission).is_some());
+        }
+        manager.suspend(HANG_GUARD).await;
+        journal.flush().await.unwrap();
+        drop((actor, manager, journal));
+
+        let stored = StoredSession::load(stored.id, &state).unwrap();
+        let journal = Arc::new(SessionJournal::from_session(&stored).unwrap());
+        let manager = restore(&journal, AgentLimits::default()).unwrap();
+        let (ran_tx, ran) = flume::unbounded();
+        let (release, ready) = flume::bounded(1);
+        manager
+            .ensure_resident_with(id, |_| async {
+                Ok(ResidentAgent {
+                    start: Some(ready),
+                    backend: Box::new(backend(ran_tx, false)),
+                    ..resident()
+                })
+            })
+            .await
+            .unwrap();
+        let actor = manager.actor(id).unwrap();
+        let texts: Vec<_> = queued(&actor).into_iter().map(|(_, text)| text).collect();
+        assert_eq!(texts, [RUNNING, JOINED]);
+        release.send(()).unwrap();
+        for expected in [RUNNING, JOINED] {
+            assert_eq!(ran.recv_async().await.unwrap(), expected);
+        }
+        assert!(actor.runtime_barrier().await.unwrap().is_quiescent());
+        assert!(ran.is_empty());
+        manager.shutdown(HANG_GUARD).await;
     });
 }
 

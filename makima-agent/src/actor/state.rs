@@ -5,7 +5,7 @@ use super::cut::ActiveCancel;
 use super::idle::IdleReservation;
 use super::inbox::{PendingSubmission, SubmissionId};
 use super::limits::{MAX_PENDING_INSTRUCTION_BYTES, MAX_PENDING_INSTRUCTIONS};
-use super::queue::QueueProjection;
+use super::queue::{ActorQueue, QueueProjection};
 use super::tickets::{CompactionHandle, TurnOrigin, TurnTicket};
 use super::tool_lifecycle::ToolMailbox;
 use super::types::{ActorLifecycle, ActorStatus, EffectiveAgentConfig};
@@ -419,6 +419,16 @@ impl ActorState {
 
     pub(super) fn cut_inbox(&mut self, turn_id: TurnId) {
         self.cut_inboxes(|id| id == turn_id);
+    }
+
+    /// Whether {turn} still waits to run, prepared or not. The runner takes a
+    /// turn from {queue} under the state lock, so the answer holds as long as
+    /// the caller keeps that lock.
+    pub(super) fn turn_waits(&self, queue: &ActorQueue, turn: TurnId) -> bool {
+        queue.contains_turn(turn)
+            || self.operations.iter().any(|work| {
+                matches!(work, ActorOperation::Turn { ticket, .. } if ticket.turn_id() == turn)
+            })
     }
 
     pub(super) fn drain_work(&mut self) -> Vec<ActorOperation> {
