@@ -1842,19 +1842,12 @@ impl App {
         }
         let config = self.displayed_config(self.active_chat);
         let held = config.options().thinking;
-        let levels = config.thinking_levels();
-        let rows = ThinkingRow::offered(levels);
-        let effective = ThinkingRow::effective(&rows, held, levels);
-        let items = rows
-            .iter()
-            .map(|row| {
-                let current = effective == Some(row);
-                MenuItem {
-                    label: row.to_string(),
-                    current,
-                    // Confirming keeps a held setting the model lacks.
-                    action: MenuAction::Thinking(if current { held } else { row.setting }),
-                }
+        let items = ThinkingRow::choices(config.thinking_levels(), held)
+            .into_iter()
+            .map(|(setting, label)| MenuItem {
+                label,
+                current: setting == held,
+                action: MenuAction::Thinking(setting),
             })
             .collect();
         self.menu.open(MenuKind::Thinking, anchor, items);

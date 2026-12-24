@@ -1,4 +1,5 @@
 use super::*;
+use makima_providers::Effort;
 use test_case::test_case;
 
 fn definition(id: &str, initial: &str) -> SessionOptionDefinition {
@@ -193,7 +194,7 @@ fn pending_fast_is_internal_persistent_and_survives_complete_candidates() {
             &model_id,
             DISABLED_VALUE,
             None,
-            DISABLED_VALUE,
+            ThinkingConfig::Off,
             ENABLED_VALUE,
         )
         .unwrap()
@@ -248,7 +249,7 @@ fn actor_config_clears_pending_fast_intent(enabled: bool) {
                 DISABLED_VALUE
             },
             None,
-            DISABLED_VALUE,
+            ThinkingConfig::Off,
             DISABLED_VALUE,
         )
         .unwrap()
@@ -331,7 +332,7 @@ fn model_definition_and_settings_are_staged_in_one_candidate() {
             &ModelId::new("new", "model"),
             ENABLED_VALUE,
             None,
-            ENABLED_VALUE,
+            ThinkingConfig::Adaptive,
             DISABLED_VALUE,
         )
         .unwrap()
@@ -343,7 +344,10 @@ fn model_definition_and_settings_are_staged_in_one_candidate() {
     assert_eq!(staged.options[0].current_value.as_ref(), "new/model");
     assert!(staged.options[0].definition.accepts("new/model"));
     assert_eq!(staged.options[1].current_value.as_ref(), ENABLED_VALUE);
-    assert_eq!(staged.options[2].current_value.as_ref(), ENABLED_VALUE);
+    assert_eq!(
+        staged.options[2].current_value.as_ref(),
+        ThinkingConfig::Adaptive.to_string()
+    );
     assert_eq!(
         options.reserve(&candidate).unwrap().commit(candidate),
         staged
@@ -353,7 +357,7 @@ fn model_definition_and_settings_are_staged_in_one_candidate() {
 #[test]
 fn thinking_lists_what_the_model_has_and_what_it_holds() {
     const MODEL: &str = "provider/model";
-    const HELD: &str = "max";
+    const HELD: ThinkingConfig = ThinkingConfig::Effort(Effort::Max);
     let model_id = ModelId::parse(MODEL).unwrap();
     let options = SessionOptions::new(
         vec![
@@ -371,25 +375,39 @@ fn thinking_lists_what_the_model_has_and_what_it_holds() {
             .unwrap()?;
         let snapshot = options.reserve(&candidate).unwrap().commit(candidate);
         let thinking = &snapshot.options[2];
-        assert_eq!(thinking.current_value.as_ref(), HELD);
+        assert_eq!(thinking.current_value.as_ref(), HELD.to_string());
         Some(
             thinking
                 .definition
                 .values
                 .iter()
-                .map(|value| value.name.to_string())
+                .map(|value| (value.value.to_string(), value.name.to_string()))
                 .collect::<Vec<_>>(),
         )
     };
+    let listed = |values: &[(&str, &str)]| {
+        values
+            .iter()
+            .map(|(value, name)| ((*value).to_owned(), (*name).to_owned()))
+            .collect::<Vec<_>>()
+    };
     let tokens = ThinkingLevels {
         low: ThinkingConfig::Budget(6_400),
+        max: ThinkingConfig::Adaptive,
         ..ThinkingLevels::default()
     };
 
-    assert_eq!(commit(None).unwrap(), ThinkingConfig::options());
+    assert_eq!(
+        commit(None).unwrap(),
+        listed(&ThinkingConfig::options().map(|name| (name, name)))
+    );
     assert_eq!(
         commit(Some(&tokens)).unwrap(),
-        ["off", "low (6400 tokens)", HELD],
+        listed(&[
+            ("off", "off"),
+            ("low", "low (6400 tokens)"),
+            ("max", "max (sent as adaptive)"),
+        ]),
         "levels alone are a change to publish"
     );
     assert_eq!(commit(Some(&tokens)), None);

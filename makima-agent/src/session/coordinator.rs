@@ -531,7 +531,7 @@ fn actor_options(
             &config.model.id,
             boolean(config.fast),
             config.model.thinking_levels.as_ref(),
-            &config.thinking.to_string(),
+            config.thinking,
             boolean(config.workflow),
         )?
         .unwrap_or_else(|| read.options.unchanged_candidate()))
@@ -2732,16 +2732,15 @@ fn workflow_definition(workflow: bool) -> SessionOptionDefinition {
 }
 
 fn thinking_definition(thinking: ThinkingConfig) -> SessionOptionDefinition {
-    let thinking = thinking.to_string();
     SessionOptionDefinition {
         id: Arc::from(THINKING_OPTION_ID),
         owner: SessionOptionOwner::Builtin,
         name: Arc::from("Thinking"),
         description: Arc::from("Reasoning effort used for future requests"),
         category: SessionOptionCategory::Mode,
-        values: thinking_values(None, &thinking),
+        values: thinking_values(None, thinking),
         free_value: Some(FreeValueDomain::ThinkingSetting),
-        initial_value: Arc::from(thinking),
+        initial_value: Arc::from(thinking.to_string()),
         persistent: true,
     }
 }

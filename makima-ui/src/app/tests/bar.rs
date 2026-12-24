@@ -32,6 +32,7 @@ const SHORT_HEIGHT: u16 = MIN_CHAT_ROWS;
 /// Fills the bottom bar from edge to edge.
 const FILL_WIDTH: usize = FRAME_WIDTH as usize;
 const FILL_CELL: &str = "=";
+const CURRENT_MARK: &str = "\u{2022}";
 
 pub(super) fn entry(handle: u32, content: &str, scope: BarScope) -> BarEntry {
     BarEntry {
@@ -304,17 +305,37 @@ fn bar_action_opens_anchored_menu(action: BuiltinAction, kind: MenuKind) {
     );
 }
 
-#[test]
-fn thinking_menu_offers_the_levels_of_the_model_and_keeps_the_held_one() {
+/// Names low and high, has no adaptive mode and cannot turn thinking off.
+fn low_and_high() -> ThinkingLevels {
+    let low = ThinkingConfig::Effort(Effort::Low);
     let high = ThinkingConfig::Effort(Effort::High);
-    let held = ThinkingConfig::Effort(Effort::Max);
-    let mut model = test_model();
-    model.thinking_levels = Some(ThinkingLevels {
-        low: ThinkingConfig::Budget(6_400),
+    ThinkingLevels {
+        off: ThinkingConfig::Adaptive,
+        adaptive: high,
+        minimal: low,
+        low,
+        medium: low,
         high,
+        xhigh: high,
         max: high,
+        max_budget: None,
+    }
+}
+
+/// Takes low as a token count, and nothing else.
+fn low_as_tokens() -> ThinkingLevels {
+    ThinkingLevels {
+        low: ThinkingConfig::Budget(6_400),
+        max: ThinkingConfig::Budget(32_000),
         ..ThinkingLevels::default()
-    });
+    }
+}
+
+/// The thinking menu of a root that holds {held} on a model with {levels},
+/// and what the screen shows.
+fn thinking_menu(levels: ThinkingLevels, held: ThinkingConfig) -> (App, String) {
+    let mut model = test_model();
+    model.thinking_levels = Some(levels);
     let mut app = app_without_splash();
     commit_root_model(&app, model);
     commit_config(
@@ -324,16 +345,48 @@ fn thinking_menu_offers_the_levels_of_the_model_and_keeps_the_held_one() {
             ..Default::default()
         }),
     );
-
     app.run_anchored_builtin(BuiltinAction::ThinkingMenu, None);
     let screen = rendered_rows(&mut app, FRAME_WIDTH, FRAME_HEIGHT).join("\n");
-    assert!(screen.contains("low (6400 tokens)"), "{screen}");
+    (app, screen)
+}
+
+fn chosen_thinking(actions: &[Action]) -> Option<ThinkingConfig> {
+    match actions {
+        [Action::SelectModel { selection, .. }] => selection.settings.thinking,
+        _ => None,
+    }
+}
+
+#[test_case(low_and_high(), ThinkingConfig::Effort(Effort::High), "high" ; "a_level_of_the_model")]
+#[test_case(low_and_high(), ThinkingConfig::Effort(Effort::Max), "max (sent as high)" ; "a_level_the_model_lacks")]
+#[test_case(low_and_high(), ThinkingConfig::Off, "off (sent as adaptive)" ; "off_on_a_model_that_must_think")]
+#[test_case(low_as_tokens(), ThinkingConfig::Effort(Effort::Low), "low (6400 tokens)" ; "a_level_sent_as_tokens")]
+#[test_case(low_as_tokens(), ThinkingConfig::Budget(8_192), "8192" ; "a_token_budget")]
+fn enter_on_an_untouched_thinking_menu_keeps_the_setting(
+    levels: ThinkingLevels,
+    held: ThinkingConfig,
+    label: &str,
+) {
+    let (mut app, screen) = thinking_menu(levels, held);
+    assert!(
+        screen.contains(&format!("{CURRENT_MARK} {label}")),
+        "{screen}"
+    );
     assert!(!screen.contains("medium"), "{screen}");
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
-    assert!(matches!(
-        &actions[..],
-        [Action::SelectModel { selection, .. }] if selection.settings.thinking == Some(held)
-    ));
+    assert_eq!(chosen_thinking(&actions), Some(held), "{screen}");
+}
+
+#[test]
+fn a_thinking_menu_row_sets_the_level_it_names() {
+    let held = ThinkingConfig::Effort(Effort::Max);
+    let (mut app, screen) = thinking_menu(low_and_high(), held);
+    let actions = click_target(&mut app, ClickTarget::MenuRow(1));
+    assert_eq!(
+        chosen_thinking(&actions),
+        Some(ThinkingConfig::Effort(Effort::High)),
+        "{screen}"
+    );
 }
 
 #[test_case(BuiltinAction::ModeMenu ; "mode")]

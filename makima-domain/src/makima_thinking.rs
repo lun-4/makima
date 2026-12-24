@@ -391,6 +391,28 @@ impl ThinkingRow {
             rows.iter().find(|row| row.sends == Some(sent))
         })
     }
+
+    /// What a frontend lists, each setting with its label: the settings the
+    /// model has, then the `held` one when it has no row of its own.
+    pub fn choices(
+        levels: Option<&ThinkingLevels>,
+        held: ThinkingConfig,
+    ) -> Vec<(ThinkingConfig, String)> {
+        let mut choices: Vec<_> = Self::offered(levels)
+            .iter()
+            .map(|row| (row.setting, row.to_string()))
+            .collect();
+        if !choices.iter().any(|(setting, _)| *setting == held) {
+            let sent = levels.map_or(held, |levels| levels.sends(held));
+            let label = match sent {
+                _ if sent == held => held.to_string(),
+                ThinkingConfig::Budget(tokens) => format!("{held} (sent as {tokens} tokens)"),
+                _ => format!("{held} (sent as {sent})"),
+            };
+            choices.push((held, label));
+        }
+        choices
+    }
 }
 
 impl fmt::Display for ThinkingRow {
@@ -469,6 +491,14 @@ mod tests {
         json!({
             "off": "off", "adaptive": "adaptive", "minimal": 3_200, "low": 6_400, "medium": 12_800,
             "high": HIGH_BUDGET, "xhigh": 25_600, "max": MAX_BUDGET, "max_budget": MAX_BUDGET,
+        })
+    }
+
+    /// Takes only max, as a token count.
+    fn one_token_count() -> Value {
+        json!({
+            "off": "off", "adaptive": "off", "minimal": "off", "low": "off", "medium": "off",
+            "high": "off", "xhigh": "off", "max": MAX_BUDGET, "max_budget": MAX_BUDGET,
         })
     }
 
@@ -586,6 +616,21 @@ mod tests {
         let rows = ThinkingRow::offered(levels.as_ref());
         let row = ThinkingRow::effective(&rows, held.parse().unwrap(), levels.as_ref());
         assert_eq!(row.map(|row| row.name), name);
+    }
+
+    #[test_case(Some(low_and_high()), "high", &["off", "low", "high"] ; "a_level_of_the_model")]
+    #[test_case(Some(low_and_high()), "max", &["off", "low", "high", "max (sent as high)"] ; "a_level_the_model_lacks")]
+    #[test_case(Some(never_off()), "off", &["low", "high", "off (sent as low)"] ; "off_where_it_cannot_be_turned_off")]
+    #[test_case(Some(on_or_off()), "8192", &["off", "adaptive", "8192 (sent as adaptive)"] ; "a_budget_without_levels")]
+    #[test_case(Some(one_token_count()), "8192", &["off", "max (32000 tokens)", "8192"] ; "a_budget_as_typed")]
+    #[test_case(Some(one_token_count()), "90000", &["off", "max (32000 tokens)", "90000 (sent as 32000 tokens)"] ; "a_budget_over_the_most")]
+    #[test_case(None, "max", &THINKING_OPTIONS ; "undeclared")]
+    fn a_held_setting_is_always_a_choice(levels: Option<Value>, held: &str, labels: &[&str]) {
+        let held = held.parse().unwrap();
+        let choices = ThinkingRow::choices(levels.map(declared).as_ref(), held);
+        assert!(choices.iter().any(|(setting, _)| *setting == held));
+        let shown: Vec<_> = choices.iter().map(|(_, label)| label.as_str()).collect();
+        assert_eq!(shown, labels);
     }
 
     #[test]

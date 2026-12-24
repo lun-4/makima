@@ -308,26 +308,18 @@ impl SessionOptionDefinition {
     }
 }
 
-/// The thinking settings a frontend lists: the ones the model has, and the
-/// {current} one when it is a budget or a level kept from another model.
+/// The thinking settings a frontend lists for a model that holds {held}.
 pub(super) fn thinking_values(
     levels: Option<&ThinkingLevels>,
-    current: &str,
+    held: ThinkingConfig,
 ) -> Arc<[SessionOptionValue]> {
-    let mut values: Vec<_> = ThinkingRow::offered(levels)
+    ThinkingRow::choices(levels, held)
         .into_iter()
-        .map(|row| SessionOptionValue {
-            value: Arc::from(row.name),
-            name: Arc::from(row.to_string()),
+        .map(|(setting, label)| SessionOptionValue {
+            value: Arc::from(setting.to_string()),
+            name: Arc::from(label),
         })
-        .collect();
-    if !values.iter().any(|value| value.value.as_ref() == current) {
-        values.push(SessionOptionValue {
-            value: Arc::from(current),
-            name: Arc::from(current),
-        });
-    }
-    values.into()
+        .collect()
 }
 
 impl SessionOptions {
@@ -432,7 +424,7 @@ impl SessionOptions {
         model: &ModelId,
         fast: &str,
         thinking_levels: Option<&ThinkingLevels>,
-        thinking: &str,
+        thinking: ThinkingConfig,
         workflow: &str,
     ) -> Result<Option<SessionOptionsCandidate>, SessionOptionError> {
         let state = self.state.lock_unpoisoned();
@@ -457,12 +449,13 @@ impl SessionOptions {
         }
         candidate.definition_mut(THINKING_OPTION_ID)?.values =
             thinking_values(thinking_levels, thinking);
+        let thinking = thinking.to_string();
         let prepared = Self::prepare_set_values_from_state(
             &candidate,
             &[
                 (MODEL_OPTION_ID, model),
                 (FAST_OPTION_ID, fast),
-                (THINKING_OPTION_ID, thinking),
+                (THINKING_OPTION_ID, &thinking),
                 (WORKFLOW_OPTION_ID, workflow),
             ],
         )?;
