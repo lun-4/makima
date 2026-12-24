@@ -567,40 +567,11 @@ impl AgentManagerHandle {
         }
     }
 
-    pub(super) fn validate_active(&self, current: &CurrentManagedTurn) -> Result<(), ManagerError> {
-        self.validate_manager(current)?;
-        let graph = self.lock_graph();
-        if graph
-            .nodes
-            .get(&current.agent_id())
-            .is_some_and(|node| node.detach_pending)
-        {
-            return Err(ManagerError::NonLiveAgent(current.agent_id()));
-        }
-        if graph
-            .active_turns
-            .get(&(current.agent_id(), current.turn_id()))
-            != Some(&current.token.nonce)
-        {
-            return Err(ManagerError::InactiveTurn {
-                agent_id: current.agent_id(),
-                turn_id: current.turn_id(),
-            });
-        }
-        let node = graph
-            .nodes
-            .get(&current.agent_id())
-            .ok_or(ManagerError::UnknownAgent(current.agent_id()))?;
-        if node.lifecycle != GraphLifecycle::Live || node.detach_pending {
-            return Err(ManagerError::NonLiveAgent(current.agent_id()));
-        }
-        Ok(())
-    }
-
-    pub(super) fn validate_descendant(
+    /// The graph, locked, once {current} is known to be an active turn of an
+    /// agent that is not detaching.
+    fn active_graph(
         &self,
         current: &CurrentManagedTurn,
-        child_id: AgentId,
     ) -> Result<WatchedGuard<'_, GraphState>, ManagerError> {
         self.validate_manager(current)?;
         let graph = self.lock_graph();
@@ -621,6 +592,27 @@ impl AgentManagerHandle {
                 turn_id: current.turn_id(),
             });
         }
+        Ok(graph)
+    }
+
+    pub(super) fn validate_active(&self, current: &CurrentManagedTurn) -> Result<(), ManagerError> {
+        let graph = self.active_graph(current)?;
+        let node = graph
+            .nodes
+            .get(&current.agent_id())
+            .ok_or(ManagerError::UnknownAgent(current.agent_id()))?;
+        if node.lifecycle != GraphLifecycle::Live {
+            return Err(ManagerError::NonLiveAgent(current.agent_id()));
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_descendant(
+        &self,
+        current: &CurrentManagedTurn,
+        child_id: AgentId,
+    ) -> Result<WatchedGuard<'_, GraphState>, ManagerError> {
+        let graph = self.active_graph(current)?;
         let mut cursor = child_id;
         loop {
             let node = graph
