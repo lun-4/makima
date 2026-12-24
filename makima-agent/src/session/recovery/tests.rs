@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     AgentLimits, AgentManagerHandle,
     agent::History,
+    calls::{INTERRUPTED_TEXT, saved_end},
     journal::{JournalChange, JournalCommit},
     message_labels::MessageConfigs,
 };
@@ -10,7 +11,7 @@ use makima_domain::id::{AgentId, TurnId};
 use makima_storage::{
     StateDir, calls::CallEnd, calls::CallOp, checkpoint::CheckpointClaim,
     checkpoint::CheckpointPublication, plans::PLAN_STATE_KEY, plans::PLAN_STATE_VERSION,
-    plans::PlanEntry, plans::PlanSlot, session_state::StoredAgentConfig,
+    plans::PlanEntry, plans::PlanSlot, session_state::StoredAgentConfig, session_state::StoredCall,
     session_state::StoredTurnOrigin, sessions::encode_records, sessions::journal_records,
     sessions::load_jsonl, store::CwdKey, store::NewSession,
 };
@@ -1064,4 +1065,67 @@ fn nested_calls_that_ended_survive_a_crash(caller_ended: bool) {
             assert!(calls.get(lost).unwrap().end.is_none(), "{lost}");
         }
     });
+}
+
+/// The history has the receipt of a call that moved to the background, which
+/// says nothing about its end. The model is told that the call was interrupted,
+/// so its record says so too, and the calls under it agree with it.
+#[test]
+fn a_background_call_that_a_crash_cut_off_is_interrupted() {
+    const RECEIPT: &str = "Running in the background.";
+    const SCRIPT: &str = "script";
+    let (mut session, root, ..) = fixture();
+    let receipt = Message {
+        role: Role::User,
+        content: vec![ContentBlock::ToolResult {
+            tool_use_id: TOOL.into(),
+            content: RECEIPT.into(),
+            is_error: false,
+        }],
+        ..Default::default()
+    };
+    let mut messages = session.history_snapshot().messages.as_ref().clone();
+    messages.insert(2, receipt);
+    session.adopt_history(&HistorySnapshot::new(messages));
+    session.apply_call(TOOL, CallOp::Opened(CallStart::default()));
+    session.apply_call(
+        SCRIPT,
+        CallOp::Opened(CallStart {
+            parent: Some(TOOL.into()),
+            ..CallStart::default()
+        }),
+    );
+    session.push_state(StoredStateRecord {
+        seq: 6,
+        agent: Some(root),
+        generation: 0,
+        change: StateChange::BackgroundCall {
+            id: MakimaId::generate(),
+            op: StoredCallOp::Moved {
+                call: StoredCall {
+                    tool_use_id: TOOL.into(),
+                    tool: TOOL.into(),
+                    summary: TOOL.into(),
+                },
+            },
+        },
+    });
+
+    let recovered = RecoveryCandidate::prepare(session).unwrap();
+    let saved = recovered.records.iter().filter_map(|record| match record {
+        SessionRecord::Call { id, d } => Some((id.as_str(), d)),
+        _ => None,
+    });
+    let saved: Vec<_> = saved.collect();
+    let [(TOOL, CallOp::Ended(end))] = saved.as_slice() else {
+        panic!("one end is saved: {saved:?}");
+    };
+    assert!(end.is_error && end.cut_short);
+    let calls = recovered.session.calls();
+    assert_eq!(calls.output(TOOL).unwrap().as_text(), INTERRUPTED_TEXT);
+    for id in [TOOL, SCRIPT] {
+        let end = saved_end(calls.get(id), None);
+        assert!(end.is_error, "{id}");
+        assert_eq!(end.output.unwrap().as_text(), INTERRUPTED_TEXT);
+    }
 }

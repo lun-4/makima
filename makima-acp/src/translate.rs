@@ -880,8 +880,14 @@ mod tests {
     /// Calls stand between the start and the end of the one that made them.
     #[test]
     fn replay_nests_the_saved_calls() {
-        let messages = [outer_call(), result(OUTER, "ran both", false)];
-        let json = replay_json(&messages, &nested_calls());
+        const RAN: &str = "ran both";
+        let messages = [outer_call(), result(OUTER, RAN, false)];
+        let mut calls = nested_calls();
+        calls.apply(
+            OUTER,
+            CallOp::Ended(CallEnd::of(ToolOutput::Plain(RAN.into()))),
+        );
+        let json = replay_json(&messages, &calls);
         let told: Vec<_> = json
             .iter()
             .map(|update| {
@@ -903,7 +909,7 @@ mod tests {
                 ["bash-1", "read-1", "bash it", ""],
                 ["bash-1", "read-1", "", INTERRUPTED_TEXT],
                 ["read-1", OUTER, "", "contents"],
-                [OUTER, "", "", "ran both"],
+                [OUTER, "", "", RAN],
             ]
         );
     }

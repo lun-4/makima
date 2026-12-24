@@ -433,6 +433,8 @@ fn live_and_saved_calls_look_the_same(children: ChildCalls) {
         );
     }
     end_call(&mut live, OUTER, OUTER_OUTPUT, false);
+    let ended = CallEnd::of(ToolOutput::Plain(OUTER_OUTPUT.into()));
+    saved.apply(OUTER, CallOp::Ended(ended));
     // Only a live call knows when it was made.
     live.messages[0].timestamp = None;
     live.redraw_call(OUTER);

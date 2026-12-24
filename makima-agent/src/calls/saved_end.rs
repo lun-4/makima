@@ -14,12 +14,15 @@ pub const NOT_SAVED_TEXT: &str =
 
 /// The end of a call that does not run, always with an output. {told} is
 /// whether it failed and what the model read, for a call that the history has a
-/// result of.
+/// result of. A result that is no error of a call that never ended is the
+/// receipt of a move to the background, so the call was cut off after it.
 pub fn saved_end(
     saved: Option<&SavedCall<ToolOutput>>,
     told: Option<(bool, &str)>,
 ) -> CallEnd<Arc<ToolOutput>> {
     let plain = |text: &str| Arc::new(ToolOutput::Plain(text.into()));
+    let never_ended = saved.is_some_and(|call| call.start.is_some() && call.end.is_none());
+    let told = told.filter(|(failed, _)| *failed || !never_ended);
     let mut end = match (saved.and_then(|call| call.end.clone()), told) {
         (Some(end), _) => end,
         (None, Some((_, text))) => CallEnd::of(plain(text)),
@@ -66,6 +69,8 @@ mod tests {
     #[test_case(None, None, None, (true, INTERRUPTED_TEXT) ; "nothing_is_known")]
     #[test_case(None, None, Some((true, TOLD)), (true, TOLD) ; "only_the_history_knows")]
     #[test_case(opened(), None, None, (true, INTERRUPTED_TEXT) ; "never_ended")]
+    #[test_case(opened(), None, Some((false, TOLD)), (true, INTERRUPTED_TEXT) ; "cut_off_after_its_receipt")]
+    #[test_case(opened(), None, Some((true, TOLD)), (true, TOLD) ; "the_model_was_told_why")]
     #[test_case(opened(), ended(true, Some(SAVED)), Some((false, TOLD)), (true, SAVED) ; "failed_in_the_background_after_its_receipt")]
     #[test_case(None, ended(false, Some(SAVED)), Some((true, TOLD)), (true, SAVED) ; "saved_by_an_older_version")]
     #[test_case(opened(), ended(false, None), None, (false, NOT_SAVED_TEXT) ; "past_the_limit")]

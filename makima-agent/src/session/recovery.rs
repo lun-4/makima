@@ -3,6 +3,7 @@ use crate::journal::SessionJournalSnapshot;
 use crate::{
     AgentId, AgentInput, AgentMode, ModeId, ModeRegistry, ToolOutput,
     agent::UNAVAILABLE_RESULT,
+    calls::INTERRUPTED_TEXT,
     journal::{DeliveryInboxUsage, SessionJournal, restored_preview_bytes},
     modes, plan_state,
     session::coordinator::{SessionCoordinatorError, SessionCoordinatorHandle},
@@ -521,7 +522,7 @@ impl RecoveryCandidate {
         } else {
             sanitize(session.history_snapshot())
         };
-        close_calls(&mut session, closed, &mut records);
+        close_calls(&mut session, closed, UNAVAILABLE_RESULT, &mut records);
         session.adopt_history(&history);
         if history.epoch != previous_epoch
             && let Some(root) = session.root_agent_id()
@@ -573,7 +574,7 @@ impl RecoveryCandidate {
             } else {
                 sanitize(history)
             };
-            close_calls(&mut session, closed, &mut records);
+            close_calls(&mut session, closed, UNAVAILABLE_RESULT, &mut records);
             session.adopt_subagent_history(key.clone(), &history);
             if let Some(agent) = view
                 .agents
@@ -743,10 +744,15 @@ impl RecoveryCandidate {
             let has_future = view.agents.get(&agent).is_none_or(|record| {
                 record.lifecycle == StoredAgentLifecycle::Open && record.restorable.is_ok()
             });
+            let mut interrupted = Vec::new();
             let calls = scope.background_calls.iter().filter_map(|(&id, call)| {
                 let op = if !has_future {
                     StoredCallOp::Dropped
                 } else if call.result.is_none() {
+                    interrupted.push(ClosedCall {
+                        id: call.call.tool_use_id.clone(),
+                        tool: call.call.tool.clone(),
+                    });
                     StoredCallOp::interrupted()
                 } else {
                     return None;
@@ -771,6 +777,7 @@ impl RecoveryCandidate {
                 session.push_state(record.clone());
                 records.push(SessionRecord::State { d: record });
             }
+            close_calls(&mut session, interrupted, INTERRUPTED_TEXT, &mut records);
         }
         let journal = Arc::new(
             SessionJournal::from_session(&session).map_err(|error| failure(error.to_string()))?,
@@ -965,15 +972,20 @@ pub(crate) fn sanitize(
     (history, closed)
 }
 
-/// Makes the records of the {closed} calls agree with what the model is told.
-fn close_calls(session: &mut StoredSession, closed: Vec<ClosedCall>, records: &mut Vec<Record>) {
+/// Makes the records of the {closed} calls agree with what the model is {told}.
+fn close_calls(
+    session: &mut StoredSession,
+    closed: Vec<ClosedCall>,
+    told: &str,
+    records: &mut Vec<Record>,
+) {
     for ClosedCall { id, tool } in closed {
         let start = || CallStart {
             tool: tool.clone(),
             summary: tool.clone(),
             ..CallStart::default()
         };
-        let output = ToolOutput::Plain(UNAVAILABLE_RESULT.into());
+        let output = ToolOutput::Plain(told.into());
         let ops: Vec<_> = session.calls().cut_short(&id, start, output).collect();
         for op in ops {
             session.apply_call(&id, op.clone());
