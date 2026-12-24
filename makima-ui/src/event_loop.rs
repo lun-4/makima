@@ -380,6 +380,11 @@ impl<'t> EventLoop<'t> {
         let theme_completion = Arc::new(ThemeArgSource::new(
             crate::theme::default_provider().clone(),
         ));
+        let (mcp_handle, mcp_config_errors) = smol::block_on(mcp::start(
+            &cwd,
+            project_config.clone(),
+            command_registry.clone(),
+        ));
         let (command_runtime, command_rx) = CommandRuntime::new(
             &commands,
             command_registry,
@@ -387,8 +392,6 @@ impl<'t> EventLoop<'t> {
             theme_completion,
         );
         let command_runtime = Arc::new(command_runtime);
-        let (mcp_handle, mcp_config_errors) =
-            smol::block_on(mcp::start(&cwd, project_config.clone()));
         let mut ctx = SpawnCtx {
             initial_model_override: explicit_model,
             workspace_cwd: cwd.to_string_lossy().into_owned(),
