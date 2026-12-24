@@ -236,6 +236,29 @@ t.case("discovery_prefixes_upstreams_and_prices_per_million", function()
   t.eq(models[3].id, "raw-model")
 end)
 
+t.case("listed_models_carry_the_levels_prepare_reports", function()
+  local data = {}
+  for i, case in ipairs({
+    { "claude-opus-4-8", "anthropic" },
+    { "glm-5.2", "zai" },
+    { "glm-5.2", "renamed" },
+    { "model", "unknown" },
+  }) do
+    data[i] = { id = case[1], metadata = { provider = { id = case[2] } } }
+  end
+  local ctx = t.provider_ctx({ t.response({ assert(makima.json.encode({ data = data })) }) })
+  local config = overrides("renamed", { base = "zai" })
+  t.with_env({ APERTURE_HOST = HOST }, function()
+    local models = assert(spec.discover(ctx, config))
+    t.eq(#models, #data)
+    for _, listed in ipairs(models) do
+      local _, prepared = spec.prepare(ctx, { id = listed.id }, config)
+      t.same(listed.thinking_levels, prepared.thinking_levels, listed.id)
+      t.eq(listed.thinking_levels ~= nil, listed.id ~= "unknown/model", listed.id)
+    end
+  end)
+end)
+
 t.case("discovery_without_host_lists_nothing", function()
   t.with_env({}, function()
     t.same(spec.discover(t.provider_ctx({}), {}), {})

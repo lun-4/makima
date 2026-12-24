@@ -260,6 +260,14 @@ function M.describe(protocol, section, info)
   return out
 end
 
+-- Gives each of {rows} the levels `prepare` reports for it.
+local function with_levels(protocol, section, rows)
+  for _, row in ipairs(rows) do
+    row.thinking_levels = M.describe(protocol, section, row).thinking_levels
+  end
+  return rows
+end
+
 local function client(ctx, id, protocol, section)
   return compat.client(ctx, { id = id, env = M.key_env(id), base_url = protocol.base_url }, section)
 end
@@ -283,7 +291,7 @@ function M.provider(id, section)
   local spec = {
     id = id,
     display_name = display_name,
-    models = declared_models(section),
+    models = with_levels(protocol, section, declared_models(section)),
     auth = compat.api_key_auth(def),
     auth_status = compat.auth_status(def),
   }
@@ -292,13 +300,13 @@ function M.provider(id, section)
     local declared = declared_models(config)
     local api = config.discover_models and client(ctx, id, protocol, config)
     if not api then
-      return declared
+      return with_levels(protocol, config, declared)
     end
     local rows, err = protocol.list_models(ctx, api)
     if not rows then
       return nil, err
     end
-    return M.merge(declared, rows)
+    return with_levels(protocol, config, M.merge(declared, rows))
   end
 
   function spec.prepare(ctx, info, config)
@@ -315,7 +323,11 @@ function M.provider(id, section)
     end
     return {
       stream = function(call_ctx, request, emit)
-        return protocol.stream(api, model, call_ctx, request, emit)
+        -- `providers.toml` may have changed since: the request has the model's
+        -- current `thinking_fields`, or none.
+        local current = table.clone(model)
+        current.provider_data = request.model.provider_data
+        return protocol.stream(api, current, call_ctx, request, emit)
       end,
     },
       model

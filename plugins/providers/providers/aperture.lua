@@ -207,7 +207,11 @@ function M.discover(ctx, api, config)
   end
   local models = {}
   for _, row in ipairs(type(body) == "table" and type(body.data) == "table" and body.data or {}) do
-    models[#models + 1] = M.parse_model(row, config)
+    local model = M.parse_model(row, config)
+    if model then
+      model.thinking_levels = M.describe(model, config).thinking_levels
+      models[#models + 1] = model
+    end
   end
   return models
 end

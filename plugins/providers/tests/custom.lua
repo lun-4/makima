@@ -1,11 +1,14 @@
 local custom = require("providers.custom")
 local http = require("providers.http")
 local t = require("makima.test_helpers")
+local thinking = require("providers.thinking")
 
 local ID = "my-proxy"
 local KEY_ENV = "MY_PROXY_API_KEY"
 local BASE = "https://llm.example.invalid/v1"
 local DONE = "data: [DONE]\n\n"
+local OPENAI_DIALECT = { supported = { "minimal", "low", "medium", "high" }, adaptive = "medium", off = thinking.OFF }
+local OPENAI_MAX_BUDGET = 50000
 local CREATED_NOTE =
   "Added my-proxy. Restart makima, then set MY_PROXY_API_KEY or run `makima auth login my-proxy`; use it as my-proxy/<model>."
 
@@ -31,9 +34,14 @@ local function section(overrides)
   return result
 end
 
-local function request(id, thinking)
+local function request(model, thinking)
   return {
-    model = { id = id, max_output_tokens = 16384, context_window = 128000 },
+    model = {
+      id = model.id,
+      max_output_tokens = 16384,
+      context_window = 128000,
+      provider_data = model.provider_data,
+    },
     system = "sys",
     messages = { { role = "user", content = { { type = "text", text = "hi" } } } },
     tools = {},
@@ -50,9 +58,9 @@ local function sent(config, id, response, env, thinking)
   local ctx = t.provider_ctx({ response or chat_sse() })
   t.with_env(env or { [KEY_ENV] = "k" }, function()
     local spec = custom.provider(ID, config)
-    local instance, err = spec.prepare(ctx, { id = id }, config)
-    assert(instance, http.message(err))
-    assert(instance.stream(ctx, request(id, thinking), t.recorder()))
+    local instance, model = spec.prepare(ctx, { id = id }, config)
+    assert(instance, http.message(model))
+    assert(instance.stream(ctx, request(model, thinking), t.recorder()))
   end)
   return ctx.requests[1]
 end
@@ -64,6 +72,7 @@ t.case("declared_models_register_with_tiers_and_pricing", function()
     tier = "weak",
     context_window = 64000,
     pricing = { input = 0.5, output = 1.5, cache_write = 0, cache_read = 0, fast = { input = 1, output = 0 } },
+    thinking_levels = thinking.levels(OPENAI_DIALECT, OPENAI_MAX_BUDGET),
   })
   t.eq(models[2].tier, "strong")
   t.eq(models[2].pricing, nil)
@@ -130,6 +139,56 @@ local function prepare_with_fields(protocol, fields)
   end)
   return instance, err
 end
+
+-- The host prepares a model again when `providers.toml` changes, and hands the
+-- new descriptor's data to the instance it already has.
+t.case("requests_use_the_thinking_fields_edited_after_prepare", function()
+  local function config(fields)
+    return section({ models = { { id = "m", thinking_fields = fields } } })
+  end
+  local before = config({ high = { knob = "old" } })
+  for label, case in pairs({
+    edited = { { high = { knob = "new" } }, "new", nil },
+    removed = { nil, nil, "high" },
+  }) do
+    local fields, knob, effort = table.unpack(case, 1, 3)
+    local ctx = t.provider_ctx({ chat_sse() })
+    t.with_env({ [KEY_ENV] = "k" }, function()
+      local spec = custom.provider(ID, before)
+      local instance = assert(spec.prepare(ctx, { id = "m" }, before))
+      local _, model = spec.prepare(ctx, { id = "m" }, config(fields))
+      assert(instance.stream(ctx, request(model, { kind = "effort", level = "high" }), t.recorder()))
+    end)
+    local body = makima.json.decode(ctx.requests[1].body)
+    t.eq(body.knob, knob, label)
+    t.eq(body.reasoning_effort, effort, label)
+  end
+end)
+
+t.case("listed_models_carry_the_levels_prepare_reports", function()
+  for _, discover_models in ipairs({ false, true }) do
+    local config = section({
+      discover_models = discover_models,
+      models = {
+        { id = "declared", thinking_fields = { high = { knob = "high" } } },
+        { id = "plain", supports_thinking = false },
+      },
+    })
+    local ctx = t.provider_ctx({ t.response({ '{"data":[{"id":"declared"},{"id":"listed"}]}' }) })
+    t.with_env({ [KEY_ENV] = "k" }, function()
+      local spec = custom.provider(ID, config)
+      local discovered = assert(spec.discover(ctx, config))
+      t.eq(#discovered, discover_models and 3 or 2)
+      for _, rows in ipairs({ spec.models, discovered }) do
+        for _, row in ipairs(rows) do
+          local _, model = spec.prepare(ctx, { id = row.id }, config)
+          t.same(row.thinking_levels, model.thinking_levels, row.id)
+          t.eq(row.thinking_levels ~= nil, row.id ~= "plain", row.id)
+        end
+      end
+    end)
+  end
+end)
 
 t.case("malformed_thinking_fields_are_a_config_error", function()
   for _, fields in ipairs({ { hight = { think = true } }, { high = "xhigh" }, "high" }) do
