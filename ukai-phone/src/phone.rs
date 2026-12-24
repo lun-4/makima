@@ -11,6 +11,7 @@ use std::{
 };
 
 use async_lock::Mutex;
+use event_listener::Event;
 use flume::{Receiver, Sender};
 use futures_lite::FutureExt;
 use makima_domain::LockExt;
@@ -64,6 +65,7 @@ pub(crate) struct Phone {
     slot: Mutex<Slot>,
     /// How many tries came to nothing.
     failures: AtomicU64,
+    network: Event,
     /// Dropped to end every try at once.
     stop: StdMutex<Option<Sender<()>>>,
     stopped: Receiver<()>,
@@ -84,6 +86,7 @@ impl Phone {
             net: StdMutex::default(),
             slot: Mutex::default(),
             failures: AtomicU64::new(0),
+            network: Event::new(),
             stop: StdMutex::new(Some(stop)),
             stopped,
         })
@@ -126,7 +129,10 @@ impl Phone {
             {
                 return Err(failure.clone());
             }
-            let dialed = async { self.dial_any(&self.net().await?).await };
+            // A dial into a network that is gone would only fail once its time is up.
+            let dialed = anew_after(&self.network, || async {
+                self.dial_any(&self.net().await?).await
+            });
             match dialed.await {
                 Ok(line) => {
                     slot.line = Some(line.clone());
@@ -308,6 +314,7 @@ impl Phone {
         if let Some(net) = self.net.lock_unpoisoned().as_ref() {
             net.network_changed();
         }
+        self.network.notify(usize::MAX);
     }
 
     /// Ends every link and try, for good.
@@ -321,6 +328,20 @@ impl Phone {
         if let Some(net) = net {
             // A try that was just given up may still have it.
             smol::unblock(move || net.close()).await;
+        }
+    }
+}
+
+/// Drops the work and begins again whenever `event` happens.
+async fn anew_after<F: Future>(event: &Event, mut work: impl FnMut() -> F) -> F::Output {
+    loop {
+        let happened = event.listen();
+        let done = async { Some(work().await) }.or(async {
+            happened.await;
+            None
+        });
+        if let Some(done) = done.await {
+            return done;
         }
     }
 }
@@ -344,6 +365,9 @@ fn node_bytes(id: &str) -> Option<[u8; NODE_BYTES]> {
 
 #[cfg(test)]
 mod tests {
+    use std::future::pending;
+
+    use smol::block_on;
     use test_case::test_case;
 
     use super::*;
@@ -354,5 +378,24 @@ mod tests {
     #[test_case("http://127.0.0.1:3340/", false ; "with_a_port")]
     fn only_machines_behind_public_relays_are_looked_up(relay: &str, expected: bool) {
         assert_eq!(is_public(relay), expected);
+    }
+
+    #[test]
+    fn work_that_hangs_begins_again_after_the_event() {
+        let event = Event::new();
+        let mut tries = 0;
+        let work = anew_after(&event, || {
+            tries += 1;
+            let is_first = tries == 1;
+            let event = &event;
+            async move {
+                if is_first {
+                    event.notify(usize::MAX);
+                    pending::<()>().await;
+                }
+            }
+        });
+        block_on(work);
+        assert_eq!(tries, 2);
     }
 }
