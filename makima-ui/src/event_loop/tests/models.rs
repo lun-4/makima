@@ -539,15 +539,15 @@ fn saved_provider_preparation_failure_uses_startup_without_retrying() {
     });
 }
 
-fn popup_ends_with(event_loop: &EventLoop<'_>, model: &ModelId) -> bool {
+fn popup_begins_with(event_loop: &EventLoop<'_>, model: &ModelId) -> bool {
     let palette = &event_loop.sessions[0].app.command_palette;
     let rows = palette.argument_match_items();
-    rows.last()
+    rows.first()
         .is_some_and(|row| *row.insertion == *model.to_string())
 }
 
 /// Runs {test} with the `/model ` popup open. {test} gets the model an earlier
-/// run stored as recent, which is the last row, and one that was never used.
+/// run stored as recent, which is the first row, and one that was never used.
 fn with_model_popup(test: impl FnOnce(&mut EventLoop<'_>, &ModelId, &ModelId)) {
     let models = ["last-run", "switched", "unused"].map(|id| ModelId::new(TEST_MODEL_PROVIDER, id));
     let [last_run, switched, _] = &models;
@@ -567,7 +567,7 @@ fn with_model_popup(test: impl FnOnce(&mut EventLoop<'_>, &ModelId, &ModelId)) {
                 event_loop.handle_input(Event::Key(key(KeyCode::Char(character))));
             }
             pump_until(event_loop, |event_loop| {
-                popup_ends_with(event_loop, last_run)
+                popup_begins_with(event_loop, last_run)
             });
             test(event_loop, last_run, switched);
         },
@@ -577,11 +577,11 @@ fn with_model_popup(test: impl FnOnce(&mut EventLoop<'_>, &ModelId, &ModelId)) {
 /// The popup reads the recents the model picker does, so its order survives a
 /// restart and follows a switch that lands while it is open.
 #[test]
-fn model_popup_ends_with_the_last_used_model() {
+fn model_popup_begins_with_the_last_used_model() {
     with_model_popup(|event_loop, _, switched| {
         event_loop.handle_action(0, Action::ChangeModel(switched.clone()));
         pump_until(event_loop, |event_loop| {
-            popup_ends_with(event_loop, switched)
+            popup_begins_with(event_loop, switched)
         });
     });
 }
@@ -589,10 +589,11 @@ fn model_popup_ends_with_the_last_used_model() {
 #[test_case(|event_loop, _| event_loop.sync_model_discovery() ; "model_discovery")]
 #[test_case(|event_loop, model| event_loop.sessions[0].app.record_recent_model(model) ; "recent_models")]
 fn refresh_between_keys_keeps_the_chosen_model(refresh: fn(&mut EventLoop<'_>, &ModelId)) {
-    with_model_popup(|event_loop, last_run, switched| {
-        for code in [KeyCode::Up, KeyCode::Enter] {
+    let unused = ModelId::new(TEST_MODEL_PROVIDER, "unused");
+    with_model_popup(|event_loop, _, switched| {
+        for code in [KeyCode::Down, KeyCode::Enter] {
             event_loop.handle_input(Event::Key(key(code)));
-            refresh(event_loop, switched);
+            refresh(event_loop, &unused);
             pump_until(event_loop, |event_loop| {
                 let palette = &event_loop.sessions[0].app.command_palette;
                 !palette.is_active() || palette.has_argument_selectable()
@@ -602,7 +603,7 @@ fn refresh_between_keys_keeps_the_chosen_model(refresh: fn(&mut EventLoop<'_>, &
 
         assert_eq!(event_loop.sessions[0].app.input_box.buffer.value(), "");
         pump_until(event_loop, |event_loop| {
-            event_loop.sessions[0].config().unwrap().model.id == *last_run
+            event_loop.sessions[0].config().unwrap().model.id == *switched
         });
     });
 }

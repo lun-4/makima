@@ -23,6 +23,8 @@ use crate::theme;
 
 const TITLE: &str = " Models ";
 const RECENT_SECTION: &str = "Recent";
+/// The picker lists every model below, so the section stays short.
+const RECENT_ROWS: usize = 4;
 const FREE_PREFIX: &str = "Free · ";
 const USE_CURRENT: &str = "Use current";
 const LOADING_OPTIONS: &str = "   Loading model options…";
@@ -238,14 +240,15 @@ impl ModelPicker {
     fn load_entries(&self) -> Vec<ModelEntry> {
         let models = self.available.get();
         let mut entries = Vec::new();
-        for model in &self.recents {
-            if models.is_none_or(|models| models.contains(model))
-                && let Some(mut entry) = model_entry(model, &self.providers)
-            {
-                entry.suffix = Some(std::mem::take(&mut entry.provider_display));
-                entry.provider_display = RECENT_SECTION.to_string();
-                entries.push(entry);
-            }
+        let recents = self
+            .recents
+            .iter()
+            .filter(|model| models.is_none_or(|models| models.contains(model)))
+            .filter_map(|model| model_entry(model, &self.providers));
+        for mut entry in recents.take(RECENT_ROWS) {
+            entry.suffix = Some(std::mem::take(&mut entry.provider_display));
+            entry.provider_display = RECENT_SECTION.to_string();
+            entries.push(entry);
         }
         let mut full: Vec<ModelEntry> = models
             .map(|models| {

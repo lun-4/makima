@@ -246,7 +246,7 @@ pub fn generate() -> color_eyre::Result<String> {
     doc_line!(out);
     doc_line!(
         out,
-        "With no model typed yet, `/model` lists your recently used models at the bottom of the palette, the latest nearest the input, so Up then Enter fills it in, and a second Enter switches to it. The model picker shows the same ones under `Recent`, and they survive a restart. Once you type, the closest match comes first and recent use only breaks ties."
+        "With no model typed yet, `/model` lists the models you used before at the top of the palette, the latest first. They include the ones your saved sessions began with. Enter fills in the highlighted model, and a second Enter switches to it. The model picker shows the latest four under `Recent`. Once you type, the closest match comes first and recent use only breaks ties."
     );
 
     doc_line!(out);

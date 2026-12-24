@@ -939,14 +939,6 @@ impl CommandPalette {
             )
         });
         matches.truncate(MAX_COMPLETION_CANDIDATES);
-        if query.is_empty() {
-            // Up wraps from the first row, where the popup opens, to the last one,
-            // so the newest model goes last. It moves after the cap, which cuts
-            // the end of the list.
-            let recent_count = matches.partition_point(|matched| matched.order < recents.len());
-            matches[..recent_count].reverse();
-            matches.rotate_left(recent_count);
-        }
         let previous_item = preserve_selection
             .then(|| self.argument_items.get(self.argument_selection()))
             .flatten()
@@ -3610,7 +3602,7 @@ mod tests {
         palette
     }
 
-    #[test_case(ArgumentKind::Model, "/pick ", &["openai/gpt-5", "zai/glm-5", "fast=true", OLDER_RECENT, NEWEST_RECENT]; "unfiltered_models_end_with_the_newest")]
+    #[test_case(ArgumentKind::Model, "/pick ", &[NEWEST_RECENT, OLDER_RECENT, "openai/gpt-5", "zai/glm-5", "fast=true"]; "unfiltered_models_begin_with_the_newest")]
     #[test_case(ArgumentKind::Model, "/pick gpt-5", &["openai/gpt-5", NEWEST_RECENT, OLDER_RECENT]; "filtered_models_break_ties_by_recency")]
     #[test_case(ArgumentKind::String, "/pick ", &[OLDER_RECENT, NEWEST_RECENT, "openai/gpt-5", "zai/glm-5", "fast=true"]; "other_arguments_keep_their_order")]
     fn recent_models_rank_model_arguments(kind: ArgumentKind, input: &str, expected: &[&str]) {
@@ -3629,14 +3621,13 @@ mod tests {
     }
 
     #[test]
-    fn up_then_enter_picks_the_newest_model_of_a_capped_list() {
+    fn the_newest_model_comes_first_in_a_capped_list() {
         const INPUT: &str = "/pick ";
         let values = (0..MAX_COMPLETION_CANDIDATES)
             .map(|index| format!("openai/model-{index}"))
             .chain([NEWEST_RECENT.into()]);
         let mut palette = ranked_palette(ArgumentKind::Model, values, INPUT);
 
-        palette.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), INPUT);
         let action = palette.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), INPUT);
 
         let CommandAction::AcceptArgument { text, .. } = action else {
