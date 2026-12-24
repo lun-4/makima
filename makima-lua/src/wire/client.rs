@@ -11,10 +11,10 @@ use std::time::{Duration, Instant};
 use makima_agent::journal::Cursor;
 use makima_domain::id::MakimaId;
 use makima_protocol::method::{
-    self, BAR, COMMANDS_LIST, EDITOR_SAVE, HANDOVER, HINTS, KEYMAPS, MCP_LIST, MODES_LIST, Route,
-    SESSION_SYNC, SPLASH_UPDATE, STORAGE, SUBSCRIBE, SYNC, TOAST, TOOL_REDRAWN, UI_ACTION,
-    UNSUBSCRIBE, UNSUBSCRIBED, WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
-    WORKER_NOTICE, notice, read,
+    self, BAR, COMMANDS_LIST, EDITOR_SAVE, HANDOVER, HINTS, KEYMAPS, MCP_LIST, MODES_LIST, Mark,
+    Route, SESSION_ACTIVATE, SESSION_SYNC, SPLASH_UPDATE, STORAGE, SUBSCRIBE, SYNC, TOAST,
+    TOOL_CLICK, TOOL_REDRAWN, UI_ACTION, UNSUBSCRIBE, UNSUBSCRIBED, WIN_COMMAND, WIN_EVENT,
+    WIN_OPEN, WIN_RESYNC, WIN_UPDATE, WORKER_NOTICE, notice, read,
 };
 use makima_protocol::mode::ModeList;
 use makima_protocol::rpc::{
@@ -33,14 +33,14 @@ use smol::Timer;
 use smol::future::{or, pending};
 
 use super::asks::is_ask;
-use super::call::{ClickedChats, HostCall, HostRequest, PendingAnswer};
+use super::call::{Answer, ClickedChats, HostRequest};
 use super::convert::command::menu;
 use super::convert::{list_picker, win_command, wire_event};
 use super::editor_copy::EditorCopy;
 use super::link::{Outbound, Peer};
 use super::port::{CallInbox, LuaPort, PortMessage};
-use super::session::{SessionReceiver, Subscribing, named_session};
-use super::session_call::{Outgoing, SessionCall};
+use super::session::{Mirror, SessionReceiver, Subscribing, named_session};
+use super::session_call::{Outgoing, Reply, SessionCall};
 use super::shown::ShownBuffer;
 use super::socket::{DialError, Dialer};
 use super::splash::SplashReceiver;
@@ -92,13 +92,14 @@ pub(super) struct Client {
     calls: CallInbox,
     clicked: ClickedChats,
     last_request: i64,
-    pending: HashMap<RequestId, PendingAnswer>,
+    pending: HashMap<RequestId, Answer>,
+    subscribing: HashMap<RequestId, (Arc<Mirror>, Reply<()>)>,
     /// By session id, with the number of the subscription that feeds it.
     sessions: HashMap<String, (u64, SessionReceiver)>,
     /// The session that each of its open requests is about.
     session_requests: HashMap<RequestId, String>,
     /// What a worker that comes back has to hear again, by method.
-    retained: BTreeMap<&'static str, String>,
+    kept: BTreeMap<&'static str, String>,
     resuming: HashMap<RequestId, Resuming>,
     /// Edits that the worker is to save, by request.
     saving: HashMap<RequestId, Edit>,
@@ -197,9 +198,10 @@ impl Client {
             clicked: ClickedChats::default(),
             last_request: 0,
             pending: HashMap::new(),
+            subscribing: HashMap::new(),
             sessions: HashMap::new(),
             session_requests: HashMap::new(),
-            retained: BTreeMap::new(),
+            kept: BTreeMap::new(),
             resuming: HashMap::new(),
             saving: HashMap::new(),
             unsaved: Vec::new(),
@@ -219,7 +221,7 @@ impl Client {
     /// Returns once the client has everything that the worker shows a new one.
     pub(super) async fn catch_up(&mut self) -> Result<(), CodecError> {
         let (reply, caught_up) = flume::bounded(1);
-        self.on_port_message(PortMessage::Request(HostRequest::Sync { reply }))?;
+        self.request(HostRequest::sync::<SYNC>(&(), reply)?)?;
         while let Err(flume::TryRecvError::Empty) = caught_up.try_recv() {
             let Some(line) = self.worker.lines.next().await else {
                 return Ok(());
@@ -284,13 +286,14 @@ impl Client {
             asked: true,
         });
         let (reply, _) = flume::bounded(1);
-        self.on_port_message(PortMessage::Request(HostRequest::Sync { reply }))
+        self.request(HostRequest::sync::<SYNC>(&(), reply)?)
     }
 
     /// Starts or stops waiting for a word from a worker behind a passage.
     /// {heard} of it just now.
     fn mind_silence(&mut self, heard: bool) {
         let is_due = !(self.pending.is_empty()
+            && self.subscribing.is_empty()
             && self.session_requests.is_empty()
             && self.saving.is_empty()
             && self.resuming.is_empty());
@@ -310,12 +313,11 @@ impl Client {
 
     /// Fails what the lost worker was to answer.
     fn fail_requests(&mut self) {
-        for (_, answer) in self.pending.drain() {
-            // Whoever subscribes learns that it failed.
-            if let PendingAnswer::Subscribed(mirror, _) = answer {
-                self.sessions
-                    .retain(|_, (_, receiver)| !Arc::ptr_eq(&receiver.mirror(), &mirror));
-            }
+        self.pending.clear();
+        // Whoever subscribes learns that it failed.
+        for (_, (mirror, _)) in self.subscribing.drain() {
+            self.sessions
+                .retain(|_, (_, receiver)| !Arc::ptr_eq(&receiver.mirror(), &mirror));
         }
         self.session_requests.clear();
         self.resuming.clear();
@@ -412,7 +414,7 @@ impl Client {
     /// Tells a worker that is back what it forgot, and goes on with every
     /// session where its records ended.
     fn resume(&mut self) -> Result<(), CodecError> {
-        for line in self.retained.values() {
+        for line in self.kept.values() {
             self.send(line.clone());
         }
         if let Some(line) = self.splash.show_again()? {
@@ -434,7 +436,7 @@ impl Client {
             // The first one may be lost, and a second one does nothing.
             if self.activated.contains(&session_id) {
                 let session_id = session_id.clone();
-                self.send(HostCall::Activate { session_id }.encode()?);
+                self.send(notice::<SESSION_ACTIVATE>(&SessionParams { session_id })?);
             }
             let id = self.next_request();
             let line = encode_sync(id.clone(), session_id.clone())?;
@@ -454,17 +456,9 @@ impl Client {
     fn on_resumed(&mut self, resuming: Resuming, response: Response) {
         match resuming {
             Resuming::Subscribed(session) => {
-                let subscribed = response
-                    .into_result::<SubscribeResult>()
-                    .map_err(|error| error.to_string())
-                    .and_then(|result| match self.sessions.get(&session) {
-                        Some((_, receiver)) => receiver
-                            .mirror()
-                            .caught_up(result)
-                            .map_err(|error| error.to_string()),
-                        None => Ok(()),
-                    });
-                if let Err(error) = subscribed {
+                if let Some((_, receiver)) = self.sessions.get(&session)
+                    && let Err(error) = caught_up(&receiver.mirror(), response)
+                {
                     tracing::warn!(%error, session, "a session does not go on");
                     self.end_session(&session);
                 }
@@ -547,39 +541,30 @@ impl Client {
 
     fn on_port_message(&mut self, message: PortMessage) -> Result<(), CodecError> {
         match message {
-            PortMessage::Call(call) => {
-                if let HostCall::Activate { session_id } = &call {
-                    self.activated.insert(session_id.clone());
+            PortMessage::Tell(told) => {
+                if told.method == SESSION_ACTIVATE
+                    && let Some(session) = named_session(&told.params)
+                {
+                    self.activated.insert(session.to_owned());
                 }
-                let retained = self.dialer.is_some().then(|| call.retained()).flatten();
-                let line = call.encode()?;
-                if let Some(method) = retained {
-                    self.retained.insert(method, line.clone());
+                let method = method::find(&told.method).filter(|method| method.is(Mark::Kept));
+                let line = Message::Notification(told).encode()?;
+                if let Some(method) = method.filter(|_| self.dialer.is_some()) {
+                    self.kept.insert(method.name, line.clone());
                 }
                 self.send(line);
             }
             PortMessage::Click { click, sink } => {
-                self.clicked.clicked(click.body.agent, sink);
-                self.send(HostCall::ToolClick(click).encode()?);
+                self.clicked.clicked(click.agent, sink);
+                self.send(notice::<TOOL_CLICK>(&click)?);
             }
-            PortMessage::Request(request) => {
-                let id = self.next_request();
-                let (line, answer) = request.encode(id.clone())?;
-                self.pending.insert(id, answer);
-                self.send(line);
-            }
+            PortMessage::Request(request) => self.request(request)?,
             PortMessage::Splash(call) => {
                 if let Some(line) = self.splash.call(call)? {
                     self.send(line);
                 }
             }
             PortMessage::Subscribe(subscribing) => self.subscribe(*subscribing)?,
-            PortMessage::SyncSession { session_id, reply } => {
-                let id = self.next_request();
-                let line = encode_sync(id.clone(), session_id)?;
-                self.pending.insert(id, PendingAnswer::Sync(reply));
-                self.send(line);
-            }
             PortMessage::Session {
                 session_id,
                 subscription,
@@ -622,6 +607,19 @@ impl Client {
         Ok(())
     }
 
+    fn request(&mut self, request: HostRequest) -> Result<(), CodecError> {
+        let HostRequest {
+            method,
+            params,
+            answer,
+        } = request;
+        let id = self.next_request();
+        let line = Message::Request(Request::new(id.clone(), method, &params)?).encode()?;
+        self.pending.insert(id, answer);
+        self.send(line);
+        Ok(())
+    }
+
     fn next_request(&mut self) -> RequestId {
         self.last_request += 1;
         RequestId::Number(self.last_request)
@@ -636,8 +634,7 @@ impl Client {
         } = subscribing;
         let id = self.next_request();
         let line = encode_subscribe(id.clone(), session_id.clone(), None, false)?;
-        self.pending
-            .insert(id, PendingAnswer::Subscribed(receiver.mirror(), reply));
+        self.subscribing.insert(id, (receiver.mirror(), reply));
         self.sessions.insert(session_id, (subscription, receiver));
         self.send(line);
         Ok(())
@@ -704,8 +701,10 @@ impl Client {
             }
         } else if let Some(edit) = self.saving.remove(id) {
             self.on_saved(edit, response);
+        } else if let Some((mirror, reply)) = self.subscribing.remove(id) {
+            let _ = reply.send(caught_up(&mirror, response));
         } else if let Some(answer) = self.pending.remove(id) {
-            answer.resolve(response);
+            answer(response.into_result());
         } else {
             tracing::warn!(?id, "response to no open request");
         }
@@ -1018,6 +1017,13 @@ impl Client {
         }
         Ok(())
     }
+}
+
+fn caught_up(mirror: &Mirror, response: Response) -> Result<(), String> {
+    let result = response
+        .into_result::<SubscribeResult>()
+        .map_err(|error| error.to_string())?;
+    mirror.caught_up(result).map_err(|error| error.to_string())
 }
 
 fn encode_subscribe(

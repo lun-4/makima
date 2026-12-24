@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 
-use futures::future::LocalBoxFuture;
 use ignore::overrides::{Override, OverrideBuilder};
 use ignore::{DirEntry, WalkBuilder, WalkState};
 use makima_protocol::files::{
@@ -17,16 +16,12 @@ use makima_protocol::files::{
     PathCandidate,
 };
 use makima_protocol::method::{FILES_COMPLETE, FILES_EXIST, FILES_LIST};
-use makima_protocol::rpc::{CodecError, INTERNAL_ERROR, RequestId, RpcError};
+use makima_protocol::rpc::{INTERNAL_ERROR, RpcError};
 use makima_storage::paths::home;
-#[cfg(debug_assertions)]
-use serde_json::{Value, from_value, to_value};
 use smol::future::{block_on, or};
 use thiserror::Error;
 
-#[cfg(debug_assertions)]
-use super::host::HostReply;
-use super::{LuaPort, encode_error, encode_result};
+use super::LuaPort;
 use crate::path_completion::{DIRECTORY_SUFFIX, FileCandidate, PathDiscovery};
 use crate::session_host::Refusal;
 
@@ -65,40 +60,11 @@ impl FileWalks {
         }
     }
 
-    /// The encoded answer to request {id}.
-    pub(super) fn list(
-        &mut self,
-        id: RequestId,
-        params: FilesListParams,
-    ) -> LocalBoxFuture<'static, Result<String, CodecError>> {
-        let page = self.page(params);
-        Box::pin(async move {
-            match page.await {
-                Ok(page) => encode_result(id, &page),
-                Err(error) => encode_error(id, error),
-            }
-        })
-    }
-
     pub(super) fn cancel(&mut self, walk: u64) {
         self.walks.remove(&walk);
     }
 
-    /// Performs a request of a client on the same thread.
-    #[cfg(debug_assertions)]
-    pub(super) fn answer(&mut self, params: Value, reply: HostReply) {
-        let page = self.page(from_value(params).expect("a file walk passes the codec"));
-        smol::spawn(async move {
-            let answer = match page.await {
-                Ok(page) => to_value(page).map_err(|error| error.to_string().into()),
-                Err(error) => Err(error.into()),
-            };
-            let _ = reply.send(answer);
-        })
-        .detach();
-    }
-
-    fn page(
+    pub(super) fn page(
         &mut self,
         params: FilesListParams,
     ) -> impl Future<Output = Result<FilesList, RpcError>> + Send + 'static + use<> {
@@ -422,7 +388,6 @@ mod tests {
     use std::sync::Mutex;
 
     use makima_domain::LockExt;
-    use makima_protocol::rpc::{Message, Response};
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -445,7 +410,6 @@ mod tests {
         "src/main.rs",
     ];
     const MISSING: &str = "gone";
-    const NOT_A_RESPONSE: &str = "expected a response";
 
     fn project() -> TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -466,13 +430,7 @@ mod tests {
     }
 
     fn listed(walks: &mut FileWalks, params: FilesListParams) -> Result<FilesList, RpcError> {
-        let id = RequestId::Number(1);
-        let line = block_on_bounded(walks.list(id.clone(), params)).unwrap();
-        let Message::Response(response) = Message::decode(&line).unwrap() else {
-            panic!("{NOT_A_RESPONSE}");
-        };
-        assert_eq!(response.id, Some(id));
-        Response::into_result(response)
+        block_on_bounded(walks.page(params))
     }
 
     /// A walk that finds what the test sends it.

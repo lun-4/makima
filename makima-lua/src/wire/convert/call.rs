@@ -6,13 +6,15 @@ use makima_agent::BufferSnapshot;
 use makima_config::{ClockFormat, ToolOutputLines};
 use makima_domain::ModelSelection;
 use makima_highlight::HighlightTheme;
-use makima_protocol::tool::{Appearance, ToolBody, ToolClickTarget};
+use makima_protocol::tool::{Appearance, ToolBody, ToolClick, ToolClickTarget};
 use makima_protocol::{buffer, frontend, reference, ui};
 use makima_providers::ModelReport;
 use serde_json::{from_value, to_value};
 
 use super::line::{snapshot_line, wire_lines};
 use crate::runtime::RestoreReply;
+use crate::tool_calls::ToolBodyRequest;
+use crate::wire::ToolClickRequest;
 use crate::{
     CompletionCtx, HostNotice, ItemSpec, MessageLabel, MessageLabelAgent, MessageLabelContext,
     PickerEvent,
@@ -101,14 +103,14 @@ pub(in crate::wire) fn host_notice(notice: frontend::ClientNotice) -> (String, H
 }
 
 /// Row 0 is a click outside the body.
-pub(in crate::wire) fn click_target(row: usize) -> ToolClickTarget {
+fn click_target(row: usize) -> ToolClickTarget {
     match row {
         0 => ToolClickTarget::Header,
         line => ToolClickTarget::Body(line),
     }
 }
 
-pub(in crate::wire) fn click_row(target: ToolClickTarget) -> usize {
+fn click_row(target: ToolClickTarget) -> usize {
     match target {
         ToolClickTarget::Header => 0,
         ToolClickTarget::Body(line) => line,
@@ -121,6 +123,49 @@ pub(in crate::wire) fn click_targets(rows: Vec<usize>) -> Vec<ToolClickTarget> {
 
 pub(in crate::wire) fn click_rows(targets: Vec<ToolClickTarget>) -> Vec<usize> {
     targets.into_iter().map(click_row).collect()
+}
+
+pub(in crate::wire) fn wire_click(click: ToolClickRequest) -> ToolClick {
+    let ToolClickRequest {
+        row,
+        body:
+            ToolBodyRequest {
+                id,
+                agent,
+                clicks,
+                theme,
+            },
+        detached,
+    } = click;
+    ToolClick {
+        id,
+        target: click_target(row),
+        agent,
+        clicks: click_targets(clicks),
+        detached,
+        theme,
+    }
+}
+
+pub(in crate::wire) fn clicked(click: ToolClick) -> ToolClickRequest {
+    let ToolClick {
+        id,
+        target,
+        agent,
+        clicks,
+        detached,
+        theme,
+    } = click;
+    ToolClickRequest {
+        row: click_row(target),
+        body: ToolBodyRequest {
+            id,
+            agent,
+            clicks: click_rows(clicks),
+            theme,
+        },
+        detached,
+    }
 }
 
 fn wire_buffer(snapshot: &BufferSnapshot) -> buffer::BufferSnapshot {

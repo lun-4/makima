@@ -15,11 +15,11 @@ methods! {
     /// tells at once whether it was taken.
     ///
     /// [`SESSION_ADMITTED`]: crate::method::SESSION_ADMITTED
-    "session/prompt" => SESSION_PROMPT: ToSession(PromptParams) -> PromptResult, by_user;
+    "session/prompt" => SESSION_PROMPT: ToSession(PromptParams) -> PromptResult, ByUser;
     /// [`SESSION_CANCELLED`] tells when it is done.
     ///
     /// [`SESSION_CANCELLED`]: crate::method::SESSION_CANCELLED
-    "session/cancel" => SESSION_CANCEL: ToSession(CancelParams), by_user;
+    "session/cancel" => SESSION_CANCEL: ToSession(CancelParams), ByUser;
     /// To every client.
     "session/request_permission" => SESSION_REQUEST_PERMISSION: FromSession(PermissionParams) -> PermissionResult;
 }

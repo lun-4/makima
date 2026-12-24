@@ -39,7 +39,7 @@ use crate::plugin_permissions::{PluginPermissions, load_plugin_permissions};
 use crate::runtime::{
     self, ClickFallback, CommandArgumentContext, CommandArgumentLifecycle,
     CommandArgumentLifecycleRequest, CommandArgumentRequest, Lane, LuaThread, Request,
-    RequestLanes, RestoreItem, RestoreReply, RestoreSink, SplashFrameRequest,
+    RequestLanes, RestoreItem, RestoreReply, RestoreSink, SplashFrameRequest, reply_to,
 };
 use crate::splash::{SPLASH_PULL_TIMEOUT, SplashFrame, SplashPull};
 use crate::ui_sink::HostUi;
@@ -796,7 +796,7 @@ impl EventHandle {
             .tx
             .send(Request::CollectCompletionItems {
                 ctx: ctx.clone(),
-                reply: tx,
+                reply: reply_to(tx),
             })
             .is_err()
         {
@@ -815,7 +815,7 @@ impl EventHandle {
             .tx
             .send(Request::ExpandReferences {
                 text: text.to_string(),
-                reply: tx,
+                reply: reply_to(tx),
             })
             .is_err()
         {
@@ -981,7 +981,7 @@ impl EventHandle {
             .send(Request::MessageLabel {
                 label,
                 ctx: Box::new(ctx),
-                reply,
+                reply: reply_to(reply),
             })
             .ok()
             .map(|()| receiver)

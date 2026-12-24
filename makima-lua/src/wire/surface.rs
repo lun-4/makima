@@ -9,16 +9,15 @@ use makima_agent::{McpHandle, McpServerStatus, ModeRegistry};
 use makima_commands::{CommandMenu, CommandRegistry, RegistrySubscription};
 use makima_protocol::mcp::{McpList, McpServer, McpStatus};
 use makima_protocol::method::{
-    BAR, COMMANDS_LIST, HANDOVER, HINTS, KEYMAPS, MCP_LIST, MODES_LIST, STORAGE, TOAST, notice,
+    BAR, COMMANDS_LIST, HANDOVER, HINTS, KEYMAPS, MCP_LIST, MODES_LIST, Method, STORAGE, TOAST,
+    notice,
 };
 use makima_protocol::mode::{ModeInfo, ModeList};
 use makima_protocol::rpc::CodecError;
 use makima_protocol::session::{Handover, StorageState};
-use makima_protocol::{command, key, status};
-use serde::Serialize;
+use makima_protocol::status;
 
 use super::convert::command::wire_menu;
-use super::encode_notification;
 use crate::command_menu::MenuSource;
 use crate::published::Published;
 use crate::session_host::SessionHost;
@@ -69,62 +68,57 @@ impl Surfaces {
 }
 
 pub(super) trait Snapshot: Send + Sync + 'static {
-    const METHOD: &'static str;
-    type Wire: Serialize;
+    type Message: Method;
 
     /// Whether a client that has {self} needs no message about {next}.
     fn covers(&self, next: &Self) -> bool;
-    fn wire(&self) -> Self::Wire;
+    fn wire(&self) -> <Self::Message as Method>::Params;
 }
 
 impl Snapshot for KeymapSnapshot {
-    const METHOD: &'static str = KEYMAPS;
-    type Wire = key::KeymapSnapshot;
+    type Message = KEYMAPS;
 
     fn covers(&self, next: &Self) -> bool {
         self.entries == next.entries
     }
 
-    fn wire(&self) -> Self::Wire {
+    fn wire(&self) -> <Self::Message as Method>::Params {
         self.into()
     }
 }
 
 impl Snapshot for HintSnapshot {
-    const METHOD: &'static str = HINTS;
-    type Wire = status::HintSnapshot;
+    type Message = HINTS;
 
     fn covers(&self, next: &Self) -> bool {
         self.entries == next.entries
     }
 
-    fn wire(&self) -> Self::Wire {
+    fn wire(&self) -> <Self::Message as Method>::Params {
         self.into()
     }
 }
 
 impl Snapshot for ToastSnapshot {
-    const METHOD: &'static str = TOAST;
-    type Wire = status::ToastSnapshot;
+    type Message = TOAST;
 
     fn covers(&self, next: &Self) -> bool {
         self.entries == next.entries
     }
 
-    fn wire(&self) -> Self::Wire {
+    fn wire(&self) -> <Self::Message as Method>::Params {
         self.into()
     }
 }
 
 impl Snapshot for CommandMenu {
-    const METHOD: &'static str = COMMANDS_LIST;
-    type Wire = command::CommandList;
+    type Message = COMMANDS_LIST;
 
     fn covers(&self, next: &Self) -> bool {
         self == next
     }
 
-    fn wire(&self) -> Self::Wire {
+    fn wire(&self) -> <Self::Message as Method>::Params {
         wire_menu(self)
     }
 }
@@ -158,7 +152,7 @@ impl<T: Snapshot> Pushed for Push<T> {
         if seen.is_some_and(|seen| Arc::ptr_eq(&seen, &current) || seen.covers(&current)) {
             return Ok(None);
         }
-        encode_notification(T::METHOD, &current.wire()).map(Some)
+        notice::<T::Message>(&current.wire()).map(Some)
     }
 
     fn for_client(&self) -> Box<dyn Pushed> {
@@ -239,7 +233,7 @@ impl Pushed for MenuPush {
             .as_ref()
             .is_some_and(|(_, seen)| seen.covers(&menu));
         let message = (!covered)
-            .then(|| encode_notification(CommandMenu::METHOD, &menu.wire()))
+            .then(|| notice::<COMMANDS_LIST>(&menu.wire()))
             .transpose()?;
         self.seen = Some((generation, menu));
         Ok(message)
@@ -321,8 +315,7 @@ impl Pushed for ModePush {
 }
 
 impl Snapshot for StorageState {
-    const METHOD: &'static str = STORAGE;
-    type Wire = Self;
+    type Message = STORAGE;
 
     fn covers(&self, next: &Self) -> bool {
         self == next
@@ -334,8 +327,7 @@ impl Snapshot for StorageState {
 }
 
 impl Snapshot for Handover {
-    const METHOD: &'static str = HANDOVER;
-    type Wire = Self;
+    type Message = HANDOVER;
 
     fn covers(&self, next: &Self) -> bool {
         self == next

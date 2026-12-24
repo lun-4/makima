@@ -31,7 +31,9 @@ pub(crate) use self::plugins::{
     LoadingPlugin, committed_plugin_generation, loading_plugin, loading_plugin_generation,
     loading_plugin_is, require_plugin_load,
 };
-pub(crate) use self::request::{Lane, Request, RequestLanes, RequestTx, SplashFrameRequest};
+pub(crate) use self::request::{
+    Lane, Request, RequestLanes, RequestTx, SplashFrameRequest, reply_to,
+};
 pub(crate) use self::task::{
     DelegatedTool, TaskCell, TaskHandle, TaskScope, acting_client, active_task, active_task_id,
     bind_plugin_owner, command_depth, command_invocation, current_managed_turn, current_plugin,

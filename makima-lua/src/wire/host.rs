@@ -20,7 +20,6 @@ use makima_protocol::session::{
 use makima_protocol::state::{StateGetParams, StateSetParams, StateValue};
 use serde_json::{Value, from_value, to_value};
 
-use super::call::HostRequest;
 use super::convert::model::wire_models;
 use super::{LuaPort, files};
 use crate::session_host::{Refusal, SessionHost};
@@ -30,13 +29,12 @@ const DAEMONS_SESSION: &str = "the ukai daemon runs this session, so it is not d
 const DAEMONS_WORKER: &str = "the ukai daemon runs this worker for one session alone";
 const OTHER_STATE: &str = "the worker answered with another state than was asked for";
 
-pub(super) type HostReply = flume::Sender<Result<Value, Refusal>>;
 pub(super) type HostAnswer = BoxFuture<'static, Result<Value, RpcError>>;
 
 /// The saves that the worker has not answered yet. Each closes once it did.
 pub(super) type OpenSaves = Arc<Mutex<Vec<flume::Receiver<Infallible>>>>;
 
-fn value<M: RequestMethod>(result: M::Result) -> Result<Value, RpcError> {
+pub(super) fn value<M: RequestMethod>(result: M::Result) -> Result<Value, RpcError> {
     to_value(result).map_err(|error| RpcError::new(SESSION_REFUSED_CODE, error.to_string()))
 }
 
@@ -146,18 +144,10 @@ impl LuaPort {
         params: &M::Params,
     ) -> impl Future<Output = Result<M::Result, Refusal>> + Send + 'static + use<M> {
         let (reply, answer) = flume::bounded(1);
-        let sent = to_value(params).map(|params| {
-            self.request_host(HostRequest::Host {
-                method: M::NAME,
-                params,
-                reply,
-            });
+        self.request::<M>(params, move |result| {
+            let _ = reply.send(result.map_err(Refusal::from));
         });
-        async move {
-            sent.map_err(|error| error.to_string())?;
-            let value = answer.recv_async().await.map_err(|_| WORKER_GONE)??;
-            Ok(from_value(value).map_err(|error| error.to_string())?)
-        }
+        async move { answer.recv_async().await.map_err(|_| WORKER_GONE)? }
     }
 
     pub fn open_session(

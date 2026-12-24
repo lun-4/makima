@@ -70,7 +70,7 @@ pub trait Method: 'static {
 
 /// A method that is answered.
 pub trait RequestMethod: Method {
-    type Result: Serialize + DeserializeOwned + 'static;
+    type Result: Serialize + DeserializeOwned + Send + 'static;
 }
 
 /// Who takes a message. What a session takes and sends keeps its order, and
@@ -87,18 +87,34 @@ pub struct MethodInfo {
     pub name: &'static str,
     pub route: Route,
     pub is_request: bool,
-    /// Only something the user did makes a client send it, so that client is
-    /// the active one from then on.
-    pub is_by_user: bool,
+    pub marks: &'static [Mark],
 }
 
-/// `"text" => NAME: Route(Params) -> Result, by_user;`, where a notification has
-/// no result. It makes a constant and a type of that name, so that
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    /// Only something the user did makes a client send it, so that client is
+    /// the active one from then on.
+    ByUser,
+    /// Says how the client is from now on. A client that lost its worker says
+    /// the last one again.
+    Kept,
+    /// Says what the client shows. Plugins see that of the active client.
+    Shown,
+}
+
+impl MethodInfo {
+    pub fn is(&self, mark: Mark) -> bool {
+        self.marks.contains(&mark)
+    }
+}
+
+/// `"text" => NAME: Route(Params) -> Result, Mark;`, where a notification has no
+/// result. It makes a constant and a type of that name, so that
 /// `match` arms and `read::<NAME>` say the same word.
 macro_rules! methods {
     ($(
         $(#[$doc:meta])*
-        $text:literal => $name:ident: $route:ident($params:ty) $(-> $result:ty)? $(, $by_user:ident)?;
+        $text:literal => $name:ident: $route:ident($params:ty) $(-> $result:ty)? $(, $mark:ident)*;
     )*) => {
         $(
             $(#[$doc])*
@@ -118,14 +134,12 @@ macro_rules! methods {
                 name: $text,
                 route: $crate::method::Route::$route,
                 is_request: $crate::method::methods!(@is_request $($result)?),
-                is_by_user: $crate::method::methods!(@is_by_user $($by_user)?),
+                marks: &[$($crate::method::Mark::$mark),*],
             },
         )*];
     };
     (@is_request) => { false };
     (@is_request $result:ty) => { true };
-    (@is_by_user) => { false };
-    (@is_by_user by_user) => { true };
 }
 pub(crate) use methods;
 
@@ -156,7 +170,7 @@ methods! {
     /// Ends a subscription, because another client closed the session.
     "_makima/unsubscribed" => UNSUBSCRIBED: FromWorker(SessionParams);
     /// A session the worker has open already is answered as it is.
-    "_makima/session/open" => SESSION_OPEN: ToWorker(OpenParams) -> OpenedSession, by_user;
+    "_makima/session/open" => SESSION_OPEN: ToWorker(OpenParams) -> OpenedSession, ByUser;
     /// Lets the agents of an opened session run, once the client shows it.
     "_makima/session/activate" => SESSION_ACTIVATE: ToWorker(SessionParams);
     /// Answered once the session is saved and released.
@@ -195,7 +209,7 @@ methods! {
     "_makima/session/input" => SESSION_INPUT: FromSession(InputState);
     "_makima/session/config" => SESSION_CONFIG: FromSession(ConfigState);
     /// Answered once the change is saved.
-    "_makima/session/configure" => SESSION_CONFIGURE: ToSession(ConfigureParams) -> Configured, by_user;
+    "_makima/session/configure" => SESSION_CONFIGURE: ToSession(ConfigureParams) -> Configured, ByUser;
     "_makima/session/state" => SESSION_STATE: FromSession(SessionState);
     "_makima/session/interrupted" => SESSION_INTERRUPTED: ToSession(SessionParams) -> Interrupted;
     /// From a client that leaves with the run, or waits for the user in a window.
@@ -204,22 +218,22 @@ methods! {
     "_makima/session/plan" => SESSION_PLAN: ToSession(PlanParams) -> ();
     "_makima/session/plan/read" => PLAN_READ: ToSession(PlanReadParams) -> PlanContent;
     /// Answered after everything that led to it.
-    "_makima/session/plan/approve" => PLAN_APPROVE: ToSession(ApproveParams) -> Approved, by_user;
+    "_makima/session/plan/approve" => PLAN_APPROVE: ToSession(ApproveParams) -> Approved, ByUser;
     "_makima/session/plan/approve/cancel" => PLAN_APPROVE_CANCEL: ToSession(ApproveCancel);
     "_makima/session/admitted" => SESSION_ADMITTED: FromSession(Admitted);
     "_makima/session/cancelled" => SESSION_CANCELLED: FromSession(Cancelled);
     /// Answered once the compaction is queued.
-    "_makima/session/compact" => SESSION_COMPACT: ToSession(CompactParams) -> (), by_user;
+    "_makima/session/compact" => SESSION_COMPACT: ToSession(CompactParams) -> (), ByUser;
     /// Moves a running tool call to the background.
     "_makima/session/background" => SESSION_BACKGROUND: ToSession(BackgroundParams) -> BackgroundResult;
     /// Answered once the agent takes input.
     "_makima/session/wake" => SESSION_WAKE: ToSession(WakeParams) -> ();
-    "_makima/session/shell/run" => SHELL_RUN: ToSession(ShellParams), by_user;
+    "_makima/session/shell/run" => SHELL_RUN: ToSession(ShellParams), ByUser;
     "_makima/session/shell/cancel" => SHELL_CANCEL: ToSession(ShellCancel);
     "_makima/session/shell/news" => SHELL_NEWS: FromSession(ShellNewsParams);
     "_makima/session/draft" => SESSION_DRAFT: ToSession(DraftParams);
     "_makima/session/title" => SESSION_TITLE: ToSession(TitleParams);
-    "_makima/session/rewind" => REWIND: ToSession(RewindParams) -> RewindOffer, by_user;
+    "_makima/session/rewind" => REWIND: ToSession(RewindParams) -> RewindOffer, ByUser;
     "_makima/session/rewind/commit" => REWIND_COMMIT: ToSession(RewindCommit) -> RewindResult;
     "_makima/session/rewind/cancel" => REWIND_CANCEL: ToSession(RewindCancel);
     /// Followed by news until the login is over.
@@ -240,11 +254,11 @@ methods! {
     "_makima/tool/buf/resync" => TOOL_BUF_RESYNC: ToSession(ToolBufResync);
     "_makima/tool/body" => TOOL_BODY: ToWorker(ToolBodyParams) -> ToolBody;
     "_makima/tool/headers" => TOOL_HEADERS: ToSession(ToolHeadersParams) -> ToolHeaders;
-    "_makima/tool/click" => TOOL_CLICK: ToWorker(ToolClick), by_user;
+    "_makima/tool/click" => TOOL_CLICK: ToWorker(ToolClick), ByUser;
     /// When a click drew a finished body again.
     "_makima/tool/redrawn" => TOOL_REDRAWN: FromWorker(ToolRedrawn);
     /// Before the first request for a body and on every change.
-    "_makima/appearance" => APPEARANCE: ToWorker(Appearance);
+    "_makima/appearance" => APPEARANCE: ToWorker(Appearance), Kept, Shown;
 
     /// To every client.
     "_makima/question" => QUESTION: FromSession(QuestionParams) -> QuestionResult;
@@ -262,9 +276,9 @@ methods! {
     "_makima/ui/win/resync" => WIN_RESYNC: ToWorker(WindowResync);
 
     /// Answered once the user is done and the plan is saved, or no editor opened.
-    "_makima/ui/plan/edit" => PLAN_EDIT: ToWorker(PlanEditParams) -> (), by_user;
+    "_makima/ui/plan/edit" => PLAN_EDIT: ToWorker(PlanEditParams) -> (), ByUser;
     /// Answered once the text is in the file.
-    "_makima/ui/editor/save" => EDITOR_SAVE: ToWorker(EditorSave) -> (), by_user;
+    "_makima/ui/editor/save" => EDITOR_SAVE: ToWorker(EditorSave) -> (), ByUser;
     "_makima/ui/splash/show" => SPLASH_SHOW: ToWorker(SplashShow);
     "_makima/ui/splash/update" => SPLASH_UPDATE: FromWorker(SplashUpdate);
     /// Asks for the next frame.
@@ -275,13 +289,13 @@ methods! {
     "_makima/ui/action" => UI_ACTION: FromWorker(UiAction);
     "_makima/ui/picker/event" => PICKER_EVENT: ToWorker(PickerEventParams);
     "_makima/ui/bar" => BAR: FromWorker(BarSnapshot);
-    "_makima/ui/click" => BAR_CLICK: ToWorker(BarClick), by_user;
+    "_makima/ui/click" => BAR_CLICK: ToWorker(BarClick), ByUser;
     "_makima/ui/toast" => TOAST: FromWorker(ToastSnapshot);
     "_makima/ui/toast/event" => TOAST_EVENT: ToWorker(ToastEventParams);
     "_makima/ui/keymaps" => KEYMAPS: FromWorker(KeymapSnapshot);
-    "_makima/ui/keymaps/press" => KEYMAP_PRESS: ToWorker(KeymapPress), by_user;
+    "_makima/ui/keymaps/press" => KEYMAP_PRESS: ToWorker(KeymapPress), ByUser;
     "_makima/ui/hints" => HINTS: FromWorker(HintSnapshot);
-    "_makima/ui/views" => VIEWS: ToWorker(ViewSnapshot);
+    "_makima/ui/views" => VIEWS: ToWorker(ViewSnapshot), Kept, Shown;
     "_makima/ui/notify" => NOTIFY: ToWorker(ClientNotice);
     /// Once an opened session shows what it had saved.
     "_makima/ui/session/restored" => SESSION_RESTORED: ToWorker(SessionRestored);
@@ -290,8 +304,8 @@ methods! {
     "_makima/session/notify" => SESSION_NOTIFY: ToWorker(SessionNotify);
     "_makima/ui/chat/closed" => CHAT_CLOSED: ToWorker(ChatClosed);
     "_makima/ui/autocmd" => AUTOCMD: ToWorker(Autocmd);
-    "_makima/ui/version" => VERSION: ToWorker(VersionInfo);
-    "_makima/ui/clock_format" => CLOCK_FORMAT: ToWorker(ClockFormatParams);
+    "_makima/ui/version" => VERSION: ToWorker(VersionInfo), Kept;
+    "_makima/ui/clock_format" => CLOCK_FORMAT: ToWorker(ClockFormatParams), Kept, Shown;
     "_makima/ui/label" => MESSAGE_LABEL: ToWorker(LabelParams) -> LabelResult;
 
     "_makima/references/list" => REFERENCES_LIST: ToWorker(ReferenceListParams) -> ReferenceList;
@@ -311,7 +325,7 @@ methods! {
     /// For a new client and on every change.
     "_makima/commands/list" => COMMANDS_LIST: FromWorker(CommandList);
     /// Answered after everything that led to it.
-    "_makima/commands/run" => COMMANDS_RUN: ToSession(CommandRunParams) -> CommandOutcome, by_user;
+    "_makima/commands/run" => COMMANDS_RUN: ToSession(CommandRunParams) -> CommandOutcome, ByUser;
     "_makima/commands/news" => COMMANDS_NEWS: FromSession(CommandNewsParams);
     /// To one client.
     "_makima/commands/frontend" => COMMANDS_FRONTEND: FromSession(FrontendParams) -> FrontendAnswer;

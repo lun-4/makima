@@ -2,6 +2,9 @@
 //! puts journal records, agent events and live tool buffers in one order; the
 //! frontend's [`SessionClient`] rebuilds the projection and the events.
 
+#[cfg(debug_assertions)]
+mod direct;
+
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -64,8 +67,6 @@ use makima_protocol::queue::{QueueEntry, QueueEntryId, QueueRemoveParams, QueueR
 use makima_protocol::rewind::{
     self, RewindCancel, RewindCommit, RewindParams, RewindResult, RewindTarget,
 };
-#[cfg(debug_assertions)]
-use makima_protocol::rpc::Notification;
 use makima_protocol::rpc::{
     CodecError, INTERNAL_ERROR, INVALID_PARAMS, Message, Request, RequestId, Response, RpcError,
     encode_notification,
@@ -83,7 +84,7 @@ use serde_json::{Value, from_value};
 use smol::Timer;
 
 use super::asks::{AskAnswer, AskNews, AskOutlet, AskSource, Asks, Effect, SessionAsks, asked};
-use super::call::BodySink;
+use super::call::{BodySink, HostRequest};
 use super::config::ShownConfig;
 use super::convert::event::{
     actor_event, agent_event, root_news, subagent_info, wire_event, wire_subagent, wire_work,
@@ -99,8 +100,6 @@ use super::session_call::{
     ApprovalNews, CommandEvent, LostCalls, OpenCalls, Outgoing, Prompt, Reply, SessionCall, Settled,
 };
 use super::shown::{ShownBuffer, advance};
-#[cfg(debug_assertions)]
-use super::{LOOPBACK_CLIENT, LOOPBACK_NAME};
 use super::{encode_error, encode_result};
 use crate::WARM_TOOL_CAP;
 use crate::orchestration::ModelListing;
@@ -118,9 +117,6 @@ const CONNECTION_LOST: &str =
 /// The `t` of the record that keeps what the user typed so far.
 const DRAFT_RECORD: &str = "draft";
 
-/// How soon a direct caller looks again while somebody else drives.
-#[cfg(debug_assertions)]
-const DIRECT_POLL: Duration = Duration::from_millis(1);
 static NEXT_ASIDE: AtomicU64 = AtomicU64::new(1);
 static NEXT_APPROVAL: AtomicU64 = AtomicU64::new(1);
 static NEXT_LOGIN: AtomicU64 = AtomicU64::new(1);
@@ -1433,10 +1429,10 @@ pub struct CapabilitiesAnswer(flume::Receiver<Result<Value, String>>);
 pub struct SessionClient(Arc<ClientEnd>);
 
 struct ClientEnd {
+    link: Box<dyn Link>,
     session_id: String,
     mirror: Arc<Mirror>,
     inbound: Inbound,
-    link: Link,
 }
 
 /// What a client hands out one by one.
@@ -1449,118 +1445,78 @@ struct Inbound {
     changed: flume::Receiver<()>,
 }
 
-enum Link {
-    Wire {
-        queue: Arc<CallQueue>,
-        /// A later subscription to the same session is not ours to end.
-        subscription: u64,
-    },
-    /// Both ends on the calling thread, driven whenever somebody looks.
+/// The way to the session's worker. Tests have one without a worker, see
+/// [`direct`].
+trait Link: Send + Sync {
+    fn call(&self, call: SessionCall);
+    fn answer(&self, ask: AnswerKey, answer: AskAnswer);
+    /// Sends an encoded response.
+    fn respond(&self, line: String);
+    /// {done} hears once this client has everything that happened before.
+    fn sync(&self, done: flume::Sender<()>);
+
+    /// Lets the worker's end go on, when that is on the calling thread too.
+    fn drive(&self) {}
+
+    /// As [`Self::drive`], for as long as somebody waits for the future.
+    fn drive_on(&self) -> BoxFuture<'_, ()> {
+        Box::pin(pending())
+    }
+
+    /// As [`Self::drive`], until {is_settled}.
+    fn settle(&self, _is_settled: &dyn Fn() -> bool) {}
+
     #[cfg(debug_assertions)]
-    Direct {
-        session: Box<async_lock::Mutex<DirectSession>>,
-        /// Read by whoever drives the session, who may wait for something
-        /// that only a later call brings about.
-        calls: flume::Sender<SessionCall>,
-    },
+    fn replace_actor_events(&self, _: flume::Receiver<ActorEvent>) {}
 }
 
-impl Drop for ClientEnd {
+/// Dropping it ends the subscription.
+struct WireLink {
+    queue: Arc<CallQueue>,
+    session_id: String,
+    /// A later subscription to the same session is not ours to end.
+    subscription: u64,
+}
+
+impl Link for WireLink {
+    fn call(&self, call: SessionCall) {
+        self.queue.send(PortMessage::Session {
+            session_id: self.session_id.clone(),
+            subscription: self.subscription,
+            call,
+        });
+    }
+
+    fn answer(&self, ask: AnswerKey, answer: AskAnswer) {
+        self.queue.send(PortMessage::Answer {
+            session_id: self.session_id.clone(),
+            subscription: self.subscription,
+            ask,
+            answer,
+        });
+    }
+
+    fn respond(&self, line: String) {
+        self.queue.send(PortMessage::Respond(line));
+    }
+
+    fn sync(&self, done: flume::Sender<()>) {
+        let session_id = self.session_id.clone();
+        match HostRequest::sync::<SESSION_SYNC>(&SessionParams { session_id }, done) {
+            Ok(request) => {
+                self.queue.send(PortMessage::Request(request));
+            }
+            Err(error) => tracing::error!(%error, "a sync did not encode"),
+        }
+    }
+}
+
+impl Drop for WireLink {
     fn drop(&mut self) {
-        match &self.link {
-            Link::Wire {
-                queue,
-                subscription,
-            } => {
-                queue.send(PortMessage::Unsubscribe {
-                    session_id: self.session_id.clone(),
-                    subscription: *subscription,
-                });
-            }
-            #[cfg(debug_assertions)]
-            Link::Direct { .. } => {}
-        }
-    }
-}
-
-#[cfg(debug_assertions)]
-struct DirectSession {
-    stream: SessionStream,
-    receiver: SessionReceiver,
-    calls: flume::Receiver<SessionCall>,
-    asks: Option<SessionAsks>,
-    hub: Asks,
-    client: ClientId,
-    last_request: i64,
-}
-
-#[cfg(debug_assertions)]
-enum DirectWoken {
-    Call(SessionCall),
-    Line(Result<String, CodecError>),
-    Asks(bool),
-}
-
-#[cfg(debug_assertions)]
-impl DirectSession {
-    fn deliver(&mut self, line: &str) -> Result<(), CodecError> {
-        match Message::decode(line)? {
-            Message::Request(request) => {
-                let id = request.id.clone();
-                if let Err(error) = self.receiver.asked(request) {
-                    self.respond(&encode_error(id, error)?)?;
-                }
-            }
-            message => {
-                if let Some(call) = deliver(&mut self.receiver, message)? {
-                    self.call(call)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn respond(&mut self, line: &str) -> Result<(), CodecError> {
-        if let Message::Response(response) = Message::decode(line)? {
-            self.hub.respond(self.client, response);
-        }
-        Ok(())
-    }
-
-    fn call(&mut self, call: SessionCall) -> Result<(), CodecError> {
-        self.last_request += 1;
-        let id = RequestId::Number(self.last_request);
-        let Outgoing { line, answered: _ } = self.receiver.open_call(id, call)?;
-        smol::block_on(self.stream.on_message(Message::decode(&line)?))
-    }
-
-    fn drain(&mut self) {
-        while let Ok(call) = self.calls.try_recv() {
-            self.call(call).expect("a session call passes the codec");
-        }
-        if let Some(asks) = &self.asks {
-            asks.catch_up();
-        }
-        while let Some(line) = self.stream.try_next().expect("a session line encodes") {
-            self.deliver(&line).expect("a session line decodes");
-        }
-    }
-}
-
-#[cfg(debug_assertions)]
-fn deliver(
-    receiver: &mut SessionReceiver,
-    message: Message,
-) -> Result<Option<SessionCall>, CodecError> {
-    match message {
-        Message::Notification(Notification { method, params, .. }) => {
-            receiver.on_notification(&method, params)
-        }
-        Message::Response(response) => {
-            receiver.on_response(response);
-            Ok(None)
-        }
-        Message::Request(_) => Ok(None),
+        self.queue.send(PortMessage::Unsubscribe {
+            session_id: self.session_id.clone(),
+            subscription: self.subscription,
+        });
     }
 }
 
@@ -1570,7 +1526,7 @@ pub(super) struct Subscribing {
     pub(super) session_id: String,
     pub(super) subscription: u64,
     pub(super) receiver: SessionReceiver,
-    pub(super) reply: flume::Sender<Result<(), String>>,
+    pub(super) reply: Reply<()>,
 }
 
 fn ends(session_id: String) -> (SessionReceiver, Inbound) {
@@ -1612,13 +1568,14 @@ impl SessionClient {
         let (receiver, inbound) = ends(session_id.clone());
         let (reply, answer) = flume::bounded(1);
         let client = Self(Arc::new(ClientEnd {
+            link: Box::new(WireLink {
+                queue: Arc::clone(&queue),
+                session_id: session_id.clone(),
+                subscription,
+            }),
             session_id: session_id.clone(),
             mirror: receiver.mirror(),
             inbound,
-            link: Link::Wire {
-                queue: Arc::clone(&queue),
-                subscription,
-            },
         }));
         queue.send(PortMessage::Subscribe(Box::new(Subscribing {
             session_id,
@@ -1633,123 +1590,12 @@ impl SessionClient {
         Ok(client)
     }
 
-    /// Both ends on the threads that look, for tests. Every line still passes
-    /// the codec.
-    #[cfg(debug_assertions)]
-    pub async fn direct(session_id: String, source: SessionSource) -> Result<Self, String> {
-        Self::direct_as(
-            LOOPBACK_CLIENT,
-            LOOPBACK_NAME,
-            &Asks::default(),
-            session_id,
-            source,
-        )
-        .await
-    }
-
-    /// Like [`Self::direct`], for one of several clients that share {hub}.
-    #[cfg(debug_assertions)]
-    pub(super) async fn direct_as(
-        client: ClientId,
-        name: &str,
-        hub: &Asks,
-        session_id: String,
-        source: SessionSource,
-    ) -> Result<Self, String> {
-        let (mut receiver, inbound) = ends(session_id.clone());
-        let (sources, asks) = SessionSources::new(source).follow(
-            &session_id,
-            hub,
-            client,
-            name,
-            Shared::default(),
-            false,
-        );
-        let (stream, head) = SessionStream::open(session_id.clone(), sources, None, &(), |line| {
-            let message = Message::decode(&line).expect("a stored record is a message");
-            deliver(&mut receiver, message).expect("a stored record decodes");
-        })
-        .await
-        .map_err(|error| error.to_string())?;
-        receiver
-            .mirror
-            .caught_up(head)
-            .map_err(|error| error.to_string())?;
-        let (calls, inbox) = flume::unbounded();
-        Ok(Self(Arc::new(ClientEnd {
-            session_id,
-            mirror: receiver.mirror(),
-            inbound,
-            link: Link::Direct {
-                calls,
-                session: Box::new(async_lock::Mutex::new(DirectSession {
-                    stream,
-                    receiver,
-                    calls: inbox,
-                    asks,
-                    hub: hub.clone(),
-                    client,
-                    last_request: 0,
-                })),
-            },
-        })))
-    }
-
-    /// Lets the direct link catch up. A waiter that holds it drives it itself.
     fn drive(&self) {
-        match &self.0.link {
-            Link::Wire { .. } => {}
-            #[cfg(debug_assertions)]
-            Link::Direct { session, .. } => {
-                if let Some(mut direct) = session.try_lock() {
-                    direct.drain();
-                }
-            }
-        }
+        self.0.link.drive();
     }
 
     async fn drive_on(&self) {
-        match &self.0.link {
-            Link::Wire { .. } => pending().await,
-            #[cfg(debug_assertions)]
-            Link::Direct { session, .. } => {
-                let mut direct = session.lock().await;
-                loop {
-                    let DirectSession {
-                        stream,
-                        asks,
-                        calls,
-                        ..
-                    } = &mut *direct;
-                    let woken = or(
-                        async {
-                            match calls.recv_async().await {
-                                Ok(call) => DirectWoken::Call(call),
-                                Err(_) => pending().await,
-                            }
-                        },
-                        or(async { DirectWoken::Line(stream.next().await) }, async {
-                            match asks {
-                                Some(asks) => DirectWoken::Asks(asks.next().await),
-                                None => pending().await,
-                            }
-                        }),
-                    )
-                    .await;
-                    match woken {
-                        DirectWoken::Call(call) => {
-                            direct.call(call).expect("a session call passes the codec");
-                        }
-                        DirectWoken::Line(line) => {
-                            let line = line.expect("a session line encodes");
-                            direct.deliver(&line).expect("a session line decodes");
-                        }
-                        DirectWoken::Asks(true) => {}
-                        DirectWoken::Asks(false) => direct.asks = None,
-                    }
-                }
-            }
-        }
+        self.0.link.drive_on().await;
     }
 
     /// Brings {shown} up to date and tells whether it changed. Every record
@@ -1983,16 +1829,7 @@ impl SessionClient {
             Ok(line) => line,
             Err(error) => return tracing::error!(%error, "an answer did not encode"),
         };
-        match &self.0.link {
-            Link::Wire { queue, .. } => {
-                queue.send(PortMessage::Respond(line));
-            }
-            #[cfg(debug_assertions)]
-            Link::Direct { session, .. } => {
-                let mut direct = session.lock_blocking();
-                direct.respond(&line).expect("an answer decodes");
-            }
-        }
+        self.0.link.respond(line);
     }
 
     /// Resolves with the plan that {agent} works on, as its file is now.
@@ -2055,21 +1892,16 @@ impl SessionClient {
             displayed,
             reply,
         ));
-        match &self.0.link {
-            // A notification has no response that could fail, so wait for one
-            // that comes after the outcome.
-            Link::Wire { .. } => {
-                let fence = move || {
-                    answer
-                        .try_recv()
-                        .unwrap_or_else(|_| Err(WORKER_GONE.into()))
-                };
-                let after = fence.clone();
-                wait(self.sync(), PATIENCE, move |()| fence(), after)
-            }
-            #[cfg(debug_assertions)]
-            Link::Direct { .. } => Ok(self.settled(&answer)?),
-        }
+        self.settle(&answer);
+        // A notification has no response that could fail, so wait for one
+        // that comes after the outcome.
+        let fence = move || {
+            answer
+                .try_recv()
+                .unwrap_or_else(|_| Err(WORKER_GONE.into()))
+        };
+        let after = fence.clone();
+        wait(self.sync(), PATIENCE, move |()| fence(), after)
     }
 
     /// Takes {entry} out of {agent}'s queue. `None` when it ran before, or when
@@ -2176,17 +2008,14 @@ impl SessionClient {
         let (sender, news) = flume::unbounded();
         let (reply, taken) = flume::bounded(1);
         self.call(SessionCall::aside(&params, sender.clone(), reply));
-        let late = match &self.0.link {
-            Link::Wire { .. } => match taken.recv_timeout(PATIENCE) {
-                Err(flume::RecvTimeoutError::Timeout) => taken,
-                Err(flume::RecvTimeoutError::Disconnected) => return Err(WORKER_GONE.into()),
-                Ok(taken) => return taken.map(|_: Value| news),
-            },
-            #[cfg(debug_assertions)]
-            Link::Direct { .. } => return self.settled(&taken).map(|_: Value| news),
-        };
+        self.settle(&taken);
+        match taken.recv_timeout(PATIENCE) {
+            Ok(taken) => return taken.map(|_: Value| news),
+            Err(flume::RecvTimeoutError::Disconnected) => return Err(WORKER_GONE.into()),
+            Err(flume::RecvTimeoutError::Timeout) => {}
+        }
         smol::spawn(async move {
-            let taken = late.recv_async().await;
+            let taken = taken.recv_async().await;
             if let Err(message) = taken.unwrap_or_else(|_| Err(WORKER_GONE.into())) {
                 let _ = sender.send(AsideNews::Error { message });
             }
@@ -2346,27 +2175,7 @@ impl SessionClient {
     /// Answers {ask} without waiting for anything. Nothing happens when it is
     /// over.
     pub fn answer(&self, ask: AnswerKey, answer: AskAnswer) {
-        match &self.0.link {
-            Link::Wire {
-                queue,
-                subscription,
-            } => {
-                queue.send(PortMessage::Answer {
-                    session_id: self.0.session_id.clone(),
-                    subscription: *subscription,
-                    ask,
-                    answer,
-                });
-            }
-            #[cfg(debug_assertions)]
-            Link::Direct { session, .. } => {
-                let mut direct = session.lock_blocking();
-                if let Some(line) = direct.receiver.answer(ask, answer) {
-                    let line = line.expect("an answer encodes");
-                    direct.respond(&line).expect("an answer decodes");
-                }
-            }
-        }
+        self.0.link.answer(ask, answer);
     }
 
     fn tell<M: Method>(&self, params: &M::Params) {
@@ -2402,51 +2211,21 @@ impl SessionClient {
     ) -> Result<T, Unanswered<T>> {
         let (reply, answer) = flume::bounded(1);
         self.call(call(reply));
-        match &self.0.link {
-            Link::Wire { .. } => {
-                let gone = || Err(WORKER_GONE.into());
-                wait(answer, PATIENCE, move |answer| read(answer?), gone)
-            }
-            #[cfg(debug_assertions)]
-            Link::Direct { .. } => Ok(read(self.settled(&answer)?)?),
-        }
+        self.settle(&answer);
+        let gone = || Err(WORKER_GONE.into());
+        wait(answer, PATIENCE, move |answer| read(answer?), gone)
     }
 
-    /// What the session on this very thread answers.
-    #[cfg(debug_assertions)]
-    fn settled<T>(&self, answer: &flume::Receiver<Result<T, String>>) -> Result<T, String> {
-        loop {
-            self.drive();
-            match answer.recv_timeout(DIRECT_POLL) {
-                Ok(result) => return result,
-                Err(flume::RecvTimeoutError::Timeout) => {}
-                Err(flume::RecvTimeoutError::Disconnected) => return Err(WORKER_GONE.into()),
-            }
-        }
+    fn settle<T>(&self, answer: &flume::Receiver<T>) {
+        let is_settled = || !answer.is_empty() || answer.is_disconnected();
+        self.0.link.settle(&is_settled);
     }
 
     /// Dropping a call that cannot be made fails its caller.
     fn call(&self, call: Result<SessionCall, CodecError>) {
-        let call = match call {
-            Ok(call) => call,
-            Err(error) => return tracing::error!(%error, "a session call did not encode"),
-        };
-        match &self.0.link {
-            Link::Wire {
-                queue,
-                subscription,
-            } => {
-                queue.send(PortMessage::Session {
-                    session_id: self.0.session_id.clone(),
-                    subscription: *subscription,
-                    call,
-                });
-            }
-            #[cfg(debug_assertions)]
-            Link::Direct { calls, .. } => {
-                let _ = calls.send(call);
-                self.drive();
-            }
+        match call {
+            Ok(call) => self.0.link.call(call),
+            Err(error) => tracing::error!(%error, "a session call did not encode"),
         }
     }
 
@@ -2455,20 +2234,7 @@ impl SessionClient {
     /// stream.
     pub fn sync(&self) -> flume::Receiver<()> {
         let (reply, answer) = flume::bounded(1);
-        match &self.0.link {
-            Link::Wire { queue, .. } => {
-                queue.send(PortMessage::SyncSession {
-                    session_id: self.0.session_id.clone(),
-                    reply,
-                });
-            }
-            // Every look brings it up to date.
-            #[cfg(debug_assertions)]
-            Link::Direct { .. } => {
-                self.drive();
-                drop(reply);
-            }
-        }
+        self.0.link.sync(reply);
         answer
     }
 
@@ -2484,10 +2250,7 @@ impl SessionClient {
     /// Has {actor} stand in for the root agent's own events.
     #[cfg(debug_assertions)]
     pub fn replace_actor_events_for_test(&self, actor: flume::Receiver<ActorEvent>) {
-        if let Link::Direct { session, .. } = &self.0.link {
-            let mut direct = session.try_lock().expect("nobody waits on the session");
-            direct.stream.actor = Some(actor);
-        }
+        self.0.link.replace_actor_events(actor);
     }
 }
 

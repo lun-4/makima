@@ -894,7 +894,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                 .app_data_ref::<LabelPolicies>()
                                 .and_then(|policies| policies.function(&rt.lua, label));
                             let Some(func) = func else {
-                                let _ = reply.send(None);
+                                reply(None);
                                 continue;
                             };
                             let handle = TaskCell::new(CancelToken::none(), None, None).into_handle();
@@ -910,7 +910,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                         run_policy(&lua, func, label, *ctx),
                                     ),
                                 );
-                                let _ = reply.send(call.await);
+                                reply(call.await);
                             })
                             .detach();
                         }
@@ -1030,7 +1030,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             let items =
                                 run_detached(&rt.lua, completion::collect_completion_items(&rt.lua, &ctx))
                                     .await;
-                            let _ = reply.send(items);
+                            reply(items);
                         }
                         Request::CollectCommandArgumentItems(work) => {
                             let request = work.value();
@@ -1068,7 +1068,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             let res =
                                 run_detached(&rt.lua, completion::expand_references(&rt.lua, &text))
                                     .await;
-                            let _ = reply.send(res);
+                            reply(res);
                         }
                         Request::SetSessionOption {
                             coordinator,

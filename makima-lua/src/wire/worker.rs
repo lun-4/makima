@@ -20,15 +20,16 @@ use makima_protocol::files::FilesCancel;
 use makima_protocol::frontend::WorkerNotice;
 use makima_protocol::hello::{ClientId, ClientsParams};
 use makima_protocol::method::{
-    self, APPEARANCE, CLIENTS, CLOCK_FORMAT, EDITOR_SAVE, FILES_CANCEL, FILES_LIST, PLAN_EDIT,
-    Route, SESSION_CLOSE, SESSION_DELETE, SESSION_OPEN, SESSION_SYNC, SHUTDOWN, SPLASH_HIDE,
-    SPLASH_SHOW, SPLASH_TAKEN, SUBSCRIBE, TOOL_REDRAWN, UI_ACTION, UNSUBSCRIBE, UNSUBSCRIBED,
-    VIEWS, WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE, WORKER_NOTICE, read,
+    self, CLIENTS, EDITOR_SAVE, FILES_CANCEL, FILES_LIST, Mark, Method, PLAN_EDIT, Route,
+    SESSION_CLOSE, SESSION_CLOSED, SESSION_DELETE, SESSION_OPEN, SESSION_SYNC, SHUTDOWN,
+    SPLASH_HIDE, SPLASH_SHOW, SPLASH_TAKEN, SUBSCRIBE, TOOL_CLICK, TOOL_REDRAWN, UI_ACTION,
+    UNSUBSCRIBE, UNSUBSCRIBED, WIN_COMMAND, WIN_EVENT, WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
+    WORKER_NOTICE, notice, read,
 };
 use makima_protocol::plan::PlanEditParams;
 use makima_protocol::rpc::{
-    CodecError, INTERNAL_ERROR, INVALID_PARAMS, Message, NO_CLIENT_ATTACHED_CODE, Notification,
-    PARSE_ERROR, Request, RequestId, Response, RpcError,
+    CodecError, INTERNAL_ERROR, INVALID_PARAMS, JsonRpc, Message, NO_CLIENT_ATTACHED_CODE,
+    Notification, Outcome, PARSE_ERROR, Request, RequestId, Response, RpcError,
 };
 use makima_protocol::session::SessionReply;
 use makima_protocol::splash::SplashHide;
@@ -39,18 +40,17 @@ use makima_protocol::window::{
     WindowResync, WindowUpdate,
 };
 use makima_storage::paths::canonical_key;
-use serde::Serialize;
 use serde_json::Value;
 use smol::Timer;
 use smol::future::or;
 use thiserror::Error;
 
 use super::asks::Asks;
-use super::call::{HostBridge, HostCall, answer_request};
+use super::call::{HOST_STOPPED, HostBridge, answer_request};
 use super::client::EDITOR_FAILED;
 use super::convert::{wire_lines, wire_picker};
 use super::files::FileWalks;
-use super::host::{answer_guest, answer_host};
+use super::host::{answer_guest, answer_host, value};
 use super::input::Shared;
 #[cfg(test)]
 use super::link::raw;
@@ -60,8 +60,8 @@ use super::shown::advance;
 use super::splash::{SplashScreen, painted};
 use super::surface::{AttachedRenderer, Pushed, any_changed};
 use super::{
-    HostEnd, Leaving, Tasks, UNKNOWN_SESSION, encode_error, encode_notification, encode_result,
-    next_done, unknown_method,
+    HostEnd, Leaving, Tasks, UNKNOWN_SESSION, encode_error, encode_result, next_done,
+    unknown_method,
 };
 #[cfg(test)]
 use super::{LOOPBACK_CLIENT, LOOPBACK_NAME};
@@ -444,7 +444,7 @@ impl Worker {
                 Wake::Edit(news) => logged(self.on_edit(news), "an edit did not encode"),
                 Wake::Notice(notice) => {
                     logged(
-                        self.tell_all(WORKER_NOTICE, &notice),
+                        self.tell_all::<WORKER_NOTICE>(&notice),
                         "a notice did not encode",
                     );
                 }
@@ -585,7 +585,7 @@ impl Worker {
         if let Some(title) = self.title.clone() {
             let title = ui::UiAction::SetWindowTitle { title };
             logged(
-                client.out.notify(UI_ACTION, &title),
+                client.out.notify::<UI_ACTION>(&title),
                 "a title did not encode",
             );
         }
@@ -610,7 +610,7 @@ impl Worker {
         let clients = self.frontends().map(|client| client.id).collect();
         let clients = ClientsParams { clients };
         for owner in self.clients.iter().filter(|client| client.owner) {
-            let told = owner.out.notify(CLIENTS, &clients);
+            let told = owner.out.notify::<CLIENTS>(&clients);
             logged(told, "the clients did not encode");
         }
     }
@@ -689,10 +689,8 @@ impl Worker {
         };
         let shows: Vec<Notification> = client.shows.values().cloned().collect();
         for shown in shows {
-            match HostCall::decode(shown) {
-                Ok(Some(call)) => self.perform(active, call),
-                Ok(None) => {}
-                Err(error) => tracing::error!(%error, "what a client shows did not decode twice"),
+            if let Err(error) = self.perform(active, shown) {
+                tracing::error!(%error, "what a client shows did not decode twice");
             }
         }
     }
@@ -713,8 +711,8 @@ impl Worker {
         }
     }
 
-    fn tell_all(&self, method: &str, params: &impl Serialize) -> Result<(), CodecError> {
-        let line = encode_notification(method, params)?;
+    fn tell_all<M: Method>(&self, params: &M::Params) -> Result<(), CodecError> {
+        let line = notice::<M>(params)?;
         for client in &self.clients {
             client.out.send(line.clone());
         }
@@ -722,7 +720,7 @@ impl Worker {
     }
 
     fn act_everywhere(&self, action: &ui::UiAction) -> Result<(), CodecError> {
-        self.tell_all(UI_ACTION, action)
+        self.tell_all::<UI_ACTION>(action)
     }
 
     /// {asked_by} is the client that a plugin acts for.
@@ -784,7 +782,7 @@ impl Worker {
                     anchor,
                 };
                 match self.one_client(asked_by) {
-                    Some(client) => client.out.notify(UI_ACTION, &action),
+                    Some(client) => client.out.notify::<UI_ACTION>(&action),
                     None => Ok(()),
                 }
             }
@@ -1084,7 +1082,10 @@ impl Worker {
     fn tell_size(&self, win: WindowId, sized_by: ClientId, size: Size) {
         let command = WindowCommand::SetSize { sized_by, size };
         let params = WindowCommandParams { win, command };
-        logged(self.tell_all(WIN_COMMAND, &params), "a size did not encode");
+        logged(
+            self.tell_all::<WIN_COMMAND>(&params),
+            "a size did not encode",
+        );
     }
 
     fn on_window_event(&mut self, id: ClientId, win: WindowId, event: WindowEvent) {
@@ -1115,7 +1116,7 @@ impl Worker {
                 let params = WindowCommandParams { win, command };
                 for viewer in viewers {
                     if let Some(client) = self.client(viewer) {
-                        let told = client.out.notify(WIN_COMMAND, &params);
+                        let told = client.out.notify::<WIN_COMMAND>(&params);
                         logged(told, "the end of a window did not encode");
                     }
                 }
@@ -1152,7 +1153,7 @@ impl Worker {
             Message::Response(_) => (None, None),
         };
         let method = method.and_then(|method| method::find(method));
-        if method.is_some_and(|method| method.is_by_user) {
+        if method.is_some_and(|method| method.is(Mark::ByUser)) {
             self.mark_active(id);
         }
         if let Err(error) = self.on_message(id, message) {
@@ -1257,8 +1258,12 @@ impl Worker {
             return Ok(());
         }
         if method == FILES_LIST {
-            let answer = client.walks.list(id, read::<FILES_LIST>(request.params)?);
-            self.feeds.push(Box::pin(answered(method, answer, out)));
+            let page = client.walks.page(read::<FILES_LIST>(request.params)?);
+            self.feeds.push(Box::pin(async move {
+                let answer = page.await.and_then(value::<FILES_LIST>);
+                send_answer(&out, id, &method, answer);
+                Fed::Done
+            }));
             return Ok(());
         }
         if let Some(answer) = answer_host(&host, &method, request.params.clone(), settled)? {
@@ -1275,10 +1280,20 @@ impl Worker {
             }));
             return Ok(());
         }
-        match answer_request(&self.bridge, request)? {
-            Some(answer) => self.feeds.push(Box::pin(answered(method, answer, out))),
-            None => out.send(encode_error(id, unknown_method(&method))?),
+        let (reply, answer) = flume::bounded(1);
+        let answer_to = Box::new(move |result| {
+            let _ = reply.send(result);
+        });
+        if !answer_request(&self.bridge, &method, request.params, answer_to)? {
+            out.send(encode_error(id, unknown_method(&method))?);
+            return Ok(());
         }
+        self.feeds.push(Box::pin(async move {
+            let stopped = |_| Err(RpcError::new(INTERNAL_ERROR, HOST_STOPPED));
+            let answer = answer.recv_async().await.unwrap_or_else(stopped);
+            send_answer(&out, id, &method, answer);
+            Fed::Done
+        }));
         Ok(())
     }
 
@@ -1296,7 +1311,7 @@ impl Worker {
             let params = SessionParams {
                 session_id: session_id.to_owned(),
             };
-            let told = client.out.notify(UNSUBSCRIBED, &params);
+            let told = client.out.notify::<UNSUBSCRIBED>(&params);
             logged(told, "the end of a subscription did not encode");
         }
     }
@@ -1424,18 +1439,19 @@ impl Worker {
                 self.asks.detach(id, &session_id);
             }
             method => {
-                if let Some(shown) = SHOWN_METHODS.into_iter().find(|shown| *shown == method) {
-                    client.shows.insert(shown, notification.clone());
+                if let Some(shown) = method::find(method).filter(|method| method.is(Mark::Shown)) {
+                    client.shows.insert(shown.name, notification.clone());
                     if self.active != Some(id) {
                         return Ok(());
                     }
                 }
-                match HostCall::decode(notification)? {
-                    Some(HostCall::SessionClosed { session_id, .. })
-                        if self.is_followed_by_others(&session_id, id) => {}
-                    Some(call) => self.perform(id, call),
-                    None => {}
+                let is_watched = |session| self.is_followed_by_others(session, id);
+                if method == SESSION_CLOSED
+                    && named_session(&notification.params).is_some_and(is_watched)
+                {
+                    return Ok(());
                 }
+                self.perform(id, notification)?;
             }
         }
         Ok(())
@@ -1448,22 +1464,23 @@ impl Worker {
     }
 
     /// A call may focus a session, or open the focused one again.
-    fn perform(&mut self, client: ClientId, call: HostCall) {
-        if let HostCall::ToolClick(_) = call
+    fn perform(&mut self, client: ClientId, told: Notification) -> Result<(), CodecError> {
+        if told.method == TOOL_CLICK
             && let Some(client) = self.client(client)
         {
             let out = client.out.clone();
             self.bridge.redraw_for(move |body| {
-                let told = out.notify(TOOL_REDRAWN, &body);
+                let told = out.notify::<TOOL_REDRAWN>(&body);
                 logged(told, "a redrawn body did not encode");
             });
         }
         // One client alone gets everything anyway.
         let asked_by = (self.clients.len() > 1).then_some(client);
-        self.bridge.perform(asked_by, call);
+        self.bridge.perform(asked_by, told)?;
         if let Some((session, root)) = self.bridge.focused() {
             self.usage.follow(session, root, self.bridge.providers());
         }
+        Ok(())
     }
 
     fn on_response(&mut self, id: ClientId, response: Response) {
@@ -1514,9 +1531,6 @@ impl Worker {
     }
 }
 
-/// What a client shows, which plugins see of one client at a time.
-const SHOWN_METHODS: [&str; 3] = [APPEARANCE, CLOCK_FORMAT, VIEWS];
-
 /// Whether the stream of a session performs {method} for its client.
 fn is_for_session(method: &str) -> bool {
     method::find(method).is_some_and(|method| method.route == Route::ToSession)
@@ -1533,26 +1547,19 @@ async fn next_client(clients: &mut [Attached]) -> (ClientWake, usize) {
 }
 
 fn send_answer(out: &Outbound, id: RequestId, method: &str, answer: Result<Value, RpcError>) {
-    let line = match answer {
-        Ok(result) => encode_result(id, &result),
-        Err(error) => encode_error(id, error),
+    let outcome = match answer {
+        Ok(result) => Outcome::Result(result),
+        Err(error) => Outcome::Error(error),
     };
-    match line {
+    let response = Response {
+        jsonrpc: JsonRpc,
+        id: Some(id),
+        outcome,
+    };
+    match Message::Response(response).encode() {
         Ok(line) => out.send(line),
         Err(error) => tracing::error!(%error, method, "answer did not encode"),
     }
-}
-
-async fn answered(
-    method: String,
-    answer: impl Future<Output = Result<String, CodecError>>,
-    out: Outbound,
-) -> Fed {
-    match answer.await {
-        Ok(line) => out.send(line),
-        Err(error) => tracing::error!(%error, method, "answer did not encode"),
-    }
-    Fed::Done
 }
 
 fn logged(told: Result<(), CodecError>, failed: &str) {
@@ -1814,21 +1821,21 @@ impl WindowFeed {
             sized_by,
             size,
         };
-        viewer.out.notify(WIN_OPEN, &open)?;
+        viewer.out.notify::<WIN_OPEN>(&open)?;
         if let Some(line) = self.cursor {
             let command = WindowCommand::SetCursor { line };
             let params = WindowCommandParams {
                 win: self.win,
                 command,
             };
-            viewer.out.notify(WIN_COMMAND, &params)?;
+            viewer.out.notify::<WIN_COMMAND>(&params)?;
         }
         self.viewers.push(viewer);
         Ok(())
     }
 
-    fn tell(&self, method: &str, params: &impl Serialize) -> Result<(), CodecError> {
-        let line = encode_notification(method, params)?;
+    fn tell<M: Method>(&self, params: &M::Params) -> Result<(), CodecError> {
+        let line = notice::<M>(params)?;
         for viewer in &self.viewers {
             viewer.out.send(line.clone());
         }
@@ -1848,7 +1855,7 @@ impl WindowFeed {
                 FeedWake::Order(FeedOrder::Resync(id)) => {
                     let fresh = self.update(BufferUpdate::Snapshot(self.shown.clone()));
                     for viewer in self.viewers.iter().filter(|viewer| viewer.id == id) {
-                        viewer.out.notify(WIN_UPDATE, &fresh)?;
+                        viewer.out.notify::<WIN_UPDATE>(&fresh)?;
                     }
                 }
                 FeedWake::Command(command) => {
@@ -1866,7 +1873,7 @@ impl WindowFeed {
                     let command = WindowCommand::from(command);
                     let closed = command == WindowCommand::Close;
                     let win = self.win;
-                    self.tell(WIN_COMMAND, &WindowCommandParams { win, command })?;
+                    self.tell::<WIN_COMMAND>(&WindowCommandParams { win, command })?;
                     if closed {
                         return Ok(());
                     }
@@ -1913,7 +1920,7 @@ impl WindowFeed {
 
     fn send_lines(&mut self, lines: &[SnapshotLine]) -> Result<(), CodecError> {
         match advance(&mut self.shown, lines) {
-            Some(change) => self.tell(WIN_UPDATE, &self.update(BufferUpdate::Diff(change))),
+            Some(change) => self.tell::<WIN_UPDATE>(&self.update(BufferUpdate::Diff(change))),
             None => Ok(()),
         }
     }

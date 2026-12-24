@@ -8,11 +8,13 @@ use makima_agent::{
 };
 use makima_config::ToolOutputLines;
 use makima_highlight::{HighlightTheme, Rgb, Theme, current_theme, set_theme};
+use makima_protocol::method::APPEARANCE;
+use makima_protocol::rpc::Notification;
 use makima_providers::{ContentBlock, Message as ModelMessage, Role};
 use serde_json::json;
 use test_case::test_case;
 
-use super::call::{HostBridge, HostCall};
+use super::call::HostBridge;
 use super::convert::wire_appearance;
 use super::*;
 use crate::bundle::BUNDLE;
@@ -212,6 +214,7 @@ fn an_appearance_installs_only_a_theme_of_its_own(own_theme: bool, expected: Rgb
     let mut worker = HostBridge::new(host, SessionHost::default(), own_theme);
     let sent = wire_appearance(&themed(RED), ToolOutputLines::DEFAULT).unwrap();
     set_theme(themed(BLUE));
-    worker.perform(None, HostCall::Appearance(Box::new(sent)));
+    let told = Notification::new(APPEARANCE, &sent).unwrap();
+    worker.perform(None, told).unwrap();
     assert_eq!(current_theme().colors().get(ACCENT), Some(&expected));
 }

@@ -49,6 +49,15 @@ pub(crate) struct RequestTx(pub(crate) flume::Sender<Request>);
 pub(crate) type TestHook =
     Box<dyn for<'a> FnOnce(&'a Lua, LocalBoxFuture<'a, ()>) -> LocalBoxFuture<'a, ()> + Send>;
 
+/// Takes the answer. Dropped without a call when there is none.
+pub(crate) type Reply<T> = Box<dyn FnOnce(T) + Send>;
+
+pub(crate) fn reply_to<T: Send + 'static>(receiver: flume::Sender<T>) -> Reply<T> {
+    Box::new(move |reply| {
+        let _ = receiver.send(reply);
+    })
+}
+
 /// Load/clear drain in-flight tools before mutating plugin environments.
 #[derive(strum::IntoStaticStr)]
 pub(crate) enum Request {
@@ -256,7 +265,7 @@ pub(crate) enum Request {
     MessageLabel {
         label: MessageLabel,
         ctx: Box<MessageLabelContext>,
-        reply: flume::Sender<Option<String>>,
+        reply: Reply<Option<String>>,
     },
     Describe {
         plugin: Arc<str>,
@@ -276,13 +285,13 @@ pub(crate) enum Request {
     },
     CollectCompletionItems {
         ctx: CompletionCtx,
-        reply: flume::Sender<Vec<ItemSpec>>,
+        reply: Reply<Vec<ItemSpec>>,
     },
     CollectCommandArgumentItems(CoalescedWork<CommandArgumentRequest>),
     CommandArgumentLifecycle(CoalescedWork<CommandArgumentLifecycleRequest>),
     ExpandReferences {
         text: String,
-        reply: flume::Sender<Result<String, String>>,
+        reply: Reply<Result<String, String>>,
     },
     SetSessionOption {
         coordinator: makima_agent::session::coordinator::SessionCoordinatorHandle,

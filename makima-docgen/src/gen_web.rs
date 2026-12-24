@@ -466,7 +466,7 @@ fn constant(item: &ItemConst) -> Result<String> {
     })
 }
 
-/// A method of the worker protocol: `"method" => NAME: Route(Params) -> Result, by_user;`.
+/// A method of the worker protocol: `"method" => NAME: Route(Params) -> Result, Mark;`.
 struct WorkerMethod {
     text: String,
     name: syn::Ident,
@@ -484,7 +484,7 @@ impl syn::parse::Parse for WorkerMethod {
         syn::parenthesized!(params in input);
         params.parse::<Type>()?;
         input.parse::<syn::ReturnType>()?;
-        if input.parse::<Option<Token![,]>>()?.is_some() {
+        while input.parse::<Option<Token![,]>>()?.is_some() {
             input.parse::<syn::Ident>()?;
         }
         Ok(Self {

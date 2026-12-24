@@ -678,10 +678,10 @@ pub fn event_handle_with_completion() -> (EventHandle, Arc<TestCompletionBackend
         for request in rx.iter() {
             match request {
                 Request::CollectCompletionItems { ctx, reply } => {
-                    let _ = reply.send(served.collect(&ctx));
+                    reply(served.collect(&ctx));
                 }
                 Request::ExpandReferences { text, reply } => {
-                    let _ = reply.send(served.expand(&text));
+                    reply(served.expand(&text));
                 }
                 Request::RestoreComplete { on_idle } => on_idle(),
                 _ => {}

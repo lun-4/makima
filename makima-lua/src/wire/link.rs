@@ -9,10 +9,8 @@ use event_listener::Event;
 use futures_lite::future::{or, pending};
 use makima_agent::journal::Pace;
 use makima_protocol::hello::ClientId;
+use makima_protocol::method::{Method, notice};
 use makima_protocol::rpc::{CodecError, MAX_FRAME_BYTES};
-use serde::Serialize;
-
-use super::encode_notification;
 
 /// About what the other end reads at once.
 const ROOM_BYTES: usize = 1 << 20;
@@ -110,8 +108,8 @@ pub(super) fn inbound(limit: usize) -> (flume::Sender<String>, Lines) {
 }
 
 impl Outbound {
-    pub(super) fn notify(&self, method: &str, params: &impl Serialize) -> Result<(), CodecError> {
-        self.send(encode_notification(method, params)?);
+    pub(super) fn notify<M: Method>(&self, params: &M::Params) -> Result<(), CodecError> {
+        self.send(notice::<M>(params)?);
         Ok(())
     }
 

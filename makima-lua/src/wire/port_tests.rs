@@ -13,10 +13,16 @@ use makima_agent::{
 };
 use makima_config::ClockFormat;
 use makima_domain::{ModelId, ModelSelection, ModelSettings};
+use makima_protocol::method::{
+    FILES_CANCEL, METHODS, Route, SPLASH_HIDE, SPLASH_SHOW, SPLASH_TAKEN, UNSUBSCRIBE, WIN_EVENT,
+    WIN_RESYNC,
+};
+use makima_protocol::rpc::Notification;
 use makima_providers::ModelReport;
 use serde_json::{Value, json};
 use test_case::test_case;
 
+use super::call::HostBridge;
 use super::*;
 use crate::bundle::BUNDLE;
 use crate::runtime::Request;
@@ -165,6 +171,35 @@ fn open(port: &LuaPort, root: &AgentRef) -> flume::Sender<Envelope> {
     stream
 }
 
+/// What a worker keeps for each client by itself, and tells no plugin.
+const OWN_TO_THE_WORKER: [&str; 7] = [
+    UNSUBSCRIBE,
+    WIN_EVENT,
+    WIN_RESYNC,
+    SPLASH_SHOW,
+    SPLASH_TAKEN,
+    SPLASH_HIDE,
+    FILES_CANCEL,
+];
+
+/// One without its params is refused by a host that knows it, and passed over
+/// by one that does not.
+#[test]
+fn every_notification_to_a_worker_is_known_to_it() {
+    let (requests, _requests) = flume::unbounded();
+    let host = hostless_handle(requests.clone(), requests);
+    let mut bridge = HostBridge::new(host, SessionHost::default(), false);
+    let told = METHODS.iter().filter(|method| {
+        !method.is_request
+            && method.route == Route::ToWorker
+            && !OWN_TO_THE_WORKER.contains(&method.name)
+    });
+    for method in told {
+        let empty = Notification::new(method.name, &()).unwrap();
+        assert!(bridge.perform(None, empty).is_err(), "{}", method.name);
+    }
+}
+
 #[test]
 fn posts_reach_the_host_in_order() {
     let fixture = Fixture::new();
@@ -295,14 +330,14 @@ fn completions_and_expansions_answer_the_caller() {
             insertion: TEXT.into(),
             description: Some(TITLE.into()),
         };
-        reply.send(vec![item]).unwrap();
+        reply(vec![item]);
         for answer in [Ok(EXPANDED.to_owned()), Err(REFUSAL.to_owned())] {
             let Ok(Request::ExpandReferences { text, reply }) = requests.recv_timeout(HANG_GUARD)
             else {
                 panic!("expected an expansion request");
             };
             assert_eq!(text, TEXT);
-            reply.send(answer).unwrap();
+            reply(answer);
         }
     });
     let model = ModelId::parse("provider/model").unwrap();
@@ -362,7 +397,7 @@ fn labels_answer_through_a_receiver(expected: Option<String>) {
         serde_json::to_value(&sent).unwrap()
     );
     assert!(answer.is_empty());
-    reply.send(expected.clone()).unwrap();
+    reply(expected.clone());
     assert_eq!(answer.recv_timeout(HANG_GUARD), Ok(expected));
 }
 
