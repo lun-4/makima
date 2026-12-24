@@ -164,7 +164,7 @@ impl App {
         let max_bottom = inner.height.saturating_sub(MIN_CHAT_ROWS);
         let bottom_height = if permission_open {
             self.permission_prompt
-                .height(inner.width, self.permission_asker())
+                .height(inner.width, self.permission_asker().as_ref())
                 .min(max_bottom)
         } else if below_active {
             0
@@ -452,10 +452,10 @@ impl App {
             );
             self.hits
                 .surface(Surface::Permission, layout.bottom_area, false);
-            let asker = self.permission_asker().map(str::to_owned);
+            let asker = self.permission_asker();
             let hits = self
                 .permission_prompt
-                .view(frame, layout.bottom_area, asker.as_deref());
+                .view(frame, layout.bottom_area, asker.as_ref());
             self.absorb_hits(hits);
         } else if self.question_active()
             && let Some(rect) = layout.splits.rect(Split::Below)

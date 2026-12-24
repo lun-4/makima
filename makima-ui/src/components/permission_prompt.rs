@@ -15,14 +15,19 @@ use crate::click::{ClickTarget, HitTarget};
 use crate::components::Overlay;
 use crate::components::is_ctrl;
 use crate::components::keybindings::key;
-use crate::components::truncate;
+use crate::components::truncate::{self, drawn_width};
 use crate::text_buffer::TextBuffer;
 use crate::theme;
 use crate::wrap::{Measure, index_at};
 
 const GUIDANCE_PREFIX: &str = "  guide ";
 const INDENT: &str = "  ";
-const ASKER_LABEL: &str = "agent ";
+const MAIN_ASKER_LABEL: &str = "agent ";
+/// Goes before the name, as whatever comes after may be the model's.
+const MODEL_ASKER_LABEL: &str = "agent named by the model: ";
+const BLANK_NAME: &str = "(blank)";
+/// Characters that take columns, draw nothing and are not whitespace.
+const BLANKS: [char; 3] = ['\u{115f}', '\u{2800}', '\u{1d159}'];
 
 const HINT_ALLOW_ROW: &[(&str, &str)] = &[
     ("y", "Allow"),
@@ -141,6 +146,34 @@ impl Overlay for PermissionPrompt {
 
     fn close(&mut self) {
         *self = Self::Closed;
+    }
+}
+
+/// The agent behind a prompt whose chat is not on screen.
+pub(crate) struct Asker {
+    pub(crate) name: String,
+    pub(crate) named_by_model: bool,
+}
+
+impl Asker {
+    /// The row that names the agent, cut to {width} columns so that no name
+    /// takes a row from the tool and the scope.
+    fn row(&self, width: u16) -> Line<'static> {
+        let label = match self.named_by_model {
+            true => MODEL_ASKER_LABEL,
+            false => MAIN_ASKER_LABEL,
+        };
+        let name = self.name.replace(BLANKS, " ");
+        let words = name.split_whitespace().filter(|word| drawn_width(word) > 0);
+        let mut name = words.collect::<Vec<_>>().join(" ");
+        if name.is_empty() {
+            name = BLANK_NAME.into();
+        }
+        let room = usize::from(width).saturating_sub(INDENT.len());
+        let label = truncate::ellipsize_end(label, room, truncate::ELLIPSIS);
+        let room = room - drawn_width(&label);
+        let name = truncate::ellipsize_end(&name, room, truncate::ELLIPSIS);
+        request_row(&label, &name)
     }
 }
 
@@ -279,8 +312,8 @@ impl PermissionPrompt {
         false
     }
 
-    /// {asker} names the agent that asks, when it needs naming.
-    fn body_lines(&self, asker: Option<&str>) -> Vec<Line<'static>> {
+    /// {asker} is the row that names the agent, when it needs naming.
+    fn body_lines(&self, asker: Option<Line<'static>>) -> Vec<Line<'static>> {
         let Self::Open {
             tool,
             scopes,
@@ -294,34 +327,19 @@ impl PermissionPrompt {
         };
         let t = theme::current();
         let label_style = t.tool_dim;
-        let value_style = Style::new().fg(t.foreground);
 
         let mut lines = vec![Line::raw("")];
-        let asker = asker.map(|name| (ASKER_LABEL, name.to_owned()));
-        for (label, value) in asker.into_iter().chain([("tool  ", tool.to_string())]) {
-            lines.push(Line::from(vec![
-                Span::raw(INDENT),
-                Span::styled(label, label_style),
-                Span::styled(value, value_style),
-            ]));
-        }
+        lines.extend(asker);
+        lines.push(request_row("tool  ", &tool.to_string()));
         for (i, s) in scopes.iter().enumerate() {
             let label = if i == 0 { "scope " } else { "    + " };
-            lines.push(Line::from(vec![
-                Span::raw(INDENT),
-                Span::styled(label, label_style),
-                Span::styled(s.clone(), value_style),
-            ]));
+            lines.push(request_row(label, s));
         }
 
         if !allow_scopes.is_empty() {
             for (i, g) in allow_scopes.iter().enumerate() {
                 let label = if i == 0 { "allow " } else { "    + " };
-                lines.push(Line::from(vec![
-                    Span::raw(INDENT),
-                    Span::styled(label, label_style),
-                    Span::styled(g.clone(), value_style),
-                ]));
+                lines.push(request_row(label, g));
             }
         }
 
@@ -414,7 +432,12 @@ impl PermissionPrompt {
         }
     }
 
-    pub fn view(&mut self, frame: &mut Frame, area: Rect, asker: Option<&str>) -> Vec<HitTarget> {
+    pub(crate) fn view(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        asker: Option<&Asker>,
+    ) -> Vec<HitTarget> {
         if !self.is_open() {
             return Vec::new();
         }
@@ -429,8 +452,7 @@ impl PermissionPrompt {
         frame.render_widget(block, area);
         frame.render_widget(Block::default().style(Style::new().bg(t.background)), inner);
 
-        let asker = asker.map(|name| fit_asker(name, inner.width));
-        let body = self.body_lines(asker.as_deref());
+        let body = self.body_lines(asker.map(|asker| asker.row(inner.width)));
         let guidance_start = {
             let mut measure = Measure::new(inner.width);
             let mut row = 0u16;
@@ -554,22 +576,23 @@ impl PermissionPrompt {
         buffer.set_cursor_byte_offset(index);
     }
 
-    pub fn height(&self, width: u16, asker: Option<&str>) -> u16 {
+    pub(crate) fn height(&self, width: u16, asker: Option<&Asker>) -> u16 {
         let inner_width = width.saturating_sub(2);
-        let asker = asker.map(|name| fit_asker(name, inner_width));
-        let body_rows = Paragraph::new(self.body_lines(asker.as_deref()))
+        let asker = asker.map(|asker| asker.row(inner_width));
+        let body_rows = Paragraph::new(self.body_lines(asker))
             .wrap(Wrap { trim: false })
             .line_count(inner_width) as u16;
         body_rows + self.hint_rows().len() as u16 + 3
     }
 }
 
-/// {name} cut to what one row {width} columns wide has room for. The model
-/// writes the name, and one that wraps could push the tool and scope out of
-/// view.
-fn fit_asker(name: &str, width: u16) -> String {
-    let room = usize::from(width).saturating_sub(INDENT.len() + ASKER_LABEL.len());
-    truncate::ellipsize_end(&truncate::one_line(name), room, truncate::ELLIPSIS).into_owned()
+fn request_row(label: &str, value: &str) -> Line<'static> {
+    let t = theme::current();
+    Line::from(vec![
+        Span::raw(INDENT),
+        Span::styled(label.to_owned(), t.tool_dim),
+        Span::styled(value.to_owned(), Style::new().fg(t.foreground)),
+    ])
 }
 
 fn render_hints(

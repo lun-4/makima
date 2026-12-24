@@ -53,7 +53,7 @@ use crate::components::mcp_picker::{McpPicker, McpPickerAction};
 use crate::components::menu::{Menu, MenuAction, MenuItem, MenuKind};
 use crate::components::messages::labels::MessageLabels;
 use crate::components::model_picker::{ModelPicker, ModelPickerAction};
-use crate::components::permission_prompt::PermissionPrompt;
+use crate::components::permission_prompt::{Asker, PermissionPrompt};
 use crate::components::plan_form::{PlanForm, PlanFormAction};
 use crate::components::scrollbar;
 use crate::components::search_modal::{SearchAction, SearchModal};
@@ -4046,11 +4046,14 @@ impl App {
         self.pending_dirty |= dirty;
     }
 
-    /// The name of the agent behind the open permission prompt, unless its
-    /// chat is the one on screen.
-    pub(super) fn permission_asker(&self) -> Option<&str> {
+    /// The agent behind the open permission prompt, unless its chat is the one
+    /// on screen.
+    pub(super) fn permission_asker(&self) -> Option<Asker> {
         let chat = self.chat_of(self.permission_prompt.answer_key()?.agent_id())?;
-        (chat != self.resolve_render_chat()).then(|| self.chats[chat].name.as_str())
+        (chat != self.resolve_render_chat()).then(|| Asker {
+            name: self.chats[chat].name.clone(),
+            named_by_model: chat != 0,
+        })
     }
 
     pub(crate) fn permission_active(&self) -> bool {
