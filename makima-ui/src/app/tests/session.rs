@@ -206,9 +206,9 @@ fn resumed_compacted_session_shows_only_the_checkpoint() {
             ])
         });
     });
-    app.session_fixture().save(&app.storage).unwrap();
-    let loaded = AppSession::load(app.session_projection().id, &app.storage).unwrap();
-    let mut resumed = build_app(app.storage.clone(), None);
+    app.session_fixture().save(&app.storage()).unwrap();
+    let loaded = AppSession::load(app.session_projection().id, &app.storage()).unwrap();
+    let mut resumed = build_app(app.storage(), None);
     resumed.apply_loaded_session(loaded, &test_model());
     let screen = rendered(&mut resumed);
     assert!(screen.contains(CHECKPOINT_SUMMARY), "{screen}");

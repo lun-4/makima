@@ -81,16 +81,12 @@ use makima_agent::command::CONTEXT_RELOADED;
 use makima_agent::journal::SessionJournalSnapshot;
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::permissions::PermissionAnswer;
-#[cfg(test)]
-use makima_agent::permissions::{PermissionManager, PermissionSnapshot};
 use makima_agent::plan_state;
 use makima_agent::tools::ToolFilter;
 use makima_agent::{
     ActorWorkKind, AgentConfig, AgentEvent, AgentId, AgentMode, CompactionStatus, Envelope,
     ImageSource, Post, SharedBuf, SubagentInfo, ToolDoneEvent, ToolOutput,
 };
-#[cfg(test)]
-use makima_agent::{AgentActorHandle, AgentRef};
 use makima_commands::{CommandError, SlashClass, classify_input};
 use makima_config::project::{GatedFile, TrustQuestion};
 use makima_config::{ToolKey, UiConfig};
@@ -120,10 +116,6 @@ use makima_storage::session_state::StoredAgentLifecycle;
 
 use crate::theme::ThemesProvider;
 use crate::workers::WorkerState;
-#[cfg(test)]
-use makima_agent::journal::SessionJournal;
-#[cfg(test)]
-use makima_agent::session::writer::SessionWriter;
 use ratatui::layout::{Position, Rect};
 use ratatui::text::Line;
 
@@ -179,32 +171,6 @@ const PLAN_SUBMIT_TOOL: &str = "plan_submit";
 const SESSION_PICKER_REQUESTED_EVENT: &str = "SessionPickerRequested";
 const THEME_APPLIED_PREFIX: &str = "Theme";
 
-/// Stands in for the runtime provider in fixtures that build an app without
-/// spawning an agent. Nothing streams through it; it only lets the starting
-/// config resolve to the same shape a live runtime would hand the app.
-#[cfg(test)]
-struct DetachedProvider;
-
-#[cfg(test)]
-impl makima_providers::provider::Provider for DetachedProvider {
-    fn stream_message<'a>(
-        &'a self,
-        _model: &'a Model,
-        _messages: &'a [makima_providers::Message],
-        _system: &'a str,
-        _tools: &'a serde_json::Value,
-        _event_tx: &'a flume::Sender<makima_providers::ProviderEvent>,
-        _opts: makima_providers::ModelSettings,
-        _session_id: Option<&'a makima_domain::id::SessionRef>,
-        _invocation: &'a makima_providers::Invocation,
-        _delivery: makima_providers::RequestDelivery,
-    ) -> makima_providers::provider::BoxFuture<
-        'a,
-        Result<makima_providers::StreamResponse, makima_agent::AgentError>,
-    > {
-        Box::pin(async { std::future::pending().await })
-    }
-}
 pub(crate) const NOTHING_TO_TRUST_MSG: &str = "nothing to trust in this folder";
 const TRUSTED_PREFIX: &str = "Trusted this folder: ";
 
@@ -420,8 +386,6 @@ pub struct App {
     pub(super) agent_chat_index: HashMap<makima_agent::AgentId, usize>,
     pub(crate) input_box: InputBox,
     pub(crate) command_palette: CommandPalette,
-    #[cfg(test)]
-    pub(crate) command_runtime: Arc<CommandRuntime>,
     pub(super) rewind_picker: ListPicker<rewind::RewindEntry>,
     pub(crate) rewind_offer: Option<RewindOffer>,
     pub(crate) input_wake_pending: bool,
@@ -465,10 +429,6 @@ pub struct App {
     pub(crate) banner: Option<Line<'static>>,
     pub(crate) exit_on_done: bool,
     pub(crate) queue: MessageQueue,
-    #[cfg(test)]
-    pub(crate) root_agent: Option<AgentRef>,
-    #[cfg(test)]
-    pub(crate) root_actor: Option<AgentActorHandle>,
     pending_auth: VecDeque<AnswerKey>,
     late: late::LateAnswers,
     pub(crate) run_id: u64,
@@ -510,9 +470,6 @@ pub struct App {
     pub(super) submit_released: bool,
     pub(crate) pending_dirty: Dirty,
 
-    /// Where the worker keeps the state of its clients.
-    #[cfg(test)]
-    pub(crate) storage: StateDir,
     pub(crate) trust_question: Option<TrustQuestion>,
     pub(crate) theme_provider: Arc<dyn ThemesProvider>,
     pub(crate) models: ModelFacts,
@@ -526,29 +483,7 @@ pub struct App {
     /// A `/trust` grant while the worker stores it.
     trust_grant: Option<flume::Receiver<Result<TrustQuestion, String>>>,
     #[cfg(test)]
-    fixture_journal: Option<Arc<SessionJournal>>,
-    /// Tells how agents stand in a fixture that has no `session_client`.
-    #[cfg(test)]
-    fixture_input: Option<SessionClient>,
-    /// Parent of the children a fixture spawns.
-    #[cfg(test)]
-    fixture_root: Option<AgentRef>,
-    #[cfg(test)]
-    fixture_orchestration: Option<Arc<makima_lua::orchestration::AgentOrchestration>>,
-    /// What the palette of a fixture without a session completes for.
-    #[cfg(test)]
-    fixture_target: Option<makima_commands::TargetHandle>,
-    #[cfg(test)]
-    fixture_commands: Option<makima_lua::session_commands::SessionCommands>,
-    /// What a fixture's session shows as its yolo mode.
-    #[cfg(test)]
-    fixture_permissions: Option<Arc<PermissionManager>>,
-    /// Where the agents of a fixture ask.
-    #[cfg(test)]
-    fixture_asks: Option<tests::AskFixture>,
-    /// Every notice raised, for tests to assert on.
-    #[cfg(test)]
-    notices: Vec<Notice>,
+    fixture: tests::Fixture,
     pub(crate) message_labels: MessageLabels,
     pub(crate) phase: Phase,
     pub(crate) shell: shell::ShellState,
@@ -663,8 +598,6 @@ impl App {
             chat_index: HashMap::new(),
             agent_chat_index: HashMap::new(),
             input_box,
-            #[cfg(test)]
-            command_runtime: Arc::clone(&command_runtime),
             command_palette: command_runtime.palette(),
             rewind_picker: ListPicker::new().with_picker(PickerId::Rewind),
             rewind_offer: None,
@@ -704,10 +637,6 @@ impl App {
             banner: None,
             exit_on_done: false,
             queue: MessageQueue::default(),
-            #[cfg(test)]
-            root_agent: None,
-            #[cfg(test)]
-            root_actor: None,
             pending_auth: VecDeque::new(),
             late: late::LateAnswers::default(),
             run_id: 0,
@@ -731,8 +660,6 @@ impl App {
             input_queue: VecDeque::new(),
             pending_bell: false,
             submit_released: false,
-            #[cfg(test)]
-            storage: lua_event_handle.sessions_for_test().state_for_test(),
             trust_question: None,
             theme_provider,
             models,
@@ -742,23 +669,7 @@ impl App {
             stored_recents: Some(stored_recents),
             trust_grant: None,
             #[cfg(test)]
-            fixture_journal: None,
-            #[cfg(test)]
-            fixture_input: None,
-            #[cfg(test)]
-            fixture_root: None,
-            #[cfg(test)]
-            fixture_orchestration: None,
-            #[cfg(test)]
-            fixture_target: None,
-            #[cfg(test)]
-            fixture_commands: None,
-            #[cfg(test)]
-            fixture_permissions: None,
-            #[cfg(test)]
-            fixture_asks: None,
-            #[cfg(test)]
-            notices: Vec::new(),
+            fixture: tests::Fixture::new(command_runtime),
             message_labels: MessageLabels::new(lua_event_handle.clone()),
             phase: Phase::default(),
             shell: shell::ShellState::default(),
@@ -779,84 +690,6 @@ impl App {
             stamped_subagent_outcomes: HashSet::new(),
             pending_dirty: Dirty::NO,
         })
-    }
-
-    #[cfg(test)]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        model: &Model,
-        session: AppSession,
-        storage: StateDir,
-        mcp_reader: McpReader,
-        keymap_reader: KeymapReader,
-        hint_reader: HintReader,
-        bar_reader: BarReader,
-        toast_reader: ToastReader,
-        session_writer: Option<SessionWriter>,
-        ui_config: UiConfig,
-        input_history_size: usize,
-        permissions: Arc<PermissionManager>,
-        lua_event_handle: LuaPort,
-        model_policy: Arc<ModelPolicy>,
-        theme_provider: Arc<dyn ThemesProvider>,
-        command_runtime: Arc<CommandRuntime>,
-    ) -> Self {
-        let config = SessionState::from_session(&session)
-            .unwrap()
-            .starting_config(
-                Arc::new(DetachedProvider),
-                model,
-                PathBuf::from(&session.cwd),
-                &lua_event_handle.host_for_test().mode_registry(),
-                &storage,
-                makima_config::SessionDefaults::default(),
-            )
-            .unwrap();
-        let view = session.latest_state().unwrap();
-        let snapshot = view
-            .scopes
-            .get(&None)
-            .map_or_else(
-                || PermissionSnapshot::from_stored(&session.meta.session_rules, session.meta.yolo),
-                |scope| PermissionSnapshot::from_stored(&scope.rules, scope.yolo),
-            )
-            .unwrap();
-        permissions.restore(snapshot);
-        let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
-        if let Some(writer) = session_writer {
-            journal.bind_writer(writer).unwrap();
-        }
-        lua_event_handle
-            .sessions_for_test()
-            .keep_state_for_test(storage);
-        // Preparing runs on the UI thread, where a guarded test store refuses
-        // every call.
-        let ui = makima_agent::test_util::ForbidStoreCalls::on_this_thread();
-        let mut app = Self::prepare(
-            Arc::new(ShownConfig::new(0, &config)),
-            &AgentConfig::default(),
-            journal.projection(),
-            SessionState::plan_missing(&journal.projection()),
-            mcp_reader,
-            keymap_reader,
-            hint_reader,
-            bar_reader,
-            toast_reader,
-            ui_config,
-            input_history_size,
-            lua_event_handle,
-            model_policy,
-            theme_provider,
-            command_runtime,
-        )
-        .unwrap();
-        drop(ui);
-        app.renew_palette();
-        app.wait_for_stored_state();
-        app.fixture_journal = Some(journal);
-        app.fixture_permissions = Some(permissions);
-        app.refresh_session_projection();
-        app
     }
 
     /// What {agent} runs with, `None` for one that does not run now.
@@ -977,7 +810,7 @@ impl App {
     fn agent_input(&self, agent: AgentId) -> Option<Arc<InputState>> {
         let client = self.session_client.as_ref();
         #[cfg(test)]
-        let client = client.or(self.fixture_input.as_ref());
+        let client = client.or(self.fixture.input.as_ref());
         client?.input(agent)
     }
 
@@ -1233,15 +1066,6 @@ impl App {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn wait_for_stored_state(&mut self) {
-        self.input_box.wait_for_history();
-        if let Some(stored) = &self.stored_recents {
-            let recents = stored.recv().expect("stored recent models");
-            self.adopt_recents(recents);
-        }
-    }
-
     fn adopt_recents(&mut self, stored: Vec<ModelId>) {
         self.stored_recents = None;
         let recents = self
@@ -1260,7 +1084,7 @@ impl App {
     pub(crate) fn notify(&mut self, notice: Notice) {
         tracing::info!(notice = %notice.text, level = notice.level.as_str(), "host notice");
         #[cfg(test)]
-        self.notices.push(notice.clone());
+        self.fixture.notices.push(notice.clone());
         self.lua_event_handle.notify(
             self.state.projection.id.to_string(),
             notice.into_host(self.ui_config.flash_duration_ms),
@@ -1285,17 +1109,6 @@ impl App {
                 .agent(root)
                 .sticky(),
         );
-    }
-
-    #[cfg(test)]
-    pub(crate) fn notices(&self) -> &[Notice] {
-        &self.notices
-    }
-
-    /// The text of the latest notice, if any was raised.
-    #[cfg(test)]
-    pub(crate) fn last_notice(&self) -> Option<&str> {
-        self.notices.last().map(|notice| notice.text.as_str())
     }
 
     pub(crate) fn fire_session_autocmd(&self, event: &str, mut data: serde_json::Value) {
@@ -2065,19 +1878,6 @@ impl App {
             self.command_palette.finish_theme_preview(false);
         }
         self.command_palette.close();
-    }
-
-    #[cfg(test)]
-    fn renew_palette(&mut self) {
-        self.command_palette.finish_theme_preview(false);
-        self.command_palette.close();
-        self.command_palette = self.command_runtime.palette();
-        let target = self.command_runtime.bind_target();
-        self.command_palette.connect(
-            self.command_runtime
-                .completer(&target, &self.focused_cwd().to_string_lossy()),
-        );
-        self.fixture_target = Some(target);
     }
 
     fn handle_ctrl(&mut self, key: KeyEvent) -> Option<Vec<Action>> {

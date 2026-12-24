@@ -34,11 +34,13 @@ const RETIRED_AGENT_TEXT: &str = "Retired";
 impl App {
     #[cfg(test)]
     pub(crate) fn journal(&self) -> Option<Arc<SessionJournal>> {
-        self.root_agent
+        self.fixture
+            .root
             .as_ref()
+            .filter(|_| self.fixture.follows_root)
             .map(|root| root.manager().journal())
             .filter(|journal| journal.session_id() == Some(self.state.projection.id))
-            .or_else(|| self.fixture_journal.clone())
+            .or_else(|| self.fixture.journal.clone())
     }
 
     pub(crate) fn session_projection(&self) -> Arc<SessionJournalSnapshot> {
@@ -558,7 +560,7 @@ mod tests {
     fn persisting_draft_does_not_change_live_config_or_permissions() {
         let mut app = super::super::tests::test_app();
         app.state.plan = super::super::mode::PlanState::Drafting(TRANSCRIPT.into());
-        let actor = app.root_actor.clone().unwrap();
+        let actor = app.root_actor().unwrap();
         smol::block_on(
             actor
                 .reserve_prepared_operation(None)
@@ -575,7 +577,7 @@ mod tests {
             scope: None,
             effect: StoredEffect::Allow,
         }];
-        let permissions = app.fixture_permissions.clone().unwrap();
+        let permissions = app.fixture.permissions.clone().unwrap();
         permissions.restore(PermissionSnapshot::from_stored(&rules, Some(true)).unwrap());
         app.input_box.set_input(TRANSCRIPT.into());
         let before = app.session_projection().state.to_vec();

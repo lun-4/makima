@@ -39,7 +39,7 @@ impl App {
     /// `QueueItemConsumed` draw it once the agent picks it up. Returns
     /// false when there is no root, meaning the message was dropped.
     pub(crate) fn queue_and_notify(&mut self, msg: QueuedMessage) -> bool {
-        let Some(root) = self.root_actor.clone() else {
+        let Some(root) = self.root_actor() else {
             return false;
         };
         let input = self.build_agent_input(&msg);

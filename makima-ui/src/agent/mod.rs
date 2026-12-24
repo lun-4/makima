@@ -28,11 +28,6 @@ impl RuntimeChannels {
         let root = self.root;
         app.chats[0].agent_id = Some(root);
         app.agent_chat_index.insert(root, 0);
-        #[cfg(test)]
-        {
-            app.root_agent = Some(self.live.session.root().clone());
-            app.root_actor = self.live.session.root().actor().ok();
-        }
         app.session_client = Some(self.events.clone());
         app.command_palette.connect(self.events.clone());
         app.models.connect(self.events.clone());

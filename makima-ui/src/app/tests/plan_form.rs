@@ -176,8 +176,8 @@ fn plan_submit_availability_gates_auto_open(
         ..Default::default()
     });
     app.lua_event_handle = host.event_handle().into();
-    set_root_mode(&mut app, Mode::Plan);
     app.state.plan = PlanState::Drafting(PathBuf::from("/tmp/plans/test.md"));
+    set_root_mode(&mut app, Mode::Plan);
 
     app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
         id: "t1".into(),
@@ -605,9 +605,9 @@ fn plan_model_picker_stages_without_switching(row: bool) {
     set_root_mode(&mut app, Mode::Plan);
     ready_root_plan(&mut app, "test-plan.md");
     let original = app.root_config().model.id.clone();
-    let persisted_model = makima_storage::model::read_model(&app.storage);
-    let recents = makima_storage::model::read_recents(&app.storage);
-    let prefs = serde_json::to_value(makima_storage::sessions::read_prefs(&app.storage)).unwrap();
+    let persisted_model = makima_storage::model::read_model(&app.storage());
+    let recents = makima_storage::model::read_recents(&app.storage());
+    let prefs = serde_json::to_value(makima_storage::sessions::read_prefs(&app.storage())).unwrap();
     let actions = if row {
         for _ in 0..3 {
             app.update(Msg::Key(key(KeyCode::Down)));
@@ -630,12 +630,12 @@ fn plan_model_picker_stages_without_switching(row: bool) {
     );
     assert_eq!(app.root_config().model.id, original);
     assert_eq!(
-        makima_storage::model::read_model(&app.storage),
+        makima_storage::model::read_model(&app.storage()),
         persisted_model
     );
-    assert_eq!(makima_storage::model::read_recents(&app.storage), recents);
+    assert_eq!(makima_storage::model::read_recents(&app.storage()), recents);
     assert_eq!(
-        serde_json::to_value(makima_storage::sessions::read_prefs(&app.storage)).unwrap(),
+        serde_json::to_value(makima_storage::sessions::read_prefs(&app.storage())).unwrap(),
         prefs
     );
     assert!(!app.plan_approval_pending);

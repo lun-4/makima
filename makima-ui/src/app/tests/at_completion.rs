@@ -118,6 +118,7 @@ fn word_motion_left_with_completion_open_reaches_input(mods: KeyModifiers) {
 fn at_completion_insertion_synchronizes_argument_completion() {
     let (_tmp, mut app, _backend) = completion_app();
     let producer = app
+        .fixture
         .command_runtime
         .registry
         .create_producer(makima_commands::ProducerPrecedence::Plugin);
@@ -628,7 +629,7 @@ fn cd_completion_does_not_hijack_plugin_override() {
     std::fs::create_dir(tmp.path().join("alpha")).unwrap();
     let (handle, probe) = makima_lua::test_support::probed_port();
     let _producer = register_test_lua_command(
-        &app.command_runtime.registry,
+        &app.fixture.command_runtime.registry,
         TestLuaCommand {
             handle,
             name: Arc::from("/cd"),

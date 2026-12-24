@@ -562,11 +562,11 @@ fn root_config() -> EffectiveAgentConfig {
 }
 
 fn permissions(app: &App) -> &PermissionManager {
-    app.fixture_permissions.as_ref().unwrap()
+    app.fixture.permissions.as_ref().unwrap()
 }
 
 fn root_actor(app: &App) -> makima_agent::actor::AgentActorHandle {
-    app.root_actor.clone().unwrap()
+    app.root_actor().unwrap()
 }
 
 fn root_submissions(app: &App) -> Vec<String> {
@@ -607,7 +607,7 @@ fn set_root_mode(app: &mut App, mode: Mode) {
         Mode::Plan => {
             if app.state.plan.path().is_none() {
                 app.state.plan = PlanState::Drafting(
-                    makima_storage::plans::new_plan_path(&app.storage).unwrap(),
+                    makima_storage::plans::new_plan_path(&app.storage()).unwrap(),
                 );
             }
             AgentMode::Plan(app.state.plan.path().unwrap().to_path_buf())
@@ -659,27 +659,26 @@ pub(crate) fn bind_root(app: &mut App, root: AgentRef) {
     let router = AnswerRouter::default();
     let orchestration = Arc::new(AgentOrchestration::new(Arc::default()));
     orchestration.register_root(trusted(&root), None);
-    let commands = app.command_runtime.prepare_target().activate(
+    let commands = app.fixture.command_runtime.prepare_target().activate(
         root.clone(),
         Arc::clone(&orchestration),
         None,
     );
-    app.fixture_orchestration = Some(orchestration);
-    app.fixture_commands = Some(commands.clone());
+    app.fixture.orchestration = Some(orchestration);
+    app.fixture.commands = Some(commands.clone());
     let source = makima_lua::SessionSource::new(root.clone(), &SessionEventPump::new(raw))
         .with_services(SessionServices {
             commands: Some(commands),
             answers: router.clone(),
-            permissions: app.fixture_permissions.clone(),
+            permissions: app.fixture.permissions.clone(),
             ..Default::default()
         });
     let client = smol::block_on(SessionClient::direct(root.id().to_string(), source)).unwrap();
     app.command_palette.connect(client.clone());
     app.login_picker.connect(client.clone());
     app.queue.set_session(client, root.id());
-    app.root_actor = root.actor().ok();
-    app.fixture_root = Some(root.clone());
-    app.fixture_asks = Some(AskFixture { router, stream });
+    app.fixture.root = Some(root.clone());
+    app.fixture.asks = Some(AskFixture { router, stream });
     app.chats[0].agent_id = Some(root.id());
     bind_actor_target(app, root);
     app.sync_focused_queue();
@@ -1946,6 +1945,46 @@ fn auth_retry_type_then_enter(app: &mut App) -> Vec<Action> {
     type_and_submit(app, "ignored")
 }
 
+/// What an app without a session of its own reads in its place.
+pub(crate) struct Fixture {
+    pub(crate) command_runtime: Arc<CommandRuntime>,
+    pub(crate) journal: Option<Arc<SessionJournal>>,
+    /// Tells how agents stand while there is no `session_client`.
+    pub(crate) input: Option<SessionClient>,
+    /// Parent of the children a fixture spawns.
+    pub(crate) root: Option<AgentRef>,
+    /// The app reads the journal of `root` instead of `journal`.
+    pub(crate) follows_root: bool,
+    pub(crate) orchestration: Option<Arc<AgentOrchestration>>,
+    /// What the palette completes for.
+    pub(crate) target: Option<makima_commands::TargetHandle>,
+    pub(crate) commands: Option<makima_lua::session_commands::SessionCommands>,
+    /// What the session shows as its yolo mode.
+    pub(crate) permissions: Option<Arc<PermissionManager>>,
+    /// Where the agents ask.
+    pub(crate) asks: Option<AskFixture>,
+    /// Every notice raised, for tests to assert on.
+    pub(crate) notices: Vec<Notice>,
+}
+
+impl Fixture {
+    pub(crate) fn new(command_runtime: Arc<CommandRuntime>) -> Self {
+        Self {
+            command_runtime,
+            journal: None,
+            input: None,
+            root: None,
+            follows_root: false,
+            orchestration: None,
+            target: None,
+            commands: None,
+            permissions: None,
+            asks: None,
+            notices: Vec::new(),
+        }
+    }
+}
+
 /// Where an agent waits for an answer, and the stream on which it asks.
 pub(crate) struct AskFixture {
     router: AnswerRouter,
@@ -1953,7 +1992,7 @@ pub(crate) struct AskFixture {
 }
 
 fn register_answer(app: &App, agent: AgentId) -> PendingAnswer {
-    app.fixture_asks.as_ref().unwrap().router.register(agent)
+    app.fixture.asks.as_ref().unwrap().router.register(agent)
 }
 
 fn register_root_answer(app: &mut App) -> PendingAnswer {
@@ -1970,7 +2009,7 @@ fn shown_key(pending: &PendingAnswer) -> AnswerKey {
 
 /// Lets the agent ask, over the session that the app follows.
 fn ask(app: &mut App, event: AgentEvent, subagent: Option<SubagentInfo>) -> Vec<Action> {
-    let asks = app.fixture_asks.as_ref().unwrap();
+    let asks = app.fixture.asks.as_ref().unwrap();
     asks.stream
         .send(Envelope {
             event,
@@ -2213,9 +2252,9 @@ fn edit_picker_options(app: &mut App, thinking: &str, fast: bool) {
 
 fn model_persistence(app: &App) -> serde_json::Value {
     serde_json::json!({
-        "model": makima_storage::model::read_model(&app.storage),
-        "recents": makima_storage::model::read_recents(&app.storage),
-        "prefs": makima_storage::sessions::read_prefs(&app.storage),
+        "model": makima_storage::model::read_model(&app.storage()),
+        "recents": makima_storage::model::read_recents(&app.storage()),
+        "prefs": makima_storage::sessions::read_prefs(&app.storage()),
     })
 }
 
@@ -2366,8 +2405,9 @@ fn completion_app() -> (
 fn set_completion_cwd(app: &mut App, cwd: &Path) {
     app.edit_session_fixture(|session| session.set_cwd(cwd.to_string_lossy().into_owned()));
     let completer = app
+        .fixture
         .command_runtime
-        .completer(app.fixture_target.as_ref().unwrap(), &cwd.to_string_lossy());
+        .completer(app.fixture.target.as_ref().unwrap(), &cwd.to_string_lossy());
     app.command_palette.connect(completer);
     app.apply_directory_change(cwd.to_path_buf());
     assert_eq!(app.focused_cwd(), cwd);
@@ -2598,9 +2638,10 @@ fn trusted(target: &AgentRef) -> TrustedTarget {
 }
 
 fn bind_actor_target(app: &App, target: AgentRef) {
-    if let Some(orchestration) = &app.fixture_orchestration
+    if let Some(orchestration) = &app.fixture.orchestration
         && app
-            .fixture_root
+            .fixture
+            .root
             .as_ref()
             .is_some_and(|root| root.id() != target.id())
     {
@@ -2679,7 +2720,7 @@ impl App {
         let session = self.queue.session().cloned().unwrap();
         let admission = PinnedCommandTarget::pin(trusted(&selected_agent(self))).ok();
         let line = format!("/{}", cmdline.trim().trim_start_matches('/'));
-        let runner = self.fixture_commands.as_ref().unwrap().runner();
+        let runner = self.fixture.commands.as_ref().unwrap().runner();
         let running = smol::spawn(runner(line, depth, admission.unwrap()));
         let mut actions = self.hear_command(&session, |_| running.is_finished());
         if running.is_finished() {
@@ -2756,11 +2797,11 @@ fn spawn_input_child_under(
         },
         mode,
     );
-    if app.fixture_root.is_none() {
+    if app.fixture.root.is_none() {
         bind_root(app, parked_root());
     }
     let root = parent
-        .or_else(|| app.fixture_root.clone())
+        .or_else(|| app.fixture.root.clone())
         .expect("a bound root");
     let manager = root.manager();
     let (tx, rx) = flume::unbounded();
@@ -2818,14 +2859,14 @@ fn focused_target(app: &App) -> AgentRef {
 /// The agent that the user looks at.
 fn selected_agent(app: &App) -> AgentRef {
     let selected = app.selected_activation().unwrap();
-    let root = app.fixture_root.as_ref().unwrap();
+    let root = app.fixture.root.as_ref().unwrap();
     root.manager().lookup(selected.agent_id).unwrap()
 }
 
 /// From now on the agents say how they stand, as in a running session.
 fn follow_agents(app: &mut App) {
-    app.root_agent = app.fixture_root.clone();
-    app.fixture_input = app.queue.session().cloned();
+    app.fixture.follows_root = true;
+    app.fixture.input = app.queue.session().cloned();
 }
 
 fn close_input_child(app: &mut App, info: &SubagentInfo) {

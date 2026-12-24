@@ -773,7 +773,7 @@ fn rewind_persistence_failure_preserves_chat_draft_and_queue() {
             event_loop.dispatch(0, vec![Action::BeginRewind]);
             let rt = &mut event_loop.sessions[0];
             assert!(rt.app.has_modal_overlay());
-            let root = rt.app.root_agent.as_ref().unwrap().clone();
+            let root = rt.session.root().clone();
             let journal = root.manager().journal();
             let actor = root.actor().unwrap();
             let ticket = actor
@@ -844,7 +844,7 @@ fn applied_rewind_matches_reopened_session() {
         |event_loop| {
             event_loop.dispatch(0, vec![Action::BeginRewind]);
             let rt = &mut event_loop.sessions[0];
-            let root = rt.app.root_agent.as_ref().unwrap().clone();
+            let root = rt.session.root().clone();
             let actor = root.actor().unwrap();
             let ticket = actor
                 .submit(

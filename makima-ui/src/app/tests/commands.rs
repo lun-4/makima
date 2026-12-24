@@ -1367,6 +1367,7 @@ fn rejected_command_turn_notifies_error(root: bool) {
     }
     drop(target);
     let producer = app
+        .fixture
         .command_runtime
         .registry
         .create_producer(makima_commands::ProducerPrecedence::Plugin);

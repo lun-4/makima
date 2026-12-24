@@ -1000,6 +1000,7 @@ fn child_mcp_command_preserves_full_input_while_root_busy() {
     let child = app.selected_agent_id().unwrap();
     app.queue_and_notify(queued_msg("root pending"));
     let producer = app
+        .fixture
         .command_runtime
         .registry
         .create_producer(makima_commands::ProducerPrecedence::Plugin);

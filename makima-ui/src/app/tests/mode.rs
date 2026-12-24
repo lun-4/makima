@@ -119,7 +119,7 @@ fn reset_session_clears_drafting_plan_in_build_mode() {
 fn load_session_clears_plan() {
     let (_tmp, _dir, _writer, mut app) = tempdir_app();
     app.edit_session_fixture(|session| session.push_message(Message::user("test".into())));
-    app.session_fixture().save(&app.storage).unwrap();
+    app.session_fixture().save(&app.storage()).unwrap();
     let id = app.session_projection().id;
     set_root_mode(&mut app, Mode::Build);
     app.state.plan = PlanState::Ready(PathBuf::from("old-plan.md"));
@@ -128,7 +128,7 @@ fn load_session_clears_plan() {
         actions[..],
         [Action::ReplaceSession(SessionReplacementKind::Planning { id: wanted })] if wanted == id
     ));
-    let stored = AppSession::load(id, &app.storage).unwrap();
+    let stored = AppSession::load(id, &app.storage()).unwrap();
     assert_eq!(
         app.state.plan,
         PlanState::Ready(PathBuf::from("old-plan.md"))
