@@ -23,6 +23,7 @@ use crate::store::{
     AppendAck, CwdKey, JournalHead, LeaseToken, ListFilter, NewSession, RecordIn, Store,
     StoreError, WRITE_BATCH_BYTES, settings,
 };
+use imbl::Vector;
 use makima_domain::conversation::ConversationState;
 use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_domain::title::normalize_title;
@@ -242,7 +243,7 @@ pub struct Session<M, U, T> {
     pub model: ModelId,
     messages: Arc<Vec<M>>,
     message_ids: Vec<MakimaId>,
-    context_events: Vec<serde_json::Value>,
+    context_events: ContextEvents,
     history_error: Option<String>,
     pub token_usage: U,
     tool_outputs: HashMap<String, Arc<T>>,
@@ -636,6 +637,11 @@ pub fn encode_records<R: Serialize>(records: &[R]) -> Result<Vec<u8>, SessionErr
     Ok(bytes)
 }
 
+/// The conversation records of a session in log order. Clones share the
+/// events and the list nodes, so an append beside a held clone costs the same
+/// in a session of any length.
+pub type ContextEvents = Vector<Arc<serde_json::Value>>;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ContextEntry {
     Message { id: MakimaId, d: serde_json::Value },
@@ -662,8 +668,8 @@ impl ContextEntry {
 }
 
 /// Replays an agent's events, retaining the historical line at each message for redo.
-pub fn context_entries(
-    events: &[serde_json::Value],
+pub fn context_entries<'a>(
+    events: impl IntoIterator<Item = &'a Arc<serde_json::Value>>,
     agent: AgentId,
 ) -> Result<Vec<ContextEntry>, SessionError> {
     let agent = serde_json::json!(agent);
@@ -731,7 +737,7 @@ pub fn context_entries(
     Ok(entries)
 }
 
-pub fn context_message_ids(events: &[serde_json::Value], agent: AgentId) -> Vec<MakimaId> {
+pub fn context_message_ids(events: &ContextEvents, agent: AgentId) -> Vec<MakimaId> {
     context_entries(events, agent)
         .map(|entries| entries.iter().map(ContextEntry::id).collect())
         .unwrap_or_default()
@@ -965,15 +971,15 @@ fn decode_log_record(mut record: serde_json::Value) -> serde_json::Value {
     record
 }
 
-pub fn append_context_events(events: &mut Vec<serde_json::Value>, event: serde_json::Value) {
+pub fn append_context_events(events: &mut ContextEvents, event: serde_json::Value) {
     match event["t"].as_str() {
-        Some("msg" | "compaction" | "history" | "fork") => events.push(event),
+        Some("msg" | "compaction" | "history" | "fork") => events.push_back(Arc::new(event)),
         Some("input") => {
             if let Some(messages) = event["messages"].as_array() {
                 for message in messages {
-                    events.push(serde_json::json!({
+                    events.push_back(Arc::new(serde_json::json!({
                         "t": "msg", "agent": event["d"]["agent"], "id": message[0], "d": message[1],
-                    }));
+                    })));
                 }
             }
         }
@@ -1071,7 +1077,7 @@ where
     let mut created_at = 0u64;
     let mut messages: Vec<M> = Vec::new();
     let mut message_ids = Vec::new();
-    let mut context_events = Vec::new();
+    let mut context_events = ContextEvents::new();
     let mut cleared_turns = HashSet::new();
     let mut forked_agents = BTreeSet::new();
     let mut agent_messages: BTreeMap<AgentId, Vec<M>> = BTreeMap::new();
@@ -1499,7 +1505,7 @@ where
         let old_root = root;
         let root = migrated_root;
         let mut root_index = 0;
-        for event in &mut session.context_events {
+        for event in session.context_events.iter_mut().map(Arc::make_mut) {
             if event["agent"] == serde_json::json!(old_root) {
                 event["agent"] = serde_json::json!(root);
             }
@@ -1599,11 +1605,11 @@ impl<M, U, T> Session<M, U, T> {
         context_message_ids(&self.context_events, agent)
     }
 
-    pub fn context_events(&self) -> &[serde_json::Value] {
+    pub fn context_events(&self) -> &ContextEvents {
         &self.context_events
     }
 
-    pub fn replace_context_events(&mut self, events: Vec<serde_json::Value>) {
+    pub fn replace_context_events(&mut self, events: ContextEvents) {
         self.context_events = events;
     }
 
@@ -1806,9 +1812,9 @@ impl<M, U, T> Session<M, U, T> {
         let mut projected: HashMap<String, Vec<M>> = HashMap::new();
         for (message, data) in messages {
             let agent = agents[message.sub.as_str()];
-            self.context_events.push(serde_json::json!({
+            self.context_events.push_back(Arc::new(serde_json::json!({
                 "t": "msg", "agent": agent, "id": MakimaId::generate(), "d": data,
-            }));
+            })));
             projected
                 .entry(message.sub)
                 .or_default()
@@ -1821,10 +1827,10 @@ impl<M, U, T> Session<M, U, T> {
         );
         for (key, conversation) in subagent_conversations {
             if let Some(agent) = agents.get(key.as_str()) {
-                self.context_events.push(serde_json::json!({
+                self.context_events.push_back(Arc::new(serde_json::json!({
                     "t": "history", "agent": agent, "compacted": false,
                     "conversation": ConversationState::new(conversation),
-                }));
+                })));
             }
         }
         for LegacyPost {
@@ -1964,7 +1970,7 @@ where
             model,
             messages: Arc::default(),
             message_ids: Vec::new(),
-            context_events: Vec::new(),
+            context_events: ContextEvents::new(),
             history_error: None,
             token_usage: U::default(),
             tool_outputs: HashMap::new(),
@@ -2002,9 +2008,9 @@ where
     fn rebind_message_agent(&mut self, id: AgentId) {
         let previous = self.message_agent();
         let previous_value = serde_json::json!(previous);
-        for event in &mut self.context_events {
+        for event in self.context_events.iter_mut() {
             if event["agent"] == previous_value {
-                event["agent"] = serde_json::json!(id);
+                Arc::make_mut(event)["agent"] = serde_json::json!(id);
             }
         }
         for stored in &mut self.posts {
@@ -2318,12 +2324,12 @@ where
             for value in &next[previous.len()..] {
                 let id = MakimaId::generate();
                 self.message_ids.push(id);
-                self.context_events.push(serde_json::json!({"t":"msg", "id": id, "agent":self.message_agent(), "d":value}));
+                self.context_events.push_back(Arc::new(serde_json::json!({"t":"msg", "id": id, "agent":self.message_agent(), "d":value})));
             }
         } else {
             let covered = self.last_message_id();
             self.message_ids = next.iter().map(|_| MakimaId::generate()).collect();
-            self.context_events.push(serde_json::json!({"t":"compaction", "agent":self.message_agent(), "messages": next, "ids": self.message_ids, "covered": covered}));
+            self.context_events.push_back(Arc::new(serde_json::json!({"t":"compaction", "agent":self.message_agent(), "messages": next, "ids": self.message_ids, "covered": covered})));
         }
     }
 
@@ -2339,7 +2345,7 @@ where
             cleared_turns: Vec::new(),
         })
         .map_err(StorageError::from)?;
-        self.context_events.push(event);
+        self.context_events.push_back(Arc::new(event));
         let rebuilt =
             context_entries(&self.context_events, self.message_agent()).and_then(|entries| {
                 let ids = entries.iter().map(ContextEntry::id).collect();
@@ -2353,7 +2359,7 @@ where
         let (ids, messages) = match rebuilt {
             Ok(context) => context,
             Err(error) => {
-                self.context_events.pop();
+                self.context_events.pop_back();
                 return Err(error);
             }
         };
@@ -2368,9 +2374,9 @@ where
     pub fn push_message(&mut self, msg: M) {
         let id = MakimaId::generate();
         match serde_json::to_value(&msg) {
-            Ok(d) => self
-                .context_events
-                .push(serde_json::json!({"t":"msg", "id":id, "agent":self.message_agent(), "d":d})),
+            Ok(d) => self.context_events.push_back(Arc::new(
+                serde_json::json!({"t":"msg", "id":id, "agent":self.message_agent(), "d":d}),
+            )),
             Err(error) => self.history_error = Some(error.to_string()),
         }
         self.message_ids.push(id);
@@ -2548,13 +2554,14 @@ where
         };
         match result {
             Ok(records) => {
-                self.context_events.extend(records);
+                self.context_events
+                    .extend(records.into_iter().map(Arc::new));
                 match serde_json::to_value(SessionRecord::<M, U, T>::History {
                     agent,
                     compacted: snapshot.compacted,
                     conversation: snapshot.conversation.clone(),
                 }) {
-                    Ok(record) => self.context_events.push(record),
+                    Ok(record) => self.context_events.push_back(Arc::new(record)),
                     Err(error) => self.history_error = Some(error.to_string()),
                 }
             }

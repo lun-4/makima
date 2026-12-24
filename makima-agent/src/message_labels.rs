@@ -17,9 +17,8 @@ use std::collections::HashMap;
 
 use makima_domain::id::{AgentId, MakimaId};
 use makima_storage::session_state::{StateChange, StoredAgentConfig, StoredStateRecord};
-use makima_storage::sessions::RetainedMessage;
+use makima_storage::sessions::{ContextEvents, RetainedMessage};
 use serde::Deserialize;
-use serde_json::Value;
 
 use crate::journal::SessionJournalSnapshot;
 
@@ -71,7 +70,7 @@ impl MessageConfigs {
 
     pub fn from_records<'a>(
         state: impl Iterator<Item = &'a StoredStateRecord>,
-        events: &[Value],
+        events: &ContextEvents,
     ) -> Self {
         let mut anchors = HashMap::new();
         let mut starts: HashMap<AgentId, Vec<Option<ConfigSeq>>> = HashMap::new();
@@ -180,7 +179,7 @@ impl MessageConfigs {
 }
 
 fn walk(
-    events: &[Value],
+    events: &ContextEvents,
     anchors: &HashMap<(AgentId, Option<MakimaId>), Option<ConfigSeq>>,
 ) -> HashMap<MakimaId, Owner> {
     let mut owners = HashMap::new();
@@ -240,6 +239,7 @@ mod tests {
     use makima_providers::{ContentBlock, Message, Role, TokenUsage};
     use makima_storage::session_state::{StoredModeSnapshot, StoredTurnOrigin};
     use makima_storage::sessions::Session;
+    use serde_json::Value;
 
     use super::*;
     use crate::ToolOutput;

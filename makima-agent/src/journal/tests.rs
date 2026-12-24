@@ -32,6 +32,10 @@ use std::time::Duration;
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
 const HANG_GUARD: Duration = Duration::from_secs(30);
 const CHILD_POST: &str = "child update";
+const SHORT_SESSION: usize = 100;
+const LONG_SESSION: usize = 5_000;
+/// The most events one node of the list holds, so the most an append copies.
+const EVENTS_PER_NODE: usize = 64;
 
 #[test_case(false; "retained_draft")]
 #[test_case(true; "cleared_draft")]
@@ -457,6 +461,46 @@ fn ready_emissions_preserve_history_events_and_stable_ids() {
     assert!(
         matches!(compaction, super::SessionRecord::Compaction { ids, covered, .. } if ids == &[summary_id] && *covered == Some(first_id))
     );
+}
+
+/// A frontend always holds the previous projection, so a save has to leave the
+/// events it shares alone: copying even a pointer per event would make every
+/// save as slow as the session is long.
+#[test_case(SHORT_SESSION; "short_session")]
+#[test_case(LONG_SESSION; "long_session")]
+fn save_under_a_held_projection_shares_the_old_events(messages: usize) {
+    let journal = SessionJournal::default();
+    let agent = AgentId::generate();
+    let mut history = HistorySnapshot::new(vec![Message::user(FIRST.into()); messages]);
+    let save = |history: &HistorySnapshot| {
+        journal
+            .commit(JournalCommit {
+                histories: [(agent, history.clone())].into(),
+                ..Default::default()
+            })
+            .unwrap();
+        journal.projection()
+    };
+    let held = save(&history);
+    let saved = held.context_events().len();
+    Arc::make_mut(&mut history.messages).push(Message::user(SECOND.into()));
+    Arc::make_mut(&mut history.ids).push(MakimaId::generate());
+    let current = save(&history);
+
+    assert_eq!(held.context_events().len(), saved);
+    assert_eq!(current.context_events().len(), saved + 1);
+    assert!(
+        held.context_events()
+            .iter()
+            .zip(current.context_events())
+            .all(|(old, new)| Arc::ptr_eq(old, new))
+    );
+    let copied = held
+        .context_events()
+        .iter()
+        .filter(|event| Arc::strong_count(event) > 1)
+        .count();
+    assert!(copied <= EVENTS_PER_NODE, "{copied} pointers copied");
 }
 
 #[test]
