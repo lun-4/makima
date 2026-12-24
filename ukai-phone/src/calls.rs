@@ -16,6 +16,7 @@ use crate::{
 
 const SHOWN_LINES: usize = 5;
 const SHOWN_CHARS: usize = 400;
+const DESCRIPTION: &str = "description";
 const ANNOTATION: &str = " · ";
 const US_PER_MS: u64 = 1000;
 
@@ -107,7 +108,9 @@ impl Calls {
         let seen = self.0.get(&call.id).unwrap_or(&unseen);
         let outcome = journal.outcome(&call.id);
         let ended = outcome.map(|outcome| outcome.is_error).or(seen.ended);
-        let header = seen.header.clone().unwrap_or_else(|| summary(&call.input));
+        // A worker that does not have the tool, or not yet, only says its name.
+        let header = seen.header.clone().filter(|header| *header != call.name);
+        let header = header.unwrap_or_else(|| summary(&call.input));
         Item::Tool {
             call: call.id.clone(),
             name: call.name.clone(),
@@ -155,8 +158,12 @@ fn cut(line: &str) -> String {
     line.chars().take(SHOWN_CHARS).collect()
 }
 
-/// For a call that no worker named: its first text.
+/// For a call that no worker named: what the agent says of it, or else its first text.
 fn summary(input: &Value) -> String {
+    let description = input[DESCRIPTION].as_str();
+    if let Some(description) = description.filter(|text| !text.trim().is_empty()) {
+        return cut(description);
+    }
     let mut values = input
         .as_object()
         .into_iter()
@@ -172,6 +179,7 @@ mod tests {
         event::ToolRun,
     };
     use serde_json::json;
+    use test_case::test_case;
 
     use super::*;
 
@@ -245,6 +253,23 @@ mod tests {
         assert_eq!(header, "Run tests · exit 1");
         assert_eq!((state, duration), (ToolState::Failed, Some(1500)));
         assert_eq!(lines, ["a", "b"]);
+    }
+
+    #[test_case(json!({ "command": "make", "description": "Build it" }), "Build it" ; "described")]
+    #[test_case(json!({ "command": "make", "description": " " }), "make" ; "not_described")]
+    fn a_call_whose_tool_the_worker_lacks_speaks_for_itself(input: Value, expected: &str) {
+        let mut journal = Journal::default();
+        journal.apply(json!({ "t": "msg", "id": "1", "agent": "root", "d": {
+            "role": "assistant",
+            "content": [{ "type": "tool_use", "id": CALL, "name": "bash", "input": input }],
+        } }));
+        let mut calls = Calls::default();
+        calls.headed(ToolHeader {
+            id: CALL.to_owned(),
+            text: "bash".to_owned(),
+            annotation: None,
+        });
+        assert_eq!(only(&calls, &journal).0, expected);
     }
 
     #[test]
