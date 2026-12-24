@@ -353,6 +353,31 @@ fn linked_worktree(desk: &Desk) -> PathBuf {
     worktree
 }
 
+#[test]
+fn a_worktree_whose_repository_is_elsewhere_is_copied() {
+    let desk = Desk::new();
+    desk.write(&[("a", "a"), ("src/b", "b"), (".gitignore", "target\n")]);
+    let worktree = linked_worktree(&desk);
+    let copy = |folder: &Path| {
+        let mut stream = Vec::new();
+        let source = Source::open_worktree(folder, OsStr::new(GIT)).unwrap();
+        source.send(&mut stream).unwrap();
+        desk.receive(&stream).unwrap()
+    };
+    let plain = desk.temp.path().join("plain");
+    let nested = plain.join("tree");
+    fs::create_dir(&plain).unwrap();
+    fs::rename(copy(&worktree), &nested).unwrap();
+    fs::rename(desk.app(), desk.temp.path().join("moved")).unwrap();
+    let expected = tree(&plain);
+    fs::write(nested.join("target"), "ignored").unwrap();
+
+    let second = copy(&nested);
+    assert_eq!(tree(&second), tree(&worktree));
+    fs::remove_dir_all(second).unwrap();
+    assert_eq!(tree(&copy(&plain)), expected);
+}
+
 fn second_jj_workspace(desk: &Desk) -> PathBuf {
     desk.write(&[(".jj/repo", "../../main/.jj/repo")]);
     desk.app()

@@ -171,6 +171,13 @@ fn is_git(folder: &Path) -> bool {
     git.is_file() || exists(&git.join(GIT_HEAD))
 }
 
+/// Whether a `.git` file names a place that is not there, as in the copy of a worktree. Git lists
+/// nothing in such a folder.
+fn is_dangling(folder: &Path) -> bool {
+    named_in(&folder.join(GIT_DIR), Some(GIT_POINTER))
+        .is_some_and(|path| !exists(&folder.join(path)))
+}
+
 fn is_repository(folder: &Path) -> bool {
     is_git(folder) || exists(&folder.join(JJ_DIR).join(JJ_REPO))
 }
@@ -264,7 +271,7 @@ impl Lister<'_> {
     fn add_contents(&mut self, dir: &Path) -> Result<(), SendError> {
         let folder = self.root.join(dir);
         match self.git {
-            Some(git) if is_git(&folder) => {
+            Some(git) if is_git(&folder) && !is_dangling(&folder) => {
                 for path in git_files(git, &folder)? {
                     self.add_listed(dir, &path)?;
                 }
