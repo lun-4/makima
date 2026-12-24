@@ -508,11 +508,27 @@ t.case("discover_pages_reads_windows_and_keeps_curated", function()
   t.eq(windows["claude-opus-4-7"], 300000)
   t.eq(windows["claude-new-9"], codec.LONG_CONTEXT_WINDOW)
   t.eq(windows["claude-newer-9"], codec.LONG_CONTEXT_WINDOW)
-  t.same(unlisted, {
-    ["claude-opus-4-8"] = { "claude-opus-4-8-1m" },
-    ["claude-new-9"] = { "claude-new-9-1m" },
-    ["claude-newer-9"] = { "claude-newer-9-1m" },
-  })
+  t.same(unlisted["claude-opus-4-8"], { "claude-opus-4-8-1m" })
+  t.eq(unlisted["claude-opus-4-7"], nil)
+  t.eq(unlisted["claude-opus-4-5-20251101"], nil)
+  t.same(unlisted["claude-new-9"], { "claude-new-9-1m" })
+  t.same(unlisted["claude-newer-9"], { "claude-newer-9-1m" })
+end)
+
+t.case("the_long_context_id_is_known_without_a_listing", function()
+  local lists = { at_start = spec.models }
+  t.with_env(BEDROCK_ENV, function()
+    lists.on_bedrock = spec.discover(t.provider_ctx({}), {})
+  end)
+  for where, models in pairs(lists) do
+    local unlisted = {}
+    for _, model in ipairs(models) do
+      unlisted[model.id] = model.unlisted_ids
+    end
+    t.same(unlisted["claude-opus-4-8"], { "claude-opus-4-8-1m" }, where)
+    t.same(unlisted["claude-sonnet-5-5"], { "claude-sonnet-5-5-1m" }, where)
+    t.eq(unlisted["claude-haiku-4-5"], nil, where)
+  end
 end)
 
 t.case("discover_without_api_access_lists_curated", function()

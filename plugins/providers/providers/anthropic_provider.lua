@@ -209,9 +209,18 @@ local function client(ctx, config)
   return api
 end
 
--- Every listed model with the context window the API reports for it, and the
--- `-1m` id that a config may still name it by. {api} has `base` and
--- `get_json(ctx, url, extra)`.
+-- {rows} with the `-1m` id that a user may still name a model with a 1M window
+-- by.
+local function with_unlisted_ids(rows)
+  for _, row in ipairs(rows) do
+    local long = codec.limits(row) >= codec.LONG_CONTEXT_WINDOW
+    row.unlisted_ids = long and { row.id .. LONG_CONTEXT_SUFFIX } or nil
+  end
+  return rows
+end
+
+-- Every listed model with the context window the API reports for it. {api} has
+-- `base` and `get_json(ctx, url, extra)`.
 function M.list_models(ctx, api)
   local rows, after = {}, nil
   repeat
@@ -224,11 +233,7 @@ function M.list_models(ctx, api)
     for _, model in ipairs(type(page.data) == "table" and page.data or {}) do
       if type(model) == "table" and type(model.id) == "string" then
         local reported = compat.limit(model.max_input_tokens)
-        local row = { id = model.id, context_window = reported ~= 0 and reported or nil }
-        if codec.limits(row) >= codec.LONG_CONTEXT_WINDOW then
-          row.unlisted_ids = { model.id .. LONG_CONTEXT_SUFFIX }
-        end
-        rows[#rows + 1] = row
+        rows[#rows + 1] = { id = model.id, context_window = reported ~= 0 and reported or nil }
       end
     end
     after = type(page.last_id) == "string" and page.last_id or nil
@@ -236,7 +241,7 @@ function M.list_models(ctx, api)
   table.sort(rows, function(a, b)
     return a.id < b.id
   end)
-  return rows
+  return with_unlisted_ids(rows)
 end
 
 -- Overage reads above 100, so unlike `usage.percent` there is no upper bound.
@@ -422,6 +427,7 @@ end
 function M.provider()
   local spec = compat.provider(M.def)
   local key_status = spec.auth_status
+  with_unlisted_ids(spec.models)
 
   function spec.auth_status(ctx, config)
     if bedrock.enabled() then
@@ -433,13 +439,13 @@ function M.provider()
   function spec.discover(ctx, config)
     local api = not bedrock.enabled() and client(ctx, config)
     if not api then
-      return compat.descriptors(M.def)
+      return with_unlisted_ids(compat.descriptors(M.def))
     end
     local rows, err = M.list_models(ctx, api)
     if not rows then
       return nil, err
     end
-    return compat.merge(M.def, rows)
+    return with_unlisted_ids(compat.merge(M.def, rows))
   end
 
   -- The descriptor keeps the id the user chose, with the limits and the price of
