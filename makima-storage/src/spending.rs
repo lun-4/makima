@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use makima_domain::id::{MakimaId, TurnId};
 use makima_domain::{ModelId, StoredTokenUsage, TokenTotals};
-use serde::de::{DeserializeOwned, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
@@ -122,15 +122,23 @@ impl Snapshot {
 
 impl JournalSpending {
     pub fn push(&mut self, ord: u64, payload: &str) {
+        if !self.push_usage(ord, payload) {
+            self.push_time_and_turns(ord, payload);
+        }
+    }
+
+    /// Takes the record's usage, or what it tells about the models of usage.
+    /// False if there may be a time or a turn in it as well.
+    pub fn push_usage(&mut self, ord: u64, payload: &str) -> bool {
         match record_kind(payload) {
             HEADER => self.push_header(payload),
             USAGE | META => self.push_snapshot(ord, payload),
-            _ if self.legacy.is_some() => {
+            _ => {
                 self.learn_models(payload);
-                self.push_time_and_turns(ord, payload);
+                return false;
             }
-            _ => self.push_time_and_turns(ord, payload),
         }
+        true
     }
 
     /// Whether the oldest usage came as one lump in a `meta` record, which is
@@ -173,10 +181,13 @@ impl JournalSpending {
     /// A v2 or v3 log keys usage by the bare model id; the records before it
     /// tell the provider.
     fn learn_models(&mut self, payload: &str) {
-        let Ok(mut record) = serde_json::from_str::<Value>(payload) else {
+        let Some(legacy) = &mut self.legacy else {
             return;
         };
-        let Some(legacy) = &mut self.legacy else {
+        if !LegacyModels::may_name_model(payload) {
+            return;
+        }
+        let Ok(mut record) = serde_json::from_str::<Value>(payload) else {
             return;
         };
         let grouped = record["t"] == GROUP;
@@ -191,16 +202,23 @@ impl JournalSpending {
     }
 
     fn push_snapshot(&mut self, ord: u64, payload: &str) {
-        let row = match &mut self.legacy {
-            None => serde_json::from_str::<UsageRow>(payload).ok(),
-            Some(legacy) => serde_json::from_str::<Value>(payload)
-                .ok()
-                .and_then(|mut row| {
-                    legacy.upgrade_record(&mut row).ok()?;
-                    from_value(row)
-                }),
+        let by_id = |legacy: &LegacyModels| {
+            let row: UsageRow<HashMap<Arc<str>, StoredTokenUsage>> =
+                serde_json::from_str(payload).ok()?;
+            Some(row.map(|by_id| {
+                let usage = by_id.into_iter();
+                usage
+                    .map(|(id, usage)| (legacy.resolve(&id), usage))
+                    .collect()
+            }))
         };
-        let Some(row) = row else { return };
+        let by_model = || {
+            let row: UsageRow<Vec<ModelUsage>> = serde_json::from_str(payload).ok()?;
+            Some(row.map(|usage| usage.into_iter().map(ModelUsage::into_entry).collect()))
+        };
+        let Some(row) = self.legacy.as_ref().and_then(by_id).or_else(by_model) else {
+            return;
+        };
         let updated_at_ms = row.updated_at.map(|secs| secs * MS_PER_SEC);
         if let Some(at) = updated_at_ms {
             self.times.insert(ord, at);
@@ -209,11 +227,7 @@ impl JournalSpending {
             ord,
             updated_at_ms,
             total: row.token_usage.into(),
-            by_model: row
-                .usage_by_model
-                .into_iter()
-                .map(ModelUsage::into_entry)
-                .collect(),
+            by_model: row.usage_by_model,
         });
     }
 
@@ -385,19 +399,25 @@ fn epoch_ms(at: SystemTime) -> Option<u64> {
     u64::try_from(since.as_millis()).ok()
 }
 
-fn from_value<T: DeserializeOwned>(value: Value) -> Option<T> {
-    serde_json::from_value(value).ok()
-}
-
 /// A `usage` or `meta` record.
 #[derive(Deserialize)]
-struct UsageRow {
+struct UsageRow<U> {
     #[serde(default)]
     updated_at: Option<u64>,
     #[serde(default)]
     token_usage: SessionTotal,
     #[serde(default)]
-    usage_by_model: Vec<ModelUsage>,
+    usage_by_model: U,
+}
+
+impl<U> UsageRow<U> {
+    fn map<T>(self, f: impl FnOnce(U) -> T) -> UsageRow<T> {
+        UsageRow {
+            updated_at: self.updated_at,
+            token_usage: self.token_usage,
+            usage_by_model: f(self.usage_by_model),
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]

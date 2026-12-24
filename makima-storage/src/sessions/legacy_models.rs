@@ -71,6 +71,25 @@ impl LegacyModels {
         models
     }
 
+    /// The model that usage under the bare {id} belongs to.
+    pub(crate) fn resolve(&self, id: &str) -> ModelId {
+        let provider = self.provider_by_id.get(id).unwrap_or(&self.header.provider);
+        ModelId::new(Arc::clone(provider), id)
+    }
+
+    /// Whether the encoded {record} may name a model, without decoding it. A
+    /// quote inside a JSON string is escaped, so text never looks like a key.
+    pub(crate) fn may_name_model(record: &str) -> bool {
+        [
+            MODEL_KEY,
+            SPEC_KEY,
+            STAGED_MODEL_KEY,
+            PENDING_FAST_MODEL_OPTION,
+        ]
+        .iter()
+        .any(|key| record.contains(&format!("\"{key}\":")))
+    }
+
     fn remember(&mut self, model: &ModelId) {
         self.provider_by_id
             .insert(model.id.clone(), model.provider.clone());
@@ -160,11 +179,7 @@ impl LegacyModels {
             .into_iter()
             .map(|(id, mut usage)| {
                 if let Some(usage) = usage.as_object_mut() {
-                    let provider = self
-                        .provider_by_id
-                        .get(id.as_str())
-                        .unwrap_or(&self.header.provider);
-                    write_id(usage, &ModelId::new(provider.clone(), id));
+                    write_id(usage, &self.resolve(&id));
                 }
                 usage
             })

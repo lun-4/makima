@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, SystemTime};
 
 use makima_domain::id::MakimaId;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Params, Row, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Params, params};
 use tracing::warn;
 use url::Url;
 
@@ -204,63 +204,59 @@ fn read_journal(
     let Some(log_version) = log_version else {
         return Ok(None);
     };
-    let is_current = log_version == LOG_FORMAT_VERSION;
     let mut journal = JournalSpending::default();
-    let usage_rows = if is_current {
-        USAGE_ROWS
-    } else {
-        LEGACY_USAGE_ROWS
+    let usage_rows = match log_version {
+        LOG_FORMAT_VERSION => USAGE_ROWS,
+        _ => LEGACY_USAGE_ROWS,
     };
-    push_rows(&tx, &mut journal, usage_rows, [session_id])?;
-    if let Some(ord) = journal.lump_ord().filter(|_| is_current) {
-        push_rows(
-            &tx,
-            &mut journal,
-            STATE_ROWS_BEFORE,
-            params![session_id, ord],
-        )?;
+    each_row(&tx, usage_rows, [session_id], |ord, payload| {
+        journal.push_usage(ord, payload);
+        false
+    })?;
+    if let Some(lump) = journal.lump_ord() {
+        let before = params![session_id, lump];
+        each_row(&tx, STATE_ROWS_BEFORE, before, |ord, payload| {
+            journal.push(ord, payload);
+            false
+        })?;
     }
     for ord in journal.undated() {
         let after = params![session_id, ord];
-        if push_nearest(&tx, &mut journal, HISTORY_ROWS_AFTER, after)? != Some(ord + 1) {
+        if push_until_dated(&tx, &mut journal, HISTORY_ROWS_AFTER, after)? != Some(ord + 1) {
             let between = params![session_id, journal.dated_before(ord), ord];
-            push_nearest(&tx, &mut journal, HISTORY_ROWS_BETWEEN, between)?;
+            push_until_dated(&tx, &mut journal, HISTORY_ROWS_BETWEEN, between)?;
         }
     }
     Ok(Some(journal))
 }
 
-fn push_rows(
-    conn: &Connection,
-    journal: &mut JournalSpending,
-    sql: &str,
-    params: impl Params,
-) -> Result<(), StoreError> {
-    let mut statement = conn.prepare_cached(sql)?;
-    let mut rows = statement.query(params)?;
-    while let Some(row) = rows.next()? {
-        journal.push(row.get(0)?, payload(row)?);
-    }
-    Ok(())
-}
-
-fn payload<'a>(row: &'a Row) -> rusqlite::Result<&'a str> {
-    Ok(row.get_ref(1)?.as_str()?)
-}
-
-/// Reads rows until one has a time, and returns its `ord`.
-fn push_nearest(
+/// Pushes rows up to the first one with a time, and returns its `ord`.
+fn push_until_dated(
     conn: &Connection,
     journal: &mut JournalSpending,
     sql: &str,
     params: impl Params,
 ) -> Result<Option<u64>, StoreError> {
+    each_row(conn, sql, params, |ord, payload| {
+        journal.push(ord, payload);
+        journal.is_dated(ord)
+    })
+}
+
+/// Reads rows of `ord` and `payload` until {done} says so, and returns the
+/// `ord` of the row it stopped at.
+fn each_row(
+    conn: &Connection,
+    sql: &str,
+    params: impl Params,
+    mut done: impl FnMut(u64, &str) -> bool,
+) -> Result<Option<u64>, StoreError> {
     let mut statement = conn.prepare_cached(sql)?;
     let mut rows = statement.query(params)?;
     while let Some(row) = rows.next()? {
         let ord = row.get(0)?;
-        journal.push(ord, payload(row)?);
-        if journal.is_dated(ord) {
+        let payload = row.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
+        if done(ord, payload) {
             return Ok(Some(ord));
         }
     }
