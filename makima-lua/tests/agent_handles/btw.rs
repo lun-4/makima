@@ -48,7 +48,8 @@ const GATE_LUA: &str = r#"
 type Reply = CommandFuture<Result<Option<Arc<str>>, CommandError>>;
 
 /// A root on the real agent loop with a scripted provider, the bundled `/btw`
-/// and a shut gate. One temporary agent may live at a time.
+/// and a shut gate. One temporary agent may live at a time, and a running turn
+/// takes the only permit.
 struct Session {
     host: PluginHost,
     manager: AgentManagerHandle,
@@ -75,6 +76,7 @@ impl Session {
             .with_context(AgentContextSnapshot::new(context.cwd.clone()));
         let manager = AgentManagerHandle::new(AgentLimits {
             max_active_agents: 1,
+            max_concurrent_agent_turns: 1,
             ..Default::default()
         })
         .unwrap();

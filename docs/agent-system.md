@@ -282,7 +282,7 @@ The manager enforces these per-outer-session limits:
 | `agent.max_active_agents` | 64 | Agents with outstanding work, including the root when active |
 | `agent.max_retained_agents` | 1024 | Non-retired durable identities; imported legacy agents are exempt |
 
-Every value must be at least one. The work ledger reserves active-agent and direct-child capacity atomically at admission and retains it through queued, running, background-call, delivery, and cleanup work. Reporting descendant work also retains capacity for its reporting ancestors. Idle resident and dormant agents consume neither limit. Retired identities release retained capacity. `max_live_agents` is an input alias for `max_active_agents`; new configuration uses the latter name. The manager's `max_concurrent_agent_turns` limiter is the only cross-agent turn limit.
+Every value must be at least one. The work ledger reserves active-agent and direct-child capacity atomically at admission and retains it through queued, running, background-call, delivery, and cleanup work. Reporting descendant work also retains capacity for its reporting ancestors. Idle resident and dormant agents consume neither limit. Retired identities release retained capacity. `max_live_agents` is an input alias for `max_active_agents`; new configuration uses the latter name. The manager's `max_concurrent_agent_turns` limiter is the only cross-agent turn limit. One temporary agent that no turn started runs beside it, so `/btw` answers while every permit is taken. Any further one waits for a permit like other agents.
 
 ### Managed turn authority
 

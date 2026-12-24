@@ -2995,7 +2995,7 @@ impl Future for SuspendDuringPollFuture {
             self.checked_once = true;
             let (cancel, _) = crate::ReasonedCancelToken::new();
             self.context.lease.inner.suspend(u64::MAX, cancel).unwrap();
-            let limiter = Arc::clone(&self.context.lease.inner.limiter);
+            let limiter = Arc::clone(&self.context.lease.inner.capacity.turns);
             let mut acquire = Box::pin(limiter.acquire_arc());
             self.checked
                 .send(acquire.as_mut().poll(context).is_pending())
@@ -5725,6 +5725,116 @@ fn closing_active_child_retains_identity_quota_after_runner_finishes() {
         root_gate.release(1);
         let report = manager.shutdown(HANG_GUARD).await;
         assert!(report.timed_out.is_empty());
+    });
+}
+
+/// Spawns a temporary agent, as a command does without {current} and a tool
+/// does with it, and queues a turn on it.
+async fn temporary_turn(
+    root: &AgentRef,
+    current: Option<&crate::CurrentManagedTurn>,
+    entered: &Sender<crate::CurrentManagedTurn>,
+    gate: &Arc<Gate>,
+) -> TurnTicket {
+    let manager = root.manager();
+    let config = config(SPAWN_MODEL, false);
+    let publication = SpawnPublication::Temporary(UsageLedger::Agent(root.id()));
+    let backend = TestBackend::reporting(entered.clone(), Some(Arc::clone(gate)));
+    let factory = |_| Ok::<_, String>(backend);
+    let metadata = AgentMetadata::default();
+    let agent = match current {
+        Some(current) => {
+            manager
+                .spawn_child_with_publication(
+                    current,
+                    config,
+                    metadata,
+                    Vec::new(),
+                    None,
+                    publication,
+                    factory,
+                )
+                .await
+        }
+        None => {
+            manager
+                .spawn_child_trusted_with_publication(
+                    root,
+                    config,
+                    metadata,
+                    Vec::new(),
+                    None,
+                    publication,
+                    factory,
+                )
+                .await
+        }
+    };
+    queue(&agent.unwrap().actor().unwrap(), "temporary")
+}
+
+/// A user asks `/btw` just when every permit is taken. One turn more than the
+/// permits runs then, however many agents a command starts, and an agent that
+/// a turn started waits for a permit.
+#[test]
+fn one_temporary_agent_no_turn_started_runs_beside_the_permits() {
+    const ASKED: usize = 3;
+    /// Time for an agent that wrongly runs to show itself.
+    const GRACE: Duration = Duration::from_millis(50);
+    smol::block_on(async {
+        let (manager, root, current, root_gate) = active_root_async(AgentLimits {
+            max_concurrent_agent_turns: 1,
+            ..Default::default()
+        })
+        .await;
+        let gate = Gate::new();
+        let (owned_tx, owned) = flume::unbounded();
+        let owned_ticket = temporary_turn(&root, Some(&current), &owned_tx, &gate).await;
+        let (asked_tx, asked) = flume::unbounded();
+        let mut tickets = Vec::new();
+        for _ in 0..ASKED {
+            tickets.push(temporary_turn(&root, None, &asked_tx, &gate).await);
+        }
+
+        for _ in 0..ASKED {
+            asked.recv_timeout(HANG_GUARD).unwrap();
+            assert!(asked.recv_timeout(GRACE).is_err(), "two ran at once");
+            gate.release(1);
+        }
+        for ticket in tickets {
+            ticket.wait().await;
+        }
+        assert!(owned.is_empty(), "a turn's agent ran without a permit");
+
+        root_gate.release(1);
+        owned.recv_timeout(HANG_GUARD).unwrap();
+        gate.release(1);
+        owned_ticket.wait().await;
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+    });
+}
+
+/// They still share the permits, so a command that runs several is no slower.
+#[test]
+fn temporary_agents_no_turn_started_also_use_free_permits() {
+    const PERMITS: usize = 2;
+    smol::block_on(async {
+        let manager = AgentManagerHandle::new(AgentLimits {
+            max_concurrent_agent_turns: PERMITS,
+            ..Default::default()
+        })
+        .unwrap();
+        let root = plain_root(&manager).await.unwrap();
+        let gate = Gate::new();
+        let (entered_tx, entered) = flume::unbounded();
+        for _ in 0..=PERMITS {
+            temporary_turn(&root, None, &entered_tx, &gate).await;
+        }
+        for _ in 0..=PERMITS {
+            entered.recv_timeout(HANG_GUARD).unwrap();
+        }
+        gate.release(PERMITS + 1);
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }
 

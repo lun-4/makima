@@ -67,7 +67,7 @@ These invariants cover the actor, manager and agent frontends as they are curren
 
 ## Managed concurrency and descendant waits
 
-43. `max_concurrent_agent_turns` limits executing managed turns across one graph. It does not count live agents or merely queued turns.
+43. `max_concurrent_agent_turns` limits executing managed turns across one graph. It does not count live agents or merely queued turns. One temporary agent that no turn started, such as the fork that answers `/btw`, may execute beside these permits. Further ones take a permit, so a plugin cannot run many past the limit. An agent that a turn started always takes a permit.
 44. Per-agent serialization stays in the actor. The manager limiter must not become a second scheduler.
 45. Managed permit acquisition happens after actor active cancellation is installed and before backend execution. Cancellation while waiting for capacity must settle without entering the backend.
 46. While unsuspended, every opaque backend poll holds physical permit ownership for the entire poll. Capacity must not be released from underneath cleanup or a concurrent suspension race.
