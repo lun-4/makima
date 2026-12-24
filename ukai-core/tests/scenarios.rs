@@ -174,6 +174,12 @@ impl Player {
     }
 
     fn see(&mut self, wanted: &Value) -> Played {
+        // An item has only some lines of a call. Whoever wants its text looks at it.
+        let items = field_at(wanted, "thread.items").map_or(&[][..], list);
+        for item in items.iter().filter(|item| item.get("text").is_some()) {
+            self.client.look_at(text(&item["call"]))?;
+        }
+        self.client.settle()?;
         let mut seen = self.client.look();
         if field_at(wanted, "thread.history").is_some() {
             seen["thread"]["history"] = self.client.history()?;

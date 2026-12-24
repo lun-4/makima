@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     time::Time,
@@ -7,7 +7,7 @@ use crate::{
 };
 
 /// Where a stream goes.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Via {
     /// To the daemon that sent this page.
@@ -18,7 +18,7 @@ pub enum Via {
 /// Something for the shell to do. Those of one input come in this order: what is for the
 /// network, with answers and logs between, as it was decided; then what is to be saved; then at most
 /// one [`Self::Show`]; and last at most one [`Self::WakeAt`].
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Effect {
     /// Be on the network with this key, in place of any other. Told with

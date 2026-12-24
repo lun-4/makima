@@ -59,10 +59,20 @@ pub(crate) enum Heard<P> {
         method: String,
         params: Raw,
     },
+    /// Somebody waits for [`Connection::answer`] or [`Connection::refuse`].
+    Question(Question),
     Answer {
+        request: i64,
         about: P,
         answer: Result<Raw, Failure>,
     },
+}
+
+/// A request of the other end.
+pub(crate) struct Question {
+    pub(crate) id: Raw,
+    pub(crate) method: String,
+    pub(crate) params: Raw,
 }
 
 /// A client's connection to a daemon: JSON-RPC 2.0, one message per line. `P` is what an answer is
@@ -97,24 +107,44 @@ impl<P> Connection<P> {
         connection
     }
 
-    pub(crate) fn ask(&mut self, turn: &mut Turn<'_>, call: &Call, about: P) {
-        self.send(turn, call, Some(about));
+    /// Gives the id of the request, which a worker may name before it answers.
+    pub(crate) fn ask(&mut self, turn: &mut Turn<'_>, call: &Call, about: P) -> i64 {
+        self.send(turn, call, Some(about))
     }
 
-    fn send(&mut self, turn: &mut Turn<'_>, Call(call): &Call, about: Option<P>) {
+    fn send(&mut self, turn: &mut Turn<'_>, Call(call): &Call, about: Option<P>) -> i64 {
         self.last_id += 1;
         let id = self.last_id;
-        let line = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},{call}}}{LINE_END}");
-        turn.out.write(self.stream, &line);
+        self.write(turn, &format!("\"id\":{id},{call}"));
         self.pending.insert(id, about);
+        id
     }
 
-    /// So that nobody waits for it.
-    fn refuse(&self, turn: &mut Turn<'_>, id: RawRef<'_>) {
-        let message = json(&NOT_HERE);
-        let error = format!("{{\"code\":{METHOD_NOT_FOUND},\"message\":{message}}}");
-        let id = id.text();
-        let line = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{error}}}{LINE_END}");
+    /// Nobody answers it.
+    pub(crate) fn tell(&self, turn: &mut Turn<'_>, Call(call): &Call) {
+        self.write(turn, call);
+    }
+
+    /// `result` is JSON.
+    pub(crate) fn answer(&self, turn: &mut Turn<'_>, question: &Raw, result: &str) {
+        let id = question.text();
+        self.write(turn, &format!("\"id\":{id},\"result\":{result}"));
+    }
+
+    pub(crate) fn refuse(&self, turn: &mut Turn<'_>, question: &Raw, code: i64, reason: &str) {
+        let id = question.text();
+        let message = json(&reason);
+        let error = format!("{{\"code\":{code},\"message\":{message}}}");
+        self.write(turn, &format!("\"id\":{id},\"error\":{error}"));
+    }
+
+    /// For what this client does not know, so that nobody waits for it.
+    pub(crate) fn refuse_unknown(&self, turn: &mut Turn<'_>, question: &Raw) {
+        self.refuse(turn, question, METHOD_NOT_FOUND, NOT_HERE);
+    }
+
+    fn write(&self, turn: &mut Turn<'_>, fields: &str) {
+        let line = format!("{{\"jsonrpc\":\"2.0\",{fields}}}{LINE_END}");
         turn.out.write(self.stream, &line);
     }
 
@@ -134,13 +164,14 @@ impl<P> Connection<P> {
         };
         let raw = |value: Option<RawRef<'_>>| value.map(Raw::from).unwrap_or_default();
         if let Some(method) = envelope.method {
-            if let Some(id) = envelope.id {
-                self.refuse(turn, id);
-                return None;
-            }
-            return Some(Heard::Notice {
-                method: method.into_owned(),
-                params: raw(envelope.params),
+            let (method, params) = (method.into_owned(), raw(envelope.params));
+            return Some(match envelope.id {
+                Some(id) => Heard::Question(Question {
+                    id: id.into(),
+                    method,
+                    params,
+                }),
+                None => Heard::Notice { method, params },
             });
         }
         let answer = envelope.error.map_or(Ok(raw(envelope.result)), Err);
@@ -148,9 +179,14 @@ impl<P> Connection<P> {
             // About a message that could not be read, so no other answer comes.
             return answer.err().map(Heard::TurnedAway);
         };
-        let about = self.pending.remove(&id.text().parse().ok()?)?;
+        let request = id.text().parse().ok()?;
+        let about = self.pending.remove(&request)?;
         match (about, answer) {
-            (Some(about), answer) => Some(Heard::Answer { about, answer }),
+            (Some(about), answer) => Some(Heard::Answer {
+                request,
+                about,
+                answer,
+            }),
             (None, Ok(welcome)) => read(turn.out, WELCOME, &welcome).map(Heard::Welcome),
             (None, Err(error)) => Some(Heard::TurnedAway(error)),
         }

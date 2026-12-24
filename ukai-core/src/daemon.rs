@@ -142,6 +142,7 @@ impl Daemon {
         if self.is_over() {
             return;
         }
+        turn.known.has_threads = false;
         if let Ok(via) = turn.known.way {
             self.lists.iter_mut().for_each(List::begin);
             self.connection = Some(Connection::open(turn, via));
@@ -150,6 +151,7 @@ impl Daemon {
 
     fn hang_up(&mut self, turn: &mut Turn<'_>) {
         self.alive_by = None;
+        turn.known.has_threads = false;
         if let Some(connection) = self.connection.take() {
             turn.out.close(connection.stream);
         }
@@ -194,7 +196,12 @@ impl Daemon {
                 }
             }
             Heard::Notice { .. } => {}
-            Heard::Answer { about, answer } => self.answered(turn, about, answer),
+            Heard::Question(question) => {
+                if let Some(connection) = &self.connection {
+                    connection.refuse_unknown(turn, &question.id);
+                }
+            }
+            Heard::Answer { about, answer, .. } => self.answered(turn, about, answer),
         }
     }
 
@@ -331,6 +338,7 @@ impl Daemon {
                     let threads: Vec<Thread> = threads.into_iter().map(Thread::from).collect();
                     *is_new |= known.threads != threads;
                     known.threads = threads;
+                    known.has_threads = true;
                 }
             }
         }
