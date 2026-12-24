@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::env;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::{ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -25,7 +25,7 @@ use crate::api::util::lua_serde::{
     LuaStringish, from_lua, from_lua_data, from_lua_serde, into_lua_serde, optional_stringish_map,
     table_expected,
 };
-use crate::api::util::pair::{Pair, try_pair};
+use crate::api::util::pair::{Pair, pair, try_pair};
 use crate::plugin_permissions::PluginPermissions;
 use crate::runtime::{active_task_id, job_task_id, loading_plugin_generation, with_jobs};
 
@@ -38,6 +38,7 @@ const ON_STDERR_KEY: &str = "on_stderr";
 const ON_EXIT_KEY: &str = "on_exit";
 const EMPTY_ARGV_ERR: &str = "jobstart: empty argv";
 const COMMAND_TYPE_ERR: &str = "jobstart: command must be string or table of strings";
+const UNKNOWN_JOB_ERR: &str = "unknown job id or already waited";
 
 #[derive(Clone)]
 pub(crate) enum JobEvent {
@@ -58,6 +59,23 @@ struct JobMeta {
     pid: u32,
     callbacks: JobCallbacks,
     event_rx: Option<flume::Receiver<JobEvent>>,
+    /// Stdout and stderr lines a timed-out `jobwait` read, for the next one.
+    waited_lines: (Vec<String>, Vec<String>),
+}
+
+/// A child no thread waits for yet. Dropping it kills and reaps the child, so
+/// a start that fails halfway leaves nothing running.
+struct StartingChild(Option<Child>);
+
+impl Drop for StartingChild {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.0 {
+            kill_process_group(child.id());
+            // Windows leaves no zombies, and there the kill may not have run yet.
+            #[cfg(unix)]
+            let _ = child.wait();
+        }
+    }
 }
 
 /// How to spawn a job's process.
@@ -322,6 +340,7 @@ impl JobStore {
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
+        let mut starting = StartingChild(Some(child));
         let (event_tx, event_rx) = flume::unbounded();
 
         macro_rules! spawn_reader {
@@ -356,7 +375,8 @@ impl JobStore {
         thread::Builder::new()
             .name("job-wait".into())
             .spawn(move || {
-                let code = child.wait().map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
+                let status = starting.0.take().and_then(|mut child| child.wait().ok());
+                let code = status.and_then(|status| status.code()).unwrap_or(-1);
                 reaped_by_waiter.store(true, Ordering::Release);
                 for reader in [stdout_handle, stderr_handle].into_iter().flatten() {
                     if reader.join().is_err() {
@@ -374,6 +394,7 @@ impl JobStore {
                 pid,
                 callbacks,
                 event_rx: Some(event_rx),
+                waited_lines: Default::default(),
             },
         );
 
@@ -599,6 +620,14 @@ pub(crate) fn kill_process_group(pid: u32) {
 /// (Git Bash by default). You get back a job id that you can pass to
 /// `jobstop` or `jobwait` to control the process.
 ///
+/// When the process cannot start, for example because `cwd` or the program
+/// of an argument array does not exist, you get nil plus an error. A shell
+/// command that names a missing program does start: the shell reports it on
+/// stderr and exits with a nonzero code.
+///
+/// The call returns two values, so put the id in a local before you pass it
+/// to `table.insert`.
+///
 /// @param cmd string|string[] Shell command to run, or array of arguments.
 /// @param opts table? Optional settings:
 ///   `cwd` (string?) working directory (tilde is expanded).
@@ -609,20 +638,21 @@ pub(crate) fn kill_process_group(pid: u32) {
 ///   `owner` (string?) job lifetime. `"task"` (default) ends the job with
 ///     the current call. `"plugin"` keeps it alive until the plugin unloads
 ///     or reloads.
-/// @return (integer) Job id.
+/// @return (integer?, string?) Job id, or nil plus an error.
 /// @example
-/// local id = makima.fn.jobstart("ls -la", {
+/// local id, err = makima.fn.jobstart("ls -la", {
 ///   cwd = "~/projects",
 ///   on_stdout = function(_, line) print(line) end,
 ///   on_exit = function(_, code) print("exit: " .. code) end,
 /// })
+/// if not id then print("could not start: " .. err) end
 #[lua_fn(guard = Run)]
 fn jobstart(
     lua: &Lua,
     #[ctx] plugin: Arc<str>,
     cmd: JobCommand,
     opts: Option<JobStartOpts>,
-) -> LuaResult<u32> {
+) -> LuaResult<Pair<u32>> {
     let JobStartOpts {
         fields: JobStartFields { cwd, env, owner },
         on_stdout,
@@ -647,11 +677,10 @@ fn jobstart(
     };
 
     let shell = resolved_shell(lua);
-    with_jobs(lua, |store| {
+    let started = with_jobs(lua, |store| {
         store.start(owner, &cmd, spawn, callbacks, shell)
-    })
-    .map(|job| job.id)
-    .map_err(mlua::Error::runtime)
+    });
+    Ok(pair(started.map(|job| job.id)))
 }
 
 /// Kill a running job immediately (SIGKILL on Unix). Safe to call on
@@ -669,8 +698,13 @@ fn jobstop(lua: &Lua, #[ctx] plugin: Arc<str>, job_id: u32) -> LuaResult<()> {
 }
 
 /// Wait for a job to finish and collect its output. Returns a result
-/// table with `stdout`, `stderr`, and `exit_code`. Returns `nil` if the
-/// job does not finish before the timeout.
+/// table with `stdout`, `stderr`, and `exit_code`.
+///
+/// Nil without an error means the timeout passed first and the job is still
+/// running. The next `jobwait` returns the output read so far too. Nil plus
+/// an error means this call cannot wait for the job: the id is unknown, the
+/// job has ended and its exit was already delivered to `on_exit` or an
+/// earlier `jobwait`, or another `jobwait` is already waiting for it.
 ///
 /// While waiting, the job's `on_stdout`, `on_stderr`, and `on_exit`
 /// callbacks fire as events arrive (like Neovim), so you can stream
@@ -678,12 +712,16 @@ fn jobstop(lua: &Lua, #[ctx] plugin: Arc<str>, job_id: u32) -> LuaResult<()> {
 ///
 /// @param job_id integer Job id returned by `jobstart`.
 /// @param timeout_ms integer? Maximum wait in milliseconds (default 30000).
-/// @return (table?) `{ stdout, stderr, exit_code }`, or nil on timeout.
+/// @return (table?, string?) `{ stdout, stderr, exit_code }`, nil on timeout, or nil plus an error.
 /// @example
-/// local id = makima.fn.jobstart("echo hello")
-/// local result = makima.fn.jobwait(id, 5000)
+/// local id = assert(makima.fn.jobstart("echo hello"))
+/// local result, err = makima.fn.jobwait(id, 5000)
 /// if result then
 ///   print(result.stdout)
+/// elseif err then
+///   print("could not wait: " .. err)
+/// else
+///   makima.fn.jobstop(id) -- timed out
 /// end
 #[lua_fn(guard = Run)]
 async fn jobwait(
@@ -691,29 +729,40 @@ async fn jobwait(
     #[ctx] plugin: Arc<str>,
     job_id: u32,
     timeout_ms: Option<u64>,
-) -> LuaResult<Option<JobResult>> {
+) -> LuaResult<Pair<JobResult>> {
     let task_id = active_task_id(&lua);
-    let receiver = with_jobs(&lua, |store| store.take_receiver(job_id, task_id, &plugin))
-        .ok_or_else(|| mlua::Error::runtime("unknown job id or already waited"))?;
+    let receiver = try_pair!(
+        with_jobs(&lua, |store| store.take_receiver(job_id, task_id, &plugin))
+            .ok_or(UNKNOWN_JOB_ERR)
+    );
 
     let timeout = Duration::from_millis(timeout_ms.unwrap_or(DEFAULT_JOBWAIT_MS));
     let deadline = smol::Timer::after(timeout);
     futures_lite::pin!(deadline);
 
-    let mut stdout_lines = Vec::new();
-    let mut stderr_lines = Vec::new();
+    let (mut stdout_lines, mut stderr_lines) = with_jobs(&lua, |store| {
+        let job = store.jobs.get_mut(&job_id);
+        job.map(|job| std::mem::take(&mut job.waited_lines))
+    })
+    .unwrap_or_default();
 
     let exit_code = loop {
         let event =
-            futures_lite::future::or(async { receiver.get().recv_async().await.ok() }, async {
+            futures_lite::future::or(async { Some(receiver.get().recv_async().await) }, async {
                 (&mut deadline).await;
                 None
             })
             .await;
 
         let Some(event) = event else {
-            return Ok(None);
+            with_jobs(&lua, |store| {
+                if let Some(job) = store.jobs.get_mut(&job_id) {
+                    job.waited_lines = (stdout_lines, stderr_lines);
+                }
+            });
+            return Ok((None, None));
         };
+        let event = try_pair!(event);
         deliver_job_event(&lua, job_id, &event)?;
         match event {
             JobEvent::Stdout(line) => stdout_lines.push(line),
@@ -722,11 +771,14 @@ async fn jobwait(
         }
     };
 
-    Ok(Some(JobResult {
-        stdout: stdout_lines.join("\n"),
-        stderr: stderr_lines.join("\n"),
-        exit_code,
-    }))
+    Ok((
+        Some(JobResult {
+            stdout: stdout_lines.join("\n"),
+            stderr: stderr_lines.join("\n"),
+            exit_code,
+        }),
+        None,
+    ))
 }
 
 /// Fire the job's Lua callback for {event} (if any) and mark the job
@@ -838,9 +890,9 @@ lua_table! {
     /// whether programs are installed.
     ///
     /// ```lua
-    /// local id = makima.fn.jobstart("git status", {
-    ///   on_exit = function(code) print("done: " .. code) end,
-    /// })
+    /// local id = assert(makima.fn.jobstart("git status", {
+    ///   on_exit = function(_, code) print("done: " .. code) end,
+    /// }))
     /// ```
     "makima.fn" => pub(crate) fn create_fn_table(
         plugin: Arc<str>,
@@ -856,11 +908,13 @@ lua_table! {
 mod tests {
     use super::*;
     use crate::api::util::command::NO_UI_ERR;
-    use mlua::Table;
+    use mlua::{IntoLua, Table};
 
-    use crate::test_support::{HANG_GUARD, poll_until};
+    use crate::test_support::{HANG_GUARD, block_on_bounded, poll_until};
 
     const TEST_PLUGIN: &str = "test-plugin";
+    const MISSING_PROGRAM: &str = "makima-no-such-program";
+    const LOST_JOB_ID: u32 = 1;
     const NUMERIC_ARGV: &str = "{ 'sleep', 1, 0.5 }";
     const NUMERIC_ENV: &str = "{ env = { RETRIES = 3, RATIO = 0.5, NAME = 'x' } }";
 
@@ -887,6 +941,113 @@ mod tests {
             .map(|(key, value)| (key.to_owned(), value.to_owned()))
             .into();
         assert_eq!(env, expected);
+    }
+
+    fn api_function(lua: &Lua, name: &str) -> Function {
+        create_fn_table(
+            lua,
+            Arc::from(TEST_PLUGIN),
+            &PluginPermissions::trusted(),
+            None,
+        )
+        .unwrap()
+        .get(name)
+        .unwrap()
+    }
+
+    fn start_plugin_job(lua: &Lua, cmd: impl IntoLua) -> LuaResult<Pair<u32>> {
+        let opts = lua.create_table_from([("owner", "plugin")])?;
+        api_function(lua, "jobstart").call((cmd, opts))
+    }
+
+    fn wait_for_job(lua: &Lua, id: u32, timeout_ms: Option<u64>) -> Pair<Table> {
+        block_on_bounded(api_function(lua, "jobwait").call_async((id, timeout_ms))).unwrap()
+    }
+
+    #[test]
+    fn jobstart_missing_program_returns_nil_and_message() {
+        let (id, err) = start_plugin_job(&Lua::new(), vec![MISSING_PROGRAM]).unwrap();
+        assert_eq!(id, None);
+        assert!(err.is_some());
+    }
+
+    #[test_case::test_case(Vec::<&str>::new(), EMPTY_ARGV_ERR ; "empty_argv")]
+    #[test_case::test_case(42, COMMAND_TYPE_ERR ; "number")]
+    fn jobstart_malformed_command_throws(cmd: impl IntoLua, expected: &str) {
+        let err = start_plugin_job(&Lua::new(), cmd).unwrap_err();
+        assert!(err.to_string().contains(expected), "got: {err}");
+    }
+
+    #[test]
+    fn jobwait_timeout_has_no_error_and_leaves_the_job_waitable() {
+        let lua = Lua::new();
+        let (id, _) = start_plugin_job(&lua, "sleep 30").unwrap();
+        let id = id.expect("job started");
+
+        assert_eq!(wait_for_job(&lua, id, Some(0)), (None, None));
+
+        api_function(&lua, "jobstop").call::<()>(id).unwrap();
+        let (result, err) = wait_for_job(&lua, id, None);
+        assert!(result.is_some());
+        assert_eq!(err, None);
+        assert_eq!(
+            wait_for_job(&lua, id, None),
+            (None, Some(UNKNOWN_JOB_ERR.to_owned()))
+        );
+    }
+
+    #[test]
+    fn jobwait_without_an_exit_event_is_an_error_not_a_timeout() {
+        let lua = Lua::new();
+        let (event_tx, event_rx) = flume::unbounded();
+        drop(event_tx);
+        with_jobs(&lua, |store| {
+            store.jobs.insert(
+                LOST_JOB_ID,
+                JobMeta {
+                    owner: plugin_owner(),
+                    pid: 0,
+                    callbacks: JobCallbacks::default(),
+                    event_rx: Some(event_rx),
+                    waited_lines: Default::default(),
+                },
+            );
+        });
+
+        let (result, err) = wait_for_job(&lua, LOST_JOB_ID, None);
+
+        assert_eq!(result, None);
+        assert!(err.is_some());
+    }
+
+    /// `cat` runs until its stdin closes, and the test holds that open.
+    #[cfg(unix)]
+    #[test]
+    fn dropping_a_starting_child_kills_and_reaps_it() {
+        use rustix::io::Errno;
+        use rustix::process::{Pid, WaitOptions, waitpid};
+        use std::os::unix::process::CommandExt;
+
+        let mut child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let _stdin = child.stdin.take();
+        let pid = Pid::from_child(&child);
+        let (dropped_tx, dropped_rx) = flume::bounded(1);
+        thread::spawn(move || {
+            drop(StartingChild(Some(child)));
+            dropped_tx.send(()).unwrap();
+        });
+
+        dropped_rx
+            .recv_timeout(HANG_GUARD)
+            .expect("the child was killed");
+        assert_eq!(
+            waitpid(Some(pid), WaitOptions::NOHANG).unwrap_err(),
+            Errno::CHILD
+        );
     }
 
     fn make_store() -> JobStore {
@@ -1267,6 +1428,7 @@ mod tests {
                         ..JobCallbacks::default()
                     },
                     event_rx: None,
+                    waited_lines: Default::default(),
                 },
             );
         });
@@ -1298,6 +1460,7 @@ mod tests {
                     ..JobCallbacks::default()
                 },
                 event_rx: None,
+                waited_lines: Default::default(),
             },
         );
         assert_eq!(Arc::strong_count(&capture), 2);

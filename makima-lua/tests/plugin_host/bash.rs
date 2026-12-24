@@ -3,6 +3,9 @@ use crate::support::BUNDLE;
 
 const PARKED_DEADLINE_REPLY: &str = "partial: timeout";
 
+/// Mirrors the prefix `plugins/bash/init.lua` puts on a failed start.
+const BASH_START_ERR_PREFIX: &str = "could not start bash: ";
+
 const PARKED_DEADLINE_PLUGIN: &str = r#"
 makima.api.register_tool({
     name = "parked_deadline",
@@ -14,7 +17,7 @@ makima.api.register_tool({
         makima.async.on_cancel(function(reason)
             ctx:finish({ llm_output = "partial: " .. reason, is_error = true })
         end)
-        makima.fn.jobwait(makima.fn.jobstart("sleep 30"))
+        makima.fn.jobwait(assert(makima.fn.jobstart("sleep 30")))
         return "unreachable"
     end,
 })
@@ -115,6 +118,54 @@ fn completed_bash_reports_plain_output() {
     let output =
         exec_with_ctx(&reg, "bash", json!({ "command": BASH_PROBE_COMMAND }), &ctx).unwrap();
     assert_eq!(output, BASH_PARTIAL_PROBE);
+}
+
+const MISSING_WORKDIR: &str = "/makima/no/such/dir";
+
+/// The command never ran, so its error has to say that bash is what failed:
+/// a bare OS error would read as something the command printed.
+#[test]
+fn bash_that_cannot_start_tells_the_model_why() {
+    let (reg, host) = builtins_host();
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _session) = offload_ctx(&host, &disk_store(dir.path()));
+    let input = json!({ "command": BASH_PROBE_COMMAND, "workdir": MISSING_WORKDIR });
+
+    let result = exec_with_ctx(&reg, "bash", input, &ctx);
+
+    assert_eq!(
+        result,
+        Err(format!(
+            "{BASH_START_ERR_PREFIX}{JOB_BAD_CWD_ERR_PREFIX}{MISSING_WORKDIR}"
+        ))
+    );
+}
+
+/// rtk only saves tokens, so a command must not fail because rtk was never
+/// installed, or went away after it answered the version probe.
+#[cfg(unix)]
+#[test_case::test_case(None ; "never_installed")]
+#[test_case::test_case(Some("#!/bin/sh\nrm -- \"$0\"\n") ; "gone_after_its_version_probe")]
+fn bash_runs_the_command_as_written_without_rtk(script: Option<&str>) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let rtk = dir.path().join("rtk");
+    if let Some(script) = script {
+        std::fs::write(&rtk, script).unwrap();
+        std::fs::set_permissions(&rtk, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut config = PluginsConfig::from_plugins(HashMap::new());
+    config
+        .opts
+        .insert("bash".to_owned(), json_obj(json!({ "rtk_path": rtk })));
+    let (reg, host) = builtins_host_with(&config);
+    let (mut ctx, _session) = offload_ctx(&host, &disk_store(dir.path()));
+    ctx.config.rtk = true;
+
+    let result = exec_with_ctx(&reg, "bash", json!({ "command": BASH_PROBE_COMMAND }), &ctx);
+
+    assert_eq!(result.as_deref(), Ok(BASH_PARTIAL_PROBE));
+    assert!(!rtk.exists(), "the version probe never ran");
 }
 
 /// Guards the stale-cancelled-handle bug: `permission_scopes` must call
