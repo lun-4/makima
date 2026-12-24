@@ -215,6 +215,9 @@ export class Daemon extends Store {
 
   /** Resolves once everything is known, with a promise that resolves when the link is gone. */
   async #follow(): Promise<Promise<string>> {
+    // The daemon tells again what still holds, and nothing of what ended meanwhile.
+    this.copies.clear();
+    this.warning = "";
     let over: (reason: string) => void = () => {};
     const closed = new Promise<string>((done) => {
       over = done;

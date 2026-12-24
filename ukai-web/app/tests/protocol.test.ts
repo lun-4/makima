@@ -6,6 +6,7 @@ import { registerHooks } from "node:module";
 import { test } from "node:test";
 import { updated } from "../src/buffer.ts";
 import { Cursor, Journal, type JournalRecord, type StoredMessage } from "../src/journal.ts";
+import { Daemon } from "../src/daemon.ts";
 import { Draft, type Picture } from "../src/draft.ts";
 import { mentionIn } from "../src/mentions.ts";
 import { Phone, enrollingKey, merged, readTicket } from "../src/phone.ts";
@@ -307,6 +308,50 @@ test("the network part is loaded again after it failed to", async () => {
   } finally {
     hooks.deregister();
   }
+});
+
+test("what ended while the link was gone is not shown any more", async () => {
+  const sockets: Socket[] = [];
+  /** A daemon that knows nothing and answers everything. */
+  class Socket {
+    onopen = () => {};
+    onclose = () => {};
+    onmessage = (_: { data: ArrayBuffer }) => {};
+    constructor() {
+      sockets.push(this);
+      queueMicrotask(() => this.onopen());
+    }
+    send(bytes: Uint8Array): void {
+      const { id, method } = JSON.parse(new TextDecoder().decode(bytes));
+      this.say({ id, result: method === "_ukai/hello" ? {} : [] });
+    }
+    say(message: object): void {
+      const { buffer } = new TextEncoder().encode(`${JSON.stringify(message)}\n`);
+      this.onmessage({ data: buffer as ArrayBuffer });
+    }
+    close(): void {
+      this.onclose();
+    }
+  }
+  Object.assign(globalThis, { WebSocket: Socket, location: { host: "localhost" } });
+  forgetful();
+  const daemon = new Daemon(false);
+  const until = async (kind: string) => {
+    while (daemon.contact.kind !== kind) await new Promise(setImmediate);
+  };
+  daemon.logIn(undefined);
+  await until("up");
+  const event = (params: object) => sockets.at(-1)?.say({ method: "_ukai/event", params });
+  const state = { state: "copying", bytes: 37, total: 100 };
+  event({ type: "transfer", id: "1", project: "p", machine: "m", state });
+  event({ type: "restart_needed", message: "restart the daemon" });
+  assert.deepEqual([daemon.copies.size, daemon.warning], [1, "restart the daemon"]);
+  sockets.at(-1)?.close();
+  await until("lost");
+  daemon.nudge();
+  await until("up");
+  assert.deepEqual([daemon.copies.size, daemon.warning], [0, ""]);
+  daemon.forget();
 });
 
 test("a machine that stays out stays out when the question comes back", async () => {
