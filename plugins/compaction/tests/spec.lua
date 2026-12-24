@@ -110,7 +110,8 @@ local function world(history, replies)
   function agent:config()
     return { model = MODEL }
   end
-  function agent:history()
+  function agent:history(_, opts)
+    log.history_opts = opts
     return table.clone(history)
   end
   function agent:fork(_, opts)
@@ -182,6 +183,8 @@ case("summary_sends_stripped_history_without_tools", function()
       .. "assistant[tool_use:t4] user[tool_result:result t4]"
   )
   eq(history[1].content[2].type, "image", "the agent's history is not changed")
+  -- Hundreds of megabytes of it would not fit in the memory of the VM.
+  same(log.history_opts, { image_data = false })
   eq(#log.sends, 1)
   eq(log.sends[1].message, prompts.summary_user(INSTRUCTIONS))
   th.has(log.sends[1].message, "Additional instructions:\n" .. INSTRUCTIONS)

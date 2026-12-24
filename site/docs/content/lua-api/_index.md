@@ -2230,7 +2230,7 @@ Snapshots are bounded history views, not an archive immune to compaction.
 ### `Agent:history()` {#Agent-history}
 
 ```lua
-Agent:history({ctx})
+Agent:history({ctx}, {opts?})
 ```
 
 Read the whole history as provider messages, uncapped. A ctx of this
@@ -2243,6 +2243,7 @@ A compaction strategy's ctx sees the history the compaction started from.
 **Parameters:**
 
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
+- `{opts?}` (`table?`) `image_data` (boolean, default true): `false` leaves the `source.data` of every image empty. A session keeps images as they came, and all of them together may not fit in the memory of the plugin VM.
 
 **Returns:** (`table?`, `string?`) Array of messages `{ role, content, display_text?, kind? }`; content is an array of blocks tagged by `type` (text, thinking, tool_use, tool_result, image, ...). The same shape `Agent:replace_history` and spawn's `messages` accept.
 
