@@ -2,6 +2,7 @@ local dir_listing = require("makima.dir_listing")
 local indexer = require("indexer")
 local ToolView = require("makima.tool_view")
 local shorten_path = require("makima.shorten_path")
+local regular_file = require("makima.regular_file")
 
 local TRUNCATED_SUFFIX = indexer.TRUNCATED_SUFFIX
 local TRUNCATED_INFIX = " more truncated]"
@@ -194,6 +195,10 @@ Return a compact overview of a source file: imports, type definitions, function 
         output.instructions = listing.instructions
       end
       return output
+    end
+    local kind_err = regular_file.check(path, meta)
+    if kind_err then
+      return { llm_output = "error: " .. kind_err, is_error = true }
     end
 
     local filename = path:match("([^/]+)$")

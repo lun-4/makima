@@ -273,7 +273,7 @@ impl MessagesPanel {
             return Dirty::NO;
         }
         self.label_sync = Some(state);
-        let live = labels.generations().live(agent);
+        let live = labels.configs().live(agent);
         let mut dirty = Dirty::from(
             self.streaming_thinking
                 .set_prefix(labels.prefix(MessageLabel::Thinking, agent, live))
@@ -290,15 +290,15 @@ impl MessagesPanel {
                 DisplayRole::Thinking => MessageLabel::Thinking,
                 _ => continue,
             };
-            let generation = match msg.label_origin {
-                LabelOrigin::Message(id) => labels.generations().generation(agent, id),
-                LabelOrigin::Generation(generation) => generation,
+            let config = match msg.label_origin {
+                LabelOrigin::Message(id) => labels.configs().message(agent, id),
+                LabelOrigin::Config(config) => config,
                 LabelOrigin::Unset => {
-                    msg.label_origin = LabelOrigin::Generation(live);
+                    msg.label_origin = LabelOrigin::Config(live);
                     live
                 }
             };
-            let prefix = labels.prefix(label, agent, generation);
+            let prefix = labels.prefix(label, agent, config);
             let shown = msg
                 .label
                 .replace(Arc::clone(&prefix))

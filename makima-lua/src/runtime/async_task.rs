@@ -366,7 +366,7 @@ pub(super) fn spawn_async_task(
         {
             // Not `read_if_dirty`: the consume-once flag races the UI's
             // per-frame poll.
-            live.show_snapshot(makima_agent::BufferSnapshot::from_arc(buf.read()), None);
+            live.show_live_body(&buf);
         }
 
         drop(scope);

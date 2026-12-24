@@ -55,7 +55,7 @@ use crate::template;
 use crate::tools::offload::{OffloadCleanup, OffloadStore};
 use crate::tools::{
     Deadline, FileReadTracker, FileWriteLocks, LocalTools, QuestionMode, RequestTools, ToolAbort,
-    ToolAudience, ToolContext, ToolOutputMode, ToolRegistry, TurnToolBindings,
+    ToolAudience, ToolContext, ToolFilter, ToolOutputMode, ToolRegistry, TurnToolBindings,
 };
 use crate::{
     ActorBackend, Agent, AgentConfig, AgentError, AgentEvent, AgentId, AgentInput, AgentLimits,
@@ -834,7 +834,7 @@ impl HeadlessBackend {
         let call = CompactionCall {
             strategy: compaction::strategy_name(config.compaction.as_deref(), &self.params.config),
             instructions: compaction::compaction_instructions(&self.params.config, instructions),
-            context_size: estimate_message_tokens(&previous.messages),
+            context_size: estimate_message_tokens(&previous.messages, &config.model.image_limits),
             context_window: Some(config.model.context_window),
             invocation: CompactionInvocation::new(
                 context.agent_id,
@@ -1453,7 +1453,7 @@ pub(crate) fn spawn_session_runner(
         .mcp_handle
         .clone()
         .map(|handle| McpSession::new(handle, &history.load().messages));
-    let tool_names = advertised_tool_names(tools.definitions(), mcp.as_ref());
+    let tool_names = advertised_tool_names(tools.definitions(), tools.filter(), mcp.as_ref());
     let offload_cleanup = cleanup;
     let (template_tx, template) = flume::bounded(1);
     let (start, started) = flume::bounded(1);
@@ -1785,10 +1785,14 @@ pub(crate) fn spawn_session_runner(
     }
 }
 
-fn advertised_tool_names(tools: &Value, mcp: Option<&McpSession>) -> Vec<String> {
+fn advertised_tool_names(
+    tools: &Value,
+    filter: &ToolFilter,
+    mcp: Option<&McpSession>,
+) -> Vec<String> {
     let mut probe = tools.clone();
     if let Some(mcp) = mcp {
-        mcp.extend_tools(&mut probe);
+        mcp.extend_tools(filter, &mut probe);
     }
     extract_tool_names(&probe)
 }

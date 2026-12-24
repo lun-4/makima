@@ -241,6 +241,13 @@ impl CallFeed {
         );
     }
 
+    /// Sends the current lines of {buf}. The caller of the tool and the Lua
+    /// thread both do this, and a frontend keeps the last ones, so they are read
+    /// and sent under the lock of the buffer.
+    pub fn show_live_body(&self, buf: &SharedBuf) {
+        buf.send_snapshot(|snapshot| self.show_snapshot(snapshot, None));
+    }
+
     /// {theme_gen} names the theme that colored the {snapshot}.
     pub fn show_snapshot(&self, snapshot: BufferSnapshot, theme_gen: Option<u64>) {
         let cleared = self.body_cleared.lock_unpoisoned();

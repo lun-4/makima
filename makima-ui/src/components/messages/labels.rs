@@ -1,5 +1,5 @@
 //! Plugin labels for assistant and thinking messages. A label is a function
-//! of (label, agent, generation), so the answers are cached under that key
+//! of (label, agent, config), so the answers are cached under that key
 //! and asked of the Lua host without blocking: a miss renders the default
 //! until the reply lands.
 
@@ -9,7 +9,7 @@ use std::sync::Arc;
 use flume::TryRecvError;
 use makima_agent::AgentId;
 use makima_agent::journal::SessionJournalSnapshot;
-use makima_agent::message_labels::MessageGenerations;
+use makima_agent::message_labels::{ConfigSeq, MessageConfigs, RecordedConfig};
 use makima_domain::{ModelSelection, ModelSettings};
 use makima_lua::{EventHandle, MessageLabel, MessageLabelAgent, MessageLabelContext};
 use makima_providers::ModelReport;
@@ -18,7 +18,7 @@ use crate::components::tool_display::{
     assistant_prefix, chip_prefix, label_prefix, thinking_prefix,
 };
 
-type LabelKey = (MessageLabel, AgentId, u64);
+type LabelKey = (MessageLabel, AgentId, ConfigSeq);
 
 struct PendingLabel {
     key: LabelKey,
@@ -28,7 +28,7 @@ struct PendingLabel {
 pub(crate) struct MessageLabels {
     lua: EventHandle,
     projection: Option<Arc<SessionJournalSnapshot>>,
-    generations: MessageGenerations,
+    configs: MessageConfigs,
     /// `None` keeps the default: no policy, or it errored or returned nil.
     resolved: HashMap<LabelKey, Option<Arc<str>>>,
     pending: Vec<PendingLabel>,
@@ -41,7 +41,7 @@ impl MessageLabels {
         Self {
             lua,
             projection: None,
-            generations: MessageGenerations::default(),
+            configs: MessageConfigs::default(),
             resolved: HashMap::new(),
             pending: Vec::new(),
             version: 0,
@@ -56,11 +56,11 @@ impl MessageLabels {
         !self.pending.is_empty()
     }
 
-    pub(crate) fn generations(&self) -> &MessageGenerations {
-        &self.generations
+    pub(crate) fn configs(&self) -> &MessageConfigs {
+        &self.configs
     }
 
-    /// Re-projects message generations when the journal moved since the
+    /// Re-projects message configs when the journal moved since the
     /// last look.
     pub(crate) fn observe(&mut self, projection: &Arc<SessionJournalSnapshot>) {
         if self
@@ -70,7 +70,7 @@ impl MessageLabels {
         {
             return;
         }
-        self.generations = MessageGenerations::project(projection);
+        self.configs = MessageConfigs::project(projection);
         self.projection = Some(Arc::clone(projection));
         self.version += 1;
     }
@@ -124,24 +124,24 @@ impl MessageLabels {
         self.version += 1;
     }
 
-    /// The prefix {agent}'s {label} shows at {generation}; `None` is a
+    /// The prefix {agent}'s {label} shows under {config}; `None` is a
     /// message of no surviving turn, which keeps the default.
     pub(crate) fn prefix(
         &mut self,
         label: MessageLabel,
         agent: AgentId,
-        generation: Option<u64>,
+        config: Option<ConfigSeq>,
     ) -> Arc<str> {
-        let Some(generation) = generation else {
+        let Some(config) = config else {
             return default_prefix(label);
         };
-        let key = (label, agent, generation);
+        let key = (label, agent, config);
         if let Some(resolved) = self.resolved.get(&key) {
             return resolved.clone().unwrap_or_else(|| default_prefix(label));
         }
         if !self.pending.iter().any(|pending| pending.key == key) {
             match self
-                .context(agent, generation)
+                .context(agent, config)
                 .and_then(|ctx| self.lua.request_message_label(label, ctx))
             {
                 Some(reply) => self.pending.push(PendingLabel { key, reply }),
@@ -153,8 +153,10 @@ impl MessageLabels {
         default_prefix(label)
     }
 
-    fn context(&self, agent: AgentId, generation: u64) -> Option<MessageLabelContext> {
-        let config = self.generations.config(agent, generation)?;
+    fn context(&self, agent: AgentId, seq: ConfigSeq) -> Option<MessageLabelContext> {
+        let RecordedConfig {
+            generation, config, ..
+        } = self.configs.config(agent, seq)?;
         let record = self
             .projection
             .as_ref()?
@@ -177,7 +179,7 @@ impl MessageLabels {
                 },
             }),
             mode: config.mode.id.clone(),
-            generation,
+            generation: *generation,
         })
     }
 }

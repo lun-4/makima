@@ -1,7 +1,9 @@
 use super::*;
 use crate::{
     AgentLimits, AgentManagerHandle,
+    agent::History,
     journal::{JournalChange, JournalCommit},
+    message_labels::MessageConfigs,
 };
 use makima_domain::ModelId;
 use makima_domain::id::{AgentId, TurnId};
@@ -609,6 +611,7 @@ fn disabled_continuation_holds_unstarted_input_on_its_agent(continue_turns: bool
                 promoted: None,
                 preambles: Vec::new(),
                 after_message: None,
+                policy_generation: None,
             },
         ] {
             session.push_state(StoredStateRecord {
@@ -952,6 +955,41 @@ fn legacy_queued_records_restore_as_held_root_input(version: u32, in_meta: bool)
         assert_eq!(held_root_queue(session), LEGACY_QUEUED);
         drop((writer, lease));
     }
+}
+
+/// The queue is admitted before the config that resolves the old mode is
+/// recorded, and its messages still find that config.
+#[test]
+fn legacy_queued_turn_is_labelled_with_the_restored_config() {
+    let tmp = TempDir::new().unwrap();
+    let storage = StateDir::from_path(tmp.path().to_path_buf());
+    let opening = open_session(
+        &storage,
+        SessionSource::Existing(publish_legacy_queue(&storage, 3, false)),
+        OpenModel {
+            startup: &Model::from_id(ModelId::parse(MODEL).unwrap()),
+            explicit: false,
+            providers: &makima_providers::test_util::offline_ids(&["test"]),
+            policy: &ModelPolicy::new(&[], &[]).unwrap(),
+        },
+        Some(CWD),
+    )
+    .unwrap();
+    let (_writer, _lease, recovered) =
+        smol::block_on(opening.recover(&storage, &ModeRegistry::builtin())).unwrap();
+    let session = recovered.session();
+    let root = session.root_agent_id().unwrap();
+    let admitted = &session.latest_state().unwrap().scopes[&Some(root)].admitted;
+    let turn = *admitted.first_key_value().unwrap().0;
+
+    let journal = recovered.journal();
+    let mut history = History::new(Vec::new()).with_journal(root, Arc::clone(&journal));
+    history.append_turn_input(turn, vec![Message::user(LEGACY_QUEUED[0].into())]);
+    let snapshot = journal.snapshot();
+    let configs = MessageConfigs::project(&snapshot);
+    let label = configs.message(root, snapshot.histories[&root].ids[0]);
+    let config = label.and_then(|seq| configs.config(root, seq));
+    assert_eq!(config.unwrap().config.model.to_string(), MODEL);
 }
 
 #[test]

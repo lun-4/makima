@@ -258,6 +258,24 @@ pub(crate) async fn provider_messages<'a>(
     }
 }
 
+/// [`provider_messages`], or `None` when {cancel} fires while images are still
+/// being prepared.
+pub(crate) async fn provider_messages_until<'a>(
+    cancel: &CancelToken,
+    model: &Model,
+    messages: &'a [Message],
+    previous: Option<&mut ConversationLink>,
+) -> Option<Cow<'a, [Message]>> {
+    futures_lite::future::or(
+        async { Some(provider_messages(model, messages, previous).await) },
+        async {
+            cancel.cancelled().await;
+            None
+        },
+    )
+    .await
+}
+
 /// {delivery} learns, while the stream still runs, the first time any
 /// attempt reaches the provider's server.
 #[allow(clippy::too_many_arguments)]
@@ -277,13 +295,14 @@ pub(crate) async fn stream_with_retry<'a>(
     delivery: &RequestDeliveryTracker,
 ) -> Result<StreamResponse, StreamError> {
     let opts = model.clamp(opts);
-    let messages = provider_messages(model, messages, conversation.previous.as_mut()).await;
-    let messages = &*messages;
-    if cancel.is_cancelled() {
+    let messages =
+        provider_messages_until(cancel, model, messages, conversation.previous.as_mut()).await;
+    let Some(messages) = messages.filter(|_| !cancel.is_cancelled()) else {
         return Err(StreamError::Cancelled {
             streamed: String::new(),
         });
-    }
+    };
+    let messages = &*messages;
     let tools = tools();
     let mut retry = RetryState::new(retry_policy, provider.key_count());
     let mut invocation = conversation.invocation();
@@ -382,7 +401,11 @@ pub(crate) async fn stream_with_retry<'a>(
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
+
+    use futures_lite::future::poll_once;
     use makima_domain::ModelId;
+    use makima_providers::test_util::noise_image;
     use makima_providers::{RequestDelivery, RetryKind, Role};
     use serde_json::json;
     use test_case::test_case;
@@ -825,6 +848,49 @@ mod tests {
             &RequestDeliveryTracker::new(),
         )
         .await
+    }
+
+    /// Each image takes at least one more poll, so a request that goes on with
+    /// them is not done at the poll after the cancel.
+    #[test]
+    fn a_cancel_stops_a_request_whose_images_are_still_prepared() {
+        const SIDE: u32 = 2000;
+        const IMAGES: usize = 12;
+        smol::block_on(async {
+            let server = PooledServer::new(FULL_POOL, RATE_LIMITED, None);
+            let mut model = Model::from_id(ModelId::new("ollama", "qwen3"));
+            model.vision = Some(true);
+            let images = (0..IMAGES).map(|_| noise_image(SIDE, 2)).collect();
+            let messages = [Message::user_with_images(String::new(), images)];
+            let (event_tx, _events) = flume::unbounded();
+            let event_tx = EventSender::new(event_tx);
+            let (trigger, cancel) = CancelToken::new();
+            let tools = json!([]);
+            let call_ids = own_ids();
+            let delivery = RequestDeliveryTracker::new();
+            let mut request = pin!(stream_with_retry(
+                &server,
+                test_conversation(),
+                &model,
+                &messages,
+                "",
+                || &tools,
+                &call_ids,
+                &event_tx,
+                &cancel,
+                ModelSettings::default(),
+                None,
+                no_budget(),
+                &delivery,
+            ));
+            assert!(poll_once(request.as_mut()).await.is_none());
+            trigger.cancel();
+            assert!(matches!(
+                poll_once(request.as_mut()).await,
+                Some(Err(StreamError::Cancelled { .. }))
+            ));
+            assert!(server.keys_seen().is_empty(), "nothing must be sent");
+        });
     }
 
     #[test]

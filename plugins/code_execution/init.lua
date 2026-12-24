@@ -255,29 +255,26 @@ local function handler(input, ctx)
 
   local buf, view, highlight = build_body(ctx, input.code)
   ctx:live_buf(buf)
+  view:stream()
   makima.async.run(highlight)
 
   view:append({ { "Waiting for output...", "dim" } })
 
+  local max_lines, max_bytes = output_limits.resolve(opts, ctx)
+
   local waiting = true
-  local output_parts = {}
+  local collected = output_limits.collector(max_lines, max_bytes, ctx)
   local function show(line)
     if waiting then
       waiting = false
       view:clear()
     end
-    output_parts[#output_parts + 1] = line
+    collected:append(line)
     view:append(line)
   end
 
-  local max_lines, max_bytes = output_limits.resolve(opts, ctx)
-
   local function cut(reason)
-    return partial.cut(view, table.concat(output_parts, "\n"), reason, timeout, started_at, {
-      preview = "head_tail",
-      max_lines = max_lines,
-      max_bytes = max_bytes,
-    })
+    return partial.cut(view, collected, reason, timeout, started_at)
   end
 
   -- Only for a handler still parked when the host gives up on it: normally
@@ -314,6 +311,7 @@ local function handler(input, ctx)
   })
 
   if err then
+    collected:close()
     if err == tool_text.CANCELLED then
       return cut("cancelled")
     end
@@ -331,12 +329,15 @@ local function handler(input, ctx)
     return { llm_output = err .. hint, is_error = true, body = buf }
   end
 
-  local output = result.stdout or ""
   if result.output then
     show("return: " .. result.output)
-    output = (#output > 0 and output .. "\n" or "") .. "return: " .. result.output
   end
-  if #output == 0 then
+
+  -- Every line already went through `show`, so the collector holds the
+  -- reply. Full mode promises the whole output, so a cut there is an error.
+  local over_full_limit = not max_bytes and collected:truncated()
+  local output, limits = collected:reply(over_full_limit and output_limits.FULL_LIMIT_NOTE or nil)
+  if collected:empty() then
     output = NO_OUTPUT
     view:clear()
     view:append({ { "No output", "dim" } })
@@ -344,11 +345,7 @@ local function handler(input, ctx)
 
   view:finish()
 
-  return {
-    llm_output = output,
-    output_limits = { preview = "head_tail", max_lines = max_lines, max_bytes = max_bytes },
-    body = buf,
-  }
+  return { llm_output = output, output_limits = limits, is_error = over_full_limit, body = buf }
 end
 
 local function header(input)

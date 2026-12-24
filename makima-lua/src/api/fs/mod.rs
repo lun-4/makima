@@ -11,6 +11,7 @@
 #[cfg(debug_assertions)]
 mod in_memory;
 mod real;
+mod window;
 
 #[cfg(test)]
 pub(crate) use real::mutate as mutate_for_test;
@@ -23,7 +24,7 @@ use makima_agent::GrepFileEntry;
 use makima_agent::tools::grep::GrepParams;
 use makima_lua_macro::{lua_fn, lua_table};
 use makima_storage::paths::expand_tilde;
-use mlua::{Buffer, Lua, Result as LuaResult, Value};
+use mlua::{Buffer, Error as LuaError, Lua, Result as LuaResult, String as LuaString, Value};
 use serde::{Deserialize, Serialize};
 
 use crate::api::util::convert::bytes_arg;
@@ -32,11 +33,14 @@ use crate::api::util::lua_serde::{
 };
 use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
 use crate::plugin_permissions::PluginPermissions;
-use crate::runtime::validate_fs_mutation;
+use crate::runtime::{LUA_MEMORY_LIMIT, validate_fs_mutation};
 
 #[cfg(debug_assertions)]
 pub use in_memory::{InMemoryFs, InMemoryOffloadBackend};
 pub use real::RealFs;
+#[cfg(debug_assertions)]
+pub use window::MAX_READ_BYTES;
+pub use window::{ByteWindow, LineWindow};
 
 /// `dir` entry type tags, shared by both backends and asserted by tests.
 pub(crate) const TYPE_FILE: &str = "file";
@@ -52,6 +56,10 @@ const ROOT_MARKER_ERR: &str = "fs.root: marker must be a string or list of strin
 const GLOB_PATTERNS_ERR: &str = "glob: patterns must be a string or array of strings";
 const SORT_MTIME: &str = "mtime";
 const DEFAULT_DIR_DEPTH: u32 = 1;
+/// How many times its size a read should find free: plugins split and join
+/// what they read, and those copies come on top of it.
+const READ_ROOM_FACTOR: usize = 4;
+pub const READ_MEMORY_ERR: &str = "not enough memory left in the plugin VM for this read";
 
 /// Metadata as seen by plugins.
 #[derive(Debug)]
@@ -80,8 +88,12 @@ pub(crate) type BoxFuture<'a, T> =
 /// backend that performs blocking I/O hops to a thread pool itself
 /// (`RealFs` uses `smol::unblock`).
 pub trait FsBackend: Send + Sync + std::any::Any {
-    fn read(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<String>>;
-    fn read_bytes(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<Vec<u8>>>;
+    fn read(&self, path: PathBuf, window: LineWindow) -> BoxFuture<'_, std::io::Result<String>>;
+    fn read_bytes(
+        &self,
+        path: PathBuf,
+        window: ByteWindow,
+    ) -> BoxFuture<'_, std::io::Result<Vec<u8>>>;
     fn stat(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<FsMeta>>;
     fn write(&self, path: PathBuf, content: Vec<u8>) -> BoxFuture<'_, std::io::Result<()>>;
     fn atomic_write(&self, path: PathBuf, content: Vec<u8>) -> BoxFuture<'_, std::io::Result<()>>;
@@ -136,6 +148,36 @@ impl From<FsMeta> for Metadata {
 #[derive(Serialize)]
 struct DirEntry(String, &'static str);
 
+#[derive(Default, Deserialize)]
+struct ReadOpts {
+    offset: Option<i64>,
+    limit: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+struct ReadBytesOpts {
+    offset: Option<i64>,
+    len: Option<u64>,
+}
+
+impl From<ReadOpts> for LineWindow {
+    fn from(opts: ReadOpts) -> Self {
+        Self {
+            offset: opts.offset.filter(|offset| *offset != 0).unwrap_or(1),
+            limit: opts.limit.filter(|limit| *limit > 0),
+        }
+    }
+}
+
+impl From<ReadBytesOpts> for ByteWindow {
+    fn from(opts: ReadBytesOpts) -> Self {
+        Self {
+            offset: opts.offset.unwrap_or_default(),
+            len: opts.len,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct DirOpts {
     depth: Option<u32>,
@@ -174,7 +216,15 @@ struct GrepOpts {
     max_line_bytes: Option<usize>,
 }
 
-from_lua_serde!(DirOpts, RmOpts, MkdirOpts, GlobOpts, GrepOpts);
+from_lua_serde!(
+    ReadOpts,
+    ReadBytesOpts,
+    DirOpts,
+    RmOpts,
+    MkdirOpts,
+    GlobOpts,
+    GrepOpts
+);
 
 impl GrepOpts {
     fn into_params(self, pattern: String) -> GrepParams {
@@ -228,11 +278,34 @@ fn path_to_string(p: &Path) -> LuaResult<String> {
         .ok_or_else(|| mlua::Error::runtime("non-utf8 path"))
 }
 
-/// Read the entire file at {path} as a UTF-8 string.
-/// If the file contains bytes that are not valid UTF-8, this function throws.
+/// Creates the Lua value for a read of {len} bytes. Luau refuses an allocation
+/// past the memory limit without collecting garbage first, so earlier reads
+/// nobody holds any more would fail this one, or the next plugin's work.
+fn read_into_vm<T>(
+    lua: &Lua,
+    len: usize,
+    create: impl FnOnce() -> LuaResult<T>,
+) -> LuaResult<Pair<T>> {
+    if lua.used_memory() + READ_ROOM_FACTOR * len > LUA_MEMORY_LIMIT {
+        lua.gc_collect()?;
+    }
+    match create() {
+        Ok(value) => Ok((Some(value), None)),
+        Err(LuaError::MemoryError(_)) => Ok(err_pair(READ_MEMORY_ERR)),
+        Err(error) => Err(error),
+    }
+}
+
+/// Read the file at {path} as a UTF-8 string. Pass {opts} to read only some
+/// lines, such as the end of a log.
+/// Returns nil plus an error message if the text read is over 128 MiB, not
+/// valid UTF-8, or more than the plugin VM has room for. Skipped lines do not
+/// count, so tailing a huge log works. They do count in a file that reports no
+/// size, such as a device, because it may never end.
 /// Use `read_bytes` for binary files.
 ///
 /// @param path string Absolute or relative file path. `~/` is expanded to the home directory.
+/// @param opts table? `offset` is the 1-based line to start at (default 1, and `0` means 1). A negative value counts back from the end, so `-50` reads the last 50 lines; a trailing newline does not open a new line. An offset past the end returns an empty string. `limit` is the max number of lines, `0` or omitted reads to the end. Lines keep their `\n`.
 /// @return (string?, string?) File contents, or nil plus an error message.
 /// @example
 /// local text, err = makima.fs.read("config.toml")
@@ -240,34 +313,39 @@ fn path_to_string(p: &Path) -> LuaResult<String> {
 ///   makima.log.warn("could not read config: " .. err)
 ///   return
 /// end
+/// local tail = makima.fs.read("server.log", { offset = -50 })
 #[lua_fn(guard = FsRead)]
-async fn read(lua: Lua, path: String) -> LuaResult<Pair<String>> {
+async fn read(lua: Lua, path: String, opts: Option<ReadOpts>) -> LuaResult<Pair<LuaString>> {
     let abs = make_absolute(&path)?;
-    let fs = backend(&lua)?;
-    match fs.read(abs).await {
-        Ok(s) => Ok((Some(s), None)),
-        Err(e) if e.kind() == ErrorKind::InvalidData => {
-            Err(mlua::Error::runtime("non-utf8 content; use read_bytes"))
-        }
-        Err(e) => Ok(err_pair(e)),
-    }
+    let window = opts.unwrap_or_default().into();
+    let text = try_pair!(backend(&lua)?.read(abs, window).await);
+    read_into_vm(&lua, text.len(), || lua.create_string(&text))
 }
 
-/// Read the entire file at {path} as raw bytes, returned as a Luau buffer.
-/// Useful for binary files or when you need to pass the data to `makima.base64.encode`.
+/// Read the file at {path} as raw bytes in a Luau buffer. Pass {opts} to read
+/// a byte range.
+/// Returns nil plus an error message if the bytes read are over 128 MiB or
+/// more than the plugin VM has room for.
+/// Use it for binary files or data headed for `makima.base64.encode`.
 ///
 /// @param path string Absolute or relative file path. `~/` is expanded to the home directory.
+/// @param opts table? `offset` is the 0-based byte to start at (default 0). A negative value counts back from the end, so `-1024` reads the last 1024 bytes. `len` is the max number of bytes, omitted reads to the end.
 /// @return (buffer?, string?) File bytes as a Luau buffer, or nil plus an error message.
 /// @example
 /// local buf, err = makima.fs.read_bytes("image.png")
 /// if err then return end
 /// local encoded = makima.base64.encode(buf)
+/// local header = makima.fs.read_bytes("image.png", { len = 8 })
 #[lua_fn(guard = FsRead)]
-async fn read_bytes(lua: Lua, path: String) -> LuaResult<Pair<Buffer>> {
+async fn read_bytes(
+    lua: Lua,
+    path: String,
+    opts: Option<ReadBytesOpts>,
+) -> LuaResult<Pair<Buffer>> {
     let abs = make_absolute(&path)?;
-    let fs = backend(&lua)?;
-    let bytes = try_pair!(fs.read_bytes(abs).await);
-    Ok((Some(lua.create_buffer(bytes)?), None))
+    let window = opts.unwrap_or_default().into();
+    let bytes = try_pair!(backend(&lua)?.read_bytes(abs, window).await);
+    read_into_vm(&lua, bytes.len(), || lua.create_buffer(&bytes))
 }
 
 /// Get metadata for the file or directory at {path}.
@@ -660,9 +738,16 @@ lua_table! {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::fs::File;
     use std::fs::OpenOptions;
+    #[cfg(unix)]
+    use std::io::{Seek, SeekFrom, Write};
     use std::time::{Duration, SystemTime};
 
+    use super::window::NON_UTF8_CONTENT_ERR;
+    #[cfg(unix)]
+    use super::window::{MAX_READ_BYTES, READ_LIMIT_ERR};
     use super::*;
     use crate::plugin_permissions::PluginPermissions;
     use mlua::{Lua, Table};
@@ -670,6 +755,15 @@ mod tests {
     use test_case::test_case;
 
     const STRING_LIST_ERR: &str = "string list";
+    const WINDOW_LOG: &str = "alpha\nbravo\ncharlie\ndelta";
+    const BYTE_WINDOW_CONTENT: &[u8] = b"0123456789";
+    /// One line, which stays the same while a test runs.
+    #[cfg(target_os = "linux")]
+    const PROC_FILE: &str = "/proc/version";
+    #[cfg(unix)]
+    const OVERSIZED_TAIL: &str = "\nlast\n";
+    #[cfg(unix)]
+    const OVERSIZED_LAST_LINE: &[u8] = b"last\n";
 
     #[test]
     fn string_lists_accept_numbers() {
@@ -752,6 +846,119 @@ mod tests {
                 "{func_name} should return error"
             );
         }
+    }
+
+    fn call_read<R: mlua::FromLuaMulti>(lua: &Lua, func_name: &str, path: &Path, opts: &str) -> R {
+        let tbl = real_fs_table(lua);
+        let f: mlua::Function = tbl.get(func_name).unwrap();
+        let opts: Value = lua.load(format!("return {opts}")).eval().unwrap();
+        smol::block_on(f.call_async((path.to_str().unwrap(), opts))).unwrap()
+    }
+
+    #[test_case("nil", WINDOW_LOG; "no_opts_reads_everything")]
+    #[test_case("{ limit = 1 }", "alpha\n"; "first_line")]
+    #[test_case("{ offset = 0, limit = 1 }", "alpha\n"; "offset_zero_is_the_first_line")]
+    #[test_case("{ offset = 4 }", "delta"; "last_line")]
+    #[test_case("{ offset = 2, limit = 2 }", "bravo\ncharlie\n"; "offset_and_limit")]
+    #[test_case("{ offset = -2, limit = 0 }", "charlie\ndelta"; "negative_offset_and_zero_limit")]
+    #[test_case("{ offset = 3, limit = 10 }", "charlie\ndelta"; "limit_past_the_end")]
+    #[test_case("{ offset = 99 }", ""; "offset_past_the_end")]
+    fn read_line_window(opts: &str, expected: &str) {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("log.txt");
+        std::fs::write(&file, WINDOW_LOG).unwrap();
+
+        let lua = Lua::new();
+        let (text, err): (Option<String>, Option<String>) = call_read(&lua, "read", &file, opts);
+        assert_eq!(err, None);
+        assert_eq!(text.as_deref(), Some(expected));
+    }
+
+    #[test_case("nil", BYTE_WINDOW_CONTENT; "no_opts_reads_everything")]
+    #[test_case("{ offset = 2, len = 3 }", b"234"; "offset_and_len")]
+    #[test_case("{ offset = -3 }", b"789"; "negative_offset")]
+    #[test_case("{ len = 0 }", b""; "zero_len")]
+    fn read_byte_window(opts: &str, expected: &[u8]) {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("blob.bin");
+        std::fs::write(&file, BYTE_WINDOW_CONTENT).unwrap();
+
+        let lua = Lua::new();
+        let (buffer, err): (Option<Buffer>, Option<String>) =
+            call_read(&lua, "read_bytes", &file, opts);
+        assert_eq!(err, None);
+        assert_eq!(buffer.unwrap().to_vec(), expected);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn negative_offsets_read_the_tail_of_a_proc_file() {
+        let path = Path::new(PROC_FILE);
+        let content = std::fs::read(path).unwrap();
+        assert_eq!(std::fs::metadata(path).unwrap().len(), 0);
+
+        let lua = Lua::new();
+        let (line, _): (Option<LuaString>, Option<String>) =
+            call_read(&lua, "read", path, "{ offset = -1 }");
+        assert_eq!(line.unwrap().as_bytes(), content);
+        let (tail, _): (Option<Buffer>, Option<String>) =
+            call_read(&lua, "read_bytes", path, "{ offset = -5 }");
+        assert_eq!(tail.unwrap().to_vec(), content[content.len() - 5..]);
+    }
+
+    #[test_case("nil"; "whole_file")]
+    #[test_case("{ offset = 2 }"; "line_window")]
+    fn read_non_utf8_returns_nil_err(opts: &str) {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("binary");
+        std::fs::write(&file, b"alpha\n\xff\n").unwrap();
+
+        let lua = Lua::new();
+        let (text, err): (Option<String>, Option<String>) = call_read(&lua, "read", &file, opts);
+        assert_eq!(text, None);
+        assert_eq!(err.as_deref(), Some(NON_UTF8_CONTENT_ERR));
+    }
+
+    // Sparse files keep the oversized cases cheap.
+    #[cfg(unix)]
+    #[test_case("read", "nil"; "text")]
+    #[test_case("read", "{ limit = 1 }"; "text_window")]
+    #[test_case("read_bytes", "nil"; "binary")]
+    #[test_case("read_bytes", "{ offset = 1 }"; "binary_window")]
+    fn oversized_read_returns_nil_err(func_name: &str, opts: &str) {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("oversized");
+        File::create(&path)
+            .unwrap()
+            .set_len(MAX_READ_BYTES + 2)
+            .unwrap();
+
+        let lua = Lua::new();
+        let (value, err): (Value, Option<String>) = call_read(&lua, func_name, &path, opts);
+        assert_eq!(value, Value::Nil);
+        assert_eq!(err.as_deref(), Some(READ_LIMIT_ERR));
+    }
+
+    #[cfg(unix)]
+    #[test_case("read", "{ offset = -1 }"; "text_tail")]
+    #[test_case("read_bytes", "{ offset = -5 }"; "byte_tail")]
+    fn tail_of_oversized_file_reads_only_the_window(func_name: &str, opts: &str) {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("oversized.log");
+        let mut file = File::create(&path).unwrap();
+        file.set_len(MAX_READ_BYTES + 1).unwrap();
+        file.seek(SeekFrom::End(0)).unwrap();
+        file.write_all(OVERSIZED_TAIL.as_bytes()).unwrap();
+
+        let lua = Lua::new();
+        let (value, err): (Value, Option<String>) = call_read(&lua, func_name, &path, opts);
+        assert_eq!(err, None);
+        let bytes = match value {
+            Value::String(s) => s.as_bytes().to_vec(),
+            Value::Buffer(b) => b.to_vec(),
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(bytes, OVERSIZED_LAST_LINE);
     }
 
     #[test]

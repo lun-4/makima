@@ -26,8 +26,8 @@ use serde_json::{Map, Value, json};
 use futures::future::BoxFuture;
 use makima_lua::PluginHost;
 use makima_lua::test_support::{
-    FsBackend, FsError, FsMeta, InMemoryFs, InMemoryOffloadBackend, PluginHostTestExt, RealFs,
-    TEST_STATE_DIR, spawn_host,
+    ByteWindow, FsBackend, FsError, FsMeta, InMemoryFs, InMemoryOffloadBackend, LineWindow,
+    PluginHostTestExt, RealFs, TEST_STATE_DIR, spawn_host,
 };
 
 const FILE: &str = "/tmp/writelock/file.txt";
@@ -383,11 +383,15 @@ impl Watch {
 }
 
 impl FsBackend for Watch {
-    fn read(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<String>> {
-        self.fs.read(path)
+    fn read(&self, path: PathBuf, window: LineWindow) -> BoxFuture<'_, std::io::Result<String>> {
+        self.fs.read(path, window)
     }
-    fn read_bytes(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<Vec<u8>>> {
-        self.fs.read_bytes(path)
+    fn read_bytes(
+        &self,
+        path: PathBuf,
+        window: ByteWindow,
+    ) -> BoxFuture<'_, std::io::Result<Vec<u8>>> {
+        self.fs.read_bytes(path, window)
     }
     fn stat(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<FsMeta>> {
         self.fs.stat(path)
@@ -479,7 +483,7 @@ impl ReadBarrierFs {
 }
 
 impl FsBackend for ReadBarrierFs {
-    fn read(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<String>> {
+    fn read(&self, path: PathBuf, window: LineWindow) -> BoxFuture<'_, std::io::Result<String>> {
         let reads = Arc::clone(&self.reads);
         let both_tx = Arc::clone(&self.both_tx);
         let release_rx = Arc::clone(&self.release_rx);
@@ -489,7 +493,7 @@ impl FsBackend for ReadBarrierFs {
             let n = reads.fetch_add(1, Ordering::SeqCst) + 1;
             if n <= 2 {
                 if n == 2 {
-                    let content = fs.read(path).await?;
+                    let content = fs.read(path, window).await?;
                     *snapshot.lock().expect("barrier snapshot poisoned") = Some(content);
                     both_tx.send(()).ok();
                 }
@@ -500,11 +504,15 @@ impl FsBackend for ReadBarrierFs {
                     .clone()
                     .unwrap());
             }
-            fs.read(path).await
+            fs.read(path, window).await
         })
     }
-    fn read_bytes(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<Vec<u8>>> {
-        self.fs.read_bytes(path)
+    fn read_bytes(
+        &self,
+        path: PathBuf,
+        window: ByteWindow,
+    ) -> BoxFuture<'_, std::io::Result<Vec<u8>>> {
+        self.fs.read_bytes(path, window)
     }
     fn stat(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<FsMeta>> {
         self.fs.stat(path)
@@ -640,7 +648,7 @@ impl ProbeFs {
 }
 
 impl FsBackend for ProbeFs {
-    fn read(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<String>> {
+    fn read(&self, path: PathBuf, window: LineWindow) -> BoxFuture<'_, std::io::Result<String>> {
         let fs = &self.fs;
         let armed = Arc::clone(&self.read_armed);
         let arrival = self.read_arrival_tx.clone();
@@ -655,11 +663,15 @@ impl FsBackend for ProbeFs {
                 arrival.send(()).ok();
                 release.recv_async().await.ok();
             }
-            fs.read(path).await
+            fs.read(path, window).await
         })
     }
-    fn read_bytes(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<Vec<u8>>> {
-        self.fs.read_bytes(path)
+    fn read_bytes(
+        &self,
+        path: PathBuf,
+        window: ByteWindow,
+    ) -> BoxFuture<'_, std::io::Result<Vec<u8>>> {
+        self.fs.read_bytes(path, window)
     }
     fn stat(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<FsMeta>> {
         let fs = &self.fs;
@@ -825,7 +837,7 @@ fn dispatched_handlers_serialize_on_the_lock() {
         assert!(!done.is_error, "edit B failed: {}", done.output.as_text());
         assert_eq!(
             probe.events(),
-            ["read", "write", "read", "write"],
+            ["stat", "read", "write", "stat", "read", "write"],
             "handlers must run strictly non-overlapping"
         );
         assert_eq!(file_content(&probe.fs, FILE), "ALPHA\nbeta\nGAMMA\n");
@@ -1126,9 +1138,9 @@ impl RealReadBarrierFs {
 }
 
 impl FsBackend for RealReadBarrierFs {
-    fn read(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<String>> {
+    fn read(&self, path: PathBuf, window: LineWindow) -> BoxFuture<'_, std::io::Result<String>> {
         Box::pin(async move {
-            let content = self.fs.read(path).await?;
+            let content = self.fs.read(path, window).await?;
             if self.armed.swap(false, Ordering::SeqCst) {
                 self.parked_tx.send(()).ok();
                 let _ = self.release_rx.recv_async().await;
@@ -1136,8 +1148,12 @@ impl FsBackend for RealReadBarrierFs {
             Ok(content)
         })
     }
-    fn read_bytes(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<Vec<u8>>> {
-        self.fs.read_bytes(path)
+    fn read_bytes(
+        &self,
+        path: PathBuf,
+        window: ByteWindow,
+    ) -> BoxFuture<'_, std::io::Result<Vec<u8>>> {
+        self.fs.read_bytes(path, window)
     }
     fn stat(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<FsMeta>> {
         self.fs.stat(path)
@@ -1194,7 +1210,7 @@ fn real_read_barrier_blocks_until_released() {
 
         let reader = Arc::clone(&barrier);
         let read_path = path.clone();
-        let read = smol::spawn(async move { reader.read(read_path).await });
+        let read = smol::spawn(async move { reader.read(read_path, LineWindow::default()).await });
         barrier.wait_parked().await;
         std::fs::write(&path, "after").unwrap();
         barrier.release();
@@ -1205,7 +1221,7 @@ fn real_read_barrier_blocks_until_released() {
             "content taken before parking"
         );
         assert_eq!(
-            barrier.read(path).await.unwrap(),
+            barrier.read(path, LineWindow::default()).await.unwrap(),
             "after",
             "later reads pass through"
         );
@@ -1351,14 +1367,18 @@ fn injected() -> std::io::Error {
 }
 
 impl FsBackend for FailingFs {
-    fn read(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<String>> {
-        self.fs.read(path)
+    fn read(&self, path: PathBuf, window: LineWindow) -> BoxFuture<'_, std::io::Result<String>> {
+        self.fs.read(path, window)
     }
-    fn read_bytes(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<Vec<u8>>> {
+    fn read_bytes(
+        &self,
+        path: PathBuf,
+        window: ByteWindow,
+    ) -> BoxFuture<'_, std::io::Result<Vec<u8>>> {
         if self.fail_read_bytes {
             return Box::pin(async { Err(injected()) });
         }
-        self.fs.read_bytes(path)
+        self.fs.read_bytes(path, window)
     }
     fn stat(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<FsMeta>> {
         if self.fail_stat {

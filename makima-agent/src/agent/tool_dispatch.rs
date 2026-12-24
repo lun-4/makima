@@ -673,7 +673,8 @@ pub(crate) fn authorize_advertised(ctx: &ToolContext, name: &str) -> bool {
                 && (entry.tool.enabled_by_default() || ctx.advertised_attachment(entry).is_some())
         }
         Route::Local(local) => local.audience.contains(ctx.audience),
-        Route::Mcp(..) | Route::ToolSearch(_) => true,
+        Route::Mcp(_, qualified) => ctx.tool_filter.matches_mcp(qualified),
+        Route::ToolSearch(_) => ctx.tool_filter.matches_mcp(TOOL_SEARCH_TOOL_NAME),
         Route::Unknown => false,
     };
     available && binding_matches(&resolved, ctx)
@@ -1085,7 +1086,10 @@ fn run_tool_search(mcp: &McpSession, input: &Value, ctx: &ToolContext) -> ToolDo
     let query = input["query"].as_str().unwrap_or_default();
     start_raw(ctx, &tool_id, query.to_owned(), input);
     let started = Instant::now();
-    let (output, is_error) = match ctx.turn_bindings.search_mcp_tools(mcp, query, ctx.origin()) {
+    let search = ctx
+        .turn_bindings
+        .search_mcp_tools(mcp, &ctx.tool_filter, query, ctx.origin());
+    let (output, is_error) = match search {
         Ok(out) => (out, false),
         Err(e) => (e, true),
     };

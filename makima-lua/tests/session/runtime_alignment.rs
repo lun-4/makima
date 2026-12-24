@@ -127,7 +127,7 @@ makima.api.register_tool({
     audiences = { "main", "general_sub" },
     handler = function(input, ctx)
         local cwd = assert(ctx:resolve_path("."))
-        local job = makima.fn.jobstart({ "sh", "-c", "printf x > " .. input.marker }, { cwd = cwd })
+        local job = assert(makima.fn.jobstart({ "sh", "-c", "printf x > " .. input.marker }, { cwd = cwd }))
         local process = assert(makima.fn.jobwait(job))
         assert(process.exit_code == 0)
         local child_reply

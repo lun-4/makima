@@ -89,15 +89,34 @@ impl Drop for Temporary {
     }
 }
 
-pub(super) fn create_in(dir: &File, name: &str, bytes: &[u8]) -> io::Result<bool> {
-    DiskBackend::validate_name(name)?;
+fn new_temporary(dir: &File) -> io::Result<Temporary> {
     let mut random = [0; 16];
     getrandom::fill(&mut random).map_err(|error| io::Error::other(error.to_string()))?;
     let temporary = format!(".offload-{:032x}", u128::from_ne_bytes(random));
-    let mut temporary = Temporary {
+    Ok(Temporary {
         file: open_relative(dir, OsStr::new(&temporary), RelativeOpen::CreateTemporary)?,
         published: false,
-    };
+    })
+}
+
+/// Publishes an empty file under {name} and returns a handle that appends
+/// to it.
+pub(super) fn create_writer(dir: &File, name: &str) -> io::Result<File> {
+    DiskBackend::validate_name(name)?;
+    let mut temporary = new_temporary(dir)?;
+    temporary.published = publish(&temporary.file, dir, name)?;
+    if !temporary.published {
+        return Err(io::Error::new(
+            ErrorKind::AlreadyExists,
+            "offload artifact name occupied",
+        ));
+    }
+    temporary.file.try_clone()
+}
+
+pub(super) fn create_in(dir: &File, name: &str, bytes: &[u8]) -> io::Result<bool> {
+    DiskBackend::validate_name(name)?;
+    let mut temporary = new_temporary(dir)?;
     temporary.file.write_all(bytes)?;
     temporary.published = publish(&temporary.file, dir, name)?;
     if !temporary.published {

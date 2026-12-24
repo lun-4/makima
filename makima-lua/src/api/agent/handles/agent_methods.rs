@@ -19,7 +19,9 @@ use makima_agent::{
     TurnOrigin, TurnProvenance, remove_orphaned_tool_results,
 };
 use makima_lua_macro::{lua_class, lua_fn};
-use makima_providers::{ModelReport, ModelSelection, ModelSettings, ProviderRegistry};
+use makima_providers::{
+    ContentBlock, ImageSource, ModelReport, ModelSelection, ModelSettings, ProviderRegistry,
+};
 use makima_storage::checkpoint::CheckpointPublication;
 use mlua::{AnyUserData, Function, IntoLuaMulti, Lua, MultiValue, UserDataRef, Value as LuaValue};
 use serde::de::IgnoredAny;
@@ -131,6 +133,12 @@ struct ForkOpts {
     unknown: BTreeMap<String, IgnoredAny>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryOpts {
+    image_data: Option<bool>,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SetModelOpts {
@@ -158,7 +166,7 @@ struct CompactOpts {
     instructions: Option<String>,
 }
 
-from_lua_serde!(ForkOpts, SendOptions, SetModelOpts);
+from_lua_serde!(ForkOpts, HistoryOpts, SendOptions, SetModelOpts);
 into_lua_serde!(AgentStatus, Transcript);
 
 /// Read the durable agent ID, retained across session restart.
@@ -697,15 +705,17 @@ fn agent_transcript(
 /// reactivation. A spawned agent with no turn yet returns its seed messages.
 /// A compaction strategy's ctx sees the history the compaction started from.
 /// @param ctx LuaCtx Invocation context.
+/// @param opts table? `image_data` (boolean, default true): `false` leaves the `source.data` of every image empty. A session keeps images as they came, and all of them together may not fit in the memory of the plugin VM.
 /// @return (table?, string?) Array of messages `{ role, content, display_text?, kind? }`; content is an array of blocks tagged by `type` (text, thinking, tool_use, tool_result, image, ...). The same shape `Agent:replace_history` and spawn's `messages` accept.
 #[lua_fn(name = "history")]
 fn agent_history(
     lua: &Lua,
     this: &LuaAgent,
     ctx: UserDataRef<LuaCtx>,
+    opts: Option<HistoryOpts>,
 ) -> mlua::Result<Pair<LuaValue>> {
     compaction_guard(&ctx, None)?;
-    let messages = match compacting(&ctx, this.id) {
+    let mut messages = match compacting(&ctx, this.id) {
         Some(invocation) => invocation.history().messages.to_vec(),
         None => {
             let current = try_pair!(observe(lua, &ctx, this));
@@ -713,6 +723,13 @@ fn agent_history(
             try_pair!(this.manager.full_history(this.id, live))
         }
     };
+    if opts.and_then(|opts| opts.image_data) == Some(false) {
+        for block in messages.iter_mut().flat_map(|message| &mut message.content) {
+            if let ContentBlock::Image { source } = block {
+                *source = ImageSource::new(source.media_type, Arc::default());
+            }
+        }
+    }
     let messages = serde_json::to_value(messages).map_err(mlua::Error::external)?;
     Ok((Some(json_to_lua(lua, &messages)?), None))
 }
@@ -817,7 +834,7 @@ async fn agent_replace_history(
 /// `structured_output` stays in the sent tools but the fork cannot call it,
 /// so a fork never reports into its source's turn. A durable fork saves its system prompt and tools; on
 /// reactivation each tool is bound to its current registration and tools
-/// that no longer exist are dropped.
+/// that no longer exist, or that the configuration now blocks, are dropped.
 /// @param ctx LuaCtx Invocation context; the fork is a child of its agent.
 /// @param opts table? `temporary` (boolean, default false) as for `makima.agent.spawn`.
 /// @return (Agent?, string?) The fork.
@@ -981,7 +998,8 @@ impl SendOptions {
 /// there is none; `"queue"` queues a distinct turn behind admitted work.
 /// Wait for the result with `AgentTurn:wait`.
 /// A dormant agent is reactivated from its saved configuration and capabilities
-/// before admission. Reactivation can fail with `not_restorable`,
+/// before admission, without the tools that the configuration now blocks.
+/// Reactivation can fail with `not_restorable`,
 /// `provider_unavailable`, `model_unavailable`, `tool_unavailable`,
 /// `mcp_unavailable`, or `tool_completion_pending` while earlier writes settle.
 /// A failed reactivation admits no turn.

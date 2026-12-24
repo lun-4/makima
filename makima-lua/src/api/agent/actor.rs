@@ -623,7 +623,10 @@ impl ActorBackend for LuaActorBackend {
             let call = CompactionCall {
                 strategy: compaction::strategy_name(config.compaction.as_deref(), &params.config),
                 instructions: compaction::compaction_instructions(&params.config, instructions),
-                context_size: estimate_message_tokens(&snapshot.messages),
+                context_size: estimate_message_tokens(
+                    &snapshot.messages,
+                    &config.model.image_limits,
+                ),
                 context_window: Some(config.model.context_window),
                 invocation: CompactionInvocation::new(
                     context.agent_id,

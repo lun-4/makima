@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use async_tungstenite::tungstenite::protocol::WebSocketConfig;
 use makima_storage::store::{
-    CwdKey, LeaseToken, ListFilter, NewSession, RecordIn, Setting, StoreError,
+    CwdKey, LeaseToken, ListFilter, MAX_RECORD_BYTES, NewSession, RecordIn, Setting, StoreError,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,6 +16,8 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const MAKIMA_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const STORE_PATH: &str = "/v1/store";
 pub const MAX_MESSAGE_BYTES: usize = 64 << 20;
+/// JSON escaping can double a payload on its way into a message.
+const _: () = assert!(MAX_RECORD_BYTES * 2 <= MAX_MESSAGE_BYTES);
 pub const HELLO_ID: u64 = 0;
 /// Both ends ping this often and drop a peer that leaves
 /// [`MAX_MISSED_PONGS`] pings unanswered.

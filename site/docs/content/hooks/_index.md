@@ -178,6 +178,8 @@ the screen until it ends.
 
 Tools with staged output limits pass the full body and trailer in `text`, and the original trailer separately in the optional string field `trailer`. An unchanged verdict preserves the trailer. A replacement protects a trailer only if it includes a matching `trailer` string and the same separate terminal suffix in `text`. If the field is absent, null, or mismatched, the whole replacement becomes the saved body. Metadata cannot add or restore text. Generated notices use the trusted label `output`.
 
+For `bash` and `code_execution`, the full body ends at 64 MiB or 1,048,576 lines. Past that, `text` holds the start and the end with a marker between them. The [output limits](/docs/token-economy/) apply to what your layer returns, and only that text is saved to a file.
+
 A redactor that changes trailer text must update both fields:
 
 ```lua

@@ -25,6 +25,7 @@ use crate::api::tool::ToolCallReply;
 use crate::api::ui::buf::BufHandle;
 use crate::api::util::convert::json_to_lua;
 use crate::api::util::lua_serde::{LuaJson, from_lua, into_lua_serde, to_lua};
+use crate::api::util::offload_log::LuaOffloadLog;
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::runtime::{active_task, lock_cell};
 
@@ -34,6 +35,11 @@ const NOT_A_MODEL_CALL_MSG: &str =
 const NO_SESSION_MSG: &str = "background: this call has no live session";
 const NO_AGENT_TURN_MSG: &str =
     "stop_background: only a call in an agent's turn can stop background calls";
+pub const NO_OFFLOAD_STORE_MSG: &str = "offload_log: this call has no offload store";
+/// An output hook filters the reply before anything is saved, which a log
+/// written while the tool runs would bypass.
+pub const OUTPUT_HOOKED_MSG: &str =
+    "offload_log: an output hook filters this tool's output, so raw output is not saved";
 
 /// `ctx:tool_claim()`: the turn and activation that attributed this call.
 #[derive(Serialize)]
@@ -783,6 +789,26 @@ impl UserData for LuaCtx {
                 Ok(()) => Ok((Some(true), None)),
                 Err(error) => Ok(err_pair(error)),
             }
+        });
+
+        methods.add_method("output_hooked", |_, this, ()| {
+            Ok(this
+                .agent()
+                .is_some_and(|agent| agent.pending_output_limits.is_some()))
+        });
+
+        methods.add_method("offload_log", |lua, this, ()| {
+            let Some(agent) = this.agent() else {
+                return Ok(this.cap_err_pair("offload_log"));
+            };
+            try_pair!(this.validate_origin(lua));
+            if agent.pending_output_limits.is_some() {
+                return Ok(err_pair(OUTPUT_HOOKED_MSG));
+            }
+            let Some(store) = &agent.offload else {
+                return Ok(err_pair(NO_OFFLOAD_STORE_MSG));
+            };
+            Ok((Some(LuaOffloadLog::new(try_pair!(store.log()))), None))
         });
 
         methods.add_method("capture_read", |lua, this, path: String| {

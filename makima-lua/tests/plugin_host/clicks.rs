@@ -58,7 +58,7 @@ fn live_click_reaches_running_tool() {
                 buf:on("click", function()
                     ctx:finish("{CLICKED_MSG}")
                 end)
-                makima.fn.jobstart("sleep 30", {{}})
+                assert(makima.fn.jobstart("sleep 30", {{}}))
                 makima.notify("{CLICK_ARMED}")
             end
         }})"#,
@@ -91,7 +91,7 @@ fn live_click_routes_to_root_buf_among_many() {
                 local root = makima.ui.buf()
                 root:on("click", function() ctx:finish("{ROOT_MSG}") end)
                 ctx:live_buf(root)
-                makima.fn.jobstart("sleep 30", {{}})
+                assert(makima.fn.jobstart("sleep 30", {{}}))
                 makima.notify("{CLICK_ARMED}")
             end
         }})"#,

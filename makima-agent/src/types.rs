@@ -1151,6 +1151,14 @@ impl SharedBuf {
         Some(Arc::clone(&guard))
     }
 
+    /// Calls {send} with the current lines and keeps writers out until it
+    /// returns. When several threads send this buf, a thread that read older
+    /// lines can then not send them after newer ones.
+    pub fn send_snapshot(&self, send: impl FnOnce(BufferSnapshot)) {
+        let guard = self.committed.lock_unpoisoned();
+        send(BufferSnapshot::from_arc(Arc::clone(&guard)));
+    }
+
     /// A copy for a tool reply. Leaves the dirty flag alone: only the UI
     /// clears it, and a reply can die on the way there (a cancelled run's
     /// events are stale), which would strand the last repaint a tool made

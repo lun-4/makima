@@ -46,6 +46,9 @@ pub struct History {
     journal: Option<(AgentId, Arc<SessionJournal>)>,
     incarnation: Option<JournalIncarnation>,
     explicit_user_input: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// The generation the current turn runs under, which its input record
+    /// carries.
+    policy_generation: Option<u64>,
     /// The authority over `snapshot.conversation`, which only copies it for
     /// persistence: a rollback restores messages, never a conversation that
     /// may already have been ended.
@@ -66,6 +69,7 @@ impl History {
             journal: None,
             incarnation: None,
             explicit_user_input: None,
+            policy_generation: None,
             conversation,
             compact_settlements: CompactSettlements::default(),
             own_call_ids: Arc::default(),
@@ -83,6 +87,7 @@ impl History {
             journal: None,
             incarnation: None,
             explicit_user_input: None,
+            policy_generation: None,
             conversation,
             compact_settlements: CompactSettlements::default(),
             own_call_ids: Arc::default(),
@@ -369,6 +374,10 @@ impl History {
         }
     }
 
+    pub(crate) fn set_policy_generation(&mut self, generation: u64) {
+        self.policy_generation = Some(generation);
+    }
+
     pub(crate) fn append_turn_input(&mut self, turn: TurnId, messages: Vec<Message>) {
         self.append_input(turn, None, messages);
     }
@@ -400,6 +409,7 @@ impl History {
                         promoted: None,
                         preambles: Vec::new(),
                         after_message: self.snapshot.ids.last().copied(),
+                        policy_generation: self.policy_generation,
                     },
                 },
             });
