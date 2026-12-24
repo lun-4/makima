@@ -21,8 +21,8 @@ end
 
 -- How an API spells thinking: the levels it accepts (ascending; nil when it
 -- names none), what adaptive maps to (nil sends nothing and lets the API
--- decide), and an explicit off (nil sends nothing, false when that leaves the
--- model thinking). With `budget` every level is sent as a token count.
+-- decide), and an explicit off (nil sends nothing, false when the model thinks
+-- whatever a request says). With `budget` every level is sent as a token count.
 M.dialects = {
   standard = { supported = { "minimal", "low", "medium", "high" }, adaptive = "medium" },
   prefer_high = { supported = { "low", "medium", "high" }, adaptive = "high" },
@@ -30,9 +30,13 @@ M.dialects = {
   glm = { supported = { "high", "xhigh" }, adaptive = "high", off = "none" },
   deepseek = { supported = { "max" } },
   anthropic_adaptive = { supported = { "low", "medium", "high" } },
+  anthropic_default_on = { supported = { "low", "medium", "high" }, off = "none" },
+  anthropic_always_on = { supported = { "low", "medium", "high" }, off = false },
   anthropic_budget = { budget = true, adaptive = "high" },
   tensorx = { supported = { "low", "medium", "high" }, adaptive = "high", off = "none" },
   tokens = { budget = true },
+  tokens_default_on = { budget = true, off = "none" },
+  tokens_always_on = { budget = true, off = false },
   toggle = {},
 }
 
@@ -120,7 +124,9 @@ end
 -- leaves the level to the API, a level, or a token count.
 function M.sends(thinking, dialect, max)
   if dialect.budget then
-    if thinking.kind == "adaptive" and dialect.adaptive then
+    if thinking.kind == "off" and dialect.off == false then
+      return "adaptive"
+    elseif thinking.kind == "adaptive" and dialect.adaptive then
       thinking = SETTINGS[dialect.adaptive]
     end
     return M.budget(thinking, max)

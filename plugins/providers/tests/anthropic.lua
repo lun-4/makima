@@ -141,9 +141,29 @@ t.case("unknown_window_falls_back", function()
   t.same(body.thinking, { type = "enabled", budget_tokens = FALLBACK_HIGH_BUDGET })
 end)
 
+t.case("off_is_said_only_to_a_model_that_takes_it", function()
+  local disabled, adaptive = { type = "disabled" }, { type = "adaptive", display = "summarized" }
+  for id, sent in pairs({
+    ["claude-sonnet-4-5"] = false,
+    ["claude-opus-4-8"] = false,
+    ["claude-opus-latest"] = false,
+    ["claude-opus-5"] = disabled,
+    ["claude-sonnet-5-20260630"] = disabled,
+    ["claude-haiku-5-5"] = disabled,
+    ["claude-opus-5-5"] = adaptive,
+    ["us.anthropic.claude-sonnet-5-6"] = adaptive,
+    ["claude-fable-5"] = adaptive,
+    ["claude-haiku-6"] = adaptive,
+  }) do
+    local body = anthropic.build_body(request(id, { kind = "off" }))
+    t.same(body.thinking or false, sent, id)
+    t.eq(body.output_config, nil, id)
+  end
+end)
+
 t.case("adaptive_models_send_effort", function()
   for _, case in ipairs({
-    { { kind = "off" }, nil, nil },
+    { { kind = "off" }, { type = "disabled" }, nil },
     { { kind = "adaptive" }, { type = "adaptive", display = "summarized" }, nil },
     { { kind = "effort", level = "xhigh" }, { type = "adaptive", display = "summarized" }, { effort = "high" } },
     { { kind = "budget", tokens = 1500 }, { type = "adaptive", display = "summarized" }, { effort = "low" } },

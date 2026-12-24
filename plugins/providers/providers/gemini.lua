@@ -9,6 +9,8 @@ local M = {}
 
 local FLASH_MAX_THINKING = 24576
 local PRO_MAX_THINKING = 32768
+-- The first Gemini that thinks.
+local THINKING_SINCE = 2.5
 local UNKNOWN_TOOL = "unknown"
 local TOOL_ID_PREFIX = "call_"
 
@@ -127,9 +129,21 @@ function M.max_thinking(model)
   return max and math.min(max, cap) or cap
 end
 
--- Gemini takes a token budget, or picks one itself, and caps it per family.
+-- Gemini takes a token budget, or picks one itself, and caps it per family. Of
+-- the models that think, only 2.5 Flash-Lite can be told not to: calls for 2.5
+-- Flash go to a newer model, which answers 400 to a budget of 0.
 function M.dialect(model)
-  return thinking.dialects.tokens, M.max_thinking(model)
+  local dialect = thinking.dialects.tokens
+  local name = model.id:match("gemini%-(.*)$")
+  if name then
+    local version = tonumber(name:match("%d+%.?%d*"))
+    if version == THINKING_SINCE and name:find("flash-lite", 1, true) then
+      dialect = thinking.dialects.tokens_default_on
+    elseif not version or version >= THINKING_SINCE then
+      dialect = thinking.dialects.tokens_always_on
+    end
+  end
+  return dialect, M.max_thinking(model)
 end
 
 function M.build_request(request)
@@ -138,10 +152,13 @@ function M.build_request(request)
     body.systemInstruction = { parts = { { text = request.system } } }
   end
   local config = {}
-  local budget = thinking.sends(request.thinking, M.dialect(request.model))
-  if budget == "adaptive" then
+  local dialect, max = M.dialect(request.model)
+  local budget = thinking.sends(request.thinking, dialect, max)
+  if budget == "off" then
+    config.thinkingConfig = dialect.off and { thinkingBudget = 0 } or nil
+  elseif budget == "adaptive" then
     config.thinkingConfig = { includeThoughts = true }
-  elseif budget ~= "off" then
+  else
     config.thinkingConfig = { thinkingBudget = budget, includeThoughts = true }
   end
   config.maxOutputTokens = request.model.max_output_tokens

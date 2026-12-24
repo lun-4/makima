@@ -147,6 +147,23 @@ t.case("stream_merges_parts_and_ends_thinking", function()
   })
 end)
 
+t.case("off_is_said_only_to_a_model_that_takes_it", function()
+  local adaptive = { includeThoughts = true }
+  for id, sent in pairs({
+    ["gemini-2.0-flash-lite"] = false,
+    ["gemini-2.5-flash-lite"] = { thinkingBudget = 0 },
+    ["gemini-2.5-flash"] = adaptive,
+    ["gemini-2.5-pro"] = adaptive,
+    ["gemini-3.5-flash-lite"] = adaptive,
+    ["gemini-4-hydrogen"] = adaptive,
+    ["gemini-flash-latest"] = adaptive,
+    ["gemma-4-31b-it"] = false,
+  }) do
+    local body = gemini.build_request({ model = { id = id }, messages = {}, thinking = { kind = "off" } })
+    t.same((body.generationConfig or {}).thinkingConfig or false, sent, id)
+  end
+end)
+
 t.case("tool_results_are_always_objects_and_unknown_names_fall_back", function()
   local function response(content)
     local contents = gemini.convert_messages({

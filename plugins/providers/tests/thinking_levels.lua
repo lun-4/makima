@@ -58,7 +58,7 @@ end
 local function carried(body)
   local gemini = body.generationConfig and body.generationConfig.thinkingConfig
   if gemini then
-    return gemini.thinkingBudget or "adaptive"
+    return gemini.thinkingBudget == 0 and "off" or gemini.thinkingBudget or "adaptive"
   end
   local effort = body.reasoning_effort or (body.reasoning or body.output_config or {}).effort
   if effort then
@@ -134,7 +134,8 @@ local ANTHROPIC = { env = { ANTHROPIC_API_KEY = KEY } }
 local BEDROCK = { env = { CLAUDE_CODE_USE_BEDROCK = "1", AWS_REGION = "us-east-1", AWS_BEARER_TOKEN_BEDROCK = KEY } }
 local OPENAI = { env = { OPENAI_API_KEY = KEY } }
 local CHATGPT = { saved = { access = "a", refresh = "r", expires = FAR_FUTURE, account_id = "account" } }
-local ALL = "off adaptive minimal low medium high xhigh max"
+local ALWAYS_ON = "adaptive minimal low medium high xhigh max"
+local ALL = "off " .. ALWAYS_ON
 
 t.case("every_curated_model_that_thinks_declares_the_levels_it_sends", function()
   local own = {
@@ -169,7 +170,9 @@ end)
 t.case("claude_offers_adaptive_only_where_its_api_has_it", function()
   local spec = anthropic.provider()
   for id, names in pairs({
-    ["claude-opus-5-5"] = "off adaptive low medium high",
+    ["claude-opus-5-5"] = "adaptive low medium high",
+    ["claude-sonnet-5"] = "off adaptive low medium high",
+    ["claude-opus-4-8"] = "off adaptive low medium high",
     ["claude-sonnet-4-6"] = ALL,
     ["claude-sonnet-4-5-20250929"] = "off minimal low medium high xhigh max",
     ["claude-opus-4-20250514"] = "off minimal low medium high xhigh max",
@@ -196,9 +199,21 @@ end)
 t.case("a_token_budget_model_says_how_many_tokens_a_level_is", function()
   local spec = google.provider()
   local levels = checked("gemini", spec, { id = "gemini-2.5-pro" }, { env = { GEMINI_API_KEY = KEY } })
-  t.eq(offered(levels), ALL)
+  t.eq(offered(levels), ALWAYS_ON)
   t.eq(levels.high, 19660)
   t.eq(levels.max_budget, 32768)
+end)
+
+t.case("gemini_offers_off_only_where_it_works", function()
+  local spec = google.provider()
+  for id, names in pairs({
+    ["gemini-2.5-flash-lite"] = ALL,
+    ["gemini-2.5-flash"] = ALWAYS_ON,
+    ["gemini-3.8-flash"] = ALWAYS_ON,
+    ["gemini-4-hydrogen"] = ALWAYS_ON,
+  }) do
+    t.eq(offered(checked(id, spec, { id = id }, { env = { GEMINI_API_KEY = KEY } })), names, id)
+  end
 end)
 
 t.case("a_listing_restricts_the_levels", function()
@@ -318,7 +333,7 @@ t.case("a_gateway_model_declares_what_its_upstream_takes", function()
     return checked(id, aperture.provider(), { id = id }, opts)
   end
   t.eq(offered(levels("anthropic/claude-sonnet-4-5")), "off minimal low medium high xhigh max")
-  t.eq(offered(levels("google/gemini-2.5-pro")), ALL)
+  t.eq(offered(levels("google/gemini-2.5-pro")), ALWAYS_ON)
   t.eq(offered(levels("zai/glm-5.2")), "off high xhigh")
   t.eq(levels("unknown/model"), nil)
 end)

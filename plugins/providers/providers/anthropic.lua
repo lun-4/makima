@@ -25,6 +25,8 @@ local ADAPTIVE_SINCE = { 5, 0 }
 local ADAPTIVE_SINCE_OPUS = { 4, 7 }
 local ADAPTIVE_OPTIONAL_SINCE = { 4, 6 }
 local MAX_MINOR_DIGITS = 2
+-- The Claude 5 models that take `type = "disabled"`. The others answer 400.
+local TAKES_DISABLED = { opus = "5.0", sonnet = "5.0", haiku = "5.5" }
 local STOP_REASONS = { end_turn = "end_turn", tool_use = "tool_use", max_tokens = "max_tokens" }
 local DELTA_USAGE_FIELDS = {
   "input_tokens",
@@ -142,12 +144,17 @@ function M.requires_adaptive(model_id)
 end
 
 -- How {model} takes thinking: an effort when it only thinks adaptively, else a
--- token budget. Claude before 4.6 also rejects `type = "adaptive"`.
+-- token budget. Claude before 4.6 also rejects `type = "adaptive"`, and Claude 5
+-- thinks when a request says nothing.
 function M.dialect(model)
+  local version, family = claude_version(model.id)
   if M.requires_adaptive(model.id) then
-    return thinking.dialects.anthropic_adaptive
+    if not at_least(version, ADAPTIVE_SINCE) then
+      return thinking.dialects.anthropic_adaptive
+    end
+    local takes_disabled = table.concat(version, ".") == TAKES_DISABLED[family]
+    return takes_disabled and thinking.dialects.anthropic_default_on or thinking.dialects.anthropic_always_on
   end
-  local version = claude_version(model.id)
   if version and not at_least(version, ADAPTIVE_OPTIONAL_SINCE) then
     return thinking.dialects.anthropic_budget
   end
@@ -158,7 +165,7 @@ local function apply_thinking(body, request)
   local dialect = M.dialect(request.model)
   local sent = thinking.sends(request.thinking, dialect, thinking.max_budget(request.model))
   if sent == "off" then
-    return
+    body.thinking = dialect.off and { type = "disabled" } or nil
   elseif not dialect.budget then
     -- These models omit thinking text unless asked for the summary.
     body.thinking = { type = "adaptive", display = "summarized" }
