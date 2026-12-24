@@ -126,17 +126,24 @@ fn read_byte_window(
     Ok(bytes)
 }
 
-/// Byte offset where the last `lines` lines start, found by scanning back
-/// from the end in `chunk_size` reads. A trailing newline does not open a
-/// new line, so the last line of `a\nb\n` is `b\n`.
+/// Byte offset where a {window} counted from the end starts, found by scanning
+/// back in `chunk_size` reads. A trailing newline does not open a new line, so
+/// the last line of `a\nb\n` is `b\n`. Fails as soon as the window is sure to
+/// pass `max_bytes`, instead of scanning a huge file to its start.
 fn tail_start(
     source: &mut (impl Read + Seek),
     size: u64,
-    lines: u64,
+    window: &LineWindow,
+    max_bytes: u64,
     chunk_size: usize,
 ) -> IoResult<u64> {
     let mut buf = vec![0; chunk_size];
-    let mut remaining = lines;
+    let mut remaining = window.offset.unsigned_abs();
+    // Known once the scan has passed the lines that `limit` leaves out.
+    let mut window_end = window
+        .limit
+        .is_none_or(|limit| limit >= remaining)
+        .then_some(size);
     let mut end = size;
     while end > 0 {
         let len = end.min(chunk_size as u64) as usize;
@@ -149,10 +156,17 @@ fn tail_start(
         }
         while let Some(newline) = chunk.iter().rposition(|&b| b == b'\n') {
             remaining -= 1;
+            let line_start = pos + newline as u64 + 1;
             if remaining == 0 {
-                return Ok(pos + newline as u64 + 1);
+                return Ok(line_start);
+            }
+            if window.limit == Some(remaining) {
+                window_end = Some(line_start);
             }
             chunk = &chunk[..newline];
+        }
+        if window_end.is_some_and(|window_end| window_end - pos > max_bytes) {
+            return Err(too_large());
         }
         end = pos;
     }
@@ -184,7 +198,7 @@ fn read_tail_lines(
     max_bytes: u64,
     tail_chunk: usize,
 ) -> IoResult<String> {
-    let start = tail_start(&mut source, size, window.offset.unsigned_abs(), tail_chunk)?;
+    let start = tail_start(&mut source, size, window, max_bytes, tail_chunk)?;
     source.seek(SeekFrom::Start(start))?;
     read_lines(
         BufReader::new(source.take(size - start)),
@@ -317,6 +331,7 @@ mod tests {
     #[test_case(b"a\nb\nxyz", 1, Some(2); "window_at_limit")]
     #[test_case(b"xyzzy\na\nbc", 2, None; "skipped_lines_do_not_count")]
     #[test_case(b"xyzzy\na\nbc", -2, None; "tail_at_limit")]
+    #[test_case(b"xyz\na long last line", -2, Some(1); "lines_after_the_window_do_not_count")]
     fn line_window_within_the_cap(content: &[u8], offset: i64, limit: Option<u64>) {
         assert!(lines(content, offset, limit, TEST_READ_LIMIT, SMALL_TAIL_CHUNK).is_ok());
     }
@@ -328,6 +343,55 @@ mod tests {
         let err = lines(content, offset, limit, TEST_READ_LIMIT, SMALL_TAIL_CHUNK).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::FileTooLarge);
         assert_eq!(err.to_string(), READ_LIMIT_ERR);
+    }
+
+    /// Counts the bytes read, so a test can tell how far a scan went.
+    struct Counting<'a> {
+        source: Cursor<&'a [u8]>,
+        read: usize,
+    }
+
+    impl Read for Counting<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
+            let len = self.source.read(buf)?;
+            self.read += len;
+            Ok(len)
+        }
+    }
+
+    impl Seek for Counting<'_> {
+        fn seek(&mut self, pos: SeekFrom) -> IoResult<u64> {
+            self.source.seek(pos)
+        }
+    }
+
+    // Each window needs two chunks to pass the limit, and one for the lines
+    // that `limit` leaves out.
+    #[test_case("", -1, None, 2; "last_line")]
+    #[test_case("", -1, Some(1), 2; "limit_as_long_as_the_tail")]
+    #[test_case("", -5, Some(9), 2; "limit_past_the_tail")]
+    #[test_case("\nb\nc\n", -3, Some(1), 3; "limit_leaves_out_the_last_lines")]
+    fn tail_scan_stops_once_the_window_passes_the_cap(
+        last_lines: &str,
+        offset: i64,
+        limit: Option<u64>,
+        chunks: usize,
+    ) {
+        let content = format!("{}{last_lines}", "x".repeat(1000));
+        let mut source = Counting {
+            source: Cursor::new(content.as_bytes()),
+            read: 0,
+        };
+        let err = read_line_window(
+            &mut source,
+            content.len() as u64,
+            &LineWindow { offset, limit },
+            TEST_READ_LIMIT,
+            SMALL_TAIL_CHUNK,
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), READ_LIMIT_ERR);
+        assert_eq!(source.read, chunks * SMALL_TAIL_CHUNK);
     }
 
     #[test_case(0; "proc_reports_nothing")]
