@@ -717,6 +717,61 @@ fn initialization_stops_retrying_after_max_attempts() {
     });
 }
 
+/// A session too large for one call is staged first. When its staged records
+/// are gone by the time it is published, the next attempt stages them again.
+#[test_case(1, None; "lost_once")]
+#[test_case(usize::MAX, Some(ABANDONED); "lost_every_time")]
+fn publication_without_its_staged_records_is_attempted_again(
+    losses: usize,
+    gives_up: Option<&str>,
+) {
+    smol::block_on(async {
+        let (tmp, dir) = state();
+        let mut session = session();
+        for _ in 0..QUEUED_BIG_APPENDS {
+            session.push_message(Message::user("x".repeat(BIG_OUTPUT_BYTES)));
+        }
+        let lease = session_lock::claim(&dir, &session.id).unwrap().unwrap();
+        let inner: Arc<dyn Store> = Arc::new(SqliteStore::open(tmp.path()).unwrap());
+        let publications = Arc::new(AtomicUsize::new(0));
+        let (staging, token, counted) = (
+            Arc::clone(&inner),
+            lease.lease().clone(),
+            Arc::clone(&publications),
+        );
+        let gate = move |call: GateCall<'_>| {
+            if let GateCall::Publish(_) = call
+                && counted.fetch_add(1, Ordering::SeqCst) < losses
+            {
+                staging.publish_stage(&token, &token.session_id, 0, Vec::new())?;
+            }
+            Ok(())
+        };
+        let store = Arc::new(GateStore::new(inner, gate));
+        let writer = SessionWriter::with_store(Arc::clone(&store) as Arc<dyn Store>, &session);
+        writer.bind_publication_guard(Some(lease.publication_guard()));
+
+        assert!(writer.append(vec![output("first")]).await.is_err());
+        let settled = writer.settle().await;
+
+        if let Some(reason) = gives_up {
+            assert!(settled.unwrap_err().message.contains(reason));
+            assert_eq!(
+                publications.load(Ordering::SeqCst),
+                MAX_INITIALIZE_ATTEMPTS as usize
+            );
+            return;
+        }
+        settled.unwrap();
+        assert_eq!(publications.load(Ordering::SeqCst), losses + 1);
+        let records = stored_records(&*store, &session, 0);
+        let messages = records.iter().filter(|record| record["t"] == "msg");
+        assert_eq!(messages.count(), QUEUED_BIG_APPENDS);
+        assert_eq!(outputs(&records).len(), 1);
+        assert!(writer.status().error.is_none());
+    });
+}
+
 #[test]
 fn coalesced_appends_split_at_batch_budget() {
     smol::block_on(async {
