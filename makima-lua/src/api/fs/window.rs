@@ -160,7 +160,9 @@ fn read_lines(mut reader: impl BufRead, limit: Option<u64>, max_bytes: u64) -> I
     utf8(out)
 }
 
-/// Skipped lines never count toward `max_bytes`, so tailing a huge log works.
+/// Skipped lines do not count toward `max_bytes`, so tailing a huge log works.
+/// The exception is a source that reports no size: it may never end, as
+/// `/dev/zero` does, so what it skips has the same limit.
 fn read_line_window(
     mut source: impl Read + Seek,
     size: u64,
@@ -181,10 +183,14 @@ fn read_line_window(
         );
     }
     let mut reader = BufReader::new(source);
+    let mut skippable = if size == 0 { max_bytes } else { u64::MAX };
     for _ in 1..window.offset {
-        if reader.skip_until(b'\n')? == 0 {
+        let mut line = reader.by_ref().take(skippable.saturating_add(1));
+        let skipped = line.skip_until(b'\n')? as u64;
+        if skipped == 0 {
             break;
         }
+        skippable = skippable.checked_sub(skipped).ok_or_else(too_large)?;
     }
     read_lines(reader, window.limit, max_bytes)
 }
@@ -198,6 +204,8 @@ mod tests {
     use super::*;
 
     const TEST_READ_LIMIT: u64 = 4;
+    const RUNAWAY_READ_BYTES: usize = 1024 * 1024;
+    const RUNAWAY_READ_ERR: &str = "read on after passing the limit";
     const SMALL_TAIL_CHUNK: usize = 4;
     const LINE_SIZED_TAIL_CHUNK: usize = 6;
     const LOG: &str = "alpha\nbravo\ncharlie\ndelta";
@@ -289,6 +297,54 @@ mod tests {
         let err = lines(content, offset, limit, TEST_READ_LIMIT, SMALL_TAIL_CHUNK).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::FileTooLarge);
         assert_eq!(err.to_string(), READ_LIMIT_ERR);
+    }
+
+    /// Zeros without end and without a size, like `/dev/zero`. Fails once it
+    /// has served far more than any limit here, so a runaway read ends.
+    struct Endless {
+        served: usize,
+    }
+
+    impl Read for Endless {
+        fn read(&mut self, buf: &mut [u8]) -> IoResult<usize> {
+            if self.served > RUNAWAY_READ_BYTES {
+                return Err(IoError::other(RUNAWAY_READ_ERR));
+            }
+            buf.fill(0);
+            self.served += buf.len();
+            Ok(buf.len())
+        }
+    }
+
+    impl Seek for Endless {
+        fn seek(&mut self, _: SeekFrom) -> IoResult<u64> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn skipping_lines_of_an_endless_source_stops_at_the_cap() {
+        let window = LineWindow {
+            offset: 2,
+            limit: Some(1),
+        };
+        let source = Endless { served: 0 };
+        let err =
+            read_line_window(source, 0, &window, TEST_READ_LIMIT, SMALL_TAIL_CHUNK).unwrap_err();
+        assert_eq!(err.to_string(), READ_LIMIT_ERR);
+    }
+
+    #[test_case(b"ab\ncd", 2, "cd"; "skip_below_the_cap")]
+    #[test_case(b"a\nb\ncd\n", 3, "cd\n"; "skip_at_the_cap")]
+    #[test_case(b"ab\n", 9, ""; "offset_past_the_end")]
+    fn source_without_a_size_skips_up_to_the_cap(content: &[u8], offset: i64, expected: &str) {
+        let window = LineWindow {
+            offset,
+            limit: None,
+        };
+        let source = Cursor::new(content);
+        let text = read_line_window(source, 0, &window, TEST_READ_LIMIT, SMALL_TAIL_CHUNK).unwrap();
+        assert_eq!(text, expected);
     }
 
     #[test_case(1, None; "whole_file")]

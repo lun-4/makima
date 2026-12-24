@@ -300,7 +300,8 @@ fn read_into_vm<T>(
 /// lines, such as the end of a log.
 /// Returns nil plus an error message if the text read is over 128 MiB, not
 /// valid UTF-8, or more than the plugin VM has room for. Skipped lines do not
-/// count, so tailing a huge log works.
+/// count, so tailing a huge log works. They do count in a file that reports no
+/// size, such as a device, because it may never end.
 /// Use `read_bytes` for binary files.
 ///
 /// @param path string Absolute or relative file path. `~/` is expanded to the home directory.
