@@ -550,6 +550,12 @@ impl Chat {
         self.messages_panel.cancel_in_progress();
     }
 
+    /// Ends what the closed agent of this chat had running.
+    pub fn stop_all(&mut self) {
+        self.cancel_in_progress();
+        self.messages_panel.stop_all_calls();
+    }
+
     fn start_compaction_row(&mut self, strategy: String, context_size: u32) {
         let id = format!("{COMPACTION_ROW_PREFIX}{}", self.message_count());
         self.messages_panel.tool_start(compaction_row_event(

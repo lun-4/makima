@@ -1,5 +1,7 @@
 use super::bar::{entry, show_bar};
 use super::*;
+use crate::components::ToolStatus;
+use makima_agent::CallRef;
 use makima_lua::BarScope;
 use test_case::test_case;
 
@@ -853,4 +855,105 @@ fn a_withdrawn_prompt_goes_and_the_next_one_stays(prompt: Prompt, run: u64) {
     assert!(app.input_queue.is_empty());
     assert!(app.permission_active());
     assert_eq!(app.permission_prompt.answer_key(), Some(&stays_ask));
+}
+
+/// What the turn that made a call does after the call moved.
+#[derive(Clone, Copy)]
+enum TurnEnds {
+    Done,
+    Failed,
+    Cancelled,
+}
+
+/// The color of a row is all that tells its state, so a call that runs on after
+/// its turn, and the calls under it, must not look failed. Their own end counts.
+#[test_case(TurnEnds::Done, false ; "done_then_ok")]
+#[test_case(TurnEnds::Done, true ; "done_then_failed")]
+#[test_case(TurnEnds::Failed, false ; "failed_turn")]
+#[test_case(TurnEnds::Cancelled, false ; "cancelled_then_ok")]
+#[test_case(TurnEnds::Cancelled, true ; "cancelled_then_failed")]
+fn a_moved_call_runs_until_its_own_end(turn: TurnEnds, fails: bool) {
+    const CALL: &str = "call";
+    const LEFT: &str = "left_behind";
+    let nested = || CallRef::outermost(CALL).child("nested".to_owned());
+    let (mut app, _rx) = running_root_app();
+    app.update(agent_msg(tool_start(LEFT, "bash")));
+    app.update(agent_msg(tool_start(CALL, "batch")));
+    let AgentEvent::ToolStart(start) = tool_start("nested", "bash") else {
+        unreachable!()
+    };
+    app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
+        call: nested(),
+        ..*start
+    }))));
+    app.update(agent_msg(AgentEvent::ToolMoved {
+        call: CALL.into(),
+        tool: "batch".into(),
+        summary: "x".into(),
+    }));
+    match turn {
+        TurnEnds::Done => {
+            app.update(done_event());
+        }
+        TurnEnds::Failed => {
+            app.update(agent_msg(AgentEvent::ControlError {
+                message: "down".into(),
+            }));
+        }
+        TurnEnds::Cancelled => cancel_app(&mut app),
+    }
+    let status = |app: &App, id: &str| {
+        let chat = &app.chats[0];
+        let mut rows = (0..chat.message_count()).filter_map(|index| chat.message_at(index));
+        rows.find_map(|row| find_status(row, id)).unwrap()
+    };
+    assert_eq!(status(&app, LEFT), ToolStatus::Error);
+    assert_eq!(status(&app, CALL), ToolStatus::InProgress);
+    assert_eq!(status(&app, "nested"), ToolStatus::InProgress);
+
+    for call in [nested(), CALL.into()] {
+        let answers = if call.is_nested() {
+            Answers::Parent
+        } else {
+            Answers::Background
+        };
+        app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
+            is_error: fails,
+            answers,
+            ..ToolDoneEvent::failed(call, "bash".into(), "said")
+        }))));
+    }
+    let ended = if fails {
+        ToolStatus::Error
+    } else {
+        ToolStatus::Success
+    };
+    assert_eq!(status(&app, CALL), ended);
+    assert_eq!(status(&app, "nested"), ended);
+}
+
+fn find_status(row: &DisplayMessage, id: &str) -> Option<ToolStatus> {
+    match &row.role {
+        DisplayRole::Tool(tool) if tool.id == id => Some(tool.status),
+        _ => row.calls.iter().find_map(|call| find_status(call, id)),
+    }
+}
+
+/// Closing an agent cancels its background calls as well.
+#[test]
+fn a_closed_agent_ends_the_rows_of_its_background_calls() {
+    let mut app = streaming_app();
+    app.update(subagent_msg(tool_start("call", "bash"), "task", None));
+    app.update(subagent_msg(
+        AgentEvent::ToolMoved {
+            call: "call".into(),
+            tool: "bash".into(),
+            summary: "x".into(),
+        },
+        "task",
+        None,
+    ));
+    assert_eq!(app.chats[1].in_progress_count(), 1);
+    app.update(subagent_msg(AgentEvent::SubagentClosed, "task", None));
+    assert_eq!(app.chats[1].in_progress_count(), 0);
 }

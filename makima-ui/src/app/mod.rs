@@ -3244,7 +3244,7 @@ impl App {
                     .retain(|(agent_id, _)| *agent_id != subagent.agent_id);
                 self.cleanup_subagent_input(subagent.agent_id);
                 if let Some(&chat_idx) = self.agent_chat_index.get(&subagent.agent_id) {
-                    self.chats[chat_idx].cancel_in_progress();
+                    self.chats[chat_idx].stop_all();
                     self.chats[chat_idx].retry_info = None;
                     if !self.chats[chat_idx].is_finished() {
                         self.chats[chat_idx].mark_finished(DisplayRole::Error, CANCELLED_TEXT);

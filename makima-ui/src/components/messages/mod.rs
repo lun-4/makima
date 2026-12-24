@@ -580,45 +580,56 @@ impl MessagesPanel {
         self.redraw_call(tool_id);
     }
 
-    /// A call that left its turn does not stream with it, so it goes on.
     pub fn stream_reset(&mut self) {
         self.streaming_thinking.clear();
         self.streaming_text.clear();
         self.thinking_collapsed = self.default_thinking_collapsed;
-        let background = self.backgrounded_tools.clone();
-        self.stop_running_except(&background);
+        self.cancel_in_progress();
     }
 
+    /// Fails the calls of a turn that ended without waiting for them.
     pub fn fail_in_progress_except(&mut self, message: String, excluded: &HashSet<String>) {
-        for (id, tool) in self.running_except(excluded) {
-            self.tool_done(ToolDoneEvent::failed(id, tool, message.clone()));
+        for (id, tool) in self.running_in_turn() {
+            if !excluded.contains(&id) {
+                self.tool_done(ToolDoneEvent::failed(id, tool, message.clone()));
+            }
         }
     }
 
+    /// Stops the calls of a turn that was cancelled.
     pub fn cancel_in_progress(&mut self) {
-        self.stop_running_except(&HashSet::new());
+        for (id, _) in self.running_in_turn() {
+            self.stop_call(&id);
+        }
+    }
+
+    /// Stops every call, those in the background too, as closing an agent does.
+    pub fn stop_all_calls(&mut self) {
+        for (id, _) in self.running().collect::<Vec<_>>() {
+            self.stop_call(&id);
+        }
     }
 
     /// The outermost calls that run. What they made ends with them.
-    fn running_except(&self, excluded: &HashSet<String>) -> Vec<(String, Arc<str>)> {
-        self.messages
-            .iter()
-            .filter_map(|msg| match &msg.role {
-                DisplayRole::Tool(tool)
-                    if tool.status == ToolStatus::InProgress && !excluded.contains(&tool.id) =>
-                {
-                    Some((tool.id.clone(), Arc::clone(&tool.name)))
-                }
-                _ => None,
-            })
+    fn running(&self) -> impl Iterator<Item = (String, Arc<str>)> {
+        self.messages.iter().filter_map(|msg| match &msg.role {
+            DisplayRole::Tool(tool) if tool.status == ToolStatus::InProgress => {
+                Some((tool.id.clone(), Arc::clone(&tool.name)))
+            }
+            _ => None,
+        })
+    }
+
+    /// A call that moved to the background left its turn, and goes on after it.
+    fn running_in_turn(&self) -> Vec<(String, Arc<str>)> {
+        self.running()
+            .filter(|(id, _)| !self.backgrounded_tools.contains(id))
             .collect()
     }
 
-    fn stop_running_except(&mut self, excluded: &HashSet<String>) {
-        for (id, _) in self.running_except(excluded) {
-            self.end_calls_under(&id);
-            self.fail_row(&id);
-        }
+    fn stop_call(&mut self, id: &str) {
+        self.end_calls_under(id);
+        self.fail_row(id);
     }
 
     /// The end of a call can come before that of those it made, when the events
