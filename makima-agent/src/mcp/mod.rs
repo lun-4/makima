@@ -237,9 +237,17 @@ impl ToolDescriptor {
     }
 }
 
+#[derive(Clone)]
 struct ToolRef {
     raw_name: String,
     transport: Arc<dyn McpTransport>,
+}
+
+impl ToolRef {
+    /// The same tool on the same connection.
+    fn is_same(&self, other: &Self) -> bool {
+        self.raw_name == other.raw_name && Arc::ptr_eq(&self.transport, &other.transport)
+    }
 }
 
 #[derive(Clone)]
@@ -251,8 +259,7 @@ pub struct McpPublishedBinding {
 #[derive(Clone)]
 pub struct McpToolBinding {
     qualified_name: Arc<str>,
-    raw_name: String,
-    transport: Arc<dyn McpTransport>,
+    tool: ToolRef,
 }
 
 impl McpToolBinding {
@@ -269,8 +276,7 @@ impl McpToolBinding {
 
     /// The same tool on the same connection.
     pub fn same_binding(&self, other: &Self) -> bool {
-        self.qualified_name == other.qualified_name
-            && Arc::ptr_eq(&self.transport, &other.transport)
+        self.qualified_name == other.qualified_name && self.tool.is_same(&other.tool)
     }
 }
 
@@ -422,10 +428,6 @@ impl McpSnapshotReader {
 
     pub fn load(&self) -> Arc<McpSnapshot> {
         Arc::clone(&self.0.load().snapshot)
-    }
-
-    pub fn load_full(&self) -> Arc<McpSnapshot> {
-        self.load()
     }
 }
 
@@ -580,10 +582,7 @@ impl McpSession {
                             .index
                             .tools
                             .get(&d.qualified_name)
-                            .is_some_and(|pinned| {
-                                tool.raw_name == pinned.raw_name
-                                    && Arc::ptr_eq(&tool.transport, &pinned.transport)
-                            })
+                            .is_some_and(|pinned| tool.is_same(pinned))
                     })
                 })
             });
@@ -645,8 +644,7 @@ impl McpSession {
             .iter()
             .map(|(name, tool)| McpToolBinding {
                 qualified_name: Arc::clone(name),
-                raw_name: tool.raw_name.clone(),
-                transport: Arc::clone(&tool.transport),
+                tool: tool.clone(),
             })
             .collect()
     }
@@ -657,10 +655,7 @@ impl McpSession {
             .index
             .tools
             .get(&binding.qualified_name)
-            .is_some_and(|current| {
-                current.raw_name == binding.raw_name
-                    && Arc::ptr_eq(&current.transport, &binding.transport)
-            })
+            .is_some_and(|current| current.is_same(&binding.tool))
     }
 
     pub async fn call_bound_tool(
@@ -673,7 +668,12 @@ impl McpSession {
                 name: binding.qualified_name.to_string(),
             });
         }
-        transport::call_tool(binding.transport.as_ref(), &binding.raw_name, args).await
+        transport::call_tool(
+            binding.tool.transport.as_ref(),
+            &binding.tool.raw_name,
+            args,
+        )
+        .await
     }
 
     pub fn wire_names(&self) -> Vec<String> {
@@ -802,19 +802,6 @@ impl McpHandle {
         })
     }
 
-    pub async fn call_tool(&self, qualified_name: &str, args: &Value) -> Result<String, McpError> {
-        let (raw_name, transport) = {
-            let state = self.published.load();
-            let Some(t) = state.index.tools.get(qualified_name) else {
-                return Err(McpError::UnknownTool {
-                    name: qualified_name.into(),
-                });
-            };
-            (t.raw_name.clone(), Arc::clone(&t.transport))
-        };
-        transport::call_tool(transport.as_ref(), &raw_name, args).await
-    }
-
     pub fn prompt_binding(&self, qualified_name: &str) -> Option<McpPromptBinding> {
         let state = self.published.load();
         let prompt = state.index.prompts.get(qualified_name)?;
@@ -850,19 +837,6 @@ impl McpHandle {
                     && Arc::ptr_eq(&prompt.transport, &binding.transport)
                     && prompt.raw_name == binding.raw_name
             })
-    }
-
-    pub async fn get_prompt(
-        &self,
-        qualified_name: &str,
-        arguments: &HashMap<String, String>,
-    ) -> Result<Vec<protocol::PromptMessage>, McpError> {
-        let binding =
-            self.prompt_binding(qualified_name)
-                .ok_or_else(|| McpError::UnknownPrompt {
-                    name: qualified_name.to_owned(),
-                })?;
-        self.get_bound_prompt(&binding, arguments).await
     }
 
     pub async fn shutdown(&self) {
@@ -1669,9 +1643,6 @@ pub mod test_support {
         fn server_name(&self) -> &Arc<str> {
             &self.name
         }
-        fn transport_kind(&self) -> &'static str {
-            "stub"
-        }
     }
 
     /// Without a `result`, fails every call with `UnknownTool`, which is how a
@@ -1711,9 +1682,6 @@ pub mod test_support {
         }
         fn server_name(&self) -> &Arc<str> {
             &self.name
-        }
-        fn transport_kind(&self) -> &'static str {
-            "stub"
         }
     }
 }

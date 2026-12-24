@@ -344,10 +344,6 @@ impl McpTransport for HttpTransport {
     fn server_name(&self) -> &Arc<str> {
         &self.name
     }
-
-    fn transport_kind(&self) -> &'static str {
-        "http"
-    }
 }
 
 fn find_response(messages: Vec<Value>, id: u64, server: &str) -> Result<Value, McpError> {

@@ -315,10 +315,6 @@ impl McpTransport for StdioTransport {
         &self.name
     }
 
-    fn transport_kind(&self) -> &'static str {
-        "stdio"
-    }
-
     fn child_pids(&self) -> Vec<u32> {
         vec![self._child.id()]
     }

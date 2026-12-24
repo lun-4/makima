@@ -238,9 +238,6 @@ impl McpTransport for FakeTransport {
     fn server_name(&self) -> &Arc<str> {
         &self.name
     }
-    fn transport_kind(&self) -> &'static str {
-        "fake"
-    }
 }
 
 fn fake_entry(name: &str, transport: Arc<dyn McpTransport>) -> ServerEntry {
@@ -830,7 +827,7 @@ fn disable_purges_entry_and_published_view() {
     });
 }
 
-/// Regression: the lock-free refactor fixed a case where `call_tool` held the inner read
+/// Regression: the lock-free refactor fixed a case where a tool call held the inner read
 /// lock across the transport await, so any in-flight call blocked every publish behind it.
 /// The rendezvous here stays deterministic: the call signals on `call_entered`, the test
 /// waits for that signal, then calls `publish` while the call is still parked on `call_gate`.
@@ -844,7 +841,11 @@ fn slow_tool_call_does_not_block_publish() {
         let entered = t.call_entered_rx.clone();
         let call_handle = {
             let handle = handle.clone();
-            smol::spawn(async move { handle.call_tool(TOOL_NAME, &json!({})).await.unwrap() })
+            let binding = handle
+                .tool_bindings(&handle.published_binding())
+                .pop()
+                .unwrap();
+            smol::spawn(async move { handle.call_bound_tool(&binding, &json!({})).await.unwrap() })
         };
 
         entered.recv_async().await.unwrap();
