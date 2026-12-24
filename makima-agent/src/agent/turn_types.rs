@@ -9,7 +9,7 @@ use makima_domain::ModelPolicy;
 use makima_domain::Timeouts;
 use makima_domain::id::SessionRef;
 use makima_providers::provider::Provider;
-use makima_providers::{Message, Model, ProviderRegistry, ThinkingConfig};
+use makima_providers::{Model, ProviderRegistry, ThinkingConfig};
 
 use super::admission::PromptContext;
 use super::instructions::Instructions;
@@ -31,7 +31,6 @@ pub struct TurnAdmissionSnapshot {
     pub mode_def: Option<Arc<ModeDef>>,
     pub bindings: Arc<TurnToolBindings>,
     pub prompt_inputs: Option<Arc<TurnPromptInputs>>,
-    pub mcp_startup_notice: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -39,7 +38,7 @@ pub struct TurnPromptInputs {
     pub cwd: PathBuf,
     pub instructions: Instructions,
     pub mcp_prompt: Option<McpPromptBinding>,
-    pub resolved: Option<flume::Receiver<Result<ResolvedPromptInputs, String>>>,
+    pub resolved: Option<flume::Receiver<ResolvedPromptInputs>>,
     pub ready: Option<ResolvedPromptInputs>,
     pub context: Option<PromptContext>,
 }
@@ -48,7 +47,6 @@ pub struct TurnPromptInputs {
 pub struct ResolvedPromptInputs {
     pub slots: Arc<ResolvedSlots>,
     pub slots_error: Option<String>,
-    pub mcp_messages: Option<Vec<Message>>,
 }
 
 /// The settings captured at the start of a run.

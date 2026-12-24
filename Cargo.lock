@@ -3053,6 +3053,7 @@ dependencies = [
  "makima-plugins",
  "makima-providers",
  "makima-storage",
+ "rustix 1.1.4",
  "serde",
  "serde_json",
  "smol",

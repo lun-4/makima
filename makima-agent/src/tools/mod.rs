@@ -514,6 +514,15 @@ impl TurnToolBindings {
         self.mcp_published = Some(published);
     }
 
+    /// How many MCP servers were still connecting when their tools were taken.
+    /// A request with these bindings goes out without the tools of those.
+    pub(crate) fn connecting_mcp_servers(&self) -> Option<usize> {
+        self.mcp_published
+            .as_ref()
+            .map(McpPublishedBinding::connecting_count)
+            .filter(|count| *count > 0)
+    }
+
     pub fn extend_mcp_tools(&self, mcp: &McpSession, filter: &ToolFilter, tools: &mut Value) {
         if let Some(binding) = &self.mcp_published {
             mcp.extend_bound_tools(binding, filter, tools);

@@ -322,8 +322,9 @@ impl ActorState {
             turn_id,
             text: input.message.clone(),
             images: input.images.clone(),
-            already_displayed: presentation.already_displayed,
-            mcp_startup_notice: presentation.mcp_startup_notice,
+            // A turn that goes on after a restart has no message of its own.
+            already_displayed: presentation.already_displayed
+                || (input.message.trim().is_empty() && input.images.is_empty()),
         }
     }
 

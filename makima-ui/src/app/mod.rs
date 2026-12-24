@@ -74,6 +74,7 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind as CrosstermKeyEventKind, KeyModifiers, MouseEvent,
 };
 use makima_agent::actor::EffectiveAgentConfig;
+use makima_agent::mcp::MCP_SERVERS_NOT_READY;
 use makima_agent::permissions::PermissionManager;
 #[cfg(test)]
 use makima_agent::permissions::PermissionSnapshot;
@@ -1227,14 +1228,25 @@ impl App {
         }
     }
 
+    pub(crate) fn notify_command_error(&mut self, error: CommandError) {
+        let missing_prompt = match &error {
+            CommandError::UnknownCommand(name) => self.mcp_picker.snapshot().missing_command(name),
+            _ => None,
+        };
+        self.notify(Notice::error(
+            missing_prompt.unwrap_or_else(|| error.to_string()),
+        ));
+    }
+
     /// The root agent's run error stays until that agent runs again, so it
     /// is keyed to the agent and never expires on its own.
-    fn notify_run_error(&mut self, message: String) {
+    fn notify_run_error(&mut self, message: String, turn: Option<makima_agent::TurnId>) {
         let root = self.chats[0].agent_id;
         self.notify(
             Notice::error(message)
                 .key(RUN_ERROR_KEY)
                 .agent(root)
+                .turn(turn)
                 .sticky(),
         );
     }
@@ -3067,8 +3079,7 @@ impl App {
         self.close_all_overlays();
         self.input_queue.clear();
         self.active_input = None;
-        self.main_chat()
-            .push(DisplayMessage::new(DisplayRole::Error, CANCEL_MSG.into()));
+        self.main_chat().show_cancel_notice(CANCEL_MSG);
         self.status = Status::Idle;
         vec![Action::CancelAgent]
     }
@@ -3194,6 +3205,18 @@ impl App {
                     current_run_id = self.run_id,
                     "tool render event dropped: stale presentation"
                 );
+            }
+            // The history keeps the input a cancelled run had taken, so the
+            // chat shows it too.
+            if let AgentEvent::QueueItemConsumed {
+                text,
+                images,
+                already_displayed: false,
+                ..
+            } = envelope.event
+                && presentation.is_some_and(|run_id| self.queue.was_cancelled(run_id))
+            {
+                self.main_chat().show_cancelled_input(text, images);
             }
             return vec![];
         }
@@ -3409,6 +3432,7 @@ impl App {
         let standalone = envelope
             .identity
             .is_some_and(|work| matches!(work.kind, ActorWorkKind::Compact { .. }));
+        let turn = envelope.identity.and_then(|work| work.turn_id());
         let result = self.chats[chat_idx].handle_event(envelope.event, plan_path);
 
         if let ChatEventResult::QueueItemConsumed {
@@ -3418,8 +3442,7 @@ impl App {
             already_displayed,
         } = result
         {
-            let notice = mcp_startup_notice
-                .map(|count| format!("{count} MCP servers are not ready; no MCP tools exposed"));
+            let notice = mcp_startup_notice.map(|count| format!("{count} {MCP_SERVERS_NOT_READY}"));
             if !already_displayed {
                 self.chats[chat_idx].show_user_message_with_notice(text, images, notice);
             } else if let Some(notice) = notice {
@@ -3483,7 +3506,7 @@ impl App {
                 }
                 ChatEventResult::Error(message) => {
                     self.status = Status::error();
-                    self.notify_run_error(message.clone());
+                    self.notify_run_error(message.clone(), turn);
                     self.terminalize_turn(&message);
                     if self.exit_on_done {
                         self.exit_request = ExitRequest::Error;
@@ -3500,7 +3523,7 @@ impl App {
                         CompactionStatus::Failed => {
                             let message =
                                 format!("{COMPACTION_FAILED}: {}", error.unwrap_or_default());
-                            self.notify_run_error(message);
+                            self.notify_run_error(message, turn);
                             Status::error()
                         }
                         CompactionStatus::Completed | CompactionStatus::Cancelled => Status::Idle,
@@ -3699,7 +3722,7 @@ impl App {
                     CommandOutcome::FrontendFeedback(feedback) => {
                         self.present_frontend_feedback(feedback)
                     }
-                    CommandOutcome::Failed(error) => self.notify(Notice::error(error.to_string())),
+                    CommandOutcome::Failed(error) => self.notify_command_error(error),
                     CommandOutcome::ManualCompaction(_) | CommandOutcome::Completed => break,
                 },
             }
