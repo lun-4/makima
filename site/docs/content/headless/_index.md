@@ -113,6 +113,8 @@ Claude Code's messages show the calls that a model makes, and not the ones that 
 {"type":"tool_call","id":"CiHX4pkJ","parent_id":"toolu_01","tool":"edit","kind":"edit","status":"pending"}
 ```
 
+Every client gets these messages, and one that does not know the type should skip it. The Python `claude-agent-sdk` does that from version 0.1.40. Up to 0.1.39 it stops at the first one with a `MessageParseError`, so update it before you use it with Makima.
+
 | Field | Holds |
 | --- | --- |
 | `id` | the id of the call, unique in the session |
