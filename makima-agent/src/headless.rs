@@ -702,17 +702,12 @@ impl HeadlessBackend {
     /// Waits for what the turn's first request needs, until the turn is
     /// cancelled.
     async fn set_up(
-        &mut self,
+        &self,
         context: &mut TurnContext,
         input: &mut AgentInput,
     ) -> Result<Option<Arc<ResolvedSlots>>, AgentError> {
         let admission = &mut context.admission;
         let setup = async {
-            if !self.initialize_mcp().await {
-                return Err(AgentError::Config {
-                    message: MCP_INIT_CANCELLED.into(),
-                });
-            }
             match admission {
                 Some(admission) => admission.resolve(input, self.setup.mcp.as_ref()).await,
                 None => Ok(None),
@@ -725,7 +720,7 @@ impl HeadlessBackend {
             .unwrap_or(Err(AgentError::Cancelled))
     }
 
-    /// Fails a turn that has no config or working directory to run with.
+    /// Fails a turn that cannot run at all, without taking its input.
     fn setup_failed(
         &self,
         context: &TurnContext,
@@ -1093,12 +1088,17 @@ impl ActorBackend for HeadlessBackend {
                     context_window: config.model.context_window,
                 });
             }
+            // The frontend lets go of the session while it closes. The turn
+            // may not be suspended yet, but its input stays in the journal.
+            if let Ok(false) = context.cancel.race(self.initialize_mcp()).await {
+                return self.setup_failed(&context, turn_id, MCP_INIT_CANCELLED.into());
+            }
             let (slots, setup_error) = match self.set_up(&mut context, &mut input).await {
                 Ok(slots) => (slots.unwrap_or_default(), None),
                 Err(error) => (Arc::default(), Some(error)),
             };
             let cancelled = matches!(setup_error, Some(AgentError::Cancelled));
-            if cancelled && context.is_suspended() {
+            if setup_error.is_some() && context.is_suspended() {
                 return self.cancel_setup(&context, turn_id);
             }
             let prompt_inputs = context

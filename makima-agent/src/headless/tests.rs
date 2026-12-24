@@ -893,13 +893,18 @@ fn submission_setup_respects_admission_cancellation(cancelled: bool) {
                 events.try_recv().unwrap().event,
                 AgentEvent::ModelSwitched { .. }
             ));
+            assert!(
+                matches!(events.try_recv().unwrap().event, AgentEvent::ControlError { message } if message == format!("{SETUP_FAILED}: {MCP_INIT_CANCELLED}"))
+            );
         }
         assert!(events.is_empty());
         assert!(requests.is_empty());
+        // Initialization is only cancelled when the session closes, and then
+        // the journal keeps the input for the restart.
         let kept: &[&str] = if cancelled {
             &[FIRST_MESSAGE, CANCEL_MARKER]
         } else {
-            &[FIRST_MESSAGE]
+            &[]
         };
         assert_eq!(shown_texts(history.as_slice()), kept);
     });

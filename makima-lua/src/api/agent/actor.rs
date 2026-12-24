@@ -499,7 +499,7 @@ impl ActorBackend for LuaActorBackend {
             let (slots, setup_error) = match setup {
                 Ok(slots) => (slots, None),
                 // The journal still holds the input, for the next run.
-                Err(AgentError::Cancelled) if context.is_suspended() => {
+                Err(_) if context.is_suspended() => {
                     return BackendResult::EnteredRun(TurnOutcome::cancelled(
                         context.agent_id,
                         turn_id,
