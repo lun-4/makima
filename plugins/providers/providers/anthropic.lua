@@ -17,6 +17,11 @@ local EMPTY_TEXT = "(empty)"
 local EPHEMERAL = { type = "ephemeral" }
 local CACHED_TAIL_MESSAGES = 2
 local LONG_CONTEXT_SUFFIX = "%-1m$"
+-- https://platform.claude.com/docs/en/models/overview
+local LONG_CONTEXT_SINCE = { 4, 6 }
+-- https://platform.claude.com/docs/en/build-with-claude/vision
+local MAX_IMAGES = 100
+local LONG_CONTEXT_MAX_IMAGES = 600
 local FAST_BETA = "fast-mode-2026-02-01"
 -- The one model whose fast mode still asks for `FAST_BETA`.
 local FAST_BETA_MODEL = "claude-opus-5"
@@ -124,10 +129,10 @@ function M.claude_name(model_id)
 end
 
 -- The version and family of a Claude id, or nil for another model. Legacy ids
--- put the version first, and a longer number where the minor version goes is a
--- release date.
+-- put the version first, a longer number where the minor version goes is a
+-- release date, and the 1 of a `-1m` suffix is no version.
 local function claude_version(model_id)
-  local name = M.claude_name(model_id)
+  local name = M.claude_name((M.strip_long_context(model_id)))
   if not name then
     return nil
   end
@@ -190,6 +195,26 @@ end
 function M.strip_long_context(model_id)
   local bare, count = model_id:gsub(LONG_CONTEXT_SUFFIX, "")
   return bare, count > 0
+end
+
+-- The context window an id tells. Every Claude since 4.6 has the long one, so a
+-- new model gets it before a listing reports it. An id without a version has it
+-- only with the `-1m` suffix.
+function M.context_window(model_id)
+  local version = claude_version(model_id)
+  local _, long = M.strip_long_context(model_id)
+  if version then
+    long = at_least(version, LONG_CONTEXT_SINCE)
+  end
+  return long and M.LONG_CONTEXT_WINDOW or M.CONTEXT_WINDOW
+end
+
+-- The context window of descriptor {model}, by its id when it has none, and how
+-- many images one request may carry, which depends on the window.
+function M.limits(model)
+  local window = model.context_window or M.context_window(model.id)
+  local long = window > M.CONTEXT_WINDOW and M.claude_name(model.id)
+  return window, long and LONG_CONTEXT_MAX_IMAGES or MAX_IMAGES
 end
 
 -- The Anthropic API body.

@@ -18,7 +18,6 @@ local USAGE_PATH = "/api/oauth/usage"
 local OAUTH_BETA = "oauth-2025-04-20"
 local JSON_TYPE = "application/json"
 local AUTHORIZATION = "authorization"
-local LONG_CONTEXT_SUFFIX = "-1m"
 -- https://platform.claude.com/docs/en/build-with-claude/vision gives a size in
 -- base64, 10 MB for the API and 5 MB for Bedrock, which is 4/3 of the bytes.
 local MAX_IMAGE_BYTES = 7500000
@@ -27,13 +26,6 @@ local BEDROCK_MAX_IMAGE_BYTES = 3750000
 -- whole request (AWS itself 25). The rest is for the text: a million tokens of
 -- it take about 4 MB.
 local BEDROCK_MAX_REQUEST_IMAGE_BYTES = 15000000
-local MAX_IMAGES = 100
-local LONG_CONTEXT_MAX_IMAGES = 600
--- https://platform.claude.com/docs/en/models/overview gives the Claude 4 models
--- before 4.6 a 200k window and every later model 1M.
-local CLAUDE_4 = "claude%-%a+%-4[%-%.]?(%d*)"
-local LONG_CONTEXT_SINCE_MINOR = 6
-local MAX_MINOR_DIGITS = 2
 local NO_LONG_CONTEXT = '%s has no 1M context window, use it without "-1m"'
 local FIVE_HOURS = 5
 local MONEY_EXPONENT = 2
@@ -47,18 +39,16 @@ local SONNET = pricing(3.00, 15.00, 3.75, 0.30)
 local OPUS = pricing(5.00, 25.00, 6.25, 0.50)
 local FAST_OPUS = pricing(5.00, 25.00, 6.25, 0.50, { input = 10.00, output = 50.00 })
 
--- The config error for a `-1m` {id} whose model has a 200k window, or nil. A
--- longer number where the minor version goes is a release date.
+-- The config error for a `-1m` {id} whose model has a 200k window, or nil.
 local function refuse(id)
   local bare, long = codec.strip_long_context(id)
-  local minor = long and bare:match(CLAUDE_4)
-  if minor and (#minor > MAX_MINOR_DIGITS or (tonumber(minor) or 0) < LONG_CONTEXT_SINCE_MINOR) then
+  if long and codec.context_window(id) < codec.LONG_CONTEXT_WINDOW then
     return http.config_error(NO_LONG_CONTEXT:format(bare))
   end
 end
 
 local NOTES = [[
-Add `-1m` to a Claude model, like `claude-sonnet-4-6-1m`, to use the 1M token context window. Claude 4 models before 4.6 have a 200K window and refuse it.
+Claude models from 4.6 on have a 1M token context window, and Makima uses all of it. You no longer need the `-1m` suffix: `claude-opus-4-8-1m` still works and means `claude-opus-4-8`. Models before 4.6 have a 200K window and refuse the suffix.
 
 #### Amazon Bedrock
 
@@ -74,7 +64,7 @@ You need `AWS_REGION` and one of these for auth:
 | Container credentials | `AWS_CONTAINER_CREDENTIALS_FULL_URI` |
 | Gateway proxy | `CLAUDE_CODE_SKIP_BEDROCK_AUTH=1` + `ANTHROPIC_BEDROCK_BASE_URL` (skips signing, for a proxy that handles auth) |
 
-`ANTHROPIC_MODEL` overrides the model, `-1m` included, and `ANTHROPIC_BEDROCK_BASE_URL` the endpoint. Makima still shows the model you picked, with the limits and the price of the one it calls. These names match Claude Code, so a Bedrock setup from there works here as is.]]
+`ANTHROPIC_MODEL` overrides the model and `ANTHROPIC_BEDROCK_BASE_URL` the endpoint. Makima still shows the model you picked, with the limits and the price of the one it calls. These names match Claude Code, so a Bedrock setup from there works here as is.]]
 
 -- The first row of a tier is its default. An id without a row takes the row it
 -- starts with, so a model that has no fast mode needs one next to a model that
@@ -88,14 +78,12 @@ M.def = {
   model = "claude-sonnet-4-6",
   notes = NOTES,
   defaults = {
-    context_window = codec.CONTEXT_WINDOW,
     max_output_tokens = codec.MAX_OUTPUT_TOKENS,
     supports_thinking = true,
     supports_vision = true,
     -- For models since 4.7. An older one reads no more than its row says.
     max_image_edge = 2576,
     max_image_bytes = MAX_IMAGE_BYTES,
-    max_images = MAX_IMAGES,
     supports_tool_examples = true,
     supports_fast = false,
   },
@@ -164,13 +152,8 @@ M.def = {
       pricing = pricing(15.00, 75.00, 18.75, 1.50),
     },
   },
-  -- A `-1m` id is its base row with the long context window, which makes room
-  -- for more images.
   adjust = function(model)
-    if select(2, codec.strip_long_context(model.id)) then
-      model.context_window = codec.LONG_CONTEXT_WINDOW
-      model.max_images = LONG_CONTEXT_MAX_IMAGES
-    end
+    model.context_window, model.max_images = codec.limits(model)
     if bedrock.enabled() then
       model.max_image_bytes = BEDROCK_MAX_IMAGE_BYTES
       model.max_request_image_bytes = BEDROCK_MAX_REQUEST_IMAGE_BYTES
@@ -219,8 +202,8 @@ local function client(ctx, config)
   return api
 end
 
--- Every listed model, plus a `-1m` row for those whose input window reaches
--- the long context. {api} has `base` and `get_json(ctx, url, extra)`.
+-- Every listed model with the context window the API reports for it. {api} has
+-- `base` and `get_json(ctx, url, extra)`.
 function M.list_models(ctx, api)
   local rows, after = {}, nil
   repeat
@@ -232,10 +215,8 @@ function M.list_models(ctx, api)
     page = type(page) == "table" and page or {}
     for _, model in ipairs(type(page.data) == "table" and page.data or {}) do
       if type(model) == "table" and type(model.id) == "string" then
-        if type(model.max_input_tokens) == "number" and model.max_input_tokens >= codec.LONG_CONTEXT_WINDOW then
-          rows[#rows + 1] = { id = model.id .. LONG_CONTEXT_SUFFIX }
-        end
-        rows[#rows + 1] = { id = model.id }
+        local window = compat.limit(model.max_input_tokens)
+        rows[#rows + 1] = { id = model.id, context_window = window ~= 0 and window or nil }
       end
     end
     after = type(page.last_id) == "string" and page.last_id or nil

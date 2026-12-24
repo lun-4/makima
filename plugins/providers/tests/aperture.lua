@@ -179,6 +179,17 @@ t.case("routed_models_take_the_routed_tables", function()
   t.eq(described("ollama/qwen3").supports_thinking, false)
 end)
 
+t.case("claude_has_the_window_and_the_images_of_the_anthropic_provider", function()
+  for id, expected in pairs({
+    ["anthropic/claude-opus-5"] = { 1000000, 600 },
+    ["anthropic/claude-opus-5-1m"] = { 1000000, 600 },
+    ["anthropic/claude-haiku-4-5"] = { 200000, 100 },
+  }) do
+    local model = described(id)
+    t.same({ model.context_window, model.max_images }, expected, id)
+  end
+end)
+
 t.case("overrides_win_over_routed_tables", function()
   local model = described(
     "anthropic/" .. ROUTED_MODEL,

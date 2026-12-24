@@ -154,15 +154,19 @@ local function routed_protocol(id, defaults)
   return { base_url = route.def.base_url, defaults = defaults, stream = route.stream, list_models = route.list_models }
 end
 
+-- The limits of descriptor {model} on the Anthropic protocol, where they depend
+-- on the model.
+local function claude_defaults(model)
+  local window, images = anthropic.limits(model)
+  return { context_window = window, max_images = images, max_output_tokens = anthropic.MAX_OUTPUT_TOKENS }
+end
+
 -- Each protocol's default base URL, limits for models nothing describes,
 -- stream and listing.
 M.PROTOCOLS = {
   openai = openai_protocol(chat_stream),
   ["openai-responses"] = openai_protocol(responses_stream),
-  anthropic = routed_protocol(
-    "anthropic",
-    { context_window = anthropic.CONTEXT_WINDOW, max_output_tokens = anthropic.MAX_OUTPUT_TOKENS }
-  ),
+  anthropic = routed_protocol("anthropic", claude_defaults),
   google = routed_protocol("google", { context_window = 1000000, max_output_tokens = 65536 }),
 }
 
@@ -252,9 +256,10 @@ end
 -- {info} with the declared fields over it and the protocol's limits under
 -- it. Thinking counts as supported unless something says otherwise.
 function M.describe(protocol, section, info)
-  local out = table.clone(protocol.defaults)
+  local given, defaults = over(info, declared_models(section)), protocol.defaults
+  local out = type(defaults) == "function" and defaults(given) or table.clone(defaults)
   out.supports_thinking = true
-  for key, value in pairs(over(info, declared_models(section))) do
+  for key, value in pairs(given) do
     out[key] = value
   end
   return out

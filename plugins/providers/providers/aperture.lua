@@ -120,7 +120,13 @@ function M.describe(info, config)
   if route then
     local native = compat.describe(route.def, { id = model_id })
     out.context_window, out.max_output_tokens = native.context_window, native.max_output_tokens
-    for _, key in ipairs({ "supports_thinking", "supports_vision", "supports_fast", "supports_tool_examples" }) do
+    for _, key in ipairs({
+      "supports_thinking",
+      "supports_vision",
+      "supports_fast",
+      "supports_tool_examples",
+      "max_images",
+    }) do
       if out[key] == nil then
         out[key] = native[key]
       end

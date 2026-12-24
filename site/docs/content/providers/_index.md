@@ -57,32 +57,32 @@ Local servers list a host variable instead, and the `base_url` saved by `makima 
 
 | Tier | Model | Pricing (in/out per 1M tokens) | Limits |
 |------|-------|-------------------------------|--------|
-| weak | **claude-haiku-5-5** (default) | $0.10 / $0.50 | 200K ctx / 128K out |
+| weak | **claude-haiku-5-5** (default) | $0.10 / $0.50 | 1000K ctx / 128K out |
 | weak | claude-haiku-4-5 | $1.00 / $5.00 | 200K ctx / 64K out |
-| medium | **claude-sonnet-5** (default) | $2.00 / $10.00 | 200K ctx / 128K out |
-| medium | claude-sonnet-5-5 | $2.00 / $10.00 | 200K ctx / 128K out |
-| medium | claude-sonnet-4-6 | $3.00 / $15.00 | 200K ctx / 128K out |
+| medium | **claude-sonnet-5** (default) | $2.00 / $10.00 | 1000K ctx / 128K out |
+| medium | claude-sonnet-5-5 | $2.00 / $10.00 | 1000K ctx / 128K out |
+| medium | claude-sonnet-4-6 | $3.00 / $15.00 | 1000K ctx / 128K out |
 | medium | claude-sonnet-4-5 | $3.00 / $15.00 | 200K ctx / 64K out |
 | medium | claude-sonnet-4 | $3.00 / $15.00 | 200K ctx / 64K out |
-| medium | claude-sonnet-5-6 | $2.00 / $10.00 | 200K ctx / 128K out |
-| strong | **claude-opus-5** (default) | $5.00 / $25.00 | 200K ctx / 128K out |
-| strong | claude-opus-5-5 | $4.00 / $20.00 | 200K ctx / 128K out |
-| strong | claude-opus-5-6 | $4.00 / $20.00 | 200K ctx / 128K out |
-| strong | claude-opus-4-8 | $5.00 / $25.00 | 200K ctx / 128K out |
-| strong | claude-opus-4-7 | $5.00 / $25.00 | 200K ctx / 128K out |
-| strong | claude-opus-4-6 | $5.00 / $25.00 | 200K ctx / 128K out |
+| medium | claude-sonnet-5-6 | $2.00 / $10.00 | 1000K ctx / 128K out |
+| strong | **claude-opus-5** (default) | $5.00 / $25.00 | 1000K ctx / 128K out |
+| strong | claude-opus-5-5 | $4.00 / $20.00 | 1000K ctx / 128K out |
+| strong | claude-opus-5-6 | $4.00 / $20.00 | 1000K ctx / 128K out |
+| strong | claude-opus-4-8 | $5.00 / $25.00 | 1000K ctx / 128K out |
+| strong | claude-opus-4-7 | $5.00 / $25.00 | 1000K ctx / 128K out |
+| strong | claude-opus-4-6 | $5.00 / $25.00 | 1000K ctx / 128K out |
 | strong | claude-opus-4-5 | $5.00 / $25.00 | 200K ctx / 64K out |
-| strong | claude-fable-5 | $10.00 / $50.00 | 200K ctx / 128K out |
-| strong | claude-fable-5-1 | $10.00 / $50.00 | 200K ctx / 128K out |
-| strong | claude-fable-5-2 | $8.00 / $40.00 | 200K ctx / 128K out |
+| strong | claude-fable-5 | $10.00 / $50.00 | 1000K ctx / 128K out |
+| strong | claude-fable-5-1 | $10.00 / $50.00 | 1000K ctx / 128K out |
+| strong | claude-fable-5-2 | $8.00 / $40.00 | 1000K ctx / 128K out |
 | strong | claude-opus-4-0 | $15.00 / $75.00 | 200K ctx / 32K out |
-| strong | claude-mythos-5 | $10.00 / $50.00 | 200K ctx / 128K out |
-| strong | claude-mythos-5-1 | $10.00 / $50.00 | 200K ctx / 128K out |
-| strong | claude-mythos-5-2 | $8.00 / $40.00 | 200K ctx / 128K out |
+| strong | claude-mythos-5 | $10.00 / $50.00 | 1000K ctx / 128K out |
+| strong | claude-mythos-5-1 | $10.00 / $50.00 | 1000K ctx / 128K out |
+| strong | claude-mythos-5-2 | $8.00 / $40.00 | 1000K ctx / 128K out |
 | strong | claude-opus-4-1 | $15.00 / $75.00 | 200K ctx / 32K out |
 | strong | claude-opus-4-20250514 | $15.00 / $75.00 | 200K ctx / 32K out |
 
-Add `-1m` to a Claude model, like `claude-sonnet-4-6-1m`, to use the 1M token context window. Claude 4 models before 4.6 have a 200K window and refuse it.
+Claude models from 4.6 on have a 1M token context window, and Makima uses all of it. You no longer need the `-1m` suffix: `claude-opus-4-8-1m` still works and means `claude-opus-4-8`. Models before 4.6 have a 200K window and refuse the suffix.
 
 #### Amazon Bedrock
 
@@ -98,7 +98,7 @@ You need `AWS_REGION` and one of these for auth:
 | Container credentials | `AWS_CONTAINER_CREDENTIALS_FULL_URI` |
 | Gateway proxy | `CLAUDE_CODE_SKIP_BEDROCK_AUTH=1` + `ANTHROPIC_BEDROCK_BASE_URL` (skips signing, for a proxy that handles auth) |
 
-`ANTHROPIC_MODEL` overrides the model, `-1m` included, and `ANTHROPIC_BEDROCK_BASE_URL` the endpoint. Makima still shows the model you picked, with the limits and the price of the one it calls. These names match Claude Code, so a Bedrock setup from there works here as is.
+`ANTHROPIC_MODEL` overrides the model and `ANTHROPIC_BEDROCK_BASE_URL` the endpoint. Makima still shows the model you picked, with the limits and the price of the one it calls. These names match Claude Code, so a Bedrock setup from there works here as is.
 
 ### OpenAI
 

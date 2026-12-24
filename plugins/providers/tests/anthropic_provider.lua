@@ -243,6 +243,7 @@ t.case("long_context_is_refused_on_a_model_with_a_200k_window", function()
     end)
   end
   for _, id in ipairs({
+    "claude-3-5-sonnet-20241022",
     "claude-opus-4",
     "claude-opus-4-0",
     "claude-opus-4-20250514",
@@ -263,44 +264,70 @@ t.case("long_context_is_refused_on_a_model_with_a_200k_window", function()
   refused(BEDROCK_ENV, "us.anthropic.claude-haiku-4-5-20251001-v1:0")
 end)
 
-t.case("long_context_is_taken_by_later_and_unknown_models", function()
-  for _, id in ipairs({
-    "claude-opus-4-6",
-    "claude-opus-4-7",
-    "claude-sonnet-4-6",
-    "claude-opus-5",
-    "claude-opus-5-6",
-    "claude-haiku-5-5",
-    "claude-fable-5",
-    "claude-unlisted",
-  }) do
-    local _, _, model = prepared({ [KEY_ENV] = "k" }, id .. "-1m")
-    t.eq(model.context_window, codec.LONG_CONTEXT_WINDOW, id)
-    t.eq(model.max_images, 600, id)
+t.case("the_version_decides_the_window_until_discovery_answers", function()
+  local function window(id, env)
+    local _, _, model = prepared(env or { [KEY_ENV] = "k" }, id)
+    return { model.context_window, model.max_images }
   end
-  local _, _, short = prepared({ [KEY_ENV] = "k" }, "claude-haiku-4-5")
-  t.eq(short.context_window, codec.CONTEXT_WINDOW)
+  local short, long = { codec.CONTEXT_WINDOW, 100 }, { codec.LONG_CONTEXT_WINDOW, 600 }
+  for id, expected in pairs({
+    ["claude-haiku-4-5"] = short,
+    ["claude-opus-4-5-20251101"] = short,
+    ["claude-opus-4-20250514"] = short,
+    ["claude-3-haiku-20240307"] = short,
+    ["claude-opus-4-6"] = long,
+    ["claude-sonnet-4-6"] = long,
+    ["claude-haiku-5-5"] = long,
+    ["claude-fable-5"] = long,
+    ["claude-opus-5-6"] = long,
+    ["claude-haiku-6"] = long,
+    ["claude-novel-7-20270101"] = long,
+    ["claude-unlisted"] = short,
+    ["claude-unlisted-1m"] = long,
+  }) do
+    t.same(window(id), expected, id)
+  end
+  t.same(window("us.anthropic.claude-opus-4-8", BEDROCK_ENV), long)
+  t.same(window("us.anthropic.claude-haiku-4-5-20251001-v1:0", BEDROCK_ENV), short)
 end)
 
-t.case("prepare_describes_snapshots_long_context_and_unknown_models", function()
+t.case("a_saved_long_context_id_is_the_plain_model", function()
+  for _, id in ipairs({ "claude-opus-4-6", "claude-sonnet-5-6", "claude-opus-5", "claude-fable-5-2" }) do
+    local _, _, plain = prepared({ [KEY_ENV] = "k" }, id)
+    local _, _, saved = prepared({ [KEY_ENV] = "k" }, id .. "-1m")
+    t.eq(saved.id, id .. "-1m")
+    saved.id = id
+    t.same(saved, plain, id)
+  end
+end)
+
+t.case("a_reported_window_wins_over_the_version", function()
+  t.with_env({ [KEY_ENV] = "k" }, function()
+    for window, images in pairs({ [codec.CONTEXT_WINDOW] = 100, [500000] = 600 }) do
+      for _, id in ipairs({ "claude-opus-5", "claude-opus-5-1m" }) do
+        local _, model = spec.prepare(t.provider_ctx({}), { id = id, context_window = window }, {})
+        t.eq(model.context_window, window, id)
+        t.eq(model.max_images, images, id)
+      end
+    end
+  end)
+end)
+
+t.case("prepare_describes_snapshots_and_unknown_models", function()
   local _, _, snapshot = prepared({ [KEY_ENV] = "k" }, "claude-sonnet-4-5-20250929")
   t.eq(snapshot.max_output_tokens, 64000)
   t.eq(snapshot.pricing.input, 3.00)
   t.eq(snapshot.tier, "medium")
-  local _, _, long = prepared({ [KEY_ENV] = "k" }, "claude-opus-5-1m")
-  t.eq(long.context_window, codec.LONG_CONTEXT_WINDOW)
-  t.eq(long.supports_fast, true)
-  t.eq(long.pricing.fast.output, 50.00)
   local _, _, unknown = prepared({ [KEY_ENV] = "k" }, "claude-99-turbo")
   t.same(unknown, {
     id = "claude-99-turbo",
-    context_window = 200000,
+    context_window = 1000000,
     max_output_tokens = 128000,
     supports_thinking = true,
     supports_vision = true,
     max_image_edge = 2576,
     max_image_bytes = 7500000,
-    max_images = 100,
+    max_images = 600,
     supports_tool_examples = true,
     supports_fast = false,
   })
@@ -313,9 +340,8 @@ t.case("image_limits_follow_the_model_and_the_endpoint", function()
     return { model.max_image_edge, model.max_image_bytes, model.max_images, model.max_request_image_bytes }
   end
   t.same(limits(api, "claude-sonnet-4-5-20250929"), { 1568, 7500000, 100 })
-  t.same(limits(api, "claude-opus-4-8"), { 2576, 7500000, 100 })
-  t.same(limits(api, "claude-opus-4-8-1m"), { 2576, 7500000, 600 })
-  t.same(limits(BEDROCK_ENV, "claude-opus-4-8"), { 2576, 3750000, 100, 15000000 })
+  t.same(limits(api, "claude-opus-4-8"), { 2576, 7500000, 600 })
+  t.same(limits(BEDROCK_ENV, "claude-opus-4-8"), { 2576, 3750000, 600, 15000000 })
 end)
 
 t.case("bedrock_describes_the_model_anthropic_model_names", function()
@@ -376,10 +402,15 @@ t.case("the_first_model_of_a_tier_is_its_default", function()
   t.same(defaults, { weak = "claude-haiku-5-5", medium = "claude-sonnet-5", strong = "claude-opus-5" })
 end)
 
-t.case("discover_pages_adds_long_context_rows_and_keeps_curated", function()
+t.case("discover_pages_reads_windows_and_keeps_curated", function()
   local ctx = t.provider_ctx({
     json({
-      data = { { id = "claude-opus-4-8", max_input_tokens = 1000000 }, { id = "claude-new-9" } },
+      data = {
+        { id = "claude-opus-4-8", max_input_tokens = 1000000 },
+        { id = "claude-opus-4-7", max_input_tokens = 300000 },
+        { id = "claude-new-9" },
+        { id = "claude-newer-9", max_input_tokens = 0 },
+      },
       has_more = true,
       last_id = "claude-new-9",
     }),
@@ -392,15 +423,20 @@ t.case("discover_pages_adds_long_context_rows_and_keeps_curated", function()
   t.eq(ctx.requests[1].url, ORIGIN .. "/v1/models?limit=1000")
   t.eq(ctx.requests[2].url, ORIGIN .. "/v1/models?limit=1000&after_id=claude-new-9")
   t.eq(ctx.requests[2].headers["x-api-key"], "k")
-  local ids = {}
+  local ids, windows = {}, {}
   for index, model in ipairs(models) do
     ids[model.id] = index
+    windows[model.id] = model.context_window
+    t.eq(select(2, codec.strip_long_context(model.id)), false, model.id)
   end
   t.eq(ids[spec.models[1].id], 1)
-  assert(ids["claude-opus-4-8-1m"] > #spec.models)
-  t.eq(models[ids["claude-opus-4-8-1m"]].context_window, codec.LONG_CONTEXT_WINDOW)
+  t.eq(#models, #spec.models + 3)
   t.eq(models[ids["claude-opus-4-5-20251101"]].max_output_tokens, 64000)
-  assert(ids["claude-new-9"])
+  t.eq(windows["claude-opus-4-5-20251101"], codec.CONTEXT_WINDOW)
+  t.eq(windows["claude-opus-4-8"], codec.LONG_CONTEXT_WINDOW)
+  t.eq(windows["claude-opus-4-7"], 300000)
+  t.eq(windows["claude-new-9"], codec.LONG_CONTEXT_WINDOW)
+  t.eq(windows["claude-newer-9"], codec.LONG_CONTEXT_WINDOW)
 end)
 
 t.case("discover_without_api_access_lists_curated", function()
