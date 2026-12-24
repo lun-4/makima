@@ -81,9 +81,18 @@ Names may follow Rust and Kotlin habits. A change of meaning is written here fir
 
 - `ThreadHandle::close` is `leave` in Kotlin, through `android/uniffi.toml`: UniFFI makes every object `AutoCloseable` with a `close()` of its own. Nothing to do in `ukai-phone`.
 - The app uses the generated types as they are, also in its fake core, which implements `CoreInterface` and extends `ThreadHandle(NoHandle)`. So a change of the interface shows as a compile error there.
-- When the machine cannot be reached, `enroll` says "cannot reach the node: deadline has elapsed". The user knows no node and no deadline: "The machine does not answer. Is it on, and online?" would do.
-- After a thread is opened again, a call of `bash` has only `bash` as its header. The app then shows the first line of its output. The description of the call would be better.
+- `ThreadListener::unqueued(text)`: a message that waited for the turn which the user stopped. It is the user's again, and comes besides `sent`.
+- `Contact::Lost` and `ThreadLink::Lost` carry a sentence without its full stop, with the machine's name: "kotys does not answer".
 - `Item.Tool.state`, `ThreadStatus.queued`, `Started.next`, `CopyPlan`: good as committed, nothing to change.
+
+## Found with a real model and two machines
+
+What a phone cannot mend, as the worker or the daemon would have to say it:
+
+- An ask does not say what a longer-lasting choice allows. The terminal shows `git *` for `git log`; the app can only say that it is wider. `PermissionMeta` could carry it.
+- A client that joins in the middle of an answer hears only the rest of it. The app keeps what it had and marks the gap with `…`; one that opens the thread then sees the end first, until the answer is whole.
+- `updated_at` of a thread stays at the time it was made, so the list tells its age and sorts by it.
+- A thread without a project runs on whichever machine answers the phone, also on one without a provider.
 
 ## The UI
 
