@@ -545,6 +545,7 @@ fn event_loop_on<'t>(
         opening_sessions: HashMap::new(),
         toast_timers: ToastTimers::default(),
         views: PublishedViews::default(),
+        reported_blocked_tools: Default::default(),
     }
 }
 

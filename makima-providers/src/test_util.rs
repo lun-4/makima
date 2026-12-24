@@ -1,18 +1,25 @@
-//! Registry fakes for tests that need providers without plugins or network.
+//! Registry fakes for tests that need providers without plugins or network,
+//! and images heavy enough to meet a limit.
 
+use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use flume::{Receiver, Sender};
+use image::{ImageFormat, Rgb, RgbImage};
 use makima_domain::LockExt;
 use serde_json::Value;
 
 use crate::login::{AuthSpec, AuthState, AuthStatus, InteractionService};
 use crate::provider::{BoxFuture, unconfigured};
 use crate::{
-    AgentError, Model, ModelInfo, ModelTiers, PreparedProvider, ProviderBackend, ProviderRegistry,
-    RegisteredProvider,
+    AgentError, ImageMediaType, ImageSource, Model, ModelInfo, ModelTiers, PreparedProvider,
+    ProviderBackend, ProviderRegistry, RegisteredProvider,
 };
+
+const NOISE_SEED: u64 = 0x2545_f491_4f6c_dd1d;
 
 /// What a fake provider's auth checks answer. Clones share it, so a test can
 /// log the provider in and out, or hold its checks back, under a registry.
@@ -181,4 +188,24 @@ pub fn offline_models(models: &[&str]) -> ProviderRegistry {
 /// [`offline_registry`] of {ids} without curated models.
 pub fn offline_ids(ids: &[&str]) -> ProviderRegistry {
     offline_registry(ids.iter().map(|id| (*id, Vec::new())).collect())
+}
+
+/// A PNG of {width} by {height} noise, always the same one. PNG cannot
+/// compress noise, so the image weighs about three bytes a pixel.
+pub fn noise_image(width: u32, height: u32) -> ImageSource {
+    let mut state = NOISE_SEED;
+    let pixels = RgbImage::from_fn(width, height, |_, _| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        Rgb([state as u8, (state >> 8) as u8, (state >> 16) as u8])
+    });
+    let mut png = Cursor::new(Vec::new());
+    pixels
+        .write_to(&mut png, ImageFormat::Png)
+        .expect("encode a png");
+    ImageSource::new(
+        ImageMediaType::Png,
+        STANDARD.encode(png.into_inner()).into(),
+    )
 }

@@ -18,10 +18,10 @@ use makima_domain::id::SessionRef;
 use makima_providers::login::{AuthState, AuthStatus, InteractionService};
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
-    AgentError, ConversationEnd, Invocation, Message, Model, ModelInfo, ModelSettings, ModelTiers,
-    PreparedProvider, ProviderBackend, ProviderEvent, ProviderRegistry, ProviderUsage,
-    RegisteredProvider, RequestDelivery, RequestDeliveryMarker, RetryKind, StopReason,
-    StreamResponse, ThinkingConfig, TokenUsage,
+    AgentError, ConversationEnd, Invocation, Message, Model, ModelDefaults, ModelInfo,
+    ModelSettings, ModelTiers, PreparedProvider, ProviderBackend, ProviderEvent, ProviderRegistry,
+    ProviderUsage, RegisteredProvider, RequestDelivery, RequestDeliveryMarker, RetryKind,
+    StopReason, StreamResponse, ThinkingConfig, TokenUsage,
 };
 use makima_storage::auth::load_credentials;
 use mlua::{
@@ -128,6 +128,7 @@ fn registered(
         backend: Arc::new(LuaBackend {
             requests: requests.clone(),
             callbacks: Arc::new(callbacks),
+            defaults: spec.defaults.clone(),
             tiers: tiers.clone(),
         }),
     })
@@ -316,6 +317,7 @@ impl Callbacks {
 struct LuaBackend {
     requests: Sender<Request>,
     callbacks: Arc<Callbacks>,
+    defaults: ModelDefaults,
     tiers: ModelTiers,
 }
 
@@ -373,6 +375,7 @@ impl ProviderBackend for LuaBackend {
     ) -> BoxFuture<'static, Result<PreparedProvider, AgentError>> {
         let requests = self.requests.clone();
         let callbacks = Arc::clone(&self.callbacks);
+        let defaults = self.defaults.clone();
         let tiers = self.tiers.clone();
         Box::pin(async move {
             let job_callbacks = Arc::clone(&callbacks);
@@ -395,7 +398,9 @@ impl ProviderBackend for LuaBackend {
                         info.id, model.id.id
                     )));
                 }
-                Some(info) => Model::from_info(&model.id.provider, &info, &tiers),
+                Some(info) => {
+                    Model::from_info(&model.id.provider, &info.with_defaults(&defaults), &tiers)
+                }
                 None => model,
             };
             Ok(PreparedProvider {
@@ -409,6 +414,10 @@ impl ProviderBackend for LuaBackend {
                 }),
             })
         })
+    }
+
+    fn defaults(&self) -> ModelDefaults {
+        self.defaults.clone()
     }
 
     fn discover(

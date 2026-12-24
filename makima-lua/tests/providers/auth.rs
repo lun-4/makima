@@ -21,8 +21,8 @@ use makima_lua::test_support::spawn_host;
 use makima_providers::login::{AuthState, InteractionRequest, InteractionService};
 use makima_providers::provider::BoxFuture;
 use makima_providers::{
-    AgentError, Invocation, InvocationPurpose, Message, ModelId, ModelSettings, ModelTiers,
-    ProviderRegistry, RequestDelivery, RetryKind,
+    AgentError, ImageLimits, Invocation, InvocationPurpose, Message, ModelId, ModelSettings,
+    ModelTiers, ProviderRegistry, RequestDelivery, RetryKind,
 };
 use makima_storage::StateDir;
 use makima_storage::auth::{load_credentials, save_credentials};
@@ -420,6 +420,33 @@ fn malformed_provider_section_is_skipped_without_aborting_bundled_plugin() {
             .registry
             .model(&ModelId::parse(VALID_CUSTOM_MODEL).unwrap())
             .is_ok()
+    );
+}
+
+#[test]
+fn a_model_in_providers_toml_declares_its_image_limits() {
+    const MAX_IMAGE_EDGE: u32 = 1024;
+    let state = TempDir::new().unwrap();
+    fs::write(
+        state.path().join(PROVIDERS_FILE),
+        format!(
+            "[{VALID_CUSTOM_PROVIDER}]\nprotocol = \"openai\"\nbase_url = \"http://example.test/v1\"\napi_key = \"{KEY}\"\n\n[[{VALID_CUSTOM_PROVIDER}.models]]\nid = \"model\"\nmax_image_edge = {MAX_IMAGE_EDGE}\nmax_images = 1\n"
+        ),
+    )
+    .unwrap();
+
+    let fixture = Fixture::with_plugin_state(BUNDLED_PLUGIN, BUNDLED_SOURCE, state);
+
+    let id = ModelId::parse(VALID_CUSTOM_MODEL).unwrap();
+    let model = fixture.registry.model(&id).unwrap();
+    let prepared = smol::block_on(bounded(fixture.registry.prepare(model))).unwrap();
+    assert_eq!(
+        prepared.model.image_limits,
+        ImageLimits {
+            max_image_edge: MAX_IMAGE_EDGE,
+            max_images: 1,
+            ..ImageLimits::default()
+        }
     );
 }
 

@@ -56,7 +56,10 @@ use crate::{
     PluginHost, SplashFrame,
 };
 
-pub use crate::api::fs::{FsBackend, FsError, FsMeta, InMemoryFs, InMemoryOffloadBackend, RealFs};
+pub use crate::api::fs::{
+    ByteWindow, FsBackend, FsError, FsMeta, InMemoryFs, InMemoryOffloadBackend, LineWindow,
+    MAX_READ_BYTES, READ_MEMORY_ERR, RealFs,
+};
 
 /// Synthetic state dir for hosts booted by [`spawn_host_for_tests`].
 /// Never created on the real disk; hosts run on the in-memory backend.
@@ -67,6 +70,7 @@ pub const HANG_GUARD: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 pub use crate::api::compaction::{RESERVED_STRATEGY_ERROR, UNKNOWN_STRATEGY_ERROR};
+pub use crate::api::util::ctx::{NO_OFFLOAD_STORE_MSG, OUTPUT_HOOKED_MSG};
 pub use crate::api::util::dispatch::MAX_HOOK_DEPTH;
 pub use crate::runtime::{COMMAND_HANDLER_UNAVAILABLE, MAX_INFLIGHT_TOOLS};
 

@@ -42,7 +42,17 @@ one line stays              ~20k tokens never seen
 
 **Deferred MCP tools.** An MCP server with 100 tools would ship 100 definitions in every request. Makima loads a single `tool_search` tool instead; the model searches when it actually needs something and only the matches load. See [MCP](/docs/mcp/#tool-search).
 
-**Cut, but not lost.** Tool output is capped (`agent.max_output_bytes`, `agent.max_output_lines`). When bash, grep, glob, webfetch, websearch, `code_execution` or an MCP tool exceeds a cap, its full output is saved to a file. The model gets a preview and a footer with this format:
+**Cut, but not lost.** Tool output is capped (`agent.max_output_bytes`, `agent.max_output_lines`). When bash, grep, glob, webfetch, websearch, `code_execution` or an MCP tool exceeds a cap, its output is saved to a file. The model gets a preview that says where to find the rest.
+
+`bash` and `code_execution` cut their output while it streams, so a command that prints for minutes does not fill memory. The preview is the start and the end, with a marker between them that counts what is missing:
+
+```
+[truncated L lines, N bytes; full output in PATH; inspect with read or grep; use bash for long lines]
+```
+
+The marker says "full output" only when the file holds all of it. A file stops at its size limit, and `bash` saves only the first MiB of a longer line. The marker then says `S bytes of the output saved to PATH, M bytes not saved` instead.
+
+The other tools put a footer after the preview. So do `bash` and `code_execution` when an [output hook](/docs/hooks/#trimming-output) filters them:
 
 ```
 [output truncated: N bytes saved to PATH[, M bytes discarded]; inspect with read or grep; use bash for long lines[; saved search results also contain clipped lines]]

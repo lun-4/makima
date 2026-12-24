@@ -135,7 +135,7 @@ impl App {
     }
 
     /// The live config of chat {index}'s agent; a dormant one has none.
-    fn chat_config(&self, index: usize) -> Option<Arc<EffectiveAgentConfig>> {
+    pub(super) fn chat_config(&self, index: usize) -> Option<Arc<EffectiveAgentConfig>> {
         let agent = self.chats[index].agent_id?;
         self.root_agent
             .as_ref()?

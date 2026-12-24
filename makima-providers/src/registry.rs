@@ -19,7 +19,7 @@ use tracing::warn;
 
 use crate::error::AgentError;
 use crate::login::{AuthSpec, AuthState, AuthStatus, InteractionService};
-use crate::model::{Model, ModelError, ModelInfo, ModelReport, ModelTier};
+use crate::model::{Model, ModelDefaults, ModelError, ModelInfo, ModelReport, ModelTier};
 use crate::model_tiers::ModelTiers;
 use crate::provider::{BoxFuture, ModelBatch, Provider};
 
@@ -35,6 +35,11 @@ pub trait ProviderBackend: Send + Sync {
         model: Model,
         info: ModelInfo,
     ) -> BoxFuture<'static, Result<PreparedProvider, AgentError>>;
+
+    /// What the provider declares for every model whose descriptor does not.
+    fn defaults(&self) -> ModelDefaults {
+        ModelDefaults::default()
+    }
 
     /// Lists the models the provider offers right now; `None` when it only
     /// offers its curated descriptors. {refresh} asks it to bypass any cache.
@@ -245,7 +250,8 @@ impl Entry {
     }
 
     /// The descriptor whose id is the longest prefix of {model_id}, as the
-    /// providers' own lookup matches a dated or suffixed id, renamed to it.
+    /// providers' own lookup matches a dated or suffixed id, renamed to it,
+    /// with the provider's defaults filled in.
     fn resolved(&self, model_id: &str) -> ModelInfo {
         self.models()
             .iter()
@@ -258,6 +264,7 @@ impl Entry {
                     ..info.clone()
                 },
             )
+            .with_defaults(&self.backend.defaults())
     }
 
     fn ids(&self, provider: &Arc<str>) -> Vec<ModelId> {
