@@ -2,7 +2,8 @@
 //!
 //! `Open` asks the daemon for the impact (`RevocationImpactOf`), and so does every choice, since
 //! whoever stays takes others along. Only the newest answer counts. A choice holds while a machine is
-//! no question for a moment. `Confirm` sends what is on screen.
+//! no question for a moment, and one whose impact cannot be known is taken back. `Confirm` sends what
+//! is on screen, and does nothing while that may still change.
 
 use std::collections::BTreeSet;
 
@@ -25,19 +26,28 @@ const SHUT_OUT: &str = "out ";
 const IMPACT: &str = "what a revocation does";
 const SHORT_ID_CHARS: usize = 8;
 
-struct Asking {
-    machine: String,
-    name: String,
+/// What the user decides, and what the daemon said to it.
+#[derive(Clone, Default)]
+struct Decided {
     /// `None` until the daemon said what there is to decide.
     fates: Option<Vec<Fate>>,
     /// Those that were shut out and that the user lets back in.
     back: BTreeSet<String>,
-    newest: AskId,
+}
+
+struct Asking {
+    machine: String,
+    name: String,
+    decided: Decided,
+    /// As it was with the last answer.
+    answered: Decided,
+    /// The newest question, until it is answered.
+    asked: Option<AskId>,
 }
 
 impl Asking {
     fn chosen(&self, kind: &str, is_kept: bool) -> Vec<String> {
-        let fates = self.fates.iter().flatten();
+        let fates = self.decided.fates.iter().flatten();
         let chosen = fates.filter(|fate| fate.is_kept == is_kept);
         let ids = chosen.filter_map(|fate| fate.key.strip_prefix(kind));
         ids.map(str::to_owned).collect()
@@ -53,9 +63,9 @@ impl Asking {
     }
 
     fn ask(&mut self, turn: &mut Turn<'_>) {
-        let back = self.back.iter().cloned().collect();
+        let back = self.decided.back.iter().cloned().collect();
         let call = self.call(IMPACT_OF, back);
-        self.newest = turn.out.ask(Asker::Revocation, call);
+        self.asked = Some(turn.out.ask(Asker::Revocation, call));
     }
 
     fn take(&mut self, known: &Known, impact: Impact) {
@@ -68,25 +78,35 @@ impl Asking {
         let shut_out = impact.revoked.into_iter().map(|id| Fate {
             key: format!("{SHUT_OUT}{id}"),
             label: format!("Keep {} out", name_of(known, &id)),
-            is_kept: !self.back.contains(&id),
+            is_kept: !self.decided.back.contains(&id),
         });
-        self.fates = Some(let_in.chain(shut_out).collect());
+        self.decided.fates = Some(let_in.chain(shut_out).collect());
+        self.answered.clone_from(&self.decided);
     }
 
     fn choose(&mut self, turn: &mut Turn<'_>, key: &str, is_kept: bool) {
-        let mut fates = self.fates.iter_mut().flatten();
+        let mut fates = self.decided.fates.iter_mut().flatten();
         let Some(fate) = fates.find(|fate| fate.key == key) else {
             return;
         };
         fate.is_kept = is_kept;
         if let Some(id) = key.strip_prefix(SHUT_OUT) {
             if is_kept {
-                self.back.remove(id);
+                self.decided.back.remove(id);
             } else {
-                self.back.insert(id.to_owned());
+                self.decided.back.insert(id.to_owned());
             }
         }
         self.ask(turn);
+    }
+
+    fn view(&self) -> Option<Revocation> {
+        Some(Revocation {
+            machine: self.machine.clone(),
+            name: self.name.clone(),
+            fates: self.decided.fates.clone()?,
+            is_asking: self.asked.is_some(),
+        })
     }
 }
 
@@ -111,9 +131,9 @@ impl Revoking {
                 let mut asking = Asking {
                     name: name.to_owned(),
                     machine,
-                    fates: None,
-                    back: BTreeSet::new(),
-                    newest: AskId::default(),
+                    decided: Decided::default(),
+                    answered: Decided::default(),
+                    asked: None,
                 };
                 asking.ask(turn);
                 self.asking = Some(asking);
@@ -121,7 +141,10 @@ impl Revoking {
             (RevokeAction::Choose { key, is_kept }, Some(asking)) => {
                 asking.choose(turn, &key, is_kept);
             }
-            (RevokeAction::Confirm, Some(asking)) if asking.fates.is_some() => {
+            // The screen may not have the last answer yet.
+            (RevokeAction::Confirm, Some(asking))
+                if asking.asked.is_none() && asking.view() == self.shown =>
+            {
                 let call = asking.call(REVOKE, asking.chosen(SHUT_OUT, false));
                 turn.out.ask(Asker::Nobody, call);
                 self.asking = None;
@@ -153,9 +176,10 @@ impl Part for Revoking {
         if *asker != Asker::Revocation {
             return false;
         }
-        let Some(asking) = self.asking.as_mut().filter(|it| it.newest == ask) else {
+        let Some(asking) = self.asking.as_mut().filter(|it| it.asked == Some(ask)) else {
             return true;
         };
+        asking.asked = None;
         let impact = match answer {
             Ok(impact) => read(turn.out, IMPACT, impact),
             Err(error) => {
@@ -165,8 +189,10 @@ impl Part for Revoking {
         };
         if let Some(impact) = impact {
             asking.take(turn.known, impact);
-        } else if asking.fates.is_none() {
+        } else if asking.answered.fates.is_none() {
             self.asking = None;
+        } else {
+            asking.decided.clone_from(&asking.answered);
         }
         true
     }
@@ -182,13 +208,7 @@ impl Part for Revoking {
     fn late(&mut self, _turn: &mut Turn<'_>) {}
 
     fn show(&mut self, _known: &Known, views: &mut Vec<View>) {
-        let view = self.asking.as_ref().and_then(|asking| {
-            Some(Revocation {
-                machine: asking.machine.clone(),
-                name: asking.name.clone(),
-                fates: asking.fates.clone()?,
-            })
-        });
+        let view = self.asking.as_ref().and_then(Asking::view);
         if view != self.shown {
             views.push(View::Revocation(view.clone()));
             self.shown = view;
@@ -202,7 +222,7 @@ mod tests {
     use ukai_protocol::FAILED_CODE;
 
     use super::*;
-    use crate::{Action, questions::desk::Desk};
+    use crate::{Action, out::Out, questions::desk::Desk, replay::Replay, stored::Stored};
 
     const REASON: &str = "laptop is offline";
 
@@ -307,7 +327,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failure_leaves_what_is_on_screen() {
+    fn a_choice_whose_impact_is_not_known_is_taken_back() {
         let mut desk = opened();
         desk.answer(
             IMPACT_OF,
@@ -316,8 +336,52 @@ mod tests {
         choose(&mut desk, "in phone", true);
         assert_eq!(fates(&mut desk), [("in phone".to_owned(), true)]);
         desk.fail(IMPACT_OF, FAILED_CODE, REASON, &json!(null));
-        assert!(shown(&mut desk).is_empty());
+        assert_eq!(fates(&mut desk), [("in phone".to_owned(), false)]);
+        act(&mut desk, RevokeAction::Confirm);
+        assert_eq!(desk.asked(REVOKE)[0]["keep_nodes"], json!([]));
+    }
+
+    #[test]
+    fn nothing_is_confirmed_until_the_last_choice_is_answered() {
+        let mut desk = opened();
+        desk.answer(
+            IMPACT_OF,
+            &json!({ "introduced": ["phone"], "revoked": [] }),
+        );
+        choose(&mut desk, "in phone", true);
+        let is_asking = |desk: &mut Desk| shown(desk).pop().flatten().map(|it| it.is_asking);
+        assert_eq!(is_asking(&mut desk), Some(true));
+        act(&mut desk, RevokeAction::Confirm);
+        assert!(desk.asked(REVOKE).is_empty());
+
+        // It brings a question that was not there, so the first confirmation counts for nothing.
+        let more = json!({ "introduced": ["phone"], "revoked": ["old"] });
+        desk.answer(IMPACT_OF, &more);
+        assert_eq!(is_asking(&mut desk), Some(false));
+        assert!(desk.asked(REVOKE).is_empty());
         act(&mut desk, RevokeAction::Confirm);
         assert_eq!(desk.asked(REVOKE)[0]["keep_nodes"], json!(["phone"]));
+    }
+
+    #[test]
+    fn nothing_is_confirmed_that_the_screen_does_not_have() {
+        let mut known = Known::new(&Replay::start(""), Stored::default());
+        let (mut revoking, mut out) = (Revoking::default(), Out::default());
+        let now = Time::default();
+        let mut turn = Turn {
+            now,
+            known: &mut known,
+            out: &mut out,
+        };
+        let machine = "laptop".to_owned();
+        revoking.act(&mut turn, RevokeAction::Open { machine });
+        let ask = turn.out.take_asked().remove(0).id;
+        let impact = serde_json::from_str(r#"{"introduced":["phone"],"revoked":[]}"#).unwrap();
+        revoking.answered(&mut turn, &Asker::Revocation, ask, &Ok(impact));
+        revoking.act(&mut turn, RevokeAction::Confirm);
+        assert!(turn.out.take_asked().is_empty());
+        revoking.show(turn.known, &mut Vec::new());
+        revoking.act(&mut turn, RevokeAction::Confirm);
+        assert_eq!(turn.out.take_asked().len(), 1);
     }
 }

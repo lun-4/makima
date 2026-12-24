@@ -95,6 +95,8 @@ pub struct Revocation {
     pub name: String,
     /// What else would change. Each choice may bring others.
     pub fates: Vec<Fate>,
+    /// What the last choice changes is not known yet. Until then nothing can be confirmed.
+    pub is_asking: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
