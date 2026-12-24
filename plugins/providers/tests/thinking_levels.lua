@@ -290,8 +290,9 @@ end)
 t.case("claude_code_starts_with_the_levels_declared_for_it", function()
   local levels = claude_agent.MODELS[1].thinking_levels
   agree("claude", levels, function(setting)
-    local effort = conversations.effort({ thinking = setting })
-    local args = table.concat(claude_code.args({ thinking = setting, effort = effort }), " ")
+    local sent = { model = claude_agent.MODELS[1], thinking = setting }
+    local effort = conversations.effort(sent)
+    local args = table.concat(claude_code.args({ thinking = conversations.thinking(sent), effort = effort }), " ")
     return effort
       or tonumber(args:match("%-%-max%-thinking%-tokens=(%d+)"))
       or args:match("%-%-thinking=disabled") and "off"

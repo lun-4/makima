@@ -18,8 +18,6 @@ local levels = require("providers.thinking")
 
 local M = {}
 
-M.DIALECT = { supported = { "low", "medium", "high", "xhigh", "max" } }
-
 M.LIMITS = {
   -- A process stops after this long without a step, unless tools are waiting.
   idle_secs = 5 * 60,
@@ -39,6 +37,8 @@ M.INTERRUPTED_RESULTS =
 local SWEEP_SECS = 10
 local NULL = makima.state.null
 local RETRY_NONE = "none"
+-- What a model takes that Claude Code says nothing about.
+local EFFORTS = { "low", "medium", "high", "xhigh", "max" }
 local NEXT = "next"
 local AGENT = "agent"
 local CONTINUES = "continues"
@@ -78,16 +78,37 @@ function M.uuid(seed)
   )
 end
 
+-- How Claude Code takes thinking for {model}, whose `provider_data` keeps what
+-- it reported: the `efforts` the model has, and whether it `always_thinks`.
+function M.dialect(model)
+  local reported = type(model.provider_data) == "table" and model.provider_data or {}
+  local efforts = levels.parse_levels(type(reported.efforts) == "table" and reported.efforts or {})
+  local dialect = { supported = #efforts > 0 and efforts or EFFORTS }
+  if reported.always_thinks then
+    dialect.off = false
+  end
+  return dialect
+end
+
 function M.effort(request)
   local thinking = request.thinking
-  return thinking and thinking.kind == "effort" and levels.effort(thinking, M.DIALECT) or nil
+  return thinking and thinking.kind == "effort" and levels.effort(thinking, M.dialect(request.model)) or nil
+end
+
+-- {request}'s thinking, which stays adaptive where it cannot be turned off.
+function M.thinking(request)
+  local thinking = request.thinking or { kind = "adaptive" }
+  if thinking.kind == "off" and M.dialect(request.model).off == false then
+    return { kind = "adaptive" }
+  end
+  return thinking
 end
 
 -- What a running process cannot change: the system prompt, the tools and the
 -- kind of thinking. Model and effort change on the running process, and an
 -- effort level launches as adaptive thinking.
 local function launch_key(request)
-  local thinking = request.thinking or { kind = "adaptive" }
+  local thinking = M.thinking(request)
   local kind = thinking.kind == "effort" and "adaptive" or thinking.kind
   local budget = kind == "budget" and thinking.tokens or nil
   local tools = {}
@@ -501,7 +522,7 @@ function Conversations:open(conversation, request, key)
       command = self.command,
       cwd = cwd,
       model = request.model.id,
-      thinking = request.thinking,
+      thinking = M.thinking(request),
       effort = effort,
       persist = conversation.persist,
       tools = request.tools,

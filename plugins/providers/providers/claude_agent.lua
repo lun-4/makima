@@ -30,19 +30,24 @@ local LONG_CONTEXT_SUFFIX = "[1m]"
 local CLAUDE_DEFAULT = "default"
 local TIERS = { { "opus", "strong" }, { "sonnet", "medium" }, { "haiku", "weak" } }
 local LOGIN_COMMAND = { "claude", "auth", "login" }
-local THINKING_LEVELS = thinking.levels(conversations.DIALECT)
--- A typed budget goes out as a token count, which nothing caps.
-THINKING_LEVELS.max_budget = nil
+
+-- {model} with the levels its requests are sent as.
+local function with_levels(model)
+  local out = table.clone(model)
+  out.thinking_levels = thinking.levels(conversations.dialect(model))
+  -- A typed budget goes out as a token count, which nothing caps.
+  out.thinking_levels.max_budget = nil
+  return out
+end
 
 local function alias(id, tier)
-  return {
+  return with_levels({
     id = id,
     tier = tier,
     context_window = codec.CONTEXT_WINDOW,
     supports_thinking = true,
-    thinking_levels = THINKING_LEVELS,
     supports_vision = true,
-  }
+  })
 end
 
 -- Claude Code's aliases, for when no discovery was ever cached.
@@ -56,14 +61,29 @@ end
 
 -- The models the last discovery cached at {path}, else `M.MODELS`. The host
 -- resolves a saved model, and checks its `/thinking` level, against these
--- before discovery answers.
+-- before discovery answers. The levels are worked out again, since another
+-- version may have written the file.
 function M.cached_models(path)
   local text = path and makima.fs.metadata(path) and makima.fs.read(path)
   local models = text and makima.json.decode(text)
-  if type(models) == "table" and #models > 0 then
-    return models
+  if type(models) ~= "table" or #models == 0 then
+    return M.MODELS
   end
-  return M.MODELS
+  for i, model in ipairs(models) do
+    models[i] = with_levels(model)
+  end
+  return models
+end
+
+-- What {row} says about the model's thinking, for `conversations.dialect`, or
+-- nil when it says nothing.
+local function reported_thinking(row)
+  local declared = type(row.supportedEffortLevels) == "table" and row.supportedEffortLevels or {}
+  local efforts = thinking.parse_levels(declared)
+  local always_thinks = row.supportsThinkingOff == false
+  if #efforts > 0 or always_thinks then
+    return { efforts = #efforts > 0 and efforts or nil, always_thinks = always_thinks }
+  end
 end
 
 -- A descriptor for a model {row} of Claude Code's `initialize` answer, with
@@ -91,14 +111,14 @@ function M.describe(row, context_window)
   end
   local long = id:sub(-#LONG_CONTEXT_SUFFIX) == LONG_CONTEXT_SUFFIX
   local reported = type(context_window) == "number" and context_window > 0 and context_window or nil
-  return {
+  return with_levels({
     id = id,
     tier = not long and tier or nil,
     context_window = reported or (long and codec.LONG_CONTEXT_WINDOW or codec.CONTEXT_WINDOW),
     supports_thinking = row.supportsAdaptiveThinking ~= false,
-    thinking_levels = THINKING_LEVELS,
     supports_vision = true,
-  }
+    provider_data = reported_thinking(row),
+  })
 end
 
 -- A descriptor for {info} when it reaches prepare undescribed, else nil.
@@ -287,7 +307,12 @@ function M.provider(cache)
       end
     end
     if cache and #models > 0 then
-      local _, write_err = makima.fs.atomic_write(cache, assert(makima.json.encode(models)))
+      local kept = {}
+      for i, model in ipairs(models) do
+        kept[i] = table.clone(model)
+        kept[i].thinking_levels = nil
+      end
+      local _, write_err = makima.fs.atomic_write(cache, assert(makima.json.encode(kept)))
       if write_err then
         makima.log.warn("claude-agent: model cache not written: " .. write_err)
       end
