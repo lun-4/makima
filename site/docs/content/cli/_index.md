@@ -189,7 +189,7 @@ Below 100 columns the table drops the cache and total columns, and when that is 
 
 A recorded cost is not always a bill. With a ChatGPT login you pay for a plan, but Makima records the API price of each response, so `stats` shows it without a `~`, although nobody is billed that amount.
 
-**JSON.** The rows are in `daily`, `weekly`, `monthly` or `sessions`, and with `--instances` in `projects`, by directory. `estimatedPricing: true` marks a cost with an estimate in it, and `missingPricing: true` one that leaves usage out. Without any known price the cost is `null`. `storedCost` is the recorded part. `totals` names the models in `estimatedModels` and `unpricedModels`. Each entry of `modelBreakdowns` also has its `provider`. Warnings go to stderr.
+**JSON.** The rows are in `daily`, `weekly`, `monthly` or `sessions`, and with `--instances` in `projects`, by directory. `estimatedPricing: true` marks a cost with an estimate in it, and `missingPricing: true` one that leaves usage out. Without any known price the cost is `null`. `storedCost` is the recorded part. `totals` names the models in `estimatedModels` and `unpricedModels`. Each entry of `modelBreakdowns` also has its `provider`. With `--no-cost` all of these but the `provider` are left out, `missingPricing` and `estimatedPricing` too, because no price is looked up. `ccusage` keeps those two and the lists of models. Warnings go to stderr.
 
 **What it cannot know:**
 

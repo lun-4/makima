@@ -572,6 +572,26 @@ fn no_cost_leaves_every_amount_out() {
     assert!(!json.to_lowercase().contains("cost"), "{json}");
 }
 
+/// Nobody looked for a price, so none can be called missing or estimated.
+#[test]
+fn no_cost_says_nothing_about_prices() {
+    let flags = [
+        "missingPricing",
+        "estimatedPricing",
+        "unpricedModels",
+        "estimatedModels",
+    ];
+    let unrecorded = |model| spend(NOW, (ACME, model), 5, SpendCost::Unrecorded);
+    let spends = vec![unrecorded(SMALL), unrecorded(FREE)];
+    let spending = spending(vec![session(SITE, "Unrecorded", spends)]);
+    let names = |args| {
+        let json = as_json(&spending, args).to_string();
+        flags.map(|flag| json.contains(&format!("\"{flag}\"")))
+    };
+    assert_eq!(names(&["--json"]), [true; 4]);
+    assert_eq!(names(&["--json", "--no-cost"]), [false; 4]);
+}
+
 #[test]
 fn an_empty_report_still_has_its_shape() {
     let json = as_json(&december(), &["--json", "--until", "2020-01-01"]);
