@@ -34,7 +34,8 @@ use makima_providers::model::Model;
 use makima_providers::provider::Provider;
 use makima_providers::test_util::noise_image;
 use makima_providers::{
-    AgentError, ModelTiers, PreparedProvider, ProviderBackend, ProviderRegistry, RegisteredProvider,
+    AgentError, ImageMediaType, ModelTiers, PreparedProvider, ProviderBackend, ProviderRegistry,
+    RegisteredProvider,
 };
 use makima_providers::{
     ContentBlock as MsgBlock, FastSupport, Invocation, InvocationPurpose, ModelInfo,
@@ -56,7 +57,7 @@ use makima_agent::mcp::{AMBIGUOUS_NAME_ERR, UNKNOWN_SERVER_ERR};
 use makima_agent::session::SessionEventPump;
 use makima_agent::test_util::{GateCall, HANG_GUARD, gated_writer};
 use makima_agent::types::AgentEvent;
-use makima_agent::{AgentInput, CompactionStatus, ImageSource, TurnFailureKind};
+use makima_agent::{AgentInput, CompactionStatus, ImageSource, McpPromptRef, TurnFailureKind};
 use makima_storage::store::{CwdKey, NewSession, RecordIn, StoreError};
 
 /// What a test substitutes for the parts of a session it does not open.
@@ -1446,6 +1447,190 @@ fn acp_restored_root_protocol(scenario: RestoredRootScenario) {
                 .await;
             }
         }
+        close_session(&mut server).await;
+    });
+}
+
+/// A saved session whose root was asked {input} and never started on it.
+fn session_with_queued_input(cwd: &Path, input: &AgentInput) -> StoredSession {
+    let mut seed = StoredSession::new(model_id(SPAWN_TEST_SPEC), &cwd.to_string_lossy());
+    seed.bind_root_id(AgentId::generate()).unwrap();
+    let turn = TurnId::generate();
+    for change in [
+        StateChange::Admitted {
+            turn,
+            origin: StoredTurnOrigin::User,
+        },
+        StateChange::TurnInput {
+            turn,
+            input: Some(serde_json::to_value(input).unwrap()),
+            promoted: None,
+            preambles: Vec::new(),
+            after_message: None,
+            policy_generation: None,
+        },
+    ] {
+        seed.push_state(StoredStateRecord {
+            seq: seed.next_state_seq(),
+            agent: seed.root_agent_id(),
+            generation: 0,
+            change,
+        });
+    }
+    seed
+}
+
+fn load_request(id: i64, session: MakimaId, cwd: &Path) -> String {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "session/load",
+        "params": { "sessionId": session.to_string(), "cwd": cwd, "mcpServers": [] }
+    })
+    .to_string()
+}
+
+/// A server without a session, and what it sends.
+fn disconnected_server(params: &AcpParams) -> (Server, Receiver<Value>) {
+    let (out_tx, out_rx) = flume::unbounded();
+    let server = Server {
+        out_tx,
+        catalog: ModelCatalog::default(),
+        session: None,
+        elicitation: false,
+        supports_boolean: false,
+        lua_event_handle: params.lua_event_handle.clone(),
+        dispatch: None,
+    };
+    (server, out_rx)
+}
+
+/// The text of the next {kind}, without the notice about continued turns.
+async fn next_chunk_of(out: &Receiver<Value>, kind: &str) -> String {
+    within(
+        async {
+            loop {
+                let frame = out.recv_async().await.unwrap();
+                let update = &frame["params"]["update"];
+                if update["sessionUpdate"] == kind
+                    && let Some(text) = update["content"]["text"].as_str()
+                    && !text.starts_with("continuing ")
+                {
+                    return text.to_owned();
+                }
+            }
+        },
+        "the client got no such message",
+    )
+    .await
+}
+
+#[test_case(false, "mcp_prompt: /gone:hello is not available: the MCP server 'gone' is not configured"; "its_server_is_gone")]
+#[test_case(true, "The agent could not start this turn."; "its_admission_fails")]
+fn a_restored_prompt_that_cannot_run_reports_why(admission_fails: bool, reason: &str) {
+    const LOAD_ID: i64 = 1;
+    smol::block_on(async {
+        let directory = TempDir::new().unwrap();
+        let cwd = directory.path();
+        let providers = spawn_test_providers(Arc::new(EndTurnProvider));
+        let mut params = test_params(
+            providers.model(&model_id(SPAWN_TEST_SPEC)).unwrap(),
+            cwd.into(),
+        );
+        params.providers = providers;
+        if admission_fails {
+            params.prompt_slots = PromptSlotSource::new(|| panic!("no prompt slots"));
+        }
+        let mut input = AgentInput::new("/gone:hello you".into(), Vec::new());
+        input.prompt = Some(Box::new(McpPromptRef {
+            qualified_name: "gone.hello".into(),
+            arguments: HashMap::new(),
+        }));
+        let mut seed = session_with_queued_input(cwd, &input);
+        seed.save(&params.storage).unwrap();
+        let (mut server, out_rx) = disconnected_server(&params);
+        handle_line(&mut server, &load_request(LOAD_ID, seed.id, cwd), &params).await;
+        assert_eq!(
+            next_chunk_of(&out_rx, "user_message_chunk").await,
+            "/gone:hello you"
+        );
+        let failure = next_chunk_of(&out_rx, "agent_message_chunk").await;
+        assert!(failure.contains(reason), "{failure}");
+        close_session(&mut server).await;
+    });
+}
+
+/// The client has no other way to learn a message that waited in a saved
+/// session. It shows its own prompts itself.
+#[test]
+fn only_a_restored_message_is_sent_to_the_client() {
+    const LOAD_ID: i64 = 1;
+    const PROMPT_ID: i64 = 2;
+    const RESTORED: &str = "asked before the crash";
+    const LIVE: &str = "asked by this client";
+    smol::block_on(async {
+        let directory = TempDir::new().unwrap();
+        let cwd = directory.path();
+        let (requests, _received) = flume::unbounded();
+        let (release, permits) = flume::unbounded();
+        let providers = spawn_test_providers(Arc::new(ParkedProvider {
+            requests,
+            release: permits,
+            isolated_release: None,
+        }));
+        let mut params = test_params(
+            providers.model(&model_id(SPAWN_TEST_SPEC)).unwrap(),
+            cwd.into(),
+        );
+        params.providers = providers;
+        let image = ImageSource::new(ImageMediaType::Png, Arc::from("b64data"));
+        let input = AgentInput::new(RESTORED.into(), vec![image]);
+        let mut seed = session_with_queued_input(cwd, &input);
+        seed.save(&params.storage).unwrap();
+        let (mut server, out_rx) = disconnected_server(&params);
+        handle_line(&mut server, &load_request(LOAD_ID, seed.id, cwd), &params).await;
+        let mut updates = Vec::new();
+        let mut until_reply = async || {
+            loop {
+                let frame = within(out_rx.recv_async(), "the turn never answered")
+                    .await
+                    .unwrap();
+                let update = &frame["params"]["update"];
+                let content = &update["content"];
+                match update["sessionUpdate"].as_str() {
+                    Some("user_message_chunk") => {
+                        updates.push(content["text"].as_str().unwrap_or("image").to_owned());
+                    }
+                    Some("agent_message_chunk") if content["text"] == PARKED_REPLY => {
+                        updates.push(PARKED_REPLY.to_owned());
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        };
+        release.send(Ok(())).unwrap();
+        until_reply().await;
+        handle_line(
+            &mut server,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": PROMPT_ID,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": seed.id.to_string(),
+                    "prompt": [{ "type": "text", "text": LIVE }]
+                }
+            })
+            .to_string(),
+            &params,
+        )
+        .await;
+        let dispatched = (&mut server.dispatch.as_mut().unwrap().future).await;
+        respond_dispatch(&mut server, dispatched).await;
+        release.send(Ok(())).unwrap();
+        until_reply().await;
+        assert_eq!(updates, [RESTORED, "image", PARKED_REPLY, PARKED_REPLY]);
         close_session(&mut server).await;
     });
 }
@@ -6627,7 +6812,7 @@ fn load_restores_saved_mode_and_thinking_over_config(legacy: bool) {
                     payload: record.to_string(),
                 })
                 .collect();
-            store.publish_session(&lease, head, records).unwrap();
+            store.publish_session(&lease, head, 0, records).unwrap();
             store.release(&lease).unwrap();
         }
         let model = providers.model(&thinking_model).unwrap();
@@ -7294,4 +7479,17 @@ fn the_writer_ends_once_the_client_stops_reading() {
         write_messages(out_rx, ClosedOutput),
         WRITER_OUTLIVED_OUTPUT,
     ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_lost_client_is_noticed_without_a_write() {
+    const UNNOTICED: &str = "a closed output was not noticed";
+    let (client, output) = std::io::pipe().unwrap();
+    smol::block_on(async {
+        let mut gone = Box::pin(reader_gone(output));
+        assert!(smol::future::poll_once(&mut gone).await.is_none());
+        drop(client);
+        within(gone, UNNOTICED).await;
+    });
 }

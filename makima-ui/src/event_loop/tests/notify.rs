@@ -26,7 +26,7 @@ const NOTICE_RECORDER: &str = r#"
     assert(makima.set_notify_handler(function(msg, level, opts)
         makima.ui.set_window_title(table.concat({
             "notice", msg, level, tostring(opts.key), tostring(opts.session_id),
-            tostring(opts.agent_id), tostring(opts.timeout_ms),
+            tostring(opts.agent_id), tostring(opts.turn_id), tostring(opts.timeout_ms),
         }, "|"))
     end))
 "#;
@@ -52,6 +52,8 @@ fn host_notice_reaches_notify_handler_with_opts(source: HostNoticeSource) {
             let session = event_loop.sessions[0].id().to_string();
             let (_, root) = event_loop.sessions[0].handles.manager_and_root();
             let root = root.to_string();
+            let turn_id = TurnId::generate();
+            let turn = turn_id.to_string();
             let timeout = event_loop.sessions[0]
                 .app
                 .ui_config
@@ -62,7 +64,7 @@ fn host_notice_reaches_notify_handler_with_opts(source: HostNoticeSource) {
                     event_loop
                         .handle_wake(Wake::Warn(NOTICE_TEXT.into()))
                         .unwrap();
-                    ["warn", NIL, &session, NIL, &timeout]
+                    ["warn", NIL, &session, NIL, NIL, &timeout]
                 }
                 HostNoticeSource::RunError => {
                     let app = &mut event_loop.sessions[0].app;
@@ -75,11 +77,14 @@ fn host_notice_reaches_notify_handler_with_opts(source: HostNoticeSource) {
                         subagent: None,
                         identity: Some(ActorWorkIdentity::new(
                             AgentId::generate(),
-                            ActorWorkKind::Control { operation_id: RUN },
+                            ActorWorkKind::Turn {
+                                operation_id: RUN,
+                                turn_id,
+                            },
                             RUN,
                         )),
                     })));
-                    ["error", RUN_ERROR_KEY, &session, &root, NIL]
+                    ["error", RUN_ERROR_KEY, &session, &root, &turn, NIL]
                 }
             };
             let recorded = loop {

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crossterm::event::KeyEvent;
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
@@ -92,8 +94,12 @@ impl McpPicker {
         }
     }
 
+    pub fn snapshot(&self) -> Arc<McpSnapshot> {
+        self.reader.load_full()
+    }
+
     pub fn open(&mut self) {
-        self.servers = Watch::seeded(self.reader.load_full());
+        self.servers = Watch::seeded(self.snapshot());
         let (entries, enabled) = self.entries();
         let errors = (!self.config_errors.is_empty()).then(|| self.config_errors.to_string());
         self.picker.set_error_text(errors);
