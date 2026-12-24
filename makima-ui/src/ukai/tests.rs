@@ -484,6 +484,18 @@ fn a_mention_leaves_the_text_and_asks_the_daemon() {
     assert_eq!(wish, Some(Wish::Start(expected)));
 }
 
+/// The daemon was asked already where the message goes.
+#[test]
+fn nothing_is_pasted_while_a_thread_starts() {
+    let world = world();
+    let mut form = Compose::new(None);
+    typed(&mut form, "go", &world);
+    let wish = press(&mut form, KeyCode::Enter, &world);
+    assert!(matches!(wish, Some(Wish::Start(_))));
+    assert_eq!(form.paste("later @project:shop ", &world), None);
+    assert!(!shown(&mut form, &world).contains("later"));
+}
+
 #[test]
 fn a_mention_can_be_picked_while_it_is_typed() {
     let world = world();

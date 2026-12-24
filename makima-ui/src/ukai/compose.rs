@@ -272,6 +272,9 @@ impl Compose {
     }
 
     pub(super) fn paste(&mut self, text: &str, world: &World) -> Option<Wish> {
+        if self.starting {
+            return None;
+        }
         self.field = Field::Message;
         self.input.handle_paste(text);
         self.typed(world)
