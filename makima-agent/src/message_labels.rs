@@ -209,13 +209,24 @@ fn walk(
                         .into_iter()
                         .map(|RetainedMessage { id, origin }| (id, origin))
                         .collect();
+                let mut previous = None;
                 for id in &ids {
-                    let owner = match retained.get(id) {
-                        Some(origin) => owners.get(origin).copied().unwrap_or_default(),
-                        // A message that a cut kept has its id and its turn.
-                        None => owners.get(id).copied().unwrap_or(Owner::NoTurn),
+                    let origin = retained.get(id).unwrap_or(id);
+                    // A message that a cut kept has its id and its turn. The
+                    // first answer of a resend is saved together with the cut.
+                    let owner = match owners.get(origin) {
+                        Some(owner) => *owner,
+                        None if retained.contains_key(id) => Owner::default(),
+                        None => match anchors.get(&(agent, previous)) {
+                            Some(config) if previous.is_some() => {
+                                walk.owner = Owner::Turn(*config);
+                                walk.owner
+                            }
+                            _ => Owner::NoTurn,
+                        },
                     };
                     owners.insert(*id, owner);
+                    previous = Some(*id);
                 }
                 if let Some(last) = ids.last() {
                     walk.last = Some(*last);
@@ -440,13 +451,21 @@ mod tests {
         history.rewind_to(request_end);
         history.append_turn_input(resend, Vec::new());
         history.push(reply("two again"));
+        history.push(reply("two again, continued"));
         assert_eq!(
             models(
                 &MessageConfigs::project(&journal.snapshot()),
                 agent,
                 &ids(&journal, agent)
             ),
-            [FIRST_MODEL, FIRST_MODEL, FIRST_MODEL, SECOND_MODEL].map(Some)
+            [
+                FIRST_MODEL,
+                FIRST_MODEL,
+                FIRST_MODEL,
+                SECOND_MODEL,
+                SECOND_MODEL
+            ]
+            .map(Some)
         );
     }
 

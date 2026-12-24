@@ -924,10 +924,12 @@ pub enum AgentEvent {
         already_displayed: bool,
     },
     /// The turn repeats an earlier request, so the history lost what
-    /// followed it. A frontend shows {history} in place of what it has.
+    /// followed it, or got it back because the repeated request failed. A
+    /// frontend shows {history} in place of what it has.
     HistoryRewound {
         #[serde(skip)]
         history: HistorySnapshot,
+        context_size: u32,
     },
     /// Actor work settled and the actor queue is empty. Emitted once per
     /// settlement cycle under the actor state lock, carrying the identity of

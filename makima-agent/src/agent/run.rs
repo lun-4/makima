@@ -153,8 +153,8 @@ pub struct Agent<'h> {
     /// The last message of the last request, or of the next one once the
     /// history holds all that one sends.
     request_end: Option<MakimaId>,
-    /// The next request repeats an earlier one, so what waits for this turn
-    /// comes with the one after it.
+    /// The next request repeats an earlier one that is not answered yet, so
+    /// what waits for this turn comes with the one after it.
     repeat_request: bool,
 }
 
@@ -420,8 +420,9 @@ impl<'h> Agent<'h> {
         self.tool_abort = ToolAbort::default();
         self.measured = None;
         self.compaction_pending = false;
-        self.request_end = input.resend;
-        self.repeat_request = input.resend.is_some();
+        let resend = input.resend;
+        self.request_end = resend;
+        self.repeat_request = resend.is_some();
         self.bind_admission();
 
         // A call still waiting for its result is answered first, before
@@ -432,7 +433,7 @@ impl<'h> Agent<'h> {
             Err(error) => Err(error),
         };
         if prepared.is_ok()
-            && let Some(end) = input.resend
+            && let Some(end) = resend
         {
             self.rewind_to_request(end).await;
         }
@@ -441,7 +442,7 @@ impl<'h> Agent<'h> {
             Ok(()) => match self.compact_before_turn().await {
                 Ok(()) => {
                     // The message a resend repeats counts as its input.
-                    let repeated = usize::from(input.resend.is_some());
+                    let repeated = usize::from(resend.is_some());
                     self.rollback_len = self.history.len().saturating_sub(repeated);
                     self.take_input(turn_id, input).await;
                     self.run_loop().await
@@ -461,6 +462,15 @@ impl<'h> Agent<'h> {
                 Err(error)
             }
         };
+        // A cancelled resend is an attempt that takes the place of the old
+        // answer. One that ends any other way before its request is answered
+        // gives that answer back.
+        if self.history.holds_replaced()
+            && (self.is_suspended() || !matches!(loop_result, Err(AgentError::Cancelled)))
+        {
+            self.restore_replaced().await;
+            self.request_end = resend;
+        }
         if keep_accepted || matches!(loop_result, Err(AgentError::Compaction { .. })) {
             // What joined it and was not sent yet goes there too, and
             // admission closes in the same step so nothing joins after.
@@ -551,11 +561,27 @@ impl<'h> Agent<'h> {
     /// Drops what followed the request a resend repeats: its answer, and
     /// what a cancel appended.
     async fn rewind_to_request(&mut self, end: MakimaId) {
-        if let Some(ended) = self.history.input_batch().await.rewind_to(end) {
+        let ended = self.history.input_batch().await.rewind_to(end);
+        self.rollback_len = self.history.len().saturating_sub(1);
+        self.show_rewound(ended);
+    }
+
+    /// Takes back what [`Self::rewind_to_request`] dropped.
+    async fn restore_replaced(&mut self) {
+        let ended = self.history.input_batch().await.restore_replaced();
+        self.show_rewound(ended);
+    }
+
+    fn show_rewound(&mut self, ended: Option<Arc<str>>) {
+        if let Some(ended) = ended {
             end_conversation_detached(&self.provider, ended, ConversationEnd::Rewound);
+        }
+        if let Ok(context_size) = self.current_context(self.measurement) {
+            self.context_size = context_size;
         }
         self.event_tx.try_send(AgentEvent::HistoryRewound {
             history: self.history.snapshot().clone(),
+            context_size: self.context_size,
         });
     }
 
@@ -965,7 +991,7 @@ impl<'h> Agent<'h> {
             return Err(AgentError::Cancelled);
         }
         self.compact_if_pending().await?;
-        if !std::mem::take(&mut self.repeat_request) {
+        if !self.repeat_request {
             self.consume_turn_inbox().await?;
         }
         self.mark_request();
@@ -1039,6 +1065,7 @@ impl<'h> Agent<'h> {
         let response = match result {
             Ok(r) => {
                 self.reauth_attempts = 0;
+                self.repeat_request = false;
                 r
             }
             Err(StreamError::Cancelled { streamed }) => {

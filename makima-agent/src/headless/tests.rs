@@ -3276,6 +3276,68 @@ fn a_resend_cut_off_by_a_crash_sends_the_same_request() {
     });
 }
 
+/// A crash while the repeated request is under way leaves the old answer in
+/// the saved session. The turn repeats the request when the session opens
+/// again, and still gives the answer back when that fails.
+#[test]
+fn a_crash_during_a_resend_keeps_the_answer_until_there_is_a_new_one() {
+    smol::block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
+        let (session_id, turn) = resendable_session(&storage).await;
+        let load =
+            || Session::<Message, TokenUsage, ToolOutput>::load(session_id, &storage).unwrap();
+        let answered = load().messages().to_vec();
+
+        let (entered, started) = flume::unbounded();
+        let (_release, released) = flume::unbounded();
+        let gated = Arc::new(GatedHeadlessProvider {
+            entered,
+            release: released,
+            exit: ProviderExit::Success,
+        });
+        let (handle, journal) =
+            reopen_on(&storage, load(), scripted_registry(), gated, false).await;
+        let actor = resident_root(&handle).await;
+        let resent = resend_request(&actor, turn).unwrap().turn_id();
+        bounded(started.recv_async()).await.unwrap();
+        bounded(journal.flush()).await.unwrap();
+        let crashed = load();
+        assert_eq!(crashed.messages(), answered);
+        bounded(handle.task.cancel()).await;
+
+        let refusing = MockProvider::new(vec![Err(crate::AgentError::api(400, "refused"))]);
+        let requests = refusing.requests.clone();
+        let (handle, journal) =
+            reopen_on(&storage, crashed, scripted_registry(), refusing, true).await;
+        let root = bounded(handle.initialized_root()).await.unwrap();
+        let outcome = bounded(root.turn_ticket(resent).unwrap().wait()).await;
+        assert!(matches!(outcome, TurnOutcome::Failed { .. }));
+        assert_eq!(
+            requests.try_recv().unwrap().messages,
+            answered[..answered.len() - 1]
+        );
+        assert_eq!(resident_root(&handle).await.resendable_turn(), Some(resent));
+        bounded(journal.flush()).await.unwrap();
+        assert_eq!(load().messages(), answered);
+        bounded(handle.task.cancel()).await;
+    });
+}
+
+/// A saved session whose last request can be sent again, and the turn that
+/// sent it.
+async fn resendable_session(storage: &StateDir) -> (MakimaId, TurnId) {
+    let session = answered_session(storage);
+    let session_id = session.id;
+    let (handle, journal, _) = reopen(storage, session, scripted_registry()).await;
+    let input = AgentInput::new(RESENT_PROMPT.into(), Vec::new());
+    let turn = bounded(handle.input_tx.admit(input)).await.unwrap();
+    bounded(turn.wait()).await;
+    bounded(journal.flush()).await.unwrap();
+    bounded(handle.task.cancel()).await;
+    (session_id, turn.turn_id())
+}
+
 /// How many of {messages} carry the user input {text}.
 fn prompts(messages: &[Message], text: &str) -> usize {
     messages

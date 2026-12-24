@@ -82,9 +82,9 @@ use makima_agent::session::{AnswerKey, AnswerRouter};
 use makima_agent::tools::ToolFilter;
 use makima_agent::{
     ActorWorkKind, AgentConfig, AgentEvent, AgentId, AgentInput, AgentMode, AgentRef,
-    CompactionStatus, Envelope, GraphLifecycle, ImageMediaType, ImageSource, McpConfigErrors,
-    McpPromptRef, McpSnapshotReader, Post, SharedBuf, SharedMessages, SubagentInfo, ToolDoneEvent,
-    ToolOutput,
+    CompactionStatus, Envelope, GraphLifecycle, HistorySnapshot, ImageMediaType, ImageSource,
+    McpConfigErrors, McpPromptRef, McpSnapshotReader, Post, SharedBuf, SharedMessages,
+    SubagentInfo, ToolDoneEvent, ToolOutput,
 };
 #[cfg(test)]
 use makima_commands::CommandOutcome;
@@ -3067,10 +3067,23 @@ impl App {
         self.close_all_overlays();
         self.input_queue.clear();
         self.active_input = None;
-        self.main_chat()
-            .push(DisplayMessage::new(DisplayRole::Error, CANCEL_MSG.into()));
+        self.push_cancelled();
         self.status = Status::Idle;
         vec![Action::CancelAgent]
+    }
+
+    fn push_cancelled(&mut self) {
+        self.main_chat()
+            .push(DisplayMessage::new(DisplayRole::Error, CANCEL_MSG.into()));
+    }
+
+    /// Shows {history} once a turn dropped the end of what the chat shows, or
+    /// got it back.
+    fn rewind_chat(&mut self, index: usize, history: &HistorySnapshot, context_size: u32) {
+        self.refresh_session_projection();
+        self.chats[index].stream_reset();
+        self.chats[index].context_size = context_size;
+        self.show_history(index, history);
     }
 
     pub(crate) fn adopt_actor_presentation(&mut self, envelope: &Envelope) {
@@ -3182,6 +3195,16 @@ impl App {
             // is stale, so its cost is counted.
             if let AgentEvent::CompactionDone { cost, .. } = &envelope.event {
                 add_cost(&mut self.chats[0].cost, *cost);
+            }
+            // The cancel came after the cut, so the saved session has it.
+            if let AgentEvent::HistoryRewound {
+                history,
+                context_size,
+            } = &envelope.event
+                && self.status == Status::Idle
+            {
+                self.rewind_chat(0, history, *context_size);
+                self.push_cancelled();
             }
             // A snapshot dropped here degrades the tool body to llm_output.
             if let AgentEvent::ToolSnapshot { id, .. }
@@ -3379,9 +3402,12 @@ impl App {
             return vec![];
         }
 
-        if let AgentEvent::HistoryRewound { history } = &envelope.event {
-            self.refresh_session_projection();
-            self.show_history(chat_idx, history);
+        if let AgentEvent::HistoryRewound {
+            history,
+            context_size,
+        } = &envelope.event
+        {
+            self.rewind_chat(chat_idx, history, *context_size);
             return vec![];
         }
 

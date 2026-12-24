@@ -1,6 +1,8 @@
 use super::*;
 use test_case::test_case;
 
+const OLD_ANSWER: &str = "old answer";
+
 #[test]
 fn double_esc_cancels_flushes_and_fails_tools() {
     let mut app = streaming_app();
@@ -155,7 +157,6 @@ fn committed_rewind_rebuilds_only_root_context_and_restores_input() {
 #[test_case(Some(TASK_ID) ; "child")]
 fn a_resend_redraws_only_the_chat_of_its_agent(child: Option<&str>) {
     const PROMPT: &str = "prompt whose request goes out again";
-    const OLD_ANSWER: &str = "old answer";
     const NEW_ANSWER: &str = "new answer";
     let mut app = app_with_subagent();
     for chat in &mut app.chats {
@@ -169,6 +170,7 @@ fn a_resend_redraws_only_the_chat_of_its_agent(child: Option<&str>) {
     };
     app.update(message(AgentEvent::HistoryRewound {
         history: HistorySnapshot::new(vec![Message::user(PROMPT.into())]),
+        context_size: 0,
     }));
     app.update(message(AgentEvent::TextDelta {
         text: NEW_ANSWER.into(),
@@ -179,6 +181,66 @@ fn a_resend_redraws_only_the_chat_of_its_agent(child: Option<&str>) {
     assert_eq!(app.chats[redrawn].message_at(0).unwrap().text, PROMPT);
     assert_eq!(app.chats[redrawn].last_message_text(), NEW_ANSWER);
     assert_eq!(app.chats[1 - redrawn].last_message_text(), OLD_ANSWER);
+}
+
+/// When the request a resend repeats fails, the chat shows the old answer
+/// again and not the part of a new one that arrived, as the saved session.
+#[test]
+fn a_failed_resend_shows_the_old_answer_again() {
+    const PROMPT: &str = "prompt whose request goes out again";
+    const PARTIAL: &str = "part of a new answer";
+    const REQUEST_TOKENS: u32 = 10;
+    const ANSWERED_TOKENS: u32 = 20;
+    let mut app = streaming_app();
+    let prompt = Message::user(PROMPT.into());
+    let answer = Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::Text {
+            text: OLD_ANSWER.into(),
+        }],
+        ..Default::default()
+    };
+    app.update(agent_msg(AgentEvent::HistoryRewound {
+        history: HistorySnapshot::new(vec![prompt.clone()]),
+        context_size: REQUEST_TOKENS,
+    }));
+    assert_eq!(app.chats[0].context_size, REQUEST_TOKENS);
+    app.update(agent_msg(AgentEvent::TextDelta {
+        text: PARTIAL.into(),
+    }));
+    app.update(agent_msg(AgentEvent::HistoryRewound {
+        history: HistorySnapshot::new(vec![prompt, answer]),
+        context_size: ANSWERED_TOKENS,
+    }));
+    app.main_chat().flush();
+    assert_eq!(app.chats[0].message_count(), 2);
+    assert_eq!(app.chats[0].last_message_text(), OLD_ANSWER);
+    assert_eq!(app.chats[0].context_size, ANSWERED_TOKENS);
+}
+
+/// Esc can overtake the redraw a resend asks for. The cut is saved, so the
+/// chat still shows it, above the line that says the turn was cancelled.
+#[test]
+fn a_cancel_does_not_hide_the_cut_of_a_resend() {
+    const PROMPT: &str = "prompt whose request goes out again";
+    let mut app = streaming_app();
+    app.main_chat().push_user_message(PROMPT);
+    app.main_chat().push_user_message(OLD_ANSWER);
+    let resend = app.run_id;
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    assert_eq!(app.status, Status::Idle);
+    app.update(agent_msg_with_run_id(
+        AgentEvent::HistoryRewound {
+            history: HistorySnapshot::new(vec![Message::user(PROMPT.into())]),
+            context_size: 0,
+        },
+        resend,
+    ));
+    let shown: Vec<_> = (0..app.chats[0].message_count())
+        .map(|index| app.chats[0].message_at(index).unwrap().text.clone())
+        .collect();
+    assert_eq!(shown, [PROMPT, CANCEL_MSG]);
 }
 
 #[test]

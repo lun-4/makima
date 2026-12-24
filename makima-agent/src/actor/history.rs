@@ -157,6 +157,10 @@ impl HistoryBatch<'_> {
     pub fn rewind_to(&mut self, end: MakimaId) -> Option<Arc<str>> {
         self.history.rewind_to(end)
     }
+
+    pub fn restore_replaced(&mut self) -> Option<Arc<str>> {
+        self.history.restore_replaced()
+    }
 }
 
 impl Deref for HistoryBatch<'_> {

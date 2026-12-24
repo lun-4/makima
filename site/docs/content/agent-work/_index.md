@@ -52,7 +52,7 @@ After plan approval with clear context, the root picker also offers Back to plan
 
 In the terminal UI, `/resend` or `Alt+R` sends the viewed agent's last model request again, with the model, thinking level and fast mode the agent has now. It adds no message, so the model gets the conversation exactly as that request sent it. It works after a reply you did not like and after one you cancelled. To change the prompt first, use [Rewind](#rewind).
 
-The new answer takes the place of the old one, in the conversation and in the chat. The session log keeps the old one, and the session cost counts both.
+The new answer takes the place of the old one, in the conversation and in the chat. If the provider refuses the request or the answer breaks off with an error, the old answer comes back. If you cancel the resend, the cancelled attempt takes its place. The session log keeps the old answer, and the session cost counts both.
 
 A turn with tool calls sends a request after each round of calls, and a resend repeats only the last request. Calls that finished stay in the conversation and do not run again. If you cancelled while calls were running, that round is dropped and the request before it goes out again. What those calls already changed stays changed.
 

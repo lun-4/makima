@@ -141,7 +141,11 @@ Clear-context plan approval creates a separate implementation session with a dur
 
 `SubmitWhen::Resend { turn }` admits a turn that sends the last request of `turn` again under the current configuration. Every `TurnOutcome` names its last request with `request_end`, the ID of the last message that request carried. Message IDs are unique, survive a restart, and leave the active history on a rewind or compaction. The request can therefore be repeated exactly while its last message is in the active history and no later turn has started. A turn that stopped between requests names the request it would have sent next, so a resend never drops input the turn accepted or a tool round it finished.
 
-The run cuts the history, not the admission. It does so once the model is prepared, so a resend that fails or is cancelled before that keeps the old answer and can be tried again. The cut is a `Compaction` record that keeps the IDs of the remaining messages, and it starts a new provider conversation as a rewind does. The journaled turn input carries the marker (`AgentInput::resend`), so a turn that a crash interrupts repeats the same request when it continues. `AgentEvent::HistoryRewound` tells a frontend to redraw the chat from the remaining history.
+The run cuts the history, not the admission. It does so once the model is prepared, and at first only in memory (`History::rewind_to`). The journal and the published history keep the old answer until the first message of the new attempt is added. That message, the cut, and the end of the journaled turn input are then saved in one commit, whose `Compaction` record keeps the IDs of the remaining messages. A compaction that runs before the request waits for the same commit.
+
+Until that commit, `History::restore_replaced` takes the cut back. A request that fails, with or without part of an answer, therefore leaves the old answer in the context, and the resend can be tried again. A cancelled request is an attempt of its own: what it streamed and the cancel marker take the place of the old answer. A turn that a crash or a quit interrupts still has its input with the marker (`AgentInput::resend`), so it repeats the same request when it continues.
+
+Both the cut and its return start a new provider conversation, as a rewind does. `AgentEvent::HistoryRewound` carries the history that a frontend then shows in the chat.
 
 ## The actor
 

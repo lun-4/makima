@@ -2,8 +2,10 @@ use makima_domain::ModelId;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use makima_domain::RetryPolicy;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
     ContentBlock, ConversationLink, ConversationRelation, Invocation, Message, Model,
@@ -3759,7 +3761,7 @@ fn a_resend_repeats_the_last_request(last: LastTurn, sent: usize) {
         assert_eq!(history.snapshot().ids[..sent], before.ids[..sent]);
         assert_eq!(history.len(), sent + 1);
         let shown = events.drain().find_map(|envelope| match envelope.event {
-            AgentEvent::HistoryRewound { history } => Some(history),
+            AgentEvent::HistoryRewound { history, .. } => Some(history),
             _ => None,
         });
         assert_eq!(shown.unwrap().messages[..], before.messages[..sent]);
@@ -3789,6 +3791,249 @@ fn a_resend_that_cannot_prepare_its_model_keeps_the_answer() {
         assert!(matches!(retried, TurnOutcome::Completed { .. }));
         assert_eq!(agent.history.len(), answered.ids.len());
         assert_ne!(agent.history.snapshot().ids, answered.ids);
+    });
+}
+
+/// What ends a resend before its request is answered.
+#[derive(Clone, Copy)]
+enum FailedResend {
+    Refused,
+    MidReply,
+    AfterCompaction,
+    InCompaction,
+}
+
+/// The history the journal would restore after a crash now.
+fn saved_ids(journal: &SessionJournal, agent: AgentId) -> Vec<MakimaId> {
+    journal.snapshot().histories[&agent].ids.to_vec()
+}
+
+/// A resend that fails before its request is answered gives back the answer
+/// it was to replace, to the history, the journal and the frontend alike.
+/// The request can then be sent again, and only its answer takes the place.
+#[test_case(FailedResend::Refused ; "refused")]
+#[test_case(FailedResend::MidReply ; "mid_reply")]
+#[test_case(FailedResend::AfterCompaction ; "after_a_compaction")]
+#[test_case(FailedResend::InCompaction ; "in_its_compaction")]
+fn a_failed_resend_gives_the_old_answer_back(failed: FailedResend) {
+    smol::block_on(async {
+        let journal = Arc::new(SessionJournal::default());
+        let owner = AgentId::generate();
+        let mut history = History::new(vec![
+            Message::user("question".into()),
+            reply_text("x".repeat(OVER_THRESHOLD_CHARS)),
+        ])
+        .with_journal(owner, Arc::clone(&journal));
+        let end = run_last_turn(&mut history, LastTurn::Completed).await;
+        let answered = history.snapshot().ids.to_vec();
+        let conversation = history.conversation_id().clone();
+
+        let refusal = Some((400, None));
+        let provider: Arc<dyn Provider> = Arc::new(StubStreamProvider {
+            delta: matches!(failed, FailedResend::MidReply).then_some(PARTIAL_REPLY),
+            fail: refusal,
+            ..Default::default()
+        });
+        let (mut agent, events) = make_agent(provider, &mut history);
+        if matches!(
+            failed,
+            FailedResend::AfterCompaction | FailedResend::InCompaction
+        ) {
+            agent.model = Arc::new(compacting_model());
+        }
+        match failed {
+            FailedResend::InCompaction => agent
+                .registry
+                .set_compaction_strategy(ScriptedStrategy::new(Script::Raise("no".into()))),
+            _ => drop(ScriptedStrategy::install(&agent.registry)),
+        }
+        let outcome = run_admitted(&mut agent, TurnId::generate(), resend(end)).await;
+        drop(agent);
+
+        assert!(matches!(outcome, TurnOutcome::Failed { .. }));
+        assert_eq!(outcome.request_end(), Some(end));
+        assert_eq!(history.snapshot().ids[..], answered);
+        assert_eq!(saved_ids(&journal, owner), answered);
+        assert_ne!(history.conversation_id(), &conversation);
+        let shown: Vec<_> = events
+            .drain()
+            .filter_map(|envelope| match envelope.event {
+                AgentEvent::HistoryRewound { history, .. } => Some(history.ids.to_vec()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shown, [answered[..3].to_vec(), answered.clone()]);
+
+        let provider = MockProvider::replying(vec![text_response(StopReason::EndTurn)]);
+        let (mut agent, _events) = make_agent(provider, &mut history);
+        let retried = run_admitted(&mut agent, TurnId::generate(), resend(end)).await;
+        drop(agent);
+        assert!(matches!(retried, TurnOutcome::Completed { .. }));
+        let replaced = history.snapshot().ids.to_vec();
+        assert_eq!(replaced[..3], answered[..3]);
+        assert_eq!(replaced.len(), answered.len());
+        assert_ne!(replaced[3], answered[3]);
+        assert_eq!(saved_ids(&journal, owner), replaced);
+    });
+}
+
+/// The journal keeps the old answer until the new one can replace it, so a
+/// crash in between loses neither, and a provider that is asked again after
+/// its first error costs nothing either.
+#[test]
+fn a_resend_saves_its_cut_with_the_new_answer() {
+    smol::block_on(async {
+        let journal = Arc::new(SessionJournal::default());
+        let owner = AgentId::generate();
+        let mut history = History::new(Vec::new()).with_journal(owner, Arc::clone(&journal));
+        let end = run_last_turn(&mut history, LastTurn::Completed).await;
+        let answered = history.snapshot().ids.to_vec();
+
+        let provider = Arc::new(SavedHistoryProbe {
+            journal: Arc::clone(&journal),
+            owner,
+            attempts: Mutex::default(),
+        });
+        let (mut agent, _events) = make_agent(dyn_probe(&provider), &mut history);
+        agent.timeouts.retry = RetryPolicy {
+            base_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            ..Default::default()
+        };
+        let outcome = run_admitted(&mut agent, TurnId::generate(), resend(end)).await;
+        drop(agent);
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        assert_eq!(
+            *provider.attempts.lock().unwrap(),
+            [answered.clone(), answered.clone()]
+        );
+        let replaced = history.snapshot().ids.to_vec();
+        assert_eq!(replaced[..1], answered[..1]);
+        assert_ne!(replaced[1], answered[1]);
+        assert_eq!(saved_ids(&journal, owner), replaced);
+    });
+}
+
+fn dyn_probe(provider: &Arc<SavedHistoryProbe>) -> Arc<dyn Provider> {
+    Arc::clone(provider) as Arc<dyn Provider>
+}
+
+/// Notes what the journal holds at each request. The first one breaks off
+/// with an error the host retries, the second one gets an answer.
+struct SavedHistoryProbe {
+    journal: Arc<SessionJournal>,
+    owner: AgentId,
+    attempts: Mutex<Vec<Vec<MakimaId>>>,
+}
+
+impl Provider for SavedHistoryProbe {
+    fn stream_message<'a>(
+        &'a self,
+        _: &'a Model,
+        _: &'a [Message],
+        _: &'a str,
+        _: &'a Value,
+        ptx: &'a flume::Sender<ProviderEvent>,
+        _: ModelSettings,
+        _: Option<&'a SessionRef>,
+        _invocation: &'a Invocation,
+        delivery: RequestDelivery,
+    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+        Box::pin(async move {
+            assert!(delivery.mark());
+            ptx.send(ProviderEvent::TextDelta {
+                text: PARTIAL_REPLY.into(),
+            })
+            .unwrap();
+            let saved = saved_ids(&self.journal, self.owner);
+            let mut attempts = self.attempts.lock().unwrap();
+            attempts.push(saved);
+            match attempts.len() {
+                1 => Err(api_error(529, Some(RetryKind::Transient))),
+                _ => Ok(text_response(StopReason::EndTurn)),
+            }
+        })
+    }
+}
+
+/// When a resend is cancelled after its model is ready.
+#[derive(Clone, Copy)]
+enum CancelledResend {
+    InCompaction,
+    BeforeItsReply,
+    MidReply,
+}
+
+/// A cancelled resend is an attempt that takes the place of the old answer:
+/// what it streamed and the marker of the cancel follow the request.
+#[test_case(CancelledResend::InCompaction, &[CANCEL_MARKER] ; "in_its_compaction")]
+#[test_case(CancelledResend::BeforeItsReply, &[CANCEL_MARKER] ; "before_its_reply")]
+#[test_case(CancelledResend::MidReply, &[PARTIAL_REPLY, CANCEL_MARKER] ; "mid_reply")]
+fn a_cancelled_resend_takes_the_place_of_the_old_answer(
+    cancelled: CancelledResend,
+    follows: &[&str],
+) {
+    smol::block_on(async {
+        let journal = Arc::new(SessionJournal::default());
+        let owner = AgentId::generate();
+        let mut history = History::new(vec![
+            Message::user("question".into()),
+            reply_text("x".repeat(OVER_THRESHOLD_CHARS)),
+        ])
+        .with_journal(owner, Arc::clone(&journal));
+        let end = run_last_turn(&mut history, LastTurn::Completed).await;
+        let answered = history.snapshot().ids.to_vec();
+
+        let (trigger, cancel) = CancelToken::new();
+        let compacts = matches!(cancelled, CancelledResend::InCompaction);
+        let (trigger, stopped) = (Some(trigger), Mutex::default());
+        let provider = Arc::new(StubStreamProvider {
+            delta: matches!(cancelled, CancelledResend::MidReply).then_some(PARTIAL_REPLY),
+            cancel_after_delta: stopped,
+            ..Default::default()
+        });
+        let (agent, _events) = make_agent(Arc::clone(&provider) as Arc<dyn Provider>, &mut history);
+        let mut agent = agent.with_cancel(cancel);
+        let outcome = if compacts {
+            agent.model = Arc::new(compacting_model());
+            let (entered, compacting) = flume::unbounded();
+            let (_release, released) = flume::unbounded();
+            agent
+                .registry
+                .set_compaction_strategy(ScriptedStrategy::new(Script::RaiseWhenReleased(
+                    entered,
+                    released,
+                    String::new(),
+                )));
+            let cancel = async {
+                compacting.recv_async().await.unwrap();
+                trigger.unwrap().cancel();
+            };
+            futures_lite::future::zip(
+                run_admitted(&mut agent, TurnId::generate(), resend(end)),
+                cancel,
+            )
+            .await
+            .0
+        } else {
+            *provider.cancel_after_delta.lock().unwrap() = trigger;
+            run_admitted(&mut agent, TurnId::generate(), resend(end)).await
+        };
+        drop(agent);
+
+        assert!(matches!(outcome, TurnOutcome::Cancelled { .. }));
+        assert_eq!(outcome.request_end(), Some(end));
+        assert_eq!(history.snapshot().ids[..3], answered[..3]);
+        assert_eq!(saved_ids(&journal, owner), history.snapshot().ids[..]);
+        let after = texts(&history.as_slice()[3..]);
+        assert_eq!(after.len(), follows.len(), "{after:?}");
+        assert!(
+            after
+                .iter()
+                .zip(follows)
+                .all(|(text, expected)| text.starts_with(expected)),
+            "{after:?}"
+        );
     });
 }
 
