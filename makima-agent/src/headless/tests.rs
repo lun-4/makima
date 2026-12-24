@@ -69,6 +69,7 @@ static TEST_CWD: LazyLock<String> =
     LazyLock::new(|| std::env::temp_dir().to_string_lossy().into_owned());
 const ORIGINAL_RECOVERY_INPUT: &str = "interrupted input";
 const MISSING_PROMPT: &str = "srv.missing";
+const MISSING_PROMPT_COMMAND: &str = "/srv:missing";
 const TERMINAL_CHECKPOINT_GATE: &str = "terminal checkpoint entered";
 const TERMINAL_RUNNER_DRAIN: &str = "setup-failure runner drained";
 const TERMINAL_TICKET_PUBLICATION: &str = "terminal ticket published";
@@ -2400,7 +2401,7 @@ fn terminal_without_provider_completion_is_checkpointed(setup_failure: bool, fai
         if setup_failure {
             assert!(
                 matches!(&sealed.outcome, TurnOutcome::Failed { failure, .. }
-                if failure.diagnostic.contains(MISSING_PROMPT))
+                if failure.diagnostic.contains(MISSING_PROMPT_COMMAND))
             );
             assert!(requests.is_empty());
         } else {

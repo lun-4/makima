@@ -210,8 +210,8 @@ use crate::types::{
     TurnOutcome,
 };
 use crate::{
-    AgentInput, AgentMode, CancelTrigger, CurrentManagedTurn, History, HistorySnapshot, ModeDef,
-    SharedMessages,
+    AgentEvent, AgentInput, AgentMode, CancelTrigger, CurrentManagedTurn, History, HistorySnapshot,
+    ModeDef, SharedMessages,
 };
 use makima_domain::id::MakimaId;
 use makima_storage::session_state::{
@@ -1017,6 +1017,28 @@ fn fail_admission(
     } = work
     {
         let turn_id = ticket.turn_id();
+        // A restored turn has no sender of its own.
+        let event_sender = event_sender.or_else(|| inner.context_event_sender.clone());
+        // The history never gets this input, so it is shown with the failure.
+        if let Some(sender) = event_sender
+            .as_ref()
+            .map(|sender| sender.for_work(identity))
+        {
+            let inbox = inbox::ActorTurnInbox::source(inner, turn_id, None);
+            let joined = inbox.seal_presented_instructions();
+            let submissions = inbox
+                .take_initial_submission()
+                .into_iter()
+                .chain(joined.into_iter().map(|(submission, _)| submission));
+            for submission in submissions {
+                sender.try_send(AgentEvent::QueueItemConsumed {
+                    text: submission.text,
+                    images: submission.images,
+                    mcp_startup_notice: None,
+                    already_displayed: submission.already_displayed,
+                });
+            }
+        }
         let admission = TurnAdmission {
             turn_id,
             input: Some(*input),

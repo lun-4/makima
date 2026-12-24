@@ -54,7 +54,7 @@ use makima_agent::mcp::{AMBIGUOUS_NAME_ERR, UNKNOWN_SERVER_ERR};
 use makima_agent::session::SessionEventPump;
 use makima_agent::test_util::{GateCall, HANG_GUARD, gated_writer};
 use makima_agent::types::AgentEvent;
-use makima_agent::{AgentInput, CompactionStatus, ImageSource, TurnFailureKind};
+use makima_agent::{AgentInput, CompactionStatus, ImageSource, McpPromptRef, TurnFailureKind};
 use makima_storage::store::{CwdKey, NewSession, RecordIn, StoreError};
 
 /// What a test substitutes for the parts of a session it does not open.
@@ -1429,6 +1429,110 @@ fn acp_restored_root_protocol(scenario: RestoredRootScenario) {
                 .await;
             }
         }
+        close_session(&mut server).await;
+    });
+}
+
+/// A saved session whose root was asked {input} and never started on it.
+fn session_with_queued_input(cwd: &Path, input: &AgentInput) -> (StoredSession, TurnId) {
+    let mut seed = StoredSession::new(model_id(SPAWN_TEST_SPEC), &cwd.to_string_lossy());
+    seed.bind_root_id(AgentId::generate()).unwrap();
+    let turn = TurnId::generate();
+    for change in [
+        StateChange::Admitted {
+            turn,
+            origin: StoredTurnOrigin::User,
+        },
+        StateChange::TurnInput {
+            turn,
+            input: Some(serde_json::to_value(input).unwrap()),
+            promoted: None,
+            preambles: Vec::new(),
+            after_message: None,
+            policy_generation: None,
+        },
+    ] {
+        seed.push_state(StoredStateRecord {
+            seq: seed.next_state_seq(),
+            agent: seed.root_agent_id(),
+            generation: 0,
+            change,
+        });
+    }
+    (seed, turn)
+}
+
+fn load_request(id: i64, session: MakimaId, cwd: &Path) -> String {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "session/load",
+        "params": { "sessionId": session.to_string(), "cwd": cwd, "mcpServers": [] }
+    })
+    .to_string()
+}
+
+/// The next chunk of a message, as its kind and text.
+async fn next_chunk(out: &Receiver<Value>) -> (String, String) {
+    within(
+        async {
+            loop {
+                let frame = out.recv_async().await.unwrap();
+                let update = &frame["params"]["update"];
+                if let (Some(kind), Some(text)) = (
+                    update["sessionUpdate"].as_str(),
+                    update["content"]["text"].as_str(),
+                ) {
+                    return (kind.to_owned(), text.to_owned());
+                }
+            }
+        },
+        "the client got no message",
+    )
+    .await
+}
+
+#[test_case(false, "mcp_prompt: /gone:hello is not available: the MCP server 'gone' is not configured"; "its_server_is_gone")]
+#[test_case(true, "The agent could not start this turn."; "its_admission_fails")]
+fn a_restored_prompt_that_cannot_run_reports_why(admission_fails: bool, reason: &str) {
+    const LOAD_ID: i64 = 1;
+    smol::block_on(async {
+        let directory = TempDir::new().unwrap();
+        let cwd = directory.path();
+        let providers = spawn_test_providers(Arc::new(EndTurnProvider));
+        let mut params = test_params(
+            providers.model(&model_id(SPAWN_TEST_SPEC)).unwrap(),
+            cwd.into(),
+        );
+        params.providers = providers;
+        if admission_fails {
+            params.prompt_slots = PromptSlotSource::new(|| panic!("no prompt slots"));
+        }
+        let mut input = AgentInput::new("/gone:hello you".into(), Vec::new());
+        input.prompt = Some(Box::new(McpPromptRef {
+            qualified_name: "gone.hello".into(),
+            arguments: HashMap::new(),
+        }));
+        let (mut seed, _) = session_with_queued_input(cwd, &input);
+        seed.save(&params.storage).unwrap();
+        let (out_tx, out_rx) = flume::unbounded();
+        let mut server = Server {
+            out_tx,
+            catalog: ModelCatalog::default(),
+            session: None,
+            elicitation: false,
+            supports_boolean: false,
+            lua_event_handle: params.lua_event_handle.clone(),
+            dispatch: None,
+        };
+        handle_line(&mut server, &load_request(LOAD_ID, seed.id, cwd), &params).await;
+        let failure = loop {
+            let (kind, text) = next_chunk(&out_rx).await;
+            if text.contains(reason) {
+                break kind;
+            }
+        };
+        assert_eq!(failure, "agent_message_chunk");
         close_session(&mut server).await;
     });
 }

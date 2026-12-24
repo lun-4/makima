@@ -80,6 +80,11 @@ pub fn text_delta(text: &str) -> SessionUpdate {
     ))))
 }
 
+/// A failed turn as a message of its own, apart from the reply after it.
+pub fn turn_failure(message: &str) -> SessionUpdate {
+    text_delta(&format!("The turn failed: {message}\n\n"))
+}
+
 pub fn thinking_delta(text: &str) -> SessionUpdate {
     SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
         text.to_string(),

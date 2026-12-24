@@ -71,6 +71,7 @@ const WIRE_SEPARATOR: &str = "__";
 pub const MCP_SERVERS_NOT_READY: &str =
     "MCP servers are not ready; their tools are unavailable for this turn";
 pub const UNKNOWN_MCP: &str = "unknown_mcp";
+const PROMPT_SEPARATOR: &str = ":";
 /// Below this many deferrable tools, a search round-trip plus its
 /// prompt-cache miss cost more than a handful of upfront definitions.
 /// Overridden by `defer_tools` in mcp.toml.
@@ -121,7 +122,7 @@ impl McpPromptDef {
 
     fn to_info(&self, server_name: &str) -> McpPromptInfo {
         McpPromptInfo {
-            display_name: format!("{server_name}:{}", self.raw_name),
+            display_name: format!("{server_name}{PROMPT_SEPARATOR}{}", self.raw_name),
             qualified_name: self.qualified_name.clone(),
             description: self.description.clone(),
             arguments: self
@@ -405,6 +406,40 @@ pub struct McpSnapshot {
     pub prompts: Vec<McpPromptInfo>,
     pub pids: Vec<u32>,
     pub generation: u64,
+}
+
+/// The command of the prompt {qualified_name}, as the user types it.
+pub(crate) fn prompt_command(qualified_name: &str) -> String {
+    format!(
+        "/{}",
+        qualified_name.replacen(SEPARATOR, PROMPT_SEPARATOR, 1)
+    )
+}
+
+impl McpSnapshot {
+    /// Tells the user why the prompt {qualified_name} is not there.
+    pub fn missing_prompt(&self, qualified_name: &str) -> String {
+        let server = qualified_name
+            .split_once(SEPARATOR)
+            .map_or(qualified_name, |(server, _)| server);
+        let status = self
+            .infos
+            .iter()
+            .find(|info| info.name == server)
+            .map(|info| &info.status);
+        let reason = match status {
+            None => "is not configured".into(),
+            Some(McpServerStatus::Connecting) => "is still connecting".into(),
+            Some(McpServerStatus::Running) => "has no such prompt".into(),
+            Some(McpServerStatus::Disabled) => "is turned off".into(),
+            Some(McpServerStatus::NeedsAuth { .. }) => "needs a login".into(),
+            Some(McpServerStatus::Failed(error)) => format!("did not start: {error}"),
+        };
+        format!(
+            "{} is not available: the MCP server '{server}' {reason}",
+            prompt_command(qualified_name)
+        )
+    }
 }
 
 /// Read-only view of the latest published `McpSnapshot`. Handing this out instead of the
