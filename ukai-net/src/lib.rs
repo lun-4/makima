@@ -87,6 +87,15 @@ pub enum NetError {
 pub struct Address(EndpointAddr);
 
 impl Address {
+    /// Of a node that is behind the relay with this url.
+    pub fn behind(node: [u8; 32], relay: &str) -> Result<Self, NetError> {
+        let node = EndpointId::from_bytes(&node).map_err(|_| NetError::BadNode)?;
+        let relay: RelayUrl = relay
+            .parse()
+            .map_err(|_| NetError::BadRelay(relay.to_owned()))?;
+        Ok(Self(EndpointAddr::new(node).with_relay_url(relay)))
+    }
+
     #[must_use]
     pub fn node(&self) -> [u8; 32] {
         *self.0.id.as_bytes()
@@ -175,6 +184,14 @@ impl Net {
             });
         }
         answer
+    }
+
+    /// Looks at the interfaces of this machine again. Android tells only the app that they changed.
+    pub fn network_changed(&self) {
+        let endpoint = self.endpoint.clone();
+        if let Some(runtime) = &self.runtime {
+            runtime.spawn(async move { endpoint.network_change().await });
+        }
     }
 
     /// Ends every link and stream, for good.
