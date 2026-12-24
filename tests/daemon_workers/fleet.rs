@@ -22,6 +22,8 @@ use ukai_daemon::INTERRUPTED;
 use super::follower::{LocalDoor, News, Thread};
 use super::*;
 
+#[path = "phone.rs"]
+mod phone;
 #[path = "tui.rs"]
 mod tui;
 #[path = "web.rs"]

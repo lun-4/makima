@@ -4182,6 +4182,7 @@ dependencies = [
  "ukai-client",
  "ukai-daemon",
  "ukai-net",
+ "ukai-phone",
  "ukai-plugins",
  "ukai-protocol",
  "ukai-web",

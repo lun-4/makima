@@ -8,6 +8,7 @@ use std::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use async_lock::Mutex;
@@ -21,11 +22,14 @@ use ukai_protocol::NodeInfo;
 use crate::{
     failure::Failure,
     peer,
+    time::within,
     vault::{Kept, Vault, machines_to_try},
 };
 
 /// Nodes behind n0's relays may each be behind another one, and n0's servers know which.
 const PUBLIC_RELAYS: &str = ".iroh.link";
+/// How long a machine may take to answer before the next one is tried as well.
+const HEAD_START: Duration = Duration::from_secs(3);
 const NODE_BYTES: usize = 32;
 const HEX: u32 = 16;
 const BAD_NODE: &str = "not a machine's id";
@@ -100,7 +104,8 @@ impl Phone {
     pub(crate) async fn enroll(self: &Arc<Self>, secret: &str) -> Result<(), Failure> {
         self.unless_stopped(async {
             let mut slot = self.slot.lock().await;
-            let line = self.dial(&mut slot, &self.kept.first, Some(secret)).await?;
+            let net = self.net(&mut slot).await?;
+            let line = self.dial(&net, &self.kept.first, Some(secret)).await?;
             slot.line = Some(line);
             Ok(())
         })
@@ -122,7 +127,8 @@ impl Phone {
             {
                 return Err(failure.clone());
             }
-            match self.dial_any(&mut slot).await {
+            let dialed = async { self.dial_any(&self.net(&mut slot).await?).await };
+            match dialed.await {
                 Ok(line) => {
                     slot.line = Some(line.clone());
                     Ok(line)
@@ -160,43 +166,64 @@ impl Phone {
         .await
     }
 
-    async fn dial_any(self: &Arc<Self>, slot: &mut Slot) -> Result<Line, Failure> {
+    /// The first of the machines that answers. One that is slow gets a head start, and then the next
+    /// is tried beside it.
+    async fn dial_any(self: &Arc<Self>, net: &Arc<Net>) -> Result<Line, Failure> {
         let machines = match self.vault.kept() {
             Some(kept) if kept.key == self.kept.key => kept.machines,
             _ => self.kept.machines.clone(),
         };
+        let mut machines = machines.into_iter().peekable();
+        let (done, results) = flume::unbounded();
+        let mut dials = Vec::new();
+        let mut failed = 0;
         let mut last = Failure::Other(NO_MACHINE.to_owned());
-        for machine in machines {
-            match self.dial(slot, &machine, None).await {
-                Ok(line) => {
+        loop {
+            if let Some(machine) = machines.next() {
+                let (phone, net, done) = (Arc::clone(self), Arc::clone(net), done.clone());
+                dials.push(self.executor.spawn(async move {
+                    let _ = done.send(phone.dial(&net, &machine, None).await);
+                }));
+            } else if failed == dials.len() {
+                return Err(last);
+            }
+            let result = if machines.peek().is_some() {
+                within(HEAD_START, results.recv_async()).await
+            } else {
+                Some(results.recv_async().await)
+            };
+            match result {
+                Some(Ok(Ok(line))) => {
+                    // Another one may have come in at the same time.
+                    for other in results.drain().flatten() {
+                        other.streams.cut();
+                    }
                     self.vault.update(self.kept.key, |kept| {
-                        kept.machines.retain(|other| *other != machine);
-                        kept.machines.insert(0, machine);
+                        kept.machines.retain(|other| *other != line.machine);
+                        kept.machines.insert(0, line.machine.clone());
                     });
                     return Ok(line);
                 }
-                Err(failure) if failure.is_final() => return Err(failure),
-                Err(failure) => last = failure,
+                Some(Ok(Err(failure))) if failure.is_final() => return Err(failure),
+                Some(Ok(Err(failure))) => {
+                    last = failure;
+                    failed += 1;
+                }
+                Some(Err(_)) => return Err(Failure::Stopped),
+                None => {}
             }
         }
-        Err(last)
     }
 
     async fn dial(
         self: &Arc<Self>,
-        slot: &mut Slot,
+        net: &Net,
         machine: &str,
         secret: Option<&str>,
     ) -> Result<Line, Failure> {
         let node = node_bytes(machine).ok_or_else(|| Failure::Other(BAD_NODE.to_owned()))?;
-        let is_public = is_public(&self.kept.relay);
-        let net = match &slot.net {
-            Some(net) => Arc::clone(net),
-            // One that failed is not kept, so the next who needs it starts anew.
-            None => Arc::clone(slot.net.insert(self.start(is_public).await?)),
-        };
         // Whoever runs a relay has all machines on it.
-        if !is_public || machine == self.kept.first {
+        if !is_public(&self.kept.relay) || machine == self.kept.first {
             net.learn(Address::behind(node, &self.kept.relay).map_err(Failure::other)?);
         }
         let dialed = net.dial(node).recv_async().await;
@@ -216,7 +243,7 @@ impl Phone {
                 let known = || phone.vault.kept().map(|kept| kept.directory);
                 let learn = |news| {
                     phone.vault.update(phone.kept.key, |kept| {
-                        peer::merge(&mut kept.directory, news)
+                        peer::merge(&mut kept.directory, news);
                     });
                 };
                 peer::gossip(link, || known().unwrap_or_default(), learn).await;
@@ -226,7 +253,18 @@ impl Phone {
         Ok(line)
     }
 
-    async fn start(&self, is_public: bool) -> Result<Arc<Net>, Failure> {
+    /// One that failed to start is not kept, so the next who needs it starts anew.
+    async fn net(&self, slot: &mut Slot) -> Result<Arc<Net>, Failure> {
+        if let Some(net) = &slot.net {
+            return Ok(Arc::clone(net));
+        }
+        let net = self.start().await?;
+        slot.net = Some(Arc::clone(&net));
+        Ok(net)
+    }
+
+    async fn start(&self) -> Result<Arc<Net>, Failure> {
+        let is_public = is_public(&self.kept.relay);
         let options = Options {
             secret: self.kept.key.0,
             relay: if is_public {
