@@ -95,6 +95,7 @@ members = [
   "ukai-core",
   "ukai-daemon",
   "ukai-directory",
+  "ukai-json",
   "ukai-lua",
   "ukai-net",
   "ukai-phone",
@@ -143,6 +144,7 @@ makima-plugins = { path = "makima-plugins" }
 ukai-client = { path = "ukai-client" }
 ukai-daemon = { path = "ukai-daemon" }
 ukai-directory = { path = "ukai-directory" }
+ukai-json = { path = "ukai-json" }
 ukai-lua = { path = "ukai-lua" }
 ukai-net = { path = "ukai-net" }
 ukai-phone = { path = "ukai-phone" }
@@ -292,6 +294,10 @@ wait-timeout = "0.2"
 [profile.release]
 lto = "thin"
 strip = "symbols"
+
+# The core of the page is built for size, and only its JSON reader for speed.
+[profile.release.package.ukai-json]
+opt-level = 3
 
 # What the release workflow and `nix build` ship. Packagers building from source
 # should pass `--profile release-lto` to match the released binaries.

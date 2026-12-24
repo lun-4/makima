@@ -1,5 +1,6 @@
+use ukai_json::FromJson;
+
 use crate::{
-    json::{self, FromJson},
     known::Known,
     out::Out,
     time::Time,
@@ -48,7 +49,7 @@ pub(crate) fn read<T: for<'json> FromJson<'json>>(
     what: &str,
     raw: &Raw,
 ) -> Option<T> {
-    match json::from_str(raw.text()) {
+    match ukai_json::from_str(raw.text()) {
         Ok(value) => Some(value),
         Err(error) => {
             out.log(format!("{what} is unknown: {error}"));

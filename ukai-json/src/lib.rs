@@ -3,11 +3,14 @@
 //! that is not generic walks over all objects, and a type adds only what it does with each key.
 //! What goes between core and shell stays with serde, and so does what the core writes.
 //!
-//! [`record!`] and [`tagged!`] declare types that can be read. They are as tolerant as a client has
-//! to be with a newer machine: unknown fields are skipped, and those that are missing or null are as
-//! by default. Text that is no JSON is an error, also in what is skipped, and never a panic.
+//! [`record!`] and [`tagged!`] declare types that can be read. Unknown fields are skipped, since the
+//! other end may be newer. A field that is missing is an error, unless it is an [`Option`] or marked
+//! with `= default`. Text that is no JSON is an error too, also in what is skipped, and never a
+//! panic.
 
-use std::{borrow::Cow, collections::BTreeMap, fmt, ops::Range, str};
+use std::{borrow::Cow, collections::BTreeMap, ops::Range, str};
+
+use thiserror::Error;
 
 /// So that no input can end the stack. The protocol crates read half of it, so whatever they read
 /// still fits with a few messages around it.
@@ -20,26 +23,29 @@ const HEX: u32 = 16;
 const HEX_DIGITS: usize = 4;
 const HIGH_SURROGATES: Range<u16> = 0xd800..0xdc00;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Unreadable {
-    /// How many bytes were read before.
-    at: usize,
+/// `at` is how many bytes were read before.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum Unreadable {
+    #[error("unreadable JSON at byte {at}")]
+    Unexpected { at: usize },
+    #[error("the field `{field}` is missing in what ends at byte {at}")]
+    Missing { field: &'static str, at: usize },
 }
 
-impl fmt::Display for Unreadable {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "unreadable JSON at byte {}", self.at)
+pub type Read<T> = Result<T, Unreadable>;
+
+pub trait FromJson<'json>: Sized {
+    fn read(reader: &mut Reader<'json>) -> Read<Self>;
+
+    /// What a field of this type is when it is missing, if it may be.
+    #[must_use]
+    fn missing() -> Option<Self> {
+        None
     }
 }
 
-pub(crate) type Read<T> = Result<T, Unreadable>;
-
-pub(crate) trait FromJson<'json>: Sized {
-    fn read(reader: &mut Reader<'json>) -> Read<Self>;
-}
-
 /// Reads all of `text` as one value.
-pub(crate) fn from_str<'json, T: FromJson<'json>>(text: &'json str) -> Read<T> {
+pub fn from_str<'json, T: FromJson<'json>>(text: &'json str) -> Read<T> {
     let mut reader = Reader {
         text,
         at: 0,
@@ -52,15 +58,15 @@ pub(crate) fn from_str<'json, T: FromJson<'json>>(text: &'json str) -> Read<T> {
     }
 }
 
-pub(crate) fn from_slice<'json, T: FromJson<'json>>(bytes: &'json [u8]) -> Read<T> {
-    let text = str::from_utf8(bytes).map_err(|error| Unreadable {
+pub fn from_slice<'json, T: FromJson<'json>>(bytes: &'json [u8]) -> Read<T> {
+    let text = str::from_utf8(bytes).map_err(|error| Unreadable::Unexpected {
         at: error.valid_up_to(),
     })?;
     from_str(text)
 }
 
 /// Where reading is in a text. Between two calls that is never within a letter.
-pub(crate) struct Reader<'json> {
+pub struct Reader<'json> {
     text: &'json str,
     at: usize,
     depth: usize,
@@ -68,7 +74,7 @@ pub(crate) struct Reader<'json> {
 
 impl<'json> Reader<'json> {
     fn unreadable(&self) -> Unreadable {
-        Unreadable { at: self.at }
+        Unreadable::Unexpected { at: self.at }
     }
 
     fn rest(&self) -> &'json [u8] {
@@ -269,15 +275,12 @@ impl<'json> Reader<'json> {
         }
     }
 
-    pub(crate) fn array(&mut self, item: &mut dyn FnMut(&mut Self) -> Read<()>) -> Read<()> {
+    pub fn array(&mut self, item: &mut dyn FnMut(&mut Self) -> Read<()>) -> Read<()> {
         self.list(*b"[]", item)
     }
 
     /// `field` gets each key, and has to read or [skip](Self::skip) its value.
-    pub(crate) fn object(
-        &mut self,
-        field: &mut dyn FnMut(&mut Self, &str) -> Read<()>,
-    ) -> Read<()> {
+    pub fn object(&mut self, field: &mut dyn FnMut(&mut Self, &str) -> Read<()>) -> Read<()> {
         self.list(*b"{}", &mut |reader| {
             let key = reader.string()?;
             reader.expect(b':')?;
@@ -285,7 +288,7 @@ impl<'json> Reader<'json> {
         })
     }
 
-    pub(crate) fn skip(&mut self) -> Read<()> {
+    pub fn skip(&mut self) -> Read<()> {
         match self.peek() {
             Some(b'"') => self.skip_string(),
             Some(b'{') => self.object(&mut |reader, _| reader.skip()),
@@ -298,7 +301,7 @@ impl<'json> Reader<'json> {
 
     /// The text of the field `name` in the object that comes next. It is nearly always the first
     /// one. The object is still to be read after this.
-    pub(crate) fn tag(&mut self, name: &str) -> Read<Cow<'json, str>> {
+    pub fn tag(&mut self, name: &str) -> Read<Cow<'json, str>> {
         let from = self.at;
         self.expect(b'{')?;
         loop {
@@ -314,21 +317,28 @@ impl<'json> Reader<'json> {
         }
     }
 
-    /// Null leaves `place` as it is.
-    pub(crate) fn fill<T: FromJson<'json>>(&mut self, place: &mut T) -> Read<()> {
-        if !self.null()? {
-            *place = T::read(self)?;
-        }
+    #[doc(hidden)]
+    pub fn fill<T: FromJson<'json>>(&mut self, place: &mut Option<T>) -> Read<()> {
+        *place = Some(T::read(self)?);
         Ok(())
+    }
+
+    /// The value of a field once its object was read.
+    #[doc(hidden)]
+    pub fn found<T: FromJson<'json>>(&self, value: Option<T>, field: &'static str) -> Read<T> {
+        let at = self.at;
+        value
+            .or_else(T::missing)
+            .ok_or(Unreadable::Missing { field, at })
     }
 }
 
 /// Any JSON, as it was written.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct RawRef<'json>(&'json str);
+pub struct RawRef<'json>(&'json str);
 
 impl<'json> RawRef<'json> {
-    pub(crate) fn text(self) -> &'json str {
+    pub fn text(self) -> &'json str {
         self.0
     }
 }
@@ -380,6 +390,10 @@ impl<'json, T: FromJson<'json>> FromJson<'json> for Option<T> {
             T::read(reader).map(Some)
         }
     }
+
+    fn missing() -> Option<Self> {
+        Some(None)
+    }
 }
 
 impl<'json, T: FromJson<'json>> FromJson<'json> for Vec<T> {
@@ -415,63 +429,49 @@ impl<'json, A: FromJson<'json>, B: FromJson<'json>> FromJson<'json> for (A, B) {
     }
 }
 
-macro_rules! key {
-    ($field:ident) => {
-        stringify!($field)
-    };
-    ($field:ident $key:literal) => {
-        $key
-    };
-}
-
 /// A struct that is read from an object. `field = "key": Type` is for a field with another name than
-/// its key.
+/// its key, and `field: Type = default` for one that may be missing without being an [`Option`].
+#[macro_export]
 macro_rules! record {
     ($(#[$meta:meta])* $vis:vis struct $name:ident $(<$life:lifetime>)? {
-        $($(#[$about:meta])* $field_vis:vis $field:ident $(= $key:literal)?: $type:ty),* $(,)?
+        $($(#[$about:meta])* $field_vis:vis $field:ident $(= $key:literal)?: $type:ty
+            $(= $default:ident)?),* $(,)?
     }) => {
         $(#[$meta])*
-        #[derive(Default)]
         $vis struct $name $(<$life>)? { $($(#[$about])* $field_vis $field: $type),* }
 
-        impl<'json $(: $life, $life)?> $crate::json::FromJson<'json> for $name $(<$life>)? {
-            fn read(reader: &mut $crate::json::Reader<'json>) -> $crate::json::Read<Self> {
-                let mut record = Self::default();
-                reader.object(&mut |reader, key| match key {
-                    $($crate::json::key!($field $($key)?) => reader.fill(&mut record.$field),)*
-                    _ => reader.skip(),
-                })?;
-                Ok(record)
+        impl<'json $(: $life, $life)?> $crate::FromJson<'json> for $name $(<$life>)? {
+            fn read(reader: &mut $crate::Reader<'json>) -> $crate::Read<Self> {
+                $crate::__fields!(reader, [Self], {
+                    $($field [$($key)?] $type [$($default)?]),*
+                })
             }
         }
     };
 }
 
 /// An enum that is read from an object with a field that says which variant it is. It gets one more,
-/// `Unknown`, for all that the table does not have.
+/// `Unknown`, for all that the table does not have. Fields are as in [`record!`].
+#[macro_export]
 macro_rules! tagged {
     ($(#[$meta:meta])* $vis:vis enum $name:ident by $tag:literal {
         $($(#[$about:meta])* $text:literal => $variant:ident
-            $({ $($field:ident $(= $key:literal)?: $type:ty),* $(,)? })?),* $(,)?
+            $({ $($field:ident $(= $key:literal)?: $type:ty $(= $default:ident)?),* $(,)? })?
+        ),* $(,)?
     }) => {
         $(#[$meta])*
-        #[derive(Default)]
         $vis enum $name {
             $($(#[$about])* $variant $({ $($field: $type),* })?,)*
-            #[default]
             Unknown,
         }
 
-        impl<'json> $crate::json::FromJson<'json> for $name {
-            fn read(reader: &mut $crate::json::Reader<'json>) -> $crate::json::Read<Self> {
+        impl<'json> $crate::FromJson<'json> for $name {
+            fn read(reader: &mut $crate::Reader<'json>) -> $crate::Read<Self> {
                 let tag = reader.tag($tag)?;
                 $(if tag == $text {
-                    $($(let mut $field = <$type>::default();)*)?
-                    reader.object(&mut |reader, key| match key {
-                        $($($crate::json::key!($field $($key)?) => reader.fill(&mut $field),)*)?
-                        _ => reader.skip(),
-                    })?;
-                    return Ok(Self::$variant $({ $($field),* })?);
+                    return $crate::__fields!(reader, [Self::$variant], {
+                        $($($field [$($key)?] $type [$($default)?]),*)?
+                    });
                 })*
                 reader.skip()?;
                 Ok(Self::Unknown)
@@ -480,7 +480,46 @@ macro_rules! tagged {
     };
 }
 
-pub(crate) use {key, record, tagged};
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __fields {
+    ($reader:ident, [$($made:tt)+], {
+        $($field:ident [$($key:literal)?] $type:ty [$($default:ident)?]),*
+    }) => {{
+        $(let mut $field = None::<$type>;)*
+        $reader.object(&mut |reader, key| match key {
+            $($crate::__key!($field $($key)?) => reader.fill(&mut $field),)*
+            _ => reader.skip(),
+        })?;
+        Ok($($made)+ {
+            $($field: $crate::__field!(
+                $reader, $field, $crate::__key!($field $($key)?) $(, $default)?
+            )),*
+        })
+    }};
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __key {
+    ($field:ident) => {
+        stringify!($field)
+    };
+    ($field:ident $key:literal) => {
+        $key
+    };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __field {
+    ($reader:ident, $field:ident, $key:expr) => {
+        $reader.found($field, $key)?
+    };
+    ($reader:ident, $field:ident, $key:expr, default) => {
+        $field.unwrap_or_default()
+    };
+}
 
 #[cfg(test)]
 mod tests {
@@ -491,6 +530,9 @@ mod tests {
     use super::*;
 
     const UNREADABLE_AT_3: &str = "unreadable JSON at byte 3";
+    const NAME_IS_MISSING: &str = "the field `name` is missing in what ends at byte 2";
+    const TYPE_IS_MISSING: &str = "the field `type` is missing in what ends at byte 14";
+    const SHAPES_ARE_MISSING: &str = "the field `shapes` is missing in what ends at byte 16";
     /// Pieces that are often almost JSON when they are put together.
     const PIECES: &[&str] = &[
         "{",
@@ -531,17 +573,26 @@ mod tests {
         #[derive(Debug, PartialEq)]
         struct Person<'a> {
             name: Cow<'a, str>,
-            kind = "type": Option<String>,
-            age: u64,
-            friends: Vec<(String, bool)>,
-            marks: BTreeMap<String, i64>,
+            nick: Option<String>,
+            age: u64 = default,
+            friends: Vec<(String, bool)> = default,
+            marks: BTreeMap<String, i64> = default,
+        }
+    }
+
+    record! {
+        #[derive(Debug, PartialEq)]
+        struct Pet {
+            name: String,
+            kind = "type": String,
+            is_tame = "tame": bool = default,
         }
     }
 
     tagged! {
         #[derive(Debug, PartialEq)]
         enum Shape by "kind" {
-            "group" => Group { shapes: Vec<Shape>, is_open = "open": bool },
+            "group" => Group { shapes: Vec<Shape>, is_open = "open": bool = default },
             "dot" => Dot,
         }
     }
@@ -686,21 +737,51 @@ mod tests {
     fn a_record_takes_what_it_knows() {
         let text = json!({
             "later": { "name": [{}, [], "}", 1.5e-3, null, false] },
-            "type": "cat",
             "name": "Tom",
-            "age": null,
+            "nick": null,
+            "age": 3,
             "friends": [["Jerry", false]],
             "marks": { "a": -1 },
         });
         let expected = Person {
             name: "Tom".into(),
-            kind: Some("cat".to_owned()),
-            age: 0,
+            nick: None,
+            age: 3,
             friends: vec![("Jerry".to_owned(), false)],
             marks: BTreeMap::from([("a".to_owned(), -1)]),
         };
         assert_eq!(from_str(&text.to_string()), Ok(expected));
-        assert_eq!(from_str("{}"), Ok(Person::default()));
+    }
+
+    #[test]
+    fn what_may_be_missing_is_as_by_default() {
+        let expected = Person {
+            name: "Tom".into(),
+            nick: None,
+            age: 0,
+            friends: Vec::new(),
+            marks: BTreeMap::new(),
+        };
+        assert_eq!(from_str(r#"{"name":"Tom"}"#), Ok(expected));
+        let expected = Pet {
+            name: "Tom".to_owned(),
+            kind: "cat".to_owned(),
+            is_tame: false,
+        };
+        assert_eq!(from_str(r#"{"name":"Tom","type":"cat"}"#), Ok(expected));
+    }
+
+    #[test_case(from_str::<Pet>("{}").map(drop), NAME_IS_MISSING ; "in_a_record")]
+    #[test_case(from_str::<Pet>(r#"{"name":"Tom"}"#).map(drop), TYPE_IS_MISSING ; "by_its_key")]
+    #[test_case(from_str::<Shape>(r#"{"kind":"group"}"#).map(drop), SHAPES_ARE_MISSING ; "in_a_variant")]
+    fn a_missing_field_is_an_error(read: Read<()>, expected: &str) {
+        assert_eq!(read.unwrap_err().to_string(), expected);
+    }
+
+    #[test_case(r#"{"name":null}"# ; "required")]
+    #[test_case(r#"{"name":"Tom","age":null}"# ; "with_a_default")]
+    fn null_is_only_for_an_option(text: &str) {
+        assert!(from_str::<Person<'_>>(text).is_err());
     }
 
     #[test_case(r#"{"kind":"dot","later":1}"#, Some(Shape::Dot) ; "without_fields")]
@@ -720,7 +801,7 @@ mod tests {
     #[test]
     fn an_error_says_where_it_is() {
         let error = from_str::<Vec<bool>>("[1]x").unwrap_err();
-        assert_eq!(error, Unreadable { at: 1 });
+        assert_eq!(error, Unreadable::Unexpected { at: 1 });
         let error = from_str::<Vec<u64>>("[1]x").unwrap_err();
         assert_eq!(error.to_string(), UNREADABLE_AT_3);
     }

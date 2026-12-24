@@ -1,10 +1,10 @@
 //! What the core reads and writes of the protocols, in small types of its own. The enums of
 //! `makima-protocol` and `ukai-protocol` have a reader for everything that any client may meet, and
 //! those readers would be most of the wasm. So only names, texts and plain structs to write come from
-//! there, and what is read is declared here, for the [reader](crate::json) of the core. Whatever is
+//! there, and what is read is declared here, for the own reader, [`ukai_json`]. Whatever is
 //! here has a test that the protocol's type is read or written the same.
 
-use crate::json::{record, tagged};
+use ukai_json::{record, tagged};
 
 pub(crate) const LIST_NODES: &str = "_ukai/nodes/list";
 
@@ -35,8 +35,8 @@ record! {
         pub(crate) is_online = "online": bool,
         /// The daemon that answers.
         pub(crate) is_this = "this": bool,
-        /// It shows threads and runs none.
-        pub(crate) is_client = "client_only": bool,
+        /// It shows threads and runs none. Machines from before there were any do not say it.
+        pub(crate) is_client = "client_only": bool = default,
     }
 }
 
@@ -58,13 +58,15 @@ mod tests {
     use test_case::test_case;
     use ukai_protocol::{Event, NodeInfo, PROTOCOL_VERSION, REFUSED_CODE, Request};
 
+    use ukai_json::{FromJson, from_str};
+
     use super::*;
-    use crate::json::{FromJson, from_str};
 
     const MESSAGE: &str = "a \"reason\"\n";
     const NODE: &str = "c1fd";
     const NAME: &str = "déjà 😀";
     const TOKEN: &str = "a token";
+    const NODE_IS_MISSING: &str = "the field `node` is missing in what ends at byte 22";
 
     #[test]
     fn methods_are_those_of_the_protocol() {
@@ -103,6 +105,25 @@ mod tests {
         let expected = Welcome {
             node: NODE.to_owned(),
             device_token,
+        };
+        assert_read(&written, expected);
+    }
+
+    #[test]
+    fn a_welcome_without_its_node_is_refused() {
+        let error = from_str::<Welcome>(r#"{"protocol_version":1}"#).unwrap_err();
+        assert_eq!(error.to_string(), NODE_IS_MISSING);
+    }
+
+    #[test]
+    fn an_older_machine_says_nothing_of_clients() {
+        let written = json!({ "id": NODE, "name": NAME, "online": true, "this": true });
+        let expected = Node {
+            id: NODE.to_owned(),
+            name: NAME.to_owned(),
+            is_online: true,
+            is_this: true,
+            is_client: false,
         };
         assert_read(&written, expected);
     }

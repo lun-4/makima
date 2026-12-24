@@ -2,11 +2,11 @@ use std::{borrow::Cow, collections::BTreeMap};
 
 use makima_protocol::rpc::{LINE_END, METHOD_NOT_FOUND};
 use serde::Serialize;
+use ukai_json::{RawRef, from_slice, record};
 use ukai_protocol::{HELLO, Hello, PROTOCOL_VERSION};
 
 use crate::{
     effect::Via,
-    json::{RawRef, from_slice, record},
     lines::Lines,
     part::{Turn, json, read},
     values::{Raw, StreamId},
@@ -161,10 +161,10 @@ mod tests {
     use makima_protocol::rpc::{Notification, Request, RequestId, Response, RpcError};
     use serde_json::{Value, json, to_string};
     use test_case::test_case;
+    use ukai_json::from_str;
     use ukai_protocol::{EVENT, REFUSED_CODE};
 
     use super::*;
-    use crate::json::from_str;
 
     const ID: i64 = 7;
     const ASKED: &str = "asked";

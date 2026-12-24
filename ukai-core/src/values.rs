@@ -2,8 +2,7 @@ use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::Error as _};
 use serde_json::value::RawValue;
-
-use crate::json::{FromJson, RawRef, Read, Reader};
+use ukai_json::{FromJson, RawRef, Read, Reader};
 
 pub(crate) const KEY_BYTES: usize = 32;
 
@@ -81,8 +80,9 @@ impl Serialize for Raw {
 
 #[cfg(test)]
 mod tests {
+    use ukai_json::from_str;
+
     use super::*;
-    use crate::json::from_str;
 
     #[test]
     fn raw_json_goes_from_the_wire_to_the_shell_as_it_is() {

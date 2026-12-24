@@ -5,10 +5,16 @@ use std::{fs, path::Path};
 const SOURCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
 const MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
 /// Types and methods, and nothing that does I/O.
-const DEPENDENCIES: &[&str] = &["makima-protocol", "serde", "serde_json", "ukai-protocol"];
+const DEPENDENCIES: &[&str] = &[
+    "makima-protocol",
+    "serde",
+    "serde_json",
+    "ukai-json",
+    "ukai-protocol",
+];
 const TESTS: &str = "#[cfg(test)]";
 /// What reads JSON with serde: the slots, and what is passed on to the shell. All else comes over
-/// the wire, and `src/json.rs` reads it.
+/// the wire, and `ukai-json` reads it.
 const SERDE_READERS: &[&str] = &["stored.rs", "values.rs"];
 const SERDE_READER: &str = "serde_json::from_";
 /// Their readers alone are larger than the rest of the core.

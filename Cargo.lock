@@ -9190,10 +9190,10 @@ name = "ukai-core"
 version = "0.7.0"
 dependencies = [
  "makima-protocol",
- "proptest",
  "serde",
  "serde_json",
  "test-case",
+ "ukai-json",
  "ukai-protocol",
 ]
 
@@ -9240,6 +9240,16 @@ dependencies = [
  "ed25519-dalek",
  "proptest",
  "serde",
+ "serde_json",
+ "test-case",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "ukai-json"
+version = "0.7.0"
+dependencies = [
+ "proptest",
  "serde_json",
  "test-case",
  "thiserror 2.0.20",

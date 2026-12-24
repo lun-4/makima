@@ -14,8 +14,8 @@ test-support = []
 makima-protocol = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+ukai-json = { workspace = true }
 ukai-protocol = { workspace = true }
 
 [dev-dependencies]
-proptest = { workspace = true }
 test-case = { workspace = true }
