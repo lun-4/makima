@@ -30,8 +30,10 @@ use makima_lua::{Bundle, PluginHost};
 use makima_providers::login::{AuthSpec, AuthStatus, InteractionService};
 use makima_providers::model::Model;
 use makima_providers::provider::Provider;
+use makima_providers::test_util::noise_image;
 use makima_providers::{
-    AgentError, ModelTiers, PreparedProvider, ProviderBackend, ProviderRegistry, RegisteredProvider,
+    AgentError, ImageMediaType, ModelTiers, PreparedProvider, ProviderBackend, ProviderRegistry,
+    RegisteredProvider,
 };
 use makima_providers::{
     ContentBlock as MsgBlock, FastSupport, Invocation, InvocationPurpose, ModelInfo,
@@ -49,10 +51,11 @@ use super::content::UNSUPPORTED_CONTENT_BLOCK;
 use super::mcp_servers::injected_servers;
 use super::*;
 use makima_agent::mcp::config::RawTransport;
+use makima_agent::mcp::{AMBIGUOUS_NAME_ERR, UNKNOWN_SERVER_ERR};
 use makima_agent::session::SessionEventPump;
 use makima_agent::test_util::{GateCall, HANG_GUARD, gated_writer};
 use makima_agent::types::AgentEvent;
-use makima_agent::{AgentInput, CompactionStatus, ImageSource, TurnFailureKind};
+use makima_agent::{AgentInput, CompactionStatus, ImageSource, McpPromptRef, TurnFailureKind};
 use makima_storage::store::{CwdKey, NewSession, RecordIn, StoreError};
 
 /// What a test substitutes for the parts of a session it does not open.
@@ -99,10 +102,17 @@ const SAVED_PLAN_CONTENT: &str = "saved legacy plan content";
 const THINKING_MODEL_ID: &str = "acp-load-thinker";
 const LIFECYCLE_STRESS_ITERATIONS: usize = 64;
 const SPAWN_TEST_SPEC: &str = "acp-test/acp-end-turn-test";
+const REFUSED_SPEC: &str = "acp-test/refused";
+const REFUSAL: &str = "this model has no such window";
 const DISCOVERY_PROVIDER: &str = "acp-test";
 const DISCOVERY_MODEL_ID: &str = "acp-discovery-refresh-test";
 const DISCOVERED_WINDOW: u32 = 524_000;
 const NEW_SESSION_REQUEST: i64 = 91;
+const INJECTED_SERVER: &str = "injected";
+const BLOCKED_INJECTED_TOOL: &str = "injected.get";
+const CLAUDE_CODE_INJECTED_TOOL: &str = "mcp__injected__get";
+const SERVER_NAMED_MCP: &str = "mcp";
+const UNREACHABLE_SERVER_URL: &str = "http://127.0.0.1:9";
 const RESET_STATE_KEY: &str = "acp/reset-state";
 const RESET_STATE_VALUE: &str = "previous session value";
 static MANAGED_PLUGIN_TEST: Mutex<()> = Mutex::new(());
@@ -992,7 +1002,14 @@ impl ProviderBackend for FixedProviderBackend {
         _: ModelInfo,
     ) -> BoxFuture<'static, Result<PreparedProvider, makima_agent::AgentError>> {
         let provider = Arc::clone(&self.0);
-        Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+        Box::pin(async move {
+            if model.id == model_id(REFUSED_SPEC) {
+                return Err(makima_agent::AgentError::Config {
+                    message: REFUSAL.into(),
+                });
+            }
+            Ok(PreparedProvider { model, provider })
+        })
     }
     fn discover(
         &self,
@@ -1422,6 +1439,190 @@ fn acp_restored_root_protocol(scenario: RestoredRootScenario) {
                 .await;
             }
         }
+        close_session(&mut server).await;
+    });
+}
+
+/// A saved session whose root was asked {input} and never started on it.
+fn session_with_queued_input(cwd: &Path, input: &AgentInput) -> StoredSession {
+    let mut seed = StoredSession::new(model_id(SPAWN_TEST_SPEC), &cwd.to_string_lossy());
+    seed.bind_root_id(AgentId::generate()).unwrap();
+    let turn = TurnId::generate();
+    for change in [
+        StateChange::Admitted {
+            turn,
+            origin: StoredTurnOrigin::User,
+        },
+        StateChange::TurnInput {
+            turn,
+            input: Some(serde_json::to_value(input).unwrap()),
+            promoted: None,
+            preambles: Vec::new(),
+            after_message: None,
+            policy_generation: None,
+        },
+    ] {
+        seed.push_state(StoredStateRecord {
+            seq: seed.next_state_seq(),
+            agent: seed.root_agent_id(),
+            generation: 0,
+            change,
+        });
+    }
+    seed
+}
+
+fn load_request(id: i64, session: MakimaId, cwd: &Path) -> String {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "session/load",
+        "params": { "sessionId": session.to_string(), "cwd": cwd, "mcpServers": [] }
+    })
+    .to_string()
+}
+
+/// A server without a session, and what it sends.
+fn disconnected_server(params: &AcpParams) -> (Server, Receiver<Value>) {
+    let (out_tx, out_rx) = flume::unbounded();
+    let server = Server {
+        out_tx,
+        catalog: ModelCatalog::default(),
+        session: None,
+        elicitation: false,
+        supports_boolean: false,
+        lua_event_handle: params.lua_event_handle.clone(),
+        dispatch: None,
+    };
+    (server, out_rx)
+}
+
+/// The text of the next {kind}, without the notice about continued turns.
+async fn next_chunk_of(out: &Receiver<Value>, kind: &str) -> String {
+    within(
+        async {
+            loop {
+                let frame = out.recv_async().await.unwrap();
+                let update = &frame["params"]["update"];
+                if update["sessionUpdate"] == kind
+                    && let Some(text) = update["content"]["text"].as_str()
+                    && !text.starts_with("continuing ")
+                {
+                    return text.to_owned();
+                }
+            }
+        },
+        "the client got no such message",
+    )
+    .await
+}
+
+#[test_case(false, "mcp_prompt: /gone:hello is not available: the MCP server 'gone' is not configured"; "its_server_is_gone")]
+#[test_case(true, "The agent could not start this turn."; "its_admission_fails")]
+fn a_restored_prompt_that_cannot_run_reports_why(admission_fails: bool, reason: &str) {
+    const LOAD_ID: i64 = 1;
+    smol::block_on(async {
+        let directory = TempDir::new().unwrap();
+        let cwd = directory.path();
+        let providers = spawn_test_providers(Arc::new(EndTurnProvider));
+        let mut params = test_params(
+            providers.model(&model_id(SPAWN_TEST_SPEC)).unwrap(),
+            cwd.into(),
+        );
+        params.providers = providers;
+        if admission_fails {
+            params.prompt_slots = PromptSlotSource::new(|| panic!("no prompt slots"));
+        }
+        let mut input = AgentInput::new("/gone:hello you".into(), Vec::new());
+        input.prompt = Some(Box::new(McpPromptRef {
+            qualified_name: "gone.hello".into(),
+            arguments: HashMap::new(),
+        }));
+        let mut seed = session_with_queued_input(cwd, &input);
+        seed.save(&params.storage).unwrap();
+        let (mut server, out_rx) = disconnected_server(&params);
+        handle_line(&mut server, &load_request(LOAD_ID, seed.id, cwd), &params).await;
+        assert_eq!(
+            next_chunk_of(&out_rx, "user_message_chunk").await,
+            "/gone:hello you"
+        );
+        let failure = next_chunk_of(&out_rx, "agent_message_chunk").await;
+        assert!(failure.contains(reason), "{failure}");
+        close_session(&mut server).await;
+    });
+}
+
+/// The client has no other way to learn a message that waited in a saved
+/// session. It shows its own prompts itself.
+#[test]
+fn only_a_restored_message_is_sent_to_the_client() {
+    const LOAD_ID: i64 = 1;
+    const PROMPT_ID: i64 = 2;
+    const RESTORED: &str = "asked before the crash";
+    const LIVE: &str = "asked by this client";
+    smol::block_on(async {
+        let directory = TempDir::new().unwrap();
+        let cwd = directory.path();
+        let (requests, _received) = flume::unbounded();
+        let (release, permits) = flume::unbounded();
+        let providers = spawn_test_providers(Arc::new(ParkedProvider {
+            requests,
+            release: permits,
+            isolated_release: None,
+        }));
+        let mut params = test_params(
+            providers.model(&model_id(SPAWN_TEST_SPEC)).unwrap(),
+            cwd.into(),
+        );
+        params.providers = providers;
+        let image = ImageSource::new(ImageMediaType::Png, Arc::from("b64data"));
+        let input = AgentInput::new(RESTORED.into(), vec![image]);
+        let mut seed = session_with_queued_input(cwd, &input);
+        seed.save(&params.storage).unwrap();
+        let (mut server, out_rx) = disconnected_server(&params);
+        handle_line(&mut server, &load_request(LOAD_ID, seed.id, cwd), &params).await;
+        let mut updates = Vec::new();
+        let mut until_reply = async || {
+            loop {
+                let frame = within(out_rx.recv_async(), "the turn never answered")
+                    .await
+                    .unwrap();
+                let update = &frame["params"]["update"];
+                let content = &update["content"];
+                match update["sessionUpdate"].as_str() {
+                    Some("user_message_chunk") => {
+                        updates.push(content["text"].as_str().unwrap_or("image").to_owned());
+                    }
+                    Some("agent_message_chunk") if content["text"] == PARKED_REPLY => {
+                        updates.push(PARKED_REPLY.to_owned());
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        };
+        release.send(Ok(())).unwrap();
+        until_reply().await;
+        handle_line(
+            &mut server,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": PROMPT_ID,
+                "method": "session/prompt",
+                "params": {
+                    "sessionId": seed.id.to_string(),
+                    "prompt": [{ "type": "text", "text": LIVE }]
+                }
+            })
+            .to_string(),
+            &params,
+        )
+        .await;
+        let dispatched = (&mut server.dispatch.as_mut().unwrap().future).await;
+        respond_dispatch(&mut server, dispatched).await;
+        release.send(Ok(())).unwrap();
+        until_reply().await;
+        assert_eq!(updates, [RESTORED, "image", PARKED_REPLY, PARKED_REPLY]);
         close_session(&mut server).await;
     });
 }
@@ -2467,6 +2668,50 @@ fn closing_a_session_releases_its_orchestration() {
     });
 }
 
+/// A client brings its servers with each session, so only the merge can tell
+/// whether `--disallowed-tools` names a server this session has, and names it
+/// in one way.
+#[test_case(&[INJECTED_SERVER], None ; "injected_server_is_known")]
+#[test_case(&[], Some(UNKNOWN_SERVER_ERR) ; "unknown_server_fails_the_session")]
+#[test_case(&[INJECTED_SERVER, SERVER_NAMED_MCP], Some(AMBIGUOUS_NAME_ERR) ; "server_named_mcp_fails_the_claude_code_spelling")]
+fn new_session_checks_disallowed_servers_after_the_merge(servers: &[&str], error: Option<&str>) {
+    configure_test_paths();
+    smol::block_on(async {
+        let cwd = TempDir::new().unwrap();
+        let mut params = test_params(test_model(SPAWN_TEST_SPEC), cwd.path().to_path_buf());
+        params.config.disabled_tools = vec![
+            CLAUDE_CODE_INJECTED_TOOL.into(),
+            BLOCKED_INJECTED_TOOL.into(),
+        ];
+        let servers: Vec<Value> = servers
+            .iter()
+            .map(|name| {
+                serde_json::json!({
+                    "type": "http",
+                    "name": name,
+                    "url": UNREACHABLE_SERVER_URL,
+                    "headers": []
+                })
+            })
+            .collect();
+        let (mut srv, _, _out_rx, _) = server_awaiting_answer();
+        let request = serde_json::json!({
+            "params": { "cwd": cwd.path(), "mcpServers": servers }
+        });
+        let result = new_session(&mut srv, &request, &params).await;
+        let Some(expected) = error else {
+            result.unwrap();
+            close_session(&mut srv).await;
+            return;
+        };
+        let error = result.unwrap_err();
+        let data = error.data.unwrap();
+        let message = data.as_str().unwrap();
+        assert!(message.contains(expected), "{message}");
+        assert!(message.contains(BLOCKED_INJECTED_TOOL), "{message}");
+    });
+}
+
 #[test_case(StateScope::Session; "session_slot")]
 #[test_case(StateScope::Agent; "root_slot")]
 fn new_session_replaces_state_scope_and_preserves_previous_values(scope: StateScope) {
@@ -2534,6 +2779,114 @@ fn new_session_replaces_state_scope_and_preserves_previous_values(scope: StateSc
             Some(serde_json::json!(RESET_STATE_VALUE)),
         );
         close_session(&mut srv).await;
+    });
+}
+
+#[test]
+fn a_model_switch_applies_its_image_limits_to_the_stored_original() {
+    /// Each model replies with the width of every image it was sent.
+    const SOURCE: &str = r#"
+        makima.api.register_provider({
+            id = "images",
+            display_name = "Images",
+            models = {
+                { id = "low", supports_vision = true, max_image_edge = 512, max_images = 1 },
+                { id = "high", supports_vision = true, max_image_edge = 2576 },
+                { id = "undeclared", supports_vision = true },
+            },
+            prepare = function()
+                return {
+                    stream = function(_, request)
+                        local widths = {}
+                        for _, message in ipairs(request.messages) do
+                            for _, block in ipairs(message.content) do
+                                if block.type == "image" then
+                                    local bytes = assert(makima.base64.decode(block.source.data))
+                                    widths[#widths + 1] = assert(makima.image.probe(bytes)).width
+                                end
+                            end
+                        end
+                        local text = table.concat(widths, " ")
+                        return { message = { role = "assistant", content = { { type = "text", text = text } } } }
+                    end,
+                }
+            end,
+        })
+    "#;
+    const RECEIVED_WIDTH: u32 = 3000;
+    const RECEIVED_HEIGHT: u32 = 40;
+    const REPLIES: [(&str, &str); 3] = [
+        ("images/low", "512"),
+        ("images/high", "2576 2576"),
+        ("images/undeclared", "1568 1568"),
+    ];
+    configure_test_paths();
+    smol::block_on(async {
+        let cwd = TempDir::new().unwrap();
+        let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+        host.load_source("images", SOURCE).unwrap();
+        let providers = host
+            .provider_registry(Default::default(), ModelTiers::default())
+            .unwrap();
+        let model = providers.model(&model_id(REPLIES[0].0)).unwrap();
+        let mut params = test_params(model, cwd.path().to_path_buf());
+        params.providers = providers;
+        params.lua_event_handle = host.event_handle();
+        let (out_tx, out_rx) = flume::unbounded();
+        let mut srv = Server {
+            out_tx,
+            catalog: ModelCatalog::default(),
+            session: None,
+            elicitation: false,
+            supports_boolean: false,
+            lua_event_handle: host.event_handle(),
+            dispatch: None,
+        };
+        new_session(
+            &mut srv,
+            &serde_json::json!({ "params": { "cwd": cwd.path(), "mcpServers": [] } }),
+            &params,
+        )
+        .await
+        .unwrap();
+        let session = srv.session.as_ref().unwrap();
+        let session_id = session.handle.session_id.id();
+        let coordinator = session.coordinator().clone();
+
+        let received = noise_image(RECEIVED_WIDTH, RECEIVED_HEIGHT);
+        let image = serde_json::json!({
+            "type": "image",
+            "data": &*received.data,
+            "mimeType": received.media_type.mime(),
+        });
+        let mut prompt = vec![image.clone(), image];
+        for (id, (model, _)) in (1..).zip(REPLIES) {
+            coordinator
+                .set_model(ModelSelectionPatch::from(model_id(model)))
+                .await
+                .unwrap();
+            prompt.push(serde_json::json!({ "type": "text", "text": model }));
+            let raw = serde_json::json!({
+                "params": { "sessionId": session_id.to_string(), "prompt": prompt }
+            });
+            handle_prompt(&mut srv, &raw, &RequestId::Number(id))
+                .await
+                .unwrap();
+            prompt_terminal(&out_rx, id).await;
+            prompt.clear();
+        }
+        close_session(&mut srv).await;
+
+        let stored = StoredSession::load(session_id, &params.storage).unwrap();
+        let replies: Vec<_> = stored
+            .messages()
+            .iter()
+            .filter(|message| message.role == Role::Assistant)
+            .map(text_of)
+            .collect();
+        assert_eq!(replies, REPLIES.map(|(_, widths)| widths));
+        let images = images_of(&stored.messages()[0]);
+        assert_eq!(images, [&received, &received]);
     });
 }
 
@@ -2857,6 +3210,7 @@ fn new_session_response_precedes_available_commands() {
         "session/new",
         RequestId::Number(43),
         Ok(AgentResponse::NewSessionResponse(response)),
+        &[],
     );
 
     let response = out_rx.recv().unwrap();
@@ -3829,6 +4183,8 @@ fn expired_waiter_cannot_answer_the_next_ask_in_the_same_turn() {
 }
 
 #[test_case(serde_json::json!({"action": "accept", "content": {"q1": "a", "q2": ["x", "y"]}}), r#"{"answers":[["a"],["x","y"]]}"#; "accepted")]
+#[test_case(serde_json::json!({"action": "accept", "content": {"q1": "a", (elicitation::FEEDBACK_KEY): null}}), r#"{"answers":[["a"]]}"#; "null_feedback")]
+#[test_case(serde_json::json!({"action": "accept", "content": {"q1": null, "q2": "b"}}), elicitation::DISMISSED; "null_answer_does_not_shift_the_next_one")]
 #[test_case(serde_json::json!({"nonsense": true}), elicitation::DISMISSED; "malformed")]
 fn elicitation_answer_is_routed_by_id_and_decoded(result: Value, expected: &str) {
     smol::block_on(async {
@@ -6367,7 +6723,7 @@ fn load_restores_saved_mode_and_thinking_over_config(legacy: bool) {
                     payload: record.to_string(),
                 })
                 .collect();
-            store.publish_session(&lease, head, records).unwrap();
+            store.publish_session(&lease, head, 0, records).unwrap();
             store.release(&lease).unwrap();
         }
         let model = providers.model(&thinking_model).unwrap();
@@ -6572,6 +6928,56 @@ fn load_uses_explicit_model_over_folded_root_model_and_options() {
         let config = view.scopes[&Some(root_id)].config.as_ref().unwrap();
         assert_eq!(config.model, model_id(OFFLINE_SPEC));
         assert_eq!(config.options.values[MODEL_OPTION_ID], OFFLINE_SPEC);
+        close_session(&mut srv).await;
+    });
+}
+
+#[test]
+fn a_saved_session_opens_on_a_refused_model_so_another_can_be_picked() {
+    smol::block_on(async {
+        let tmp = TempDir::new().unwrap();
+        let providers = spawn_test_providers(Arc::new(EndTurnProvider));
+        let mut params = test_params(
+            providers.model(&model_id(SPAWN_TEST_SPEC)).unwrap(),
+            tmp.path().to_path_buf(),
+        );
+        params.providers = providers;
+        let mut seed = StoredSession::new(model_id(REFUSED_SPEC), &tmp.path().to_string_lossy());
+        seed.save(&params.storage).unwrap();
+        let (out_tx, out_rx) = flume::unbounded();
+        let mut srv = Server {
+            out_tx,
+            catalog: ModelCatalog::offline(Arc::clone(&params.providers), &params.model_policy),
+            session: None,
+            elicitation: false,
+            supports_boolean: false,
+            lua_event_handle: params.lua_event_handle.clone(),
+            dispatch: None,
+        };
+        load_session(
+            &mut srv,
+            &serde_json::json!({ "params": { "sessionId": seed.id.to_string(), "cwd": tmp.path(), "mcpServers": [] } }),
+            &params,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            out_rx
+                .drain()
+                .any(|update| update.to_string().contains(REFUSAL)),
+            "the client is told why the model cannot be used"
+        );
+        let session = srv.session.as_ref().unwrap();
+        let root = session.handle.root().clone();
+        let model = || root.effective_config().unwrap().unwrap().model.id.clone();
+        assert_eq!(model(), model_id(REFUSED_SPEC));
+        session
+            .coordinator()
+            .set_option(MODEL_OPTION_ID, SPAWN_TEST_SPEC)
+            .await
+            .unwrap();
+        assert_eq!(model(), model_id(SPAWN_TEST_SPEC));
         close_session(&mut srv).await;
     });
 }
@@ -7034,4 +7440,17 @@ fn the_writer_ends_once_the_client_stops_reading() {
         write_messages(out_rx, ClosedOutput),
         WRITER_OUTLIVED_OUTPUT,
     ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_lost_client_is_noticed_without_a_write() {
+    const UNNOTICED: &str = "a closed output was not noticed";
+    let (client, output) = std::io::pipe().unwrap();
+    smol::block_on(async {
+        let mut gone = Box::pin(reader_gone(output));
+        assert!(smol::future::poll_once(&mut gone).await.is_none());
+        drop(client);
+        within(gone, UNNOTICED).await;
+    });
 }

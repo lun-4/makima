@@ -179,8 +179,8 @@ fn build_stack(
                 .find_map(|tier| {
                     providers
                         .id_for_tier_any(tier)
-                        .filter(|model| config.provider.model_policy.allows(model))
                         .and_then(|model| providers.model(&model).ok())
+                        .filter(|model| model.allowed_by(&config.provider.model_policy))
                 })
                 .or_else(|| {
                     providers
@@ -357,6 +357,12 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
         }
     }
     super::check_disallowed_tools(&cli, ToolRegistry::global())?;
+    super::check_disallowed_servers(
+        &stack.config.agent,
+        ToolRegistry::global(),
+        &cwd,
+        &trust.project_config,
+    )?;
 
     if cli.is_sdk_mode() || cli.print {
         let sdk = cli.is_sdk_mode();
@@ -503,9 +509,18 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
                 stack = new_stack;
                 warnings = new_warnings;
                 warnings.extend(
-                    super::check_disallowed_tools(&cli, ToolRegistry::global())
-                        .err()
-                        .map(|error| error.to_string()),
+                    [
+                        super::check_disallowed_tools(&cli, ToolRegistry::global()),
+                        super::check_disallowed_servers(
+                            &stack.config.agent,
+                            ToolRegistry::global(),
+                            &cwd,
+                            &trust.project_config,
+                        ),
+                    ]
+                    .into_iter()
+                    .filter_map(Result::err)
+                    .map(|error| error.to_string()),
                 );
                 focused = f;
                 tracing::info!(

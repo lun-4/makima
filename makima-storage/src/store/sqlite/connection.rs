@@ -4,7 +4,7 @@ use std::time::Duration;
 use rusqlite::Connection;
 
 pub const DB_FILE: &str = "makima.db";
-const BUSY_TIMEOUT_MS: u64 = 5000;
+pub(super) const BUSY_TIMEOUT_MS: u64 = 5000;
 const CACHE_SIZE_KIB: i64 = 6000;
 const JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 << 20;
 /// Records average kilobytes and reach megabytes: bigger pages mean fewer

@@ -108,6 +108,9 @@ pub enum SessionError {
          they must be recorded as root input before the log is rewritten"
     )]
     LegacyQueueNotAdopted { session_id: MakimaId },
+    /// Nothing is published yet, so the next attempt stages everything again.
+    #[error("the records staged for new session {session_id} were lost or replaced")]
+    PublicationConflict { session_id: MakimaId },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -466,11 +469,13 @@ impl<M, U, T> SessionRecord<M, U, T> {
 /// Brings the store's journal for `session` up to date before appending: a
 /// new session is published whole, and a v2 or v3 journal is replaced by its
 /// v4 rewrite of the loaded `session`. A current journal is never changed,
-/// which is why a new session never shows up half published.
+/// which is why a new session never shows up half published. `fit` brings a
+/// record the store could not take under its limit.
 pub fn initialize_session<M: Serialize, U: Serialize, T: Serialize>(
     store: &dyn Store,
     lease: &LeaseToken,
     session: &Session<M, U, T>,
+    fit: impl Fn(&mut RecordIn) -> Result<(), SessionError>,
 ) -> Result<AppendAck, SessionError> {
     if !session.legacy_queue.is_empty() {
         return Err(SessionError::LegacyQueueNotAdopted {
@@ -489,10 +494,20 @@ pub fn initialize_session<M: Serialize, U: Serialize, T: Serialize>(
     }
     let mut bytes = Vec::new();
     write_full_session(&mut bytes, session)?;
-    let records = journal_records(&bytes)?;
+    let mut records = journal_records(&bytes)?;
+    records.iter_mut().try_for_each(fit)?;
     Ok(match head {
         Some(head) => rewrite_legacy(store, lease, &id, head, records)?,
-        None => publish_new_session(store, lease, new_session(session)?, records)?,
+        None => {
+            publish_new_session(store, lease, new_session(session)?, records).map_err(|error| {
+                match error {
+                    StoreError::AppendConflict { .. } => SessionError::PublicationConflict {
+                        session_id: session.id,
+                    },
+                    error => error.into(),
+                }
+            })?
+        }
     })
 }
 
@@ -513,7 +528,7 @@ pub fn publish_new_session(
         store.publish_stage(lease, &head.id, staged, chunk)?;
         staged += len;
     }
-    store.publish_session(lease, head, last)
+    store.publish_session(lease, head, staged, last)
 }
 
 /// Stages the rewrite in calls of at most `WRITE_BATCH_BYTES` of payload,
@@ -570,7 +585,7 @@ fn new_session<M, U, T>(session: &Session<M, U, T>) -> Result<NewSession, Sessio
 }
 
 /// The `t` tag of an encoded record, which `append_record` writes first.
-fn record_kind(line: &str) -> &str {
+pub(crate) fn record_kind(line: &str) -> &str {
     line.strip_prefix(RECORD_TAG_PREFIX)
         .and_then(|rest| rest.split_once('"'))
         .map_or("", |(kind, _)| kind)
@@ -2724,7 +2739,7 @@ where
                 store.delete_session(&id, Some(lease))?;
                 store.claim(&id, lease.pid, Some(lease))?;
             }
-            store.publish_session(lease, head, records).map(drop)
+            store.publish_session(lease, head, 0, records).map(drop)
         };
         match session_lock::held(dir, &self.id) {
             Some(lease) => replace(&lease)?,
@@ -2840,6 +2855,6 @@ mod usage_entries {
     }
 }
 
-mod legacy_models;
+pub(crate) mod legacy_models;
 #[cfg(test)]
 mod tests;

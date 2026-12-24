@@ -16,10 +16,10 @@ use makima_lua::test_support::HANG_GUARD;
 use makima_lua::test_support::bounded;
 use makima_lua::test_support::poll_until;
 use makima_providers::{
-    AgentError, ContentBlock, ConversationEnd, ConversationLink, ConversationRelation, Invocation,
-    InvocationPurpose, Message, ModelId, ModelSettings, ModelTiers, PreparedProvider,
+    AgentError, ContentBlock, ConversationEnd, ConversationLink, ConversationRelation, ImageLimits,
+    Invocation, InvocationPurpose, Message, ModelId, ModelSettings, ModelTiers, PreparedProvider,
     ProviderEvent, ProviderRegistry, RequestDelivery, RequestDeliveryTracker, RetryKind, Role,
-    StopReason, UsageLimit, UsageWindow,
+    StopReason, TokenUsage, UsageLimit, UsageWindow,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -63,6 +63,9 @@ const BAD_ID_ERR: &str = "must be non-empty ASCII letters, digits";
 const LOGIN_REQUIRED_ERR: &str = "login is required";
 const UNKNOWN_METHOD_ERR: &str = "names unknown auth method";
 const BAD_ALIAS_ERR: &str = "must be a valid provider id";
+const BAD_MODEL_LIMIT_ERR: &str = "models[0].max_image_edge: invalid value";
+const BAD_DEFAULT_LIMIT_ERR: &str = "defaults.max_images: invalid value";
+const NO_PRICING_ERR: &str = "missing field `pricing`";
 const DUPLICATE_METHOD_ERR: &str = "is listed twice";
 const TOP_LEVEL_ERR: &str = "may only be called at the top level during plugin load";
 const CALL_LOG: &str =
@@ -96,6 +99,25 @@ const CONFIG_SOURCE: &str = r#"
         end,
         prepare = function(ctx, model, config)
             return { stream = function() end }, { id = model.id, context_window = #config.base_url }
+        end,
+    })
+"#;
+
+const MODEL_EDGE: u32 = 512;
+const PROVIDER_EDGE: u32 = 2576;
+const ADJUSTED_BYTES: usize = 5000;
+const PROVIDER_IMAGES: usize = 5;
+const LIMITS_SOURCE: &str = r#"
+    makima.api.register_provider({
+        id = "fake",
+        display_name = "Fake Provider",
+        defaults = { max_image_edge = 2576, max_images = 5 },
+        discover = function()
+            return { { id = "discovered", max_image_edge = 512 } }
+        end,
+        prepare = function(ctx, model)
+            local adjusted = model.id == "adjusted" and { id = model.id, max_image_bytes = 5000 } or nil
+            return { stream = function() end }, adjusted
         end,
     })
 "#;
@@ -321,6 +343,9 @@ fn retained_ctx_cannot_mark_after_its_call_ended() {
 #[test_case(r#"auth = { { id = "k", label = "K", login = print } }, aliases = { { id = "a/b", label = "A", method = "k" } },"# , BAD_ALIAS_ERR ; "alias with bad id")]
 #[test_case(r#"auth = { { id = "k", label = "K", login = print } }, aliases = { { id = "fake", label = "Fake", method = "k" } },"# , BAD_ALIAS_ERR ; "alias equal to provider id")]
 #[test_case(r#"docs = { env = "KEY" },"# , INVALID_TYPE_ERR ; "docs env not a list")]
+#[test_case(r#"models = { { id = "a", max_image_edge = -1 } },"# , BAD_MODEL_LIMIT_ERR ; "negative image limit of a model")]
+#[test_case(r#"defaults = { max_images = 0 },"# , BAD_DEFAULT_LIMIT_ERR ; "default image limit of zero")]
+#[test_case(r#"api_prices = { { id = "a" } },"# , NO_PRICING_ERR ; "api price without a price")]
 #[test_case(r#"auth_status = 1,"# , EXPECTED_FUNCTION_ERR ; "auth_status of wrong type")]
 fn invalid_spec_fields_are_rejected(extra: &str, expected: &str) {
     let error = host()
@@ -345,6 +370,28 @@ fn invalid_registrations_are_rejected(source: &str, expected: &str) {
     }
     let error = result.unwrap_err();
     assert!(error.to_string().contains(expected), "{error}");
+}
+
+/// A turn of a model with only an API price costs nothing that is recorded.
+#[test]
+fn api_prices_serve_estimates_only() {
+    let host = host();
+    let prices = r#"api_prices = {
+        { id = "plan", pricing = { input = 3, output = 0, cache_write = 0, cache_read = 0 } },
+    },"#;
+    host.load_source(PLUGIN, &spec_source(PROVIDER, prices, "return {}"))
+        .unwrap();
+    let registry = registry(&host);
+    let id = ModelId::new(PROVIDER, "plan-large");
+    let usage = TokenUsage {
+        input: 1_000_000,
+        ..TokenUsage::default()
+    };
+    let model = registry.model(&id).unwrap();
+    assert_eq!(model.billed_cost(&usage, false), None);
+    assert_eq!(model.list_cost(&usage, false), None);
+    let estimate = registry.cost_estimate(&id).unwrap();
+    assert_eq!(estimate.of(usage.billed(None).into()), 3.0);
 }
 
 #[test]
@@ -754,6 +801,36 @@ fn prepare_and_discover_read_the_provider_config_at_call_time() {
     let prepared = smol::block_on(bounded(providers.prepare(model))).unwrap();
     assert_eq!(prepared.model.id, id);
     assert_eq!(prepared.model.context_window as usize, CONFIGURED_URL.len());
+}
+
+#[test_case("discovered", MODEL_EDGE, None ; "discovered")]
+#[test_case("unknown", PROVIDER_EDGE, None ; "unknown")]
+#[test_case("adjusted", PROVIDER_EDGE, Some(ADJUSTED_BYTES) ; "adjusted_by_prepare")]
+fn an_image_limit_comes_from_the_model_then_the_provider_then_the_host(
+    id: &str,
+    max_image_edge: u32,
+    max_image_bytes: Option<usize>,
+) {
+    let host = host();
+    host.load_source(PLUGIN, LIMITS_SOURCE).unwrap();
+    let providers = registry(&host);
+    smol::block_on(bounded(providers.fetch_all(
+        &Default::default(),
+        false,
+        |_| {},
+    )));
+    let model = providers.model(&ModelId::new(PROVIDER, id)).unwrap();
+    let prepared = smol::block_on(bounded(providers.prepare(model))).unwrap();
+    let undeclared = ImageLimits::default();
+    assert_eq!(
+        prepared.model.image_limits,
+        ImageLimits {
+            max_image_edge,
+            max_image_bytes: max_image_bytes.unwrap_or(undeclared.max_image_bytes),
+            max_images: PROVIDER_IMAGES,
+            ..undeclared
+        }
+    );
 }
 
 #[test_case(false ; "cached")]

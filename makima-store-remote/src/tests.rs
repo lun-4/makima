@@ -1,3 +1,4 @@
+use std::iter;
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -7,14 +8,17 @@ use async_tungstenite::tungstenite::Message;
 use async_tungstenite::{WebSocketStream, accept_async, client_async_with_config};
 use event_listener::Listener;
 use futures_lite::{AsyncReadExt, FutureExt, StreamExt};
-use makima_domain::LockExt;
+use makima_agent::session::writer::{Record, SessionWriter, StoredSession};
+use makima_domain::{LockExt, ModelId};
+use makima_providers::test_util::noise_image;
+use makima_providers::{ContentBlock, ImageSource, Message as ChatMessage, compress_image};
 use makima_storage::session_lock::STALE_AFTER;
 use makima_storage::sessions::publish_new_session;
 use makima_storage::store::contract::ManualClock;
 use makima_storage::store::sqlite::DB_FILE;
 use makima_storage::store::{
-    AppendAck, CwdKey, LeaseToken, ListFilter, LockBeat, NewSession, RecordIn, SqliteStore, Store,
-    StoreError, StoreStatus,
+    AppendAck, CwdKey, LeaseToken, ListFilter, LockBeat, MAX_RECORD_BYTES, NewSession, RecordIn,
+    RecordPage, SqliteStore, Store, StoreError, StoreStatus, StoredRecord,
 };
 use rusqlite::TransactionBehavior;
 use serde_json::Value;
@@ -219,7 +223,9 @@ fn publish(store: &dyn Store) -> LeaseToken {
         "header",
         format!(r#"{{"t":"header","v":4,"id":"{SESSION}","cwd":"{CWD}"}}"#),
     );
-    store.publish_session(&lease, head, vec![header]).unwrap();
+    store
+        .publish_session(&lease, head, 0, vec![header])
+        .unwrap();
     lease
 }
 
@@ -777,7 +783,9 @@ fn retry_after_a_rewrite_failed_midway_sees_it_finished() {
         log_version: LEGACY_LOG_VERSION,
         created_at: 1,
     };
-    client.publish_session(&lease, head, vec![msg(0)]).unwrap();
+    client
+        .publish_session(&lease, head, 0, vec![msg(0)])
+        .unwrap();
     let upgraded = vec![msg(0), msg(1)];
     client
         .rewrite_legacy_stage(&lease, SESSION, 0, upgraded.clone())
@@ -840,6 +848,79 @@ fn new_session_larger_than_a_message_is_published_whole() {
     running.stop();
 }
 
+/// A record at the limit fits in one message both ways, with what JSON escaping
+/// adds to it. Only the sizes are checked: a debug build on a loaded machine can
+/// take longer to send this much than a call may.
+#[test]
+fn record_at_the_write_limit_fits_in_a_message() {
+    const QUOTED: &str = "a\"";
+    let payload = QUOTED.repeat(MAX_RECORD_BYTES / QUOTED.len());
+    let append = Request::Append {
+        lease: stranger_lease(),
+        session_id: SESSION.to_owned(),
+        base_ord: 1,
+        records: vec![record("msg", payload.clone())],
+    };
+    let page = RecordPage {
+        records: vec![StoredRecord { ord: 1, payload }],
+        next_after: None,
+        log_version: CURRENT_LOG_VERSION,
+    };
+    let reply = RpcResponse::new(Some(u64::MAX), Ok(serde_json::to_value(page).unwrap()));
+
+    for frame in [
+        serde_json::to_string(&RpcRequest::new(u64::MAX, append)),
+        serde_json::to_string(&reply),
+    ] {
+        assert!(frame.unwrap().len() <= MAX_MESSAGE_BYTES);
+    }
+}
+
+/// The host writes its database directly, and a VM reads the same session in
+/// messages.
+#[test]
+fn image_saved_on_the_host_can_be_read_remotely() {
+    const SIDE: u32 = 16;
+    /// Zero bytes in base64. A decoder ignores what follows the end of a PNG.
+    const TRAILING: char = 'A';
+    let harness = Harness::new();
+    let running = harness.start();
+    let small = noise_image(SIDE, SIDE);
+    let mut data = small.data.trim_end_matches('=').to_owned();
+    data.extend(iter::repeat_n(TRAILING, MAX_MESSAGE_BYTES - data.len()));
+    let mut session = StoredSession::new(ModelId::new("p", "m"), CWD);
+    session.push_message(ChatMessage::user_with_images(
+        String::new(),
+        vec![ImageSource::new(small.media_type, data.into())],
+    ));
+    let store = Arc::clone(&harness.store) as Arc<dyn Store>;
+    smol::block_on(SessionWriter::with_store(store, &session).settle()).unwrap();
+
+    let client = harness.client();
+    let records = client.load_all(&session.id.to_string()).unwrap();
+
+    let images: Vec<ImageSource> = records
+        .iter()
+        .filter_map(
+            |record| match serde_json::from_str(&record.payload).unwrap() {
+                Record::Msg { d, .. } => Some(d.content),
+                _ => None,
+            },
+        )
+        .flatten()
+        .filter_map(|block| match block {
+            ContentBlock::Image { source } => Some(source),
+            _ => None,
+        })
+        .collect();
+    let [image] = images.as_slice() else {
+        panic!("expected the saved image, got {images:?}");
+    };
+    assert!(compress_image(image, usize::MAX).is_some(), "unreadable");
+    drop(client);
+    running.stop();
+}
+
 #[test]
 fn oversized_request_is_too_large_without_a_round_trip() {
     let harness = Harness::new();
@@ -886,7 +967,9 @@ fn refusal_clears_when_the_hello_is_accepted_but_reclaim_fails() {
         log_version: LEGACY_LOG_VERSION,
         created_at: 1,
     };
-    client.publish_session(&lease, head, vec![msg(0)]).unwrap();
+    client
+        .publish_session(&lease, head, 0, vec![msg(0)])
+        .unwrap();
     client
         .rewrite_legacy_stage(&lease, SESSION, 0, vec![msg(0), msg(1)])
         .unwrap();

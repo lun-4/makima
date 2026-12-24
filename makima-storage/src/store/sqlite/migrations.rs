@@ -169,7 +169,7 @@ fn deleted_by(tx: &Transaction) -> rusqlite::Result<()> {
     tx.execute_batch(DELETED_BY)
 }
 
-fn user_version(conn: &Connection) -> rusqlite::Result<u32> {
+pub(super) fn user_version(conn: &Connection) -> rusqlite::Result<u32> {
     conn.pragma_query_value(None, "user_version", |row| row.get(0))
 }
 
@@ -177,7 +177,7 @@ fn supported() -> u32 {
     MIGRATIONS.len() as u32
 }
 
-fn refuse_newer(found: u32) -> Result<(), StoreError> {
+pub(super) fn refuse_newer(found: u32) -> Result<(), StoreError> {
     if found > supported() {
         return Err(StoreError::SchemaTooNew {
             found,

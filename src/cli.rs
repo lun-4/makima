@@ -5,11 +5,13 @@ use clap::{Parser, Subcommand, ValueEnum};
 use color_eyre::Result;
 use color_eyre::eyre::bail;
 
+use makima_agent::mcp::blocked_mcp_key;
 use makima_agent::tools::{all_builtin_tool_names, is_builtin_tool};
 use makima_config::AgentConfig;
 use makima_config::project::TrustMode;
 use makima_providers::ModelId;
 
+use crate::cmd::stats::StatsArgs;
 use crate::print::OutputFormat;
 use crate::storage_setup::{StorageServer, parse_storage_server, select_from_env};
 
@@ -117,7 +119,9 @@ pub struct Cli {
     #[arg(long, value_delimiter = ',', visible_alias = "allowedTools")]
     pub allowed_tools: Vec<String>,
 
-    /// Disallowed tools (comma-separated).
+    /// Disallowed tools (comma-separated). Name an MCP tool as `server.tool`,
+    /// `server__tool` or `mcp__server__tool`, and a whole server as `server.*`
+    /// or `mcp__server`.
     #[arg(long, value_delimiter = ',', visible_alias = "disallowedTools")]
     pub disallowed_tools: Vec<String>,
 
@@ -235,7 +239,9 @@ impl Cli {
 
     /// `--allowed-tools` replaces the allowlist and rejects an unknown name;
     /// `--disallowed-tools` adds to the denylist unchecked, because plugins
-    /// have yet to register their tools.
+    /// have yet to register their tools and MCP servers have yet to list
+    /// theirs. A name goes in under each of its readings: `srv__get` can be a
+    /// plugin's own tool or the tool `get` of a server `srv`.
     pub fn apply_tool_flags(&self, agent: &mut AgentConfig) -> Result<()> {
         if !self.allowed_tools.is_empty() {
             agent.allowed_tools = self
@@ -244,11 +250,16 @@ impl Cli {
                 .map(|t| normalize_tool_name(t))
                 .collect::<Result<Vec<_>>>()?;
         }
-        agent.disabled_tools.extend(
-            self.disallowed_tools
-                .iter()
-                .flat_map(|name| tool_name_forms(name)),
-        );
+        agent
+            .disabled_tools
+            .extend(self.disallowed_tools.iter().flat_map(|name| {
+                match blocked_mcp_key(name) {
+                    // No plugin tool has a dot in its name, and the snake_case
+                    // of `srv.getAll` would be the key of another tool.
+                    Some(key) if name.contains('.') => vec![key],
+                    key => tool_name_forms(name).into_iter().chain(key).collect(),
+                }
+            }));
         Ok(())
     }
 
@@ -280,6 +291,8 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Show token usage and cost per day, week, month or session
+    Stats(StatsArgs),
     /// Run the index tool on a file to see how it looks like
     Index { path: String },
     /// Manage MCP server authentication

@@ -3,8 +3,6 @@ use crate::support::BUNDLE;
 
 const JOB_BAD_CWD: &str = "~/definitely/not/a/dir";
 
-const JOB_BAD_CWD_ERR_PREFIX: &str = "cwd is not a directory: ";
-
 const NIL_WITHOUT_JOBS_ERR: &str =
     "handler returned nil without calling ctx:finish() or starting jobs";
 
@@ -35,11 +33,11 @@ fn async_job_on_exit_receives_exit_code() {
             schema = {MINIMAL_SCHEMA},
             audiences = {{ "main" }},
             handler = function(input, ctx)
-                makima.fn.jobstart("exit 42", {{
+                assert(makima.fn.jobstart("exit 42", {{
                     on_exit = function(job_id, code)
                         ctx:finish("code=" .. tostring(code))
                     end
-                }})
+                }}))
             end
         }})"#,
     );
@@ -61,11 +59,11 @@ fn jobwait_fires_callbacks_while_waiting() {
             handler = function(input, ctx)
                 local seen = {{}}
                 local exit_code
-                local id = makima.fn.jobstart("echo a; echo b; exit 7", {{
+                local id = assert(makima.fn.jobstart("echo a; echo b; exit 7", {{
                     on_stdout = function(_, line) seen[#seen + 1] = line end,
                     on_exit = function(_, code) exit_code = code end,
-                }})
-                local res = makima.fn.jobwait(id)
+                }}))
+                local res = assert(makima.fn.jobwait(id))
                 return table.concat(seen, ",")
                     .. " exit=" .. tostring(exit_code)
                     .. " stdout=" .. (res.stdout:gsub("\n", ","))
@@ -75,6 +73,45 @@ fn jobwait_fires_callbacks_while_waiting() {
     host.load_source("job_stream", &src).unwrap();
     let out = exec_tool(&reg, "job_stream", serde_json::json!({})).unwrap();
     assert_eq!(out, "a,b exit=7 stdout=a,b");
+}
+
+/// Opening a FIFO blocks until its other end opens too, so the job stops
+/// between its lines until the second job lets it go on.
+#[cfg(unix)]
+#[test]
+fn jobwait_returns_output_read_before_earlier_timeouts() {
+    let reg = fresh_registry();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let gate = dir.path().join("gate").display().to_string();
+    let src = format!(
+        r#"makima.api.register_tool({{
+            name = "job_timeouts",
+            description = "times out twice before the job ends",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function(input, ctx)
+                local seen = 0
+                local function count() seen = seen + 1 end
+                local id = assert(makima.fn.jobstart(
+                    "mkfifo '{gate}'; echo a; echo b >&2; read _ < '{gate}'; echo c; echo d >&2",
+                    {{ on_stdout = count, on_stderr = count }}
+                ))
+                local function time_out()
+                    local result, err = makima.fn.jobwait(id, 1)
+                    assert(result == nil and err == nil)
+                end
+                repeat time_out() until seen == 2
+                time_out()
+                assert(makima.fn.jobwait(assert(makima.fn.jobstart("echo > '{gate}'"))))
+                local result = assert(makima.fn.jobwait(id))
+                return (result.stdout .. "|" .. result.stderr):gsub("\n", ",")
+            end
+        }})"#,
+    );
+    host.load_source("job_timeouts", &src).unwrap();
+    let out = exec_tool(&reg, "job_timeouts", serde_json::json!({})).unwrap();
+    assert_eq!(out, "a,c|b,d");
 }
 
 #[test]
@@ -88,8 +125,9 @@ fn jobstart_invalid_cwd_errors_with_expanded_path() {
             schema = {MINIMAL_SCHEMA},
             audiences = {{ "main" }},
             handler = function(input, ctx)
-                local _, err = pcall(makima.fn.jobstart, "pwd", {{ cwd = "{JOB_BAD_CWD}" }})
-                return tostring(err)
+                local id, err = makima.fn.jobstart("pwd", {{ cwd = "{JOB_BAD_CWD}" }})
+                assert(id == nil)
+                return err
             end
         }})"#,
     );
@@ -98,8 +136,10 @@ fn jobstart_invalid_cwd_errors_with_expanded_path() {
     let expanded = makima_storage::paths::home()
         .expect("home dir")
         .join(JOB_BAD_CWD.strip_prefix("~/").unwrap());
-    let expected = format!("{JOB_BAD_CWD_ERR_PREFIX}{}", expanded.display());
-    assert!(out.contains(&expected), "got: {out}");
+    assert_eq!(
+        out,
+        format!("{JOB_BAD_CWD_ERR_PREFIX}{}", expanded.display())
+    );
 }
 
 #[test]
@@ -113,9 +153,9 @@ fn async_job_exits_without_finish_is_error() {
             schema = {MINIMAL_SCHEMA},
             audiences = {{ "main" }},
             handler = function(input, ctx)
-                makima.fn.jobstart("echo oops", {{
+                assert(makima.fn.jobstart("echo oops", {{
                     on_exit = function(job_id, code) end
-                }})
+                }}))
             end
         }})"#,
     );
@@ -135,11 +175,11 @@ fn async_job_callback_error_surfaces() {
             schema = {MINIMAL_SCHEMA},
             audiences = {{ "main" }},
             handler = function(input, ctx)
-                makima.fn.jobstart("echo trigger", {{
+                assert(makima.fn.jobstart("echo trigger", {{
                     on_exit = function(job_id, code)
                         error("callback exploded")
                     end
-                }})
+                }}))
             end
         }})"#,
     );
@@ -159,11 +199,11 @@ fn jobstop_kills_running_job() {
             schema = {MINIMAL_SCHEMA},
             audiences = {{ "main" }},
             handler = function(input, ctx)
-                local id = makima.fn.jobstart("sleep 60", {{
+                local id = assert(makima.fn.jobstart("sleep 60", {{
                     on_exit = function(job_id, code)
                         ctx:finish("killed=" .. tostring(code ~= 0))
                     end
-                }})
+                }}))
                 makima.fn.jobstop(id)
             end
         }})"#,
@@ -187,15 +227,16 @@ makima.api.register_tool({{
     schema = {MINIMAL_SCHEMA},
     audiences = {{ "main" }},
     handler = function()
-        local id = makima.fn.jobstart("sleep 0.1; printf plugin-output; exit 7", {{
+        local id = assert(makima.fn.jobstart("sleep 0.1; printf plugin-output; exit 7", {{
             owner = "plugin",
             on_stdout = function(_, line) output = line end,
             on_exit = function(_, code)
                 exit_code = tostring(code)
                 makima.notify(output .. "/" .. exit_code)
             end,
-        }})
-        return makima.fn.jobwait(id, 1) == nil and "started" or "did not time out"
+        }}))
+        local result, err = makima.fn.jobwait(id, 1)
+        return result == nil and err == nil and "started" or "did not time out"
     end,
 }})
 makima.api.register_tool({{
@@ -233,9 +274,9 @@ fn unloading_plugin_kills_its_jobs() {
     let dir = tempfile::tempdir().unwrap();
     let pid_path = dir.path().join("job.pid");
     let src = format!(
-        r#"makima.fn.jobstart("printf %s $$ > '{}'; exec sleep 30", {{
+        r#"assert(makima.fn.jobstart("printf %s $$ > '{}'; exec sleep 30", {{
             owner = "plugin",
-        }})"#,
+        }}))"#,
         pid_path.display()
     );
     host.load_source("plugin_job", &src).unwrap();
@@ -286,7 +327,7 @@ fn failed_plugin_reload_preserves_old_job_and_kills_candidate() {
     host.load_source(
         "transactional_jobs",
         &format!(
-            r#"makima.fn.jobstart("printf %s $$ > '{}'; exec sleep 30", {{ owner = "plugin" }})"#,
+            r#"assert(makima.fn.jobstart("printf %s $$ > '{}'; exec sleep 30", {{ owner = "plugin" }}))"#,
             old_path.display()
         ),
     )
@@ -298,10 +339,10 @@ fn failed_plugin_reload_preserves_old_job_and_kills_candidate() {
         &format!(
             r#"
             assert(makima.async.await(1, function(ready)
-                makima.fn.jobstart("printf %s $$ > '{}' && printf 'ready\\n'; exec sleep 30", {{
+                assert(makima.fn.jobstart("printf %s $$ > '{}' && printf 'ready\\n'; exec sleep 30", {{
                     owner = "plugin",
                     on_stdout = function(_, line) if line == "ready" then ready(true) end end,
-                }})
+                }}))
             end))
             error("reject candidate")
             "#,
@@ -330,7 +371,7 @@ fn successful_plugin_reload_kills_old_job_and_keeps_candidate() {
     host.load_source(
         "transactional_jobs",
         &format!(
-            r#"makima.fn.jobstart("printf %s $$ > '{}'; exec sleep 30", {{ owner = "plugin" }})"#,
+            r#"assert(makima.fn.jobstart("printf %s $$ > '{}'; exec sleep 30", {{ owner = "plugin" }}))"#,
             old_path.display()
         ),
     )
@@ -341,7 +382,7 @@ fn successful_plugin_reload_kills_old_job_and_keeps_candidate() {
         "transactional_jobs",
         &format!(
             r#"
-            local id = makima.fn.jobstart("printf %s $$ > '{}'; exec sleep 30", {{ owner = "plugin" }})
+            local id = assert(makima.fn.jobstart("printf %s $$ > '{}'; exec sleep 30", {{ owner = "plugin" }}))
             makima.fn.jobwait(id, 100)
             makima.api.register_tool({{
                 name = "stop_candidate_job",
@@ -380,7 +421,7 @@ fn unloading_promoted_plugin_job_kills_candidate() {
     host.load_source(
         "transactional_jobs",
         &format!(
-            r#"makima.fn.jobstart("printf %s $$ > '{}'; exec sleep 30", {{ owner = "plugin" }})"#,
+            r#"assert(makima.fn.jobstart("printf %s $$ > '{}'; exec sleep 30", {{ owner = "plugin" }}))"#,
             old_path.display()
         ),
     )
@@ -390,7 +431,7 @@ fn unloading_promoted_plugin_job_kills_candidate() {
         "transactional_jobs",
         &format!(
             r#"
-            local id = makima.fn.jobstart("printf %s $$ > '{}'; exec sleep 30", {{ owner = "plugin" }})
+            local id = assert(makima.fn.jobstart("printf %s $$ > '{}'; exec sleep 30", {{ owner = "plugin" }}))
             makima.fn.jobwait(id, 100)
             "#,
             candidate_path.display()
@@ -414,11 +455,11 @@ fn job_callback_finishes_after_handler_returns_nil() {
             schema = {MINIMAL_SCHEMA},
             audiences = {{ "main" }},
             handler = function(input, ctx)
-                makima.fn.jobstart("true", {{
+                assert(makima.fn.jobstart("true", {{
                     on_exit = function(_, code)
                         ctx:finish("exit=" .. tostring(code))
                     end,
-                }})
+                }}))
                 return nil
             end
         }})"#,
@@ -474,9 +515,9 @@ fn job_callbacks_fire_while_command_handler_parked() {
             description = "streams job output while parked",
             tui_only = false,
             handler = function()
-                makima.fn.jobstart("echo hi", {
+                assert(makima.fn.jobstart("echo hi", {
                     on_stdout = function(_, line) makima.notify("job:" .. line) end,
-                })
+                }))
                 makima.async.await(1, function(_cb) end)
             end,
         })
@@ -490,4 +531,178 @@ fn job_callbacks_fire_while_command_handler_parked() {
         .recv_timeout(HANG_GUARD)
         .expect("job callbacks starved while command handler was parked");
     assert!(matches!(action, makima_lua::UiAction::Notice { text: msg, .. } if msg == "job:hi"));
+}
+
+#[cfg(unix)]
+const LINE_CAP_REPLY: &str = "abcd...|stdout|8 xy|stderr|2";
+
+#[cfg(unix)]
+#[test]
+fn line_callbacks_get_the_stream_and_the_uncut_length() {
+    let reg = fresh_registry();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"makima.api.register_tool({{
+            name = "job_line_cap",
+            description = "cuts long lines",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function(input, ctx)
+                local seen = {{}}
+                local function note(_, line, stream, bytes)
+                    seen[#seen + 1] = line .. "|" .. stream .. "|" .. bytes
+                end
+                local id = assert(makima.fn.jobstart("echo abcdefgh; echo xy >&2", {{
+                    max_line_bytes = 4, on_stdout = note, on_stderr = note,
+                }}))
+                makima.fn.jobwait(id)
+                table.sort(seen)
+                return table.concat(seen, " ")
+            end
+        }})"#,
+    );
+    host.load_source("job_line_cap", &src).unwrap();
+    let out = exec_tool(&reg, "job_line_cap", serde_json::json!({})).unwrap();
+    assert_eq!(out, LINE_CAP_REPLY);
+}
+
+/// 4 KiB lines, so filling a job's 16 MiB queue takes few of them.
+#[cfg(unix)]
+const PADDED_LINE_BYTES: usize = 4096;
+
+/// Twice what a job may queue, so `jobwait` only sees the end if the lines it
+/// takes free the job's readers again.
+#[cfg(unix)]
+const PAST_BOUND_LINES: usize = 2 * 16 * 1024 * 1024 / PADDED_LINE_BYTES;
+
+/// Never reached: a queue that never frees its readers hangs instead, for
+/// nextest's slow-timeout to report. The largest integer a Luau number holds
+/// exactly.
+#[cfg(unix)]
+const PAST_BOUND_WAIT_MS: u64 = 1 << 53;
+
+#[cfg(unix)]
+#[test]
+fn jobwait_drains_a_job_past_its_queue_bound() {
+    let reg = fresh_registry();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"makima.api.register_tool({{
+            name = "wait_past_bound",
+            description = "t",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function()
+                local id = assert(makima.fn.jobstart("seq -f %0{PADDED_LINE_BYTES}g 1 {PAST_BOUND_LINES}"))
+                local result = makima.fn.jobwait(id, {PAST_BOUND_WAIT_MS})
+                return tostring(#result.stdout)
+            end,
+        }})"#
+    );
+    host.load_source("past_bound_plugin", &src).unwrap();
+    let out = exec_tool(&reg, "wait_past_bound", serde_json::json!({})).unwrap();
+    let expected = PAST_BOUND_LINES * (PADDED_LINE_BYTES + 1) - 1;
+    assert_eq!(out, expected.to_string());
+}
+
+#[cfg(unix)]
+const FLOOD_STARTED: &str = "flooding";
+#[cfg(unix)]
+const PONG: &str = "pong";
+#[cfg(unix)]
+const CANCELLED: &str = "cancelled";
+
+#[cfg(unix)]
+const FLOOD_STOPPED: &str = "the flood was stopped";
+
+/// Starts a tool whose job prints forever, in the background, and returns once
+/// its lines arrive. After starting the job the tool runs {wait}, and
+/// {on_answer} runs for a line that arrives after the `ping` tool answered.
+/// The callback is slow on purpose: lines are always waiting for it.
+#[cfg(unix)]
+fn start_flood(
+    wait: &str,
+    on_answer: &str,
+) -> (
+    Arc<ToolRegistry>,
+    PluginHost,
+    makima_agent::CancelTrigger,
+    std::thread::JoinHandle<Result<String, String>>,
+) {
+    let reg = fresh_registry();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"
+        local started, answered = false, false
+        makima.api.register_tool({{
+            name = "flood",
+            description = "prints forever",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function(_, ctx)
+                local id = assert(makima.fn.jobstart("yes", {{
+                    on_exit = function() ctx:finish("the flood ended") end,
+                    on_stdout = function()
+                        if not started then
+                            started = true
+                            makima.notify("{FLOOD_STARTED}")
+                        end
+                        if answered then {on_answer} end
+                        for _ = 1, 1000 do end
+                    end,
+                }}))
+                {wait}
+            end,
+        }})
+        makima.api.register_tool({{
+            name = "ping",
+            description = "answers at once",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function()
+                answered = true
+                return "{PONG}"
+            end,
+        }})"#
+    );
+    host.load_source("flood_plugin", &src).unwrap();
+    let rx = host.ui_action_rx();
+    let (trigger, cancel) = CancelToken::new();
+    let flood = std::thread::spawn({
+        let reg = Arc::clone(&reg);
+        let mut ctx = makima_agent::tools::test_support::stub_ctx(&AgentMode::Build);
+        ctx.cancel = cancel;
+        move || exec_with_ctx(&reg, "flood", json!({}), &ctx)
+    });
+    let started = rx.recv().unwrap();
+    assert!(matches!(started, makima_lua::UiAction::Notice { text, .. } if text == FLOOD_STARTED));
+    (reg, host, trigger, flood)
+}
+
+/// The flood ends only after the other tool has answered, so a loop that
+/// never pauses hangs here, for nextest's slow-timeout to report.
+#[cfg(unix)]
+#[test]
+fn a_flooding_job_lets_other_tools_run_and_can_be_cancelled() {
+    let (reg, _host, trigger, flood) = start_flood("", "");
+
+    assert_eq!(exec_tool(&reg, "ping", json!({})).as_deref(), Ok(PONG));
+
+    trigger.cancel();
+    assert_eq!(flood.join().unwrap(), Err(CANCELLED.to_owned()));
+}
+
+/// Hangs like the test above when `jobwait` never pauses.
+#[cfg(unix)]
+#[test]
+fn jobwait_on_a_flooding_job_lets_other_tools_run() {
+    let (reg, _host, _trigger, flood) = start_flood(
+        &format!("makima.fn.jobwait(id, {PAST_BOUND_WAIT_MS})"),
+        &format!("error('{FLOOD_STOPPED}')"),
+    );
+
+    assert_eq!(exec_tool(&reg, "ping", json!({})).as_deref(), Ok(PONG));
+
+    let err = flood.join().unwrap().unwrap_err();
+    assert!(err.contains(FLOOD_STOPPED), "{err}");
 }

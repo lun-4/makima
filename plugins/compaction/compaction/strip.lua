@@ -1,11 +1,13 @@
 -- Shrinks a history before it is summarized: images become a placeholder,
--- thinking goes, and all but the last few tool results are shortened.
+-- thinking goes, and tool results past a budget are collapsed.
 
 local M = {}
 
 local IMAGE_PLACEHOLDER = "[image]"
 local TOOL_RESULT_PLACEHOLDER = "[tool result]"
-local KEEP_LAST_TOOL_RESULTS = 3
+-- Bytes of tool output the summarizer reads at most, newest first. A limit on
+-- the count would keep three huge results and lose thirty small ones.
+local TOOL_RESULT_BUDGET = 64 * 1024
 
 local function is_thinking(block)
   return block.type == "thinking" or block.type == "redacted_thinking"
@@ -68,6 +70,31 @@ function M.remove_orphaned_tool_results(messages)
   return messages
 end
 
+--- Keeps the newest tool results of {messages} that fit in {budget} bytes and
+--- replaces the others with a placeholder, in place. One that does not fit
+--- takes nothing from the budget, so a huge result never costs the smaller
+--- ones before it. One no longer than the placeholder always stays. Returns
+--- whether {messages} got shorter.
+function M.collapse_tool_results(messages, budget)
+  local collapsed = false
+  for i = #messages, 1, -1 do
+    local content = messages[i].content
+    for j = #content, 1, -1 do
+      local block = content[j]
+      if block.type == "tool_result" then
+        local size = #block.content
+        if size <= budget then
+          budget = budget - size
+        elseif size > #TOOL_RESULT_PLACEHOLDER then
+          block.content = TOOL_RESULT_PLACEHOLDER
+          collapsed = true
+        end
+      end
+    end
+  end
+  return collapsed
+end
+
 --- A copy of {messages} ready to summarize.
 function M.for_summary(messages)
   local stripped = {}
@@ -91,25 +118,7 @@ function M.for_summary(messages)
     end
     message.content = content
   end
-  local total = 0
-  for _, message in ipairs(stripped) do
-    for _, block in ipairs(message.content) do
-      if block.type == "tool_result" then
-        total = total + 1
-      end
-    end
-  end
-  local seen = 0
-  for _, message in ipairs(stripped) do
-    for _, block in ipairs(message.content) do
-      if block.type == "tool_result" then
-        if seen < total - KEEP_LAST_TOOL_RESULTS then
-          block.content = TOOL_RESULT_PLACEHOLDER
-        end
-        seen = seen + 1
-      end
-    end
-  end
+  M.collapse_tool_results(stripped, TOOL_RESULT_BUDGET)
   return stripped
 end
 

@@ -149,6 +149,9 @@ pub struct MessagesPanel {
     /// The (agent, labels version, message count) the labels were last
     /// applied for.
     label_sync: Option<(AgentId, u64, usize)>,
+    /// The row of the latest cancel notice, for the input that the cancelled
+    /// run reports only afterwards.
+    cancel_notice: Option<usize>,
 }
 
 impl MessagesPanel {
@@ -219,6 +222,7 @@ impl MessagesPanel {
             rebake_requested: HashMap::new(),
             prompt_progress: None,
             label_sync: None,
+            cancel_notice: None,
         }
     }
 
@@ -235,6 +239,21 @@ impl MessagesPanel {
             msg.thinking_collapsed = self.default_thinking_collapsed;
         }
         self.messages.push(msg);
+    }
+
+    pub fn push_cancel_notice(&mut self, text: String) {
+        self.cancel_notice = Some(self.messages.len());
+        self.push(DisplayMessage::new(DisplayRole::Error, text));
+    }
+
+    /// Does nothing once the chat was reloaded: its rows then come from the
+    /// history, which has the message.
+    pub fn insert_above_cancel_notice(&mut self, msg: DisplayMessage) {
+        if let Some(row) = &mut self.cancel_notice {
+            self.messages.insert(*row, msg);
+            *row += 1;
+            self.cache.clear();
+        }
     }
 
     pub fn annotate_last_user_message(&mut self, annotation: String) {
@@ -257,7 +276,7 @@ impl MessagesPanel {
             return Dirty::NO;
         }
         self.label_sync = Some(state);
-        let live = labels.generations().live(agent);
+        let live = labels.configs().live(agent);
         let mut dirty = Dirty::from(
             self.streaming_thinking
                 .set_prefix(labels.prefix(MessageLabel::Thinking, agent, live))
@@ -274,15 +293,15 @@ impl MessagesPanel {
                 DisplayRole::Thinking => MessageLabel::Thinking,
                 _ => continue,
             };
-            let generation = match msg.label_origin {
-                LabelOrigin::Message(id) => labels.generations().generation(agent, id),
-                LabelOrigin::Generation(generation) => generation,
+            let config = match msg.label_origin {
+                LabelOrigin::Message(id) => labels.configs().message(agent, id),
+                LabelOrigin::Config(config) => config,
                 LabelOrigin::Unset => {
-                    msg.label_origin = LabelOrigin::Generation(live);
+                    msg.label_origin = LabelOrigin::Config(live);
                     live
                 }
             };
-            let prefix = labels.prefix(label, agent, generation);
+            let prefix = labels.prefix(label, agent, config);
             let shown = msg
                 .label
                 .replace(Arc::clone(&prefix))
@@ -329,6 +348,7 @@ impl MessagesPanel {
         self.highlight_segment = None;
         self.thinking_collapsed = self.default_thinking_collapsed;
         self.label_sync = None;
+        self.cancel_notice = None;
     }
 
     pub fn show_all_thinking(&mut self) {

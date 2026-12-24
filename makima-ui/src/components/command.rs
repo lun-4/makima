@@ -7,8 +7,8 @@ use makima_commands::{
     CompletionInput, CompletionItem, CompletionItemNavigation, CompletionPolicy,
     CompletionProviders, CompletionResult, CompletionSession, CompletionSnapshot,
     CompletionSnapshotSink, MAX_COMPLETION_CANDIDATES, PositionalArgument, QuoteStyle,
-    RegistrySnapshot, ResolvedCommand, SlashClass, TargetHandle, argument_for_token,
-    classify_input, encode_completion_value, lex_strict, lex_tolerant,
+    RegistrySnapshot, RegistrySubscription, ResolvedCommand, SlashClass, TargetHandle,
+    argument_for_token, classify_input, encode_completion_value, lex_strict, lex_tolerant,
 };
 use makima_match::{CompletionMatchOptions, completion_match};
 use makima_providers::ModelId;
@@ -100,6 +100,7 @@ pub struct CommandPalette {
     argument_publication: Published<ArgumentRequest, ()>,
     latest_argument_context: Option<(String, usize, String)>,
     command_matching: bool,
+    registry_changes: RegistrySubscription,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -193,6 +194,7 @@ impl CommandPalette {
             argument_scroll_offset: 0,
             argument_grid: CompletionGridState::default(),
             filtered: Vec::new(),
+            registry_changes: registry.subscribe(),
             registry,
             target,
             defaults,
@@ -1276,7 +1278,21 @@ impl CommandPalette {
 
     /// {recent_models}, newest first, rank the rows of a `model` argument.
     pub fn tick(&mut self, recent_models: &[ModelId]) -> Dirty {
-        self.tick_commands() | self.poll_argument_response(recent_models)
+        self.follow_registry() | self.tick_commands() | self.poll_argument_response(recent_models)
+    }
+
+    /// Commands come and go while the user types one, as MCP prompts do when
+    /// their server connects.
+    fn follow_registry(&mut self) -> Dirty {
+        if self.registry_changes.generation() == self.snapshot.generation() {
+            return Dirty::NO;
+        }
+        let Some((input, cursor, mode)) = self.latest_argument_context.clone() else {
+            return Dirty::NO;
+        };
+        let dirty = self.sync(&input);
+        self.sync_arguments(&input, cursor, &mode);
+        dirty
     }
 
     #[cfg(test)]
@@ -3246,6 +3262,34 @@ mod tests {
         assert_command_window(&mut palette, 15..20, 19);
         assert_command_window(&mut palette, 10..20, 19);
         assert_command_window(&mut palette, 17..20, 19);
+    }
+
+    #[test]
+    fn a_typed_command_follows_the_ones_that_come_and_go() {
+        const TYPED: &str = "/late";
+        const LATE: &str = "/late:hello";
+        let registry = CommandRegistry::new();
+        let producer = registry.create_producer(ProducerPrecedence::Mcp);
+        let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
+        let mut palette = CommandPalette::new(registry, target);
+        let _ = palette.sync(TYPED);
+        palette.sync_arguments(TYPED, TYPED.len(), "");
+        settle(&mut palette);
+        assert!(palette.selected_command().is_none());
+        let selected_after = |palette: &mut CommandPalette, commands: &[&str]| {
+            let commands = commands.iter().map(|name| registration(name, "")).collect();
+            producer.replace(commands).unwrap();
+            let _ = palette.tick(&[]);
+            settle(palette);
+            palette
+                .selected_command()
+                .map(|command| command.invoked_name().to_owned())
+        };
+
+        assert_eq!(selected_after(&mut palette, &[LATE]).as_deref(), Some(LATE));
+        assert_eq!(selected_after(&mut palette, &[]), None);
+        palette.close();
+        assert_eq!(selected_after(&mut palette, &[LATE]), None);
     }
 
     #[test]

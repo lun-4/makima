@@ -3,19 +3,22 @@
 
 use std::cmp::Ordering;
 use std::fmt;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::ops::AddAssign;
 use std::str::FromStr;
 
 use jiff::Timestamp;
 use makima_domain::{
-    Effort, ModelId, ModelSelection, ModelSettings, StoredTokenUsage, ThinkingConfig,
+    Effort, ModelId, ModelPolicy, ModelSelection, ModelSettings, StoredTokenUsage, ThinkingConfig,
+    TokenTotals,
 };
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
+use crate::image::ImageLimits;
 use crate::model_tiers::ModelTiers;
-use crate::pricing::PricingSchedule;
+use crate::pricing::{FLAT_RATE, PricingSchedule};
 use crate::types::ThinkingConfigExt;
 
 const PER_MILLION: f64 = 1_000_000.0;
@@ -34,7 +37,7 @@ pub enum ModelError {
     NotAllowed(ModelId),
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelPricing {
     pub input: f64,
     pub output: f64,
@@ -47,11 +50,25 @@ pub struct ModelPricing {
     pub fast: Option<FastPricing>,
 }
 
+/// What the tokens of a model cost over its vendor's API. {id} also stands for
+/// every longer id it starts, as a descriptor's does.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiPrice {
+    pub id: String,
+    pub pricing: ModelPricing,
+}
+
 /// What is known about one model, from a curated descriptor or discovery.
 /// Absent fields stay unknown.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub id: String,
+    /// Other ids the provider takes for this model. Lists leave them out, but a
+    /// user may still name one, and a policy may allow one instead of `id`. A
+    /// policy that excludes `id` excludes them too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlisted_ids: Vec<String>,
     #[serde(default)]
     pub context_window: Option<u32>,
     #[serde(default)]
@@ -67,6 +84,18 @@ pub struct ModelInfo {
     pub requires_thinking: Option<bool>,
     #[serde(default)]
     pub supports_vision: Option<bool>,
+    /// Longest side of an image, in pixels.
+    #[serde(default)]
+    pub max_image_edge: Option<NonZeroU32>,
+    /// Size of an image, in bytes before base64.
+    #[serde(default)]
+    pub max_image_bytes: Option<NonZeroUsize>,
+    /// Images in one request.
+    #[serde(default)]
+    pub max_images: Option<NonZeroUsize>,
+    /// Size of all images in one request together, in base64 as they are sent.
+    #[serde(default)]
+    pub max_request_image_bytes: Option<NonZeroUsize>,
     /// `true`, `false`, or `"pending"` while the provider cannot tell yet.
     #[serde(default)]
     pub supports_fast: Option<FastSupport>,
@@ -81,6 +110,20 @@ pub struct ModelInfo {
     pub provider_data: Option<Value>,
 }
 
+/// What a provider declares for every model whose descriptor leaves it out.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelDefaults {
+    #[serde(default)]
+    pub max_image_edge: Option<NonZeroU32>,
+    #[serde(default)]
+    pub max_image_bytes: Option<NonZeroUsize>,
+    #[serde(default)]
+    pub max_images: Option<NonZeroUsize>,
+    #[serde(default)]
+    pub max_request_image_bytes: Option<NonZeroUsize>,
+}
+
 impl ModelInfo {
     pub fn id_only(id: String) -> Self {
         Self {
@@ -88,12 +131,35 @@ impl ModelInfo {
             ..Self::default()
         }
     }
+
+    pub fn with_defaults(mut self, defaults: &ModelDefaults) -> Self {
+        self.max_image_edge = self.max_image_edge.or(defaults.max_image_edge);
+        self.max_image_bytes = self.max_image_bytes.or(defaults.max_image_bytes);
+        self.max_images = self.max_images.or(defaults.max_images);
+        self.max_request_image_bytes = self
+            .max_request_image_bytes
+            .or(defaults.max_request_image_bytes);
+        self
+    }
+
+    pub fn image_limits(&self) -> ImageLimits {
+        let host = ImageLimits::default();
+        ImageLimits {
+            max_image_edge: self
+                .max_image_edge
+                .map_or(host.max_image_edge, NonZeroU32::get),
+            max_image_bytes: self
+                .max_image_bytes
+                .map_or(host.max_image_bytes, NonZeroUsize::get),
+            max_images: self.max_images.map_or(host.max_images, NonZeroUsize::get),
+            max_request_image_bytes: self.max_request_image_bytes.map(NonZeroUsize::get),
+        }
+    }
 }
 
-/// Cache rates are missing on purpose: they derive from `input` with the same
-/// multipliers as standard pricing, so storing them would just invite the two
-/// copies to drift apart.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Cache rates are missing on purpose: they rise with `input` from the standard
+/// ones, so storing them would just invite the two copies to drift apart.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FastPricing {
     pub input: f64,
     pub output: f64,
@@ -112,9 +178,28 @@ impl ModelPricing {
         self.input == 0.0 && self.output == 0.0 && self.cache_write == 0.0 && self.cache_read == 0.0
     }
 
-    /// Cache multipliers applied on top of the fast input rate.
-    const CACHE_WRITE_MULTIPLIER: f64 = 1.25;
-    const CACHE_READ_MULTIPLIER: f64 = 0.10;
+    pub(crate) fn cost(&self, tokens: TokenTotals, fast: bool) -> f64 {
+        let (input, output, cache_write, cache_read) = match &self.fast {
+            Some(f) if fast => {
+                let premium = if self.input > 0.0 {
+                    f.input / self.input
+                } else {
+                    FLAT_RATE
+                };
+                (
+                    f.input,
+                    f.output,
+                    self.cache_write * premium,
+                    self.cache_read * premium,
+                )
+            }
+            _ => (self.input, self.output, self.cache_write, self.cache_read),
+        };
+        tokens.input as f64 * input / PER_MILLION
+            + tokens.output as f64 * output / PER_MILLION
+            + tokens.cache_creation as f64 * cache_write / PER_MILLION
+            + tokens.cache_read as f64 * cache_read / PER_MILLION
+    }
 }
 
 /// Ordering is a cost guarantee (a subagent may never run on a pricier tier
@@ -266,10 +351,13 @@ impl From<bool> for FastSupport {
 
 /// A concrete model. Return-only: [`ModelId`] is the type that parses, so
 /// nothing rebuilds a model from untrusted input.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Model {
     #[serde(flatten)]
     pub id: ModelId,
+    /// The id lists show for this model, when `id` is an unlisted one.
+    #[serde(skip)]
+    pub listed_id: Option<ModelId>,
     pub tier: ModelTier,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_examples: Option<bool>,
@@ -279,6 +367,8 @@ pub struct Model {
     pub thinking_support: Option<ThinkingSupport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vision: Option<bool>,
+    #[serde(flatten)]
+    pub image_limits: ImageLimits,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fast_support: Option<FastSupport>,
     pub pricing: ModelPricing,
@@ -301,12 +391,14 @@ impl Model {
         Self {
             tier: tiers.tier_for(&id, info.tier),
             id,
+            listed_id: None,
             tool_examples: info.supports_tool_examples,
             thinking_support: ThinkingSupport::from_flags(
                 info.supports_thinking,
                 info.requires_thinking == Some(true),
             ),
             vision: info.supports_vision,
+            image_limits: info.image_limits(),
             fast_support: info.supports_fast,
             pricing: info.pricing.clone().unwrap_or_default(),
             pricing_schedule: info.pricing_schedule.clone(),
@@ -314,6 +406,16 @@ impl Model {
             context_window: info.context_window.unwrap_or(UNKNOWN_CONTEXT_WINDOW),
             free: info.free == Some(true),
         }
+    }
+
+    /// Whether {policy} lets a user pick this model by its `id`. Excluding the
+    /// listed id excludes the model under every other id too.
+    pub fn allowed_by(&self, policy: &ModelPolicy) -> bool {
+        policy.allows(&self.id)
+            && self
+                .listed_id
+                .as_ref()
+                .is_none_or(|listed| !policy.excludes(listed))
     }
 
     /// `None` while the descriptor has not answered, which happens before a
@@ -544,32 +646,16 @@ impl TokenUsage {
     /// Crate-private on purpose: pricing outside [`Model`] skips the provider's
     /// schedule.
     pub(crate) fn cost(&self, pricing: &ModelPricing, fast: bool) -> f64 {
-        let (input, output, cache_write, cache_read) = match &pricing.fast {
-            Some(f) if fast => (
-                f.input,
-                f.output,
-                f.input * ModelPricing::CACHE_WRITE_MULTIPLIER,
-                f.input * ModelPricing::CACHE_READ_MULTIPLIER,
-            ),
-            _ => (
-                pricing.input,
-                pricing.output,
-                pricing.cache_write,
-                pricing.cache_read,
-            ),
-        };
-        self.input as f64 * input / PER_MILLION
-            + self.output as f64 * output / PER_MILLION
-            + self.cache_creation as f64 * cache_write / PER_MILLION
-            + self.cache_read as f64 * cache_read / PER_MILLION
+        pricing.cost(self.billed(None).into(), fast)
     }
 }
 
-pub fn format_tokens(tokens: u32) -> String {
+pub fn format_tokens(tokens: impl Into<u64>) -> String {
+    let tokens = tokens.into();
     match tokens {
         0..1_000 => tokens.to_string(),
-        1_000..1_000_000 => format!("{:.1}k", f64::from(tokens) / 1_000.0),
-        _ => format!("{:.1}m", f64::from(tokens) / 1_000_000.0),
+        1_000..1_000_000 => format!("{:.1}k", tokens as f64 / 1_000.0),
+        _ => format!("{:.1}m", tokens as f64 / 1_000_000.0),
     }
 }
 
@@ -621,7 +707,7 @@ mod tests {
     const RECORDED_COST: f64 = 0.25;
     const FAST_RATE: f64 = 30.0;
 
-    #[test_case(999, "999"         ; "under_thousand")]
+    #[test_case(999_u32, "999"         ; "under_thousand")]
     #[test_case(1_000, "1.0k"      ; "thousand")]
     #[test_case(999_999, "1000.0k" ; "just_under_million")]
     #[test_case(1_000_000, "1.0m"  ; "million")]
@@ -679,15 +765,17 @@ mod tests {
         assert!((cost - expected).abs() < 1e-10);
     }
 
-    #[test]
-    fn fast_mode_applies_premium_rates() {
+    #[test_case(5.00, 0.50, 30.00 => 30.0 + 150.0 + 37.5 + 3.0 ; "a_cache_read_costs_a_tenth_of_input")]
+    #[test_case(5.00, 0.25, 30.00 => 30.0 + 150.0 + 37.5 + 1.5 ; "a_cache_read_costs_a_twentieth_of_input")]
+    #[test_case(0.00, 0.50, 30.00 => 30.0 + 150.0 + 6.25 + 0.5 ; "free_input_leaves_the_cache_rates")]
+    fn fast_mode_applies_premium_rates(input: f64, cache_read: f64, fast_input: f64) -> f64 {
         let pricing = ModelPricing {
-            input: 5.00,
+            input,
             output: 25.00,
             cache_write: 6.25,
-            cache_read: 0.50,
+            cache_read,
             fast: Some(FastPricing {
-                input: 30.00,
+                input: fast_input,
                 output: 150.00,
             }),
         };
@@ -697,10 +785,7 @@ mod tests {
             cache_creation: 1_000_000,
             cache_read: 1_000_000,
         };
-        let fast = usage.cost(&pricing, true);
-        let expected = 30.0 + 150.0 + 37.5 + 3.0;
-        assert!((fast - expected).abs() < 1e-10);
-        assert!(fast > usage.cost(&pricing, false));
+        usage.cost(&pricing, true)
     }
 
     #[test]
@@ -805,6 +890,51 @@ mod tests {
     fn fast_support_rejects_other_words() {
         let declared = json!({ "id": SCHEDULED_MODEL, "supports_fast": UNKNOWN_FAST_WORD });
         assert!(serde_json::from_value::<ModelInfo>(declared).is_err());
+    }
+
+    #[test]
+    fn each_image_limit_falls_back_from_model_to_provider_to_host() {
+        const MODEL_EDGE: u32 = 2576;
+        const PROVIDER_IMAGES: usize = 5;
+        const PROVIDER_REQUEST_BYTES: usize = 15_000_000;
+        let info: ModelInfo =
+            serde_json::from_value(json!({ "id": SCHEDULED_MODEL, "max_image_edge": MODEL_EDGE }))
+                .unwrap();
+        let provider: ModelDefaults = serde_json::from_value(json!({
+            "max_image_edge": MODEL_EDGE + 1,
+            "max_images": PROVIDER_IMAGES,
+            "max_request_image_bytes": PROVIDER_REQUEST_BYTES,
+        }))
+        .unwrap();
+        let info = info.with_defaults(&provider);
+        let model = Model::from_info(SCHEDULED_PROVIDER, &info, &ModelTiers::default());
+        assert_eq!(
+            model.image_limits,
+            ImageLimits {
+                max_image_edge: MODEL_EDGE,
+                max_images: PROVIDER_IMAGES,
+                max_request_image_bytes: Some(PROVIDER_REQUEST_BYTES),
+                ..ImageLimits::default()
+            }
+        );
+    }
+
+    #[test_case(json!(0) ; "zero")]
+    #[test_case(json!(-1) ; "negative")]
+    #[test_case(json!(1.5) ; "fraction")]
+    #[test_case(json!("many") ; "not_a_number")]
+    fn nonsense_image_limits_are_rejected(declared: Value) {
+        for field in [
+            "max_image_edge",
+            "max_image_bytes",
+            "max_images",
+            "max_request_image_bytes",
+        ] {
+            let model = json!({ "id": SCHEDULED_MODEL, field: declared });
+            assert!(serde_json::from_value::<ModelInfo>(model).is_err());
+            let provider = json!({ field: declared });
+            assert!(serde_json::from_value::<ModelDefaults>(provider).is_err());
+        }
     }
 
     #[test_case(None, false ; "undeclared_is_unsupported")]

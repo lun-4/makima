@@ -21,8 +21,8 @@ use tracing::warn;
 
 use crate::actor::{
     ActorError, ActorHistory, AdmissionPreparation, AgentActorHandle, AgentContextSnapshot,
-    CompactionHandle, ConfigCommit, PreparedReadiness, TerminalCheckpoint, TurnAdmissionOptions,
-    TurnOrigin, TurnProvenance, run_correlation,
+    CompactionHandle, ConfigCommit, PreparedReadiness, SubmissionPresentation, TerminalCheckpoint,
+    TurnAdmissionOptions, TurnOrigin, TurnProvenance, run_correlation,
 };
 use crate::agent::History;
 use crate::agent::compaction::{
@@ -55,7 +55,7 @@ use crate::template;
 use crate::tools::offload::{OffloadCleanup, OffloadStore};
 use crate::tools::{
     Deadline, FileReadTracker, FileWriteLocks, LocalTools, QuestionMode, RequestTools, ToolAbort,
-    ToolAudience, ToolContext, ToolOutputMode, ToolRegistry, TurnToolBindings,
+    ToolAudience, ToolContext, ToolFilter, ToolOutputMode, ToolRegistry, TurnToolBindings,
 };
 use crate::{
     ActorBackend, Agent, AgentConfig, AgentError, AgentEvent, AgentId, AgentInput, AgentLimits,
@@ -432,7 +432,8 @@ pub struct RootSubmission {
 
 impl RootSubmission {
     /// Joins the root's compatible turn in flight, or starts one, and returns
-    /// the ticket and presentation of the turn that carries {input}.
+    /// the ticket and presentation of the turn that carries {input}. The
+    /// frontend shows {input} itself.
     pub fn submit(self, input: AgentInput) -> Result<(TurnTicket, u64), ActorError> {
         self.actor.submit_presented(
             input,
@@ -441,6 +442,10 @@ impl RootSubmission {
             TurnAdmissionOptions {
                 provenance: TurnProvenance {
                     origin: TurnOrigin::User,
+                    ..Default::default()
+                },
+                presentation: SubmissionPresentation {
+                    already_displayed: true,
                     ..Default::default()
                 },
                 ..Default::default()
@@ -694,13 +699,41 @@ impl HeadlessBackend {
         self.mcp_initialized
     }
 
+    /// Waits for what the turn's first request needs, until the turn is
+    /// cancelled.
+    async fn set_up(
+        &self,
+        context: &mut TurnContext,
+        input: &mut AgentInput,
+    ) -> Result<Option<Arc<ResolvedSlots>>, AgentError> {
+        let admission = &mut context.admission;
+        let setup = async {
+            match admission {
+                Some(admission) => admission.resolve(input, self.setup.mcp.as_ref()).await,
+                None => Ok(None),
+            }
+        };
+        context
+            .cancel
+            .race(setup)
+            .await
+            .unwrap_or(Err(AgentError::Cancelled))
+    }
+
+    /// Fails a turn that cannot run at all, without taking its input.
     fn setup_failed(
         &self,
         context: &TurnContext,
         turn_id: TurnId,
-        failure: TurnFailure,
+        message: String,
     ) -> BackendResult {
-        warn!(%turn_id, error = %failure.diagnostic, "{SETUP_FAILED}");
+        warn!(%turn_id, error = %message, "{SETUP_FAILED}");
+        let failure = TurnFailure {
+            kind: TurnFailureKind::Internal,
+            diagnostic: message.clone(),
+            user_message: message,
+            retryable: true,
+        };
         if !self.report_setup_errors {
             return BackendResult::SetupFailed(Some(failure));
         }
@@ -836,7 +869,7 @@ impl HeadlessBackend {
         let call = CompactionCall {
             strategy: compaction::strategy_name(config.compaction.as_deref(), &self.params.config),
             instructions: compaction::compaction_instructions(&self.params.config, instructions),
-            context_size: estimate_message_tokens(&previous.messages),
+            context_size: estimate_message_tokens(&previous.messages, &config.model.image_limits),
             context_window: Some(config.model.context_window),
             invocation: CompactionInvocation::new(
                 context.agent_id,
@@ -941,19 +974,18 @@ impl HeadlessRequestSource {
         .with_mcp(self.setup.mcp)
     }
 
-    async fn assemble(self, assembly: RequestAssembly) -> Result<RequestInputs, AgentError> {
-        let prompt_inputs =
-            assembly
-                .admission
-                .prompt_inputs
-                .clone()
-                .ok_or_else(|| AgentError::Config {
-                    message: NO_ADMITTED_CWD_ERR.into(),
-                })?;
+    async fn assemble(self, mut assembly: RequestAssembly) -> Result<RequestInputs, AgentError> {
         let mut input = AgentInput::new(String::new(), Vec::new());
-        let slots = prompt_inputs
+        let slots = assembly
+            .admission
             .resolve(&mut input, self.setup.mcp.as_ref())
             .await?;
+        let (Some(slots), Some(prompt_inputs)) = (slots, assembly.admission.prompt_inputs.clone())
+        else {
+            return Err(AgentError::Config {
+                message: NO_ADMITTED_CWD_ERR.into(),
+            });
+        };
         let mut history = History::new(Vec::new());
         let (events, _) = flume::unbounded();
         let policy = Arc::clone(&assembly.policy);
@@ -1047,76 +1079,61 @@ impl ActorBackend for HeadlessBackend {
     ) -> BoxFuture<'a, BackendResult> {
         Box::pin(async move {
             let turn_id = context.turn_id.unwrap_or_else(TurnId::generate);
-            if context.cancel.is_cancelled() {
-                return self.cancel_setup(&context, turn_id);
-            }
             let event_tx = self.event_sender(&context);
-            if let Some(config) = &context.policy {
+            if let Some(config) = &context.policy
+                && !context.cancel.is_cancelled()
+            {
                 event_tx.try_send(AgentEvent::ModelSwitched {
                     model: config.model.id.clone(),
                     context_window: config.model.context_window,
                 });
             }
-            let initialized = context.cancel.race(self.initialize_mcp()).await;
-            if context.cancel.is_cancelled() {
+            // The frontend lets go of the session while it closes. The turn
+            // may not be suspended yet, but its input stays in the journal.
+            if let Ok(false) = context.cancel.race(self.initialize_mcp()).await {
+                return self.setup_failed(&context, turn_id, MCP_INIT_CANCELLED.into());
+            }
+            let (slots, setup_error) = match self.set_up(&mut context, &mut input).await {
+                Ok(slots) => (slots.unwrap_or_default(), None),
+                Err(error) => (Arc::default(), Some(error)),
+            };
+            let cancelled = matches!(setup_error, Some(AgentError::Cancelled));
+            if setup_error.is_some() && context.is_suspended() {
                 return self.cancel_setup(&context, turn_id);
-            }
-            let fail = |message: &str| TurnFailure {
-                kind: TurnFailureKind::Internal,
-                diagnostic: message.into(),
-                user_message: message.into(),
-                retryable: true,
-            };
-            if !matches!(initialized, Ok(true)) {
-                return self.setup_failed(&context, turn_id, fail(MCP_INIT_CANCELLED));
-            }
-            let Some(config) = &context.policy else {
-                return self.setup_failed(&context, turn_id, fail(NO_TURN_CONFIG));
-            };
-            // Turns admitted during startup captured an incomplete MCP catalog.
-            if matches!(self.mcp_lifecycle, McpLifecycle::Shared { .. })
-                && let Some(mcp) = &self.setup.mcp
-                && let Some(admission) = &mut context.admission
-                && admission.mcp_startup_notice.is_some()
-            {
-                Arc::make_mut(&mut admission.bindings).refresh_mcp(mcp);
             }
             let prompt_inputs = context
                 .admission
                 .as_ref()
                 .and_then(|admission| admission.prompt_inputs.as_ref());
-            let Some(prompt_inputs) = prompt_inputs else {
-                return self.setup_failed(&context, turn_id, fail(NO_ADMITTED_CWD_ERR));
-            };
-            let setup = context
-                .cancel
-                .race(prompt_inputs.resolve(&mut input, self.setup.mcp.as_ref()))
-                .await;
-            let slots = match setup {
-                Err(_) => return self.cancel_setup(&context, turn_id),
-                Ok(Err(error)) => {
-                    return self.setup_failed(
-                        &context,
-                        turn_id,
-                        TurnFailure {
-                            kind: TurnFailureKind::Internal,
-                            diagnostic: error.to_string(),
-                            user_message: error.user_message(),
-                            retryable: false,
+            let (config, prompt_inputs) = match (&context.policy, prompt_inputs) {
+                (Some(config), Some(prompt_inputs)) => (config, prompt_inputs),
+                _ if cancelled => return self.cancel_setup(&context, turn_id),
+                (policy, _) => {
+                    let message = setup_error.map_or_else(
+                        || match policy {
+                            Some(_) => NO_ADMITTED_CWD_ERR.into(),
+                            None => NO_TURN_CONFIG.into(),
                         },
+                        |error| error.user_message(),
                     );
+                    return self.setup_failed(&context, turn_id, message);
                 }
-                Ok(Ok(slots)) => slots,
             };
+            if let Some(error) = setup_error.as_ref().filter(|_| !cancelled) {
+                warn!(%turn_id, %error, "{SETUP_FAILED}");
+            }
             context.output.set_terminal_sender(event_tx.clone());
-            let mut agent = self.request_source().agent(
-                history,
-                event_tx.clone(),
-                config,
-                prompt_inputs,
-                slots,
-                |params, run, loaded| Agent::for_actor_turn(params, run, &context, loaded),
-            );
+            let mut agent = self
+                .request_source()
+                .agent(
+                    history,
+                    event_tx.clone(),
+                    config,
+                    prompt_inputs,
+                    slots,
+                    |params, run, loaded| Agent::for_actor_turn(params, run, &context, loaded),
+                )
+                .with_setup_error(setup_error);
             let outcome = agent.run(turn_id, input).await;
             drop(agent);
             BackendResult::EnteredRun(outcome)
@@ -1349,16 +1366,17 @@ pub(crate) fn spawn_session_runner(
                     if checkpoint.is_some() {
                         stored.model = params.model.id.clone();
                     } else {
-                        if !params.model_policy.allows(&stored.model) {
+                        let model = params
+                            .providers
+                            .model(&stored.model)
+                            .map_err(|error| error.to_string())?;
+                        if !model.allowed_by(&params.model_policy) {
                             return Err(SessionOptionError::PolicyRejected(
                                 stored.model.to_string().into(),
                             )
                             .to_string());
                         }
-                        params.model = params
-                            .providers
-                            .model(&stored.model)
-                            .map_err(|error| error.to_string())?;
+                        params.model = model;
                     }
                     params.initial_wd = PathBuf::from(&stored.cwd);
                     params.defaults = SessionDefaults {
@@ -1455,7 +1473,7 @@ pub(crate) fn spawn_session_runner(
         .mcp_handle
         .clone()
         .map(|handle| McpSession::new(handle, &history.load().messages));
-    let tool_names = advertised_tool_names(tools.definitions(), mcp.as_ref());
+    let tool_names = advertised_tool_names(tools.definitions(), tools.filter(), mcp.as_ref());
     let offload_cleanup = cleanup;
     let (template_tx, template) = flume::bounded(1);
     let (start, started) = flume::bounded(1);
@@ -1787,10 +1805,14 @@ pub(crate) fn spawn_session_runner(
     }
 }
 
-fn advertised_tool_names(tools: &Value, mcp: Option<&McpSession>) -> Vec<String> {
+fn advertised_tool_names(
+    tools: &Value,
+    filter: &ToolFilter,
+    mcp: Option<&McpSession>,
+) -> Vec<String> {
     let mut probe = tools.clone();
     if let Some(mcp) = mcp {
-        mcp.extend_tools(&mut probe);
+        mcp.extend_tools(filter, &mut probe);
     }
     extract_tool_names(&probe)
 }

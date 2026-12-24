@@ -10,8 +10,10 @@ use std::mem;
 use std::ops::Range;
 
 use makima_highlight::{CodeHighlighter, StyledSegment, TAB_SPACES};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
+use crate::table::{Align, Column, TableRow, border_width, constrain_widths, draw, natural_widths};
 use crate::{
     Block, Cell, Emphasis, InlineLine, InlineSpan, Marker, Row, SpanKind, code_lines, parse,
     split_fence,
@@ -25,6 +27,9 @@ pub const TOOL_OUTPUT_MAX_LINE_BYTES: usize = 1_500;
 const HR_CHAR: char = '─';
 const MIN_COL_WIDTH: usize = 5;
 const LONG_LINE_SUFFIX: &str = "...";
+/// The voicing marks of halfwidth katakana, as in `ﾃﾞ`. ratatui draws them in a column of their
+/// own, which `unicode-width` does not count.
+const HALFWIDTH_SOUND_MARKS: [char; 2] = ['\u{ff9e}', '\u{ff9f}'];
 const BULLET: &str = "•";
 const CHECKED_BOX: &str = "☑ ";
 const UNCHECKED_BOX: &str = "☐ ";
@@ -124,6 +129,9 @@ impl Span {
     }
 }
 
+/// The index of a span and a byte of its text.
+type Place = (usize, usize);
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LineKind {
     Paragraph,
@@ -151,7 +159,7 @@ impl Line {
     }
 
     pub fn width(&self) -> usize {
-        self.spans.iter().map(|s| s.text.width()).sum()
+        spans_width(&self.spans)
     }
 
     pub fn is_blank(&self) -> bool {
@@ -598,53 +606,92 @@ fn quote_line(mut line: Line, width: usize, depth: usize) -> Vec<Line> {
     }
     let indent = " ".repeat(spans_width(&markers));
     let width = width - indent.len();
-    let text: String = line.spans.iter().map(|s| s.text.as_str()).collect();
 
     let mut rows = Vec::new();
     let mut spans: Vec<Span> = iter::once(bar(CODE_BAR)).chain(markers).collect();
-    let mut start = 0;
-    while start < text.len() {
-        let end = start + row_len(&text[start..], width);
+    let mut start = (0, 0);
+    while let Some((end, next)) = row_end(&line.spans, start, width) {
         spans.extend(clip_spans(&line.spans, start..end));
         rows.push(Line {
             kind: line.kind.clone(),
             spans,
         });
-        let swallowed = text[end..].starts_with(' ');
-        let last_column = if swallowed {
+        let last_column = if next > end {
             Span::new(" ", StyleToken::Text)
         } else {
             blank(" ")
         };
         spans = vec![bar(CODE_BAR_WRAP), blank(&indent), last_column];
-        start = end + usize::from(swallowed);
+        start = next;
     }
     rows
 }
 
-/// Bytes of `text` that go on its first row: up to the last space that fits,
-/// or part of a word too long for any row. Never zero.
-fn row_len(text: &str, width: usize) -> usize {
-    let fits = |end: &usize| text[..*end].width() <= width;
-    let spaces = text.match_indices(' ').map(|(i, _)| i);
-    let mut chars = text.char_indices().map(|(i, c)| i + c.len_utf8());
-    let first_char = chars.next().unwrap_or(text.len());
-    spaces
-        .chain([text.len()])
-        .take_while(fits)
-        .last()
-        .filter(|&end| end > 0)
-        .or_else(|| chars.take_while(fits).last())
-        .unwrap_or(first_char)
+/// Where the row that starts at `start` ends, and where the next one starts. `None` if no text
+/// is left.
+///
+/// Rows end at a space, and the next one starts at the word after it, however many spaces are
+/// between them. A word too long for any row is cut where a span starts, if the rest of it fits
+/// on a row, or else where the row is full.
+fn row_end(spans: &[Span], start: Place, width: usize) -> Option<(Place, Place)> {
+    let mut clusters = clusters_from(spans, start);
+    let ((first_span, _), _, mut used) = clusters.next()?;
+    let text_end = (spans.len(), 0);
+    let mut last_space = None;
+    for ((i, at), cluster, columns) in clusters {
+        if cluster == " " {
+            last_space = Some((i, at));
+        }
+        used += columns;
+        if used > width {
+            let break_at_space = last_space.map(|space| {
+                let next_word = clusters_from(spans, space).find(|(_, cluster, _)| *cluster != " ");
+                (space, next_word.map_or(text_end, |(place, ..)| place))
+            });
+            return break_at_space.or_else(|| {
+                let later_spans = (first_span + 1..=i).rev();
+                let cut = later_spans
+                    .take_while(|&i| word_fits(&spans[i..], width))
+                    .last()
+                    .map_or((i, at), |i| (i, 0));
+                Some((cut, cut))
+            });
+        }
+    }
+    Some((text_end, text_end))
 }
 
-fn clip_spans(spans: &[Span], range: Range<usize>) -> impl Iterator<Item = Span> {
-    let mut offset = 0;
-    spans.iter().filter_map(move |span| {
-        let start = range.start.saturating_sub(offset).min(span.text.len());
-        let end = range.end.saturating_sub(offset).min(span.text.len());
-        offset += span.text.len();
-        (start < end).then(|| span.slice(start..end))
+/// Whether the word that `spans` start with, which can go on over several of them, fits.
+fn word_fits(spans: &[Span], width: usize) -> bool {
+    let mut used = 0;
+    clusters_from(spans, (0, 0))
+        .take_while(|(_, cluster, _)| *cluster != " ")
+        .all(|(.., columns)| {
+            used += columns;
+            used <= width
+        })
+}
+
+/// The clusters in the text of `spans` from `start` on, each with its place.
+fn clusters_from(spans: &[Span], start: Place) -> impl Iterator<Item = (Place, &str, usize)> {
+    let spans = spans.iter().enumerate().skip(start.0);
+    spans.flat_map(move |(i, span)| {
+        let mut at = if i == start.0 { start.1 } else { 0 };
+        clusters(&span.text[at..]).map(move |(cluster, columns)| {
+            let place = (i, at);
+            at += cluster.len();
+            (place, cluster, columns)
+        })
+    })
+}
+
+fn clip_spans(spans: &[Span], range: Range<Place>) -> impl Iterator<Item = Span> {
+    let Range { start, end } = range;
+    let touched = spans.iter().enumerate().take(end.0 + 1).skip(start.0);
+    touched.filter_map(move |(i, span)| {
+        let from = if i == start.0 { start.1 } else { 0 };
+        let to = if i == end.0 { end.1 } else { span.text.len() };
+        (from < to).then(|| span.slice(from..to))
     })
 }
 
@@ -674,16 +721,43 @@ fn ensure_blank_line(lines: &mut Vec<Line>) {
     }
 }
 
-fn fit_width(text: &str, max_width: usize) -> usize {
+/// The grapheme clusters of `text`, each with the columns that ratatui draws it in. Their sum
+/// can differ from the width of the whole `text`: Arabic lam and alef are one column together
+/// and two apart. Control characters are not drawn.
+fn clusters(text: &str) -> impl Iterator<Item = (&str, usize)> {
+    let mut rest = text;
+    iter::from_fn(move || {
+        let (first, after) = rest.as_bytes().split_first()?;
+        // Segmenting is slow, and ASCII characters never join each other in a line.
+        let (len, columns) = if first.is_ascii() && after.first().is_none_or(u8::is_ascii) {
+            (1, usize::from(!first.is_ascii_control()))
+        } else {
+            let cluster = rest.graphemes(true).next()?;
+            let columns = if cluster.contains(char::is_control) {
+                0
+            } else {
+                cluster.width() + cluster.matches(HALFWIDTH_SOUND_MARKS).count()
+            };
+            (cluster.len(), columns)
+        };
+        let (cluster, after) = rest.split_at(len);
+        rest = after;
+        Some((cluster, columns))
+    })
+}
+
+/// The bytes of `text` that fit in `max_width` columns, and the columns they take up.
+fn fit_width(text: &str, max_width: usize) -> (usize, usize) {
+    let mut len = 0;
     let mut width = 0;
-    for (i, ch) in text.char_indices() {
-        let cw = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if width + cw > max_width {
-            return i;
+    for (cluster, columns) in clusters(text) {
+        if width + columns > max_width {
+            break;
         }
-        width += cw;
+        len += cluster.len();
+        width += columns;
     }
-    text.len()
+    (len, width)
 }
 
 fn wrap_code_lines(lines: &mut Vec<Line>, start: usize, width: u16) {
@@ -719,7 +793,7 @@ fn split_line_with_bar(line: Line, width: usize) -> Vec<Line> {
         let mut text = span.text.as_str();
 
         while !text.is_empty() {
-            let fits = fit_width(text, remaining);
+            let (fits, columns) = fit_width(text, remaining);
             if fits == 0 {
                 if current_spans.len() > 1 {
                     result.push(Line {
@@ -730,9 +804,11 @@ fn split_line_with_bar(line: Line, width: usize) -> Vec<Line> {
                     remaining = cont_avail;
                     continue;
                 }
-                let ch_len = text.chars().next().map_or(1, char::len_utf8);
-                current_spans.push(span.take_front(text, ch_len));
-                text = &text[ch_len..];
+                let cluster_len = clusters(text)
+                    .next()
+                    .map_or(1, |(cluster, _)| cluster.len());
+                current_spans.push(span.take_front(text, cluster_len));
+                text = &text[cluster_len..];
                 result.push(Line {
                     kind: LineKind::Code,
                     spans: mem::take(&mut current_spans),
@@ -742,7 +818,7 @@ fn split_line_with_bar(line: Line, width: usize) -> Vec<Line> {
                 continue;
             }
             current_spans.push(span.take_front(text, fits));
-            remaining -= text[..fits].width();
+            remaining -= columns;
             text = &text[fits..];
             if !text.is_empty() {
                 result.push(Line {
@@ -765,89 +841,24 @@ fn split_line_with_bar(line: Line, width: usize) -> Vec<Line> {
     result
 }
 
-fn cell_display_width(cell: &Cell, ctx: &RenderCtx<'_>) -> usize {
-    cell.iter()
-        .map(|line| spans_width(&inline_spans(line, ctx, &StyleToken::Text)))
-        .max()
-        .unwrap_or(0)
-}
-
-fn constrain_col_widths(col_widths: &mut [usize], available: usize) {
-    let total: usize = col_widths.iter().sum();
-    if total <= available {
-        return;
-    }
-    for w in col_widths.iter_mut() {
-        *w = (*w * available / total).max(MIN_COL_WIDTH).min(*w);
-    }
-    let mut excess = col_widths.iter().sum::<usize>().saturating_sub(available);
-    while excess > 0 {
-        let max_w = col_widths.iter().copied().max().unwrap_or(0);
-        if max_w <= MIN_COL_WIDTH {
-            break;
-        }
-        for w in col_widths.iter_mut() {
-            if excess == 0 {
-                break;
-            }
-            if *w == max_w && *w > MIN_COL_WIDTH {
-                *w -= 1;
-                excess -= 1;
-            }
-        }
-    }
-}
-
-/// Soft-break on spaces, hard-break on char boundaries for long runs.
-fn wrap_spans(spans: Vec<Span>, max_width: usize) -> Vec<Vec<Span>> {
-    if max_width == 0 {
+pub(crate) fn wrap_spans(spans: Vec<Span>, max_width: usize) -> Vec<Vec<Span>> {
+    let first_row = row_end(&spans, (0, 0), max_width);
+    if max_width == 0 || first_row.is_none_or(|(end, _)| end == (spans.len(), 0)) {
         return vec![spans];
     }
-    let mut result: Vec<Vec<Span>> = Vec::new();
-    let mut current: Vec<Span> = Vec::new();
-    let mut remaining = max_width;
-
-    for span in spans {
-        let mut text = span.text.as_str();
-
-        while !text.is_empty() {
-            let fits = fit_width(text, remaining);
-            if fits == 0 {
-                if current.is_empty() {
-                    let ch_len = text.chars().next().map_or(1, char::len_utf8);
-                    current.push(span.take_front(text, ch_len));
-                    text = &text[ch_len..];
-                }
-                result.push(mem::take(&mut current));
-                remaining = max_width;
-                text = text.strip_prefix(' ').unwrap_or(text);
-                continue;
-            }
-            let (take, skip) = if fits < text.len() {
-                match text[..fits].rfind(' ') {
-                    Some(sp) if sp > 0 => (sp, sp + 1),
-                    _ => (fits, fits),
-                }
-            } else {
-                (fits, fits)
-            };
-            current.push(span.take_front(text, take));
-            remaining -= text[..take].width();
-            text = &text[skip..];
-            if take < fits && !text.is_empty() {
-                result.push(mem::take(&mut current));
-                remaining = max_width;
-            }
-        }
+    let mut rows = Vec::new();
+    let mut start = (0, 0);
+    while let Some((end, next)) = row_end(&spans, start, max_width) {
+        rows.push(clip_spans(&spans, start..end).collect());
+        start = next;
     }
-    if !current.is_empty() || result.is_empty() {
-        result.push(current);
-    }
-    result
+    rows
 }
 
-fn spans_width(spans: &[Span]) -> usize {
-    spans.iter().map(|s| s.text.width()).sum()
+pub(crate) fn spans_width(spans: &[Span]) -> usize {
+    clusters_from(spans, (0, 0))
+        .map(|(.., columns)| columns)
+        .sum()
 }
 
 fn cell_spans(line: &InlineLine, ctx: &RenderCtx<'_>, header: bool) -> Vec<Span> {
@@ -869,105 +880,43 @@ fn render_table(
         return Vec::new();
     }
 
-    let overhead = col_count * 3 + 1;
-    let min_box_width = overhead + col_count * MIN_COL_WIDTH;
-    if (ctx.width as usize) < min_box_width {
+    let column = Column {
+        align: Align::Left,
+        min_width: MIN_COL_WIDTH,
+    };
+    let columns = vec![column; col_count];
+    let width = usize::from(ctx.width);
+    let borders = border_width(col_count);
+    if width < borders + col_count * MIN_COL_WIDTH {
         return render_table_compact(rows, header_end, ctx);
     }
 
-    let mut col_widths = vec![0usize; col_count];
-    for row in rows {
-        for (c, cell) in row.cells.iter().enumerate() {
-            col_widths[c] = col_widths[c].max(cell_display_width(cell, ctx));
-        }
-    }
-
-    let available = (ctx.width as usize) - overhead;
-
-    persistent_widths.resize(persistent_widths.len().max(col_count), 0);
-    for (i, w) in col_widths.iter_mut().enumerate() {
-        persistent_widths[i] = persistent_widths[i].max(*w);
-        *w = persistent_widths[i];
-    }
-
-    constrain_col_widths(&mut col_widths, available);
-
-    let mut lines = Vec::new();
-
-    let border = |left: &str, mid: &str, right: &str, fill: &str| -> Line {
-        let mut spans = vec![Span::new(left, StyleToken::TableBorder)];
-        for (i, &w) in col_widths.iter().enumerate() {
-            spans.push(Span::new(fill.repeat(w + 2), StyleToken::TableBorder));
-            if i < col_count - 1 {
-                spans.push(Span::new(mid, StyleToken::TableBorder));
-            }
-        }
-        spans.push(Span::new(right, StyleToken::TableBorder));
-        Line {
-            kind: LineKind::TableBorder,
-            spans,
-        }
-    };
-
-    lines.push(border("╭", "┬", "╮", "─"));
-
-    for (ri, row) in rows.iter().enumerate() {
-        let header = ri < header_end;
-
-        let wrapped_cells: Vec<Vec<Vec<Span>>> = (0..col_count)
-            .map(|c| {
-                row.cells
-                    .get(c)
-                    .into_iter()
-                    .flatten()
-                    .flat_map(|line| wrap_spans(cell_spans(line, ctx, header), col_widths[c]))
+    let rows: Vec<TableRow> = rows
+        .iter()
+        .enumerate()
+        .map(|(ri, row)| {
+            let header = ri < header_end;
+            let cell = |cell: &Cell| {
+                cell.iter()
+                    .map(|line| cell_spans(line, ctx, header))
                     .collect()
-            })
-            .collect();
-
-        let row_height = wrapped_cells.iter().map(|c| c.len()).max().unwrap_or(1);
-        let row_emphasis = if header {
-            Emphasis::BOLD
-        } else {
-            Emphasis::default()
-        };
-
-        for line_idx in 0..row_height {
-            let mut spans = vec![Span::new("│ ", StyleToken::TableBorder)];
-            for (c, &w) in col_widths.iter().enumerate() {
-                let sub_line = wrapped_cells[c].get(line_idx);
-                let content_width = sub_line.map_or(0, |sl| spans_width(sl));
-
-                let pad = w.saturating_sub(content_width);
-
-                if let Some(sl) = sub_line {
-                    spans.extend(sl.iter().cloned());
-                }
-                spans.push(Span::with_emphasis(
-                    " ".repeat(pad + 1),
-                    StyleToken::Text,
-                    row_emphasis,
-                ));
-                if c < col_count - 1 {
-                    spans.push(Span::new("│ ", StyleToken::TableBorder));
-                } else {
-                    spans.push(Span::new("│", StyleToken::TableBorder));
-                }
+            };
+            TableRow {
+                cells: row.cells.iter().map(cell).collect(),
+                header,
+                joined: false,
             }
-            lines.push(Line {
-                kind: LineKind::TableRow,
-                spans,
-            });
-        }
+        })
+        .collect();
 
-        if ri + 1 < rows.len() {
-            lines.push(border("├", "┼", "┤", "─"));
-        }
+    let mut widths = natural_widths(col_count, &rows);
+    persistent_widths.resize(persistent_widths.len().max(col_count), 0);
+    for (width, persistent) in widths.iter_mut().zip(persistent_widths) {
+        *persistent = (*persistent).max(*width);
+        *width = *persistent;
     }
-
-    lines.push(border("╰", "┴", "╯", "─"));
-
-    lines
+    constrain_widths(&mut widths, &columns, width - borders);
+    draw(&columns, &widths, &rows)
 }
 
 pub fn hr_text(width: u16) -> String {
@@ -1376,12 +1325,7 @@ mod tests {
     #[test]
     fn paragraph_wrapping_preserves_all_content() {
         const INPUT: &str = "The **quick** brown _fox_ jumps over the `lazy` dog repeatedly";
-        let lines = render(INPUT, 20);
-        let rendered: String = lines
-            .iter()
-            .flat_map(|l| &l.spans)
-            .map(|s| s.text.as_str())
-            .collect();
+        let rendered = lines_text(&render(INPUT, 20)).join(" ");
         let expected = INPUT.replace("**", "").replace(['_', '`'], "");
         assert_eq!(
             rendered, expected,
@@ -1470,17 +1414,70 @@ mod tests {
     #[test_case("> - a\n>   - b", &["│ • a", "│   • b"]; "list")]
     #[test_case("> ```\n> > a\n> ```\n> b", &["│ │ > a", "│ ", "│ b"]; "code_block")]
     #[test_case("> | a |\n> |---|\n> | b |", &["│ a", "│ b"]; "table_in_narrow_quote")]
+    #[test_case("> - one two three", &["│ • one", "│   two", "│   three"]; "wrapped_list_item")]
     fn quote_layout(text: &str, expected: &[&str]) {
         assert_eq!(lines_text(&render(text, 10)), expected);
     }
 
-    #[test_case("> one `two` three", &["│ one two", "│ three"]; "word_after_code")]
-    #[test_case("> one tw**ice** three", &["│ one", "│ twice", "│ three"]; "word_across_spans")]
-    #[test_case("> one 1234\u{26a0}\u{fe0f}", &["│ one", "│ 1234\u{26a0}\u{fe0f}"]; "emoji_presentation")]
-    #[test_case("> abcdefghijkl", &["│ abcdefgh", "│ ijkl"]; "long_word")]
-    #[test_case("> - one two three", &["│ • one", "│   two", "│   three"]; "list_item")]
-    fn quote_wraps_between_words(text: &str, expected: &[&str]) {
-        assert_eq!(lines_text(&render(text, 10)), expected);
+    /// The rows of `text` in a paragraph, a quote and a table cell, all `width` columns wide.
+    fn wrapped_rows(text: &str, width: u16) -> [Vec<String>; 3] {
+        let rows = |markdown: &str, width: u16| {
+            let mut lines = render(markdown, width);
+            lines.retain(|line| !line.is_blank() && line.kind != LineKind::TableBorder);
+            lines_text(&lines)
+                .iter()
+                .map(|row| row.trim_matches(['│', ' ']).to_owned())
+                .collect()
+        };
+        [
+            rows(text, width),
+            rows(&format!("> {text}"), width + 2),
+            rows(&format!("|{text}|\n|-|"), width + 4),
+        ]
+    }
+
+    #[test_case("one `two` three", &["one two", "three"]; "word_after_code")]
+    #[test_case("one `cargo` two", &["one", "cargo", "two"]; "code_after_a_space")]
+    #[test_case("one tw**ice** three", &["one", "twice", "three"]; "word_across_spans")]
+    #[test_case("one t**wi**`ce` three", &["one", "twice", "three"]; "word_across_three_spans")]
+    #[test_case("ab cdefg hi", &["ab cdefg", "hi"]; "word_that_fills_the_row")]
+    #[test_case("abcdefghijkl", &["abcdefgh", "ijkl"]; "long_word")]
+    #[test_case("one `abcdefghijkl`", &["one", "abcdefgh", "ijkl"]; "long_code")]
+    #[test_case("path/`names` one", &["path/", "names", "one"]; "code_in_a_long_word")]
+    #[test_case("path/`na`**mes** one", &["path/", "names", "one"]; "spans_in_a_long_word")]
+    #[test_case("(`abcdefghijk`)", &["(abcdefg", "hijk)"]; "long_code_in_a_long_word")]
+    #[test_case("abcdefgh  ijklmnop", &["abcdefgh", "ijklmnop"]; "two_spaces")]
+    #[test_case("abcdefgh  **ijklmnop**", &["abcdefgh", "ijklmnop"]; "two_spaces_before_a_span")]
+    #[test_case("`abcdefgh ` ijklmnop", &["abcdefgh", "ijklmnop"]; "second_space_in_the_next_span")]
+    #[test_case("one 1234\u{26a0}\u{fe0f}", &["one", "1234\u{26a0}\u{fe0f}"]; "emoji_presentation")]
+    #[test_case("abcd\tefghijkl", &["abcd\tefgh", "ijkl"]; "tab")]
+    fn text_wraps_between_words(text: &str, expected: &[&str]) {
+        for rows in wrapped_rows(text, 8) {
+            assert_eq!(rows, expected);
+        }
+    }
+
+    #[test_case("\u{26a0}\u{fe0f}"; "emoji_presentation")]
+    #[test_case("e\u{301}"; "combining_mark")]
+    #[test_case("\u{1f1fa}\u{1f1f8}"; "flag")]
+    #[test_case("\u{1f469}\u{200d}\u{1f4bb}"; "joined_emoji")]
+    fn rows_end_between_grapheme_clusters(cluster: &str) {
+        const CLUSTERS: usize = 30;
+        let run = cluster.repeat(CLUSTERS);
+        for markdown in [
+            run.clone(),
+            format!("> {run}"),
+            format!("|{run}|\n|-|"),
+            format!("```\n{run}\n```"),
+        ] {
+            for width in 9..20 {
+                let lines = render(&markdown, width);
+                let rows = lines_text(&lines);
+                let whole: usize = rows.iter().map(|row| row.matches(cluster).count()).sum();
+                assert_eq!(whole, CLUSTERS, "{rows:?}");
+                assert!(lines.iter().all(|line| line.width() <= width as usize));
+            }
+        }
     }
 
     #[test_case("a\nb  \nc\\\nd", &["a", "b", "c", "d"]; "line_breaks")]

@@ -15,17 +15,18 @@ pub mod test_util;
 pub mod tokens;
 pub(crate) mod types;
 
+pub use crate::image::{ImageLimits, MAX_PIXELS as MAX_IMAGE_PIXELS, compress_image};
 pub use error::{AUTH_FAILED_MESSAGE, AgentError};
 pub use makima_domain::{Effort, ThinkingConfig};
 pub use model::{
-    FastPricing, FastSupport, Model, ModelError, ModelInfo, ModelPricing, ModelReport,
-    ModelResolved, ModelTier, ThinkingSupport, TokenUsage, format_tokens,
+    ApiPrice, FastPricing, FastSupport, Model, ModelDefaults, ModelError, ModelInfo, ModelPricing,
+    ModelReport, ModelResolved, ModelTier, ThinkingSupport, TokenUsage, format_tokens,
 };
 pub use model_tiers::{ModelTiers, TierOverrides};
 pub use pricing::{model_cost, settle_session};
 pub use registry::{
-    PreparedProvider, ProviderBackend, ProviderDocs, ProviderListing, ProviderRegistry,
-    RegisteredProvider,
+    CostEstimate, PreparedProvider, ProviderBackend, ProviderDocs, ProviderListing,
+    ProviderRegistry, RegisteredProvider,
 };
 pub use request_delivery::{RequestDelivery, RequestDeliveryMarker, RequestDeliveryTracker};
 pub use retry::{RetryKind, RetryState};
