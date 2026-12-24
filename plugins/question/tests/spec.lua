@@ -1003,7 +1003,7 @@ case("review_submits_on_one_enter_when_no_feedback_was_typed", function()
 end)
 
 case("typing_on_review_opens_the_feedback_and_leaving_it_does_not_submit", function()
-  for _, leave in ipairs({ "enter", "esc" }) do
+  for _, leave in ipairs({ "enter", "esc", "shift+tab" }) do
     local s = confirming_multi()
     type_text(s, "wait")
     eq(s.mode, MODE.EDITING_FEEDBACK, "the first key must already land in the field")
@@ -1012,6 +1012,19 @@ case("typing_on_review_opens_the_feedback_and_leaving_it_does_not_submit", funct
     eq(s.done, nil, leave .. " must not end the form")
     press(s, "enter")
     eq(s.done.feedback, "wait", leave .. " must keep the text")
+  end
+end)
+
+case("tab_goes_on_from_review_to_the_feedback_and_shift_tab_goes_back", function()
+  for _, open in ipairs({ "tab", "down" }) do
+    local s = confirming_multi()
+    press(s, open)
+    eq(s.mode, MODE.EDITING_FEEDBACK, open .. " opens the field")
+    press(s, "shift+tab")
+    eq(s.mode, MODE.CONFIRMING, "the first step back leaves the field")
+    press(s, "shift+tab")
+    eq(s.mode, MODE.SELECTING)
+    eq(s.tab, #s.questions, "the second one opens the last question")
   end
 end)
 

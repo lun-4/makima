@@ -338,7 +338,7 @@ local function handle_editing(state, key)
         advance(state)
       end
     end
-  elseif key == "esc" then
+  elseif key == "esc" or (key == "shift+tab" and on_review(state)) then
     -- Unlike a custom answer, feedback keeps its text: the next Enter submits the
     -- form, and nothing would tell the user that their words were dropped.
     state.mode = on_review(state) and MODE.CONFIRMING or MODE.SELECTING
@@ -364,7 +364,7 @@ local function handle_confirming(state, key)
     state.mode = MODE.SELECTING
   elseif key == "esc" or key == "ctrl+c" then
     state.done = { type = "dismiss" }
-  elseif key == "down" or state.feedback_input:handle_key(key) ~= TextInput.Result.IGNORED then
+  elseif key == "tab" or key == "down" or state.feedback_input:handle_key(key) ~= TextInput.Result.IGNORED then
     -- Typing opens the field, so that Enter never submits without the text just typed.
     state.mode = MODE.EDITING_FEEDBACK
   end
@@ -700,10 +700,10 @@ local function render_confirming(state, width)
   lines[#lines + 1] = {}
   local footer
   if state.mode == MODE.EDITING_FEEDBACK then
-    footer = { { "Enter/Esc", "done" }, { "Shift+Enter", "newline" } }
+    footer = { { "Shift+Enter", "newline" }, { "Shift+Tab", "back" }, { "Enter/Esc", "done" } }
   else
     -- A narrow form cuts the hints off from the left, so the optional key goes first.
-    footer = { { "Down", "feedback" }, { "Enter", "submit" }, { "Shift+Tab", "back" }, { "Esc", "dismiss" } }
+    footer = { { "Tab", "feedback" }, { "Enter", "submit" }, { "Shift+Tab", "back" }, { "Esc", "dismiss" } }
   end
   return {
     lines = lines,
