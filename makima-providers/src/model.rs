@@ -9,7 +9,7 @@ use std::str::FromStr;
 
 use jiff::Timestamp;
 use makima_domain::{
-    Effort, ModelId, ModelSelection, ModelSettings, StoredTokenUsage, ThinkingConfig,
+    Effort, ModelId, ModelSelection, ModelSettings, StoredTokenUsage, ThinkingConfig, TokenTotals,
 };
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -47,6 +47,15 @@ pub struct ModelPricing {
     /// back to standard rates instead of overcharging.
     #[serde(default)]
     pub fast: Option<FastPricing>,
+}
+
+/// What the tokens of a model cost over its vendor's API. {id} also stands for
+/// every longer id it starts, as a descriptor's does.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiPrice {
+    pub id: String,
+    pub pricing: ModelPricing,
 }
 
 /// What is known about one model, from a curated descriptor or discovery.
@@ -167,6 +176,22 @@ impl ModelPricing {
     /// Cache multipliers applied on top of the fast input rate.
     const CACHE_WRITE_MULTIPLIER: f64 = 1.25;
     const CACHE_READ_MULTIPLIER: f64 = 0.10;
+
+    pub(crate) fn cost(&self, tokens: TokenTotals, fast: bool) -> f64 {
+        let (input, output, cache_write, cache_read) = match &self.fast {
+            Some(f) if fast => (
+                f.input,
+                f.output,
+                f.input * Self::CACHE_WRITE_MULTIPLIER,
+                f.input * Self::CACHE_READ_MULTIPLIER,
+            ),
+            _ => (self.input, self.output, self.cache_write, self.cache_read),
+        };
+        tokens.input as f64 * input / PER_MILLION
+            + tokens.output as f64 * output / PER_MILLION
+            + tokens.cache_creation as f64 * cache_write / PER_MILLION
+            + tokens.cache_read as f64 * cache_read / PER_MILLION
+    }
 }
 
 /// Ordering is a cost guarantee (a subagent may never run on a pricier tier
@@ -599,24 +624,7 @@ impl TokenUsage {
     /// Crate-private on purpose: pricing outside [`Model`] skips the provider's
     /// schedule.
     pub(crate) fn cost(&self, pricing: &ModelPricing, fast: bool) -> f64 {
-        let (input, output, cache_write, cache_read) = match &pricing.fast {
-            Some(f) if fast => (
-                f.input,
-                f.output,
-                f.input * ModelPricing::CACHE_WRITE_MULTIPLIER,
-                f.input * ModelPricing::CACHE_READ_MULTIPLIER,
-            ),
-            _ => (
-                pricing.input,
-                pricing.output,
-                pricing.cache_write,
-                pricing.cache_read,
-            ),
-        };
-        self.input as f64 * input / PER_MILLION
-            + self.output as f64 * output / PER_MILLION
-            + self.cache_creation as f64 * cache_write / PER_MILLION
-            + self.cache_read as f64 * cache_read / PER_MILLION
+        pricing.cost(self.billed(None).into(), fast)
     }
 }
 

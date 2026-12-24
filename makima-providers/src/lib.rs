@@ -19,7 +19,7 @@ pub use crate::image::{ImageLimits, MAX_PIXELS as MAX_IMAGE_PIXELS, compress_ima
 pub use error::{AUTH_FAILED_MESSAGE, AgentError};
 pub use makima_domain::{Effort, ThinkingConfig};
 pub use model::{
-    FastPricing, FastSupport, Model, ModelDefaults, ModelError, ModelInfo, ModelPricing,
+    ApiPrice, FastPricing, FastSupport, Model, ModelDefaults, ModelError, ModelInfo, ModelPricing,
     ModelReport, ModelResolved, ModelTier, ThinkingSupport, TokenUsage, format_tokens,
 };
 pub use model_tiers::{ModelTiers, TierOverrides};
