@@ -11,10 +11,10 @@ use makima_domain::conversation::ConversationState;
 use makima_domain::id::MakimaId;
 use makima_providers::{
     ContentBlock, ConversationLink, ConversationRelation, EMPTY_RESPONSE_MARKER, Message,
-    MessageKind, Role, TokenUsage,
+    MessageKind, Role, TokenUsage, json_len,
 };
 use makima_storage::session_state::{HistoryTip, StateChange, StoredDeliveryOp};
-use makima_storage::sessions::{RetainedMessage, next_epoch};
+use makima_storage::sessions::{RetainedMessage, SessionRecord, next_epoch};
 use serde_json::Value;
 use tracing::warn;
 
@@ -619,6 +619,35 @@ impl History {
     /// Whether what [`Self::rewind_to`] cut off can still be restored.
     pub fn holds_replaced(&self) -> bool {
         self.replaced.is_some()
+    }
+
+    /// The bytes of text in the record that will save the cut. The images are
+    /// left out, as the writer shrinks them until they fit.
+    pub(crate) fn replacement_text_bytes(&self) -> usize {
+        let Some((agent, _)) = self
+            .journal
+            .as_ref()
+            .filter(|(_, journal)| self.holds_replaced() && journal.is_persistent())
+        else {
+            return 0;
+        };
+        let images: usize = self
+            .as_slice()
+            .iter()
+            .flat_map(|message| &message.content)
+            .map(|block| match block {
+                ContentBlock::Image { source } => source.data.len(),
+                _ => 0,
+            })
+            .sum();
+        let record = SessionRecord::<&Message, (), ()>::Compaction {
+            agent: *agent,
+            messages: self.as_slice().iter().collect(),
+            ids: self.snapshot.ids.to_vec(),
+            covered: self.snapshot.covered,
+            retained: self.snapshot.retained.to_vec(),
+        };
+        json_len(&record).saturating_sub(images)
     }
 
     /// Takes back a cut that no message followed. The conversation the cut

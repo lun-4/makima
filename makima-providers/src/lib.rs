@@ -37,6 +37,7 @@ pub use selection::{
 };
 pub use tokens::{
     ContextGauge, estimate_message_tokens, estimate_overhead_tokens, estimate_prompt_tokens,
+    json_len,
 };
 pub use types::{
     ContentBlock, ConversationEnd, ConversationLink, ConversationRelation, EMPTY_RESPONSE_MARKER,

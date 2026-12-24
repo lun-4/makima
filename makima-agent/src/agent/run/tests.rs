@@ -8,9 +8,9 @@ use arc_swap::ArcSwap;
 use makima_domain::RetryPolicy;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
-    ContentBlock, ConversationLink, ConversationRelation, Invocation, Message, Model,
-    ModelSettings, PreparedProvider, ProviderEvent, RequestDelivery, RetryKind, Role, StopReason,
-    StreamResponse, TokenUsage,
+    ContentBlock, ConversationLink, ConversationRelation, ImageMediaType, ImageSource, Invocation,
+    Message, Model, ModelSettings, PreparedProvider, ProviderEvent, RequestDelivery, RetryKind,
+    Role, StopReason, StreamResponse, TokenUsage,
 };
 use makima_storage::test_util::test_record;
 use serde_json::Value;
@@ -3967,6 +3967,48 @@ impl Provider for SavedHistoryProbe {
             }
         })
     }
+}
+
+/// A cut that no store can save is refused before a request goes out, and
+/// costs nothing. Images do not count, as the writer shrinks them to fit.
+#[test_case(false ; "text")]
+#[test_case(true ; "image")]
+fn a_resend_too_large_to_save_is_refused(image: bool) {
+    smol::block_on(async {
+        let journal = Arc::new(SessionJournal::default());
+        let owner = AgentId::generate();
+        let large = "x".repeat(MAX_RECORD_BYTES);
+        let question = if image {
+            let source = ImageSource::new(ImageMediaType::Png, large.into());
+            Message::user_with_images("question".into(), vec![source])
+        } else {
+            Message::user(large)
+        };
+        let mut history = History::new(vec![question, reply_text("answer".into())])
+            .with_journal(owner, Arc::clone(&journal));
+        let end = run_last_turn(&mut history, LastTurn::Failed).await;
+        history.push(reply_text("old answer".into()));
+        let answered = history.snapshot().ids.to_vec();
+
+        let provider = MockProvider::repeating(|| text_response(StopReason::EndTurn));
+        let requests = provider.requests.clone();
+        let (mut agent, _events) = make_agent(provider, &mut history);
+        agent.config.auto_compact = false;
+        let outcome = run_admitted(&mut agent, TurnId::generate(), resend(end)).await;
+        drop(agent);
+        if image {
+            assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+            assert_eq!(requests.len(), 1);
+            return;
+        }
+        assert!(
+            matches!(&outcome, TurnOutcome::Failed { failure, .. } if failure.user_message.contains(RESEND_TOO_LARGE)),
+            "{outcome:?}"
+        );
+        assert!(requests.is_empty());
+        assert_eq!(history.snapshot().ids[..], answered);
+        assert_eq!(saved_ids(&journal, owner), answered);
+    });
 }
 
 /// When a resend is cancelled after its model is ready.

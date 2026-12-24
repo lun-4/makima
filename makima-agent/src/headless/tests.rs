@@ -23,8 +23,8 @@ use makima_domain::ModelId;
 use makima_providers::PreparedProvider;
 use makima_providers::provider::Provider;
 use makima_providers::{
-    ContentBlock, Invocation, InvocationPurpose, ProviderEvent, RequestDelivery, Role, StopReason,
-    StreamResponse, TokenUsage,
+    ContentBlock, ImageMediaType, ImageSource, Invocation, InvocationPurpose, ProviderEvent,
+    RequestDelivery, Role, StopReason, StreamResponse, TokenUsage,
 };
 use makima_storage::StateDir;
 use makima_storage::checkpoint::{
@@ -36,6 +36,7 @@ use makima_storage::session_state::{
     StoredStateRecord, StoredTurnOrigin,
 };
 use makima_storage::sessions::{SESSIONS_DIR, Session, offload_dir};
+use makima_storage::store::MAX_RECORD_BYTES;
 use makima_storage::test_util::test_record;
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -3322,6 +3323,49 @@ fn a_crash_during_a_resend_keeps_the_answer_until_there_is_a_new_one() {
         bounded(journal.flush()).await.unwrap();
         assert_eq!(load().messages(), answered);
         bounded(handle.task.cancel()).await;
+    });
+}
+
+/// A resend saves the transcript in one record. One whose images pass the
+/// limit of a record is saved all the same, because the writer shrinks them.
+#[test]
+fn a_resend_with_more_images_than_a_record_holds_is_saved() {
+    smol::block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
+        let mut session = answered_session(&storage);
+        for _ in 0..2 {
+            let data = "A".repeat(MAX_RECORD_BYTES / 2 + 1);
+            let image = ImageSource::new(ImageMediaType::Png, data.into());
+            session.push_message(Message::user_with_images(FIRST.into(), vec![image]));
+            session.push_message(response(SECOND).message);
+        }
+        session.save(&storage).unwrap();
+        let session_id = session.id;
+        let (handle, journal, _) = reopen(&storage, session, scripted_registry()).await;
+        let actor = resident_root(&handle).await;
+        let turn = bounded(handle.input_tx.admit(first_input())).await.unwrap();
+        bounded(turn.wait()).await;
+        let resent = resend_request(&actor, turn.turn_id()).unwrap();
+        assert!(matches!(
+            bounded(resent.wait()).await,
+            TurnOutcome::Completed { .. }
+        ));
+        bounded(journal.flush()).await.unwrap();
+        assert_eq!(journal.persistence_error(), None);
+        bounded(handle.task.cancel()).await;
+        let saved = Session::<Message, TokenUsage, ToolOutput>::load(session_id, &storage).unwrap();
+        assert_eq!(saved.messages().len(), 8);
+        let images: usize = saved
+            .messages()
+            .iter()
+            .flat_map(|message| &message.content)
+            .map(|block| match block {
+                ContentBlock::Image { source } => source.data.len(),
+                _ => 0,
+            })
+            .sum();
+        assert!(images < MAX_RECORD_BYTES);
     });
 }
 

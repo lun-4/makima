@@ -49,6 +49,7 @@ use makima_config::ToolOutputLines;
 use makima_domain::ModelPolicy;
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_storage::session_state::{ContextMeasurement, HistoryTip};
+use makima_storage::store::MAX_RECORD_BYTES;
 
 const MAX_REAUTH_ATTEMPTS: u32 = 2;
 pub const NO_ADMITTED_CWD_ERR: &str = "turn has no admitted working directory";
@@ -60,6 +61,9 @@ const INSTRUCTION_BUDGET_EXHAUSTED: &str =
 const REQUIRED_OUTPUT_BUDGET_EXHAUSTED: &str =
     "turn budget exhausted before required output was reported";
 const LATE_REPORTS_NOTE: &str = "[system: work you started finished after your last answer; its results follow. Reply with your complete final answer, updated with these results.]";
+const RESEND_TOO_LARGE: &str = "This conversation has too much text to save a new answer in place of the old one. Send a message instead.";
+/// Room for the first message of a new answer in the record of a resend.
+const RESEND_ANSWER_BYTES: usize = 1 << 20;
 type CompletionCheck = Arc<dyn Fn() -> Result<Option<String>, String> + Send + Sync>;
 type CompletionExhausted = Arc<dyn Fn() -> String + Send + Sync>;
 const NUDGE_PROMPT: &str = "You just executed tool calls but returned an empty response. Please process the tool results above and continue with the task.";
@@ -436,7 +440,10 @@ impl<'h> Agent<'h> {
             if let Some(end) = resend {
                 self.rewind_to_request(end).await;
             }
-            ready = self.compact_before_turn().await;
+            ready = match self.compact_before_turn().await {
+                Ok(()) => self.check_replacement_size(),
+                failed => failed,
+            };
         }
         let mut keep_accepted = false;
         let loop_result = match ready {
@@ -562,6 +569,17 @@ impl<'h> Agent<'h> {
         let ended = self.history.input_batch().await.rewind_to(end);
         self.rollback_len = self.history.len().saturating_sub(1);
         self.show_rewound(ended);
+    }
+
+    /// A resend saves the transcript in one record, together with the first
+    /// message of the new attempt.
+    fn check_replacement_size(&self) -> Result<(), AgentError> {
+        if self.history.replacement_text_bytes() + RESEND_ANSWER_BYTES <= MAX_RECORD_BYTES {
+            return Ok(());
+        }
+        Err(AgentError::Config {
+            message: RESEND_TOO_LARGE.into(),
+        })
     }
 
     /// Takes back what [`Self::rewind_to_request`] dropped.
