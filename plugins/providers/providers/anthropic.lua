@@ -7,7 +7,6 @@ local thinking = require("providers.thinking")
 
 local M = {}
 
-M.LONG_CONTEXT_BETA = "context-1m-2025-08-07"
 M.API_VERSION = "2023-06-01"
 M.CONTEXT_WINDOW = 200000
 M.LONG_CONTEXT_WINDOW = 1000000
@@ -185,9 +184,9 @@ function M.build_body(request)
   return body
 end
 
--- A `-1m` model id asks for the long context window: the API takes the id
--- without the suffix plus `LONG_CONTEXT_BETA`. Returns the bare id and whether
--- the suffix was there.
+-- A `-1m` suffix on a model id is makima's own. The API takes the id without it
+-- and needs no beta header for a 1M window. Returns the bare id and whether the
+-- suffix was there.
 function M.strip_long_context(model_id)
   local bare, count = model_id:gsub(LONG_CONTEXT_SUFFIX, "")
   return bare, count > 0
@@ -205,15 +204,8 @@ function M.build_request(request)
 end
 
 function M.beta_header(request)
-  local model_id, long_context = M.strip_long_context(request.model.id)
-  local betas = {}
-  if request.fast and model_id:match("[^/]*$") == FAST_BETA_MODEL then
-    betas[#betas + 1] = FAST_BETA
-  end
-  if long_context then
-    betas[#betas + 1] = M.LONG_CONTEXT_BETA
-  end
-  return #betas > 0 and table.concat(betas, ",") or nil
+  local model_id = M.strip_long_context(request.model.id)
+  return request.fast and model_id:match("[^/]*$") == FAST_BETA_MODEL and FAST_BETA or nil
 end
 
 local function parse_usage(u)

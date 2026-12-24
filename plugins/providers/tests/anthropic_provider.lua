@@ -7,7 +7,6 @@ local KEY_ENV = "ANTHROPIC_API_KEY"
 local ORIGIN = "https://api.anthropic.com"
 local PROXY = "https://proxy.example.invalid"
 local FAST_BETA = "fast-mode-2026-02-01"
-local LONG_CONTEXT_BETA = "context-1m-2025-08-07"
 local OAUTH_BETA = "oauth-2025-04-20"
 local RESET_MS = 1770415200000
 local WEEK_RESET_MS = 1770595200000
@@ -226,10 +225,12 @@ t.case("rows_have_the_output_limit_and_price_of_their_model", function()
   end
 end)
 
-t.case("long_context_strips_the_suffix_and_adds_the_beta", function()
-  local sent = stream({ [KEY_ENV] = "k" }, "claude-opus-5-1m", { fast = true })
-  t.eq(makima.json.decode(sent.body).model, "claude-opus-5")
-  t.eq(header(sent.headers, "anthropic-beta"), FAST_BETA .. "," .. LONG_CONTEXT_BETA)
+t.case("the_long_context_suffix_is_not_sent", function()
+  for id, beta in pairs({ ["claude-opus-5"] = FAST_BETA, ["claude-sonnet-4-6"] = false }) do
+    local sent = stream({ [KEY_ENV] = "k" }, id .. "-1m", { fast = true })
+    t.eq(makima.json.decode(sent.body).model, id)
+    t.eq(header(sent.headers, "anthropic-beta") or false, beta, id)
+  end
 end)
 
 t.case("long_context_is_refused_on_a_model_with_a_200k_window", function()

@@ -185,21 +185,14 @@ end
 -- Fast mode exists only on the direct API, so `speed` is never sent.
 function M.build_request(request, region)
   local sent, named = M.called(request.model.id)
-  local model_id, long_context = anthropic.strip_long_context(sent)
+  local model_id = anthropic.strip_long_context(sent)
   local called = table.clone(request)
   called.model = table.clone(request.model)
   called.model.id = named
   local body = anthropic.build_body(called)
   body.anthropic_version = API_VERSION
-  local betas = {}
   if has_examples(request.tools) then
-    betas[#betas + 1] = TOOL_EXAMPLES_BETA
-  end
-  if long_context then
-    betas[#betas + 1] = anthropic.LONG_CONTEXT_BETA
-  end
-  if #betas > 0 then
-    body.anthropic_beta = betas
+    body.anthropic_beta = { TOOL_EXAMPLES_BETA }
   end
   local base = util.env("ANTHROPIC_BEDROCK_BASE_URL")
     or string.format("https://bedrock-runtime.%s.amazonaws.com", region)
