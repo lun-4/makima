@@ -8,6 +8,7 @@
 local anthropic = require("providers.anthropic_provider")
 local claude_code = require("providers.claude_code")
 local codec = require("providers.anthropic")
+local compat = require("providers.openai_compat")
 local conversations = require("providers.claude_agent_conversations")
 local convert = require("providers.claude_agent_convert")
 local usage = require("providers.usage")
@@ -42,6 +43,24 @@ end
 
 -- Claude Code's aliases, for when no discovery was ever cached.
 M.MODELS = { alias("opus", "strong"), alias("sonnet", "medium"), alias("haiku", "weak") }
+
+-- What the Messages API charges for the models a Claude Code login gets. An
+-- alias costs what the default model of its tier does.
+function M.api_prices()
+  local prices = {}
+  for _, row in ipairs(compat.descriptors(anthropic.def)) do
+    prices[#prices + 1] = { id = row.id, pricing = row.pricing }
+  end
+  for _, entry in ipairs(TIERS) do
+    for _, row in ipairs(anthropic.def.models) do
+      if row.tier == entry[2] then
+        prices[#prices + 1] = { id = entry[1], pricing = row.pricing }
+        break
+      end
+    end
+  end
+  return prices
+end
 
 -- Where discovery is cached, or nil where the host has no cache directory.
 function M.cache_path()
@@ -194,6 +213,7 @@ function M.provider(cache)
     id = M.ID,
     display_name = "Claude Agent",
     models = M.cached_models(cache),
+    api_prices = M.api_prices(),
     auth = {
       {
         id = "claude",
