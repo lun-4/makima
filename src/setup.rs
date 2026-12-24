@@ -17,16 +17,17 @@ pub fn resolve_model(
 ) -> Result<Model> {
     let policy = &provider_config.model_policy;
     if let Some(model) = explicit {
-        if !policy.allows(model) {
+        let resolved = providers.model(model).context("invalid --model")?;
+        if !resolved.allowed_by(policy) {
             return Err(eyre!(
                 "model \"{model}\" is not allowed by provider model policy"
             ));
         }
-        return providers.model(model).context("invalid --model");
+        return Ok(resolved);
     }
     if let Some(saved) = DefaultsStore::shared(storage).current().model {
-        if policy.allows(&saved)
-            && let Ok(m) = providers.model(&saved)
+        if let Ok(m) = providers.model(&saved)
+            && m.allowed_by(policy)
         {
             return Ok(m);
         }
@@ -38,14 +39,15 @@ pub fn resolve_model(
     if let Some(text) = provider_config.default_model.as_deref() {
         let model = ModelId::parse(text)
             .with_context(|| format!("invalid default_model {text:?} in config"))?;
-        if !policy.allows(&model) {
+        let model = providers
+            .model(&model)
+            .context("invalid default_model in config")?;
+        if !model.allowed_by(policy) {
             return Err(eyre!(
                 "default model {text:?} is not allowed by provider model policy"
             ));
         }
-        return providers
-            .model(&model)
-            .context("invalid default_model in config");
+        return Ok(model);
     }
     auto_detect_model(providers, policy, storage).ok_or_else(|| {
         let policy_note = if policy.is_restrictive() {

@@ -9,7 +9,7 @@ use std::str::FromStr;
 
 use jiff::Timestamp;
 use makima_domain::{
-    Effort, ModelId, ModelSelection, ModelSettings, StoredTokenUsage, ThinkingConfig,
+    Effort, ModelId, ModelPolicy, ModelSelection, ModelSettings, StoredTokenUsage, ThinkingConfig,
 };
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -55,7 +55,8 @@ pub struct ModelPricing {
 pub struct ModelInfo {
     pub id: String,
     /// Other ids the provider takes for this model. Lists leave them out, but a
-    /// user may still name one, and a policy may allow one instead of `id`.
+    /// user may still name one, and a policy may allow one instead of `id`. A
+    /// policy that excludes `id` excludes them too.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unlisted_ids: Vec<String>,
     #[serde(default)]
@@ -321,6 +322,9 @@ impl From<bool> for FastSupport {
 pub struct Model {
     #[serde(flatten)]
     pub id: ModelId,
+    /// The id lists show for this model, when `id` is an unlisted one.
+    #[serde(skip)]
+    pub listed_id: Option<ModelId>,
     pub tier: ModelTier,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_examples: Option<bool>,
@@ -354,6 +358,7 @@ impl Model {
         Self {
             tier: tiers.tier_for(&id, info.tier),
             id,
+            listed_id: None,
             tool_examples: info.supports_tool_examples,
             thinking_support: ThinkingSupport::from_flags(
                 info.supports_thinking,
@@ -368,6 +373,16 @@ impl Model {
             context_window: info.context_window.unwrap_or(UNKNOWN_CONTEXT_WINDOW),
             free: info.free == Some(true),
         }
+    }
+
+    /// Whether {policy} lets a user pick this model by its `id`. Excluding the
+    /// listed id excludes the model under every other id too.
+    pub fn allowed_by(&self, policy: &ModelPolicy) -> bool {
+        policy.allows(&self.id)
+            && self
+                .listed_id
+                .as_ref()
+                .is_none_or(|listed| !policy.excludes(listed))
     }
 
     /// `None` while the descriptor has not answered, which happens before a

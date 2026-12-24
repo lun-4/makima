@@ -1349,16 +1349,17 @@ pub(crate) fn spawn_session_runner(
                     if checkpoint.is_some() {
                         stored.model = params.model.id.clone();
                     } else {
-                        if !params.model_policy.allows(&stored.model) {
+                        let model = params
+                            .providers
+                            .model(&stored.model)
+                            .map_err(|error| error.to_string())?;
+                        if !model.allowed_by(&params.model_policy) {
                             return Err(SessionOptionError::PolicyRejected(
                                 stored.model.to_string().into(),
                             )
                             .to_string());
                         }
-                        params.model = params
-                            .providers
-                            .model(&stored.model)
-                            .map_err(|error| error.to_string())?;
+                        params.model = model;
                     }
                     params.initial_wd = PathBuf::from(&stored.cwd);
                     params.defaults = SessionDefaults {

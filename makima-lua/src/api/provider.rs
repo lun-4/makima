@@ -251,7 +251,7 @@ fn spec_error(message: impl fmt::Display) -> mlua::Error {
 ///   `display_name` (string) Required.
 ///   `models` (table) Model descriptors: `id` plus optional `unlisted_ids`
 ///   (other ids for the model, which no list shows but a user may still name
-///   or allow), `context_window`, `max_output_tokens`, `pricing`, `pricing_schedule`
+///   or allow; excluding `id` excludes them too), `context_window`, `max_output_tokens`, `pricing`, `pricing_schedule`
 ///   (`{ windows = { { start, end } }, weekdays_only?, multiplier }`, whole
 ///   UTC hours that scale `pricing` by `multiplier`), `supports_thinking`,
 ///   `requires_thinking`, `supports_vision`, `max_image_edge` (the longest
