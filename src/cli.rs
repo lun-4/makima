@@ -857,14 +857,15 @@ mod tests {
     #[test_case("task_spawn", "task_spawn"; "tool_not_named_after_its_plugin")]
     #[test_case("TaskWait", "task_wait")]
     #[test_case("plan_submit", "plan_submit"; "plan_submit")]
-    #[test_case("bars", "bars"; "plugin_without_a_tool")]
     fn normalize_tool_name_valid_inputs(input: &str, expected: &str) {
         assert_eq!(normalize_tool_name(input).unwrap(), expected);
     }
 
-    #[test]
-    fn normalize_tool_name_rejects_unknown() {
-        let result = normalize_tool_name("NonExistentTool");
+    #[test_case("NonExistentTool"; "no_such_tool")]
+    #[test_case("bars"; "plugin_without_a_tool")]
+    #[test_case("Task"; "plugin_whose_tools_have_other_names")]
+    fn normalize_tool_name_rejects_unknown(name: &str) {
+        let result = normalize_tool_name(name);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("unknown tool"));
     }

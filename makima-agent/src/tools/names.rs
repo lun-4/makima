@@ -1,7 +1,7 @@
 //! Which tools the host knows by name. The tools themselves are Lua plugins;
 //! every Rust rule that treats one of them specially names it from here.
 
-use makima_config::{DEFAULT_BUILTINS, FILE_WRITE_TOOLS};
+use makima_config::FILE_WRITE_TOOLS;
 use makima_providers::Model;
 
 pub const BASH_TOOL_NAME: &str = "bash";
@@ -72,10 +72,9 @@ pub fn is_file_write_tool(name: &str) -> bool {
     FILE_WRITE_TOOLS.contains(&name)
 }
 
-/// Takes the names of bundled plugins too, also of those without a tool of
-/// that name (`bars`, `task`): `--allowed-tools` accepts them.
+/// A bundled plugin without a tool of its name (`bars`, `task`) is none.
 pub fn is_builtin_tool(name: &str) -> bool {
-    BUILTIN_TOOLS.contains(&name) || DEFAULT_BUILTINS.contains(&name)
+    BUILTIN_TOOLS.contains(&name)
 }
 
 /// One gate for every definitions builder (main loop, headless, Lua): a model
