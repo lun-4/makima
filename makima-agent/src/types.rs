@@ -489,10 +489,15 @@ const UNKNOWN_TOOL: &str = "unknown";
 
 impl ToolDoneEvent {
     pub fn error(id: String, message: impl Into<String>) -> Self {
+        Self::failed(id, UNKNOWN_TOOL, message)
+    }
+
+    /// A call that failed without ever running.
+    pub fn failed(id: String, tool: impl Into<Arc<str>>, message: impl Into<String>) -> Self {
         let message: String = message.into();
         Self {
             id,
-            tool: Arc::from(UNKNOWN_TOOL),
+            tool: tool.into(),
             output: ToolOutput::Plain(message.into()),
             is_error: true,
             annotation: None,

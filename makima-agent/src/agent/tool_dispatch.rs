@@ -165,7 +165,7 @@ async fn run_call(
     let resolved = resolve(ctx, name);
     let name = resolved.name;
     if let Some(reason) = ctx.tool_abort.get() {
-        return rejected(id, name, reason.clone());
+        return ToolDoneEvent::failed(id, name, reason.clone());
     }
     let unavailable = matches!(resolved.route, Route::Unknown);
     let denied = if unavailable {
@@ -175,7 +175,7 @@ async fn run_call(
     };
     let input = match judge(ctx, &id, name, input, origin).await {
         Ok(input) => input,
-        Err(reason) => return rejected(id, name, reason),
+        Err(reason) => return ToolDoneEvent::failed(id, name, reason),
     };
     // The agent's hook judges every call it makes, so a budget it keeps
     // holds for calls that cannot run too; the gate still stops them.
@@ -184,11 +184,11 @@ async fn run_call(
     }
     if let Some(reason) = denied {
         warn!(tool = %name, reason = %reason, "tool blocked by mode");
-        return rejected(id, name, reason);
+        return ToolDoneEvent::failed(id, name, reason);
     }
     if repeated {
         warn!(tool = %name, "doom loop detected, skipping execution");
-        return rejected(id, name, doom_loop_message());
+        return ToolDoneEvent::failed(id, name, doom_loop_message());
     }
     let hook = Hook::of(ctx, &resolved, origin);
 
@@ -204,23 +204,15 @@ async fn run_call(
         }
         Verdict::Denied(reason) => {
             warn!(tool = %name, reason = %reason, "input hook stopped the call");
-            return ToolDoneEvent {
-                id,
-                tool: Arc::from(name),
-                output: ToolOutput::Plain(reason.into()),
-                is_error: true,
-                annotation: None,
-                written_path: None,
-                run: None,
-            };
+            return ToolDoneEvent::failed(id, name, reason);
         }
     };
 
     if let Err(reason) = authorize_mode(&resolved, ctx) {
-        return rejected(id, name, reason);
+        return ToolDoneEvent::failed(id, name, reason);
     }
     if let Some(reason) = ctx.tool_abort.get() {
-        return rejected(id, name, reason.clone());
+        return ToolDoneEvent::failed(id, name, reason.clone());
     }
     let is_mcp = matches!(resolved.route, Route::Mcp(..));
     let mut execution_ctx = ctx.clone();
@@ -635,18 +627,6 @@ fn finished_run(input: &Value, started: Instant) -> Option<ToolRun> {
     })
 }
 
-fn rejected(id: String, name: &str, reason: String) -> ToolDoneEvent {
-    ToolDoneEvent {
-        id,
-        tool: Arc::from(name),
-        output: ToolOutput::Plain(reason.into()),
-        is_error: true,
-        annotation: None,
-        written_path: None,
-        run: None,
-    }
-}
-
 fn binding_matches(resolved: &Resolved<'_>, ctx: &ToolContext) -> bool {
     let Some(pinned) = ctx.turn_bindings.get(resolved.name) else {
         return false;
@@ -844,15 +824,7 @@ async fn run_inner(
         }
         Route::Unknown => {
             warn!(tool = %name, "unknown tool");
-            ToolDoneEvent {
-                id,
-                tool: Arc::from(UNKNOWN_MCP),
-                output: ToolOutput::Plain(format!("{UNKNOWN_TOOL_PREFIX}: {name}").into()),
-                is_error: true,
-                annotation: None,
-                written_path: None,
-                run: None,
-            }
+            ToolDoneEvent::failed(id, UNKNOWN_MCP, format!("{UNKNOWN_TOOL_PREFIX}: {name}"))
         }
     }
 }
@@ -885,15 +857,7 @@ async fn run_native_tool(
     let tool_id: Arc<str> = Arc::from(entry.tool.name());
     let started = Instant::now();
 
-    let done_error = |msg: String| ToolDoneEvent {
-        id: id.clone(),
-        tool: Arc::clone(&tool_id),
-        output: ToolOutput::Plain(msg.into()),
-        is_error: true,
-        annotation: None,
-        written_path: None,
-        run: None,
-    };
+    let done_error = |msg: String| ToolDoneEvent::failed(id.clone(), Arc::clone(&tool_id), msg);
 
     if !entry.tool.audience().contains(ctx.audience) {
         warn!(tool = %name, audience = ?ctx.audience, "tool blocked by audience");
