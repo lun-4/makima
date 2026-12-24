@@ -39,6 +39,7 @@ jobs:
               - "plugins/**"
               - "justfile"
               - ".github/workflows/rust.yml"
+              - ".github/workflows/web.yml"
 
   fmt:
     name: Format (Rust)
@@ -81,13 +82,23 @@ jobs:
           tool: just
       - run: just lint
 
+  web:
+    name: Web client
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    uses: ./.github/workflows/web.yml
+
   test:
     name: Test + Build
-    needs: changes
+    needs: [changes, web]
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ukai-web
+          path: ukai-web/dist
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.event_name == 'push' }}
@@ -95,11 +106,11 @@ jobs:
         with:
           tool: just,cargo-nextest
       - run: sudo apt-get -o Acquire::Retries=5 install -y ripgrep
-      # The tests of the web client use the runner's own Chrome.
-      - run: just test
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      # The tests of the web client use the runner's own Chrome.
+      - run: just test
       - run: just web-test
       # These live here to reuse the warm target dir instead of building the graph again.
       - run: just gen-docs-check
@@ -119,11 +130,17 @@ jobs:
 
   windows:
     name: Lint + Session and Offload Tests + Build (Windows)
-    needs: changes
+    needs: [changes, web]
     if: needs.changes.outputs.code == 'true'
     runs-on: windows-latest
+    env:
+      UKAI_WEB_DIST: ${{ github.workspace }}/ukai-web/dist
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: ukai-web
+          path: ukai-web/dist
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.event_name == 'push' }}
@@ -198,7 +215,7 @@ jobs:
   ci-pass:
     name: CI
     if: always()
-    needs: [fmt, fmt-lua, lint, test, machete, windows, macos]
+    needs: [fmt, fmt-lua, lint, web, test, machete, windows, macos]
     runs-on: ubuntu-latest
     steps:
       # A cancelled macOS job means GitHub found no runner, not that a test failed.
@@ -207,6 +224,7 @@ jobs:
           needs.fmt.result == 'cancelled' ||
           needs.fmt-lua.result == 'cancelled' ||
           needs.lint.result == 'cancelled' ||
+          needs.web.result == 'cancelled' ||
           needs.test.result == 'cancelled' ||
           needs.machete.result == 'cancelled' ||
           needs.windows.result == 'cancelled'

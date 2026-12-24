@@ -10,8 +10,8 @@ use std::thread;
 use std::time::Duration;
 
 use async_signal::Signals;
-use color_eyre::Result;
 use color_eyre::eyre::{Context, bail};
+use color_eyre::{Report, Result};
 use flate2::read::GzDecoder;
 use futures_lite::StreamExt;
 use jiff::{Timestamp, tz::TimeZone};
@@ -180,6 +180,7 @@ fn run_daemon(
     shutdown: impl Future<Output = ()>,
 ) -> Result<()> {
     let serving = prepare_serve(state, listen, advertise, &mut io::stderr())?;
+    let without_page = reach.web.listen.and_then(|_| ukai_web::check_page().err());
     let daemon = Daemon::start(Options {
         state: state.clone(),
         ukai: ukai_dir(state),
@@ -195,6 +196,9 @@ fn run_daemon(
         now: Arc::new(now_millis),
     })?;
     eprintln!("{DAEMON_READY_MSG} {}", daemon.node());
+    if let Some(why) = without_page {
+        eprintln!("{why}");
+    }
     let (stop, stopped) = channel::bounded::<()>(1);
     thread::scope(|scope| {
         let store = scope.spawn(move || {
@@ -770,6 +774,7 @@ fn project(
 
 /// Writes the web client as any web server can send it.
 fn export_web(folder: &Path, out: &mut dyn Write) -> Result<()> {
+    ukai_web::check_whole().map_err(Report::msg)?;
     fs::create_dir_all(folder).with_context(|| format!("create {}", folder.display()))?;
     for asset in ukai_web::ASSETS {
         let path = folder.join(asset.name);
@@ -1181,7 +1186,7 @@ mod tests {
         let checked = || {
             let mut out = Vec::new();
             check(config.path(), &mut out)?;
-            Ok::<_, color_eyre::Report>(String::from_utf8(out)?)
+            Ok::<_, Report>(String::from_utf8(out)?)
         };
         write(config.path().join("ukai/mine.luau"), PLUGIN);
         write(

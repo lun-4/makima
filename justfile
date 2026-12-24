@@ -14,7 +14,7 @@ check *ARGS:
 run *ARGS:
     cargo run {{ARGS}}
 
-test *ARGS:
+test *ARGS: web-all
     cargo nextest run --workspace {{ARGS}}
 
 # The worker protocol's tests again, with every in-process worker behind a real
@@ -48,13 +48,16 @@ pylint:
 gen-contracts:
     cargo run -p ukai-plugins --example gen-contracts
 
-# The page of ukai's web client. Needs node and, the first time, the network. Commit ukai-web/dist.
-web:
-    cd ukai-web/app && npm ci && npm run build
+# ukai's web client, which the next cargo build embeds. Builds only what changed.
+web-all: web-net web
 
-# iroh for that page. Only needed when ukai-web/net changes; build.sh says what it needs.
+# The page alone, enough for browsers of this machine. Needs node and the network.
+web:
+    node ukai-web/app/pack.mjs --current app || (cd ukai-web/app && npm ci && npm run build)
+
+# iroh in wasm, for phones. build.sh says what it needs.
 web-net:
-    ukai-web/net/build.sh
+    node ukai-web/app/pack.mjs --current net || ukai-web/net/build.sh
 
 # The Android app. android/README.md says what it needs.
 android *ARGS:
