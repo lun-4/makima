@@ -1014,6 +1014,23 @@ fn legacy_queued_records_restore_as_held_root_input(version: u32, in_meta: bool)
     }
 }
 
+/// A fork has the history of the root only, so no chat could show them.
+#[test]
+fn fork_leaves_the_drafts_of_subagents_behind() {
+    const DRAFT: &str = "not sent yet";
+    let model = ModelId::parse(MODEL).unwrap();
+    let mut source = StoredSession::new(model.clone(), CWD);
+    source.bind_root_id(AgentId::generate()).unwrap();
+    source.meta.input_draft = Some(DRAFT.into());
+    source.meta.child_drafts = [(AgentId::generate(), DRAFT.into())].into();
+    let mut seed = StoredSession::new(model, CWD);
+
+    seed_fork(&mut seed, &source, CWD).unwrap();
+
+    assert_eq!(seed.meta.input_draft.as_deref(), Some(DRAFT));
+    assert!(seed.meta.child_drafts.is_empty());
+}
+
 #[test]
 fn fork_of_a_legacy_session_keeps_its_queued_prompts() {
     let tmp = TempDir::new().unwrap();
