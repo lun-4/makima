@@ -206,13 +206,12 @@ impl StdioTransport {
         (*self.name).into()
     }
 
-    /// Writes in a task of its own: a caller that gives up must not leave half
-    /// a line, which would garble the next request.
+    /// A caller that gives up while others write sends nothing. After that a
+    /// task of its own writes: half a line would garble the next request.
     async fn write_line(&self, line: Vec<u8>) -> Result<(), McpError> {
-        let stdin = Arc::clone(&self.stdin);
+        let mut stdin = self.stdin.lock_arc().await;
         let (written_tx, written) = channel::bounded(1);
         smol::spawn(async move {
-            let mut stdin = stdin.lock().await;
             let result = match stdin.write_all(&line).await {
                 Ok(()) => stdin.flush().await,
                 Err(e) => Err(e),
@@ -376,6 +375,35 @@ mod tests {
             assert_eq!(transport.pending.lock_unpoisoned().len(), 1);
             drop(request);
             assert!(transport.pending.lock_unpoisoned().is_empty());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_request_dropped_while_others_write_is_never_sent() {
+        const FIRST_LINE_IS_THE_RESULT: &str = r#"read -r line; printf '{"jsonrpc":"2.0","id":2,"result":%s}\n' "$line"; cat >/dev/null"#;
+        const TIMEOUT: Duration = Duration::from_secs(30);
+
+        smol::block_on(async {
+            let transport = StdioTransport::spawn(
+                "echo",
+                "sh",
+                &["-c".into(), FIRST_LINE_IS_THE_RESULT.into()],
+                &HashMap::new(),
+                TIMEOUT,
+            )
+            .unwrap();
+            let writing = transport.stdin.lock_arc().await;
+            let mut dropped = transport.send_request("dropped", None);
+            assert!(
+                futures_lite::future::poll_once(&mut dropped)
+                    .await
+                    .is_none()
+            );
+            drop(dropped);
+            drop(writing);
+            let first = transport.send_request("sent", None).await.unwrap();
+            assert_eq!(first["method"], "sent");
         });
     }
 
