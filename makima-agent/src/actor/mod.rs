@@ -228,7 +228,9 @@ use crate::agent::request_inputs::{RequestAssembler, RequestAssembly, RequestInp
 use crate::agent::{TurnAdmissionSnapshot, resolve_prompt_inputs};
 use crate::context::ContextPolicy;
 use crate::input_watch::WatchedMutex;
-use crate::journal::{JournalChange, JournalCommit, JournalIncarnation, SessionJournal};
+use crate::journal::{
+    JournalChange, JournalCommit, JournalError, JournalIncarnation, SessionJournal,
+};
 use crate::manager::WorkReservation;
 use crate::state::StateAccess;
 use crate::tools::offload::OffloadStore;
@@ -458,11 +460,14 @@ impl ActorInner {
         release_input: bool,
         generation: u64,
     ) -> Result<(), ActorError> {
-        let Some(journal) = &self.journal else {
+        if self.journal.is_none() {
             return Ok(());
-        };
-        self.record_admission_input(journal, turn_id, ticket, input, release_input, generation)
-            .map_err(ActorError::WorkAdmission)
+        }
+        let changes = self
+            .admission_changes(turn_id, ticket, input, release_input, generation)
+            .map_err(|error| ActorError::WorkAdmission(error.to_string()))?;
+        self.commit_changes(changes)
+            .map_err(|error| ActorError::WorkAdmission(error.to_string()))
     }
 
     pub(super) fn register_ticket(&self, turn_id: TurnId, ticket: TurnTicket) {
@@ -470,26 +475,18 @@ impl ActorInner {
         *self.latest_admitted.lock_unpoisoned() = Some(turn_id);
     }
 
-    fn record_admission_input(
-        &self,
-        journal: &SessionJournal,
-        turn_id: TurnId,
-        ticket: &TurnTicket,
-        input: Option<&AgentInput>,
-        release_input: bool,
-        generation: u64,
-    ) -> Result<(), String> {
-        let changes = self
-            .admission_changes(turn_id, ticket, input, release_input, generation)
-            .map_err(|error| error.to_string())?;
+    /// Saves {changes} in one commit.
+    pub(super) fn commit_changes(&self, changes: Vec<JournalChange>) -> Result<(), JournalError> {
+        let Some(journal) = self.journal.as_ref().filter(|_| !changes.is_empty()) else {
+            return Ok(());
+        };
         journal
             .commit(JournalCommit {
                 incarnations: self.journal_incarnation.clone().into_iter().collect(),
                 changes,
                 ..Default::default()
             })
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+            .map(drop)
     }
 
     pub(super) fn admission_changes(
@@ -572,20 +569,12 @@ impl ActorInner {
     }
 
     fn record_input_change(&self, generation: u64, change: StateChange) -> Result<(), ActorError> {
-        if let Some(journal) = &self.journal {
-            journal
-                .commit(JournalCommit {
-                    incarnations: self.journal_incarnation.clone().into_iter().collect(),
-                    changes: vec![JournalChange {
-                        agent: Some(self.agent_id),
-                        generation,
-                        change,
-                    }],
-                    ..Default::default()
-                })
-                .map_err(|error| ActorError::WorkAdmission(error.to_string()))?;
-        }
-        Ok(())
+        self.commit_changes(vec![JournalChange {
+            agent: Some(self.agent_id),
+            generation,
+            change,
+        }])
+        .map_err(|error| ActorError::WorkAdmission(error.to_string()))
     }
 
     /// A compaction that settled its request and was then rolled back leaves
@@ -701,23 +690,11 @@ impl ActorInner {
         generation: u64,
         ids: impl IntoIterator<Item = MakimaId>,
     ) -> Result<(), ActorError> {
-        let Some(journal) = &self.journal else {
-            return Ok(());
-        };
-        let changes: Vec<_> = ids
+        let changes = ids
             .into_iter()
             .map(|id| self.compact_settled(id, generation))
             .collect();
-        if changes.is_empty() {
-            return Ok(());
-        }
-        journal
-            .commit(JournalCommit {
-                incarnations: self.journal_incarnation.clone().into_iter().collect(),
-                changes,
-                ..Default::default()
-            })
-            .map(|_| ())
+        self.commit_changes(changes)
             .map_err(|error| ActorError::WorkAdmission(error.to_string()))
     }
 
