@@ -119,6 +119,7 @@ import {
 import type { StoredThinking } from "./generated/records.ts";
 import type { NewThread, Records, ThreadInfo } from "./generated/ukai.ts";
 import { Cursor, Journal, type JournalRecord } from "./journal.ts";
+import { fileMention } from "./mentions.ts";
 import { Pauses } from "./pauses.ts";
 import { type Answers, LOST, type Notice, type Question, type Reply, type Requests, Rpc, RpcError, textOf } from "./rpc.ts";
 import { Store } from "./store.ts";
@@ -1227,20 +1228,17 @@ export class Thread extends Store {
   complete(query: string, show: (choices: Choice[]) => void): void {
     const dir = this.cwd;
     this.#search = undefined;
+    const choice = (label: string): Choice => {
+      const descend = label.endsWith("/");
+      return { label, insert: fileMention(label, descend), descend };
+    };
     if (/^(\/|~|\.\.?\/)/.test(query)) {
       const found = ({ candidates }: FilesCompletion) =>
-        show(candidates.map(({ path, directory }) => ({ label: path, insert: `@${path}`, descend: directory })));
+        show(candidates.map(({ path, directory }) => choice(directory && !path.endsWith("/") ? `${path}/` : path)));
       this.#ask(FILES_COMPLETE, { dir, query }).then(found, () => {});
       return;
     }
-    this.#search = () =>
-      show(
-        ranked(this.files, query).map((path) => ({
-          label: path,
-          insert: `@${path}`,
-          descend: path.endsWith("/"),
-        })),
-      );
+    this.#search = () => show(ranked(this.files, query).map(choice));
     this.#search();
     // A new `@` looks anew, since the agent makes files all the time.
     if (!query || this.#walk?.dir !== dir) void this.#walkFiles(dir);

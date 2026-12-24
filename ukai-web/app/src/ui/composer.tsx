@@ -1,5 +1,6 @@
 import { type ClipboardEvent, type DragEvent, type KeyboardEvent, useEffect, useRef, useState } from "react";
 import { Draft } from "../draft.ts";
+import { fileIn } from "../mentions.ts";
 import { type Choice, type Thread, ranked } from "../thread.ts";
 import { Completions } from "./parts.tsx";
 
@@ -85,11 +86,10 @@ export function Composer({ thread }: { thread: Thread }) {
       setChoices([]);
       return;
     }
-    const mention = /(?:^|\s)@(\S*)$/.exec(before);
-    if (mention) {
-      const query = mention[1] ?? "";
-      setFrom(before.length - query.length - 1);
-      thread.complete(query, (found) => question === asked.current && setChoices(found));
+    const file = fileIn(before);
+    if (file) {
+      setFrom(file.at);
+      thread.complete(file.path, (found) => question === asked.current && setChoices(found));
       return;
     }
     setChoices([]);

@@ -8,7 +8,7 @@ import { updated } from "../src/buffer.ts";
 import { Cursor, Journal, type JournalRecord, type StoredMessage } from "../src/journal.ts";
 import { Daemon } from "../src/daemon.ts";
 import { Draft, type Picture } from "../src/draft.ts";
-import { mentionIn } from "../src/mentions.ts";
+import { fileIn, fileMention, mentionIn } from "../src/mentions.ts";
 import { Phone, enrollingKey, merged, readTicket } from "../src/phone.ts";
 import { questionsOf } from "../src/question.ts";
 import { Fates } from "../src/revocation.ts";
@@ -144,6 +144,26 @@ test("a mention starts a word, as for the daemon", () => {
   assert.equal(mentionIn('@project:"my app" x'), '@project:"my app" ');
   assert.equal(mentionIn("mail me@node:desk now"), undefined);
   assert.equal(mentionIn("still typing @node:desk"), undefined);
+});
+
+test("a file is named as the worker reads it", () => {
+  const names: [path: string, mention: string][] = [
+    ["src/main.rs", "@src/main.rs"],
+    ["docs/release notes.md", '@"docs/release notes.md"'],
+    ["file?", '@"file?"'],
+    ['say "hi" now', `@'say "hi" now'`],
+    ["it's \"a\\b\" c", '@"it\'s \\"a\\\\b\\" c"'],
+  ];
+  for (const [path, mention] of names) {
+    assert.equal(fileMention(path, false), mention);
+    // Whoever goes on typing within the quotes looks for the same path.
+    const open = fileMention(path, true);
+    assert.deepEqual(fileIn(`see ${open}`), { path, at: 4 });
+  }
+  assert.equal(fileMention("my dir/", true), '@"my dir/');
+  assert.deepEqual(fileIn('@"my dir/no'), { path: "my dir/no", at: 0 });
+  assert.deepEqual(fileIn("@"), { path: "", at: 0 });
+  for (const text of ['@"my dir/" ', '@"my dir/"', "@src x", "mail me@src", '@"my\nword']) assert.equal(fileIn(text), undefined, text);
 });
 
 test("a message keeps the setup of its turn, also when the agent changes later", () => {
@@ -445,6 +465,22 @@ test("a message is kept while the thread is being opened", async () => {
   (await next("session/prompt")).failed(new RpcError(-1000, "no"));
   await new Promise(setImmediate);
   assert.match(said.at(-1) ?? "", /no. This was not sent:\nearly/);
+  thread.leave();
+});
+
+test("a folder is chosen so that what is in it can be chosen next", async () => {
+  const { thread, next, open } = followed();
+  await open();
+  const shown: string[][] = [];
+  const show = (choices: { insert: string }[]) => shown.push(choices.map(({ insert }) => insert));
+  thread.complete("~/my", show);
+  const candidates = [{ path: "~/my dir", directory: true }, { path: "~/my file", directory: false }];
+  (await next("_makima/files/complete")).done({ candidates });
+  await new Promise(setImmediate);
+  thread.complete("my", show);
+  (await next("_makima/files/list")).done({ paths: ["my dir/", "my.rs"], done: true });
+  await new Promise(setImmediate);
+  assert.deepEqual([shown[0], shown.at(-1)], [['@"~/my dir/', '@"~/my file"'], ["@my.rs", '@"my dir/']]);
   thread.leave();
 });
 
