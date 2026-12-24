@@ -17,8 +17,9 @@ for _, alias in ipairs(aliases) do
     makima.api.register_command({
         name = alias.name,
         description = alias.description,
-        handler = function()
-            local ok, err = makima.api.run_command(alias.target)
+        tui_only = false,
+        handler = function(_, ctx)
+            local ok, err = makima.api.run_command(ctx, alias.target)
             if not ok then
                 makima.notify("could not run " .. alias.target .. ": " .. err)
             end
