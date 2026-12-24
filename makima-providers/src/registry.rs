@@ -245,7 +245,7 @@ impl ProviderRegistry {
     /// the address, and as given when it does not.
     pub fn report(&self, selection: ModelSelection) -> ModelReport {
         match self.model(&selection.model) {
-            Ok(model) => ModelReport::Resolved(model.resolve(selection.settings)),
+            Ok(model) => ModelReport::Resolved(Box::new(model.resolve(selection.settings))),
             Err(_) => ModelReport::Unresolved(selection),
         }
     }

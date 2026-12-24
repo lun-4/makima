@@ -90,8 +90,10 @@ mod tests {
             thinking: ThinkingConfig::Effort(Effort::High),
             fast: true,
         };
-        let resolved =
-            serde_json::to_value(ModelReport::Resolved(model.clone().resolve(settings))).unwrap();
+        let resolved = serde_json::to_value(ModelReport::Resolved(Box::new(
+            model.clone().resolve(settings),
+        )))
+        .unwrap();
         let plain = serde_json::to_value(ModelReport::Unresolved(model.select(settings))).unwrap();
         assert_eq!(
             plain,

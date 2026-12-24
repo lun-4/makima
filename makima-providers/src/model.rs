@@ -528,7 +528,7 @@ pub type ModelResolved = ModelSelection<Model>;
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum ModelReport {
-    Resolved(ModelResolved),
+    Resolved(Box<ModelResolved>),
     Unresolved(ModelSelection),
 }
 
