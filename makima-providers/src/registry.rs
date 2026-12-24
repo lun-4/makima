@@ -10,16 +10,29 @@ use std::iter;
 use std::sync::{Arc, RwLock};
 
 use futures::stream::{FuturesUnordered, StreamExt};
-use makima_domain::{ModelId, ModelPolicy, ModelSelection};
+use makima_domain::{ModelId, ModelPolicy, ModelSelection, TokenTotals};
 use serde::Deserialize;
 use serde_json::Value;
 use tracing::warn;
 
 use crate::error::AgentError;
 use crate::login::{AuthSpec, AuthStatus, InteractionService};
-use crate::model::{Model, ModelDefaults, ModelError, ModelInfo, ModelReport, ModelTier};
+use crate::model::{
+    ApiPrice, Model, ModelDefaults, ModelError, ModelInfo, ModelPricing, ModelReport, ModelTier,
+};
 use crate::model_tiers::ModelTiers;
 use crate::provider::{BoxFuture, ModelBatch, Provider};
+
+/// Rates to guess a cost with. The guess is for a report: it is never stored
+/// or billed.
+#[derive(Debug, Clone)]
+pub struct CostEstimate(ModelPricing);
+
+impl CostEstimate {
+    pub fn of(&self, tokens: TokenTotals) -> f64 {
+        self.0.cost(tokens, false)
+    }
+}
 
 pub trait ProviderBackend: Send + Sync {
     /// Builds the provider for one model. The returned model may differ from
@@ -33,6 +46,12 @@ pub trait ProviderBackend: Send + Sync {
     /// What the provider declares for every model whose descriptor does not.
     fn defaults(&self) -> ModelDefaults {
         ModelDefaults::default()
+    }
+
+    /// What its models cost over their vendor's API, for a provider that is
+    /// paid in another way.
+    fn api_prices(&self) -> &[ApiPrice] {
+        &[]
     }
 
     /// Lists the models the provider offers right now; `None` when it only
@@ -267,6 +286,24 @@ impl ProviderRegistry {
         })
     }
 
+    /// What usage of model {id} would cost over an API at the rates known now,
+    /// for usage whose cost was never recorded. `None` when no price is known.
+    pub fn cost_estimate(&self, id: &ModelId) -> Option<CostEstimate> {
+        let entry = self.get(&id.provider)?;
+        let api = || {
+            let prices = entry.backend.api_prices().iter();
+            prices
+                .filter(|price| id.id.starts_with(&price.id))
+                .max_by_key(|price| price.id.len())
+                .map(|price| price.pricing.clone())
+        };
+        let listed = entry.resolved(&id.id).pricing;
+        listed
+            .filter(|pricing| !pricing.is_zero())
+            .or_else(api)
+            .map(CostEstimate)
+    }
+
     /// Reports {selection} with its whole model when this registry resolves
     /// the address, and as given when it does not.
     pub fn report(&self, selection: ModelSelection) -> ModelReport {
@@ -429,13 +466,24 @@ mod tests {
     const DISCOVERY_FAILURE: &str = "listing failed";
     const REGISTERED_FIRST: &str = "zeta";
     const REGISTERED_SECOND: &str = "alpha";
+    const PLAN_FAMILY: &str = "plan";
+    const PLAN_MODEL: &str = "plan-large";
+    const MILLION: u64 = 1_000_000;
+    const LISTED_RATE: f64 = 1.0;
+    const FAMILY_RATE: f64 = 2.0;
+    const MODEL_RATE: f64 = 3.0;
 
     struct FakeBackend {
+        api_prices: Vec<ApiPrice>,
         discovered: Option<Result<Vec<ModelInfo>, String>>,
         prepared: AtomicBool,
     }
 
     impl ProviderBackend for FakeBackend {
+        fn api_prices(&self) -> &[ApiPrice] {
+            &self.api_prices
+        }
+
         fn prepare(
             &self,
             model: Model,
@@ -489,6 +537,45 @@ mod tests {
         }
     }
 
+    fn input_rate(input: f64) -> ModelPricing {
+        ModelPricing {
+            input,
+            ..ModelPricing::default()
+        }
+    }
+
+    fn api_price(id: &str, rate: f64) -> ApiPrice {
+        ApiPrice {
+            id: id.to_owned(),
+            pricing: input_rate(rate),
+        }
+    }
+
+    /// {MILLION} input tokens cost their rate.
+    #[test_case(FAKE, WEAK, Some(LISTED_RATE) ; "own_price_goes_first")]
+    #[test_case(FAKE, STRONG_FIRST, None ; "no_price")]
+    #[test_case(FAKE, "plan-old", Some(FAMILY_RATE) ; "model_no_longer_listed")]
+    #[test_case(FAKE, "plan-large-20260101", Some(MODEL_RATE) ; "longest_id_wins")]
+    #[test_case("gone", WEAK, None ; "unknown_provider")]
+    fn cost_is_estimated_from_the_listed_or_the_api_price(
+        provider: &str,
+        model: &str,
+        expected: Option<f64>,
+    ) {
+        let mut provider_spec = registered(FAKE, backend(None));
+        for model in &mut provider_spec.models {
+            let rate = if model.id == WEAK { LISTED_RATE } else { 0.0 };
+            model.pricing = Some(input_rate(rate));
+        }
+        let registry = ProviderRegistry::new(vec![provider_spec], ModelTiers::default());
+        let tokens = TokenTotals {
+            input: MILLION,
+            ..TokenTotals::default()
+        };
+        let estimate = registry.cost_estimate(&ModelId::new(provider, model));
+        assert_eq!(estimate.map(|estimate| estimate.of(tokens)), expected);
+    }
+
     fn registered(id: &str, backend: Arc<FakeBackend>) -> RegisteredProvider {
         RegisteredProvider {
             id: id.into(),
@@ -506,6 +593,11 @@ mod tests {
 
     fn backend(discovered: Option<Result<Vec<ModelInfo>, String>>) -> Arc<FakeBackend> {
         Arc::new(FakeBackend {
+            api_prices: vec![
+                api_price(PLAN_FAMILY, FAMILY_RATE),
+                api_price(PLAN_MODEL, MODEL_RATE),
+                api_price(WEAK, FAMILY_RATE),
+            ],
             discovered,
             prepared: AtomicBool::new(false),
         })

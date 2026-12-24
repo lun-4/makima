@@ -227,6 +227,9 @@ export type Provider = {
     max_images: number?,
     max_request_image_bytes: number?,
   }?,
+  -- What its models would cost over their vendor's API, by id or the start of
+  -- one, for a provider that is paid in another way. Only estimates use it.
+  api_prices: { { id: string, pricing: Pricing } }?,
   auth: { AuthMethod }?,
   aliases: { { id: string, label: string, method: string } }?,
   config: { ConfigField }?,
