@@ -2419,6 +2419,7 @@ mod tests {
         producer.replace(Vec::new()).unwrap();
         release.send(()).unwrap();
         settle_arguments(&mut palette);
+        settle(&mut palette);
 
         assert!(palette.argument_items.is_empty());
         assert!(palette.argument_range.is_none());
