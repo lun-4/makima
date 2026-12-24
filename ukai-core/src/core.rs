@@ -1,0 +1,481 @@
+use crate::{
+    action::Action,
+    connection::Call,
+    daemon::Daemon,
+    effect::{Effect, Via},
+    input::{Input, Start},
+    known::Known,
+    out::Out,
+    part::{Part, Turn},
+    questions::{Asker, Questions},
+    stored::{SLOT, Stored},
+    time::Time,
+    values::SaveId,
+    view::View,
+};
+
+const NOT_BUILT: &str = "not built yet";
+
+/// A client of ukai. See the [crate] for what whoever holds it has to do.
+pub struct Core {
+    known: Known,
+    out: Out,
+    daemon: Daemon,
+    questions: Questions,
+    /// As the parts know it.
+    way: Result<Via, String>,
+    /// As it is in its slot, or on the way there.
+    saved: Option<Stored>,
+    /// Slots that are to be deleted once `moving` is safe.
+    old_slots: Vec<String>,
+    moving: Option<SaveId>,
+    /// The screen has not drawn what it was shown last.
+    is_drawing: bool,
+    wake_at: Option<Time>,
+}
+
+impl Core {
+    #[must_use]
+    pub fn new(start: &Start) -> Self {
+        let loaded = Stored::load(&start.stored);
+        let mut out = Out::default();
+        if let Some(problem) = loaded.problem {
+            let text = format!("What this device had stored cannot be read: {problem}");
+            out.notice(text, true);
+        }
+        let saved = (!loaded.is_moved).then(|| loaded.stored.clone());
+        let known = Known::new(start, loaded.stored);
+        Self {
+            daemon: Daemon::new(start, &known),
+            questions: Questions::default(),
+            way: known.way.clone(),
+            known,
+            out,
+            saved,
+            old_slots: loaded.old_slots,
+            moving: None,
+            is_drawing: false,
+            wake_at: None,
+        }
+    }
+
+    /// What there is to do after `input`, in this order.
+    pub fn handle(&mut self, now: Time, input: Input) -> Vec<Effect> {
+        self.take(now, input);
+        let has_moved = self.way != self.known.way;
+        self.way.clone_from(&self.known.way);
+        let (mut turn, parts) = self.split(now);
+        for part in parts {
+            if has_moved {
+                part.moved(&mut turn);
+            }
+            if part.deadline().is_some_and(|at| at <= now) {
+                part.late(&mut turn);
+            }
+        }
+        self.save();
+        self.show();
+        self.tell_deadline(now);
+        self.out.take()
+    }
+
+    /// Every part, with what they have at hand.
+    fn split(&mut self, now: Time) -> (Turn<'_>, [&mut dyn Part; 2]) {
+        let Self {
+            known,
+            out,
+            daemon,
+            questions,
+            ..
+        } = self;
+        (Turn { now, known, out }, [daemon, questions])
+    }
+
+    fn take(&mut self, now: Time, input: Input) {
+        let (mut turn, parts) = self.split(now);
+        match input {
+            Input::Received { stream, bytes } => {
+                for part in parts {
+                    if part.received(&mut turn, stream, &bytes) {
+                        return;
+                    }
+                }
+            }
+            Input::Closed { stream, reason } => {
+                for part in parts {
+                    if part.closed(&mut turn, stream, reason.as_deref()) {
+                        return;
+                    }
+                }
+            }
+            Input::Awake => self
+                .daemon
+                .awake(&mut turn_of(now, &mut self.known, &mut self.out)),
+            Input::Asleep => self
+                .daemon
+                .asleep(&mut turn_of(now, &mut self.known, &mut self.out)),
+            Input::Joined { node } => self.known.node = Some(node),
+            Input::Saved { save, problem } => self.was_saved(save, problem),
+            Input::Drawn => self.is_drawing = false,
+            // Its timer is gone, also when it came too early.
+            Input::Tick => self.wake_at = None,
+            Input::Act(action) => self.act(now, action),
+            Input::LinkUp { .. } | Input::LinkPath { .. } | Input::LinkLost { .. } => {
+                self.out.log(NOT_BUILT.to_owned());
+            }
+        }
+    }
+
+    fn act(&mut self, now: Time, action: Action) {
+        match action {
+            Action::Ask {
+                question,
+                method,
+                params,
+            } => {
+                let asker = question.map_or(Asker::Nobody, Asker::Screen);
+                let mut turn = turn_of(now, &mut self.known, &mut self.out);
+                let call = Call::new(&method, &params);
+                self.questions.ask(&mut turn, asker, call);
+            }
+            Action::Enroll { .. }
+            | Action::Rename { .. }
+            | Action::Forget
+            | Action::Revoke(_)
+            | Action::NewThread(_)
+            | Action::Open { .. }
+            | Action::Leave { .. }
+            | Action::Thread { .. } => self.out.log(NOT_BUILT.to_owned()),
+        }
+    }
+
+    /// Whatever the parts changed goes out once.
+    fn save(&mut self) {
+        if self.saved.as_ref() == Some(&self.known.stored) {
+            return;
+        }
+        let save = self.out.save(SLOT, Some(self.known.stored.text()));
+        self.saved = Some(self.known.stored.clone());
+        if !self.old_slots.is_empty() {
+            self.moving = Some(save);
+        }
+    }
+
+    fn was_saved(&mut self, save: SaveId, problem: Option<String>) {
+        if let Some(problem) = problem {
+            let text = format!("What this device knows was not stored: {problem}");
+            return self.out.notice(text, true);
+        }
+        if self.moving.take_if(|moving| *moving == save).is_some() {
+            for slot in std::mem::take(&mut self.old_slots) {
+                self.out.save(&slot, None);
+            }
+        }
+    }
+
+    fn show(&mut self) {
+        if self.is_drawing {
+            return;
+        }
+        let mut views = Vec::new();
+        self.daemon.show(&self.known, &mut views);
+        self.questions.show(&self.known, &mut views);
+        views.extend(self.out.take_notices().into_iter().map(View::Notice));
+        if !views.is_empty() {
+            self.is_drawing = true;
+            self.out.push(Effect::Show(views));
+        }
+    }
+
+    fn tell_deadline(&mut self, now: Time) {
+        let (_, parts) = self.split(now);
+        let next = parts.into_iter().filter_map(|part| part.deadline()).min();
+        if self.wake_at != next {
+            self.wake_at = next;
+            self.out.push(Effect::WakeAt(next));
+        }
+    }
+}
+
+fn turn_of<'a>(now: Time, known: &'a mut Known, out: &'a mut Out) -> Turn<'a> {
+    Turn { now, known, out }
+}
+
+#[cfg(test)]
+mod tests {
+    use makima_protocol::rpc::METHOD_NOT_FOUND;
+    use serde_json::{Value, json};
+    use test_case::test_case;
+    use ukai_protocol::{PROTOCOL_VERSION, REFUSED_CODE, Refusal};
+
+    use super::*;
+    use crate::{
+        known::NOT_CONNECTED,
+        questions::BROKEN,
+        replay::Replay,
+        values::{LinkId, QuestionId, StreamId},
+        view::Contact,
+    };
+
+    const MAIN: StreamId = StreamId(1);
+    const SECOND: StreamId = StreamId(2);
+    const CODE: &str = "c0de";
+    const TOKEN: &str = "a token";
+    const OLD_TOKEN_SLOT: &str = "ukai.token";
+    const LIST_COMMANDS: &str = "_ukai/commands/list";
+    const QUESTION: QuestionId = QuestionId(7);
+
+    fn served(text: &str, token: Option<&str>) -> Start {
+        let mut start = Replay::start(text);
+        start.is_served = true;
+        let token = token.map(|token| (OLD_TOKEN_SLOT.to_owned(), token.to_owned()));
+        start.stored.extend(token);
+        start
+    }
+
+    fn answer(id: u64, result: Value) -> Value {
+        json!({ "jsonrpc": "2.0", "id": id, "result": result })
+    }
+
+    fn welcome(token: Option<&str>) -> Value {
+        let mut welcome =
+            json!({ "protocol_version": PROTOCOL_VERSION, "makima_version": "", "node": "desk" });
+        if let Some(token) = token {
+            welcome["device_token"] = token.into();
+        }
+        answer(1, welcome)
+    }
+
+    fn refusal() -> Value {
+        let error = json!({ "code": REFUSED_CODE, "message": Refusal::WrongToken.to_string() });
+        json!({ "jsonrpc": "2.0", "id": 1, "error": error })
+    }
+
+    fn nodes(names: &[&str]) -> Value {
+        let node = |name: &&str| json!({ "id": name, "name": name, "online": true, "this": *name == "desk" });
+        names.iter().map(node).collect()
+    }
+
+    fn contact(effects: &[Effect]) -> Option<Contact> {
+        Replay::views(effects)
+            .into_iter()
+            .find_map(|view| match view {
+                View::Contact(contact) => Some(contact),
+                _ => None,
+            })
+    }
+
+    fn machines(effects: &[Effect]) -> Option<Vec<String>> {
+        Replay::views(effects)
+            .into_iter()
+            .find_map(|view| match view {
+                View::Machines(machines) => Some(machines.into_iter().map(|it| it.name).collect()),
+                _ => None,
+            })
+    }
+
+    fn connected() -> Replay {
+        let mut replay = Replay::new(served("", Some(TOKEN)));
+        replay.give(Input::Awake);
+        replay.give(Input::Drawn);
+        replay.says(MAIN, &welcome(None));
+        replay.says(MAIN, &answer(2, nodes(&["desk"])));
+        replay.give(Input::Drawn);
+        replay
+    }
+
+    #[test]
+    fn a_page_says_hello_and_shows_the_machines() {
+        let mut replay = Replay::new(served("", Some(TOKEN)));
+        let effects = replay.give(Input::Awake);
+        let via = Via::Daemon;
+        assert_eq!(effects[0], Effect::Open { stream: MAIN, via });
+        let hello = &Replay::written(&effects, MAIN)[0];
+        assert_eq!(hello["params"]["token"], TOKEN);
+        assert_eq!(contact(&effects), Some(Contact::Connecting));
+
+        let effects = replay.says(MAIN, &welcome(None));
+        let asked = Replay::written(&effects, MAIN);
+        assert_eq!(asked[0]["method"], "_ukai/nodes/list");
+
+        // The screen is still busy with what came first.
+        let effects = replay.says(MAIN, &answer(2, nodes(&["desk", "laptop"])));
+        assert_eq!(Replay::views(&effects), []);
+        let effects = replay.give(Input::Drawn);
+        assert!(matches!(
+            contact(&effects),
+            Some(Contact::Connected { machine, .. }) if machine == "desk"
+        ));
+        assert_eq!(machines(&effects).unwrap(), ["desk", "laptop"]);
+        replay.assert_same_again();
+    }
+
+    #[test]
+    fn a_change_that_comes_while_a_list_is_asked_for_is_seen() {
+        let mut replay = connected();
+        let changed = json!({ "jsonrpc": "2.0", "method": "_ukai/event", "params": { "type": "directory_changed" } });
+        assert_eq!(Replay::written(&replay.says(MAIN, &changed), MAIN).len(), 1);
+        assert_eq!(Replay::written(&replay.says(MAIN, &changed), MAIN).len(), 0);
+        let effects = replay.says(MAIN, &answer(3, nodes(&["desk"])));
+        assert_eq!(Replay::written(&effects, MAIN).len(), 1);
+    }
+
+    #[test]
+    fn a_request_that_nobody_here_knows_is_refused() {
+        let asked = json!({ "jsonrpc": "2.0", "id": "a", "method": "from_the_future" });
+        let refused = &Replay::written(&connected().says(MAIN, &asked), MAIN)[0];
+        assert_eq!(refused["id"], "a");
+        assert_eq!(refused["error"]["code"], METHOD_NOT_FOUND);
+    }
+
+    #[test]
+    fn a_list_that_fails_changes_nothing_that_is_shown() {
+        let mut replay = connected();
+        replay.give(Input::Awake);
+        let error = json!({ "code": 1, "message": BROKEN });
+        let failed = json!({ "jsonrpc": "2.0", "id": 3, "error": error });
+        let effects = replay.says(MAIN, &failed);
+        assert_eq!(Replay::views(&effects), []);
+        assert!(!effects.contains(&Effect::Close { stream: MAIN }));
+        assert!(Replay::written(&replay.give(Input::Awake), MAIN).len() == 1);
+    }
+
+    #[test]
+    fn a_lost_connection_comes_back_after_its_pause() {
+        let mut replay = connected();
+        let since = replay.now();
+        let closed = |stream| Input::Closed {
+            stream,
+            reason: None,
+        };
+        let effects = replay.give(closed(MAIN));
+        let reason = BROKEN.to_owned();
+        assert_eq!(contact(&effects), Some(Contact::Lost { since, reason }));
+        assert!(effects.contains(&Effect::WakeAt(Some(Time(since.0 + 250)))));
+        let too_early = replay.give(Input::Tick);
+        assert_eq!(too_early, [Effect::WakeAt(Some(Time(since.0 + 250)))]);
+        replay.wait(250);
+        assert_eq!(Replay::opened(&replay.give(Input::Tick)), [SECOND]);
+        // What is said about a stream that is gone counts for nothing.
+        assert!(replay.give(closed(MAIN)).is_empty());
+        let effects = replay.give(closed(SECOND));
+        assert!(effects.contains(&Effect::WakeAt(Some(Time(replay.now().0 + 500)))));
+        replay.assert_same_again();
+    }
+
+    #[test]
+    fn a_connection_that_only_looks_alive_is_given_up() {
+        let mut replay = connected();
+        replay.give(Input::Awake);
+        replay.wait(4_000);
+        let effects = replay.give(Input::Tick);
+        assert!(effects.contains(&Effect::Close { stream: MAIN }));
+        assert!(matches!(
+            contact(&effects),
+            Some(Contact::Lost { reason, .. }) if reason == "desk does not answer"
+        ));
+    }
+
+    #[test]
+    fn a_code_becomes_a_token_that_is_stored() {
+        let mut replay = Replay::new(served(&format!("login={CODE}"), None));
+        let effects = replay.give(Input::Awake);
+        let hello = &Replay::written(&effects, MAIN)[0];
+        assert_eq!(hello["params"]["token"], CODE);
+        let effects = replay.says(MAIN, &welcome(Some(TOKEN)));
+        let (_, slot, text) = Replay::saves(&effects)[0].clone();
+        let mut again = Replay::start("");
+        again.is_served = true;
+        again.stored.insert(slot, text.unwrap());
+        let effects = Replay::new(again).give(Input::Awake);
+        let hello = &Replay::written(&effects, MAIN)[0];
+        assert_eq!(hello["params"]["token"], TOKEN);
+    }
+
+    #[test_case("login=c0de", Some(TOKEN), true ; "a_used_code_leaves_the_token")]
+    #[test_case("", Some(TOKEN), false ; "a_wrong_token_is_the_end")]
+    fn whoever_is_turned_away(text: &str, token: Option<&str>, tries_again: bool) {
+        let mut replay = Replay::new(served(text, token));
+        replay.give(Input::Awake);
+        replay.give(Input::Drawn);
+        let effects = replay.says(MAIN, &refusal());
+        assert_eq!(!Replay::opened(&effects).is_empty(), tries_again);
+        let is_refused = matches!(contact(&effects), Some(Contact::Refused { .. }));
+        assert_eq!(is_refused, !tries_again);
+    }
+
+    #[test]
+    fn old_slots_go_only_once_the_new_one_is_safe() {
+        let mut replay = Replay::new(served("", Some(TOKEN)));
+        let effects = replay.give(Input::Awake);
+        let saves = Replay::saves(&effects);
+        let [(save, slot, Some(_))] = saves.as_slice() else {
+            panic!("{saves:?}");
+        };
+        assert_eq!(slot, SLOT);
+        let effects = replay.give(Input::Saved {
+            save: *save,
+            problem: None,
+        });
+        let saves = Replay::saves(&effects);
+        assert!(matches!(saves.as_slice(), [(_, slot, None)] if slot == OLD_TOKEN_SLOT));
+    }
+
+    #[test]
+    fn everything_follows_the_way() {
+        let mut core = Core::new(&served("", Some(TOKEN)));
+        core.handle(Time::default(), Input::Awake);
+        core.handle(Time::default(), ask());
+        core.known.way = Err(BROKEN.to_owned());
+        let effects = core.handle(Time::default(), Input::Drawn);
+        assert!(matches!(contact(&effects), Some(Contact::Lost { .. })));
+        assert!(effects.contains(&Effect::Answer {
+            question: QUESTION,
+            answer: Err(BROKEN.to_owned()),
+        }));
+        core.known.way = Ok(Via::Link(LinkId(1)));
+        let effects = core.handle(Time::default(), Input::Drawn);
+        assert_eq!(Replay::opened(&effects).len(), 1);
+    }
+
+    fn ask() -> Input {
+        Input::Act(Action::Ask {
+            question: Some(QUESTION),
+            method: LIST_COMMANDS.to_owned(),
+            params: serde_json::from_str("{\n}").unwrap(),
+        })
+    }
+
+    #[test_case(answer(2, json!([])), Ok("[]") ; "with_an_answer")]
+    #[test_case(json!({ "jsonrpc": "2.0", "id": 2, "error": { "code": 1, "message": BROKEN } }), Err(BROKEN) ; "with_a_failure")]
+    fn a_question_has_a_connection_of_its_own(said: Value, expected: Result<&str, &str>) {
+        let mut replay = connected();
+        assert_eq!(Replay::opened(&replay.give(ask())), [SECOND]);
+        let asked = Replay::written(&replay.says(SECOND, &welcome(None)), SECOND);
+        assert_eq!(asked[0]["method"], LIST_COMMANDS);
+        let effects = replay.says(SECOND, &said);
+        let answered = effects.iter().find_map(|effect| match effect {
+            Effect::Answer { question, answer } => Some((*question, answer.clone())),
+            _ => None,
+        });
+        let (question, answered) = answered.unwrap();
+        assert_eq!(question, QUESTION);
+        let answered = answered.as_ref().map(|it| it.text()).map_err(|it| &**it);
+        assert_eq!(answered, expected);
+        assert!(effects.contains(&Effect::Close { stream: SECOND }));
+    }
+
+    #[test]
+    fn a_question_without_a_way_is_answered_at_once() {
+        let answer = Err(NOT_CONNECTED.to_owned());
+        let expected = Effect::Answer {
+            question: QUESTION,
+            answer,
+        };
+        assert!(
+            Replay::new(Replay::start(""))
+                .give(ask())
+                .contains(&expected)
+        );
+    }
+}

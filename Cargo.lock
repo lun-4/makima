@@ -9186,6 +9186,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ukai-core"
+version = "0.7.0"
+dependencies = [
+ "makima-protocol",
+ "serde",
+ "serde_json",
+ "test-case",
+ "ukai-protocol",
+]
+
+[[package]]
 name = "ukai-daemon"
 version = "0.7.0"
 dependencies = [

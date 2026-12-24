@@ -1,0 +1,77 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    action::Action,
+    values::{LinkId, Raw, SaveId, StreamId},
+};
+
+/// What a [`Core`](crate::Core) begins with. The same again makes the same core, also after the
+/// shell was killed.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Start {
+    /// Every slot that was [saved](crate::Effect::Save), by its name.
+    pub stored: BTreeMap<String, String>,
+    /// What the app was opened with, such as the part of an address behind its `#`. It may have a
+    /// ticket or a login code in it.
+    pub text: String,
+    /// A daemon sent this page, and takes streams without a link.
+    pub is_served: bool,
+    pub screen: Screen,
+}
+
+/// What there is to show things on.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Screen {
+    /// What other devices call this one until the user says something else.
+    pub name: String,
+    /// It can reach other nodes through a relay only, as browsers do.
+    pub needs_relay: bool,
+    /// It draws styled lines and what plugins show. Otherwise the core refuses those for it.
+    pub is_rich: bool,
+    /// How tool output is drawn, in the shape of `makima_protocol::tool::Appearance`.
+    pub appearance: Raw,
+}
+
+/// Something that happened outside. Each comes with the [`Time`](crate::Time) it happened at.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Input {
+    /// The app is there for the user, maybe again or on another network: whatever looks alive may
+    /// not be. Nothing is connected before the first one.
+    Awake,
+    /// The app went to the background, and lets go of the network until it is [`Self::Awake`].
+    Asleep,
+    /// This device is on the network, as this node.
+    Joined { node: String },
+    /// The other node was reached, and holds the key that its id stands for.
+    LinkUp { link: LinkId },
+    /// Whether bytes go straight to the other node, and not through a relay.
+    LinkPath { link: LinkId, is_direct: bool },
+    /// It was never up, or is gone. Without a `reason` the other end just does not answer.
+    LinkLost {
+        link: LinkId,
+        reason: Option<String>,
+    },
+    /// Any part of what the other end wrote. It may end within a line or a letter.
+    Received { stream: StreamId, bytes: Vec<u8> },
+    /// Nothing more comes, and nothing more arrives there. It needs no answer.
+    Closed {
+        stream: StreamId,
+        reason: Option<String>,
+    },
+    /// What came of an [`Effect::Save`](crate::Effect::Save).
+    Saved {
+        save: SaveId,
+        problem: Option<String>,
+    },
+    /// The screen has all of the last [`Effect::Show`](crate::Effect::Show), and time for more.
+    /// Best about once for each frame.
+    Drawn,
+    /// It is as late as [`Effect::WakeAt`](crate::Effect::WakeAt) said. Too early or too often is
+    /// no harm.
+    Tick,
+    /// The user did something.
+    Act(Action),
+}

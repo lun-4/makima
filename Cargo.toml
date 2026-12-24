@@ -92,6 +92,7 @@ members = [
   "makima-lua-macro",
   "makima-ui",
   "ukai-client",
+  "ukai-core",
   "ukai-daemon",
   "ukai-directory",
   "ukai-lua",

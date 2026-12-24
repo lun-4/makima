@@ -1,0 +1,20 @@
+[package]
+name = "ukai-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "What every client of ukai does, without any I/O"
+license.workspace = true
+
+[features]
+# `replay`, for the tests of whoever carries out the effects.
+test-support = []
+
+[dependencies]
+makima-protocol = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+ukai-protocol = { workspace = true }
+
+[dev-dependencies]
+test-case = { workspace = true }

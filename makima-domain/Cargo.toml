@@ -11,6 +11,10 @@ strum = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
 
+# Ids are random, and a browser has its own source for that.
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+uuid = { workspace = true, features = ["js"] }
+
 [dev-dependencies]
 serde_json = { workspace = true }
 test-case = { workspace = true }

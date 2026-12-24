@@ -1,0 +1,160 @@
+use std::{borrow::Cow, collections::BTreeMap};
+
+use makima_protocol::rpc::{LINE_END, METHOD_NOT_FOUND};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use ukai_protocol::{HELLO, Hello, PROTOCOL_VERSION, Welcome};
+
+use crate::{
+    effect::Via,
+    lines::Lines,
+    part::{Turn, json, read},
+    values::{Raw, StreamId},
+    wire::Failure,
+};
+
+/// The first line of a stream between nodes makes it a client's connection.
+const CLIENT: &str = "{\"type\":\"client\"}\n";
+const WELCOME: &str = "the welcome";
+const NO_PARAMS: &str = "{}";
+pub(crate) const NOT_HERE: &str = "this client cannot do that";
+
+/// A method with its parameters, ready to be sent.
+pub(crate) struct Call(String);
+
+impl Call {
+    pub(crate) fn new(method: &str, params: &impl Serialize) -> Self {
+        Self::of(method, &json(params))
+    }
+
+    pub(crate) fn without_params(method: &str) -> Self {
+        Self::of(method, NO_PARAMS)
+    }
+
+    fn of(method: &str, params: &str) -> Self {
+        // In JSON, one can only be a blank between values, and here it would end the message.
+        let params = params.replace(LINE_END, " ");
+        Self(format!("\"method\":{},\"params\":{params}", json(&method)))
+    }
+}
+
+/// One message. What it carries is read only by who knows its type.
+#[derive(Deserialize)]
+struct Envelope<'a> {
+    #[serde(borrow, default)]
+    id: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    method: Option<Cow<'a, str>>,
+    #[serde(borrow, default)]
+    params: Option<&'a RawValue>,
+    #[serde(borrow, default)]
+    result: Option<&'a RawValue>,
+    #[serde(default)]
+    error: Option<Failure>,
+}
+
+pub(crate) enum Heard<P> {
+    /// From here on, requests are answered.
+    Welcome(Welcome),
+    /// The other end does not go on with this connection.
+    TurnedAway(Failure),
+    Notice {
+        method: String,
+        params: Raw,
+    },
+    Answer {
+        about: P,
+        answer: Result<Raw, Failure>,
+    },
+}
+
+/// A client's connection to a daemon: JSON-RPC 2.0, one message per line. `P` is what an answer is
+/// about. Everything that comes is handed out in the order it came.
+pub(crate) struct Connection<P> {
+    pub(crate) stream: StreamId,
+    lines: Lines,
+    last_id: i64,
+    /// `None` is the hello.
+    pending: BTreeMap<i64, Option<P>>,
+}
+
+impl<P> Connection<P> {
+    /// Says hello. Ask nothing before the welcome.
+    pub(crate) fn open(turn: &mut Turn<'_>, via: Via) -> Self {
+        let stream = turn.out.open(via);
+        if matches!(via, Via::Link(_)) {
+            turn.out.write(stream, CLIENT);
+        }
+        let hello = Hello {
+            protocol_version: PROTOCOL_VERSION,
+            token: turn.known.token().to_owned(),
+            client: turn.known.name().to_owned(),
+        };
+        let mut connection = Self {
+            stream,
+            lines: Lines::default(),
+            last_id: 0,
+            pending: BTreeMap::new(),
+        };
+        connection.send(turn, &Call::new(HELLO, &hello), None);
+        connection
+    }
+
+    pub(crate) fn ask(&mut self, turn: &mut Turn<'_>, call: &Call, about: P) {
+        self.send(turn, call, Some(about));
+    }
+
+    fn send(&mut self, turn: &mut Turn<'_>, Call(call): &Call, about: Option<P>) {
+        self.last_id += 1;
+        let id = self.last_id;
+        let line = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},{call}}}{LINE_END}");
+        turn.out.write(self.stream, &line);
+        self.pending.insert(id, about);
+    }
+
+    /// So that nobody waits for it.
+    fn refuse(&self, turn: &mut Turn<'_>, id: &RawValue) {
+        let message = json(&NOT_HERE);
+        let error = format!("{{\"code\":{METHOD_NOT_FOUND},\"message\":{message}}}");
+        let line = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{error}}}{LINE_END}");
+        turn.out.write(self.stream, &line);
+    }
+
+    pub(crate) fn received(&mut self, turn: &mut Turn<'_>, bytes: &[u8]) -> Vec<Heard<P>> {
+        let lines = self.lines.push(bytes);
+        let heard = lines.iter().filter_map(|line| self.hear(turn, line));
+        heard.collect()
+    }
+
+    fn hear(&mut self, turn: &mut Turn<'_>, line: &[u8]) -> Option<Heard<P>> {
+        let envelope = match serde_json::from_slice::<Envelope<'_>>(line) {
+            Ok(envelope) => envelope,
+            Err(error) => {
+                turn.out.log(format!("a message does not decode: {error}"));
+                return None;
+            }
+        };
+        let raw = |value: Option<&RawValue>| value.map(Raw::from).unwrap_or_default();
+        if let Some(method) = envelope.method {
+            if let Some(id) = envelope.id {
+                self.refuse(turn, id);
+                return None;
+            }
+            return Some(Heard::Notice {
+                method: method.into_owned(),
+                params: raw(envelope.params),
+            });
+        }
+        let answer = envelope.error.map_or(Ok(raw(envelope.result)), Err);
+        let Some(id) = envelope.id else {
+            // About a message that could not be read, so no other answer comes.
+            return answer.err().map(Heard::TurnedAway);
+        };
+        let about = self.pending.remove(&id.get().parse().ok()?)?;
+        match (about, answer) {
+            (Some(about), answer) => Some(Heard::Answer { about, answer }),
+            (None, Ok(welcome)) => read(turn.out, WELCOME, &welcome).map(Heard::Welcome),
+            (None, Err(error)) => Some(Heard::TurnedAway(error)),
+        }
+    }
+}

@@ -1,0 +1,475 @@
+//! What there is to see. It has only plain types, so that every shell can translate them: numbers,
+//! texts, lists, and enums with named fields. What comes from a protocol and only a rich
+//! [`Screen`](crate::Screen) draws is [`Raw`].
+
+use serde::Serialize;
+
+use crate::{action::PermissionChoice, time::Time, values::Raw};
+
+/// A part of what is on screen. Most take the place of the same part before. [`Self::Notice`] and
+/// [`Self::Go`] happen once.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum View {
+    Contact(Contact),
+    /// What other devices call this one.
+    Name(String),
+    Machines(Vec<Machine>),
+    Projects(Vec<Project>),
+    /// The newest first.
+    Threads(Vec<Thread>),
+    /// What the user has to do about the machine that answers.
+    Warning(Option<String>),
+    /// The question before a machine is shut out, while it is open.
+    Revocation(Option<Revocation>),
+    /// The form for a new thread, while it is open.
+    NewThread(Option<NewThread>),
+    /// Only of threads that are open.
+    Thread {
+        thread: String,
+        part: ThreadPart,
+    },
+    Notice(Notice),
+    /// Something else is to be on screen.
+    Go(Place),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Contact {
+    /// This is none of the user's devices yet.
+    Out {
+        /// The app was opened with a ticket, so none has to be asked for.
+        has_ticket: bool,
+        /// Why the last try to become one came to nothing.
+        problem: Option<String>,
+    },
+    Enrolling,
+    Connecting,
+    Connected {
+        /// The machine that answers for all of them.
+        machine: String,
+        is_direct: bool,
+    },
+    /// It is tried again without the user.
+    Lost {
+        since: Time,
+        reason: String,
+    },
+    /// The user shut this device out. Nothing is tried any more.
+    Refused {
+        reason: String,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Notice {
+    pub text: String,
+    pub is_error: bool,
+    /// The thread it is about, if that is not on screen.
+    pub thread: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Place {
+    Thread { thread: String },
+    NewThread,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Machine {
+    pub id: String,
+    pub name: String,
+    pub is_online: bool,
+    /// A phone or a browser, on which nothing runs.
+    pub is_client: bool,
+    /// The one that answers for all of them.
+    pub answers: bool,
+    pub is_this_device: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Revocation {
+    pub machine: String,
+    pub name: String,
+    /// What else would change. Each choice may bring others.
+    pub fates: Vec<Fate>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Fate {
+    pub key: String,
+    pub label: String,
+    pub is_kept: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub machine: String,
+    pub path: String,
+    pub copies: Vec<ProjectCopy>,
+    /// Copies on their way.
+    pub copying: Vec<Copying>,
+    /// Machines on which its folder is gone.
+    pub missing: Vec<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct ProjectCopy {
+    pub machine: String,
+    pub path: String,
+    pub from: String,
+    pub copied_at: Time,
+    /// Its folder goes with it.
+    pub is_made_by_ukai: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Copying {
+    pub machine: String,
+    pub bytes: u64,
+    pub total: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Thread {
+    pub id: String,
+    pub machine: String,
+    pub project: Option<String>,
+    pub title: String,
+    pub cwd: String,
+    pub updated_at: Time,
+    pub state: ThreadState,
+    /// Whether its machine is. The rest is as last heard otherwise.
+    pub is_online: bool,
+    /// Its folder is gone.
+    pub is_read_only: bool,
+    /// Tool calls that go on in the background.
+    pub jobs: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadState {
+    Copying {
+        bytes: u64,
+        total: u64,
+    },
+    /// Without a worker. The next message starts one.
+    Resting,
+    Idle,
+    Working,
+    WaitsForPermission,
+    WaitsForAnswer,
+    Failed {
+        reason: String,
+    },
+}
+
+/// A field that the core may write into. The screen replaces what it has only when `revision` is
+/// another one.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct Field {
+    pub revision: u32,
+    pub text: String,
+    /// As in [`Written::caret`](crate::Written::caret).
+    pub caret: u32,
+}
+
+/// Something that may be meant by what is typed: a command, a file, a project or a machine.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Choice {
+    pub label: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct NewThread {
+    pub field: Field,
+    pub choices: Vec<Choice>,
+    pub project: Option<String>,
+    /// Where it would run now. Absent until the daemon said so.
+    pub machine: Option<String>,
+    /// The user named the machine, here or in the text.
+    pub is_machine_chosen: bool,
+    pub machines: Vec<MachineChoice>,
+    /// The machine's default when absent.
+    pub model: Option<String>,
+    /// Those of the machine, once they were asked for.
+    pub models: Option<Vec<Model>>,
+    pub warnings: Vec<String>,
+    pub problem: Option<String>,
+    pub is_starting: bool,
+    /// Nothing starts until it is answered.
+    pub question: Option<StartQuestion>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct MachineChoice {
+    pub machine: String,
+    pub name: String,
+    pub placement: Placement,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Placement {
+    Primary,
+    HasCopy,
+    /// So many bytes, once they were counted.
+    WillCopy {
+        bytes: Option<u64>,
+    },
+    /// There is no project to place.
+    Scratch,
+    Offline,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Model {
+    /// As in `provider/model`.
+    pub id: String,
+    pub provider: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartQuestion {
+    /// The project has to be copied first.
+    Copy {
+        from: String,
+        files: u64,
+        bytes: u64,
+        warnings: Vec<String>,
+        /// What there is to ask besides the size.
+        question: Option<String>,
+    },
+    /// The primary is offline, and one of these may be older or differ.
+    ChooseSource {
+        reason: String,
+        copies: Vec<ProjectCopy>,
+    },
+}
+
+/// A part of a thread that is open. All of them are of the agent on screen.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadPart {
+    Link(ThreadLink),
+    Title(String),
+    /// Every agent that said something, the main one first.
+    Agents {
+        agents: Vec<Agent>,
+        shown: Option<String>,
+    },
+    /// The conversation has `total` items, and these are the ones from `at` on. All others stay as
+    /// they are, except those past the end. At first only the newest are told, and the ones before
+    /// after [`ThreadAction::Earlier`](crate::ThreadAction::Earlier).
+    Items {
+        total: u32,
+        at: u32,
+        items: Vec<Item>,
+    },
+    Live(Live),
+    /// Everything that a call shows. Only while somebody
+    /// [looks](crate::ThreadAction::Look).
+    Body {
+        call: String,
+        text: String,
+        /// The same in the shape of `makima_protocol::buffer::BufferSnapshot`, for a rich screen.
+        styled: Option<Raw>,
+    },
+    /// Everything that waits for an answer, the oldest first.
+    Asks(Vec<Ask>),
+    Status(Status),
+    Waiting(Waiting),
+    Draft(Draft),
+    Setup(Setup),
+    /// Something that a plugin shows. Only for a rich screen.
+    Surface(Surface),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadLink {
+    Opening,
+    Ready,
+    /// Its folder is gone, so nothing can be sent.
+    ReadOnly,
+    /// It is tried again without the user. What was shown stays.
+    Lost {
+        since: Time,
+        reason: String,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Agent {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Item {
+    User {
+        text: String,
+        /// How many. [`ThreadAction::Picture`](crate::ThreadAction::Picture) gets one.
+        pictures: u32,
+    },
+    Agent {
+        text: String,
+        /// What a plugin calls who wrote it.
+        writer: Option<String>,
+    },
+    Thinking {
+        text: String,
+        writer: Option<String>,
+    },
+    Note {
+        text: String,
+        is_error: bool,
+    },
+    Tool {
+        call: String,
+        name: String,
+        header: String,
+        state: ToolState,
+        /// The last lines of what it printed so far, and the first ones once it is done.
+        lines: Vec<String>,
+        /// Only of calls that ended while the thread was open.
+        duration_ms: Option<u64>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolState {
+    Running,
+    Done,
+    Failed,
+}
+
+/// What the agent writes now.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct Live {
+    /// What was there is void. Otherwise `text` and `thinking` go behind it.
+    pub is_anew: bool,
+    pub text: String,
+    pub thinking: String,
+    pub writer: Option<String>,
+    /// The names of calls that it writes.
+    pub coming: Vec<String>,
+    /// The provider failed, and is asked again.
+    pub retry: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Ask {
+    Permission {
+        id: String,
+        /// The agent that asks, unless it is the main one.
+        from: Option<String>,
+        tool: String,
+        /// What it wants to run.
+        scope: String,
+        choices: Vec<PermissionChoice>,
+    },
+    Question {
+        id: String,
+        from: Option<String>,
+        questions: Vec<Question>,
+    },
+    /// The user has to do something elsewhere, and then says so with
+    /// [`ThreadAction::Done`](crate::ThreadAction::Done).
+    Other {
+        id: String,
+        from: Option<String>,
+        text: String,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Question {
+    /// In Markdown.
+    pub text: String,
+    pub takes_many: bool,
+    pub options: Vec<QuestionOption>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct QuestionOption {
+    pub label: String,
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct Status {
+    pub is_working: bool,
+    /// Why the last turn came to nothing.
+    pub failure: Option<String>,
+}
+
+/// What the agent does not have yet.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct Waiting {
+    /// Messages on their way to the machine.
+    pub sending: Vec<String>,
+    /// In the order they go in.
+    pub queued: Vec<Queued>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Queued {
+    /// As the worker writes it, in JSON.
+    pub id: String,
+    pub text: String,
+    pub pictures: u32,
+    /// When it goes in, if the machine says so.
+    pub goes_in: Option<String>,
+}
+
+/// What is written and not sent.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct Draft {
+    pub field: Field,
+    pub choices: Vec<Choice>,
+    pub pictures: Vec<Attached>,
+    /// It goes out once every picture is read.
+    pub is_held: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Attached {
+    /// From [`ComposeAction::Attach`](crate::ComposeAction::Attach), or a new one above all of
+    /// those for a picture that came back with its message.
+    pub id: u32,
+    pub name: String,
+    pub is_read: bool,
+}
+
+/// How the agent is set up, and what else it can be. The shapes are those of `makima_protocol`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct Setup {
+    /// An `AgentConfig`.
+    pub config: Option<Raw>,
+    pub allows_everything: bool,
+    /// A list of `ModeInfo`.
+    pub modes: Raw,
+    /// A list of `ModelEntry`.
+    pub models: Raw,
+}
+
+/// Something that a plugin shows. A client that does not know its name leaves it out.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Surface {
+    pub name: String,
+    /// Tells it from others of the same name.
+    pub id: u64,
+    /// Absent once it is gone.
+    pub state: Option<Raw>,
+}
