@@ -70,6 +70,8 @@ const REVOKE_HELP: &str = "It is shut out of all your machines for good, for exa
 const NOT_A_PROJECT: &str = "is not a project yet. Press a to add it.";
 const NOWHERE_TO_COPY: &str = "every machine that is online has this project already";
 const COPY_IS_THERE: &str = "a copy is not kept in sync: ask a thread on it to pull";
+const LEFT_STARTED: &str = "The thread that you left started";
+const LEFT_FAILED: &str = "The thread that you left did not start";
 const NO_COPIES: &str = "no other machine has a copy to start from";
 const REMOVE_PRIMARY: &str =
     "the primary is the project itself: make a copy primary first, or remove the project";
@@ -111,8 +113,13 @@ pub(super) enum Answer {
         machine: Option<String>,
         models: Vec<ModelInfo>,
     },
-    Started(StartedThread),
+    /// What form number {form} sent off.
+    Started {
+        form: u64,
+        thread: String,
+    },
     NotStarted {
+        form: u64,
         thread: Box<NewThread>,
         error: ClientError,
     },
@@ -170,6 +177,8 @@ pub(super) struct Home {
     /// Boxes of late answers, which wait until the user is done typing.
     held: VecDeque<Above>,
     form: Option<Compose>,
+    /// Counts the forms. An answer for an earlier one leaves the open one alone.
+    forms: u64,
     reader: Option<Reader>,
     /// Counts the questions of the form, whose last answer alone counts.
     asked: u64,
@@ -209,6 +218,7 @@ impl Home {
             above: None,
             held: VecDeque::new(),
             form: None,
+            forms: 0,
             reader: None,
             asked: 0,
             awaited: None,
@@ -558,15 +568,19 @@ impl Home {
                     picker.replace_items(compose::models(models));
                 }
             }
-            Answer::Started(StartedThread { thread, .. }) => {
-                let form = self.form.take();
+            Answer::Started { form, thread } => {
+                let Some(form) = self.form.take_if(|_| form == self.forms) else {
+                    return self.say(LEFT_STARTED);
+                };
                 self.above = None;
                 self.awaited = Some(thread);
-                if let Some(form) = form {
-                    self.warn(form.copy_warnings());
-                }
+                self.warn(form.copy_warnings());
             }
-            Answer::NotStarted { thread, error } => self.not_started(thread, error),
+            Answer::NotStarted {
+                form,
+                thread,
+                error,
+            } => self.not_started(form, thread, error),
             Answer::Copy { project, to, plan } => self.copy_planned(project, to, plan),
             Answer::Commands(commands) => {
                 let choices = commands.into_iter().map(|command| Choice {
@@ -584,6 +598,7 @@ impl Home {
 
     fn begin(&mut self, project: Option<String>) {
         self.form = Some(Compose::new(project));
+        self.forms += 1;
         self.said = None;
         self.route();
     }
@@ -694,21 +709,25 @@ impl Home {
         if let Some(machine) = thread.machine.clone() {
             self.plan_copy(machine, thread.from.clone());
         }
-        let (thread, tell) = (Box::new(thread), self.tell.clone());
+        let (thread, form, tell) = (Box::new(thread), self.forms, self.tell.clone());
         let request = ask::StartThread {
             thread: thread.clone(),
         };
         self.daemon.ask(request, move |started| {
             tell.send(match started {
-                Ok(started) => Answer::Started(started),
-                Err(error) => Answer::NotStarted { thread, error },
+                Ok(StartedThread { thread, .. }) => Answer::Started { form, thread },
+                Err(error) => Answer::NotStarted {
+                    form,
+                    thread,
+                    error,
+                },
             });
         });
     }
 
-    fn not_started(&mut self, mut thread: Box<NewThread>, error: ClientError) {
-        let Some(form) = &mut self.form else {
-            return self.complain(error.to_string());
+    fn not_started(&mut self, form: u64, mut thread: Box<NewThread>, error: ClientError) {
+        let Some(form) = self.form.as_mut().filter(|_| form == self.forms) else {
+            return self.complain(format!("{LEFT_FAILED}: {error}"));
         };
         form.starting = false;
         let ClientError::Daemon(error) = error else {

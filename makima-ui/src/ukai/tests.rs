@@ -4,6 +4,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use test_case::test_case;
+use ukai_client::ClientError;
 use ukai_protocol::{
     Ask, CopyInfo, CopyPlan, EntryInfo, EntryState, MachineChoice, Message, ModelInfo, NodeInfo,
     Place, Placement, ProjectInfo, Request, RevocationImpact, Route, ThreadInfo, ThreadState,
@@ -21,6 +22,7 @@ const SHOP: &str = "prj_shop";
 const FOLDER: &str = "/work/shop";
 const WARNING: &str = "git is missing there";
 const QUESTION: &str = "more than 1 GiB";
+const OPENS: &str = "Starting the thread";
 const SMALL: (u16, u16) = (80, 24);
 const BIG: (u16, u16) = (200, 60);
 
@@ -586,6 +588,40 @@ fn a_late_question_waits_until_the_user_is_done_typing(opens: &str) {
     screen.key(KeyCode::Esc);
     screen.home.catch_up();
     assert!(screen.text().contains(QUESTION));
+}
+
+fn started(form: u64) -> Answer {
+    Answer::Started {
+        form,
+        thread: "new".to_owned(),
+    }
+}
+
+fn not_started(form: u64) -> Answer {
+    Answer::NotStarted {
+        form,
+        thread: Box::default(),
+        error: ClientError::Closed,
+    }
+}
+
+#[test_case(started, "started" ; "it started")]
+#[test_case(not_started, "did not start" ; "it failed")]
+fn a_start_that_the_user_left_does_not_touch_the_next_form(answer: fn(u64) -> Answer, told: &str) {
+    let mut screen = Screen::of(world());
+    screen.keys("nfirst");
+    screen.key(KeyCode::Enter);
+    screen.key(KeyCode::Esc);
+    screen.keys("nsecond");
+    screen.home.take(answer(1));
+    let shown = screen.text();
+    assert!(shown.contains("second") && shown.contains(told), "{shown}");
+    assert!(!shown.contains(OPENS) && !shown.contains('✖'), "{shown}");
+
+    screen.home.take(not_started(2));
+    assert!(screen.text().contains('✖'));
+    screen.home.take(started(2));
+    assert!(screen.text().contains(OPENS));
 }
 
 #[test]
