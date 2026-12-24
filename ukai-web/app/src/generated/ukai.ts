@@ -58,6 +58,43 @@ export type Requests = {
   "_ukai/commands/run": { name: string; arguments: string };
 };
 
+export type Answers = {
+  "_ukai/nodes/list": Array<NodeInfo>;
+  "_ukai/nodes/ticket": string;
+  "_ukai/nodes/invite": Invitation;
+  "_ukai/nodes/enroll": Enrolled;
+  "_ukai/nodes/impact": RevocationImpact;
+  "_ukai/nodes/revoke": null;
+  "_ukai/projects/list": Array<ProjectInfo>;
+  "_ukai/projects/add": ProjectInfo;
+  "_ukai/projects/remove": null;
+  "_ukai/projects/make_primary": ProjectInfo;
+  "_ukai/projects/relocate": ProjectInfo;
+  "_ukai/projects/remove_copy": null;
+  "_ukai/transfer/plan": CopyPlan;
+  "_ukai/transfer/start": string;
+  "_ukai/threads/list": Array<ThreadInfo>;
+  "_ukai/threads/start": StartedThread;
+  "_ukai/threads/prompt": null;
+  "_ukai/threads/stop": null;
+  "_ukai/threads/delete": null;
+  "_ukai/threads/rename": null;
+  "_ukai/threads/read": Records;
+  "_ukai/threads/route": Route;
+  "_ukai/thread/open": null;
+  "_ukai/models/list": Array<ModelInfo>;
+  "_ukai/threads/offer": Takeover;
+  "_ukai/threads/adopt": null;
+  "_ukai/web/login": string;
+  "_ukai/web/logout": null;
+  "_ukai/plugins/list": PluginsInfo;
+  "_ukai/plugins/reload": null;
+  "_ukai/plugins/use_defaults": null;
+  "_ukai/plugins/force_release": null;
+  "_ukai/commands/list": Array<CommandInfo>;
+  "_ukai/commands/run": string | null;
+};
+
 export type Takeover = { store_url: string; store_token: string };
 
 export type OfferedThread = { session: string; cwd: string; pid: number; port: number; token: string; lease_token: string; lease_pid: number };

@@ -2,14 +2,20 @@
 // first machine is the one whose ticket let this device in, and any other of the user's machines
 // stands in for it while it is away.
 
+import {
+  type Entry,
+  PEER_PROTOCOL_VERSION,
+  PHONE_SECRET_CHARS,
+  PHONE_TICKET_PREFIX,
+  type Peer,
+  REVOKED,
+  type SignedEntry,
+} from "./generated/peer.ts";
 import type { NodeInfo } from "./generated/ukai.ts";
 import type { Link, Node, Stream } from "./net.d.ts";
 import { type Open, Lines, chunks } from "./wire.ts";
 
-const PEER_VERSION = 2;
-const PREFIX = "phone1";
 const NODE_CHARS = 64;
-const SECRET_CHARS = 32;
 const STORED = "ukai.phone";
 /** The key that a ticket is being used with, until that is done. */
 const ENROLLING = "ukai.phone.enrolling";
@@ -19,40 +25,30 @@ export type Ticket = { node: string; secret: string; relay: string };
 
 /** `undefined` when the text is no ticket. */
 export function readTicket(text: string): Ticket | undefined {
-  const at = text.indexOf(PREFIX);
+  const at = text.indexOf(PHONE_TICKET_PREFIX);
   if (at < 0) return undefined;
-  const rest = text.slice(at + PREFIX.length).trim();
+  const rest = text.slice(at + PHONE_TICKET_PREFIX.length).trim();
   const node = rest.slice(0, NODE_CHARS);
-  const secret = rest.slice(NODE_CHARS, NODE_CHARS + SECRET_CHARS);
-  const relay = rest.slice(NODE_CHARS + SECRET_CHARS);
-  const isHex = /^[0-9a-f]+$/.test(node + secret) && secret.length === SECRET_CHARS;
+  const secret = rest.slice(NODE_CHARS, NODE_CHARS + PHONE_SECRET_CHARS);
+  const relay = rest.slice(NODE_CHARS + PHONE_SECRET_CHARS);
+  const isHex = /^[0-9a-f]+$/.test(node + secret) && secret.length === PHONE_SECRET_CHARS;
   return isHex && /^https?:\/\/[^\s]+$/.test(relay) ? { node, secret, relay } : undefined;
 }
 
-type Signed = { payload: string; signature: string };
 type Kept = {
   key: string;
   relay: string;
   /** The machines to try, the one that worked last first. */
   machines: string[];
   /** The directory as the machines signed it, by what each entry is about and who wrote it. */
-  directory: Record<string, Signed>;
+  directory: Record<string, SignedEntry>;
 };
-
-type Said =
-  | { type: "hello"; version: number; name: string }
-  | { type: "welcome" }
-  | { type: "refused"; reason: string }
-  | { type: "digest" }
-  | { type: "entries"; entries: Signed[] };
-
-const REVOKED = "revoked";
 
 /** The user shut this device out, for good. */
 export class Refused extends Error {}
 
 function refusal(reason: string): Error {
-  return reason.includes(REVOKED) ? new Refused(reason) : new Error(reason);
+  return reason === REVOKED ? new Refused(reason) : new Error(reason);
 }
 
 function hex(bytes: Uint8Array): string {
@@ -63,24 +59,26 @@ function unhex(text: string): Uint8Array {
   return Uint8Array.from(text.match(/../g) ?? [], (pair) => Number.parseInt(pair, 16));
 }
 
-type Stamp = { wall_ms: number; counter: number };
+/** Whether `news` is to stand in place of `known`, as machines decide it. */
+function isNewer(news: SignedEntry, known: SignedEntry): boolean {
+  const [now, before] = [read(news).stamp, read(known).stamp];
+  if (now.wall_ms !== before.wall_ms) return now.wall_ms > before.wall_ms;
+  if (now.counter !== before.counter) return now.counter > before.counter;
+  return news.payload > known.payload;
+}
+
+function read(entry: SignedEntry): Entry {
+  return JSON.parse(entry.payload);
+}
 
 /** Keeps the newest entry of every author about everything. Machines check the signatures. */
-export function merged(known: Record<string, Signed>, news: Signed[]): Record<string, Signed> {
+export function merged(known: Record<string, SignedEntry>, news: SignedEntry[]): Record<string, SignedEntry> {
   const directory = { ...known };
-  const read = (entry: Signed) =>
-    JSON.parse(entry.payload) as { key: unknown; author: string; stamp: Stamp };
   for (const entry of news) {
-    const { key, author, stamp } = read(entry);
+    const { key, author } = read(entry);
     const about = JSON.stringify([key, author]);
     const before = directory[about];
-    if (before) {
-      const { wall_ms, counter } = read(before).stamp;
-      if (wall_ms > stamp.wall_ms || (wall_ms === stamp.wall_ms && counter >= stamp.counter)) {
-        continue;
-      }
-    }
-    directory[about] = entry;
+    if (!before || isNewer(entry, before)) directory[about] = entry;
   }
   return directory;
 }
@@ -100,7 +98,7 @@ async function within<T>(work: Promise<T>, what: string): Promise<T> {
 /** The machine lets a key in with a ticket, and may do so without this page hearing of it. So the same
  * ticket goes with the same key again, also after a reload. */
 export function enrollingKey(secret: string): string {
-  const known = JSON.parse(localStorage.getItem(ENROLLING) ?? "{}") as { secret?: string; key?: string };
+  const known: { secret?: string; key?: string } = JSON.parse(localStorage.getItem(ENROLLING) ?? "{}");
   if (known.secret === secret && known.key) return known.key;
   const key = hex(crypto.getRandomValues(new Uint8Array(32)));
   localStorage.setItem(ENROLLING, JSON.stringify({ secret, key }));
@@ -122,7 +120,9 @@ export class Phone {
 
   static stored(name: string): Phone | undefined {
     const text = localStorage.getItem(STORED);
-    return text ? new Phone(JSON.parse(text) as Kept, name) : undefined;
+    if (!text) return undefined;
+    const kept: Kept = JSON.parse(text);
+    return new Phone(kept, name);
   }
 
   static forget(): void {
@@ -168,16 +168,16 @@ export class Phone {
     const link = await within(dialed, "the machine");
     const peer = await link.open();
     const lines = this.#listen(peer);
-    const say = (message: object) =>
+    const say = (message: Peer) =>
       peer.send(new TextEncoder().encode(`${JSON.stringify(message)}\n`));
-    const next = async (): Promise<Said> => {
+    const next = async (): Promise<Peer> => {
       const { value, done } = await within(lines.next(), "the machine");
       if (done) throw new Error("the machine hung up");
       return value;
     };
     await say({
       type: "hello",
-      version: PEER_VERSION,
+      version: PEER_PROTOCOL_VERSION,
       name: this.name,
       secret: secret ?? null,
       contracts: {},
@@ -185,8 +185,8 @@ export class Phone {
     });
     const hello = await next();
     if (hello.type === "refused") throw refusal(hello.reason);
-    if (hello.type === "hello" && hello.version !== PEER_VERSION) {
-      const isOlder = hello.version < PEER_VERSION;
+    if (hello.type === "hello" && hello.version !== PEER_PROTOCOL_VERSION) {
+      const isOlder = hello.version < PEER_PROTOCOL_VERSION;
       throw new Error(
         isOlder
           ? `${hello.name} has an older version of ukai: update makima there`
@@ -200,17 +200,20 @@ export class Phone {
     return { link, peer, machine };
   }
 
-  async *#listen(stream: Stream): AsyncGenerator<Said> {
+  async *#listen(stream: Stream): AsyncGenerator<Peer> {
     const lines = new Lines();
     for (;;) {
       const chunk = await stream.receive();
       if (!chunk) return;
-      for (const line of lines.push(chunk)) yield JSON.parse(line) as Said;
+      for (const line of lines.push(chunk)) {
+        const said: Peer = JSON.parse(line);
+        yield said;
+      }
     }
   }
 
   /** Carries the directory between machines that never met. */
-  async #gossip(lines: AsyncGenerator<Said>, say: (said: object) => Promise<void>): Promise<void> {
+  async #gossip(lines: AsyncGenerator<Peer>, say: (said: Peer) => Promise<void>): Promise<void> {
     try {
       await say({ type: "digest", digest: [] });
       for await (const said of lines) {

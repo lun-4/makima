@@ -4,8 +4,8 @@
 import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Daemon } from "./daemon.ts";
-import look from "./generated/look.json" with { type: "json" };
-import type { CopyPlan, NodeInfo, ProjectInfo } from "./generated/ukai.ts";
+import look from "./generated/look.ts";
+import type { NodeInfo, ProjectInfo } from "./generated/ukai.ts";
 import { Phone, readTicket } from "./phone.ts";
 import { textOf } from "./rpc.ts";
 import { useStore } from "./ui/store.ts";
@@ -214,7 +214,7 @@ function App() {
   const show = (id: string) => go({ tab: "threads", open: { thread: id } });
   const copyTo = async (project: ProjectInfo, to: string) => {
     try {
-      const plan = await daemon.ask<CopyPlan>("_ukai/transfer/plan", { project: project.id, to, from: null });
+      const plan = await daemon.ask("_ukai/transfer/plan", { project: project.id, to, from: null });
       const start = () =>
         void daemon.tell("_ukai/transfer/start", { project: project.id, to, from: plan.from });
       setAsk({

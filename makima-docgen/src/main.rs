@@ -38,7 +38,7 @@ type Page = (&'static str, fn() -> Result<String>);
 /// What the web client takes from the Rust side.
 const WEB_DIR: &str = "ukai-web/app/src/generated";
 
-const PAGES: [Page; 12] = [
+const PAGES: [Page; 14] = [
     ("tools", || Ok(gen_tools::generate())),
     ("plugins", || Ok(gen_plugins::generate())),
     ("providers", || Ok(gen_providers::generate())),
@@ -50,7 +50,9 @@ const PAGES: [Page; 12] = [
     ("ukai-contracts", || Ok(gen_ukai::generate())),
     ("makima.ts", gen_web::worker_protocol),
     ("ukai.ts", gen_web::ukai_protocol),
-    ("look.json", gen_web::look),
+    ("records.ts", gen_web::records),
+    ("peer.ts", gen_web::peer),
+    ("look.ts", gen_web::look),
 ];
 
 fn page_path(section: &str) -> PathBuf {

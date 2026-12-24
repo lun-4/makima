@@ -3,9 +3,8 @@
 
 import { type CSSProperties, type ReactNode, memo } from "react";
 import type { InlineStyle, Line, Style } from "../generated/makima.ts";
-import look from "../generated/look.json" with { type: "json" };
+import look from "../generated/look.ts";
 
-const NAMED = look.styles as unknown as Record<string, InlineStyle>;
 
 function rgb(color: number[]): string {
   return `rgb(${color.join(" ")})`;
@@ -13,7 +12,7 @@ function rgb(color: number[]): string {
 
 export function css(style: Style | undefined): CSSProperties | undefined {
   if (!style || style === "default") return undefined;
-  const of = "named" in style ? (NAMED[style.named] ?? hexOf(style.named)) : style.inline;
+  const of = "named" in style ? (look.styles[style.named] ?? hexOf(style.named)) : style.inline;
   if (!of) return undefined;
   const [fg, bg] = of.reversed ? [of.bg ?? look.background, of.fg ?? look.foreground] : [of.fg, of.bg];
   return {

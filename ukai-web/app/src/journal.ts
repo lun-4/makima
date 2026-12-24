@@ -1,59 +1,20 @@
 // The conversation of each agent, put together from the records of a thread's journal. Worker and
 // daemon send the same records, so a thread reads the same with a worker and without one.
 
-export type Block =
-  | { type: "text"; text: string }
-  | { type: "thinking"; thinking: string }
-  | { type: "redacted_thinking" }
-  | { type: "tool_use"; id: string; name: string; input: unknown }
-  | { type: "tool_result"; tool_use_id: string; content: string; is_error?: boolean }
-  | { type: "image"; source: { media_type: string; data: string } };
+import type {
+  ContentBlock,
+  Message,
+  ModelId,
+  SessionRecord,
+  StoredAgentConfig,
+  StoredStateRecord,
+  StoredTokenUsage,
+  TokenUsage,
+} from "./generated/records.ts";
 
-export type StoredMessage = {
-  role: "user" | "assistant";
-  content?: Block[];
-  display_text?: string | null;
-  kind?: string;
-};
-
-/** What was spent, on one model or on all. */
-export type Spent = {
-  input?: number;
-  output?: number;
-  cache_creation?: number;
-  cache_read?: number;
-  cost?: number;
-};
-type ModelSpent = Spent & { provider: string; id: string };
-
-export type JournalRecord =
-  | { t: "group"; records: JournalRecord[] }
-  | { t: "msg"; id: string; agent: string; d: StoredMessage }
-  | { t: "input"; d: { agent?: string | null }; messages: [string, StoredMessage][] }
-  | { t: "compaction"; agent: string; messages: StoredMessage[]; ids?: string[] }
-  | { t: "fork"; agent: string; target?: string | null; note_id: string; note: string }
-  | { t: "agent"; d: { id: string; parent?: string | null; label?: string | null } }
-  | { t: "post"; d: { agent?: string | null; post: { text: string; level?: string } } }
-  | { t: "title"; title: string }
-  | { t: "usage" | "meta"; token_usage?: Spent | null; usage_by_model?: ModelSpent[] }
-  | { t: "state"; d: { agent?: string | null; generation: number; change: StateChange } }
-  | { t: "header" | "history" | "out" | "draft" };
-
-/** How an agent was set up from some generation on. */
-export type AgentConfig = {
-  model: { provider: string; id: string };
-  thinking?: { kind: string; level?: string; tokens?: number } | null;
-  fast: boolean;
-  mode: { id: string };
-};
-/** Only what is needed here. */
-type StateChange = {
-  kind: string;
-  turn?: string;
-  input?: unknown;
-  promoted?: string;
-  preambles?: string[];
-} & Partial<AgentConfig>;
+export type StoredMessage = Message;
+export type JournalRecord = SessionRecord<StoredMessage, TokenUsage, unknown>;
+type ModelSpent = ModelId & StoredTokenUsage;
 
 export type Picture = { type: string; data: string };
 export type Item = { key: string } & (
@@ -123,20 +84,20 @@ export class Journal {
   labels = new Map<string, string>();
   parents = new Map<string, string>();
   results = new Map<string, Result>();
-  #spent: { total: Spent; models: ModelSpent[] } = { total: {}, models: [] };
+  #spent: { total: StoredTokenUsage; models: ModelSpent[] } = { total: totalOf({}), models: [] };
   #conversations = new Map<string, Conversation>();
   /** The generation that each turn was let in with, by turn. */
   #admitted = new Map<string, number>();
   /** That of the turn an agent is in, or was in last. */
   #generations = new Map<string, number>();
-  #configs = new Map<string, [number, AgentConfig][]>();
+  #configs = new Map<string, [number, StoredAgentConfig][]>();
 
   /** Tells which setup the newest answer of an agent has. A change counts from the next turn on. */
   generation(agent: string): number | undefined {
     return this.#generations.get(agent) ?? this.#configs.get(agent)?.at(-1)?.[0];
   }
 
-  config(agent: string, generation: number): AgentConfig | undefined {
+  config(agent: string, generation: number): StoredAgentConfig | undefined {
     return this.#configs.get(agent)?.findLast(([since]) => since <= generation)?.[1];
   }
 
@@ -155,14 +116,13 @@ export class Journal {
   }
 
   /** In the shape that `makima.session.read` gives to plugins. */
-  usage(): { total: Spent; models: ModelSpent[] } {
+  usage(): { total: StoredTokenUsage; models: ModelSpent[] } {
     const { total, models } = this.#spent;
-    const tokens = (of: Spent) =>
+    const tokens = (of: StoredTokenUsage) =>
       (of.input ?? 0) + (of.output ?? 0) + (of.cache_creation ?? 0) + (of.cache_read ?? 0);
     const costs = models.flatMap(({ cost }) => cost ?? []);
     return {
       total: {
-        ...{ input: 0, output: 0, cache_creation: 0, cache_read: 0 },
         ...total,
         ...(costs.length > 0 && { cost: costs.reduce((sum, cost) => sum + cost) }),
       },
@@ -185,8 +145,11 @@ export class Journal {
     switch (record.t) {
       case "group":
         return record.records.flatMap((inner) => this.apply(inner));
-      case "msg":
-        return this.#say(record.agent, record.id, record.d);
+      case "msg": {
+        // Only in the journals of old makimas one of them is missing.
+        const { agent = this.root ?? "", id = `message ${this.#of(agent).length}`, d } = record;
+        return this.#say(agent, id, d);
+      }
       case "input": {
         const agent = record.d.agent;
         return agent ? record.messages.flatMap(([id, said]) => this.#say(agent, id, said)) : [];
@@ -204,7 +167,7 @@ export class Journal {
       case "fork": {
         const conversation = this.#of(record.agent);
         conversation.goBack(record.target);
-        const content: Block[] = [{ type: "text", text: record.note }];
+        const content: ContentBlock[] = [{ type: "text", text: record.note }];
         conversation.add(record.note_id, [], { role: "user", content, kind: "observation" });
         return [record.agent];
       }
@@ -232,28 +195,32 @@ export class Journal {
         return [];
       case "usage":
       case "meta":
-        this.#spent = { total: record.token_usage ?? {}, models: record.usage_by_model ?? [] };
+        this.#spent = { total: totalOf(record.token_usage), models: record.usage_by_model ?? [] };
         return [];
       default:
         return [];
     }
   }
 
-  #setUp({ agent, generation, change }: Extract<JournalRecord, { t: "state" }>["d"]): void {
+  #setUp({ agent, generation, change }: StoredStateRecord): void {
     if (!agent) return;
-    const { kind, turn, model, mode } = change;
-    if (kind === "admitted" && turn) this.#admitted.set(turn, generation);
-    else if (kind === "turn_input" && turn && !change.input && !change.promoted && !change.preambles?.length) {
-      const since = this.#admitted.get(turn);
-      if (since !== undefined) this.#generations.set(agent, since);
-    } else if (kind === "config" && model && mode) {
-      const config = { model, mode, thinking: change.thinking ?? null, fast: change.fast ?? false };
-      this.#configs.set(agent, [...(this.#configs.get(agent) ?? []), [generation, config]]);
+    switch (change.kind) {
+      case "admitted":
+        this.#admitted.set(change.turn, generation);
+        return;
+      case "turn_input": {
+        const since = this.#admitted.get(change.turn);
+        const isFirst = !change.input && !change.promoted && !change.preambles?.length;
+        if (isFirst && since !== undefined) this.#generations.set(agent, since);
+        return;
+      }
+      case "config":
+        this.#configs.set(agent, [...(this.#configs.get(agent) ?? []), [generation, change]]);
     }
   }
 
   #say(agent: string, id: string, message: StoredMessage): string[] {
-    for (const block of message.content ?? []) {
+    for (const block of message.content) {
       if (block.type === "tool_result") {
         const { content, is_error = false } = block;
         this.results.set(block.tool_use_id, { content, is_error });
@@ -264,8 +231,17 @@ export class Journal {
   }
 }
 
+function totalOf(usage: TokenUsage): StoredTokenUsage {
+  return {
+    input: usage.input_tokens ?? 0,
+    output: usage.output_tokens ?? 0,
+    cache_creation: usage.cache_creation_input_tokens ?? 0,
+    cache_read: usage.cache_read_input_tokens ?? 0,
+  };
+}
+
 function shown(id: string, message: StoredMessage, generation: number | undefined): Item[] {
-  const content = message.content ?? [];
+  const { content } = message;
   if (message.role === "user") {
     if (message.kind === "observation" || message.display_text === "") return [];
     const texts = content.flatMap((block) => (block.type === "text" ? [block.text] : []));

@@ -6,12 +6,12 @@ import type { Ask, Thread } from "../thread.ts";
 import { questionsOf } from "../question.ts";
 import { Markdown } from "./text.tsx";
 
-const ANSWERS: [string, PermissionOptionKind, PermissionAnswer["type"], string][] = [
-  ["Allow", "allow_once", "allow_once", "good"],
-  ["For this thread", "allow_always", "allow_session", ""],
-  ["Always in this project", "allow_always", "allow_always_project", ""],
-  ["Always", "allow_always", "allow_always_global", ""],
-  ["Deny", "reject_once", "deny", "bad"],
+const ANSWERS: [string, PermissionOptionKind, PermissionAnswer, string][] = [
+  ["Allow", "allow_once", { type: "allow_once" }, "good"],
+  ["For this thread", "allow_always", { type: "allow_session" }, ""],
+  ["Always in this project", "allow_always", { type: "allow_always_project" }, ""],
+  ["Always", "allow_always", { type: "allow_always_global" }, ""],
+  ["Deny", "reject_once", { type: "deny" }, "bad"],
 ];
 
 function Permission({ thread, ask }: { thread: Thread; ask: Extract<Ask, { kind: "permission" }> }) {
@@ -29,8 +29,8 @@ function Permission({ thread, ask }: { thread: Thread; ask: Extract<Ask, { kind:
       </p>
       <pre className="scopes">{scopes.length ? scopes.join("\n") : ask.params.toolCall.title}</pre>
       <div className="choices">
-        {ANSWERS.map(([label, option, type, look]) => (
-          <button key={type} type="button" className={look} onClick={() => give(option, { type } as PermissionAnswer)}>
+        {ANSWERS.map(([label, option, answer, look]) => (
+          <button key={label} type="button" className={look} onClick={() => give(option, answer)}>
             {label}
           </button>
         ))}

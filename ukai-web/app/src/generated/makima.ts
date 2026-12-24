@@ -3,8 +3,8 @@
 export type MakimaId = string;
 export type AgentId = MakimaId;
 export type TurnId = MakimaId;
-/** `off`, `adaptive`, an effort, or a budget in tokens. */
-export type ThinkingSetting = string | number;
+/** A number is a budget in tokens. */
+export type ThinkingSetting = "off" | "adaptive" | Effort | number;
 export type ThinkingConfig = StoredThinking;
 
 export const SESSION_PROMPT = "session/prompt";
@@ -1279,3 +1279,193 @@ export type TokenUsage = { input_tokens: number; output_tokens: number; cache_cr
 export type HistoryTip = { len: number; message_id: MakimaId; digest: number };
 
 export type MeasuredTip = { request: number } & HistoryTip;
+
+/** What a client asks. */
+export type Requests = {
+  "session/prompt": PromptParams;
+  "_makima/hello": HelloParams;
+  "_makima/sync": null;
+  "_makima/subscribe": SubscribeParams;
+  "_makima/session/open": OpenParams;
+  "_makima/session/close": CloseParams;
+  "_makima/session/delete": DeleteParams;
+  "_makima/session/list": ListParams;
+  "_makima/session/retitle": RetitleParams;
+  "_makima/shutdown": null;
+  "_makima/journal/replay": SessionParams;
+  "_makima/session/sync": SessionParams;
+  "_makima/session/configure": ConfigureParams;
+  "_makima/session/interrupted": SessionParams;
+  "_makima/session/plan": PlanParams;
+  "_makima/session/plan/read": PlanReadParams;
+  "_makima/session/plan/approve": ApproveParams;
+  "_makima/session/compact": CompactParams;
+  "_makima/session/background": BackgroundParams;
+  "_makima/session/wake": WakeParams;
+  "_makima/session/rewind": RewindParams;
+  "_makima/session/rewind/commit": RewindCommit;
+  "_makima/session/aside": AsideParams;
+  "_makima/queue/list": QueueListParams;
+  "_makima/queue/remove": QueueRemoveParams;
+  "_makima/tool/body": ToolBodyParams;
+  "_makima/tool/headers": ToolHeadersParams;
+  "_makima/ui/plan/edit": PlanEditParams;
+  "_makima/ui/editor/save": EditorSave;
+  "_makima/ui/label": LabelParams;
+  "_makima/references/list": ReferenceListParams;
+  "_makima/references/expand": ExpandParams;
+  "_makima/files/list": FilesListParams;
+  "_makima/files/complete": FilesCompleteParams;
+  "_makima/files/exist": FilesExistParams;
+  "_makima/state/get": StateGetParams;
+  "_makima/state/set": StateSetParams;
+  "_makima/commands/run": CommandRunParams;
+  "_makima/models/catalog": null;
+  "_makima/session/models/capabilities": CapabilitiesParams;
+};
+
+/** What it is answered. */
+export type Answers = {
+  "session/prompt": PromptResult;
+  "_makima/hello": HelloResult;
+  "_makima/sync": null;
+  "_makima/subscribe": SubscribeResult;
+  "_makima/session/open": OpenedSession;
+  "_makima/session/close": Closed;
+  "_makima/session/delete": null;
+  "_makima/session/list": Array<SessionRow>;
+  "_makima/session/retitle": null;
+  "_makima/shutdown": ShutdownResult;
+  "_makima/journal/replay": SubscribeResult;
+  "_makima/session/sync": null;
+  "_makima/session/configure": Configured;
+  "_makima/session/interrupted": Interrupted;
+  "_makima/session/plan": null;
+  "_makima/session/plan/read": PlanContent;
+  "_makima/session/plan/approve": Approved;
+  "_makima/session/compact": null;
+  "_makima/session/background": BackgroundResult;
+  "_makima/session/wake": null;
+  "_makima/session/rewind": RewindOffer;
+  "_makima/session/rewind/commit": RewindResult;
+  "_makima/session/aside": null;
+  "_makima/queue/list": QueueList;
+  "_makima/queue/remove": QueueRemoveResult;
+  "_makima/tool/body": ToolBody;
+  "_makima/tool/headers": ToolHeaders;
+  "_makima/ui/plan/edit": null;
+  "_makima/ui/editor/save": null;
+  "_makima/ui/label": LabelResult;
+  "_makima/references/list": ReferenceList;
+  "_makima/references/expand": Expansion;
+  "_makima/files/list": FilesList;
+  "_makima/files/complete": FilesCompletion;
+  "_makima/files/exist": FilesExist;
+  "_makima/state/get": StateValue;
+  "_makima/state/set": null;
+  "_makima/commands/run": CommandOutcome;
+  "_makima/models/catalog": Array<ModelEntry>;
+  "_makima/session/models/capabilities": ModelCapabilities;
+};
+
+/** What a client tells. */
+export type Notices = {
+  "session/cancel": CancelParams;
+  "_makima/unsubscribe": SessionParams;
+  "_makima/session/activate": SessionParams;
+  "_makima/mcp/toggle": McpToggle;
+  "_makima/session/hold": HoldParams;
+  "_makima/session/plan/approve/cancel": ApproveCancel;
+  "_makima/session/shell/run": ShellParams;
+  "_makima/session/shell/cancel": ShellCancel;
+  "_makima/session/draft": DraftParams;
+  "_makima/session/title": TitleParams;
+  "_makima/session/rewind/cancel": RewindCancel;
+  "_makima/session/login": LoginParams;
+  "_makima/session/login/answer": LoginAnswer;
+  "_makima/session/login/cancel": LoginParams;
+  "_makima/session/aside/cancel": AsideCancel;
+  "_makima/tool/buf/resync": ToolBufResync;
+  "_makima/tool/click": ToolClick;
+  "_makima/appearance": Appearance;
+  "_makima/ui/win/event": WindowEventParams;
+  "_makima/ui/win/resync": WindowResync;
+  "_makima/ui/splash/show": SplashShow;
+  "_makima/ui/splash/taken": SplashTaken;
+  "_makima/ui/splash/hide": SplashHide;
+  "_makima/ui/picker/event": PickerEventParams;
+  "_makima/ui/click": BarClick;
+  "_makima/ui/toast/event": ToastEventParams;
+  "_makima/ui/keymaps/press": KeymapPress;
+  "_makima/ui/views": ViewSnapshot;
+  "_makima/ui/notify": ClientNotice;
+  "_makima/ui/session/restored": SessionRestored;
+  "_makima/ui/session/closed": SessionClosed;
+  "_makima/session/notify": SessionNotify;
+  "_makima/ui/chat/closed": ChatClosed;
+  "_makima/ui/autocmd": Autocmd;
+  "_makima/ui/version": VersionInfo;
+  "_makima/ui/clock_format": ClockFormatParams;
+  "_makima/files/cancel": FilesCancel;
+  "_makima/commands/complete": CompleteParams;
+  "_makima/commands/complete/event": CompletionEventParams;
+  "_makima/session/models/refresh": SessionParams;
+  "_makima/session/models/assign": AssignTierParams;
+};
+
+/** What a worker tells. */
+export type News = {
+  "_makima/unsubscribed": SessionParams;
+  "_makima/storage": StorageState;
+  "_makima/handover": Handover;
+  "_makima/clients": ClientsParams;
+  "_makima/notice": WorkerNotice;
+  "_makima/mcp/list": McpList;
+  "_makima/journal/start": JournalStart;
+  "_makima/journal": JournalEvent;
+  "_makima/journal/saved": JournalSaved;
+  "_makima/session/event": SessionEventParams;
+  "_makima/session/root": RootNewsParams;
+  "_makima/session/input": InputState;
+  "_makima/session/config": ConfigState;
+  "_makima/session/state": SessionState;
+  "_makima/session/admitted": Admitted;
+  "_makima/session/cancelled": Cancelled;
+  "_makima/session/shell/news": ShellNewsParams;
+  "_makima/session/login/news": LoginNewsParams;
+  "_makima/session/aside/news": AsideNewsParams;
+  "_makima/tool/buf": ToolBufUpdate;
+  "_makima/tool/redrawn": ToolRedrawn;
+  "_makima/answered": Answered;
+  "_makima/ask/withdrawn": Withdrawn;
+  "_makima/ui/win/open": WindowOpen;
+  "_makima/ui/win/update": WindowUpdate;
+  "_makima/ui/win/command": WindowCommandParams;
+  "_makima/ui/splash/update": SplashUpdate;
+  "_makima/ui/action": UiAction;
+  "_makima/ui/bar": BarSnapshot;
+  "_makima/ui/toast": ToastSnapshot;
+  "_makima/ui/keymaps": KeymapSnapshot;
+  "_makima/ui/hints": HintSnapshot;
+  "_makima/commands/list": CommandList;
+  "_makima/commands/news": CommandNewsParams;
+  "_makima/commands/complete/update": CompletionUpdate;
+  "_makima/modes/list": ModeList;
+  "_makima/session/models": ModelList;
+};
+
+/** What a worker asks. */
+export type Questions = {
+  "session/request_permission": PermissionParams;
+  "_makima/question": QuestionParams;
+  "_makima/auth/required": AuthRequiredParams;
+  "_makima/commands/frontend": FrontendParams;
+};
+
+/** What it is answered. */
+export type Replies = {
+  "session/request_permission": PermissionResult;
+  "_makima/question": QuestionResult;
+  "_makima/auth/required": null;
+  "_makima/commands/frontend": FrontendAnswer;
+};

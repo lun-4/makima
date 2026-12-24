@@ -3,25 +3,24 @@
 import {
   EVENT,
   type Event as News,
-  type Enrolled,
   HELLO,
   type NodeInfo,
   PROTOCOL_VERSION,
   type ProjectInfo,
   REFUSED_CODE,
-  type Requests,
   type ThreadInfo,
   type Welcome,
 } from "./generated/ukai.ts";
+import type * as Ukai from "./generated/ukai.ts";
 import type { Draft } from "./draft.ts";
+import { Pauses } from "./pauses.ts";
 import { Phone, Refused, type Ticket } from "./phone.ts";
-import { type Peer, Rpc, RpcError, textOf } from "./rpc.ts";
+import { type Answers, type Peer, type Requests, Rpc, RpcError, textOf } from "./rpc.ts";
 import { Store } from "./store.ts";
 import { openSocket } from "./wire.ts";
 
 const TOKEN = "ukai.token";
 const NAME = "ukai.name";
-const WAITS_MS = [250, 500, 1000, 2000, 3000];
 
 export type Contact =
   | { kind: "looking" }
@@ -31,6 +30,9 @@ export type Contact =
   | { kind: "out"; reason: string };
 
 export type Said = { text: string; bad: boolean; thread?: ThreadInfo };
+
+/** What the daemon itself answers. */
+type Asked = keyof Ukai.Requests & keyof Ukai.Answers;
 
 export class Daemon extends Store {
   contact: Contact = { kind: "looking" };
@@ -49,7 +51,7 @@ export class Daemon extends Store {
   #phone: Phone | undefined;
   #code: string | undefined;
   #running = false;
-  #wake: (() => void) | undefined;
+  #pauses = new Pauses();
   #main: Rpc | undefined;
 
   constructor(isPhone: boolean) {
@@ -120,7 +122,7 @@ export class Daemon extends Store {
       void alive?.catch(() => {}).finally(() => clearTimeout(late));
       return;
     }
-    this.#wake?.();
+    this.#pauses.wake();
   }
 
   #start(): void {
@@ -144,7 +146,7 @@ export class Daemon extends Store {
     const token = this.#phone ? "" : (code ?? localStorage.getItem(TOKEN) ?? "");
     const hello = { protocol_version: PROTOCOL_VERSION, token, client: this.name };
     try {
-      this.welcome = await rpc.request<Welcome>(HELLO, hello);
+      this.welcome = await rpc.request(HELLO, hello);
     } catch (error) {
       rpc.close();
       // A code that somebody used already is no reason to give up a token that still works.
@@ -162,19 +164,19 @@ export class Daemon extends Store {
   }
 
   /** Asks on a connection of its own: a provider or a copy may take its time. */
-  async ask<T>(method: keyof Requests, params: Requests[typeof method]): Promise<T> {
+  async ask<M extends Asked>(method: M, params: Requests[M]): Promise<Answers[M]> {
     const rpc = await this.connect({ notice() {}, request() {}, closed() {} });
     try {
-      return await rpc.request<T>(method, params);
+      return await rpc.request(method, params);
     } finally {
       rpc.close();
     }
   }
 
   /** As {@link ask}, for something whose only answer is that it is done. */
-  async tell(method: keyof Requests, params: Requests[typeof method], done?: string) {
+  async tell<M extends Asked>(method: M, params: Requests[M], done?: string) {
     try {
-      await this.ask<Enrolled | null>(method, params);
+      await this.ask(method, params);
       if (done) this.say(done);
       return true;
     } catch (error) {
@@ -185,12 +187,11 @@ export class Daemon extends Store {
 
   async #run(): Promise<void> {
     this.#running = true;
-    let tries = 0;
     while (this.#running) {
       let reason: string;
       try {
         const closed = await this.#follow();
-        tries = 0;
+        this.#pauses.worked();
         reason = await closed;
       } catch (error) {
         reason = textOf(error);
@@ -208,11 +209,7 @@ export class Daemon extends Store {
       const since = this.contact.kind === "lost" ? this.contact.since : Date.now();
       this.contact = { kind: "lost", since, reason };
       this.changed();
-      const wait = WAITS_MS[Math.min(tries++, WAITS_MS.length - 1)];
-      await new Promise<void>((done) => {
-        this.#wake = done;
-        setTimeout(done, wait);
-      });
+      await this.#pauses.next();
     }
   }
 
@@ -224,7 +221,7 @@ export class Daemon extends Store {
     });
     const rpc = await this.connect({
       notice: (method, params) => {
-        if (method === EVENT) this.#hear(rpc, params as News);
+        if (method === EVENT) this.#hear(rpc, params);
       },
       request: () => {},
       closed: over,
@@ -238,8 +235,8 @@ export class Daemon extends Store {
 
   async #directory(rpc: Rpc): Promise<void> {
     const [nodes, projects] = await Promise.all([
-      rpc.request<NodeInfo[]>("_ukai/nodes/list", {}),
-      rpc.request<ProjectInfo[]>("_ukai/projects/list", {}),
+      rpc.request("_ukai/nodes/list", {}),
+      rpc.request("_ukai/projects/list", {}),
     ]);
     this.nodes = nodes;
     this.projects = projects;
@@ -248,7 +245,7 @@ export class Daemon extends Store {
   }
 
   async #listThreads(rpc: Rpc): Promise<void> {
-    this.threads = await rpc.request<ThreadInfo[]>("_ukai/threads/list", {});
+    this.threads = await rpc.request("_ukai/threads/list", {});
     this.changed();
   }
 

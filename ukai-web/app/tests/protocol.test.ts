@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { updated } from "../src/buffer.ts";
 import { Cursor, Journal, type JournalRecord, type StoredMessage } from "../src/journal.ts";
 import { Draft, type Picture } from "../src/draft.ts";
+import { mentionIn } from "../src/mentions.ts";
 import { enrollingKey, merged, readTicket } from "../src/phone.ts";
 import { questionsOf } from "../src/question.ts";
 import { Fates } from "../src/revocation.ts";
@@ -72,7 +73,7 @@ test("a plugin reads what the model gets, and what was spent", () => {
 
   const small = { provider: "p", id: "small", input: 1, cost: 0.5 };
   const large = { provider: "p", id: "large", input: 9, cost: 1 };
-  journal.apply({ t: "usage", token_usage: { input: 10 }, usage_by_model: [small, large] });
+  journal.apply({ t: "usage", token_usage: { input_tokens: 10 }, usage_by_model: [small, large] });
   const { total, models } = journal.usage();
   assert.deepEqual([total.input, total.output, total.cost], [10, 0, 1.5]);
   assert.deepEqual(models, [large, small]);
@@ -131,6 +132,16 @@ test("the newest entry of an author about something is kept", () => {
   const first = merged({}, [entry("a", 2, "new"), entry("a", 1, "old"), entry("b", 1, "other")]);
   const names = Object.values(first).map(({ payload }) => JSON.parse(payload).name);
   assert.deepEqual(names.sort(), ["new", "other"]);
+  // Of two that are as new, every machine and phone keeps the same one.
+  const [one, two] = [entry("a", 3, "one"), entry("a", 3, "two")];
+  for (const news of [[one, two], [two, one]]) assert.deepEqual(Object.values(merged({}, news)), [two]);
+});
+
+test("a mention starts a word, as for the daemon", () => {
+  assert.equal(mentionIn("fix @node:desk it"), "@node:desk ");
+  assert.equal(mentionIn('@project:"my app" x'), '@project:"my app" ');
+  assert.equal(mentionIn("mail me@node:desk now"), undefined);
+  assert.equal(mentionIn("still typing @node:desk"), undefined);
 });
 
 test("a message keeps the setup of its turn, also when the agent changes later", () => {

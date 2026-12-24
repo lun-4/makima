@@ -3,10 +3,8 @@ import type { Daemon } from "../daemon.ts";
 import type {
   CommandInfo,
   CopyInfo,
-  Invitation,
   NodeInfo,
   ProjectInfo,
-  RevocationImpact,
   ThreadInfo,
 } from "../generated/ukai.ts";
 import { Pick, type Question, age } from "./parts.tsx";
@@ -239,7 +237,7 @@ export function Machines({ daemon, ask }: { daemon: Daemon; ask: Ask }) {
     // Whoever stays takes others along, and what those had revoked is no question any more.
     const checks = (checked: string[]) =>
       fates.next(checked, (keep_nodes, decline_revocations) =>
-        daemon.ask<RevocationImpact>("_ukai/nodes/impact", { node: node.id, keep_nodes, decline_revocations }),
+        daemon.ask("_ukai/nodes/impact", { node: node.id, keep_nodes, decline_revocations }),
       );
     try {
       const first = await checks([]);
@@ -273,7 +271,7 @@ export function Machines({ daemon, ask }: { daemon: Daemon; ask: Ask }) {
     ask({ title, text: [help], input: text, yes: "Done", then: () => {} });
   const ticket = async () => {
     try {
-      const text = await daemon.ask<string>("_ukai/nodes/ticket", {});
+      const text = await daemon.ask("_ukai/nodes/ticket", {});
       show(
         "Let a machine in",
         `makima daemon enroll ${text}`,
@@ -285,7 +283,7 @@ export function Machines({ daemon, ask }: { daemon: Daemon; ask: Ask }) {
   };
   const phone = async () => {
     try {
-      const { ticket: text, url } = await daemon.ask<Invitation>("_ukai/nodes/invite", {});
+      const { ticket: text, url } = await daemon.ask("_ukai/nodes/invite", {});
       show(
         "Let a phone in",
         url ?? text,
@@ -297,7 +295,7 @@ export function Machines({ daemon, ask }: { daemon: Daemon; ask: Ask }) {
   };
   const listCommands = async () => {
     try {
-      const found = await daemon.ask<CommandInfo[]>("_ukai/commands/list", {});
+      const found = await daemon.ask("_ukai/commands/list", {});
       if (found.length) setCommands(found);
       else daemon.say("No plugin of the daemon has a command.");
     } catch (error) {
@@ -315,7 +313,7 @@ export function Machines({ daemon, ask }: { daemon: Daemon; ask: Ask }) {
       yes: "Run",
       then: (text) =>
         void daemon
-          .ask<string | null>("_ukai/commands/run", { name, arguments: text })
+          .ask("_ukai/commands/run", { name, arguments: text })
           .then((shown) => daemon.say(shown || "Done"), daemon.complain),
     });
   };

@@ -349,11 +349,13 @@ function Menu({ thread }: { thread: Thread }) {
       return <Pick title="Mode" options={options} pick={(id) => configure({ type: "mode", id })} close={close} />;
     }
     case "thinking": {
-      const now = String(config?.settings.thinking);
-      const all = ["off", "adaptive", "minimal", "low", "medium", "high", "xhigh", "max"];
+      const now = config?.settings.thinking;
+      const all = ["off", "adaptive", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
       const options = all.map((name) => ({ key: name, label: name, chosen: name === now }));
-      const pick = (thinking: string) =>
-        configure({ type: "model", selection: { thinking }, save: "nothing" });
+      const pick = (key: string) => {
+        const thinking = all.find((name) => name === key);
+        if (thinking) configure({ type: "model", selection: { thinking }, save: "nothing" });
+      };
       return <Pick title="Thinking" options={options} pick={pick} close={close} />;
     }
     case "permissions": {

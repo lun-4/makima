@@ -4,17 +4,14 @@
 import { updated } from "./buffer.ts";
 import type { Daemon } from "./daemon.ts";
 import { type Desk, Draft, type Picture } from "./draft.ts";
-import look from "./generated/look.json" with { type: "json" };
+import look from "./generated/look.ts";
 import {
-  type Admitted,
   ANSWERED,
   APPEARANCE,
   ASK_WITHDRAWN,
   AUTH_REQUIRED,
-  type AuthRequiredParams,
   type AgentId,
   type AgentView,
-  type Answered,
   type AnswerKey,
   BAR,
   BAR_CLICK,
@@ -29,49 +26,40 @@ import {
   COMMANDS_RUN,
   EDITOR_SAVE,
   type CommandInfo,
-  type CommandNewsParams,
   type CommandOutcome,
   type CompletionItem,
-  type CompletionUpdate,
   type ConfigState,
-  type Configured,
   type ConfigureChange,
   type ContentBlock,
-  type Effort,
   FILES_CANCEL,
   FILES_COMPLETE,
   FILES_LIST,
   type FilesCompletion,
-  type FilesList,
-  type FrontendParams,
   HINTS,
   type HintSnapshot,
   type InputState,
   JOURNAL,
   JOURNAL_SAVED,
   JOURNAL_START,
-  type JournalEvent,
-  type JournalSaved,
-  type JournalStart,
   KEYMAPS,
   KEYMAP_PRESS,
   type KeymapEntry,
-  type KeymapSnapshot,
   type KeyEvent,
   type LabelParams,
-  type LabelResult,
   type ListPicker,
   MESSAGE_LABEL,
+  METHOD_NOT_FOUND,
   type MessageLabel,
   MODELS_LIST,
   MODELS_REFRESH,
   MODES_LIST,
   type ModeInfo,
-  type ModeList,
   type ModelEntry,
-  type ModelList,
   NO_CLIENT_ATTACHED_CODE,
-  type EditorSave,
+  type Notices,
+  type EditorResult,
+  type FrontendAnswer,
+  type FrontendRequest,
   type OpenEditor,
   PICKER_EVENT,
   type PermissionParams,
@@ -81,6 +69,7 @@ import {
   QUEUE_REMOVE,
   type QueueEntryId,
   type QuestionParams,
+  type QuestionResult,
   SESSION_ADMITTED,
   SESSION_BACKGROUND,
   SESSION_CANCEL,
@@ -97,17 +86,15 @@ import {
   STATE_SET,
   SUBSCRIBE,
   type SessionEventParams,
+  type SessionReply,
   type SessionRequest,
   type SessionState,
   type SessionView,
-  type StateGetParams,
-  type StateSetParams,
-  type StateValue,
-  type SubscribeResult,
   type ThinkingConfig,
   type ThinkingSetting,
   TOAST,
   TOAST_EVENT,
+  type ToastEvent,
   TOOL_BODY,
   TOOL_BUF,
   TOOL_BUF_RESYNC,
@@ -115,11 +102,7 @@ import {
   TOOL_HEADERS,
   TOOL_REDRAWN,
   type ToastSnapshot,
-  type ToolBody,
-  type ToolBufUpdate,
   type ToolClickTarget,
-  type ToolHeaders,
-  type ToolRedrawn,
   UI_ACTION,
   type UiAction,
   VIEWS,
@@ -132,26 +115,25 @@ import {
   type WindowCommandParams,
   type WindowConfig,
   type WindowEvent,
-  type WindowOpen,
-  type WindowUpdate,
-  type Withdrawn,
 } from "./generated/makima.ts";
-import type { Records, StartedThread, ThreadInfo } from "./generated/ukai.ts";
-import { type AgentConfig, Cursor, Journal, type JournalRecord } from "./journal.ts";
-import { LOST, type Reply, Rpc, RpcError, textOf } from "./rpc.ts";
+import type { StoredThinking } from "./generated/records.ts";
+import type { NewThread, Records, ThreadInfo } from "./generated/ukai.ts";
+import { Cursor, Journal, type JournalRecord } from "./journal.ts";
+import { Pauses } from "./pauses.ts";
+import { type Answers, LOST, type Notice, type Question, type Reply, type Requests, Rpc, RpcError, textOf } from "./rpc.ts";
 import { Store } from "./store.ts";
 
-const WAITS_MS = [250, 500, 1000, 2000, 3000];
 const FILES_PER_ANSWER = 2000;
 const MOST_FILES = 20_000;
 const NOT_HERE = "the web client cannot do that";
+const OPENING = "the thread is still being opened";
 /** As many as the terminal client keeps by default. */
 const MOST_RECALLED = 100;
 
-export type Ask = { key: string; from: string | undefined; reply: Reply } & (
-  | { kind: "permission"; params: PermissionParams }
-  | { kind: "question"; params: QuestionParams }
-  | { kind: "login" }
+export type Ask = { key: string; from: string | undefined } & (
+  | { kind: "permission"; params: PermissionParams; reply: Reply<PermissionResult> }
+  | { kind: "question"; params: QuestionParams; reply: Reply<QuestionResult> }
+  | { kind: "login"; reply: Reply<null> }
 );
 
 export type Window = {
@@ -183,7 +165,7 @@ export type Tool = {
 };
 
 export type Menu =
-  | { kind: "picker"; picker: ListPicker; reply: Reply }
+  | { kind: "picker"; picker: ListPicker; reply: Reply<PickerResult> }
   | { kind: "models" | "modes" | "thinking" | "permissions" | "agents" | "keys" };
 
 export type Choice = { label: string; insert: string; detail?: string; descend?: boolean };
@@ -195,7 +177,7 @@ function keyOf(ask: AnswerKey): string {
 /** A file of the worker that the user edits here. */
 export type Edit = {
   file: OpenEditor;
-  reply: Reply;
+  reply: Reply<EditorResult>;
   text: string;
   /** Somebody in the worker waits until the user is done. */
   isLive: boolean;
@@ -239,7 +221,7 @@ export class Thread extends Store {
   menu: Menu | undefined;
   editor: Edit | undefined;
   /** What the worker wants to have edited next. */
-  #edits: { file: OpenEditor; reply: Reply }[] = [];
+  #edits: { file: OpenEditor; reply: Reply<EditorResult> }[] = [];
   toasts: ToastSnapshot["entries"] = [];
   bars: BarSnapshot["items"] = [];
   keymaps: KeymapEntry[] = [];
@@ -277,7 +259,7 @@ export class Thread extends Store {
   /** Prompts that the worker did not confirm yet, by request. */
   #sent = new Map<number, string>();
   #left = false;
-  #wake: (() => void) | undefined;
+  #pauses = new Pauses();
   #toldViews = "";
 
   constructor(daemon: Daemon, info: ThreadInfo) {
@@ -331,14 +313,14 @@ export class Thread extends Store {
     if (editor && editor.text !== editor.file.content) this.#sayUnsaved(fileOf(editor.file), editor.text);
     for (const { name, text } of editor?.earlier ?? []) this.#sayUnsaved(name, text);
     this.editor = undefined;
-    this.#wake?.();
+    this.#pauses.wake();
     this.#rpc?.close();
   }
 
   /** Why nothing can be sent right now. */
   get #closedFor(): string | undefined {
     if (this.lost || !this.#rpc) return "not connected";
-    return this.#isOpen ? undefined : "the thread is still being opened";
+    return this.#isOpen ? undefined : OPENING;
   }
 
   #send(text: string, pictures: Picture[]): string | undefined {
@@ -356,18 +338,17 @@ export class Thread extends Store {
   }
 
   nudge(): void {
-    this.#wake?.();
+    this.#pauses.wake();
   }
 
   // The link
 
   async #run(): Promise<void> {
-    let tries = 0;
     while (!this.#left) {
       let reason: string;
       try {
         const closed = await this.#follow();
-        tries = 0;
+        this.#pauses.worked();
         reason = await closed;
       } catch (error) {
         reason = textOf(error);
@@ -388,11 +369,7 @@ export class Thread extends Store {
       this.windows = [];
       this.#walk = undefined;
       this.changed();
-      const wait = WAITS_MS[Math.min(tries++, WAITS_MS.length - 1)];
-      await new Promise<void>((done) => {
-        this.#wake = done;
-        setTimeout(done, wait);
-      });
+      await this.#pauses.next();
     }
   }
 
@@ -409,8 +386,8 @@ export class Thread extends Store {
       return this.#folderIsBack();
     }
     const rpc = await this.daemon.connect({
-      notice: (method, params) => this.#hear(method, params),
-      request: (method, params, reply) => this.#asked(method, params, reply),
+      notice: (...notice) => this.#hear(...notice),
+      request: (...question) => this.#asked(...question),
       closed: over,
     });
     this.#rpc = rpc;
@@ -419,7 +396,7 @@ export class Thread extends Store {
       await rpc.request("_ukai/thread/open", { machine: info.machine, thread: this.id });
       rpc.notify(APPEARANCE, look.appearance);
       const after = this.#cursor.after();
-      const subscribed = await rpc.request<SubscribeResult>(SUBSCRIBE, {
+      const subscribed = await rpc.request(SUBSCRIBE, {
         session_id: this.id,
         ...(after !== undefined && { after_ord: after, log_version: this.#cursor.logVersion }),
       });
@@ -461,7 +438,8 @@ export class Thread extends Store {
         after_ord: after,
       });
       for (const [ord, record] of page.records) {
-        journal.apply(JSON.parse(record) as JournalRecord);
+        const parsed: JournalRecord = JSON.parse(record);
+        journal.apply(parsed);
         after = ord;
       }
       if (!page.more || !page.records.length) return journal;
@@ -469,9 +447,8 @@ export class Thread extends Store {
   }
 
   async #recall(): Promise<void> {
-    const params: StateGetParams = { type: "input_history", limit: MOST_RECALLED };
     try {
-      const value = await this.#ask<StateValue>(STATE_GET, params);
+      const value = await this.#ask(STATE_GET, { type: "input_history", limit: MOST_RECALLED });
       if (value.type === "input_history") this.history = value.entries;
     } catch {
       // There is nothing to recall then, and everything else works.
@@ -482,9 +459,8 @@ export class Thread extends Store {
   remember(entry: string): void {
     if (!entry || entry === this.history.at(-1)) return;
     this.history = [...this.history, entry].slice(-MOST_RECALLED);
-    const params: StateSetParams = { type: "push_input_history", entry, limit: MOST_RECALLED };
     // Read again, as other clients add to it too.
-    void this.#ask(STATE_SET, params).then(
+    void this.#ask(STATE_SET, { type: "push_input_history", entry, limit: MOST_RECALLED }).then(
       () => this.#recall(),
       () => {},
     );
@@ -499,52 +475,52 @@ export class Thread extends Store {
       };
       const stop = this.daemon.subscribe(look);
       this.#rpc = undefined;
-      this.#wake = look;
+      this.#pauses.wake = look;
       look();
     });
   }
 
-  #ask<T>(method: string, params: object): Promise<T> {
+  #ask<M extends keyof Requests & keyof Answers>(method: M, params: Requests[M]): Promise<Answers[M]> {
     if (!this.#rpc || this.lost) return Promise.reject(new Error("not connected"));
-    return this.#rpc.request<T>(method, params);
+    return this.#rpc.request(method, params);
   }
 
-  #tell(method: string, params: object): void {
+  #tell<M extends keyof Notices>(method: M, params: Notices[M]): void {
     if (!this.lost) this.#rpc?.notify(method, params);
   }
 
   // What the worker says
 
-  #hear(method: string, params: unknown): void {
+  #hear(...[method, params]: Notice): void {
     switch (method) {
       case JOURNAL_START: {
-        const { after_ord } = params as JournalStart;
+        const { after_ord } = params;
         this.#cursor.started(after_ord);
         if (after_ord === undefined) this.journal = new Journal();
         this.live.clear();
         return;
       }
       case JOURNAL: {
-        const { ord, live, record } = params as JournalEvent<JournalRecord>;
+        const { ord, live, record } = params;
         this.#cursor.received(ord, live ?? false);
         // What was streamed is in the record now.
         for (const agent of this.journal.apply(record)) this.live.delete(agent);
         break;
       }
       case JOURNAL_SAVED:
-        this.#cursor.saved((params as JournalSaved).ord);
+        this.#cursor.saved(params.ord);
         return;
       case SESSION_EVENT:
-        this.#happened(params as SessionEventParams);
+        this.#happened(params);
         break;
       case SESSION_INPUT: {
-        const input = params as InputState;
-        this.inputs.set(input.agent, input);
-        if (input.status === "idle") this.live.delete(input.agent);
+        const { agent, status } = params;
+        this.inputs.set(agent, params);
+        if (status === "idle") this.live.delete(agent);
         break;
       }
       case SESSION_CONFIG: {
-        const { agent, config } = params as ConfigState;
+        const { agent, config } = params;
         this.configs.set(agent, config);
         if (config && agent === this.journal.root) {
           this.context.window = config.model.context_window;
@@ -552,30 +528,30 @@ export class Thread extends Store {
         break;
       }
       case SESSION_STATE:
-        this.state = params as SessionState;
+        this.state = params;
         break;
       case SESSION_ADMITTED: {
-        const { outcome, request } = params as Admitted;
-        this.#confirm(request as number);
+        const { outcome, request } = params;
+        if (typeof request === "number") this.#confirm(request);
         if ("refused" in outcome) this.daemon.say(outcome.refused, true);
         break;
       }
       case ANSWERED: {
-        const { ask, client } = params as Answered;
+        const { ask, client } = params;
         if (this.#drop(ask)) this.answered = `answered on ${client}`;
         break;
       }
       case ASK_WITHDRAWN:
-        this.#drop((params as Withdrawn).ask);
+        this.#drop(params.ask);
         break;
       case WIN_OPEN: {
-        const { win, config, buffer, size } = params as WindowOpen;
+        const { win, config, buffer, size } = params;
         const others = this.windows.filter((window) => window.win !== win);
         this.windows = [...others, { win, config, buffer, size, cursor: undefined }];
         break;
       }
       case WIN_UPDATE: {
-        const { win, update } = params as WindowUpdate;
+        const { win, update } = params;
         this.#window(win, (window) => {
           const buffer = updated(window.buffer, update);
           if (!buffer) this.#tell(WIN_RESYNC, { win });
@@ -584,47 +560,47 @@ export class Thread extends Store {
         break;
       }
       case WIN_COMMAND:
-        this.#command(params as WindowCommandParams);
+        this.#command(params);
         break;
       case UI_ACTION:
-        this.#act(params as UiAction);
+        this.#act(params);
         break;
       case BAR:
-        this.bars = (params as BarSnapshot).items;
+        this.bars = params.items;
         break;
       case KEYMAPS:
-        this.keymaps = (params as KeymapSnapshot).entries;
+        this.keymaps = params.entries;
         break;
       case HINTS:
-        this.hints = (params as HintSnapshot).entries;
+        this.hints = params.entries;
         break;
       case TOAST:
-        this.toasts = (params as ToastSnapshot).entries;
+        this.toasts = params.entries;
         break;
       case COMMANDS_LIST:
-        this.commands = (params as { commands: CommandInfo[] }).commands;
+        this.commands = params.commands;
         break;
       case COMMANDS_NEWS: {
-        const { news } = params as CommandNewsParams;
+        const { news } = params;
         if (news.type === "ran") this.#outcome(news.outcome);
         else if (news.type === "failed") this.daemon.say(news.message, true);
         break;
       }
       case COMMANDS_COMPLETE_UPDATE: {
-        const { completion, question, items } = params as CompletionUpdate;
+        const { completion, question, items } = params;
         if (completion === this.#completions && question === this.completion.question) {
           this.completion = { question, items };
         }
         break;
       }
       case MODES_LIST:
-        this.modes = (params as ModeList).modes;
+        this.modes = params.modes;
         break;
       case MODELS_LIST:
-        this.models = (params as ModelList).models;
+        this.models = params.models;
         break;
       case TOOL_BUF: {
-        const { id, agent, part, update } = params as ToolBufUpdate;
+        const { id, agent, part, update } = params;
         const tool = this.tool(id);
         if (part === "header") break;
         const buffer = updated(tool.live, update);
@@ -633,7 +609,7 @@ export class Thread extends Store {
         break;
       }
       case TOOL_REDRAWN: {
-        const { id, body } = params as ToolRedrawn;
+        const { id, body } = params;
         if (body) this.tool(id).body = body;
         break;
       }
@@ -742,34 +718,32 @@ export class Thread extends Store {
 
   // What the worker asks
 
-  #asked(method: string, params: unknown, reply: Reply): void {
+  #asked(...[method, params, reply]: Question): void {
+    const refuse = reply.error;
     switch (method) {
       case SESSION_REQUEST_PERMISSION: {
-        const permission = params as PermissionParams;
-        const { ask, subagent } = permission._meta;
-        const from = subagent?.name;
-        this.#show({ kind: "permission", key: keyOf(ask), from, params: permission, reply });
+        const { ask, subagent } = params._meta;
+        this.#show({ kind: "permission", key: keyOf(ask), from: subagent?.name, params, reply });
         break;
       }
       case QUESTION: {
-        const question = params as QuestionParams;
-        const from = question.subagent?.name;
-        this.#show({ kind: "question", key: keyOf(question.ask), from, params: question, reply });
+        const { ask, subagent } = params;
+        this.#show({ kind: "question", key: keyOf(ask), from: subagent?.name, params, reply });
         break;
       }
       case AUTH_REQUIRED: {
-        const { ask, subagent } = params as AuthRequiredParams;
+        const { ask, subagent } = params;
         this.#show({ kind: "login", key: keyOf(ask), from: subagent?.name, reply });
         break;
       }
       case COMMANDS_FRONTEND:
-        this.#frontend((params as FrontendParams).request, reply);
+        this.#frontend(params.request, reply);
         break;
       case UI_ACTION:
-        this.#act(params as UiAction, reply);
+        this.#act(params, reply);
         break;
       default:
-        reply.error(-32601, NOT_HERE);
+        refuse(METHOD_NOT_FOUND, NOT_HERE);
         return;
     }
     this.changed();
@@ -781,13 +755,13 @@ export class Thread extends Store {
   }
 
   /** `null` tells that the user logged in again. */
-  answer(ask: Ask, result: PermissionResult | { answer: unknown } | null): void {
+  answer<T>(ask: { key: string; reply: Reply<T> }, result: NoInfer<T>): void {
     ask.reply.result(result);
-    this.asks = this.asks.filter((other) => other !== ask);
+    this.asks = this.asks.filter((other) => other.key !== ask.key);
     this.changed();
   }
 
-  #frontend(request: FrontendParams["request"], reply: Reply): void {
+  #frontend(request: FrontendRequest, reply: Reply<FrontendAnswer>): void {
     switch (request.type) {
       case "open_model_picker":
         this.menu = { kind: "models" };
@@ -808,7 +782,7 @@ export class Thread extends Store {
     reply.result({});
   }
 
-  #act(action: UiAction, reply?: Reply): void {
+  #act(action: UiAction, reply?: Reply<unknown>): void {
     switch (action.type) {
       case "notice":
         this.daemon.say(action.text, action.level === "error");
@@ -846,7 +820,7 @@ export class Thread extends Store {
   }
 
   /** What a plugin wants to know about other threads, or to do with them. */
-  async #session(request: SessionRequest, reply: Reply): Promise<void> {
+  async #session(request: SessionRequest, reply: Reply<SessionReply>): Promise<void> {
     const here = this.info;
     if (!here) return reply.error(NO_CLIENT_ATTACHED_CODE, NOT_HERE);
     const { machine, project, cwd } = here;
@@ -861,7 +835,7 @@ export class Thread extends Store {
           return;
         }
         case "new": {
-          const thread = {
+          const thread: NewThread = {
             machine,
             project,
             cwd: project ? null : cwd,
@@ -870,7 +844,7 @@ export class Thread extends Store {
             from: null,
             confirmed: false,
           };
-          const started = await this.daemon.ask<StartedThread>("_ukai/threads/start", { thread });
+          const started = await this.daemon.ask("_ukai/threads/start", { thread });
           reply.result(started.thread);
           if (request.focus) this.wants = { thread: started.thread };
           this.changed();
@@ -947,7 +921,7 @@ export class Thread extends Store {
     const agent = this.agent;
     const closed = this.#closedFor;
     if (closed || !this.#rpc) return this.daemon.say(closed ?? "not connected", true);
-    const { id, answer } = this.#rpc.ask<CommandOutcome>(COMMANDS_RUN, {
+    const { id, answer } = this.#rpc.ask(COMMANDS_RUN, {
       session_id: this.id,
       ...(agent && { agent }),
       input: blocks,
@@ -996,13 +970,15 @@ export class Thread extends Store {
   }
 
   async unqueue(id: QueueEntryId): Promise<void> {
-    const params = { session_id: this.id, agent: this.agent, id };
-    await this.#ask(QUEUE_REMOVE, params).catch(this.daemon.complain);
+    const { agent } = this;
+    if (!agent) return;
+    await this.#ask(QUEUE_REMOVE, { session_id: this.id, agent, id }).catch(this.daemon.complain);
   }
 
   async configure(change: ConfigureChange): Promise<void> {
-    const params = { session_id: this.id, agent: this.agent, change };
-    await this.#ask<Configured>(SESSION_CONFIGURE, params).catch(this.daemon.complain);
+    const { agent } = this;
+    if (!agent) return this.daemon.say(OPENING, true);
+    await this.#ask(SESSION_CONFIGURE, { session_id: this.id, agent, change }).catch(this.daemon.complain);
   }
 
   builtin(action: BuiltinAction): void {
@@ -1063,7 +1039,7 @@ export class Thread extends Store {
   }
 
   /** One after the other, as in a terminal. */
-  #edit(file: OpenEditor, reply: Reply): void {
+  #edit(file: OpenEditor, reply: Reply<EditorResult>): void {
     if (this.editor?.isLive || this.editor?.isDone) {
       this.#edits.push({ file, reply });
       return;
@@ -1128,8 +1104,7 @@ export class Thread extends Store {
     this.changed();
     // It goes out again with the next connection.
     if (this.#closedFor) return;
-    const save: EditorSave = { edit: editor.file.edit, content: editor.text };
-    this.#ask(EDITOR_SAVE, save).then(
+    this.#ask(EDITOR_SAVE, { edit: editor.file.edit, content: editor.text }).then(
       () => {
         editor.file.content = editor.text;
         if (this.editor === editor) this.#endEdit();
@@ -1182,7 +1157,7 @@ export class Thread extends Store {
         mode: config.mode.id,
         generation,
       };
-      void this.#ask<LabelResult>(MESSAGE_LABEL, params).then(
+      void this.#ask(MESSAGE_LABEL, params).then(
         (result) => {
           this.#names.set(key, result.label);
           this.changed();
@@ -1198,7 +1173,7 @@ export class Thread extends Store {
   }
 
   toastEvent(id: number, epoch?: number): void {
-    const event = epoch === undefined ? { type: "dismissed" } : { type: "expired", epoch };
+    const event: ToastEvent = epoch === undefined ? { type: "dismissed" } : { type: "expired", epoch };
     this.#tell(TOAST_EVENT, { id, event });
     this.toasts = this.toasts.filter((toast) => toast.id !== id);
     this.changed();
@@ -1218,8 +1193,8 @@ export class Thread extends Store {
     const agent = this.agent;
     try {
       const [body, headers] = await Promise.all([
-        this.#ask<ToolBody>(TOOL_BODY, { id, ...(agent && { agent }) }),
-        this.#ask<ToolHeaders>(TOOL_HEADERS, { session_id: this.id, ids: [id] }),
+        this.#ask(TOOL_BODY, { id, ...(agent && { agent }) }),
+        this.#ask(TOOL_HEADERS, { session_id: this.id, ids: [id] }),
       ]);
       const tool = this.tool(id);
       if (body.body) tool.body = body.body;
@@ -1255,7 +1230,7 @@ export class Thread extends Store {
     if (/^(\/|~|\.\.?\/)/.test(query)) {
       const found = ({ candidates }: FilesCompletion) =>
         show(candidates.map(({ path, directory }) => ({ label: path, insert: `@${path}`, descend: directory })));
-      this.#ask<FilesCompletion>(FILES_COMPLETE, { dir, query }).then(found, () => {});
+      this.#ask(FILES_COMPLETE, { dir, query }).then(found, () => {});
       return;
     }
     this.#search = () =>
@@ -1277,8 +1252,7 @@ export class Thread extends Store {
     this.files = [];
     try {
       for (let done = false; !done; ) {
-        const params = { walk: walk.id, dir, limit: FILES_PER_ANSWER };
-        const answer: FilesList = await this.#ask(FILES_LIST, params);
+        const answer = await this.#ask(FILES_LIST, { walk: walk.id, dir, limit: FILES_PER_ANSWER });
         if (this.#walk !== walk || this.files.length >= MOST_FILES) {
           this.#tell(FILES_CANCEL, { walk: walk.id });
           return;
@@ -1331,8 +1305,7 @@ export class Thread extends Store {
       case "set_config":
         this.#window(win, (window) => {
           const { row, col, ...rest } = command.config;
-          const config = { ...window.config, ...rest } as WindowConfig;
-          return { ...window, config };
+          return { ...window, config: { ...window.config, ...rest } };
         });
         return;
       case "set_cursor":
@@ -1408,15 +1381,22 @@ function sameKey({ code, ctrl, alt, shift }: KeyEvent): string {
 }
 
 /** A record says it in an object, and settings in a word or a number. */
-function settingOf(thinking: AgentConfig["thinking"]): ThinkingSetting {
-  return (thinking?.level ?? thinking?.tokens ?? thinking?.kind ?? "off") as ThinkingSetting;
+function settingOf(thinking: StoredThinking | null): ThinkingSetting {
+  switch (thinking?.kind) {
+    case "effort":
+      return thinking.level;
+    case "budget":
+      return thinking.tokens;
+    default:
+      return thinking?.kind ?? "off";
+  }
 }
 
 /** Settings say it in a word or a number, views in an object. */
 function shownThinking(setting: ThinkingSetting): ThinkingConfig {
   if (typeof setting === "number") return { kind: "budget", tokens: setting };
   if (setting === "off" || setting === "adaptive") return { kind: setting };
-  return { kind: "effort", level: setting as Effort };
+  return { kind: "effort", level: setting };
 }
 
 function row(thread: ThreadInfo) {

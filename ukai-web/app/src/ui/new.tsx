@@ -2,17 +2,14 @@ import { useEffect, useRef, useState } from "react";
 import type { Daemon } from "../daemon.ts";
 import {
   CONFIRM_CODE,
-  type CopyInfo,
-  type CopyPlan,
   type MachineChoice,
   type Message,
-  type ModelInfo,
   type NewThread,
   PRIMARY_OFFLINE_CODE,
   type Route,
-  type StartedThread,
 } from "../generated/ukai.ts";
-import { RpcError, textOf } from "../rpc.ts";
+import { mentionIn } from "../mentions.ts";
+import { isFailure, textOf } from "../rpc.ts";
 import { isTouch } from "./composer.tsx";
 import { Completions, type Option, Pick, type Question, size } from "./parts.tsx";
 
@@ -23,9 +20,7 @@ const PLACES: Record<MachineChoice["place"], string> = {
   scratch: "",
   offline: "offline",
 };
-/** A whole mention with a blank after it, which leaves the text and becomes a choice. */
-const MENTION = /@(project|node):("[^"]+"|[^\s"]\S*)\s/;
-/** One that is being typed. */
+/** A mention that is being typed. */
 const BEGUN = /(?:^|\s)@((?:project|node):"[^"]*|\S*)$/;
 
 type Picking = {
@@ -83,7 +78,7 @@ export function New(props: {
   const follow = async (message: Message): Promise<Route | undefined> => {
     const question = ++asked.current;
     try {
-      const found = await daemon.ask<Route>("_ukai/threads/route", { message });
+      const found = await daemon.ask("_ukai/threads/route", { message });
       if (question !== asked.current) return undefined;
       setRoute(found);
       setProject(found.project);
@@ -113,7 +108,7 @@ export function New(props: {
     const to = route?.machines.find((choice) => choice.place === "will_copy")?.machine;
     if (!of || !to || measured.current === of) return;
     measured.current = of;
-    daemon.ask<CopyPlan>("_ukai/transfer/plan", { project: of, to, from: null }).then(
+    daemon.ask("_ukai/transfer/plan", { project: of, to, from: null }).then(
       ({ bytes, warnings }) => measured.current === of && setCopying({ project: of, bytes, warnings }),
       (error) => {
         if (measured.current !== of) return;
@@ -148,7 +143,7 @@ export function New(props: {
     const choices =
       query === undefined ? [] : candidates(daemon).filter(({ label }) => label.toLowerCase().includes(wanted));
     setBegun(choices.length ? { from: caret - (query?.length ?? 0) - 1, choices, at: 0 } : undefined);
-    const mention = MENTION.exec(value)?.[0];
+    const mention = mentionIn(value);
     if (!mention) return;
     // More may have been typed until the answer comes.
     void choose({ project, machine }, mention).then((found) => found && setText((now) => now.replace(mention, "")));
@@ -176,13 +171,12 @@ export function New(props: {
   const start = async (thread: NewThread) => {
     setStarting(true);
     try {
-      const { thread: id } = await daemon.ask<StartedThread>("_ukai/threads/start", { thread });
+      const { thread: id } = await daemon.ask("_ukai/threads/start", { thread });
       props.started(id);
     } catch (error) {
       setStarting(false);
-      const code = error instanceof RpcError ? error.code : 0;
-      if (code === CONFIRM_CODE) {
-        const plan = (error as RpcError).data as CopyPlan;
+      if (isFailure(error, CONFIRM_CODE)) {
+        const plan = error.data;
         ask({
           title: "Copy the project?",
           text: [
@@ -193,8 +187,8 @@ export function New(props: {
           yes: "Copy and start",
           then: () => void start({ ...thread, confirmed: true }),
         });
-      } else if (code === PRIMARY_OFFLINE_CODE) {
-        const sources = ((error as RpcError).data as CopyInfo[] | null) ?? [];
+      } else if (isFailure(error, PRIMARY_OFFLINE_CODE)) {
+        const sources = error.data ?? [];
         setProblem(textOf(error));
         if (!sources.length) return;
         setPicking({
@@ -264,7 +258,7 @@ export function New(props: {
     const fill = (options: Option[], note = "") =>
       // Not when the user closed it, or picks something else by now.
       setPicking((now) => (now === opened ? { ...opened, options: [first, ...options], note, action } : now));
-    daemon.ask<ModelInfo[]>("_ukai/models/list", params).then(
+    daemon.ask("_ukai/models/list", params).then(
       (models) =>
         fill(models.map(({ id, provider }) => ({ key: id, label: id, section: provider, chosen: id === model }))),
       (error) => fill([], textOf(error)),
