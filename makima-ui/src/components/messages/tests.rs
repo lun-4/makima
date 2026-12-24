@@ -79,10 +79,10 @@ fn finish_with_live_buf(
 ) -> Arc<makima_agent::SharedBuf> {
     let buf = Arc::new(makima_agent::SharedBuf::new());
     buf.set_lines(vec![snap_line(text)]);
-    panel.register_live_buf(id.into(), Arc::clone(&buf));
     let mut ev = start(id, BASH_TOOL_NAME);
     ev.raw_input = Some(serde_json::json!({ "command": "true" }));
     panel.tool_start(ev);
+    panel.register_live_buf(id.into(), Arc::clone(&buf));
     panel.tool_done(ToolDoneEvent {
         is_error,
         ..done(id)
@@ -1891,8 +1891,8 @@ fn tool_done_removes_live_buf_and_snapshots_dirty() {
         EventHandle::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
-    panel.register_live_buf("t1".into(), Arc::clone(&buf));
     panel.tool_start(start("t1", BASH_TOOL_NAME));
+    panel.register_live_buf("t1".into(), Arc::clone(&buf));
     panel.tool_done(ToolDoneEvent {
         call: "t1".into(),
         tool: BASH_TOOL_NAME.into(),
@@ -1910,6 +1910,14 @@ fn tool_done_removes_live_buf_and_snapshots_dirty() {
         msg.render_snapshot.as_ref().unwrap().first_line_text(),
         "dirty content"
     );
+}
+
+/// A rewind takes the row of a call away while the call still runs.
+#[test]
+fn a_live_buf_without_a_row_is_not_kept() {
+    let mut panel = panel_with_tools(&[]);
+    panel.register_live_buf("t1".into(), Arc::default());
+    assert!(panel.live_bufs.is_empty());
 }
 
 /// The handler's buf must supersede the `start` preview: the UI keeps only

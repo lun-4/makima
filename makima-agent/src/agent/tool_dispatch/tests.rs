@@ -2519,7 +2519,7 @@ fn unknown_tool_errors_and_echoes_the_name_verbatim(published: Option<&str>, nam
         };
         let done = dispatch(&ctx, name, &serde_json::json!({})).await;
         assert!(done.is_error);
-        assert_eq!(done.tool.as_ref(), UNKNOWN_MCP);
+        assert_eq!(done.tool.as_ref(), name);
         let text = done.output.as_text();
         assert!(text.starts_with(UNKNOWN_TOOL_PREFIX), "got: {text}");
         assert!(text.contains(name), "got: {text}");

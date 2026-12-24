@@ -2532,8 +2532,8 @@ agent: a new call replaces it and `nil` removes it. It lives in memory and
 is cleared when the plugin that set it unloads or reloads, or when the
 agent closes or is reactivated. Forks do not copy it.
 The hook is called as `hook(call, ctx)` with `call = { tool, tool_id,
-input, origin }` (`origin` is `"model"` or `"nested"`) and a tool handler
-ctx. It answers `nil` to run the call, `{ reject = text }` to return
+input, origin }` (`origin` is `"model"`, `"nested"` or `"plugin"`, see
+[Hooks](/docs/hooks/#tool-slots)) and a tool handler ctx. It answers `nil` to run the call, `{ reject = text }` to return
 `text` as the tool's error, `{ input = table }` to run it with that input,
 or `{ abort = reason }` to reject it, reject every call of the turn that
 has not started yet, and fail the turn with `error.kind = "aborted"`.

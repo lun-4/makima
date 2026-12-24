@@ -18,7 +18,7 @@ use crate::actor::calls::RegisteredCall;
 use crate::calls::{
     Answers, CallFeed, CallSaver, CallScope, CallSpec, ModelCall, MovedBy, StartedCall,
 };
-use crate::mcp::{McpSession, TOOL_SEARCH_TOOL_NAME, UNKNOWN_MCP};
+use crate::mcp::{McpSession, TOOL_SEARCH_TOOL_NAME};
 use crate::tools::hook::{
     Authority, HOOK_FAILED_REJECTION, HookCall, HookStage, OUTPUT_IS_ERROR, OUTPUT_TEXT,
     OUTPUT_TRAILER, PreToolCall, PreToolVerdict, Verdict,
@@ -824,7 +824,7 @@ async fn run_inner(resolved: Resolved<'_>, input: &Value, ctx: &ToolContext) -> 
         Route::Mcp(mcp, qualified) => execute_mcp_tool(ctx, mcp, qualified, input).await,
         Route::Unknown => {
             warn!(tool = %name, "unknown tool");
-            rejected(ctx, UNKNOWN_MCP, format!("{UNKNOWN_TOOL_PREFIX}: {name}"))
+            rejected(ctx, name, format!("{UNKNOWN_TOOL_PREFIX}: {name}"))
         }
     }
 }

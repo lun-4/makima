@@ -57,8 +57,9 @@ already done, so `reason` only replaces the text the model reads.
 
 `ctx` carries `tool`, `tool_id`, `session_id`, `origin`, and `output_mode`.
 Origin is `"model"` for a call the model made and `"nested"` for one made on its
-behalf by `batch`, `code_execution`, or a plugin calling
-`makima.agent.call_tool`. Every call has a `tool_id` of its own, unique in the
+behalf by `batch`, `code_execution`, or a tool calling
+`makima.agent.call_tool`. It is `"plugin"` when a plugin calls that with no tool
+call around it, as a compaction strategy does. Every call has a `tool_id` of its own, unique in the
 session. A subagent runs its own model, so its calls arrive as `"model"` under
 the subagent's `session_id`.
 
@@ -176,7 +177,9 @@ place of the result, and the call fails.
 
 An output slot sees neither the input nor a tool at work. What the model wrote
 into a call stays in the conversation, and what a tool draws while it runs is on
-the screen until it ends.
+the screen until it ends. `edit` and `write` draw their diff from the input when a
+session is opened again, so a diff that a layer took out is back on the screen
+then.
 
 ### Outputs with limits
 

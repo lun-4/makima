@@ -1821,7 +1821,9 @@ impl MessagesPanel {
     }
 
     pub fn register_live_buf(&mut self, id: String, body: Arc<SharedBuf>) {
-        self.live_bufs.insert(id, body);
+        if self.find_call(&id).is_some() {
+            self.live_bufs.insert(id, body);
+        }
     }
 
     /// Snapshots are baked at the last width `view` saw, and a resize
