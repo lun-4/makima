@@ -3979,6 +3979,14 @@ impl OffloadBackend for GatedGuardRemoval {
     }
 }
 
+struct RemoveOffloadOnDrop(OffloadCleanup);
+
+impl Drop for RemoveOffloadOnDrop {
+    fn drop(&mut self) {
+        self.0.request();
+    }
+}
+
 #[test]
 fn headless_dropped_task_requests_cleanup_without_waiting_for_removal() {
     let (entered, received) = flume::bounded(1);

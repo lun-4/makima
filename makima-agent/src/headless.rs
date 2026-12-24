@@ -1189,16 +1189,6 @@ impl Drop for ManagedLifetime {
     }
 }
 
-#[cfg(test)]
-struct RemoveOffloadOnDrop(OffloadCleanup);
-
-#[cfg(test)]
-impl Drop for RemoveOffloadOnDrop {
-    fn drop(&mut self) {
-        self.0.request();
-    }
-}
-
 async fn drain_offload(cleanup: Option<&OffloadCleanup>) {
     if let Some(cleanup) = cleanup {
         cleanup.request();
