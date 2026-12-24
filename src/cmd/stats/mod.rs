@@ -33,8 +33,6 @@ const NO_USAGE: &str = "No usage yet.";
 const NO_MATCH: &str = "No usage matches these options.";
 const UNKNOWN_ZONE_WARNING: &str = "cannot tell the local time zone, so days are in UTC";
 const PRICES_WARNING: &str = "cannot load prices, so no cost is estimated";
-const ESTIMATED_NOTE: &str = "~ estimates what was not recorded, at the API prices of today, for";
-const UNPRICED_NOTE: &str = "no price is known, so no cost is counted, for";
 
 pub fn run(cli: &Cli, args: StatsArgs) -> Result<()> {
     let selection = cli.storage_selection()?;
@@ -96,35 +94,14 @@ pub fn run(cli: &Cli, args: StatsArgs) -> Result<()> {
             .flatten()
             .map(|(columns, _)| columns.into()),
         compact: options.compact,
-        breakdown: options.breakdown,
+        summary: options.summary,
         home: paths::home(),
     };
     let styled = is_terminal && env::var_os(NO_COLOR_ENV).is_none_or(|value| value.is_empty());
     let lines = table::render(&report, &query, &table);
     let lines = lines.iter().map(|line| table::to_terminal(line, styled));
-    if print_lines(&mut stdout, lines)? && report.show_cost {
-        print_cost_notes(&report);
-    }
+    print_lines(&mut stdout, lines)?;
     Ok(())
-}
-
-fn print_cost_notes(report: &Report) {
-    let notes = [
-        (
-            ESTIMATED_NOTE,
-            report.models_where(|cost| cost.estimated.is_some()),
-        ),
-        (
-            UNPRICED_NOTE,
-            report.models_where(|cost| cost.is_incomplete),
-        ),
-    ];
-    for (note, models) in notes {
-        if !models.is_empty() {
-            let models: Vec<String> = models.into_iter().map(ModelId::to_string).collect();
-            eprintln!("{note}: {}", models.join(", "));
-        }
-    }
 }
 
 #[cfg(test)]

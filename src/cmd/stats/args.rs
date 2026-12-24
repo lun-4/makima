@@ -44,9 +44,9 @@ pub struct StatsOptions {
     /// Print JSON
     #[arg(short, long, global = true)]
     pub json: bool,
-    /// Add a row per model below each row
-    #[arg(short, long, global = true)]
-    pub breakdown: bool,
+    /// Only one row per day, week, month or session, instead of one per model
+    #[arg(long, global = true)]
+    pub summary: bool,
     /// Leave out usage before this day (YYYY-MM-DD or YYYYMMDD)
     #[arg(long, global = true, value_name = "DATE", value_parser = parse_date)]
     pub since: Option<Date>,

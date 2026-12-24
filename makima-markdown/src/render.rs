@@ -904,6 +904,7 @@ fn render_table(
             TableRow {
                 cells: row.cells.iter().map(cell).collect(),
                 header,
+                joined: false,
             }
         })
         .collect();

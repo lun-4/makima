@@ -87,7 +87,7 @@ fn drawn(spending: &Spending, args: &[&str], width: Option<usize>) -> Vec<String
     let options = TableOptions {
         width,
         compact: options.compact,
-        breakdown: options.breakdown,
+        summary: options.summary,
         home: Some(HOME.into()),
     };
     let lines = table::render(&report, &query, &options);
@@ -237,17 +237,33 @@ fn a_generated_session_gives_the_numbers_worked_out_by_hand() {
     assert_eq!(
         drawn(&spending, &["--timezone", BERLIN], None),
         [
-            "╭────────────┬─────────┬───────────┬────────┬──────────────┬────────────┬──────────────┬────────────╮",
-            "│ Date       │ Models  │     Input │ Output │ Cache Create │ Cache Read │ Total Tokens │ Cost (USD) │",
-            "├────────────┼─────────┼───────────┼────────┼──────────────┼────────────┼──────────────┼────────────┤",
-            "│ 2026-10-24 │ - large │       100 │     10 │        1,000 │      2,000 │        3,110 │      $0.50 │",
-            "├────────────┼─────────┼───────────┼────────┼──────────────┼────────────┼──────────────┼────────────┤",
-            "│ 2026-10-25 │ - large │       200 │     20 │            0 │      3,000 │        3,220 │      $0.30 │",
-            "├────────────┼─────────┼───────────┼────────┼──────────────┼────────────┼──────────────┼────────────┤",
-            "│ 2026-10-26 │ - small │ 1,000,000 │      0 │            0 │          0 │    1,000,000 │     ~$2.00 │",
-            "├────────────┼─────────┼───────────┼────────┼──────────────┼────────────┼──────────────┼────────────┤",
-            "│ Total      │         │ 1,000,300 │     30 │        1,000 │      5,000 │    1,006,330 │     ~$2.80 │",
-            "╰────────────┴─────────┴───────────┴────────┴──────────────┴────────────┴──────────────┴────────────╯",
+            "╭────────────┬───────┬───────────┬────────┬──────────────┬────────────┬──────────────┬──────────────────╮",
+            "│ Date       │ Model │     Input │ Output │ Cache Create │ Cache Read │ Total Tokens │       Cost (USD) │",
+            "│            │       │           │        │              │            │              │ ~ API equivalent │",
+            "├────────────┼───────┼───────────┼────────┼──────────────┼────────────┼──────────────┼──────────────────┤",
+            "│ 2026-10-24 │ large │       100 │     10 │        1,000 │      2,000 │        3,110 │            $0.50 │",
+            "├────────────┼───────┼───────────┼────────┼──────────────┼────────────┼──────────────┼──────────────────┤",
+            "│ 2026-10-25 │ large │       200 │     20 │            0 │      3,000 │        3,220 │            $0.30 │",
+            "├────────────┼───────┼───────────┼────────┼──────────────┼────────────┼──────────────┼──────────────────┤",
+            "│ 2026-10-26 │ small │ 1,000,000 │      0 │            0 │          0 │    1,000,000 │           ~$2.00 │",
+            "├────────────┼───────┼───────────┼────────┼──────────────┼────────────┼──────────────┼──────────────────┤",
+            "│ Total      │       │ 1,000,300 │     30 │        1,000 │      5,000 │    1,006,330 │           ~$2.80 │",
+            "╰────────────┴───────┴───────────┴────────┴──────────────┴────────────┴──────────────┴──────────────────╯",
+        ]
+    );
+    assert_eq!(
+        drawn(&spending, &["monthly", "--compact", "-z", BERLIN], None),
+        [
+            "╭─────────┬───────┬───────────┬────────┬──────────────────╮",
+            "│ Month   │ Model │     Input │ Output │       Cost (USD) │",
+            "│         │       │           │        │ ~ API equivalent │",
+            "├─────────┼───────┼───────────┼────────┼──────────────────┤",
+            "│ 2026-10 │ small │ 1,000,000 │      0 │           ~$2.00 │",
+            "│         │ large │       300 │     30 │            $0.80 │",
+            "│         │ Total │ 1,000,300 │     30 │           ~$2.80 │",
+            "├─────────┼───────┼───────────┼────────┼──────────────────┤",
+            "│ Total   │       │ 1,000,300 │     30 │           ~$2.80 │",
+            "╰─────────┴───────┴───────────┴────────┴──────────────────╯",
         ]
     );
     let weekly = as_json(&spending, &["weekly", "-j", "-z", BERLIN]);
@@ -461,6 +477,21 @@ fn without_costs_sessions_and_models_are_sorted_by_tokens(order: &[&str], expect
     assert_eq!(models, [SMALL, LARGE]);
 }
 
+/// Local models have no price, and there can be many of them.
+#[test]
+fn models_without_a_price_come_last_by_their_tokens() {
+    let used = |model, input, cost| spend(NOW, (ACME, model), input, cost);
+    let spends = vec![
+        used("a-little", 5, SpendCost::Unrecorded),
+        used("b-lots", 5000, SpendCost::Unrecorded),
+        used(LARGE, 1, SpendCost::Recorded(1.0)),
+    ];
+    let json = as_json(&spending(vec![session(SITE, "", spends)]), &["--json"]);
+    let models = json["daily"][0]["modelBreakdowns"].as_array().unwrap();
+    let models: Vec<_> = models.iter().map(|model| &model["modelName"]).collect();
+    assert_eq!(models, [LARGE, "b-lots", "a-little"]);
+}
+
 #[test]
 fn one_session_is_printed_without_a_list_around_it() {
     let spending = december();
@@ -492,7 +523,7 @@ fn costs_say_what_they_are_made_of() {
         ),
     ];
     let spending = spending(vec![session(SITE, "", spends)]);
-    let lines = drawn(&spending, &["--breakdown"], None);
+    let lines = drawn(&spending, &[], None);
     let cost = |line: &String| line.rsplit('│').nth(1).unwrap().trim().to_owned();
     let costs: Vec<_> = lines
         .iter()
@@ -503,16 +534,11 @@ fn costs_say_what_they_are_made_of() {
         costs,
         [
             "Cost (USD)",
-            "~$1.25",
+            "~ API equivalent",
             "~$1.25",
             "-",
-            "-",
-            "$1,234.50",
             "$1,234.50",
             "~$1,235.75",
-            "$1,234.50",
-            "~$1.25",
-            "-",
         ]
     );
 
@@ -579,7 +605,7 @@ fn projects_have_their_own_rows() {
 
 #[test]
 fn no_cost_leaves_every_amount_out() {
-    let lines = drawn(&december(), &["--no-cost", "--breakdown"], None).concat();
+    let lines = drawn(&december(), &["--no-cost"], None).concat();
     assert!(!lines.contains('$') && !lines.contains("Cost"));
     let json = as_json(&december(), &["--json", "--no-cost"]).to_string();
     assert!(!json.to_lowercase().contains("cost"), "{json}");
@@ -617,10 +643,57 @@ fn an_empty_report_still_has_its_shape() {
 /// is worth its width.
 #[test]
 fn a_model_names_its_provider_only_where_it_must() {
-    let lines = drawn(&december(), &["monthly"], None).concat();
-    for name in ["- acme/large", "- zenith/large", "- small"] {
-        assert!(lines.contains(name), "{lines}");
+    for (args, before) in [(&["monthly"][..], "│ "), (&["monthly", "--summary"], "- ")] {
+        let lines = drawn(&december(), args, None).concat();
+        for name in ["acme/large", "zenith/large", "small"] {
+            assert!(lines.contains(&format!("{before}{name}")), "{lines}");
+        }
     }
+}
+
+#[test]
+fn a_summary_has_one_row_for_all_models() {
+    let lines = drawn(&december(), &["monthly", "--summary", "--compact"], None);
+    let inputs: Vec<_> = lines
+        .iter()
+        .filter(|line| line.contains("2,000,070"))
+        .collect();
+    assert_eq!(inputs.len(), 2, "one month and the total: {inputs:?}");
+    assert!(!lines.concat().contains("2,000,000"));
+}
+
+/// The lines of a label stand next to the models, so that long labels leave no
+/// gap between the rows.
+#[test_case("Expensive", &["Expensive", "~/work/api", "id"] ; "one_line_per_model_and_total")]
+#[test_case("Cheap", &["Cheap", "~/site", "id"] ; "all_lines_next_to_the_only_model")]
+fn a_label_runs_down_along_the_models(title: &str, expected: &[&str]) {
+    let spending = december();
+    let mut sessions = spending.sessions.iter();
+    let id = sessions.find(|session| session.title == title).unwrap().id;
+    let lines = drawn(&spending, &["session"], None);
+    let first = lines.iter().position(|line| line.contains(title)).unwrap();
+    let label = |line: &String| {
+        line.split('│')
+            .nth(1)
+            .unwrap()
+            .trim()
+            .replace(&id.to_string(), "id")
+    };
+    let labels: Vec<_> = lines[first..]
+        .iter()
+        .take_while(|line| line.starts_with('│'))
+        .map(label)
+        .collect();
+    assert_eq!(labels, expected);
+}
+
+/// Only then something in the table has a `~`.
+#[test_case("site", false ; "recorded")]
+#[test_case(API, true ; "estimated")]
+fn the_header_explains_the_mark_when_it_is_used(project: &str, expected: bool) {
+    let lines = drawn(&december(), &["--project", project], None).concat();
+    assert_eq!(lines.contains("~ API equivalent"), expected);
+    assert_eq!(lines.contains("~$"), expected);
 }
 
 /// {december} with big numbers, long names and wide characters.
@@ -648,7 +721,7 @@ fn a_table_fits_its_terminal(width: usize) {
     for report in [
         &["daily"][..],
         &["session"],
-        &["weekly", "-b"],
+        &["weekly", "--summary"],
         &["monthly", "--instances"],
     ] {
         let lines = drawn(&crowded(), report, Some(width));
@@ -713,7 +786,7 @@ fn only_a_styled_line_has_escape_codes() {
     let options = TableOptions {
         width: None,
         compact: false,
-        breakdown: false,
+        summary: false,
         home: None,
     };
     let lines = table::render(&report, &query, &options);
@@ -726,6 +799,35 @@ fn only_a_styled_line_has_escape_codes() {
     };
     assert!(text(true).contains(ESCAPE));
     assert!(!text(false).contains(ESCAPE));
+}
+
+/// A model keeps its color, and an estimate does not look like a recorded cost.
+#[test]
+fn colors_tell_models_and_kinds_of_cost_apart() {
+    let (report, query) = report(&december(), &[]);
+    let options = TableOptions {
+        width: None,
+        compact: false,
+        summary: false,
+        home: None,
+    };
+    let lines = table::render(&report, &query, &options);
+    let styles = |text: &str| {
+        let spans = lines.iter().flat_map(|line| &line.spans);
+        let mut styles: Vec<_> = spans
+            .filter(|span| span.text == text)
+            .map(|span| span.style.clone())
+            .collect();
+        styles.dedup();
+        styles
+    };
+    let models = ["acme/large", "zenith/large", "small"].map(styles);
+    let costs = ["$2.00", "~$4.00"].map(styles);
+    for style in models.iter().chain(&costs) {
+        assert_eq!(style.len(), 1, "{style:?}");
+    }
+    assert!(models[0] != models[1] && models[1] != models[2] && models[0] != models[2]);
+    assert_ne!(costs[0], costs[1]);
 }
 
 #[test]

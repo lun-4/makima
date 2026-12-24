@@ -25,6 +25,8 @@ pub type TableCell = Vec<Vec<Span>>;
 pub struct TableRow {
     pub cells: Vec<TableCell>,
     pub header: bool,
+    /// Belongs to the row above, with no line between them.
+    pub joined: bool,
 }
 
 /// Draws {rows} in at most {max_width} columns of a terminal, as wide as they
@@ -106,7 +108,7 @@ pub(crate) fn draw(columns: &[Column], widths: &[usize], rows: &[TableRow]) -> V
 
     let mut lines = vec![border("╭", "┬", "╮")];
     for (i, row) in rows.iter().enumerate() {
-        if i > 0 {
+        if i > 0 && !row.joined {
             lines.push(border("├", "┼", "┤"));
         }
         draw_row(columns, widths, row, &mut lines);
@@ -183,6 +185,7 @@ mod tests {
                 .map(|cell| cell.iter().map(line).collect())
                 .collect(),
             header,
+            joined: false,
         }
     }
 
@@ -211,6 +214,21 @@ mod tests {
                 "│ 日本語 project │       1,234 │",
                 "│ second         │             │",
                 "├────────────────┼─────────────┤",
+                "│ x              │           7 │",
+                "╰────────────────┴─────────────╯",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_joined_row_has_no_line_above() {
+        let mut rows = rows();
+        rows[2].joined = true;
+        let lines = text(&render_table(&COLUMNS, &rows, None).unwrap());
+        assert_eq!(
+            lines[4..],
+            [
+                "│ second         │             │",
                 "│ x              │           7 │",
                 "╰────────────────┴─────────────╯",
             ]

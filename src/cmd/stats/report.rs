@@ -62,14 +62,15 @@ impl Tally {
     }
 }
 
-/// By cost, where an unknown one counts as the lowest, or by tokens in a
-/// report without costs.
+/// By cost, where an unknown one counts as the lowest, and then by tokens,
+/// which also decide in a report without costs.
 fn compare(a: &Usage, b: &Usage, show_cost: bool) -> Ordering {
+    let tokens = a.tokens.total().cmp(&b.tokens.total());
     if !show_cost {
-        return a.tokens.total().cmp(&b.tokens.total());
+        return tokens;
     }
     let known = |usage: &Usage| usage.cost.total().unwrap_or(f64::NEG_INFINITY);
-    known(a).total_cmp(&known(b))
+    known(a).total_cmp(&known(b)).then(tokens)
 }
 
 #[derive(Debug, Clone, PartialEq)]
