@@ -89,7 +89,10 @@ fun EnrollScreen(client: Client, readTicket: (String) -> Ticket?) {
         Text("ukai", Modifier.semantics { heading() }, style = Look.screenTitle)
         if (ticket != null) {
             Text("This is a code of one of your machines.")
-            Field(name, { name = it }, "What your machines call this phone", singleLine = true)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Heading("What your machines call this phone")
+                Field(name, { name = it }, "Name", singleLine = true)
+            }
             Rights()
             Action(
                 if (isBusy) "Connecting…" else "Connect this phone",
@@ -118,8 +121,10 @@ fun EnrollScreen(client: Client, readTicket: (String) -> Ticket?) {
         }
         when (step) {
             Step.PASTE -> {
-                Field(text, { text = it; if (it.isNotBlank()) take(it) else problem = null }, "Paste the code, or the whole address", style = Look.mono)
+                Field(text, { text = it; problem = null }, "Paste the code, or the whole address", style = Look.mono)
                 Problem(problem)
+                // Not by itself: the beginning of a code that is being typed looks whole already.
+                Action("Use this code", Kind.STRONG, Modifier.fillMaxWidth(), enabled = text.isNotBlank()) { take(text) }
                 Action("Scan the code instead", Kind.QUIET, Modifier.fillMaxWidth()) {
                     problem = null
                     step = Step.START
