@@ -17,7 +17,7 @@ use serde::{Deserialize, Deserializer};
 use super::buf::LuaStyle;
 use super::toast::registering_copy;
 use crate::api::agent::LuaAgentRef;
-use crate::api::registry::{PluginRegistry, release_keys};
+use crate::api::registry::{LiveDuringLoad, PluginRegistry, release_keys};
 use crate::api::timer::require_trusted_bar_authority;
 use crate::api::util::lua_serde::{
     error_text, from_lua, from_lua_data, reject_unknown_callbacks, table_expected,
@@ -360,6 +360,12 @@ impl BarStore {
         ids.dedup();
         ids
     }
+}
+
+impl LiveDuringLoad for BarStore {
+    fn begin_load(&mut self, plugin: &Arc<str>, generation: u64) {
+        self.loading.insert(Arc::clone(plugin), generation);
+    }
 
     /// Drops what the copy of {plugin} at load {generation} set and puts back
     /// the live copy's items it replaced or removed.
@@ -458,26 +464,6 @@ pub(crate) fn drop_session(lua: &Lua, session: &str, agents: &[AgentId]) {
             BarScope::Agent(agent) => agents.contains(agent),
         })
     });
-}
-
-/// Starts tracking what the copy of {plugin} at load {generation} changes,
-/// so a failed load can be undone.
-pub(crate) fn begin_load(lua: &Lua, plugin: &Arc<str>, generation: u64) {
-    if let Some(mut store) = lua.app_data_mut::<BarStore>() {
-        store.loading.insert(Arc::clone(plugin), generation);
-    }
-}
-
-/// Undoes what the failed copy of {plugin} at load {generation} did to the
-/// bar: its items go, with their click keys, and the live copy's come back.
-pub(crate) fn abort_load(lua: &Lua, plugin: &str, generation: u64) {
-    release_taken(lua, |store| store.abort_load(plugin, generation));
-}
-
-/// Drops the items of {plugin} that a copy older than the one committing at
-/// {generation} set, so a reload keeps only what the new copy shows.
-pub(crate) fn retire_older_copies(lua: &Lua, plugin: &str, generation: u64) {
-    release_taken(lua, |store| store.commit_load(plugin, generation));
 }
 
 /// The handle of {plugin}'s item {id}, while it shows.

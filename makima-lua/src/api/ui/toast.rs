@@ -12,7 +12,7 @@ use mlua::{FromLua, Function, Lua, RegistryKey, Result as LuaResult, Value as Lu
 use serde::Deserialize;
 
 use super::buf::LuaLine;
-use crate::api::registry::{PluginRegistry, release_keys};
+use crate::api::registry::{LiveDuringLoad, PluginRegistry, release_keys};
 use crate::api::top::NoticeLevel;
 use crate::api::util::command::NO_UI_ERR;
 use crate::api::util::lua_serde::{from_lua_data, reject_unknown_callbacks, table_expected};
@@ -275,6 +275,27 @@ impl ToastStore {
     }
 }
 
+impl LiveDuringLoad for ToastStore {
+    /// A failed load's copy never goes live, and the next attempt reuses its
+    /// generation, so the toasts it opened close now, and its callbacks go
+    /// without running.
+    fn abort_load(&mut self, plugin: &str, generation: u64) -> Vec<RegistryKey> {
+        let mut keys = self.close_silently(|toast| {
+            toast.owner.as_ref() == plugin && toast.generation == Some(generation)
+        });
+        keys.extend(self.take_callbacks(plugin, generation));
+        keys
+    }
+
+    /// Closes the older copies' toasts without their `on_close`, so a reload
+    /// keeps only what the new copy shows.
+    fn commit_load(&mut self, plugin: &str, generation: u64) -> Vec<RegistryKey> {
+        self.close_silently(|toast| {
+            toast.owner.as_ref() == plugin && toast.generation != Some(generation)
+        })
+    }
+}
+
 /// Unload drops the plugin's toasts without their `on_close`: the callbacks
 /// would run in an env that is going away.
 impl PluginRegistry for ToastStore {
@@ -366,39 +387,6 @@ impl FromLua for ToastInput {
             on_close,
         })
     }
-}
-
-/// Runs {f} on the store and releases the callbacks it takes out.
-fn release_taken(lua: &Lua, f: impl FnOnce(&mut ToastStore) -> Vec<RegistryKey>) {
-    let keys = lua
-        .app_data_mut::<ToastStore>()
-        .map(|mut store| f(&mut store))
-        .unwrap_or_default();
-    release_keys(lua, keys);
-}
-
-/// A failed load's copy never goes live, and the next attempt reuses its
-/// generation, so the toasts it opened close now, and its callbacks go
-/// without running.
-pub(crate) fn abort_load(lua: &Lua, plugin: &str, generation: u64) {
-    release_taken(lua, |store| {
-        let mut keys = store.close_silently(|toast| {
-            toast.owner.as_ref() == plugin && toast.generation == Some(generation)
-        });
-        keys.extend(store.take_callbacks(plugin, generation));
-        keys
-    });
-}
-
-/// Closes the toasts of {plugin} that a copy older than the one committing
-/// at {generation} opened, without their `on_close`, so a reload keeps only
-/// what the new copy shows.
-pub(crate) fn retire_older_copies(lua: &Lua, plugin: &str, generation: u64) {
-    release_taken(lua, |store| {
-        store.close_silently(|toast| {
-            toast.owner.as_ref() == plugin && toast.generation != Some(generation)
-        })
-    });
 }
 
 /// Closes the toasts scoped to {session}, which closed, and queues their

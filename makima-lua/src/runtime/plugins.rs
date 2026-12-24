@@ -18,7 +18,9 @@ use crate::api::fs::FsBackend;
 use crate::api::keymap::{KeymapStore, KeymapWriter};
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
 use crate::api::provider::ProviderStore;
-use crate::api::registry::{PluginRegistrations, release_keys};
+use crate::api::registry::{
+    PluginRegistrations, abort_live_load, begin_live_load, commit_live_load, release_keys,
+};
 use crate::api::session_option::{
     SessionOptionStore, SessionOptionValidation, SessionOptionValidators,
     activate_pending as activate_session_options, commit_catalog as commit_session_option_catalog,
@@ -31,8 +33,8 @@ use crate::api::tool::{
     LocalCallbacks, LuaTool, MutablePathSpec, PermissionScopeSpec, resolve_rules,
 };
 use crate::api::ui::HintStore;
-use crate::api::ui::bar::{self, BarStore, BarWriter};
-use crate::api::ui::toast::{self, ToastStore, ToastWriter};
+use crate::api::ui::bar::{BarStore, BarWriter};
+use crate::api::ui::toast::{ToastStore, ToastWriter};
 use crate::api::util::command::{
     CommandEntry, CommandGenerationMap, CommandHandlerMap, HintWriter, PendingCommandMap,
     RetiredCommandHandlerMap, UiAction,
@@ -712,7 +714,7 @@ impl LuaRuntime {
             .map_or(1, |store| store.next_generation(&name));
         let registrations =
             PluginRegistrations::begin(&self.lua, &name, generation).map_err(map_err)?;
-        bar::begin_load(&self.lua, &name, generation);
+        begin_live_load(&self.lua, &name, generation);
         let published = async {
             let require_root = plugin_dir.as_ref().map(|d| d.join("lua"));
             // Global and project config share one root, so a plugin sees the
@@ -763,9 +765,7 @@ impl LuaRuntime {
         .await;
         if let Err(error) = published {
             self.abort_candidate_jobs(&name, generation);
-            bar::abort_load(&self.lua, &name, generation);
-            toast::abort_load(&self.lua, &name, generation);
-            crate::api::top::abort_notify_load(&self.lua, &name, generation);
+            abort_live_load(&self.lua, &name, generation);
             registrations.discard(&self.lua);
             return Err(error);
         }
@@ -781,9 +781,7 @@ impl LuaRuntime {
         if let Some(mut store) = self.lua.app_data_mut::<SessionOptionStore>() {
             store.commit(Arc::clone(&name), generation);
         }
-        bar::retire_older_copies(&self.lua, &name, generation);
-        toast::retire_older_copies(&self.lua, &name, generation);
-        crate::api::top::retire_older_notify_handler(&self.lua, &name, generation);
+        commit_live_load(&self.lua, &name, generation);
         self.commit_commands(&name, &registrations.commands);
         registrations.commit(&self.lua, &name);
         with_jobs(&self.lua, |store| {
