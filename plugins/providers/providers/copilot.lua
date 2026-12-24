@@ -434,6 +434,17 @@ local function model_data(ctx, state, auth, model)
   return state.listing[model.id] or { route = M.guess_route(model.id) }
 end
 
+-- How a Claude {model} takes thinking: as Anthropic's API does, but where that
+-- is a level, only the ones Copilot declares, or up to high without any.
+local function claude_dialect(model, data)
+  local dialect = anthropic.dialect(model)
+  if not dialect.supported then
+    return dialect
+  end
+  local declared = data.efforts and #data.efforts > 0 and data.efforts
+  return { supported = declared or thinking.dialects.prefer_high.supported, off = dialect.off }
+end
+
 -- How {model} takes thinking on its route. Unknown until discovery, which
 -- names the route.
 function M.def.thinking(model)
@@ -441,7 +452,7 @@ function M.def.thinking(model)
   if type(data) ~= "table" then
     return nil
   end
-  return data.route == "messages" and anthropic.dialect(model) or M.dialect(data)
+  return data.route == "messages" and claude_dialect(model, data) or M.dialect(data)
 end
 
 -- The Responses dialect a model declares; without declared levels it is
@@ -470,7 +481,7 @@ local function stream(state, model, ctx, request, emit)
       ctx,
       auth.endpoint .. MESSAGES_PATH,
       headers(state, auth, true, anthropic.headers()),
-      anthropic.build_request(request),
+      anthropic.build_request(request, claude_dialect(model, data)),
       anthropic.stream,
       emit
     )

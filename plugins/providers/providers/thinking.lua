@@ -10,6 +10,8 @@ M.FALLBACK_MAX_BUDGET = 32768
 M.LEVELS = { "minimal", "low", "medium", "high", "xhigh", "max" }
 M.OFF = "none"
 
+-- What Claude takes from 4.7, the first that only thinks adaptively.
+local CLAUDE_LEVELS = { "low", "medium", "high", "xhigh", "max" }
 local BUDGET_FIELD = "thinking_budget_tokens"
 local PERCENT = { minimal = 10, low = 20, medium = 40, high = 60, xhigh = 80, max = 100 }
 local RANK = {}
@@ -29,9 +31,9 @@ M.dialects = {
   high_only = { supported = { "high" }, adaptive = "high" },
   glm = { supported = { "high", "xhigh" }, adaptive = "high", off = "none" },
   deepseek = { supported = { "max" } },
-  anthropic_adaptive = { supported = { "low", "medium", "high" } },
-  anthropic_default_on = { supported = { "low", "medium", "high" }, off = "none" },
-  anthropic_always_on = { supported = { "low", "medium", "high" }, off = false },
+  anthropic_adaptive = { supported = CLAUDE_LEVELS },
+  anthropic_default_on = { supported = CLAUDE_LEVELS, off = "none" },
+  anthropic_always_on = { supported = CLAUDE_LEVELS, off = false },
   anthropic_budget = { budget = true, adaptive = "high" },
   gemini = { supported = { "low", "medium", "high" }, off = false },
   tensorx = { supported = { "low", "medium", "high" }, adaptive = "high", off = "none" },

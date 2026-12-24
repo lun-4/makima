@@ -165,7 +165,9 @@ t.case("adaptive_models_send_effort", function()
   for _, case in ipairs({
     { { kind = "off" }, { type = "disabled" }, nil },
     { { kind = "adaptive" }, { type = "adaptive", display = "summarized" }, nil },
-    { { kind = "effort", level = "xhigh" }, { type = "adaptive", display = "summarized" }, { effort = "high" } },
+    { { kind = "effort", level = "minimal" }, { type = "adaptive", display = "summarized" }, { effort = "low" } },
+    { { kind = "effort", level = "xhigh" }, { type = "adaptive", display = "summarized" }, { effort = "xhigh" } },
+    { { kind = "effort", level = "max" }, { type = "adaptive", display = "summarized" }, { effort = "max" } },
     { { kind = "budget", tokens = 1500 }, { type = "adaptive", display = "summarized" }, { effort = "low" } },
   }) do
     local body = anthropic.build_body(request("claude-opus-5", case[1]))

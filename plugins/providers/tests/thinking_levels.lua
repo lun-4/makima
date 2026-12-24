@@ -171,9 +171,9 @@ end)
 t.case("claude_offers_adaptive_only_where_its_api_has_it", function()
   local spec = anthropic.provider()
   for id, names in pairs({
-    ["claude-opus-5-5"] = "adaptive low medium high",
-    ["claude-sonnet-5"] = "off adaptive low medium high",
-    ["claude-opus-4-8"] = "off adaptive low medium high",
+    ["claude-opus-5-5"] = "adaptive low medium high xhigh max",
+    ["claude-sonnet-5"] = "off adaptive low medium high xhigh max",
+    ["claude-opus-4-7"] = "off adaptive low medium high xhigh max",
     ["claude-sonnet-4-6"] = ALL,
     ["claude-sonnet-4-5-20250929"] = "off minimal low medium high xhigh max",
     ["claude-opus-4-20250514"] = "off minimal low medium high xhigh max",
@@ -265,10 +265,17 @@ t.case("requests_follow_the_model_after_discovery", function()
   end
 end)
 
-t.case("copilot_claude_takes_thinking_as_claude_does", function()
-  local info = { id = "claude-sonnet-4.5", supports_thinking = true, provider_data = { route = "messages" } }
-  local levels = checked("copilot", copilot.provider(), info, { env = { GH_COPILOT_TOKEN = KEY } })
-  t.eq(offered(levels), "off minimal low medium high xhigh max")
+t.case("copilot_claude_takes_the_levels_its_listing_declares", function()
+  for label, case in pairs({
+    budgets = { "claude-sonnet-4.5", { "high" }, "off minimal low medium high xhigh max" },
+    declared = { "claude-opus-4.7", { "medium", "xhigh" }, "off adaptive medium xhigh" },
+    undeclared = { "claude-opus-4.7", {}, "off adaptive low medium high" },
+  }) do
+    local id, efforts, names = table.unpack(case)
+    local info = { id = id, supports_thinking = true, provider_data = { route = "messages", efforts = efforts } }
+    local levels = checked(label, copilot.provider(), info, { env = { GH_COPILOT_TOKEN = KEY } })
+    t.eq(offered(levels), names, label)
+  end
 end)
 
 t.case("a_local_server_declares_what_its_protocol_takes", function()

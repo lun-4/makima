@@ -161,8 +161,7 @@ function M.dialect(model)
   return thinking.dialects.tokens
 end
 
-local function apply_thinking(body, request)
-  local dialect = M.dialect(request.model)
+local function apply_thinking(body, request, dialect)
   local sent = thinking.sends(request.thinking, dialect, thinking.max_budget(request.model))
   if sent == "off" then
     body.thinking = dialect.off and { type = "disabled" } or nil
@@ -177,8 +176,9 @@ local function apply_thinking(body, request)
   end
 end
 
--- The body fields the Anthropic API and Bedrock share.
-function M.build_body(request)
+-- The body fields the Anthropic API and Bedrock share. {dialect} is how the
+-- model takes thinking, by default what its id says.
+function M.build_body(request, dialect)
   local system = {}
   system[#system + 1] = { type = "text", text = request.system or "", cache_control = EPHEMERAL }
   local body = {
@@ -187,7 +187,7 @@ function M.build_body(request)
     messages = M.convert_messages(request.messages),
     tools = M.convert_tools(request.tools),
   }
-  apply_thinking(body, request)
+  apply_thinking(body, request, dialect or M.dialect(request.model))
   return body
 end
 
@@ -200,8 +200,8 @@ function M.strip_long_context(model_id)
 end
 
 -- The Anthropic API body.
-function M.build_request(request)
-  local body = M.build_body(request)
+function M.build_request(request, dialect)
+  local body = M.build_body(request, dialect)
   body.model = M.strip_long_context(request.model.id)
   body.stream = true
   if request.fast then
