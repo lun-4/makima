@@ -398,28 +398,39 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
         }
     }
 
-    if let Some(session) = &server.session {
-        refuse_asks(session);
-    }
-    if let Some(dispatch) = server.dispatch.as_mut() {
-        let dispatched = (&mut dispatch.future).await;
-        respond_dispatch(&mut server, dispatched).await;
-    }
-    if let Some(session) = &server.session {
-        // Nobody would read what the work in flight reports.
-        smol::future::or(
-            finish_in_flight(session, params.config.background_wait_limit()),
-            async {
-                let _ = output_closed.recv_async().await;
-            },
-        )
-        .await;
-    }
-    close_session(&mut server).await;
+    finish(
+        &mut server,
+        &output_closed,
+        params.config.background_wait_limit(),
+    )
+    .await;
     drop(server);
     writer_task.await;
 
     Ok(())
+}
+
+/// The client closed its input: the prompt still dispatching and the work in
+/// flight end first, unless {output_closed} disconnects, as nobody would read
+/// what they report. Then the session closes.
+async fn finish(server: &mut Server, output_closed: &Receiver<()>, wait_limit: Option<Duration>) {
+    if let Some(session) = &server.session {
+        refuse_asks(session);
+    }
+    let finished = async {
+        if let Some(dispatch) = server.dispatch.as_mut() {
+            let dispatched = (&mut dispatch.future).await;
+            respond_dispatch(server, dispatched).await;
+        }
+        if let Some(session) = &server.session {
+            finish_in_flight(session, wait_limit).await;
+        }
+    };
+    smol::future::or(finished, async {
+        let _ = output_closed.recv_async().await;
+    })
+    .await;
+    close_session(server).await;
 }
 
 /// Writes each message as a line until {output} fails, as it does once the
@@ -804,21 +815,20 @@ async fn open_acp_session(
         .publish()
         .await
         .map_err(|error| session_open_error(id, error))?;
-    let bound = match services.lua.into_bound() {
-        Ok(bound) => bound,
+    let opened = services.lua.into_bound().and_then(|bound| {
+        let config = bound
+            .root
+            .target
+            .effective_config()
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| SESSION_ENDED_MESSAGE.to_owned())?;
+        Ok((bound, config.mode.id().key().to_owned()))
+    });
+    let (bound, mode) = match opened {
+        Ok(opened) => opened,
         Err(error) => {
             close_handle(&handle).await;
             return Err(session_registration_error(error));
-        }
-    };
-    let mode = match bound.root.target.effective_config() {
-        Ok(Some(config)) => config.mode.id().key().to_owned(),
-        result => {
-            close_handle(&handle).await;
-            return Err(session_registration_error(result.err().map_or_else(
-                || SESSION_ENDED_MESSAGE.to_owned(),
-                |error| error.to_string(),
-            )));
         }
     };
     // Keep the active session until the replacement is ready to publish.
@@ -942,15 +952,10 @@ fn install_session(
         ),
     );
     bound.bind_commands(&handle, &command_registry, &command_target);
-    let BoundHeadless {
-        root: trusted_root,
-        orchestration,
-        ..
-    } = bound;
     let coordinator = &handle.coordinator;
     let pending = Arc::new(Mutex::new(Pending {
         continuing_root: handle.continuing_root().clone(),
-        ask_root: Some(trusted_root.target.clone()),
+        ask_root: Some(bound.root.target.clone()),
         ..Pending::default()
     }));
     let session_id = SessionId::from(handle.session_id.to_string());
@@ -1004,21 +1009,17 @@ fn install_session(
         handle,
         #[cfg(test)]
         test: Default::default(),
-        orchestration: Some(orchestration),
+        orchestration: Some(Arc::clone(&bound.orchestration)),
         pending,
         command_registry,
         command_target,
-        command_root: trusted_root,
+        command_root: bound.root.clone(),
         command_projection_task,
         event_pump,
         option_projection: Some(option_projection),
         option_projection_task,
     });
-    if session.handle.was_existing() {
-        srv.lua_event_handle
-            .notify_state_restored(session.command_root.target.clone());
-    }
-    session.handle.activate();
+    bound.start(&session.handle);
     option_snapshot
 }
 

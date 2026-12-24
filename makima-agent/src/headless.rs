@@ -577,13 +577,14 @@ pub fn call_names(calls: &[StoredCall]) -> String {
 }
 
 /// The line a headless run writes once no agent ran a turn for {limit} and
-/// it interrupted the background {calls} left.
-pub fn wait_limit_notice(limit: Duration, calls: &[StoredCall]) -> String {
-    format!(
+/// it interrupted background calls; `None` when it {interrupted} none.
+pub fn wait_limit_notice(limit: Option<Duration>, interrupted: &[StoredCall]) -> Option<String> {
+    let limit = limit.filter(|_| !interrupted.is_empty())?;
+    Some(format!(
         "interrupted background calls after {}s without a turn: {}",
         limit.as_secs(),
-        call_names(calls)
-    )
+        call_names(interrupted)
+    ))
 }
 
 pub fn default_preparation(providers: Arc<ProviderRegistry>) -> ProviderPreparation {

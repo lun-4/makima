@@ -6203,28 +6203,84 @@ impl makima_commands::CommandBehavior for CompletedCommand {
     }
 }
 
-#[test]
-fn completed_lua_slash_prompt_returns_without_agent_input() {
-    let (mut srv, _, out_rx, turns) = server_awaiting_answer();
+/// A command whose handler never returns.
+struct StuckCommand;
+
+impl makima_commands::CommandBehavior for StuckCommand {
+    fn execute(
+        &self,
+        _: makima_commands::CommandInvocation,
+    ) -> makima_commands::CommandFuture<Result<CommandOutcome, makima_commands::CommandError>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+fn install_command(
+    srv: &mut Server,
+    name: &str,
+    behavior: Arc<dyn makima_commands::CommandBehavior>,
+) {
     let registry = test_registry(&[]);
-    let producer = registry.create_producer(makima_commands::ProducerPrecedence::Plugin);
-    producer
+    registry
+        .create_producer(makima_commands::ProducerPrecedence::Plugin)
         .replace(vec![makima_commands::Registration {
             spec: makima_commands::CommandSpec {
-                name: Arc::from("/lua-complete"),
+                name: Arc::from(name),
                 aliases: Arc::from([]),
                 arguments: makima_commands::CommandArguments::Positional(Arc::from([])),
                 docs: makima_commands::CommandDocs {
-                    summary: Arc::from("complete without a turn"),
+                    summary: Arc::from("a test command"),
                     argument_hint: None,
                 },
                 required_capabilities: TargetCapabilities::default(),
             },
-            behavior: Arc::new(CompletedCommand),
+            behavior,
             argument_completions: Vec::new(),
         }])
         .unwrap();
-    install_registry(&mut srv, registry);
+    install_registry(srv, registry);
+}
+
+/// The client is gone, so a prompt stuck behind its command's handler must
+/// not keep the process alive.
+#[test]
+fn input_end_drops_a_stuck_dispatch_once_the_output_is_gone() {
+    const STUCK_COMMAND: &str = "/stuck";
+    const STUCK_PROMPT_ID: i64 = 43;
+    const STILL_WAITING: &str = "the session did not end after its client was gone";
+    smol::block_on(async {
+        let (mut srv, _, out_rx, turns) = server_awaiting_answer();
+        install_command(&mut srv, STUCK_COMMAND, Arc::new(StuckCommand));
+        let session_id = srv.session.as_ref().unwrap().handle.session_id.to_string();
+        start_prompt(
+            &mut srv,
+            &prompt_request(&session_id, STUCK_COMMAND, false),
+            &RequestId::Number(STUCK_PROMPT_ID),
+        )
+        .unwrap();
+        let (output_open, output_closed) = flume::bounded::<()>(0);
+        {
+            let mut finishing = Box::pin(finish(&mut srv, &output_closed, None));
+            assert!(
+                poll_once(&mut finishing).await.is_none(),
+                "input end must wait for the dispatch while the client reads"
+            );
+            drop(output_open);
+            within(finishing, STILL_WAITING).await;
+        }
+        assert!(srv.session.is_none());
+        turns.assert_untouched();
+        assert_eq!(
+            prompt_terminal(&out_rx, STUCK_PROMPT_ID).await["result"]["stopReason"],
+            CANCELLED
+        );
+    });
+}
+
+#[test]
+fn completed_lua_slash_prompt_returns_without_agent_input() {
+    let (mut srv, _, out_rx, turns) = server_awaiting_answer();
+    install_command(&mut srv, "/lua-complete", Arc::new(CompletedCommand));
 
     smol::block_on(dispatch_prompt(
         &mut srv,

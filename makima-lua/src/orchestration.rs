@@ -530,6 +530,15 @@ impl BoundHeadless {
             .install(self.root.target.clone(), Arc::clone(&self.history));
     }
 
+    /// Tells plugins about the state {session} restored, then lets its agents
+    /// run. Subscribe to the session's events first.
+    pub fn start(&self, session: &SessionHandle) {
+        if session.was_existing() {
+            self.events.notify_state_restored(self.root.target.clone());
+        }
+        session.activate();
+    }
+
     /// The host {session}'s root commands run through, controlling
     /// {session_host}.
     pub fn command_host(
