@@ -243,6 +243,11 @@ pub fn generate() -> color_eyre::Result<String> {
         out,
         "- **`/theme <name>`**: the exact name is applied and persisted. A fragment that matches one theme name (like `toky` for `tokyonight`) is resolved the same way; unknown or ambiguous names show a notice and leave the current theme. With no argument, the picker opens and previews each theme as you navigate."
     );
+    doc_line!(out);
+    doc_line!(
+        out,
+        "With no model typed yet, `/model` lists the models you used before at the top of the palette, the latest first. They include the ones your saved sessions began with. Enter fills in the highlighted model, and a second Enter switches to it. The model picker shows the latest four under `Recent`. Once you type, the closest match comes first and recent use only breaks ties."
+    );
 
     doc_line!(out);
     doc_line!(out, "## Sessions");
