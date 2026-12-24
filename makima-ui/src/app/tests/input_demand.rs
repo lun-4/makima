@@ -159,6 +159,20 @@ fn agent_name_is_cut_only_when_the_row_is_full(length: usize, shown: usize) {
     assert_eq!(asker_row(&rows), Some(expected.as_str()));
 }
 
+/// A prompt without a row of its own leaves the rest of the screen alone.
+#[test]
+fn tiny_terminal_draws_no_mark_outside_the_prompt() {
+    for (width, height) in [(80, 1), (80, 2), (80, 3), (80, 4), (80, 5), (3, 24), (1, 1)] {
+        let mut app = test_app();
+        assert!(!app.begin_input_demand(bash_perm_demand()));
+        let rows = rendered_rows(&mut app, width, height);
+        let outside = rows
+            .iter()
+            .filter(|row| row.contains("more rows") && !row.contains('│'));
+        assert_eq!(outside.count(), 0, "{width}x{height}: {rows:#?}");
+    }
+}
+
 #[test]
 fn wheel_scrolls_a_request_that_does_not_fit() {
     const TAIL: &str = "tail-of-the-command";

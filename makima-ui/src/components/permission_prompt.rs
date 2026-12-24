@@ -526,7 +526,9 @@ impl PermissionPrompt {
             body_area,
         );
         let mut hints_top = body_area.bottom();
-        if let Some(mark) = fitted.mark {
+        if let Some(mark) = fitted.mark
+            && hints_top < inner.bottom()
+        {
             let line = Line::styled(format!("{INDENT}{mark}"), t.status_notice);
             frame
                 .buffer_mut()
