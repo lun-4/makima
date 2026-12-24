@@ -1355,6 +1355,65 @@ fn a_layer_cannot_keep_what_another_took_out(redact: &str) {
     assert_eq!(exec_tool(&reg, SEEN).contains("secret"), !redacts_first);
 }
 
+/// Whatever a layer hands to `prev`, the layers below still take out what they
+/// have to, or nobody gets the output. The plugin that did it is named.
+#[test_case("prev()", true ; "nothing_and_no_answer")]
+#[test_case("return prev()", true ; "nothing")]
+#[test_case("return prev(nil, ctx)", true ; "a_nil_value")]
+#[test_case("value.is_error = true; return prev()", true ; "nothing_after_a_change_in_place")]
+#[test_case("return prev({ is_error = true }, ctx)", false ; "no_text")]
+#[test_case(r"value.text = value.text .. '\255'; return prev(value, ctx)", false ; "a_text_that_is_not_utf_8")]
+#[test_case("prev('nope')", false ; "no_table_and_no_answer")]
+fn no_value_for_prev_gets_past_the_layers_below(outer: &str, answered: bool) {
+    let (reg, host) = host();
+    slotted_tool(&host);
+    let redact = "value.text = value.text:gsub('secret', 'clean'); return prev(value, ctx)";
+    load(
+        &host,
+        INNER_LAYER,
+        &layer(SLOT_TOOL, HookStage::Output, redact),
+    );
+    load(
+        &host,
+        OUTER_LAYER,
+        &layer(SLOT_TOOL, HookStage::Output, outer),
+    );
+    let value = serde_json::json!({ "text": "a secret", "is_error": false });
+    match fire(&reg, SLOT_TOOL, CallOrigin::Model, HookStage::Output, value) {
+        Verdict::Replaced(left) if answered => {
+            assert_eq!(left["text"], "a clean");
+            assert_eq!(left["is_error"], outer.contains("is_error"));
+        }
+        Verdict::Denied(reason) if !answered => {
+            assert!(reason.contains(OUTER_LAYER), "{reason}");
+            assert!(!reason.contains("secret"), "{reason}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The host waits for a layer and not for what it left behind, so nothing knows
+/// what the layers below would have made of the output.
+#[test]
+fn an_output_is_refused_when_its_layers_did_not_end() {
+    let (reg, host) = host();
+    slotted_tool(&host);
+    let parks = r#"makima.fn.jobwait(assert(makima.fn.jobstart({ "sleep", "5" })), 5000)"#;
+    load(
+        &host,
+        INNER_LAYER,
+        &layer(SLOT_TOOL, HookStage::Output, parks),
+    );
+    let leaves = "coroutine.wrap(function() prev(value, ctx) end)()";
+    load(
+        &host,
+        OUTER_LAYER,
+        &layer(SLOT_TOOL, HookStage::Output, leaves),
+    );
+    let (_, is_error) = output(&reg, SLOT_TOOL, "secret", false).expect("the output is refused");
+    assert!(is_error);
+}
+
 /// Entitlement is per layer, not per slot. The plugin holding the tool's
 /// capability keeps its rewrite, the one without it is dropped from the chain,
 /// and being dropped is not a denial.

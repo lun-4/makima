@@ -235,6 +235,16 @@ layers that only work in one order.
 **`prev` is single use.** Calling it twice throws. Everything below a layer runs
 once per call.
 
+**The layers below always get a value.** `prev()` without one passes on the value
+the layer got, with what it changed in it. A value that nobody can read stops the
+call instead, with a reason that names the plugin: one that is no table, an
+output without `text`, or a text that is not valid UTF-8, as `text:sub(1, 1000)`
+can leave it.
+
+**No output gets past its layers.** If the chain itself gives no answer, the call
+fails and the output is held back, since a layer could have taken a key out of
+it. An input goes on as it was.
+
 **History keeps the call the model wrote.** The tool header, the permission
 prompt, and the tool result show what ran. If a rewrite changes what the call
 means, tell the model by appending a line in the output layer.

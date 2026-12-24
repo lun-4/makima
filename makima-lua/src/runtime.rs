@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use makima_agent::AgentId;
 use makima_agent::cancel::CancelToken;
 use makima_agent::prompt::{PromptId, Slot};
-use makima_agent::tools::hook::Authority;
+use makima_agent::tools::hook::{Authority, HookStage};
 use mlua::RegistryKey;
 
 use serde_json::Value;
@@ -110,6 +110,7 @@ pub(crate) type PromptHintCallbacks = BTreeMap<Arc<str>, Vec<PromptHintRegistrat
 pub(crate) type PendingPromptHintCallbacks = Arc<Mutex<PromptHintCallbacks>>;
 
 pub(crate) struct HookRun {
+    pub stage: HookStage,
     pub slot: String,
     pub authority: Authority,
     /// The filtered call's own cancellation and window, so a layer that parks

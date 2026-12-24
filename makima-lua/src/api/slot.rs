@@ -27,6 +27,7 @@ pub(crate) const HOST_PREFIX: &str = "tool.";
 const SEAM: &str = "slot";
 const BAD_ANSWER: &str =
     "it must return a table, nil, or nil plus a reason, and the table of an output needs a text";
+const BAD_PREV: &str = "gave prev a value that no layer can read: it must be a table, and that of an output needs a text";
 
 #[derive(Clone)]
 pub(crate) struct SlotLayer {
@@ -145,7 +146,8 @@ impl LayeredTools {
 /// the layer already returned, throws instead of running the rest of the
 /// chain again: the states make double execution impossible by shape.
 enum PrevState {
-    Armed,
+    /// With the arguments of the layer.
+    Armed(MultiValue),
     Running,
     /// With what a host slot had come to when `prev` returned.
     Done(LuaResult<MultiValue>, Option<JsonValue>),
@@ -224,11 +226,19 @@ impl HostSlot {
         };
         match value {
             JsonValue::Null => matches!(values.get(1), Some(Value::String(_))),
-            value => {
-                is_table(&value)
-                    && (self.stage != HookStage::Output || value[OUTPUT_TEXT].is_string())
-            }
+            value => self.is_value(&value),
         }
+    }
+
+    fn is_value(&self, value: &JsonValue) -> bool {
+        is_table(value) && (self.stage != HookStage::Output || value[OUTPUT_TEXT].is_string())
+    }
+
+    /// Whether the layers below can do their work on {args}, from a layer that
+    /// got {given}.
+    fn can_pass(&self, lua: &Lua, args: &MultiValue, given: Option<&JsonValue>) -> bool {
+        self.read(lua, args.front())
+            .is_some_and(|value| self.is_value(&value) || Some(&value) == given)
     }
 
     /// Drops from the value in {values} what a layer changed the text of but
@@ -281,6 +291,10 @@ struct Chain {
 }
 
 /// {given} is the value that the layer itself got.
+///
+/// In a host slot the layers below always get a value, or what they take out of
+/// an output would stay in it. The one of the layer itself stands in for a
+/// missing one, and an unreadable one stops the call, like a layer that denies.
 fn make_prev(
     chain: &Chain,
     rest: usize,
@@ -295,11 +309,21 @@ fn make_prev(
         let given = given.clone();
         async move {
             match take_state(&state, PrevState::Running) {
-                PrevState::Armed => {
+                PrevState::Armed(own) => {
                     let (lua, host) = (chain.lua.clone(), chain.host.clone());
                     let mut args = args;
-                    if let (Some(host), Some(given)) = (&host, &given) {
-                        host.drop_stale(&lua, given, &mut args)?;
+                    if let Some(host) = &host {
+                        if args.front().is_none_or(Value::is_nil) {
+                            args = own;
+                        }
+                        if !host.can_pass(&lua, &args, given.as_deref()) {
+                            let refusal = refusal(&chain, &chain.layers[rest])?;
+                            set_state(&state, PrevState::Done(Ok(refusal.clone()), None));
+                            return Ok(refusal);
+                        }
+                        if let Some(given) = &given {
+                            host.drop_stale(&lua, given, &mut args)?;
+                        }
                     }
                     let r = invoke_chain(chain, rest, args).await;
                     let left = host.zip(r.as_ref().ok());
@@ -321,6 +345,15 @@ fn make_prev(
             }
         }
     })
+}
+
+/// What {layer} gets from a `prev` that it gave a bad value.
+fn refusal(chain: &Chain, layer: &SlotLayer) -> LuaResult<MultiValue> {
+    let (slot, plugin) = (&chain.name, &layer.plugin);
+    tracing::warn!(slot = &**slot, plugin = &**plugin, "slot layer {BAD_PREV}");
+    let reason = format!("{slot}: the layer of plugin '{plugin}' {BAD_PREV}");
+    let reason = Value::String(chain.lua.create_string(reason)?);
+    Ok(MultiValue::from_vec(vec![Value::Nil, reason]))
 }
 
 /// Runs the chain so everything below a layer executes exactly once.
@@ -355,14 +388,14 @@ fn invoke_chain(
         let Some(layer) = idx.checked_sub(1).map(|i| chain.layers[i].clone()) else {
             return chain.default.call_async(args).await;
         };
-        let state: PrevCell = Arc::new(Mutex::new(PrevState::Armed));
+        let state: PrevCell = Arc::new(Mutex::new(PrevState::Armed(args.clone())));
         let host = chain.host.clone();
         let given = host
             .as_ref()
             .and_then(|host| host.read(&chain.lua, args.front()));
         let given = given.map(Arc::new);
         let prev = make_prev(&chain, idx - 1, &state, given.clone())?;
-        let mut layer_args = args.clone();
+        let mut layer_args = args;
         layer_args.push_front(Value::Function(prev));
         let result =
             call_swallowing::<MultiValue>(&layer.func, layer_args, &chain.name, &layer.plugin)
@@ -394,7 +427,7 @@ fn invoke_chain(
                 Ok(values)
             }
             (None, PrevState::Done(values, left)) => restored(&chain.lua, values?, left.as_ref()),
-            (None, PrevState::Armed) => {
+            (None, PrevState::Armed(args)) => {
                 let args = restored(&chain.lua, args, given.as_deref())?;
                 invoke_chain(chain, idx - 1, args).await
             }
