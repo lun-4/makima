@@ -1331,9 +1331,14 @@ async fn execute_mcp_tool(
     let Some(TurnToolRoute::Mcp(binding)) = ctx.resolve_turn_route(&tool) else {
         return done(format!("{UNAVAILABLE_TOOL_PREFIX}: {tool}"), true);
     };
+    if ctx.cancel.is_cancelled() {
+        return done(ERROR_CANCELLED.into(), true);
+    }
     mcp.mark_loaded(&tool, origin);
     let started = Instant::now();
-    let result = mcp.call_bound_tool(binding, input).await;
+    let Ok(result) = ctx.cancel.race(mcp.call_bound_tool(binding, input)).await else {
+        return done(ERROR_CANCELLED.into(), true);
+    };
     let run = finished_run(input, started);
     let done = match result {
         Ok(text) => done(text, false),

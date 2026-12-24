@@ -23,7 +23,7 @@ use crate::agent::history::History;
 use crate::calls::CallHome;
 use crate::cancel::CancelToken;
 use crate::journal::SessionJournal;
-use crate::mcp::test_support::{stub_session, stub_session_with_result};
+use crate::mcp::test_support::{silent_session, stub_session, stub_session_with_result};
 use crate::mcp::tool_names;
 use crate::permissions::{PERMISSION_DENIED_PREFIX, PermissionAnswer, PermissionManager};
 use crate::session::writer::{Record, SessionWriter, StoredSession};
@@ -1448,6 +1448,34 @@ fn calling_deferred_mcp_tool_marks_it_loaded() {
             vec![PROBE_WIRE],
             "called tool must join the next request"
         );
+    });
+}
+
+#[test]
+fn cancel_ends_an_unanswered_mcp_call() {
+    smol::block_on(async {
+        let (called_tx, called) = flume::unbounded();
+        let mut ctx = mcp_ctx(&silent_session(&[(PROBE_QUALIFIED, "")], called_tx));
+        let (trigger, cancel) = CancelToken::new();
+        ctx.cancel = cancel;
+        let input = json!({});
+        let mut call = Box::pin(dispatch_pinned(&ctx, PROBE_WIRE, &input));
+        let reached = async {
+            called.recv_async().await.unwrap();
+            None
+        };
+        let early = futures_lite::future::or(async { Some((&mut call).await) }, reached).await;
+        assert!(early.is_none(), "the server never answers");
+
+        trigger.cancel();
+        let done = futures_lite::future::or(async { Some(call.await) }, async {
+            smol::Timer::after(HANG_GUARD).await;
+            None
+        })
+        .await
+        .expect("the call must end with the cancel");
+        assert!(done.is_error);
+        assert_eq!(done.output.as_text(), ERROR_CANCELLED);
     });
 }
 

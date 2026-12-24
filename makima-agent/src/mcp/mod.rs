@@ -1565,16 +1565,34 @@ pub mod test_support {
     /// Serves one prompt, `server.prompt`, whose `prompts/get` answers one
     /// user message with `text`.
     pub fn stub_prompt_session(qualified: &str, text: &str) -> McpSession {
-        stub_session_serving(&[], Some(Arc::from(text)), Some(qualified))
+        stub_session_serving(&[], stub_transport(Some(Arc::from(text))), Some(qualified))
     }
 
     fn stub_session_answering(tools: &[(&str, &str)], result: Option<Arc<str>>) -> McpSession {
-        stub_session_serving(tools, result, None)
+        stub_session_serving(tools, stub_transport(result), None)
+    }
+
+    fn stub_transport(result: Option<Arc<str>>) -> Arc<dyn McpTransport> {
+        Arc::new(StubTransport {
+            name: Arc::from("stub"),
+            result,
+        })
+    }
+
+    /// Like `stub_session`, but no call is ever answered. Each one that
+    /// reaches the server is announced on `called`.
+    #[cfg(test)]
+    pub(crate) fn silent_session(tools: &[(&str, &str)], called: flume::Sender<()>) -> McpSession {
+        let transport = SilentTransport {
+            name: Arc::from("stub"),
+            called,
+        };
+        stub_session_serving(tools, Arc::new(transport), None)
     }
 
     fn stub_session_serving(
         tools: &[(&str, &str)],
-        result: Option<Arc<str>>,
+        transport: Arc<dyn McpTransport>,
         prompt: Option<&str>,
     ) -> McpSession {
         let entry = ServerEntry {
@@ -1583,10 +1601,7 @@ pub mod test_support {
             transport_kind: "stub",
             origin: PathBuf::new(),
             status: McpServerStatus::Running,
-            transport: Some(Arc::new(StubTransport {
-                name: Arc::from("stub"),
-                result,
-            })),
+            transport: Some(transport),
             tools: tools
                 .iter()
                 .map(|(qualified, description)| McpToolDef {
@@ -1632,6 +1647,42 @@ pub mod test_support {
             },
             &[],
         )
+    }
+
+    #[cfg(test)]
+    struct SilentTransport {
+        name: Arc<str>,
+        called: flume::Sender<()>,
+    }
+
+    #[cfg(test)]
+    impl McpTransport for SilentTransport {
+        fn send_request<'a>(
+            &'a self,
+            _method: &'a str,
+            _params: Option<Value>,
+        ) -> transport::BoxFuture<'a, Result<Value, McpError>> {
+            Box::pin(async move {
+                let _ = self.called.send(());
+                std::future::pending().await
+            })
+        }
+        fn send_notification<'a>(
+            &'a self,
+            _method: &'a str,
+            _params: Option<Value>,
+        ) -> transport::BoxFuture<'a, Result<(), McpError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn shutdown<'a>(&'a self) -> transport::BoxFuture<'a, ()> {
+            Box::pin(async {})
+        }
+        fn server_name(&self) -> &Arc<str> {
+            &self.name
+        }
+        fn transport_kind(&self) -> &'static str {
+            "stub"
+        }
     }
 
     /// Without a `result`, fails every call with `UnknownTool`, which is how a
