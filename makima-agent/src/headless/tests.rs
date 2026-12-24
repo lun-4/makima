@@ -3326,6 +3326,49 @@ fn a_crash_during_a_resend_keeps_the_answer_until_there_is_a_new_one() {
     });
 }
 
+/// A turn that goes on after a restart took its prompt before it, so there is
+/// no new message to show for it.
+#[test]
+fn a_turn_continued_after_a_restart_shows_no_empty_message() {
+    smol::block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
+        let session = answered_session(&storage);
+        let session_id = session.id;
+        let (entered, started) = flume::unbounded();
+        let (_release, released) = flume::unbounded();
+        let gated = Arc::new(GatedHeadlessProvider {
+            entered,
+            release: released,
+            exit: ProviderExit::Success,
+        });
+        let (handle, journal) =
+            reopen_on(&storage, session, scripted_registry(), gated, false).await;
+        let turn = bounded(handle.input_tx.admit(first_input())).await.unwrap();
+        bounded(started.recv_async()).await.unwrap();
+        bounded(journal.flush()).await.unwrap();
+        let crashed =
+            Session::<Message, TokenUsage, ToolOutput>::load(session_id, &storage).unwrap();
+        bounded(handle.task.cancel()).await;
+
+        let recorder = MockProvider::repeating(|| response(SAVED_OUTPUT));
+        let (handle, _) = reopen_on(&storage, crashed, scripted_registry(), recorder, true).await;
+        let root = bounded(handle.initialized_root()).await.unwrap();
+        bounded(root.turn_ticket(turn.turn_id()).unwrap().wait()).await;
+        let shown = handle.event_rx.drain().any(|envelope| {
+            matches!(
+                envelope.event,
+                AgentEvent::QueueItemConsumed {
+                    already_displayed: false,
+                    ..
+                }
+            )
+        });
+        assert!(!shown);
+        bounded(handle.task.cancel()).await;
+    });
+}
+
 /// A resend saves the transcript in one record. One whose images pass the
 /// limit of a record is saved all the same, because the writer shrinks them.
 #[test]

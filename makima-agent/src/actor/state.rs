@@ -324,8 +324,10 @@ impl ActorState {
             turn_id,
             text: input.message.clone(),
             images: input.images.clone(),
-            // A resend has no message of its own to show.
-            already_displayed: presentation.already_displayed || input.resend.is_some(),
+            // A resend, or a turn that goes on after a restart, has no
+            // message of its own to show.
+            already_displayed: presentation.already_displayed
+                || (input.message.trim().is_empty() && input.images.is_empty()),
             mcp_startup_notice: presentation.mcp_startup_notice,
         }
     }
