@@ -580,6 +580,14 @@ t.case("discovery_lists_the_account_plan_models", function()
   t.eq(#assert(spec.discover(ctx, {})), #spec.models)
 end)
 
+t.case("discovery_without_a_login_is_no_error", function()
+  t.with_env({}, function()
+    local models, err = spec.discover(t.provider_ctx({}), {})
+    t.eq(err, nil)
+    t.eq(#models, #spec.models)
+  end)
+end)
+
 t.case("state_setup_errors_are_reported", function()
   local config = { headers = { ["X-Gateway"] = "${MISSING_GATEWAY}" } }
   local _, discover_err = spec.discover(t.provider_ctx({}), config)

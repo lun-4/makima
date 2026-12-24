@@ -349,13 +349,12 @@ mod tests {
         CommandRuntime, HashMap, ModelArgSource, PinnedCommandTarget, ThemeArgSource,
         TrustedTarget, command,
     };
-    use arc_swap::ArcSwapOption;
     use makima_agent::CompactionOutcome;
     use makima_agent::actor::ActorHistory;
     use makima_agent::{
         ActorBackend, AgentInput, AgentManagerHandle, BackendResult, TurnContext, WorkKind,
     };
-    use makima_lua::orchestration;
+    use makima_lua::orchestration::{self, ModelCatalog};
     use std::{future::Future, pin::Pin, time::Duration};
     use test_case::test_case;
 
@@ -401,7 +400,7 @@ mod tests {
             }],
             CommandRegistry::new(),
             Arc::new(ModelArgSource::new(
-                Arc::new(ArcSwapOption::empty()),
+                ModelCatalog::default(),
                 crate::model_capabilities::test_support::seeded(&[], &[]),
             )),
             Arc::new(ThemeArgSource::new(Arc::new(

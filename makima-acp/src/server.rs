@@ -45,14 +45,14 @@ use makima_config::{PermissionsConfig, ProjectConfig, TrustConfig};
 use makima_domain::LockExt;
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::orchestration::{
-    AgentOrchestration, BoundHeadless, HeadlessServices, ModelCatalog, PinnedCommandHost,
-    PinnedCommandTarget, TrustedTarget,
+    AUTH_CHECK_BOUND, AgentOrchestration, BoundHeadless, HeadlessServices, ModelCatalog,
+    PinnedCommandHost, PinnedCommandTarget, TrustedTarget,
 };
 use makima_providers::provider::{BoxFuture, failing};
 use makima_providers::{Message, PreparedProvider, ProviderRegistry, TokenUsage};
-use makima_storage::StateDir;
 use makima_storage::session_lock;
 use makima_storage::session_state::StoredAgentConfig;
+use makima_storage::{StateDir, client_sessions};
 #[cfg(target_os = "linux")]
 use rustix::event::{PollFd, PollFlags, poll};
 #[cfg(target_os = "linux")]
@@ -367,7 +367,10 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
 
     let mut server = Server {
         out_tx,
-        catalog: ModelCatalog::offline(Arc::clone(&params.providers), &params.model_policy),
+        catalog: ModelCatalog::new(
+            Arc::clone(&params.providers),
+            Arc::clone(&params.model_policy),
+        ),
         session: None,
         elicitation: false,
         supports_boolean: false,
@@ -375,11 +378,9 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
         dispatch: None,
     };
 
-    let _discovery = server.catalog.discover(
-        Arc::clone(&params.model_policy),
-        params.model.id.provider.to_string(),
-        |_| {},
-    );
+    let _discovery = server
+        .catalog
+        .discover(params.model.id.provider.to_string(), |_| {});
     let (in_tx, in_rx) = flume::unbounded::<String>();
     let _reader_task = smol::spawn(read_stdin(in_tx));
     let next_line = || async {
@@ -628,6 +629,48 @@ fn session_open_error(id: MakimaId, error: OpenSessionError) -> AcpError {
     }
 }
 
+/// A session of its own for {cwd}, on the model new sessions start from.
+async fn new_seed(params: &AcpParams, cwd: &Path) -> StoredSession {
+    let model = if params.model_explicit {
+        None
+    } else {
+        let (storage, providers, policy) = (
+            params.storage.clone(),
+            Arc::clone(&params.providers),
+            Arc::clone(&params.model_policy),
+        );
+        smol::unblock(move || session_defaults::saved_model(&storage, &providers, &policy)).await
+    };
+    let model = model.as_ref().unwrap_or(&params.model);
+    StoredSession::new(model.id.clone(), &cwd.to_string_lossy())
+}
+
+/// The client keeps the id of session {id} from here on, but the store gets
+/// the session only with its first content. Remembering the id lets the client
+/// load the session before that.
+async fn remember_unsaved(srv: &Server, params: &AcpParams, id: MakimaId) {
+    if srv
+        .session
+        .as_ref()
+        .is_none_or(|session| session.handle.was_existing())
+    {
+        return;
+    }
+    let storage = params.storage.clone();
+    if let Err(error) = smol::unblock(move || client_sessions::remember(&storage, id)).await {
+        warn!(%id, %error, "the session cannot be loaded before its first prompt");
+    }
+}
+
+/// Whether a client was given session {id}. If the store cannot tell, loading
+/// the session says why.
+async fn is_client_session(params: &AcpParams, id: MakimaId) -> bool {
+    let storage = params.storage.clone();
+    smol::unblock(move || client_sessions::is_known(&storage, id))
+        .await
+        .unwrap_or_default()
+}
+
 async fn new_session(
     srv: &mut Server,
     raw: &Value,
@@ -643,18 +686,7 @@ async fn new_session(
     .await;
     let permissions = load_permissions(&project_config)?;
     close_session(srv).await;
-    let model = if params.model_explicit {
-        None
-    } else {
-        let (storage, providers, policy) = (
-            params.storage.clone(),
-            Arc::clone(&params.providers),
-            Arc::clone(&params.model_policy),
-        );
-        smol::unblock(move || session_defaults::saved_model(&storage, &providers, &policy)).await
-    };
-    let model = model.as_ref().unwrap_or(&params.model);
-    let seed = StoredSession::new(model.id.clone(), &req.cwd.to_string_lossy());
+    let seed = new_seed(params, &req.cwd).await;
     let id = seed.id;
     let (snapshot, mode) = open_acp_session(
         srv,
@@ -666,6 +698,7 @@ async fn new_session(
         Some((project_config, permissions)),
     )
     .await?;
+    remember_unsaved(srv, params, id).await;
     let session_id = id.to_string();
     let resp =
         methods::new_session_response(&session_id, &mode, &srv.lua_event_handle.mode_registry())
@@ -688,18 +721,29 @@ async fn load_session(
         .parse()
         .map_err(|_| AcpError::resource_not_found(Some(req.session_id.0.to_string())))?;
     let id = session_ref.id();
-    // ACP restores the saved cwd; the client's cwd is a fallback for old sessions.
-    if srv
+    let live = srv
         .session
         .as_ref()
-        .is_some_and(|session| session.handle.session_id.id() == id)
-    {
+        .filter(|session| session.handle.session_id.id() == id)
+        .map(|session| session.handle.projection());
+    // Without a first prompt the store does not have the session.
+    let mut unsaved = None;
+    // ACP restores the saved cwd; the client's cwd is a fallback for old sessions.
+    if let Some(live) = live {
+        unsaved = live
+            .unsaved_session()
+            .map_err(|error| session_registration_error(error.to_string()))?;
         // This process already owns the lock. Re-read after draining the old
         // writer so recovery includes changes published during shutdown.
-        let storage = params.storage.clone();
-        let seed = smol::unblock(move || StoredSession::load(id, &storage))
-            .await
-            .map_err(|error| session_open_error(id, OpenSessionError::Load(error)))?;
+        let seed = match unsaved.clone() {
+            Some(session) => session,
+            None => {
+                let storage = params.storage.clone();
+                smol::unblock(move || StoredSession::load(id, &storage))
+                    .await
+                    .map_err(|error| session_open_error(id, OpenSessionError::Load(error)))?
+            }
+        };
         let state = seed
             .latest_state()
             .map_err(|error| session_open_error(id, OpenSessionError::Load(error)))?;
@@ -717,17 +761,22 @@ async fn load_session(
             .await,
         )?;
         close_session(srv).await;
+    } else if is_client_session(params, id).await {
+        let mut session = new_seed(params, &req.cwd).await;
+        session.id = id;
+        unsaved = Some(session);
     }
     let (snapshot, mode) = open_acp_session(
         srv,
         params,
         id,
-        SessionSource::Existing(id),
+        unsaved.map_or(SessionSource::Existing(id), SessionSource::ExistingOrNew),
         req.cwd,
         &req.mcp_servers,
         None,
     )
     .await?;
+    remember_unsaved(srv, params, id).await;
     let resp = methods::load_session_response(&mode, &srv.lua_event_handle.mode_registry())
         .config_options(methods::session_config_options(
             &snapshot,
@@ -853,6 +902,8 @@ async fn open_acp_session(
     servers: &[McpServer],
     validated_project: Option<(ProjectConfig, PermissionsConfig)>,
 ) -> Result<(SessionOptionsSnapshot, String), AcpError> {
+    // The server outlives logins and logouts made elsewhere.
+    srv.catalog.check_auth(AUTH_CHECK_BOUND).await;
     let mut services = AcpServices {
         lua: HeadlessServices::new("ACP", &srv.catalog, srv.lua_event_handle.clone()),
         params,
@@ -878,7 +929,7 @@ async fn open_acp_session(
                 skip_startup_if_children_continue: true,
             },
             options: srv.lua_event_handle.session_option_catalog(),
-            model_options: srv.catalog.snapshot(),
+            model_options: srv.catalog.listed(),
             prepare: preparation,
             services: &mut services,
         },
@@ -915,6 +966,15 @@ async fn open_acp_session(
     // Keep the active session until the replacement is ready to publish.
     close_session(srv).await;
     bound.activate();
+    // A check can land after `model_options` was read and before the root was
+    // attached, and then no round publishes it here.
+    if let Err(error) = handle
+        .coordinator
+        .update_model_values(|| srv.catalog.listed())
+        .await
+    {
+        warn!(session = %id, %error, "failed to publish the listed models");
+    }
     let snapshot = install_session(srv, params, handle, bound);
     if let Some(refusal) = refusal.get() {
         session_update(
@@ -1680,12 +1740,16 @@ fn handle_incoming_response(srv: &Server, raw: &Value) {
 /// A response we cannot read still has to answer the tool, or it waits on an
 /// elicitation that will never come.
 fn elicitation_answer(raw: &Value) -> String {
-    match raw
-        .get("result")
-        .map(|result| serde_json::from_value::<CreateElicitationResponse>(result.clone()))
+    let mut result = raw.get("result").cloned().unwrap_or_default();
+    // The schema has no null, but a client may send one for a field left empty.
+    if let Some(content) = result.get_mut("content").and_then(Value::as_object_mut)
+        && content.get(elicitation::FEEDBACK_KEY) == Some(&Value::Null)
     {
-        Some(Ok(resp)) => elicitation::response_payload(resp),
-        _ => elicitation::DISMISSED.into(),
+        content.remove(elicitation::FEEDBACK_KEY);
+    }
+    match serde_json::from_value::<CreateElicitationResponse>(result) {
+        Ok(resp) => elicitation::response_payload(resp),
+        Err(_) => elicitation::DISMISSED.into(),
     }
 }
 

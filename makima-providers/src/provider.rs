@@ -6,7 +6,6 @@ use std::sync::Arc;
 use flume::Sender;
 use serde_json::Value;
 
-use makima_domain::ModelId;
 use makima_domain::id::SessionRef;
 
 use crate::model::Model;
@@ -109,9 +108,21 @@ impl Provider for FailingProvider {
     }
 }
 
+/// One landing of `ProviderRegistry::fetch_all`. The models are read from
+/// `ProviderRegistry::listed_models`.
 pub struct ModelBatch {
-    /// The one provider this batch lists, if it lists one.
-    pub provider: Option<Arc<str>>,
-    pub models: Vec<ModelId>,
+    pub provider: Arc<str>,
+    /// The provider's discovery landed, or its auth check did and it has no
+    /// discovery.
+    pub answered: bool,
     pub warnings: Vec<String>,
+    /// Set when the auth check landed and failed.
+    pub failed_check: Option<FailedCheck>,
+}
+
+pub struct FailedCheck {
+    /// Names the provider and says why.
+    pub reason: String,
+    /// The provider's models were listed until now.
+    pub was_usable: bool,
 }

@@ -3246,10 +3246,16 @@ fn discovered_models_wait_for_a_held_change_instead_of_being_dropped() {
         let lease = coordinator
             .reserve_transaction(CheckpointPublication::default())
             .unwrap();
-        let mut update = Box::pin(
-            coordinator.update_model_values(vec![ModelId::parse(DISCOVERED_MODEL).unwrap()]),
-        );
+        let read = AtomicBool::new(false);
+        let mut update = Box::pin(coordinator.update_model_values(|| {
+            read.store(true, Ordering::SeqCst);
+            vec![ModelId::parse(DISCOVERED_MODEL).unwrap()]
+        }));
         assert!(futures_lite::future::poll_once(&mut update).await.is_none());
+        assert!(
+            !read.load(Ordering::SeqCst),
+            "a list read before its turn can be stale by then"
+        );
         drop(lease);
         let snapshot = update.await.unwrap();
         let definition = snapshot
@@ -3270,7 +3276,7 @@ fn model_discovery_checkpoint_failure_preserves_definition() {
         let before = coordinator.read().options();
         assert!(
             coordinator
-                .update_model_values(vec![ModelId::new("ollama", "discovered")])
+                .update_model_values(|| vec![ModelId::new("ollama", "discovered")])
                 .await
                 .is_err()
         );

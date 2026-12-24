@@ -83,9 +83,11 @@ Completion callbacks receive the typed argument name as `ctx.argument`, its type
 
 `/model` and `/theme` also accept an argument. While you type it, the palette lists the possible values (model specs, theme names), and submitting resolves the argument without opening the picker:
 
-- **`/model <model>`**: a full `provider/id` works even if it is not in the list of discovered models. A fragment selects a model if it has exactly one fuzzy match in that list. Zero or multiple matches show a notice and keep the current model.
+- **`/model <model>`**: a full `provider/id` works even if it is not in the list, which holds the models of the providers you are logged in to. A fragment selects a model if it has exactly one fuzzy match in that list. Zero or multiple matches show a notice and keep the current model. When nothing matches, the notice also names the providers whose login check failed or is still running.
 - **`/model [model] [thinking=value] [fast=true|false]`**: the selected agent applies the model, thinking level and fast mode in one change. Omitting the model keeps the current one, so `/model thinking=high` only changes thinking. Any `model` argument accepts options in braces immediately after the model name, as in `/model openai/gpt-5{thinking=high,fast=true}`. Each option may appear once, and unknown options are rejected. Asking for fast mode or thinking on a model without them is rejected; values carried over from the previous model are adjusted to what the new model supports. Completion only suggests the options the named model, or the current one, supports.
 - **`/theme <name>`**: the exact name is applied and persisted. A fragment that matches one theme name (like `toky` for `tokyonight`) is resolved the same way; unknown or ambiguous names show a notice and leave the current theme. With no argument, the picker opens and previews each theme as you navigate.
+
+With no model typed yet, `/model` lists the models you used before at the top of the palette, the latest first. They include the ones your saved sessions began with. Enter fills in the highlighted model, and a second Enter switches to it. The model picker shows the latest four under `Recent`. Once you type, the closest match comes first and recent use only breaks ties.
 
 ## Sessions
 

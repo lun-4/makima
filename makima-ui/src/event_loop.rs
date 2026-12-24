@@ -48,7 +48,7 @@ use tracing::{info, warn};
 use crate::AppSession;
 use crate::agent::pending::PendingProvider;
 use crate::agent::{AGENT_SHUTDOWN_TIMEOUT, ProviderChanged, ProviderSlot, SystemPromptOverride};
-use crate::app::{self, App, Msg, Notice};
+use crate::app::{App, Msg, Notice};
 use crate::color_compat;
 use crate::command_runtime::{CommandEvent, CommandRuntime};
 use crate::components::arg_completion::{ModelArgSource, ThemeArgSource};
@@ -94,7 +94,7 @@ use config::{
     ConfigTarget, DefaultsSave, SessionOpKind, dispatch_mode_commit, dispatch_option_change,
     prepare_config_change, reserve_config_change, runtime_config_mutations,
 };
-use deletion::{delete_session, discard_session};
+use deletion::delete_session;
 use input::{assign_session_focus, prepare_terminal_handoff};
 use lifecycle::{NewTab, Opening};
 use lock::{
@@ -211,7 +211,7 @@ impl ShutdownReport {
     pub fn resumable(&self) -> Option<(MakimaId, String)> {
         self.tabs
             .get(self.focused)
-            .filter(|session| app::session_has_content(session))
+            .filter(|session| session.has_content())
             .filter(|session| !self.deleted.contains(&session.id))
             .map(|session| (session.id, session.title().to_owned()))
     }
@@ -219,7 +219,7 @@ impl ShutdownReport {
 
 pub enum StartupSessions {
     Open(Box<AppSession>),
-    Reload(Vec<MakimaId>),
+    Reload(Vec<Arc<SessionJournalSnapshot>>),
 }
 
 pub struct EventLoopParams {
@@ -364,7 +364,7 @@ impl<'t> EventLoop<'t> {
             let warn_tx = warn_tx.clone();
             move |message| warn_tx.try_send(message.to_owned()).is_ok()
         });
-        let catalog = ModelCatalog::offline(Arc::clone(&providers), &model_policy);
+        let catalog = ModelCatalog::new(Arc::clone(&providers), Arc::clone(&model_policy));
 
         let notifier = terminal::TerminalNotifier::new(ui_config.notifications);
         let model_capabilities = ModelCapabilityCache::provider_adjusted(Arc::clone(&providers), {
@@ -374,7 +374,7 @@ impl<'t> EventLoop<'t> {
             }
         });
         let model_completion = Arc::new(ModelArgSource::new(
-            catalog.models(),
+            catalog.clone(),
             Arc::clone(&model_capabilities),
         ));
         let theme_completion = Arc::new(ThemeArgSource::new(
@@ -447,13 +447,12 @@ impl<'t> EventLoop<'t> {
             startup_warnings,
         );
 
-        let orchestration = Arc::new(AgentOrchestration::new(ctx.catalog.models()));
+        let orchestration = Arc::new(AgentOrchestration::default());
         ctx.catalog.attach(&orchestration);
         ctx.lua_event_handle
             .install_orchestration_services(orchestration.clone());
         let model_discovery = discover_models(
             &ctx.catalog,
-            Arc::clone(&ctx.model_policy),
             model.id.provider.to_string(),
             warn_tx.clone(),
             internal_tx.clone(),

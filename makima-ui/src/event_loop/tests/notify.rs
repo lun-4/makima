@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::RUN_ERROR_KEY;
 use makima_config::{PluginFileConfig, PluginsConfig};
 use makima_lua::test_support::{PluginHostTestExt, probed_event_handle};
 use makima_lua::{NoticeLevel, SessionView, ToastReader, ToastScope};
@@ -83,7 +84,7 @@ fn host_notice_reaches_notify_handler_with_opts(source: HostNoticeSource) {
                             RUN,
                         )),
                     })));
-                    ["error", app::RUN_ERROR_KEY, &session, &root, &turn, NIL]
+                    ["error", RUN_ERROR_KEY, &session, &root, &turn, NIL]
                 }
             };
             let recorded = loop {

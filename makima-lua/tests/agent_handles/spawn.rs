@@ -7,13 +7,10 @@ fn orchestration_completion_awaits_host_callback_and_returns_checkpoint_error() 
         let fixture = Fixture::start("pr5_completion_callback", "");
         let target = fixture.manager.root().unwrap();
         let (template, _, _cancel) = support::ctx_with_canned_provider();
-        let services = AgentOrchestration::bind_root(
-            Arc::default(),
-            TrustedTarget {
-                target: target.clone(),
-                template,
-            },
-        );
+        let services = AgentOrchestration::bind_root(TrustedTarget {
+            target: target.clone(),
+            template,
+        });
         services
             .complete_turn(&target, HistorySnapshot::new(Vec::new()))
             .await

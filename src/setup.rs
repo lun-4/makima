@@ -2,8 +2,6 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
 
 use makima_agent::login::auth_status;
-use makima_config::providers::file_path;
-use makima_providers::login::AuthState;
 use makima_providers::model::{Model, ModelTier};
 use makima_providers::{ModelId, ProviderRegistry};
 use makima_storage::StateDir;
@@ -49,7 +47,7 @@ pub fn resolve_model(
         }
         return Ok(model);
     }
-    auto_detect_model(providers, policy, storage).ok_or_else(|| {
+    auto_detect_model(providers, policy).ok_or_else(|| {
         let policy_note = if policy.is_restrictive() {
             "\nnote: an allowed_models/excluded_models policy is active and may exclude every candidate"
         } else {
@@ -66,20 +64,13 @@ pub fn resolve_model(
 fn auto_detect_model(
     providers: &ProviderRegistry,
     policy: &makima_domain::ModelPolicy,
-    storage: &StateDir,
 ) -> Option<Model> {
-    let usable: Vec<_> = smol::block_on(auth_status(providers, storage, &file_path()))
-        .into_iter()
-        .filter(|provider| {
-            !matches!(
-                provider.status.state,
-                AuthState::Missing | AuthState::Failed
-            )
+    smol::block_on(auth_status(providers))
+        .iter()
+        .filter(|provider| provider.status.state.is_usable())
+        .find_map(|provider| {
+            [ModelTier::Strong, ModelTier::Medium]
+                .into_iter()
+                .find_map(|tier| providers.model_for_tier(&provider.id, tier, policy).ok())
         })
-        .collect();
-    usable.iter().find_map(|provider| {
-        [ModelTier::Strong, ModelTier::Medium]
-            .into_iter()
-            .find_map(|tier| providers.model_for_tier(&provider.id, tier, policy).ok())
-    })
 }

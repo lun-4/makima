@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 
 use makima_domain::{ModelId, Post, StoredThinking, StoredTokenUsage};
 
-use crate::{StateDir, StorageError, now_epoch, session_lock};
+use crate::{StateDir, StorageError, client_sessions, now_epoch, session_lock};
 
 pub(crate) const LOG_FORMAT_VERSION: u32 = 4;
 /// The oldest log format this build reads.
@@ -2815,7 +2815,11 @@ where
     pub fn delete(id: MakimaId, dir: &StateDir) -> Result<(), SessionError> {
         dir.store()?
             .delete_session(&id.to_string(), session_lock::held(dir, &id).as_ref())
-            .map_err(session_error)
+            .map_err(session_error)?;
+        if let Err(error) = client_sessions::forget(dir, id) {
+            warn!(%id, %error, "a client that kept the deleted session will find it empty");
+        }
+        Ok(())
     }
 }
 

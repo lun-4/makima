@@ -26,7 +26,7 @@ use makima_agent::command::{CommandScope, CustomCommand};
 use makima_agent::headless::{
     FrontendProfile, InteractiveHandle, InteractiveParams, spawn_interactive_with_checkpoint,
 };
-use makima_agent::journal::{JournalCommit, SessionJournal};
+use makima_agent::journal::JournalCommit;
 use makima_agent::permissions::{PermissionAnswer, PermissionManager};
 use makima_agent::rewind::{RewindTarget, RewindTargetId};
 use makima_agent::session::recovery::{OpenModel, SessionSource, open_session};
@@ -414,7 +414,7 @@ fn build_app_in(
         &[],
         registry,
         Arc::new(crate::components::arg_completion::ModelArgSource::new(
-            Arc::new(ArcSwapOption::empty()),
+            ModelCatalog::default(),
             seeded(&[], &[]),
         )),
         Arc::new(crate::components::arg_completion::ThemeArgSource::new(
@@ -425,7 +425,7 @@ fn build_app_in(
         &model,
         AppSession::new(model.id.clone(), &cwd.to_string_lossy()),
         dir,
-        Arc::new(ArcSwapOption::empty()),
+        ModelCatalog::default(),
         McpSnapshotReader::empty(),
         McpConfigErrors::new(PathBuf::new()),
         KeymapReader::empty(),
@@ -459,7 +459,7 @@ fn app_with_custom_commands(commands: &[CustomCommand]) -> App {
         commands,
         makima_commands::CommandRegistry::new(),
         Arc::new(crate::components::arg_completion::ModelArgSource::new(
-            Arc::new(ArcSwapOption::empty()),
+            ModelCatalog::default(),
             seeded(&[], &[]),
         )),
         Arc::new(crate::components::arg_completion::ThemeArgSource::new(
@@ -470,7 +470,7 @@ fn app_with_custom_commands(commands: &[CustomCommand]) -> App {
         &model,
         AppSession::new(model.id.clone(), "/tmp/test"),
         dir,
-        Arc::new(ArcSwapOption::empty()),
+        ModelCatalog::default(),
         McpSnapshotReader::empty(),
         McpConfigErrors::new(PathBuf::new()),
         KeymapReader::empty(),
@@ -759,7 +759,6 @@ fn install_model_slot(app: &mut App) -> Arc<ArcSwapOption<Vec<ModelId>>> {
         ])),
         seeded(&resolved, &[]),
     );
-    app.available_models = Arc::clone(&models);
     models
 }
 
