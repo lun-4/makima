@@ -8,7 +8,7 @@ use crate::{action::PermissionChoice, time::Time, values::Raw};
 
 /// A part of what is on screen. Most take the place of the same part before. [`Self::Notice`] and
 /// [`Self::Go`] happen once.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum View {
     Contact(Contact),
@@ -257,7 +257,7 @@ pub enum StartQuestion {
 }
 
 /// A part of a thread that is open. All of them are of the agent on screen.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThreadPart {
     Link(ThreadLink),
@@ -294,7 +294,7 @@ pub enum ThreadPart {
     Surface(Surface),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThreadLink {
     Opening,
@@ -308,13 +308,13 @@ pub enum ThreadLink {
     },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Agent {
     pub id: String,
     pub name: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Item {
     User {
@@ -347,7 +347,7 @@ pub enum Item {
     },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolState {
     Running,
@@ -356,7 +356,7 @@ pub enum ToolState {
 }
 
 /// What the agent writes now.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Live {
     /// What was there is void. Otherwise `text` and `thinking` go behind it.
     pub is_anew: bool,
@@ -369,7 +369,7 @@ pub struct Live {
     pub retry: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Ask {
     Permission {
@@ -395,7 +395,7 @@ pub enum Ask {
     },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Question {
     /// In Markdown.
     pub text: String,
@@ -403,13 +403,13 @@ pub struct Question {
     pub options: Vec<QuestionOption>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct QuestionOption {
     pub label: String,
     pub description: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Status {
     pub is_working: bool,
     /// Why the last turn came to nothing.
@@ -417,7 +417,7 @@ pub struct Status {
 }
 
 /// What the agent does not have yet.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Waiting {
     /// Messages on their way to the machine.
     pub sending: Vec<String>,
@@ -425,7 +425,7 @@ pub struct Waiting {
     pub queued: Vec<Queued>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Queued {
     /// As the worker writes it, in JSON.
     pub id: String,
@@ -436,7 +436,7 @@ pub struct Queued {
 }
 
 /// What is written and not sent.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Draft {
     pub field: Field,
     pub choices: Vec<Choice>,
@@ -445,7 +445,7 @@ pub struct Draft {
     pub is_held: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Attached {
     /// From [`ComposeAction::Attach`](crate::ComposeAction::Attach), or a new one above all of
     /// those for a picture that came back with its message.
@@ -455,7 +455,7 @@ pub struct Attached {
 }
 
 /// How the agent is set up, and what else it can be. The shapes are those of `makima_protocol`.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Setup {
     /// An `AgentConfig`.
     pub config: Option<Raw>,
@@ -467,7 +467,7 @@ pub struct Setup {
 }
 
 /// Something that a plugin shows. A client that does not know its name leaves it out.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Surface {
     pub name: String,
     /// Tells it from others of the same name.
@@ -498,5 +498,62 @@ mod tests {
             ..NewThread::default()
         };
         assert_eq!(from_str(&to_string(&form).unwrap()).ok(), Some(form));
+    }
+
+    #[test]
+    fn what_a_thread_shows_comes_out_of_json_as_it_went_in() {
+        let raw = |text: &str| from_str::<Raw>(text).unwrap();
+        let styled = || Some(raw(r#"{"version":1,"lines":[{"spans":[]}]}"#));
+        let text = String::new;
+        let parts = [
+            ThreadPart::Link(ThreadLink::Lost {
+                since: Time(1),
+                reason: text(),
+            }),
+            ThreadPart::Items {
+                total: 2,
+                at: 1,
+                items: vec![Item::Tool {
+                    call: text(),
+                    name: text(),
+                    header: text(),
+                    state: ToolState::Failed,
+                    lines: vec![text()],
+                    duration_ms: None,
+                }],
+            },
+            ThreadPart::Live(Live::default()),
+            ThreadPart::Body {
+                call: text(),
+                text: text(),
+                styled: styled(),
+            },
+            ThreadPart::Asks(vec![Ask::Permission {
+                id: text(),
+                from: None,
+                tool: text(),
+                scope: text(),
+                choices: vec![PermissionChoice::DenyWithGuidance { guidance: text() }],
+            }]),
+            ThreadPart::Status(Status::default()),
+            ThreadPart::Waiting(Waiting::default()),
+            ThreadPart::Draft(Draft::default()),
+            ThreadPart::Setup(Setup {
+                config: styled(),
+                ..Setup::default()
+            }),
+            ThreadPart::Surface(Surface {
+                name: text(),
+                id: 1,
+                state: None,
+            }),
+        ];
+        for part in parts {
+            let view = View::Thread {
+                thread: text(),
+                part,
+            };
+            assert_eq!(from_str(&to_string(&view).unwrap()).ok(), Some(view));
+        }
     }
 }
