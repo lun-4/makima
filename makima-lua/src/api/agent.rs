@@ -238,7 +238,11 @@ async fn model_for_tier(
         if found.is_none() {
             let fallback = providers.fallback_for_tier(step, policy, deadline).await;
             found = fallback.model;
-            passed_over.extend(fallback.passed_over);
+            for reason in fallback.passed_over {
+                if !passed_over.contains(&reason) {
+                    passed_over.push(reason);
+                }
+            }
         }
         if found.is_some() {
             break;
@@ -247,7 +251,6 @@ async fn model_for_tier(
     let model = found
         .and_then(|id| providers.model(&id).ok())
         .unwrap_or_else(|| own.clone());
-    passed_over.dedup();
     let passed_over = passed_over.join("; ");
     if tier < own.tier && model.tier != tier {
         info!(%tier, model = %model.id, used = %model.tier, passed_over, "no model for the tier");
@@ -299,8 +302,9 @@ fn resolve_ctx<'a>(lua: &Lua, ctx: &'a LuaCtx) -> Result<&'a AgentContext, Strin
 ///     Clamped to the parent tier so you cannot escalate. The agent's own
 ///     provider is tried first, then the model the user assigned to the tier,
 ///     then the providers you are logged in to. When none has the tier, the
-///     next one up is tried, and at last you get the agent's own model. The user gets a notice when an assigned
-///     model, or a provider whose login check failed, had to be passed over.
+///     next one up is tried, and at last you get the agent's own model. The
+///     user gets a notice when an assigned model, or a provider whose login
+///     check failed, had to be passed over.
 ///   `model` (table|string?) - an exact model: any table carrying `provider`
 ///     and `id`, or its `"provider/model-id"` text. Takes precedence over `tier`.
 /// @return (table?, string?) The model on success, or `(nil, err)` on failure.

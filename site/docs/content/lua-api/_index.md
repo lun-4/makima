@@ -1767,8 +1767,9 @@ The returned table is the model, as `makima.model.info` describes it.
     Clamped to the parent tier so you cannot escalate. The agent's own
     provider is tried first, then the model the user assigned to the tier,
     then the providers you are logged in to. When none has the tier, the
-    next one up is tried, and at last you get the agent's own model. The user gets a notice when an assigned
-    model, or a provider whose login check failed, had to be passed over.
+    next one up is tried, and at last you get the agent's own model. The
+    user gets a notice when an assigned model, or a provider whose login
+    check failed, had to be passed over.
   - `model` (`table|string?`) an exact model: any table carrying `provider`
     and `id`, or its `"provider/model-id"` text. Takes precedence over `tier`.
 
