@@ -78,6 +78,9 @@ pub struct ModelInfo {
     /// Images in one request.
     #[serde(default)]
     pub max_images: Option<NonZeroUsize>,
+    /// Size of all images in one request together, in base64 as they are sent.
+    #[serde(default)]
+    pub max_request_image_bytes: Option<NonZeroUsize>,
     /// `true`, `false`, or `"pending"` while the provider cannot tell yet.
     #[serde(default)]
     pub supports_fast: Option<FastSupport>,
@@ -102,6 +105,8 @@ pub struct ModelDefaults {
     pub max_image_bytes: Option<NonZeroUsize>,
     #[serde(default)]
     pub max_images: Option<NonZeroUsize>,
+    #[serde(default)]
+    pub max_request_image_bytes: Option<NonZeroUsize>,
 }
 
 impl ModelInfo {
@@ -116,6 +121,9 @@ impl ModelInfo {
         self.max_image_edge = self.max_image_edge.or(defaults.max_image_edge);
         self.max_image_bytes = self.max_image_bytes.or(defaults.max_image_bytes);
         self.max_images = self.max_images.or(defaults.max_images);
+        self.max_request_image_bytes = self
+            .max_request_image_bytes
+            .or(defaults.max_request_image_bytes);
         self
     }
 
@@ -129,6 +137,7 @@ impl ModelInfo {
                 .max_image_bytes
                 .map_or(host.max_image_bytes, NonZeroUsize::get),
             max_images: self.max_images.map_or(host.max_images, NonZeroUsize::get),
+            max_request_image_bytes: self.max_request_image_bytes.map(NonZeroUsize::get),
         }
     }
 }
@@ -857,12 +866,15 @@ mod tests {
     fn each_image_limit_falls_back_from_model_to_provider_to_host() {
         const MODEL_EDGE: u32 = 2576;
         const PROVIDER_IMAGES: usize = 5;
+        const PROVIDER_REQUEST_BYTES: usize = 15_000_000;
         let info: ModelInfo =
             serde_json::from_value(json!({ "id": SCHEDULED_MODEL, "max_image_edge": MODEL_EDGE }))
                 .unwrap();
-        let provider: ModelDefaults = serde_json::from_value(
-            json!({ "max_image_edge": MODEL_EDGE + 1, "max_images": PROVIDER_IMAGES }),
-        )
+        let provider: ModelDefaults = serde_json::from_value(json!({
+            "max_image_edge": MODEL_EDGE + 1,
+            "max_images": PROVIDER_IMAGES,
+            "max_request_image_bytes": PROVIDER_REQUEST_BYTES,
+        }))
         .unwrap();
         let info = info.with_defaults(&provider);
         let model = Model::from_info(SCHEDULED_PROVIDER, &info, &ModelTiers::default());
@@ -871,6 +883,7 @@ mod tests {
             ImageLimits {
                 max_image_edge: MODEL_EDGE,
                 max_images: PROVIDER_IMAGES,
+                max_request_image_bytes: Some(PROVIDER_REQUEST_BYTES),
                 ..ImageLimits::default()
             }
         );
@@ -881,7 +894,12 @@ mod tests {
     #[test_case(json!(1.5) ; "fraction")]
     #[test_case(json!("many") ; "not_a_number")]
     fn nonsense_image_limits_are_rejected(declared: Value) {
-        for field in ["max_image_edge", "max_image_bytes", "max_images"] {
+        for field in [
+            "max_image_edge",
+            "max_image_bytes",
+            "max_images",
+            "max_request_image_bytes",
+        ] {
             let model = json!({ "id": SCHEDULED_MODEL, field: declared });
             assert!(serde_json::from_value::<ModelInfo>(model).is_err());
             let provider = json!({ field: declared });

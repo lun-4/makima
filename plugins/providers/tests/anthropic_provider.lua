@@ -207,12 +207,12 @@ t.case("image_limits_follow_the_model_and_the_endpoint", function()
   local bedrock = { CLAUDE_CODE_USE_BEDROCK = "1", AWS_REGION = "us-east-1", AWS_BEARER_TOKEN_BEDROCK = "token" }
   local function limits(env, id)
     local _, _, model = prepared(env, id)
-    return { model.max_image_edge, model.max_image_bytes, model.max_images }
+    return { model.max_image_edge, model.max_image_bytes, model.max_images, model.max_request_image_bytes }
   end
   t.same(limits(api, "claude-sonnet-4-5-20250929"), { 1568, 7500000, 100 })
   t.same(limits(api, "claude-opus-4-8"), { 2576, 7500000, 100 })
   t.same(limits(api, "claude-opus-4-8-1m"), { 2576, 7500000, 600 })
-  t.same(limits(bedrock, "claude-opus-4-8"), { 2576, 3750000, 100 })
+  t.same(limits(bedrock, "claude-opus-4-8"), { 2576, 3750000, 100, 15000000 })
 end)
 
 t.case("curated_models_cover_every_tier", function()

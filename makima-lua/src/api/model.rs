@@ -20,12 +20,12 @@ const REGISTRY_UNAVAILABLE: &str = "provider registry unavailable";
 ///   carries them (a model or a selection); or its `"provider/model-id"` text.
 /// @return (table|nil, string|nil) The model: `{provider, id, tier,
 ///   thinking_support, vision, max_image_edge, max_image_bytes, max_images,
-///   fast_support, tool_examples, pricing, pricing_schedule, context_window,
-///   max_output_tokens, free}`, or nil and an error. `thinking_support` is
-///   `"no"`, `"yes"` or `"required"`; `fast_support` is a boolean or
-///   `"pending"`. Fields the provider leaves unknown are nil. `pricing` is
-///   `{input, output, cache_write, cache_read, fast}` in USD per million
-///   tokens.
+///   max_request_image_bytes, fast_support, tool_examples, pricing,
+///   pricing_schedule, context_window, max_output_tokens, free}`, or nil and
+///   an error. `thinking_support` is `"no"`, `"yes"` or `"required"`;
+///   `fast_support` is a boolean or `"pending"`. Fields the provider leaves
+///   unknown are nil. `pricing` is `{input, output, cache_write, cache_read,
+///   fast}` in USD per million tokens.
 /// @example
 /// local info = assert(makima.model.info({ provider = "anthropic", id = "claude-sonnet-4-20250514" }))
 #[lua_fn]

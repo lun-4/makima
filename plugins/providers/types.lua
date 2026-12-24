@@ -34,6 +34,7 @@ export type ModelDescriptor = {
   max_image_edge: number?,
   max_image_bytes: number?,
   max_images: number?,
+  max_request_image_bytes: number?,
   -- "pending" while discovery has not said yet; the host keeps a /fast wish.
   supports_fast: (boolean | "pending")?,
   supports_tool_examples: boolean?,
@@ -218,7 +219,12 @@ export type Provider = {
   display_name: string,
   models: { ModelDescriptor }?,
   -- For every model whose descriptor leaves them out.
-  defaults: { max_image_edge: number?, max_image_bytes: number?, max_images: number? }?,
+  defaults: {
+    max_image_edge: number?,
+    max_image_bytes: number?,
+    max_images: number?,
+    max_request_image_bytes: number?,
+  }?,
   auth: { AuthMethod }?,
   aliases: { { id: string, label: string, method: string } }?,
   config: { ConfigField }?,

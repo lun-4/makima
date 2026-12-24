@@ -255,18 +255,24 @@ fn spec_error(message: impl fmt::Display) -> mlua::Error {
 ///   UTC hours that scale `pricing` by `multiplier`), `supports_thinking`,
 ///   `requires_thinking`, `supports_vision`, `max_image_edge` (the longest
 ///   side of an image, in pixels), `max_image_bytes` (its size before
-///   base64), `max_images` (images in one request), `supports_fast`,
-///   `supports_tool_examples`, `tier`, `free` (offered at no charge, marked
-///   in the model picker) and `provider_data`. The first descriptor with a
+///   base64), `max_images` (images in one request),
+///   `max_request_image_bytes` (all images of one request together, in base64
+///   as they are sent), `supports_fast`, `supports_tool_examples`, `tier`,
+///   `free` (offered at no charge, marked in the model picker) and
+///   `provider_data`. The first descriptor with a
 ///   tier is that tier's default. `supports_fast` may be `"pending"` while
 ///   the provider cannot tell before its discovery answers: a saved or typed
 ///   `/fast` then waits for the model prepared after discovery.
-///   `defaults` (table) Optional. `max_image_edge`, `max_image_bytes` and
-///   `max_images` for every model whose descriptor leaves them out. What
-///   neither declares is 1568 pixels, 3 MiB and 100 images. The host shrinks
-///   an image over the limits and leaves out the oldest images past
-///   `max_images`, in the request alone: the session keeps every image as it
-///   came, so another model gets its own limits from the original.
+///   `defaults` (table) Optional. `max_image_edge`, `max_image_bytes`,
+///   `max_images` and `max_request_image_bytes` for every model whose
+///   descriptor leaves them out. What neither declares is 1568 pixels, 3 MiB,
+///   100 images and no limit for all images together. The host shrinks an
+///   image over the limits and leaves out the oldest images that a request has
+///   no room for, in the request alone: the session keeps every image as it
+///   came, so another model gets its own limits from the original. Past
+///   `max_request_image_bytes` several images leave at once, so that the next
+///   ones do not change the start of the request, which is what a provider
+///   caches.
 ///   `prepare` (function) Required. `prepare(ctx, model, config)` returns an
 ///   instance for one model descriptor, optionally followed by an adjusted
 ///   descriptor with the same id, or nil plus an error. `config` is the

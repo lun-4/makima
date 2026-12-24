@@ -8,6 +8,7 @@
 
 use std::borrow::Cow;
 use std::fmt;
+use std::iter;
 use std::sync::Arc;
 
 pub use makima_domain::ThinkingConfig;
@@ -18,7 +19,7 @@ use serde_json::Value;
 use strum::{Display, IntoStaticStr};
 
 use crate::TokenUsage;
-use crate::image::{Findings, Fix, fix_for_wire};
+use crate::image::{Findings, Fix, fit_request};
 use crate::model::Model;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,8 +138,9 @@ pub const IMAGE_OMITTED_NOTE: &str =
     "[image omitted: the current model does not support image input]";
 /// A broken payload has to leave the request, or every turn after it fails.
 pub const IMAGE_UNUSABLE_NOTE: &str = "[image omitted: the image could not be decoded]";
-/// Past the model's `max_images` the request itself is refused, so the oldest
-/// pixels make way rather than taking the whole session down.
+/// Past the model's `max_images` or `max_request_image_bytes` the request itself
+/// is refused, so the oldest pixels make way rather than taking the whole
+/// session down.
 pub const IMAGE_EVICTED_NOTE: &str = "[image omitted: too many images in this conversation]";
 /// Stands in for the text of a message that carries only images, both in model
 /// context and in the transcript. One const so the two can never drift apart.
@@ -161,7 +163,7 @@ pub async fn adapt_images_for_model<'a>(
     // spare once the request runs out of room for them. Collected rather than
     // walked lazily, since a borrow of `messages` held across the await below
     // leaves callers unable to prove their own futures `Send`.
-    let images: Vec<(usize, usize, ImageSource)> = messages
+    let (places, images): (Vec<(usize, usize)>, Vec<ImageSource>) = messages
         .iter()
         .enumerate()
         .rev()
@@ -172,33 +174,32 @@ pub async fn adapt_images_for_model<'a>(
                 .enumerate()
                 .rev()
                 .filter_map(move |(b, block)| match block {
-                    ContentBlock::Image { source } => Some((m, b, source.clone())),
+                    ContentBlock::Image { source } => Some(((m, b), source.clone())),
                     _ => None,
                 })
         })
-        .collect();
+        .unzip();
     let note = |text: &str| ContentBlock::Text { text: text.into() };
-    let vision = model.supports_vision();
-    let mut edits: Vec<(usize, usize, ContentBlock)> = Vec::new();
-    // Counts survivors, not blocks, or an image nobody can read would cost a
-    // good one its place. Nothing past the cap is decoded at all.
-    let mut kept = 0;
-    for (m, b, source) in images {
-        if !vision {
-            edits.push((m, b, note(IMAGE_OMITTED_NOTE)));
-        } else if kept == model.image_limits.max_images {
-            edits.push((m, b, note(IMAGE_EVICTED_NOTE)));
-        } else {
-            match fix_for_wire(&source, &model.image_limits).await {
-                Fix::Keep => kept += 1,
-                Fix::Replace(source) => {
-                    kept += 1;
-                    edits.push((m, b, ContentBlock::Image { source }));
-                }
-                Fix::Drop => edits.push((m, b, note(IMAGE_UNUSABLE_NOTE))),
-            }
-        }
-    }
+    let (fixes, missing) = if model.supports_vision() {
+        let fixes = fit_request(&images, &model.image_limits).await;
+        (fixes, IMAGE_EVICTED_NOTE)
+    } else {
+        (Vec::new(), IMAGE_OMITTED_NOTE)
+    };
+    let fixes = fixes.into_iter().map(Some).chain(iter::repeat(None));
+    let edits: Vec<(usize, usize, ContentBlock)> = places
+        .into_iter()
+        .zip(fixes)
+        .filter_map(|((m, b), fix)| {
+            let block = match fix {
+                Some(Fix::Keep) => return None,
+                Some(Fix::Replace(source)) => ContentBlock::Image { source },
+                Some(Fix::Drop) => note(IMAGE_UNUSABLE_NOTE),
+                None => note(missing),
+            };
+            Some((m, b, block))
+        })
+        .collect();
     if edits.is_empty() {
         return Cow::Borrowed(messages);
     }
@@ -637,9 +638,13 @@ mod tests {
     use crate::Effort;
     use crate::model::{ModelInfo, ThinkingSupport as Support};
     use crate::model_tiers::ModelTiers;
+    use crate::test_util::noise_image;
     use crate::{ModelId, ModelSettings};
     use serde_json::json;
     use test_case::test_case;
+
+    const SCREENSHOT_SIDE: usize = 32;
+    const HEAVY_SIDE: u32 = 256;
 
     #[test]
     fn user_with_images_text_and_images() {
@@ -872,6 +877,58 @@ mod tests {
             "the oldest images are the ones that make way"
         );
         assert!(matches!(&blocks[EXTRA], ContentBlock::Image { .. }));
+    }
+
+    /// {count} images of the same size, oldest first, in a message each, and the
+    /// size one is sent at.
+    fn screenshots(count: usize) -> (Vec<Message>, usize) {
+        let block = png_block(SCREENSHOT_SIDE);
+        let ContentBlock::Image { source } = &block else {
+            panic!("expected an image");
+        };
+        let len = source.data.len();
+        let message = Message {
+            content: vec![block],
+            ..Default::default()
+        };
+        (vec![message; count], len)
+    }
+
+    #[test_case(8, 0 ; "at_the_limit")]
+    #[test_case(9, 4 ; "over_the_limit")]
+    #[test_case(11, 4 ; "until_the_next_step")]
+    #[test_case(12, 8 ; "the_next_step")]
+    fn the_oldest_images_make_way_for_the_bytes_of_a_request(count: usize, gone: usize) {
+        const ROOM: usize = 8;
+        let (messages, len) = screenshots(count);
+        let mut model = test_model();
+        model.image_limits.max_request_image_bytes = Some(len * ROOM);
+        let sent = smol::block_on(adapt_images_for_model(&model, &messages));
+        let (evicted, kept) = sent.split_at(gone);
+        assert!(evicted.iter().all(|message| message.content
+            == [ContentBlock::Text {
+                text: IMAGE_EVICTED_NOTE.into()
+            }]));
+        assert_eq!(kept, &messages[gone..]);
+    }
+
+    /// Base64 makes an image a third larger, and a limit on a request counts
+    /// what goes over the wire.
+    #[test]
+    fn a_request_counts_its_images_in_base64_after_they_are_shrunk() {
+        let heavy = noise_image(HEAVY_SIDE, HEAVY_SIDE);
+        let mut model = test_model();
+        model.image_limits.max_image_edge = HEAVY_SIDE / 4;
+        let content = vec![ContentBlock::Image { source: heavy }; 2];
+        let sent = adapt(&model, content.clone());
+        let ContentBlock::Image { source } = &sent[0] else {
+            panic!("an image must stay an image");
+        };
+        let both = source.data.len() * 2;
+        for (limit, images) in [(both, 2), (both - 1, 1)] {
+            model.image_limits.max_request_image_bytes = Some(limit);
+            assert_eq!(image_count(&adapt(&model, content.clone())), images);
+        }
     }
 
     #[test]

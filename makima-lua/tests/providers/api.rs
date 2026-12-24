@@ -804,6 +804,7 @@ fn an_image_limit_comes_from_the_model_then_the_provider_then_the_host(
             max_image_edge,
             max_image_bytes: max_image_bytes.unwrap_or(undeclared.max_image_bytes),
             max_images: PROVIDER_IMAGES,
+            ..undeclared
         }
     );
 }

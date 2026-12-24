@@ -52,6 +52,10 @@ pub struct ImageLimits {
     /// Size of an image, in bytes before base64.
     pub max_image_bytes: usize,
     pub max_images: usize,
+    /// Size of all images in a request together, in base64 as they are sent.
+    /// `None` when only the other limits hold.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_request_image_bytes: Option<usize>,
 }
 
 impl Default for ImageLimits {
@@ -60,7 +64,14 @@ impl Default for ImageLimits {
             max_image_edge: DEFAULT_MAX_EDGE,
             max_image_bytes: DEFAULT_MAX_BYTES,
             max_images: DEFAULT_MAX_IMAGES,
+            max_request_image_bytes: None,
         }
+    }
+}
+
+impl ImageLimits {
+    fn request_takes(&self, bytes: usize) -> bool {
+        self.max_request_image_bytes.is_none_or(|max| bytes <= max)
     }
 }
 
@@ -349,6 +360,70 @@ pub(crate) async fn fix_for_wire(source: &ImageSource, limits: &ImageLimits) -> 
     source.findings.settle(bounds, fix)
 }
 
+/// The base64 length of `source` once `fix` is applied.
+fn sent_len(source: &ImageSource, fix: &Fix) -> usize {
+    match fix {
+        Fix::Keep => source.data.len(),
+        Fix::Replace(fixed) => fixed.data.len(),
+        Fix::Drop => 0,
+    }
+}
+
+/// How many of `total` images leave a request that only has room for the newest
+/// `fitting`. Evicting no more than that would change an old message with every
+/// new image, and the prompt cache ends at the first change. So up to half of
+/// what fits leaves as well: the count with the most factors of two stays the
+/// best one in range over several images, and never falls as `total` grows.
+fn evicted(total: usize, fitting: usize) -> usize {
+    let least = total - fitting;
+    (least..=least + fitting / 2)
+        .max_by_key(|count| count.trailing_zeros())
+        .unwrap_or(least)
+}
+
+/// What each of `images`, newest first, needs before one request to a model
+/// with these `limits` can carry it. The result ends early when the oldest have
+/// to leave the request, and nothing past the first one without room is decoded.
+pub(crate) async fn fit_request(images: &[ImageSource], limits: &ImageLimits) -> Vec<Fix> {
+    let mut fixes = Vec::new();
+    // Counts survivors, not blocks, or an image nobody can read would cost a
+    // good one its place.
+    let mut kept = 0;
+    let mut bytes = 0;
+    for source in images {
+        if kept == limits.max_images {
+            break;
+        }
+        let fix = fix_for_wire(source, limits).await;
+        bytes += sent_len(source, &fix);
+        if !limits.request_takes(bytes) {
+            fixes.truncate(images.len() - evicted(images.len(), fixes.len()));
+            break;
+        }
+        kept += usize::from(!matches!(fix, Fix::Drop));
+        fixes.push(fix);
+    }
+    fixes
+}
+
+/// How many of `images`, newest first, [`fit_request`] is expected to keep. An
+/// image no request carried yet counts as the most it can be sent as.
+pub(crate) fn expected_images(images: &[&ImageSource], limits: &ImageLimits) -> usize {
+    let bounds = Bounds::from(limits);
+    let most = limits.max_image_bytes.div_ceil(3).saturating_mul(4);
+    let mut bytes = 0usize;
+    for (fitting, source) in images.iter().take(limits.max_images).enumerate() {
+        bytes = bytes.saturating_add(match source.findings.verdict(&bounds) {
+            Some(fix) => sent_len(source, &fix),
+            None => source.data.len().min(most),
+        });
+        if !limits.request_takes(bytes) {
+            return images.len() - evicted(images.len(), fitting);
+        }
+    }
+    images.len().min(limits.max_images)
+}
+
 /// Shared with the [`crate::adapt_images_for_model`] tests next door.
 #[cfg(test)]
 pub(crate) fn png_base64(width: u32, height: u32) -> String {
@@ -560,6 +635,46 @@ mod tests {
             sent.iter()
                 .zip(&again)
                 .all(|(first, second)| Arc::ptr_eq(&first.data, &second.data))
+        );
+    }
+
+    #[test_case(5, 5 => 0 ; "all_fit")]
+    #[test_case(5, 0 => 5 ; "not_even_the_newest_fits")]
+    #[test_case(5, 1 => 4 ; "the_newest_stays")]
+    #[test_case(9, 8 => 4 ; "half_of_what_fits_leaves_at_most")]
+    #[test_case(12, 8 => 8 ; "the_next_step")]
+    fn images_to_evict(total: usize, fitting: usize) -> usize {
+        evicted(total, fitting)
+    }
+
+    /// Image sizes from a small screenshot to one at the limit of an image.
+    #[test_case(|_| 100 ; "equal")]
+    #[test_case(|n| 40 + n * 37 % 140 ; "mixed")]
+    #[test_case(|n| if n % 5 == 0 { 300 } else { 20 } ; "a_large_one_now_and_then")]
+    fn an_eviction_holds_for_several_images(size: fn(usize) -> usize) {
+        const ROOM: usize = 1000;
+        const IMAGES: usize = 400;
+        let mut steps = 0;
+        let mut last = 0;
+        for total in 1..=IMAGES {
+            let mut bytes = 0;
+            let fitting = (0..total)
+                .rev()
+                .take_while(|&n| {
+                    bytes += size(n);
+                    bytes <= ROOM
+                })
+                .count();
+            let gone = evicted(total, fitting);
+            assert!(gone >= last, "an evicted image must not come back");
+            assert!(gone >= total - fitting, "the rest must fit");
+            assert!(total - gone >= fitting.div_ceil(2), "half must stay");
+            steps += usize::from(gone != last);
+            last = gone;
+        }
+        assert!(
+            steps * 3 <= IMAGES,
+            "{steps} steps break the cache too often"
         );
     }
 

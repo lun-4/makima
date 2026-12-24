@@ -23,6 +23,10 @@ local LONG_CONTEXT_SUFFIX = "-1m"
 -- base64, 10 MB for the API and 5 MB for Bedrock, which is 4/3 of the bytes.
 local MAX_IMAGE_BYTES = 7500000
 local BEDROCK_MAX_IMAGE_BYTES = 3750000
+-- https://platform.claude.com/docs/en/api/overview gives Bedrock 20 MB for a
+-- whole request (AWS itself 25). The rest is for the text: a million tokens of
+-- it take about 4 MB.
+local BEDROCK_MAX_REQUEST_IMAGE_BYTES = 15000000
 local MAX_IMAGES = 100
 local LONG_CONTEXT_MAX_IMAGES = 600
 local FIVE_HOURS = 5
@@ -116,6 +120,7 @@ M.def = {
     end
     if bedrock.enabled() then
       model.max_image_bytes = BEDROCK_MAX_IMAGE_BYTES
+      model.max_request_image_bytes = BEDROCK_MAX_REQUEST_IMAGE_BYTES
     end
     return model
   end,

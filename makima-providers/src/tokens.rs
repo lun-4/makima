@@ -6,7 +6,7 @@
 
 use serde_json::Value;
 
-use crate::image::{ImageLimits, longest_side};
+use crate::image::{ImageLimits, expected_images, longest_side};
 use crate::types::{ContentBlock, ImageSource, Message};
 
 const CHARS_PER_TOKEN: usize = 4;
@@ -36,12 +36,15 @@ pub fn estimate_message_tokens(messages: &[Message], limits: &ImageLimits) -> u3
         })
         .sum();
     // Newest first, as a request keeps them.
-    let images = blocks()
+    let images: Vec<&ImageSource> = blocks()
         .filter_map(|block| match block {
-            ContentBlock::Image { source } => Some(image_tokens(source, limits)),
+            ContentBlock::Image { source } => Some(source),
             _ => None,
         })
-        .take(limits.max_images)
+        .collect();
+    let images = images[..expected_images(&images, limits)]
+        .iter()
+        .map(|source| image_tokens(source, limits))
         .fold(0, u32::saturating_add);
     ((bytes.max(CHARS_PER_TOKEN) / CHARS_PER_TOKEN) as u32).saturating_add(images)
 }
@@ -370,5 +373,10 @@ mod tests {
             ..ImageLimits::default()
         };
         assert_eq!(image_charge(16, 5, &limits), 2 * TOKENS_PER_IMAGE);
+        let limits = ImageLimits {
+            max_request_image_bytes: Some(2 * png_base64(16, 8).len()),
+            ..ImageLimits::default()
+        };
+        assert_eq!(image_charge(16, 5, &limits), TOKENS_PER_IMAGE);
     }
 }
