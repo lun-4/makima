@@ -47,8 +47,13 @@ pub enum Effect {
     /// first one of a link is where nodes greet each other. A stream that cannot be opened is
     /// [`Input::Closed`](crate::Input::Closed).
     Open { stream: StreamId, via: Via },
-    /// Never more than [`WRITE_BYTES`](Self::WRITE_BYTES).
-    Write { stream: StreamId, bytes: Vec<u8> },
+    /// Never more than [`WRITE_BYTES`](Self::WRITE_BYTES). The bytes are not in the JSON:
+    /// `ukai-core.wasm` puts them behind it.
+    Write {
+        stream: StreamId,
+        #[serde(skip)]
+        bytes: Vec<u8>,
+    },
     /// End a stream once all of it was sent. Nothing is told.
     Close { stream: StreamId },
     /// Keep `text` in the slot in place of what was there, or nothing. It holds secrets. Told with

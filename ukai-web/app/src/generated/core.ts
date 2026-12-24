@@ -102,7 +102,7 @@ export type Effect =
   | { dial: { link: LinkId; node: string; places: Array<string> } }
   | { hang_up: { link: LinkId } }
   | { open: { stream: StreamId; via: Via } }
-  | { write: { stream: StreamId; bytes: Array<number> } }
+  | { write: { stream: StreamId } }
   | { close: { stream: StreamId } }
   | { save: { save: SaveId; slot: string; text: string | null } }
   | { answer: { question: QuestionId; answer: ({ Ok: Raw } | { Err: string }) } }

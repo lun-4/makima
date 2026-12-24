@@ -96,7 +96,11 @@ impl Client {
                 if self.is_told {
                     println!("  {effect:?}");
                 }
-                self.carry_out(through_json(&effect));
+                self.carry_out(match effect {
+                    // Its bytes are not in the JSON.
+                    Effect::Write { .. } => effect,
+                    effect => through_json(&effect),
+                });
             }
         }
         Err("the core never rests".to_owned())

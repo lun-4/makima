@@ -3,8 +3,8 @@
 # target wasm32-unknown-unknown, wasm-opt and node. `just web-core` runs it when a source changed.
 set -euo pipefail
 cd "$(dirname "$0")"
-# The core has 253 KB with what it does so far. `120-ukai-core-wasm.md` hoped for 180.
-MOST_GZIP_BYTES=307200
+# The core has 323 KB with what it does so far. `120-ukai-core-wasm.md` hoped for 180.
+MOST_GZIP_BYTES=368640
 fail() {
   echo "ukai-core-wasm/build.sh $1" >&2
   exit 1

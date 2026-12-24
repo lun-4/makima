@@ -87,7 +87,7 @@ export const effects: Effect[] = [
   {"dial":{"link":1,"node":"1","places":["1"]}},
   {"hang_up":{"link":1}},
   {"open":{"stream":1,"via":"daemon"}},
-  {"write":{"stream":1,"bytes":[1]}},
+  {"write":{"stream":1}},
   {"close":{"stream":1}},
   {"save":{"save":1,"slot":"1","text":"1"}},
   {"answer":{"question":1,"answer":{"Ok":1}}},

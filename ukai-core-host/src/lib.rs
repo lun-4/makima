@@ -238,7 +238,7 @@ fn effects(block: &[u8]) -> Result<Vec<Effect>, Fault> {
     for effect in &mut effects {
         if let Effect::Write { bytes, .. } = effect {
             let (written, behind) = first_block(rest)?;
-            bytes.extend_from_slice(written);
+            *bytes = written.to_vec();
             rest = behind;
         }
     }

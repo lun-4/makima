@@ -342,6 +342,8 @@ struct Serde {
     /// The type that it is turned into before it is written.
     into: Option<String>,
     flatten: bool,
+    /// It is neither written nor read.
+    skip: bool,
     transparent: bool,
     untagged: bool,
     /// What a module that writes the field makes of it.
@@ -380,6 +382,7 @@ fn serde(attributes: &[Attribute]) -> Result<Serde> {
                 (Some("skip_serializing_if"), _) => found.optional = true,
                 (Some("skip_serializing" | "default"), _) => found.default = true,
                 (Some("flatten"), _) => found.flatten = true,
+                (Some("skip"), _) => found.skip = true,
                 (Some("transparent"), _) => found.transparent = true,
                 (Some("untagged"), _) => found.untagged = true,
                 (Some("with"), Some(module))
@@ -500,6 +503,9 @@ fn object<'a>(
             Some(name) => name,
             None => renamed(&name.to_string(), rule)?,
         };
+        if options.skip {
+            continue;
+        }
         if options.flatten {
             parts.push(typed(&field.ty)?);
             continue;

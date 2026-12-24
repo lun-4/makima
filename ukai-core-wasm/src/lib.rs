@@ -4,13 +4,13 @@
 //! is a block: its length as a little-endian `u32`, and that many bytes. The shell reads it and
 //! gives it back to [`free`], together with the four bytes of the length.
 //!
-//! Effects are a block of blocks. The first one is a JSON list of [`Effect`]s, in which no
-//! [`Effect::Write`] has any bytes. Those are in the other blocks, one for each write, in order.
+//! Effects are a block of blocks. The first one is a JSON list of [`Effect`]s, which leaves out the
+//! bytes of each [`Effect::Write`]. Those are in the other blocks, one for each write, in order.
 //!
 //! A mistake of the shell and one of the core both end in a trap. After that only [`last_panic`]
 //! may be called, and the shell begins again with a new instance and what was saved.
 
-use std::{cell::RefCell, iter, mem, panic, ptr};
+use std::{cell::RefCell, iter, panic, ptr};
 
 use ukai_core::{Clock, Core, Effect, Input, StreamId, Ticket, Time};
 
@@ -47,14 +47,13 @@ unsafe fn taken(at: *mut u8, length: usize) -> Vec<u8> {
     unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(at, length)) }.into_vec()
 }
 
-fn told(mut effects: Vec<Effect>) -> *mut u8 {
-    let writes = effects.iter_mut().filter_map(|effect| match effect {
-        Effect::Write { bytes, .. } => Some(mem::take(bytes)),
+fn told(effects: &[Effect]) -> *mut u8 {
+    let writes = effects.iter().filter_map(|effect| match effect {
+        Effect::Write { bytes, .. } => Some(bytes),
         _ => None,
     });
-    let writes: Vec<Vec<u8>> = writes.collect();
-    let json = serde_json::to_vec(&effects).expect("effects can be written as JSON");
-    let parts = iter::once(&json).chain(&writes);
+    let json = serde_json::to_vec(effects).expect("effects can be written as JSON");
+    let parts = iter::once(&json).chain(writes);
     let parts: Vec<_> = parts.map(|part| (length_of(part), part)).collect();
     let parts = parts.iter();
     given_away(block(
@@ -67,7 +66,7 @@ fn give(now: f64, input: Input) -> *mut u8 {
         let core = core.as_mut().expect("the shell calls `start` first");
         core.handle(Time(now as u64), input)
     });
-    told(effects)
+    told(&effects)
 }
 
 /// Room for what goes in.

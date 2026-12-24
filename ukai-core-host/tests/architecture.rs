@@ -6,7 +6,8 @@ use std::{fs, path::Path};
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
 const SOURCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
 const TESTS: &str = "#[cfg(test)]";
-const HOST: &str = "ukai-core-host";
+/// docgen writes its types down for the page, and is no client.
+const LINKED_BY: &[&str] = &["makima-docgen", "ukai-core-host"];
 /// What of `ukai-core` does something. All else in it are types.
 const LOGIC: &[&str] = &["Core", "Clock", "Ticket", "TicketError", "replay"];
 const EVERYTHING: &str = "ukai_core::*";
@@ -44,12 +45,13 @@ fn nobody_else_links_the_core() {
             let mut lines = dependencies.flat_map(str::lines);
             lines.any(|line| line.starts_with("ukai-core "))
         });
-    let linked: Vec<String> = linked
+    let mut linked: Vec<String> = linked
         .map(|manifest| {
             let folder = manifest.parent().unwrap().file_name().unwrap();
             folder.to_string_lossy().into_owned()
         })
         .filter(|folder| folder != "ukai-core-wasm")
         .collect();
-    assert_eq!(linked, [HOST]);
+    linked.sort();
+    assert_eq!(linked, LINKED_BY);
 }
