@@ -1249,6 +1249,57 @@ fn ui_bridge() {
     laptop.stop();
 }
 
+/// A thread that has an answer, and whose worker was killed.
+fn crashed(machine: &mut Machine) -> String {
+    let mut new = on(&machine.node);
+    new.prompt = Some(PROMPT.to_owned());
+    let thread = machine.start(new).unwrap().thread;
+    machine.home.provider.next_turn().finish(ANSWER);
+    machine.host.wait_idle(&thread);
+    signal(machine.host.pid(&thread), libc::SIGKILL);
+    thread
+}
+
+/// The lease of the worker still looks fresh, and is the daemon's.
+#[test]
+fn a_thread_whose_worker_crashed_is_deleted_at_once() {
+    let mut machine = Machine::new();
+    let thread = crashed(&mut machine);
+    machine.ask::<Value>(&Request::DeleteThread {
+        machine: machine.node.clone(),
+        thread: thread.clone(),
+    });
+    assert!(machine.threads().is_empty());
+    let store = SqliteStore::open(machine.home.place.state().path()).unwrap();
+    assert_eq!(store.journal_head(&thread).unwrap(), None);
+    machine.stop();
+}
+
+#[test]
+fn a_thread_that_another_makima_has_stays_until_it_can_be_deleted() {
+    let mut machine = Machine::new();
+    let thread = crashed(&mut machine);
+    machine.wait_state(&thread, "the crash", |thread| {
+        matches!(thread.state, State::Failed { .. })
+    });
+    let store = SqliteStore::open(machine.home.place.state().path()).unwrap();
+    let taken = store.take_over_lease(&thread, process::id()).unwrap();
+    let delete = Request::DeleteThread {
+        machine: machine.node.clone(),
+        thread: thread.clone(),
+    };
+    let refused = machine.try_ask::<Value>(&delete).unwrap_err().to_string();
+    assert_eq!(refused, StoreError::OpenElsewhere.to_string());
+    assert!(machine.thread(&thread).is_some());
+    assert!(store.journal_head(&thread).unwrap().is_some());
+
+    store.release(&taken).unwrap();
+    machine.ask::<Value>(&delete);
+    assert!(machine.threads().is_empty());
+    assert_eq!(store.journal_head(&thread).unwrap(), None);
+    machine.stop();
+}
+
 /// The copy goes on without the thread, which does not come back with it.
 #[test]
 fn a_thread_deleted_during_its_copy_never_starts() {

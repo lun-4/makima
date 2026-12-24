@@ -15,7 +15,7 @@ use event_listener::Event;
 use futures_lite::FutureExt;
 use makima_domain::LockExt;
 use makima_protocol::rpc::RpcError;
-use makima_storage::store::{ListFilter, Store, StoreError};
+use makima_storage::store::{LeaseToken, ListFilter, Store, StoreError};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, from_value, to_value};
 use smol::{LocalExecutor, Timer};
@@ -509,10 +509,14 @@ impl Fleet {
         if waited && self.threads.check_known(&thread).is_err() {
             return Ok(());
         }
-        self.threads.forget(&thread).await.map_err(failed)?;
-        let store = Arc::clone(&self.store);
-        let deleted = smol::unblock(move || store.delete_session(&thread, None)).await;
-        deleted.map_err(failed)
+        let (store, session) = (Arc::clone(&self.store), thread.clone());
+        let delete = move |lease: Option<&LeaseToken>| match store.delete_session(&session, lease) {
+            // Nothing was said in it yet, or an earlier try came this far.
+            Err(StoreError::NotFound(_)) => Ok(()),
+            deleted => deleted,
+        };
+        let forgotten = self.threads.forget(&thread, delete).await;
+        forgotten.map_err(failed)
     }
 
     async fn read(&self, thread: String, after_ord: Option<u64>) -> Answer<Records> {
