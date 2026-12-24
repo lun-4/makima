@@ -12,7 +12,8 @@ use makima_storage::store::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const PROTOCOL_VERSION: u32 = 2;
+/// Skips 2, which #468 uses for a different change.
+pub const PROTOCOL_VERSION: u32 = 3;
 pub const MAKIMA_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const STORE_PATH: &str = "/v1/store";
 pub const MAX_MESSAGE_BYTES: usize = 64 << 20;
