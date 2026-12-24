@@ -63,7 +63,7 @@ Authentication, providers, and permissions come from your normal Makima config. 
 
 ```bash
 makima acp
-makima acp -m anthropic/claude-sonnet-4-6
+makima acp -m anthropic/claude-sonnet-5-6
 makima acp --yolo
 makima --no-jit acp
 ```

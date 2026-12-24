@@ -430,6 +430,7 @@ t.case("the_first_model_of_a_tier_is_its_default", function()
     defaults[model.tier] = defaults[model.tier] or model.id
   end
   t.same(defaults, { weak = "claude-haiku-5-5", medium = "claude-sonnet-5-6", strong = "claude-opus-5-6" })
+  t.eq(anthropic.def.model, defaults.medium, "the model a login saves")
 end)
 
 t.case("discover_pages_reads_windows_and_keeps_curated", function()
