@@ -142,6 +142,7 @@ makima-markdown = { path = "makima-markdown" }
 makima-match = { path = "makima-match" }
 makima-plugins = { path = "makima-plugins" }
 ukai-client = { path = "ukai-client" }
+ukai-core = { path = "ukai-core" }
 ukai-daemon = { path = "ukai-daemon" }
 ukai-directory = { path = "ukai-directory" }
 ukai-json = { path = "ukai-json" }

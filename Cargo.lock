@@ -4320,12 +4320,14 @@ dependencies = [
  "makima-providers",
  "makima-ui",
  "regex",
+ "serde",
  "serde_json",
  "syn 2.0.119",
  "tempfile",
  "test-case",
  "tree-sitter",
  "tree-sitter-lua",
+ "ukai-core",
  "ukai-plugins",
 ]
 
