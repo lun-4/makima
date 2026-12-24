@@ -192,11 +192,11 @@ impl OpenModel<'_> {
             .get(&session.root_agent_id())
             .and_then(|scope| scope.config.as_ref())
             .map_or(&session.model, |config| &config.model);
-        if *recorded == self.startup.id && self.policy.allows(recorded) {
+        if *recorded == self.startup.id && self.startup.allowed_by(self.policy) {
             return Ok((self.startup.clone(), None));
         }
         let reason = match self.providers.model(recorded) {
-            Ok(model) if self.policy.allows(&model.id) => return Ok((model, None)),
+            Ok(model) if model.allowed_by(self.policy) => return Ok((model, None)),
             Ok(_) => "rejected by model policy".to_owned(),
             Err(error) => error.to_string(),
         };

@@ -225,8 +225,8 @@ fn resolve_model_from_ctx(ctx: &AgentContext, tier: Option<ModelTier>) -> Result
     ctx.providers
         .id_for_tier(slug, effective)
         .or_else(|| ctx.providers.id_for_tier_any(effective))
-        .filter(|id| ctx.model_policy.allows(id))
         .and_then(|id| ctx.providers.model(&id).ok())
+        .filter(|model| model.allowed_by(&ctx.model_policy))
         .map(Ok)
         .unwrap_or_else(|| {
             ctx.providers
@@ -236,10 +236,11 @@ fn resolve_model_from_ctx(ctx: &AgentContext, tier: Option<ModelTier>) -> Result
 }
 
 fn allowed_model(ctx: &AgentContext, model: &ModelId) -> Result<Model, ModelError> {
-    if !ctx.model_policy.allows(model) {
+    let resolved = ctx.providers.model(model)?;
+    if !resolved.allowed_by(&ctx.model_policy) {
         return Err(ModelError::NotAllowed(model.clone()));
     }
-    ctx.providers.model(model)
+    Ok(resolved)
 }
 
 /// `makima.agent.resolve_model` options.

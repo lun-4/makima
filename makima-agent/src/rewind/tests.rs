@@ -1,5 +1,6 @@
 use super::{REWIND_NOTE, RewindError, RewindOutcome, RewindTargetId, context_entries};
 use crate::SubmitWhen;
+use crate::agent::CANCEL_MARKER;
 use crate::test_util::{GateCall, HANG_GUARD, gated_writer};
 use crate::{
     AgentInput, AgentLimits, AgentManagerHandle, AgentMetadata, AgentMode, AgentRef, BackendResult,
@@ -481,6 +482,32 @@ fn drop_and_planning_write_nothing() {
             .unwrap();
         assert!(matches!(outcome, RewindOutcome::PlanningSession(link) if link == parent));
         assert_eq!(manager.journal().snapshot().revision, before.revision);
+        root.actor().unwrap().close();
+    });
+}
+
+/// The host writes such messages itself, after a cancel for example, and no
+/// transcript shows them.
+#[test]
+fn synthetic_messages_are_no_targets() {
+    smol::block_on(async {
+        let (manager, root, _) = fixture(None).await;
+        append(
+            &manager,
+            &root,
+            vec![
+                Message::synthetic(CANCEL_MARKER.into()),
+                Message::user(REPLACEMENT.into()),
+            ],
+        );
+        let guard = root.begin_rewind().unwrap();
+        let prompts: Vec<_> = guard
+            .targets()
+            .iter()
+            .map(|target| target.prompt.as_ref().and_then(Message::user_text))
+            .collect();
+        assert_eq!(prompts, [Some(FIRST), Some(SECOND), Some(REPLACEMENT)]);
+        drop(guard);
         root.actor().unwrap().close();
     });
 }

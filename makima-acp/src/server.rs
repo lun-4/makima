@@ -5,7 +5,7 @@ use std::iter;
 use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use agent_client_protocol_schema::{
@@ -23,7 +23,8 @@ use flume::{Receiver, Sender};
 use makima_agent::cancel::SessionCancellation;
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::headless::{
-    self, FrontendProfile, InteractiveInputSender, InteractiveParams, WorkCancel, call_names,
+    self, FrontendProfile, InteractiveInputSender, InteractiveParams, ProviderPreparation,
+    WorkCancel, call_names,
 };
 use makima_agent::permissions::PermissionAnswer;
 use makima_agent::session::coordinator::{SessionCoordinatorError, SessionCoordinatorHandle};
@@ -47,8 +48,8 @@ use makima_lua::orchestration::{
     AgentOrchestration, BoundHeadless, HeadlessServices, ModelCatalog, PinnedCommandHost,
     PinnedCommandTarget, TrustedTarget,
 };
-use makima_providers::provider::BoxFuture;
-use makima_providers::{Message, TokenUsage};
+use makima_providers::provider::{BoxFuture, failing};
+use makima_providers::{Message, PreparedProvider, ProviderRegistry, TokenUsage};
 use makima_storage::StateDir;
 use makima_storage::session_lock;
 use makima_storage::session_state::StoredAgentConfig;
@@ -819,6 +820,30 @@ fn interactive_params(params: &AcpParams, cwd: PathBuf, elicitation: bool) -> In
     }
 }
 
+/// Prepares the model of a saved session. One its provider refuses still opens
+/// the session, so the client can pick another: {refusal} gets the reason, and
+/// every turn fails with it until then.
+fn saved_preparation(
+    providers: Arc<ProviderRegistry>,
+    refusal: Arc<OnceLock<Arc<str>>>,
+) -> ProviderPreparation {
+    Box::new(|model| {
+        Box::pin(async move {
+            Ok(match providers.prepare(model.clone()).await {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    let reason: Arc<str> = error.user_message().into();
+                    let _ = refusal.set(format!("cannot use {}: {reason}", model.id).into());
+                    PreparedProvider {
+                        model,
+                        provider: failing(reason),
+                    }
+                }
+            })
+        })
+    })
+}
+
 async fn open_acp_session(
     srv: &mut Server,
     params: &AcpParams,
@@ -835,6 +860,13 @@ async fn open_acp_session(
         validated_project,
         permission_error: None,
     };
+    let providers = Arc::clone(&params.providers);
+    let refusal = Arc::new(OnceLock::new());
+    let preparation = if matches!(source, SessionSource::Existing(_)) {
+        saved_preparation(providers, Arc::clone(&refusal))
+    } else {
+        headless::default_preparation(providers)
+    };
     let prepared = prepare(
         OpenRequest {
             params: interactive_params(params, cwd, srv.elicitation),
@@ -847,7 +879,7 @@ async fn open_acp_session(
             },
             options: srv.lua_event_handle.session_option_catalog(),
             model_options: srv.catalog.snapshot(),
-            prepare: headless::default_preparation(Arc::clone(&params.providers)),
+            prepare: preparation,
             services: &mut services,
         },
         PrepareOptions::default(),
@@ -884,6 +916,13 @@ async fn open_acp_session(
     close_session(srv).await;
     bound.activate();
     let snapshot = install_session(srv, params, handle, bound);
+    if let Some(refusal) = refusal.get() {
+        session_update(
+            &srv.out_tx,
+            &SessionId::from(id.to_string()),
+            translate::text_delta(&format!("{refusal}\n")),
+        );
+    }
     Ok((snapshot, mode))
 }
 

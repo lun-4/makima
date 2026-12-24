@@ -83,6 +83,27 @@ t.case("declared_fields_win_over_discovered_and_defaults", function()
   t.eq(unknown.tier, nil)
 end)
 
+t.case("anthropic_protocol_knows_the_limits_of_claude", function()
+  local declared = section({
+    models = { { id = "claude-opus-4-8", context_window = 200000 }, { id = "glm-5.2", context_window = 1000000 } },
+  })
+  for id, expected in pairs({
+    ["claude-opus-5"] = { 1000000, 128000, 600, 110000000 },
+    ["claude-opus-5-1m"] = { 1000000, 128000, 600, 110000000 },
+    ["claude-haiku-4-5"] = { 200000, 64000, 100, 110000000 },
+    ["claude-haiku-4-5-20251001"] = { 200000, 64000, 100, 110000000 },
+    ["claude-opus-4-8"] = { 200000, 128000, 100, 110000000 },
+    ["glm-5.2"] = { 1000000, 128000, 100 },
+    ["unlisted"] = { 200000, 128000, 100 },
+  }) do
+    local model = custom.describe(custom.PROTOCOLS.anthropic, declared, { id = id })
+    local limits = { model.context_window, model.max_output_tokens, model.max_images, model.max_request_image_bytes }
+    t.same(limits, expected, id)
+  end
+  local reported = { id = "claude-opus-5", context_window = 500000 }
+  t.eq(custom.describe(custom.PROTOCOLS.anthropic, declared, reported).context_window, 500000)
+end)
+
 t.case("openai_protocol_streams_chat_with_a_bearer_key", function()
   local req = sent(section(), "fast-v1")
   t.eq(req.url, BASE .. "/chat/completions")

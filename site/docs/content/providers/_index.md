@@ -57,25 +57,42 @@ Local servers list a host variable instead, and the `base_url` saved by `makima 
 
 | Tier | Model | Pricing (in/out per 1M tokens) | Limits |
 |------|-------|-------------------------------|--------|
-| weak | **claude-haiku-4-5** (default) | $1.00 / $5.00 | 200K ctx / 64K out |
-| medium | **claude-sonnet-5** (default) | $2.00 / $10.00 | 200K ctx / 128K out |
-| medium | claude-sonnet-4-6 | $3.00 / $15.00 | 200K ctx / 64K out |
+| weak | **claude-haiku-5-5** (default) | $0.10 / $0.50 | 1000K ctx / 128K out |
+| weak | claude-haiku-4-5 | $1.00 / $5.00 | 200K ctx / 64K out |
+| medium | **claude-sonnet-5-6** (default) | $2.00 / $10.00 | 1000K ctx / 128K out |
+| medium | claude-sonnet-5 | $2.00 / $10.00 | 1000K ctx / 128K out |
+| medium | claude-sonnet-4-6 | $3.00 / $15.00 | 1000K ctx / 128K out |
 | medium | claude-sonnet-4-5 | $3.00 / $15.00 | 200K ctx / 64K out |
 | medium | claude-sonnet-4 | $3.00 / $15.00 | 200K ctx / 64K out |
-| strong | **claude-opus-5** (default) | $5.00 / $25.00 | 200K ctx / 128K out |
-| strong | claude-opus-4-8 | $5.00 / $25.00 | 200K ctx / 128K out |
-| strong | claude-opus-4-7 | $5.00 / $25.00 | 200K ctx / 128K out |
-| strong | claude-opus-4-6 | $5.00 / $25.00 | 200K ctx / 128K out |
+| medium | claude-sonnet-5-5 | $2.00 / $10.00 | 1000K ctx / 128K out |
+| strong | **claude-opus-5-6** (default) | $4.00 / $20.00 | 1000K ctx / 128K out |
+| strong | claude-opus-5 | $5.00 / $25.00 | 1000K ctx / 128K out |
+| strong | claude-opus-5-5 | $4.00 / $20.00 | 1000K ctx / 128K out |
+| strong | claude-opus-4-8 | $5.00 / $25.00 | 1000K ctx / 128K out |
+| strong | claude-opus-4-7 | $5.00 / $25.00 | 1000K ctx / 128K out |
+| strong | claude-opus-4-6 | $5.00 / $25.00 | 1000K ctx / 128K out |
 | strong | claude-opus-4-5 | $5.00 / $25.00 | 200K ctx / 64K out |
-| strong | claude-fable-5 | $10.00 / $50.00 | 200K ctx / 128K out |
+| strong | claude-fable-5 | $10.00 / $50.00 | 1000K ctx / 128K out |
+| strong | claude-fable-5-1 | $10.00 / $50.00 | 1000K ctx / 128K out |
+| strong | claude-fable-5-2 | $8.00 / $40.00 | 1000K ctx / 128K out |
 | strong | claude-opus-4-0 | $15.00 / $75.00 | 200K ctx / 32K out |
+| strong | claude-mythos-5 | $10.00 / $50.00 | 1000K ctx / 128K out |
+| strong | claude-mythos-5-1 | $10.00 / $50.00 | 1000K ctx / 128K out |
+| strong | claude-mythos-5-2 | $8.00 / $40.00 | 1000K ctx / 128K out |
 | strong | claude-opus-4-1 | $15.00 / $75.00 | 200K ctx / 32K out |
+| strong | claude-opus-4-20250514 | $15.00 / $75.00 | 200K ctx / 32K out |
 
-Add `-1m` to any Claude model, like `claude-sonnet-4-6-1m`, to use the 1M token context window.
+Claude models from 4.6 on have a 1M token context window, and Makima uses all of it. You no longer need the `-1m` suffix: `claude-opus-4-8-1m` still works and means `claude-opus-4-8`. Models before 4.6 have a 200K window and refuse the suffix.
+
+`claude-opus-5-6` and the Fable and Mythos models need an organization that lets Anthropic keep prompts and replies for 30 days, or one that may use the model with zero data retention. Without either, Anthropic answers with an error and you have to pick another model. `claude-sonnet-5-6` has no such rule.
+
+Anthropic's API has no fast mode for `claude-opus-5-6`. To use `/fast`, pick `claude-opus-5-5`.
+
+An `anthropic-beta` header that you set under `headers` is sent together with the beta names Makima needs.
 
 #### Amazon Bedrock
 
-If you already use Claude through AWS Bedrock, set `CLAUDE_CODE_USE_BEDROCK=1` and every Anthropic request goes through Bedrock instead, with the same models and features.
+If you already use Claude through AWS Bedrock, set `CLAUDE_CODE_USE_BEDROCK=1` and every Anthropic request goes through Bedrock instead, with the same models and features except fast mode. A Bedrock id such as `us.anthropic.claude-opus-4-8` works as a model too.
 
 You need `AWS_REGION` and one of these for auth:
 
@@ -87,7 +104,7 @@ You need `AWS_REGION` and one of these for auth:
 | Container credentials | `AWS_CONTAINER_CREDENTIALS_FULL_URI` |
 | Gateway proxy | `CLAUDE_CODE_SKIP_BEDROCK_AUTH=1` + `ANTHROPIC_BEDROCK_BASE_URL` (skips signing, for a proxy that handles auth) |
 
-`ANTHROPIC_MODEL` overrides the model and `ANTHROPIC_BEDROCK_BASE_URL` the endpoint. These names match Claude Code, so a Bedrock setup from there works here as is.
+`ANTHROPIC_MODEL` overrides the model and `ANTHROPIC_BEDROCK_BASE_URL` the endpoint. Makima still shows the model you picked, with the limits and the price of the one it calls. These names match Claude Code, so a Bedrock setup from there works here as is.
 
 ### OpenAI
 
@@ -480,7 +497,7 @@ pricing_output = 1.5
 
 Model fields: `id` (required), `tier` (`weak`, `medium`, `strong` or `compaction`, default `medium`), `context_window`, `max_output_tokens`, `supports_tool_examples`, `supports_thinking`, `requires_thinking` (for APIs that refuse thinking off; raises it to minimal effort, compaction included), `thinking_fields` (how the model spells each thinking mode, see below), `supports_vision` (false turns off image input and `view_image`), `max_image_edge`, `max_image_bytes`, `max_images` and `max_request_image_bytes` (the images one request may carry, see below), and `pricing_input`, `pricing_output`, `pricing_cache_write`, `pricing_cache_read`, `pricing_fast_input`, `pricing_fast_output` in USD per 1M tokens.
 
-`max_image_edge` is the longest side of an image in pixels (1568 when you leave it out), `max_image_bytes` its size in bytes before base64 (3145728, or 3 MiB) and `max_images` the number of images in one request (100). `max_request_image_bytes` is the size of all images in one request together, counted in base64 as they are sent (no limit). Set it when a server limits the size of the whole request, and leave room for the text. Makima scales a larger image down and leaves out the oldest images when there are too many. Only the request changes: the session keeps every image as it came, so a switch to another model starts from the original again. A local server that takes one small image at a time looks like this:
+`max_image_edge` is the longest side of an image in pixels (1568 when you leave it out), `max_image_bytes` its size in bytes before base64 (3145728, or 3 MiB) and `max_images` the number of images in one request (100). `max_request_image_bytes` is the size of all images in one request together, counted in base64 as they are sent (no limit). Set it when a server limits the size of the whole request, and leave room for the text. With the `anthropic` protocol, a Claude model you do not describe gets the context window, the number of images (600 with a 1M window) and the size of all images (110 MB) that Anthropic's API allows. Makima scales a larger image down and leaves out the oldest images when there are too many. Only the request changes: the session keeps every image as it came, so a switch to another model starts from the original again. A local server that takes one small image at a time looks like this:
 
 ```toml
 [[my-proxy.models]]
@@ -517,7 +534,7 @@ The catalog is cached in the cache directory (`models-dev/`) and fetched again o
 Models are referenced as `provider/model_id`:
 
 ```
-anthropic/claude-sonnet-5
+anthropic/claude-sonnet-5-6
 openai/gpt-6.1-terra
 copilot/gpt-5.6-terra
 ```

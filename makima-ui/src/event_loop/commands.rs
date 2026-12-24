@@ -438,13 +438,18 @@ impl EventLoop<'_> {
             .load_full()
             .ok_or(CommandError::StaleTarget)?;
         Ok(HostResponse::Context(
-            makima_commands::HostContextResponse::Models(
-                models
+            makima_commands::HostContextResponse::Models {
+                listed: models
                     .iter()
                     .filter(|model| target.template.model_policy.allows(model))
                     .cloned()
                     .collect(),
-            ),
+                unlisted: self
+                    .ctx
+                    .providers
+                    .unlisted_ids(&target.template.model_policy)
+                    .into(),
+            },
         ))
     }
 }
