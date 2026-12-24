@@ -2918,6 +2918,16 @@ const RENDER_AREA: Rect = Rect {
 /// `last_input` age that puts the app past the 2s deferral window (idle).
 const IDLE_AGE: Duration = Duration::from_secs(3);
 
+/// The user types for as long as the test runs, however slow that is: no time has passed since a
+/// later instant. A key that the test presses ends it.
+fn keep_typing(app: &mut App) {
+    app.last_input = Some(Instant::now() + SETTLE_TIMEOUT);
+}
+
+fn stop_typing(app: &mut App) {
+    app.last_input = Some(Instant::now() - IDLE_AGE);
+}
+
 fn rendered_area(app: &mut App) -> Vec<String> {
     rendered_rows(app, RENDER_AREA.width, RENDER_AREA.height)
 }

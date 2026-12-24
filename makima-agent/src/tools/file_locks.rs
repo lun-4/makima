@@ -157,6 +157,14 @@ impl FileWriteLocks {
             .clone()
     }
 
+    /// How many calls hold or wait for the lock that most of them want.
+    #[cfg(test)]
+    pub(crate) fn most_wanted(&self) -> usize {
+        let entries = self.inner.entries.lock().expect("lock registry poisoned");
+        let wanted = entries.values().map(|entry| Arc::strong_count(entry) - 1);
+        wanted.max().unwrap_or(0)
+    }
+
     /// Acquire the gate for `key`, waiting like an independent owner unless
     /// an ancestor owner of this dispatch already holds it (reentry) or the
     /// wait is cut short by cancellation or an expired deadline. The race

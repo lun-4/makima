@@ -18,13 +18,14 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use std::{io, thread};
 
 use makima_domain::id::MakimaId;
 use makima_lua::{Frontend, OpenParams, OpenReason, OpenSession, WorkerAddress};
 use makima_storage::StateDir;
-use makima_storage::session_lock::{self, STALE_AFTER};
+use makima_storage::session_lock;
+use makima_storage::store::SqliteStore;
 use serde_json::Value;
 use tempfile::TempDir;
 use terminal::{Tui, is_worker, wait_for};
@@ -46,8 +47,6 @@ const WORKER_GONE: &str = "The worker of this session is gone";
 const NOT_SAVED: &str = "may not be saved";
 const INTERRUPT: &[u8] = b"\x03";
 const HANG_GUARD: Duration = Duration::from_secs(60);
-/// How often a busy machine may be too slow to tell something.
-const ATTEMPTS: usize = 5;
 /// What a project brings along, once it is trusted.
 const SHARED_INIT: &str = "makima.ui.set_status_hint({ { 'sharedinitran', 'bold' } })";
 const SHARED_INIT_RAN: &str = "sharedinitran";
@@ -221,6 +220,12 @@ impl Home {
     fn is_free(&self, id: MakimaId) -> bool {
         !session_lock::open_elsewhere(&self.state(), &id).unwrap()
     }
+
+    /// Whether its worker gave {id} back. A lease that is only stale does not count.
+    fn is_released(&self, id: MakimaId) -> bool {
+        let store = SqliteStore::open(self.state().path()).unwrap();
+        !store.has_lease(&id.to_string()).unwrap()
+    }
 }
 
 fn open_tui(home: &Home, args: &[&str]) -> Tui {
@@ -254,14 +259,6 @@ enum End {
 #[test_case(End::TerminalCloses; "terminal closes")]
 #[test_case(End::TuiIsKilled; "tui is killed")]
 fn tui_crash(end: End) {
-    // A lease that nobody released looks free too once it is stale, so a run
-    // that took longer proves nothing.
-    let proven = (0..ATTEMPTS).any(|_| crash(end) < STALE_AFTER);
-    assert!(proven, "every worker took longer than a lease lasts");
-}
-
-/// Answers how long it took the worker to go.
-fn crash(end: End) -> Duration {
     let home = Home::new();
     let mut tui = open_tui(&home, &["--prompt", PROMPT]);
     let turn = home.provider.next_turn();
@@ -269,7 +266,6 @@ fn crash(end: End) -> Duration {
     let session = home.session();
     assert!(!home.is_free(session), "a running session is leased");
 
-    let ended = Instant::now();
     match end {
         End::TerminalCloses => {
             tui.terminal.take();
@@ -281,10 +277,8 @@ fn crash(end: End) -> Duration {
 
     assert_cancelled(&turn);
     wait_for("the worker to exit", || (!is_worker(worker)).then_some(()));
-    assert!(home.is_free(session), "the session is still leased");
-    let took = ended.elapsed();
+    assert!(home.is_released(session), "the session is still leased");
     assert!(!tui.wait().success());
-    took
 }
 
 /// A worker that is asked to stop saves like one whose TUI is gone, and the
@@ -301,7 +295,7 @@ fn terminated_worker_releases_its_session() {
 
     assert_cancelled(&turn);
     wait_for("the worker to exit", || (!is_worker(worker)).then_some(()));
-    assert!(home.is_free(session), "the session is still leased");
+    assert!(home.is_released(session), "the session is still leased");
     tui.wait_for_text(WORKER_GONE);
 }
 
@@ -581,7 +575,7 @@ fn worker_leaves_with_its_launcher(connected: bool) {
 
     assert!(worker.wait().success());
     if let Some((session, _frontend)) = client {
-        assert!(home.is_free(session));
+        assert!(home.is_released(session));
     }
 }
 

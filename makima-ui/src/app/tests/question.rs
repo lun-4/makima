@@ -56,7 +56,7 @@ fn find(app: &mut App, text: &str) -> (u16, u16) {
 }
 
 fn idle_tick(app: &mut App) {
-    app.last_input = Some(Instant::now() - IDLE_AGE);
+    stop_typing(app);
     let _ = app.tick();
 }
 
@@ -112,7 +112,7 @@ fn an_open_question_takes_the_keyboard_and_asks_for_attention() {
 #[test]
 fn a_question_asked_while_the_user_types_waits_until_they_pause() {
     let mut app = test_app();
-    app.last_input = Some(Instant::now());
+    keep_typing(&mut app);
     let _pending = ask_colour(&mut app, false);
     assert!(!app.question_active());
     assert!(!app.awaiting_input());

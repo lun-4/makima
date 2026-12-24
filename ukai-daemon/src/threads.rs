@@ -737,7 +737,8 @@ impl Threads {
         let id: MakimaId = session_id.parse().map_err(|_| unknown())?;
         let activity = Arc::clone(&thread.activity);
         let began_in = PathBuf::from(&owned.cwd);
-        let folder = projects::folder_of_thread(&self.0.state, owned.project.as_deref(), &began_in)
+        let project = owned.project.as_deref();
+        let folder = projects::folder_of_thread(&self.0.state, project, &began_in, Path::is_dir)
             .ok_or_else(|| ThreadError::MissingFolder(began_in.clone()))?;
         let moved = folder != began_in;
         owned.cwd = folder.to_string_lossy().into_owned();

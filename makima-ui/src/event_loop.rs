@@ -832,9 +832,8 @@ impl<'t> EventLoop<'t> {
                 Err(error) => {
                     unsaved.push(error);
                     let theirs = self.sessions.iter();
-                    let theirs = theirs
-                        .filter(|rt| !rt.app.phase.is_over() && rt.ctx.worker.is_same(&ctx.worker));
-                    unsaved.extend(theirs.filter_map(|rt| rt.app.not_kept()));
+                    let theirs = theirs.filter(|rt| rt.ctx.worker.is_same(&ctx.worker));
+                    unsaved.extend(theirs.filter_map(|rt| rt.app.draft_not_kept()));
                     continue;
                 }
             };

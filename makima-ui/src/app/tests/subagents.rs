@@ -1278,7 +1278,7 @@ fn subagent_closed_promotes_and_routes_live_root_permission(deferred: bool) {
     let auth = register_answer(&app, child_id);
 
     if deferred {
-        app.last_input = Some(Instant::now());
+        keep_typing(&mut app);
     }
     ask(
         &mut app,

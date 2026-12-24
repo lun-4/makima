@@ -37,9 +37,9 @@ use crate::tools::test_support::{
     stub_ctx_with_permissions,
 };
 use crate::tools::{
-    BoxFuture, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, ParseError,
-    PermissionScopes, RequestTools, TOOL_NAME_FIELD, Tool, ToolAudience, ToolExecResult, ToolHook,
-    local_tool,
+    BoxFuture, DescriptionContext, ExecFuture, FileWriteLocks, HeaderFuture, HeaderResult,
+    ParseError, PermissionScopes, RequestTools, TOOL_NAME_FIELD, Tool, ToolAudience,
+    ToolExecResult, ToolHook, local_tool,
 };
 use crate::{
     ActorBackend, AgentLimits, AgentManagerHandle, AgentMetadata, AgentRef, BackendResult,
@@ -3079,6 +3079,17 @@ async fn dispatch_gated(
     .await
 }
 
+/// Runs {second} up to the lock that the first call holds.
+async fn queue_behind_first(
+    locks: &FileWriteLocks,
+    second: impl Future<Output = ToolDoneEvent> + Send + 'static,
+) -> smol::Task<ToolDoneEvent> {
+    let mut second = Box::pin(second);
+    assert!(poll_once(second.as_mut()).await.is_none());
+    assert_eq!(locks.most_wanted(), 2, "the second call does not wait");
+    smol::spawn(second)
+}
+
 const PLAN_WRITE_CONTENT: &str = "# Plan\nShared dispatch persists readiness.\n";
 const PLAN_WRITE_FAILURE: &str = "plan write failed before publication";
 
@@ -3351,16 +3362,17 @@ fn same_path_mutations_are_serialized() {
         ));
         gate_a.entered().await;
 
-        let b = smol::spawn(dispatch_gated(
-            Arc::clone(&registry),
-            ctx.clone(),
-            "b".into(),
-            "gated_b".into(),
-            "/shared".into(),
-        ));
-        for _ in 0..10 {
-            smol::future::yield_now().await;
-        }
+        let b = queue_behind_first(
+            &ctx.file_write_locks,
+            dispatch_gated(
+                Arc::clone(&registry),
+                ctx.clone(),
+                "b".into(),
+                "gated_b".into(),
+                "/shared".into(),
+            ),
+        )
+        .await;
         assert!(
             !gate_b.try_entered(),
             "second same-path call entered while the first holds the lock"
@@ -3465,16 +3477,17 @@ fn path_aliases_share_write_lock() {
                 alias.to_owned(),
             ));
             gate_a.entered().await;
-            let b = smol::spawn(dispatch_gated(
-                Arc::clone(&registry),
-                ctx.clone(),
-                format!("b{i}"),
-                format!("gated_alias_{i}_b"),
-                target_s.clone(),
-            ));
-            for _ in 0..10 {
-                smol::future::yield_now().await;
-            }
+            let b = queue_behind_first(
+                &ctx.file_write_locks,
+                dispatch_gated(
+                    Arc::clone(&registry),
+                    ctx.clone(),
+                    format!("b{i}"),
+                    format!("gated_alias_{i}_b"),
+                    target_s.clone(),
+                ),
+            )
+            .await;
             assert!(
                 !gate_b.try_entered(),
                 "alias {alias:?} must share the lock with {target_s:?}"
@@ -3508,16 +3521,17 @@ fn path_aliases_share_write_lock() {
                     alias_s.clone(),
                 ));
                 gate_a.entered().await;
-                let b = smol::spawn(dispatch_gated(
-                    Arc::clone(&registry),
-                    ctx.clone(),
-                    "sym_b".into(),
-                    "gated_sym_b".into(),
-                    target_s.clone(),
-                ));
-                for _ in 0..10 {
-                    smol::future::yield_now().await;
-                }
+                let b = queue_behind_first(
+                    &ctx.file_write_locks,
+                    dispatch_gated(
+                        Arc::clone(&registry),
+                        ctx.clone(),
+                        "sym_b".into(),
+                        "gated_sym_b".into(),
+                        target_s.clone(),
+                    ),
+                )
+                .await;
                 assert!(
                     !gate_b.try_entered(),
                     "symlink alias {alias_s:?} must share the lock with {target_s:?}"
@@ -3838,16 +3852,17 @@ fn independent_root_contexts_share_write_locks_serialize() {
         ));
         gate_a.entered().await;
 
-        let b = smol::spawn(dispatch_gated(
-            Arc::clone(&registry),
-            ctx_b,
-            "b".into(),
-            "gated_b".into(),
-            "/shared".into(),
-        ));
-        for _ in 0..10 {
-            smol::future::yield_now().await;
-        }
+        let b = queue_behind_first(
+            &base.file_write_locks,
+            dispatch_gated(
+                Arc::clone(&registry),
+                ctx_b,
+                "b".into(),
+                "gated_b".into(),
+                "/shared".into(),
+            ),
+        )
+        .await;
         assert!(
             !gate_b.try_entered(),
             "fresh root context must queue behind the other root"

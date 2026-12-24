@@ -311,6 +311,12 @@ impl SqliteStore {
         })
     }
 
+    /// Whether nobody released the session, however old its lease is.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn has_lease(&self, session_id: &str) -> Result<bool, StoreError> {
+        Ok(journal::lease_row(&self.read()?, session_id)?.is_some())
+    }
+
     /// `release` of a lease only while `holder` claimed it last.
     pub fn release_as(&self, lease: &LeaseToken, holder: &str) -> Result<(), StoreError> {
         self.write(|tx| journal::release(tx, lease, Some(holder)))

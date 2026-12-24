@@ -171,7 +171,7 @@ impl<'t> EventLoop<'t> {
         let settled = runtime.handles.events.sync().recv_deadline(deadline);
         let is_late = settled == Err(RecvTimeoutError::Timeout);
         if can_keep && (is_late || !self.visit.as_ref().is_none_or(is_linked)) {
-            unsent.extend(runtime.app.not_kept());
+            unsent.extend(runtime.app.draft_not_kept());
         }
         runtime.app.command_palette.finish_theme_preview(false);
         let ended = runtime.handles.events.state().ended.clone();

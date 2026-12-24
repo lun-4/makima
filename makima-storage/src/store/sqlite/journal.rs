@@ -93,7 +93,10 @@ fn live_head(conn: &Connection, session_id: &str) -> Result<Head, StoreError> {
     }
 }
 
-fn lease_row(conn: &Connection, session_id: &str) -> Result<Option<(String, u64)>, StoreError> {
+pub(super) fn lease_row(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<Option<(String, u64)>, StoreError> {
     Ok(conn
         .query_row(
             "SELECT owner_token, heartbeat_at_ms FROM session_leases WHERE session_id = ?1",

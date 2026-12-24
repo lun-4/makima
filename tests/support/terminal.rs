@@ -11,8 +11,12 @@ use std::time::{Duration, Instant};
 
 const HANG_GUARD: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(10);
-/// How long a whole frame may take before the test asks for another one.
-const REDRAW: Duration = Duration::from_millis(300);
+/// How long a whole frame may take before the test asks for another one: a TUI that is still
+/// starting may miss a new size.
+const REDRAW: Duration = Duration::from_secs(5);
+const CLEAR: &[u8] = b"\x1b[2J";
+const HIDE_CURSOR: &[u8] = b"\x1b[?25l";
+const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
 const COLUMNS: u16 = 120;
 
 pub fn wait_for<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
@@ -24,6 +28,28 @@ pub fn wait_for<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
         assert!(Instant::now() < deadline, "still waiting for {what}");
         thread::sleep(POLL);
     }
+}
+
+fn find(bytes: &[u8], wanted: &[u8]) -> Option<usize> {
+    let mut windows = bytes.windows(wanted.len());
+    windows.position(|window| window == wanted)
+}
+
+/// What was drawn since the screen was cleared last, once all of it is there: ratatui clears for a
+/// new size, and shows or hides the cursor after the last cell.
+fn whole_frame(screen: &[u8]) -> Option<&[u8]> {
+    let mut windows = screen.windows(CLEAR.len());
+    let drawn = &screen[windows.rposition(|window| window == CLEAR)? + CLEAR.len()..];
+    let ends = [HIDE_CURSOR, SHOW_CURSOR].map(|end| find(drawn, end));
+    ends.into_iter().flatten().min().map(|end| &drawn[..end])
+}
+
+#[test]
+fn a_frame_that_is_still_drawn_is_no_whole_one() {
+    assert_eq!(whole_frame(b"old\x1b[?25l"), None);
+    assert_eq!(whole_frame(b"old\x1b[?25l\x1b[2Jhalf"), None);
+    let screen = b"old\x1b[?25l\x1b[2J\x1b[2Jnew\x1b[?25h\x1b[1;1Hlater\x1b[?25l";
+    assert_eq!(whole_frame(screen), Some(&b"new"[..]));
 }
 
 /// A TUI in a terminal of its own.
@@ -94,9 +120,7 @@ impl Tui {
     /// piece.
     pub fn wait_for_word(&self, word: &str) {
         wait_for(word, || {
-            let screen = self.screen.lock().unwrap();
-            let mut windows = screen.windows(word.len());
-            windows.any(|shown| shown == word.as_bytes()).then_some(())
+            find(&self.screen.lock().unwrap(), word.as_bytes()).map(drop)
         });
     }
 
@@ -132,11 +156,15 @@ impl Tui {
                 COLUMNS
             };
             self.resize(columns);
-            thread::sleep(REDRAW);
-            let screen = self.screen.lock().unwrap();
-            let mut windows = screen.windows(text.len());
-            let found = windows.any(|shown| shown == text.as_bytes());
-            (!screen.is_empty() && found == with).then_some(())
+            let asked = Instant::now();
+            while asked.elapsed() < REDRAW {
+                if let Some(frame) = whole_frame(&self.screen.lock().unwrap()) {
+                    let found = find(frame, text.as_bytes()).is_some();
+                    return (found == with).then_some(());
+                }
+                thread::sleep(POLL);
+            }
+            None
         });
     }
 

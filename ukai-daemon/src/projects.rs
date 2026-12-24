@@ -162,16 +162,17 @@ pub(crate) fn folder_here(state: &State, id: &str) -> Option<PathBuf> {
 }
 
 /// Where a thread works: the folder it began in or, once that is gone, the one its project has by
-/// now. `None` when neither is there.
+/// now. `None` when neither `is_there`.
 pub(crate) fn folder_of_thread(
     state: &State,
     project: Option<&str>,
     cwd: &Path,
+    is_there: impl Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
-    if cwd.is_dir() {
+    if is_there(cwd) {
         return Some(cwd.to_owned());
     }
-    folder_here(state, project?).filter(|folder| folder.is_dir())
+    folder_here(state, project?).filter(|folder| is_there(folder))
 }
 
 /// What a copy's folder is called: readable, unique, and one plain path component whatever the

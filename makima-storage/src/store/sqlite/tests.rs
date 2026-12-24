@@ -915,6 +915,18 @@ fn stale_lease_of_unpublished_session_is_dropped(on_list: bool) {
 }
 
 #[test]
+fn a_stale_lease_is_there_until_it_is_released() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::default();
+    let store = open(dir.path(), &clock);
+    let (id, lease) = published(&store, vec![msg(0, "a")]);
+    clock.advance(PAST_STALE);
+    assert!(store.has_lease(&id).unwrap());
+    store.release(&lease).unwrap();
+    assert!(!store.has_lease(&id).unwrap());
+}
+
+#[test]
 fn heartbeat_commits_between_vacuum_steps() {
     let dir = tempfile::tempdir().unwrap();
     let clock = ManualClock::default();

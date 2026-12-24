@@ -77,7 +77,6 @@ impl Machine {
         self.threads().into_iter().find(|thread| thread.id == id)
     }
 
-    /// Asks again on every event.
     fn wait_for<T>(&mut self, what: &str, mut check: impl FnMut(&mut Self) -> Option<T>) -> T {
         let deadline = Instant::now() + HANG_GUARD;
         loop {

@@ -276,6 +276,19 @@ fn post(manager: &makima_agent::AgentManagerHandle, root: AgentId) {
     manager.journal().record_post(root, post);
 }
 
+/// The client is leaving by then, and goes on doing so.
+#[test]
+fn a_worker_that_goes_after_its_session_ended_is_no_news() {
+    with_lost_worker(false, |event_loop| {
+        let runtime = &mut event_loop.sessions[0];
+        runtime.app.phase = Phase::Ended;
+        runtime.ctx.worker.state().is_lost = false;
+        assert!(!runtime.follow_worker());
+        assert!(runtime.ctx.worker.state().is_lost);
+        assert_eq!(runtime.app.phase, Phase::Ended);
+    });
+}
+
 /// Runs {test} on a tab whose worker was lost. Its session holds something.
 fn with_lost_worker(exit_on_done: bool, test: impl FnOnce(&mut EventLoop<'_>)) {
     let mut harness = RuntimeHarness::new();
@@ -322,7 +335,7 @@ fn with_lost_worker(exit_on_done: bool, test: impl FnOnce(&mut EventLoop<'_>)) {
     drop((running, alive));
     let lost = poll_until(HANG_GUARD, || {
         let _ = event_loop.tick();
-        event_loop.sessions[0].app.phase.is_over().then_some(())
+        matches!(event_loop.sessions[0].app.phase, Phase::WorkerLost { .. }).then_some(())
     });
     assert!(smol::block_on(lost).is_some(), "nobody noticed");
     test(&mut event_loop);

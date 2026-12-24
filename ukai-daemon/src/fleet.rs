@@ -2,10 +2,11 @@
 //! what it is asked about another machine's thread it passes on.
 
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     io,
     mem::discriminant,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -73,6 +74,20 @@ pub(crate) struct Fleet {
 struct Snapshot {
     threads: Vec<ThreadInfo>,
     missing: Vec<String>,
+}
+
+/// Which folders are there. Each is looked at once, so that a project and its threads do not
+/// disagree about one that goes meanwhile.
+#[derive(Default)]
+struct Folders(RefCell<BTreeMap<PathBuf, bool>>);
+
+impl Folders {
+    fn has(&self, folder: &Path) -> bool {
+        let mut seen = self.0.borrow_mut();
+        *seen
+            .entry(folder.to_owned())
+            .or_insert_with(|| folder.is_dir())
+    }
 }
 
 pub(crate) struct Parts {
@@ -366,6 +381,7 @@ impl Fleet {
             &self.state,
             &self.threads,
             &self.starter,
+            &Folders::default(),
             titles,
         ))
     }
@@ -408,7 +424,10 @@ impl Fleet {
                 machines.push(machine.to_string());
             }
         };
-        add(self.state.node, &missing_here(&self.state));
+        add(
+            self.state.node,
+            &missing_here(&self.state, &Folders::default()),
+        );
         for (node, snapshot) in &*self.remote.lock_unpoisoned() {
             if self.mesh.is_online(*node) {
                 add(*node, &snapshot.missing);
@@ -754,9 +773,12 @@ fn snapshot(state: &State, threads: &Threads, starter: &Starter, store: &dyn Sto
         .into_iter()
         .map(|summary| (summary.id.to_string(), (summary.title, summary.updated_at)))
         .collect();
+    let folders = Folders::default();
+    // First, as a thread may work further down in a folder that goes meanwhile.
+    let missing = missing_here(state, &folders);
     Snapshot {
-        threads: threads_here(state, threads, starter, stored),
-        missing: missing_here(state),
+        threads: threads_here(state, threads, starter, &folders, stored),
+        missing,
     }
 }
 
@@ -765,12 +787,13 @@ fn threads_here(
     state: &State,
     threads: &Threads,
     starter: &Starter,
+    folders: &Folders,
     mut stored: BTreeMap<String, (String, u64)>,
 ) -> Vec<ThreadInfo> {
     let here = state.node.to_string();
     let running = threads.list().into_iter().map(|info| {
-        let folder =
-            projects::folder_of_thread(state, info.project.as_deref(), Path::new(&info.cwd));
+        let (project, cwd) = (info.project.as_deref(), Path::new(&info.cwd));
+        let folder = projects::folder_of_thread(state, project, cwd, |folder| folders.has(folder));
         let threads::ThreadInfo {
             session_id,
             project,
@@ -834,10 +857,11 @@ fn threads_here(
 }
 
 /// Projects that should have a folder on this machine and do not.
-fn missing_here(state: &State) -> Vec<String> {
+fn missing_here(state: &State, folders: &Folders) -> Vec<String> {
     let here = state.node.to_string();
-    let gone =
-        |place: &ukai_protocol::Place| place.machine == here && !Path::new(&place.path).is_dir();
+    let gone = |place: &ukai_protocol::Place| {
+        place.machine == here && !folders.has(Path::new(&place.path))
+    };
     projects::list(state)
         .into_iter()
         .filter(|project| {
@@ -850,10 +874,18 @@ fn missing_here(state: &State) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::{fs, slice};
+
+    use makima_storage::store::UkaiStore;
     use test_case::test_case;
     use ukai_protocol::Ask::{Permission, Question};
 
-    use super::{Happening, Snapshot, ThreadInfo, ThreadState, missed};
+    use super::{
+        Folders, Happening, Snapshot, State, ThreadInfo, ThreadState, missed, missing_here,
+        projects,
+    };
 
     const PERMISSION: ThreadState = ThreadState::Waiting { on: Permission };
     const QUESTION: ThreadState = ThreadState::Waiting { on: Question };
@@ -876,6 +908,30 @@ mod tests {
             threads: threads.collect(),
             missing: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_folder_that_goes_meanwhile_is_there_for_the_whole_snapshot() {
+        let root = tempfile::tempdir().unwrap();
+        let store = UkaiStore::open(&root.path().join("ukai")).unwrap();
+        let state = State::load(store, "desk", Arc::new(|| 1)).unwrap();
+        let folder = root.path().join("app");
+        fs::create_dir(&folder).unwrap();
+        let project = projects::add(&state, &folder, None).unwrap();
+        let folder = PathBuf::from(&project.primary.path);
+
+        let folders = Folders::default();
+        assert!(missing_here(&state, &folders).is_empty());
+        fs::remove_dir(&folder).unwrap();
+        let of_thread = |folders: &Folders| {
+            let id = Some(project.id.as_str());
+            projects::folder_of_thread(&state, id, &folder, |folder| folders.has(folder))
+        };
+        assert_eq!(of_thread(&folders), Some(folder.clone()));
+
+        let next = Folders::default();
+        assert_eq!(missing_here(&state, &next), slice::from_ref(&project.id));
+        assert_eq!(of_thread(&next), None);
     }
 
     #[test_case(Some(ThreadState::Working), ThreadState::Idle => Some(Happening::Finished))]

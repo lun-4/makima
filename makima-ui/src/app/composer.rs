@@ -242,7 +242,7 @@ impl App {
             told.push(IMAGE_NOT_KEPT.to_owned());
         }
         if !is_connected || !self.phase.has_draft() {
-            told.extend(self.not_kept());
+            told.extend(self.typed_after(NOT_KEPT));
             return told;
         }
         self.keep_draft(true);
@@ -258,9 +258,13 @@ impl App {
         told
     }
 
-    /// What is typed, for when no draft can be kept.
-    pub(crate) fn not_kept(&self) -> Option<String> {
-        self.typed_after(NOT_KEPT)
+    /// What [`Self::leave_input`] left to the worker as the draft, once the worker turns out not to
+    /// have saved it.
+    pub(crate) fn draft_not_kept(&self) -> Option<String> {
+        self.phase
+            .has_draft()
+            .then(|| self.typed_after(NOT_KEPT))
+            .flatten()
     }
 
     fn typed_after(&self, fate: &str) -> Option<String> {
@@ -446,14 +450,17 @@ mod tests {
         app.phase.rewind(stage);
         let told = app.leave_input(true).join("\n");
         let kept = app.journal().unwrap().projection();
+        let told_if_unsaved = app.draft_not_kept();
         match stage {
             Rewind::Looks => {
                 assert_eq!(told, "");
+                assert!(told_if_unsaved.unwrap().contains("mine"));
                 let kept = kept.draft().unwrap();
                 assert_eq!((kept.text(), kept.images().len()), ("mine", 1));
             }
             Rewind::Commits => {
                 assert!(told.contains("mine") && told.contains("images: 1"));
+                assert_eq!(told_if_unsaved, None, "it was told already");
                 assert!(kept.draft().is_none());
             }
         }
