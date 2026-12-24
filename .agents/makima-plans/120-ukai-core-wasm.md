@@ -12,7 +12,9 @@ The probe core covers enrolment, greeting, dialing, lists, starting, threads wit
 | first view of 20,000 records under 150 ms | desktop only: 142 ms in node, 130 ms in Chrome. First run: 147 and 150 ms. **A throttled CPU misses it: 547 ms at 4x, 833 ms at 6x** | the same (Chrome: with SIMD) |
 | one delta under 1 ms | 0.007 ms, the same with 100 KB of live text | live text told by what was added |
 
-With serde's derives over the same small types it is 196 KB and 364 ms, or 286 KB and 212 ms at `opt-level = 3`. **Neither meets the targets, and `ukai-core` uses serde today.** That is the open decision.
+With serde's derives over the same small types it is 196 KB and 364 ms, or 286 KB and 212 ms at `opt-level = 3`. Neither meets the targets.
+
+**Decided (2026-12-24): the own reader for what comes over the wire, serde for what goes between core and shell, both ways.** It meets both targets with 147 KB and 143 ms. The time is that of the own reader alone, because the wire is where the bytes are; serde at the shell costs 32 KB and no time. In exchange the shell's types need no macros, and a native shell (the phone, later the TUI) hands the core Rust values with no JSON at all.
 
 ### Every variant
 
@@ -31,6 +33,11 @@ With serde's derives over the same small types it is 196 KB and 364 ms, or 286 K
 | serde, small types, `z`, SIMD | 195.8 KB | 364 ms | 384 ms | 581 ms |
 | serde, small types, 3, SIMD | 285.9 KB | 212 ms | 330 ms | 325 ms |
 | types of `makima-protocol`, `RawValue`, 3 | 383.0 KB | not timed | | |
+| own reader at 3 for the wire, serde out to the shell | 129.9 KB | 144 ms | 145 ms | 350 ms |
+| **the same, serde in from the shell too** | **147.4 KB** | **143 ms** | **147 ms** | 354 ms |
+| the same, serde_json at 3 | 147.0 KB | not timed | | |
+
+The last three are from `probe/matrix3.sh`, median of 2 runs, where the own reader alone gave 142 ms.
 
 SIMD shows no clear gain, so leave it out.
 
@@ -75,7 +82,7 @@ Points 1 to 13 were written before the timings, as judgement. The design in `120
 
 ## What to do
 
-1. **Decide how `ukai-core` reads JSON** before steps 1a to 1d add many types. The probe's own reader (`probe/reader/src/lib.rs`) is a pull parser, `FromJson` and `ToJson`, and the macros `record!`, `tagged!`, `told!`. The walk over an object is one function that takes `&mut dyn FnMut`. At `z` it saves 82 KB and about half of the time. Against it: a parser of our own that needs fuzzing against serde_json, and types that need the macros. Not measured: serde for everything but the journal.
+1. **Put the own reader into `ukai-core`** before steps 1a to 1d add many types, for what comes over the wire only (decided above). The probe's reader (`probe/reader/src/lib.rs`) is a pull parser, `FromJson` and `ToJson`, and the macros `record!`, `tagged!`, `told!`. The walk over an object is one function that takes `&mut dyn FnMut`. It needs tests and fuzzing against serde_json. What goes between core and shell keeps serde.
 2. **Keep the ids out of the wasm.** `makima-domain` now has uuid's `js` feature for wasm. The probe with that feature had imports of wasm-bindgen and could not be instantiated with `{}`. Either run wasm-bindgen over the core, or keep `generate()` and uuid out of the wasm build.
 3. **Two files, not one.** A page on loopback needs about 115 KB and not the 868 KB of net. The study measured 1,094 KB for both in one.
 4. **Main thread, no worker.** The longest chunk takes 9 ms at 6x. A worker also needs a Trusted Types policy: with today's `trusted-types 'none'`, `new Worker(..)` throws. With one, on a busy box: 56 ms to start, 0.2 ms at p99 for a delta and back.
