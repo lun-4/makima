@@ -4609,7 +4609,7 @@ makima.input_history.recall({ctx?}, {id})
 
 Puts the prompt with {id} in the input without sending it, as if the user
 had reached it with the up arrow: the arrow keys go on from it, and the
-text it replaces comes back after the newest prompt.
+text it replaces comes back after the newest prompt, or with undo.
 
 **Parameters:**
 

@@ -44,7 +44,7 @@ On macOS, some bindings use Option or Fn keys instead (run `/help` for exact key
 | `Ctrl+Alt+G` | Scroll to bottom |
 | `Ctrl+Q` | Pop queue |
 | `Alt+O` | Edit input in external editor |
-| `Alt+Z` | Undo the last edit or clear |
+| `Alt+Z` | Undo the last edit, clear or recall |
 
 ### macOS-specific
 

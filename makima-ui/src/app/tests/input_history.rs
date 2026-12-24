@@ -39,6 +39,8 @@ fn history_actions_move_by_whole_prompts() {
     ] {
         assert_eq!(step(&mut app, action), expected);
     }
+    app.update(Msg::Key(key::UNDO.to_key_event()));
+    assert_eq!(app.input_box.buffer.value(), NEWER);
 }
 
 #[test_case(|app| { step(app, BuiltinAction::HistoryPrev); } ; "history_prev")]

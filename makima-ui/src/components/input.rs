@@ -381,11 +381,12 @@ impl InputBox {
 
     /// Clears the input as one undo step, unlike [`Self::discard`].
     pub fn clear(&mut self) {
-        self.buffer.clear_undoable(ClearedInput {
+        let cleared = ClearedInput {
             images: mem::take(&mut self.pending_images),
             recalled: self.recalled.take(),
             draft: mem::take(&mut self.draft),
-        });
+        };
+        self.buffer.replace_undoable("", cleared);
     }
 
     pub fn discard(&mut self) {
@@ -406,7 +407,6 @@ impl InputBox {
 
     /// Starts over with `s`, so undo cannot reach the text it replaces.
     pub fn set_input(&mut self, s: String) {
-        self.follow_cursor = true;
         self.preferred_column = None;
         self.buffer = TextBuffer::new(s);
     }
@@ -433,18 +433,31 @@ impl InputBox {
         if let Some(newer) = self.history.newer(shown) {
             self.show_entry(newer);
         } else {
-            self.recalled = None;
-            let draft = mem::take(&mut self.draft);
-            self.set_input(draft);
+            let draft = self.draft.clone();
+            self.browse_to(&draft, None, String::new());
         }
     }
 
     fn show_entry(&mut self, prompt: Arc<Prompt>) {
-        let entry = prompt.text().to_owned();
-        if self.recalled.replace(prompt).is_none() {
-            self.draft = self.buffer.value();
-        }
-        self.set_input(entry);
+        let draft = if self.recalled.is_some() {
+            self.draft.clone()
+        } else {
+            self.buffer.value()
+        };
+        self.browse_to(prompt.text(), Some(Arc::clone(&prompt)), draft);
+    }
+
+    /// Swaps the text as one undo step. The attached images belong to what is
+    /// sent next, whichever text that is, so they stay.
+    fn browse_to(&mut self, text: &str, recalled: Option<Arc<Prompt>>, draft: String) {
+        self.follow_cursor = true;
+        self.preferred_column = None;
+        let replaced = ClearedInput {
+            images: Vec::new(),
+            recalled: mem::replace(&mut self.recalled, recalled),
+            draft: mem::replace(&mut self.draft, draft),
+        };
+        self.buffer.replace_undoable(text, replaced);
     }
 
     /// Whether the stored history has yet to load. Replacing entries before
@@ -1401,8 +1414,6 @@ abcdef"
 
     #[test_case(|i| { i.submit(); } ; "sent")]
     #[test_case(InputBox::discard ; "discarded")]
-    #[test_case(InputBox::history_up ; "recalled")]
-    #[test_case(|i| { i.history_up(); i.history_down(); } ; "draft_restored")]
     #[test_case(|i| i.set_input("other".into()) ; "replaced")]
     fn undo_never_reaches_past_a_replaced_input(replace: fn(&mut InputBox)) {
         let mut input = InputBox::new(InputHistory::default(), 20);
@@ -1791,6 +1802,71 @@ abcdef"
         assert_eq!(input.buffer.value(), "c");
         input.history_up();
         assert_eq!(input.buffer.value(), older);
+    }
+
+    fn undo(input: &mut InputBox) -> String {
+        input.handle_key(key::UNDO.to_key_event());
+        input.buffer.value()
+    }
+
+    #[test]
+    fn undo_takes_back_one_recall_at_a_time() {
+        const DRAFT: &str = "draft";
+        const EDITED: &str = "b, edited";
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        input.handle_paste(DRAFT);
+        assert!(input.recall(2, &stored(&["a", "b", "c"])));
+        input.handle_paste(", edited");
+        input.history_up();
+        for _ in 0..3 {
+            input.history_down();
+        }
+        assert_eq!(input.buffer.value(), DRAFT);
+
+        for expected in ["c", "b", "a", EDITED] {
+            assert_eq!(undo(&mut input), expected);
+        }
+        input.history_down();
+        assert_eq!(input.buffer.value(), "c", "the place comes back too");
+        for expected in [EDITED, "b", DRAFT, ""] {
+            assert_eq!(undo(&mut input), expected);
+        }
+        input.history_up();
+        input.history_down();
+        assert_eq!(input.buffer.value(), "", "and so does the draft");
+    }
+
+    #[test]
+    fn undoing_a_recall_leaves_the_images_alone() {
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        submit_text(&mut input, "older");
+        input.attach_image(test_image());
+        input.history_up();
+        input.attach_image(test_image());
+
+        assert_eq!(undo(&mut input), "");
+
+        assert_eq!(input.pending_images.len(), 2);
+        input.clear();
+        input.history_up();
+        assert_eq!(undo(&mut input), "");
+        assert!(input.pending_images.is_empty(), "the clear took them");
+        undo(&mut input);
+        assert_eq!(input.pending_images.len(), 2);
+    }
+
+    /// The second listing has a prompt more and lacks the oldest one.
+    #[test]
+    fn undo_of_a_recall_finds_the_place_in_a_newer_listing() {
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        let listed = stored(&["a", "b", "c", "d"]);
+        assert!(input.recall(2, &listed[..3]));
+        assert!(input.recall(4, &listed[1..]));
+
+        assert_eq!(undo(&mut input), "b");
+
+        input.history_down();
+        assert_eq!(input.buffer.value(), "c");
     }
 
     #[test]

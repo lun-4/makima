@@ -57,7 +57,8 @@ pub enum EditKind {
     Single,
 }
 
-/// What the chat input holds besides its text. Undoing a clear hands it back.
+/// What the chat input holds besides its text. Undoing a clear or a recall
+/// hands it back.
 pub struct ClearedInput {
     pub images: Vec<ImageSource>,
     pub recalled: Option<Arc<Prompt>>,
@@ -180,11 +181,11 @@ impl TextBuffer {
         self.last_edit = Some(kind);
     }
 
-    /// Empties the text as one undo step, which keeps `cleared` for
+    /// Swaps the whole text as one undo step, which keeps `cleared` for
     /// [`Self::undo`].
-    pub fn clear_undoable(&mut self, cleared: ClearedInput) {
+    pub fn replace_undoable(&mut self, text: &str, cleared: ClearedInput) {
         self.push_undo(self.undo_step(Some(cleared)));
-        self.replace_text("", 0);
+        self.replace_text(text, 0);
     }
 
     fn undo_step(&self, cleared: Option<ClearedInput>) -> UndoStep {
@@ -225,7 +226,7 @@ impl TextBuffer {
     }
 
     /// Takes back the last step, `None` when there is none. The inner value is
-    /// what [`Self::clear_undoable`] kept in that step.
+    /// what [`Self::replace_undoable`] kept in that step.
     pub fn undo(&mut self) -> Option<Option<ClearedInput>> {
         let UndoStep {
             lines,
