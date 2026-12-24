@@ -29,6 +29,7 @@ pub(crate) const REPLACEMENT_IN_PROGRESS: &str =
     "This tab is opening another session; your prompt is kept";
 pub(crate) const EMPTY_PROMPT_ERR: &str = "prompt is empty";
 pub(crate) const NO_SUBAGENT_ERR: &str = "subagent is no longer accepting messages";
+pub(crate) const REMOVAL_REFUSED: &str = "Too late to delete: the agent has already started on it";
 
 pub(crate) enum SubmitOutcome {
     Started(Vec<Action>),
@@ -135,18 +136,18 @@ impl MessageQueue {
         self.entries().len()
     }
 
-    fn remove(&self, index: usize) {
+    /// Returns `false` when the actor refused to give the entry up.
+    #[must_use]
+    fn remove(&self, index: usize) -> bool {
         let Some(actor) = &self.target else {
-            return;
+            return true;
         };
         match self.entries().get(index).map(pending_identity) {
-            Some(PendingIdentity::Message(id)) => {
-                actor.remove_submission(id);
-            }
+            Some(PendingIdentity::Message(id)) => actor.remove_submission(id).is_some(),
             Some(PendingIdentity::Compact(operation_id)) => {
-                actor.remove_pending_compact(operation_id);
+                actor.remove_pending_compact(operation_id).is_some()
             }
-            None => {}
+            None => true,
         }
     }
 
@@ -190,23 +191,28 @@ impl MessageQueue {
     }
 
     /// Removes the focused entry and moves focus to whatever now sits in its
-    /// row, so repeated removals walk down the list.
-    pub(crate) fn remove_focused(&mut self) {
+    /// row, so repeated removals walk down the list. Returns `false` when the
+    /// removal was refused.
+    #[must_use]
+    pub(crate) fn remove_focused(&mut self) -> bool {
         let Some(index) = self.focus() else {
-            return;
+            return true;
         };
-        self.remove(index);
+        let removed = self.remove(index);
         self.unfocus();
         let len = self.len();
         if len > 0 {
             self.set_focus_at(index.min(len - 1));
         }
+        removed
     }
 
-    pub(crate) fn pop_newest(&mut self) {
-        if let Some(index) = self.len().checked_sub(1) {
-            self.remove(index);
-        }
+    /// Returns `false` when the removal was refused.
+    #[must_use]
+    pub(crate) fn pop_newest(&self) -> bool {
+        self.len()
+            .checked_sub(1)
+            .is_none_or(|index| self.remove(index))
     }
 
     pub(crate) fn panel_entries(&self) -> Vec<QueueEntry<'static>> {
@@ -221,6 +227,22 @@ impl MessageQueue {
 }
 
 impl App {
+    pub(super) fn pop_queue(&mut self) {
+        let removed = self.queue.pop_newest();
+        self.notify_removal(removed);
+    }
+
+    pub(super) fn remove_focused_queue_entry(&mut self) {
+        let removed = self.queue.remove_focused();
+        self.notify_removal(removed);
+    }
+
+    fn notify_removal(&mut self, removed: bool) {
+        if !removed {
+            self.notify(Notice::warn(REMOVAL_REFUSED));
+        }
+    }
+
     /// Submits raw keyboard input to the focused actor after reference expansion.
     /// The caller handles slash commands, `exit`, and shell prefixes.
     pub(crate) fn submit_prompt(&mut self, msg: QueuedMessage) -> SubmitOutcome {
