@@ -809,12 +809,7 @@ impl<'h> Agent<'h> {
                         }
                         completion_recovery_attempts += 1;
                         self.compact_if_pending().await?;
-                        self.history
-                            .push(Message::user(message))
-                            .await
-                            .map_err(|error| AgentError::Config {
-                                message: error.to_string(),
-                            })?;
+                        self.history.push(Message::user(message)).await?;
                         continue;
                     }
                     if let Some(inbox) = self.turn_inbox.clone() {
@@ -836,10 +831,7 @@ impl<'h> Agent<'h> {
                                 self.compact_if_pending().await?;
                                 self.history
                                     .push(Message::user(LATE_REPORTS_NOTE.into()))
-                                    .await
-                                    .map_err(|error| AgentError::Config {
-                                        message: error.to_string(),
-                                    })?;
+                                    .await?;
                             }
                             continue;
                         }
@@ -997,17 +989,13 @@ impl<'h> Agent<'h> {
             Err(StreamError::Cancelled { streamed }) => {
                 let streamed = streamed.trim_end();
                 if !streamed.is_empty() && !self.is_suspended() {
-                    self.history
-                        .push_observation(Message {
-                            role: Role::Assistant,
-                            content: vec![ContentBlock::Text {
-                                text: format!("{streamed}\n\n{CANCELLED_TEXT_NOTE}"),
-                            }],
-                            ..Default::default()
-                        })
-                        .map_err(|error| AgentError::Config {
-                            message: error.to_string(),
-                        })?;
+                    self.history.push_observation(Message {
+                        role: Role::Assistant,
+                        content: vec![ContentBlock::Text {
+                            text: format!("{streamed}\n\n{CANCELLED_TEXT_NOTE}"),
+                        }],
+                        ..Default::default()
+                    })?;
                 }
                 return Err(AgentError::Cancelled);
             }
@@ -1066,11 +1054,7 @@ impl<'h> Agent<'h> {
                 .saturating_add(next.overhead_tokens());
         } else {
             if response.message.first_text_content().is_some() {
-                self.history
-                    .push_observation(response.message)
-                    .map_err(|error| AgentError::Config {
-                        message: error.to_string(),
-                    })?;
+                self.history.push_observation(response.message)?;
                 // The provider measured the request, not the reply it sent
                 // back, so the reply is estimated with whatever follows. A
                 // stream that reported no usage measured nothing.
@@ -1196,11 +1180,7 @@ impl<'h> Agent<'h> {
     async fn recover_stalled_turn(&mut self) -> Result<bool, AgentError> {
         let nudges = self.history.recent_nudges();
         let nudge = nudges < MAX_NUDGES && self.history.has_recent_tool_results(RECENT_TOOL_WINDOW);
-        self.history
-            .push_observation(Message::empty_marker())
-            .map_err(|error| AgentError::Config {
-                message: error.to_string(),
-            })?;
+        self.history.push_observation(Message::empty_marker())?;
         if !nudge {
             return Ok(false);
         }
@@ -1212,10 +1192,7 @@ impl<'h> Agent<'h> {
         self.event_tx.send(AgentEvent::Nudge)?;
         self.history
             .push(Message::synthetic(NUDGE_PROMPT.into()))
-            .await
-            .map_err(|error| AgentError::Config {
-                message: error.to_string(),
-            })?;
+            .await?;
         Ok(true)
     }
 
@@ -1566,9 +1543,7 @@ impl<'h> Agent<'h> {
             let mut error = None;
             inbox.commit_completions(&mut |message| {
                 if let Err(failure) = self.history.push_observation(message) {
-                    error = Some(AgentError::Config {
-                        message: failure.to_string(),
-                    });
+                    error = Some(failure.into());
                 }
             });
             if let Some(error) = error {

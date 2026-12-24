@@ -1,7 +1,7 @@
 use crate::cancel::CancelToken;
 use crate::journal::JournalError;
 use crate::types::TurnId;
-use crate::{History, HistorySnapshot};
+use crate::{AgentError, History, HistorySnapshot};
 use async_lock::RwLockReadGuardArc;
 use makima_domain::conversation::ConversationState;
 use makima_domain::id::MakimaId;
@@ -13,6 +13,14 @@ use std::sync::Arc;
 pub enum HistoryMutationError {
     #[error("history publication failed: {0}")]
     Publication(#[from] JournalError),
+}
+
+impl From<HistoryMutationError> for AgentError {
+    fn from(error: HistoryMutationError) -> Self {
+        Self::Config {
+            message: error.to_string(),
+        }
+    }
 }
 
 pub struct ActorHistory<'a> {

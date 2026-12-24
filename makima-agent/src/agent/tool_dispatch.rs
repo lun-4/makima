@@ -1362,11 +1362,7 @@ pub(super) async fn process_tool_calls(
         .map(|(id, name, input)| (id.to_owned(), name.to_owned(), input.clone()))
         .collect();
 
-    history
-        .push_observation(response.message)
-        .map_err(|error| AgentError::Config {
-            message: error.to_string(),
-        })?;
+    history.push_observation(response.message)?;
 
     execute_tool_calls(
         tool_uses,
@@ -1670,10 +1666,7 @@ async fn execute_tool_calls(
         match &owner {
             Some((actor, _)) if !moved.is_empty() => actor.save_receipts(&moved, push),
             _ => push(),
-        }
-        .map_err(|error| AgentError::Config {
-            message: error.to_string(),
-        })?;
+        }?;
         if !suspended {
             event_tx.send(AgentEvent::ToolResultsSubmitted {
                 message: Box::new(tool_msg),
