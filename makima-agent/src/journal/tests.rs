@@ -283,6 +283,28 @@ fn held_records_are_saved_before_a_child_agent() {
     });
 }
 
+/// `/reload` and an ACP load open an unsaved session again from this copy. An
+/// agent that is not in the journal is no content, but its chat has a draft.
+#[test_case(false; "typed_since_the_session_opened")]
+#[test_case(true; "from_before_it_opened")]
+fn unsaved_session_keeps_the_draft_of_every_chat(reopened: bool) {
+    let model = ModelId::new("test", "test");
+    let child = AgentId::generate();
+    let mut journal = SessionJournal::from_session(&StoredSession::new(model, "/test")).unwrap();
+    journal.set_draft(None, Some(FIRST.into()));
+    journal.set_draft(Some(child), Some(SECOND.into()));
+    let copy = |journal: &SessionJournal| journal.projection().unsaved_session().unwrap().unwrap();
+    if reopened {
+        journal = SessionJournal::from_session(&copy(&journal)).unwrap();
+    }
+
+    let reopened = SessionJournal::from_session(&copy(&journal)).unwrap();
+
+    let projection = reopened.projection();
+    assert_eq!(projection.draft(None), Some(FIRST));
+    assert_eq!(projection.draft(Some(child)), Some(SECOND));
+}
+
 /// Drafts wait in the journal until it has a writer, the last one of each
 /// chat standing in for those typed before it.
 #[test]
