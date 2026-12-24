@@ -198,14 +198,13 @@ impl ModelTier {
         }
     }
 
-    /// The single named way to cap a requested tier, so no call site re-derives
-    /// the cost rule with an ad-hoc comparison.
-    pub fn capped_at(self, ceiling: Self) -> Self {
-        if self.strength() <= ceiling.strength() {
-            self
-        } else {
-            ceiling
-        }
+    /// The tiers to try for this one under {ceiling}, cheapest first and
+    /// {ceiling} left out, so no call site re-derives the cost rule. None are
+    /// left when this tier is not below {ceiling}.
+    pub fn up_to(self, ceiling: Self) -> impl Iterator<Item = Self> {
+        [Self::Compaction, Self::Weak, Self::Medium, Self::Strong]
+            .into_iter()
+            .filter(move |tier| (self..ceiling).contains(tier))
     }
 }
 
@@ -787,32 +786,16 @@ mod tests {
         assert!(value.get("max_output_tokens").is_none());
     }
 
-    #[test_case(ModelTier::Strong, ModelTier::Weak, ModelTier::Weak ; "strong_child_capped_to_weak_parent")]
-    #[test_case(ModelTier::Weak, ModelTier::Strong, ModelTier::Weak ; "weak_child_stays_weak_under_strong_parent")]
-    #[test_case(ModelTier::Medium, ModelTier::Medium, ModelTier::Medium ; "equal_tiers_pass_through")]
-    #[test_case(ModelTier::Strong, ModelTier::Compaction, ModelTier::Compaction ; "strong_child_capped_to_compaction_parent")]
-    #[test_case(ModelTier::Medium, ModelTier::Compaction, ModelTier::Compaction ; "medium_child_capped_to_compaction_parent")]
-    #[test_case(ModelTier::Compaction, ModelTier::Strong, ModelTier::Compaction ; "compaction_child_is_not_escalated")]
-    fn capped_at_never_exceeds_ceiling(
-        requested: ModelTier,
-        ceiling: ModelTier,
-        expected: ModelTier,
-    ) {
-        assert_eq!(requested.capped_at(ceiling), expected);
-        assert!(requested.capped_at(ceiling) <= ceiling);
+    #[test_case(ModelTier::Weak, ModelTier::Strong, &[ModelTier::Weak, ModelTier::Medium] ; "one_tier_at_a_time")]
+    #[test_case(ModelTier::Medium, ModelTier::Strong, &[ModelTier::Medium] ; "never_the_ceiling")]
+    #[test_case(ModelTier::Compaction, ModelTier::Medium, &[ModelTier::Compaction, ModelTier::Weak] ; "compaction_is_the_cheapest")]
+    #[test_case(ModelTier::Weak, ModelTier::Weak, &[] ; "same_tier")]
+    #[test_case(ModelTier::Strong, ModelTier::Weak, &[] ; "above_the_ceiling")]
+    #[test_case(ModelTier::Weak, ModelTier::Compaction, &[] ; "nothing_is_under_compaction")]
+    fn tiers_climb_to_the_ceiling(tier: ModelTier, ceiling: ModelTier, expected: &[ModelTier]) {
+        assert_eq!(tier.up_to(ceiling).collect::<Vec<_>>(), expected);
     }
 
-    #[test]
-    fn every_tier_under_a_compaction_ceiling_stays_at_compaction() {
-        for &tier in &TIERS {
-            assert_eq!(tier.capped_at(ModelTier::Compaction), ModelTier::Compaction);
-        }
-    }
-
-    /// Fails if the variants get reordered (the hand-written strength table
-    /// would no longer be the thing that disagrees with declaration order) or if
-    /// the explicit `Ord` is ever replaced by a derive, which would rank
-    /// `Compaction` above `Strong` and turn the subagent cap into a no-op.
     #[test]
     fn tier_order_is_explicit_not_declaration_order() {
         assert_eq!(ModelTier::Compaction as u8, COMPACTION_DECLARED_LAST);

@@ -219,35 +219,39 @@ fn session_model_preparer(
     }
 }
 
-/// The model for {tier}, capped at {own}, the agent's model: on the agent's
-/// provider first, which is in use whatever its auth check says, then on any
-/// other, then {own} itself. The second value tells the user why the model is
-/// not the one that comes first.
+/// The model for {tier}, or for the next tier that has one, but never above
+/// {own}, the agent's model, which is the last resort. Each tier looks on the
+/// agent's provider first, which is in use whatever its auth check says, then
+/// on any other. The second value tells the user why the model is not the one
+/// that comes first.
 async fn model_for_tier(
     providers: &ProviderRegistry,
     policy: &ModelPolicy,
     own: &Model,
     tier: ModelTier,
 ) -> (Model, Option<String>) {
-    let tier = tier.capped_at(own.tier);
-    if tier == own.tier {
-        return (own.clone(), None);
-    }
-    let known = |id: &ModelId| providers.model(id).ok();
-    if let Some(model) = providers
-        .allowed_id_for_tier(&own.id.provider, tier, policy)
-        .and_then(|id| known(&id))
-    {
-        return (model, None);
-    }
     let deadline = Instant::now() + TIER_CHECK_BOUND;
-    let fallback = providers.fallback_for_tier(tier, policy, deadline).await;
-    let model = fallback
-        .model
-        .and_then(|id| known(&id))
+    let mut passed_over = Vec::new();
+    let mut found = None;
+    for step in tier.up_to(own.tier) {
+        found = providers.allowed_id_for_tier(&own.id.provider, step, policy);
+        if found.is_none() {
+            let fallback = providers.fallback_for_tier(step, policy, deadline).await;
+            found = fallback.model;
+            passed_over.extend(fallback.passed_over);
+        }
+        if found.is_some() {
+            break;
+        }
+    }
+    let model = found
+        .and_then(|id| providers.model(&id).ok())
         .unwrap_or_else(|| own.clone());
-    let passed_over = fallback.passed_over.join("; ");
-    info!(%tier, model = %model.id, passed_over, "the agent's provider has no model for the tier");
+    passed_over.dedup();
+    let passed_over = passed_over.join("; ");
+    if tier < own.tier && model.tier != tier {
+        info!(%tier, model = %model.id, used = %model.tier, passed_over, "no model for the tier");
+    }
     let notice = (!passed_over.is_empty())
         .then(|| format!("Using {} for the {tier} tier: {passed_over}", model.id));
     (model, notice)
@@ -294,8 +298,8 @@ fn resolve_ctx<'a>(lua: &Lua, ctx: &'a LuaCtx) -> Result<&'a AgentContext, Strin
 ///   `tier` (string?) - target tier, one of `"weak"`, `"medium"`, `"strong"`.
 ///     Clamped to the parent tier so you cannot escalate. The agent's own
 ///     provider is tried first, then the model the user assigned to the tier,
-///     then the providers you are logged in to. When none has the tier, you
-///     get the agent's own model. The user gets a notice when an assigned
+///     then the providers you are logged in to. When none has the tier, the
+///     next one up is tried, and at last you get the agent's own model. The user gets a notice when an assigned
 ///     model, or a provider whose login check failed, had to be passed over.
 ///   `model` (table|string?) - an exact model: any table carrying `provider`
 ///     and `id`, or its `"provider/model-id"` text. Takes precedence over `tier`.

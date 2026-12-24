@@ -469,6 +469,7 @@ const LOGGED_OUT: &str = "logged-out";
 const OWN: &str = "own";
 const LOGGED_IN: &str = "logged-in";
 const STRONG_ID: &str = "strong";
+const MEDIUM_ID: &str = "medium";
 const WEAK_ID: &str = "weak";
 
 fn tiered(id: &str, tier: ModelTier) -> ModelInfo {
@@ -584,6 +585,26 @@ fn subagent_tier_follows_the_users_assignment(
             local model = resolved({{ tier = "weak" }})
             assert(model == "{expected}/{WEAK_ID}", model)
             {notices}
+            "#
+        ),
+    );
+}
+
+#[test_case::test_case("weak", MEDIUM_ID; "takes_the_next_tier_up")]
+#[test_case::test_case("strong", STRONG_ID; "never_goes_above_the_parent")]
+fn subagent_tier_climbs_before_it_costs_as_much_as_the_parent(tier: &str, expected: &str) {
+    resolve_on_own_provider(
+        vec![
+            tiered(STRONG_ID, ModelTier::Strong),
+            tiered(MEDIUM_ID, ModelTier::Medium),
+        ],
+        AuthState::Missing,
+        ModelTiers::default(),
+        &format!(
+            r#"
+            local model = resolved({{ tier = "{tier}" }})
+            assert(model == "{OWN}/{expected}", model)
+            assert(#notices == 0, notices[1])
             "#
         ),
     );
