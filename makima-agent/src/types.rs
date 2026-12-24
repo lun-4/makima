@@ -1065,8 +1065,7 @@ pub struct SharedBuf {
     dirty: AtomicBool,
     on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Opaque click handler owned by the Lua layer. It lives on the buffer
-    /// itself, not on any one handle, so every handle wrapping this buf,
-    /// even a foreign wrapper in another task, reaches the same handler.
+    /// itself, not on any one handle, so every handle reaches the same one.
     click: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
     notifying: AtomicBool,
 }

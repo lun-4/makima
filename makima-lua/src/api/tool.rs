@@ -1060,8 +1060,8 @@ fn wrap_header(lua: &Lua, tool: String, f: Function) -> LuaResult<Function> {
 /// Normalizes a restore fn to its body buf or nil (whether it returned
 /// the buf directly or a `{ body = buf }` reply), so callers composing
 /// another tool's rendering need no pcall of their own. The ctx arg may be
-/// a real `LuaCtx` or a plain `{ tool_output_lines =, state = }` table (how
-/// batch drives child restores); either way the fn sees a restore `LuaCtx`.
+/// a real `LuaCtx` or a plain `{ tool_output_lines =, state = }` table. Either
+/// way the fn sees a restore `LuaCtx`.
 fn wrap_restore(lua: &Lua, tool: String, f: Function) -> LuaResult<Function> {
     let prepped = lua.create_async_function(move |lua, mut args: MultiValue| {
         let f = f.clone();
@@ -1094,8 +1094,8 @@ impl FromLua for RestoredBody {
     }
 }
 
-/// The ctx a restore fn is called with: a real `LuaCtx`, or the plain
-/// `{ tool_output_lines =, state = }` table batch drives child restores with.
+/// The ctx a restore fn is called with: a real `LuaCtx`, or a plain
+/// `{ tool_output_lines =, state = }` table from a plugin that has none.
 enum RestoreCtxArg {
     Ctx(AnyUserData),
     Fields(RestoreCtxFields),
