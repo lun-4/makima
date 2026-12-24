@@ -2681,6 +2681,7 @@ struct JoiningProvider {
     inbox: Arc<FinishRaceInbox>,
     joins: bool,
     requests: Arc<AtomicUsize>,
+    reply: fn() -> Result<StreamResponse, AgentError>,
 }
 
 impl Provider for JoiningProvider {
@@ -2703,7 +2704,7 @@ impl Provider for JoiningProvider {
                 input.message = STEERING_MESSAGE.into();
                 self.inbox.pending.lock().unwrap().push(input);
             }
-            Ok(measured_reply())
+            (self.reply)()
         })
     }
 }
@@ -2725,6 +2726,7 @@ fn failed_in_turn_compaction_keeps_joined_instruction(joins_during_reply: bool) 
             inbox: Arc::clone(&inbox),
             joins: joins_during_reply,
             requests: Arc::clone(&requests),
+            reply: || Ok(measured_reply()),
         });
         let mut history = History::new(Vec::new());
         let (agent, _events) = make_agent(provider, &mut history);
@@ -2749,6 +2751,45 @@ fn failed_in_turn_compaction_keeps_joined_instruction(joins_during_reply: bool) 
                 .first_text_content()
                 .is_some_and(|text| text.contains(STEERING_MESSAGE))
         }));
+    });
+}
+
+/// What joined a turn outlives its failure, and only a cancel discards it.
+#[test_case(|| Err(AgentError::Config { message: PROVIDER_FAILED.into() }), true ; "failed_request_keeps_joined_instruction")]
+#[test_case(|| Err(AgentError::Cancelled), false ; "cancelled_request_discards_joined_instruction")]
+fn joined_instruction_after_unfinished_request(
+    reply: fn() -> Result<StreamResponse, AgentError>,
+    kept: bool,
+) {
+    smol::block_on(async {
+        let inbox = Arc::new(FinishRaceInbox {
+            pending: Mutex::default(),
+            inject_on_finish: Mutex::new(false),
+            submitted: Mutex::new(false),
+        });
+        let requests = Arc::new(AtomicUsize::new(0));
+        let provider = Arc::new(JoiningProvider {
+            inbox: Arc::clone(&inbox),
+            joins: true,
+            requests: Arc::clone(&requests),
+            reply,
+        });
+        let mut history = History::new(Vec::new());
+        let (agent, _events) = make_agent(provider, &mut history);
+        let mut agent = agent.with_turn_inbox(Some(inbox));
+
+        let outcome = run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        drop(agent);
+        assert_eq!(matches!(outcome, TurnOutcome::Failed { .. }), kept);
+        assert_eq!(matches!(outcome, TurnOutcome::Cancelled { .. }), !kept);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        let joined = history
+            .as_slice()
+            .iter()
+            .filter_map(Message::first_text_content)
+            .filter(|text| text.contains(STEERING_MESSAGE))
+            .count();
+        assert_eq!(joined, usize::from(kept));
     });
 }
 

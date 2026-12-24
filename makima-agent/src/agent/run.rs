@@ -444,9 +444,11 @@ impl<'h> Agent<'h> {
                 Err(error)
             }
         };
-        if keep_accepted || matches!(loop_result, Err(AgentError::Compaction { .. })) {
+        let failed = matches!(&loop_result, Err(error) if !matches!(error, AgentError::Cancelled));
+        if keep_accepted || failed {
             // What joined it and was not sent yet goes there too, and
             // admission closes in the same step so nothing joins after.
+            // Only a cancelled turn discards it.
             self.compaction_pending = false;
             if let Err(error) = self.consume_instructions(true).await {
                 warn!(%error, agent_id = %self.agent_id, "accepted input could not be kept");
