@@ -88,7 +88,6 @@ fn drawn(spending: &Spending, args: &[&str], width: Option<usize>) -> Vec<String
         width,
         compact: options.compact,
         breakdown: options.breakdown,
-        show_cost: !options.no_cost,
         home: Some(HOME.into()),
     };
     let lines = table::render(&report, &query, &options);
@@ -99,14 +98,8 @@ fn drawn(spending: &Spending, args: &[&str], width: Option<usize>) -> Vec<String
 }
 
 fn as_json(spending: &Spending, args: &[&str]) -> Value {
-    let options = stats_args(args).unwrap().options;
     let (report, query) = report(spending, args);
-    stats_json::render(
-        &report,
-        query.by_project,
-        query.session.is_some(),
-        !options.no_cost,
-    )
+    stats_json::render(&report, query.by_project, query.session.is_some())
 }
 
 fn spend(at: &str, model: (&str, &str), input: u64, cost: SpendCost) -> Spend {
@@ -436,6 +429,25 @@ fn sessions_are_sorted_by_cost(args: &[&str], expected: &[&str]) {
     assert_eq!(starts(&report(&december(), args).0), expected);
 }
 
+/// A list sorted by what it does not show would explain nothing.
+#[test_case(&[], &["Big", "Dear"] ; "most_tokens_first")]
+#[test_case(&["--order", "asc"], &["Dear", "Big"] ; "fewest_tokens_first")]
+fn without_costs_sessions_and_models_are_sorted_by_tokens(order: &[&str], expected: &[&str]) {
+    let at = "2026-12-02T08:00:00Z";
+    let dear = spend(at, (ACME, LARGE), 10, SpendCost::Recorded(9.0));
+    let big = spend(at, (ACME, SMALL), 1000, SpendCost::Recorded(1.0));
+    let sessions = spending(vec![
+        session(SITE, "Dear", vec![dear.clone()]),
+        session(SITE, "Big", vec![big, dear]),
+    ]);
+    let args = [&["session", "--no-cost"], order].concat();
+    assert_eq!(starts(&report(&sessions, &args).0), expected);
+    let totals = as_json(&sessions, &["--no-cost"]);
+    let models = totals["daily"][0]["modelBreakdowns"].as_array().unwrap();
+    let models: Vec<_> = models.iter().map(|model| &model["modelName"]).collect();
+    assert_eq!(models, [SMALL, LARGE]);
+}
+
 #[test]
 fn one_session_is_printed_without_a_list_around_it() {
     let spending = december();
@@ -669,7 +681,6 @@ fn only_a_styled_line_has_escape_codes() {
         width: None,
         compact: false,
         breakdown: false,
-        show_cost: true,
         home: None,
     };
     let lines = table::render(&report, &query, &options);

@@ -92,6 +92,7 @@ pub struct Query {
     pub zone: TimeZone,
     pub order: Order,
     pub by_project: bool,
+    pub show_cost: bool,
     since: Option<Date>,
     until: Option<Date>,
     provider: Option<String>,
@@ -140,6 +141,7 @@ impl Query {
             zone,
             order: options.order.unwrap_or(default_order),
             by_project: options.instances,
+            show_cost: !options.no_cost,
             since,
             until,
             provider: options.provider,
@@ -176,13 +178,15 @@ impl Query {
             .is_none_or(|wanted| wanted == provider)
     }
 
-    /// Whether the report counts usage that has no cost of its own.
+    /// Whether the report shows costs and counts usage that has none of its own.
     pub fn needs_estimates(&self, spending: &Spending) -> bool {
-        let sessions = spending.sessions.iter();
-        sessions
+        let mut spends = spending
+            .sessions
+            .iter()
             .filter(|session| self.includes_session(session))
-            .flat_map(|session| &session.spends)
-            .any(|spend| {
+            .flat_map(|session| &session.spends);
+        self.show_cost
+            && spends.any(|spend| {
                 self.includes_provider(&spend.model.provider)
                     && !matches!(spend.cost, SpendCost::Recorded(_))
             })

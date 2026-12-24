@@ -60,18 +60,15 @@ impl Tally {
             None => drop(self.by_model.insert(model.clone(), usage)),
         }
     }
-
-    /// The most expensive model first.
-    pub fn breakdown(&self) -> Vec<(&ModelId, &Usage)> {
-        let mut models: Vec<_> = self.by_model.iter().collect();
-        models.sort_by(|(_, a), (_, b)| compare_costs(&b.cost, &a.cost));
-        models
-    }
 }
 
-/// An unknown cost counts as the lowest.
-fn compare_costs(a: &Cost, b: &Cost) -> Ordering {
-    let known = |cost: &Cost| cost.total().unwrap_or(f64::NEG_INFINITY);
+/// By cost, where an unknown one counts as the lowest, or by tokens in a
+/// report without costs.
+fn compare(a: &Usage, b: &Usage, show_cost: bool) -> Ordering {
+    if !show_cost {
+        return a.tokens.total().cmp(&b.tokens.total());
+    }
+    let known = |usage: &Usage| usage.cost.total().unwrap_or(f64::NEG_INFINITY);
     known(a).total_cmp(&known(b))
 }
 
@@ -104,6 +101,7 @@ pub struct Section {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Report {
     pub period: Period,
+    pub show_cost: bool,
     pub sections: Vec<Section>,
     pub total: Tally,
 }
@@ -167,7 +165,7 @@ impl Report {
             }
         }
         let sections = if query.period == Period::Session {
-            sort_sessions(&mut sessions, query.order);
+            sort_sessions(&mut sessions, query);
             vec![Section {
                 project: None,
                 rows: sessions,
@@ -177,6 +175,7 @@ impl Report {
         };
         Self {
             period: query.period,
+            show_cost: query.show_cost,
             sections: sections
                 .into_iter()
                 .filter(|section| !section.rows.is_empty())
@@ -187,6 +186,13 @@ impl Report {
 
     pub fn is_empty(&self) -> bool {
         self.sections.is_empty()
+    }
+
+    /// The models of {tally}, the most expensive or most used first.
+    pub fn breakdown<'a>(&self, tally: &'a Tally) -> Vec<(&'a ModelId, &'a Usage)> {
+        let mut models: Vec<_> = tally.by_model.iter().collect();
+        models.sort_by(|(_, a), (_, b)| compare(b, a, self.show_cost));
+        models
     }
 
     /// The models of the report for whose usage {picks} holds.
@@ -222,19 +228,19 @@ fn sections(periods: BTreeMap<(Option<&str>, Date), Tally>, order: Order) -> Vec
     sections
 }
 
-/// Equal costs keep the order of their ids, whatever {order} is.
-fn sort_sessions(sessions: &mut [Row], order: Order) {
+/// Equal sessions keep the order of their ids, whatever the order is.
+fn sort_sessions(sessions: &mut [Row], query: &Query) {
     let id = |row: &Row| match &row.label {
         Label::Session { id, .. } => Some(*id),
         Label::Start(_) => None,
     };
     sessions.sort_by(|a, b| {
-        let by_cost = compare_costs(&a.tally.usage.cost, &b.tally.usage.cost);
-        let by_cost = match order {
-            Order::Asc => by_cost,
-            Order::Desc => by_cost.reverse(),
+        let by_usage = compare(&a.tally.usage, &b.tally.usage, query.show_cost);
+        let by_usage = match query.order {
+            Order::Asc => by_usage,
+            Order::Desc => by_usage.reverse(),
         };
-        by_cost.then_with(|| id(a).cmp(&id(b)))
+        by_usage.then_with(|| id(a).cmp(&id(b)))
     });
 }
 

@@ -32,6 +32,7 @@ const NO_COLOR_ENV: &str = "NO_COLOR";
 const NO_USAGE: &str = "No usage yet.";
 const NO_MATCH: &str = "No usage matches these options.";
 const UNKNOWN_ZONE_WARNING: &str = "cannot tell the local time zone, so days are in UTC";
+const PRICES_WARNING: &str = "cannot load prices, so no cost is estimated";
 const ESTIMATED_NOTE: &str = "~ estimates what was not recorded, at the API prices of today, for";
 const UNPRICED_NOTE: &str = "no price is known, so no cost is counted, for";
 
@@ -64,7 +65,12 @@ pub fn run(cli: &Cli, args: StatsArgs) -> Result<()> {
         .needs_estimates(&spending)
         .then(|| price_host(&cwd, cli.no_plugins, cli.no_jit))
         .transpose()
-        .context("load the prices of the providers")?;
+        .or_else(|error| {
+            let reason = format!("{error:#}");
+            let reason = reason.lines().next().unwrap_or_default();
+            write_warnings(&[format!("{PRICES_WARNING}: {reason}")], &mut io::stderr())?;
+            io::Result::Ok(None)
+        })?;
     let estimate = |model: &ModelId| -> Option<CostEstimate> {
         let (_host, providers) = prices.as_ref()?;
         providers.cost_estimate(model)
@@ -74,7 +80,7 @@ pub fn run(cli: &Cli, args: StatsArgs) -> Result<()> {
     let mut stdout = io::stdout();
     if options.json {
         let single = query.session.is_some();
-        let value = json::render(&report, query.by_project, single, !options.no_cost);
+        let value = json::render(&report, query.by_project, single);
         print_lines(&mut stdout, [serde_json::to_string_pretty(&value)?])?;
         return Ok(());
     }
@@ -91,13 +97,12 @@ pub fn run(cli: &Cli, args: StatsArgs) -> Result<()> {
             .map(|(columns, _)| columns.into()),
         compact: options.compact,
         breakdown: options.breakdown,
-        show_cost: !options.no_cost,
         home: paths::home(),
     };
     let styled = is_terminal && env::var_os(NO_COLOR_ENV).is_none_or(|value| value.is_empty());
     let lines = table::render(&report, &query, &table);
     let lines = lines.iter().map(|line| table::to_terminal(line, styled));
-    if print_lines(&mut stdout, lines)? && !options.no_cost {
+    if print_lines(&mut stdout, lines)? && report.show_cost {
         print_cost_notes(&report);
     }
     Ok(())

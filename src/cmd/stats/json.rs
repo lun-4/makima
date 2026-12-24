@@ -107,14 +107,14 @@ impl Total {
 }
 
 /// {single} prints the one session it was asked for, without a list around it.
-pub fn render(report: &Report, by_project: bool, single: bool, show_cost: bool) -> Value {
+pub fn render(report: &Report, by_project: bool, single: bool) -> Value {
     let row = |project: Option<&str>, row: &Row| {
         let mut fields = label(report.period, &row.label);
         if let Some(project) = project {
             fields.insert("project".to_owned(), project.into());
         }
-        extend(&mut fields, &Total::new(&row.tally.usage, show_cost));
-        extend(&mut fields, &models(&row.tally, show_cost));
+        extend(&mut fields, &Total::new(&row.tally.usage, report.show_cost));
+        extend(&mut fields, &models(report, &row.tally));
         Value::Object(fields)
     };
     let sections = report.sections.iter();
@@ -126,7 +126,7 @@ pub fn render(report: &Report, by_project: bool, single: bool, show_cost: bool) 
                 Some((project.to_owned(), rows))
             })
             .collect();
-        return json!({ "projects": projects, "totals": totals(report, show_cost) });
+        return json!({ "projects": projects, "totals": totals(report) });
     }
     let mut rows = sections.flat_map(|section| section.rows.iter().map(|r| row(None, r)));
     if single && let Some(session) = rows.next() {
@@ -138,7 +138,7 @@ pub fn render(report: &Report, by_project: bool, single: bool, show_cost: bool) 
         Period::Month => "monthly",
         Period::Session => "sessions",
     };
-    json!({ name: rows.collect::<Vec<_>>(), "totals": totals(report, show_cost) })
+    json!({ name: rows.collect::<Vec<_>>(), "totals": totals(report) })
 }
 
 fn extend(fields: &mut Map<String, Value>, more: &impl Serialize) {
@@ -179,16 +179,16 @@ fn timestamp(at_ms: u64) -> Option<String> {
     Some(format!("{at:.3}"))
 }
 
-fn models(tally: &Tally, show_cost: bool) -> Value {
+fn models(report: &Report, tally: &Tally) -> Value {
     let used: BTreeSet<&str> = tally.by_model.keys().map(|model| &*model.id).collect();
-    let breakdowns = tally
-        .breakdown()
+    let breakdowns = report
+        .breakdown(tally)
         .into_iter()
         .map(|(model, usage)| Breakdown {
             model_name: &model.id,
             provider: &model.provider,
             tokens: usage.tokens.into(),
-            cost: show_cost.then(|| ModelCost {
+            cost: report.show_cost.then(|| ModelCost {
                 cost: usage.cost.total(),
                 stored_cost: usage.cost.recorded,
                 pricing: usage.cost.into(),
@@ -197,10 +197,13 @@ fn models(tally: &Tally, show_cost: bool) -> Value {
     json!({ "modelsUsed": used, "modelBreakdowns": breakdowns.collect::<Vec<_>>() })
 }
 
-fn totals(report: &Report, show_cost: bool) -> Value {
+fn totals(report: &Report) -> Value {
     let mut fields = Map::new();
-    extend(&mut fields, &Total::new(&report.total.usage, show_cost));
-    if show_cost {
+    extend(
+        &mut fields,
+        &Total::new(&report.total.usage, report.show_cost),
+    );
+    if report.show_cost {
         let names = |models: Vec<&ModelId>| -> BTreeSet<String> {
             models
                 .into_iter()

@@ -6,14 +6,14 @@ use std::process::Command;
 use std::sync::Arc;
 
 use color_eyre::Result;
-use color_eyre::eyre::{Context, bail};
+use color_eyre::eyre::{Context, bail, eyre};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
 
 use makima_agent::login::{self, LoginOutcome, LoginRequest, ProviderStatus, drive_login};
 use makima_agent::mcp::{config as mcp_config, oauth as mcp_oauth};
 use makima_agent::tools::ToolRegistry;
 use makima_config::project::{self, ProjectConfig, TrustMode};
-use makima_config::providers;
+use makima_config::providers::{self, ProvidersConfig};
 use makima_config::{Config, load_env_files, load_permissions};
 use makima_domain::ModelPolicy;
 use makima_domain::Timeouts;
@@ -316,12 +316,14 @@ pub fn provider_host(
 
 /// The provider registry for a command that only looks up prices: without
 /// project config and logging, which would open the store or write files, and
-/// with no other builtin plugin than the one that registers providers.
+/// with no other builtin plugin than the one that registers providers. Fails
+/// on an invalid providers.toml, where the plugin host would end the process.
 pub(super) fn price_host(
     cwd: &Path,
     no_plugins: bool,
     no_jit: bool,
 ) -> Result<(PluginHost, Arc<ProviderRegistry>)> {
+    ProvidersConfig::try_load_from(&providers::file_path()).map_err(|error| eyre!(error))?;
     let trust = project::resolve_noninteractive(cwd, TrustMode::Ignore);
     let mut host = PluginHost::with_jit(
         BUNDLE,

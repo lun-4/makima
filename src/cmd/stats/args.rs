@@ -31,7 +31,7 @@ pub enum StatsReport {
     },
     /// Usage per month
     Monthly,
-    /// Usage per session, the most expensive first
+    /// Usage per session, the most expensive first, or by tokens with --no-cost
     Session {
         /// Only the session with this ID
         #[arg(long)]
@@ -56,7 +56,8 @@ pub struct StatsOptions {
     /// Only the last N days, weeks or months, with the current one
     #[arg(long, global = true, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
     pub last: Option<u32>,
-    /// Oldest or cheapest first (asc), or newest or most expensive first (desc)
+    /// Oldest or cheapest first (asc), or newest or most expensive first (desc).
+    /// With --no-cost sessions go by their tokens
     #[arg(long, global = true, value_enum)]
     pub order: Option<Order>,
     /// The time zone days begin in: an IANA name, UTC or local (the default)
@@ -65,7 +66,7 @@ pub struct StatsOptions {
     /// Use the narrow table whatever the width of the terminal
     #[arg(long, global = true)]
     pub compact: bool,
-    /// Leave out costs
+    /// Leave out costs, without loading any price
     #[arg(long, global = true)]
     pub no_cost: bool,
     /// Only sessions of this directory, or whose directory contains this text

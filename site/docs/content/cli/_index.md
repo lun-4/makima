@@ -173,7 +173,7 @@ The command only reads. It is safe to run while Makima works, and it never migra
 | `-b`, `--breakdown` | Add a row per model below each row and below the total |
 | `--since DATE`, `--until DATE` | Only these days, both included, as `YYYY-MM-DD` or `YYYYMMDD` |
 | `--last N` | Only the last N days, weeks or months, with the current one. Not for `session` |
-| `--order asc\|desc` | Oldest first is the default, and for `session` the most expensive first |
+| `--order asc\|desc` | Oldest first is the default, and for `session` the most expensive first, or the most tokens with `--no-cost` |
 | `-z`, `--timezone ZONE` | Where days begin: a name like `Europe/Berlin`, `UTC` or `local` (the default) |
 | `--start-of-week DAY` | The first day of a week, for `weekly`. `monday` is the default |
 | `--project DIR` | Only sessions whose directory contains this text. `.`, `..` and `~` name a directory and all below it |
@@ -181,9 +181,9 @@ The command only reads. It is safe to run while Makima works, and it never migra
 | `--provider ID` | Only usage of this provider |
 | `--id ID` | Only this session, for `session`. The JSON is then the session itself, without a list |
 | `--compact` | Use the narrow table at any width |
-| `--no-cost` | Leave costs out |
+| `--no-cost` | Leave costs out. Sessions and the models of a breakdown are then sorted by total tokens, most first |
 
-**Cost.** Makima records what a response cost when it arrives, and `stats` uses that. Some usage has no recorded cost, such as Claude Agent, where you pay for a plan and not per token. For that usage `stats` works out what the same tokens would cost over the API at today's prices, without fast mode, and puts a `~` in front, also in every sum it is part of. It is a guess for you to compare with and is never saved. A model without any known price shows `-`, and sums leave it out.
+**Cost.** Makima records what a response cost when it arrives, and `stats` uses that. Some usage has no recorded cost, such as Claude Agent, where you pay for a plan and not per token. For that usage `stats` works out what the same tokens would cost over the API at today's prices, without fast mode, and puts a `~` in front, also in every sum it is part of. It is a guess for you to compare with and is never saved. A model without any known price shows `-`, and sums leave it out. When the prices cannot be loaded, a warning says why, and all usage without a recorded cost counts as such.
 
 **JSON.** The rows are in `daily`, `weekly`, `monthly` or `sessions`, and with `--instances` in `projects`, by directory. `estimatedPricing: true` marks a cost with an estimate in it, and `missingPricing: true` one that leaves usage out. Without any known price the cost is `null`. `storedCost` is the recorded part. `totals` names the models in `estimatedModels` and `unpricedModels`. Each entry of `modelBreakdowns` also has its `provider`. Warnings go to stderr.
 

@@ -35,7 +35,6 @@ pub struct TableOptions {
     pub width: Option<usize>,
     pub compact: bool,
     pub breakdown: bool,
-    pub show_cost: bool,
     pub home: Option<PathBuf>,
 }
 
@@ -184,7 +183,7 @@ impl Table<'_> {
         if self.layout == Layout::Wide {
             names.extend(["Cache Create", "Cache Read", "Total Tokens"]);
         }
-        if self.options.show_cost {
+        if self.report.show_cost {
             names.push("Cost (USD)");
         }
         if self.has_last_activity() {
@@ -255,7 +254,7 @@ impl Table<'_> {
             Layout::Short | Layout::Shortest => format_tokens(count),
         };
         let numbers = counts.into_iter().map(count);
-        let cost = self.options.show_cost.then(|| money(&usage.cost));
+        let cost = self.report.show_cost.then(|| money(&usage.cost));
         let last = last_activity.map(|date| date.to_string());
         let rest = numbers.chain(cost).chain(last);
         TableRow {
@@ -285,7 +284,7 @@ impl Table<'_> {
             let name = vec![text(&format!("{BRANCH}{}", self.names.get(model)))];
             self.row(Vec::new(), vec![name], *usage, None)
         };
-        tally.breakdown().into_iter().map(row).collect()
+        self.report.breakdown(tally).into_iter().map(row).collect()
     }
 
     fn models(&self, tally: &Tally) -> TableCell {
