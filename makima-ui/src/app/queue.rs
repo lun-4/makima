@@ -217,12 +217,13 @@ impl MessageQueue {
 }
 
 impl App {
-    /// Submits raw keyboard input to the focused actor after reference expansion.
-    /// The caller handles slash commands, `exit`, and shell prefixes.
+    #[cfg(test)]
     pub(crate) fn submit_prompt(&mut self, msg: QueuedMessage) -> SubmitOutcome {
         self.submit_prompt_to(self.selected_agent_id(), msg)
     }
 
+    /// Submits raw keyboard input to `agent` after reference expansion. The
+    /// caller handles slash commands, `exit`, and shell prefixes.
     fn submit_prompt_to(&mut self, agent: Option<AgentId>, msg: QueuedMessage) -> SubmitOutcome {
         if self.restore_in_progress {
             return SubmitOutcome::Rejected(RESTORE_IN_PROGRESS.into());
