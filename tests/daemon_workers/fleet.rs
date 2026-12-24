@@ -1394,11 +1394,9 @@ fn a_thread_that_waits_for_its_copy_outlives_the_daemon() {
     laptop.stop();
 }
 
-/// An earlier daemon began the thread and stopped before its messages were out, and now no worker
-/// starts.
-#[test_case(false ; "and goes on")]
-#[test_case(true ; "and is deleted")]
-fn a_message_that_is_not_taken_waits(deletes: bool) {
+/// A thread that an earlier daemon began, which stopped before the message `first` was out. The
+/// spawner has these settings from now on.
+fn with_a_message_left(spawner: &str) -> (Machine, String, UkaiStore) {
     let mut machine = Machine::with(plugins::home());
     let project = machine.add_project("app");
     let new = New {
@@ -1421,10 +1419,17 @@ fn a_message_that_is_not_taken_waits(deletes: bool) {
     store
         .set_waiting_thread(&thread, Some(&waiting.to_string()))
         .unwrap();
-    plugins::compose(&home, &plugins::replaced("wrong = 'build'", ""));
+    plugins::compose(&home, &plugins::replaced(spawner, ""));
 
     let host = Host::start(&home.place);
-    let mut machine = Machine::on(home, host);
+    (Machine::on(home, host), thread, store)
+}
+
+/// No worker starts.
+#[test_case(false ; "and goes on")]
+#[test_case(true ; "and is deleted")]
+fn a_message_that_is_not_taken_waits(deletes: bool) {
+    let (mut machine, thread, store) = with_a_message_left("wrong = 'build'");
     let fails = |machine: &mut Machine| {
         machine.wait_for("the reason", |machine| {
             let state = machine.thread(&thread)?.state;
@@ -1472,6 +1477,22 @@ fn a_message_that_is_not_taken_waits(deletes: bool) {
     machine.wait_for("the last message to be out", |_| {
         store.waiting_threads().unwrap().is_empty().then_some(())
     });
+    machine.stop();
+}
+
+/// The spawner does not answer, so the message is on its way for as long as the daemon waits for it.
+#[test]
+fn a_thread_deleted_while_its_messages_go_out_leaves_none() {
+    let (mut machine, thread, store) = with_a_message_left("wrong = 'wait'");
+    machine.wait_state(&thread, "the delivery", |thread| {
+        thread.state == State::Resting
+    });
+    machine.ask::<Value>(&Request::DeleteThread {
+        machine: machine.node.clone(),
+        thread,
+    });
+    assert!(store.waiting_threads().unwrap().is_empty());
+    assert!(machine.threads().is_empty());
     machine.stop();
 }
 

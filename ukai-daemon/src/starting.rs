@@ -587,12 +587,14 @@ impl Starter {
         }
     }
 
-    /// Forgets a thread that never started. Its copy goes on, for the project's sake.
+    /// Forgets a thread that never started, or the messages that wait for one that did. Its copy goes
+    /// on, for the project's sake. `false` when there are none, or while the thread starts.
     pub(crate) async fn forget(&self, id: &str) -> Result<bool, StateError> {
         let forgotten = {
             let mut all = self.pending.lock_unpoisoned();
-            let starts =
-                |pending: &Arc<Pending>| *pending.state.lock_unpoisoned() == ThreadState::Working;
+            let starts = |pending: &Arc<Pending>| {
+                *pending.state.lock_unpoisoned() == ThreadState::Working && !self.has_begun(id)
+            };
             if all.get(id).is_some_and(starts) {
                 None
             } else {
