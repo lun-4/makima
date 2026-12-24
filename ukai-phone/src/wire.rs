@@ -16,7 +16,6 @@ use crate::{failure::Failure, phone::Phone};
 
 /// The first line of a stream makes it a client's connection.
 const CLIENT: &str = "{\"type\":\"client\"}\n";
-const HUNG_UP: &str = "the machine hung up";
 
 pub(crate) struct Wire {
     reader: ByteReader,
@@ -51,7 +50,7 @@ impl Wire {
 
     async fn write(&self, line: String) -> Result<(), Failure> {
         let sent = self.writer.send_chunk(line.into_bytes()).await;
-        sent.map_err(|_| Failure::Other(HUNG_UP.to_owned()))
+        sent.map_err(|_| Failure::HungUp)
     }
 
     async fn say(&self, message: Message) -> Result<(), Failure> {
@@ -108,7 +107,7 @@ impl Wire {
             }
             let chunk = self.reader.next_chunk().await;
             let chunk = chunk.ok().flatten();
-            self.push(&chunk.ok_or_else(|| Failure::Other(HUNG_UP.to_owned()))?);
+            self.push(&chunk.ok_or(Failure::HungUp)?);
         }
     }
 

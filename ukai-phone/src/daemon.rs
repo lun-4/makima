@@ -23,8 +23,6 @@ use crate::{
 
 /// How long a link may take to show that it is alive after the phone woke up.
 const ALIVE_LIMIT: Duration = Duration::from_secs(4);
-const SILENT: &str = "the machine does not answer";
-const HUNG_UP: &str = "the machine hung up";
 
 /// Connects again whenever the link breaks, until this phone is turned away for good. `nudges` say
 /// that now is a good time to look.
@@ -42,7 +40,7 @@ pub(crate) async fn run(hub: Arc<Hub>, phone: Arc<Phone>, nudges: Receiver<()>) 
             pauses.worked();
             lost_since = None;
         }
-        let reason = failure.to_string();
+        let reason = hub.sentence(&failure);
         if failure.is_final() {
             hub.set_contact(Some(Contact::Refused { reason }));
             return;
@@ -148,9 +146,7 @@ impl<'a> Session<'a> {
             };
             let direct = async {
                 let direct = directness.recv_async().await;
-                direct
-                    .map(Happening::Direct)
-                    .map_err(|_| Failure::Other(HUNG_UP.to_owned()))
+                direct.map(Happening::Direct).map_err(|_| Failure::HungUp)
             };
             let nudged = async {
                 match nudges.recv_async().await {
@@ -174,7 +170,7 @@ impl<'a> Session<'a> {
                 }
                 Happening::Late => {
                     line.streams.cut();
-                    return Err(Failure::Other(SILENT.to_owned()));
+                    return Err(Failure::Silent(vec![self.machine.clone()]));
                 }
             }
         }

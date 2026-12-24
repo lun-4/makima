@@ -176,7 +176,8 @@ impl Phone {
         let (done, results) = flume::unbounded();
         let mut dials = Vec::new();
         let mut failed = 0;
-        let mut last = Failure::Other(NO_MACHINE.to_owned());
+        let mut silent = Vec::new();
+        let mut last = None;
         loop {
             if let Some(machine) = machines.next() {
                 let (phone, net, done) = (Arc::clone(self), Arc::clone(net), done.clone());
@@ -184,7 +185,12 @@ impl Phone {
                     let _ = done.send(phone.dial(&net, &machine, None).await);
                 }));
             } else if failed == dials.len() {
-                return Err(last);
+                // What a machine said tells more than that others say nothing.
+                return Err(last.unwrap_or(if dials.is_empty() {
+                    Failure::Other(NO_MACHINE.to_owned())
+                } else {
+                    Failure::Silent(silent)
+                }));
             }
             let result = if machines.peek().is_some() {
                 within(HEAD_START, results.recv_async()).await
@@ -205,7 +211,10 @@ impl Phone {
                 }
                 Some(Ok(Err(failure))) if failure.is_final() => return Err(failure),
                 Some(Ok(Err(failure))) => {
-                    last = failure;
+                    match failure {
+                        Failure::Silent(machines) => silent.extend(machines),
+                        said => last = Some(said),
+                    }
                     failed += 1;
                 }
                 Some(Err(_)) => return Err(Failure::Stopped),
@@ -228,8 +237,12 @@ impl Phone {
         let dialed = net.dial(node).recv_async().await;
         let link = dialed
             .map_err(|_| Failure::Stopped)?
-            .map_err(Failure::other)?;
-        peer::greet(&link, &self.kept.name, secret).await?;
+            .map_err(|error| Failure::dialing(error, machine))?;
+        let greeted = peer::greet(&link, &self.kept.name, secret).await;
+        greeted.map_err(|failure| match failure {
+            Failure::HungUp => Failure::Silent(vec![machine.to_owned()]),
+            other => other,
+        })?;
         let (open, over) = flume::bounded(0);
         let line = Line {
             machine: machine.to_owned(),

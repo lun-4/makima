@@ -222,9 +222,19 @@ impl Hub {
     }
 
     pub(crate) fn machine_name(&self, id: &str) -> String {
+        let name = self.known_name(id);
+        name.unwrap_or_else(|| UNKNOWN_MACHINE.to_owned())
+    }
+
+    fn known_name(&self, id: &str) -> Option<String> {
         let known = self.known.lock_unpoisoned();
         let node = known.nodes.iter().find(|node| node.id == id);
-        node.map_or(UNKNOWN_MACHINE, |node| &node.name).to_owned()
+        node.map(|node| node.name.clone())
+    }
+
+    /// Why something came to nothing, with the names of machines.
+    pub(crate) fn sentence(&self, failure: &Failure) -> String {
+        failure.sentence(|id| self.known_name(id))
     }
 
     pub(crate) fn notice(&self, text: String, is_error: bool, thread: Option<String>) {

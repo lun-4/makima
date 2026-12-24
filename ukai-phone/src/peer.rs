@@ -11,8 +11,6 @@ use crate::{failure::Failure, time::within};
 
 const PEER_PROTOCOL_VERSION: u32 = 2;
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(15);
-const SILENT: &str = "the machine does not answer";
-const HUNG_UP: &str = "the machine hung up";
 const UNREADABLE: &str = "the machine speaks another version of ukai: update makima or this app";
 
 /// Machines check the signature, so the phone does not.
@@ -77,13 +75,13 @@ enum Said<'a> {
 fn send(link: &Link, message: &Said<'_>) -> Result<(), Failure> {
     let line = serde_json::to_string(message).map_err(Failure::other)?;
     let sent = link.outgoing.try_send(line + "\n");
-    sent.map_err(|_| Failure::Other(HUNG_UP.to_owned()))
+    sent.map_err(|_| Failure::HungUp)
 }
 
 async fn receive(link: &Link) -> Result<Heard, Failure> {
     let line = within(HANDSHAKE_LIMIT, link.incoming.recv_async()).await;
-    let line = line.ok_or_else(|| Failure::Other(SILENT.to_owned()))?;
-    let line = line.map_err(|_| Failure::Other(HUNG_UP.to_owned()))?;
+    let line = line.ok_or(Failure::HungUp)?;
+    let line = line.map_err(|_| Failure::HungUp)?;
     serde_json::from_str(&line).map_err(|_| Failure::Other(UNREADABLE.to_owned()))
 }
 
