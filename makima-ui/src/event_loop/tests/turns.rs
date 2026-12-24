@@ -459,6 +459,7 @@ const FORK_TAG: &str = r#""t":"fork""#;
 fn rewind_runtime(harness: &mut RuntimeHarness, fail_fork: bool) -> SessionRuntime {
     let mut session = harness.session();
     session.push_message(Message::user(REWIND_TARGET.into()));
+    session.set_title(REWIND_TARGET.into());
     let ctx = harness.ctx();
     let prepared = ctx.prepare_runtime(session).unwrap();
     let mut runtime = prepared.activate(&ctx.model_slot, None).unwrap();
@@ -800,11 +801,87 @@ fn rewind_to_the_first_prompt(event_loop: &mut EventLoop<'_>) {
     event_loop.handle_internal(completion);
 }
 
-/// A rewind to the first prompt leaves nothing worth keeping once the user
-/// quits. A reload opens the tab again, so it keeps the session.
-#[test_case(ExitRequest::Success, false; "quit")]
-#[test_case(ExitRequest::Reload, true; "reload")]
-fn exit_removes_a_session_rewound_to_its_first_prompt(exit: ExitRequest, kept: bool) {
+/// How the user leaves a session.
+#[derive(Clone, Copy, PartialEq)]
+enum Leaving {
+    Quit,
+    QuitFromAnotherTab,
+    New,
+    OpenAnother,
+}
+
+/// The log still holds what a rewind to the first prompt cut off. So however
+/// the user leaves the session, it stays, under the title of that prompt.
+#[test_case(Leaving::Quit; "quit")]
+#[test_case(Leaving::QuitFromAnotherTab; "quit_from_another_tab")]
+#[test_case(Leaving::New; "new")]
+#[test_case(Leaving::OpenAnother; "open_another")]
+fn session_rewound_to_its_first_prompt_stays_once_left(leaving: Leaving) {
+    const OTHER: &str = "another conversation";
+    let mut harness = RuntimeHarness::new();
+    let storage = harness.ctx().storage.clone();
+    let mut other = harness.session();
+    other.push_message(Message::user(OTHER.into()));
+    other.save(&storage).unwrap();
+    let runtime = rewind_runtime(&mut harness, false);
+    let id = runtime.id();
+    let mut terminal = test_tty();
+    let mut event_loop = event_loop_on(&mut harness, runtime, &mut terminal);
+    let cwd = event_loop.ctx.workspace_cwd.clone();
+    rewind_to_the_first_prompt(&mut event_loop);
+    match leaving {
+        Leaving::Quit => {}
+        Leaving::QuitFromAnotherTab => {
+            let spare = event_loop
+                .ctx
+                .spawn_runtime(event_loop.blank_seed(None).0, None)
+                .unwrap();
+            let idx = event_loop.push_runtime(spare);
+            event_loop.set_focused(idx);
+        }
+        Leaving::New => {
+            event_loop.request_replacement(0, reset_request(&event_loop));
+            pump_until(&mut event_loop, |event_loop| {
+                event_loop.sessions[0].id() != id
+            });
+        }
+        Leaving::OpenAnother => {
+            let app = &mut event_loop.sessions[0].app;
+            app.input_box.set_input(String::new());
+            app.persist_input();
+            app.refresh_session_projection();
+            let (reply, result) = flume::bounded(1);
+            let request = SessionRequest::Focus {
+                id: other.id.to_string(),
+            };
+            event_loop.handle_session_request(request, reply);
+            pump_until(&mut event_loop, |_| !result.is_empty());
+            result.try_recv().unwrap().unwrap();
+            assert_eq!(event_loop.sessions[0].id(), id);
+            assert_eq!(event_loop.sessions[event_loop.focused].id(), other.id);
+        }
+    }
+
+    let resumable = event_loop.shutdown().resumable();
+
+    if leaving == Leaving::Quit {
+        assert_eq!(resumable, Some((id, REWIND_TARGET.to_owned())));
+        let latest = AppSession::latest(&cwd, &storage).unwrap().unwrap();
+        assert_eq!(latest.id, id);
+    }
+    let listed = AppSession::list(&cwd, &storage).unwrap();
+    let row = listed.iter().find(|row| row.id == id).unwrap();
+    assert_eq!(row.title, REWIND_TARGET);
+    let saved = AppSession::load(id, &storage).unwrap();
+    let draft = (leaving != Leaving::OpenAnother).then_some(REWIND_TARGET);
+    assert_eq!(saved.meta.input_draft.as_deref(), draft);
+    assert!(session_lock::claim(&storage, &id).unwrap().is_some());
+}
+
+/// The edited prompt is sent, but its turn has not taken it yet.
+#[test]
+fn quit_keeps_a_prompt_that_waits_after_a_rewind_to_the_first_one() {
+    const EDITED: &str = "edited rewind target";
     let mut harness = RuntimeHarness::new();
     let storage = harness.ctx().storage.clone();
     let runtime = rewind_runtime(&mut harness, false);
@@ -812,99 +889,56 @@ fn exit_removes_a_session_rewound_to_its_first_prompt(exit: ExitRequest, kept: b
     let mut terminal = test_tty();
     let mut event_loop = event_loop_on(&mut harness, runtime, &mut terminal);
     rewind_to_the_first_prompt(&mut event_loop);
-    assert!(AppSession::load(id, &storage).is_ok());
-    event_loop.sessions[0].app.exit_request = exit;
+    let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
+    let actor = manager.actor(root).unwrap();
+    let _idle = actor.prepare_idle().unwrap();
+    event_loop.submit_text(0, EDITED.into()).unwrap();
+    assert_eq!(actor.snapshot().queued, 1);
 
-    let report = event_loop.shutdown();
+    event_loop.shutdown();
 
-    assert_eq!(report.resumable(), None);
-    assert_eq!(AppSession::load(id, &storage).is_ok(), kept);
-    assert!(session_lock::claim(&storage, &id).unwrap().is_some());
+    let state = AppSession::load(id, &storage)
+        .unwrap()
+        .latest_state()
+        .unwrap();
+    let waiting: Vec<_> = state.scopes[&Some(root)]
+        .turn_inputs
+        .values()
+        .map(|input| input["message"].as_str().unwrap())
+        .collect();
+    assert_eq!(waiting, [EDITED]);
 }
 
-/// The prompt a rewind to the first one puts back can be edited and sent, as
-/// the session kept its lease. Without that, `/new` leaves nothing behind.
-#[test_case(false; "abandoned")]
-#[test_case(true; "sent_again")]
-fn new_removes_a_session_rewound_to_its_first_prompt_unless_sent_again(sent_again: bool) {
-    const EDITED: &str = "edited rewind target";
-    with_event_loop_runtime(
-        |harness| rewind_runtime(harness, false),
-        |event_loop| {
-            let storage = event_loop.ctx.storage.clone();
-            let id = event_loop.sessions[0].id();
-            let offload = event_loop.sessions[0].handles.offload.clone().unwrap();
-            let is_edited = |message: &Message| message.user_text() == Some(EDITED);
-            rewind_to_the_first_prompt(event_loop);
-            if sent_again {
-                event_loop.submit_text(0, EDITED.into()).unwrap();
-                pump_until(event_loop, |event_loop| {
-                    let history = event_loop.sessions[0].handles.history.load_full();
-                    history.messages.iter().any(is_edited)
-                });
-            }
-
-            event_loop.request_replacement(0, reset_request(event_loop));
-            pump_until(event_loop, |event_loop| event_loop.sessions[0].id() != id);
-            event_loop.join_retiring(Instant::now() + RETIREMENT_TIMEOUT);
-
-            let saved = AppSession::load(id, &storage);
-            assert_eq!(saved.is_ok(), sent_again);
-            assert_eq!(
-                saved.is_ok_and(|saved| saved.messages().iter().any(is_edited)),
-                sent_again
-            );
-            // A tool that outlives its turn cannot put files back.
-            assert_eq!(offload.put(EDITED).is_ok(), sent_again);
-            assert!(session_lock::claim(&storage, &id).unwrap().is_some());
-        },
-    );
-}
-
-/// An approved plan's implementation links to the planning session, so the
-/// user can go back to it even if they had rewound it to its first prompt.
+/// The user goes back from an implementation to its plan, rewinds that to its
+/// first prompt and quits. The implementation still leads to the plan.
 #[test]
-fn approved_plan_keeps_a_planning_session_rewound_to_its_first_prompt() {
-    with_event_loop_runtime(
-        |harness| rewind_runtime(harness, false),
-        |event_loop| {
-            let storage = event_loop.ctx.storage.clone();
-            let id = event_loop.sessions[0].id();
-            rewind_to_the_first_prompt(event_loop);
-            let mut request = reset_request(event_loop);
-            request.kind = SessionReplacementKind::Linked;
-            request.session.set_parent(Some(ParentLink {
-                session: id,
-                message: None,
-            }));
-
-            event_loop.request_replacement(0, request);
-            pump_until(event_loop, |event_loop| event_loop.sessions[0].id() != id);
-            event_loop.join_retiring(Instant::now() + RETIREMENT_TIMEOUT);
-
-            assert!(AppSession::load(id, &storage).is_ok());
-        },
-    );
-}
-
-/// Only a rewind removes a session: one an earlier version saved without a
-/// message survives being opened and left.
-#[test]
-fn exit_keeps_a_stored_session_without_a_message() {
+fn quit_keeps_a_rewound_plan_its_implementation_links_to() {
     let mut harness = RuntimeHarness::new();
     let storage = harness.ctx().storage.clone();
-    let mut session = harness.session();
-    let id = session.id;
-    session.meta.input_draft = Some(REWIND_DRAFT.into());
-    session.save(&storage).unwrap();
-    let runtime = harness.runtime(session);
+    let mut plan = harness.session();
+    plan.push_message(Message::user(REWIND_TARGET.into()));
+    plan.save(&storage).unwrap();
+    let mut implementation = harness.session();
+    implementation.set_parent(Some(ParentLink {
+        session: plan.id,
+        message: None,
+    }));
+    let implementation_id = implementation.id;
+    let runtime = harness.runtime(implementation);
     let mut terminal = test_tty();
+    let mut event_loop = event_loop_on(&mut harness, runtime, &mut terminal);
+    event_loop.back_to_planning(0, plan.id);
+    pump_until(&mut event_loop, |event_loop| {
+        event_loop.sessions[0].id() == plan.id
+    });
+    rewind_to_the_first_prompt(&mut event_loop);
 
-    let report = event_loop_on(&mut harness, runtime, &mut terminal).shutdown();
+    event_loop.shutdown();
 
-    assert_eq!(report.resumable(), None);
-    let kept = AppSession::load(id, &storage).unwrap();
-    assert_eq!(kept.meta.input_draft.as_deref(), Some(REWIND_DRAFT));
+    let implementation = AppSession::load(implementation_id, &storage).unwrap();
+    let linked = implementation.parent().unwrap().session;
+    assert_eq!(linked, plan.id);
+    assert!(AppSession::load(linked, &storage).is_ok());
 }
 
 #[test_case(false; "submit_releases_held_input")]

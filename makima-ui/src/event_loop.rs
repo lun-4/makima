@@ -7,7 +7,7 @@
 //! waits on every event source at once and wakes the moment a plugin action,
 //! agent event, or keypress arrives instead of sleeping in `event::poll`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,12 +19,11 @@ use color_eyre::eyre::eyre;
 use makima_agent::actor::ActorEvent;
 use makima_agent::command::CustomCommand;
 use makima_agent::headless::default_model_preparer;
-use makima_agent::journal::{SessionJournal, SessionJournalSnapshot};
+use makima_agent::journal::SessionJournalSnapshot;
 use makima_agent::permissions::PermissionManager;
 use makima_agent::session::SessionPersistence;
 use makima_agent::session::coordinator::ModelPreparer;
-use makima_agent::tools::FileWriteLocks;
-use makima_agent::tools::offload::OffloadStore;
+use makima_agent::tools::{FileWriteLocks, ToolRegistry};
 use makima_agent::{AgentConfig, AgentEvent, mcp};
 use makima_config::project::TrustQuestion;
 use makima_config::{ProjectConfig, SessionDefaults, UiConfig};
@@ -95,7 +94,7 @@ use config::{
     ConfigTarget, DefaultsSave, SessionOpKind, dispatch_mode_commit, dispatch_option_change,
     prepare_config_change, reserve_config_change, runtime_config_mutations,
 };
-use deletion::{delete_session, delete_stored_session, discard_session};
+use deletion::delete_session;
 use input::{assign_session_focus, prepare_terminal_handoff};
 use lifecycle::{NewTab, Opening};
 use lock::{
@@ -169,36 +168,6 @@ fn drain_writers(writers: &[SessionPersistence]) {
             let _ = drain.await;
         }
     });
-}
-
-/// A closed tab's session, whose lease lasts until its records are saved.
-struct ClosedSession {
-    lease: LockHeartbeat,
-    journal: Arc<SessionJournal>,
-    offload: Option<Arc<OffloadStore>>,
-}
-
-/// Deletes the closed sessions rewinds emptied. Each keeps its lease until it
-/// is gone.
-fn delete_emptied(storage: &StateDir, closed: &mut Vec<ClosedSession>) {
-    let emptied: Vec<_> = closed
-        .extract_if(.., |session| session.journal.emptied())
-        .collect();
-    let storage = storage.clone();
-    let deletion = smol::unblock(move || {
-        for session in emptied {
-            let id = session.journal.projection().id;
-            let guard = session.lease.publication_guard();
-            let offload = session.offload.as_deref();
-            if let Err(error) = delete_stored_session(&storage, id, &guard, offload) {
-                warn!(%id, %error, "emptied session could not be deleted");
-            }
-        }
-        Ok(())
-    });
-    if let Err(error) = smol::block_on(bounded_session_op(deletion, AGENT_SHUTDOWN_TIMEOUT)) {
-        warn!(%error, "emptied sessions were not deleted before shutdown");
-    }
 }
 
 /// Posts every change of the store's status until the loop is gone. Local
@@ -328,6 +297,8 @@ pub(crate) struct EventLoop<'t> {
     opening_sessions: HashMap<MakimaId, Vec<RuntimeTarget>>,
     toast_timers: ToastTimers,
     views: PublishedViews,
+    /// Blocked MCP tools already reported as unknown to their server.
+    reported_blocked_tools: HashSet<String>,
 }
 
 impl<'t> EventLoop<'t> {
@@ -517,6 +488,7 @@ impl<'t> EventLoop<'t> {
             opening_sessions: HashMap::new(),
             toast_timers: ToastTimers::default(),
             views: PublishedViews::default(),
+            reported_blocked_tools: HashSet::new(),
         };
         event_loop.sync_orchestration();
         for runtime in &mut event_loop.sessions {
@@ -846,6 +818,17 @@ impl<'t> EventLoop<'t> {
             self.complete_plan_approval(i, Ok(step));
             dirty = Dirty::YES;
         }
+        if let Some(mcp) = &self.ctx.mcp_handle {
+            let unknown =
+                mcp.unknown_blocked_tools(&self.ctx.config.disabled_tools, ToolRegistry::global());
+            if startup::notice_unknown_blocked_tools(
+                &mut self.sessions[self.focused].app,
+                &unknown,
+                &mut self.reported_blocked_tools,
+            ) {
+                dirty = Dirty::YES;
+            }
+        }
         dirty
     }
 
@@ -1082,7 +1065,7 @@ impl<'t> EventLoop<'t> {
         let mut tabs = Vec::with_capacity(self.sessions.len());
         let mut agent_tasks = Vec::with_capacity(self.sessions.len());
         let mut coordinators = Vec::with_capacity(self.sessions.len());
-        let mut closed = Vec::with_capacity(self.sessions.len());
+        let mut heartbeats = Vec::with_capacity(self.sessions.len());
         let mut writers = Vec::with_capacity(self.sessions.len());
         let mut deleted_sessions = Vec::new();
         for rt in self.sessions.drain(..) {
@@ -1099,16 +1082,11 @@ impl<'t> EventLoop<'t> {
                 deleted_sessions.push(app.state.projection.id);
             }
             app.input_box.settle_history(heartbeat_deadline);
-            let journal = handles.manager_and_root().0.journal();
             let heartbeat_timeout = heartbeat_deadline.saturating_duration_since(Instant::now());
             let settled_lock = settle_lock_state(session_lock, heartbeat_timeout);
             match settled_lock {
                 LockSettlement::Held(lease) => {
-                    closed.push(ClosedSession {
-                        lease: LockHeartbeat::spawn(lease, || {}),
-                        journal: Arc::clone(&journal),
-                        offload: handles.offload.clone(),
-                    });
+                    heartbeats.push(LockHeartbeat::spawn(lease, || {}));
                 }
                 LockSettlement::TimedOut => {
                     warn!(id = %app.state.projection.id, "session lock heartbeat timed out during shutdown");
@@ -1119,7 +1097,7 @@ impl<'t> EventLoop<'t> {
             coordinators.push(coordinator);
             // `app` drops at the end of this iteration, closing the
             // channels the agent loop waits on, so `join_all` can finish.
-            tabs.push(journal);
+            tabs.push(handles.manager_and_root().0.journal());
             agent_tasks.push(handles.suspend());
         }
         let save_sessions_ms = lap();
@@ -1142,11 +1120,8 @@ impl<'t> EventLoop<'t> {
         if !OrderedSaves::flush_all(AGENT_SHUTDOWN_TIMEOUT) {
             warn!("settings and input history saves did not finish before shutdown");
         }
-        if exit != ExitRequest::Reload {
-            delete_emptied(&self.ctx.storage, &mut closed);
-        }
         let storage_drain_ms = lap();
-        drop(closed);
+        drop(heartbeats);
         let release_locks_ms = lap();
         info!(
             kill_mcp_ms,

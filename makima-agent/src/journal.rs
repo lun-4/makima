@@ -1,6 +1,6 @@
 use makima_domain::LockExt;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::mem::take;
 use std::slice::from_ref;
 use std::sync::{
@@ -31,7 +31,6 @@ use makima_storage::sessions::{
     DEFAULT_TITLE, Session, SessionMeta, SessionRecord, StoredPost, StoredRule,
     append_context_events,
 };
-use serde::Deserialize;
 use thiserror::Error;
 
 use crate::actor::{
@@ -322,11 +321,17 @@ impl SessionJournalSnapshot {
 
     /// Whether the session holds something its user could not simply enter
     /// again, which is what makes it worth saving. A draft, a queued prompt,
-    /// the mode and other settings do not count. State that does not fold
-    /// does, as it could be anything.
+    /// the mode and other settings do not count. The note of a rewind does, as
+    /// the log still holds the messages it cut off. State that does not fold
+    /// counts too, as it could be anything.
     pub fn has_content(&self) -> bool {
         self.parent.is_some()
-            || self.has_transcript()
+            || !self.posts.is_empty()
+            || self
+                .histories
+                .values()
+                .chain(self.rootless_history.as_ref())
+                .any(|history| !history.ids.is_empty())
             || self.fold().map_or(true, |view| {
                 view.agents.values().any(|agent| agent.parent.is_some())
                     || view.scopes.values().any(|scope| {
@@ -338,25 +343,17 @@ impl SessionJournalSnapshot {
             })
     }
 
-    /// Whether an agent's active context has a message or a post. The notes
-    /// rewinds leave are neither.
-    fn has_transcript(&self) -> bool {
-        let notes: HashSet<_> = self
-            .context_events
-            .iter()
-            .filter_map(|event| MakimaId::deserialize(&event["note_id"]).ok())
-            .collect();
-        let active: HashSet<_> = self
-            .histories
-            .values()
-            .chain(self.rootless_history.as_ref())
-            .flat_map(|history| history.ids.iter().copied())
-            .collect();
-        !active.is_subset(&notes)
-            || self
-                .posts
-                .iter()
-                .any(|post| post.after_message.is_none_or(|id| active.contains(&id)))
+    /// The session as one to open again, unless it has content. One without
+    /// need not be in the store to load from there.
+    pub fn unsaved_session(&self) -> Result<Option<StoredSession>, JournalError> {
+        let Some(model) = self.model().filter(|_| !self.has_content()) else {
+            return Ok(None);
+        };
+        let mut session = StoredSession::new(model.clone(), self.cwd());
+        session.id = self.id;
+        session.meta = self.seed_meta().clone();
+        self.apply_to(&mut session)?;
+        Ok(Some(session))
     }
 
     fn seed_session_fields(&mut self, session: &StoredSession) {
@@ -658,8 +655,6 @@ pub(crate) struct JournalState {
     /// The store does not have this session, and gets it, with everything in
     /// `unwritten`, once it has content.
     held: bool,
-    /// A rewind cut a conversation short since the session was opened.
-    rewound: bool,
 }
 
 /// An owned publication lane, acquired before reading runtime state that the
@@ -839,7 +834,6 @@ impl JournalPrepared {
             state.plugin_state.reservations.remove(&address);
         }
         if let Some((agent, event)) = &self.fork {
-            state.rewound = true;
             let history = &self.commit.histories[agent];
             let snapshot = Arc::make_mut(&mut state.ready);
             Arc::make_mut(&mut snapshot.context_events).push(event.clone());
@@ -951,7 +945,6 @@ impl Default for SessionJournal {
                 emitted_histories: BTreeMap::new(),
                 captured_unwritten: 0,
                 held: false,
-                rewound: false,
             }),
             writer_error: Mutex::default(),
             conversion_changed: Event::new(),
@@ -1181,13 +1174,6 @@ impl SessionJournal {
         records.append(&mut state.unwritten);
         state.unwritten = records;
         state.held = true;
-    }
-
-    /// Whether a rewind since the session was opened left it without
-    /// content, so there is no reason to keep it once it is left.
-    pub fn emptied(&self) -> bool {
-        let state = self.lock();
-        state.rewound && !state.ready.has_content()
     }
 
     pub fn bind_writer(&self, writer: SessionWriter) -> Result<(), JournalError> {

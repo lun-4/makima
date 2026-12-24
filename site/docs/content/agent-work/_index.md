@@ -44,7 +44,7 @@ In the terminal UI, `Esc Esc` opens the rewind picker in any idle agent's chat, 
 - Current context lists user turns in the viewed agent's current conversation. Selecting a prompt rewinds the conversation to just before that prompt and returns the prompt to the input box.
 - Rewound lists the viewed agent's prompts outside its current context, including prompts from cut-off branches and from before compaction. Selecting one returns to that branch of the conversation.
 
-Rewinding the main agent to its first prompt leaves a session without messages. It stays saved while you have it open, so you can edit the prompt and send it again, or return to a rewound branch. If you leave it empty, with `/new` or by quitting, Makima deletes it.
+Rewinding the main agent to its first prompt leaves its chat without messages, but the session keeps them. It stays in `/sessions` under its title. Open it to send a new prompt, or to go back to a branch under Rewound.
 
 Selecting a prompt appends a fork to the session log and drops the viewed agent's pending messages. Only that agent's conversation and pending input change. Other agents keep their conversations and queues, and any running work continues. Pending child reports remain eligible for delivery. Makima does not redeliver reports the parent has already consumed. Mode, plan, configuration, rules, recorded context, plugin state, and files stay unchanged.
 

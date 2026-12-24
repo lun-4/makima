@@ -31,7 +31,7 @@ use makima_agent::session::{
     AnswerKey, AnswerRouter, Durability, FrontendServices, OpenRequest, OpenSessionError,
     PrepareOptions, SessionHandle, SessionSource, prepare,
 };
-use makima_agent::tools::QuestionMode;
+use makima_agent::tools::{QuestionMode, ToolRegistry};
 use makima_agent::{AgentManagerHandle, AgentRef, CancelScope, ModeError, TurnId, TurnTicket};
 use makima_commands::{
     AgentTurn, CommandFuture, CommandOutcome, CommandRegistry, InputDispatch, PresentedCommand,
@@ -47,9 +47,9 @@ use makima_lua::orchestration::{
 };
 use makima_providers::provider::BoxFuture;
 use makima_providers::{Message, TokenUsage};
-use makima_storage::StateDir;
 use makima_storage::session_lock;
 use makima_storage::session_state::StoredAgentConfig;
+use makima_storage::{StateDir, client_sessions};
 use serde::Serialize;
 use serde_json::Value;
 use smol::io::AsyncBufReadExt;
@@ -511,7 +511,7 @@ async fn handle_request(
         "session/set_config_option" => handle_set_config(srv, raw).await,
         _ => Err(AcpError::method_not_found()),
     };
-    respond_request(srv, method, id, result);
+    respond_request(srv, method, id, result, &params.config.disabled_tools);
 }
 
 fn respond_request(
@@ -519,12 +519,40 @@ fn respond_request(
     method: &str,
     id: RequestId,
     result: Result<AgentResponse, AcpError>,
+    blocked: &[String],
 ) {
     let session_started = matches!(method, "session/new" | "session/load") && result.is_ok();
     srv.respond(id, result);
     if session_started {
         emit_current_commands(srv);
+        notify_unknown_blocked_tools(srv, blocked);
     }
+}
+
+/// Tells the client, once the session's MCP servers have connected, which
+/// names in `blocked` none of them publishes. Ends with the servers, which
+/// closing the session shuts down.
+fn notify_unknown_blocked_tools(srv: &Server, blocked: &[String]) {
+    let Some(session) = &srv.session else { return };
+    let Some(mcp) = session.handle.mcp().cloned() else {
+        return;
+    };
+    let blocked = blocked.to_vec();
+    let out_tx = srv.out_tx.clone();
+    let session_id = SessionId::from(session.handle.session_id.to_string());
+    smol::spawn(async move {
+        if let Some(warning) = mcp
+            .blocked_tools_warning(&blocked, ToolRegistry::global())
+            .await
+        {
+            session_update(
+                &out_tx,
+                &session_id,
+                translate::text_delta(&format!("{warning}\n")),
+            );
+        }
+    })
+    .detach();
 }
 
 fn load_permissions(project_config: &ProjectConfig) -> Result<PermissionsConfig, AcpError> {
@@ -569,6 +597,48 @@ fn session_open_error(id: MakimaId, error: OpenSessionError) -> AcpError {
     }
 }
 
+/// A session of its own for {cwd}, on the model new sessions start from.
+async fn new_seed(params: &AcpParams, cwd: &Path) -> StoredSession {
+    let model = if params.model_explicit {
+        None
+    } else {
+        let (storage, providers, policy) = (
+            params.storage.clone(),
+            Arc::clone(&params.providers),
+            Arc::clone(&params.model_policy),
+        );
+        smol::unblock(move || session_defaults::saved_model(&storage, &providers, &policy)).await
+    };
+    let model = model.as_ref().unwrap_or(&params.model);
+    StoredSession::new(model.id.clone(), &cwd.to_string_lossy())
+}
+
+/// The client keeps the id of session {id} from here on, but the store gets
+/// the session only with its first content. Remembering the id lets the client
+/// load the session before that.
+async fn remember_unsaved(srv: &Server, params: &AcpParams, id: MakimaId) {
+    if srv
+        .session
+        .as_ref()
+        .is_none_or(|session| session.handle.was_existing())
+    {
+        return;
+    }
+    let storage = params.storage.clone();
+    if let Err(error) = smol::unblock(move || client_sessions::remember(&storage, id)).await {
+        warn!(%id, %error, "the session cannot be loaded before its first prompt");
+    }
+}
+
+/// Whether a client was given session {id}. If the store cannot tell, loading
+/// the session says why.
+async fn is_client_session(params: &AcpParams, id: MakimaId) -> bool {
+    let storage = params.storage.clone();
+    smol::unblock(move || client_sessions::is_known(&storage, id))
+        .await
+        .unwrap_or_default()
+}
+
 async fn new_session(
     srv: &mut Server,
     raw: &Value,
@@ -584,18 +654,7 @@ async fn new_session(
     .await;
     let permissions = load_permissions(&project_config)?;
     close_session(srv).await;
-    let model = if params.model_explicit {
-        None
-    } else {
-        let (storage, providers, policy) = (
-            params.storage.clone(),
-            Arc::clone(&params.providers),
-            Arc::clone(&params.model_policy),
-        );
-        smol::unblock(move || session_defaults::saved_model(&storage, &providers, &policy)).await
-    };
-    let model = model.as_ref().unwrap_or(&params.model);
-    let seed = StoredSession::new(model.id.clone(), &req.cwd.to_string_lossy());
+    let seed = new_seed(params, &req.cwd).await;
     let id = seed.id;
     let (snapshot, mode) = open_acp_session(
         srv,
@@ -607,6 +666,7 @@ async fn new_session(
         Some((project_config, permissions)),
     )
     .await?;
+    remember_unsaved(srv, params, id).await;
     let session_id = id.to_string();
     let resp =
         methods::new_session_response(&session_id, &mode, &srv.lua_event_handle.mode_registry())
@@ -629,18 +689,29 @@ async fn load_session(
         .parse()
         .map_err(|_| AcpError::resource_not_found(Some(req.session_id.0.to_string())))?;
     let id = session_ref.id();
-    // ACP restores the saved cwd; the client's cwd is a fallback for old sessions.
-    if srv
+    let live = srv
         .session
         .as_ref()
-        .is_some_and(|session| session.handle.session_id.id() == id)
-    {
+        .filter(|session| session.handle.session_id.id() == id)
+        .map(|session| session.handle.projection());
+    // Without a first prompt the store does not have the session.
+    let mut unsaved = None;
+    // ACP restores the saved cwd; the client's cwd is a fallback for old sessions.
+    if let Some(live) = live {
+        unsaved = live
+            .unsaved_session()
+            .map_err(|error| session_registration_error(error.to_string()))?;
         // This process already owns the lock. Re-read after draining the old
         // writer so recovery includes changes published during shutdown.
-        let storage = params.storage.clone();
-        let seed = smol::unblock(move || StoredSession::load(id, &storage))
-            .await
-            .map_err(|error| session_open_error(id, OpenSessionError::Load(error)))?;
+        let seed = match unsaved.clone() {
+            Some(session) => session,
+            None => {
+                let storage = params.storage.clone();
+                smol::unblock(move || StoredSession::load(id, &storage))
+                    .await
+                    .map_err(|error| session_open_error(id, OpenSessionError::Load(error)))?
+            }
+        };
         let state = seed
             .latest_state()
             .map_err(|error| session_open_error(id, OpenSessionError::Load(error)))?;
@@ -658,17 +729,22 @@ async fn load_session(
             .await,
         )?;
         close_session(srv).await;
+    } else if is_client_session(params, id).await {
+        let mut session = new_seed(params, &req.cwd).await;
+        session.id = id;
+        unsaved = Some(session);
     }
     let (snapshot, mode) = open_acp_session(
         srv,
         params,
         id,
-        SessionSource::Existing(id),
+        unsaved.map_or(SessionSource::Existing(id), SessionSource::ExistingOrNew),
         req.cwd,
         &req.mcp_servers,
         None,
     )
     .await?;
+    remember_unsaved(srv, params, id).await;
     let resp = methods::load_session_response(&mode, &srv.lua_event_handle.mode_registry())
         .config_options(methods::session_config_options(
             &snapshot,
@@ -719,8 +795,9 @@ impl FrontendServices for AcpServices<'_> {
                 self.servers,
                 project.clone(),
                 self.params,
+                &params.config.disabled_tools,
             )
-            .await;
+            .await?;
             params.project_config = project;
             params.permissions_config = permissions;
             Ok(())

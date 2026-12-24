@@ -147,7 +147,7 @@ fn dctx_json(ctx: &DescriptionContext) -> Value {
     });
     match ctx.filter {
         ToolFilter::All => {}
-        ToolFilter::Only(names) => obj["only"] = json!(names),
+        ToolFilter::Only { allowed, .. } => obj["only"] = json!(allowed),
         ToolFilter::AllExcept(names) => obj["except"] = json!(names),
     }
     obj
@@ -682,12 +682,20 @@ impl ToolInvocation for LuaToolInvocation {
                                 "live_buf",
                                 AgentEvent::LiveToolBuf {
                                     id: id.clone(),
-                                    body: live_buf,
+                                    body: Arc::clone(&live_buf),
                                 },
+                            );
+                            // Read now, not when the handler returned: a task
+                            // it started may have sent newer lines already.
+                            crate::runtime::send_live_body(
+                                &ctx.event_tx,
+                                id,
+                                "body_snapshot",
+                                &live_buf,
                             );
                         }
                         crate::runtime::RestoreReply {
-                            body: reply.snapshot,
+                            body: None,
                             header: reply.header,
                             agent: reply.agent,
                         }

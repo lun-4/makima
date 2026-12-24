@@ -19,7 +19,9 @@ Makima keeps your sessions and its own small settings in one SQLite database, `m
 | theme, preferences, input history | `projects/<id>/memories/`: memory notes |
 | trusted and rejected folders, plugin session state | |
 
-A session is an append-only log that starts with its [first message](/docs/agent-work/#session-storage): makima only adds records to it, and removes them when you delete the session or leave it [rewound to its first prompt](/docs/agent-work/#rewind). Two makimas can never write the same session, because a session belongs to the makima that holds its lease.
+A session is an append-only log that starts with its [first message](/docs/agent-work/#session-storage): makima only adds records to it, and removes them when you delete the session. Two makimas can never write the same session, because a session belongs to the makima that holds its lease.
+
+A session keeps its images as they came, with one limit: a single record, such as a message with everything attached to it, takes up to 32 MiB, so a [VM](#running-makima-in-vms) can read it as well. When the images of a record are larger than that together, makima saves smaller copies of the largest ones.
 
 ## Upgrading from session files
 

@@ -407,7 +407,7 @@ async fn tools(
     let model = parsed.as_ref().unwrap_or(&agent.model);
 
     let base = match (only, except) {
-        (Some(o), _) => ToolFilter::Only(o),
+        (Some(o), _) => ToolFilter::only(o),
         (_, Some(e)) => ToolFilter::AllExcept(e),
         _ => ToolFilter::All,
     };

@@ -1,12 +1,15 @@
+use std::collections::HashSet;
 use std::sync::{Arc, Once};
 
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
 use makima_agent::McpConfigErrors;
 use makima_agent::journal::SessionJournalSnapshot;
+use makima_agent::mcp::{UNKNOWN_TOOL_WARNING, unknown_tools_warning};
 use makima_agent::session::PrepareOptions;
 use makima_providers::{Model, PreparedProvider};
 use makima_storage::StateDir;
+use tracing::warn;
 
 use crate::AppSession;
 use crate::agent::pending::PendingProvider;
@@ -23,6 +26,7 @@ use super::spawn::SpawnCtx;
 const NO_SESSIONS_ERR: &str = "event loop needs at least one session";
 const RELOAD_ACTION: &str = "reload the open sessions";
 const MCP_CONFIG_ERROR_KEY: &str = "mcp_config_error";
+const MCP_UNKNOWN_DISALLOWED_KEY: &str = "mcp_unknown_disallowed";
 const STARTUP_NOTICE_KEY: &str = "startup_notice";
 const STARTUP_WARNINGS_KEY: &str = "startup_warnings";
 const WARNING_SEPARATOR: &str = "; ";
@@ -59,17 +63,12 @@ pub(super) fn apply_config_theme(theme: Option<&str>, warnings: &mut Vec<String>
     });
 }
 
-/// The session {tab} showed. One without content need not be in the store, so
-/// the tab seeds it again in case it is not.
+/// The session {tab} showed.
 fn reload_tab(tab: &SessionJournalSnapshot, storage: &StateDir) -> Result<AppSession> {
-    let Some(model) = tab.model().filter(|_| !tab.has_content()) else {
-        return Ok(AppSession::load(tab.id, storage)?);
-    };
-    let mut session = AppSession::new(model.clone(), tab.cwd());
-    session.id = tab.id;
-    session.meta = tab.seed_meta().clone();
-    tab.apply_to(&mut session)?;
-    Ok(session)
+    match tab.unsaved_session()? {
+        Some(session) => Ok(session),
+        None => Ok(AppSession::load(tab.id, storage)?),
+    }
 }
 
 /// Opens a runtime per startup session and plans the provider prepares they
@@ -184,6 +183,30 @@ pub(super) fn flash_notices(
     }
 }
 
+/// Warns about the blocked MCP tools that a connected server turned out not to
+/// publish, each name once however often its server reconnects. Returns
+/// whether it raised a notice.
+pub(super) fn notice_unknown_blocked_tools(
+    app: &mut App,
+    unknown: &[&str],
+    reported: &mut HashSet<String>,
+) -> bool {
+    let fresh: Vec<&str> = unknown
+        .iter()
+        .copied()
+        .filter(|tool| !reported.contains(*tool))
+        .collect();
+    if fresh.is_empty() {
+        return false;
+    }
+    for tool in &fresh {
+        reported.insert((*tool).to_owned());
+        warn!(tool, "{UNKNOWN_TOOL_WARNING}");
+    }
+    app.notify(Notice::warn(unknown_tools_warning(&fresh)).key(MCP_UNKNOWN_DISALLOWED_KEY));
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -195,6 +218,42 @@ mod tests {
     const STARTUP_NOTICE: &str = "resumed";
     const FIRST_WARNING: &str = "first";
     const SECOND_WARNING: &str = "second";
+    const UNKNOWN_TOOL: &str = "srv.missing";
+    const OTHER_UNKNOWN_TOOL: &str = "srv.gone";
+
+    #[test]
+    fn unknown_blocked_tools_are_noticed_once_per_name() {
+        let mut app = crate::app::tests::test_app();
+        let mut reported = HashSet::new();
+        assert!(notice_unknown_blocked_tools(
+            &mut app,
+            &[UNKNOWN_TOOL],
+            &mut reported
+        ));
+        assert!(!notice_unknown_blocked_tools(
+            &mut app,
+            &[UNKNOWN_TOOL],
+            &mut reported
+        ));
+        assert!(notice_unknown_blocked_tools(
+            &mut app,
+            &[UNKNOWN_TOOL, OTHER_UNKNOWN_TOOL],
+            &mut reported
+        ));
+        let shown: Vec<_> = app
+            .notices()
+            .iter()
+            .map(|notice| (notice.key, notice.level, notice.text.clone()))
+            .collect();
+        assert_eq!(
+            shown,
+            [UNKNOWN_TOOL, OTHER_UNKNOWN_TOOL].map(|tool| (
+                Some(MCP_UNKNOWN_DISALLOWED_KEY),
+                NoticeLevel::Warn,
+                format!("{UNKNOWN_TOOL_WARNING}: '{tool}'")
+            ))
+        );
+    }
 
     #[test]
     fn flash_notices_keep_each_kind_apart() {

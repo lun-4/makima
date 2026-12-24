@@ -1126,7 +1126,7 @@ fn retried_rewrite_finishes_an_interrupted_swap(reclaim_first: bool) {
     with_lease(&dir, &id.to_string(), |store, lease| {
         local.fail_rewrite_steps(Some(StoreError::Busy));
         assert!(matches!(
-            initialize_session(store, lease, &session),
+            initialize_session(store, lease, &session, |_| Ok(())),
             Err(SessionError::Store(StoreError::Busy))
         ));
         local.fail_rewrite_steps(None);
@@ -1139,7 +1139,7 @@ fn retried_rewrite_finishes_an_interrupted_swap(reclaim_first: bool) {
             );
         }
 
-        let ack = initialize_session(store, lease, &session).unwrap();
+        let ack = initialize_session(store, lease, &session, |_| Ok(())).unwrap();
 
         let head = store.journal_head(&id.to_string()).unwrap().unwrap();
         assert_eq!(
@@ -1162,7 +1162,7 @@ fn rewrite_refuses_a_legacy_queue_nobody_adopted() {
     let session = TestSession::load(id, &dir).unwrap();
 
     with_lease(&dir, &id.to_string(), |store, lease| {
-        let error = initialize_session(store, lease, &session).unwrap_err();
+        let error = initialize_session(store, lease, &session, |_| Ok(())).unwrap_err();
         assert!(
             matches!(error, SessionError::LegacyQueueNotAdopted { session_id } if session_id == id)
         );
@@ -1612,7 +1612,7 @@ fn next_ord(dir: &StateDir, id: MakimaId) -> u64 {
 
 fn initialize(dir: &StateDir, session: &TestSession) {
     with_lease(dir, &session.id.to_string(), |store, lease| {
-        initialize_session(store, lease, session).unwrap();
+        initialize_session(store, lease, session, |_| Ok(())).unwrap();
     });
 }
 
