@@ -25,6 +25,10 @@ local LONG_CONTEXT_SINCE = { 4, 6 }
 -- https://platform.claude.com/docs/en/build-with-claude/vision
 local MAX_IMAGES = 100
 local LONG_CONTEXT_MAX_IMAGES = 600
+-- https://platform.claude.com/docs/en/api/errors allows 128 MB for the whole
+-- request. The rest is for the text: a million tokens of it take about 4 MB,
+-- before JSON escapes and thinking signatures.
+local MAX_REQUEST_IMAGE_BYTES = 110000000
 local FAST_BETA = "fast-mode-2026-02-01"
 -- The one model whose fast mode still asks for `FAST_BETA`.
 local FAST_BETA_MODEL = "claude-opus-5"
@@ -238,12 +242,14 @@ function M.context_window(model_id)
   return long and M.LONG_CONTEXT_WINDOW or M.CONTEXT_WINDOW
 end
 
--- The context window of descriptor {model}, by its id when it has none, and how
--- many images one request may carry, which depends on the window.
+-- The context window of descriptor {model}, by its id when it has none, how many
+-- images one request may carry, which depends on the window, and for a Claude
+-- model how large they may be together.
 function M.limits(model)
   local window = model.context_window or M.context_window(model.id)
-  local long = window > M.CONTEXT_WINDOW and M.claude_name(model.id)
-  return window, long and LONG_CONTEXT_MAX_IMAGES or MAX_IMAGES
+  local claude = M.claude_name(model.id)
+  local images = claude and window > M.CONTEXT_WINDOW and LONG_CONTEXT_MAX_IMAGES or MAX_IMAGES
+  return window, images, claude and MAX_REQUEST_IMAGE_BYTES or nil
 end
 
 -- The Anthropic API body.

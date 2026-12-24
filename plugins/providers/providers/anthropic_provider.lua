@@ -158,7 +158,7 @@ M.def = {
     },
   },
   adjust = function(model)
-    model.context_window, model.max_images = codec.limits(model)
+    model.context_window, model.max_images, model.max_request_image_bytes = codec.limits(model)
     if bedrock.enabled() then
       model.max_image_bytes = BEDROCK_MAX_IMAGE_BYTES
       model.max_request_image_bytes = BEDROCK_MAX_REQUEST_IMAGE_BYTES

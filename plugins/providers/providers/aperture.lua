@@ -126,6 +126,7 @@ function M.describe(info, config)
       "supports_fast",
       "supports_tool_examples",
       "max_images",
+      "max_request_image_bytes",
     }) do
       if out[key] == nil then
         out[key] = native[key]

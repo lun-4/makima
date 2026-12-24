@@ -358,6 +358,7 @@ t.case("prepare_describes_snapshots_and_unknown_models", function()
     max_image_edge = 2576,
     max_image_bytes = 7500000,
     max_images = 600,
+    max_request_image_bytes = 110000000,
     supports_tool_examples = true,
     supports_fast = false,
   })
@@ -369,8 +370,8 @@ t.case("image_limits_follow_the_model_and_the_endpoint", function()
     local _, _, model = prepared(env, id)
     return { model.max_image_edge, model.max_image_bytes, model.max_images, model.max_request_image_bytes }
   end
-  t.same(limits(api, "claude-sonnet-4-5-20250929"), { 1568, 7500000, 100 })
-  t.same(limits(api, "claude-opus-4-8"), { 2576, 7500000, 600 })
+  t.same(limits(api, "claude-sonnet-4-5-20250929"), { 1568, 7500000, 100, 110000000 })
+  t.same(limits(api, "claude-opus-4-8"), { 2576, 7500000, 600, 110000000 })
   t.same(limits(BEDROCK_ENV, "claude-opus-4-8"), { 2576, 3750000, 600, 15000000 })
 end)
 

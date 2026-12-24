@@ -88,15 +88,15 @@ t.case("anthropic_protocol_knows_the_limits_of_claude", function()
     models = { { id = "claude-opus-4-8", context_window = 200000 }, { id = "glm-5.2", context_window = 1000000 } },
   })
   for id, expected in pairs({
-    ["claude-opus-5"] = { 1000000, 600 },
-    ["claude-opus-5-1m"] = { 1000000, 600 },
-    ["claude-haiku-4-5"] = { 200000, 100 },
-    ["claude-opus-4-8"] = { 200000, 100 },
+    ["claude-opus-5"] = { 1000000, 600, 110000000 },
+    ["claude-opus-5-1m"] = { 1000000, 600, 110000000 },
+    ["claude-haiku-4-5"] = { 200000, 100, 110000000 },
+    ["claude-opus-4-8"] = { 200000, 100, 110000000 },
     ["glm-5.2"] = { 1000000, 100 },
     ["unlisted"] = { 200000, 100 },
   }) do
     local model = custom.describe(custom.PROTOCOLS.anthropic, declared, { id = id })
-    t.same({ model.context_window, model.max_images }, expected, id)
+    t.same({ model.context_window, model.max_images, model.max_request_image_bytes }, expected, id)
   end
   local reported = { id = "claude-opus-5", context_window = 500000 }
   t.eq(custom.describe(custom.PROTOCOLS.anthropic, declared, reported).context_window, 500000)
