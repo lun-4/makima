@@ -41,15 +41,28 @@ mod command_attachments {
     }
 }
 
+use std::env;
+use std::ffi::OsString;
+
 use clap::Parser;
 
 use cli::Cli;
 use makima_lua::Bundle;
 use makima_storage::defaults::flush_all;
 
+const CARGO_PACKAGE_ENV_PREFIX: &str = "CARGO_PKG_";
+const CARGO_PACKAGE_ENV: [&str; 5] = [
+    "CARGO_MANIFEST_DIR",
+    "CARGO_MANIFEST_PATH",
+    "CARGO_CRATE_NAME",
+    "CARGO_BIN_NAME",
+    "CARGO_PRIMARY_PACKAGE",
+];
+
 static BUNDLE: Bundle = Bundle::new(&makima_plugins::PLUGINS);
 
 fn main() {
+    strip_cargo_package_env();
     // First, before anything can ask for a path: until this runs the state,
     // config, cache and log directories resolve to nothing, which is what
     // keeps a test binary out of the directories a real run reads and writes.
@@ -60,6 +73,25 @@ fn main() {
     if let Err(e) = result {
         print_error(&e);
         std::process::exit(1);
+    }
+}
+
+/// `cargo run` describes makima's own package in the environment. Build
+/// scripts watch some of these variables (`rustls-ffi` reruns on
+/// `CARGO_PKG_VERSION`), so a `cargo` that makima starts would see them
+/// change and rebuild. Explicit env (jobstart, MCP servers) may set them again.
+fn strip_cargo_package_env() {
+    let names: Vec<OsString> = env::vars_os()
+        .map(|(name, _)| name)
+        .filter(|name| {
+            name.to_str().is_some_and(|name| {
+                name.starts_with(CARGO_PACKAGE_ENV_PREFIX) || CARGO_PACKAGE_ENV.contains(&name)
+            })
+        })
+        .collect();
+    for name in names {
+        // SAFETY: single-threaded at startup, before any thread or async runtime
+        unsafe { env::remove_var(name) };
     }
 }
 

@@ -92,11 +92,11 @@ makima.agent.call_tool = function(ctx, name, input, opts)
     -- Parks in an await that ignores the token, like a real child tool
     -- waiting on a request. Any `parkjob*` name parks, so a test can give
     -- one of them its own restore.
-    makima.fn.jobwait(makima.fn.jobstart("sleep @PARK_SECS@"))
+    makima.fn.jobwait(assert(makima.fn.jobstart("sleep @PARK_SECS@")))
     return "parkjob_done"
   elseif name == "partial" then
     -- Parks past the sweep, then comes back with more than "cancelled".
-    makima.fn.jobwait(makima.fn.jobstart("sleep @PARK_SECS@"))
+    makima.fn.jobwait(assert(makima.fn.jobstart("sleep @PARK_SECS@")))
     return nil, "@PARTIAL_ERR@"
   elseif name == "spin" then
     -- Never yields, so nothing but the watchdog can end it.

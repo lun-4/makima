@@ -82,6 +82,8 @@ ACP applies the global flags too, so `makima --allowed-tools read,grep --yolo ac
 
 `--disallowed-tools` cannot block MCP tools yet, and their names are an error too. Use a [deny rule](/docs/permissions/#mcp-tool-permissions) to refuse their calls instead.
 
+Both lists hold for every agent in the run, subagents restored from a saved session included. The session keeps the tools a subagent was saved with, so a later run without the flag gives them back.
+
 ### Permission modes (SDK)
 
 | Mode | Effect |

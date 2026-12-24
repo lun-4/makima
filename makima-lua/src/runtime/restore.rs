@@ -9,8 +9,8 @@ use crate::api::ui::buf::BufHandle;
 use crate::api::util::convert::json_to_lua;
 use crate::api::util::ctx::LuaCtx;
 use crate::api::util::lua_serde::{table_expected, to_lua};
-use makima_agent::BufferSnapshot;
 use makima_agent::cancel::CancelToken;
+use makima_agent::{BufferSnapshot, SharedBuf};
 use mlua::{FromLua, Function, Lua, Value as LuaValue};
 use serde::Serialize;
 use serde_json::Value;
@@ -102,6 +102,28 @@ pub(crate) fn send_render_event(
     if event_tx.send(event).is_err() {
         tracing::warn!(tool_id, what, "tool render event dropped: channel closed");
     }
+}
+
+/// Sends the current lines of {buf} as the body of a live tool. The caller of
+/// the tool and the Lua thread both do this, and the UI keeps the last one.
+pub(crate) fn send_live_body(
+    event_tx: &makima_agent::EventSender,
+    tool_id: &str,
+    what: &str,
+    buf: &SharedBuf,
+) {
+    buf.send_snapshot(|snapshot| {
+        send_render_event(
+            event_tx,
+            tool_id,
+            what,
+            makima_agent::AgentEvent::ToolSnapshot {
+                id: tool_id.to_owned(),
+                snapshot,
+                theme_gen: None,
+            },
+        );
+    });
 }
 
 impl RestoreReply {
