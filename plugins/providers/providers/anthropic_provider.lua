@@ -57,7 +57,7 @@ Anthropic's API has no fast mode for `claude-opus-5-6`. To use `/fast`, pick `cl
 
 #### Amazon Bedrock
 
-If you already use Claude through AWS Bedrock, set `CLAUDE_CODE_USE_BEDROCK=1` and every Anthropic request goes through Bedrock instead, with the same models and features.
+If you already use Claude through AWS Bedrock, set `CLAUDE_CODE_USE_BEDROCK=1` and every Anthropic request goes through Bedrock instead, with the same models and features. A Bedrock id such as `us.anthropic.claude-opus-4-8` works as a model too.
 
 You need `AWS_REGION` and one of these for auth:
 
@@ -157,6 +157,7 @@ M.def = {
       pricing = pricing(15.00, 75.00, 18.75, 1.50),
     },
   },
+  row_id = codec.claude_name,
   adjust = function(model)
     model.context_window, model.max_images, model.max_request_image_bytes = codec.limits(model)
     if bedrock.enabled() then
