@@ -125,6 +125,7 @@ The rules:
 | [`makima.credentials`](#makima-credentials) | Credential stores for plugins. |
 | [`makima.credentials.Store`](#makima-credentials-Store) | A credentials file: a provider's (its ctx's `credentials`) or a |
 | [`makima.Ctx`](#makima-Ctx) | A plugin's authority. |
+| [`makima.tool.OffloadLog`](#makima-tool-OffloadLog) | A file in the session's offload store that a tool appends output to |
 | [`makima.provider.LoginUi`](#makima-provider-LoginUi) | The `ui` a provider's `login(ctx, ui, config)` receives. |
 | [`makima.usage`](#makima-usage) | Provider-side quota snapshots. |
 | [`makima.text`](#makima-text) | Text transformation utilities. |
@@ -196,6 +197,39 @@ LuaCtx:tool_claim()
 Read attribution for a direct model call to an attached tool. Nested, named, and background calls get nil, as do other live contexts without a claim. This describes the answering request, not the tool state at the time of dispatch.
 
 **Returns:** (`table?`, `string?`) {turn_id, activation, current}; IDs are opaque strings. current is a point-in-time check that the turn and attachment are still live, not authority to commit a plugin-state change. Fence commits separately.
+
+---
+
+### `LuaCtx:output_hooked()` {#LuaCtx-output_hooked}
+
+```lua
+LuaCtx:output_hooked()
+```
+
+Whether an output hook filters this call's reply. The hook is promised the whole output, so a tool that would cut its own output returns all of it with `output_limits` instead, and the host limits what the hook returns. False outside a handler.
+
+**Returns:** (`boolean`)
+
+---
+
+### `LuaCtx:offload_log()` {#LuaCtx-offload_log}
+
+```lua
+LuaCtx:offload_log()
+```
+
+Open a log in the session's offload store for output that outgrows a tool's reply, so the model can read it later. Writes are batched off the Lua thread and count against the offload limits: 8 MiB per file and 256 MiB per session. The write that passes a limit ends the file with a line that says where it was cut. Handler contexts only.
+
+**Returns:** ([`makima.tool.OffloadLog?`](#makima-tool-OffloadLog), `string?`) The log, or nil and an error when the call has no offload store or an output hook, which raw output must not bypass.
+
+**Example:**
+
+```lua
+local log = assert(ctx:offload_log())
+log:write(line .. "\n")
+log:close()
+return log.saved_bytes .. " bytes saved to " .. log.path
+```
 
 
 ## makima {#makima}
@@ -2254,7 +2288,7 @@ replaced since then fails the call as unavailable. The source's
 `structured_output` stays in the sent tools but the fork cannot call it,
 so a fork never reports into its source's turn. A durable fork saves its system prompt and tools; on
 reactivation each tool is bound to its current registration and tools
-that no longer exist are dropped.
+that no longer exist, or that the configuration now blocks, are dropped.
 
 **Parameters:**
 
@@ -2311,7 +2345,8 @@ without interrupting a provider request or tool, or starts a turn when
 there is none; `"queue"` queues a distinct turn behind admitted work.
 Wait for the result with `AgentTurn:wait`.
 A dormant agent is reactivated from its saved configuration and capabilities
-before admission. Reactivation can fail with `not_restorable`,
+before admission, without the tools that the configuration now blocks.
+Reactivation can fail with `not_restorable`,
 `provider_unavailable`, `model_unavailable`, `tool_unavailable`,
 `mcp_unavailable`, or `tool_completion_pending` while earlier writes settle.
 A failed reactivation admits no turn.
@@ -3559,9 +3594,9 @@ control. Use these to run shell commands, wait for output, and check
 whether programs are installed.
 
 ```lua
-local id = makima.fn.jobstart("git status", {
-  on_exit = function(code) print("done: " .. code) end,
-})
+local id = assert(makima.fn.jobstart("git status", {
+  on_exit = function(_, code) print("done: " .. code) end,
+}))
 ```
 
 ---
@@ -3577,6 +3612,18 @@ Run a shell command in the background. The command runs through
 (Git Bash by default). You get back a job id that you can pass to
 `jobstop` or `jobwait` to control the process.
 
+Output nobody has read yet waits in a queue of up to 16 MiB per job.
+Past that the child blocks on write until `on_stdout` / `on_stderr` or
+`jobwait` drain it.
+
+When the process cannot start, for example because `cwd` or the program
+of an argument array does not exist, you get nil plus an error. A shell
+command that names a missing program does start: the shell reports it on
+stderr and exits with a nonzero code.
+
+The call returns two values, so put the id in a local before you pass it
+to `table.insert`.
+
 Requires the `run` [plugin permission](#plugin-permissions).
 
 **Parameters:**
@@ -3585,23 +3632,32 @@ Requires the `run` [plugin permission](#plugin-permissions).
 - `{opts?}` (`table?`) Optional settings:
   - `cwd` (`string?`) working directory (tilde is expanded).
   - `env` (`table?`) extra environment variables, `{ VAR = "value" }`.
-  - `on_stdout` (`function?`) called with `(job_id, line)` for each stdout line.
-  - `on_stderr` (`function?`) called with `(job_id, line)` for each stderr line.
+  - `on_stdout` (`function?`) called with `(job_id, line, "stdout", bytes)`
+    for each stdout line, the stream name third as in Neovim (which
+    passes a list of lines where makima passes one). `bytes` is the
+    line's length before `max_line_bytes` cut it, so it equals `#line`
+    unless the line was cut.
+  - `on_stderr` (`function?`) called with `(job_id, line, "stderr", bytes)`
+    for each stderr line.
   - `on_exit` (`function?`) called with `(job_id, code)` when the process finishes.
   - `owner` (`string?`) job lifetime. `"task"` (default) ends the job with
     the current call. `"plugin"` keeps it alive until the plugin unloads
     or reloads.
+  - `max_line_bytes` (`integer?`) longest line delivered, in bytes. A longer
+    line is cut at a UTF-8 boundary and ends in `...`, and its rest is
+    skipped without being read into memory (default and `0`: 64 MiB).
 
-**Returns:** (`integer`) Job id.
+**Returns:** (`integer?`, `string?`) Job id, or nil plus an error.
 
 **Example:**
 
 ```lua
-local id = makima.fn.jobstart("ls -la", {
+local id, err = makima.fn.jobstart("ls -la", {
   cwd = "~/projects",
   on_stdout = function(_, line) print(line) end,
   on_exit = function(_, code) print("exit: " .. code) end,
 })
+if not id then print("could not start: " .. err) end
 ```
 
 ---
@@ -3636,12 +3692,23 @@ makima.fn.jobwait({job_id}, {timeout_ms?})
 ```
 
 Wait for a job to finish and collect its output. Returns a result
-table with `stdout`, `stderr`, and `exit_code`. Returns `nil` if the
-job does not finish before the timeout.
+table with `stdout`, `stderr`, and `exit_code`.
+
+Nil without an error means the timeout passed first and the job is still
+running. The next `jobwait` returns the output read so far too. Output
+that is already waiting when the timeout passes is still read, so an exit
+that is already there is returned even with a timeout of 0. Nil plus an
+error means this call cannot wait for the job: the id is unknown, the
+job has ended and its exit was already delivered to `on_exit` or an
+earlier `jobwait`, or another `jobwait` is already waiting for it.
 
 While waiting, the job's `on_stdout`, `on_stderr`, and `on_exit`
 callbacks fire as events arrive (like Neovim), so you can stream
 output into a buffer while parked here.
+
+The output is collected in memory without a limit, until the job exits.
+For a command that may print a lot, use the callbacks without `jobwait`
+and keep only what you need.
 
 Requires the `run` [plugin permission](#plugin-permissions).
 
@@ -3650,15 +3717,19 @@ Requires the `run` [plugin permission](#plugin-permissions).
 - `{job_id}` (`integer`) Job id returned by `jobstart`.
 - `{timeout_ms?}` (`integer?`) Maximum wait in milliseconds (default 30000).
 
-**Returns:** (`table?`) `{ stdout, stderr, exit_code }`, or nil on timeout.
+**Returns:** (`table?`, `string?`) `{ stdout, stderr, exit_code }`, nil on timeout, or nil plus an error.
 
 **Example:**
 
 ```lua
-local id = makima.fn.jobstart("echo hello")
-local result = makima.fn.jobwait(id, 5000)
+local id = assert(makima.fn.jobstart("echo hello"))
+local result, err = makima.fn.jobwait(id, 5000)
 if result then
   print(result.stdout)
+elseif err then
+  print("could not wait: " .. err)
+else
+  makima.fn.jobstop(id) -- timed out
 end
 ```
 
@@ -6046,6 +6117,60 @@ child is a plain plugin ctx.
 ```lua
 local ctx = ...
 require("fountain.provider").setup(ctx:with_name("fountain"))
+```
+
+
+## makima.tool.OffloadLog {#makima-tool-OffloadLog}
+
+A file in the session's offload store that a tool appends output to
+while it runs, from `ctx:offload_log()`. `path` is where the model
+can read it. The file appears with the first write. `saved_bytes` is
+how much of the output is in it, final once `:close()` returned. It is
+less than what was written when a limit or an error cut the log.
+
+---
+
+### `OffloadLog:write()` {#OffloadLog-write}
+
+```lua
+OffloadLog:write({text})
+```
+
+Queue {text} for the log, verbatim: add the newline yourself. Bytes past
+the session's per-file limit or quota are dropped, and the log ends with
+a line that says where it was cut. A failed disk write shows up as the
+error of a later call.
+
+**Parameters:**
+
+- `{text}` (`string`) Bytes to append.
+
+**Returns:** (`boolean?`, `string?`) true, or nil and an error after `:close()` or a failed write.
+
+**Example:**
+
+```lua
+log:write(line .. "\n")
+```
+
+---
+
+### `OffloadLog:close()` {#OffloadLog-close}
+
+```lua
+OffloadLog:close()
+```
+
+Write out what is queued and close the file, waiting until it is on disk,
+so the path can go into a reply. Later writes fail. Safe to call more
+than once.
+
+**Returns:** (`boolean?`, `string?`) true, or nil and the error that left the log incomplete.
+
+**Example:**
+
+```lua
+local ok, err = log:close()
 ```
 
 
@@ -9410,6 +9535,12 @@ function M.check_markers(before, after)
 -- Shared per-tool output limit options, so the tools that support them
 -- cannot drift apart.
 M.DEFAULT_MAX_LINE_BYTES = DEFAULT_MAX_LINE_BYTES
+M.FULL_OUTPUT_MAX_BYTES = FULL_OUTPUT_MAX_BYTES
+M.FULL_OUTPUT_MAX_LINES = FULL_OUTPUT_MAX_LINES
+
+--- Appended where full-mode output passed the ceilings, which callers that
+--- promised the whole output report as an error.
+M.FULL_LIMIT_NOTE = "[output passed the full-mode limit of "
 
 --- Per-line cap, or nil for full output.
 function M.line_bytes(ctx)
@@ -9418,6 +9549,45 @@ function M.extend(spec)
 --- Returns max_lines, max_bytes: tool override when set, agent-wide otherwise.
 --- Full output returns nil, nil.
 function M.resolve(opts, ctx)
+
+--- Collects streamed lines within the model limits, holding no more than
+--- they allow while the lines arrive: every line while the output fits,
+--- then a fixed head and a sliding tail window. nil limits (full mode) fall
+--- back to the full-mode ceilings. With {ctx}, the collector opens
+--- `ctx:offload_log()` right before it drops its first line, writes every
+--- line to it from the start, and the cut reply names it. When an output hook
+--- filters {ctx}'s call, the collector keeps the whole output up to the
+--- full-mode ceilings, and the host limits what the hook returns.
+---
+--- Its `max_line_bytes` is the option of that name for `jobstart`.
+function M.collector(max_lines, max_bytes, ctx)
+
+--- Adds {line}. {bytes} is its length before a reader cut it, the fourth
+--- argument of a `jobstart` line callback, so the marker counts what the cut
+--- dropped too. It counts only when it is over `max_line_bytes`.
+function Collector:append(line, bytes)
+
+--- Whether nothing visible was printed: no line, or a few blank ones.
+function Collector:empty()
+
+--- Whether the collector has dropped anything.
+function Collector:truncated()
+
+--- Writes out and closes the offload log, if one opened.
+function Collector:close()
+
+--- The collected text: every line while it fit, else the head, a marker
+--- naming what was dropped and where to find it, and the tail, with {trailer}
+--- as the last line. A cut text stays within the limits, marker and {trailer}
+--- included. Those two are never cut, so when they alone pass the limits they
+--- are all there is.
+function Collector:result(trailer)
+
+--- Closes the log and returns the reply's text, with {trailer} as its last
+--- line, and the `output_limits` to return with it. The limits are nil once
+--- the collector has cut the text: the host would save the cut text instead of
+--- the full log.
+function Collector:reply(trailer)
 ```
 
 ### `require("makima.partial")`
@@ -9429,7 +9599,8 @@ function M.resolve(opts, ctx)
 
 --- Close {view} once and return raw output with a deferred marker trailer.
 --- {reason} is a cancel-hook reason ("cancelled" | "timeout") and {started_at}
---- the `os.time()` the tool began at.
+--- the `os.time()` the tool began at. {out} is the text so far, or an
+--- `output_limits` collector, which brings its own limits.
 function M.cut(view, out, reason, timeout_secs, started_at, limits)
 ```
 
@@ -9659,7 +9830,8 @@ function ToolView.line_nr_fmt(max_line_nr)
 
 -- opts: max_lines (default 80) shown while collapsed, keep "head"|"tail"
 -- (default "tail"), max_expand_lines (default 2000) kept for expansion,
--- max_line_bytes (optional) per-line byte cap applied at render time.
+-- max_line_bytes (optional) per-line byte cap. Lines are cut before they are
+-- stored, so a view holds no more of them than it can show.
 function ToolView.new(buf, opts)
 
 -- Options for a view sized by the `[tool_output_lines]` setting {key} of
@@ -9668,6 +9840,13 @@ function ToolView.tool_opts(ctx, key, extra)
 function ToolView:set_header(lines)
 function ToolView:clear()
 function ToolView:append(line)
+
+-- A redraw costs every visible line, so a view fed by a running command
+-- redraws at most once per STREAM_FLUSH_INTERVAL instead of on every append,
+-- and one trailing redraw shows the lines that came after the last. Call it
+-- from a handler, not from restore, which redraws once at `finish`.
+function ToolView:stream()
+function ToolView:changed()
 function ToolView:append_text(text)
 
 -- Append {content} with line numbers, then syntax-highlight it for {ext}

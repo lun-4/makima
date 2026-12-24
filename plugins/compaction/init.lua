@@ -106,7 +106,15 @@ local function summary(agent, ctx, opts)
       must(agent:replace_history(ctx, checkpoint(reply_text(result))))
       return
     end
-    strip.drop_oldest_round(messages)
+    -- Rounds are dropped from the front, which never reaches a large result
+    -- near the end, so the results go first.
+    if not strip.collapse_tool_results(messages, 0) then
+      strip.drop_oldest_round(messages)
+      -- The reply to an empty history would still replace the session.
+      if #messages == 0 then
+        break
+      end
+    end
   end
   fail(overflow.message or overflow.kind)
 end

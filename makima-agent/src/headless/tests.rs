@@ -4067,8 +4067,22 @@ fn advertised_names_show_tool_search_not_deferred_tools() {
     let mcp =
         crate::mcp::test_support::stub_session(&[("srv.fetch_issue", "Fetch a GitHub issue")]);
     assert_eq!(
-        advertised_tool_names(&base, Some(&mcp)),
+        advertised_tool_names(&base, &ToolFilter::All, Some(&mcp)),
         vec!["read", crate::mcp::TOOL_SEARCH_TOOL_NAME]
     );
-    assert_eq!(advertised_tool_names(&base, None), vec!["read"]);
+    assert_eq!(
+        advertised_tool_names(&base, &ToolFilter::All, None),
+        vec!["read"]
+    );
+}
+
+#[test_case(crate::mcp::TOOL_SEARCH_TOOL_NAME, &["read", "srv__fetch_issue"] ; "search_sends_deferred_upfront")]
+#[test_case("srv.fetch_issue", &["read"] ; "tool")]
+#[test_case("srv.*", &["read"] ; "whole_server")]
+fn blocked_mcp_names_are_not_advertised(blocked: &str, expected: &[&str]) {
+    let base = serde_json::json!([{"name": "read"}]);
+    let mcp =
+        crate::mcp::test_support::stub_session(&[("srv.fetch_issue", "Fetch a GitHub issue")]);
+    let filter = ToolFilter::All.excluding(&[blocked]);
+    assert_eq!(advertised_tool_names(&base, &filter, Some(&mcp)), expected);
 }

@@ -516,6 +516,13 @@ mod tests {
         assert!(err.to_string().contains(expected_msg), "got: {err}");
     }
 
+    /// `mcp__` also starts Claude Code's spelling of a tool, which is for
+    /// `--disallowed-tools` to sort out, not a reason to refuse the server.
+    #[test]
+    fn parse_server_accepts_the_name_mcp() {
+        parse_server("mcp".into(), stdio_raw(&["echo"])).unwrap();
+    }
+
     #[test_case(UNSET_HEADER_VAR, None ; "unset")]
     #[test_case(EMPTY_HEADER_VAR, Some("") ; "empty")]
     fn header_with_missing_var_fails_the_server_with_its_name(var: &str, value: Option<&str>) {
