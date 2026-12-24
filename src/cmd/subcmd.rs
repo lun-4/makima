@@ -32,6 +32,7 @@ const ENV_MARK: &str = "\x1b[33m~\x1b[0m";
 const CONFIGURED_MARK: &str = "\x1b[34m●\x1b[0m";
 const MISSING_MARK: &str = "\x1b[31m✗\x1b[0m";
 const FAILED_MARK: &str = "\x1b[31m!\x1b[0m";
+const PROVIDERS_PLUGIN: &str = "providers";
 const EMPTY_COMMAND_ERR: &str = "no program to run";
 
 /// Subcommands have no UI, so their hosts print notifications to stderr.
@@ -311,6 +312,37 @@ pub fn provider_host(
         .provider_registry(Timeouts::from(&config.provider), tiers)
         .context("build provider registry")?;
     Ok((host, providers, config))
+}
+
+/// The provider registry for a command that only looks up prices: without
+/// project config and logging, which would open the store or write files, and
+/// with no other builtin plugin than the one that registers providers.
+pub(super) fn price_host(
+    cwd: &Path,
+    no_plugins: bool,
+    no_jit: bool,
+) -> Result<(PluginHost, Arc<ProviderRegistry>)> {
+    let trust = project::resolve_noninteractive(cwd, TrustMode::Ignore);
+    let mut host = PluginHost::with_jit(
+        BUNDLE,
+        Arc::clone(ToolRegistry::global()),
+        !no_jit,
+        headless(),
+    )
+    .context("initialize lua plugin host")?;
+    let mut config =
+        load_effective_config(&host, no_plugins, &trust.project_config, &mut Vec::new())?;
+    config.plugins.names.retain(|name| name == PROVIDERS_PLUGIN);
+    config
+        .plugins
+        .opts
+        .retain(|name, _| name == PROVIDERS_PLUGIN);
+    host.load_configured_builtins(&config)
+        .context("load builtin plugins")?;
+    let providers = host
+        .provider_registry(Timeouts::from(&config.provider), ModelTiers::default())
+        .context("build provider registry")?;
+    Ok((host, providers))
 }
 
 pub fn models(

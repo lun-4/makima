@@ -628,11 +628,12 @@ impl TokenUsage {
     }
 }
 
-pub fn format_tokens(tokens: u32) -> String {
+pub fn format_tokens(tokens: impl Into<u64>) -> String {
+    let tokens = tokens.into();
     match tokens {
         0..1_000 => tokens.to_string(),
-        1_000..1_000_000 => format!("{:.1}k", f64::from(tokens) / 1_000.0),
-        _ => format!("{:.1}m", f64::from(tokens) / 1_000_000.0),
+        1_000..1_000_000 => format!("{:.1}k", tokens as f64 / 1_000.0),
+        _ => format!("{:.1}m", tokens as f64 / 1_000_000.0),
     }
 }
 
@@ -684,7 +685,7 @@ mod tests {
     const RECORDED_COST: f64 = 0.25;
     const FAST_RATE: f64 = 30.0;
 
-    #[test_case(999, "999"         ; "under_thousand")]
+    #[test_case(999_u32, "999"         ; "under_thousand")]
     #[test_case(1_000, "1.0k"      ; "thousand")]
     #[test_case(999_999, "1000.0k" ; "just_under_million")]
     #[test_case(1_000_000, "1.0m"  ; "million")]

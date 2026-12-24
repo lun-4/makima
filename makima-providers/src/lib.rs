@@ -25,8 +25,8 @@ pub use model::{
 pub use model_tiers::{ModelTiers, TierOverrides};
 pub use pricing::{model_cost, settle_session};
 pub use registry::{
-    PreparedProvider, ProviderBackend, ProviderDocs, ProviderListing, ProviderRegistry,
-    RegisteredProvider,
+    CostEstimate, PreparedProvider, ProviderBackend, ProviderDocs, ProviderListing,
+    ProviderRegistry, RegisteredProvider,
 };
 pub use request_delivery::{RequestDelivery, RequestDeliveryMarker, RequestDeliveryTracker};
 pub use retry::{RetryKind, RetryState};

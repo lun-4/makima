@@ -16,9 +16,22 @@ use tracing::warn;
 
 use crate::error::AgentError;
 use crate::login::{AuthSpec, AuthStatus, InteractionService};
-use crate::model::{ApiPrice, Model, ModelDefaults, ModelError, ModelInfo, ModelReport, ModelTier};
+use crate::model::{
+    ApiPrice, Model, ModelDefaults, ModelError, ModelInfo, ModelPricing, ModelReport, ModelTier,
+};
 use crate::model_tiers::ModelTiers;
 use crate::provider::{BoxFuture, ModelBatch, Provider};
+
+/// Rates to guess a cost with. The guess is for a report: it is never stored
+/// or billed.
+#[derive(Debug, Clone)]
+pub struct CostEstimate(ModelPricing);
+
+impl CostEstimate {
+    pub fn of(&self, tokens: TokenTotals) -> f64 {
+        self.0.cost(tokens, false)
+    }
+}
 
 pub trait ProviderBackend: Send + Sync {
     /// Builds the provider for one model. The returned model may differ from
@@ -247,12 +260,10 @@ impl ProviderRegistry {
         ))
     }
 
-    /// What {tokens} of model {id} would cost over an API at the rates known
-    /// now, for usage whose cost was never recorded. A guess for a report: it
-    /// is never stored or billed. `None` when no price is known.
-    pub fn estimate_cost(&self, id: &ModelId, tokens: TokenTotals) -> Option<f64> {
+    /// What usage of model {id} would cost over an API at the rates known now,
+    /// for usage whose cost was never recorded. `None` when no price is known.
+    pub fn cost_estimate(&self, id: &ModelId) -> Option<CostEstimate> {
         let entry = self.get(&id.provider)?;
-        let listed = entry.resolved(&id.id).pricing;
         let api = || {
             let prices = entry.backend.api_prices().iter();
             prices
@@ -260,10 +271,11 @@ impl ProviderRegistry {
                 .max_by_key(|price| price.id.len())
                 .map(|price| price.pricing.clone())
         };
+        let listed = entry.resolved(&id.id).pricing;
         listed
             .filter(|pricing| !pricing.is_zero())
             .or_else(api)
-            .map(|pricing| pricing.cost(tokens, false))
+            .map(CostEstimate)
     }
 
     /// Reports {selection} with its whole model when this registry resolves
@@ -402,7 +414,6 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::model::ModelPricing;
 
     const FAKE: &str = "fake-registered";
     const STRONG: &str = "strong";
@@ -521,10 +532,8 @@ mod tests {
             input: MILLION,
             ..TokenTotals::default()
         };
-        assert_eq!(
-            registry.estimate_cost(&ModelId::new(provider, model), tokens),
-            expected
-        );
+        let estimate = registry.cost_estimate(&ModelId::new(provider, model));
+        assert_eq!(estimate.map(|estimate| estimate.of(tokens)), expected);
     }
 
     fn registered(id: &str, backend: Arc<FakeBackend>) -> RegisteredProvider {

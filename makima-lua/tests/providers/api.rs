@@ -390,8 +390,8 @@ fn api_prices_serve_estimates_only() {
     let model = registry.model(&id).unwrap();
     assert_eq!(model.billed_cost(&usage, false), None);
     assert_eq!(model.list_cost(&usage, false), None);
-    let estimate = registry.estimate_cost(&id, usage.billed(None).into());
-    assert_eq!(estimate, Some(3.0));
+    let estimate = registry.cost_estimate(&id).unwrap();
+    assert_eq!(estimate.of(usage.billed(None).into()), 3.0);
 }
 
 #[test]
