@@ -3295,6 +3295,102 @@ fn managed_plan_writes_persist_without_ui_and_preserve_other_agents(child: bool,
 }
 
 #[test]
+fn cancel_at_a_held_gate_starts_no_call() {
+    use makima_providers::{ContentBlock, Message, Role, StopReason, StreamResponse, TokenUsage};
+
+    smol::block_on(async {
+        let manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
+        let (backend, current, release) = plan_write_backend();
+        let root = manager
+            .create_root_with_config(
+                Some(plan_config(Path::new(PLAN_PATH))),
+                Vec::new(),
+                None,
+                |_| Ok::<_, String>(backend),
+            )
+            .await
+            .unwrap();
+        let ticket = root
+            .actor()
+            .unwrap()
+            .submit(
+                crate::AgentInput::new(TEST_ID.into(), Vec::new()),
+                None,
+                TEST_ID.into(),
+                SubmitWhen::Queue.into(),
+            )
+            .unwrap();
+        let turn = current.recv_async().await.unwrap();
+
+        let executed = Arc::new(AtomicBool::new(false));
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        ctx.registry = registered(Arc::new(SpoofedReadTool {
+            name: START_PROBE_NAME,
+            kind: "read",
+            executed: Arc::clone(&executed),
+        }));
+        pin(&mut ctx);
+        ctx.managed_turn = Some(turn);
+        let (trigger, cancel) = CancelToken::new();
+        ctx.cancel = cancel;
+
+        let (event_tx, _events) = flume::unbounded();
+        let event_tx = crate::EventSender::new(event_tx);
+        let response = StreamResponse {
+            message: Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(TEST_ID, START_PROBE_NAME, json!({}))],
+                ..Default::default()
+            },
+            usage: TokenUsage::default(),
+            stop_reason: Some(StopReason::ToolUse),
+        };
+        let mut history = History::new(Vec::new());
+        let mut recent = RecentCalls::new();
+        let hold = manager.hold_tools().unwrap();
+        {
+            let mut calls = Box::pin(process_tool_calls(
+                response,
+                &mut recent,
+                ActorHistory::new(&mut history),
+                &event_tx,
+                &ctx,
+                None,
+            ));
+            assert!(poll_once(&mut calls).await.is_none(), "the gate is held");
+            trigger.cancel();
+            calls.await.unwrap();
+        }
+
+        assert!(!executed.load(Ordering::SeqCst));
+        let results: Vec<_> = history
+            .as_slice()
+            .last()
+            .unwrap()
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                } => Some((tool_use_id.clone(), content.clone(), *is_error)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            results,
+            [(TEST_ID.to_owned(), ERROR_CANCELLED.to_owned(), true)]
+        );
+        drop(hold);
+        drop(ctx);
+        release.send(()).unwrap();
+        ticket.wait_result().await;
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+    });
+}
+
+#[test]
 fn cloned_tool_contexts_share_write_locks() {
     let ctx = crate::tools::test_support::stub_ctx(&AgentMode::Build);
     let cloned = ctx.clone();

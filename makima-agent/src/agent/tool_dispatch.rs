@@ -1453,9 +1453,18 @@ async fn execute_tool_calls(
     // Kept until the results are in the history, and by a call that moves to
     // the background until its agent has the result.
     let passes = pass_gate(&runnable, ctx, cancel_reason).await;
-    if passes.len() < runnable.len() && cancel_reason.is_some_and(ReasonedCancelToken::is_suspended)
-    {
-        return Err(AgentError::Cancelled);
+    if ctx.managed_turn.is_some() && passes.len() < runnable.len() {
+        if restarting || cancel_reason.is_some_and(ReasonedCancelToken::is_suspended) {
+            return Err(AgentError::Cancelled);
+        }
+        for (id, ..) in runnable.drain(..) {
+            let done = ToolDoneEvent::error(id, ERROR_CANCELLED);
+            if let Some(journal) = &journal {
+                journal.record_tool_output(&done.id, &done.output);
+            }
+            event_tx.try_send(AgentEvent::ToolDone(Box::new(done.clone())));
+            immediate_errors.push(done);
+        }
     }
     let (move_tx, move_rx) = flume::unbounded::<String>();
     let (result_tx, result_rx) = flume::unbounded::<ToolDoneEvent>();
