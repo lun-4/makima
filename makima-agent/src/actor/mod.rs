@@ -1243,6 +1243,9 @@ pub struct ActorRestoration {
     pub preambles: Vec<(MakimaId, String)>,
     pub history: HistorySnapshot,
     pub results: Vec<TurnResult>,
+    /// From the last stored result, also when {results} lacks it because its
+    /// payload could not be read.
+    pub last_request: Option<(TurnId, MakimaId)>,
     pub deliveries: Vec<Arc<ChildDelivery>>,
     pub delivery_seen: Vec<TurnId>,
     pub usage: TokenUsage,
@@ -1463,6 +1466,7 @@ impl AgentActorHandle {
                 .set_holds_every_turn(restoration.hold_every_origin);
             state.preambles = restoration.preambles;
             state.policy_generation = restoration.generation;
+            state.last_request = restoration.last_request;
             state.delivery_seen = restoration.delivery_seen.into();
             let latest_continuation = restoration
                 .admitted
@@ -1565,7 +1569,6 @@ impl AgentActorHandle {
             {
                 let turn = result.outcome.turn_id();
                 state.latest = Some(result.outcome.clone());
-                state.last_request = result.outcome.request_end().map(|end| (turn, end));
                 state.retained_order.push_back(turn);
                 outcomes.insert(turn, result.outcome.clone());
                 tickets.insert(
