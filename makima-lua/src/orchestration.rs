@@ -46,7 +46,7 @@ use std::{
 mod catalog;
 mod command_host;
 mod targets;
-pub use catalog::{ACTIVE_DISCOVERY_BOUND, Discovery, ModelCatalog};
+pub use catalog::{ACTIVE_DISCOVERY_BOUND, AUTH_CHECK_BOUND, Discovery, ModelCatalog};
 pub use command_host::PinnedCommandHost;
 pub use targets::AgentOrchestration;
 
@@ -602,12 +602,10 @@ impl FrontendServices for HeadlessServices<'_> {
                 Arc::new_cyclic(|services| {
                     let (config, completion) =
                         journal_child_persistence(self.label, services.clone());
-                    frontend_root(self.catalog, root.clone(), config, coordinator)
-                        .with_completion(completion)
+                    frontend_root(root.clone(), config, coordinator).with_completion(completion)
                 })
             } else {
                 Arc::new(frontend_root(
-                    self.catalog,
                     root.clone(),
                     Arc::new(|_, publication| Ok(nonpersistent_config_mutation(publication))),
                     coordinator,
@@ -642,14 +640,13 @@ impl FrontendServices for HeadlessServices<'_> {
 /// Root config goes through
 /// {coordinator}, children through {child_config}.
 pub fn frontend_root(
-    catalog: &ModelCatalog,
     target: TrustedTarget,
     child_config: ConfigMutationReserver,
     coordinator: SessionCoordinatorHandle,
 ) -> AgentOrchestration {
     let root_id = target.target.id();
     let root = target.target.clone();
-    let services = AgentOrchestration::new(catalog.models());
+    let services = AgentOrchestration::default();
     services.register_root(
         target,
         Some(Arc::new(move |target, publication| {
@@ -796,8 +793,13 @@ pub trait OrchestrationServices: Send + Sync + 'static {
         Err("host target template is unavailable".into())
     }
 
-    fn available_models(&self, _target: &AgentRef) -> Result<Vec<Model>, String> {
-        Err("host model catalog is unavailable".into())
+    fn available_models(&self, target: &AgentRef) -> Result<Vec<Model>, String> {
+        let template = self.template(target)?;
+        Ok(template
+            .listed_models()
+            .iter()
+            .filter_map(|model| template.providers.model(model).ok())
+            .collect())
     }
 
     fn command_runner(&self, _target: &AgentRef) -> Result<CommandRunner, String> {

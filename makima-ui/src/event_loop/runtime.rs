@@ -229,7 +229,7 @@ impl PreparedSessionRuntime {
             Ok(session) => session,
             Err(error) => {
                 // A session created here that failed to publish, as during
-                // a store outage, must not land empty once the store is back.
+                // a store outage, must not land once the store is back.
                 if created {
                     checkpoint.abandon();
                 }

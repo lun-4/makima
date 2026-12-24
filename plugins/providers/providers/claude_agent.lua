@@ -11,6 +11,7 @@ local codec = require("providers.anthropic")
 local compat = require("providers.openai_compat")
 local conversations = require("providers.claude_agent_conversations")
 local convert = require("providers.claude_agent_convert")
+local thinking = require("providers.thinking")
 local usage = require("providers.usage")
 
 local M = {}
@@ -20,10 +21,14 @@ local MANUAL_DELIVERY = CONTRACT.delivery.manual
 
 M.ID = "claude-agent"
 M.STATE_DIR = "claude-agent"
+M.NOT_INSTALLED = "Claude Code is not installed"
 M.CACHE_FILE = "claude-agent-models.json"
+M.WINDOWS_FILE = "claude-agent-windows.json"
 M.RECORDS_DIR = "conversations"
 M.PROBE_TTL_SECS = 60
 M.USAGE_TTL_SECS = 40
+-- How many Claude Code processes report context windows at the same time.
+M.WINDOW_WORKERS = 4
 
 local LONG_CONTEXT_SUFFIX = "[1m]"
 -- Claude Code's own pick, which changes under the user; Makima names a model.
@@ -31,14 +36,33 @@ local CLAUDE_DEFAULT = "default"
 local TIERS = { { "opus", "strong" }, { "sonnet", "medium" }, { "haiku", "weak" } }
 local LOGIN_COMMAND = { "claude", "auth", "login" }
 
+-- {model} with the levels its requests are sent as.
+local function with_levels(model)
+  local out = table.clone(model)
+  out.thinking_levels = thinking.levels(conversations.dialect(model))
+  -- A typed budget goes out as a token count, which nothing caps.
+  out.thinking_levels.max_budget = nil
+  return out
+end
+
+-- Copies of {models} for the cache, whose readers work the levels out again.
+local function without_levels(models)
+  local out = {}
+  for i, model in ipairs(models) do
+    out[i] = table.clone(model)
+    out[i].thinking_levels = nil
+  end
+  return out
+end
+
 local function alias(id, tier)
-  return {
+  return with_levels({
     id = id,
     tier = tier,
     context_window = codec.CONTEXT_WINDOW,
     supports_thinking = true,
     supports_vision = true,
-  }
+  })
 end
 
 -- Claude Code's aliases, for when no discovery was ever cached.
@@ -62,22 +86,58 @@ function M.api_prices()
   return prices
 end
 
--- Where discovery is cached, or nil where the host has no cache directory.
-function M.cache_path()
+-- Where {file} is cached, or nil where the host has no cache directory.
+function M.cache_path(file)
   local dir = makima.env.cache_dir()
-  return dir and makima.fs.joinpath(dir, M.CACHE_FILE)
+  return dir and makima.fs.joinpath(dir, file)
+end
+
+local function read_cache(path)
+  local text = path and makima.fs.metadata(path) and makima.fs.read(path)
+  local value = text and makima.json.decode(text)
+  return type(value) == "table" and value or nil
+end
+
+local function write_cache(path, value)
+  if not path then
+    return
+  end
+  local _, err = makima.fs.atomic_write(path, assert(makima.json.encode(value)))
+  if err then
+    makima.log.warn("claude-agent: cache not written: " .. err)
+  end
 end
 
 -- The models the last discovery cached at {path}, else `M.MODELS`. The host
 -- resolves a saved model, and checks its `/thinking` level, against these
--- before discovery answers.
+-- before discovery answers. The levels are worked out again, since another
+-- version may have written the file.
 function M.cached_models(path)
-  local text = path and makima.fs.metadata(path) and makima.fs.read(path)
-  local models = text and makima.json.decode(text)
-  if type(models) == "table" and #models > 0 then
-    return models
+  local models = read_cache(path)
+  if not models or #models == 0 then
+    return M.MODELS
   end
-  return M.MODELS
+  for i, model in ipairs(models) do
+    models[i] = with_levels(model)
+  end
+  return models
+end
+
+local function efforts_of(row)
+  return (thinking.parse_levels(type(row.supportedEffortLevels) == "table" and row.supportedEffortLevels or {}))
+end
+
+-- What {row} says about the model's thinking, for `conversations.dialect`, or
+-- nil when it says nothing. Claude Code leaves the effort levels out for a model
+-- without any, which counts only when {reports_effort}: other rows have them.
+local function reported_thinking(row, reports_effort)
+  local efforts = efforts_of(row)
+  local reported = {
+    efforts = #efforts > 0 and efforts or nil,
+    no_effort = #efforts == 0 and reports_effort or nil,
+    always_thinks = row.supportsThinkingOff == false or nil,
+  }
+  return next(reported) and reported or nil
 end
 
 -- A descriptor for a model {row} of Claude Code's `initialize` answer, with
@@ -87,7 +147,8 @@ end
 -- it until the user picks another. Only aliases get a tier, so each tier's
 -- default is the newest model of its family. Without a reported window, the
 -- `[1m]` suffix decides.
-function M.describe(row, context_window)
+-- {reports_effort} says whether any row of the answer has effort levels.
+function M.describe(row, context_window, reports_effort)
   local value = row.value
   if type(value) ~= "string" or value == CLAUDE_DEFAULT then
     return nil
@@ -105,13 +166,14 @@ function M.describe(row, context_window)
   end
   local long = id:sub(-#LONG_CONTEXT_SUFFIX) == LONG_CONTEXT_SUFFIX
   local reported = type(context_window) == "number" and context_window > 0 and context_window or nil
-  return {
+  return with_levels({
     id = id,
     tier = not long and tier or nil,
     context_window = reported or (long and codec.LONG_CONTEXT_WINDOW or codec.CONTEXT_WINDOW),
     supports_thinking = row.supportsAdaptiveThinking ~= false,
     supports_vision = true,
-  }
+    provider_data = reported_thinking(row, reports_effort),
+  })
 end
 
 -- A descriptor for {info} when it reaches prepare undescribed, else nil.
@@ -145,14 +207,15 @@ function M.parse_usage(plan)
   return { plan = plan.plan, limits = limits }
 end
 
+-- {load}'s last result for {ttl} seconds, unless the call asks to {refresh}.
 local function cached(ttl, load)
   local value, expires
-  return function()
+  return function(refresh)
     local now = makima.time.now().secs
-    if value and now < expires then
+    if value and not refresh and now < expires then
       return value
     end
-    local result, err = load()
+    local result, err = load(refresh)
     if result then
       value, expires = result, now + ttl
     end
@@ -165,12 +228,22 @@ local function state_path(...)
   return dir and makima.fs.joinpath(dir, M.STATE_DIR, ...)
 end
 
--- Starts Claude Code without a prompt, makes no model call, and runs {use}
--- on its session and `initialize` answer.
-local function probe(command, use)
-  local deadline = claude_code.clock() + claude_code.READY_TIMEOUT_SECS
-  local launch = { command = command, persist = false, deadline = deadline }
-  local session, err = claude_code.start(launch, makima.uv.os_environ())
+local function probe_deadline()
+  return claude_code.clock() + claude_code.READY_TIMEOUT_SECS
+end
+
+-- Starts Claude Code for {launch} (`command`, and optionally `model` and
+-- `deadline`) without a prompt, makes no model call, and runs {use} on its
+-- session and `initialize` answer.
+local function probe(launch, use)
+  local deadline = launch.deadline or probe_deadline()
+  if claude_code.clock() >= deadline then
+    return nil, claude_code.PROBE_TIMEOUT
+  end
+  local session, err = claude_code.start(
+    { command = launch.command, model = launch.model, persist = false, deadline = deadline },
+    makima.uv.os_environ()
+  )
   if not session then
     return nil, err
   end
@@ -188,27 +261,97 @@ local function probe(command, use)
   return value, probe_err
 end
 
--- Each model's context window from Claude Code's own accounting; a model it
--- cannot answer for is left out.
-local function context_windows(session, models)
-  local windows = {}
-  for _, row in ipairs(models) do
-    if session:expired() then
-      break
+local function context_window(session)
+  local context = session:request("get_context_usage", { detail = "summary" })
+  local tokens = type(context) == "table" and tonumber(context.rawMaxTokens)
+  return tokens and tokens > 0 and tokens or nil
+end
+
+-- Adds the context window of each of {models} (`id` and `value`) to
+-- {windows} by id, from Claude Code's own accounting; a model it cannot
+-- answer for is left out. A session only reports the window of the model it
+-- runs on, and it sends a real request to check a full model id it is
+-- switched to. A process started on the model sends none.
+local function measure_windows(command, deadline, models, windows)
+  local taken = 0
+  local function worker()
+    while taken < #models do
+      taken = taken + 1
+      local model = models[taken]
+      windows[model.id] = probe({ command = command, model = model.value, deadline = deadline }, context_window)
     end
-    if session:request("set_model", { model = row.value }) then
-      local context = session:request("get_context_usage", { detail = "summary" })
-      local tokens = type(context) == "table" and tonumber(context.rawMaxTokens)
-      if tokens and tokens > 0 then
-        windows[row.value] = tokens
+  end
+  local workers = {}
+  for i = 1, math.min(M.WINDOW_WORKERS, #models) do
+    workers[i] = worker
+  end
+  for _, result in ipairs(makima.async.gather(workers)) do
+    if not result.ok then
+      makima.log.warn("claude-agent: context window probe failed: " .. result.err)
+    end
+  end
+end
+
+-- What a model's window depends on besides the model: Claude Code's version
+-- and what the account may use. Hashed, so the cache holds no address.
+local function windows_owner(init)
+  local account = type(init.account) == "table" and init.account or {}
+  local parts = {
+    init.claude_code_version,
+    account.email or "",
+    account.organization or "",
+    account.subscriptionType or "",
+  }
+  return claude_code.hex(makima.crypto.sha256(makima.json.encode(parts)))
+end
+
+local function saved_windows(path, owner)
+  local saved = read_cache(path)
+  return saved and saved.owner == owner and type(saved.windows) == "table" and saved.windows or {}
+end
+
+-- Descriptors of the models Claude Code offers. Their context windows come
+-- from {path} where an earlier discovery saved them, unless the call asks to
+-- {refresh}. Everything is read before one deadline.
+local function offered_models(command, path, refresh)
+  local deadline = probe_deadline()
+  local init, err = probe({ command = command, deadline = deadline }, function(_, init)
+    return init
+  end)
+  if not init then
+    return nil, err
+  end
+  local owner = windows_owner(init)
+  local windows = refresh and {} or saved_windows(path, owner)
+  local offered, unmeasured, seen, reports_effort = {}, {}, {}, false
+  for _, row in ipairs(type(init.models) == "table" and init.models or {}) do
+    reports_effort = reports_effort or #efforts_of(row) > 0
+    local model = M.describe(row)
+    if model and not seen[model.id] then
+      seen[model.id] = true
+      offered[#offered + 1] = { id = model.id, row = row }
+      if not windows[model.id] then
+        unmeasured[#unmeasured + 1] = { id = model.id, value = row.value }
       end
     end
   end
-  return windows
+  if #unmeasured > 0 then
+    measure_windows(command, deadline, unmeasured, windows)
+    write_cache(path, { owner = owner, windows = windows })
+    if claude_code.clock() >= deadline then
+      return nil, claude_code.PROBE_TIMEOUT
+    end
+  end
+  local models = {}
+  for i, model in ipairs(offered) do
+    models[i] = M.describe(model.row, windows[model.id], reports_effort)
+  end
+  return models
 end
 
--- {cache} is where discovery is kept between runs, nil to keep none.
-function M.provider(cache)
+-- {cache} is where discovery is kept between runs, and {windows_cache} the
+-- context windows it measured; nil keeps none.
+function M.provider(cache, windows_cache)
   local spec = {
     id = M.ID,
     display_name = "Claude Agent",
@@ -251,20 +394,17 @@ function M.provider(cache)
         end,
       }),
       status = cached(M.PROBE_TTL_SECS, function()
-        return probe(command(config), function(_, init)
+        return probe({ command = command(config) }, function(_, init)
           if conversations.logged_in(init.account) then
             return init.account
           end
         end)
       end),
-      models = cached(M.PROBE_TTL_SECS, function()
-        return probe(command(config), function(session, init)
-          local models = type(init.models) == "table" and init.models or {}
-          return { models = models, windows = context_windows(session, models) }
-        end)
+      models = cached(M.PROBE_TTL_SECS, function(refresh)
+        return offered_models(command(config), windows_cache, refresh)
       end),
       usage = cached(M.USAGE_TTL_SECS, function()
-        return probe(command(config), function(session)
+        return probe({ command = command(config) }, function(session)
           return session:request("get_usage", { skip_behaviors = true })
         end)
       end),
@@ -273,9 +413,18 @@ function M.provider(cache)
     return entry
   end
 
+  -- Whether {err} only says that this machine has no Claude Code.
+  local function not_installed(config, err)
+    return command(config) == nil
+      and err:sub(1, #claude_code.START_FAILED) == claude_code.START_FAILED
+      and makima.fn.executable(claude_code.COMMAND) == 0
+  end
+
   function spec.auth_status(_, config)
     local account, err = shared(config).status()
-    if err then
+    if err and not_installed(config, err) then
+      return { state = "missing", detail = M.NOT_INSTALLED }
+    elseif err then
       return { state = "failed", detail = err }
     elseif not account then
       return { state = "missing", detail = conversations.NOT_LOGGED_IN }
@@ -283,30 +432,21 @@ function M.provider(cache)
     return { state = "configured", detail = account.email or account.subscriptionType }
   end
 
-  function spec.discover(_, config)
-    local found, err = shared(config).models()
-    if not found then
+  function spec.discover(_, config, refresh)
+    local models, err = shared(config).models(refresh)
+    if not models then
       -- Discovery is best effort: a missing or logged out Claude Code only
-      -- matters to a step. `prepare` reports it then, and `auth_status`
-      -- from the login picker, so the cached models stay listed.
+      -- matters to a step, and `prepare` reports it then. The cached models
+      -- still describe a model already in use; `auth_status` decides whether
+      -- they are listed.
       makima.log.debug("claude-agent: model discovery failed: " .. tostring(err))
       return M.cached_models(cache)
     end
-    local models, seen = {}, {}
-    for _, row in ipairs(found.models) do
-      local model = M.describe(row, found.windows[row.value])
-      if model and not seen[model.id] then
-        seen[model.id] = true
-        models[#models + 1] = model
-      end
+    if #models == 0 then
+      return M.cached_models(cache)
     end
-    if cache and #models > 0 then
-      local _, write_err = makima.fs.atomic_write(cache, assert(makima.json.encode(models)))
-      if write_err then
-        makima.log.warn("claude-agent: model cache not written: " .. write_err)
-      end
-    end
-    return #models > 0 and models or M.cached_models(cache)
+    write_cache(cache, without_levels(models))
+    return models
   end
 
   function spec.prepare(_, info, config)

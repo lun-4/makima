@@ -11,6 +11,9 @@ pub const DISMISSED: &str = r#"{"dismissed":true}"#;
 
 const FORM_TITLE: &str = "Makima question";
 const FORM_MESSAGE: &str = "Makima needs your input";
+/// The form is sent sorted by key, so this one has to sort after `q1..qN`.
+pub const FEEDBACK_KEY: &str = "user_feedback";
+const FEEDBACK_TITLE: &str = "Feedback for the model (optional)";
 
 fn labels(options: Option<&Vec<Value>>) -> Vec<String> {
     options
@@ -24,7 +27,8 @@ fn labels(options: Option<&Vec<Value>>) -> Vec<String> {
 
 /// Maps the `question` tool input onto an ACP v1 elicitation form: one
 /// property per question, single-select enums for option questions,
-/// multi-select arrays for `multiSelect`, plain strings for free text.
+/// multi-select arrays for `multiSelect`, plain strings for free text. An
+/// optional string at the end takes feedback on the form as a whole.
 pub fn build_form(
     questions: &Value,
     sid: &SessionId,
@@ -62,6 +66,8 @@ pub fn build_form(
         };
         schema = schema.property(key, property, true);
     }
+    let feedback = StringPropertySchema::new().title(FEEDBACK_TITLE);
+    schema = schema.property(FEEDBACK_KEY, feedback, false);
     Some(CreateElicitationRequest::new(
         ElicitationFormMode::new(
             ElicitationScope::Session(
@@ -75,12 +81,15 @@ pub fn build_form(
 }
 
 /// Encodes the client's answer for the awaiting `question` tool: a dense
-/// answers array on `accept`, a dismiss marker on `decline`/`cancel`.
+/// answers array and the feedback, if any, on `accept`, a dismiss marker on
+/// `decline`/`cancel`.
 pub fn response_payload(response: CreateElicitationResponse) -> String {
     match response.action {
         ElicitationAction::Accept(accept) => {
             let mut answers: Vec<Vec<String>> = Vec::new();
-            if let Some(content) = accept.content {
+            let mut feedback = None;
+            if let Some(mut content) = accept.content {
+                feedback = content.remove(FEEDBACK_KEY);
                 let mut entries: Vec<(String, ElicitationContentValue)> =
                     content.into_iter().collect();
                 entries
@@ -94,7 +103,13 @@ pub fn response_payload(response: CreateElicitationResponse) -> String {
                     })
                     .collect();
             }
-            serde_json::json!({ "answers": answers }).to_string()
+            let mut payload = serde_json::json!({ "answers": answers });
+            if let Some(ElicitationContentValue::String(text)) = feedback
+                && !text.trim().is_empty()
+            {
+                payload["feedback"] = text.trim().into();
+            }
+            payload.to_string()
         }
         _ => DISMISSED.to_owned(),
     }
@@ -135,7 +150,8 @@ mod tests {
             panic!("expected form mode");
         };
         let schema = &form.requested_schema;
-        assert_eq!(schema.properties.len(), 3);
+        let keys: Vec<_> = schema.properties.keys().collect();
+        assert_eq!(keys, ["q1", "q2", "q3", FEEDBACK_KEY]);
         assert_eq!(
             schema.required,
             Some(vec!["q1".into(), "q2".into(), "q3".into()])
@@ -166,9 +182,12 @@ mod tests {
         assert!(build_form(&json!({ "questions": [] }), &SessionId::from("s"), "t").is_none());
     }
 
-    #[test]
-    fn accept_maps_content_to_dense_answers() {
+    #[test_case(Some("Not yet\n"), json!("Not yet"); "feedback")]
+    #[test_case(Some(" "), Value::Null; "blank_feedback")]
+    #[test_case(None, Value::Null; "no_feedback")]
+    fn accept_maps_content_to_dense_answers(feedback: Option<&str>, expected: Value) {
         let mut content = BTreeMap::new();
+        content.extend(feedback.map(|text| (FEEDBACK_KEY.to_owned(), text.into())));
         content.insert("q1".into(), ElicitationContentValue::String("a".into()));
         content.insert(
             "q2".into(),
@@ -179,6 +198,7 @@ mod tests {
         ));
         let payload: Value = serde_json::from_str(&response_payload(response)).unwrap();
         assert_eq!(payload["answers"], json!([["a"], ["x", "y"]]));
+        assert_eq!(payload["feedback"], expected);
     }
 
     #[test_case(ElicitationAction::Decline; "decline")]

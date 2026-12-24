@@ -106,6 +106,7 @@ impl makima_commands::CommandHost for RecordingCommandHost {
                 let response = match request {
                     HostContextRequest::Models => HostContextResponse::Models {
                         listed: Arc::from([ModelId::new("openai", "gpt-5")]),
+                        uncertain: Arc::default(),
                         unlisted: Arc::default(),
                     },
                     HostContextRequest::ThemeNames => {
@@ -763,7 +764,7 @@ fn an_unlisted_id_still_names_its_model(argument: &str, expected: Result<&str, &
         "p/same-long",
         "q/same-long",
     ]);
-    let resolved = resolve_model(argument, &listed, &unlisted)
+    let resolved = resolve_model(argument, &listed, &unlisted, &[])
         .map(|model| model.to_string())
         .map_err(|error| error.to_string());
     match (resolved, expected) {

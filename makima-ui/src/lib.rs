@@ -43,10 +43,12 @@ mod plan_approval;
 mod terminal;
 mod terminal_da;
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use color_eyre::Result;
 use makima_agent::ToolOutput;
+use makima_agent::journal::SessionJournalSnapshot;
 use makima_domain::id::MakimaId;
 #[cfg(test)]
 use makima_lua::Bundle;
@@ -74,7 +76,7 @@ pub enum RunOutcome {
         code: i32,
     },
     Reload {
-        tabs: Vec<MakimaId>,
+        tabs: Vec<Arc<SessionJournalSnapshot>>,
         focused: usize,
     },
 }
@@ -91,7 +93,7 @@ pub fn run(params: EventLoopParams, initial_prompt: Option<String>) -> Result<Ru
     }
     Ok(match report.exit {
         components::ExitRequest::Reload => RunOutcome::Reload {
-            tabs: report.tabs.iter().map(|session| session.id).collect(),
+            tabs: report.tabs,
             focused: report.focused,
         },
         exit => {

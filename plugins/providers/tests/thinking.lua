@@ -47,6 +47,60 @@ t.case("effort_snaps_to_dialect", function()
   end
 end)
 
+local TOKENS = { minimal = 1024, low = 2000, medium = 4000, high = 6000, xhigh = 8000, max = 10000 }
+
+-- {levels} for the six efforts, with what off and adaptive are sent as.
+local function levels(off, adaptive, efforts, max_budget)
+  local out = table.clone(efforts)
+  out.off, out.adaptive, out.max_budget = off, adaptive, max_budget
+  return out
+end
+
+local function every(sent)
+  local out = {}
+  for _, level in ipairs(thinking.LEVELS) do
+    out[level] = sent
+  end
+  return out
+end
+
+t.case("levels_say_what_each_setting_is_sent_as", function()
+  local to_high = { minimal = "minimal", low = "low", medium = "medium", high = "high", xhigh = "high", max = "high" }
+  for name, case in pairs({
+    standard = { thinking.dialects.standard, levels("off", "medium", to_high, 10000) },
+    explicit_off = {
+      thinking.dialects.glm,
+      levels("off", "high", {
+        minimal = "high",
+        low = "high",
+        medium = "high",
+        high = "high",
+        xhigh = "xhigh",
+        max = "xhigh",
+      }, 10000),
+    },
+    level_left_to_the_api = { thinking.dialects.deepseek, levels("off", "adaptive", every("max"), 10000) },
+    off_asks_for_the_least = {
+      { supported = { "low" }, adaptive = "low", off = "low" },
+      levels("low", "low", every("low"), 10000),
+    },
+    never_off = { { supported = { "high" }, off = false }, levels("adaptive", "adaptive", every("high"), 10000) },
+    only_on_or_off = { {}, levels("off", "adaptive", every("adaptive"), 10000) },
+    tokens = { thinking.dialects.tokens, levels("off", "adaptive", TOKENS, 10000) },
+    tokens_without_adaptive = {
+      { budget = true, adaptive = "high" },
+      levels("off", TOKENS.high, TOKENS, 10000),
+    },
+  }) do
+    t.same(thinking.levels(case[1], 10000), case[2], name)
+  end
+end)
+
+t.case("levels_of_an_unknown_window_cap_no_token_budget", function()
+  t.eq(thinking.levels(thinking.dialects.tokens).max_budget, nil)
+  t.eq(thinking.levels(thinking.dialects.standard).max_budget, thinking.FALLBACK_MAX_BUDGET)
+end)
+
 t.case("apply_local_picks_declared_fragment", function()
   local fields = {
     off = { think = false },

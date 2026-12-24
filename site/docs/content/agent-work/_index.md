@@ -31,6 +31,8 @@ Instruction changes on disk do not silently replace the session's recorded conte
 
 ### Session storage
 
+A new session is saved as soon as you send its first message. A draft or a mode change alone does not save it, so a tab you never used leaves nothing behind. Things you cannot enter again do save it: the output of a `!` command, a post, a subagent, or state that a plugin keeps.
+
 The session log is append-only. It keeps every saved message, including cut-off branches and the original messages from before compaction, until the session is deleted. Saved TUI, SDK, and ACP sessions also retain tool outputs, posts, and usage, including recorded cost.
 
 If a write fails, the terminal UI shows an unsaved warning. Makima keeps the records in memory and retries while agents keep working. If any records remain unsaved at quit, Makima warns before exiting. Unsaved records may be lost on exit or crash.
@@ -41,6 +43,8 @@ In the terminal UI, `Esc Esc` opens the rewind picker in any idle agent's chat, 
 
 - Current context lists user turns in the viewed agent's current conversation. Selecting a prompt rewinds the conversation to just before that prompt and returns the prompt to the input box.
 - Rewound lists the viewed agent's prompts outside its current context, including prompts from cut-off branches and from before compaction. Selecting one returns to that branch of the conversation.
+
+Rewinding the main agent to its first prompt leaves its chat without messages, but the session keeps them. It stays in `/sessions` under its title. Open it to send a new prompt, or to go back to a branch under Rewound.
 
 Selecting a prompt appends a fork to the session log and drops the viewed agent's pending messages. Only that agent's conversation and pending input change. Other agents keep their conversations and queues, and any running work continues. Pending child reports remain eligible for delivery. Makima does not redeliver reports the parent has already consumed. Mode, plan, configuration, rules, recorded context, plugin state, and files stay unchanged.
 

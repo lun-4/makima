@@ -110,6 +110,7 @@ macro_rules! store_contract_tests {
             settings_round_trip,
             settings_write_only_while_expected_holds,
             recent_models_trimmed,
+            recent_models_include_those_of_sessions,
             input_history_trimmed,
             trusted_folders_round_trip,
             plugin_state_fenced_by_lease,
@@ -1030,6 +1031,23 @@ pub fn recent_models_trimmed(make: &MakeStore) {
         ["c", "e", "d", "b"]
     );
     assert_eq!(store.recent_models(1).unwrap(), ["c"]);
+}
+
+pub fn recent_models_include_those_of_sessions(make: &MakeStore) {
+    let h = make(ManualClock::default().clock());
+    let store = &*h.store;
+    let of_sessions = new_session("", CWD, LOG_FORMAT_VERSION).model;
+    published(store);
+    published(store);
+
+    assert_eq!(
+        store.push_recent_model("a", RECENT_MAX).unwrap(),
+        ["a", &of_sessions]
+    );
+    assert_eq!(
+        store.push_recent_model(&of_sessions, RECENT_MAX).unwrap(),
+        [&*of_sessions, "a"]
+    );
 }
 
 pub fn input_history_trimmed(make: &MakeStore) {

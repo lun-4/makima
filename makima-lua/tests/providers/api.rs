@@ -16,10 +16,10 @@ use makima_lua::test_support::HANG_GUARD;
 use makima_lua::test_support::bounded;
 use makima_lua::test_support::poll_until;
 use makima_providers::{
-    AgentError, ContentBlock, ConversationEnd, ConversationLink, ConversationRelation, ImageLimits,
-    Invocation, InvocationPurpose, Message, ModelId, ModelSettings, ModelTiers, PreparedProvider,
-    ProviderEvent, ProviderRegistry, RequestDelivery, RequestDeliveryTracker, RetryKind, Role,
-    StopReason, TokenUsage, UsageLimit, UsageWindow,
+    AgentError, ContentBlock, ConversationEnd, ConversationLink, ConversationRelation, Effort,
+    ImageLimits, Invocation, InvocationPurpose, Message, ModelId, ModelSettings, ModelTiers,
+    PreparedProvider, ProviderEvent, ProviderRegistry, RequestDelivery, RequestDeliveryTracker,
+    RetryKind, Role, StopReason, ThinkingConfig, TokenUsage, UsageLimit, UsageWindow,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -32,6 +32,7 @@ const OTHER_PLUGIN: &str = "other_plugin";
 const MODEL: &str = "fake-1";
 const DISPLAY_NAME: &str = "Fake Provider";
 const CONTEXT_WINDOW: u32 = 4242;
+const LEVEL_TOKENS: u32 = 19_200;
 const CONVERSATION: &str = "conv-1";
 const OPERATION: &str = "op-1";
 const AGENT: &str = "agent-1";
@@ -185,6 +186,13 @@ const ECHO_INSTANCE: &str = r#"
         end,
     }
 "#;
+
+/// The models listed once every provider has answered.
+fn discovered(providers: &ProviderRegistry, refresh: bool) -> Vec<ModelId> {
+    makima_storage::paths::init_shared_for_test();
+    smol::block_on(bounded(providers.fetch_all(refresh, |_| {})));
+    providers.listed_models(&Default::default())
+}
 
 fn registry(host: &PluginHost) -> Arc<ProviderRegistry> {
     host.provider_registry(Timeouts::default(), ModelTiers::default())
@@ -550,6 +558,45 @@ fn prepare_may_adjust_the_model_but_not_its_id() {
     assert!(matches!(error, AgentError::Config { .. }), "{error}");
 }
 
+#[test]
+fn a_descriptor_says_what_each_thinking_setting_is_sent_as() {
+    let (_host, prepared) = prepare_fake(&format!(
+        r#"return {{ stream = function() end }}, {{ id = "{MODEL}", thinking_levels = {{
+            off = "off", adaptive = "adaptive", minimal = "low", low = "low", medium = "low",
+            high = {LEVEL_TOKENS}, xhigh = {LEVEL_TOKENS}, max = {LEVEL_TOKENS},
+        }} }}"#
+    ));
+    let levels = prepared.model.thinking_levels.unwrap();
+    for (setting, sent) in [
+        (ThinkingConfig::Adaptive, ThinkingConfig::Adaptive),
+        (
+            ThinkingConfig::Effort(Effort::Medium),
+            ThinkingConfig::Effort(Effort::Low),
+        ),
+        (
+            ThinkingConfig::Effort(Effort::High),
+            ThinkingConfig::Budget(LEVEL_TOKENS),
+        ),
+    ] {
+        assert_eq!(levels.sends(setting), sent);
+    }
+}
+
+/// Discovery refreshes the descriptor of a model already prepared, and leaves
+/// its instance alone.
+#[test]
+fn a_request_carries_the_provider_data_its_model_has_now() {
+    let (_host, mut prepared) = prepare_fake(&marker_instance(
+        "",
+        r#"return { message = { role = "assistant",
+            content = { { type = "text", text = request.model.provider_data.knob } } } }"#,
+    ));
+    prepared.model.provider_data = Some(Arc::new(json!({ "knob": DELTA })));
+    let (events, _rx) = flume::unbounded();
+    let response = stream(&prepared, &events).unwrap();
+    assert_eq!(text(&response.message), DELTA);
+}
+
 #[test_case(
     "return nil, { status = 70000, message = 'bad status' }",
     |e| matches!(e, AgentError::Config { message } if message.contains("0 through 65535"))
@@ -766,13 +813,8 @@ fn provider_config_is_nonfatal_after_startup() {
     std::fs::write(dir.path().join(PROVIDERS_FILE), "[broken\n").unwrap();
     let providers = registry(&host);
 
-    let mut batches = Vec::new();
-    smol::block_on(bounded(providers.fetch_all(
-        &Default::default(),
-        false,
-        |batch| batches.extend(batch.models),
-    )));
-    assert!(batches.is_empty());
+    let listed = discovered(&providers, false);
+    assert!(listed.is_empty());
 }
 
 #[test]
@@ -788,14 +830,9 @@ fn prepare_and_discover_read_the_provider_config_at_call_time() {
     );
     config.save_to(&dir.path().join(PROVIDERS_FILE)).unwrap();
 
-    let mut batches = Vec::new();
-    smol::block_on(bounded(providers.fetch_all(
-        &Default::default(),
-        false,
-        |batch| batches.extend(batch.models),
-    )));
+    let listed = discovered(&providers, false);
     let id = ModelId::new(PROVIDER, CONFIGURED_URL);
-    assert!(batches.contains(&id), "{batches:?}");
+    assert!(listed.contains(&id), "{listed:?}");
 
     let model = providers.model(&id).unwrap();
     let prepared = smol::block_on(bounded(providers.prepare(model))).unwrap();
@@ -814,11 +851,7 @@ fn an_image_limit_comes_from_the_model_then_the_provider_then_the_host(
     let host = host();
     host.load_source(PLUGIN, LIMITS_SOURCE).unwrap();
     let providers = registry(&host);
-    smol::block_on(bounded(providers.fetch_all(
-        &Default::default(),
-        false,
-        |_| {},
-    )));
+    smol::block_on(bounded(providers.fetch_all(false, |_| {})));
     let model = providers.model(&ModelId::new(PROVIDER, id)).unwrap();
     let prepared = smol::block_on(bounded(providers.prepare(model))).unwrap();
     let undeclared = ImageLimits::default();
@@ -839,14 +872,9 @@ fn discover_receives_the_refresh_request(refresh: bool) {
     let host = host();
     host.load_source(PLUGIN, REFRESH_SOURCE).unwrap();
     let providers = registry(&host);
-    let mut batches = Vec::new();
-    smol::block_on(bounded(providers.fetch_all(
-        &Default::default(),
-        refresh,
-        |batch| batches.extend(batch.models),
-    )));
+    let listed = discovered(&providers, refresh);
     let id = ModelId::new(PROVIDER, refresh.to_string());
-    assert!(batches.contains(&id), "{batches:?}");
+    assert!(listed.contains(&id), "{listed:?}");
 }
 
 #[test]

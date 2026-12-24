@@ -69,6 +69,16 @@ fn session() -> StoredSession {
     StoredSession::new(ModelId::new(MODEL, MODEL), CWD)
 }
 
+/// A session the store under `root` has, so an empty append initializes its
+/// writer.
+fn stored_session(root: &Path) -> StoredSession {
+    let mut session = session();
+    session
+        .save(&StateDir::from_path(root.to_path_buf()))
+        .unwrap();
+    session
+}
+
 fn state() -> (TempDir, StateDir) {
     let tmp = tempfile::tempdir().unwrap();
     let state = StateDir::from_path(tmp.path().to_path_buf());
@@ -138,7 +148,7 @@ fn failed_atomic_append_is_not_retried(recovery: bool) {
     smol::block_on(async {
         const FOLLOWING: &str = "following";
         let (tmp, dir) = state();
-        let session = session();
+        let session = stored_session(tmp.path());
         let lease = session_lock::claim(&dir, &session.id).unwrap().unwrap();
         let (gate, appends) = failing_appends(1, injected());
         let (writer, store) = gated_writer(tmp.path(), &session, gate);
@@ -175,7 +185,7 @@ fn atomic_append_committed_before_transient_error_acks(recovery: bool) {
     smol::block_on(async {
         const FOLLOWING: &str = "following";
         let (tmp, dir) = state();
-        let session = session();
+        let session = stored_session(tmp.path());
         let lease = session_lock::claim(&dir, &session.id).unwrap().unwrap();
         let armed = Arc::new(AtomicBool::new(false));
         let fail_once = Arc::clone(&armed);
@@ -218,7 +228,7 @@ fn atomic_write_of_unknown_outcome_fails_after_bounded_attempts() {
         const FOLLOWING: &str = "following";
         const NEVER_FAILED: &str = "the atomic write of unknown outcome never failed";
         let tmp = tempfile::tempdir().unwrap();
-        let session = session();
+        let session = stored_session(tmp.path());
         let broken = Arc::new(AtomicBool::new(false));
         let (gate_broken, after_broken) = (Arc::clone(&broken), Arc::clone(&broken));
         let inner: Arc<dyn Store> = Arc::new(SqliteStore::open(tmp.path()).unwrap());
@@ -307,12 +317,17 @@ fn drain_while_the_journal_head_is_unreadable_reports_the_failure() {
         let tmp = tempfile::tempdir().unwrap();
         let broken = Arc::new(AtomicBool::new(false));
         let gate_broken = Arc::clone(&broken);
-        let (writer, _store) = gated_writer(tmp.path(), &session(), move |call| match call {
-            GateCall::Head | GateCall::Append(_) if gate_broken.load(Ordering::SeqCst) => {
-                Err(injected())
-            }
-            _ => Ok(()),
-        });
+        let (writer, _store) =
+            gated_writer(
+                tmp.path(),
+                &stored_session(tmp.path()),
+                move |call| match call {
+                    GateCall::Head | GateCall::Append(_) if gate_broken.load(Ordering::SeqCst) => {
+                        Err(injected())
+                    }
+                    _ => Ok(()),
+                },
+            );
         writer.append(Vec::new()).await.unwrap();
         broken.store(true, Ordering::SeqCst);
         let error = writer.append_fork(fork()).await.unwrap_err();
@@ -424,7 +439,7 @@ fn plain_appends_retry_past_attempt_limit(error: StoreError) {
         const FAILED_APPENDS: usize = MAX_INITIALIZE_ATTEMPTS as usize * 2;
         const QUEUED: &str = "queued while failing";
         let tmp = tempfile::tempdir().unwrap();
-        let session = session();
+        let session = stored_session(tmp.path());
         let (gate, appends) = failing_appends(FAILED_APPENDS, error);
         let (writer, store) = gated_writer(tmp.path(), &session, gate);
         writer.append(Vec::new()).await.unwrap();
@@ -447,7 +462,7 @@ fn plain_appends_retry_past_attempt_limit(error: StoreError) {
 fn oversized_append_fails_without_retrying() {
     smol::block_on(async {
         let tmp = tempfile::tempdir().unwrap();
-        let session = session();
+        let session = stored_session(tmp.path());
         let too_large = StoreError::TooLarge {
             bytes: OVERSIZED_BYTES,
             limit: OVERSIZED_BYTES - 1,
@@ -473,7 +488,7 @@ fn writer_retries_remote_timeout(committed: bool) {
         const TIMEOUTS: usize = MAX_INITIALIZE_ATTEMPTS as usize + 1;
         const PLAIN: &str = "plain";
         let tmp = tempfile::tempdir().unwrap();
-        let session = session();
+        let session = stored_session(tmp.path());
         let appends = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&appends);
         let timeout = move || {
@@ -519,7 +534,11 @@ fn reconnect_ends_backoff_and_clears_not_saved_notice(initialized: bool) {
     smol::block_on(async {
         const QUEUED: &str = "queued while disconnected";
         let tmp = tempfile::tempdir().unwrap();
-        let session = session();
+        let session = if initialized {
+            stored_session(tmp.path())
+        } else {
+            session()
+        };
         let sqlite: Arc<dyn Store> = Arc::new(SqliteStore::open(tmp.path()).unwrap());
         let fault = Arc::new(FaultStore::new(sqlite));
         let mut disconnected = false;
@@ -577,8 +596,12 @@ fn reconnect_ends_backoff_and_clears_not_saved_notice(initialized: bool) {
 #[test_case(true; "lost_after_initialization")]
 fn bound_publication_guard_fences_plain_appends(initialized: bool) {
     smol::block_on(async {
-        let (_tmp, dir) = state();
-        let session = session();
+        let (tmp, dir) = state();
+        let session = if initialized {
+            stored_session(tmp.path())
+        } else {
+            session()
+        };
         let lease = session_lock::claim(&dir, &session.id).unwrap().unwrap();
         let writer = SessionWriter::open_session(&dir, &session).unwrap();
         writer.bind_publication_guard(Some(lease.publication_guard()));
@@ -637,6 +660,28 @@ fn two_spellings_of_one_root_share_a_writer(spelling: RootSpelling) {
     let reopened = SessionWriter::open_session(&dir, &session).unwrap();
     assert!(!Arc::ptr_eq(&writer.0, &reopened.0));
     forget(&dir, session.id).unwrap();
+}
+
+#[test]
+fn new_session_reaches_the_store_with_its_first_records() {
+    smol::block_on(async {
+        const FIRST: &str = "first";
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let (writer, store) = gated_writer(tmp.path(), &session, move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+
+        writer.append(Vec::new()).await.unwrap();
+        writer.settle().await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        writer.append(vec![output(FIRST)]).await.unwrap();
+        assert_eq!(outputs(&stored_records(&*store, &session, 0)).len(), 1);
+    });
 }
 
 #[test]
@@ -776,7 +821,7 @@ fn publication_without_its_staged_records_is_attempted_again(
 fn coalesced_appends_split_at_batch_budget() {
     smol::block_on(async {
         let tmp = tempfile::tempdir().unwrap();
-        let session = session();
+        let session = stored_session(tmp.path());
         let (entered, writing) = flume::unbounded();
         let (release, gate) = flume::bounded(1);
         let (sizes_tx, sizes) = flume::unbounded();
@@ -847,7 +892,7 @@ fn one_append_over_batch_budget_goes_in_chunks() {
     smol::block_on(async {
         const PREFIX: &str = "big";
         let tmp = tempfile::tempdir().unwrap();
-        let session = session();
+        let session = stored_session(tmp.path());
         let (sizes_tx, sizes) = flume::unbounded();
         let (writer, store) = gated_writer(tmp.path(), &session, move |call| {
             if let GateCall::Append(records) = call {
@@ -886,7 +931,7 @@ fn atomic_write_over_store_limit_fails_without_abandoning() {
     smol::block_on(async {
         const FOLLOWING: &str = "following";
         let (tmp, dir) = state();
-        let session = session();
+        let session = stored_session(tmp.path());
         let lease = session_lock::claim(&dir, &session.id).unwrap().unwrap();
         let too_large = StoreError::TooLarge {
             bytes: WRITE_BATCH_BYTES + 1,
@@ -1057,7 +1102,7 @@ fn atomic_outcome_is_read_from_the_records_it_wrote(committed: bool) {
         const FOLLOWING: &str = "following";
         const FORK: &str = "fork";
         let (tmp, dir) = state();
-        let session = session();
+        let session = stored_session(tmp.path());
         let lease = session_lock::claim(&dir, &session.id).unwrap().unwrap();
         let inner: Arc<dyn Store> = Arc::new(SqliteStore::open(tmp.path()).unwrap());
         let armed = Arc::new(AtomicBool::new(false));
@@ -1181,7 +1226,7 @@ fn session_deleted_while_its_owner_stalled_is_lost_and_dropped() {
         let (gate, appends) = failing_appends(0, injected());
         let store: Arc<dyn Store> = Arc::new(GateStore::new(Arc::clone(&sqlite) as _, gate));
         install(&dir, Arc::clone(&store));
-        let session = session();
+        let session = stored_session(tmp.path());
         let id = session.id.to_string();
         let mut owner = session_lock::claim(&dir, &session.id).unwrap().unwrap();
         let writer = SessionWriter::open_leased(&dir, &session, &mut owner).unwrap();
@@ -1212,7 +1257,7 @@ fn close_ends_backoff(error: StoreError) {
     smol::block_on(async {
         const NEVER_CLOSED: &str = "the close waited out the backoff";
         let tmp = tempfile::tempdir().unwrap();
-        let session = session();
+        let session = stored_session(tmp.path());
         let inner: Arc<dyn Store> = Arc::new(SqliteStore::open(tmp.path()).unwrap());
         let (gate, _appends) = failing_appends(usize::MAX, error);
         let writer = SessionWriter::spawn(
@@ -1241,7 +1286,7 @@ fn close_ends_backoff(error: StoreError) {
 fn stalled_write_is_flagged_until_it_completes() {
     smol::block_on(async {
         let tmp = tempfile::tempdir().unwrap();
-        let session = session();
+        let session = stored_session(tmp.path());
         let (entered, writing) = flume::unbounded();
         let (release, gate) = flume::bounded(1);
         let inner: Arc<dyn Store> = Arc::new(SqliteStore::open(tmp.path()).unwrap());
@@ -1289,6 +1334,7 @@ fn typed_root_child_compaction_posts_and_draft_reload() {
         let mut session = session();
         let root = AgentId::generate();
         session.bind_root_id(root).unwrap();
+        session.save(&dir).unwrap();
         let child = AgentId::generate();
         let writer = SessionWriter::open_session(&dir, &session).unwrap();
         writer.append(Vec::new()).await.unwrap();
@@ -1552,19 +1598,20 @@ fn lease_handoff_reopens_journal_and_preserves_record_order() {
 
 #[test]
 fn explicitly_forgotten_session_can_be_recreated() {
+    const ID: &str = "recreated";
     let (_tmp, dir) = state();
     let session = session();
     smol::block_on(
         SessionWriter::open_session(&dir, &session)
             .unwrap()
-            .append(Vec::new()),
+            .append(vec![output(ID)]),
     )
     .unwrap();
     super::delete(&dir, session.id).unwrap();
     smol::block_on(
         SessionWriter::open_session(&dir, &session)
             .unwrap()
-            .append(Vec::new()),
+            .append(vec![output(ID)]),
     )
     .unwrap();
     assert_eq!(

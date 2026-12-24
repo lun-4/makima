@@ -6,6 +6,7 @@
 mod atomic_test_hook;
 pub mod auth;
 pub mod checkpoint;
+pub mod client_sessions;
 pub mod defaults;
 pub mod input_history;
 pub mod lock;

@@ -4,7 +4,7 @@ use std::sync::{Arc, Weak};
 
 use makima_agent::AgentActorHandle;
 use makima_agent::actor::{ConfigChange, EffectiveAgentConfig};
-use makima_agent::command::SessionCommandHost;
+use makima_agent::command::{SessionCommandHost, models_response};
 use makima_agent::config_change::{ConfigChangeError, ConfigChangeTicket, prepare_selection};
 use makima_agent::session::coordinator::{
     ModelPreparer, SessionCoordinatorHandle, canonical_directory, publication_claim,
@@ -76,12 +76,10 @@ impl PinnedCommandHost {
                 ))
             }),
             HostRequest::Context(HostContextRequest::Models) => Box::pin(async move {
-                let (providers, policy) =
-                    (&target.template.providers, &target.template.model_policy);
-                Ok(HostResponse::Context(HostContextResponse::Models {
-                    listed: providers.offline_ids(policy).into(),
-                    unlisted: providers.unlisted_ids(policy).into(),
-                }))
+                Ok(HostResponse::Context(models_response(
+                    &target.template.providers,
+                    &target.template.model_policy,
+                )))
             }),
             request @ HostRequest::Builtin(BuiltinOperation::ReloadContext) => {
                 self.session.request_for_actor(

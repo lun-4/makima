@@ -820,17 +820,24 @@ impl RecoveryCandidate {
         Arc::clone(&self.journal)
     }
 
+    /// Binds the journal to {writer} and saves what the open changed. Unless
+    /// {saving}, that waits in the journal until the session has content.
     pub(crate) async fn publish_staged(
         mut self,
         writer: &SessionWriter,
         guard: SessionPublicationGuard,
+        saving: bool,
     ) -> Result<(), OpenSessionError> {
         if writer.session_id() != self.session.id {
             return Err(OpenSessionError::Compose(WRONG_WRITER.into()));
         }
         let snapshot = self.journal.projection();
         self.records.extend(self.journal.take_unwritten());
-        writer.append_recovery(self.records, guard).await?;
+        if saving || snapshot.has_content() {
+            writer.append_recovery(self.records, guard).await?;
+        } else {
+            self.journal.hold(self.records);
+        }
         self.journal
             .acknowledge(&snapshot)
             .and_then(|()| self.journal.bind_writer(writer.clone()))

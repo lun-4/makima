@@ -97,9 +97,10 @@ use makima_commands::{
 use makima_config::project::{self, GatedFile, TrustQuestion};
 use makima_config::{ToolKey, UiConfig};
 use makima_domain::ModelPolicy;
+use makima_domain::ThinkingRow;
 use makima_domain::add_cost;
 use makima_lua::agent_autocmd::SESSION_CWD_CHANGED_EVENT;
-use makima_lua::orchestration::PinnedCommandTarget;
+use makima_lua::orchestration::{ModelCatalog, PinnedCommandTarget};
 use makima_lua::{
     BarReader, BarSnapshot, BuiltinAction, CompletionCtx, EventHandle, FloatConfig, HintReader,
     HintSnapshot, ItemSpec, KeymapReader, Split, ToastEntry, ToastEvent, ToastReader,
@@ -109,7 +110,7 @@ use makima_lua::{
 use makima_providers::Model;
 use makima_providers::{
     ContentBlock, Message, ModelCapabilities, ModelId, ModelSelectionPatch, ModelSettingsPatch,
-    ProviderRegistry, ThinkingConfig, format_tokens,
+    ProviderRegistry, format_tokens,
 };
 use makima_storage::StateDir;
 use makima_storage::input_history::InputHistory;
@@ -142,7 +143,6 @@ pub(crate) use notice::Notice;
 pub(crate) use queue::{
     EMPTY_PROMPT_ERR, MessageQueue, REPLACEMENT_IN_PROGRESS, RESTORE_IN_PROGRESS, SubmitOutcome,
 };
-pub(crate) use session::session_has_content;
 use session_state::{ConfigSource, SessionState};
 
 const CANCEL_MSG: &str = "Cancelled.";
@@ -490,7 +490,7 @@ pub struct App {
     pub(crate) storage: StateDir,
     pub(crate) trust_question: Option<TrustQuestion>,
     pub(crate) theme_provider: Arc<dyn ThemesProvider>,
-    pub(crate) available_models: Arc<ArcSwapOption<Vec<ModelId>>>,
+    pub(crate) available_models: ModelCatalog,
     model_picker_models: Arc<ArcSwapOption<Vec<ModelId>>>,
     pub(crate) shared_history: Option<SharedMessages>,
     pub(crate) image_paste_rx: Vec<flume::Receiver<Result<ImageSource, String>>>,
@@ -595,7 +595,7 @@ impl App {
         agent_config: &AgentConfig,
         session: AppSession,
         storage: StateDir,
-        available_models: Arc<ArcSwapOption<Vec<ModelId>>>,
+        available_models: ModelCatalog,
         mcp_reader: McpSnapshotReader,
         mcp_config_errors: McpConfigErrors,
         keymap_reader: KeymapReader,
@@ -767,7 +767,7 @@ impl App {
         model: &Model,
         session: AppSession,
         storage: StateDir,
-        available_models: Arc<ArcSwapOption<Vec<ModelId>>>,
+        available_models: ModelCatalog,
         mcp_reader: McpSnapshotReader,
         mcp_config_errors: McpConfigErrors,
         keymap_reader: KeymapReader,
@@ -1170,11 +1170,13 @@ impl App {
             .take(makima_storage::model::MAX_RECENTS)
             .collect();
         self.model_picker.set_recents(recents);
+        self.command_palette.refresh_model_arguments();
     }
 
     /// Applies the input history and recent models once they load off the
     /// UI thread. Models recorded meanwhile stay first. Neither is on screen
-    /// until the user opens it, and an open model picker repaints itself.
+    /// until the user opens it, and an open model picker or `/model` popup
+    /// repaints itself.
     fn poll_stored_state(&mut self) {
         self.input_box.poll_history();
         if let Some(stored) = self
@@ -1851,19 +1853,14 @@ impl App {
             self.menu.close();
             return;
         }
-        let current = self.displayed_config(self.active_chat).options().thinking;
-        let items = ThinkingConfig::options()
-            .iter()
-            .filter_map(|option| {
-                option
-                    .parse::<ThinkingConfig>()
-                    .ok()
-                    .map(|thinking| (*option, thinking))
-            })
-            .map(|(label, thinking)| MenuItem {
-                current: thinking == current,
-                label: label.to_string(),
-                action: MenuAction::Thinking(thinking),
+        let config = self.displayed_config(self.active_chat);
+        let held = config.options().thinking;
+        let items = ThinkingRow::choices(config.thinking_levels(), held)
+            .into_iter()
+            .map(|(setting, label)| MenuItem {
+                label,
+                current: setting == held,
+                action: MenuAction::Thinking(setting),
             })
             .collect();
         self.menu.open(MenuKind::Thinking, anchor, items);
@@ -2786,15 +2783,11 @@ impl App {
     }
 
     /// The context completion sources receive: the current mode id and the
-    /// available-models list, already loaded.
-    fn completion_ctx(&self) -> CompletionCtx {
+    /// models listed now.
+    pub(crate) fn completion_ctx(&self) -> CompletionCtx {
         CompletionCtx {
             mode: self.focused_mode().id_key().to_owned(),
-            models: self
-                .available_models
-                .load_full()
-                .map(|arc| (*arc).clone())
-                .unwrap_or_default(),
+            models: self.available_models.listed(),
         }
     }
 
@@ -4331,7 +4324,7 @@ impl App {
             | self.toasts.poll(self.toast_reader.load_full())
             | self.tick_file_picker()
             | self.tick_file_completion()
-            | self.command_palette.tick();
+            | self.command_palette.tick(self.model_picker.recents());
         dirty |= self.tick_chats();
         dirty |= self.sync_message_labels();
         while let Some(shown) = self.chats[0].take_splash_event() {
