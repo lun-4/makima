@@ -29,7 +29,6 @@ pub use api::ui::bar::{
     BarTruncate,
 };
 pub use api::ui::label::{MessageLabel, MessageLabelAgent, MessageLabelContext};
-pub use api::ui::text_head;
 pub use api::ui::toast::{
     ToastEntry, ToastEvent, ToastReader, ToastScope, ToastSnapshot, ToastSpec,
 };

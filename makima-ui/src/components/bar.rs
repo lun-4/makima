@@ -12,11 +12,10 @@ use makima_lua::{BarEntry, BarRow, BarScope, BarSide, BarSpan, BarSpanKind, BarT
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
-use unicode_width::UnicodeWidthStr;
 
 use super::split_layout::MIN_CHAT_ROWS;
 use super::tool_display::resolve_overlay_span_style;
-use super::truncate;
+use super::truncate::{self, drawn_width};
 use crate::animation::{animation_elapsed_ms, spinner_frame};
 use crate::click::ClickTarget;
 use crate::repaint::Cadence;
@@ -141,7 +140,7 @@ impl Placed<'_> {
         }
         let mut x = rect.x;
         pieces(self.entry, clock, self.shrunk, |index, span, text| {
-            let width = (text.width() as u16).min(rect.right().saturating_sub(x));
+            let width = (drawn_width(text) as u16).min(rect.right().saturating_sub(x));
             if span.id.is_some() {
                 let target = ClickTarget::BarSpan {
                     handle,
@@ -367,7 +366,9 @@ pub(crate) fn cadence<'a>(spans: impl IntoIterator<Item = &'a BarSpan>, unix_ms:
 
 fn measure(entry: &BarEntry, clock: &Clock, shrunk: Option<Shrunk>) -> usize {
     let mut width = 0;
-    pieces(entry, clock, shrunk, |_, _, text| width += text.width());
+    pieces(entry, clock, shrunk, |_, _, text| {
+        width += drawn_width(text)
+    });
     width
 }
 
@@ -410,7 +411,7 @@ fn pieces(
             return;
         }
     };
-    let (mut budget, marked) = match columns.checked_sub(CUT_MARK.width()) {
+    let (mut budget, marked) = match columns.checked_sub(drawn_width(CUT_MARK)) {
         Some(budget) => (budget, true),
         None => (columns, false),
     };
@@ -418,7 +419,7 @@ fn pieces(
         BarTruncate::End => {
             for (index, span) in content.iter().enumerate() {
                 let text = span_text(&span.kind, clock);
-                let width = text.as_str().width();
+                let width = drawn_width(text.as_str());
                 if width > budget {
                     emit(index, span, truncate::head(text.as_str(), budget));
                     if marked {
@@ -433,7 +434,7 @@ fn pieces(
         BarTruncate::Start => {
             let mut whole = content.len();
             for span in content.iter().rev() {
-                let width = span_text(&span.kind, clock).as_str().width();
+                let width = drawn_width(span_text(&span.kind, clock).as_str());
                 if width > budget {
                     break;
                 }
@@ -869,6 +870,32 @@ mod tests {
         assert_eq!(hits, expected);
     }
 
+    /// Ratatui counts a ligature letter by letter and a half-width sound mark as
+    /// a column of its own, unlike the width of the whole string. A name is
+    /// still drawn whole, and the click targets sit where the spans are drawn.
+    #[test_case("\u{633}\u{644}\u{627}\u{645}" ; "lam_alef")]
+    #[test_case("\u{ff8a}\u{ff9e}\u{ff78}\u{ff9e}" ; "sound_marks")]
+    fn measured_as_drawn(name: &str) {
+        const COLUMNS: u16 = 4;
+        const NEXT: &str = "next";
+        let items = [with(left(name, 1), |entry| {
+            entry.clickable = true;
+            entry.item.content.push(segment(NEXT));
+        })];
+        let clock = clock();
+        let area = Rect::new(0, 0, 20, 1);
+        let placed = layout_bar(&items, BarRow::Bottom, true, area.width, &clock);
+        let mut buf = Buffer::empty(area);
+        render(&mut buf, area, &placed, &clock, None);
+        // A wide grapheme leaves the cells behind it blank.
+        let symbols = buf.content().iter().map(|cell| cell.symbol().trim());
+        assert_eq!(symbols.collect::<String>(), format!("{name}{NEXT}"));
+
+        let mut targets = Vec::new();
+        placed[0].hits(area, &clock, |rect, _| targets.push(rect));
+        assert_eq!(targets, [Rect::new(COLUMNS, 0, NEXT.len() as u16, 1)]);
+    }
+
     /// Whether the item or its spans take clicks follows the contents shown.
     #[test]
     fn shorter_contents_without_ids_are_one_target() {
@@ -989,7 +1016,10 @@ mod tests {
         let entry = with(right("clock", 1), |entry| {
             entry.item.content = vec![BarSpan { kind, ..text("") }];
         });
-        assert_eq!(line(slice::from_ref(&entry), label.width() as u16), label);
+        assert_eq!(
+            line(slice::from_ref(&entry), drawn_width(label) as u16),
+            label
+        );
         assert_eq!(
             cadence(&entry.item.content, NOW_MS).paint(),
             paint_ms.map(Duration::from_millis)

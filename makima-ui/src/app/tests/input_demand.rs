@@ -107,6 +107,7 @@ fn permission_names_an_asker_from_another_chat(viewed: usize, asker: usize) {
 /// The model writes an agent's name, so no name may hide what is asked.
 #[test_case("word ".repeat(1_000) ; "long")]
 #[test_case("line\n".repeat(1_000) ; "many_lines")]
+#[test_case(format!("a{}", "\u{ff9e}".repeat(70)).repeat(30) ; "sound_marks")]
 fn agent_name_never_hides_what_a_permission_asks(name: String) {
     let mut app = app_with_subagent();
     app.chats[1].name = name;

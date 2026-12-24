@@ -545,7 +545,7 @@ fn truncate_text(lua: &Lua, text: String, max_width: usize) -> LuaResult<LuaValu
 /// Longest prefix of `s` that fits in `max_width` display columns. Char
 /// widths can add up to less than the string's width (an emoji with a
 /// presentation selector), so the cut is measured as a string too.
-pub fn text_head(s: &str, max_width: usize) -> &str {
+fn text_head(s: &str, max_width: usize) -> &str {
     let mut width = 0;
     let mut head = s;
     for (index, ch) in s.char_indices() {
