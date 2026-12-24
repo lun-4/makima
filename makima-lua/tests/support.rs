@@ -958,7 +958,7 @@ fn republish(state: &StateDir, seed: &TestSession, published: &[u8]) {
         created_at: seed.created_at,
     };
     store
-        .publish_session(&lease, head, journal_records(published).unwrap())
+        .publish_session(&lease, head, 0, journal_records(published).unwrap())
         .unwrap();
     store.release(&lease).unwrap();
 }

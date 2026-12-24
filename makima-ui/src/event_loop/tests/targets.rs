@@ -546,8 +546,7 @@ fn model_spec_requests_follow_the_pinned_target_policy() {
         let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
         let target = manager.lookup(root).unwrap();
         let Ok(HostResponse::Context(makima_commands::HostContextResponse::Models {
-            listed: models,
-            ..
+            listed, ..
         })) = target_models(
             &command_runtime
                 .target_admission(&event_loop.sessions[0].app.command_target)
@@ -556,7 +555,7 @@ fn model_spec_requests_follow_the_pinned_target_policy() {
         else {
             panic!("models request failed");
         };
-        assert_eq!(&*models, [model_id(ALLOWED)]);
+        assert_eq!(&*listed, [model_id(ALLOWED)]);
         let complete = |target: &makima_commands::TargetHandle| {
             let registry = &command_runtime.registry;
             let command = registry.resolve_for(target, "/model").unwrap();

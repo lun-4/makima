@@ -18,7 +18,7 @@ use makima_domain::id::SessionRef;
 use makima_providers::login::{AuthState, AuthStatus, InteractionService};
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
-    AgentError, ConversationEnd, Invocation, Message, Model, ModelDefaults, ModelInfo,
+    AgentError, ApiPrice, ConversationEnd, Invocation, Message, Model, ModelDefaults, ModelInfo,
     ModelSettings, ModelTiers, PreparedProvider, ProviderBackend, ProviderEvent, ProviderRegistry,
     ProviderUsage, RegisteredProvider, RequestDelivery, RequestDeliveryMarker, RetryKind,
     StopReason, StreamResponse, ThinkingConfig, TokenUsage,
@@ -129,6 +129,7 @@ fn registered(
             requests: requests.clone(),
             callbacks: Arc::new(callbacks),
             defaults: spec.defaults.clone(),
+            api_prices: spec.api_prices.clone(),
             tiers: tiers.clone(),
         }),
     })
@@ -318,6 +319,7 @@ struct LuaBackend {
     requests: Sender<Request>,
     callbacks: Arc<Callbacks>,
     defaults: ModelDefaults,
+    api_prices: Vec<ApiPrice>,
     tiers: ModelTiers,
 }
 
@@ -418,6 +420,10 @@ impl ProviderBackend for LuaBackend {
 
     fn defaults(&self) -> ModelDefaults {
         self.defaults.clone()
+    }
+
+    fn api_prices(&self) -> &[ApiPrice] {
+        &self.api_prices
     }
 
     fn discover(

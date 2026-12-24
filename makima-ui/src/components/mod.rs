@@ -448,6 +448,7 @@ pub(crate) fn test_pricing() -> ModelPricing {
 pub(crate) fn test_model() -> makima_providers::Model {
     makima_providers::Model {
         id: makima_providers::ModelId::new(TEST_MODEL_PROVIDER, "test-model"),
+        listed_id: None,
         tier: makima_providers::ModelTier::Medium,
         tool_examples: None,
         thinking_support: Some(makima_providers::ThinkingSupport::Yes),

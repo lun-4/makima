@@ -425,18 +425,48 @@ fn parsed_argument<T>(
 pub fn models_response(providers: &ProviderRegistry, policy: &ModelPolicy) -> HostContextResponse {
     HostContextResponse::Models {
         listed: providers.listed_models(policy).into(),
+        unlisted: providers.unlisted_ids(policy).into(),
         uncertain: providers.uncertain_providers(policy).into(),
     }
 }
 
 /// Resolves the text a `/model` argument names by fuzzy matching it against
-/// `models`, as the user reads them. When none matches, the error also gives
-/// the `uncertain` providers, one of which may have the model.
+/// `listed`, as the user reads them. An `unlisted` id counts when the text is
+/// that whole id, or when nothing listed matches. When none matches, the error
+/// also gives the `uncertain` providers, one of which may have the model.
 pub fn resolve_model(
     argument: &str,
-    models: &[ModelId],
+    listed: &[ModelId],
+    unlisted: &[ModelId],
     uncertain: &[String],
 ) -> Result<ModelId, CommandError> {
+    let whole: Vec<ModelId> = unlisted
+        .iter()
+        .filter(|model| *model.id == *argument)
+        .cloned()
+        .collect();
+    for models in [&whole, listed, unlisted] {
+        match match_model(argument, models) {
+            Resolution::Unique(index) => return Ok(models[index].clone()),
+            Resolution::NoMatch => {}
+            Resolution::Ambiguous => {
+                return Err(CommandError::Producer(Arc::from(format!(
+                    "ambiguous model: {argument}"
+                ))));
+            }
+        }
+    }
+    let reason = if uncertain.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", uncertain.join("; "))
+    };
+    Err(CommandError::Producer(Arc::from(format!(
+        "no model matches: {argument}{reason}"
+    ))))
+}
+
+fn match_model(argument: &str, models: &[ModelId]) -> Resolution {
     let labels: Vec<String> = models.iter().map(ToString::to_string).collect();
     let candidates = models
         .iter()
@@ -446,19 +476,7 @@ pub fn resolve_model(
             fields: vec![label, &model.provider, &model.id],
         })
         .collect::<Vec<_>>();
-    match fuzzy_resolve_candidates(argument, &candidates) {
-        Resolution::Unique(index) => Ok(models[index].clone()),
-        Resolution::NoMatch if uncertain.is_empty() => Err(CommandError::Producer(Arc::from(
-            format!("no model matches: {argument}"),
-        ))),
-        Resolution::NoMatch => Err(CommandError::Producer(Arc::from(format!(
-            "no model matches: {argument} ({})",
-            uncertain.join("; ")
-        )))),
-        Resolution::Ambiguous => Err(CommandError::Producer(Arc::from(format!(
-            "ambiguous model: {argument}"
-        )))),
-    }
+    fuzzy_resolve_candidates(argument, &candidates)
 }
 
 impl CommandBehavior for BuiltinBehavior {
@@ -509,14 +527,17 @@ impl CommandBehavior for BuiltinBehavior {
                     let model = match query.model {
                         Some(ModelName::Id(model)) => Some(model),
                         Some(ModelName::Query { query }) => {
-                            let HostContextResponse::Models { listed, uncertain } =
-                                host_context(&invocation, HostContextRequest::Models).await?
+                            let HostContextResponse::Models {
+                                listed,
+                                unlisted,
+                                uncertain,
+                            } = host_context(&invocation, HostContextRequest::Models).await?
                             else {
                                 return Err(CommandError::Producer(Arc::from(
                                     "model resolution is unavailable",
                                 )));
                             };
-                            Some(resolve_model(&query, &listed, &uncertain)?)
+                            Some(resolve_model(&query, &listed, &unlisted, &uncertain)?)
                         }
                         None => None,
                     };

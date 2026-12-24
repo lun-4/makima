@@ -312,16 +312,22 @@ impl<'a> ConfigChangeTicket<'a> {
     }
 }
 
-/// Resolves {model} under {policy} and prepares its provider.
+/// Resolves {model} under {policy} and prepares its provider. Only the resolved
+/// model tells whether {model} is another id of one that {policy} excludes.
 pub async fn prepare_model(
     model: &ModelId,
     policy: &ModelPolicy,
     prepare: &ModelPreparer,
 ) -> Result<PreparedProvider, ConfigChangeError> {
+    let rejected = || SessionOptionError::PolicyRejected(model.to_string().into()).into();
     if !policy.allows(model) {
-        return Err(SessionOptionError::PolicyRejected(model.to_string().into()).into());
+        return Err(rejected());
     }
-    prepare(model.clone()).await
+    let prepared = prepare(model.clone()).await?;
+    if !prepared.model.allowed_by(policy) {
+        return Err(rejected());
+    }
+    Ok(prepared)
 }
 
 /// The error a preparer reports for an id that names no model.
@@ -362,11 +368,17 @@ mod tests {
     use std::sync::Arc;
 
     use makima_domain::ModelPolicy;
+    use makima_providers::ModelInfo;
+    use makima_providers::test_util::offline_registry;
 
     use super::{ConfigChangeError, ModelPreparer, SessionOptionError, prepare_model};
+    use crate::headless::default_model_preparer;
 
     const ALLOWED_SPEC: &str = "anthropic/claude-sonnet-4-20250514";
     const DISALLOWED_SPEC: &str = "openai/gpt-5";
+    const PROVIDER: &str = "p";
+    const LISTED: &str = "model";
+    const UNLISTED: &str = "model-by-its-old-id";
 
     #[test]
     fn prepare_model_rejects_disallowed_spec_before_preparing() {
@@ -382,5 +394,24 @@ mod tests {
             Err(ConfigChangeError::Option(SessionOptionError::PolicyRejected(spec)))
                 if *spec == *DISALLOWED_SPEC
         ));
+    }
+
+    #[test]
+    fn prepare_model_rejects_another_id_of_an_excluded_model() {
+        let info = ModelInfo {
+            unlisted_ids: vec![UNLISTED.into()],
+            ..ModelInfo::id_only(LISTED.into())
+        };
+        let registry = offline_registry(vec![(PROVIDER, vec![info])]);
+        let prepare = default_model_preparer(Arc::new(registry));
+        let policy = ModelPolicy::new(&[], &[format!("{PROVIDER}/{LISTED}")]).unwrap();
+        let named = ModelId::new(PROVIDER, UNLISTED);
+        assert!(matches!(
+            smol::block_on(prepare_model(&named, &policy, &prepare)),
+            Err(ConfigChangeError::Option(SessionOptionError::PolicyRejected(spec)))
+                if *spec == *named.to_string()
+        ));
+        let open = ModelPolicy::default();
+        assert!(smol::block_on(prepare_model(&named, &open, &prepare)).is_ok());
     }
 }

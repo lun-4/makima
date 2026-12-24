@@ -19,7 +19,7 @@ use makima_storage::{StateDir, StorageError};
 use serde_json::json;
 
 use crate::AppSession;
-use crate::app::{App, Notice};
+use crate::app::App;
 use crate::command_runtime::CommandEvent;
 use crate::components::Action;
 
@@ -117,9 +117,7 @@ impl EventLoop<'_> {
                         self.sessions[index].app.present_frontend_feedback(feedback);
                     }
                     CommandOutcome::Failed(error) => {
-                        self.sessions[index]
-                            .app
-                            .notify(Notice::error(error.to_string()));
+                        self.sessions[index].app.notify_command_error(error);
                     }
                     CommandOutcome::ManualCompaction(_) | CommandOutcome::Completed => {}
                 }

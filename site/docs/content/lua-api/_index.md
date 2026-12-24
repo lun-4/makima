@@ -384,7 +384,7 @@ info, 3 as warn and 4 as error. 5 (OFF) drops the notice.
 
 - `{msg}` (`string`) Notice text.
 - `{level?}` (`string|integer?`) Optional. "info" (the default), "warn" or "error"; "trace" and "debug" show as info. Or a `vim.log.levels` number from 0 to 5. Any other value raises an error.
-- `{opts?}` (`table?`) Optional. `title` (string) labels the notice. `key` (string), `timeout_ms` (integer), `session_id` (string) and `agent_id` (string) are hints for the handler. Other keys reach the handler untouched.
+- `{opts?}` (`table?`) Optional. `title` (string) labels the notice. `key` (string), `timeout_ms` (integer), `session_id` (string), `agent_id` (string) and `turn_id` (string) are hints for the handler. Other keys reach the handler untouched.
 
 **Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error when the calling invocation has expired.
 
@@ -1346,8 +1346,9 @@ an id another plugin already owns fails and names both plugins.
   `id` (string) Required. The provider part of `provider/model` specs,
   made of ASCII letters, digits, `-`, `_` and `.`, not starting with `.`.
   `display_name` (string) Required.
-  `models` (table) Model descriptors: `id` plus optional
-  `context_window`, `max_output_tokens`, `pricing`, `pricing_schedule`
+  `models` (table) Model descriptors: `id` plus optional `unlisted_ids`
+  (other ids for the model, which no list shows but a user may still name
+  or allow; excluding `id` excludes them too), `context_window`, `max_output_tokens`, `pricing`, `pricing_schedule`
   (`{ windows = { { start, end } }, weekdays_only?, multiplier }`, whole
   UTC hours that scale `pricing` by `multiplier`), `supports_thinking`,
   `requires_thinking`, `supports_vision`, `max_image_edge` (the longest
@@ -1370,6 +1371,13 @@ an id another plugin already owns fails and names both plugins.
   `max_request_image_bytes` several images leave at once, so that the next
   ones do not change the start of the request, which is what a provider
   caches.
+  `api_prices` (table) Optional. `{ id, pricing }` rows with what the
+  models would cost over their vendor's API, for a provider that is paid
+  in another way, such as a subscription. A row also prices every longer id
+  its `id` starts, and the longest one wins, so models that the provider no
+  longer lists keep a price. Makima only estimates with these, as `makima
+  stats` does for usage without a recorded cost. They never become the
+  cost of a turn, and a model's own `pricing` goes first.
   `prepare` (function) Required. `prepare(ctx, model, config)` returns an
   instance for one model descriptor, optionally followed by an adjusted
   descriptor with the same id, or nil plus an error. `config` is the

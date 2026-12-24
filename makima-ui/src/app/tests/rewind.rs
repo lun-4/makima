@@ -73,6 +73,19 @@ fn rewind_entries_list_the_newest_prompt_first_and_planning_last() {
 }
 
 #[test]
+fn a_prompt_of_only_images_is_not_the_planning_session() {
+    let image = ImageSource::new(ImageMediaType::Png, "AAAA".into());
+    let target = RewindTarget {
+        id: RewindTargetId::Message(MakimaId::generate()),
+        prompt: Some(Message::user_with_images(String::new(), vec![image])),
+        cut_off: false,
+    };
+    let entries = rewind_entries(&[target]);
+    assert_eq!(entries[0].label, IMAGE_PLACEHOLDER);
+    assert!(!entries[0].planning);
+}
+
+#[test]
 fn rewind_picker_groups_targets_warns_and_routes_selection() {
     let mut app = test_app();
     app.input_box.set_input("keep draft".into());

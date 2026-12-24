@@ -294,7 +294,9 @@ impl CommandCompletion for ModelArgSource {
                 Some(name) => {
                     let model = match name {
                         ModelName::Id(model) => allowed.contains(&model).then_some(model),
-                        ModelName::Query { query } => resolve_model(&query, &allowed, &[]).ok(),
+                        ModelName::Query { query } => {
+                            resolve_model(&query, &allowed, &[], &[]).ok()
+                        }
                     };
                     match model {
                         Some(model)

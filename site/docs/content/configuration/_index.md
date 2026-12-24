@@ -34,7 +34,7 @@ makima.setup({
         max_output_lines = 3000,
     },
     provider = {
-        default_model = "anthropic/claude-sonnet-5",
+        default_model = "anthropic/claude-sonnet-5-6",
         allowed_models = { "anthropic/*", "openai/gpt-6.1-terra" },
         excluded_models = { "*/*-preview" },
     },

@@ -19,7 +19,7 @@ use makima_providers::{
     AgentError, ContentBlock, ConversationEnd, ConversationLink, ConversationRelation, ImageLimits,
     Invocation, InvocationPurpose, Message, ModelId, ModelSettings, ModelTiers, PreparedProvider,
     ProviderEvent, ProviderRegistry, RequestDelivery, RequestDeliveryTracker, RetryKind, Role,
-    StopReason, UsageLimit, UsageWindow,
+    StopReason, TokenUsage, UsageLimit, UsageWindow,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -65,6 +65,7 @@ const UNKNOWN_METHOD_ERR: &str = "names unknown auth method";
 const BAD_ALIAS_ERR: &str = "must be a valid provider id";
 const BAD_MODEL_LIMIT_ERR: &str = "models[0].max_image_edge: invalid value";
 const BAD_DEFAULT_LIMIT_ERR: &str = "defaults.max_images: invalid value";
+const NO_PRICING_ERR: &str = "missing field `pricing`";
 const DUPLICATE_METHOD_ERR: &str = "is listed twice";
 const TOP_LEVEL_ERR: &str = "may only be called at the top level during plugin load";
 const CALL_LOG: &str =
@@ -351,6 +352,7 @@ fn retained_ctx_cannot_mark_after_its_call_ended() {
 #[test_case(r#"docs = { env = "KEY" },"# , INVALID_TYPE_ERR ; "docs env not a list")]
 #[test_case(r#"models = { { id = "a", max_image_edge = -1 } },"# , BAD_MODEL_LIMIT_ERR ; "negative image limit of a model")]
 #[test_case(r#"defaults = { max_images = 0 },"# , BAD_DEFAULT_LIMIT_ERR ; "default image limit of zero")]
+#[test_case(r#"api_prices = { { id = "a" } },"# , NO_PRICING_ERR ; "api price without a price")]
 #[test_case(r#"auth_status = 1,"# , EXPECTED_FUNCTION_ERR ; "auth_status of wrong type")]
 fn invalid_spec_fields_are_rejected(extra: &str, expected: &str) {
     let error = host()
@@ -375,6 +377,28 @@ fn invalid_registrations_are_rejected(source: &str, expected: &str) {
     }
     let error = result.unwrap_err();
     assert!(error.to_string().contains(expected), "{error}");
+}
+
+/// A turn of a model with only an API price costs nothing that is recorded.
+#[test]
+fn api_prices_serve_estimates_only() {
+    let host = host();
+    let prices = r#"api_prices = {
+        { id = "plan", pricing = { input = 3, output = 0, cache_write = 0, cache_read = 0 } },
+    },"#;
+    host.load_source(PLUGIN, &spec_source(PROVIDER, prices, "return {}"))
+        .unwrap();
+    let registry = registry(&host);
+    let id = ModelId::new(PROVIDER, "plan-large");
+    let usage = TokenUsage {
+        input: 1_000_000,
+        ..TokenUsage::default()
+    };
+    let model = registry.model(&id).unwrap();
+    assert_eq!(model.billed_cost(&usage, false), None);
+    assert_eq!(model.list_cost(&usage, false), None);
+    let estimate = registry.cost_estimate(&id).unwrap();
+    assert_eq!(estimate.of(usage.billed(None).into()), 3.0);
 }
 
 #[test]

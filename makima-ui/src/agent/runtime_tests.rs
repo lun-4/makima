@@ -150,7 +150,6 @@ fn explicit_actual_root_turn_uses_current_ui_run_and_cancel_alias(cancel: bool, 
                         presentation: SubmissionPresentation {
                             id: Some(RUN_ID - 1),
                             already_displayed: true,
-                            ..Default::default()
                         },
                         ..Default::default()
                     },

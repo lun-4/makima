@@ -258,10 +258,11 @@ async fn model_for_tier(
 }
 
 fn allowed_model(ctx: &AgentContext, model: &ModelId) -> Result<Model, ModelError> {
-    if !ctx.model_policy.allows(model) {
+    let resolved = ctx.providers.model(model)?;
+    if !resolved.allowed_by(&ctx.model_policy) {
         return Err(ModelError::NotAllowed(model.clone()));
     }
-    ctx.providers.model(model)
+    Ok(resolved)
 }
 
 /// `makima.agent.resolve_model` options.

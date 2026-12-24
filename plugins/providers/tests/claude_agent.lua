@@ -1,4 +1,5 @@
 local anthropic = require("providers.anthropic")
+local anthropic_provider = require("providers.anthropic_provider")
 local claude_agent = require("providers.claude_agent")
 local claude_code = require("providers.claude_code")
 local conversations = require("providers.claude_agent_conversations")
@@ -1297,6 +1298,33 @@ end)
 
 t.case("plan_usage_without_plan_limits_is_unsupported", function()
   t.eq(claude_agent.parse_usage(convert.plan_usage({ subscription_type = "pro", rate_limits_available = false })), nil)
+end)
+
+t.case("every_model_has_the_price_of_the_api", function()
+  local spec = claude_agent.provider()
+  local function price(id)
+    local best
+    for _, row in ipairs(spec.api_prices) do
+      if id:sub(1, #row.id) == row.id and (not best or #row.id > #best.id) then
+        best = row
+      end
+    end
+    return best and best.pricing
+  end
+  local api, by_tier = {}, {}
+  for _, row in ipairs(anthropic_provider.def.models) do
+    api[row.id] = row.pricing
+    by_tier[row.tier] = by_tier[row.tier] or row.pricing
+  end
+  t.same(price("claude-opus-4-6"), api["claude-opus-4-6"])
+  t.same(price("claude-opus-5-5[1m]"), api["claude-opus-5-5"])
+  t.same(price("claude-opus-4-1-20250805"), api["claude-opus-4-0"])
+  t.same(price("opus"), by_tier.strong)
+  t.same(price("haiku"), by_tier.weak)
+  t.eq(price("gpt-5"), nil)
+  for _, model in ipairs(spec.models) do
+    t.eq(model.pricing, nil, "a plan is not billed per token: " .. model.id)
+  end
 end)
 
 t.case("an_id_discovery_no_longer_lists_is_described_at_prepare", function()
