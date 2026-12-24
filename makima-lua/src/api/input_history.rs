@@ -110,7 +110,9 @@ async fn recall(
     Ok((Some(true), None))
 }
 
-/// Deletes the prompt with {id} from the history of every session.
+/// Deletes the prompt with {id} from the history, in every session of this
+/// makima. The text itself can live on in other places, see
+/// [Prompt history](/docs/commands/#prompt-history).
 ///
 /// @param id integer Prompt id from `list()`.
 /// @return (boolean?, string?) Whether there was such a prompt, or nil and an error.

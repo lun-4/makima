@@ -96,7 +96,16 @@ Sessions run concurrently. `/new` starts a fresh session while the old one keeps
 
 `/history`, or `Ctrl+R`, lists the prompts you sent before, newest first, from every session and directory. Type to filter: the whole prompt is searched, not only the line on screen. `Ctrl+R` goes to the next older match, and `Enter` puts the prompt in the input so you can edit it before you send it. From there the arrow keys go on to the prompts around it, and your draft comes back after the newest one. `Alt+P` and `Alt+N` move by one prompt without the list.
 
-`Ctrl+D` twice deletes a prompt from the history. The session where you sent it keeps it, and so does the [archive](/docs/storage/#free-the-archive) if the prompt is from before Makima 0.7. Prompts that old show no age, because the time was not saved. `input_history_size` sets how many prompts are kept, see [Configuration](/docs/configuration/#storage).
+`Ctrl+D` twice deletes a prompt from the history. `input_history_size` sets how many prompts are kept, see [Configuration](/docs/configuration/#storage). Prompts from before Makima 0.7 show no age, because the time was not saved.
+
+A delete tidies the list, but it does not wipe the text. These can still have it:
+
+- the session where you sent the prompt
+- another Makima that is already running: the arrow keys there reach the prompt until you close it or pick a prompt from its own list
+- `makima.db`, in space that is free but not overwritten yet
+- the [archive](/docs/storage/#free-the-archive), if the prompt is from before Makima 0.7
+
+If you sent a password or a key by accident, the model provider has it too. Replace it with a new one.
 
 ## Modes and toggles
 

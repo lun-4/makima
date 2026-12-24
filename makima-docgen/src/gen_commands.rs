@@ -262,7 +262,31 @@ pub fn generate() -> color_eyre::Result<String> {
     doc_line!(out);
     doc_line!(
         out,
-        "`Ctrl+D` twice deletes a prompt from the history. The session where you sent it keeps it, and so does the [archive](/docs/storage/#free-the-archive) if the prompt is from before Makima 0.7. Prompts that old show no age, because the time was not saved. `input_history_size` sets how many prompts are kept, see [Configuration](/docs/configuration/#storage)."
+        "`Ctrl+D` twice deletes a prompt from the history. `input_history_size` sets how many prompts are kept, see [Configuration](/docs/configuration/#storage). Prompts from before Makima 0.7 show no age, because the time was not saved."
+    );
+    doc_line!(out);
+    doc_line!(
+        out,
+        "A delete tidies the list, but it does not wipe the text. These can still have it:"
+    );
+    doc_line!(out);
+    doc_line!(out, "- the session where you sent the prompt");
+    doc_line!(
+        out,
+        "- another Makima that is already running: the arrow keys there reach the prompt until you close it or pick a prompt from its own list"
+    );
+    doc_line!(
+        out,
+        "- `makima.db`, in space that is free but not overwritten yet"
+    );
+    doc_line!(
+        out,
+        "- the [archive](/docs/storage/#free-the-archive), if the prompt is from before Makima 0.7"
+    );
+    doc_line!(out);
+    doc_line!(
+        out,
+        "If you sent a password or a key by accident, the model provider has it too. Replace it with a new one."
     );
 
     doc_line!(out);
