@@ -42,7 +42,7 @@ fn id_value(model: &ModelId) -> Value {
 
 /// Rewrites the header's model in place and returns the resolver for the
 /// records that follow. A header already holding the structured form keeps it.
-pub(super) fn upgrade_header(header: &mut Value) -> Result<LegacyModels, serde_json::Error> {
+pub(crate) fn upgrade_header(header: &mut Value) -> Result<LegacyModels, serde_json::Error> {
     let model = match &header[MODEL_KEY] {
         Value::String(text) => parse(text)?,
         structured => ModelId::deserialize(structured)?,
@@ -56,7 +56,7 @@ pub(super) fn upgrade_header(header: &mut Value) -> Result<LegacyModels, serde_j
 /// log recorded for it (header, config, spawn or plan selection), so a session
 /// that switched provider keeps its usage apart. An id that appears nowhere
 /// else takes the header's provider.
-pub(super) struct LegacyModels {
+pub(crate) struct LegacyModels {
     header: ModelId,
     provider_by_id: HashMap<Arc<str>, Arc<str>>,
 }
@@ -82,7 +82,7 @@ impl LegacyModels {
         Ok(model)
     }
 
-    pub(super) fn upgrade_record(&mut self, record: &mut Value) -> Result<(), serde_json::Error> {
+    pub(crate) fn upgrade_record(&mut self, record: &mut Value) -> Result<(), serde_json::Error> {
         match record["t"].as_str() {
             Some("state" | "input") => record
                 .pointer_mut(STATE_CHANGE_POINTER)
