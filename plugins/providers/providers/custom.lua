@@ -158,11 +158,12 @@ end
 -- on the model.
 local function claude_defaults(model)
   local window, images, image_bytes = anthropic.limits(model)
+  local known = compat.describe(routes.ROUTES.anthropic.def, { id = model.id })
   return {
     context_window = window,
     max_images = images,
     max_request_image_bytes = image_bytes,
-    max_output_tokens = anthropic.MAX_OUTPUT_TOKENS,
+    max_output_tokens = known.max_output_tokens,
   }
 end
 
