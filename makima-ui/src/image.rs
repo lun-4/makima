@@ -9,20 +9,10 @@ pub(crate) use makima_providers::image_file::{
     MAX_IMAGE_BYTES, load_file_image, media_type_for, size_limit_error,
 };
 
-/// Limits for every image the UI loads or decodes, so a paste and an inline
-/// render reject the same images.
-const MAX_IMAGE_PIXELS: usize = 8_000_000;
-/// Base64 length of an image at [`MAX_IMAGE_BYTES`].
-pub(crate) const MAX_ENCODED_IMAGE_LEN: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4;
-/// Decoder allocation bound: [`MAX_IMAGE_PIXELS`] at four bytes (RGBA) each.
-pub(crate) const MAX_DECODE_ALLOC: u64 = (MAX_IMAGE_PIXELS * 4) as u64;
+const MAX_CLIPBOARD_PIXELS: usize = 8_000_000;
 /// Stands in for `#`, which `shell_words` reads as the start of a comment. No
 /// path contains it.
 const HASH_PLACEHOLDER: &str = "\0";
-
-pub(crate) fn within_pixel_limit(pixels: u64) -> bool {
-    pixels <= MAX_IMAGE_PIXELS as u64
-}
 
 /// Reads `text` as one shell word, since terminals quote a dropped path in
 /// different ways. Unless that names a file, `text` is taken as a raw path.
@@ -73,7 +63,7 @@ pub(crate) fn load_clipboard_image() -> Result<ImageSource, String> {
         .width
         .checked_mul(img.height)
         .ok_or_else(|| format!("Image dimensions overflow ({}x{})", img.width, img.height))?;
-    if !within_pixel_limit(pixels as u64) {
+    if pixels > MAX_CLIPBOARD_PIXELS {
         return Err(format!("Image too large ({}x{})", img.width, img.height));
     }
     let png_bytes = encode_rgba_to_png(img.width as u32, img.height as u32, &img.bytes)?;

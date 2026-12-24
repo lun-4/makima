@@ -2957,7 +2957,8 @@ fn pre_turn_check_uses_prepared_model_window() {
         });
         let (mut agent, events) = make_agent(provider, &mut history);
         let strategy = ScriptedStrategy::install(&agent.registry);
-        agent.context_size = estimate_message_tokens(agent.history.as_slice());
+        agent.context_size =
+            estimate_message_tokens(agent.history.as_slice(), &agent.model.image_limits);
         assert!(
             !agent.over_threshold(),
             "under the configured model's window"

@@ -1053,8 +1053,10 @@ impl<'h> Agent<'h> {
             // A plugin's note can land between tool rounds; the model gets it
             // with the results instead of waiting for the next turn.
             self.land_mailbox().await;
-            self.context_size +=
-                estimate_message_tokens(&self.history.as_slice()[history_len_before..]);
+            self.context_size += estimate_message_tokens(
+                &self.history.as_slice()[history_len_before..],
+                &self.model.image_limits,
+            );
             // Tools the round changed reach the next request: count them
             // in the measured size before deciding whether to compact.
             self.reconcile_request_tools().await;
@@ -1386,10 +1388,13 @@ impl<'h> Agent<'h> {
                         .context_size
                         .saturating_add(estimate_message_tokens(
                             &self.history.as_slice()[measurement.tip.len..],
+                            &inputs.model.image_limits,
                         ))
                 }
-                None => estimate_message_tokens(self.history.as_slice())
-                    .saturating_add(inputs.overhead_tokens()),
+                None => {
+                    estimate_message_tokens(self.history.as_slice(), &inputs.model.image_limits)
+                        .saturating_add(inputs.overhead_tokens())
+                }
             },
         )
     }

@@ -30,6 +30,7 @@ use makima_lua::{Bundle, PluginHost};
 use makima_providers::login::{AuthSpec, AuthStatus, InteractionService};
 use makima_providers::model::Model;
 use makima_providers::provider::Provider;
+use makima_providers::test_util::noise_image;
 use makima_providers::{
     AgentError, ModelTiers, PreparedProvider, ProviderBackend, ProviderRegistry, RegisteredProvider,
 };
@@ -2584,6 +2585,114 @@ fn new_session_replaces_state_scope_and_preserves_previous_values(scope: StateSc
             Some(serde_json::json!(RESET_STATE_VALUE)),
         );
         close_session(&mut srv).await;
+    });
+}
+
+#[test]
+fn a_model_switch_applies_its_image_limits_to_the_stored_original() {
+    /// Each model replies with the width of every image it was sent.
+    const SOURCE: &str = r#"
+        makima.api.register_provider({
+            id = "images",
+            display_name = "Images",
+            models = {
+                { id = "low", supports_vision = true, max_image_edge = 512, max_images = 1 },
+                { id = "high", supports_vision = true, max_image_edge = 2576 },
+                { id = "undeclared", supports_vision = true },
+            },
+            prepare = function()
+                return {
+                    stream = function(_, request)
+                        local widths = {}
+                        for _, message in ipairs(request.messages) do
+                            for _, block in ipairs(message.content) do
+                                if block.type == "image" then
+                                    local bytes = assert(makima.base64.decode(block.source.data))
+                                    widths[#widths + 1] = assert(makima.image.probe(bytes)).width
+                                end
+                            end
+                        end
+                        local text = table.concat(widths, " ")
+                        return { message = { role = "assistant", content = { { type = "text", text = text } } } }
+                    end,
+                }
+            end,
+        })
+    "#;
+    const RECEIVED_WIDTH: u32 = 3000;
+    const RECEIVED_HEIGHT: u32 = 40;
+    const REPLIES: [(&str, &str); 3] = [
+        ("images/low", "512"),
+        ("images/high", "2576 2576"),
+        ("images/undeclared", "1568 1568"),
+    ];
+    configure_test_paths();
+    smol::block_on(async {
+        let cwd = TempDir::new().unwrap();
+        let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+        host.load_source("images", SOURCE).unwrap();
+        let providers = host
+            .provider_registry(Default::default(), ModelTiers::default())
+            .unwrap();
+        let model = providers.model(&model_id(REPLIES[0].0)).unwrap();
+        let mut params = test_params(model, cwd.path().to_path_buf());
+        params.providers = providers;
+        params.lua_event_handle = host.event_handle();
+        let (out_tx, out_rx) = flume::unbounded();
+        let mut srv = Server {
+            out_tx,
+            catalog: ModelCatalog::default(),
+            session: None,
+            elicitation: false,
+            supports_boolean: false,
+            lua_event_handle: host.event_handle(),
+            dispatch: None,
+        };
+        new_session(
+            &mut srv,
+            &serde_json::json!({ "params": { "cwd": cwd.path(), "mcpServers": [] } }),
+            &params,
+        )
+        .await
+        .unwrap();
+        let session = srv.session.as_ref().unwrap();
+        let session_id = session.handle.session_id.id();
+        let coordinator = session.coordinator().clone();
+
+        let received = noise_image(RECEIVED_WIDTH, RECEIVED_HEIGHT);
+        let image = serde_json::json!({
+            "type": "image",
+            "data": &*received.data,
+            "mimeType": received.media_type.mime(),
+        });
+        let mut prompt = vec![image.clone(), image];
+        for (id, (model, _)) in (1..).zip(REPLIES) {
+            coordinator
+                .set_model(ModelSelectionPatch::from(model_id(model)))
+                .await
+                .unwrap();
+            prompt.push(serde_json::json!({ "type": "text", "text": model }));
+            let raw = serde_json::json!({
+                "params": { "sessionId": session_id.to_string(), "prompt": prompt }
+            });
+            handle_prompt(&mut srv, &raw, &RequestId::Number(id))
+                .await
+                .unwrap();
+            prompt_terminal(&out_rx, id).await;
+            prompt.clear();
+        }
+        close_session(&mut srv).await;
+
+        let stored = StoredSession::load(session_id, &params.storage).unwrap();
+        let replies: Vec<_> = stored
+            .messages()
+            .iter()
+            .filter(|message| message.role == Role::Assistant)
+            .map(text_of)
+            .collect();
+        assert_eq!(replies, REPLIES.map(|(_, widths)| widths));
+        let images = images_of(&stored.messages()[0]);
+        assert_eq!(images, [&received, &received]);
     });
 }
 

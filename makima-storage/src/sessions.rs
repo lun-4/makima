@@ -466,11 +466,13 @@ impl<M, U, T> SessionRecord<M, U, T> {
 /// Brings the store's journal for `session` up to date before appending: a
 /// new session is published whole, and a v2 or v3 journal is replaced by its
 /// v4 rewrite of the loaded `session`. A current journal is never changed,
-/// which is why a new session never shows up half published.
+/// which is why a new session never shows up half published. `fit` brings a
+/// record the store could not take under its limit.
 pub fn initialize_session<M: Serialize, U: Serialize, T: Serialize>(
     store: &dyn Store,
     lease: &LeaseToken,
     session: &Session<M, U, T>,
+    fit: impl Fn(&mut RecordIn) -> Result<(), SessionError>,
 ) -> Result<AppendAck, SessionError> {
     if !session.legacy_queue.is_empty() {
         return Err(SessionError::LegacyQueueNotAdopted {
@@ -489,7 +491,8 @@ pub fn initialize_session<M: Serialize, U: Serialize, T: Serialize>(
     }
     let mut bytes = Vec::new();
     write_full_session(&mut bytes, session)?;
-    let records = journal_records(&bytes)?;
+    let mut records = journal_records(&bytes)?;
+    records.iter_mut().try_for_each(fit)?;
     Ok(match head {
         Some(head) => rewrite_legacy(store, lease, &id, head, records)?,
         None => publish_new_session(store, lease, new_session(session)?, records)?,
