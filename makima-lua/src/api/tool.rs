@@ -147,7 +147,7 @@ fn dctx_json(ctx: &DescriptionContext) -> Value {
     });
     match ctx.filter {
         ToolFilter::All => {}
-        ToolFilter::Only(names) => obj["only"] = json!(names),
+        ToolFilter::Only { allowed, .. } => obj["only"] = json!(allowed),
         ToolFilter::AllExcept(names) => obj["except"] = json!(names),
     }
     obj

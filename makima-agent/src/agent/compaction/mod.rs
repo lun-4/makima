@@ -777,6 +777,7 @@ mod tests {
 
     use super::test_support::{Script, ScriptedStrategy, call};
     use super::*;
+    use crate::ToolFilter;
     use crate::actor::HistoryMutationError;
     use crate::agent::History;
     use crate::agent::test_support::{MockProvider, dyn_provider};
@@ -1046,6 +1047,7 @@ mod tests {
             let inputs = RequestInputs::restored(
                 "x".repeat(system_chars),
                 &[],
+                &ToolFilter::All,
                 Arc::default(),
                 Arc::default(),
                 None,

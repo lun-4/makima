@@ -50,6 +50,7 @@ use super::content::UNSUPPORTED_CONTENT_BLOCK;
 use super::mcp_servers::injected_servers;
 use super::*;
 use makima_agent::mcp::config::RawTransport;
+use makima_agent::mcp::{AMBIGUOUS_NAME_ERR, UNKNOWN_SERVER_ERR};
 use makima_agent::session::SessionEventPump;
 use makima_agent::test_util::{GateCall, HANG_GUARD, gated_writer};
 use makima_agent::types::AgentEvent;
@@ -104,6 +105,11 @@ const DISCOVERY_PROVIDER: &str = "acp-test";
 const DISCOVERY_MODEL_ID: &str = "acp-discovery-refresh-test";
 const DISCOVERED_WINDOW: u32 = 524_000;
 const NEW_SESSION_REQUEST: i64 = 91;
+const INJECTED_SERVER: &str = "injected";
+const BLOCKED_INJECTED_TOOL: &str = "injected.get";
+const CLAUDE_CODE_INJECTED_TOOL: &str = "mcp__injected__get";
+const SERVER_NAMED_MCP: &str = "mcp";
+const UNREACHABLE_SERVER_URL: &str = "http://127.0.0.1:9";
 const RESET_STATE_KEY: &str = "acp/reset-state";
 const RESET_STATE_VALUE: &str = "previous session value";
 static MANAGED_PLUGIN_TEST: Mutex<()> = Mutex::new(());
@@ -2468,6 +2474,50 @@ fn closing_a_session_releases_its_orchestration() {
     });
 }
 
+/// A client brings its servers with each session, so only the merge can tell
+/// whether `--disallowed-tools` names a server this session has, and names it
+/// in one way.
+#[test_case(&[INJECTED_SERVER], None ; "injected_server_is_known")]
+#[test_case(&[], Some(UNKNOWN_SERVER_ERR) ; "unknown_server_fails_the_session")]
+#[test_case(&[INJECTED_SERVER, SERVER_NAMED_MCP], Some(AMBIGUOUS_NAME_ERR) ; "server_named_mcp_fails_the_claude_code_spelling")]
+fn new_session_checks_disallowed_servers_after_the_merge(servers: &[&str], error: Option<&str>) {
+    configure_test_paths();
+    smol::block_on(async {
+        let cwd = TempDir::new().unwrap();
+        let mut params = test_params(test_model(SPAWN_TEST_SPEC), cwd.path().to_path_buf());
+        params.config.disabled_tools = vec![
+            CLAUDE_CODE_INJECTED_TOOL.into(),
+            BLOCKED_INJECTED_TOOL.into(),
+        ];
+        let servers: Vec<Value> = servers
+            .iter()
+            .map(|name| {
+                serde_json::json!({
+                    "type": "http",
+                    "name": name,
+                    "url": UNREACHABLE_SERVER_URL,
+                    "headers": []
+                })
+            })
+            .collect();
+        let (mut srv, _, _out_rx, _) = server_awaiting_answer();
+        let request = serde_json::json!({
+            "params": { "cwd": cwd.path(), "mcpServers": servers }
+        });
+        let result = new_session(&mut srv, &request, &params).await;
+        let Some(expected) = error else {
+            result.unwrap();
+            close_session(&mut srv).await;
+            return;
+        };
+        let error = result.unwrap_err();
+        let data = error.data.unwrap();
+        let message = data.as_str().unwrap();
+        assert!(message.contains(expected), "{message}");
+        assert!(message.contains(BLOCKED_INJECTED_TOOL), "{message}");
+    });
+}
+
 #[test_case(StateScope::Session; "session_slot")]
 #[test_case(StateScope::Agent; "root_slot")]
 fn new_session_replaces_state_scope_and_preserves_previous_values(scope: StateScope) {
@@ -2966,6 +3016,7 @@ fn new_session_response_precedes_available_commands() {
         "session/new",
         RequestId::Number(43),
         Ok(AgentResponse::NewSessionResponse(response)),
+        &[],
     );
 
     let response = out_rx.recv().unwrap();

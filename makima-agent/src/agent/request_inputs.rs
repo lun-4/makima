@@ -20,7 +20,9 @@ use super::streaming::provider_messages;
 use super::{TurnAdmissionSnapshot, UNAVAILABLE_RESULT};
 use crate::actor::EffectiveAgentConfig;
 use crate::mcp::McpSession;
-use crate::tools::{LocalTools, TOOL_NAME_FIELD, ToolActivation, TurnToolBindings, TurnToolRoute};
+use crate::tools::{
+    LocalTools, TOOL_NAME_FIELD, ToolActivation, ToolFilter, TurnToolBindings, TurnToolRoute,
+};
 use crate::{AgentError, AgentId, AgentManagerHandle, CurrentManagedTurn};
 
 /// The live binding dispatch checks a call against: the route a name had
@@ -215,10 +217,15 @@ impl RequestInputs {
     /// against the current {bindings}, and a schema that no longer resolves
     /// is dropped, as is the schema of a tool that is now off. Attachments never
     /// resolve outside the live agent that owned them.
+    ///
+    /// The saved `tool_search` lists the deferred tools by name, so when {filter}
+    /// excludes anything of MCP, the deferred tools are offered anew, as they
+    /// are to a new agent: in a fresh catalog, or as schemas.
     #[expect(clippy::too_many_arguments)]
     pub fn restored(
         system: String,
         saved: &[StoredForkTool],
+        filter: &ToolFilter,
         bindings: Arc<TurnToolBindings>,
         local_tools: LocalTools,
         mcp: Option<McpSession>,
@@ -226,13 +233,19 @@ impl RequestInputs {
         model: Arc<Model>,
         options: ModelSettings,
     ) -> Self {
+        let renew_deferred = filter.excludes_mcp()
+            && saved
+                .iter()
+                .any(|tool| tool.descriptor.route == StoredToolRoute::ToolSearch);
         let schemas = saved
             .iter()
             .filter(|tool| {
                 let route = bindings.get(&tool.descriptor.name);
                 match (tool.descriptor.route, route) {
-                    (StoredToolRoute::Local, Some(TurnToolRoute::Local(_)))
-                    | (StoredToolRoute::ToolSearch, Some(TurnToolRoute::ToolSearch)) => true,
+                    (StoredToolRoute::Local, Some(TurnToolRoute::Local(_))) => true,
+                    (StoredToolRoute::ToolSearch, Some(TurnToolRoute::ToolSearch)) => {
+                        !renew_deferred
+                    }
                     (StoredToolRoute::Native, Some(TurnToolRoute::Native(entry))) => {
                         entry.tool.enabled_by_default()
                     }
@@ -244,9 +257,13 @@ impl RequestInputs {
             })
             .map(|tool| tool.schema.clone())
             .collect();
+        let mut schemas = Value::Array(schemas);
+        if renew_deferred && let Some(mcp) = &mcp {
+            bindings.extend_mcp_tools(mcp, filter, &mut schemas);
+        }
         Self::new(
             system,
-            Value::Array(schemas),
+            schemas,
             bindings,
             None,
             local_tools,
@@ -440,6 +457,7 @@ mod tests {
         RequestInputs::restored(
             "system".into(),
             &[],
+            &ToolFilter::All,
             Arc::default(),
             Arc::default(),
             None,
