@@ -220,38 +220,44 @@ pub(super) fn start_event_pump(
                 }
                 AgentEvent::TurnOutcome(outcome) => {
                     tool_inputs.clear();
-                    let respond = |request_id| match &outcome {
-                        TurnOutcome::Completed { reason, .. } => {
-                            let resp = PromptResponse::new(translate::map_done_reason(*reason));
-                            send(
-                                &out_tx,
-                                Response::new(request_id, Ok(AgentResponse::PromptResponse(resp))),
-                            );
+                    let mut answered = false;
+                    finish_primary_run(&pending, run_id, Some(outcome.turn_id()), |request_id| {
+                        answered = true;
+                        match &outcome {
+                            TurnOutcome::Completed { reason, .. } => {
+                                let resp = PromptResponse::new(translate::map_done_reason(*reason));
+                                send(
+                                    &out_tx,
+                                    Response::new(
+                                        request_id,
+                                        Ok(AgentResponse::PromptResponse(resp)),
+                                    ),
+                                );
+                            }
+                            TurnOutcome::Cancelled { .. } => {
+                                respond_prompt(&out_tx, request_id, StopReason::Cancelled);
+                            }
+                            TurnOutcome::Failed { failure, .. } => {
+                                let error = if failure.kind == TurnFailureKind::Authentication {
+                                    AcpError::auth_required()
+                                        .data(Value::String(AUTH_FAILED_MSG.into()))
+                                } else {
+                                    AcpError::internal_error().data(json_str(&failure.user_message))
+                                };
+                                send(
+                                    &out_tx,
+                                    Response::<AgentResponse>::new(request_id, Err(error)),
+                                );
+                            }
                         }
-                        TurnOutcome::Cancelled { .. } => {
-                            respond_prompt(&out_tx, request_id, StopReason::Cancelled);
+                    });
+                    // A turn that goes on after a restart has no request that
+                    // could carry its failure.
+                    match outcome {
+                        TurnOutcome::Failed { failure, .. } if !answered => {
+                            translate::turn_failure(&failure.user_message)
                         }
-                        TurnOutcome::Failed { failure, .. } => {
-                            let error = if failure.kind == TurnFailureKind::Authentication {
-                                AcpError::auth_required()
-                                    .data(Value::String(AUTH_FAILED_MSG.into()))
-                            } else {
-                                AcpError::internal_error().data(json_str(&failure.user_message))
-                            };
-                            send(
-                                &out_tx,
-                                Response::<AgentResponse>::new(request_id, Err(error)),
-                            );
-                        }
-                    };
-                    // A turn that goes on after a restart has no request
-                    // that could carry its failure.
-                    if !finish_primary_run(&pending, run_id, Some(outcome.turn_id()), respond)
-                        && let TurnOutcome::Failed { failure, .. } = &outcome
-                    {
-                        translate::turn_failure(&failure.user_message)
-                    } else {
-                        continue;
+                        _ => continue,
                     }
                 }
                 AgentEvent::QueueItemConsumed {
@@ -260,7 +266,7 @@ pub(super) fn start_event_pump(
                     already_displayed: false,
                     ..
                 } => {
-                    for update in translate::user_message(&text, &images) {
+                    for update in translate::user_message(text, images) {
                         session_update(&out_tx, &sid, update);
                     }
                     continue;

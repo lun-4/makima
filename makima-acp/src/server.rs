@@ -1404,13 +1404,12 @@ fn finish_operation(
 }
 
 /// Answers the prompts of the turn presented as {run_id}, running or queued.
-/// Returns whether there were any.
 fn finish_primary_run(
     pending: &PendingState,
     run_id: u64,
     turn_id: Option<TurnId>,
     respond: impl FnMut(RequestId),
-) -> bool {
+) {
     let mut pending = pending.lock_unpoisoned();
     if let Some(turn_id) = turn_id {
         pending.continuing_root.remove(&turn_id);
@@ -1428,11 +1427,9 @@ fn finish_primary_run(
     } else {
         None
     };
-    let Some(operation) = operation else {
-        return false;
-    };
-    answer(operation, respond);
-    true
+    if let Some(operation) = operation {
+        answer(operation, respond);
+    }
 }
 
 /// Drops {operation} first, so its cancellation fires before the answers.
