@@ -156,9 +156,7 @@ impl Calls {
                 if let Some(looked) = self.looked.get_mut(&id) {
                     looked.body = None;
                 }
-                let content = format!("Background task lost: {reason}");
-                let is_error = true;
-                journal.settle(id, Outcome { content, is_error });
+                journal.settle(id, Outcome::lost(&reason));
             }
             _ => {}
         }
@@ -600,6 +598,49 @@ mod tests {
         let (_, state, shown, _) = only(&calls, &journal);
         assert_eq!(state, ToolState::Failed);
         assert_eq!(shown, ["Background task lost: gone"]);
+    }
+
+    fn job(change: &Value) -> Value {
+        let mut state = json!({ "kind": "background_call", "id": "job" });
+        let fields = change.as_object().unwrap().clone();
+        state.as_object_mut().unwrap().extend(fields);
+        json!({ "t": "state", "d": { "agent": AGENT, "change": state } })
+    }
+
+    #[test_case("finished", "went", ToolState::Done, "went" ; "that_worked")]
+    #[test_case("failed", "exit 1", ToolState::Failed, "exit 1" ; "that_failed")]
+    #[test_case("lost", "panicked", ToolState::Failed, "Background task lost: panicked" ; "that_got_lost")]
+    #[test_case("interrupted", "", ToolState::Failed, "Background task interrupted: makima stopped" ; "that_was_interrupted")]
+    fn a_replay_shows_a_job_as_it_was_shown_live(
+        status: &str,
+        text: &str,
+        expected: ToolState,
+        line: &str,
+    ) {
+        let moved = job(&json!({ "op": "moved", "call": { "tool_use_id": CALL } }));
+        let ended = json!({ "status": status, "text": text });
+        let finished = job(&json!({ "op": "finished", "result": ended }));
+        let receipt = result("Running in the background.", false);
+        // It may end before its receipt is written.
+        for records in [[&moved, &receipt, &finished], [&moved, &finished, &receipt]] {
+            let (mut live, mut journal) = (Calls::new(false), journal(&json!({})));
+            let mut replayed = self::journal(&json!({}));
+            for record in records {
+                let change = apply(&mut journal, record);
+                live.recorded(&change);
+                apply(&mut replayed, record);
+            }
+            let event = if status == "lost" {
+                json!({ "type": "background_lost", "id": CALL, "reason": text })
+            } else {
+                let is_error = expected == ToolState::Failed;
+                json!({ "type": "background_done", "id": CALL, "is_error": is_error })
+            };
+            hear(&mut live, &mut journal, &event);
+            let shown = only(&live, &journal);
+            assert_eq!(shown, only(&Calls::new(false), &replayed));
+            assert_eq!((shown.1, shown.2), (expected, vec![line.to_owned()]));
+        }
     }
 
     #[test_case(json!({ "command": COMMAND, "description": "Build it" }), "Build it" ; "described")]

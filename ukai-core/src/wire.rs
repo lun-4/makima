@@ -487,6 +487,26 @@ tagged! {
     #[derive(Debug, Eq, PartialEq)]
     pub(crate) enum Change by "kind" {
         "turn" => Turn { result: TurnResult },
+        "background_call" => Job {
+            id: String,
+            call: Option<JobCall>,
+            result: Option<JobResult>,
+        },
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct JobCall {
+        pub(crate) id = "tool_use_id": String,
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct JobResult {
+        pub(crate) status: String,
+        pub(crate) text: String = default,
     }
 }
 

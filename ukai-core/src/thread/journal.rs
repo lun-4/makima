@@ -18,7 +18,10 @@ use crate::{
     out::Out,
     values::Raw,
     view::{Agent, Item},
-    wire::{AgentRecord, Block, Change as StateChange, Maybe, Message, Picture, Record},
+    wire::{
+        AgentRecord, Block, Change as StateChange, JobCall, JobResult, Maybe, Message, Picture,
+        Record,
+    },
 };
 
 const SUMMARIZED: &str = "Everything above was summarized for the model.";
@@ -26,8 +29,12 @@ const UNREADABLE: &str = "a record does not decode";
 const ERROR_LEVEL: &str = "error";
 const OBSERVATION: &str = "observation";
 const ASSISTANT: &str = "assistant";
+const STOPPED: &str = "Background task interrupted: makima stopped";
 /// Whoever speaks in the journals of old makimas, which name nobody.
 const NAMELESS: &str = "";
+const FINISHED: &str = "finished";
+const LOST: &str = "lost";
+const INTERRUPTED: &str = "interrupted";
 
 /// What a conversation shows. A call is shown with what is known of it at the time.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -52,6 +59,38 @@ pub(crate) struct ToolCall {
 pub(crate) struct Outcome {
     pub(crate) content: String,
     pub(crate) is_error: bool,
+}
+
+impl Outcome {
+    /// Of a call in the background.
+    fn of_job(JobResult { status, text }: JobResult) -> Self {
+        let is_error = status != FINISHED;
+        match status.as_str() {
+            LOST => Self::lost(&text),
+            INTERRUPTED => Self {
+                content: STOPPED.to_owned(),
+                is_error,
+            },
+            _ => Self {
+                content: text,
+                is_error,
+            },
+        }
+    }
+
+    pub(crate) fn lost(reason: &str) -> Self {
+        Self {
+            content: format!("Background task lost: {reason}"),
+            is_error: true,
+        }
+    }
+}
+
+/// A call that went to the background. Its result in the conversation only says so.
+struct Job {
+    call: String,
+    has_receipt: bool,
+    is_over: bool,
 }
 
 /// What records did, besides new items at the end.
@@ -131,6 +170,8 @@ pub(crate) struct Journal {
     outcomes: BTreeMap<String, Outcome>,
     /// Calls that are over, maybe without an outcome yet.
     ended: BTreeSet<String>,
+    /// Until they are over and have their receipt, by the ids that the journal gives them.
+    jobs: BTreeMap<String, Job>,
 }
 
 impl Journal {
@@ -272,9 +313,12 @@ impl Journal {
                 self.of(&agent).add(None, vec![note]);
             }
             Record::State { state } => {
-                let (Some(agent), StateChange::Turn { result }) = (state.agent, state.change)
-                else {
-                    return;
+                let (agent, result) = match (state.agent, state.change) {
+                    (Some(agent), StateChange::Turn { result }) => (agent, result),
+                    (_, StateChange::Job { id, call, result }) => {
+                        return self.work_on(id, call, result, change);
+                    }
+                    _ => return,
                 };
                 let failure = result.outcome.reason().map(str::to_owned);
                 self.of(&agent).failure.clone_from(&failure);
@@ -287,6 +331,45 @@ impl Journal {
             Record::Title { title } => self.title = Some(title),
             Record::Unknown => {}
         }
+    }
+
+    fn work_on(
+        &mut self,
+        id: String,
+        moved: Option<JobCall>,
+        result: Option<JobResult>,
+        change: &mut Change,
+    ) {
+        if let Some(call) = moved {
+            let job = Job {
+                call: call.id,
+                has_receipt: false,
+                is_over: false,
+            };
+            self.jobs.insert(id, job);
+        } else if let (Some(result), Some(job)) = (result, self.jobs.get_mut(&id)) {
+            job.is_over = true;
+            let (call, has_receipt) = (job.call.clone(), job.has_receipt);
+            if has_receipt {
+                self.jobs.remove(&id);
+            }
+            change.calls.push(call.clone());
+            self.settle(call, Outcome::of_job(result));
+        }
+    }
+
+    /// Whether what a message has of a call is only the receipt of a job that ended before it.
+    fn is_late_receipt(&mut self, call: &str) -> bool {
+        let mut jobs = self.jobs.iter_mut();
+        let Some((id, job)) = jobs.find(|(_, job)| job.call == call && !job.has_receipt) else {
+            return false;
+        };
+        job.has_receipt = true;
+        let (id, is_over) = (id.clone(), job.is_over);
+        if is_over {
+            self.jobs.remove(&id);
+        }
+        is_over
     }
 
     fn meet(&mut self, AgentRecord { id, parent, label }: AgentRecord) {
@@ -340,8 +423,10 @@ impl Journal {
             {
                 let (call, content) = (std::mem::take(call), std::mem::take(content));
                 let is_error = *is_error;
-                change.calls.push(call.clone());
-                self.settle(call, Outcome { content, is_error });
+                if !self.is_late_receipt(&call) {
+                    change.calls.push(call.clone());
+                    self.settle(call, Outcome { content, is_error });
+                }
             }
         }
         let is_answer = message.role == ASSISTANT;
