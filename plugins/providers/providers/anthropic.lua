@@ -42,6 +42,7 @@ local OPUS = "opus"
 local ADAPTIVE_SINCE = { 5, 0 }
 local ADAPTIVE_SINCE_OPUS = { 4, 7 }
 local MAX_MINOR_DIGITS = 2
+local DISABLED = "disabled"
 local THINKING_BLOCKS = { thinking = true, redacted_thinking = true }
 local STOP_REASONS = { end_turn = "end_turn", tool_use = "tool_use", max_tokens = "max_tokens" }
 local DELTA_USAGE_FIELDS = {
@@ -189,9 +190,14 @@ end
 -- Has the API leave out the thinking in {body} that a change before it
 -- outdated, where it would refuse the request. This needs `BINDING_BETA` and a
 -- model that binds thinking. Such a model thinks adaptively without a
--- `thinking` field too, so naming that mode changes nothing else.
+-- `thinking` field too, so naming that mode changes nothing else. A body that
+-- turns thinking off stays as it is: the setting is an error there. Thinking
+-- from before is still valid in it, and `M.resend_stale` answers a refusal.
 function M.drop_stale_thinking(body)
   body.thinking = body.thinking or { type = "adaptive" }
+  if body.thinking.type == DISABLED then
+    return
+  end
   body.thinking.block_binding = { prefix_mismatch_behavior = "drop_block" }
 end
 

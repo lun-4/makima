@@ -156,6 +156,17 @@ t.case("build_request", function()
   )
 end)
 
+t.case("the_binding_setting_never_joins_thinking_that_is_off", function()
+  local off = { thinking = { type = "disabled" } }
+  anthropic.drop_stale_thinking(off)
+  t.same(off, { thinking = { type = "disabled" } })
+  for _, thinking in ipairs({ false, { type = "adaptive" } }) do
+    local body = { thinking = thinking or nil }
+    anthropic.drop_stale_thinking(body)
+    t.same(body.thinking, { type = "adaptive", block_binding = { prefix_mismatch_behavior = "drop_block" } })
+  end
+end)
+
 local function posted(messages, responses)
   local ctx = t.provider_ctx(responses)
   local body = anthropic.build_request(request("claude-opus-5-6", nil, { messages = messages }))
