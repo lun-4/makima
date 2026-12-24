@@ -4,7 +4,6 @@
 //! [`ThreadPart::Items`](crate::view::ThreadPart::Items). The screen always has the items from
 //! `first` to `told` without a gap. It gets the newest ones first, the ones before when the user
 //! wants them, and what changed or is new in steps that it can draw.
-#![allow(dead_code, reason = "`mod.rs` is not built yet")]
 
 use std::{collections::BTreeSet, mem};
 

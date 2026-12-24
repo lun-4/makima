@@ -5,7 +5,6 @@
 //! In: a record. Out: which items are not as they were, and which agents said something, so that
 //! their live text is over. Records are read tolerantly: one that is unknown is skipped, and the
 //! rest of the chunk counts.
-#![allow(dead_code, reason = "`mod.rs` is not built yet")]
 
 use std::{
     collections::{BTreeMap, BTreeSet},

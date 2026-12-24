@@ -21,7 +21,6 @@ pub(crate) enum Asker {
     NewThread(Topic),
     Revocation,
     /// An open thread, by its id.
-    #[allow(dead_code, reason = "its part is not built yet")]
     Thread(String),
 }
 
@@ -133,6 +132,10 @@ impl Part for Questions {
                     continue;
                 }
                 Heard::Notice { .. } => continue,
+                Heard::Question(asked) => {
+                    question.connection.refuse_unknown(turn, &asked.id);
+                    continue;
+                }
                 Heard::Answer { answer, .. } => answer,
                 Heard::TurnedAway(error) => Err(error),
             };

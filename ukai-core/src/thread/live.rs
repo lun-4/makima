@@ -8,7 +8,6 @@
 //! - After a stop, events up to the fence of `SESSION_CANCELLED` count for nothing.
 //! - Why a turn failed is also in the journal, in the `state` record with the change `turn`, for
 //!   whoever was away.
-#![allow(dead_code, reason = "`mod.rs` is not built yet")]
 
 use std::{
     collections::{BTreeMap, BTreeSet},

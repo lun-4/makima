@@ -1,9 +1,13 @@
 //! A shell around the core: it carries out the effects in a [`World`], and does what the user of a
 //! scenario does.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    fmt::Debug,
+};
 
-use serde_json::{Value, from_value, json};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, from_str, from_value, json, to_string};
 use ukai_core::{
     Action, ComposeAction, Effect, Input, Key, LinkId, NewThreadAction, PermissionChoice, Raw,
     SourceAnswer, Start, StreamId, ThreadAction, Ticket, Time, Via, Written, replay::Replay,
@@ -84,7 +88,7 @@ impl Client {
             let Some(input) = self.inputs.pop_front() else {
                 return Ok(());
             };
-            let effects = self.replay.give(input.clone());
+            let effects = self.replay.give(through_json(&input));
             if self.is_told {
                 println!("{input:?}");
             }
@@ -92,7 +96,7 @@ impl Client {
                 if self.is_told {
                     println!("  {effect:?}");
                 }
-                self.carry_out(effect);
+                self.carry_out(through_json(&effect));
             }
         }
         Err("the core never rests".to_owned())
@@ -282,6 +286,13 @@ impl Client {
         self.give(Action::Thread { thread, act })
     }
 
+    pub fn look_at(&mut self, call: &str) -> Played {
+        self.in_thread(ThreadAction::Look {
+            call: call.to_owned(),
+            is_seen: true,
+        })
+    }
+
     fn compose(&mut self, act: ComposeAction) -> Played {
         self.in_thread(ThreadAction::Compose(act))
     }
@@ -367,10 +378,7 @@ impl Client {
                 let agent = step["agent"].as_str().map(str::to_owned);
                 self.in_thread(ThreadAction::Agent { agent })
             }
-            "look" => self.in_thread(ThreadAction::Look {
-                call: text(&step["call"]).to_owned(),
-                is_seen: true,
-            }),
+            "look" => self.look_at(text(&step["call"])),
             "answer" => self.answer(step),
             "write_new" => {
                 let named = |key: &str| step[key].as_str().map(str::to_owned);
@@ -467,6 +475,13 @@ impl Client {
     pub fn assert_same_again(&self) {
         self.replay.assert_same_again();
     }
+}
+
+/// As between every shell and the core, which is a file of its own.
+fn through_json<T: Serialize + DeserializeOwned + PartialEq + Debug>(value: &T) -> T {
+    let read = from_str(&to_string(value).expect("it can be written")).expect("it can be read");
+    assert_eq!(*value, read);
+    read
 }
 
 fn written(revision: u32, text: &str) -> Written {
