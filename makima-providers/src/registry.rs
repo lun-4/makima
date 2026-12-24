@@ -6,6 +6,7 @@
 use makima_domain::RwLockExt;
 use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::iter;
 use std::sync::{Arc, RwLock};
 
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -138,10 +139,10 @@ impl Entry {
             .with_defaults(&self.backend.defaults())
     }
 
-    fn ids(&self, provider: &Arc<str>) -> Vec<ModelId> {
+    fn allowed_ids(&self, provider: &Arc<str>, policy: &ModelPolicy) -> Vec<ModelId> {
         self.models()
             .iter()
-            .map(|info| ModelId::new(Arc::clone(provider), info.id.as_str()))
+            .filter_map(|info| allowed_id(provider, info, policy))
             .collect()
     }
 
@@ -152,6 +153,14 @@ impl Entry {
             .map(|info| ModelId::new(Arc::clone(provider), info.id.as_str()))
             .collect()
     }
+}
+
+/// The id {policy} lets a user pick {info} by: its own, else an unlisted one.
+fn allowed_id(provider: &Arc<str>, info: &ModelInfo, policy: &ModelPolicy) -> Option<ModelId> {
+    iter::once(&info.id)
+        .chain(&info.unlisted_ids)
+        .map(|id| ModelId::new(Arc::clone(provider), id.as_str()))
+        .find(|id| policy.allows(id))
 }
 
 /// Providers in registration order, which is the order auto-detect, the
@@ -288,9 +297,10 @@ impl ProviderRegistry {
             .filter(|id| policy.allows(id))
             .or_else(|| {
                 entry
-                    .tier_ids(provider, tier)
-                    .into_iter()
-                    .find(|id| policy.allows(id))
+                    .models()
+                    .iter()
+                    .filter(|info| info.tier == Some(tier))
+                    .find_map(|info| allowed_id(provider, info, policy))
             })
             .ok_or_else(|| ModelError::NoAllowedModel(provider.to_string(), tier))
             .and_then(|id| self.model(&id))
@@ -314,9 +324,20 @@ impl ProviderRegistry {
     /// Models known without any network call.
     pub fn offline_ids(&self, policy: &ModelPolicy) -> Vec<ModelId> {
         self.entries()
-            .flat_map(|(provider, entry)| entry.ids(provider))
-            .filter(|id| policy.allows(id))
+            .flat_map(|(provider, entry)| entry.allowed_ids(provider, policy))
             .collect()
+    }
+
+    /// Ids that name a model but that no list shows.
+    pub fn unlisted_ids(&self, policy: &ModelPolicy) -> Vec<ModelId> {
+        let mut ids = Vec::new();
+        for (provider, entry) in self.entries() {
+            for id in entry.models().iter().flat_map(|info| &info.unlisted_ids) {
+                ids.push(ModelId::new(Arc::clone(provider), id.as_str()));
+            }
+        }
+        ids.retain(|id| policy.allows(id));
+        ids
     }
 
     /// Every provider's discovery, each batch delivered as it arrives.
@@ -359,11 +380,7 @@ impl ProviderRegistry {
             }
         };
         ModelBatch {
-            models: entry
-                .ids(&provider)
-                .into_iter()
-                .filter(|id| policy.allows(id))
-                .collect(),
+            models: entry.allowed_ids(&provider, policy),
             provider: Some(provider),
             warnings,
         }
@@ -385,6 +402,7 @@ mod tests {
     const OVERRIDE_HOLDER: &str = "override-holder";
     const WEAK: &str = "weak-only";
     const DISCOVERED: &str = "discovered";
+    const UNLISTED: &str = "discovered-by-its-old-id";
     const CONTEXT_WINDOW: u32 = 42_000;
     const DISCOVERY_FAILURE: &str = "listing failed";
     const REGISTERED_FIRST: &str = "zeta";
@@ -626,6 +644,42 @@ mod tests {
         assert_eq!(
             registry.model(&discovered).unwrap().context_window,
             CONTEXT_WINDOW
+        );
+    }
+
+    #[test_case(&[], &[], Some(DISCOVERED) ; "the_listed_id_by_default")]
+    #[test_case(&[UNLISTED], &[], Some(UNLISTED) ; "an_unlisted_id_alone_allowed")]
+    #[test_case(&[DISCOVERED, UNLISTED], &[], Some(DISCOVERED) ; "one_row_when_both_are_allowed")]
+    #[test_case(&[], &[DISCOVERED], Some(UNLISTED) ; "the_listed_id_excluded")]
+    #[test_case(&[WEAK], &[], None ; "neither_allowed")]
+    fn a_policy_picks_the_id_a_model_is_offered_by(
+        allowed: &[&str],
+        excluded: &[&str],
+        expected: Option<&str>,
+    ) {
+        let specs = |ids: &[&str]| {
+            ids.iter()
+                .map(|id| format!("{FAKE}/{id}"))
+                .collect::<Vec<_>>()
+        };
+        let policy = ModelPolicy::new(&specs(allowed), &specs(excluded)).unwrap();
+        let model = ModelInfo {
+            unlisted_ids: vec![UNLISTED.into()],
+            ..info(DISCOVERED, Some(ModelTier::Strong))
+        };
+        let (registry, _) = registry_with(FAKE, Some(Ok(vec![model])));
+        let mut listed = Vec::new();
+        smol::block_on(registry.fetch_all(&policy, false, |batch| listed.extend(batch.models)));
+        let expected: Vec<_> = expected
+            .map(|id| ModelId::new(FAKE, id))
+            .into_iter()
+            .collect();
+        assert_eq!(listed, expected);
+        assert_eq!(registry.offline_ids(&policy), expected);
+        let for_tier = registry.model_for_tier(FAKE, ModelTier::Strong, &policy);
+        assert_eq!(
+            for_tier.ok().map(|model| model.id),
+            expected.first().cloned()
         );
     }
 

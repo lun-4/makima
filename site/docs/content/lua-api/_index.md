@@ -1346,8 +1346,9 @@ an id another plugin already owns fails and names both plugins.
   `id` (string) Required. The provider part of `provider/model` specs,
   made of ASCII letters, digits, `-`, `_` and `.`, not starting with `.`.
   `display_name` (string) Required.
-  `models` (table) Model descriptors: `id` plus optional
-  `context_window`, `max_output_tokens`, `pricing`, `pricing_schedule`
+  `models` (table) Model descriptors: `id` plus optional `unlisted_ids`
+  (other ids for the model, which no list shows but a user may still name
+  or allow), `context_window`, `max_output_tokens`, `pricing`, `pricing_schedule`
   (`{ windows = { { start, end } }, weekdays_only?, multiplier }`, whole
   UTC hours that scale `pricing` by `multiplier`), `supports_thinking`,
   `requires_thinking`, `supports_vision`, `max_image_edge` (the longest

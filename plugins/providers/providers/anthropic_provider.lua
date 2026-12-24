@@ -18,6 +18,7 @@ local USAGE_PATH = "/api/oauth/usage"
 local OAUTH_BETA = "oauth-2025-04-20"
 local JSON_TYPE = "application/json"
 local AUTHORIZATION = "authorization"
+local LONG_CONTEXT_SUFFIX = "-1m"
 -- https://platform.claude.com/docs/en/build-with-claude/vision gives a size in
 -- base64, 10 MB for the API and 5 MB for Bedrock, which is 4/3 of the bytes.
 local MAX_IMAGE_BYTES = 7500000
@@ -202,8 +203,9 @@ local function client(ctx, config)
   return api
 end
 
--- Every listed model with the context window the API reports for it. {api} has
--- `base` and `get_json(ctx, url, extra)`.
+-- Every listed model with the context window the API reports for it, and the
+-- `-1m` id that a config may still name it by. {api} has `base` and
+-- `get_json(ctx, url, extra)`.
 function M.list_models(ctx, api)
   local rows, after = {}, nil
   repeat
@@ -215,8 +217,12 @@ function M.list_models(ctx, api)
     page = type(page) == "table" and page or {}
     for _, model in ipairs(type(page.data) == "table" and page.data or {}) do
       if type(model) == "table" and type(model.id) == "string" then
-        local window = compat.limit(model.max_input_tokens)
-        rows[#rows + 1] = { id = model.id, context_window = window ~= 0 and window or nil }
+        local reported = compat.limit(model.max_input_tokens)
+        local row = { id = model.id, context_window = reported ~= 0 and reported or nil }
+        if codec.limits(row) >= codec.LONG_CONTEXT_WINDOW then
+          row.unlisted_ids = { model.id .. LONG_CONTEXT_SUFFIX }
+        end
+        rows[#rows + 1] = row
       end
     end
     after = type(page.last_id) == "string" and page.last_id or nil

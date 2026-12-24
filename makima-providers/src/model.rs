@@ -54,6 +54,10 @@ pub struct ModelPricing {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub id: String,
+    /// Other ids the provider takes for this model. Lists leave them out, but a
+    /// user may still name one, and a policy may allow one instead of `id`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unlisted_ids: Vec<String>,
     #[serde(default)]
     pub context_window: Option<u32>,
     #[serde(default)]

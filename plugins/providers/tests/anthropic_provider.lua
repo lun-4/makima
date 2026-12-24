@@ -423,10 +423,11 @@ t.case("discover_pages_reads_windows_and_keeps_curated", function()
   t.eq(ctx.requests[1].url, ORIGIN .. "/v1/models?limit=1000")
   t.eq(ctx.requests[2].url, ORIGIN .. "/v1/models?limit=1000&after_id=claude-new-9")
   t.eq(ctx.requests[2].headers["x-api-key"], "k")
-  local ids, windows = {}, {}
+  local ids, windows, unlisted = {}, {}, {}
   for index, model in ipairs(models) do
     ids[model.id] = index
     windows[model.id] = model.context_window
+    unlisted[model.id] = model.unlisted_ids
     t.eq(select(2, codec.strip_long_context(model.id)), false, model.id)
   end
   t.eq(ids[spec.models[1].id], 1)
@@ -437,6 +438,11 @@ t.case("discover_pages_reads_windows_and_keeps_curated", function()
   t.eq(windows["claude-opus-4-7"], 300000)
   t.eq(windows["claude-new-9"], codec.LONG_CONTEXT_WINDOW)
   t.eq(windows["claude-newer-9"], codec.LONG_CONTEXT_WINDOW)
+  t.same(unlisted, {
+    ["claude-opus-4-8"] = { "claude-opus-4-8-1m" },
+    ["claude-new-9"] = { "claude-new-9-1m" },
+    ["claude-newer-9"] = { "claude-newer-9-1m" },
+  })
 end)
 
 t.case("discover_without_api_access_lists_curated", function()
