@@ -10,7 +10,11 @@ use serde::Serialize;
 
 use super::{CallRef, CallSpec};
 use crate::journal::SessionJournal;
+use crate::tools::truncate_line;
 use crate::types::{AgentId, ToolDoneEvent, ToolOutput};
+
+/// A row that lost its input shows one line of the summary.
+const MAX_SUMMARY_BYTES: usize = 256;
 
 /// Every call has its record. The inputs and outputs of nested ones share an
 /// allowance, since a script can make any number of calls.
@@ -34,11 +38,12 @@ impl CallSaver {
     }
 
     pub(crate) fn opened(&self, call: &CallRef, spec: &CallSpec) {
+        let summary = spec.summary.lines().next().unwrap_or_default();
         let start = CallStart {
             parent: call.parent.clone(),
             agent: self.agent,
             tool: spec.tool.as_ref().to_owned(),
-            summary: spec.summary.clone(),
+            summary: truncate_line(summary, MAX_SUMMARY_BYTES),
             children: spec.children,
             input: (call.is_nested() && self.affords(&spec.input))
                 .then(|| spec.input.as_ref().clone()),
@@ -99,6 +104,8 @@ impl Write for ByteCount {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
     use crate::calls::ModelCall;
     use crate::cancel::CancelToken;
@@ -168,5 +175,23 @@ mod tests {
             .sum();
         assert!(saved <= config.max_nested_output_bytes, "saved {saved}");
         assert_eq!(calls.output(SCRIPT).unwrap().as_text(), output);
+    }
+
+    /// The summary of a command is all of it, and no limit counts it.
+    #[test_case(LINE, LINE ; "one_line")]
+    #[test_case("line\nmore", LINE ; "only_its_first_line")]
+    #[test_case(&"é".repeat(MAX_SUMMARY_BYTES), &truncate_line(&"é".repeat(MAX_SUMMARY_BYTES), MAX_SUMMARY_BYTES) ; "a_long_line_is_cut")]
+    fn a_saved_summary_is_one_short_line(summary: &str, expected: &str) {
+        let journal = Arc::new(SessionJournal::default());
+        let saver = CallSaver::new(Arc::clone(&journal), None, &AgentConfig::default());
+        let mut call = ModelCall::stub(SCRIPT, SCRIPT);
+        call.spec.summary = summary.into();
+        call.saver = Some(saver);
+        let _scope = CallScope::new(call, &CancelToken::none());
+
+        let calls = journal.projection().calls.clone();
+        let start = calls.get(SCRIPT).unwrap().start.as_ref().unwrap();
+        assert_eq!(start.summary, expected);
+        assert!(start.summary.len() <= MAX_SUMMARY_BYTES);
     }
 }
