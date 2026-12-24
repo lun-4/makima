@@ -262,7 +262,7 @@ t.case("fast_is_pending_until_the_plan_listing_answers", function()
   assert(result, err)
   t.eq(body(ctx.requests[1]).service_tier, nil)
 
-  assert(fresh.discover(t.provider_ctx({ t.response({ "down" }, { status = 503 }) }, tokens()), {}))
+  fresh.discover(t.provider_ctx({ t.response({ "down" }, { status = 503 }) }, tokens()), {})
   local _, after = fresh.prepare(t.provider_ctx({}, tokens()), unlisted, {})
   t.eq(after.supports_fast, false)
 end)
@@ -586,8 +586,18 @@ t.case("discovery_lists_the_account_plan_models", function()
   end
   t.eq(nova.provider_data.account_id, ACCOUNT)
   t.eq(#models, #spec.models + 1)
-  ctx = t.provider_ctx({ t.response({ "down" }, { status = 503 }) }, tokens())
-  t.eq(#assert(spec.discover(ctx, {})), #spec.models)
+end)
+
+-- The host keeps the rows it has when discovery fails, so a session keeps the
+-- plan data its requests are built from.
+t.case("a_failed_plan_listing_is_an_error", function()
+  local ctx = t.provider_ctx({ t.response({ "down" }, { status = 503 }) }, tokens())
+  local models, err = spec.discover(ctx, {})
+  t.eq(models, nil)
+  t.eq(err.status, 503)
+  models, err = spec.discover(t.provider_ctx({ json({ models = {} }) }, tokens()), {})
+  t.eq(models, nil)
+  t.eq(err.message, openai.EMPTY_MODELS_ERROR)
 end)
 
 t.case("state_setup_errors_are_reported", function()

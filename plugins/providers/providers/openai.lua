@@ -605,7 +605,7 @@ function M.provider()
     end
     if state.tokens then
       local url = M.BACKEND_URL .. PLAN_MODELS_PATH .. M.CODEX_CLIENT_VERSION
-      local rows = authorized(ctx, config, state, function()
+      local rows, list_err = authorized(ctx, config, state, function()
         local body, err = get_json(ctx, url, headers(state, nil, true))
         if err then
           return nil, err
@@ -613,8 +613,12 @@ function M.provider()
         return M.parse_plan_models(body, state.tokens and state.tokens.account_id)
       end)
       discovered = true
-      -- A failed listing falls back to the curated plan models.
-      return compat.merge(M.def, rows or {})
+      -- On an error the host keeps the models it has: the last listing, or the
+      -- curated ones.
+      if not rows then
+        return nil, list_err
+      end
+      return compat.merge(M.def, rows)
     end
     local body, err = authorized(ctx, config, state, function()
       return get_json(ctx, state.base .. compat.MODELS_PATH, headers(state))
