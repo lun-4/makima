@@ -72,6 +72,7 @@ const NOWHERE_TO_COPY: &str = "every machine that is online has this project alr
 const COPY_IS_THERE: &str = "a copy is not kept in sync: ask a thread on it to pull";
 const LEFT_STARTED: &str = "The thread that you left started";
 const LEFT_FAILED: &str = "The thread that you left did not start";
+const MAYBE_LOST: &str = "The message may not have arrived";
 const NO_COPIES: &str = "no other machine has a copy to start from";
 const REMOVE_PRIMARY: &str =
     "the primary is the project itself: make a copy primary first, or remove the project";
@@ -129,6 +130,11 @@ pub(super) enum Answer {
         plan: Result<CopyPlan, ClientError>,
     },
     Commands(Vec<CommandInfo>),
+    /// {text} is nowhere but here, unless only the answer got lost.
+    NotSent {
+        text: String,
+        error: String,
+    },
 }
 
 /// Hands answers to the screen, and wakes it.
@@ -503,6 +509,24 @@ impl Home {
         });
     }
 
+    fn message(&self, machine: String, thread: String, text: String) {
+        let tell = self.tell.clone();
+        let request = ask::PromptThread {
+            machine,
+            thread,
+            text: text.clone(),
+        };
+        self.daemon.ask(request, move |answer| {
+            tell.send(match answer {
+                Ok(()) => Answer::Done("Sent".to_owned()),
+                Err(error) => Answer::NotSent {
+                    text,
+                    error: error.to_string(),
+                },
+            });
+        });
+    }
+
     /// Asks the daemon for something to show.
     fn ask<T: DeserializeOwned + 'static>(
         &self,
@@ -590,6 +614,13 @@ impl Home {
                 });
                 let picked = Above::pick(" Command ", choices.collect(), Purpose::Command);
                 self.show(picked);
+            }
+            Answer::NotSent { text, error } => {
+                let why = format!("{MAYBE_LOST}: {error}");
+                let mut lines = vec![why.clone(), String::new()];
+                lines.extend(text.lines().map(str::to_owned));
+                self.complain(why);
+                self.show(Above::note(UNSENT_TITLE, lines, Some(text)));
             }
         }
     }
@@ -1455,14 +1486,7 @@ impl Home {
             return;
         }
         let (request, done) = match wanted {
-            Wanted::Message { machine, thread } => (
-                Request::PromptThread {
-                    machine,
-                    thread,
-                    text,
-                },
-                "Sent".to_owned(),
-            ),
+            Wanted::Message { machine, thread } => return self.message(machine, thread, text),
             Wanted::Folder => {
                 let path = self.cwd.join(text).display().to_string();
                 let done = format!("{path} is a project now");

@@ -1,6 +1,7 @@
 //! What the screens show and what their keys do, without a daemon.
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use makima_agent::test_util::{HANG_GUARD, poll_until};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use test_case::test_case;
@@ -622,6 +623,22 @@ fn a_start_that_the_user_left_does_not_touch_the_next_form(answer: fn(u64) -> An
     assert!(screen.text().contains('✖'));
     screen.home.take(started(2));
     assert!(screen.text().contains(OPENS));
+}
+
+/// There is no daemon behind the screen, so nothing arrives.
+#[test]
+fn a_message_that_was_not_sent_is_shown_again() {
+    let mut screen = Screen::of(world());
+    screen.keys("mhello there");
+    screen.key(KeyCode::Enter);
+    assert!(!screen.text().contains("hello there"));
+    let shown = poll_until(HANG_GUARD, || {
+        screen.home.catch_up();
+        Some(screen.text()).filter(|shown| shown.contains("hello there"))
+    });
+    let shown = smol::block_on(shown).expect("the text came back");
+    assert!(shown.contains("may not have arrived"), "{shown}");
+    assert!(shown.contains("copy the command"), "{shown}");
 }
 
 #[test]
