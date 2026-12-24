@@ -165,7 +165,9 @@ Shows the tokens and the cost of your stored sessions. The columns, the options 
 ╰────────────┴─────────────────────────────┴─────────┴────────┴──────────────┴────────────┴──────────────┴────────────╯
 ```
 
-The command only reads. It is safe to run while Makima works, and it never migrates or creates anything. Below 100 columns the table drops the cache and total columns, and when that is still too wide it writes `1.2m` for 1,234,567. In a pipe the table has its full width and no colours. `NO_COLOR` turns colours off in a terminal as well.
+The command never changes your sessions or settings and never migrates anything, so it is safe to run while Makima works. To estimate a cost it loads your global `init.lua`, as a normal start of Makima does, so whatever that file does happens too. `makima --no-plugins stats` and `makima stats --no-cost` avoid it.
+
+Below 100 columns the table drops the cache and total columns, and when that is still too wide it writes `1.2m` for 1,234,567. In a pipe the table has its full width and no colours. `NO_COLOR` turns colours off in a terminal as well.
 
 | Option | What it does |
 |--------|--------------|
@@ -185,6 +187,8 @@ The command only reads. It is safe to run while Makima works, and it never migra
 
 **Cost.** Makima records what a response cost when it arrives, and `stats` uses that. Some usage has no recorded cost, such as Claude Agent, where you pay for a plan and not per token. For that usage `stats` works out what the same tokens would cost over the API at today's prices, without fast mode, and puts a `~` in front, also in every sum it is part of. It is a guess for you to compare with and is never saved. A model without any known price shows `-`, and sums leave it out. When the prices cannot be loaded, a warning says why, and all usage without a recorded cost counts as such.
 
+A recorded cost is not always a bill. With a ChatGPT login you pay for a plan, but Makima records the API price of each response, so `stats` shows it without a `~`, although nobody is billed that amount.
+
 **JSON.** The rows are in `daily`, `weekly`, `monthly` or `sessions`, and with `--instances` in `projects`, by directory. `estimatedPricing: true` marks a cost with an estimate in it, and `missingPricing: true` one that leaves usage out. Without any known price the cost is `null`. `storedCost` is the recorded part. `totals` names the models in `estimatedModels` and `unpricedModels`. Each entry of `modelBreakdowns` also has its `provider`. Warnings go to stderr.
 
 **What it cannot know:**
@@ -194,7 +198,7 @@ The command only reads. It is safe to run while Makima works, and it never migra
 - Claude Agent reports the input of only the last response when Claude answers several times in one step. Its input, cache and cost are a bit low.
 - A session keeps running totals without a time. `stats` dates each step by the message next to it, which is usually exact to a few seconds.
 - A session from before December 2026 that you opened again has one total for its old part. `stats` spreads it over the turns that finished, or puts it on the day the session was last used. The sum is right, the days and models per day are approximate. What a session spent before Makima counted per model goes to the model it started with.
-- When you reopen a session whose model had no price and has one now, Makima records one cost for all its old tokens. `stats` shares it between the days by their tokens.
+- When you reopen a session whose model had no price and has one now, Makima records one cost for all its old tokens. `stats` shares it between the days by what their tokens would cost today, or by the tokens alone without a known price.
 - Each directory counts by itself, so two worktrees of a repository are two projects.
 - Sessions that wait for a migration are not counted, and a warning says how many.
 
