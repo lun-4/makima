@@ -14,17 +14,19 @@ use event_listener::Event;
 use futures_lite::FutureExt;
 use makima_protocol::rpc::RpcError;
 use makima_storage::store::{ListFilter, Store, StoreError};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, from_value, to_value};
 use smol::{LocalExecutor, Timer};
 use ukai_directory::NodeId;
 use ukai_net::{ByteStream, ByteWriter};
 use ukai_plugins::contracts::Happening;
 use ukai_protocol::{
-    FAILED_CODE, MachineChoice, Message, ModelInfo, NewThread, Placement, Records, Route,
-    StartedThread, ThreadInfo, ThreadState, mentions,
+    FAILED_CODE, MachineChoice, Message, ModelInfo, NewThread, Placement, ProjectInfo, Records,
+    Route, StartedThread, ThreadInfo, ThreadState, mentions,
 };
 
 use crate::{
-    asks::{Ask, LineReader, Peers, Told, send_line},
+    asks::{Ask, Errand, LineReader, Peers, Told, send_line},
     channel::{self, Incoming, Outgoing, Pipe},
     copies::Copies,
     mesh::Mesh,
@@ -418,19 +420,58 @@ impl Fleet {
         missing
     }
 
-    /// `None` for this machine.
-    fn elsewhere(&self, machine: &str) -> Answer<Option<NodeId>> {
+    /// Has a machine do something, this one or another.
+    pub(crate) async fn ask<T: DeserializeOwned + Send + 'static>(
+        &self,
+        machine: &str,
+        errand: Errand,
+    ) -> Answer<T> {
         let node = self.mesh.node(machine).map_err(failed)?;
-        Ok((node != self.state.node).then_some(node))
+        self.ask_node(node, errand).await
     }
 
-    async fn ask<T: serde::de::DeserializeOwned + Send + 'static>(
+    async fn ask_node<T: DeserializeOwned + Send + 'static>(
         &self,
         node: NodeId,
-        ask: Ask,
+        errand: Errand,
     ) -> Answer<T> {
+        if node == self.state.node {
+            return from_value(self.perform(errand).await?).map_err(failed);
+        }
         let peers = self.peers.clone();
-        Ok(smol::unblock(move || peers.ask(node, &ask)).await?)
+        Ok(smol::unblock(move || peers.ask(node, errand)).await?)
+    }
+
+    /// Does here what a client of this machine or another node asked for.
+    async fn perform(&self, errand: Errand) -> Answer<Value> {
+        let copies = Arc::clone(&self.copies);
+        match errand {
+            Errand::Plan { project, from } => {
+                written(smol::unblock(move || copies.plan(&project, from)).await?)
+            }
+            Errand::Remove { project, path } => {
+                written(smol::unblock(move || copies.remove(&project, &path)).await?)
+            }
+            Errand::Measure { project } => {
+                written(smol::unblock(move || copies.measure(&project)).await?)
+            }
+            Errand::Relocate { project, path } => {
+                let state = Arc::clone(&self.state);
+                let moved = move || projects::relocate(&state, &project, Path::new(&path));
+                written(smol::unblock(moved).await.map_err(failed)?)
+            }
+            Errand::Start { thread } => written(self.starter.start(*thread).await?),
+            Errand::Prompt { thread, text } => written(self.starter.prompt(&thread, text).await?),
+            Errand::Stop { thread } => {
+                written(self.threads.end_worker(&thread).await.map_err(failed)?)
+            }
+            Errand::Delete { thread } => written(self.delete(thread).await?),
+            Errand::Rename { thread, title } => {
+                written(self.threads.rename(&thread, title).await.map_err(failed)?)
+            }
+            Errand::Read { thread, after_ord } => written(self.read(thread, after_ord).await?),
+            Errand::Models { refresh } => written(self.models(refresh).await?),
+        }
     }
 
     pub(crate) async fn start(&self, new: NewThread) -> Answer<StartedThread> {
@@ -441,42 +482,12 @@ impl Fleet {
                 defaults.map_err(failed)?.machine
             }
         };
-        let thread = match self.elsewhere(&machine)? {
-            None => self.starter.start(new).await?,
-            Some(node) => {
-                let thread = Box::new(new);
-                self.ask(node, Ask::Start { thread }).await?
-            }
-        };
+        let thread = Box::new(new);
+        let thread = self.ask(&machine, Errand::Start { thread }).await?;
         Ok(StartedThread { machine, thread })
     }
 
-    pub(crate) async fn prompt(&self, machine: &str, thread: String, text: String) -> Answer<()> {
-        match self.elsewhere(machine)? {
-            None => Ok(self.starter.prompt(&thread, text).await?),
-            Some(node) => self.ask(node, Ask::Prompt { thread, text }).await,
-        }
-    }
-
-    pub(crate) async fn stop(&self, machine: &str, thread: String) -> Answer<()> {
-        match self.elsewhere(machine)? {
-            None => self.threads.end_worker(&thread).await.map_err(failed),
-            Some(node) => self.ask(node, Ask::Stop { thread }).await,
-        }
-    }
-
-    pub(crate) async fn rename(&self, machine: &str, thread: String, title: String) -> Answer<()> {
-        if let Some(node) = self.elsewhere(machine)? {
-            return self.ask(node, Ask::Rename { thread, title }).await;
-        }
-        let renamed = self.threads.rename(&thread, title).await;
-        renamed.map_err(failed)
-    }
-
-    pub(crate) async fn delete(&self, machine: &str, thread: String) -> Answer<()> {
-        if let Some(node) = self.elsewhere(machine)? {
-            return self.ask(node, Ask::Delete { thread }).await;
-        }
+    async fn delete(&self, thread: String) -> Answer<()> {
         let waited = self.starter.forget(&thread).await.map_err(failed)?;
         // One whose messages wait may have begun all the same.
         if waited && self.threads.check_known(&thread).is_err() {
@@ -488,15 +499,7 @@ impl Fleet {
         deleted.map_err(failed)
     }
 
-    pub(crate) async fn read(
-        &self,
-        machine: &str,
-        thread: String,
-        after_ord: Option<u64>,
-    ) -> Answer<Records> {
-        if let Some(node) = self.elsewhere(machine)? {
-            return self.ask(node, Ask::Read { thread, after_ord }).await;
-        }
+    async fn read(&self, thread: String, after_ord: Option<u64>) -> Answer<Records> {
         self.threads.check_known(&thread).map_err(failed)?;
         let store = Arc::clone(&self.store);
         let page = smol::unblock(move || store.records(&thread, after_ord, PAGE_BYTES)).await;
@@ -511,10 +514,7 @@ impl Fleet {
         })
     }
 
-    pub(crate) async fn models(&self, machine: &str, refresh: bool) -> Answer<Vec<ModelInfo>> {
-        if let Some(node) = self.elsewhere(machine)? {
-            return self.ask(node, Ask::Models { refresh }).await;
-        }
+    async fn models(&self, refresh: bool) -> Answer<Vec<ModelInfo>> {
         let models = self.threads.models(refresh).await.map_err(failed)?;
         Ok(models
             .into_iter()
@@ -525,25 +525,19 @@ impl Fleet {
             .collect())
     }
 
-    /// Blocks.
-    pub(crate) fn relocate(
-        &self,
-        project: String,
-        path: String,
-    ) -> Answer<ukai_protocol::ProjectInfo> {
+    /// Asks the machine that has the primary.
+    pub(crate) async fn relocate(&self, project: String, path: String) -> Answer<ProjectInfo> {
         let entry = projects::find(&self.state, &project).map_err(failed)?;
-        let machine = entry.primary.machine;
-        if machine == self.state.node {
-            return projects::relocate(&self.state, &project, Path::new(&path)).map_err(failed);
-        }
-        Ok(self.peers.ask(machine, &Ask::Relocate { project, path })?)
+        let relocate = Errand::Relocate { project, path };
+        self.ask_node(entry.primary.machine, relocate).await
     }
 
     /// Opens a channel to a thread, wherever it is.
     pub(crate) async fn open(&self, machine: &str, thread: &str, client: &str) -> Answer<Pipe> {
-        let Some(node) = self.elsewhere(machine)? else {
+        let node = self.mesh.node(machine).map_err(failed)?;
+        if node == self.state.node {
             return self.open_here(thread, client).await;
-        };
+        }
         let ask = Ask::Open {
             thread: thread.to_owned(),
             client: client.to_owned(),
@@ -564,57 +558,6 @@ impl Fleet {
     async fn open_here(&self, thread: &str, client: &str) -> Answer<Pipe> {
         self.starter.started(thread).await?;
         self.threads.open(thread, client).await.map_err(failed)
-    }
-
-    /// Answers another node about threads. Copies are answered elsewhere.
-    pub(crate) async fn answer(self: Arc<Self>, ask: Ask, stream: ByteStream, read: Vec<u8>) {
-        let here = self.state.node.to_string();
-        let answered = match ask {
-            Ask::Watch => self.tell(stream).await,
-            Ask::Open { thread, client } => {
-                let ByteStream { reader, writer } = stream;
-                match self.open_here(&thread, &client).await {
-                    Ok(worker) => {
-                        if send_line(&writer, &Ok::<_, RpcError>(())).await.is_ok() {
-                            let node = Pipe {
-                                incoming: Incoming::node(reader, read),
-                                outgoing: Outgoing::Node(writer),
-                                attached: None,
-                            };
-                            channel::join(node, worker).await;
-                        }
-                        Ok(())
-                    }
-                    Err(error) => reply(writer, Err::<(), _>(error)).await,
-                }
-            }
-            Ask::Start { thread } => {
-                let started = self.starter.start(*thread).await;
-                reply(stream.writer, started.map_err(RpcError::from)).await
-            }
-            Ask::Prompt { thread, text } => {
-                reply(stream.writer, self.prompt(&here, thread, text).await).await
-            }
-            Ask::Stop { thread } => reply(stream.writer, self.stop(&here, thread).await).await,
-            Ask::Delete { thread } => reply(stream.writer, self.delete(&here, thread).await).await,
-            Ask::Rename { thread, title } => {
-                reply(stream.writer, self.rename(&here, thread, title).await).await
-            }
-            Ask::Read { thread, after_ord } => {
-                let records = self.read(&here, thread, after_ord).await;
-                reply(stream.writer, records).await
-            }
-            Ask::Models { refresh } => {
-                reply(stream.writer, self.models(&here, refresh).await).await
-            }
-            ask => {
-                let copies = Arc::clone(&self.copies);
-                return smol::unblock(move || copies.answer(ask, stream)).await;
-            }
-        };
-        if let Err(error) = answered {
-            tracing::debug!(%error, "another node was not answered");
-        }
     }
 
     /// What a message says about where it goes, on top of what the user chose.
@@ -681,17 +624,49 @@ impl Fleet {
     pub(crate) async fn hear(self: Arc<Self>, stream: ByteStream) -> Option<(Incoming, Outgoing)> {
         let ByteStream { reader, writer } = stream;
         let mut lines = LineReader::new(reader);
-        match lines.next().await {
-            Ok(Some(Ask::Client)) => {
-                let (reader, read) = lines.into_parts();
-                return Some((Incoming::node(reader, read), Outgoing::Node(writer)));
+        let ask = match lines.next().await {
+            Ok(ask) => ask?,
+            Err(error) => {
+                tracing::info!(%error, "another node asked for something unknown");
+                return None;
             }
-            Ok(Some(ask)) => {
-                let (reader, read) = lines.into_parts();
-                self.answer(ask, ByteStream { reader, writer }, read).await;
+        };
+        let (reader, read) = lines.into_parts();
+        let copies = Arc::clone(&self.copies);
+        let answered = match ask {
+            Ask::Client => return Some((Incoming::node(reader, read), Outgoing::Node(writer))),
+            Ask::Watch => self.tell(ByteStream { reader, writer }).await,
+            Ask::Open { thread, client } => match self.open_here(&thread, &client).await {
+                Ok(worker) => {
+                    if send_line(&writer, &Ok::<_, RpcError>(())).await.is_ok() {
+                        let node = Pipe {
+                            incoming: Incoming::node(reader, read),
+                            outgoing: Outgoing::Node(writer),
+                            attached: None,
+                        };
+                        channel::join(node, worker).await;
+                    }
+                    Ok(())
+                }
+                Err(error) => reply(writer, Err(error)).await,
+            },
+            Ask::Copy { project, from } => {
+                smol::unblock(move || copies.copy_for(&project, from, writer)).await
             }
-            Ok(None) => {}
-            Err(error) => tracing::info!(%error, "another node asked for something unknown"),
+            Ask::Send { project } => smol::unblock(move || copies.send(&project, writer)).await,
+            Ask::Once(errand) => {
+                let relocates = matches!(errand, Errand::Relocate { .. });
+                let answer = self.perform(errand).await;
+                // After a request of a client here, `Mark::ChangesDirectory` does this.
+                if relocates && answer.is_ok() {
+                    self.clients
+                        .broadcast(&ukai_protocol::Event::DirectoryChanged);
+                }
+                reply(writer, answer).await
+            }
+        };
+        if let Err(error) = answered {
+            tracing::debug!(%error, "another node was not answered");
         }
         None
     }
@@ -736,7 +711,11 @@ fn missed<'a>(before: &Snapshot, now: &'a Snapshot) -> Vec<(&'a ThreadInfo, Happ
         .collect()
 }
 
-async fn reply(writer: ByteWriter, answer: Answer<impl serde::Serialize>) -> io::Result<()> {
+fn written(answer: impl Serialize) -> Answer<Value> {
+    to_value(answer).map_err(failed)
+}
+
+async fn reply(writer: ByteWriter, answer: Answer<Value>) -> io::Result<()> {
     send_line(&writer, &answer).await?;
     writer.finish()
 }

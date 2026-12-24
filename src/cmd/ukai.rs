@@ -19,19 +19,18 @@ use makima_storage::auth::AUTH_DIR;
 use makima_storage::plans::PLANS_DIR;
 use makima_storage::{StateDir, paths};
 use makima_ui::{Said, qr_code, transcript};
-use serde_json::Value;
 use smol::channel;
 use tracing::error;
+use ukai_client::Failure;
 use ukai_daemon::{
     Client, ClientError, Daemon, NativeSpawner, Network, Options, PluginOptions, Relay, Web,
     WorkerOptions, now_ms,
 };
 use ukai_plugins::{Sources, check_config};
 use ukai_protocol::{
-    CONFIRM_CODE, CommandInfo, CopyInfo, CopyPlan, EntryInfo, EntryState, Event, Invitation,
-    Message, ModelInfo, NewThread, NodeInfo, PRIMARY_OFFLINE_CODE, Place, PluginsInfo, ProjectInfo,
-    Remedy, Request, RevocationImpact, Route, StartedThread, ThreadInfo, ThreadState,
-    TransferState,
+    CommandInfo, CopyInfo, CopyPlan, EntryInfo, EntryState, Event, Invitation, Message, NewThread,
+    NodeInfo, Place, ProjectInfo, Remedy, RevocationImpact, StartedThread, ThreadInfo, ThreadState,
+    TransferState, ask,
 };
 
 use super::storage::{SHUTDOWN_SIGNALS, Serving, format_size, is_yes, prepare_serve};
@@ -234,15 +233,15 @@ pub fn run(
     match action {
         UkaiAction::Check => {}
         UkaiAction::Web { log_out: true, .. } => {
-            client.request::<Value>(&Request::LogOutBrowsers {})?;
+            client.request(ask::LogOutBrowsers {})?;
             writeln!(out, "{LOGGED_OUT_MSG}")?;
         }
         UkaiAction::Web { .. } => {
-            let address: String = client.request(&Request::LogInBrowser {})?;
+            let address = client.request(ask::LogInBrowser {})?;
             writeln!(out, "{address}")?;
         }
         UkaiAction::Phone => {
-            let Invitation { ticket, url } = client.request(&Request::InvitePhone {})?;
+            let Invitation { ticket, url } = client.request(ask::InvitePhone {})?;
             let text = url.as_ref().unwrap_or(&ticket);
             print_lines(&mut out, qr_code(text).unwrap_or_default())?;
             writeln!(out, "{text}")?;
@@ -255,18 +254,15 @@ pub fn run(
         }
         UkaiAction::Thread { action } => threads(&mut client, action, input, out)?,
         UkaiAction::Models { on, refresh } => {
-            // The providers may take their time.
-            client.wait_forever()?;
-            let list = Request::ListModels {
+            let models = client.request(ask::ListModels {
                 machine: on,
                 refresh,
-            };
-            let models: Vec<ModelInfo> = client.request(&list)?;
+            })?;
             print_lines(&mut out, models.iter().map(|model| model.id.clone()))?;
         }
         UkaiAction::Plugins => plugins(&mut client, out)?,
         UkaiAction::Command { name: None, .. } => {
-            let commands: Vec<CommandInfo> = client.request(&Request::ListCommands {})?;
+            let commands = client.request(ask::ListCommands {})?;
             let line = |CommandInfo { name, description }| format!("{name}  {description}");
             print_lines(&mut out, commands.into_iter().map(line))?;
         }
@@ -274,28 +270,23 @@ pub fn run(
             name: Some(name),
             arguments,
         } => {
-            // A plugin may take its time.
-            client.wait_forever()?;
             let arguments = arguments.join(" ");
-            let shown: Option<String> = client.request(&Request::RunCommand { name, arguments })?;
+            let shown = client.request(ask::RunCommand { name, arguments })?;
             print_lines(&mut out, shown)?;
         }
         UkaiAction::ForceRelease { entry } => {
-            client.wait_forever()?;
-            client.request::<Value>(&Request::ForceRelease { entry })?;
+            client.request(ask::ForceRelease { entry })?;
             writeln!(out, "{RELEASED_MSG}")?;
             plugins(&mut client, out)?;
         }
         UkaiAction::ReloadPlugins {
             use_defaults: true, ..
         } => {
-            client.wait_forever()?;
-            client.request::<Value>(&Request::UseDefaultPlugins {})?;
+            client.request(ask::UseDefaultPlugins {})?;
             writeln!(out, "{DEFAULTS_MSG}")?;
             plugins(&mut client, out)?;
         }
         UkaiAction::ReloadPlugins { watch, .. } => {
-            client.wait_forever()?;
             if !watch {
                 return reload(&mut client, out);
             }
@@ -306,7 +297,7 @@ pub fn run(
             watch_plugins(&mut client, &config, known, out)?;
         }
         UkaiAction::Nodes => {
-            let nodes: Vec<NodeInfo> = client.request(&Request::ListNodes {})?;
+            let nodes = client.request(ask::ListNodes {})?;
             print_lines(&mut out, nodes.iter().map(node_line))?;
         }
         UkaiAction::Project { action } => project(&mut client, action, input, out)?,
@@ -320,12 +311,10 @@ fn threads(
     input: &mut dyn BufRead,
     mut out: &mut dyn Write,
 ) -> Result<()> {
-    // Starting a worker, or planning a copy, may take longer than an answer usually does.
-    client.wait_forever()?;
     match action {
         ThreadAction::List => {
-            let threads: Vec<ThreadInfo> = client.request(&Request::ListThreads {})?;
-            let nodes: Vec<NodeInfo> = client.request(&Request::ListNodes {})?;
+            let threads = client.request(ask::ListThreads {})?;
+            let nodes = client.request(ask::ListNodes {})?;
             if threads.is_empty() {
                 writeln!(out, "{NO_THREADS_MSG}")?;
             }
@@ -348,7 +337,7 @@ fn threads(
                 machine_chosen: on.is_some(),
                 machine: on,
             });
-            let route: Route = client.request(&Request::RouteMessage { message })?;
+            let route = client.request(ask::RouteMessage { message })?;
             if let Some(warning) = route.warning {
                 writeln!(out, "warning: {warning}")?;
             }
@@ -369,7 +358,7 @@ fn threads(
             message: text,
         } => {
             let machine = machine_of(client, &thread)?.machine;
-            client.request::<Value>(&Request::PromptThread {
+            client.request(ask::PromptThread {
                 machine,
                 thread,
                 text,
@@ -380,23 +369,23 @@ fn threads(
             let records = client.read_thread(&known.machine, &thread)?;
             print_lines(&mut out, transcript(&records)?.iter().flat_map(said_lines))?;
             if known.folder_missing {
-                let projects: Vec<ProjectInfo> = client.request(&Request::ListProjects {})?;
+                let projects = client.request(ask::ListProjects {})?;
                 writeln!(out, "{}", remedy_line(&known, &projects))?;
             }
         }
         ThreadAction::Stop { thread } => {
             let machine = machine_of(client, &thread)?.machine;
-            client.request::<Value>(&Request::StopThread { machine, thread })?;
+            client.request(ask::StopThread { machine, thread })?;
         }
         ThreadAction::Delete { thread } => {
             let known = machine_of(client, &thread)?;
-            let nodes: Vec<NodeInfo> = client.request(&Request::ListNodes {})?;
+            let nodes = client.request(ask::ListNodes {})?;
             writeln!(out, "{}", thread_line(&known, &nodes))?;
             if !confirm(DELETE_THREAD_PROMPT, input, out)? {
                 bail!(THREAD_KEPT_ERR);
             }
             let machine = known.machine;
-            client.request::<Value>(&Request::DeleteThread { machine, thread })?;
+            client.request(ask::DeleteThread { machine, thread })?;
         }
     }
     Ok(())
@@ -439,7 +428,7 @@ fn start_thread(
     mut out: &mut dyn Write,
 ) -> Result<StartedThread> {
     if let (Some(project), Some(to)) = (&new.project, &new.machine) {
-        let plan = client.request(&Request::PlanCopy {
+        let plan = client.request(ask::PlanCopy {
             project: project.clone(),
             to: to.clone(),
             from: new.from.clone(),
@@ -451,14 +440,13 @@ fn start_thread(
     }
     loop {
         let thread = Box::new(new.clone());
-        let error = match client.request(&Request::StartThread { thread }) {
+        let error = match client.request(ask::StartThread { thread }) {
             Err(ClientError::Daemon(error)) => error,
             started => return Ok(started?),
         };
-        let data = error.data.clone().unwrap_or_default();
-        let nodes: Vec<NodeInfo> = client.request(&Request::ListNodes {})?;
-        if error.code == PRIMARY_OFFLINE_CODE {
-            let copies: Vec<CopyInfo> = serde_json::from_value(data)?;
+        let nodes = client.request(ask::ListNodes {})?;
+        let failure = Failure::of(&error);
+        if let Some(Failure::PrimaryOffline(Some(copies))) = &failure {
             if !copies.is_empty() {
                 writeln!(out, "{PICK_SOURCE_MSG}")?;
             }
@@ -467,10 +455,9 @@ fn start_thread(
                 .map(|copy| format!("  {}  {}", copy.place.machine, copy_line(copy, &nodes)));
             print_lines(&mut out, lines)?;
         }
-        if error.code != CONFIRM_CODE {
+        let Some(Failure::Confirm(plan)) = failure else {
             bail!(error);
-        }
-        let plan: CopyPlan = serde_json::from_value(error.data.unwrap_or_default())?;
+        };
         let to = new.machine.clone().unwrap_or_default();
         writeln!(out, "{}", plan_line(&plan, &to, &nodes))?;
         writeln!(out, "{}", plan.confirm.unwrap_or_default())?;
@@ -482,7 +469,7 @@ fn start_thread(
 }
 
 fn machine_of(client: &mut Client, thread: &str) -> Result<ThreadInfo> {
-    let threads: Vec<ThreadInfo> = client.request(&Request::ListThreads {})?;
+    let threads = client.request(ask::ListThreads {})?;
     let mut threads = threads.into_iter();
     match threads.find(|known| known.id == thread) {
         Some(known) => Ok(known),
@@ -519,7 +506,7 @@ fn check(config: &Path, out: &mut dyn Write) -> Result<()> {
 }
 
 fn reload(client: &mut Client, out: &mut dyn Write) -> Result<()> {
-    client.request::<Value>(&Request::ReloadPlugins {})?;
+    client.request(ask::ReloadPlugins {})?;
     writeln!(out, "{RELOADED_MSG}")?;
     plugins(client, out)
 }
@@ -556,7 +543,7 @@ fn is_refusal(error: &ClientError) -> bool {
 }
 
 fn plugins(client: &mut Client, mut out: &mut dyn Write) -> Result<()> {
-    let info: PluginsInfo = client.request(&Request::ListPlugins {})?;
+    let info = client.request(ask::ListPlugins {})?;
     if let Some(problem) = &info.problem {
         writeln!(out, "{NOT_APPLIED}\n  {problem}")?;
     }
@@ -599,14 +586,14 @@ pub fn membership(
     let mut client = Client::connect(state, CLIENT_NAME)?;
     match action {
         DaemonAction::Enroll { ticket: None, .. } => {
-            let ticket: String = client.request(&Request::CreateTicket {})?;
+            let ticket = client.request(ask::CreateTicket {})?;
             writeln!(out, "{ticket}")?;
         }
         DaemonAction::Enroll {
             ticket: Some(ticket),
             ..
         } => {
-            client.request::<Value>(&Request::Enroll { ticket })?;
+            client.request(ask::Enroll { ticket })?;
             writeln!(out, "{ENROLLED_MSG}")?;
         }
         DaemonAction::Revoke {
@@ -615,19 +602,19 @@ pub fn membership(
             decline,
             yes,
         } => {
-            let impact: RevocationImpact = client.request(&Request::RevocationImpactOf {
+            let impact = client.request(ask::RevocationImpactOf {
                 node: node.clone(),
                 keep_nodes: keep.clone(),
                 decline_revocations: decline.clone(),
             })?;
-            let nodes: Vec<NodeInfo> = client.request(&Request::ListNodes {})?;
+            let nodes = client.request(ask::ListNodes {})?;
             for line in impact_lines(&node, &impact, &keep, &decline, &nodes) {
                 writeln!(out, "{line}")?;
             }
             if !yes && !confirm(REVOKE_PROMPT, input, out)? {
                 bail!(NOT_REVOKED_ERR);
             }
-            client.request::<Value>(&Request::RevokeNode {
+            client.request(ask::RevokeNode {
                 node,
                 keep_nodes: keep,
                 decline_revocations: decline,
@@ -687,17 +674,17 @@ fn project(
     input: &mut dyn BufRead,
     mut out: &mut dyn Write,
 ) -> Result<()> {
-    let nodes: Vec<NodeInfo> = client.request(&Request::ListNodes {})?;
+    let nodes = client.request(ask::ListNodes {})?;
     match action {
         ProjectAction::Add { path, name } => {
-            let added: ProjectInfo = client.request(&Request::AddProject {
+            let added = client.request(ask::AddProject {
                 path: absolute(path.as_deref().unwrap_or(Path::new(".")))?,
                 name,
             })?;
             print_lines(&mut out, project_lines(&added, &nodes))?;
         }
         ProjectAction::List => {
-            let projects: Vec<ProjectInfo> = client.request(&Request::ListProjects {})?;
+            let projects = client.request(ask::ListProjects {})?;
             if projects.is_empty() {
                 writeln!(out, "{NO_PROJECTS_MSG}")?;
             }
@@ -707,12 +694,12 @@ fn project(
             print_lines(&mut out, lines)?;
         }
         ProjectAction::Remove { project } => {
-            client.request::<Value>(&Request::RemoveProject { project })?;
+            client.request(ask::RemoveProject { project })?;
             writeln!(out, "{FORGOT_MSG}")?;
         }
         ProjectAction::Relocate { project, path } => {
             let path = absolute(&path)?;
-            let moved: ProjectInfo = client.request(&Request::RelocatePrimary { project, path })?;
+            let moved = client.request(ask::RelocatePrimary { project, path })?;
             print_lines(&mut out, project_lines(&moved, &nodes))?;
         }
         ProjectAction::Copy {
@@ -721,16 +708,16 @@ fn project(
             from,
             yes,
         } => {
-            // Listing a big project may take a while, and so may the next bit of progress.
-            client.wait_forever()?;
-            let planned = client.request(&Request::PlanCopy {
+            let planned = client.request(ask::PlanCopy {
                 project: project.clone(),
                 to: to.clone(),
                 from: from.clone(),
             });
-            let plan: CopyPlan = match planned {
-                Err(ClientError::Daemon(error)) if error.code == PRIMARY_OFFLINE_CODE => {
-                    let projects: Vec<ProjectInfo> = client.request(&Request::ListProjects {})?;
+            let plan = match planned {
+                Err(ClientError::Daemon(error))
+                    if matches!(Failure::of(&error), Some(Failure::PrimaryOffline(_))) =>
+                {
+                    let projects = client.request(ask::ListProjects {})?;
                     print_lines(&mut out, source_lines(&project, &to, &projects, &nodes))?;
                     bail!(error);
                 }
@@ -746,7 +733,7 @@ fn project(
                     bail!(NOT_COPIED_ERR);
                 }
             }
-            let id: String = client.request(&Request::StartCopy {
+            let id = client.request(ask::StartCopy {
                 project,
                 to,
                 from: Some(plan.from),
@@ -755,12 +742,11 @@ fn project(
         }
         ProjectAction::MakePrimary { project, on } => {
             let machine = on;
-            let changed: ProjectInfo =
-                client.request(&Request::MakePrimary { project, machine })?;
+            let changed = client.request(ask::MakePrimary { project, machine })?;
             print_lines(&mut out, project_lines(&changed, &nodes))?;
         }
         ProjectAction::RemoveCopy { project, on } => {
-            let projects: Vec<ProjectInfo> = client.request(&Request::ListProjects {})?;
+            let projects = client.request(ask::ListProjects {})?;
             let copy = projects
                 .into_iter()
                 .filter(|found| found.id == project)
@@ -778,8 +764,7 @@ fn project(
             if !confirm(prompt, input, out)? {
                 bail!(COPY_KEPT_ERR);
             }
-            client.wait_forever()?;
-            client.request::<Value>(&Request::RemoveCopy {
+            client.request(ask::RemoveCopy {
                 project,
                 machine: on,
                 path: copy.place.path,

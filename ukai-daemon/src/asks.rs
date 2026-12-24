@@ -23,18 +23,39 @@ const THREADS: &str = "threads";
 const TRANSFER: &str = "transfer";
 const MODELS: &str = "models";
 
-/// The first line of a stream between nodes. Answers are lines too, except for `Send` and `Open`.
+/// The first line of a stream between nodes. Its JSON is a promise to nodes of other versions.
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(crate) enum Ask {
-    /// To the target: what would a copy be like?
-    Plan {
-        project: String,
-        from: Option<String>,
-    },
     /// To the target: make a copy. Answered with its id, then with every
     /// [`TransferState`](ukai_protocol::TransferState).
     Copy {
+        project: String,
+        from: Option<String>,
+    },
+    /// To the source: answered with the project as `ukai-transfer` streams it.
+    Send { project: String },
+    /// Answered with a [`Told`] now and on every change, until the asker hangs up.
+    Watch,
+    /// Once this is answered, the stream is a channel to the thread's worker.
+    Open {
+        thread: String,
+        /// What the other clients call this one.
+        client: String,
+    },
+    /// From a node that only shows threads. The stream goes on as the connection of a local client
+    /// does, from its hello on, which needs no token here.
+    Client,
+    #[serde(untagged)]
+    Once(Errand),
+}
+
+/// What a machine does for whoever asks, itself or another, and answers with one line.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum Errand {
+    /// To the target: what would a copy be like?
+    Plan {
         project: String,
         from: Option<String>,
     },
@@ -47,17 +68,11 @@ pub(crate) enum Ask {
     Measure {
         project: String,
     },
-    /// To the source: answered with the project as `ukai-transfer` streams it.
-    Send {
-        project: String,
-    },
     /// To the machine with the primary, whose folder was moved.
     Relocate {
         project: String,
         path: String,
     },
-    /// Answered with a [`Told`] now and on every change, until the asker hangs up.
-    Watch,
     Start {
         thread: Box<NewThread>,
     },
@@ -82,37 +97,32 @@ pub(crate) enum Ask {
     Models {
         refresh: bool,
     },
-    /// Once this is answered, the stream is a channel to the thread's worker.
-    Open {
-        thread: String,
-        /// What the other clients call this one.
-        client: String,
-    },
-    /// From a node that only shows threads. The stream goes on as the connection of a local client
-    /// does, from its hello on, which needs no token here.
-    Client,
 }
 
 impl Ask {
     /// The contract whose version both nodes have to agree on.
     fn contract(&self) -> &'static str {
         match self {
-            Self::Plan { .. }
-            | Self::Copy { .. }
-            | Self::Remove { .. }
-            | Self::Measure { .. }
+            Self::Copy { .. }
             | Self::Send { .. }
-            | Self::Relocate { .. } => TRANSFER,
-            Self::Models { .. } => MODELS,
+            | Self::Once(
+                Errand::Plan { .. }
+                | Errand::Remove { .. }
+                | Errand::Measure { .. }
+                | Errand::Relocate { .. },
+            ) => TRANSFER,
+            Self::Once(Errand::Models { .. }) => MODELS,
             Self::Watch
-            | Self::Start { .. }
-            | Self::Prompt { .. }
-            | Self::Stop { .. }
-            | Self::Delete { .. }
-            | Self::Rename { .. }
-            | Self::Read { .. }
             | Self::Open { .. }
-            | Self::Client => THREADS,
+            | Self::Client
+            | Self::Once(
+                Errand::Start { .. }
+                | Errand::Prompt { .. }
+                | Errand::Stop { .. }
+                | Errand::Delete { .. }
+                | Errand::Rename { .. }
+                | Errand::Read { .. },
+            ) => THREADS,
         }
     }
 }
@@ -176,8 +186,12 @@ impl Peers {
         Ok(BufReader::with_capacity(BUFFER_BYTES, reader))
     }
 
-    pub(crate) fn ask<T: DeserializeOwned>(&self, node: NodeId, ask: &Ask) -> Result<T, PeerError> {
-        read_answer(&mut self.listen(node, ask)?)
+    pub(crate) fn ask<T: DeserializeOwned>(
+        &self,
+        node: NodeId,
+        errand: Errand,
+    ) -> Result<T, PeerError> {
+        read_answer(&mut self.listen(node, &Ask::Once(errand))?)
     }
 }
 
@@ -260,5 +274,33 @@ impl LineReader {
     /// The stream with what was read of it beyond the last line.
     pub(crate) fn into_parts(self) -> (ByteReader, Vec<u8>) {
         (self.reader, self.read)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::Ask;
+
+    #[test_case(r#"{"type":"plan","project":"p","from":null}"#)]
+    #[test_case(r#"{"type":"copy","project":"p","from":"n"}"#)]
+    #[test_case(r#"{"type":"remove","project":"p","path":"/p"}"#)]
+    #[test_case(r#"{"type":"measure","project":"p"}"#)]
+    #[test_case(r#"{"type":"send","project":"p"}"#)]
+    #[test_case(r#"{"type":"relocate","project":"p","path":"/p"}"#)]
+    #[test_case(r#"{"type":"watch"}"#)]
+    #[test_case(r#"{"type":"start","thread":{"machine":"n","project":null,"cwd":null,"model":"a/b","prompt":"hi","from":null,"confirmed":true}}"#)]
+    #[test_case(r#"{"type":"prompt","thread":"t","text":"hi"}"#)]
+    #[test_case(r#"{"type":"stop","thread":"t"}"#)]
+    #[test_case(r#"{"type":"delete","thread":"t"}"#)]
+    #[test_case(r#"{"type":"rename","thread":"t","title":"new"}"#)]
+    #[test_case(r#"{"type":"read","thread":"t","after_ord":7}"#)]
+    #[test_case(r#"{"type":"models","refresh":true}"#)]
+    #[test_case(r#"{"type":"open","thread":"t","client":"desk"}"#)]
+    #[test_case(r#"{"type":"client"}"#)]
+    fn an_ask_is_written_as_it_always_was(line: &str) {
+        let ask: Ask = serde_json::from_str(line).unwrap();
+        assert_eq!(serde_json::to_string(&ask).unwrap(), line);
     }
 }

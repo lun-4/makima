@@ -12,7 +12,9 @@ use makima_storage::StateDir;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use thiserror::Error;
-use ukai_protocol::{Event, HELLO, Hello, PROTOCOL_VERSION, Records, Request, Welcome};
+use ukai_protocol::{
+    Asks, Event, HELLO, Hello, Mark, PROTOCOL_VERSION, Records, Request, Welcome, ask,
+};
 
 use crate::discovery::{NoDaemon, OtherVersion, find};
 
@@ -77,7 +79,7 @@ impl Client {
         Ok(client)
     }
 
-    /// Lifts the limit on answers and events. Listing or copying a big project takes its time.
+    /// Lifts the limit on answers and events. A slow request does so too, for good.
     pub fn wait_forever(&mut self) -> Result<(), ClientError> {
         Ok(self.writer.set_read_timeout(None)?)
     }
@@ -101,13 +103,19 @@ impl Client {
         open && blocks
     }
 
-    pub fn request<T: DeserializeOwned>(&mut self, request: &Request) -> Result<T, ClientError> {
-        let id = self.send_request(request)?;
+    pub fn request<T: DeserializeOwned>(
+        &mut self,
+        request: impl Asks<T>,
+    ) -> Result<T, ClientError> {
+        let id = self.send_request(&request.into_request())?;
         self.answer(&id)
     }
 
     /// Sends a request whose answer [`Self::answer`] waits for.
     pub fn send_request(&mut self, request: &Request) -> Result<RequestId, ClientError> {
+        if request.is(Mark::Slow) {
+            self.wait_forever()?;
+        }
         let mut wire = serde_json::to_value(request)?;
         let method = wire["method"].as_str().unwrap_or_default().to_owned();
         self.send(&method, wire["params"].take())
@@ -148,9 +156,7 @@ impl Client {
         machine: &str,
         thread: &str,
     ) -> Result<(BufReader<TcpStream>, TcpStream), ClientError> {
-        // A worker may have to start first.
-        self.wait_forever()?;
-        self.request::<Value>(&Request::OpenThread {
+        self.request(ask::OpenThread {
             machine: machine.to_owned(),
             thread: thread.to_owned(),
         })?;
@@ -165,7 +171,7 @@ impl Client {
     ) -> Result<Vec<(u64, String)>, ClientError> {
         let mut all: Vec<(u64, String)> = Vec::new();
         loop {
-            let Records { records, more } = self.request(&Request::ReadThread {
+            let Records { records, more } = self.request(ask::ReadThread {
                 machine: machine.to_owned(),
                 thread: thread.to_owned(),
                 after_ord: all.last().map(|(ord, _)| *ord),
@@ -203,5 +209,55 @@ impl Client {
             return Err(ClientError::Closed);
         }
         Ok(Message::decode(&line)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{net::TcpListener, thread};
+
+    use makima_protocol::rpc::Response;
+
+    use super::*;
+
+    /// Answers every request with the next of `answers`.
+    fn client_of(answers: Vec<Value>) -> Client {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let requests = BufReader::new(stream.try_clone().unwrap()).lines();
+            for (line, answer) in requests.zip(answers) {
+                let Ok(Message::Request(request)) = Message::decode(&line.unwrap()) else {
+                    panic!("not a request");
+                };
+                let response = Response::result(request.id, &answer).unwrap();
+                let line = Message::Response(response).encode().unwrap();
+                stream.write_all(line.as_bytes()).unwrap();
+            }
+        });
+        let hello = Hello {
+            protocol_version: PROTOCOL_VERSION,
+            token: String::new(),
+            client: String::new(),
+        };
+        Client::connect_with(port, &hello).unwrap()
+    }
+
+    /// The news of a copy come after the answer that has its id, and may take as long.
+    #[test]
+    fn the_limit_is_lifted_by_the_first_slow_request_and_stays_so() {
+        let welcome = json!(Welcome {
+            protocol_version: PROTOCOL_VERSION,
+            makima_version: String::new(),
+            node: String::new(),
+            device_token: None,
+        });
+        let mut client = client_of(vec![welcome, json!([]), json!([]), json!([])]);
+        client.request(ask::ListNodes {}).unwrap();
+        assert_eq!(client.writer.read_timeout().unwrap(), Some(ANSWER_TIMEOUT));
+        client.request(ask::ListThreads {}).unwrap();
+        client.request(ask::ListNodes {}).unwrap();
+        assert_eq!(client.writer.read_timeout().unwrap(), None);
     }
 }

@@ -13,13 +13,13 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
 use serde::de::DeserializeOwned;
-use serde_json::{Value, from_value};
+use serde_json::Value;
 use smol::Timer;
-use ukai_client::ClientError;
+use ukai_client::{ClientError, Failure};
 use ukai_protocol::{
-    CONFIRM_CODE, CommandInfo, CopyInfo, CopyPlan, EntryState, Invitation, Message, ModelInfo,
-    NewThread, PRIMARY_OFFLINE_CODE, ProjectInfo, Remedy, Request, RevocationImpact, Route,
-    StartedThread, ThreadInfo, ThreadState,
+    Asks, CommandInfo, CopyInfo, CopyPlan, EntryState, Invitation, Message, ModelInfo, NewThread,
+    ProjectInfo, Remedy, Request, RevocationImpact, Route, StartedThread, ThreadInfo, ThreadState,
+    ask,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -482,7 +482,7 @@ impl Home {
     /// Asks the daemon for something to show.
     fn ask<T: DeserializeOwned + 'static>(
         &self,
-        request: Request,
+        request: impl Asks<T>,
         then: impl FnOnce(T) -> Answer + Send + 'static,
     ) {
         let tell = self.tell.clone();
@@ -586,7 +586,7 @@ impl Home {
         self.asked += 1;
         let (asked, tell) = (self.asked, self.tell.clone());
         let message = Box::new(message);
-        let request = Request::RouteMessage { message };
+        let request = ask::RouteMessage { message };
         self.daemon.ask(request, move |route| {
             tell.send(Answer::Routed {
                 asked,
@@ -623,7 +623,7 @@ impl Home {
         let Some(project) = form.and_then(|form| form.asks_plan(&machine)) else {
             return;
         };
-        let request = Request::PlanCopy {
+        let request = ask::PlanCopy {
             project: project.clone(),
             to: machine.clone(),
             from,
@@ -681,7 +681,7 @@ impl Home {
             self.plan_copy(machine, thread.from.clone());
         }
         let (thread, tell) = (Box::new(thread), self.tell.clone());
-        let request = Request::StartThread {
+        let request = ask::StartThread {
             thread: thread.clone(),
         };
         self.daemon.ask(request, move |started| {
@@ -702,23 +702,18 @@ impl Home {
             return;
         };
         let to = thread.machine.clone().unwrap_or_default();
-        let data = error.data.unwrap_or_default();
-        match error.code {
-            CONFIRM_CODE => match from_value::<CopyPlan>(data) {
-                Ok(plan) => {
-                    thread.confirmed = true;
-                    let text = plan_text(&self.world, &plan, &to);
-                    self.above = Some(Above::Confirm {
-                        title: " Copy the project first? ",
-                        text,
-                        deed: Deed::Start(thread),
-                    });
-                }
-                Err(_) => form.problem = Some(error.message),
-            },
-            PRIMARY_OFFLINE_CODE => {
-                let copies = from_value::<Vec<CopyInfo>>(data).unwrap_or_default();
-                let choices = sources(&self.world, &copies, &to);
+        match Failure::of(&error) {
+            Some(Failure::Confirm(plan)) => {
+                thread.confirmed = true;
+                let text = plan_text(&self.world, &plan, &to);
+                self.above = Some(Above::Confirm {
+                    title: " Copy the project first? ",
+                    text,
+                    deed: Deed::Start(thread),
+                });
+            }
+            Some(Failure::PrimaryOffline(copies)) => {
+                let choices = sources(&self.world, &copies.unwrap_or_default(), &to);
                 form.problem = Some(error.message);
                 if !choices.is_empty() {
                     let purpose = Purpose::SourceOfThread(thread);
@@ -763,7 +758,7 @@ impl Home {
             true => ASKING_MODELS_AGAIN,
             false => ASKING_MODELS,
         });
-        let request = Request::ListModels {
+        let request = ask::ListModels {
             machine: machine.clone(),
             refresh,
         };
@@ -773,7 +768,7 @@ impl Home {
     // Projects
 
     fn copy(&self, project: String, to: String, from: Option<String>) {
-        let request = Request::PlanCopy {
+        let request = ask::PlanCopy {
             project: project.clone(),
             to: to.clone(),
             from,
@@ -806,7 +801,9 @@ impl Home {
                     deed: Deed::Send { request, done },
                 });
             }
-            Err(ClientError::Daemon(error)) if error.code == PRIMARY_OFFLINE_CODE => {
+            Err(ClientError::Daemon(error))
+                if matches!(Failure::of(&error), Some(Failure::PrimaryOffline(_))) =>
+            {
                 let known = self.world.project(&project);
                 let copies = known.map_or(&[][..], |known| &known.copies);
                 let choices = sources(&self.world, copies, &to);
@@ -933,7 +930,7 @@ impl Home {
     // Machines and plugins
 
     fn ask_impact(&mut self, node: String, decided: Decided) {
-        let request = Request::RevocationImpactOf {
+        let request = ask::RevocationImpactOf {
             node: node.clone(),
             keep_nodes: decided.kept.clone(),
             decline_revocations: decided.declined.clone(),
@@ -989,10 +986,10 @@ impl Home {
 
     fn machine_key(&mut self, key: char) {
         match key {
-            't' => self.ask(Request::CreateTicket {}, Answer::Ticket),
+            't' => self.ask(ask::CreateTicket {}, Answer::Ticket),
             'p' => {
                 self.say("Asking for a way to reach this machine...");
-                self.ask(Request::InvitePhone {}, Answer::Invitation);
+                self.ask(ask::InvitePhone {}, Answer::Invitation);
             }
             'e' => {
                 self.above = Some(Above::prompt(
@@ -1018,7 +1015,7 @@ impl Home {
     fn plugin_key(&mut self, key: char) {
         match key {
             'r' => self.send(Request::ReloadPlugins {}, "Reloaded".to_owned()),
-            'c' => self.ask(Request::ListCommands {}, Answer::Commands),
+            'c' => self.ask(ask::ListCommands {}, Answer::Commands),
             'f' => {
                 let Some(entry) = self.world.plugins.entries.get(self.selected()) else {
                     return;
@@ -1452,11 +1449,11 @@ impl Home {
             ),
             Wanted::Arguments { command } => {
                 let title = format!(" {command} ");
-                let request = Request::RunCommand {
+                let request = ask::RunCommand {
                     name: command,
                     arguments: text,
                 };
-                return self.ask(request, move |shown: Option<String>| match shown {
+                return self.ask(request, move |shown| match shown {
                     Some(text) => Answer::Note {
                         title,
                         text: text.lines().map(str::to_owned).collect(),

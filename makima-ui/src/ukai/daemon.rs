@@ -19,7 +19,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use ukai_client::{Client, ClientError, answer_session, find_thread, status_of};
 use ukai_protocol::{
-    Event, NodeInfo, PluginsInfo, ProjectInfo, Push, Request, ThreadInfo, TransferState,
+    Asks, Event, NodeInfo, PluginsInfo, ProjectInfo, Push, ThreadInfo, TransferState, ask,
 };
 
 use crate::event_loop::{Link, OpenedThread};
@@ -206,9 +206,9 @@ impl Shared {
     /// Threads, and where they are. What is online or gone from the disk
     /// comes with either of the two events.
     fn threads(&self, client: &mut Client) -> Result<(), ClientError> {
-        let nodes = client.request(&Request::ListNodes {})?;
-        let projects = client.request(&Request::ListProjects {})?;
-        let threads = client.request(&Request::ListThreads {})?;
+        let nodes = client.request(ask::ListNodes {})?;
+        let projects = client.request(ask::ListProjects {})?;
+        let threads = client.request(ask::ListThreads {})?;
         self.update(|world| {
             world.nodes = nodes;
             world.projects = projects;
@@ -218,7 +218,7 @@ impl Shared {
     }
 
     fn plugins(&self, client: &mut Client) -> Result<(), ClientError> {
-        let plugins = client.request(&Request::ListPlugins {})?;
+        let plugins = client.request(ask::ListPlugins {})?;
         self.update(|world| world.plugins = plugins);
         Ok(())
     }
@@ -306,18 +306,19 @@ impl Daemon {
             .map_or_else(|| NAMELESS.to_owned(), |node| node.name.clone())
     }
 
-    /// Asks the daemon off the calling thread, on a connection of its own: a
-    /// provider or a copy may take its time.
+    /// Asks the daemon off the calling thread, on a connection of its own, and
+    /// waits as long as it takes.
     pub(super) fn ask<T: DeserializeOwned>(
         &self,
-        request: Request,
+        request: impl Asks<T>,
         then: impl FnOnce(Result<T, ClientError>) + Send + 'static,
     ) {
+        let request = request.into_request();
         let (state, name) = (self.state.clone(), self.name());
         let errand = move || {
             let answer = Client::connect(&state, &name).and_then(|mut client| {
                 client.wait_forever()?;
-                client.request(&request)
+                client.request(request)
             });
             then(answer);
         };
@@ -347,7 +348,6 @@ impl Daemon {
         let thread = world.thread(thread).ok_or(NOT_IN_LIST)?;
         let mut client =
             Client::connect(&self.state, &self.name()).map_err(|error| error.to_string())?;
-        client.wait_forever().map_err(|error| error.to_string())?;
         if let SessionRequest::Read { id } | SessionRequest::Messages { id, .. } = &request {
             let thread = find_thread(&mut client, &id.to_string())?;
             return read_session(&mut client, &thread, &request);
@@ -359,11 +359,8 @@ impl Daemon {
 
     /// Gets what was said in a thread without a worker of it. Blocks.
     pub(super) fn read(&self, thread: &ThreadInfo) -> Result<Vec<Said>, String> {
-        let read = || {
-            let mut client = Client::connect(&self.state, &self.name())?;
-            client.wait_forever()?;
-            client.read_thread(&thread.machine, &thread.id)
-        };
+        let read =
+            || Client::connect(&self.state, &self.name())?.read_thread(&thread.machine, &thread.id);
         let records = read().map_err(|error| error.to_string())?;
         transcript(&records).map_err(|error| error.to_string())
     }

@@ -58,87 +58,155 @@ pub enum Refusal {
 }
 
 macro_rules! requests {
-    ($($method:literal => $variant:ident { $($field:ident: $ty:ty),* $(,)? }),* $(,)?) => {
+    ($($method:literal => $name:ident { $($field:ident: $ty:ty),* $(,)? } -> $answer:ty
+        $(, $mark:ident)*;)*) => {
         #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
         #[serde(tag = "method", content = "params")]
         pub enum Request {
             $(
                 #[serde(rename = $method)]
-                $variant { $($field: $ty),* },
+                $name { $($field: $ty),* },
+            )*
+        }
+
+        impl Request {
+            #[must_use]
+            pub fn is(&self, mark: Mark) -> bool {
+                let marks: &[Mark] = match self {
+                    $(Self::$name { .. } => &[$(Mark::$mark),*],)*
+                };
+                marks.contains(&mark)
+            }
+        }
+
+        /// Every [`Request`] as a type of its own, which knows its answer.
+        pub mod ask {
+            use super::{
+                Asks, CommandInfo, CopyPlan, Enrolled, Invitation, Message, ModelInfo, NewThread,
+                NodeInfo, OfferedThread, PluginsInfo, ProjectInfo, Records, Request,
+                RevocationImpact, Route, StartedThread, Takeover, ThreadInfo,
+            };
+
+            $(
+                pub struct $name { $(pub $field: $ty),* }
+
+                impl Asks<$answer> for $name {
+                    fn into_request(self) -> Request {
+                        let Self { $($field),* } = self;
+                        Request::$name { $($field),* }
+                    }
+                }
             )*
         }
     };
 }
 
+/// What asks the daemon for a `T`.
+pub trait Asks<T> {
+    fn into_request(self) -> Request;
+}
+
+/// Whoever has any request says himself what it answers.
+impl<T> Asks<T> for Request {
+    fn into_request(self) -> Request {
+        self
+    }
+}
+
+impl<T> Asks<T> for &Request {
+    fn into_request(self) -> Request {
+        self.clone()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mark {
+    /// The answer may take any time: a worker starts, another machine or a provider is asked, or a
+    /// plugin runs.
+    Slow,
+    /// Every client hears [`Event::DirectoryChanged`] once it is done.
+    ChangesDirectory,
+}
+
+// `"method" => Name { params } -> Answer, Mark;`
 requests! {
-    "_ukai/nodes/list" => ListNodes {},
-    "_ukai/nodes/ticket" => CreateTicket {},
-    // A ticket for a phone, once this machine can be reached from anywhere. Answered with an
-    // [`Invitation`].
-    "_ukai/nodes/invite" => InvitePhone {},
-    "_ukai/nodes/enroll" => Enroll { ticket: String },
+    "_ukai/nodes/list" => ListNodes {} -> Vec<NodeInfo>;
+    "_ukai/nodes/ticket" => CreateTicket {} -> String;
+    // A ticket for a phone, once this machine can be reached from anywhere.
+    "_ukai/nodes/invite" => InvitePhone {} -> Invitation;
+    "_ukai/nodes/enroll" => Enroll { ticket: String } -> Enrolled, ChangesDirectory;
     // What a revocation with the same choices would do.
     "_ukai/nodes/impact" => RevocationImpactOf {
         node: String,
         keep_nodes: Vec<String>,
         decline_revocations: Vec<String>,
-    },
+    } -> RevocationImpact;
     "_ukai/nodes/revoke" => RevokeNode {
         node: String,
         keep_nodes: Vec<String>,
         decline_revocations: Vec<String>,
-    },
-    "_ukai/projects/list" => ListProjects {},
-    "_ukai/projects/add" => AddProject { path: String, name: Option<String> },
-    "_ukai/projects/remove" => RemoveProject { project: String },
-    "_ukai/projects/make_primary" => MakePrimary { project: String, machine: String },
-    "_ukai/projects/relocate" => RelocatePrimary { project: String, path: String },
+    } -> (), ChangesDirectory;
+    "_ukai/projects/list" => ListProjects {} -> Vec<ProjectInfo>;
+    "_ukai/projects/add" => AddProject { path: String, name: Option<String> }
+        -> ProjectInfo, ChangesDirectory;
+    "_ukai/projects/remove" => RemoveProject { project: String } -> (), ChangesDirectory;
+    "_ukai/projects/make_primary" => MakePrimary { project: String, machine: String }
+        -> ProjectInfo, ChangesDirectory;
+    "_ukai/projects/relocate" => RelocatePrimary { project: String, path: String }
+        -> ProjectInfo, ChangesDirectory;
     "_ukai/projects/remove_copy" => RemoveCopy {
         project: String,
         machine: String,
         // Where the user was told the copy is. Another place is refused.
         path: String,
-    },
-    "_ukai/transfer/plan" => PlanCopy { project: String, to: String, from: Option<String> },
-    "_ukai/transfer/start" => StartCopy { project: String, to: String, from: Option<String> },
+    } -> (), Slow, ChangesDirectory;
+    "_ukai/transfer/plan" => PlanCopy { project: String, to: String, from: Option<String> }
+        -> CopyPlan, Slow;
+    // Answered with the id that [`Event::Transfer`] tells of.
+    "_ukai/transfer/start" => StartCopy { project: String, to: String, from: Option<String> }
+        -> String, Slow;
     // Of every machine.
-    "_ukai/threads/list" => ListThreads {},
-    // Answered with a [`StartedThread`], also while its project is still being copied.
-    "_ukai/threads/start" => StartThread { thread: Box<NewThread> },
+    "_ukai/threads/list" => ListThreads {} -> Vec<ThreadInfo>, Slow;
+    // Answered also while its project is still being copied.
+    "_ukai/threads/start" => StartThread { thread: Box<NewThread> } -> StartedThread, Slow;
     // Answered once an agent has the text, or it waits for the thread's copy.
-    "_ukai/threads/prompt" => PromptThread { machine: String, thread: String, text: String },
+    "_ukai/threads/prompt" => PromptThread { machine: String, thread: String, text: String }
+        -> (), Slow;
     // Ends the worker. The next prompt or client starts another one.
-    "_ukai/threads/stop" => StopThread { machine: String, thread: String },
+    "_ukai/threads/stop" => StopThread { machine: String, thread: String } -> (), Slow;
     // Deletes the thread with everything that was said in it.
-    "_ukai/threads/delete" => DeleteThread { machine: String, thread: String },
+    "_ukai/threads/delete" => DeleteThread { machine: String, thread: String } -> (), Slow;
     // Starts its worker if there is none.
-    "_ukai/threads/rename" => RenameThread { machine: String, thread: String, title: String },
-    // Reads a thread without a worker, also when its folder is gone. Answered with [`Records`].
-    "_ukai/threads/read" => ReadThread { machine: String, thread: String, after_ord: Option<u64> },
-    // What a message says about where it goes. Answered with a [`Route`].
-    "_ukai/threads/route" => RouteMessage { message: Box<Message> },
+    "_ukai/threads/rename" => RenameThread { machine: String, thread: String, title: String }
+        -> (), Slow;
+    // Reads a thread without a worker, also when its folder is gone.
+    "_ukai/threads/read" => ReadThread { machine: String, thread: String, after_ord: Option<u64> }
+        -> Records, Slow;
+    // What a message says about where it goes.
+    "_ukai/threads/route" => RouteMessage { message: Box<Message> } -> Route, Slow;
     // Makes the connection a channel, see above.
-    "_ukai/thread/open" => OpenThread { machine: String, thread: String },
-    // Of this machine without `machine`. Answered with [`ModelInfo`]s.
-    "_ukai/models/list" => ListModels { machine: Option<String>, refresh: bool },
-    // Whether the daemon would take a session over, answered with [`Takeover`].
-    "_ukai/threads/offer" => OfferThread { session: String },
-    "_ukai/threads/adopt" => AdoptThread { thread: Box<OfferedThread> },
+    "_ukai/thread/open" => OpenThread { machine: String, thread: String } -> (), Slow;
+    // Of this machine without `machine`.
+    "_ukai/models/list" => ListModels { machine: Option<String>, refresh: bool }
+        -> Vec<ModelInfo>, Slow;
+    // Whether the daemon would take a session over.
+    "_ukai/threads/offer" => OfferThread { session: String } -> Takeover;
+    "_ukai/threads/adopt" => AdoptThread { thread: Box<OfferedThread> } -> ();
     // Answered with an address that opens the web client in a browser of this machine. It works
     // once, and not for long.
-    "_ukai/web/login" => LogInBrowser {},
+    "_ukai/web/login" => LogInBrowser {} -> String;
     // Every browser of this machine has to log in again.
-    "_ukai/web/logout" => LogOutBrowsers {},
-    "_ukai/plugins/list" => ListPlugins {},
+    "_ukai/web/logout" => LogOutBrowsers {} -> ();
+    "_ukai/plugins/list" => ListPlugins {} -> PluginsInfo;
     // Fails, and changes nothing, when what the files say cannot run.
-    "_ukai/plugins/reload" => ReloadPlugins {},
+    "_ukai/plugins/reload" => ReloadPlugins {} -> (), Slow;
     // Goes on without a `ukai.luau` that is gone, although it had a spawner or a transfer policy of
     // the user. Nothing else brings back workers without a sandbox.
-    "_ukai/plugins/use_defaults" => UseDefaultPlugins {},
-    "_ukai/plugins/force_release" => ForceRelease { entry: String },
-    "_ukai/commands/list" => ListCommands {},
+    "_ukai/plugins/use_defaults" => UseDefaultPlugins {} -> (), Slow;
+    "_ukai/plugins/force_release" => ForceRelease { entry: String } -> (), Slow;
+    "_ukai/commands/list" => ListCommands {} -> Vec<CommandInfo>;
     // Answered with what to show, if anything.
-    "_ukai/commands/run" => RunCommand { name: String, arguments: String },
+    "_ukai/commands/run" => RunCommand { name: String, arguments: String } -> Option<String>, Slow;
 }
 
 /// Where a worker that the daemon takes over saves from then on.

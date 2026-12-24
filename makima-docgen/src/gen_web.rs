@@ -484,14 +484,19 @@ impl syn::parse::Parse for WorkerMethod {
         syn::parenthesized!(params in input);
         params.parse::<Type>()?;
         input.parse::<syn::ReturnType>()?;
-        while input.parse::<Option<Token![,]>>()?.is_some() {
-            input.parse::<syn::Ident>()?;
-        }
+        marks(input)?;
         Ok(Self {
             text: text.value(),
             name,
         })
     }
+}
+
+fn marks(input: syn::parse::ParseStream<'_>) -> syn::Result<()> {
+    while input.parse::<Option<Token![,]>>()?.is_some() {
+        input.parse::<syn::Ident>()?;
+    }
+    Ok(())
 }
 
 /// The text of each method, by its name.
@@ -506,7 +511,7 @@ fn methods(item: &ItemMacro) -> Result<String> {
     Ok(out)
 }
 
-/// A request in the macro: `"method" => Name { field: Type, .. }`.
+/// A request in the macro: `"method" => Name { field: Type, .. } -> Answer, Mark;`.
 struct Method {
     name: String,
     fields: Punctuated<Field, Token![,]>,
@@ -519,6 +524,8 @@ impl syn::parse::Parse for Method {
         input.parse::<syn::Ident>()?;
         let inside;
         syn::braced!(inside in input);
+        input.parse::<syn::ReturnType>()?;
+        marks(input)?;
         Ok(Self {
             name: name.value(),
             fields: inside.parse_terminated(Field::parse_named, Token![,])?,
@@ -530,7 +537,7 @@ impl syn::parse::Parse for Method {
 fn requests(item: &ItemMacro) -> Result<String> {
     let methods = item
         .mac
-        .parse_body_with(Punctuated::<Method, Token![,]>::parse_terminated)?;
+        .parse_body_with(Punctuated::<Method, Token![;]>::parse_terminated)?;
     let mut out = "\nexport type Requests = {\n".to_owned();
     for Method { name, fields } in methods {
         writeln!(

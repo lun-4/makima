@@ -3,7 +3,7 @@
 
 use makima_protocol::session::SessionRequest;
 use serde_json::{Value, json};
-use ukai_protocol::{NewThread, Request, StartedThread, ThreadInfo, ThreadState};
+use ukai_protocol::{NewThread, ThreadInfo, ThreadState, ask};
 
 use crate::client::{Client, ClientError};
 
@@ -20,8 +20,7 @@ pub fn answer_session(
     let told = |error: ClientError| error.to_string();
     let answer = match request {
         SessionRequest::List | SessionRequest::ListAll | SessionRequest::Live => {
-            let threads: Vec<ThreadInfo> =
-                client.request(&Request::ListThreads {}).map_err(told)?;
+            let threads = client.request(ask::ListThreads {}).map_err(told)?;
             let near = |other: &&ThreadInfo| {
                 let same = other.machine == thread.machine && other.project == thread.project;
                 same || !matches!(request, SessionRequest::List)
@@ -36,29 +35,29 @@ pub fn answer_session(
                 prompt: prompt.clone(),
                 ..NewThread::default()
             };
-            let start = Request::StartThread {
+            let start = ask::StartThread {
                 thread: Box::new(new),
             };
-            let started: StartedThread = client.request(&start).map_err(told)?;
+            let started = client.request(start).map_err(told)?;
             json!(started.thread)
         }
         SessionRequest::Delete { id } => {
             let thread = find(client, id)?;
-            let delete = Request::DeleteThread {
+            let delete = ask::DeleteThread {
                 machine: thread.machine,
                 thread: thread.id,
             };
-            client.request::<Value>(&delete).map_err(told)?;
+            client.request(delete).map_err(told)?;
             json!(true)
         }
         SessionRequest::SetTitle { id, title } => {
             let (thread, title) = (find(client, id)?, title.clone());
-            let rename = Request::RenameThread {
+            let rename = ask::RenameThread {
                 machine: thread.machine,
                 thread: thread.id,
                 title,
             };
-            client.request::<Value>(&rename).map_err(told)?;
+            client.request(rename).map_err(told)?;
             json!(true)
         }
         SessionRequest::Focus { .. } => return Ok(None),
@@ -72,8 +71,8 @@ pub fn answer_session(
 
 /// The thread that a plugin means, on whichever machine it is.
 pub fn find(client: &mut Client, id: &str) -> Result<ThreadInfo, String> {
-    let threads: Vec<ThreadInfo> = client
-        .request(&Request::ListThreads {})
+    let threads = client
+        .request(ask::ListThreads {})
         .map_err(|error| error.to_string())?;
     let mut threads = threads.into_iter();
     let found = threads.find(|thread| thread.id == id);

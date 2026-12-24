@@ -17,10 +17,11 @@ use ukai_plugins::{
     },
     outline,
 };
-use ukai_protocol::{NodeInfo, ProjectInfo, StartedThread, ThreadInfo};
+use ukai_protocol::{ModelInfo, NodeInfo, ProjectInfo, StartedThread, ThreadInfo};
 
 use super::{json, parsed};
 use crate::{
+    asks::Errand,
     copies::Copies,
     fleet::Fleet,
     launch::{LaunchRequest, Spawner},
@@ -174,7 +175,9 @@ impl Backing {
                 let machine = backing.check_thread(&caller, &thread, THREADS)?;
                 let fleet = Arc::clone(&backing.fleet);
                 finished(async move {
-                    let prompted = fleet.prompt(&machine, thread, text).await;
+                    let prompted = fleet
+                        .ask::<()>(&machine, Errand::Prompt { thread, text })
+                        .await;
                     prompted.map_err(|error| error.message)
                 })
                 .await
@@ -282,9 +285,9 @@ impl Backing {
                 let fleet = Arc::clone(&backing.fleet);
                 let refresh = query.refresh.unwrap_or_default();
                 finished(async move {
-                    let models = fleet.models(&machine, refresh).await;
-                    let models = models.map_err(|error| error.message)?.into_iter();
-                    let models = models.map(|model| Model {
+                    let models = fleet.ask(&machine, Errand::Models { refresh }).await;
+                    let models: Vec<ModelInfo> = models.map_err(|error| error.message)?;
+                    let models = models.into_iter().map(|model| Model {
                         id: model.id,
                         name: model.provider,
                     });

@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs,
-    io::{self, BufRead, BufWriter, Write},
+    io::{self, BufRead, BufWriter},
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread,
@@ -18,14 +18,15 @@ use makima_protocol::rpc::RpcError;
 use makima_storage::paths::canonicalize_clean;
 use makima_store_remote::protocol::generate_token;
 use thiserror::Error;
+use ukai_client::Failure;
 use ukai_directory::{Body, Copy, NodeId, Project};
-use ukai_net::{ByteStream, ByteWriter};
+use ukai_net::ByteWriter;
 use ukai_plugins::contracts::{Decision, Receiving, Sending};
-use ukai_protocol::{CopyPlan, Event, FAILED_CODE, PRIMARY_OFFLINE_CODE, TransferState};
+use ukai_protocol::{CopyPlan, Event, FAILED_CODE, TransferState};
 use ukai_transfer::{Incoming, Plan, ReceiveError, SendError, Source, is_worktree};
 
 use crate::{
-    asks::{Ask, PeerError, Peers, read_answer, read_line, write_answer, write_line},
+    asks::{Ask, Errand, PeerError, Peers, read_answer, read_line, write_answer, write_line},
     mesh::{Mesh, MeshError},
     plugins::Plugins,
     projects::{self, ProjectError},
@@ -92,7 +93,9 @@ impl From<CopyError> for RpcError {
     fn from(error: CopyError) -> Self {
         match error {
             CopyError::Peer(error) => error,
-            CopyError::PrimaryOffline(_) => Self::new(PRIMARY_OFFLINE_CODE, error.to_string()),
+            CopyError::PrimaryOffline(_) => {
+                Failure::PrimaryOffline(None).into_error(error.to_string())
+            }
             error => Self::new(FAILED_CODE, error.to_string()),
         }
     }
@@ -159,20 +162,6 @@ impl Copies {
             .wait_timeout_while(lock(&self.active), limit, |active| !active.is_empty());
     }
 
-    pub(crate) fn plan(
-        &self,
-        project: &str,
-        to: &str,
-        from: Option<String>,
-    ) -> Result<CopyPlan, CopyError> {
-        let target = self.mesh.node(to)?;
-        if target == self.state.node {
-            return self.plan_here(project, from);
-        }
-        let project = project.to_owned();
-        Ok(self.peers.ask(target, &Ask::Plan { project, from })?)
-    }
-
     /// Starts a copy, or joins the one that runs, and returns its id. The rest is told in events.
     pub(crate) fn copy(
         self: &Arc<Self>,
@@ -198,69 +187,31 @@ impl Copies {
         Ok(id)
     }
 
-    pub(crate) fn remove(
-        &self,
+    /// Starts a copy for another node, and tells it the id and then how the copy goes. Blocks until
+    /// that is over.
+    pub(crate) fn copy_for(
+        self: &Arc<Self>,
         project: &str,
-        machine: &str,
-        path: String,
-    ) -> Result<(), CopyError> {
-        let machine = self.mesh.node(machine)?;
-        if machine == self.state.node {
-            return self.remove_here(project, &path);
-        }
-        let project = project.to_owned();
-        Ok(self.peers.ask(machine, &Ask::Remove { project, path })?)
+        from: Option<String>,
+        mut node: ByteWriter,
+    ) -> io::Result<()> {
+        let (watcher, news) = flume::unbounded();
+        write_answer(&mut node, self.start(project, from, Some(watcher)))?;
+        news.iter()
+            .try_for_each(|state| write_line(&mut node, &state))?;
+        node.finish()
     }
 
-    /// Answers another node about copies. Blocks until everything was said.
-    pub(crate) fn answer(self: &Arc<Self>, ask: Ask, stream: ByteStream) {
-        let mut writer = BufWriter::with_capacity(BUFFER_BYTES, stream.writer);
-        let answered = self
-            .answer_with(ask, &mut writer)
-            .and_then(|()| writer.into_inner().map_err(io::IntoInnerError::into_error))
-            .and_then(ByteWriter::finish);
-        if let Err(error) = answered {
-            tracing::info!(%error, "another node was not answered");
+    /// Streams this machine's folder of a project to another node. Blocks until that is over.
+    pub(crate) fn send(&self, project: &str, node: ByteWriter) -> io::Result<()> {
+        let mut out = BufWriter::with_capacity(BUFFER_BYTES, node);
+        match self.source(project) {
+            Ok(source) => source.send(&mut out),
+            Err(error) => ukai_transfer::refuse(&mut out, &error),
         }
-    }
-
-    fn answer_with(self: &Arc<Self>, ask: Ask, out: &mut impl Write) -> io::Result<()> {
-        match ask {
-            Ask::Plan { project, from } => write_answer(out, self.plan_here(&project, from)),
-            Ask::Remove { project, path } => write_answer(out, self.remove_here(&project, &path)),
-            Ask::Measure { project } => write_answer(out, self.measure(&project)),
-            Ask::Copy { project, from } => {
-                let (watcher, news) = flume::unbounded();
-                write_answer(out, self.start(&project, from, Some(watcher)))?;
-                news.iter().try_for_each(|state| write_line(out, &state))
-            }
-            Ask::Relocate { project, path } => {
-                let moved = projects::relocate(&self.state, &project, Path::new(&path));
-                if moved.is_ok() {
-                    self.clients.broadcast(&Event::DirectoryChanged);
-                }
-                write_answer(out, moved.map_err(CopyError::from))
-            }
-            // Whoever reads the stream answers the rest itself.
-            Ask::Watch
-            | Ask::Start { .. }
-            | Ask::Prompt { .. }
-            | Ask::Stop { .. }
-            | Ask::Delete { .. }
-            | Ask::Rename { .. }
-            | Ask::Read { .. }
-            | Ask::Models { .. }
-            | Ask::Open { .. }
-            | Ask::Client => Ok(()),
-            Ask::Send { project } => {
-                match self.source(&project) {
-                    Ok(source) => source.send(out),
-                    Err(error) => ukai_transfer::refuse(out, &error),
-                }
-                .unwrap_or_else(|error| tracing::warn!(%error, project, "project not sent"));
-                Ok(())
-            }
-        }
+        .unwrap_or_else(|error| tracing::warn!(%error, project, "project not sent"));
+        let node = out.into_inner().map_err(io::IntoInnerError::into_error)?;
+        node.finish()
     }
 
     /// Tells clients here about a copy on another machine.
@@ -329,20 +280,16 @@ impl Copies {
         }
     }
 
-    fn measure(&self, project: &str) -> Result<Plan, CopyError> {
+    pub(crate) fn measure(&self, project: &str) -> Result<Plan, CopyError> {
         Ok(self.source(project)?.plan()?)
     }
 
-    pub(crate) fn plan_here(
-        &self,
-        project: &str,
-        from: Option<String>,
-    ) -> Result<CopyPlan, CopyError> {
+    pub(crate) fn plan(&self, project: &str, from: Option<String>) -> Result<CopyPlan, CopyError> {
         let route = self.route(project, from)?;
-        let ask = Ask::Measure {
+        let measure = Errand::Measure {
             project: project.to_owned(),
         };
-        let plan: Plan = self.peers.ask(route.source, &ask)?;
+        let plan: Plan = self.peers.ask(route.source, measure)?;
         let (name, decision) = self.decide(project, &route, Some(&plan))?;
         Ok(CopyPlan {
             from: route.source.to_string(),
@@ -533,7 +480,7 @@ impl Copies {
         Ok(path)
     }
 
-    fn remove_here(&self, project: &str, path: &str) -> Result<(), CopyError> {
+    pub(crate) fn remove(&self, project: &str, path: &str) -> Result<(), CopyError> {
         {
             let mut active = lock(&self.active);
             if active.contains_key(project) {

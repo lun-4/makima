@@ -35,17 +35,18 @@ use smol::{
     net::{TcpListener, TcpStream},
 };
 use thiserror::Error;
-use ukai_client::DaemonFile;
+use ukai_client::{DaemonFile, Failure};
 use ukai_directory::{Directory, NodeId};
 #[cfg(debug_assertions)]
 use ukai_net::Address;
 use ukai_net::{Net, NetError, Relay};
 use ukai_protocol::{
-    EVENT, Event, FAILED_CODE, HELLO, Hello, NOT_ADOPTED_CODE, PROTOCOL_VERSION, Push,
-    REFUSED_CODE, Refusal, Request, Welcome,
+    Asks, EVENT, Event, FAILED_CODE, HELLO, Hello, Mark, PROTOCOL_VERSION, Push, REFUSED_CODE,
+    Refusal, Request, Welcome, ask,
 };
 
 use crate::{
+    asks::Errand,
     channel::{self, Incoming, Outgoing, Pipe},
     copies::{Copies, CopyError},
     discovery::{Announcement, token},
@@ -151,17 +152,17 @@ enum RequestError {
     Web(Arc<str>),
     #[error("{0}")]
     Plugins(String),
-    #[error("{0}")]
-    Threads(RpcError),
+    #[error(transparent)]
+    Fleet(#[from] RpcError),
 }
 
 impl From<RequestError> for RpcError {
     fn from(error: RequestError) -> Self {
         match error {
             RequestError::Copy(error) => error.into(),
-            RequestError::Threads(error) => error,
+            RequestError::Fleet(error) => error,
             RequestError::Adoption(AdoptionError::Refused(error)) => {
-                Self::new(NOT_ADOPTED_CODE, error.to_string())
+                Failure::NotAdopted.into_error(error.to_string())
             }
             error => Self::new(FAILED_CODE, error.to_string()),
         }
@@ -857,146 +858,46 @@ fn answer(line: &str, shared: &Shared) -> Option<String> {
         }
     };
     let result = match parse(&request) {
-        Ok(request) => perform(request, shared).map_err(RpcError::from),
+        Ok(request) => smol::block_on(perform(request, shared)).map_err(RpcError::from),
         Err(error) => Err(RpcError::new(INVALID_REQUEST, error.to_string())),
     };
     Some(respond(Some(request.id), result))
 }
 
-fn perform(request: Request, shared: &Shared) -> Result<Value, RequestError> {
+/// Blocks between its awaits too.
+async fn perform(request: Request, shared: &Shared) -> Result<Value, RequestError> {
     let Shared {
         state,
         mesh,
         copies,
+        clients,
         threads,
         plugins,
         fleet,
         ..
     } = shared;
-    let of_threads = RequestError::Threads;
     let of_plugins = RequestError::Plugins;
-    let value = match request {
-        Request::ListNodes {} => return Ok(json!(mesh.nodes())),
-        Request::CreateTicket {} => return Ok(json!(mesh.create_ticket()?)),
-        Request::InvitePhone {} => return Ok(json!(mesh.invite_phone()?)),
-        Request::LogInBrowser {} => {
-            let address = shared.web.as_ref();
-            let address = address.map_err(|error| RequestError::Web(Arc::clone(error)))?;
-            let code = shared.logins.issue((state.now)());
-            // A browser sends what is behind the `#` to nobody, and the page takes it away at once.
-            return Ok(json!(format!("http://{address}/#login={code}")));
-        }
-        Request::LogOutBrowsers {} => {
-            state.forget_browsers()?;
-            shared.clients.cut_device(state.node);
-            return Ok(Value::Null);
-        }
+    let changes_directory = request.is(Mark::ChangesDirectory);
+    let answer = match request {
+        Request::ListNodes {} => ask::ListNodes::written(mesh.nodes()),
+        Request::CreateTicket {} => ask::CreateTicket::written(mesh.create_ticket()?),
+        Request::InvitePhone {} => ask::InvitePhone::written(mesh.invite_phone()?),
+        Request::Enroll { ticket } => ask::Enroll::written(mesh.enroll(&ticket)?),
         Request::RevocationImpactOf {
             node,
             keep_nodes,
             decline_revocations,
         } => {
             let choices = mesh.choices(&keep_nodes, &decline_revocations)?;
-            return Ok(json!(mesh.impact(&node, &choices)?));
+            ask::RevocationImpactOf::written(mesh.impact(&node, &choices)?)
         }
-        Request::PlanCopy { project, to, from } => {
-            return Ok(json!(copies.plan(&project, &to, from)?));
-        }
-        Request::StartCopy { project, to, from } => {
-            return Ok(json!(copies.copy(&project, &to, from)?));
-        }
-        Request::OfferThread { session } => return Ok(json!(threads.offer(&session)?)),
-        Request::AdoptThread { thread } => {
-            smol::block_on(threads.adopt(*thread))?;
-            return Ok(Value::Null);
-        }
-        Request::ListThreads {} => return Ok(json!(fleet.list())),
-        Request::StartThread { thread } => {
-            return Ok(json!(
-                smol::block_on(fleet.start(*thread)).map_err(of_threads)?
-            ));
-        }
-        Request::PromptThread {
-            machine,
-            thread,
-            text,
-        } => {
-            smol::block_on(fleet.prompt(&machine, thread, text)).map_err(of_threads)?;
-            return Ok(Value::Null);
-        }
-        Request::StopThread { machine, thread } => {
-            smol::block_on(fleet.stop(&machine, thread)).map_err(of_threads)?;
-            return Ok(Value::Null);
-        }
-        Request::DeleteThread { machine, thread } => {
-            smol::block_on(fleet.delete(&machine, thread)).map_err(of_threads)?;
-            return Ok(Value::Null);
-        }
-        Request::RenameThread {
-            machine,
-            thread,
-            title,
-        } => {
-            smol::block_on(fleet.rename(&machine, thread, title)).map_err(of_threads)?;
-            return Ok(Value::Null);
-        }
-        Request::ReadThread {
-            machine,
-            thread,
-            after_ord,
-        } => {
-            let records = smol::block_on(fleet.read(&machine, thread, after_ord));
-            return Ok(json!(records.map_err(of_threads)?));
-        }
-        Request::RouteMessage { message } => {
-            return Ok(json!(
-                smol::block_on(fleet.route(*message)).map_err(of_threads)?
-            ));
-        }
-        Request::ListModels { machine, refresh } => {
-            let machine = machine.unwrap_or_else(|| state.node.to_string());
-            let models = smol::block_on(fleet.models(&machine, refresh));
-            return Ok(json!(models.map_err(of_threads)?));
-        }
-        // Handled where the connection is.
-        Request::OpenThread { .. } => return Ok(Value::Null),
-        Request::ListPlugins {} => {
-            return Ok(json!(smol::block_on(plugins.list()).map_err(of_plugins)?));
-        }
-        Request::ReloadPlugins {} => {
-            smol::block_on(plugins.reload()).map_err(of_plugins)?;
-            return Ok(Value::Null);
-        }
-        Request::UseDefaultPlugins {} => {
-            smol::block_on(plugins.use_defaults()).map_err(of_plugins)?;
-            return Ok(Value::Null);
-        }
-        Request::ForceRelease { entry } => {
-            smol::block_on(plugins.force_release(entry)).map_err(of_plugins)?;
-            return Ok(Value::Null);
-        }
-        Request::ListCommands {} => {
-            return Ok(json!(
-                smol::block_on(plugins.commands()).map_err(of_plugins)?
-            ));
-        }
-        Request::RunCommand { name, arguments } => {
-            let shown = smol::block_on(plugins.run(name, arguments));
-            return Ok(json!(shown.map_err(of_plugins)?));
-        }
-        Request::RemoveCopy {
-            project,
-            machine,
-            path,
-        } => value(copies.remove(&project, &machine, path)?),
-        Request::Enroll { ticket } => value(mesh.enroll(&ticket)?),
         Request::RevokeNode {
             node,
             keep_nodes,
             decline_revocations,
         } => {
             let choices = mesh.choices(&keep_nodes, &decline_revocations)?;
-            value(mesh.revoke(&node, &choices)?)
+            ask::RevokeNode::written(mesh.revoke(&node, &choices)?)
         }
         Request::ListProjects {} => {
             let mut missing = fleet.missing();
@@ -1004,24 +905,126 @@ fn perform(request: Request, shared: &Shared) -> Result<Value, RequestError> {
             for project in &mut known {
                 project.missing = missing.remove(&project.id).unwrap_or_default();
             }
-            return Ok(json!(known));
+            ask::ListProjects::written(known)
         }
-        Request::AddProject { path, name } => value(projects::add(state, Path::new(&path), name)?),
-        Request::RemoveProject { project } => value(projects::remove(state, &project)?),
+        Request::AddProject { path, name } => {
+            ask::AddProject::written(projects::add(state, Path::new(&path), name)?)
+        }
+        Request::RemoveProject { project } => {
+            ask::RemoveProject::written(projects::remove(state, &project)?)
+        }
         Request::MakePrimary { project, machine } => {
-            value(projects::make_primary(state, &project, &machine)?)
+            ask::MakePrimary::written(projects::make_primary(state, &project, &machine)?)
         }
         Request::RelocatePrimary { project, path } => {
-            value(fleet.relocate(project, path).map_err(of_threads)?)
+            ask::RelocatePrimary::written(fleet.relocate(project, path).await?)
+        }
+        Request::RemoveCopy {
+            project,
+            machine,
+            path,
+        } => {
+            let remove = Errand::Remove { project, path };
+            ask::RemoveCopy::written(fleet.ask(&machine, remove).await?)
+        }
+        Request::PlanCopy { project, to, from } => {
+            let plan = Errand::Plan { project, from };
+            ask::PlanCopy::written(fleet.ask(&to, plan).await?)
+        }
+        Request::StartCopy { project, to, from } => {
+            ask::StartCopy::written(copies.copy(&project, &to, from)?)
+        }
+        Request::ListThreads {} => ask::ListThreads::written(fleet.list()),
+        Request::StartThread { thread } => ask::StartThread::written(fleet.start(*thread).await?),
+        Request::PromptThread {
+            machine,
+            thread,
+            text,
+        } => {
+            let prompt = Errand::Prompt { thread, text };
+            ask::PromptThread::written(fleet.ask(&machine, prompt).await?)
+        }
+        Request::StopThread { machine, thread } => {
+            ask::StopThread::written(fleet.ask(&machine, Errand::Stop { thread }).await?)
+        }
+        Request::DeleteThread { machine, thread } => {
+            ask::DeleteThread::written(fleet.ask(&machine, Errand::Delete { thread }).await?)
+        }
+        Request::RenameThread {
+            machine,
+            thread,
+            title,
+        } => {
+            let rename = Errand::Rename { thread, title };
+            ask::RenameThread::written(fleet.ask(&machine, rename).await?)
+        }
+        Request::ReadThread {
+            machine,
+            thread,
+            after_ord,
+        } => {
+            let read = Errand::Read { thread, after_ord };
+            ask::ReadThread::written(fleet.ask(&machine, read).await?)
+        }
+        Request::RouteMessage { message } => {
+            ask::RouteMessage::written(fleet.route(*message).await?)
+        }
+        // Handled where the connection is.
+        Request::OpenThread { .. } => ask::OpenThread::written(()),
+        Request::ListModels { machine, refresh } => {
+            let machine = machine.unwrap_or_else(|| state.node.to_string());
+            let models = Errand::Models { refresh };
+            ask::ListModels::written(fleet.ask(&machine, models).await?)
+        }
+        Request::OfferThread { session } => ask::OfferThread::written(threads.offer(&session)?),
+        Request::AdoptThread { thread } => ask::AdoptThread::written(threads.adopt(*thread).await?),
+        Request::LogInBrowser {} => {
+            let address = shared.web.as_ref();
+            let address = address.map_err(|error| RequestError::Web(Arc::clone(error)))?;
+            let code = shared.logins.issue((state.now)());
+            // A browser sends what is behind the `#` to nobody, and the page takes it away at once.
+            ask::LogInBrowser::written(format!("http://{address}/#login={code}"))
+        }
+        Request::LogOutBrowsers {} => {
+            state.forget_browsers()?;
+            clients.cut_device(state.node);
+            ask::LogOutBrowsers::written(())
+        }
+        Request::ListPlugins {} => {
+            ask::ListPlugins::written(plugins.list().await.map_err(of_plugins)?)
+        }
+        Request::ReloadPlugins {} => {
+            ask::ReloadPlugins::written(plugins.reload().await.map_err(of_plugins)?)
+        }
+        Request::UseDefaultPlugins {} => {
+            ask::UseDefaultPlugins::written(plugins.use_defaults().await.map_err(of_plugins)?)
+        }
+        Request::ForceRelease { entry } => {
+            let released = plugins.force_release(entry).await;
+            ask::ForceRelease::written(released.map_err(of_plugins)?)
+        }
+        Request::ListCommands {} => {
+            ask::ListCommands::written(plugins.commands().await.map_err(of_plugins)?)
+        }
+        Request::RunCommand { name, arguments } => {
+            let shown = plugins.run(name, arguments).await;
+            ask::RunCommand::written(shown.map_err(of_plugins)?)
         }
     };
-    shared.clients.broadcast(&Event::DirectoryChanged);
-    Ok(value)
+    if changes_directory {
+        clients.broadcast(&Event::DirectoryChanged);
+    }
+    Ok(answer)
 }
 
-fn value(result: impl Serialize) -> Value {
-    json!(result)
+/// Writes the answer to a request, which can be nothing but what the protocol says.
+trait Written<T: Serialize>: Asks<T> {
+    fn written(answer: T) -> Value {
+        json!(answer)
+    }
 }
+
+impl<R: Asks<T>, T: Serialize> Written<T> for R {}
 
 #[cfg(test)]
 mod tests {
@@ -1030,7 +1033,10 @@ mod tests {
     use ukai_directory::NodeId;
     use ukai_protocol::StartedThread;
 
-    use super::{Clients, KEPT_PUSHES, Push, let_device_in};
+    use super::{
+        AdoptionError, Clients, KEPT_PUSHES, Push, RequestError, RpcError, ThreadError,
+        let_device_in,
+    };
 
     fn push(title: &str, thread: &str) -> Push {
         Push {
@@ -1088,5 +1094,16 @@ mod tests {
         let events: Vec<String> = events.drain().collect();
         assert_eq!(events.len(), KEPT_PUSHES);
         assert!(events[0].contains("thread 1\""));
+    }
+
+    /// Only this code gives a worker its session back.
+    #[test]
+    fn a_refused_adoption_is_written_as_it_always_was() {
+        let refused = AdoptionError::Refused(ThreadError::Unknown("s".to_owned()));
+        let error = RpcError::from(RequestError::Adoption(refused));
+        assert_eq!(
+            serde_json::to_string(&error).unwrap(),
+            r#"{"code":-32003,"message":"no thread s"}"#
+        );
     }
 }

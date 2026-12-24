@@ -11,9 +11,8 @@ use makima_storage::{StateDir, halt::halt_at, store::LeaseToken};
 use makima_store_remote::{ConnectError, RemoteStore};
 use serde_json::Value;
 use thiserror::Error;
-use ukai_protocol::{NOT_ADOPTED_CODE, OfferedThread, Request, Takeover};
-
-use ukai_client::{Client, ClientError, NO_DAEMON, find};
+use ukai_client::{Client, ClientError, Failure, NO_DAEMON, find};
+use ukai_protocol::{OfferedThread, Request, Takeover, ask};
 
 const CLIENT_NAME: &str = "makima worker";
 /// The daemon only writes one row meanwhile, and says hello to the worker.
@@ -70,7 +69,7 @@ impl Offer {
         let Takeover {
             store_url,
             store_token,
-        } = client.request(&Request::OfferThread {
+        } = client.request(ask::OfferThread {
             session: session.to_owned(),
         })?;
         Ok(Offered {
@@ -123,7 +122,7 @@ impl Offered {
 fn outcome(answer: Result<Value, ClientError>) -> Result<(), AdoptError> {
     match answer {
         Ok(_) => Ok(()),
-        Err(ClientError::Daemon(error)) if error.code == NOT_ADOPTED_CODE => {
+        Err(ClientError::Daemon(error)) if Failure::of(&error) == Some(Failure::NotAdopted) => {
             Err(AdoptError::Refused(error.message))
         }
         Err(error) => Err(AdoptError::Unknown(error.to_string())),
@@ -134,7 +133,7 @@ fn outcome(answer: Result<Value, ClientError>) -> Result<(), AdoptError> {
 mod tests {
     use makima_protocol::rpc::RpcError;
     use test_case::test_case;
-    use ukai_protocol::FAILED_CODE;
+    use ukai_protocol::{FAILED_CODE, NOT_ADOPTED_CODE};
 
     use super::*;
 

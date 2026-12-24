@@ -14,9 +14,9 @@ use event_listener::Event;
 use makima_domain::{ModelId, id::MakimaId};
 use makima_protocol::rpc::RpcError;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use thiserror::Error;
-use ukai_protocol::{CONFIRM_CODE, CopyInfo, CopyPlan, NewThread, ThreadState, TransferState};
+use ukai_client::Failure;
+use ukai_protocol::{CopyInfo, CopyPlan, FAILED_CODE, NewThread, ThreadState, TransferState};
 
 use crate::{
     copies::{Copies, CopyError},
@@ -65,20 +65,13 @@ pub(crate) enum StartError {
 impl From<StartError> for RpcError {
     fn from(error: StartError) -> Self {
         let message = error.to_string();
-        let (code, data) = match error {
-            StartError::Confirm(plan) => (CONFIRM_CODE, Some(json!(plan))),
-            StartError::Offline { error, copies } => {
-                return Self {
-                    data: Some(json!(copies)),
-                    ..Self::from(*error)
-                };
+        match error {
+            StartError::Confirm(plan) => Failure::Confirm(plan).into_error(message),
+            StartError::Offline { copies, .. } => {
+                Failure::PrimaryOffline(Some(copies)).into_error(message)
             }
-            StartError::Copy(error) => return error.into(),
-            _ => (ukai_protocol::FAILED_CODE, None),
-        };
-        Self {
-            data,
-            ..Self::new(code, message)
+            StartError::Copy(error) => error.into(),
+            _ => Self::new(FAILED_CODE, message),
         }
     }
 }
@@ -366,7 +359,7 @@ impl Starter {
         let (watcher, news) = flume::unbounded();
         let started = || {
             if !confirmed && !self.copies.is_copying(project) {
-                let plan = self.copies.plan_here(project, from.clone());
+                let plan = self.copies.plan(project, from.clone());
                 let plan = plan.map_err(failed)?;
                 if plan.confirm.is_some() {
                     return Err(StartError::Confirm(Box::new(plan)));
@@ -603,5 +596,60 @@ impl Starter {
         self.changed.notify(usize::MAX);
         self.keep(id, &pending).await?;
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+    use test_case::test_case;
+    use ukai_protocol::Place;
+
+    use super::{CopyError, CopyInfo, CopyPlan, RpcError, StartError};
+
+    fn plan() -> Box<CopyPlan> {
+        Box::new(CopyPlan {
+            from: "n".to_owned(),
+            path: "/p".to_owned(),
+            files: 1,
+            bytes: 2,
+            warnings: Vec::new(),
+            confirm: Some("Big.".to_owned()),
+        })
+    }
+
+    fn offline(copies: Vec<CopyInfo>) -> StartError {
+        StartError::Offline {
+            error: Box::new(primary_offline()),
+            copies,
+        }
+    }
+
+    fn primary_offline() -> CopyError {
+        CopyError::PrimaryOffline("desk".to_owned())
+    }
+
+    fn copy() -> CopyInfo {
+        CopyInfo {
+            place: Place {
+                machine: "m".to_owned(),
+                path: "/p".to_owned(),
+            },
+            copied_at_ms: 3,
+            from: "n".to_owned(),
+            created_by_ukai: true,
+        }
+    }
+
+    /// Clients of other versions act on the code and the data. The order of keys is left out: it
+    /// depends on the features that a build has of serde_json.
+    #[test_case(StartError::Confirm(plan()), r#"{"code":-32004,"message":"the project has to be copied first: Big.","data":{"bytes":2,"confirm":"Big.","files":1,"from":"n","path":"/p","warnings":[]}}"# ; "a copy to confirm")]
+    #[test_case(offline(vec![copy()]), r#"{"code":-32002,"message":"primary desk is offline. Copy from another copy? It may be older or differ.","data":[{"copied_at_ms":3,"created_by_ukai":true,"from":"n","place":{"machine":"m","path":"/p"}}]}"# ; "another source")]
+    #[test_case(offline(Vec::new()), r#"{"code":-32002,"message":"primary desk is offline. Copy from another copy? It may be older or differ.","data":[]}"# ; "no other source")]
+    #[test_case(StartError::Copy(primary_offline()), r#"{"code":-32002,"message":"primary desk is offline. Copy from another copy? It may be older or differ."}"# ; "a copy alone")]
+    #[test_case(StartError::StillCopying, r#"{"code":-32000,"message":"the project of this thread is still being copied"}"# ; "any other")]
+    fn a_failure_is_written_as_it_always_was(error: StartError, written: &str) {
+        let written: Value = serde_json::from_str(written).unwrap();
+        assert_eq!(json!(RpcError::from(error)), written);
     }
 }
