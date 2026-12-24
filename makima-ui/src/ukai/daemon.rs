@@ -180,6 +180,11 @@ impl Shared {
     /// Hears the daemon until it is gone.
     fn hear(&self, client: &mut Client) -> Result<(), ClientError> {
         client.wait_forever()?;
+        // The daemon tells both again if they still hold.
+        self.update(|world| {
+            world.copies.clear();
+            world.warning = None;
+        });
         self.threads(client)?;
         self.plugins(client)?;
         self.update(|world| world.contact = Contact::Up);
@@ -454,4 +459,73 @@ pub(super) fn telling(world: World) -> (Daemon, Heard) {
     let (daemon, heard) = Daemon::unwatched(StateDir::from_path("/nowhere".into()));
     *daemon.shared.world.lock_unpoisoned() = Arc::new(world);
     (daemon, heard)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+
+    use ukai_protocol::{EVENT, Hello, PROTOCOL_VERSION, Welcome};
+
+    use super::*;
+
+    /// A connection to a daemon that knows nothing, tells {events} and is gone.
+    fn client_of(events: Vec<Event>) -> Client {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let welcome = Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                makima_version: String::new(),
+                node: String::new(),
+                device_token: None,
+            };
+            let plugins = json!(PluginsInfo::default());
+            let answers = [json!(welcome), json!([]), json!([]), json!([]), plugins];
+            let (mut stream, _) = listener.accept().unwrap();
+            let requests = BufReader::new(stream.try_clone().unwrap()).lines();
+            for (answer, request) in answers.into_iter().zip(requests) {
+                let request: Value = serde_json::from_str(&request.unwrap()).unwrap();
+                let answer = json!({ "jsonrpc": "2.0", "id": request["id"], "result": answer });
+                writeln!(stream, "{answer}").unwrap();
+            }
+            for event in events {
+                let event = json!({ "jsonrpc": "2.0", "method": EVENT, "params": event });
+                writeln!(stream, "{event}").unwrap();
+            }
+        });
+        let hello = Hello {
+            protocol_version: PROTOCOL_VERSION,
+            token: String::new(),
+            client: String::new(),
+        };
+        Client::connect_with(port, &hello).unwrap()
+    }
+
+    /// The copy may have ended meanwhile, and the daemon may be the new one.
+    #[test]
+    fn a_new_connection_forgets_copies_and_the_warning() {
+        let (daemon, _heard) = telling(World::default());
+        let hear = |events| {
+            let ended = daemon.shared.hear(&mut client_of(events));
+            assert!(matches!(ended, Err(ClientError::Closed)), "{ended:?}");
+            daemon.world()
+        };
+        let world = hear(vec![
+            Event::Transfer {
+                id: String::new(),
+                project: "shop".to_owned(),
+                machine: "desk".to_owned(),
+                state: TransferState::Copying { bytes: 1, total: 2 },
+            },
+            Event::RestartNeeded {
+                message: "restart it".to_owned(),
+            },
+        ]);
+        assert!(world.copies.len() == 1 && world.warning.is_some());
+
+        let world = hear(Vec::new());
+        assert!(world.copies.is_empty() && world.warning.is_none());
+    }
 }
