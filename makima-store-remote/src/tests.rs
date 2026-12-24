@@ -1,3 +1,4 @@
+use std::iter;
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -7,7 +8,10 @@ use async_tungstenite::tungstenite::Message;
 use async_tungstenite::{WebSocketStream, accept_async, client_async_with_config};
 use event_listener::Listener;
 use futures_lite::{AsyncReadExt, FutureExt, StreamExt};
-use makima_domain::LockExt;
+use makima_agent::session::writer::{Record, SessionWriter, StoredSession};
+use makima_domain::{LockExt, ModelId};
+use makima_providers::test_util::noise_image;
+use makima_providers::{ContentBlock, ImageSource, Message as ChatMessage, compress_image};
 use makima_storage::session_lock::STALE_AFTER;
 use makima_storage::sessions::publish_new_session;
 use makima_storage::store::contract::ManualClock;
@@ -861,6 +865,51 @@ fn record_at_the_write_limit_round_trips() {
         page.records[0].payload == payload,
         "stored record differs from the one sent"
     );
+    drop(client);
+    running.stop();
+}
+
+/// The host writes its database directly, and a VM reads the same session in
+/// messages.
+#[test]
+fn image_saved_on_the_host_can_be_read_remotely() {
+    const SIDE: u32 = 16;
+    /// Zero bytes in base64. A decoder ignores what follows the end of a PNG.
+    const TRAILING: char = 'A';
+    let harness = Harness::new();
+    let running = harness.start();
+    let small = noise_image(SIDE, SIDE);
+    let mut data = small.data.trim_end_matches('=').to_owned();
+    data.extend(iter::repeat_n(TRAILING, MAX_MESSAGE_BYTES - data.len()));
+    let mut session = StoredSession::new(ModelId::new("p", "m"), CWD);
+    session.push_message(ChatMessage::user_with_images(
+        String::new(),
+        vec![ImageSource::new(small.media_type, data.into())],
+    ));
+    let store = Arc::clone(&harness.store) as Arc<dyn Store>;
+    smol::block_on(SessionWriter::with_store(store, &session).settle()).unwrap();
+
+    let client = harness.client();
+    let records = client.load_all(&session.id.to_string()).unwrap();
+
+    let images: Vec<ImageSource> = records
+        .iter()
+        .filter_map(
+            |record| match serde_json::from_str(&record.payload).unwrap() {
+                Record::Msg { d, .. } => Some(d.content),
+                _ => None,
+            },
+        )
+        .flatten()
+        .filter_map(|block| match block {
+            ContentBlock::Image { source } => Some(source),
+            _ => None,
+        })
+        .collect();
+    let [image] = images.as_slice() else {
+        panic!("expected the saved image, got {images:?}");
+    };
+    assert!(compress_image(image, usize::MAX).is_some(), "unreadable");
     drop(client);
     running.stop();
 }

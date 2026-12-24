@@ -97,10 +97,6 @@ impl Store for Unblocked {
         self.run(move |store| store.append(&lease, &session_id, base_ord, records))
     }
 
-    fn max_write_bytes(&self) -> usize {
-        self.0.max_write_bytes()
-    }
-
     fn publish_stage(
         &self,
         lease: &LeaseToken,

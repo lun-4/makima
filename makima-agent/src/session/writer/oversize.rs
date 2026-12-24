@@ -1,6 +1,7 @@
-//! Records the store could never take. A session keeps its images as they
-//! arrived, and one record over the store's limit would block every record
-//! queued after it, so the images in it give way first.
+//! Records over the limit of every store. A session keeps its images as they
+//! arrived, and one record over the limit would block every record queued after
+//! it in a remote store, or could not be read back through one, so the images
+//! in it give way first.
 
 use std::sync::Arc;
 
