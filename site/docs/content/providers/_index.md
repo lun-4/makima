@@ -59,15 +59,15 @@ Local servers list a host variable instead, and the `base_url` saved by `makima 
 |------|-------|-------------------------------|--------|
 | weak | **claude-haiku-5-5** (default) | $0.10 / $0.50 | 1000K ctx / 128K out |
 | weak | claude-haiku-4-5 | $1.00 / $5.00 | 200K ctx / 64K out |
-| medium | **claude-sonnet-5** (default) | $2.00 / $10.00 | 1000K ctx / 128K out |
-| medium | claude-sonnet-5-5 | $2.00 / $10.00 | 1000K ctx / 128K out |
+| medium | **claude-sonnet-5-6** (default) | $2.00 / $10.00 | 1000K ctx / 128K out |
+| medium | claude-sonnet-5 | $2.00 / $10.00 | 1000K ctx / 128K out |
 | medium | claude-sonnet-4-6 | $3.00 / $15.00 | 1000K ctx / 128K out |
 | medium | claude-sonnet-4-5 | $3.00 / $15.00 | 200K ctx / 64K out |
 | medium | claude-sonnet-4 | $3.00 / $15.00 | 200K ctx / 64K out |
-| medium | claude-sonnet-5-6 | $2.00 / $10.00 | 1000K ctx / 128K out |
-| strong | **claude-opus-5** (default) | $5.00 / $25.00 | 1000K ctx / 128K out |
+| medium | claude-sonnet-5-5 | $2.00 / $10.00 | 1000K ctx / 128K out |
+| strong | **claude-opus-5-6** (default) | $4.00 / $20.00 | 1000K ctx / 128K out |
+| strong | claude-opus-5 | $5.00 / $25.00 | 1000K ctx / 128K out |
 | strong | claude-opus-5-5 | $4.00 / $20.00 | 1000K ctx / 128K out |
-| strong | claude-opus-5-6 | $4.00 / $20.00 | 1000K ctx / 128K out |
 | strong | claude-opus-4-8 | $5.00 / $25.00 | 1000K ctx / 128K out |
 | strong | claude-opus-4-7 | $5.00 / $25.00 | 1000K ctx / 128K out |
 | strong | claude-opus-4-6 | $5.00 / $25.00 | 1000K ctx / 128K out |
@@ -83,6 +83,10 @@ Local servers list a host variable instead, and the `base_url` saved by `makima 
 | strong | claude-opus-4-20250514 | $15.00 / $75.00 | 200K ctx / 32K out |
 
 Claude models from 4.6 on have a 1M token context window, and Makima uses all of it. You no longer need the `-1m` suffix: `claude-opus-4-8-1m` still works and means `claude-opus-4-8`. Models before 4.6 have a 200K window and refuse the suffix.
+
+`claude-opus-5-6` needs an organization that lets Anthropic keep prompts and replies for 30 days, or one that may use the model with zero data retention. Without either, Anthropic answers with an error and you have to pick another model. `claude-sonnet-5-6` has no such rule.
+
+Anthropic's API has no fast mode for `claude-opus-5-6`. To use `/fast`, pick `claude-opus-5-5`.
 
 #### Amazon Bedrock
 
@@ -528,7 +532,7 @@ The catalog is cached in the cache directory (`models-dev/`) and fetched again o
 Models are referenced as `provider/model_id`:
 
 ```
-anthropic/claude-sonnet-5
+anthropic/claude-sonnet-5-6
 openai/gpt-6.1-terra
 copilot/gpt-5.6-terra
 ```

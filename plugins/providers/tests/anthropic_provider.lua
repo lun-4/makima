@@ -429,7 +429,7 @@ t.case("the_first_model_of_a_tier_is_its_default", function()
   for _, model in ipairs(spec.models) do
     defaults[model.tier] = defaults[model.tier] or model.id
   end
-  t.same(defaults, { weak = "claude-haiku-5-5", medium = "claude-sonnet-5", strong = "claude-opus-5" })
+  t.same(defaults, { weak = "claude-haiku-5-5", medium = "claude-sonnet-5-6", strong = "claude-opus-5-6" })
 end)
 
 t.case("discover_pages_reads_windows_and_keeps_curated", function()

@@ -51,6 +51,10 @@ end
 local NOTES = [[
 Claude models from 4.6 on have a 1M token context window, and Makima uses all of it. You no longer need the `-1m` suffix: `claude-opus-4-8-1m` still works and means `claude-opus-4-8`. Models before 4.6 have a 200K window and refuse the suffix.
 
+`claude-opus-5-6` needs an organization that lets Anthropic keep prompts and replies for 30 days, or one that may use the model with zero data retention. Without either, Anthropic answers with an error and you have to pick another model. `claude-sonnet-5-6` has no such rule.
+
+Anthropic's API has no fast mode for `claude-opus-5-6`. To use `/fast`, pick `claude-opus-5-5`.
+
 #### Amazon Bedrock
 
 If you already use Claude through AWS Bedrock, set `CLAUDE_CODE_USE_BEDROCK=1` and every Anthropic request goes through Bedrock instead, with the same models and features.
@@ -99,16 +103,18 @@ M.def = {
       max_image_edge = 1568,
       pricing = pricing(1.00, 5.00, 1.25, 0.10),
     },
-    { id = "claude-sonnet-5", tier = "medium", pricing = pricing(2.00, 10.00, 2.50, 0.20) },
     {
-      id = "claude-sonnet-5-5",
-      aliases = { "claude-sonnet-5-6" },
+      id = "claude-sonnet-5-6",
+      aliases = { "claude-sonnet-5-5" },
       tier = "medium",
       pricing = pricing(2.00, 10.00, 2.50, 0.10),
     },
+    { id = "claude-sonnet-5", tier = "medium", pricing = pricing(2.00, 10.00, 2.50, 0.20) },
     { id = "claude-sonnet-4-6", tier = "medium", max_image_edge = 1568, pricing = SONNET },
     { id = "claude-sonnet-4-5", tier = "medium", max_output_tokens = 64000, max_image_edge = 1568, pricing = SONNET },
     { id = "claude-sonnet-4", tier = "medium", max_output_tokens = 64000, max_image_edge = 1568, pricing = SONNET },
+    -- Fast mode on Google Cloud only.
+    { id = "claude-opus-5-6", tier = "strong", pricing = pricing(4.00, 20.00, 5.00, 0.20) },
     { id = "claude-opus-5", tier = "strong", supports_fast = true, pricing = FAST_OPUS },
     {
       id = "claude-opus-5-5",
@@ -116,8 +122,6 @@ M.def = {
       supports_fast = true,
       pricing = pricing(4.00, 20.00, 5.00, 0.20, { input = 8.00, output = 40.00 }),
     },
-    -- Fast mode on Google Cloud only.
-    { id = "claude-opus-5-6", tier = "strong", pricing = pricing(4.00, 20.00, 5.00, 0.20) },
     -- Fast mode withdrawn on 2026-11-30.
     { id = "claude-opus-4-8", tier = "strong", pricing = OPUS },
     -- Fast mode withdrawn on 2026-07-24.
