@@ -27,8 +27,6 @@ local REFRESH_MARGIN_SECS = 300
 local MILLIS = 1000
 local SECONDS_PER_DAY = 86400
 local STATUS_DETAIL = "via Bedrock"
--- The model's own name in a Bedrock id or ARN.
-local CLAUDE_NAME = "claude%-[^/]*$"
 
 function M.enabled()
   return util.env("CLAUDE_CODE_USE_BEDROCK") == ENABLED
@@ -179,7 +177,7 @@ end
 -- model, which leaves {id} to tell it.
 function M.called(id)
   local override = util.env("ANTHROPIC_MODEL")
-  return override or id, override and override:match(CLAUDE_NAME) or id
+  return override or id, override and anthropic.claude_name(override) or id
 end
 
 -- The invoke URL and body for {request}, built for the model it calls (see

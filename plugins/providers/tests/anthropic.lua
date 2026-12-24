@@ -38,6 +38,13 @@ t.case("requires_adaptive", function()
     ["claude-3-5-sonnet-20241022"] = false,
     ["anthropic/claude-opus-4.7"] = true,
     ["claude-haiku-5-1m"] = true,
+    ["claude-opus-4-20250514"] = false,
+    ["claude-99-turbo"] = false,
+    ["anthropic.claude-opus-4-7"] = true,
+    ["us.anthropic.claude-opus-4-8-v1:0"] = true,
+    ["bedrock/global.anthropic.claude-sonnet-5"] = true,
+    ["anthropic.claude-opus-4-20250514-v1:0"] = false,
+    ["claude-proxy/claude-opus-5"] = true,
   }) do
     t.eq(anthropic.requires_adaptive(id), expected, id)
   end

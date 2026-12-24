@@ -25,6 +25,7 @@ local UNPARSED_ERROR_STATUS = 400
 local OPUS = "opus"
 local ADAPTIVE_SINCE = { 5, 0 }
 local ADAPTIVE_SINCE_OPUS = { 4, 7 }
+local MAX_MINOR_DIGITS = 2
 local STOP_REASONS = { end_turn = "end_turn", tool_use = "tool_use", max_tokens = "max_tokens" }
 local DELTA_USAGE_FIELDS = {
   "input_tokens",
@@ -117,17 +118,34 @@ local function at_least(version, minimum)
   return version[1] > minimum[1] or (version[1] == minimum[1] and version[2] >= minimum[2])
 end
 
--- Claude 5 models, and Opus from 4.7, take adaptive thinking and reject
--- `type = "enabled"`. Legacy ids put the version first, and gateway ids keep
--- a vendor prefix.
-function M.requires_adaptive(model_id)
-  local bare = model_id:match("([^/]+)$")
-  local family, major, minor = bare:match("^claude%-(%a+)[%-%.](%d+)[%-%.]?(%d*)")
-  if not family then
-    return false
+-- The Claude name in {model_id}, or nil for another model. Gateway and Bedrock
+-- ids put a vendor before it.
+function M.claude_name(model_id)
+  return model_id:match("claude%-[^/]*$")
+end
+
+-- The version and family of a Claude id, or nil for another model. Legacy ids
+-- put the version first, and a longer number where the minor version goes is a
+-- release date.
+local function claude_version(model_id)
+  local name = M.claude_name(model_id)
+  if not name then
+    return nil
   end
-  local version = { tonumber(major), tonumber(minor) or 0 }
-  return at_least(version, family == OPUS and ADAPTIVE_SINCE_OPUS or ADAPTIVE_SINCE)
+  local family, major, minor = name:match("^claude%-(%a+)[%-%.](%d+)[%-%.]?(%d*)")
+  if not family then
+    major, minor = name:match("^claude%-(%d+)[%-%.]?(%d*)")
+  end
+  if major then
+    return { tonumber(major), #minor <= MAX_MINOR_DIGITS and tonumber(minor) or 0 }, family
+  end
+end
+
+-- Claude 5 models, and Opus from 4.7, take adaptive thinking and reject
+-- `type = "enabled"`.
+function M.requires_adaptive(model_id)
+  local version, family = claude_version(model_id)
+  return family ~= nil and at_least(version, family == OPUS and ADAPTIVE_SINCE_OPUS or ADAPTIVE_SINCE)
 end
 
 local function apply_thinking(body, request)
