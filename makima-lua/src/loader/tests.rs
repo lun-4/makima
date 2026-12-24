@@ -1,6 +1,7 @@
 use super::*;
 use crate::BarSpanKind;
 use crate::api::agent::create_agent_table;
+use crate::api::util::command::WinCommand;
 use crate::api::util::ctx::LuaCtx;
 use crate::bundle::BUNDLE;
 use crate::orchestration::{OrchestrationServices, TrustedTarget};
@@ -32,6 +33,7 @@ use std::thread;
 use test_case::test_case;
 
 use crate::test_support::HANG_GUARD;
+const REJECTED_LOAD: &str = "reject tool";
 const OPTION_OWNER: &str = "option_invocation";
 const USAGE_PROVIDER: &str = "provider:1:0";
 const TOP_LEVEL_ONLY_ERR: &str = "may only be called at the top level during plugin load";
@@ -1710,6 +1712,47 @@ fn autocmd_successful_replacement_omits_old_listener_and_keeps_others() {
             .commands()
             .iter()
             .all(|command| command.spec().name.as_ref() != "/omitted-fired")
+    );
+}
+
+#[test_case("handler")]
+#[test_case("header")]
+#[test_case("restore")]
+#[test_case("start")]
+#[test_case("permission_scopes")]
+#[test_case("mutable_path")]
+#[test_case("describe")]
+#[test_case("lifecycle")]
+fn failed_load_releases_tool_callback(callback: &str) {
+    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let actions = host.ui_action_rx();
+    let source = format!(
+        r#"
+        local win
+        win = makima.ui.open_win(makima.ui.buf(), {{}})
+        local spec = {{
+            name = "rejected_tool",
+            description = "Rejected tool",
+            schema = {{ type = "object", properties = {{}}, additionalProperties = false }},
+            enabled_by_default = false,
+            handler = function() end,
+        }}
+        spec.{callback} = function() win:set_cursor(2) end
+        makima.api.register_tool(spec)
+        error("{REJECTED_LOAD}")
+        "#
+    );
+    let error = host.load_source("tool_callbacks", &source).unwrap_err();
+    assert!(error.to_string().contains(REJECTED_LOAD), "{error}");
+    let window = loop {
+        if let UiAction::OpenWin { cmd_rx, .. } = actions.recv_timeout(HANG_GUARD).unwrap() {
+            break cmd_rx;
+        }
+    };
+    host.collect_garbage_for_test().unwrap();
+    assert!(
+        matches!(window.try_recv(), Ok(WinCommand::Close)),
+        "{callback} was released and collected"
     );
 }
 
