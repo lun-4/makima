@@ -33,12 +33,16 @@ pub(crate) struct Setups {
     configs: BTreeMap<String, Raw>,
     allows_everything: bool,
     modes: Raw,
-    models: Raw,
+    models: Models,
+    /// Those that an agent may use, by agent, once it was on screen.
+    usable: BTreeMap<String, Raw>,
     /// Of the main agent, in tokens.
     context: Context,
     /// Of all agents since the thread was opened.
     cost: f64,
-    told: Option<Setup>,
+    /// What the screen has is not all of this.
+    is_changed: bool,
+    told_agent: String,
     /// In JSON, as the worker of this link knows them.
     told_views: String,
 }
@@ -129,16 +133,20 @@ struct ModeView<'a> {
 impl Setups {
     /// `is_rich` as in [`Screen`](crate::Screen).
     pub(crate) fn new(is_rich: bool) -> Self {
-        let nothing = || from_str(NOTHING_LISTED).unwrap_or_default();
         Self {
             is_rich,
             configs: BTreeMap::new(),
             allows_everything: false,
-            modes: nothing(),
-            models: nothing(),
+            modes: from_str(NOTHING_LISTED).unwrap_or_default(),
+            models: Models {
+                models: Vec::new(),
+                limits: Vec::new(),
+            },
+            usable: BTreeMap::new(),
             context: Context::default(),
             cost: 0.0,
-            told: None,
+            is_changed: true,
+            told_agent: String::new(),
             told_views: String::new(),
         }
     }
@@ -146,6 +154,7 @@ impl Setups {
     /// `SESSION_CONFIG`.
     pub(crate) fn configured(&mut self, journal: &Journal, news: ConfigNews) {
         let ConfigNews { agent, config } = news;
+        self.is_changed = true;
         let Some(config) = config else {
             self.configs.remove(&agent);
             return;
@@ -161,16 +170,20 @@ impl Setups {
     /// `SESSION_STATE`.
     pub(crate) fn stands(&mut self, news: &SessionNews) {
         self.allows_everything = news.allows_everything;
+        self.is_changed = true;
     }
 
     /// `MODES_LIST`.
     pub(crate) fn have_modes(&mut self, Modes { modes }: Modes) {
         self.modes = modes;
+        self.is_changed = true;
     }
 
     /// `MODELS_LIST`.
-    pub(crate) fn have_models(&mut self, Models { models }: Models) {
+    pub(crate) fn have_models(&mut self, models: Models) {
         self.models = models;
+        self.usable.clear();
+        self.is_changed = true;
     }
 
     /// `SESSION_EVENT`, by `agent`.
@@ -292,23 +305,37 @@ impl Setups {
 
     /// How `agent`, which is on screen, is set up, if that is not what the screen has.
     pub(crate) fn show(&mut self, agent: &str, parts: &mut Vec<ThreadPart>) {
+        if self.told_agent == agent && !mem::take(&mut self.is_changed) {
+            return;
+        }
+        self.is_changed = false;
+        agent.clone_into(&mut self.told_agent);
+        let Models { models, limits } = &self.models;
+        let usable = self.usable.entry(agent.to_owned()).or_insert_with(|| {
+            let limit = limits.iter().find(|limit| limit.agent == agent);
+            let models = models.iter().filter(|listed| {
+                limit.is_none_or(|limit| limit.models.contains(&listed.known.model))
+            });
+            let models: Vec<&Raw> = models.map(|listed| &listed.raw).collect();
+            from_str(&json(&models)).unwrap_or_default()
+        });
         let setup = Setup {
             config: self.configs.get(agent).cloned(),
             allows_everything: self.allows_everything,
             modes: self.modes.clone(),
-            models: self.models.clone(),
+            models: usable.clone(),
         };
-        if self.told.as_ref() != Some(&setup) {
-            self.told = Some(setup.clone());
-            parts.push(ThreadPart::Setup(setup));
-        }
+        parts.push(ThreadPart::Setup(setup));
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use makima_domain::ThinkingConfig;
-    use makima_protocol::view::{AgentStatus as Shown, ViewSnapshot};
+    use makima_domain::{ModelId, ThinkingConfig};
+    use makima_protocol::{
+        model::{AgentModels, ModelEntry, ModelList},
+        view::{AgentStatus as Shown, ViewSnapshot},
+    };
     use serde_json::{Value, json};
     use test_case::test_case;
 
@@ -419,8 +446,36 @@ mod tests {
         assert_eq!(shown(&mut setups, OTHER).unwrap().config, None);
         let gone = json!({ "session_id": SESSION, "agent": AGENT });
         setups.configured(&journal(), known(&gone));
-        assert_eq!(shown(&mut setups, AGENT), None);
+        assert_eq!(shown(&mut setups, AGENT).unwrap().config, None);
         assert_eq!(setups.cwd(AGENT), None);
+    }
+
+    #[test]
+    fn an_agent_has_only_the_models_that_it_may_use() {
+        let model = |id: &str| ModelId::new("mock", id);
+        let entry = |id: &str| ModelEntry {
+            model: model(id),
+            provider_name: "Mock".to_owned(),
+            tier: None,
+            free: false,
+            vision: true,
+        };
+        let list = ModelList {
+            session_id: SESSION.to_owned(),
+            models: vec![entry("slow"), entry("fast")],
+            limits: vec![AgentModels {
+                agent: OTHER.parse().unwrap(),
+                models: vec![model("fast")],
+            }],
+            assigned: Vec::new(),
+        };
+        let mut setups = Setups::new(false);
+        setups.have_models(from_str(&json(&list)).unwrap());
+        for (agent, expected) in [(AGENT, &list.models[..]), (OTHER, &list.models[1..])] {
+            let models = shown(&mut setups, agent).unwrap().models;
+            let models: Vec<ModelEntry> = serde_json::from_str(models.text()).unwrap();
+            assert_eq!(models, expected);
+        }
     }
 
     #[test]

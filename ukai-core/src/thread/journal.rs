@@ -29,7 +29,8 @@ const UNREADABLE: &str = "a record does not decode";
 const ERROR_LEVEL: &str = "error";
 const OBSERVATION: &str = "observation";
 const ASSISTANT: &str = "assistant";
-const STOPPED: &str = "Background task interrupted: makima stopped";
+const INTERRUPTION: &str = "Background task interrupted: makima stopped";
+const DROPPED: &str = "Background task stopped";
 /// Whoever speaks in the journals of old makimas, which name nobody.
 const NAMELESS: &str = "";
 const FINISHED: &str = "finished";
@@ -77,7 +78,7 @@ impl Outcome {
         match status.as_str() {
             LOST => Self::lost(&text),
             INTERRUPTED => Self {
-                content: STOPPED.to_owned(),
+                content: INTERRUPTION.to_owned(),
                 is_error,
             },
             _ => Self {
@@ -87,7 +88,14 @@ impl Outcome {
         }
     }
 
-    pub(crate) fn lost(reason: &str) -> Self {
+    fn dropped() -> Self {
+        Self {
+            content: DROPPED.to_owned(),
+            is_error: true,
+        }
+    }
+
+    fn lost(reason: &str) -> Self {
         Self {
             content: format!("Background task lost: {reason}"),
             is_error: true,
@@ -95,7 +103,8 @@ impl Outcome {
     }
 }
 
-/// A call that went to the background. Its result in the conversation only says so.
+/// A call that went to the background. It runs until the job is over: its result in the conversation
+/// is only a receipt.
 struct Job {
     call: String,
     has_receipt: bool,
@@ -275,11 +284,46 @@ impl Journal {
     }
 
     pub(crate) fn outcome(&self, call: &str) -> Option<&Outcome> {
-        self.outcomes.get(call)
+        self.outcomes.get(call).filter(|_| !self.is_job(call))
     }
 
     pub(crate) fn has_ended(&self, call: &str) -> bool {
-        self.ended.contains(call)
+        self.ended.contains(call) && !self.is_job(call)
+    }
+
+    /// Whether it goes on in the background.
+    pub(crate) fn is_job(&self, call: &str) -> bool {
+        let mut jobs = self.jobs.values();
+        jobs.any(|job| job.call == call && !job.is_over)
+    }
+
+    /// `background_done`. It usually has a record before that, which says more.
+    pub(crate) fn job_ended(&mut self, call: &str) {
+        if self.end_job(call) {
+            self.outcomes.remove(call);
+            self.ended.insert(call.to_owned());
+        }
+    }
+
+    /// `background_lost`.
+    pub(crate) fn job_lost(&mut self, call: String, reason: &str) {
+        self.end_job(&call);
+        self.settle(call, Outcome::lost(reason));
+    }
+
+    /// Whether it still ran.
+    fn end_job(&mut self, call: &str) -> bool {
+        let mut jobs = self.jobs.iter_mut();
+        let job = jobs.find(|(_, job)| job.call == call && !job.is_over);
+        let Some((id, job)) = job else {
+            return false;
+        };
+        job.is_over = true;
+        if job.has_receipt {
+            let id = id.clone();
+            self.jobs.remove(&id);
+        }
+        true
     }
 
     /// Why the last turn of each agent failed, for whoever begins with this journal.
@@ -288,8 +332,7 @@ impl Journal {
         failed.filter_map(|it| Some((it.agent.as_str(), it.failure.as_deref()?)))
     }
 
-    /// For what an event says and no record.
-    pub(crate) fn settle(&mut self, call: String, outcome: Outcome) {
+    fn settle(&mut self, call: String, outcome: Outcome) {
         self.ended.insert(call.clone());
         self.outcomes.insert(call, outcome);
     }
@@ -418,22 +461,25 @@ impl Journal {
         result: Option<JobResult>,
         change: &mut Change,
     ) {
-        if let Some(call) = moved {
+        if let Some(JobCall { id: call }) = moved {
+            change.calls.push(call.clone());
             let job = Job {
-                call: call.id,
+                call,
                 has_receipt: false,
                 is_over: false,
             };
             self.jobs.insert(id, job);
-        } else if let (Some(result), Some(job)) = (result, self.jobs.get_mut(&id)) {
-            job.is_over = true;
-            let (call, has_receipt) = (job.call.clone(), job.has_receipt);
-            if has_receipt {
-                self.jobs.remove(&id);
-            }
-            change.calls.push(call.clone());
-            self.settle(call, Outcome::of_job(result));
+            return;
         }
+        let Some(job) = self.jobs.get(&id).filter(|job| !job.is_over) else {
+            return;
+        };
+        let call = job.call.clone();
+        self.end_job(&call);
+        change.calls.push(call.clone());
+        // Without a result, nobody wants to have it any more.
+        let outcome = result.map_or_else(Outcome::dropped, Outcome::of_job);
+        self.settle(call, outcome);
     }
 
     /// Whether what a message has of a call is only the receipt of a job that ended before it.
@@ -501,8 +547,8 @@ impl Journal {
             {
                 let (call, content) = (std::mem::take(call), std::mem::take(content));
                 let is_error = *is_error;
+                change.calls.push(call.clone());
                 if !self.is_late_receipt(&call) {
-                    change.calls.push(call.clone());
                     self.settle(call, Outcome { content, is_error });
                 }
             }

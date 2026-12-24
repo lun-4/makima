@@ -26,6 +26,7 @@ mod live;
 mod queue;
 mod setup;
 mod surfaces;
+mod transcript;
 mod writers;
 
 #[cfg(test)]

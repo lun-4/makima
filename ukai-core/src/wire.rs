@@ -410,6 +410,63 @@ tagged! {
     }
 }
 
+tagged! {
+    /// The same records, for who wants the messages as they are.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) enum Told by "t" {
+        "group" => Group { records: Vec<Maybe<Told>> },
+        "agent" => Agent { agent = "d": AgentRecord },
+        "msg" => Message { id: Option<String>, agent: Option<String>, message = "d": Raw },
+        "input" => Input { state = "d": InputRecord, messages: Vec<(String, Raw)> },
+        "compaction" => Compaction {
+            agent: String,
+            ids: Vec<String> = default,
+            messages: Vec<Raw>,
+        },
+        "fork" => Fork {
+            agent: String,
+            target: Option<String>,
+            note_id: String,
+            note: String,
+        },
+        "post" => Post { posted = "d": Posted },
+        "title" => Title { title: String },
+        "usage" => Usage {
+            total = "token_usage": TokensUsed,
+            models = "usage_by_model": Vec<ModelSpent> = default,
+        },
+        "meta" => Meta {
+            total = "token_usage": TokensUsed,
+            models = "usage_by_model": Vec<ModelSpent> = default,
+        },
+    }
+}
+
+record! {
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub(crate) struct TokensUsed {
+        pub(crate) input = "input_tokens": u64 = default,
+        pub(crate) output = "output_tokens": u64 = default,
+        pub(crate) cache_creation = "cache_creation_input_tokens": u64 = default,
+        pub(crate) cache_read = "cache_read_input_tokens": u64 = default,
+    }
+}
+
+record! {
+    /// Of `makima_domain::StoredTokenUsage`, with its model.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct ModelSpent {
+        pub(crate) provider: String,
+        pub(crate) id: String,
+        pub(crate) input: u64 = default,
+        pub(crate) output: u64 = default,
+        pub(crate) cache_creation: u64 = default,
+        pub(crate) cache_read: u64 = default,
+        /// A number.
+        pub(crate) cost: Option<Raw>,
+    }
+}
+
 record! {
     #[derive(Debug, Eq, PartialEq)]
     pub(crate) struct AgentRecord {
@@ -964,7 +1021,24 @@ record! {
     /// Of `makima_protocol::model::ModelList`.
     #[derive(Debug, Eq, PartialEq)]
     pub(crate) struct Models {
-        pub(crate) models: Raw,
+        pub(crate) models: Vec<Scoped<ListedModel>>,
+        /// For agents that may not use all of them.
+        pub(crate) limits: Vec<AgentModels> = default,
+    }
+}
+
+record! {
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub(crate) struct ListedModel {
+        pub(crate) model: ModelName,
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct AgentModels {
+        pub(crate) agent: String,
+        pub(crate) models: Vec<ModelName>,
     }
 }
 

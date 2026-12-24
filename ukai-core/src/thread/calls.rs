@@ -20,7 +20,7 @@ use crate::{
     connection::Call,
     thread::{
         buffer::Followed,
-        journal::{Change, Journal, Outcome, Piece, ToolCall},
+        journal::{Change, Journal, Piece, ToolCall},
     },
     values::Raw,
     view::{Item, ThreadPart, ToolState},
@@ -156,27 +156,38 @@ impl Calls {
                 is_error,
                 annotation,
                 run,
-            }
-            | Happening::JobDone {
+            } => self.done(id, is_error, annotation, run),
+            Happening::JobDone {
                 id,
                 is_error,
                 annotation,
                 run,
             } => {
-                let seen = self.seen(id);
-                seen.has_failed = Some(is_error);
-                seen.annotation = annotation.or(seen.annotation.take());
-                seen.duration_ms = run.map(|ToolRun { duration_us }| duration_us / US_PER_MS);
+                journal.job_ended(&id);
+                self.done(id, is_error, annotation, run);
             }
             Happening::JobLost { id, reason } => {
                 self.mark(&id);
                 if let Some(looked) = self.looked.get_mut(&id) {
                     looked.body = None;
                 }
-                journal.settle(id, Outcome::lost(&reason));
+                journal.job_lost(id, &reason);
             }
             _ => {}
         }
+    }
+
+    fn done(
+        &mut self,
+        id: String,
+        is_error: bool,
+        annotation: Option<String>,
+        run: Option<ToolRun>,
+    ) {
+        let seen = self.seen(id);
+        seen.has_failed = Some(is_error);
+        seen.annotation = annotation.or(seen.annotation.take());
+        seen.duration_ms = run.map(|ToolRun { duration_us }| duration_us / US_PER_MS);
     }
 
     /// `TOOL_BUF`. Gives a notice to the worker if only a snapshot helps.
@@ -330,7 +341,8 @@ impl Calls {
 
     fn is_over(&self, journal: &Journal, call: &str) -> bool {
         let seen = self.seen.get(call);
-        journal.has_ended(call) || seen.is_some_and(|seen| seen.has_failed.is_some())
+        let has_ended = journal.has_ended(call);
+        has_ended || (!journal.is_job(call) && seen.is_some_and(|seen| seen.has_failed.is_some()))
     }
 
     pub(crate) fn item(&self, journal: &Journal, piece: &Piece) -> Item {
@@ -363,7 +375,6 @@ impl Calls {
         let outcome = journal.outcome(&call.id);
         let has_failed = outcome.map(|outcome| outcome.is_error);
         let has_failed = has_failed.or(seen.has_failed);
-        let is_over = has_failed.is_some() || journal.has_ended(&call.id);
         // A worker that does not have the tool, or not yet, only says its name.
         let header = seen.header.clone().filter(|header| *header != call.name);
         let header = header.unwrap_or_else(|| summary(&call.input));
@@ -375,9 +386,9 @@ impl Calls {
                 None => header,
             },
             state: match has_failed {
+                _ if !self.is_over(journal, &call.id) => ToolState::Running,
                 Some(true) => ToolState::Failed,
-                _ if is_over => ToolState::Done,
-                _ => ToolState::Running,
+                _ => ToolState::Done,
             },
             lines: match outcome {
                 Some(outcome) => outcome.content.lines().take(SHOWN_LINES).map(cut).collect(),
@@ -400,7 +411,9 @@ impl Calls {
 
     fn body(&self, journal: &Journal, call: &str, looked: &Looked) -> ThreadPart {
         let is_over = self.is_over(journal, call);
-        let buffer = looked.body.as_ref().filter(|_| is_over);
+        // Of a job that began before the thread was opened, the worker may have drawn only that.
+        let is_drawn = !is_over && self.buffer(call).is_some();
+        let buffer = looked.body.as_ref().filter(|_| !is_drawn);
         let outcome = journal.outcome(call).filter(|_| buffer.is_none());
         let buffer = buffer.or_else(|| self.buffer(call).filter(|_| outcome.is_none()));
         let buffer = buffer.filter(|buffer| !buffer.is_blank());
@@ -662,6 +675,11 @@ mod tests {
                 let change = apply(&mut journal, record);
                 live.recorded(&change);
                 apply(&mut replayed, record);
+                let shown = only(&live, &journal);
+                assert_eq!(shown, only(&Calls::new(false), &replayed));
+                // Its receipt is not its end.
+                let is_over = journal.outcome(CALL).is_some();
+                assert_eq!(shown.1 == ToolState::Running, !is_over);
             }
             let event = if status == "lost" {
                 json!({ "type": "background_lost", "id": CALL, "reason": text })
@@ -674,6 +692,38 @@ mod tests {
             assert_eq!(shown, only(&Calls::new(false), &replayed));
             assert_eq!((shown.1, shown.2), (expected, vec![line.to_owned()]));
         }
+    }
+
+    #[test]
+    fn a_job_runs_until_something_says_that_it_ended() {
+        let moved = job(&json!({ "op": "moved", "call": { "tool_use_id": CALL } }));
+        let receipt = result("Running in the background.", false);
+        let begun = || {
+            let mut journal = journal(&json!({}));
+            apply(&mut journal, &moved);
+            apply(&mut journal, &receipt);
+            let mut calls = Calls::new(false);
+            shows(&mut calls, &["line 1"]);
+            let shown = only(&calls, &journal);
+            assert_eq!(
+                (shown.1, shown.2),
+                (ToolState::Running, vec!["line 1".to_owned()])
+            );
+            (calls, journal)
+        };
+        // Its record could not be saved.
+        let (mut calls, mut journal) = begun();
+        let done = json!({ "type": "background_done", "id": CALL, "is_error": false });
+        hear(&mut calls, &mut journal, &done);
+        let shown = only(&calls, &journal);
+        assert_eq!(
+            (shown.1, shown.2),
+            (ToolState::Done, vec!["line 1".to_owned()])
+        );
+        // Its agent was closed.
+        let (calls, mut journal) = begun();
+        apply(&mut journal, &job(&json!({ "op": "dropped" })));
+        assert_eq!(only(&calls, &journal).1, ToolState::Failed);
     }
 
     #[test_case(json!({ "command": COMMAND, "description": "Build it" }), "Build it" ; "described")]

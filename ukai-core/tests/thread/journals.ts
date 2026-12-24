@@ -31,6 +31,9 @@ function read(records: JournalRecord[]): unknown {
       name: journal.labels.get(agent) ?? "",
       items: journal.items(agent).map(shown),
     })),
+    messages: journal.messages(journal.root),
+    newest: journal.messages(journal.root, 2),
+    usage: journal.usage(),
     results: Object.fromEntries(
       [...journal.results].map(([call, { content, is_error }]) => [call, [content, is_error]]),
     ),

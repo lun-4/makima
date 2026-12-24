@@ -26,6 +26,7 @@ use super::{
     calls::Calls,
     items::{Items, tests::Screen},
     journal::{Journal, Piece},
+    transcript::Transcript,
 };
 use crate::{
     out::Out,
@@ -86,6 +87,8 @@ enum Step {
     Meet(usize, Option<&'static str>),
     Out(u8),
     Title(&'static str),
+    /// So many tokens of the first model.
+    Spend(u32),
     /// A change of the setup, with its generation.
     Configure(usize, u64),
     /// A turn of this number is let in, or begins if nothing is left of its input.
@@ -142,6 +145,7 @@ fn step() -> impl Strategy<Value = Step> {
             .prop_map(|(agent, label)| Step::Meet(agent, label)),
         1 => (0..MOST_CALLS).prop_map(Step::Out),
         1 => text().prop_map(Step::Title),
+        1 => (1..99_u32).prop_map(Step::Spend),
         2 => (agent(), 0..9_u64).prop_map(|(agent, since)| Step::Configure(agent, since)),
         2 => (agent(), 0..3_u8, 0..9_u64).prop_map(|(agent, turn, since)| Step::Admit(agent, turn, since)),
         2 => (agent(), 0..3_u8, any::<bool>()).prop_map(|(agent, turn, is_left)| Step::Begin(agent, turn, is_left)),
@@ -257,6 +261,15 @@ impl Writer {
             }
             Step::Out(call) => json!({ "t": "out", "id": call_id(*call), "d": { "Plain": {} } }),
             Step::Title(title) => json!({ "t": "title", "title": title }),
+            Step::Spend(tokens) => {
+                let model = |id: &str, input: u32| {
+                    json!({ "provider": "mock", "id": id, "input": input, "output": 1, "cache_creation": 0,
+                        "cache_read": 0, "cost": 0.25 })
+                };
+                let total = json!({ "input_tokens": tokens, "output_tokens": 2 });
+                let models = [model("small", *tokens), model("large", tokens + 1)];
+                json!({ "t": "usage", "token_usage": total, "usage_by_model": models })
+            }
             Step::Configure(agent, since) => {
                 let model = json!({ "provider": "mock", "id": "slow" });
                 let change = json!({ "kind": "config", "model": model, "thinking": null, "fast": false,
@@ -331,9 +344,18 @@ fn shown(piece: &Piece) -> Value {
 
 fn read(records: &[Value]) -> Value {
     let mut journal = Journal::default();
+    let mut transcript = Transcript::default();
     for record in records {
         journal.read(&mut Out::default(), &record.to_string());
+        transcript.read(&mut Out::default(), &record.to_string());
     }
+    let mut usage: Value = serde_json::from_str(&transcript.usage()).unwrap();
+    // The page leaves it out if there is none.
+    usage["total"]
+        .as_object_mut()
+        .unwrap()
+        .retain(|_, value| !value.is_null());
+    let messages = |last| serde_json::from_str::<Value>(&transcript.messages(last)).unwrap();
     let agents = journal.agents().into_iter().map(|agent| {
         let items: Vec<Value> = journal.pieces(&agent.id, 0).map(shown).collect();
         json!({ "agent": agent.id, "name": agent.name, "items": items })
@@ -347,6 +369,9 @@ fn read(records: &[Value]) -> Value {
         "root": journal.root(),
         "title": journal.title().unwrap_or_default(),
         "agents": agents.collect::<Vec<_>>(),
+        "messages": messages(None),
+        "newest": messages(Some(2)),
+        "usage": usage,
         "results": results.collect::<Map<_, _>>(),
     })
 }
