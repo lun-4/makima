@@ -34,7 +34,7 @@ class NewThreadForm(
     private val scope: CoroutineScope,
     private val started: (String) -> Unit,
 ) {
-    var field by mutableStateOf(TextFieldValue(client.drafts[DRAFT]).let { it.copy(selection = TextRange(it.text.length)) })
+    var input by mutableStateOf(TextFieldValue(client.drafts[DRAFT]).let { it.copy(selection = TextRange(it.text.length)) })
         private set
     var project by mutableStateOf<String?>(null)
         private set
@@ -59,10 +59,10 @@ class NewThreadForm(
 
     val plan: CopyPlan? get() = route?.project?.let(plans::get)
     val models: List<Model>? get() = modelsOf?.takeIf { it.first == route?.machine }?.second
-    val canStart: Boolean get() = field.text.isNotBlank() && !isStarting
+    val canStart: Boolean get() = input.text.isNotBlank() && !isStarting
 
     fun type(value: TextFieldValue) {
-        field = value
+        input = value
         client.drafts[DRAFT] = value.text
     }
 
@@ -104,7 +104,7 @@ class NewThreadForm(
     }
 
     fun mentions(world: World): List<Mention> {
-        val typed = typedMention(field) ?: return emptyList()
+        val typed = typedMention(input) ?: return emptyList()
         val all = world.projects.map { Mention.OfProject(it.id, it.name) } +
             world.workMachines.map { Mention.OfMachine(it.id, it.name, it.online) }
         val wanted = typed.removePrefix("project:").removePrefix("node:").trim('"')
@@ -113,7 +113,7 @@ class NewThreadForm(
 
     /** It becomes a choice and leaves the text. */
     fun take(mention: Mention) {
-        type(withoutMention(field))
+        type(withoutMention(input))
         when (mention) {
             is Mention.OfProject -> choose(project = mention.id)
             is Mention.OfMachine -> choose(machine = mention.id)
@@ -121,7 +121,7 @@ class NewThreadForm(
     }
 
     fun start() {
-        if (canStart) start(NewThread(field.text.trim(), project, machine, model))
+        if (canStart) start(NewThread(input.text.trim(), project, machine, model))
     }
 
     fun start(thread: NewThread) {

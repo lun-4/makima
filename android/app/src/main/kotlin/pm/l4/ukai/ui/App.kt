@@ -1,0 +1,255 @@
+package pm.l4.ukai.ui
+
+import androidx.activity.compose.PredictiveBackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import net.ln4.ukai.core.Contact
+import net.ln4.ukai.core.Thread
+import net.ln4.ukai.core.Ticket
+import pm.l4.ukai.Navigation
+import pm.l4.ukai.Notice
+import pm.l4.ukai.OpenThread
+import pm.l4.ukai.Screen
+import pm.l4.ukai.placeOf
+import pm.l4.ukai.shownTitle
+
+private const val SLIDE_MS = 220
+/** How far a back gesture moves the screen before it is let go. */
+private const val PEEK = 0.25f
+private const val NOTICE_MS = 5000L
+private const val ASK_SHARE = 0.34f
+/** An ask that comes right after the one just answered is shown in the same sheet. */
+private const val LINGER_MS = 700L
+
+@Composable
+fun App(navigation: Navigation, readTicket: (String) -> Ticket?) {
+    val client = navigation.client
+    val contact = client.contact
+    Box(Modifier.fillMaxSize().background(Look.colors.background)) {
+        when {
+            !client.isEnrolled -> EnrollScreen(client, readTicket)
+            contact is Contact.Refused -> RefusedScreen(contact.reason, navigation::forget)
+            else -> Screens(navigation)
+        }
+        NoticeView(client.notice, client::hush, Modifier.align(Alignment.TopCenter)) { navigation.open(it) }
+    }
+}
+
+@Composable
+private fun Screens(navigation: Navigation) {
+    val client = navigation.client
+    val scope = rememberCoroutineScope()
+    val list = rememberLazyListState()
+    val cover = remember { Animatable(if (navigation.screen == null) 0f else 1f) }
+    var isForgetting by remember { mutableStateOf(false) }
+    val screen = navigation.screen
+    LaunchedEffect(screen == null) { if (screen != null) cover.animateTo(1f, tween(SLIDE_MS)) }
+    val back: () -> Unit = {
+        scope.launch {
+            cover.animateTo(0f, tween(SLIDE_MS))
+            navigation.close()
+        }
+    }
+    PredictiveBackHandler(enabled = screen != null) { gesture ->
+        try {
+            gesture.collect { cover.snapTo(1f - it.progress * PEEK) }
+            back()
+        } catch (gone: CancellationException) {
+            scope.launch { cover.animateTo(1f) }
+            throw gone
+        }
+    }
+    if (screen == null || cover.value < 1f) {
+        val actions = remember(navigation) {
+            HomeActions(navigation::open, navigation::answer, navigation::write, navigation::machines) { navigation.held = it }
+        }
+        HomeScreen(client, list, actions)
+    }
+    if (screen != null) {
+        Box(
+            Modifier.fillMaxSize().graphicsLayer {
+                translationX = size.width * (1f - cover.value)
+                val isMoving = cover.value < 1f
+                clip = isMoving
+                shape = if (isMoving) RoundedCornerShape(28.dp) else RoundedCornerShape(0.dp)
+            },
+        ) {
+            when (screen) {
+                is Screen.InThread -> ThreadScreen(client, screen.thread, back) { navigation.held = it }
+                Screen.Machines -> MachinesScreen(client, back) { isForgetting = true }
+            }
+        }
+    }
+    navigation.answering?.let { AnswerSheet(navigation, it) }
+    val world = client.world
+    navigation.form?.let { form -> world?.let { NewThreadSheet(form, it, navigation::stopWriting) } }
+    navigation.held?.let { Held(navigation, it, back) }
+    if (isForgetting) {
+        Confirm(
+            "Forget this phone?",
+            listOf(
+                "Its key is deleted here, and a new code is needed to connect again.",
+                "Your machines go on listing it. To shut out a lost phone, revoke it on one of them.",
+            ),
+            "Forget",
+            isDanger = true,
+            close = { isForgetting = false },
+            then = navigation::forget,
+        )
+    }
+}
+
+/** What a thread asks, over the list. It closes once nothing is left to answer. */
+@Composable
+private fun AnswerSheet(navigation: Navigation, thread: OpenThread) {
+    val client = navigation.client
+    val info = client.world?.threads?.find { it.id == thread.id }
+    val asks = thread.openAsks
+    val ask = asks.firstOrNull()
+    var hadOne by remember(thread) { mutableStateOf(false) }
+    LaunchedEffect(thread, ask == null, thread.asks.isEmpty()) {
+        if (ask != null) hadOne = true
+        // The answer has to be on its way before the thread is left.
+        if (hadOne && thread.asks.isEmpty()) {
+            delay(LINGER_MS)
+            navigation.stopAnswering()
+        }
+    }
+    Sheet(navigation::stopAnswering) {
+        BoxWithConstraints {
+            val tallest = maxHeight * ASK_SHARE
+            Column(Modifier.imePadding().padding(bottom = 12.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                Row(Modifier.padding(start = SIDE, end = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(info?.shownTitle.orEmpty(), style = Look.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        val place = info?.let { client.world?.placeOf(it) }.orEmpty()
+                        Text(place, style = Look.small, color = Look.colors.dim)
+                    }
+                    Action("Open", Kind.QUIET) { navigation.open(thread.id) }
+                }
+                when {
+                    ask != null -> AskPanel(ask, asks.size - 1, thread, tallest)
+                    hadOne -> Text("Answered", Modifier.padding(SIDE), color = Look.colors.dim)
+                    else -> {
+                        val slow by rememberNow(everyMs = 1000)
+                        val began = remember { slow }
+                        Text(
+                            if (slow - began < 8000) "Asking the machine…" else "The machine has not said yet what it asks.",
+                            Modifier.padding(SIDE),
+                            color = Look.colors.dim,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Held(navigation: Navigation, thread: Thread, back: () -> Unit) {
+    val client = navigation.client
+    var isDeleting by remember { mutableStateOf(false) }
+    val close = { navigation.held = null }
+    if (isDeleting) {
+        Confirm(
+            "Delete this thread?",
+            listOf(thread.shownTitle, "Everything that was said in it is gone for good. The files it worked on stay."),
+            "Delete",
+            isDanger = true,
+            close = close,
+        ) {
+            if (navigation.screen != null) back()
+            client.attempt("Deleted") { client.core.deleteThread(thread.id) }
+        }
+        return
+    }
+    Sheet(close) {
+        Column(Modifier.padding(horizontal = 4.dp).padding(bottom = 12.dp)) {
+            Text(thread.shownTitle, Modifier.padding(horizontal = 12.dp, vertical = 4.dp), style = Look.title)
+            if (!thread.online) {
+                Text("Its machine is offline.", Modifier.padding(horizontal = 12.dp, vertical = 4.dp), color = Look.colors.dim)
+            }
+            Choice("Stop it", "Ends what runs, in the background too. The next message goes on from there.", enabled = thread.online) {
+                close()
+                client.attempt("Stopped") { client.core.stopThread(thread.id) }
+            }
+            Choice("Delete it", enabled = thread.online) { isDeleting = true }
+        }
+    }
+}
+
+/** Trouble stays until it is tapped away. */
+@Composable
+private fun NoticeView(notice: Notice?, hush: () -> Unit, modifier: Modifier, open: (String) -> Unit) {
+    val colors = Look.colors
+    var shown by remember { mutableStateOf(notice) }
+    LaunchedEffect(notice) {
+        if (notice == null) return@LaunchedEffect
+        shown = notice
+        if (!notice.isError) {
+            delay(NOTICE_MS)
+            hush()
+        }
+    }
+    AnimatedVisibility(notice != null, modifier.statusBarsPadding().padding(12.dp), enter = fadeIn(), exit = fadeOut()) {
+        val said = shown ?: return@AnimatedVisibility
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .clip(BLOCK)
+                .background(if (said.isError) colors.failedTint else colors.high)
+                .border(1.dp, if (said.isError) colors.failed.copy(alpha = 0.5f) else colors.line, BLOCK)
+                .clickable(role = Role.Button, onClickLabel = "Dismiss", onClick = hush)
+                .padding(start = 14.dp, end = 4.dp)
+                .semantics { liveRegion = LiveRegionMode.Polite },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(said.text, Modifier.weight(1f).padding(vertical = 13.dp), style = Look.small)
+            said.thread?.let { id ->
+                Action("Open", Kind.QUIET) {
+                    hush()
+                    open(id)
+                }
+            }
+        }
+    }
+}

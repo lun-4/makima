@@ -1,0 +1,32 @@
+package pm.l4.ukai
+
+import android.app.Application
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import kotlinx.coroutines.MainScope
+import net.ln4.ukai.core.Core
+import net.ln4.ukai.core.Native
+
+class UkaiApp : Application() {
+    private val scope = MainScope()
+    private var made: Client? = null
+
+    /** The one client of this process. A debug build can ask for a fake one, before any other was made. */
+    fun client(makeFake: ((Context) -> Client)? = null): Client = made ?: (makeFake?.invoke(this) ?: real()).also {
+        made = it
+        watchNetwork(it)
+    }
+
+    private fun real(): Client {
+        Native.installContext(this)
+        return Client(scope) { Core(SealedStore(this), it) }
+    }
+
+    private fun watchNetwork(client: Client) {
+        val changes = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) = client.core.networkChanged()
+        }
+        getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(changes)
+    }
+}
