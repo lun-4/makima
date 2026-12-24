@@ -212,6 +212,19 @@ t.case("image_limits_follow_the_model_and_the_endpoint", function()
   t.same(limits(api, "claude-sonnet-4-5-20250929"), { 1568, 7500000, 100 })
   t.same(limits(api, "claude-opus-4-8"), { 2576, 7500000, 100 })
   t.same(limits(api, "claude-opus-4-8-1m"), { 2576, 7500000, 600 })
+  for id, images in pairs({
+    ["claude-opus-4-6-1m"] = 600,
+    ["claude-sonnet-4-6-1m"] = 600,
+    ["claude-opus-5-6-1m"] = 600,
+    ["claude-fable-5-1m"] = 600,
+    ["claude-haiku-4-5-1m"] = 100,
+    ["claude-sonnet-4-5-20250929-1m"] = 100,
+    ["claude-opus-4-5-1m"] = 100,
+    ["claude-opus-4-1-1m"] = 100,
+    ["claude-unlisted-1m"] = 100,
+  }) do
+    t.eq(limits(api, id)[3], images, id)
+  end
   t.same(limits(bedrock, "claude-opus-4-8"), { 2576, 3750000, 100, 15000000 })
 end)
 

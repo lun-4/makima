@@ -29,6 +29,17 @@ local BEDROCK_MAX_IMAGE_BYTES = 3750000
 local BEDROCK_MAX_REQUEST_IMAGE_BYTES = 15000000
 local MAX_IMAGES = 100
 local LONG_CONTEXT_MAX_IMAGES = 600
+-- The rows that https://platform.claude.com/docs/en/models/overview gives a 1M
+-- window. A model with 200k refuses more than 100 images, `-1m` or not.
+local LONG_CONTEXT_MODELS = {
+  "claude-fable-5",
+  "claude-opus-5",
+  "claude-opus-4-8",
+  "claude-opus-4-7",
+  "claude-opus-4-6",
+  "claude-sonnet-5",
+  "claude-sonnet-4-6",
+}
 local FIVE_HOURS = 5
 local MONEY_EXPONENT = 2
 local USD = "USD"
@@ -40,6 +51,15 @@ end
 local SONNET = pricing(3.00, 15.00, 3.75, 0.30)
 local OPUS = pricing(5.00, 25.00, 6.25, 0.50)
 local FAST_OPUS = pricing(5.00, 25.00, 6.25, 0.50, { input = 10.00, output = 50.00 })
+
+local function has_long_context(id)
+  for _, prefix in ipairs(LONG_CONTEXT_MODELS) do
+    if id:sub(1, #prefix) == prefix then
+      return true
+    end
+  end
+  return false
+end
 
 local NOTES = [[
 Add `-1m` to any Claude model, like `claude-sonnet-4-6-1m`, to use the 1M token context window.
@@ -111,12 +131,14 @@ M.def = {
       pricing = pricing(15.00, 75.00, 18.75, 1.50),
     },
   },
-  -- A `-1m` id is its base row with the long context window, which also makes
-  -- room for more images.
+  -- A `-1m` id is its base row with the long context window, which makes room
+  -- for more images on the models known to have it.
   adjust = function(model)
     if select(2, codec.strip_long_context(model.id)) then
       model.context_window = codec.LONG_CONTEXT_WINDOW
-      model.max_images = LONG_CONTEXT_MAX_IMAGES
+      if has_long_context(model.id) then
+        model.max_images = LONG_CONTEXT_MAX_IMAGES
+      end
     end
     if bedrock.enabled() then
       model.max_image_bytes = BEDROCK_MAX_IMAGE_BYTES
