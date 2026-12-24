@@ -36,7 +36,7 @@ pub enum ModelError {
     NotAllowed(ModelId),
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelPricing {
     pub input: f64,
     pub output: f64,
@@ -136,7 +136,7 @@ impl ModelInfo {
 /// Cache rates are missing on purpose: they derive from `input` with the same
 /// multipliers as standard pricing, so storing them would just invite the two
 /// copies to drift apart.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FastPricing {
     pub input: f64,
     pub output: f64,
@@ -309,7 +309,7 @@ impl From<bool> for FastSupport {
 
 /// A concrete model. Return-only: [`ModelId`] is the type that parses, so
 /// nothing rebuilds a model from untrusted input.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Model {
     #[serde(flatten)]
     pub id: ModelId,

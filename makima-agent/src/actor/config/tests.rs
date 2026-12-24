@@ -1,7 +1,8 @@
-use makima_providers::PreparedProvider;
+use makima_providers::{Model, PreparedProvider};
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use super::{ConfigChange, ModeCeiling};
+use super::{ConfigChange, ModeCeiling, equivalent};
 use crate::AgentMode;
 use crate::actor::{AgentContextSnapshot, EffectiveAgentConfig};
 use crate::modes::{ModeDef, ModeId};
@@ -142,7 +143,6 @@ fn discovery_consumes_model_pinned_fast_intent_atomically(supported: bool) {
     use crate::session::checkpoint::stored_agent_config;
     use makima_providers::model::FastSupport;
     use makima_storage::session_state::{StateChange, StoredOptions};
-    use std::sync::Arc;
 
     smol::block_on(async {
         let manager = AgentManagerHandle::new(Default::default()).unwrap();
@@ -210,7 +210,6 @@ fn restored_config_uses_stored_values_and_clamps_capabilities(supported: bool) {
     use crate::session::checkpoint::stored_agent_config;
     use makima_providers::model::FastSupport;
     use makima_providers::{Effort, ThinkingConfig, ThinkingSupport};
-    use std::sync::Arc;
 
     let mut definition = ModeDef::default_for(ModeId::parse("saved_custom"));
     definition.system_prompt = Some("exact saved prompt".into());
@@ -277,7 +276,7 @@ fn restored_config_uses_stored_values_and_clamps_capabilities(supported: bool) {
 #[test_case(Some(None), None; "cleared")]
 #[test_case(Some(Some("auto")), Some("auto"); "replaced")]
 fn compaction_strategy_patch_is_tri_state(patch: Option<Option<&str>>, expected: Option<&str>) {
-    use super::{ConfigPatch, equivalent};
+    use super::ConfigPatch;
 
     let current = EffectiveAgentConfig::new(crate::actor::tests::policy(false), AgentMode::Build)
         .with_compaction(Some(SAVED_STRATEGY.into()));
@@ -304,10 +303,51 @@ fn cwd_config_captures_context_generation_and_rejects_relative_paths() {
     assert_eq!(original.context.generation(), 0);
     assert_eq!(changed.context.cwd(), changed_cwd.as_path());
     assert_eq!(changed.context.generation(), 1);
-    assert!(!super::equivalent(&original, &changed));
+    assert!(!equivalent(&original, &changed));
     assert!(
         ConfigChange::WorkingDirectory(PathBuf::from("relative"))
             .apply(&original)
             .is_err()
     );
+}
+
+fn limit_images(model: &mut Model) {
+    model.image_limits.max_images = 1;
+}
+
+fn schedule_pricing(model: &mut Model) {
+    model.pricing_schedule = Some(
+        serde_json::from_value(serde_json::json!({
+            "windows": [{ "start": 1, "end": 4 }],
+            "multiplier": 2.0,
+        }))
+        .unwrap(),
+    );
+}
+
+fn make_free(model: &mut Model) {
+    model.free = true;
+}
+
+/// Discovery hands a live agent its model again, and what counts as unchanged
+/// is dropped: the agent would go on with the old descriptor.
+#[test_case(|_| (), false ; "nothing")]
+#[test_case(limit_images, true ; "image_limits")]
+#[test_case(schedule_pricing, true ; "pricing_schedule")]
+#[test_case(make_free, true ; "free")]
+fn a_refresh_counts_as_a_change_when_the_model_differs(change: fn(&mut Model), changed: bool) {
+    let current = EffectiveAgentConfig::new(crate::actor::tests::policy(false), AgentMode::Build);
+    let expected = PreparedProvider {
+        provider: Arc::clone(&current.provider),
+        model: current.model.clone(),
+    };
+    let mut replacement = expected.clone();
+    change(&mut replacement.model);
+    let next = ConfigChange::Refresh {
+        expected,
+        replacement,
+    }
+    .apply(&current)
+    .unwrap();
+    assert_eq!(!equivalent(&current, &next), changed);
 }
