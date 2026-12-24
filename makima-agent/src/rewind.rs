@@ -11,7 +11,7 @@ use makima_domain::{
 use makima_providers::{Message, TokenUsage};
 use makima_storage::{
     session_state::ParentLink, sessions::ContextEntry, sessions::RetainedMessage,
-    sessions::SessionRecord, sessions::context_entries, sessions::next_epoch,
+    sessions::SessionRecord, sessions::context_entries,
 };
 use std::{collections::HashSet, sync::Arc};
 use thiserror::Error;
@@ -233,26 +233,8 @@ impl RewindGuard {
             .map_err(|error| RewindError::Context(error.to_string()))?;
         let mut events = self.journal.projection().context_events().to_vec();
         events.push(event.clone());
-        let entries = context_entries(&events, agent)
+        let history = HistorySnapshot::forked(&events, agent, conversation)
             .map_err(|error| RewindError::Context(error.to_string()))?;
-        let mut messages = Vec::new();
-        let mut ids = Vec::new();
-        for entry in entries {
-            ids.push(entry.id());
-            messages.push(match entry {
-                ContextEntry::Message { d, .. } => serde_json::from_value(d)
-                    .map_err(|error| RewindError::Context(error.to_string()))?,
-                ContextEntry::Note { note, .. } => Message::observation(note),
-            });
-        }
-        let mut history = self.idle.rewind_history();
-        history.epoch = next_epoch();
-        history.messages = Arc::new(messages);
-        history.ids = Arc::new(ids);
-        history.compacted = false;
-        history.covered = None;
-        history.retained = Arc::default();
-        history.conversation = Some(conversation);
         let prepared = self
             .journal
             .prepare(JournalCommit {

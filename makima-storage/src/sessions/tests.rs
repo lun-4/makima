@@ -296,6 +296,20 @@ fn replay_child_fork(target_root: bool) {
     assert!(!history.compacted);
 }
 
+#[test_case(serde_json::json!([]); "none")]
+#[test_case(serde_json::json!([FIXTURE_ID]); "too few")]
+fn a_compaction_whose_ids_do_not_match_gets_new_ones(ids: Value) {
+    let records = encode_records(&[
+        serde_json::json!({"t":"header", "v":LOG_FORMAT_VERSION, "id":FIXTURE_ID, "model":model_id("model"), "cwd":"/tmp", "created_at":1}),
+        serde_json::json!({"t":"compaction", "agent":FIXTURE_ID, "messages":["first", "second"], "ids":ids}),
+    ])
+    .unwrap();
+    let session: TestSession = load_jsonl(&records, "").unwrap();
+    assert_eq!(session.messages().len(), 2);
+    let [first, second] = [0, 1].map(|index| session.message_id(index).unwrap());
+    assert_ne!(first, second);
+}
+
 #[test]
 fn fork_before_first_message_preserves_redo_after_reload() {
     const NOTE: &str = "rewound to session start";

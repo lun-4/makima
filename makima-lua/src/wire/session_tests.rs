@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use futures_lite::future::or;
 use makima_agent::actor::CompactionStatus;
+use makima_agent::journal::JournalMessage;
 use makima_agent::session::SessionEventPump;
 use makima_agent::test_util::MockBackend;
 use makima_agent::{
@@ -20,6 +21,7 @@ use makima_providers::{Message as ModelMessage, TokenUsage};
 use serde_json::json;
 use test_case::test_case;
 
+use super::session::encode_journal;
 use super::*;
 use crate::test_support::{HANG_GUARD, hostless_handle};
 use crate::{SessionNews, SessionSource, WARM_TOOL_CAP};
@@ -30,6 +32,32 @@ const CALL: &str = "call";
 const TOOL: &str = "bash";
 const TEXT: &str = "text";
 const COST: f64 = 0.1;
+
+/// Other clients and stored sessions have these.
+#[test_case(false; "stored")]
+#[test_case(true; "live")]
+fn a_rewind_crosses_as_it_always_did(live: bool) {
+    const AGENT: &str = "CNK1hV6GWoysH3KQMm5wu";
+    const FORK: &str = r#"{"t":"fork","agent":"CNK1hV6GWoysH3KQMm5wu","target":null,"note_id":"CNK1hV6GWoysH3KQMm5wu","note":"rewound","conversation":{"id":"next"},"input_draft":"again","cleared_turns":["CNK1hV6GWoysH3KQMm5wu"]}"#;
+    let message = match live {
+        true => JournalMessage::Live(Arc::new(serde_json::from_str(FORK).unwrap())),
+        false => JournalMessage::Stored {
+            ord: Some(4),
+            record: FORK.to_owned(),
+        },
+    };
+    let position = match live {
+        true => r#""live":true"#,
+        false => r#""ord":4"#,
+    };
+    let sent = encode_journal(AGENT, message).unwrap().unwrap();
+    assert_eq!(
+        sent,
+        format!(
+            r#"{{"jsonrpc":"2.0","method":"_makima/journal","params":{{"session_id":"{AGENT}",{position},"record":{FORK}}}}}"#
+        ) + "\n"
+    );
+}
 
 struct Fixture {
     port: LuaPort,

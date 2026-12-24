@@ -28,7 +28,7 @@ use makima_storage::session_state::{
 };
 use makima_storage::sessions::{
     DEFAULT_TITLE, Session, SessionMeta, SessionRecord, StoredPost, StoredRule,
-    append_context_events,
+    append_context_events, clear_turns,
 };
 use thiserror::Error;
 
@@ -428,6 +428,20 @@ impl SessionJournalSnapshot {
             agents: self.agent_revisions.clone(),
             reduced,
         });
+    }
+
+    /// What a rewind of {agent} does to the {turns} that waited. Each still
+    /// ends by a record of its own, unless the worker dies before it.
+    fn clear_turns(&mut self, agent: AgentId, turns: &[TurnId]) -> Result<(), StateFoldError> {
+        if turns.is_empty() {
+            return Ok(());
+        }
+        let mut state = self.state.to_vec();
+        let cleared = turns.iter().map(|turn| (Some(agent), *turn)).collect();
+        clear_turns(&mut state, &cleared);
+        self.state = JournalRecords::try_from_ordered(state, "state")?;
+        self.cache_reducer(self.reduced()?);
+        Ok(())
     }
 
     pub fn fold(&self) -> Result<SessionStateView, StateFoldError> {
@@ -849,6 +863,12 @@ impl JournalPrepared {
             state.plugin_state.reservations.remove(&address);
         }
         if let Some((agent, event)) = &self.fork {
+            let turns: Vec<TurnId> =
+                serde_json::from_value(event["cleared_turns"].clone()).unwrap_or_default();
+            state.snapshot.clear_turns(*agent, &turns)?;
+            for entry in state.staged.iter_mut().skip(index) {
+                entry.snapshot.clear_turns(*agent, &turns)?;
+            }
             SessionJournal::feed_fork(state, event);
             let history = &self.commit.histories[agent];
             let snapshot = Arc::make_mut(&mut state.ready);

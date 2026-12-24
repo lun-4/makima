@@ -213,6 +213,27 @@ pub struct HistoryIdentity {
     len: usize,
 }
 
+impl<M: DeserializeOwned> HistorySnapshot<M> {
+    /// What a rewind leaves of {agent}'s history. Its fork is the last of
+    /// {events}.
+    pub fn forked(
+        events: &[serde_json::Value],
+        agent: AgentId,
+        conversation: ConversationState,
+    ) -> Result<Self, SessionError> {
+        let (ids, messages) = context_messages(events, agent)?;
+        Ok(Self {
+            epoch: next_epoch(),
+            compacted: false,
+            conversation: Some(conversation),
+            messages: Arc::new(messages),
+            ids: Arc::new(ids),
+            covered: None,
+            retained: Arc::default(),
+        })
+    }
+}
+
 impl<M> HistorySnapshot<M> {
     pub fn new(messages: Vec<M>) -> Self {
         Self {
@@ -733,6 +754,60 @@ pub fn context_entries(
     }
     entries.reverse();
     Ok(entries)
+}
+
+/// The history that {events} leave {agent}, a note standing in it as an
+/// observation.
+fn context_messages<M: DeserializeOwned>(
+    events: &[serde_json::Value],
+    agent: AgentId,
+) -> Result<(Vec<MakimaId>, Vec<M>), SessionError> {
+    context_entries(events, agent)?
+        .into_iter()
+        .map(|entry| {
+            Ok((
+                entry.id(),
+                entry.into_message().map_err(StorageError::from)?,
+            ))
+        })
+        .collect()
+}
+
+/// The {ids} of a compaction's messages, or new ones when they do not match.
+pub fn compaction_ids(ids: Vec<MakimaId>, messages: usize) -> Vec<MakimaId> {
+    if ids.len() == messages {
+        return ids;
+    }
+    (0..messages).map(|_| MakimaId::generate()).collect()
+}
+
+/// Takes the turns that a rewind cleared out of {state}, as if nobody had asked
+/// for them. Context that was sent with one is used up nevertheless.
+pub fn clear_turns(
+    state: &mut Vec<StoredStateRecord>,
+    cleared: &HashSet<(Option<AgentId>, TurnId)>,
+) {
+    if cleared.is_empty() {
+        return;
+    }
+    state.retain_mut(|record| {
+        let agent = record.agent;
+        match &mut record.change {
+            StateChange::TurnInput {
+                turn,
+                input,
+                preambles,
+                ..
+            } if !preambles.is_empty() && cleared.contains(&(agent, *turn)) => {
+                *input = None;
+                true
+            }
+            StateChange::Admitted { turn, .. }
+            | StateChange::TurnInput { turn, .. }
+            | StateChange::JoinedInput { turn, .. } => !cleared.contains(&(agent, *turn)),
+            _ => true,
+        }
+    });
 }
 
 pub fn context_message_ids(events: &[serde_json::Value], agent: AgentId) -> Vec<MakimaId> {
@@ -1331,14 +1406,7 @@ where
                     ids,
                     ..
                 } => {
-                    agent_message_ids.insert(
-                        agent,
-                        if ids.len() == summary.len() {
-                            ids
-                        } else {
-                            summary.iter().map(|_| MakimaId::generate()).collect()
-                        },
-                    );
+                    agent_message_ids.insert(agent, compaction_ids(ids, summary.len()));
                     agent_messages.insert(agent, summary);
                 }
                 SessionRecord::History { .. } => {}
@@ -1443,30 +1511,10 @@ where
                 .flatten()
         })
         .unwrap_or_else(|| id.to_string().parse().expect("matching id representation"));
-    if !cleared_turns.is_empty() {
-        state.retain_mut(|record| {
-            if let StateChange::TurnInput { turn, input, preambles, .. } = &mut record.change
-                && !preambles.is_empty()
-                && cleared_turns.contains(&(record.agent, *turn))
-            {
-                *input = None;
-                return true;
-            }
-            !matches!(record.change,
-                StateChange::Admitted { turn, .. } | StateChange::TurnInput { turn, .. }
-                    | StateChange::JoinedInput { turn, .. } if cleared_turns.contains(&(record.agent, turn)))
-        });
-    }
+    clear_turns(&mut state, &cleared_turns);
     for agent in forked_agents {
-        let entries = context_entries(&context_events, agent)?;
-        if agent == root {
-            agent_message_ids.insert(agent, entries.iter().map(ContextEntry::id).collect());
-        }
-        let rebuilt = entries
-            .into_iter()
-            .map(ContextEntry::into_message)
-            .collect::<Result<_, _>>()
-            .map_err(StorageError::from)?;
+        let (ids, rebuilt) = context_messages(&context_events, agent)?;
+        agent_message_ids.insert(agent, ids);
         agent_messages.insert(agent, rebuilt);
     }
     if let Some(root_messages) = agent_messages.remove(&root) {
@@ -2413,16 +2461,7 @@ where
         })
         .map_err(StorageError::from)?;
         self.context_events.push(event);
-        let rebuilt =
-            context_entries(&self.context_events, self.message_agent()).and_then(|entries| {
-                let ids = entries.iter().map(ContextEntry::id).collect();
-                let messages = entries
-                    .into_iter()
-                    .map(ContextEntry::into_message)
-                    .collect::<Result<Vec<M>, _>>()
-                    .map_err(StorageError::from)?;
-                Ok((ids, messages))
-            });
+        let rebuilt = context_messages(&self.context_events, self.message_agent());
         let (ids, messages) = match rebuilt {
             Ok(context) => context,
             Err(error) => {

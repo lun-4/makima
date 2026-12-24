@@ -6,13 +6,14 @@ use std::sync::Arc;
 
 use makima_domain::ModelId;
 use makima_domain::conversation::ConversationState;
-use makima_domain::id::{AgentId, MakimaId};
+use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_providers::{Message, TokenUsage};
 use makima_storage::StateDir;
 use makima_storage::session_state::{
     StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredModeSnapshot, StoredOptions,
+    StoredTurnOrigin, StoredTurnResult,
 };
-use makima_storage::sessions::{context_entries, next_epoch};
+use makima_storage::sessions::context_entries;
 use makima_storage::store::StoreError;
 use makima_storage::test_util::test_record;
 use proptest::collection::vec;
@@ -50,6 +51,14 @@ enum Op {
         agent: usize,
         keep: usize,
     },
+    /// A prompt that waits for its turn, sent alone or with context for it.
+    Queue {
+        agent: usize,
+        with_context: bool,
+    },
+    /// The end of the turn that a fork cleared first. When the worker dies
+    /// before, it never comes.
+    EndCleared,
     /// A title set while the revision waits for its write is installed first.
     Revise {
         agent: usize,
@@ -71,7 +80,10 @@ fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
         4 => (agent.clone(), 1..4usize).prop_map(|(agent, count)| Op::Message { agent, count }),
         1 => agent.clone().prop_map(|agent| Op::Compact { agent }),
-        1 => (agent.clone(), 0..4usize).prop_map(|(agent, keep)| Op::Fork { agent, keep }),
+        2 => (agent.clone(), 0..4usize).prop_map(|(agent, keep)| Op::Fork { agent, keep }),
+        3 => (agent.clone(), any::<bool>())
+            .prop_map(|(agent, with_context)| Op::Queue { agent, with_context }),
+        1 => Just(Op::EndCleared),
         2 => (agent.clone(), any::<Option<u8>>()).prop_map(|(agent, title)| Op::Revise { agent, title }),
         1 => any::<u8>().prop_map(Op::Title),
         1 => any::<Option<u8>>().prop_map(Op::Draft),
@@ -90,7 +102,8 @@ struct Fixture {
     /// The root first.
     agents: Vec<AgentId>,
     histories: BTreeMap<AgentId, HistorySnapshot>,
-    _dir: Option<TempDir>,
+    cleared: Vec<(AgentId, TurnId)>,
+    dir: Option<TempDir>,
 }
 
 impl Fixture {
@@ -108,7 +121,8 @@ impl Fixture {
                 .map(|agent| (*agent, HistorySnapshot::default()))
                 .collect(),
             agents,
-            _dir: None,
+            cleared: Vec::new(),
+            dir: None,
         };
         if persistent {
             let dir = tempfile::tempdir().unwrap();
@@ -116,7 +130,7 @@ impl Fixture {
             let writer = SessionWriter::open_session(&storage, &session).unwrap();
             journal.bind_writer(writer.clone()).unwrap();
             fixture.writer = Some(writer);
-            fixture._dir = Some(dir);
+            fixture.dir = Some(dir);
             fixture.journal = Arc::new(journal);
         } else {
             fixture.journal = Arc::new(journal.into_nonpersistent());
@@ -141,14 +155,27 @@ impl Fixture {
     }
 
     fn change(&self, change: StateChange) {
+        self.change_agent(self.agents[0], vec![change]);
+    }
+
+    fn change_agent(&self, agent: AgentId, changes: Vec<StateChange>) {
+        let changes = changes.into_iter().map(|change| JournalChange {
+            agent: Some(agent),
+            generation: 1,
+            change,
+        });
         self.commit(JournalCommit {
-            changes: vec![JournalChange {
-                agent: Some(self.agents[0]),
-                generation: 1,
-                change,
-            }],
+            changes: changes.collect(),
             ..Default::default()
         });
+    }
+
+    /// What opens when the worker dies here.
+    async fn reopened(&self) -> Option<Arc<SessionJournalSnapshot>> {
+        let dir = StateDir::from_path(self.dir.as_ref()?.path().to_path_buf());
+        self.journal.flush().await.unwrap();
+        let session = StoredSession::load(self.journal.projection().id, &dir).unwrap();
+        Some(SessionJournal::from_session(&session).unwrap().projection())
     }
 
     fn known(&self, agent: usize) -> Option<AgentId> {
@@ -187,6 +214,20 @@ impl Fixture {
             Op::Fork { agent, keep } => {
                 if let Some(agent) = self.known(agent) {
                     self.fork(agent, keep, true).await;
+                }
+            }
+            Op::Queue {
+                agent,
+                with_context,
+            } => {
+                if let Some(agent) = self.known(agent) {
+                    self.queue(agent, with_context);
+                }
+            }
+            Op::EndCleared => {
+                if let Some((agent, turn)) = self.cleared.pop() {
+                    let result = cancelled(agent, turn);
+                    self.change_agent(agent, vec![StateChange::Turn { turn, result }]);
                 }
             }
             Op::Revise { agent, title } => self.revise(agent, title).await,
@@ -245,11 +286,33 @@ impl Fixture {
         }
     }
 
+    fn queue(&self, agent: AgentId, with_context: bool) {
+        let turn = TurnId::generate();
+        let id = MakimaId::generate();
+        let message = "context".to_owned();
+        let admission = match with_context {
+            true => StateChange::Preamble { id, message },
+            false => StateChange::Admitted {
+                turn,
+                origin: StoredTurnOrigin::User,
+            },
+        };
+        let input = StateChange::TurnInput {
+            turn,
+            input: Some(json!("queued")),
+            promoted: None,
+            preambles: with_context.then_some(id).into_iter().collect(),
+            after_message: None,
+        };
+        self.change_agent(agent, vec![admission, input]);
+    }
+
     /// The steps of [`RewindGuard::commit`](crate::rewind::RewindGuard).
     async fn fork(&mut self, agent: AgentId, keep: usize, lands: bool) {
         let conversation = ConversationState::fresh(None);
         let ids = &self.histories[&agent].ids;
         let target = keep.checked_sub(1).and_then(|last| ids.get(last)).copied();
+        let cleared_turns = self.journal.admitted_input_turns(agent).unwrap();
         let record = Record::Fork {
             agent,
             target,
@@ -257,22 +320,12 @@ impl Fixture {
             note: "rewound".into(),
             conversation: conversation.clone(),
             input_draft: Some("again".into()),
-            cleared_turns: Vec::new(),
+            cleared_turns: cleared_turns.clone(),
         };
         let event = serde_json::to_value(&record).unwrap();
         let mut events = self.journal.projection().context_events().to_vec();
         events.push(event.clone());
-        let (ids, messages) =
-            super::replica::forked(context_entries(&events, agent).unwrap()).unwrap();
-        let history = HistorySnapshot {
-            epoch: next_epoch(),
-            compacted: false,
-            conversation: Some(conversation),
-            messages: Arc::new(messages),
-            ids: Arc::new(ids),
-            covered: None,
-            retained: Arc::default(),
-        };
+        let history = HistorySnapshot::forked(&events, agent, conversation).unwrap();
         let prepared = self
             .journal
             .prepare(JournalCommit {
@@ -289,6 +342,8 @@ impl Fixture {
         if lands {
             prepared.install_fork(agent, event).unwrap();
             self.histories.insert(agent, history);
+            let cleared = cleared_turns.into_iter().map(|turn| (agent, turn));
+            self.cleared.extend(cleared);
         }
     }
 
@@ -318,6 +373,24 @@ impl Fixture {
             let _ = self.journal.finish_agent_revision(revision, ack);
         }
     }
+}
+
+fn cancelled(agent: AgentId, turn: TurnId) -> StoredTurnResult {
+    serde_json::from_value(json!({
+        "outcome": {
+            "agent_id": agent, "turn_id": turn, "num_turns": 0, "cost": null, "list_cost": null,
+            "usage": {"input": 0, "output": 0, "cache_creation": 0, "cache_read": 0},
+            "context_size": 0, "context_window": 0, "status": "cancelled", "reason": "user",
+        },
+        "text": {"storage": "inline", "value": ""},
+        "output": {"storage": "inline", "value": []},
+        "provenance": {
+            "origin": "user", "plugin": null, "plugin_generation": null,
+            "source_agent": null, "source_turn": null,
+        },
+        "duration_ms": 0,
+    }))
+    .unwrap()
 }
 
 struct Subscriber {
@@ -448,8 +521,12 @@ proptest! {
                 if index == late {
                     second.attach(&fixture.journal).await;
                 }
+                let forks = matches!(op, Op::Fork { .. });
                 fixture.run(op).await;
                 first.assert_shows(&fixture.journal);
+                if forks && let Some(reopened) = fixture.reopened().await {
+                    assert_same(&fixture.journal.projection(), &reopened);
+                }
                 if !toggles {
                     continue;
                 }
@@ -471,6 +548,46 @@ proptest! {
             }
         });
     }
+}
+
+/// The worker writes the ends of cleared turns after the fork, and may die
+/// before.
+#[test_case(false; "sent alone")]
+#[test_case(true; "sent with context")]
+fn a_rewind_clears_what_waits_wherever_it_is_read(with_context: bool) {
+    smol::block_on(async {
+        let mut fixture = Fixture::new(true);
+        let mut follower = Subscriber::new();
+        follower.attach(&fixture.journal).await;
+        fixture
+            .run(Op::Revise {
+                agent: 0,
+                title: None,
+            })
+            .await;
+        fixture.run(Op::Message { agent: 0, count: 2 }).await;
+        let root = fixture.agents[0];
+        for _ in 0..2 {
+            fixture.queue(root, with_context);
+            fixture.fork(root, 1, true).await;
+            let reopened = fixture.reopened().await.unwrap();
+            follower.assert_shows(&fixture.journal);
+            assert_same(&reopened, &follower.shown);
+            let view = reopened.fold().unwrap();
+            let scope = view.scopes.get(&Some(root));
+            // Context goes with its prompt, and does not wait for the next one.
+            assert!(
+                scope.is_none_or(|scope| {
+                    scope.admitted.is_empty() && scope.preambles.is_empty()
+                })
+            );
+        }
+        for _ in 0..2 {
+            fixture.run(Op::EndCleared).await;
+            follower.assert_shows(&fixture.journal);
+            assert_same(&fixture.reopened().await.unwrap(), &follower.shown);
+        }
+    });
 }
 
 #[test]

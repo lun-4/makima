@@ -706,7 +706,10 @@ fn merge_delta(envelope: &mut Envelope, next: Envelope) -> Option<Envelope> {
 }
 
 /// `None` for the end of a replay, which the answer to the request reports.
-fn encode_journal(session_id: &str, message: JournalMessage) -> Result<Option<String>, CodecError> {
+pub(super) fn encode_journal(
+    session_id: &str,
+    message: JournalMessage,
+) -> Result<Option<String>, CodecError> {
     let session_id = session_id.to_owned();
     Ok(Some(match message {
         JournalMessage::Start { after_ord } => notice::<JOURNAL_START>(&JournalStart {

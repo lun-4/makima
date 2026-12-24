@@ -154,7 +154,6 @@ fn batchable_prompt_submitted_during_fork_write_survives_rewind(block_conversion
                 ..
             }
         ));
-        // Whoever follows the journal sees the turn end by its own record, not by the fork.
         let live = journal.snapshot().fold().unwrap();
         let scope = &live.scopes[&Some(root.id())];
         assert!(!scope.admitted.contains_key(&old.turn_id()));
@@ -174,6 +173,27 @@ fn batchable_prompt_submitted_during_fork_write_survives_rewind(block_conversion
             .find(|event| event["t"] == FORK)
             .unwrap();
         assert_eq!(fork["cleared_turns"], serde_json::json!([old.turn_id()]));
+        let stored = state.store().unwrap();
+        let stored = stored.load_all(&session.id.to_string()).unwrap();
+        let written = stored
+            .iter()
+            .find(|record| record.payload.starts_with(r#"{"t":"fork""#))
+            .unwrap();
+        let written: Value = serde_json::from_str(&written.payload).unwrap();
+        assert_eq!(
+            written,
+            serde_json::json!({
+                "t": FORK,
+                "seq": written["seq"].as_u64().unwrap(),
+                "agent": root.id(),
+                "target": null,
+                "note_id": fork["note_id"],
+                "note": fork["note"],
+                "conversation": {"id": fork["conversation"]["id"]},
+                "input_draft": FIRST,
+                "cleared_turns": [old.turn_id()],
+            })
+        );
         let state = reopened.latest_state().unwrap();
         let scope = &state.scopes[&Some(root.id())];
         assert!(!scope.admitted.contains_key(&old.turn_id()));

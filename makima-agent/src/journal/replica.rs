@@ -12,8 +12,8 @@ use makima_providers::Message;
 use makima_storage::now_epoch;
 use makima_storage::session_state::{StateChange, StateFoldError, StoredStateRecord};
 use makima_storage::sessions::{
-    ContextEntry, SessionError, SessionRecord, append_context_events, context_entries,
-    decode_log_record, load_values, next_epoch,
+    SessionError, SessionRecord, append_context_events, compaction_ids, decode_log_record,
+    load_values, next_epoch,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -255,11 +255,7 @@ impl SessionJournalSnapshot {
                 covered,
                 retained,
             } => {
-                let ids = if ids.len() == messages.len() {
-                    ids
-                } else {
-                    messages.iter().map(|_| MakimaId::generate()).collect()
-                };
+                let ids = compaction_ids(ids, messages.len());
                 self.edit_history(agent, |history| {
                     history.epoch = next_epoch();
                     history.messages = Arc::new(messages);
@@ -287,21 +283,12 @@ impl SessionJournalSnapshot {
                 note: _,
                 conversation,
                 input_draft,
-                cleared_turns: _,
+                cleared_turns,
             } => {
                 self.append_event(event);
-                let (ids, messages) = forked(context_entries(&self.context_events, agent)?)?;
-                self.edit_history(agent, |history| {
-                    *history = HistorySnapshot {
-                        epoch: next_epoch(),
-                        compacted: false,
-                        conversation: Some(conversation),
-                        messages: Arc::new(messages),
-                        ids: Arc::new(ids),
-                        covered: None,
-                        retained: Arc::default(),
-                    };
-                });
+                let history = HistorySnapshot::forked(&self.context_events, agent, conversation)?;
+                self.edit_history(agent, |before| *before = history);
+                self.clear_turns(agent, &cleared_turns)?;
                 if let Some(draft) = input_draft {
                     self.update_draft(Some(&draft), Some(Arc::default()));
                 }
@@ -377,21 +364,4 @@ impl SessionJournalSnapshot {
         }
         self.revision += 1;
     }
-}
-
-pub(super) fn forked(
-    entries: Vec<ContextEntry>,
-) -> Result<(Vec<MakimaId>, Vec<Message>), ReplicaError> {
-    entries
-        .into_iter()
-        .map(|entry| {
-            Ok((
-                entry.id(),
-                match entry {
-                    ContextEntry::Message { d, .. } => serde_json::from_value(d)?,
-                    ContextEntry::Note { note, .. } => Message::observation(note),
-                },
-            ))
-        })
-        .collect()
 }
