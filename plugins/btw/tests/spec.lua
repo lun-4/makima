@@ -41,7 +41,8 @@ local function on_screen(events, fn)
       end,
     }
   end
-  makima.ui.open_win = function()
+  makima.ui.open_win = function(_, opts)
+    screen.window_height = opts.height
     return {
       width = WIDTH,
       height = HEIGHT,
@@ -86,8 +87,16 @@ local AnswerWindow = require("btw_window")
 
 case("the_window_shows_the_question_over_a_spinner_then_the_answer", function()
   on_screen({}, function(screen)
+    local opened_height
+    local open_win = makima.ui.open_win
+    makima.ui.open_win = function(...)
+      local win = open_win(...)
+      opened_height = screen.window_height
+      return win
+    end
     local window = AnswerWindow.open(QUESTION)
     eq(screen.shown(), "  Q: why?\n\n  *")
+    eq(opened_height, screen.window_height, "no other height shows first")
     window:show("because")
     eq(screen.shown(), "  Q: why?\n\n  because")
     eq(screen.window_height, #screen.rows + 2)
@@ -180,14 +189,36 @@ case("only_the_close_keys_close_the_window", function()
   end
 end)
 
+local register = makima.api.register_command
+local command
+makima.api.register_command = function(spec)
+  command = spec
+end
+load_plugin()
+makima.api.register_command = register
+
+case("the_window_opens_before_the_fork_and_shows_why_there_is_none", function()
+  on_screen({ key("esc") }, function(screen)
+    local shown_at_fork
+    local agent = {
+      fork = function()
+        shown_at_fork = screen.shown()
+        return nil, FAILURE
+      end,
+    }
+    local ctx = {
+      agent = function()
+        return agent
+      end,
+    }
+    eq(command.handler({ args = QUESTION, images = {} }, ctx), nil)
+    eq(shown_at_fork, "  Q: why?\n\n  *")
+    eq(screen.shown(), "  Q: why?\n\n  the provider is\n  down")
+    eq(screen.closed, true)
+  end)
+end)
+
 case("a_failed_question_shows_its_error", function()
-  local register = makima.api.register_command
-  local command
-  makima.api.register_command = function(spec)
-    command = spec
-  end
-  load_plugin()
-  makima.api.register_command = register
   local turn = {
     text = function()
       return "half an ans"

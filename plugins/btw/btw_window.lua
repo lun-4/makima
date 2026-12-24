@@ -9,6 +9,8 @@ local TITLE = " /btw "
 local WIDTH = "65%"
 local MAX_HEIGHT_RATIO = 0.8
 local BORDER_ROWS = 2
+-- A question of one row, an empty row and the spinner.
+local FIRST_ROWS = 3
 local PADDING = "  "
 local CLOSE_KEYS = { esc = true, enter = true, space = true }
 
@@ -36,6 +38,7 @@ function AnswerWindow.open(question)
   local win = makima.ui.open_win(buf, {
     title = TITLE,
     width = WIDTH,
+    height = FIRST_ROWS + BORDER_ROWS,
     footer = { { "Esc", "close" } },
     close_on_click_outside = true,
   })

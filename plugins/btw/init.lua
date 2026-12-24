@@ -52,22 +52,35 @@ local function ask(fork, ctx, opts, settle)
   error(TOOLS_REJECTED, 0)
 end
 
--- Shows the answer of {fork} as it streams. Closing the window drops the
--- question, and the fork goes as soon as it is done, not with the window.
-local function show_answer(fork, ctx, opts)
+-- A copy of the agent that makes one request for each message.
+local function fork_agent(ctx)
+  local agent = must(must(ctx, NO_AGENT):agent())
+  return must(agent:fork(ctx, { temporary = true, max_continuation_turns = 0 }))
+end
+
+-- Shows the answer as it streams, in a window that is there before the fork
+-- and also shows what went wrong. Closing the window drops the question, and
+-- the fork goes as soon as it is done, not with the window.
+local function show_answer(ctx, opts)
   local window = AnswerWindow.open(opts.args)
-  local _, answer = pcall(ask, fork, ctx, opts, function(turn)
-    repeat
-      window:show(must(turn:text(ctx)))
-      local result = turn:result(ctx)
-      if result then
-        return result
-      end
-    until not window:poll(POLL_MS)
+  local fork
+  local _, answer = pcall(function()
+    fork = fork_agent(ctx)
+    return ask(fork, ctx, opts, function(turn)
+      repeat
+        window:show(must(turn:text(ctx)))
+        local result = turn:result(ctx)
+        if result then
+          return result
+        end
+      until not window:poll(POLL_MS)
+    end)
   end)
-  fork:close(ctx)
+  if fork then
+    fork:close(ctx)
+  end
   if answer then
-    window:show(answer)
+    window:show(tostring(answer))
     while window:poll() do
     end
   end
@@ -81,13 +94,11 @@ makima.api.register_command({
   background = true,
   arguments = { raw = true, required = true, name = "question" },
   handler = function(opts, ctx)
-    local agent = must(must(ctx, NO_AGENT):agent())
-    local fork = must(agent:fork(ctx, { temporary = true, max_continuation_turns = 0 }))
     if makima.ui.session_views() then
-      show_answer(fork, ctx, opts)
+      show_answer(ctx, opts)
       return
     end
-    return ask(fork, ctx, opts, function(turn)
+    return ask(fork_agent(ctx), ctx, opts, function(turn)
       return must(turn:wait(ctx))
     end)
   end,

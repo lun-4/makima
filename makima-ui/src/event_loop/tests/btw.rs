@@ -340,19 +340,11 @@ fn closing_the_session_ends_a_running_question() {
 
 #[test]
 fn btw_on_a_chat_without_an_agent_is_an_error() {
-    with_tui(|tui| {
+    with_tui(|mut tui| {
         select_restored_chat(tui.event_loop);
-        let runtime = Arc::clone(&tui.event_loop.ctx.command_runtime);
-        let target = &tui.event_loop.sessions[0].app.command_target;
-        runtime.dispatch_input(target, COMMAND.into());
-        while tui.event_loop.sessions[0].app.last_notice().is_none() {
-            let event = runtime.recv_timeout_for_test(SESSION_OP_TIMEOUT).unwrap();
-            tui.event_loop.handle_command(event);
-        }
-        assert_eq!(
-            tui.event_loop.sessions[0].app.last_notice(),
-            Some(CommandError::Producer(NO_AGENT.into()).to_string().as_str())
-        );
+        tui.enter(COMMAND);
+        tui.shows(QUESTION_ROW);
+        tui.shows(NO_AGENT);
         assert!(tui.requests.is_empty());
     });
 }
