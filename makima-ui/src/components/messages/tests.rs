@@ -2,6 +2,7 @@ use super::segment;
 use super::*;
 use crate::BUNDLE;
 use crate::components::scrollbar::SCROLLBAR_THUMB;
+use crate::markdown::PAINTED;
 use crate::repaint::expect::{OWED, QUIET};
 use crate::selection::{Selection, SelectionZone};
 use crate::theme::InMemoryThemesProvider;
@@ -3173,6 +3174,36 @@ fn labelled(role: DisplayRole, text: &str, config: Option<ConfigSeq>) -> Display
 fn line_text(panel: &MessagesPanel, row: u32) -> String {
     let area = Rect::new(0, 0, 80, 24);
     panel.extract_selection_text(&make_sel(area, (row, 0), (row, 79)), area)
+}
+
+/// The labels of all chats arrive when a session opens. A chat that was never
+/// shown has no segments yet and takes its labels when it is drawn.
+#[test_case(-1; "expanded")]
+#[test_case(2; "collapsed_with_a_tail")]
+fn labels_render_nothing_in_a_chat_that_was_never_shown(thinking_lines: i64) {
+    let mut panel = MessagesPanel::new(
+        UiConfig {
+            thinking_lines,
+            ..UiConfig::default()
+        },
+        EventHandle::disconnected_for_test(),
+        Arc::new(InMemoryThemesProvider::bundled()),
+    );
+    panel.load_messages(vec![DisplayMessage {
+        label: Some(RELABELLED.into()),
+        ..labelled(DisplayRole::Thinking, LONG_THINKING, None)
+    }]);
+    let mut labels = MessageLabels::new(EventHandle::disconnected_for_test());
+    let painted = PAINTED.get();
+    assert_eq!(
+        panel.sync_labels(AgentId::generate(), &mut labels),
+        Dirty::YES
+    );
+    assert_eq!(PAINTED.get(), painted);
+
+    let shown = buffer_text(&render(&mut panel, 80, 24));
+    assert!(PAINTED.get() > painted);
+    assert!(shown.contains(&*thinking_style().prefix), "{shown}");
 }
 
 /// A frame walks a chat again only when its own agent saved something, so a
