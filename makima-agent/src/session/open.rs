@@ -247,6 +247,10 @@ impl SessionHandle {
         &self.cwd
     }
 
+    pub fn mcp(&self) -> Option<&McpHandle> {
+        self.mcp.as_ref()
+    }
+
     pub async fn drain(&self) -> Result<(), OpenSessionError> {
         if let Some(writer) = &self.checkpoint {
             writer.drain().await?;

@@ -38,8 +38,8 @@ use crate::tools::test_support::{
 };
 use crate::tools::{
     BoxFuture, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, ParseError,
-    PermissionScopes, RequestTools, TOOL_NAME_FIELD, Tool, ToolAudience, ToolExecResult, ToolHook,
-    local_tool,
+    PermissionScopes, RequestTools, TOOL_NAME_FIELD, Tool, ToolAudience, ToolExecResult,
+    ToolFilter, ToolHook, local_tool,
 };
 use crate::{
     ActorBackend, AgentLimits, AgentManagerHandle, AgentMetadata, AgentRef, BackendResult,
@@ -56,6 +56,7 @@ const TEST_ID: &str = "t1";
 const PROBE_WIRE: &str = "srv__probe";
 const PROBE_QUALIFIED: &str = "srv.probe";
 const OTHER_WIRE: &str = "srv__other";
+const OTHER_QUALIFIED: &str = "srv.other";
 const SHADOWED_NAME: &str = "batch";
 const CLIENT_NAME: &str = "client_probe";
 const TEST_PLUGIN: &str = "test";
@@ -1350,7 +1351,7 @@ fn tool_search_routes_and_loads_matches() {
         assert!(done.output.as_text().contains(PROBE_WIRE));
 
         let mut tools = serde_json::json!([]);
-        mcp.extend_tools(&mut tools);
+        mcp.extend_tools(&ToolFilter::All, &mut tools);
         assert!(
             tool_names(&tools).contains(&PROBE_WIRE),
             "searched tool must join the next request"
@@ -1414,7 +1415,7 @@ fn plan_mode_tool_search_loads_matches() {
         assert!(done.output.as_text().contains(PROBE_WIRE));
         assert_eq!(hook.stages(), both_stages(Authority::Unbounded));
         let mut tools = serde_json::json!([]);
-        mcp.extend_tools(&mut tools);
+        mcp.extend_tools(&ToolFilter::All, &mut tools);
         assert!(tool_names(&tools).contains(&PROBE_WIRE));
     });
 }
@@ -1442,7 +1443,7 @@ fn calling_deferred_mcp_tool_marks_it_loaded() {
         assert_eq!(done.tool.as_ref(), PROBE_QUALIFIED, "must route to MCP");
 
         let mut tools = serde_json::json!([]);
-        mcp.extend_tools(&mut tools);
+        mcp.extend_tools(&ToolFilter::All, &mut tools);
         assert_eq!(
             tool_names(&tools),
             vec![PROBE_WIRE],
@@ -1463,11 +1464,82 @@ fn nested_call_reaches_mcp_without_loading_anything(name: &str, input: Value, ro
         assert_eq!(done.tool.as_ref(), routed, "must route to MCP");
 
         let mut tools = serde_json::json!([]);
-        mcp.extend_tools(&mut tools);
+        mcp.extend_tools(&ToolFilter::All, &mut tools);
         assert_eq!(
             tool_names(&tools),
             vec![TOOL_SEARCH_TOOL_NAME],
             "a nested call must not change the next request"
+        );
+    });
+}
+
+fn blocking(mcp: &McpSession, filter: ToolFilter) -> ToolContext {
+    let mut ctx = mcp_ctx(mcp);
+    ctx.tool_filter = Arc::new(filter);
+    ctx
+}
+
+/// `RequestTools::assembled` gives a subagent an `Only` filter, and the
+/// parent's exclusions still have to hold for MCP there.
+#[test_case(ToolFilter::All.excluding(&[PROBE_QUALIFIED]) ; "tool")]
+#[test_case(ToolFilter::All.excluding(&["srv.*"]) ; "whole_server")]
+#[test_case(ToolFilter::only(Vec::new()).excluding(&[PROBE_QUALIFIED]) ; "only_filter")]
+fn blocked_mcp_tool_is_not_offered_found_or_callable(filter: ToolFilter) {
+    smol::block_on(async {
+        let mcp = stub_mcp(&[PROBE_QUALIFIED]);
+        let ctx = blocking(&mcp, filter);
+
+        let mut tools = serde_json::json!([]);
+        mcp.extend_tools(&ctx.tool_filter, &mut tools);
+        assert!(!tool_names(&tools).contains(&PROBE_WIRE), "{tools}");
+        assert!(!callable_names(&ctx).contains(&PROBE_WIRE.to_owned()));
+
+        let search = mcp
+            .search_tools(&ctx.tool_filter, "probe", CallOrigin::Model)
+            .unwrap();
+        assert!(!search.contains(PROBE_WIRE), "{search}");
+
+        for done in [
+            dispatch(&ctx, PROBE_WIRE, &json!({})).await,
+            dispatch_nested(&ctx, PROBE_QUALIFIED, &json!({})).await,
+        ] {
+            assert!(done.is_error);
+            assert!(
+                done.output.as_text().starts_with(UNAVAILABLE_TOOL_PREFIX),
+                "{}",
+                done.output.as_text()
+            );
+        }
+    });
+}
+
+#[test]
+fn blocked_mcp_tool_spares_the_rest_of_its_server() {
+    smol::block_on(async {
+        let mcp = stub_mcp(&[PROBE_QUALIFIED, OTHER_QUALIFIED]);
+        let ctx = blocking(&mcp, ToolFilter::All.excluding(&[PROBE_QUALIFIED]));
+        assert!(callable_names(&ctx).contains(&OTHER_WIRE.to_owned()));
+        let done = dispatch(&ctx, OTHER_WIRE, &json!({})).await;
+        assert_eq!(done.tool.as_ref(), OTHER_QUALIFIED, "must route to MCP");
+    });
+}
+
+#[test]
+fn blocked_tool_search_sends_deferred_tools_upfront() {
+    smol::block_on(async {
+        let mcp = stub_mcp(&[PROBE_QUALIFIED]);
+        let ctx = blocking(&mcp, ToolFilter::All.excluding(&[TOOL_SEARCH_TOOL_NAME]));
+
+        let mut tools = serde_json::json!([]);
+        mcp.extend_tools(&ctx.tool_filter, &mut tools);
+        assert_eq!(tool_names(&tools), [PROBE_WIRE]);
+        assert!(!callable_names(&ctx).contains(&TOOL_SEARCH_TOOL_NAME.to_owned()));
+
+        let done = dispatch(&ctx, TOOL_SEARCH_TOOL_NAME, &json!({"query": "probe"})).await;
+        assert!(done.is_error);
+        assert_eq!(
+            done.output.as_text(),
+            format!("{UNAVAILABLE_TOOL_PREFIX}: {TOOL_SEARCH_TOOL_NAME}")
         );
     });
 }
@@ -1791,7 +1863,7 @@ fn denied_mcp_call_does_not_load_definition() {
         assert!(done.run.is_none());
 
         let mut tools = serde_json::json!([]);
-        mcp.extend_tools(&mut tools);
+        mcp.extend_tools(&ToolFilter::All, &mut tools);
         assert_eq!(
             tool_names(&tools),
             vec![TOOL_SEARCH_TOOL_NAME],
@@ -2294,7 +2366,7 @@ fn callable_drops_what_the_requests_filter_dropped(disabled: &[&str], excluded: 
 fn disabled_native_call_is_blocked_before_hooks() {
     smol::block_on(async {
         let (mut ctx, hook) = hooked_ctx(build_ctx());
-        ctx.tool_filter = Arc::new(crate::tools::ToolFilter::Only(vec![]));
+        ctx.tool_filter = Arc::new(ToolFilter::only(vec![]));
         let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_PLAIN)).await;
         assert_eq!(
             done.output.as_text(),
@@ -2508,7 +2580,7 @@ fn mcp_tool_uses_normal_rules_in_plan_mode(effect: Effect, yolo: bool) {
             assert!(done.output.as_text().starts_with(PERMISSION_DENIED_PREFIX));
         }
         let mut tools = json!([]);
-        mcp.extend_tools(&mut tools);
+        mcp.extend_tools(&ToolFilter::All, &mut tools);
         assert_eq!(tool_names(&tools).contains(&PROBE_WIRE), allowed);
         assert_no_permission_request(&rx);
     });
@@ -2539,7 +2611,7 @@ fn mcp_tool_can_be_auto_approved_in_plan_mode(yolo: bool) {
         assert!(!done.is_error);
         assert_eq!(done.output.as_text(), HOOK_OUTPUT_TEXT);
         let mut tools = json!([]);
-        mcp.extend_tools(&mut tools);
+        mcp.extend_tools(&ToolFilter::All, &mut tools);
         assert!(tool_names(&tools).contains(&PROBE_WIRE));
     });
 }
@@ -2595,7 +2667,7 @@ fn mcp_tool_prompts_normally_in_plan_mode(answer: PermissionAnswer) {
             assert!(done.output.as_text().starts_with(PERMISSION_DENIED_PREFIX));
         }
         let mut tools = json!([]);
-        mcp.extend_tools(&mut tools);
+        mcp.extend_tools(&ToolFilter::All, &mut tools);
         assert_eq!(tool_names(&tools).contains(&PROBE_WIRE), allowed);
     });
 }
@@ -2618,7 +2690,7 @@ fn explicit_tool_selection_blocks_mcp_even_with_yolo(name: &str) {
             format!("{UNAVAILABLE_TOOL_PREFIX}: {name}")
         );
         let mut tools = json!([]);
-        mcp.extend_tools(&mut tools);
+        mcp.extend_tools(&ToolFilter::All, &mut tools);
         assert!(!tool_names(&tools).contains(&PROBE_WIRE));
     });
 }

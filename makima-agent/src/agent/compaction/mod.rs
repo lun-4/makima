@@ -9,7 +9,7 @@ use makima_config::AgentConfig;
 use makima_domain::LockExt;
 use makima_providers::provider::Provider;
 use makima_providers::{
-    ConversationEnd, Message, Role, estimate_message_tokens, estimate_prompt_tokens,
+    ConversationEnd, ImageLimits, Message, Role, estimate_message_tokens, estimate_prompt_tokens,
 };
 use serde::Serialize;
 
@@ -266,10 +266,21 @@ impl CompactionInvocation {
 
     /// {messages} with the system prompt and tools every request carries.
     fn estimate_request(&self, messages: &[Message]) -> u32 {
+        let limits = self.image_limits();
         match &self.inputs {
-            Some(inputs) => estimate_prompt_tokens(messages, &inputs.system, &inputs.schemas),
-            None => estimate_message_tokens(messages),
+            Some(inputs) => {
+                estimate_prompt_tokens(messages, &inputs.system, &inputs.schemas, &limits)
+            }
+            None => estimate_message_tokens(messages, &limits),
         }
+    }
+
+    /// The limits the images of the next request are held to.
+    fn image_limits(&self) -> ImageLimits {
+        self.inputs
+            .as_ref()
+            .map(|inputs| inputs.model.image_limits.clone())
+            .unwrap_or_default()
     }
 
     /// The request inputs the agent's next request would send.
@@ -514,7 +525,7 @@ async fn nothing_to_compact(
         _ if invocation.cancel.is_cancelled() => CompactionOutcome::Cancelled,
         Ok(false) | Err(_) => CompactionError::NoStrategy.into(),
         Ok(true) => CompactionOutcome::Completed {
-            context_size: estimate_message_tokens(history.as_slice()),
+            context_size: estimate_message_tokens(history.as_slice(), &invocation.image_limits()),
         },
     }
 }
@@ -599,7 +610,7 @@ async fn compact(
         messages.push(Message::synthetic(text));
     }
     messages.extend(invocation.unanswered.iter().cloned());
-    let context_size = estimate_message_tokens(&messages);
+    let context_size = estimate_message_tokens(&messages, &invocation.image_limits());
     let previous = history.snapshot().clone();
     let conversation = history.conversation().clone();
     let ended = match history
@@ -766,6 +777,7 @@ mod tests {
 
     use super::test_support::{Script, ScriptedStrategy, call};
     use super::*;
+    use crate::ToolFilter;
     use crate::actor::HistoryMutationError;
     use crate::agent::History;
     use crate::agent::test_support::{MockProvider, dyn_provider};
@@ -889,7 +901,10 @@ mod tests {
             assert_eq!(
                 report.outcome,
                 CompactionOutcome::Completed {
-                    context_size: estimate_message_tokens(history.as_slice())
+                    context_size: estimate_message_tokens(
+                        history.as_slice(),
+                        &ImageLimits::default()
+                    )
                 }
             );
             assert!(history.snapshot().compacted);
@@ -994,7 +1009,10 @@ mod tests {
             assert_eq!(
                 report.outcome,
                 expected.unwrap_or(CompactionOutcome::Completed {
-                    context_size: estimate_message_tokens(&before.messages)
+                    context_size: estimate_message_tokens(
+                        &before.messages,
+                        &ImageLimits::default()
+                    )
                 })
             );
             assert!(strategy.calls.lock().unwrap().is_empty());
@@ -1029,6 +1047,7 @@ mod tests {
             let inputs = RequestInputs::restored(
                 "x".repeat(system_chars),
                 &[],
+                &ToolFilter::All,
                 Arc::default(),
                 Arc::default(),
                 None,

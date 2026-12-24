@@ -32,6 +32,7 @@ use makima_lua::{Bundle, PluginHost};
 use makima_providers::login::{AuthSpec, AuthStatus, InteractionService};
 use makima_providers::model::Model;
 use makima_providers::provider::Provider;
+use makima_providers::test_util::noise_image;
 use makima_providers::{
     AgentError, ModelTiers, PreparedProvider, ProviderBackend, ProviderRegistry, RegisteredProvider,
 };
@@ -51,6 +52,7 @@ use super::content::UNSUPPORTED_CONTENT_BLOCK;
 use super::mcp_servers::injected_servers;
 use super::*;
 use makima_agent::mcp::config::RawTransport;
+use makima_agent::mcp::{AMBIGUOUS_NAME_ERR, UNKNOWN_SERVER_ERR};
 use makima_agent::session::SessionEventPump;
 use makima_agent::test_util::{GateCall, HANG_GUARD, gated_writer};
 use makima_agent::types::AgentEvent;
@@ -105,6 +107,11 @@ const DISCOVERY_PROVIDER: &str = "acp-test";
 const DISCOVERY_MODEL_ID: &str = "acp-discovery-refresh-test";
 const DISCOVERED_WINDOW: u32 = 524_000;
 const NEW_SESSION_REQUEST: i64 = 91;
+const INJECTED_SERVER: &str = "injected";
+const BLOCKED_INJECTED_TOOL: &str = "injected.get";
+const CLAUDE_CODE_INJECTED_TOOL: &str = "mcp__injected__get";
+const SERVER_NAMED_MCP: &str = "mcp";
+const UNREACHABLE_SERVER_URL: &str = "http://127.0.0.1:9";
 const RESET_STATE_KEY: &str = "acp/reset-state";
 const RESET_STATE_VALUE: &str = "previous session value";
 static MANAGED_PLUGIN_TEST: Mutex<()> = Mutex::new(());
@@ -2486,6 +2493,50 @@ fn closing_a_session_releases_its_orchestration() {
     });
 }
 
+/// A client brings its servers with each session, so only the merge can tell
+/// whether `--disallowed-tools` names a server this session has, and names it
+/// in one way.
+#[test_case(&[INJECTED_SERVER], None ; "injected_server_is_known")]
+#[test_case(&[], Some(UNKNOWN_SERVER_ERR) ; "unknown_server_fails_the_session")]
+#[test_case(&[INJECTED_SERVER, SERVER_NAMED_MCP], Some(AMBIGUOUS_NAME_ERR) ; "server_named_mcp_fails_the_claude_code_spelling")]
+fn new_session_checks_disallowed_servers_after_the_merge(servers: &[&str], error: Option<&str>) {
+    configure_test_paths();
+    smol::block_on(async {
+        let cwd = TempDir::new().unwrap();
+        let mut params = test_params(test_model(SPAWN_TEST_SPEC), cwd.path().to_path_buf());
+        params.config.disabled_tools = vec![
+            CLAUDE_CODE_INJECTED_TOOL.into(),
+            BLOCKED_INJECTED_TOOL.into(),
+        ];
+        let servers: Vec<Value> = servers
+            .iter()
+            .map(|name| {
+                serde_json::json!({
+                    "type": "http",
+                    "name": name,
+                    "url": UNREACHABLE_SERVER_URL,
+                    "headers": []
+                })
+            })
+            .collect();
+        let (mut srv, _, _out_rx, _) = server_awaiting_answer();
+        let request = serde_json::json!({
+            "params": { "cwd": cwd.path(), "mcpServers": servers }
+        });
+        let result = new_session(&mut srv, &request, &params).await;
+        let Some(expected) = error else {
+            result.unwrap();
+            close_session(&mut srv).await;
+            return;
+        };
+        let error = result.unwrap_err();
+        let data = error.data.unwrap();
+        let message = data.as_str().unwrap();
+        assert!(message.contains(expected), "{message}");
+        assert!(message.contains(BLOCKED_INJECTED_TOOL), "{message}");
+    });
+}
+
 #[test_case(StateScope::Session; "session_slot")]
 #[test_case(StateScope::Agent; "root_slot")]
 fn new_session_replaces_state_scope_and_preserves_previous_values(scope: StateScope) {
@@ -2553,6 +2604,114 @@ fn new_session_replaces_state_scope_and_preserves_previous_values(scope: StateSc
             Some(serde_json::json!(RESET_STATE_VALUE)),
         );
         close_session(&mut srv).await;
+    });
+}
+
+#[test]
+fn a_model_switch_applies_its_image_limits_to_the_stored_original() {
+    /// Each model replies with the width of every image it was sent.
+    const SOURCE: &str = r#"
+        makima.api.register_provider({
+            id = "images",
+            display_name = "Images",
+            models = {
+                { id = "low", supports_vision = true, max_image_edge = 512, max_images = 1 },
+                { id = "high", supports_vision = true, max_image_edge = 2576 },
+                { id = "undeclared", supports_vision = true },
+            },
+            prepare = function()
+                return {
+                    stream = function(_, request)
+                        local widths = {}
+                        for _, message in ipairs(request.messages) do
+                            for _, block in ipairs(message.content) do
+                                if block.type == "image" then
+                                    local bytes = assert(makima.base64.decode(block.source.data))
+                                    widths[#widths + 1] = assert(makima.image.probe(bytes)).width
+                                end
+                            end
+                        end
+                        local text = table.concat(widths, " ")
+                        return { message = { role = "assistant", content = { { type = "text", text = text } } } }
+                    end,
+                }
+            end,
+        })
+    "#;
+    const RECEIVED_WIDTH: u32 = 3000;
+    const RECEIVED_HEIGHT: u32 = 40;
+    const REPLIES: [(&str, &str); 3] = [
+        ("images/low", "512"),
+        ("images/high", "2576 2576"),
+        ("images/undeclared", "1568 1568"),
+    ];
+    configure_test_paths();
+    smol::block_on(async {
+        let cwd = TempDir::new().unwrap();
+        let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+        host.load_source("images", SOURCE).unwrap();
+        let providers = host
+            .provider_registry(Default::default(), ModelTiers::default())
+            .unwrap();
+        let model = providers.model(&model_id(REPLIES[0].0)).unwrap();
+        let mut params = test_params(model, cwd.path().to_path_buf());
+        params.providers = providers;
+        params.lua_event_handle = host.event_handle();
+        let (out_tx, out_rx) = flume::unbounded();
+        let mut srv = Server {
+            out_tx,
+            catalog: ModelCatalog::default(),
+            session: None,
+            elicitation: false,
+            supports_boolean: false,
+            lua_event_handle: host.event_handle(),
+            dispatch: None,
+        };
+        new_session(
+            &mut srv,
+            &serde_json::json!({ "params": { "cwd": cwd.path(), "mcpServers": [] } }),
+            &params,
+        )
+        .await
+        .unwrap();
+        let session = srv.session.as_ref().unwrap();
+        let session_id = session.handle.session_id.id();
+        let coordinator = session.coordinator().clone();
+
+        let received = noise_image(RECEIVED_WIDTH, RECEIVED_HEIGHT);
+        let image = serde_json::json!({
+            "type": "image",
+            "data": &*received.data,
+            "mimeType": received.media_type.mime(),
+        });
+        let mut prompt = vec![image.clone(), image];
+        for (id, (model, _)) in (1..).zip(REPLIES) {
+            coordinator
+                .set_model(ModelSelectionPatch::from(model_id(model)))
+                .await
+                .unwrap();
+            prompt.push(serde_json::json!({ "type": "text", "text": model }));
+            let raw = serde_json::json!({
+                "params": { "sessionId": session_id.to_string(), "prompt": prompt }
+            });
+            handle_prompt(&mut srv, &raw, &RequestId::Number(id))
+                .await
+                .unwrap();
+            prompt_terminal(&out_rx, id).await;
+            prompt.clear();
+        }
+        close_session(&mut srv).await;
+
+        let stored = StoredSession::load(session_id, &params.storage).unwrap();
+        let replies: Vec<_> = stored
+            .messages()
+            .iter()
+            .filter(|message| message.role == Role::Assistant)
+            .map(text_of)
+            .collect();
+        assert_eq!(replies, REPLIES.map(|(_, widths)| widths));
+        let images = images_of(&stored.messages()[0]);
+        assert_eq!(images, [&received, &received]);
     });
 }
 
@@ -2876,6 +3035,7 @@ fn new_session_response_precedes_available_commands() {
         "session/new",
         RequestId::Number(43),
         Ok(AgentResponse::NewSessionResponse(response)),
+        &[],
     );
 
     let response = out_rx.recv().unwrap();

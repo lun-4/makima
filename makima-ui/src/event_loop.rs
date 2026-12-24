@@ -7,7 +7,7 @@
 //! waits on every event source at once and wakes the moment a plugin action,
 //! agent event, or keypress arrives instead of sleeping in `event::poll`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -23,8 +23,8 @@ use makima_agent::journal::{SessionJournal, SessionJournalSnapshot};
 use makima_agent::permissions::PermissionManager;
 use makima_agent::session::SessionPersistence;
 use makima_agent::session::coordinator::ModelPreparer;
-use makima_agent::tools::FileWriteLocks;
 use makima_agent::tools::offload::OffloadStore;
+use makima_agent::tools::{FileWriteLocks, ToolRegistry};
 use makima_agent::{AgentConfig, AgentEvent, mcp};
 use makima_config::project::TrustQuestion;
 use makima_config::{ProjectConfig, SessionDefaults, UiConfig};
@@ -328,6 +328,8 @@ pub(crate) struct EventLoop<'t> {
     opening_sessions: HashMap<MakimaId, Vec<RuntimeTarget>>,
     toast_timers: ToastTimers,
     views: PublishedViews,
+    /// Blocked MCP tools already reported as unknown to their server.
+    reported_blocked_tools: HashSet<String>,
 }
 
 impl<'t> EventLoop<'t> {
@@ -517,6 +519,7 @@ impl<'t> EventLoop<'t> {
             opening_sessions: HashMap::new(),
             toast_timers: ToastTimers::default(),
             views: PublishedViews::default(),
+            reported_blocked_tools: HashSet::new(),
         };
         event_loop.sync_orchestration();
         for runtime in &mut event_loop.sessions {
@@ -844,6 +847,17 @@ impl<'t> EventLoop<'t> {
         for (i, step) in approvals {
             self.complete_plan_approval(i, Ok(step));
             dirty = Dirty::YES;
+        }
+        if let Some(mcp) = &self.ctx.mcp_handle {
+            let unknown =
+                mcp.unknown_blocked_tools(&self.ctx.config.disabled_tools, ToolRegistry::global());
+            if startup::notice_unknown_blocked_tools(
+                &mut self.sessions[self.focused].app,
+                &unknown,
+                &mut self.reported_blocked_tools,
+            ) {
+                dirty = Dirty::YES;
+            }
         }
         dirty
     }

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use makima_config::providers::{ProviderDef, ProvidersConfig};
 use makima_lua_macro::{lua_fn, lua_table};
 use makima_providers::login::{AuthMethod, AuthSpec, ConfigField, LoginAlias};
-use makima_providers::{ModelInfo, ProviderDocs};
+use makima_providers::{ModelDefaults, ModelInfo, ProviderDocs};
 use mlua::{FromLua, Function, Lua, Result as LuaResult, Value};
 use serde::de::{Deserializer, Error, Visitor};
 use serde::{Deserialize, Serialize};
@@ -40,6 +40,7 @@ pub(crate) struct ProviderSpec {
     pub(crate) id: Arc<str>,
     pub(crate) display_name: Arc<str>,
     pub(crate) models: Vec<ModelInfo>,
+    pub(crate) defaults: ModelDefaults,
     pub(crate) prepare: Function,
     pub(crate) discover: Option<Function>,
     pub(crate) auth: AuthSpec,
@@ -122,6 +123,8 @@ struct SpecFields {
     display_name: String,
     #[serde(default)]
     models: Vec<ModelInfo>,
+    #[serde(default)]
+    defaults: ModelDefaults,
     #[serde(default, rename = "prepare")]
     _prepare: Callback,
     #[serde(default, rename = "discover")]
@@ -250,12 +253,26 @@ fn spec_error(message: impl fmt::Display) -> mlua::Error {
 ///   `context_window`, `max_output_tokens`, `pricing`, `pricing_schedule`
 ///   (`{ windows = { { start, end } }, weekdays_only?, multiplier }`, whole
 ///   UTC hours that scale `pricing` by `multiplier`), `supports_thinking`,
-///   `requires_thinking`, `supports_vision`, `supports_fast`,
-///   `supports_tool_examples`, `tier`, `free` (offered at no charge, marked
-///   in the model picker) and `provider_data`. The first descriptor with a
+///   `requires_thinking`, `supports_vision`, `max_image_edge` (the longest
+///   side of an image, in pixels), `max_image_bytes` (its size before
+///   base64), `max_images` (images in one request),
+///   `max_request_image_bytes` (all images of one request together, in base64
+///   as they are sent), `supports_fast`, `supports_tool_examples`, `tier`,
+///   `free` (offered at no charge, marked in the model picker) and
+///   `provider_data`. The first descriptor with a
 ///   tier is that tier's default. `supports_fast` may be `"pending"` while
 ///   the provider cannot tell before its discovery answers: a saved or typed
 ///   `/fast` then waits for the model prepared after discovery.
+///   `defaults` (table) Optional. `max_image_edge`, `max_image_bytes`,
+///   `max_images` and `max_request_image_bytes` for every model whose
+///   descriptor leaves them out. What neither declares is 1568 pixels, 3 MiB,
+///   100 images and no limit for all images together. The host shrinks an
+///   image over the limits and leaves out the oldest images that a request has
+///   no room for, in the request alone: the session keeps every image as it
+///   came, so another model gets its own limits from the original. Past
+///   `max_request_image_bytes` several images leave at once, so that the next
+///   ones do not change the start of the request, which is what a provider
+///   caches.
 ///   `prepare` (function) Required. `prepare(ctx, model, config)` returns an
 ///   instance for one model descriptor, optionally followed by an adjusted
 ///   descriptor with the same id, or nil plus an error. `config` is the
@@ -462,6 +479,7 @@ fn register_provider(
         id: fields.id.into(),
         display_name: fields.display_name.into(),
         models: fields.models,
+        defaults: fields.defaults,
         prepare,
         discover,
         auth,

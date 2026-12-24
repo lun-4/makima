@@ -12,6 +12,8 @@ const PLUGIN_SPEC_STEM: &str = "spec";
 const PLUGIN_INIT: &str = "init.lua";
 const LUA_EXTENSION: &str = "lua";
 const LOAD_PLUGIN_CALL: &str = "load_plugin(";
+/// Raises the cases that failed. A spec that forgets to would always pass.
+const REPORT_CALL: &str = r#"require("makima.test_helpers").report()"#;
 
 /// Every top-level `plugins/<plugin>/tests/*.lua` is a spec; support modules
 /// that specs `require` live in subdirectories. A spec that calls
@@ -108,9 +110,28 @@ fn run_spec(bundle: Bundle, spec: &Spec) -> Result<(), String> {
         let init = read(&spec.plugin_init)?;
         source = format!("local function load_plugin()\n{init}\nend\n{source}");
     }
+    source = format!("{source}\n{REPORT_CALL}\n");
     let host = PluginHost::new(bundle, Arc::new(ToolRegistry::new())).map_err(|e| e.to_string())?;
     host.load_source(&format!("{}_spec", spec.name), &source)
         .map_err(|e| e.to_string())
+}
+
+#[test]
+fn a_failed_case_fails_a_spec_that_does_not_report() {
+    const FAILURE: &str = "the case failed";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("spec.lua");
+    let source = format!(
+        r#"require("makima.test_helpers").case("fails", function() error("{FAILURE}") end)"#
+    );
+    fs::write(&path, source).unwrap();
+    let spec = Spec {
+        name: "silent".to_owned(),
+        plugin_init: path.clone(),
+        path,
+    };
+    let error = run_spec(disk_bundle(), &spec).unwrap_err();
+    assert!(error.contains(FAILURE), "{error}");
 }
 
 #[test]

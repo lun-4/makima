@@ -2,13 +2,15 @@ use super::{
     ABANDONED, CLOSED, DELETED, INITIAL_BACKOFF, MAX_INITIALIZE_ATTEMPTS, OUTCOME_UNKNOWN, Record,
     STALLED, SessionWriter, StoredSession, Target, WriterStatus, forget,
 };
+use crate::ToolOutput;
 use crate::journal::{JournalChange, JournalCommit, SessionJournal};
 use crate::test_util::{GateCall, GateStore, HANG_GUARD, gated_writer, poll_until, stored_records};
 use futures_lite::future::or;
 use makima_domain::conversation::ConversationState;
 use makima_domain::id::{AgentId, MakimaId};
 use makima_domain::{ModelId, Post, PostLevel, StoredTokenUsage};
-use makima_providers::{Message, TokenUsage};
+use makima_providers::test_util::noise_image;
+use makima_providers::{ContentBlock, ImageSource, Message, TokenUsage, compress_image};
 use makima_storage::StateDir;
 use makima_storage::session_lock::{self, LockBeat, STALE_AFTER};
 use makima_storage::session_state::StateChange;
@@ -46,6 +48,7 @@ const OVERSIZED_BYTES: usize = 1 << 20;
 /// Big appends queued behind a blocked write; three of them overflow one batch.
 const QUEUED_BIG_APPENDS: usize = 6;
 const BIG_OUTPUT_BYTES: usize = WRITE_BATCH_BYTES / 3;
+const IMAGE_SIDE: u32 = 64;
 const LEGACY_SUFFIXES: [&str; 5] = [
     ".jsonl",
     ".lock",
@@ -832,6 +835,117 @@ fn atomic_write_over_store_limit_fails_without_abandoning() {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0]["id"], FOLLOWING);
         assert_eq!(writer.status().unsaved_records, 0);
+    });
+}
+
+fn viewed(id: &str, source: &ImageSource) -> Record {
+    Record::Out {
+        id: id.into(),
+        d: ToolOutput::Image {
+            source: source.clone(),
+            text: id.into(),
+        },
+    }
+}
+
+/// Every image `store` holds for `session`, in the order of its records.
+fn stored_images(store: &dyn Store, session: &StoredSession) -> Vec<ImageSource> {
+    stored_records(store, session, 0)
+        .into_iter()
+        .flat_map(|record| match serde_json::from_value(record).unwrap() {
+            Record::Out {
+                d: ToolOutput::Image { source, .. },
+                ..
+            } => vec![source],
+            Record::Msg { d, .. } => d
+                .content
+                .into_iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Image { source } => Some(source),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+/// The store refuses a record over its limit however often it is sent, and a
+/// refused append ends the writer: the session would lose all that follows.
+/// So no way into the journal may let such an image through.
+#[test]
+fn image_over_the_store_limit_is_saved_smaller() {
+    smol::block_on(async {
+        let (tmp, dir) = state();
+        let image = noise_image(IMAGE_SIDE, IMAGE_SIDE);
+        let limit = image.data.len();
+        let mut session = session();
+        session.push_message(Message::user_with_images(
+            String::new(),
+            vec![image.clone()],
+        ));
+        let lease = session_lock::claim(&dir, &session.id).unwrap().unwrap();
+        let gate = move |call: GateCall<'_>| {
+            let sizes = |records: &[RecordIn]| -> Vec<usize> {
+                records.iter().map(|record| record.payload.len()).collect()
+            };
+            let bytes = match call {
+                // Published in calls of `WRITE_BATCH_BYTES`, far over this
+                // limit, so only a record on its own can break it.
+                GateCall::Publish(records) => sizes(records).into_iter().max().unwrap_or_default(),
+                GateCall::Append(records) => sizes(records).iter().sum(),
+                _ => 0,
+            };
+            match bytes > limit {
+                true => Err(StoreError::TooLarge { bytes, limit }),
+                false => Ok(()),
+            }
+        };
+        let inner: Arc<dyn Store> = Arc::new(SqliteStore::open(tmp.path()).unwrap());
+        let store = Arc::new(GateStore::new(inner, gate).with_max_write_bytes(limit));
+        let writer = SessionWriter::with_store(Arc::clone(&store) as Arc<dyn Store>, &session);
+        writer.bind_publication_guard(Some(lease.publication_guard()));
+
+        writer.append(vec![viewed("plain", &image)]).await.unwrap();
+        writer
+            .append_recovery(
+                vec![viewed("first", &image), viewed("second", &image)],
+                lease.publication_guard(),
+            )
+            .await
+            .unwrap();
+
+        let stored = stored_images(&*store, &session);
+        assert_eq!(stored.len(), 4);
+        for image in stored {
+            assert!(image.data.len() < limit);
+            assert!(compress_image(&image, limit).is_some(), "unreadable image");
+        }
+    });
+}
+
+/// Two images over the limit together are no reason to touch either when each
+/// can go in a call of its own.
+#[test]
+fn image_the_store_can_take_is_saved_as_it_arrived() {
+    smol::block_on(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = noise_image(IMAGE_SIDE, IMAGE_SIDE);
+        let session = session();
+        let inner: Arc<dyn Store> = Arc::new(SqliteStore::open(tmp.path()).unwrap());
+        let store = Arc::new(
+            GateStore::new(inner, |_| Ok(())).with_max_write_bytes(image.data.len() * 3 / 2),
+        );
+        let writer = SessionWriter::with_store(Arc::clone(&store) as Arc<dyn Store>, &session);
+
+        writer
+            .append(vec![viewed("first", &image), viewed("second", &image)])
+            .await
+            .unwrap();
+
+        let stored = stored_images(&*store, &session);
+        assert_eq!(stored.len(), 2);
+        assert!(stored.iter().all(|stored| *stored == image));
     });
 }
 

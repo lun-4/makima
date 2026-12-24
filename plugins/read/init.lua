@@ -2,6 +2,7 @@ local ToolView = require("makima.tool_view")
 local shorten_path = require("makima.shorten_path")
 local output_limits = require("makima.output_limits")
 local text_lines = require("makima.lines")
+local regular_file = require("makima.regular_file")
 
 local DESCRIPTION = [[Read a file. Returns contents with line numbers (1-indexed).
 
@@ -17,9 +18,40 @@ local DESCRIPTION = [[Read a file. Returns contents with line numbers (1-indexed
 - Call in parallel when reading multiple files.
 - Avoid tiny repeated slices - read a larger window if you need more context.]]
 
+-- Kept small, because it is saved with the read and parsed again on restore.
+local MAX_TEXT_ABOVE_BYTES = 4096
+
 local opts = makima.api.register_options(output_limits.extend({}))
 
-local function build_file_view(lines, start_line, total_lines, path, ctx)
+-- The text above the window, which tells the highlighter whether the window
+-- opens inside a string or a comment. When it does not all fit, it must not
+-- start inside one itself, because strings and code would then swap. So it
+-- starts at the least indented line, which is rarely inside one, and is left
+-- out when that line is no less indented than the window.
+local function text_above(all_lines, start, lines)
+  local least
+  for _, line in ipairs(lines) do
+    least = least or line:find("%S")
+  end
+  if not least then
+    return nil
+  end
+
+  local first, bytes = start, 0
+  for i = start - 1, 1, -1 do
+    bytes = bytes + #all_lines[i] + 1
+    if bytes > MAX_TEXT_ABOVE_BYTES then
+      break
+    end
+    local indent = all_lines[i]:find("%S")
+    if i == 1 or (indent and indent < least) then
+      first, least = i, indent
+    end
+  end
+  return first < start and table.concat(all_lines, "\n", first, start - 1) .. "\n" or nil
+end
+
+local function build_file_view(lines, start_line, total_lines, path, above, ctx)
   local buf = makima.ui.buf()
   local view = ToolView.new(buf, ToolView.tool_opts(ctx, "read"))
   local nr_fmt = ToolView.line_nr_fmt(start_line + #lines - 1) .. " "
@@ -49,7 +81,7 @@ local function build_file_view(lines, start_line, total_lines, path, ctx)
     view:highlight(table.concat(lines, "\n"), ext, function(i, spans)
       local plain = view.all_lines[i]
       return i, plain and { plain[1], table.unpack(spans) }
-    end)
+    end, { prefix = above })
   end)
   return buf
 end
@@ -109,12 +141,13 @@ local function read_file(path, offset, limit, ctx)
     end
   end
 
+  local above = text_above(all_lines, start, lines)
   return {
     llm_output = llm_output,
-    body = build_file_view(lines, start, total_lines, path, ctx),
+    body = build_file_view(lines, start, total_lines, path, above, ctx),
     annotation = annotation,
     -- What the view was built from, kept so restore can build it again.
-    state = { lines = lines, start_line = start, total_lines = total_lines, path = path },
+    state = { lines = lines, start_line = start, total_lines = total_lines, path = path, above = above },
   }
 end
 
@@ -172,7 +205,7 @@ makima.api.register_tool({
     if not (st and type(st.lines) == "table" and st.start_line and st.total_lines and st.path) then
       return ToolView.restore(output, ToolView.tool_opts(ctx, "read"))
     end
-    return build_file_view(st.lines, st.start_line, st.total_lines, st.path, ctx)
+    return build_file_view(st.lines, st.start_line, st.total_lines, st.path, st.above, ctx)
   end,
 
   handler = function(input, ctx)
@@ -190,6 +223,10 @@ makima.api.register_tool({
     end
     if meta.is_dir then
       return { llm_output = "error: path is a directory, use the list tool instead", is_error = true }
+    end
+    local kind_err = regular_file.check(path, meta)
+    if kind_err then
+      return { llm_output = "error: " .. kind_err, is_error = true }
     end
     return read_file(path, input.offset, input.limit, ctx)
   end,
