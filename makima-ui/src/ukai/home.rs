@@ -35,7 +35,7 @@ use crate::theme;
 use super::compose::{self, Compose, Field, Wish};
 use super::daemon::{Contact, Daemon, Heard, World, text_of};
 use super::parts::{
-    Above, Choice, Decided, Deed, Fate, Purpose, Revocation, Rows, Wanted, date, size,
+    Above, Choice, Decided, Deed, Fate, Purpose, Revocation, Rows, Wanted, date, format_size,
 };
 use super::reader::{self, Reader};
 use super::transcript::Said;
@@ -1556,7 +1556,7 @@ impl Home {
             let state = thread.map(|thread| {
                 let copied = match thread.state {
                     ThreadState::Copying { bytes, total } => {
-                        format!(", {} of {}", size(bytes), size(total))
+                        format!(", {} of {}", format_size(bytes), format_size(total))
                     }
                     _ => String::new(),
                 };
@@ -1659,7 +1659,7 @@ fn plan_text(world: &World, plan: &CopyPlan, to: &str) -> Vec<String> {
         format!(
             "{} files, {}, from {}",
             plan.files,
-            size(plan.bytes),
+            format_size(plan.bytes),
             world.machine(&plan.from)
         ),
         format!("to {}:{}", world.machine(to), plan.path),

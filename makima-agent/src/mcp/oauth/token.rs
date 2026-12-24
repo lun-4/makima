@@ -1,6 +1,7 @@
 use isahc::HttpClient;
 use isahc::http::Request;
-use makima_storage::auth::{OAuthTokens, now_millis};
+use makima_storage::auth::OAuthTokens;
+use makima_storage::now_millis;
 
 use super::OAuthError;
 

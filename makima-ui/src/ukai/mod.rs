@@ -36,6 +36,7 @@ use crate::terminal::{self, TerminalGuard};
 use daemon::Daemon;
 use home::{Departure, Go, Home, Wake};
 pub use look::web_look;
+pub use parts::format_size;
 pub use qr::qr_code;
 pub use transcript::{Said, transcript};
 

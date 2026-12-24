@@ -12,6 +12,7 @@ use std::{
 };
 
 use futures_lite::{FutureExt, io::BufReader};
+use makima_domain::LockExt;
 use makima_protocol::{
     hello::PROTOCOL_VERSION as WORKER_PROTOCOL_VERSION,
     rpc::{
@@ -25,6 +26,7 @@ use makima_storage::{
     store::{Store, StoreError, UkaiStore, sqlite::supported_schema},
 };
 use makima_store_remote::{
+    announce::{Announcement, kept_token},
     discovery::HostId,
     protocol::{generate_token, token_matches},
 };
@@ -35,7 +37,7 @@ use smol::{
     net::{TcpListener, TcpStream},
 };
 use thiserror::Error;
-use ukai_client::{DaemonFile, Failure};
+use ukai_client::{DAEMON_FILE, DaemonFile, Failure, LOCK_FILE};
 use ukai_directory::{Directory, NodeId};
 #[cfg(debug_assertions)]
 use ukai_net::Address;
@@ -49,7 +51,6 @@ use crate::{
     asks::Errand,
     channel::{self, Incoming, Outgoing, Pipe},
     copies::{Copies, CopyError},
-    discovery::{Announcement, token},
     fleet::{Fleet, Parts},
     mesh::{Mesh, MeshError},
     plugins::{Backing, News, PluginOptions, Plugins},
@@ -60,6 +61,7 @@ use crate::{
     web::{self, Logins},
 };
 
+const TOKEN_FILE: &str = "daemon.token";
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// A client that has not shown the token may not make the daemon buffer much.
 const MAX_HELLO_BYTES: usize = 16 * 1024;
@@ -211,11 +213,11 @@ pub(crate) struct Clients {
 
 impl Clients {
     fn attach(&self, outbox: &flume::Sender<String>) {
-        let mut outboxes = lock(&self.outboxes);
-        if let Some(event) = &*lock(&self.standing) {
+        let mut outboxes = self.outboxes.lock_unpoisoned();
+        if let Some(event) = &*self.standing.lock_unpoisoned() {
             send_event(outbox, event);
         }
-        for push in lock(&self.kept).drain(..) {
+        for push in self.kept.lock_unpoisoned().drain(..) {
             send_event(outbox, &Event::Push(push));
         }
         outboxes.push(outbox.clone());
@@ -223,18 +225,20 @@ impl Clients {
 
     /// For a connection that carries something else from now on.
     fn detach(&self, outbox: &flume::Sender<String>) {
-        lock(&self.outboxes).retain(|other| !other.same_channel(outbox));
+        self.outboxes
+            .lock_unpoisoned()
+            .retain(|other| !other.same_channel(outbox));
     }
 
     /// Tells every client, or else the next one.
     pub(crate) fn push(&self, push: Push) {
-        let mut outboxes = lock(&self.outboxes);
+        let mut outboxes = self.outboxes.lock_unpoisoned();
         let event = Event::Push(push.clone());
         outboxes.retain(|outbox| send_event(outbox, &event));
         if !outboxes.is_empty() {
             return;
         }
-        let mut kept = lock(&self.kept);
+        let mut kept = self.kept.lock_unpoisoned();
         kept.retain(|other| push.thread.is_none() || other.thread != push.thread);
         kept.push(push);
         let extra = kept.len().saturating_sub(KEPT_PUSHES);
@@ -248,7 +252,7 @@ impl Clients {
     /// The receiver closes once the device is revoked.
     fn device(&self, node: NodeId) -> flume::Receiver<()> {
         let (open, closed) = flume::bounded(0);
-        let mut devices = lock(&self.devices);
+        let mut devices = self.devices.lock_unpoisoned();
         devices.retain(|(_, open)| !open.is_disconnected());
         devices.push((node, open));
         closed
@@ -256,12 +260,16 @@ impl Clients {
 
     /// Ends the connections of a device.
     fn cut_device(&self, node: NodeId) {
-        lock(&self.devices).retain(|(other, _)| *other != node);
+        self.devices
+            .lock_unpoisoned()
+            .retain(|(other, _)| *other != node);
     }
 
     /// Ends the connections of devices that are no longer trusted.
     pub(crate) fn cut_distrusted(&self, directory: &Directory) {
-        lock(&self.devices).retain(|(node, _)| directory.trusts(*node));
+        self.devices
+            .lock_unpoisoned()
+            .retain(|(node, _)| directory.trusts(*node));
     }
 
     fn tell_plugins(&self, news: News) {
@@ -274,23 +282,19 @@ impl Clients {
         if *event == Event::DirectoryChanged {
             self.tell_plugins(News::Directory);
         }
-        lock(&self.outboxes).retain(|outbox| send_event(outbox, event));
+        self.outboxes
+            .lock_unpoisoned()
+            .retain(|outbox| send_event(outbox, event));
     }
 
     fn announce(&self, event: Event) {
         if let Event::RestartNeeded { message } = &event {
             self.tell_plugins(News::Warning(message.clone()));
         }
-        let mut outboxes = lock(&self.outboxes);
+        let mut outboxes = self.outboxes.lock_unpoisoned();
         outboxes.retain(|outbox| send_event(outbox, &event));
-        *lock(&self.standing) = Some(event);
+        *self.standing.lock_unpoisoned() = Some(event);
     }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// `false` once the client is gone or does not read.
@@ -337,10 +341,11 @@ impl Daemon {
             web,
             now,
         } = options;
-        let mut announcement = Announcement::lock(&state).map_err(|error| match error {
-            LockError::Held { .. } => StartError::AlreadyRunning,
-            error => StartError::Lock(error),
-        })?;
+        let mut announcement =
+            Announcement::lock(&state.path().join(LOCK_FILE)).map_err(|error| match error {
+                LockError::Held { .. } => StartError::AlreadyRunning,
+                error => StartError::Lock(error),
+            })?;
         let host_id = HostId::current()?;
         let node = Arc::new(State::load(
             UkaiStore::open(&ukai)?,
@@ -386,9 +391,9 @@ impl Daemon {
                 (None, Err(error.to_string().into()))
             }
         };
-        let token = token(&state)?;
+        let token = kept_token(&state.path().join(TOKEN_FILE))?;
         announcement.publish(
-            &state,
+            state.path().join(DAEMON_FILE),
             &DaemonFile {
                 port: listener.local_addr()?.port(),
                 pid: process::id(),

@@ -10,7 +10,7 @@ use std::{
     collections::BTreeMap,
     io,
     net::{Ipv4Addr, SocketAddr},
-    sync::{Mutex, PoisonError},
+    sync::Mutex,
     time::Duration,
 };
 
@@ -23,6 +23,7 @@ use async_tungstenite::{
     },
 };
 use futures_lite::{AsyncReadExt, AsyncWriteExt, FutureExt, StreamExt};
+use makima_domain::LockExt;
 use makima_store_remote::protocol::generate_token;
 use smol::{Timer, net::TcpStream};
 use ukai_web::Asset;
@@ -53,14 +54,14 @@ pub(crate) struct Logins(Mutex<BTreeMap<String, u64>>);
 impl Logins {
     pub(crate) fn issue(&self, now: u64) -> String {
         let code = generate_token();
-        let mut codes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut codes = self.0.lock_unpoisoned();
         codes.retain(|_, expires| *expires > now);
         codes.insert(code.clone(), now + LOGIN_LIFETIME.as_millis() as u64);
         code
     }
 
     pub(crate) fn redeem(&self, code: &str, now: u64) -> bool {
-        let mut codes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut codes = self.0.lock_unpoisoned();
         codes.remove(code).is_some_and(|expires| expires > now)
     }
 }

@@ -3,13 +3,14 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 
 use futures_lite::{FutureExt, future::pending};
+use makima_domain::LockExt;
 use makima_store_remote::protocol::generate_token;
 use serde::{Deserialize, Serialize};
 use smol::{LocalExecutor, Timer};
@@ -203,12 +204,6 @@ pub(crate) struct Mesh {
     unreachable: AtomicBool,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
 impl Mesh {
     pub(crate) fn new(
         state: Arc<State>,
@@ -235,7 +230,7 @@ impl Mesh {
     /// Behaves as if the network was gone, until it is back.
     #[cfg(debug_assertions)]
     pub(crate) fn set_reachable(&self, reachable: bool) {
-        let mut connected = lock(&self.connected);
+        let mut connected = self.connected.lock_unpoisoned();
         self.unreachable.store(!reachable, Ordering::Release);
         if !reachable {
             for link in connected.drain(..) {
@@ -269,7 +264,10 @@ impl Mesh {
     }
 
     pub(crate) fn is_online(&self, node: NodeId) -> bool {
-        lock(&self.connected).iter().any(|link| link.node == node)
+        self.connected
+            .lock_unpoisoned()
+            .iter()
+            .any(|link| link.node == node)
     }
 
     pub(crate) fn name(&self, node: NodeId) -> String {
@@ -294,7 +292,9 @@ impl Mesh {
         if self.is_client_only(node) {
             return Err(MeshError::ClientOnly(self.name(node)));
         }
-        let streams = lock(&self.connected)
+        let streams = self
+            .connected
+            .lock_unpoisoned()
             .iter()
             .rev()
             .find(|link| link.node == node)
@@ -307,7 +307,9 @@ impl Mesh {
 
     /// Whether this node and `node`, which is online, understand each other about a contract.
     pub(crate) fn check_contract(&self, node: NodeId, contract: &str) -> Result<(), MeshError> {
-        let known = lock(&self.connected)
+        let known = self
+            .connected
+            .lock_unpoisoned()
             .iter()
             .rev()
             .find(|link| link.node == node)
@@ -328,7 +330,12 @@ impl Mesh {
     }
 
     pub(crate) fn nodes(&self) -> Vec<NodeInfo> {
-        let online: BTreeSet<NodeId> = lock(&self.connected).iter().map(|link| link.node).collect();
+        let online: BTreeSet<NodeId> = self
+            .connected
+            .lock_unpoisoned()
+            .iter()
+            .map(|link| link.node)
+            .collect();
         let directory = self.state.directory();
         let known: BTreeMap<NodeId, &Node> = directory
             .live()
@@ -481,7 +488,9 @@ impl Mesh {
             pending().await
         };
         hear.or(take_streams).await;
-        lock(&self.connected).retain(|other| !other.outgoing.same_channel(&link.outgoing));
+        self.connected
+            .lock_unpoisoned()
+            .retain(|other| !other.outgoing.same_channel(&link.outgoing));
         // Dropping the link would first wait until the node has read everything.
         if !self.state.directory().trusts(node) {
             link.streams.cut();
@@ -494,7 +503,7 @@ impl Mesh {
     /// the same locks.
     fn connect(&self, link: Connected) -> Result<(), MeshError> {
         let directory = self.state.directory();
-        let mut connected = lock(&self.connected);
+        let mut connected = self.connected.lock_unpoisoned();
         if self.unreachable.load(Ordering::Acquire) {
             link.streams.cut();
             return Err(MeshError::Closed);
@@ -600,13 +609,13 @@ impl Mesh {
             let (state, tickets) = (Arc::clone(&self.state), Arc::clone(&self.tickets));
             // In one step, however the link ends: the ticket is spent only once the node is let in.
             let admitted = smol::unblock(move || {
-                let expires = lock(&tickets).remove(&secret);
+                let expires = tickets.lock_unpoisoned().remove(&secret);
                 let Some(expires) = expires.filter(|expires| *expires > (state.now)()) else {
                     return Ok(Err(BAD_SECRET));
                 };
                 let written = state.write(vec![(Key::Node { node }, Body::Node(entry))]);
                 if written.is_err() {
-                    lock(&tickets).insert(secret, expires);
+                    tickets.lock_unpoisoned().insert(secret, expires);
                 }
                 written.map(Ok)
             })
@@ -654,7 +663,7 @@ impl Mesh {
             entries: entries.to_vec(),
         };
         let directory = self.state.directory();
-        lock(&self.connected).retain(|link| {
+        self.connected.lock_unpoisoned().retain(|link| {
             if !directory.trusts(link.node) {
                 link.streams.cut();
                 return false;
@@ -669,7 +678,7 @@ impl Mesh {
     fn issue(&self, secret: &str) -> u64 {
         let now = (self.state.now)();
         let expires_ms = now + TICKET_LIFETIME.as_millis() as u64;
-        let mut tickets = lock(&self.tickets);
+        let mut tickets = self.tickets.lock_unpoisoned();
         tickets.retain(|_, expires| *expires > now);
         tickets.insert(secret.to_owned(), expires_ms);
         expires_ms

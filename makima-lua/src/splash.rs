@@ -11,6 +11,7 @@ use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
+use crate::api::ui::buf::parse_hex_color;
 use crate::api::util::lua_serde::{from_lua, to_lua};
 use crate::docs::FnDoc;
 
@@ -169,18 +170,6 @@ impl PerfInfo {
     }
 }
 
-fn parse_hex(s: &str) -> Option<(u8, u8, u8)> {
-    let s = s.strip_prefix('#')?;
-    if s.len() != 6 {
-        return None;
-    }
-    Some((
-        u8::from_str_radix(&s[0..2], 16).ok()?,
-        u8::from_str_radix(&s[2..4], 16).ok()?,
-        u8::from_str_radix(&s[4..6], 16).ok()?,
-    ))
-}
-
 impl<'de> Deserialize<'de> for SplashStyle {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_any(SplashStyleVisitor)
@@ -200,7 +189,7 @@ impl<'de> Visitor<'de> for SplashStyleVisitor {
         if name == FIELD_STYLE {
             return Ok(SplashStyle::Field);
         }
-        parse_hex(name)
+        parse_hex_color(name)
             .map(|(r, g, b)| SplashStyle::Hex(r, g, b))
             .ok_or_else(|| E::custom(format!("unknown splash style '{name}'")))
     }
@@ -209,7 +198,7 @@ impl<'de> Visitor<'de> for SplashStyleVisitor {
         let RgbaStyle { fg, bold } = RgbaStyle::deserialize(MapAccessDeserializer::new(map))?;
         let fg = fg
             .map(|fg| {
-                parse_hex(&fg)
+                parse_hex_color(&fg)
                     .ok_or_else(|| de::Error::custom(format!("bad splash fg color '{fg}'")))
             })
             .transpose()?;

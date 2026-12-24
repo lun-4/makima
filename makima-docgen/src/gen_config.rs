@@ -189,7 +189,7 @@ fn write_tool_output_section(out: &mut String) {
     );
     doc_line!(out, "| Field | Default |");
     doc_line!(out, "|-------|---------|");
-    for (name, default) in ToolOutputLines::FIELD_DEFAULTS {
+    for (name, default) in ToolOutputLines::DEFAULT.fields() {
         doc_line!(out, "| `{name}` | {default} |",);
     }
     doc_line!(out);

@@ -2,12 +2,12 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
     time::Duration,
 };
 
 use event_listener::Event;
-use makima_domain::id::AgentId;
+use makima_domain::{LockExt, id::AgentId};
 use makima_protocol::{
     hello::ClientId,
     input::{InputState, TurnStatus},
@@ -122,7 +122,7 @@ impl Activity {
     }
 
     fn doing(&self) -> MutexGuard<'_, Doing> {
-        self.doing.lock().unwrap_or_else(PoisonError::into_inner)
+        self.doing.lock_unpoisoned()
     }
 
     fn change(&self, change: impl FnOnce(&mut Doing)) {

@@ -7,6 +7,7 @@ use crate::actor::{
 use crate::input_watch::WatchedGuard;
 use crate::tools::{RegisteredTool, ToolActivation, ToolRegistry, ToolSource};
 use crate::{ActorLifecycle, AgentActorHandle, AgentId, CancelToken, TurnOutcome};
+use makima_domain::LockExt;
 use makima_domain::id::MakimaId;
 use makima_storage::plugin_session::PluginSession;
 use std::collections::HashMap;
@@ -21,12 +22,7 @@ impl AgentManagerHandle {
     }
 
     pub fn bind_plugin_session(&self, session: PluginSession) {
-        let old = self
-            .0
-            .plugin_session
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(session);
+        let old = self.0.plugin_session.lock_unpoisoned().replace(session);
         if let Some(old) = old {
             old.retire();
         }
@@ -35,21 +31,11 @@ impl AgentManagerHandle {
     }
 
     pub fn plugin_session(&self) -> Option<PluginSession> {
-        self.0
-            .plugin_session
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        self.0.plugin_session.lock_unpoisoned().clone()
     }
 
     pub fn retire_plugin_session(&self) {
-        if let Some(session) = self
-            .0
-            .plugin_session
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        if let Some(session) = self.0.plugin_session.lock_unpoisoned().take() {
             session.retire();
         }
         if let Ok(root) = self.root_id() {
@@ -143,11 +129,7 @@ impl AgentManagerHandle {
             return Err(ToolRootUnavailable);
         }
         let actor = node.actor.as_ref().ok_or(ToolRootUnavailable)?;
-        let mut state = actor
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut state = actor.inner.state.lock_unpoisoned();
         if state.lifecycle != ActorLifecycle::Open {
             return Err(ToolRootUnavailable);
         }

@@ -46,7 +46,7 @@ const LET_IN: &str = "Machines it let in";
 const REVOKED: &str = "Machines revoked by what goes";
 const TICKET_HINT: &[(&str, &str)] = &[("c", "copy the command"), ("Esc", "close")];
 
-pub(super) fn size(bytes: u64) -> String {
+pub fn format_size(bytes: u64) -> String {
     let mut value = bytes as f64;
     let mut unit = 0;
     while value >= UNIT && unit + 1 < UNITS.len() {
@@ -77,7 +77,11 @@ pub(super) fn transfer(state: &TransferState) -> Option<(String, Style)> {
     let t = theme::current();
     match state {
         TransferState::Copying { bytes, total } => Some((
-            format!("copying {}% of {}", percent(*bytes, *total), size(*total)),
+            format!(
+                "copying {}% of {}",
+                percent(*bytes, *total),
+                format_size(*total)
+            ),
             t.active,
         )),
         TransferState::Copied { .. } => None,
@@ -570,8 +574,9 @@ mod tests {
     #[test_case(1023 => "1023 B")]
     #[test_case(1536 => "1.5 KiB")]
     #[test_case(3 << 30 => "3.0 GiB")]
+    #[test_case(5 << 30 => "5.0 GiB")]
     fn sizes_are_short(bytes: u64) -> String {
-        size(bytes)
+        format_size(bytes)
     }
 
     #[test_case(20 ; "narrow")]

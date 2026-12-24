@@ -37,13 +37,14 @@ pub(crate) mod truncate;
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyEvent, KeyModifiers};
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::{AgentId, BufferSnapshot, PostLevel, ToolInput, ToolOutput};
 use makima_domain::id::MakimaId;
 use makima_providers::{ImageSource, ModelId, ModelSelectionPatch, ModelTier};
+use makima_storage::now_millis;
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 
@@ -252,13 +253,10 @@ pub struct RetryInfo {
 
 impl RetryInfo {
     pub fn new(attempt: u32, message: String, delay: Duration) -> Self {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| since.as_millis() as u64);
         Self {
             attempt,
             message,
-            deadline_ms: now_ms + delay.as_millis() as u64,
+            deadline_ms: now_millis() + delay.as_millis() as u64,
         }
     }
 }

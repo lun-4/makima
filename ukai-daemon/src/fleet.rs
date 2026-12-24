@@ -6,12 +6,13 @@ use std::{
     io,
     mem::discriminant,
     path::Path,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use event_listener::Event;
 use futures_lite::FutureExt;
+use makima_domain::LockExt;
 use makima_protocol::rpc::RpcError;
 use makima_storage::store::{ListFilter, Store, StoreError};
 use serde::{Serialize, de::DeserializeOwned};
@@ -85,10 +86,6 @@ pub(crate) struct Parts {
     pub(crate) store: Arc<dyn Store>,
     pub(crate) poll: Duration,
     pub(crate) happened: flume::Receiver<(String, Happening)>,
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn failed(error: impl ToString) -> RpcError {
@@ -175,7 +172,7 @@ impl Fleet {
             self.starter.resume().await;
             while let Ok(node) = self.mesh.joined().recv_async().await {
                 executor.spawn(self.starter.resume()).detach();
-                if lock(&self.followed).insert(node) {
+                if self.followed.lock_unpoisoned().insert(node) {
                     executor.spawn(self.follow(node)).detach();
                 }
             }
@@ -183,7 +180,7 @@ impl Fleet {
         let happenings = async {
             while let Ok((session, kind)) = self.happened.recv_async().await {
                 self.publish().await;
-                let local = Arc::clone(&lock(&self.local));
+                let local = Arc::clone(&self.local.lock_unpoisoned());
                 let thread = local.threads.iter().find(|thread| thread.id == session);
                 if let Some(thread) = thread {
                     self.tell_plugins(thread, kind);
@@ -192,7 +189,7 @@ impl Fleet {
                         kind,
                     };
                     // One that is so far behind has more to worry about.
-                    lock(&self.watchers).retain(|watcher| {
+                    self.watchers.lock_unpoisoned().retain(|watcher| {
                         !matches!(
                             watcher.try_send(told.clone()),
                             Err(flume::TrySendError::Disconnected(_))
@@ -217,7 +214,7 @@ impl Fleet {
         let (starter, store) = (Arc::clone(&self.starter), Arc::clone(&self.store));
         let now = smol::unblock(move || snapshot(&state, &threads, &starter, &*store)).await;
         let (before, now) = {
-            let mut local = lock(&self.local);
+            let mut local = self.local.lock_unpoisoned();
             if **local == now {
                 return;
             }
@@ -239,7 +236,7 @@ impl Fleet {
             }
             self.clients.threads_changed();
             {
-                let mut followed = lock(&self.followed);
+                let mut followed = self.followed.lock_unpoisoned();
                 // A link that comes from now on is followed anew.
                 if !self.mesh.is_online(node) {
                     followed.remove(&node);
@@ -272,7 +269,7 @@ impl Fleet {
                         })
                         .collect();
                     let now = Snapshot { threads, missing };
-                    let before = lock(&self.remote).insert(node, now.clone());
+                    let before = self.remote.lock_unpoisoned().insert(node, now.clone());
                     let before = before.unwrap_or_default();
                     self.keep(node, &before, &now).await;
                     for thread in changed(&before, &now) {
@@ -318,14 +315,14 @@ impl Fleet {
     async fn tell(&self, stream: ByteStream) -> io::Result<()> {
         let ByteStream { mut reader, writer } = stream;
         let (watcher, happened) = flume::bounded(QUEUED_HAPPENINGS);
-        lock(&self.watchers).push(watcher);
+        self.watchers.lock_unpoisoned().push(watcher);
         let tell = async {
             let mut last: Option<Arc<Snapshot>> = None;
             // The first snapshot has these already.
             happened.drain();
             loop {
                 let changed = self.told.listen();
-                let now = Arc::clone(&lock(&self.local));
+                let now = Arc::clone(&self.local.lock_unpoisoned());
                 if last.as_ref().is_none_or(|last| !Arc::ptr_eq(last, &now)) {
                     let Snapshot { threads, missing } = (*now).clone();
                     send_line(&writer, &Told::Threads { threads, missing }).await?;
@@ -357,7 +354,7 @@ impl Fleet {
 
     /// As [`Self::list`], from memory only: titles are those from the last change.
     pub(crate) fn known(&self) -> Vec<ThreadInfo> {
-        let told = Arc::clone(&lock(&self.local));
+        let told = Arc::clone(&self.local.lock_unpoisoned());
         let told = told.threads.iter();
         let titles = told
             .map(|thread| {
@@ -375,7 +372,7 @@ impl Fleet {
 
     fn with_others(&self, mut all: Vec<ThreadInfo>) -> Vec<ThreadInfo> {
         let nodes: BTreeSet<NodeId> = self.others().collect();
-        for (node, snapshot) in &*lock(&self.remote) {
+        for (node, snapshot) in &*self.remote.lock_unpoisoned() {
             if nodes.contains(node) {
                 let online = self.mesh.is_online(*node);
                 all.extend(
@@ -412,7 +409,7 @@ impl Fleet {
             }
         };
         add(self.state.node, &missing_here(&self.state));
-        for (node, snapshot) in &*lock(&self.remote) {
+        for (node, snapshot) in &*self.remote.lock_unpoisoned() {
             if self.mesh.is_online(*node) {
                 add(*node, &snapshot.missing);
             }

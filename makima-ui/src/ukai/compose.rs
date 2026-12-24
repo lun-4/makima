@@ -16,7 +16,7 @@ use crate::components::input::{InputAction, InputBox, Placeholder};
 use crate::theme;
 
 use super::daemon::World;
-use super::parts::{Choice, size};
+use super::parts::{Choice, format_size};
 
 const INPUT_ROWS: u32 = 12;
 const LABEL_WIDTH: usize = 10;
@@ -263,7 +263,7 @@ impl Compose {
             Placement::Primary => "primary".into(),
             Placement::HasCopy => "has copy".into(),
             Placement::WillCopy => match self.copy.as_ref().and_then(|copy| copy.plan.as_ref()) {
-                Some(Ok(plan)) => format!("will copy · {}", size(plan.bytes)).into(),
+                Some(Ok(plan)) => format!("will copy · {}", format_size(plan.bytes)).into(),
                 Some(Err(_)) | None => "will copy".into(),
             },
             Placement::Scratch => "".into(),

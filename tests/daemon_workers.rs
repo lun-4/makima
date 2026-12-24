@@ -43,10 +43,10 @@ use makima_agent::RESTART_TOOL_INTERRUPTION;
 use makima_domain::id::MakimaId;
 use makima_protocol::hello::{PROTOCOL_VERSION, UNSUPPORTED_PROTOCOL_VERSION, WRONG_TOKEN};
 use makima_protocol::method::{HELLO, JOURNAL, QUESTION, SUBSCRIBE};
-use makima_storage::StateDir;
 use makima_storage::session_lock::{self, STALE_AFTER};
 use makima_storage::store::sqlite::DB_FILE;
 use makima_storage::store::{LeaseToken, SqliteStore, Store, StoreError, UkaiStore};
+use makima_storage::{StateDir, now_millis};
 use makima_store_remote::protocol::STORE_PATH;
 use makima_store_remote::{Endpoint, serve_blocking};
 use serde_json::{Value, json};
@@ -55,7 +55,7 @@ use test_case::test_case;
 use ukai_daemon::{
     Attachment, Daemon, IDLE_LIMIT, LaunchRequest, LaunchSpec, MODELS_LIFETIME, NO_PROVIDER,
     NativeSpawner, Network, NetworkAccess, NewThread, Options, PluginOptions, Relay, Spawner,
-    ThreadError, ThreadInfo, ThreadState, Threads, Web, WorkerOptions, now_ms,
+    ThreadError, ThreadInfo, ThreadState, Threads, Web, WorkerOptions,
 };
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_makima");
@@ -482,7 +482,7 @@ impl Host {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, place.1)).unwrap();
         let token = STORE_TOKEN.to_owned();
         let address = listener.local_addr().unwrap();
-        let clock = Arc::new(AtomicU64::new(now_ms()));
+        let clock = Arc::new(AtomicU64::new(now_millis()));
         let now = Arc::clone(&clock);
         let daemon = Daemon::start(Options {
             ukai: place.ukai(),

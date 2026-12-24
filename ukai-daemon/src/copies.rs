@@ -9,11 +9,12 @@ use std::{
     fs,
     io::{self, BufRead, BufWriter},
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Condvar, Mutex},
     thread,
     time::Duration,
 };
 
+use makima_domain::LockExt;
 use makima_protocol::rpc::RpcError;
 use makima_storage::paths::canonicalize_clean;
 use makima_store_remote::protocol::generate_token;
@@ -124,10 +125,6 @@ pub(crate) struct Copies {
     relayed: Mutex<BTreeSet<String>>,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 impl Copies {
     pub(crate) fn new(
         state: Arc<State>,
@@ -151,7 +148,7 @@ impl Copies {
 
     /// Whether a copy of the project is on its way to this machine.
     pub(crate) fn is_copying(&self, project: &str) -> bool {
-        let active = lock(&self.active);
+        let active = self.active.lock_unpoisoned();
         matches!(active.get(project), Some(Activity::Copying { .. }))
     }
 
@@ -159,7 +156,9 @@ impl Copies {
     pub(crate) fn settle(&self, limit: Duration) {
         let _ = self
             .settled
-            .wait_timeout_while(lock(&self.active), limit, |active| !active.is_empty());
+            .wait_timeout_while(self.active.lock_unpoisoned(), limit, |active| {
+                !active.is_empty()
+            });
     }
 
     /// Starts a copy, or joins the one that runs, and returns its id. The rest is told in events.
@@ -179,7 +178,7 @@ impl Copies {
         };
         let mut news = self.peers.listen(target, &ask)?;
         let id: String = read_answer(&mut news)?;
-        if lock(&self.relayed).insert(id.clone()) {
+        if self.relayed.lock_unpoisoned().insert(id.clone()) {
             let copies = Arc::clone(self);
             let (id, project) = (id.clone(), project.to_owned());
             thread::spawn(move || copies.relay(&id, &project, target, news));
@@ -226,7 +225,7 @@ impl Copies {
                 break;
             }
         }
-        lock(&self.relayed).remove(id);
+        self.relayed.lock_unpoisoned().remove(id);
     }
 
     fn broadcast(&self, id: &str, project: &str, machine: NodeId, state: TransferState) {
@@ -370,7 +369,7 @@ impl Copies {
         from: Option<String>,
         watcher: Option<flume::Sender<TransferState>>,
     ) -> Result<String, CopyError> {
-        let mut active = lock(&self.active);
+        let mut active = self.active.lock_unpoisoned();
         match active.get_mut(project) {
             Some(Activity::Copying { id, watchers }) => {
                 watchers.extend(watcher);
@@ -410,7 +409,7 @@ impl Copies {
 
     /// Tells everyone who waits for a copy how it stands, and forgets it when it is over.
     fn tell(&self, project: &str, state: TransferState) {
-        let mut active = lock(&self.active);
+        let mut active = self.active.lock_unpoisoned();
         if let Some(Activity::Copying { id, watchers }) = active.get_mut(project) {
             watchers.retain(|watcher| watcher.send(state.clone()).is_ok());
             self.broadcast(id, project, self.state.node, state.clone());
@@ -482,14 +481,14 @@ impl Copies {
 
     pub(crate) fn remove(&self, project: &str, path: &str) -> Result<(), CopyError> {
         {
-            let mut active = lock(&self.active);
+            let mut active = self.active.lock_unpoisoned();
             if active.contains_key(project) {
                 return Err(CopyError::Busy(project.to_owned()));
             }
             active.insert(project.to_owned(), Activity::Removing);
         }
         let removed = self.delete(project, path);
-        lock(&self.active).remove(project);
+        self.active.lock_unpoisoned().remove(project);
         self.settled.notify_all();
         self.clients.broadcast(&Event::DirectoryChanged);
         removed

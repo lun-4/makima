@@ -5,7 +5,6 @@ mod activity;
 mod asks;
 mod channel;
 mod copies;
-mod discovery;
 mod fleet;
 mod handover;
 mod launch;
@@ -29,7 +28,7 @@ pub use self::{
     process::detach,
     projects::ProjectError,
     server::{Daemon, Network, Options, StartError, Web},
-    state::{Now, now_ms},
+    state::Now,
     threads::{
         Attachment, IDLE_LIMIT, MODELS_LIFETIME, NO_PROVIDER, NewThread, SHUTTING_DOWN,
         ThreadError, ThreadInfo, ThreadState, Threads, WorkerOptions,

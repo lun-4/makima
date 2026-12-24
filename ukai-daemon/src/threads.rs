@@ -8,7 +8,7 @@ use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -16,7 +16,7 @@ use std::{
 
 use event_listener::{Event, EventListener};
 use futures_lite::FutureExt;
-use makima_domain::{ModelId, id::MakimaId};
+use makima_domain::{LockExt, ModelId, id::MakimaId};
 use makima_protocol::{
     hello::WorkerToken,
     launch::Listening,
@@ -208,10 +208,6 @@ struct Thread {
     gate: Arc<AsyncMutex<()>>,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 impl Thread {
     fn new(owned: OwnedSession, activity: Arc<Activity>) -> Self {
         activity.belongs_to(&owned.session_id);
@@ -225,13 +221,14 @@ impl Thread {
     }
 
     fn running(&self) -> Option<Arc<Worker>> {
-        lock(&self.worker)
+        self.worker
+            .lock_unpoisoned()
             .clone()
             .filter(|worker| worker.is_running())
     }
 
     fn session_id(&self) -> String {
-        lock(&self.owned).session_id.clone()
+        self.owned.lock_unpoisoned().session_id.clone()
     }
 
     fn info(&self) -> ThreadInfo {
@@ -240,8 +237,8 @@ impl Thread {
             project,
             cwd,
             lease: _,
-        } = lock(&self.owned).clone();
-        let worker = lock(&self.worker).clone();
+        } = self.owned.lock_unpoisoned().clone();
+        let worker = self.worker.lock_unpoisoned().clone();
         let failed = |reason| ThreadState::Failed { reason };
         // A worker that the daemon stops is there until its end is recorded.
         let state = match worker {
@@ -253,7 +250,9 @@ impl Thread {
                 },
                 failed,
             ),
-            None => lock(&self.failure)
+            None => self
+                .failure
+                .lock_unpoisoned()
                 .clone()
                 .map_or(ThreadState::Resting, failed),
         };
@@ -315,11 +314,13 @@ impl Threads {
     }
 
     fn all(&self) -> Vec<Arc<Thread>> {
-        lock(&self.0.threads).values().cloned().collect()
+        self.0.threads.lock_unpoisoned().values().cloned().collect()
     }
 
     fn find(&self, session_id: &str) -> Result<Arc<Thread>, ThreadError> {
-        lock(&self.0.threads)
+        self.0
+            .threads
+            .lock_unpoisoned()
             .get(session_id)
             .cloned()
             .ok_or_else(|| ThreadError::Unknown(session_id.to_owned()))
@@ -374,9 +375,12 @@ impl Threads {
         self.store(owned.clone()).await?;
         let worker = Arc::new(worker);
         let thread = Arc::new(Thread::new(owned, activity));
-        *lock(&thread.worker) = Some(Arc::clone(&worker));
+        *thread.worker.lock_unpoisoned() = Some(Arc::clone(&worker));
         let _gate = thread.gate.lock().await;
-        lock(&self.0.threads).insert(session_id.clone(), Arc::clone(&thread));
+        self.0
+            .threads
+            .lock_unpoisoned()
+            .insert(session_id.clone(), Arc::clone(&thread));
         self.0.changed.notify(usize::MAX);
         if self.0.closing.load(Ordering::Acquire) {
             // `shut_down` did not see the thread.
@@ -519,7 +523,7 @@ impl Threads {
             lease: None,
         };
         let (thread, is_new) = {
-            let mut threads = lock(&self.0.threads);
+            let mut threads = self.0.threads.lock_unpoisoned();
             match threads.get(&session) {
                 Some(thread) => (Arc::clone(thread), false),
                 None => {
@@ -531,7 +535,7 @@ impl Threads {
         };
         let forget = || {
             if is_new {
-                lock(&self.0.threads).remove(&session);
+                self.0.threads.lock_unpoisoned().remove(&session);
             }
         };
         let gate = thread.gate.lock_arc().await;
@@ -572,9 +576,9 @@ impl Threads {
             return Err(AdoptionError::Unrecorded(error));
         }
         halt_at("stored");
-        *lock(&thread.owned) = owned;
-        *lock(&thread.failure) = None;
-        *lock(&thread.worker) = Some(Arc::clone(&worker));
+        *thread.owned.lock_unpoisoned() = owned;
+        *thread.failure.lock_unpoisoned() = None;
+        *thread.worker.lock_unpoisoned() = Some(Arc::clone(&worker));
         thread.activity.touch();
         self.0.changed.notify(usize::MAX);
         let threads = self.clone();
@@ -658,9 +662,9 @@ impl Threads {
         let (state, id) = (Arc::clone(&self.0.state), session_id.to_owned());
         smol::unblock(move || state.disown_session(&id)).await?;
         // Whoever still tries to continue it stops.
-        lock(&thread.owned).lease = None;
-        lock(&thread.worker).take();
-        lock(&self.0.threads).remove(session_id);
+        thread.owned.lock_unpoisoned().lease = None;
+        thread.worker.lock_unpoisoned().take();
+        self.0.threads.lock_unpoisoned().remove(session_id);
         self.0.changed.notify(usize::MAX);
         Ok(())
     }
@@ -671,15 +675,15 @@ impl Threads {
         let _gate = thread.gate.lock().await;
         let running = thread.running();
         // One that waits to be continued is not to be continued any more.
-        if running.is_none() && lock(&thread.owned).lease.is_none() {
+        if running.is_none() && thread.owned.lock_unpoisoned().lease.is_none() {
             return Ok(());
         }
         if let Some(worker) = running {
             worker.stop().await;
         }
         self.rest(&thread).await;
-        lock(&thread.worker).take();
-        lock(&thread.failure).take();
+        thread.worker.lock_unpoisoned().take();
+        thread.failure.lock_unpoisoned().take();
         self.0.changed.notify(usize::MAX);
         Ok(())
     }
@@ -716,18 +720,18 @@ impl Threads {
             return Ok(worker);
         }
         // One that lost its connection may still be on its way out.
-        let last = lock(&thread.worker).take();
+        let last = thread.worker.lock_unpoisoned().take();
         if let Some(last) = last {
             last.stop().await;
         }
         let resumed = self.resume(thread).await;
-        *lock(&thread.failure) = resumed.as_ref().err().map(ToString::to_string);
+        *thread.failure.lock_unpoisoned() = resumed.as_ref().err().map(ToString::to_string);
         self.0.changed.notify(usize::MAX);
         resumed
     }
 
     async fn resume(&self, thread: &Thread) -> Result<Arc<Worker>, ThreadError> {
-        let mut owned = lock(&thread.owned).clone();
+        let mut owned = thread.owned.lock_unpoisoned().clone();
         let session_id = owned.session_id.clone();
         let unknown = || ThreadError::Unknown(session_id.clone());
         let id: MakimaId = session_id.parse().map_err(|_| unknown())?;
@@ -763,7 +767,7 @@ impl Threads {
             let opened = worker.open(&params).await?;
             owned.lease = opened.lease.map(|lease| token(&session_id, lease));
             self.store(owned.clone()).await?;
-            *lock(&thread.owned) = owned;
+            *thread.owned.lock_unpoisoned() = owned;
             thread.activity.touch();
             worker.follow(&session_id).await?;
             if moved {
@@ -776,7 +780,7 @@ impl Threads {
             return Err(error);
         }
         let worker = Arc::new(worker);
-        *lock(&thread.worker) = Some(Arc::clone(&worker));
+        *thread.worker.lock_unpoisoned() = Some(Arc::clone(&worker));
         Ok(worker)
     }
 
@@ -789,9 +793,9 @@ impl Threads {
     async fn rest(&self, thread: &Thread) {
         let owned = OwnedSession {
             lease: None,
-            ..lock(&thread.owned).clone()
+            ..thread.owned.lock_unpoisoned().clone()
         };
-        lock(&thread.owned).lease = None;
+        thread.owned.lock_unpoisoned().lease = None;
         if let Err(error) = self.store(owned).await {
             tracing::error!(%error, "the end of a worker is not recorded");
         }
@@ -805,7 +809,9 @@ impl Threads {
             {
                 let _gate = thread.gate.lock().await;
                 // The user stopped or deleted it, or this daemon ends.
-                if lock(&thread.owned).lease.is_none() || self.0.closing.load(Ordering::Acquire) {
+                if thread.owned.lock_unpoisoned().lease.is_none()
+                    || self.0.closing.load(Ordering::Acquire)
+                {
                     return;
                 }
                 let Err(error) = self.ensure(thread).await else {
@@ -826,7 +832,7 @@ impl Threads {
     /// Continues what a daemon before this one left, then stops workers that nobody needs.
     pub(crate) async fn run(&self) {
         for thread in self.all() {
-            if lock(&thread.owned).lease.is_none() {
+            if thread.owned.lock_unpoisoned().lease.is_none() {
                 continue;
             }
             let threads = self.clone();
@@ -863,7 +869,7 @@ impl Threads {
         );
         worker.stop().await;
         self.rest(thread).await;
-        lock(&thread.worker).take();
+        thread.worker.lock_unpoisoned().take();
         self.0.changed.notify(usize::MAX);
     }
 
@@ -886,7 +892,7 @@ impl Threads {
                     if !working {
                         threads.rest(&thread).await;
                     }
-                    lock(&thread.worker).take();
+                    thread.worker.lock_unpoisoned().take();
                 })
             })
             .collect();

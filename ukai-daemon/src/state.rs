@@ -2,11 +2,11 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use ed25519_dalek::SigningKey;
+use makima_domain::LockExt;
 use makima_storage::store::{OwnedSession, StoreError, UkaiStore};
 use serde_json::Value as Json;
 use thiserror::Error;
@@ -93,9 +93,7 @@ impl State {
     }
 
     pub(crate) fn directory(&self) -> MutexGuard<'_, Directory> {
-        self.directory
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.directory.lock_unpoisoned()
     }
 
     /// This node's secret key, which is also its network identity.
@@ -121,7 +119,7 @@ impl State {
     }
 
     fn writing(&self) -> MutexGuard<'_, ()> {
-        self.writing.lock().unwrap_or_else(PoisonError::into_inner)
+        self.writing.lock_unpoisoned()
     }
 
     /// Signs and stores entries together.
@@ -311,14 +309,6 @@ impl State {
             }
         }
     }
-}
-
-/// The system clock.
-#[must_use]
-pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
 #[cfg(test)]

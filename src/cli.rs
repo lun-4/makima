@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use color_eyre::Result;
 use color_eyre::eyre::bail;
 
-use makima_agent::tools::{all_builtin_tool_names, is_builtin_tool};
+use makima_agent::tools::{BUILTIN_TOOLS, is_builtin_tool};
 use makima_config::AgentConfig;
 use makima_config::project::TrustMode;
 use makima_providers::ModelId;
@@ -821,7 +821,7 @@ fn normalize_tool_name(name: &str) -> Result<String> {
         bail!(
             "unknown tool '{}'. Valid tools: {}",
             name,
-            all_builtin_tool_names().join(", ")
+            BUILTIN_TOOLS.join(", ")
         );
     }
     Ok(result)
@@ -854,6 +854,10 @@ mod tests {
     #[test_case("Bash", "bash")]
     #[test_case("CodeExecution", "code_execution")]
     #[test_case("code_execution", "code_execution"; "snake_passthrough")]
+    #[test_case("task_spawn", "task_spawn"; "tool_not_named_after_its_plugin")]
+    #[test_case("TaskWait", "task_wait")]
+    #[test_case("plan_submit", "plan_submit"; "plan_submit")]
+    #[test_case("bars", "bars"; "plugin_without_a_tool")]
     fn normalize_tool_name_valid_inputs(input: &str, expected: &str) {
         assert_eq!(normalize_tool_name(input).unwrap(), expected);
     }

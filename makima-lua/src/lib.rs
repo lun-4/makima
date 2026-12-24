@@ -43,6 +43,7 @@ pub use api::ui::bar::{
     BarEntry, BarItem, BarReader, BarRow, BarScope, BarSide, BarSnapshot, BarSpan, BarSpanKind,
     BarTruncate,
 };
+pub use api::ui::buf::parse_hex_color;
 pub use api::ui::label::{MessageLabel, MessageLabelAgent, MessageLabelContext};
 pub use api::ui::toast::{
     ToastEntry, ToastEvent, ToastReader, ToastScope, ToastSnapshot, ToastSpec,

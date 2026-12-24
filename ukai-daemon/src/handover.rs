@@ -2,10 +2,11 @@
 
 use std::{
     process,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
+use makima_domain::LockExt;
 use makima_protocol::hello::PROTOCOL_VERSION as WORKER_PROTOCOL_VERSION;
 use makima_storage::{StateDir, halt::halt_at, store::LeaseToken};
 use makima_store_remote::{ConnectError, RemoteStore};
@@ -94,7 +95,7 @@ impl Offered {
     /// Tells the daemon the lease. From then on it may have the session, unless it says that it
     /// does not. Blocks.
     pub fn adopt(&self, lease: &LeaseToken, cwd: &str) -> Result<(), AdoptError> {
-        let mut client = self.client.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut client = self.client.lock_unpoisoned();
         let request = Request::AdoptThread {
             thread: Box::new(OfferedThread {
                 session: self.session.clone(),

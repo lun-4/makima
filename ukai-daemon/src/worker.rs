@@ -13,7 +13,7 @@ use std::{
     path::Path,
     process::Stdio,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::Duration,
@@ -24,7 +24,7 @@ use futures_lite::{
     AsyncBufReadExt, AsyncWriteExt, FutureExt, StreamExt,
     io::{AsyncRead, BufReader},
 };
-use makima_domain::id::AgentId;
+use makima_domain::{LockExt, id::AgentId};
 use makima_protocol::{
     acp::{ContentBlock, PromptMeta, PromptParams, SESSION_PROMPT, SESSION_REQUEST_PERMISSION},
     config::{ConfigureChange, ConfigureParams},
@@ -88,10 +88,6 @@ pub enum WorkerError {
     Io(#[from] io::Error),
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 pub(crate) struct Worker {
     pub(crate) pid: u32,
     pub(crate) needs_login: bool,
@@ -152,7 +148,7 @@ impl Worker {
         let listening = match within(START_TIMEOUT, listening(stdout)).await {
             Ok(listening) => listening,
             Err(error) => {
-                let printed = Vec::from(lock(&printed).clone()).join("\n");
+                let printed = Vec::from(printed.lock_unpoisoned().clone()).join("\n");
                 return Err(not_started(
                     [error.to_string(), printed].join("\n").trim().to_owned(),
                 ));
@@ -204,12 +200,14 @@ impl Worker {
     }
 
     pub(crate) fn is_running(&self) -> bool {
-        lock(&self.status).is_none() && !self.control.waiting.over.load(Ordering::Acquire)
+        self.status.lock_unpoisoned().is_none()
+            && !self.control.waiting.over.load(Ordering::Acquire)
     }
 
     /// How the process ended by itself. `None` while it is there, or the daemon sees to its end.
     pub(crate) fn crash(&self) -> Option<String> {
-        lock(&self.status)
+        self.status
+            .lock_unpoisoned()
             .clone()
             .filter(|_| !self.stopping.load(Ordering::Acquire))
     }
@@ -403,7 +401,7 @@ async fn keep_last_lines(
     let mut lines = BufReader::new(output).lines();
     while let Some(Ok(line)) = lines.next().await {
         tracing::warn!(pid, line, "a session worker printed");
-        let mut kept = lock(&kept);
+        let mut kept = kept.lock_unpoisoned();
         if kept.len() == KEPT_LINES {
             kept.pop_front();
         }
@@ -438,7 +436,7 @@ fn watch(mut child: Child, pid: u32, activity: Arc<Activity>) -> Watched {
             .await
             .map_or_else(|error| error.to_string(), |status| status.to_string());
         tracing::info!(pid, status = ended, "session worker exited");
-        *lock(&known) = Some(ended);
+        *known.lock_unpoisoned() = Some(ended);
         drop(going);
         activity.worker_ended();
     })
@@ -474,7 +472,7 @@ fn watch_stranger(
         };
         over.or(killing).await;
         tracing::info!(pid, "adopted session worker exited");
-        *lock(&known) = Some(ENDED.to_owned());
+        *known.lock_unpoisoned() = Some(ENDED.to_owned());
         drop(going);
         activity.worker_ended();
     })
@@ -600,7 +598,7 @@ impl Control {
 
     fn send(&self, line: String) -> Result<(), WorkerError> {
         let sent = {
-            let lines = lock(&self.waiting.lines);
+            let lines = self.waiting.lines.lock_unpoisoned();
             lines.as_ref().ok_or(WorkerError::Gone)?.send(line)
         };
         sent.map_err(|_| {
@@ -651,7 +649,7 @@ impl Waiting {
         id: RequestId,
     ) -> Result<flume::Receiver<T>, WorkerError> {
         let (reply, answer) = flume::bounded(1);
-        let mut waiting = lock(waiting);
+        let mut waiting = waiting.lock_unpoisoned();
         // Under the lock: `end` empties the map after it said so.
         if self.over.load(Ordering::Acquire) {
             return Err(WorkerError::Gone);
@@ -671,14 +669,14 @@ impl Waiting {
     }
 
     fn hang_up(&self) {
-        lock(&self.lines).take();
+        self.lines.lock_unpoisoned().take();
     }
 
     fn end(&self) {
         self.over.store(true, Ordering::Release);
         self.ended.notify(usize::MAX);
-        lock(&self.answers).clear();
-        lock(&self.admissions).clear();
+        self.answers.lock_unpoisoned().clear();
+        self.admissions.lock_unpoisoned().clear();
     }
 
     fn on_line(&self, line: &str, activity: &Activity) -> Result<(), CodecError> {
@@ -699,7 +697,8 @@ impl Waiting {
                 }
                 SESSION_ADMITTED => {
                     let admitted = read::<SESSION_ADMITTED>(params)?;
-                    if let Some(reply) = lock(&self.admissions).remove(&admitted.request) {
+                    if let Some(reply) = self.admissions.lock_unpoisoned().remove(&admitted.request)
+                    {
                         let _ = reply.send(admitted.outcome);
                     }
                 }
@@ -717,7 +716,7 @@ impl Waiting {
                 let reply = response
                     .id
                     .as_ref()
-                    .and_then(|id| lock(&self.answers).remove(id));
+                    .and_then(|id| self.answers.lock_unpoisoned().remove(id));
                 if let Some(reply) = reply {
                     let _ = reply.send(response.into_result());
                 }

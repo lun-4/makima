@@ -17,14 +17,14 @@ use futures_lite::StreamExt;
 use jiff::{Timestamp, tz::TimeZone};
 use makima_storage::auth::AUTH_DIR;
 use makima_storage::plans::PLANS_DIR;
-use makima_storage::{StateDir, paths};
-use makima_ui::{Said, qr_code, transcript};
+use makima_storage::{StateDir, now_millis, paths};
+use makima_ui::{Said, format_size, qr_code, transcript};
 use smol::channel;
 use tracing::error;
 use ukai_client::Failure;
 use ukai_daemon::{
     Client, ClientError, Daemon, NativeSpawner, Network, Options, PluginOptions, Relay, Web,
-    WorkerOptions, now_ms,
+    WorkerOptions,
 };
 use ukai_plugins::{Sources, check_config};
 use ukai_protocol::{
@@ -33,7 +33,7 @@ use ukai_protocol::{
     TransferState, ask,
 };
 
-use super::storage::{SHUTDOWN_SIGNALS, Serving, format_size, is_yes, prepare_serve};
+use super::storage::{SHUTDOWN_SIGNALS, Serving, is_yes, prepare_serve};
 use super::subcmd::print_lines;
 use crate::cli::{DaemonAction, ProjectAction, ThreadAction, UkaiAction};
 
@@ -194,7 +194,7 @@ fn run_daemon(
         web: reach.web,
         workers: worker_options(state, &serving)?,
         plugins: PluginOptions::new(folders.config),
-        now: Arc::new(now_ms),
+        now: Arc::new(now_millis),
     })?;
     eprintln!("{DAEMON_READY_MSG} {}", daemon.node());
     let (stop, stopped) = channel::bounded::<()>(1);

@@ -721,3 +721,13 @@ fn plugins_loaded_registration_overrides_the_builtin() {
         .expect("Ctrl+P stays mapped");
     assert_ne!(owner, BUILTIN_KEY_OWNER);
 }
+
+#[test]
+fn builtin_tools_lists_every_tool_the_bundle_registers() {
+    let (reg, _host) = builtins_host();
+    let mut names = reg.names();
+    names.sort();
+
+    let names: Vec<&str> = names.iter().map(|name| &**name).collect();
+    assert_eq!(names, BUILTIN_TOOLS);
+}

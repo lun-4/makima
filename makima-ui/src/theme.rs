@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use arc_swap::{ArcSwap, Guard};
+use makima_lua::parse_hex_color;
 use makima_storage::StateDir;
 use makima_storage::ordered_saves::OrderedSaves;
 use makima_storage::theme::persist_theme_name;
@@ -520,14 +521,7 @@ impl Theme {
             "completion.model" | "completion_model" => {
                 t.completion_kinds.get("model").copied().unwrap_or(t.item)
             }
-            _ if let Some(hex) = name.strip_prefix('#')
-                && hex.len() == 6
-                && let (Ok(r), Ok(g), Ok(b)) = (
-                    u8::from_str_radix(&hex[0..2], 16),
-                    u8::from_str_radix(&hex[2..4], 16),
-                    u8::from_str_radix(&hex[4..6], 16),
-                ) =>
-            {
+            _ if let Some((r, g, b)) = parse_hex_color(name) => {
                 Style::new().fg(Color::Rgb(r, g, b))
             }
             _ => Style::default(),
@@ -642,19 +636,8 @@ fn helix_to_textmate_scope(key: &str) -> &str {
     key
 }
 
-fn parse_hex_rgb(s: &str) -> Option<(u8, u8, u8)> {
-    let hex = s.strip_prefix('#')?;
-    if hex.len() != 6 {
-        return None;
-    }
-    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-    Some((r, g, b))
-}
-
 fn parse_hex(s: &str) -> Option<Color> {
-    let (r, g, b) = parse_hex_rgb(s)?;
+    let (r, g, b) = parse_hex_color(s)?;
     Some(Color::Rgb(r, g, b))
 }
 
@@ -664,7 +647,7 @@ fn parse_syn_color(s: &str, palette: &HashMap<String, String>) -> Option<SynColo
     } else {
         palette.get(s)?.as_str()
     };
-    let (r, g, b) = parse_hex_rgb(resolved)?;
+    let (r, g, b) = parse_hex_color(resolved)?;
     Some(SynColor { r, g, b, a: 0xFF })
 }
 

@@ -5,13 +5,13 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
 
 use event_listener::Event;
-use makima_domain::{ModelId, id::MakimaId};
+use makima_domain::{LockExt, ModelId, id::MakimaId};
 use makima_protocol::rpc::RpcError;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -103,7 +103,7 @@ struct Stored {
 impl Pending {
     /// Keeps a message for later. `false` when the thread takes them itself by now.
     fn queue(&self, text: &str) -> Result<bool, StartError> {
-        let mut prompts = lock(&self.prompts);
+        let mut prompts = self.prompts.lock_unpoisoned();
         let Some(prompts) = &mut *prompts else {
             return Ok(false);
         };
@@ -116,7 +116,7 @@ impl Pending {
 
     /// Whether the last try failed. Another one is on its way after this, as `state` says.
     fn tries_again(&self, state: ThreadState) -> bool {
-        let mut now = lock(&self.state);
+        let mut now = self.state.lock_unpoisoned();
         let failed = matches!(*now, ThreadState::Failed { .. });
         if failed {
             *now = state;
@@ -169,10 +169,6 @@ pub(crate) struct Starter {
     changed: Arc<Event>,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 impl Starter {
     /// Blocks on the disk.
     pub(crate) fn new(
@@ -193,14 +189,14 @@ impl Starter {
 
     /// Goes on with what an earlier daemon left, as far as the other machines are there.
     pub(crate) async fn resume(self: &Arc<Self>) {
-        let all = lock(&self.pending).clone();
+        let all = self.pending.lock_unpoisoned().clone();
         for (id, pending) in all {
             if pending.resumes.load(Ordering::Acquire) && self.tries_again(&id, &pending) {
                 let copied = self.go_on(&id, &pending).await;
                 let waits = matches!(copied, Err(StartError::Offline { .. }));
                 pending.resumes.store(waits, Ordering::Release);
                 if waits {
-                    *lock(&pending.state) = ThreadState::Failed {
+                    *pending.state.lock_unpoisoned() = ThreadState::Failed {
                         reason: INTERRUPTED.to_owned(),
                     };
                     self.changed.notify(usize::MAX);
@@ -215,7 +211,7 @@ impl Starter {
         let pending = Arc::clone(pending);
         smol::unblock(move || {
             // Held until it is written, so that the last one to write has the last word.
-            let prompts = lock(&pending.prompts);
+            let prompts = pending.prompts.lock_unpoisoned();
             let stored = prompts.as_ref().map(|prompts| {
                 serde_json::to_string(&Stored {
                     project: pending.project.clone(),
@@ -232,10 +228,11 @@ impl Starter {
 
     /// Threads that wait for their copy, as id, project, since when, and state.
     pub(crate) fn pending(&self) -> Vec<(String, String, u64, ThreadState)> {
-        lock(&self.pending)
+        self.pending
+            .lock_unpoisoned()
             .iter()
             .map(|(id, pending)| {
-                let state = lock(&pending.state).clone();
+                let state = pending.state.lock_unpoisoned().clone();
                 (id.clone(), pending.project.clone(), pending.since, state)
             })
             .collect()
@@ -332,7 +329,9 @@ impl Starter {
             resumes: AtomicBool::new(false),
         });
         self.keep(&id, &pending).await?;
-        lock(&self.pending).insert(id.clone(), Arc::clone(&pending));
+        self.pending
+            .lock_unpoisoned()
+            .insert(id.clone(), Arc::clone(&pending));
         self.changed.notify(usize::MAX);
         self.wait_for_copy(id.clone(), pending, news);
         Ok(id)
@@ -407,7 +406,7 @@ impl Starter {
 
     fn fail(&self, id: &str, pending: &Pending, reason: String) {
         tracing::warn!(thread = id, reason, "a thread does not go on");
-        *lock(&pending.state) = ThreadState::Failed { reason };
+        *pending.state.lock_unpoisoned() = ThreadState::Failed { reason };
         self.changed.notify(usize::MAX);
     }
 
@@ -423,7 +422,7 @@ impl Starter {
             while let Ok(state) = news.recv_async().await {
                 match state {
                     TransferState::Copying { bytes, total } => {
-                        *lock(&pending.state) = ThreadState::Copying { bytes, total };
+                        *pending.state.lock_unpoisoned() = ThreadState::Copying { bytes, total };
                         starter.changed.notify(usize::MAX);
                     }
                     TransferState::Copied { path } => {
@@ -452,11 +451,11 @@ impl Starter {
         cwd: PathBuf,
     ) -> Result<(), ThreadError> {
         {
-            let all = lock(&self.pending);
+            let all = self.pending.lock_unpoisoned();
             if !all.contains_key(id) {
                 return Ok(());
             }
-            *lock(&pending.state) = ThreadState::Working;
+            *pending.state.lock_unpoisoned() = ThreadState::Working;
         }
         // An earlier daemon may have come this far and stopped before every message was out.
         if self.threads.check_known(id).is_err() {
@@ -477,7 +476,7 @@ impl Starter {
     async fn deliver(&self, id: &str, pending: &Arc<Pending>) -> Result<(), ThreadError> {
         loop {
             let prompt = {
-                let mut waiting = lock(&pending.prompts);
+                let mut waiting = pending.prompts.lock_unpoisoned();
                 let prompt = waiting.as_ref().and_then(VecDeque::front).cloned();
                 if prompt.is_none() {
                     // From here on they go to the thread itself.
@@ -488,7 +487,11 @@ impl Starter {
             let is_last = prompt.is_none();
             if let Some(prompt) = prompt {
                 self.threads.prompt(id, prompt).await?;
-                lock(&pending.prompts).as_mut().map(VecDeque::pop_front);
+                pending
+                    .prompts
+                    .lock_unpoisoned()
+                    .as_mut()
+                    .map(VecDeque::pop_front);
             }
             // A daemon that dies right before this sends the message twice, and never not at all.
             if let Err(error) = self.keep(id, pending).await {
@@ -498,14 +501,14 @@ impl Starter {
                 break;
             }
         }
-        lock(&self.pending).remove(id);
+        self.pending.lock_unpoisoned().remove(id);
         self.changed.notify(usize::MAX);
         Ok(())
     }
 
     /// Takes a message for a thread. After a failed copy it is tried again.
     pub(crate) async fn prompt(self: &Arc<Self>, id: &str, text: String) -> Result<(), StartError> {
-        let pending = lock(&self.pending).get(id).cloned();
+        let pending = self.pending.lock_unpoisoned().get(id).cloned();
         let Some(pending) = pending else {
             return Ok(self.threads.prompt(id, text).await?);
         };
@@ -521,7 +524,11 @@ impl Starter {
             }
         }
         if taken.is_err() {
-            lock(&pending.prompts).as_mut().map(VecDeque::pop_back);
+            pending
+                .prompts
+                .lock_unpoisoned()
+                .as_mut()
+                .map(VecDeque::pop_back);
             self.keep(id, &pending).await?;
         }
         taken
@@ -543,7 +550,7 @@ impl Starter {
                 Ok(())
             }
             Err(error) => {
-                *lock(&pending.state) = ThreadState::Failed {
+                *pending.state.lock_unpoisoned() = ThreadState::Failed {
                     reason: error.to_string(),
                 };
                 self.changed.notify(usize::MAX);
@@ -555,7 +562,7 @@ impl Starter {
     /// Waits for a thread whose copy is there and whose worker starts. Refuses one that nobody can
     /// follow yet. To look at a thread is also a reason to try its messages again.
     pub(crate) async fn started(self: &Arc<Self>, id: &str) -> Result<(), StartError> {
-        let pending = lock(&self.pending).get(id).cloned();
+        let pending = self.pending.lock_unpoisoned().get(id).cloned();
         if let Some(pending) = pending
             && self.has_begun(id)
             && self.tries_again(id, &pending)
@@ -565,9 +572,11 @@ impl Starter {
         }
         loop {
             let changed = self.changed.listen();
-            let state = lock(&self.pending)
+            let state = self
+                .pending
+                .lock_unpoisoned()
                 .get(id)
-                .map(|pending| lock(&pending.state).clone());
+                .map(|pending| pending.state.lock_unpoisoned().clone());
             match state {
                 None => return Ok(()),
                 Some(ThreadState::Working) => changed.await,
@@ -581,8 +590,9 @@ impl Starter {
     /// Forgets a thread that never started. Its copy goes on, for the project's sake.
     pub(crate) async fn forget(&self, id: &str) -> Result<bool, StateError> {
         let forgotten = {
-            let mut all = lock(&self.pending);
-            let starts = |pending: &Arc<Pending>| *lock(&pending.state) == ThreadState::Working;
+            let mut all = self.pending.lock_unpoisoned();
+            let starts =
+                |pending: &Arc<Pending>| *pending.state.lock_unpoisoned() == ThreadState::Working;
             if all.get(id).is_some_and(starts) {
                 None
             } else {
@@ -592,7 +602,7 @@ impl Starter {
         let Some(pending) = forgotten else {
             return Ok(false);
         };
-        lock(&pending.prompts).take();
+        pending.prompts.lock_unpoisoned().take();
         self.changed.notify(usize::MAX);
         self.keep(id, &pending).await?;
         Ok(true)
