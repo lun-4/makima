@@ -83,6 +83,7 @@ const LIST_COMMAND: &str = "/parity_list";
 const LISTED: [&str; 2] = ["mock/thinker", "mock/other"];
 const LOGGED_OUT_FRAGMENT_COMMAND: &str = "/model claude-opus";
 const NO_MODEL_MATCHES: &str = "no model matches";
+const NO_MODELS: &str = "no models to list: log in to a provider with `makima auth login`";
 const CLAUDE_FAILURE: &str = "initialize: Claude Code exited with code 1";
 const PARITY_THINKING_COMMAND: &str = "/parity_thinking";
 const PLUGIN_THINKING_COMMAND: &str = "/parity_plugin_thinking";
@@ -747,6 +748,21 @@ fn models_subcommand_lists_what_the_frontends_list() {
     assert!(output.status.success(), "{stderr}");
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert_eq!(stdout.lines().collect::<Vec<_>>(), LISTED, "{stderr}");
+}
+
+#[test]
+fn models_command_without_a_login_says_how_to_get_one() {
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), DEAD_PROXY, BLANK);
+    let config = home.path().join(".config").join(APP_DIR);
+    std::fs::write(config.join("providers.toml"), "").unwrap();
+    let args = vec![MODELS_COMMAND.to_owned()];
+    let output = makima_command(home.path(), home.path(), args)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(stderr.contains(NO_MODELS), "{stderr}");
 }
 
 /// Claude Agent asks the configured executable whether it is logged in, and

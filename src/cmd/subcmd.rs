@@ -28,6 +28,7 @@ use makima_ui::AppSession;
 
 const SESSIONS_JSON_ONLY_ERR: &str =
     "the sessions command only supports --json; use `makima sessions --json`";
+const NO_MODELS_HINT: &str = "no models to list: log in to a provider with `makima auth login`; `makima auth status` shows them all";
 const SAVED_MARK: &str = "\x1b[32m✓\x1b[0m";
 const ENV_MARK: &str = "\x1b[33m~\x1b[0m";
 const CONFIGURED_MARK: &str = "\x1b[34m●\x1b[0m";
@@ -322,7 +323,11 @@ pub fn models(
 
     let policy = &config.provider.model_policy;
     smol::block_on(print_models(&providers, policy, refresh, &mut io::stdout()))
-        .context("print models")
+        .context("print models")?;
+    if providers.listed_models(policy).is_empty() {
+        eprintln!("{NO_MODELS_HINT}");
+    }
+    Ok(())
 }
 
 /// Writes each provider's listed models to {out} as soon as the provider has
