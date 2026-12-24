@@ -2818,14 +2818,19 @@ fn time_on_a_permission_prompt_does_not_spend_the_deadline(ctx: ToolContext, too
     });
 }
 
-#[test]
-fn withdrawn_prompt_resumes_the_deadline() {
+#[test_case(probe_ctx(prompting_ctx()), DEADLINE_PROBE_NAME ; "native")]
+#[test_case(
+    with_mcp(prompting_ctx(), &stub_session_with_result(&[(PROBE_QUALIFIED, "")], HOOK_OUTPUT_TEXT)),
+    PROBE_WIRE
+    ; "mcp"
+)]
+fn withdrawn_prompt_resumes_the_deadline(ctx: ToolContext, tool: &str) {
     smol::block_on(async {
-        let (mut ctx, _answers, events) = prompt_answering_ctx(probe_ctx(prompting_ctx()));
+        let (mut ctx, _answers, events) = prompt_answering_ctx(ctx);
         let (_run_trigger, run) = CancelToken::new();
         let scope = Arc::new(CallScope::new(
             TEST_ID.into(),
-            Arc::from(DEADLINE_PROBE_NAME),
+            Arc::from(tool),
             "prompt".into(),
             None,
             &run,
@@ -2833,14 +2838,14 @@ fn withdrawn_prompt_resumes_the_deadline() {
         ));
         ctx.call = Some(Arc::clone(&scope));
         let input = json!({});
-        let mut call = Box::pin(dispatch(&ctx, DEADLINE_PROBE_NAME, &input));
+        let mut call = Box::pin(dispatch(&ctx, tool, &input));
 
         open_prompt(&mut call, &events).await;
         assert!(ctx.deadline.is_paused());
         scope
             .move_to(CallHome {
                 id: TEST_ID.into(),
-                tool: Arc::from(DEADLINE_PROBE_NAME),
+                tool: Arc::from(tool),
                 summary: "prompt".into(),
                 moved_by: MovedBy::User,
             })
@@ -4111,25 +4116,22 @@ const SLOW_TOOL: &str = "slow";
 const SLOW_OUTPUT: &str = "slow done";
 const SLOW_ID: &str = "call_slow";
 
-#[test]
-fn a_call_moved_before_its_permission_check_asks_nobody() {
+#[test_case(hooked_with(prompting_ctx(), Some(Permission::Run), RecordingHook::default()).0, HOOK_TOOL_NAME ; "native")]
+#[test_case(
+    with_mcp(prompting_ctx(), &stub_session_with_result(&[(PROBE_QUALIFIED, "")], HOOK_OUTPUT_TEXT)),
+    PROBE_WIRE
+    ; "mcp"
+)]
+fn a_call_moved_before_its_permission_check_asks_nobody(mut ctx: ToolContext, tool: &str) {
     smol::block_on(async {
-        let permissions = Arc::new(PermissionManager::new(
-            PermissionsConfig::default(),
-            PathBuf::from(TEST_ROOT),
-            makima_config::ProjectConfig::discover(Path::new(TEST_ROOT)),
-            Arc::default(),
-        ));
         let (tx, rx) = flume::unbounded::<crate::Envelope>();
-        let mut ctx = stub_ctx_with_permissions(&AgentMode::Build, permissions);
         ctx.event_tx = crate::EventSender::new(tx);
         ctx.answers = Some(AnswerRouter::default());
         ctx.execution_agent_id = Some(AgentId::generate());
-        let (mut ctx, _hook) = hooked_with(ctx, Some(Permission::Run), RecordingHook::default());
         let (_run_trigger, run) = CancelToken::new();
         let scope = Arc::new(CallScope::new(
             TEST_ID.into(),
-            Arc::from(HOOK_TOOL_NAME),
+            Arc::from(tool),
             "prompt".into(),
             None,
             &run,
@@ -4138,52 +4140,46 @@ fn a_call_moved_before_its_permission_check_asks_nobody() {
         scope
             .move_to(CallHome {
                 id: TEST_ID.into(),
-                tool: Arc::from(HOOK_TOOL_NAME),
+                tool: Arc::from(tool),
                 summary: "prompt".into(),
                 moved_by: MovedBy::User,
             })
             .unwrap();
         ctx.call = Some(scope);
-        pin(&mut ctx);
 
-        let done = dispatch_pinned(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_PLAIN)).await;
+        let done = dispatch_pinned(&ctx, tool, &call_input(HOOK_PLAIN)).await;
         assert!(done.is_error);
         assert!(done.output.as_text().contains(MOVED_PERMISSION_ERR));
         assert_no_permission_request(&rx);
     });
 }
 
-#[test]
-fn a_move_withdraws_the_permission_prompt() {
+#[test_case(hooked_with(prompting_ctx(), Some(Permission::Run), RecordingHook::default()).0, HOOK_TOOL_NAME ; "native")]
+#[test_case(
+    with_mcp(prompting_ctx(), &stub_session_with_result(&[(PROBE_QUALIFIED, "")], HOOK_OUTPUT_TEXT)),
+    PROBE_WIRE
+    ; "mcp"
+)]
+fn a_move_withdraws_the_permission_prompt(mut ctx: ToolContext, tool: &'static str) {
     smol::block_on(async {
-        let permissions = Arc::new(PermissionManager::new(
-            PermissionsConfig::default(),
-            PathBuf::from(TEST_ROOT),
-            makima_config::ProjectConfig::discover(Path::new(TEST_ROOT)),
-            Arc::default(),
-        ));
         let (tx, rx) = flume::unbounded::<crate::Envelope>();
         let answers = AnswerRouter::default();
-        let mut ctx = stub_ctx_with_permissions(&AgentMode::Build, permissions);
         ctx.event_tx = crate::EventSender::new(tx);
         ctx.answers = Some(answers.clone());
         ctx.execution_agent_id = Some(AgentId::generate());
-        let (mut ctx, _hook) = hooked_with(ctx, Some(Permission::Run), RecordingHook::default());
         let (_run_trigger, run) = CancelToken::new();
         let scope = Arc::new(CallScope::new(
             TEST_ID.into(),
-            Arc::from(HOOK_TOOL_NAME),
+            Arc::from(tool),
             "prompt".into(),
             None,
             &run,
             None,
         ));
         ctx.call = Some(Arc::clone(&scope));
-        pin(&mut ctx);
 
-        let dispatch = smol::spawn(async move {
-            dispatch_pinned(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_PLAIN)).await
-        });
+        let dispatch =
+            smol::spawn(async move { dispatch_pinned(&ctx, tool, &call_input(HOOK_PLAIN)).await });
         let prompt = async {
             while let Ok(envelope) = rx.recv_async().await {
                 if let AgentEvent::PermissionRequest { ask, .. } = envelope.event {
@@ -4202,7 +4198,7 @@ fn a_move_withdraws_the_permission_prompt() {
         scope
             .move_to(CallHome {
                 id: TEST_ID.into(),
-                tool: Arc::from(HOOK_TOOL_NAME),
+                tool: Arc::from(tool),
                 summary: "prompt".into(),
                 moved_by: MovedBy::User,
             })

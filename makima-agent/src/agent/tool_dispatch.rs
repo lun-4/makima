@@ -1195,32 +1195,46 @@ async fn enforce_permission(
             scopes
         };
         let tool_key = ToolKey::native(name);
-        let (withdraw_trigger, ask_cancel) = ctx.cancel.child();
-        let decision = ctx.deadline.paused_while(async {
-            ctx.permissions
-                .enforce(
-                    &tool_key,
-                    &scopes,
-                    &ctx.event_tx,
-                    ctx.answer_scope(),
-                    id,
-                    &ask_cancel,
-                    ctx.restrict_write_to().as_deref(),
-                )
-                .await
-                .map_err(|e| e.to_string())
-        });
-        let withdrawn = async {
-            match &ctx.call {
-                Some(call) => call.moved().await,
-                None => std::future::pending().await,
-            }
-            withdraw_trigger.cancel();
-            Err(MOVED_PERMISSION_ERR.to_string())
-        };
-        futures_lite::future::or(decision, withdrawn).await?;
+        ask_permission(ctx, &tool_key, &scopes, id).await?;
     }
     Ok(())
+}
+
+/// Asks for permission with the deadline paused. A call that moves to the
+/// background meanwhile withdraws its question.
+async fn ask_permission(
+    ctx: &ToolContext,
+    tool: &ToolKey,
+    scopes: &crate::tools::PermissionScopes,
+    id: &str,
+) -> Result<(), String> {
+    if ctx.call.as_ref().is_some_and(|call| call.is_moved()) {
+        return Err(MOVED_PERMISSION_ERR.into());
+    }
+    let (withdraw_trigger, ask_cancel) = ctx.cancel.child();
+    let decision = ctx.deadline.paused_while(async {
+        ctx.permissions
+            .enforce(
+                tool,
+                scopes,
+                &ctx.event_tx,
+                ctx.answer_scope(),
+                id,
+                &ask_cancel,
+                ctx.restrict_write_to().as_deref(),
+            )
+            .await
+            .map_err(|e| e.to_string())
+    });
+    let withdrawn = async {
+        match &ctx.call {
+            Some(call) => call.moved().await,
+            None => std::future::pending().await,
+        }
+        withdraw_trigger.cancel();
+        Err(MOVED_PERMISSION_ERR.to_string())
+    };
+    futures_lite::future::or(decision, withdrawn).await
 }
 
 async fn execute_mcp_tool(
@@ -1251,33 +1265,7 @@ async fn execute_mcp_tool(
     let perm_scope = truncate_scope(&input.to_string(), MCP_PERM_SCOPE_MAX_BYTES);
     let perm_scopes = crate::tools::PermissionScopes::single(perm_scope);
 
-    if ctx.call.as_ref().is_some_and(|call| call.is_moved()) {
-        return done(MOVED_PERMISSION_ERR.into(), true);
-    }
-    let (withdraw_trigger, ask_cancel) = ctx.cancel.child();
-    let decision = ctx.deadline.paused_while(async {
-        ctx.permissions
-            .enforce(
-                &perm_tool,
-                &perm_scopes,
-                &ctx.event_tx,
-                ctx.answer_scope(),
-                id,
-                &ask_cancel,
-                ctx.mode.plan_path(),
-            )
-            .await
-            .map_err(|e| e.to_string())
-    });
-    let withdrawn = async {
-        match &ctx.call {
-            Some(call) => call.moved().await,
-            None => std::future::pending().await,
-        }
-        withdraw_trigger.cancel();
-        Err(MOVED_PERMISSION_ERR.to_string())
-    };
-    if let Err(e) = futures_lite::future::or(decision, withdrawn).await {
+    if let Err(e) = ask_permission(ctx, &perm_tool, &perm_scopes, id).await {
         return done(e, true);
     }
     if let Some(reason) = ctx.tool_abort.get() {
