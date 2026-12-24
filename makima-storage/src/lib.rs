@@ -97,6 +97,16 @@ pub enum StorageError {
     Store(#[from] store::StoreError),
 }
 
+impl StorageError {
+    /// The error of the store, when that is what failed.
+    pub fn store(&self) -> Option<&store::StoreError> {
+        match self {
+            Self::Store(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), StorageError> {
     atomic_write_at(&atomic_destination(path)?, data)
 }

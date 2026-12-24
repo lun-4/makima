@@ -111,6 +111,22 @@ pub enum SessionError {
     LegacyQueueNotAdopted { session_id: MakimaId },
 }
 
+impl SessionError {
+    /// The error of the store, whichever way it came.
+    pub fn store(&self) -> Option<&StoreError> {
+        match self {
+            Self::Store(error) => Some(error),
+            Self::Storage(error) => error.store(),
+            _ => None,
+        }
+    }
+
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Self::Storage(StorageError::NotFound(_)))
+            || matches!(self.store(), Some(StoreError::NotFound(_)))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionMeta {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

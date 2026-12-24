@@ -7,10 +7,7 @@ use std::time::{Duration, Instant};
 use event_listener::{Event, EventListener};
 use makima_domain::LockExt;
 
-use super::{
-    AppendAck, CwdKey, JournalHead, LeaseToken, ListFilter, LockBeat, NewSession, RecordIn,
-    RecordPage, SessionSummary, Setting, Store, StoreError, StoreStatus, TrustedFolder,
-};
+use super::{Store, StoreError, StoreStatus};
 
 /// Every call counts while it runs, so [`Self::hold`] knows when nothing is on
 /// its way to the old store any more.
@@ -142,7 +139,7 @@ impl Drop for StoreHold<'_> {
 }
 
 macro_rules! pass_on {
-    ($($name:ident($($arg:ident: $ty:ty),*) -> $ok:ty;)*) => {
+    ($($kind:ident $name:ident($($arg:ident: $ty:ty),*) -> $ok:ty;)*) => {
         $(fn $name(&self, $($arg: $ty),*) -> Result<$ok, StoreError> {
             self.call(|store| store.$name($($arg),*))
         })*
@@ -150,37 +147,7 @@ macro_rules! pass_on {
 }
 
 impl Store for SwapStore {
-    pass_on! {
-        publish_session(lease: &LeaseToken, head: NewSession, records: Vec<RecordIn>) -> AppendAck;
-        publish_stage(lease: &LeaseToken, session_id: &str, base_ord: u64, records: Vec<RecordIn>) -> ();
-        append(lease: &LeaseToken, session_id: &str, base_ord: u64, records: Vec<RecordIn>) -> AppendAck;
-        rewrite_legacy_stage(lease: &LeaseToken, session_id: &str, base_ord: u64, records: Vec<RecordIn>) -> ();
-        rewrite_legacy_commit(lease: &LeaseToken, session_id: &str, expected_log_version: u32, expected_next_ord: u64, staged_count: u64) -> AppendAck;
-        journal_head(session_id: &str) -> Option<JournalHead>;
-        records(session_id: &str, after_ord: Option<u64>, limit_bytes: usize) -> RecordPage;
-        list(filter: &ListFilter) -> Vec<SessionSummary>;
-        latest(cwd: &CwdKey) -> Option<String>;
-        schema_version() -> u32;
-        delete_session(session_id: &str, own: Option<&LeaseToken>) -> ();
-        claim(session_id: &str, pid: u32, previous: Option<&LeaseToken>) -> Option<LeaseToken>;
-        heartbeat(lease: &LeaseToken) -> LockBeat;
-        release(lease: &LeaseToken) -> ();
-        open_elsewhere(session_id: &str, own: Option<&LeaseToken>) -> bool;
-        settings(keys: &[String]) -> Vec<Setting>;
-        put_settings(expected: &[Setting], writes: &[Setting]) -> bool;
-        push_recent_model(model: &str, max: usize) -> Vec<String>;
-        recent_models(limit: usize) -> Vec<String>;
-        push_input_history(entry: &str, cap: usize) -> ();
-        input_history(limit: usize) -> Vec<String>;
-        trusted_folders() -> Vec<TrustedFolder>;
-        trust_folder(path: &str, files: &[String]) -> bool;
-        cover_trusted_file(path: &str, file: &str) -> bool;
-        reject_folder(path: &str) -> bool;
-        forget_folder(candidates: &[String]) -> bool;
-        plugin_state_get(lease: &LeaseToken, plugin: &str, key: &str) -> Option<String>;
-        plugin_state_put(lease: &LeaseToken, plugin: &str, key: &str, value: &str) -> ();
-        plugin_state_delete(lease: &LeaseToken, plugin: &str, key: &str) -> ();
-    }
+    crate::store_methods!(pass_on);
 
     fn status(&self) -> StoreStatus {
         self.current().status()

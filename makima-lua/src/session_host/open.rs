@@ -20,11 +20,11 @@ use makima_protocol::session::{
 };
 use makima_providers::PreparedProvider;
 use makima_providers::provider::Provider;
+use makima_storage::StateDir;
 use makima_storage::defaults::DefaultsStore;
 use makima_storage::session_lock::{self, ResumeBlock, STALE_AFTER};
-use makima_storage::sessions::{SessionError, SessionSummary};
+use makima_storage::sessions::SessionSummary;
 use makima_storage::store::{LeaseToken, StoreError, StoreStatus};
-use makima_storage::{StateDir, StorageError};
 
 use super::handover::TOO_LATE;
 use super::lock::SessionLockState;
@@ -110,21 +110,8 @@ impl From<RpcError> for Refusal {
     }
 }
 
-fn store_disconnected(error: &SessionError) -> bool {
-    matches!(
-        error,
-        SessionError::Store(StoreError::Disconnected)
-            | SessionError::Storage(StorageError::Store(StoreError::Disconnected))
-    )
-}
-
-fn open_disconnected(error: &OpenSessionError) -> bool {
-    match error {
-        OpenSessionError::Store(StoreError::Disconnected)
-        | OpenSessionError::Storage(StorageError::Store(StoreError::Disconnected)) => true,
-        OpenSessionError::Load(error) => store_disconnected(error),
-        _ => false,
-    }
+fn is_outage(error: &OpenSessionError) -> bool {
+    matches!(error.store(), Some(StoreError::Disconnected))
 }
 
 /// While the store is out of reach, names the step the outage stopped rather
@@ -141,13 +128,17 @@ fn open_failure(storage: &StateDir, action: &str, error: String) -> Refusal {
 }
 
 /// What a session that did not load tells the user.
-fn load_failure(storage: &StateDir, reason: OpenReason, error: OpenSessionError) -> Refusal {
+pub(super) fn load_failure(
+    storage: &StateDir,
+    reason: OpenReason,
+    error: OpenSessionError,
+) -> Refusal {
     let action = match reason {
         OpenReason::Planning => LOAD_PLANNING_ACTION,
         OpenReason::Reload | OpenReason::Restart => RELOAD_ACTION,
         OpenReason::Tab | OpenReason::Startup | OpenReason::Reset => LOAD_ACTION,
     };
-    if open_disconnected(&error) {
+    if is_outage(&error) {
         return Refusal::disconnected(action);
     }
     let busy = matches!(
@@ -581,7 +572,7 @@ impl SessionHost {
             set_title(&storage, session_id, title)
                 .await
                 .map_err(|error| {
-                    if open_disconnected(&error) {
+                    if is_outage(&error) {
                         Refusal::disconnected(SET_TITLE_ACTION)
                     } else {
                         error.to_string().into()

@@ -85,6 +85,18 @@ pub enum OpenSessionError {
     Recovery(#[from] CheckpointError),
 }
 
+impl OpenSessionError {
+    /// The error of the store, whichever way it came.
+    pub fn store(&self) -> Option<&StoreError> {
+        match self {
+            Self::Store(error) => Some(error),
+            Self::Storage(error) => error.store(),
+            Self::Load(error) => error.store(),
+            _ => None,
+        }
+    }
+}
+
 pub struct SessionOpening {
     pub session: StoredSession,
     pub model: Model,
@@ -134,10 +146,11 @@ pub fn claim_source(
             }
             (session, true)
         }
-        (
-            SessionSource::New(seed) | SessionSource::ExistingOrNew(seed),
-            Err(SessionError::Storage(StorageError::NotFound(_))),
-        ) => (seed, false),
+        (SessionSource::New(seed) | SessionSource::ExistingOrNew(seed), Err(error))
+            if error.is_not_found() =>
+        {
+            (seed, false)
+        }
         (_, Err(error)) => return Err(error.into()),
     };
     Ok(ClaimedSource {

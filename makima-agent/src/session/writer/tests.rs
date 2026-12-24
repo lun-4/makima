@@ -1,6 +1,6 @@
 use super::{
-    ABANDONED, CLOSED, DELETED, INITIAL_BACKOFF, MAX_INITIALIZE_ATTEMPTS, OUTCOME_UNKNOWN, Record,
-    STALLED, SessionWriter, StoredSession, Target, WriterStatus, forget,
+    ABANDONED, CLOSED, DELETED, Failure, INITIAL_BACKOFF, MAX_INITIALIZE_ATTEMPTS, OUTCOME_UNKNOWN,
+    Record, STALLED, SessionWriter, StoredSession, Target, WriterStatus, failure, forget,
 };
 use crate::journal::{JournalChange, JournalCommit, SessionJournal};
 use crate::test_util::{GateCall, GateStore, HANG_GUARD, gated_writer, poll_until, stored_records};
@@ -9,14 +9,15 @@ use makima_domain::conversation::ConversationState;
 use makima_domain::id::{AgentId, MakimaId};
 use makima_domain::{ModelId, Post, PostLevel, StoredTokenUsage};
 use makima_providers::{Message, TokenUsage};
-use makima_storage::StateDir;
 use makima_storage::session_lock::{self, LockBeat, STALE_AFTER};
 use makima_storage::session_state::StateChange;
+use makima_storage::sessions::SessionError;
 use makima_storage::sessions::{LegacyPlan, SESSIONS_DIR, SessionMeta, StoredPost, load_jsonl};
 use makima_storage::store::{
     CwdKey, LeaseToken, NewSession, RecordIn, SqliteStore, Store, StoreError, StoreStatus,
     WRITE_BATCH_BYTES, contract::ManualClock, fault::FaultStore, install,
 };
+use makima_storage::{StateDir, StorageError};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -905,6 +906,21 @@ fn session_deleted_while_its_owner_stalled_is_lost_and_dropped() {
         assert!(!store.open_elsewhere(&id, None).unwrap());
         assert!(store.journal_head(&id).unwrap().is_none());
     });
+}
+
+/// An error that came through the state files is the same error.
+#[test_case(StoreError::Disconnected, Failure::Unreachable; "disconnected")]
+#[test_case(StoreError::Timeout, Failure::Unreachable; "timeout")]
+#[test_case(StoreError::Busy, Failure::Unreachable; "busy")]
+#[test_case(injected(), Failure::Transient; "io")]
+#[test_case(StoreError::OpenElsewhere, Failure::Transient; "open elsewhere")]
+#[test_case(StoreError::LeaseLost { session_id: String::new() }, Failure::Terminal; "lease lost")]
+#[test_case(StoreError::AppendConflict { session_id: String::new(), ord: 0 }, Failure::Terminal; "conflict")]
+#[test_case(StoreError::TooLarge { bytes: 2, limit: 1 }, Failure::Terminal; "too large")]
+#[test_case(StoreError::NotFound(String::new()), Failure::Deleted; "not found")]
+fn a_store_error_is_retried_alike_however_it_arrives(error: StoreError, expected: Failure) {
+    assert!(failure(&SessionError::Store(error.clone())) == expected);
+    assert!(failure(&SessionError::Storage(StorageError::Store(error))) == expected);
 }
 
 /// A close during a retry's backoff stops the writer at once.

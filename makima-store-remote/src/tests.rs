@@ -8,6 +8,7 @@ use async_tungstenite::{WebSocketStream, accept_async, client_async_with_config}
 use event_listener::Listener;
 use futures_lite::{AsyncReadExt, FutureExt, StreamExt};
 use makima_domain::LockExt;
+use makima_domain::id::MakimaId;
 use makima_storage::session_lock::STALE_AFTER;
 use makima_storage::sessions::publish_new_session;
 use makima_storage::store::contract::ManualClock;
@@ -17,7 +18,7 @@ use makima_storage::store::{
     StoreError, StoreStatus,
 };
 use rusqlite::TransactionBehavior;
-use serde_json::Value;
+use serde_json::{Value, json};
 use smol::channel::{self, Sender};
 use smol::net::{TcpListener, TcpStream};
 use tempfile::TempDir;
@@ -1104,6 +1105,59 @@ fn calls_in_flight_are_bounded_per_connection() {
     drop(busy);
 
     assert_eq!(first.id, Some(STUCK_WRITE_ID));
+    running.stop();
+}
+
+#[test]
+fn a_refused_write_crosses_the_socket_as_it_always_did() {
+    const CALL: u64 = 5;
+    let harness = Harness::new();
+    let running = harness.start();
+    let session_id = MakimaId::generate().to_string();
+    let append = Request::Append {
+        lease: LeaseToken {
+            session_id: session_id.clone(),
+            token: "nobody's".into(),
+            pid: 1,
+        },
+        session_id: session_id.clone(),
+        base_ord: 0,
+        records: Vec::new(),
+    };
+    let answer = smol::block_on(async {
+        let mut ws = raw_socket(harness.addr, &harness.url).await;
+        let hello = Request::hello(&harness.token);
+        for request in [
+            RpcRequest::new(HELLO_ID, hello),
+            RpcRequest::new(CALL, append),
+        ] {
+            let text = serde_json::to_string(&request).unwrap();
+            ws.send(Message::text(text)).await.unwrap();
+        }
+        loop {
+            let text = match ws.next().await {
+                Some(Ok(Message::Text(text))) => text,
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
+                other => panic!("the server closed before answering: {other:?}"),
+            };
+            let answer: Value = serde_json::from_str(&text).unwrap();
+            if answer["id"] == CALL {
+                return answer;
+            }
+        }
+    });
+    assert_eq!(
+        answer,
+        json!({
+            "jsonrpc": "2.0",
+            "id": CALL,
+            "error": {
+                "code": -32000,
+                "message": format!("session {session_id} not found"),
+                "data": {"NotFound": session_id},
+            },
+        })
+    );
     running.stop();
 }
 

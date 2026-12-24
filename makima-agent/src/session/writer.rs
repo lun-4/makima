@@ -382,17 +382,20 @@ enum Failure {
 }
 
 fn failure(error: &SessionError) -> Failure {
+    if error.is_not_found() {
+        return Failure::Deleted;
+    }
+    error.store().map_or(Failure::Transient, store_failure)
+}
+
+fn store_failure(error: &StoreError) -> Failure {
+    if error.is_passing() {
+        return Failure::Unreachable;
+    }
     match error {
-        SessionError::Store(StoreError::Disconnected | StoreError::Timeout | StoreError::Busy) => {
-            Failure::Unreachable
-        }
-        SessionError::Store(
-            StoreError::LeaseLost { .. }
-            | StoreError::AppendConflict { .. }
-            | StoreError::TooLarge { .. },
-        ) => Failure::Terminal,
-        SessionError::Store(StoreError::NotFound(_))
-        | SessionError::Storage(StorageError::NotFound(_)) => Failure::Deleted,
+        StoreError::LeaseLost { .. }
+        | StoreError::AppendConflict { .. }
+        | StoreError::TooLarge { .. } => Failure::Terminal,
         _ => Failure::Transient,
     }
 }
@@ -817,7 +820,7 @@ impl Actor {
                 Err(error) => error,
             };
             let mut kind = failure(&error);
-            if batch.atomic && matches!(error, SessionError::Store(StoreError::TooLarge { .. })) {
+            if batch.atomic && matches!(error.store(), Some(StoreError::TooLarge { .. })) {
                 return Written::Ended(self.fail_batch(batch, error));
             }
             if batch.atomic && kind == Failure::Transient {
@@ -912,7 +915,7 @@ impl Actor {
                 }
                 Err(error) => error,
             };
-            let unreachable = failure(&SessionError::Store(error.clone())) == Failure::Unreachable;
+            let unreachable = error.is_passing();
             let error = writer_error(self.session_id, error);
             self.report(Some(error.clone()));
             self.fail_atomic(&error);

@@ -14,6 +14,7 @@ pub mod contract;
 pub mod fault;
 pub mod import;
 pub mod import_state;
+mod methods;
 pub mod netfs;
 mod registry;
 pub mod settings;
@@ -205,6 +206,14 @@ pub enum StoreError {
         "state dir {path} is on a shared mount ({fstype}); run `makima storage serve` on the host so this makima connects to it, or keep the state dir on a local disk"
     )]
     NetworkFilesystem { path: String, fstype: String },
+}
+
+impl StoreError {
+    /// Whether the same call may go through later: the store could not be
+    /// reached, did not answer or stayed locked.
+    pub fn is_passing(&self) -> bool {
+        matches!(self, Self::Disconnected | Self::Timeout | Self::Busy)
+    }
 }
 
 impl From<std::io::Error> for StoreError {

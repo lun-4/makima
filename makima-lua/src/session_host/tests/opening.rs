@@ -7,10 +7,14 @@ use std::sync::Arc;
 use makima_agent::actor::ConfigChange;
 use makima_agent::permissions::{PermissionAnswer, PermissionCheck};
 use makima_agent::plan_state::content_sha256;
+use makima_agent::session::OpenSessionError;
 use makima_agent::session::writer::StoredSession;
 use makima_agent::{AgentId, AgentMode, ModeDef, ModeId, SessionMailbox, TurnId};
 use makima_config::{DEFAULT_COMPACTION_STRATEGY, ToolKey};
+use makima_domain::id::MakimaId;
 use makima_domain::{LockExt, ThinkingConfig};
+use makima_protocol::rpc::RpcError;
+use makima_protocol::session::SESSION_REFUSED_CODE as REFUSED_CODE;
 use makima_protocol::session::{OpenParams, OpenReason, OpenSession};
 use makima_providers::model::FastSupport;
 use makima_providers::{ContentBlock, Message, ModelId, Role};
@@ -18,6 +22,7 @@ use makima_storage::StorageError;
 use makima_storage::plans::{
     ApprovedPlan, PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanSlot,
 };
+use makima_storage::session_lock::ResumeBlock;
 use makima_storage::session_state::{StateChange, StoredStateRecord, StoredTurnOrigin};
 use makima_storage::sessions::{HistorySnapshot, SessionError};
 use makima_storage::store::fault::FaultStore;
@@ -26,7 +31,7 @@ use serde_json::json;
 use test_case::test_case;
 
 use super::super::lock::claim_lock;
-use super::super::open::OPEN_PANICKED;
+use super::super::open::{OPEN_PANICKED, Refusal, load_failure};
 use super::super::runtime::{ProviderSource, SessionRuntime, publish_claimed};
 use super::{Fixture, PROVIDER, STARTUP_MODEL, prepared, push_root_config, release, root_config};
 use crate::provider_usage::ProviderSlot;
@@ -282,6 +287,31 @@ fn deleted_session_is_not_brought_back(reload: bool) {
         Err(SessionError::Storage(StorageError::NotFound(_)))
     ));
     assert!(claim_lock(&fixture.storage, &id).is_ok());
+}
+
+/// An outage and a session that somebody has are waited for. What is refused
+/// for good is not, and must not look like either. A locked database is no
+/// owner of the session.
+#[test_case(StoreError::Disconnected.into(), -32012; "outage")]
+#[test_case(StorageError::from(StoreError::Disconnected).into(), -32012; "outage in storage")]
+#[test_case(SessionError::from(StoreError::Disconnected).into(), -32012; "outage in loading")]
+#[test_case(SessionError::from(StorageError::from(StoreError::Disconnected)).into(), -32012; "outage in storage in loading")]
+#[test_case(OpenSessionError::Busy(MakimaId::generate()), -32016; "busy")]
+#[test_case(ResumeBlock::OpenElsewhere.into(), -32016; "open elsewhere")]
+#[test_case(StoreError::Busy.into(), REFUSED_CODE; "locked database")]
+#[test_case(StoreError::Timeout.into(), REFUSED_CODE; "timeout")]
+#[test_case(SessionError::from(StoreError::Busy).into(), REFUSED_CODE; "locked database in loading")]
+#[test_case(SessionError::from(StorageError::NotFound(String::new())).into(), REFUSED_CODE; "not found")]
+#[test_case(ResumeBlock::OtherCwd(String::new()).into(), REFUSED_CODE; "other directory")]
+fn why_a_session_did_not_open_crosses_as_it_always_did(error: OpenSessionError, code: i64) {
+    let fixture = Fixture::new();
+    let refusal = load_failure(&fixture.storage, OpenReason::Startup, error);
+    let sent = RpcError::from(refusal.clone());
+    assert_eq!(
+        (sent.code, sent.message.as_str()),
+        (code, refusal.message.as_str())
+    );
+    assert_eq!(Refusal::from(sent), refusal);
 }
 
 #[test]
