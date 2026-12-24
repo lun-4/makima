@@ -107,6 +107,15 @@ impl Out {
         });
     }
 
+    /// As [`Self::notice`], about a thread.
+    pub(crate) fn news(&mut self, text: String, thread: Option<String>) {
+        self.notices.push(Notice {
+            text,
+            is_error: false,
+            thread,
+        });
+    }
+
     pub(crate) fn take_notices(&mut self) -> Vec<Notice> {
         mem::take(&mut self.notices)
     }

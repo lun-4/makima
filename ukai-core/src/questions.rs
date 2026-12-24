@@ -18,13 +18,33 @@ pub(crate) enum Asker {
     Screen(QuestionId),
     /// Only a failure is told, as a notice.
     Nobody,
-    #[allow(dead_code, reason = "its part is not built yet, as with the next two")]
-    NewThread,
-    #[allow(dead_code)]
+    NewThread(Topic),
     Revocation,
     /// An open thread, by its id.
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "its part is not built yet")]
     Thread(String),
+}
+
+/// What the form for a new thread wants to know.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Topic {
+    /// Where a message goes.
+    Way,
+    /// What copying the project takes.
+    Copy,
+    Models,
+    /// Not only to know: this starts the thread.
+    Start,
+}
+
+impl Asker {
+    /// A newer question takes the place of the one before, which gets no answer any more.
+    fn wants_newest(&self) -> bool {
+        matches!(
+            self,
+            Self::Revocation | Self::NewThread(Topic::Way | Topic::Copy | Topic::Models)
+        )
+    }
 }
 
 /// What a part wants to know, on its way here.
@@ -52,6 +72,15 @@ pub(crate) struct Questions(BTreeMap<StreamId, Question>);
 
 impl Questions {
     pub(crate) fn ask(&mut self, turn: &mut Turn<'_>, asked: Asked) {
+        if asked.asker.wants_newest() {
+            self.0.retain(|stream, question| {
+                let is_older = question.asked.asker == asked.asker;
+                if is_older {
+                    turn.out.close(*stream);
+                }
+                !is_older
+            });
+        }
         let via = match &turn.known.way {
             Ok(via) => *via,
             Err(reason) => {
@@ -73,7 +102,7 @@ fn answer(turn: &mut Turn<'_>, Asked { id, asker, .. }: Asked, answer: Result<Ra
         }
         (Asker::Nobody, Err(error)) => turn.out.notice(error.message, true),
         (Asker::Nobody, Ok(_)) => {}
-        (asker @ (Asker::NewThread | Asker::Revocation | Asker::Thread(_)), answer) => {
+        (asker @ (Asker::NewThread(_) | Asker::Revocation | Asker::Thread(_)), answer) => {
             turn.out.pass_on(Answered { id, asker, answer });
         }
     }
@@ -140,12 +169,19 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::{effect::Via, known::NOT_CONNECTED, out::Out, replay::Replay, stored::Stored};
+    use crate::{
+        effect::{Effect, Via},
+        known::NOT_CONNECTED,
+        out::Out,
+        replay::Replay,
+        stored::Stored,
+    };
 
     const METHOD: &str = "_ukai/threads/route";
     const REASON: &str = "desk is offline";
     const CODE: i64 = -32002;
     const STREAM: StreamId = StreamId(1);
+    const ASKER: Asker = Asker::NewThread(Topic::Way);
 
     #[test_case(None, "null" ; "an_answer")]
     #[test_case(Some(CODE), "[1]" ; "a_failure_with_what_it_is_about")]
@@ -153,7 +189,7 @@ mod tests {
         let mut known = Known::new(&Replay::start(""), Stored::default());
         known.way = Ok(Via::Daemon);
         let mut out = Out::default();
-        let id = out.ask(Asker::NewThread, Call::without_params(METHOD));
+        let id = out.ask(ASKER, Call::without_params(METHOD));
         let asked = out.take_asked().remove(0);
         let now = Time::default();
         let (known, out) = (&mut known, &mut out);
@@ -172,7 +208,7 @@ mod tests {
             assert!(questions.received(&mut turn, STREAM, line.as_bytes()));
         }
         let [answered] = turn.out.take_answered().try_into().ok().unwrap();
-        assert_eq!((answered.id, answered.asker), (id, Asker::NewThread));
+        assert_eq!((answered.id, answered.asker), (id, ASKER));
         match answered.answer {
             Ok(answer) => assert_eq!((None, answer.text()), (code, data)),
             Err(failure) => {
@@ -183,6 +219,29 @@ mod tests {
                 assert_eq!(failure.data.unwrap().text(), data);
             }
         }
+    }
+
+    #[test_case(ASKER, ASKER, true ; "the_same_again")]
+    #[test_case(ASKER, Asker::NewThread(Topic::Copy), false ; "something_else")]
+    #[test_case(Asker::Nobody, Asker::Nobody, false ; "what_only_has_to_be_done")]
+    fn a_newer_question_takes_the_place_of(older: Asker, newer: Asker, is_dropped: bool) {
+        let mut known = Known::new(&Replay::start(""), Stored::default());
+        known.way = Ok(Via::Daemon);
+        let mut out = Out::default();
+        for asker in [older, newer] {
+            out.ask(asker, Call::without_params(METHOD));
+        }
+        let asked = out.take_asked();
+        let now = Time::default();
+        let (known, out) = (&mut known, &mut out);
+        let mut turn = Turn { now, known, out };
+        let mut questions = Questions::default();
+        for asked in asked {
+            questions.ask(&mut turn, asked);
+        }
+        let closed = Effect::Close { stream: STREAM };
+        assert_eq!(turn.out.take().contains(&closed), is_dropped);
+        assert!(turn.out.take_answered().is_empty());
     }
 
     #[test]
@@ -196,5 +255,151 @@ mod tests {
         Questions::default().ask(&mut Turn { now, known, out }, asked);
         let answered = out.take_answered().remove(0);
         assert_eq!(answered.answer, Err(Failure::here(NOT_CONNECTED)));
+    }
+}
+
+/// A page with a daemon that answers what a test says.
+#[cfg(test)]
+pub(crate) mod desk {
+    use std::collections::VecDeque;
+
+    use serde_json::{Value, json};
+    use ukai_protocol::HELLO;
+
+    use crate::{
+        Action, Effect, Input, Start,
+        replay::Replay,
+        values::StreamId,
+        view::View,
+        wire::{LIST_NODES, LIST_PROJECTS, LIST_THREADS},
+    };
+
+    pub(crate) struct Desk {
+        replay: Replay,
+        /// With all that was saved.
+        start: Start,
+        machines: Vec<String>,
+        projects: Vec<String>,
+        /// What was asked and not answered yet.
+        waiting: Vec<(StreamId, Value)>,
+        views: Vec<View>,
+    }
+
+    impl Desk {
+        /// Each machine and each project has its name as its id.
+        pub(crate) fn new(machines: &[&str], projects: &[&str]) -> Self {
+            let mut start = Replay::start("");
+            start.is_served = true;
+            let mut desk = Self {
+                replay: Replay::new(start.clone()),
+                start,
+                machines: machines.iter().map(ToString::to_string).collect(),
+                projects: projects.iter().map(ToString::to_string).collect(),
+                waiting: Vec::new(),
+                views: Vec::new(),
+            };
+            desk.connect();
+            desk
+        }
+
+        /// The app is killed, and comes back with what it had saved.
+        pub(crate) fn restart(&mut self) {
+            self.replay = Replay::new(self.start.clone());
+            self.waiting.clear();
+            self.views.clear();
+            self.connect();
+        }
+
+        fn connect(&mut self) {
+            self.give(Input::Awake);
+            let machines = &self.machines;
+            let nodes = machines
+                .iter()
+                .map(|name| json!({ "id": name, "name": name, "online": true, "this": false }));
+            let projects = self.projects.iter().map(|name| {
+                let primary = json!({ "machine": machines[0], "path": "/" });
+                json!({ "id": name, "name": name, "primary": primary, "copies": [] })
+            });
+            let (nodes, projects) = (nodes.collect(), projects.collect());
+            self.answer(LIST_NODES, &nodes);
+            self.answer(LIST_PROJECTS, &projects);
+            self.answer(LIST_THREADS, &json!([]));
+        }
+
+        pub(crate) fn wait(&mut self, ms: u64) {
+            self.replay.wait(ms);
+            self.give(Input::Tick);
+        }
+
+        pub(crate) fn sleep(&mut self) {
+            self.give(Input::Asleep);
+        }
+
+        pub(crate) fn act(&mut self, action: Action) {
+            self.give(Input::Act(action));
+        }
+
+        fn give(&mut self, input: Input) {
+            let mut inputs = VecDeque::from([input]);
+            while let Some(input) = inputs.pop_front() {
+                for effect in self.replay.give(input) {
+                    match effect {
+                        Effect::Open { stream, .. } => {
+                            let welcome = json!({ "id": 1, "result": { "node": "" } });
+                            inputs.push_back(said(stream, &welcome));
+                        }
+                        Effect::Write { stream, bytes } => {
+                            let asked: Value = serde_json::from_slice(&bytes).unwrap();
+                            if asked["method"] != HELLO {
+                                self.waiting.push((stream, asked));
+                            }
+                        }
+                        Effect::Close { stream } => self.waiting.retain(|(of, _)| *of != stream),
+                        Effect::Save { slot, text, .. } => {
+                            self.start.stored.remove(&slot);
+                            self.start.stored.extend(text.map(|text| (slot, text)));
+                        }
+                        Effect::Show(views) => {
+                            self.views.extend(views);
+                            inputs.push_back(Input::Drawn);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        /// The parameters of every such question that waits for its answer.
+        pub(crate) fn asked(&self, method: &str) -> Vec<&Value> {
+            let asked = self.waiting.iter().map(|(_, asked)| asked);
+            let asked = asked.filter(|asked| asked["method"] == method);
+            asked.map(|asked| &asked["params"]).collect()
+        }
+
+        fn say(&mut self, method: &str, what: &str, answer: &Value) {
+            let mut waiting = self.waiting.iter();
+            let at = waiting.position(|(_, asked)| asked["method"] == method);
+            let (stream, asked) = self.waiting.remove(at.expect("it was asked"));
+            self.give(said(stream, &json!({ "id": asked["id"], what: answer })));
+        }
+
+        pub(crate) fn answer(&mut self, method: &str, result: &Value) {
+            self.say(method, "result", result);
+        }
+
+        pub(crate) fn fail(&mut self, method: &str, code: i64, message: &str, data: &Value) {
+            let error = json!({ "code": code, "message": message, "data": data });
+            self.say(method, "error", &error);
+        }
+
+        /// Everything that was shown since the last call.
+        pub(crate) fn views(&mut self) -> Vec<View> {
+            std::mem::take(&mut self.views)
+        }
+    }
+
+    fn said(stream: StreamId, message: &Value) -> Input {
+        let bytes = format!("{message}\n").into_bytes();
+        Input::Received { stream, bytes }
     }
 }

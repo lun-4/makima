@@ -6,10 +6,12 @@ use crate::{
     input::{Input, Start},
     known::Known,
     network::Network,
+    new_thread::Form,
     out::Out,
     part::{Part, Turn},
     questions::{Answered, Asker, Questions},
-    stored::{SLOT, Stored},
+    revocation::Revoking,
+    stored::{Drafts, SLOT, Stored},
     time::Time,
     values::SaveId,
     view::View,
@@ -24,6 +26,8 @@ pub struct Core {
     network: Network,
     daemon: Daemon,
     questions: Questions,
+    new_thread: Form,
+    revoking: Revoking,
     /// As the parts know it.
     way: Result<Via, String>,
     /// As it is in its slot, or on the way there.
@@ -42,17 +46,21 @@ impl Core {
     #[must_use]
     pub fn new(start: &Start) -> Self {
         let loaded = Stored::load(&start.stored);
+        let (drafts, drafts_problem) = Drafts::load(&start.stored);
         let mut out = Out::default();
-        if let Some(problem) = loaded.problem {
+        for problem in loaded.problem.into_iter().chain(drafts_problem) {
             let text = format!("What this device had stored cannot be read: {problem}");
             out.notice(text, true);
         }
         let saved = (!loaded.is_moved).then(|| loaded.stored.clone());
         let mut known = Known::new(start, loaded.stored);
+        known.drafts = drafts;
         Self {
             network: Network::new(start, &mut known),
             daemon: Daemon::new(),
             questions: Questions::default(),
+            new_thread: Form::default(),
+            revoking: Revoking::default(),
             way: known.way.clone(),
             known,
             out,
@@ -85,6 +93,7 @@ impl Core {
         }
         self.pass_on(now);
         self.save();
+        self.known.drafts.save(now, &mut self.out);
         self.show();
         self.tell_deadline(now);
         self.out.take()
@@ -114,16 +123,19 @@ impl Core {
     }
 
     /// Every part, with what they have at hand.
-    fn split(&mut self, now: Time) -> (Turn<'_>, [&mut dyn Part; 3]) {
+    fn split(&mut self, now: Time) -> (Turn<'_>, [&mut dyn Part; 5]) {
         let Self {
             known,
             out,
             network,
             daemon,
             questions,
+            new_thread,
+            revoking,
             ..
         } = self;
-        (Turn { now, known, out }, [network, daemon, questions])
+        let parts: [&mut dyn Part; 5] = [network, daemon, questions, new_thread, revoking];
+        (Turn { now, known, out }, parts)
     }
 
     fn take(&mut self, now: Time, input: Input) {
@@ -150,6 +162,7 @@ impl Core {
             }
             Input::Asleep => {
                 let mut turn = turn_of(now, &mut self.known, &mut self.out);
+                turn.known.drafts.hurry();
                 self.network.asleep(&mut turn);
                 self.daemon.asleep(&mut turn);
             }
@@ -199,15 +212,22 @@ impl Core {
                 self.network.forget(&mut turn);
                 self.forget(now);
             }
-            Action::Revoke(_)
-            | Action::NewThread(_)
-            | Action::Open { .. }
-            | Action::Leave { .. }
-            | Action::Thread { .. } => self.out.log(NOT_BUILT.to_owned()),
+            Action::Revoke(act) => {
+                let mut turn = turn_of(now, &mut self.known, &mut self.out);
+                self.revoking.act(&mut turn, act);
+            }
+            Action::NewThread(act) => {
+                let mut turn = turn_of(now, &mut self.known, &mut self.out);
+                self.new_thread.act(&mut turn, act);
+            }
+            Action::Open { .. } | Action::Leave { .. } | Action::Thread { .. } => {
+                self.out.log(NOT_BUILT.to_owned())
+            }
         }
     }
 
     fn forget(&mut self, now: Time) {
+        self.known.drafts.forget();
         let (mut turn, parts) = self.split(now);
         for part in parts {
             part.forgot(&mut turn);
@@ -260,6 +280,8 @@ impl Core {
         self.network.show(&self.known, &mut views);
         self.daemon.show(&self.known, &mut views);
         self.questions.show(&self.known, &mut views);
+        self.new_thread.show(&self.known, &mut views);
+        self.revoking.show(&self.known, &mut views);
         views.extend(self.out.take_notices().into_iter().map(View::Notice));
         if !views.is_empty() {
             self.is_drawing = true;
@@ -268,8 +290,10 @@ impl Core {
     }
 
     fn tell_deadline(&mut self, now: Time) {
-        let (_, parts) = self.split(now);
-        let next = parts.into_iter().filter_map(|part| part.deadline()).min();
+        let (turn, parts) = self.split(now);
+        let of_drafts = turn.known.drafts.deadline();
+        let of_parts = parts.into_iter().filter_map(|part| part.deadline());
+        let next = of_parts.chain(of_drafts).min();
         if self.wake_at != next {
             self.wake_at = next;
             self.out.push(Effect::WakeAt(next));
@@ -295,6 +319,7 @@ mod tests {
         replay::Replay,
         values::{LinkId, QuestionId, StreamId},
         view::Contact,
+        wire::{LIST_NODES, LIST_PROJECTS, LIST_THREADS},
     };
 
     const MAIN: StreamId = StreamId(1);
@@ -336,6 +361,11 @@ mod tests {
         names.iter().map(node).collect()
     }
 
+    /// What the daemon says to the first question for each list.
+    fn lists(names: &[&str]) -> [Value; 3] {
+        [nodes(names), json!([]), json!([])]
+    }
+
     fn contact(effects: &[Effect]) -> Option<Contact> {
         Replay::views(effects)
             .into_iter()
@@ -359,8 +389,10 @@ mod tests {
         replay.give(Input::Awake);
         replay.give(Input::Drawn);
         replay.says(MAIN, &welcome(None));
-        replay.says(MAIN, &answer(2, nodes(&["desk"])));
-        replay.give(Input::Drawn);
+        for (id, list) in (2..).zip(lists(&["desk"])) {
+            replay.says(MAIN, &answer(id, list));
+            replay.give(Input::Drawn);
+        }
         replay
     }
 
@@ -376,11 +408,14 @@ mod tests {
 
         let effects = replay.says(MAIN, &welcome(None));
         let asked = Replay::written(&effects, MAIN);
-        assert_eq!(asked[0]["method"], "_ukai/nodes/list");
+        let methods: Vec<&Value> = asked.iter().map(|asked| &asked["method"]).collect();
+        assert_eq!(methods, [LIST_NODES, LIST_PROJECTS, LIST_THREADS]);
 
         // The screen is still busy with what came first.
-        let effects = replay.says(MAIN, &answer(2, nodes(&["desk", "laptop"])));
-        assert_eq!(Replay::views(&effects), []);
+        for (id, list) in (2..).zip(lists(&["desk", "laptop"])) {
+            let effects = replay.says(MAIN, &answer(id, list));
+            assert_eq!(Replay::views(&effects), []);
+        }
         let effects = replay.give(Input::Drawn);
         assert!(matches!(
             contact(&effects),
@@ -393,10 +428,10 @@ mod tests {
     #[test]
     fn a_change_that_comes_while_a_list_is_asked_for_is_seen() {
         let mut replay = connected();
-        let changed = json!({ "jsonrpc": "2.0", "method": "_ukai/event", "params": { "type": "directory_changed" } });
+        let changed = json!({ "jsonrpc": "2.0", "method": "_ukai/event", "params": { "type": "threads_changed" } });
         assert_eq!(Replay::written(&replay.says(MAIN, &changed), MAIN).len(), 1);
         assert_eq!(Replay::written(&replay.says(MAIN, &changed), MAIN).len(), 0);
-        let effects = replay.says(MAIN, &answer(3, nodes(&["desk"])));
+        let effects = replay.says(MAIN, &answer(5, json!([])));
         assert_eq!(Replay::written(&effects, MAIN).len(), 1);
     }
 
@@ -413,7 +448,7 @@ mod tests {
         let mut replay = connected();
         replay.give(Input::Awake);
         let error = json!({ "code": 1, "message": BROKEN });
-        let failed = json!({ "jsonrpc": "2.0", "id": 3, "error": error });
+        let failed = json!({ "jsonrpc": "2.0", "id": 5, "error": error });
         let effects = replay.says(MAIN, &failed);
         assert_eq!(Replay::views(&effects), []);
         assert!(!effects.contains(&Effect::Close { stream: MAIN }));

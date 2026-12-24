@@ -1,18 +1,24 @@
-//! What outlives the app, in one slot. Its shape is that of the first phones with more fields, so
+//! What outlives the app: what this device is in one slot, and [`Drafts`] in another. The first one's shape is that of the first phones with more fields, so
 //! phones that were enrolled before read as they are. Browsers had a slot for each thing: those are
 //! read once, and deleted when the new slot is safe.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, mem, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use ukai_json::record;
 
 use crate::{
+    out::Out,
     part::json,
+    time::Time,
     values::{KEY_BYTES, Key},
 };
 
 pub(crate) const SLOT: &str = "ukai.core";
+const DRAFTS_SLOT: &str = "ukai.drafts";
+const DRAFTS_VERSION: u32 = 1;
+/// So that not every letter is written to a disk.
+const DRAFTS_PAUSE: Duration = Duration::from_secs(1);
 /// The first phones wrote none, and count as 0.
 const VERSION: u32 = 2;
 const BROWSER_DEVICE: &str = "ukai.phone";
@@ -192,6 +198,94 @@ fn unhex(text: &str) -> Result<Key, String> {
     Ok(Key(key))
 }
 
+#[derive(Default, Deserialize, Serialize)]
+struct StoredDrafts {
+    version: u32,
+    texts: BTreeMap<String, String>,
+}
+
+/// Text that was not sent, by the id of its thread. It is saved at once, and then at most once in
+/// [`DRAFTS_PAUSE`].
+#[derive(Default)]
+pub(crate) struct Drafts {
+    texts: BTreeMap<String, String>,
+    is_changed: bool,
+    save_after: Time,
+}
+
+impl Drafts {
+    /// For the form for a new thread. No thread has an empty id.
+    pub(crate) const NEW_THREAD: &str = "";
+
+    /// With why they could not be read, if so.
+    pub(crate) fn load(slots: &BTreeMap<String, String>) -> (Self, Option<String>) {
+        let read = slots.get(DRAFTS_SLOT).map(|text| {
+            let stored: StoredDrafts =
+                serde_json::from_str(text).map_err(|error| error.to_string())?;
+            if stored.version > DRAFTS_VERSION {
+                return Err(NEWER.to_owned());
+            }
+            Ok(stored.texts)
+        });
+        let (texts, problem) = match read.transpose() {
+            Ok(texts) => (texts.unwrap_or_default(), None),
+            Err(problem) => (BTreeMap::new(), Some(problem)),
+        };
+        let drafts = Self {
+            texts,
+            ..Self::default()
+        };
+        (drafts, problem)
+    }
+
+    pub(crate) fn get(&self, thread: &str) -> &str {
+        self.texts.get(thread).map_or("", String::as_str)
+    }
+
+    pub(crate) fn set(&mut self, thread: &str, text: &str) {
+        if self.get(thread) == text {
+            return;
+        }
+        self.is_changed = true;
+        if text.is_empty() {
+            self.texts.remove(thread);
+        } else {
+            self.texts.insert(thread.to_owned(), text.to_owned());
+        }
+    }
+
+    pub(crate) fn forget(&mut self) {
+        self.is_changed |= !self.texts.is_empty();
+        self.texts.clear();
+        self.hurry();
+    }
+
+    /// Does not wait with the next save.
+    pub(crate) fn hurry(&mut self) {
+        self.save_after = Time::default();
+    }
+
+    pub(crate) fn deadline(&self) -> Option<Time> {
+        self.is_changed.then_some(self.save_after)
+    }
+
+    pub(crate) fn save(&mut self, now: Time, out: &mut Out) {
+        if self.deadline().is_none_or(|at| at > now) {
+            return;
+        }
+        self.is_changed = false;
+        self.save_after = now.after(DRAFTS_PAUSE);
+        let texts = mem::take(&mut self.texts);
+        let stored = StoredDrafts {
+            version: DRAFTS_VERSION,
+            texts,
+        };
+        let has_any = !stored.texts.is_empty();
+        out.save(DRAFTS_SLOT, has_any.then(|| json(&stored)));
+        self.texts = stored.texts;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -263,6 +357,15 @@ mod tests {
         assert_eq!(device.key, Key([1; KEY_BYTES]));
         assert_eq!(device.machines, ["laptop", "desk"]);
         assert_eq!(device.relay.as_deref(), Some(RELAY));
+    }
+
+    #[test]
+    fn drafts_that_cannot_be_read_are_told() {
+        let newer = json!({ "version": DRAFTS_VERSION + 1, "texts": {} }).to_string();
+        for text in ["{".to_owned(), newer] {
+            let (drafts, problem) = Drafts::load(&slots(&[(DRAFTS_SLOT, text)]));
+            assert!(problem.is_some() && drafts.deadline().is_none());
+        }
     }
 
     #[test]
