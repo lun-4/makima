@@ -18,5 +18,7 @@ ukai-json = { workspace = true }
 ukai-protocol = { workspace = true }
 
 [dev-dependencies]
+makima-storage = { workspace = true }
+proptest = { workspace = true }
 test-case = { workspace = true }
 ukai-core = { path = ".", features = ["test-support"] }

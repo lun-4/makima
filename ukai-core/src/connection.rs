@@ -20,6 +20,7 @@ const NO_PARAMS: &str = "{}";
 pub(crate) const NOT_HERE: &str = "this client cannot do that";
 
 /// A method with its parameters, ready to be sent.
+#[derive(Debug, Eq, PartialEq)]
 pub(crate) struct Call(String);
 
 impl Call {

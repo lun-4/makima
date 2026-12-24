@@ -19,8 +19,16 @@ mod asks;
 mod calls;
 mod commands;
 mod composer;
+mod items;
 mod journal;
 mod live;
 mod queue;
 mod setup;
 mod surfaces;
+
+#[cfg(test)]
+#[path = "../../tests/thread/journals.rs"]
+mod journals;
+#[cfg(test)]
+#[path = "../../tests/thread/played.rs"]
+mod played;
