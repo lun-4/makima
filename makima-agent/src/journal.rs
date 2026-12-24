@@ -1,6 +1,6 @@
 use makima_domain::LockExt;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::mem::take;
 use std::slice::from_ref;
 use std::sync::{
@@ -31,7 +31,6 @@ use makima_storage::sessions::{
     DEFAULT_TITLE, Session, SessionMeta, SessionRecord, StoredPost, StoredRule,
     append_context_events,
 };
-use serde::Deserialize;
 use thiserror::Error;
 
 use crate::actor::{
@@ -311,11 +310,17 @@ impl SessionJournalSnapshot {
 
     /// Whether the session holds something its user could not simply enter
     /// again, which is what makes it worth saving. A draft, a queued prompt,
-    /// the mode and other settings do not count. State that does not fold
-    /// does, as it could be anything.
+    /// the mode and other settings do not count. The note of a rewind does, as
+    /// the log still holds the messages it cut off. State that does not fold
+    /// counts too, as it could be anything.
     pub fn has_content(&self) -> bool {
         self.parent.is_some()
-            || self.has_transcript()
+            || !self.posts.is_empty()
+            || self
+                .histories
+                .values()
+                .chain(self.rootless_history.as_ref())
+                .any(|history| !history.ids.is_empty())
             || self.fold().map_or(true, |view| {
                 view.agents.values().any(|agent| agent.parent.is_some())
                     || view.scopes.values().any(|scope| {
@@ -325,27 +330,6 @@ impl SessionJournalSnapshot {
                             })
                     })
             })
-    }
-
-    /// Whether an agent's active context has a message or a post. The notes
-    /// rewinds leave are neither.
-    fn has_transcript(&self) -> bool {
-        let notes: HashSet<_> = self
-            .context_events
-            .iter()
-            .filter_map(|event| MakimaId::deserialize(&event["note_id"]).ok())
-            .collect();
-        let active: HashSet<_> = self
-            .histories
-            .values()
-            .chain(self.rootless_history.as_ref())
-            .flat_map(|history| history.ids.iter().copied())
-            .collect();
-        !active.is_subset(&notes)
-            || self
-                .posts
-                .iter()
-                .any(|post| post.after_message.is_none_or(|id| active.contains(&id)))
     }
 
     fn seed_session_fields(&mut self, session: &StoredSession) {
