@@ -36,8 +36,8 @@ use makima_agent::session::{
 use makima_agent::tools::{QuestionMode, ToolRegistry};
 use makima_agent::{AgentManagerHandle, AgentRef, CancelScope, ModeError, TurnId, TurnTicket};
 use makima_commands::{
-    AgentTurn, CommandFuture, CommandOutcome, CommandRegistry, InputDispatch, PresentedCommand,
-    TargetHandle,
+    AgentTurn, CommandError, CommandFuture, CommandOutcome, CommandRegistry, InputDispatch,
+    PresentedCommand, TargetHandle,
 };
 use makima_config::project::{self, TrustMode};
 use makima_config::{PermissionsConfig, ProjectConfig, TrustConfig};
@@ -1342,12 +1342,17 @@ async fn run_dispatch(
             respond_prompt(&srv.out_tx, id.clone(), StopReason::EndTurn);
             Ok(())
         }
-        InputDispatch::Dispatched(CommandOutcome::Failed(error)) => Err(command_error(error)),
+        InputDispatch::Dispatched(CommandOutcome::Failed(error)) => {
+            let missing_prompt = match (&error, session.handle.mcp()) {
+                (CommandError::UnknownCommand(name), Some(mcp)) => {
+                    mcp.reader().load().missing_command(name)
+                }
+                _ => None,
+            };
+            let message = missing_prompt.unwrap_or_else(|| error.to_string());
+            Err(AcpError::new(INVALID_PARAMS_CODE, message))
+        }
     }
-}
-
-fn command_error(error: makima_commands::CommandError) -> AcpError {
-    AcpError::new(INVALID_PARAMS_CODE, error.to_string())
 }
 
 fn config_error(error: ConfigChangeError) -> AcpError {

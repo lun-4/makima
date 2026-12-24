@@ -417,6 +417,16 @@ pub(crate) fn prompt_command(qualified_name: &str) -> String {
 }
 
 impl McpSnapshot {
+    /// Tells the user why {command}, which nobody has registered, is not
+    /// there; `None` when it does not name a prompt of a known server.
+    pub fn missing_command(&self, command: &str) -> Option<String> {
+        let (server, prompt) = command.strip_prefix('/')?.split_once(PROMPT_SEPARATOR)?;
+        self.infos
+            .iter()
+            .any(|info| info.name == server)
+            .then(|| self.missing_prompt(&format!("{server}{SEPARATOR}{prompt}")))
+    }
+
     /// Tells the user why the prompt {qualified_name} is not there.
     pub fn missing_prompt(&self, qualified_name: &str) -> String {
         let server = qualified_name
@@ -930,30 +940,19 @@ impl McpHandle {
 
 /// Returns as soon as the config is read, so nothing with a screen waits on a
 /// slow `initialize`. Await `McpHandle::ready` before touching the tool index.
+/// The prompts of a server become commands in {registry} while it runs.
 pub async fn start(
-    cwd: &Path,
-    project_config: ProjectConfig,
-) -> (Option<McpHandle>, McpConfigErrors) {
-    start_inner(cwd, project_config, None).await
-}
-
-pub async fn start_with_commands(
     cwd: &Path,
     project_config: ProjectConfig,
     registry: CommandRegistry,
 ) -> (Option<McpHandle>, McpConfigErrors) {
-    start_inner(cwd, project_config, Some(registry)).await
-}
-
-async fn start_inner(
-    cwd: &Path,
-    project_config: ProjectConfig,
-    commands: Option<CommandRegistry>,
-) -> (Option<McpHandle>, McpConfigErrors) {
     tracing::info!(cwd = %cwd.display(), "starting MCP");
     let cwd = cwd.to_owned();
     let (config, config_errors) = smol::unblock(move || load_config(&cwd, project_config)).await;
-    (start_with_config_inner(config, commands), config_errors)
+    (
+        start_with_config_inner(config, Some(registry)),
+        config_errors,
+    )
 }
 
 /// `start` plus servers declared at runtime. `mcp.toml` wins on name, so a

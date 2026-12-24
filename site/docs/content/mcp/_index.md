@@ -175,7 +175,7 @@ On a machine without a browser (say, a dev server over SSH), run `makima mcp aut
 
 ## Prompts
 
-MCP servers can expose prompts (reusable message templates). Makima shows them as slash commands in the command palette: `/server:prompt-name`. Type `/` to filter.
+MCP servers can expose prompts (reusable message templates). Makima shows them as slash commands in the command palette: `/server:prompt-name`. Type `/` to filter. A prompt joins the list once its server is ready and leaves it when the server is turned off. If you send one before that, Makima tells you what is wrong with the server.
 
 ```
 /github:create-pr           # no arguments

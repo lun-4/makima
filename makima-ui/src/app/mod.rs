@@ -1230,6 +1230,16 @@ impl App {
 
     /// The root agent's run error stays until that agent runs again, so it
     /// is keyed to the agent and never expires on its own.
+    pub(crate) fn notify_command_error(&mut self, error: CommandError) {
+        let missing_prompt = match &error {
+            CommandError::UnknownCommand(name) => self.mcp_picker.snapshot().missing_command(name),
+            _ => None,
+        };
+        self.notify(Notice::error(
+            missing_prompt.unwrap_or_else(|| error.to_string()),
+        ));
+    }
+
     fn notify_run_error(&mut self, message: String) {
         let root = self.chats[0].agent_id;
         self.notify(
@@ -3699,7 +3709,7 @@ impl App {
                     CommandOutcome::FrontendFeedback(feedback) => {
                         self.present_frontend_feedback(feedback)
                     }
-                    CommandOutcome::Failed(error) => self.notify(Notice::error(error.to_string())),
+                    CommandOutcome::Failed(error) => self.notify_command_error(error),
                     CommandOutcome::ManualCompaction(_) | CommandOutcome::Completed => break,
                 },
             }
