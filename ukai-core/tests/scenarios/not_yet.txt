@@ -1,11 +1,5 @@
 # Scenarios that the core does not pass yet, by the step that they belong to.
 
-# Step 1b: the form for a new thread
-start-copy.json
-start-no-copy.json
-start-other-copy.json
-start-refused.json
-
 # Step 1c: items, live text, asks and failures. They need an open thread, too.
 answered-elsewhere.json
 ask-answer-got-lost.json

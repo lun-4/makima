@@ -6,9 +6,11 @@ use crate::{
     input::{Input, Start},
     known::Known,
     network::Network,
+    new_thread::Form,
     out::Out,
     part::{Part, Turn},
     questions::{Answered, Asker, Questions},
+    revocation::Revoking,
     stored::{SLOT, Stored},
     time::Time,
     values::SaveId,
@@ -24,6 +26,8 @@ pub struct Core {
     network: Network,
     daemon: Daemon,
     questions: Questions,
+    new_thread: Form,
+    revoking: Revoking,
     /// As the parts know it.
     way: Result<Via, String>,
     /// As it is in its slot, or on the way there.
@@ -53,6 +57,8 @@ impl Core {
             network: Network::new(start, &mut known),
             daemon: Daemon::new(),
             questions: Questions::default(),
+            new_thread: Form::default(),
+            revoking: Revoking::default(),
             way: known.way.clone(),
             known,
             out,
@@ -114,16 +120,18 @@ impl Core {
     }
 
     /// Every part, with what they have at hand.
-    fn split(&mut self, now: Time) -> (Turn<'_>, [&mut dyn Part; 3]) {
+    fn split(&mut self, now: Time) -> (Turn<'_>, [&mut dyn Part; 5]) {
         let Self {
             known,
             out,
             network,
             daemon,
             questions,
+            new_thread,
+            revoking,
             ..
         } = self;
-        let parts: [&mut dyn Part; 3] = [network, daemon, questions];
+        let parts: [&mut dyn Part; 5] = [network, daemon, questions, new_thread, revoking];
         (Turn { now, known, out }, parts)
     }
 
@@ -200,11 +208,17 @@ impl Core {
                 self.network.forget(&mut turn);
                 self.forget(now);
             }
-            Action::Revoke(_)
-            | Action::NewThread(_)
-            | Action::Open { .. }
-            | Action::Leave { .. }
-            | Action::Thread { .. } => self.out.log(NOT_BUILT.to_owned()),
+            Action::Revoke(act) => {
+                let mut turn = turn_of(now, &mut self.known, &mut self.out);
+                self.revoking.act(&mut turn, act);
+            }
+            Action::NewThread(act) => {
+                let mut turn = turn_of(now, &mut self.known, &mut self.out);
+                self.new_thread.act(&mut turn, act);
+            }
+            Action::Open { .. } | Action::Leave { .. } | Action::Thread { .. } => {
+                self.out.log(NOT_BUILT.to_owned())
+            }
         }
     }
 
@@ -261,6 +275,8 @@ impl Core {
         self.network.show(&self.known, &mut views);
         self.daemon.show(&self.known, &mut views);
         self.questions.show(&self.known, &mut views);
+        self.new_thread.show(&self.known, &mut views);
+        self.revoking.show(&self.known, &mut views);
         views.extend(self.out.take_notices().into_iter().map(View::Notice));
         if !views.is_empty() {
             self.is_drawing = true;

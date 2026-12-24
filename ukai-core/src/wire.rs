@@ -8,12 +8,13 @@ use std::{borrow::Cow, collections::BTreeMap};
 
 use serde::Serialize;
 use ukai_json::{RawRef, record, tagged};
+use ukai_protocol::{Message, NewThread};
 
 use crate::{
     stored::SignedEntry,
     time::Time,
     values::Raw,
-    view::{Project, ProjectCopy, Thread, ThreadState},
+    view::{Model, Placement, Project, ProjectCopy, Thread, ThreadState},
 };
 
 pub(crate) const LIST_NODES: &str = "_ukai/nodes/list";
@@ -24,7 +25,6 @@ record! {
     pub(crate) struct Failure {
         pub(crate) code: i64,
         pub(crate) message: String,
-        #[allow(dead_code, reason = "the form for a new thread will read it")]
         pub(crate) data: Option<Raw>,
     }
 }
@@ -129,6 +129,14 @@ record! {
 
 pub(crate) const LIST_PROJECTS: &str = "_ukai/projects/list";
 pub(crate) const LIST_THREADS: &str = "_ukai/threads/list";
+pub(crate) const LIST_MODELS: &str = "_ukai/models/list";
+pub(crate) const PLAN_COPY: &str = "_ukai/transfer/plan";
+pub(crate) const ROUTE: &str = "_ukai/threads/route";
+pub(crate) const START: &str = "_ukai/threads/start";
+pub(crate) const IMPACT_OF: &str = "_ukai/nodes/impact";
+pub(crate) const REVOKE: &str = "_ukai/nodes/revoke";
+/// Of `Placement`.
+pub(crate) const WILL_COPY: &str = "will_copy";
 /// Of `Ask`.
 const PERMISSION: &str = "permission";
 
@@ -256,6 +264,106 @@ record! {
     }
 }
 
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Route {
+        pub(crate) text: String,
+        pub(crate) project: Option<String>,
+        pub(crate) machine: String,
+        pub(crate) is_machine_chosen = "machine_chosen": bool,
+        pub(crate) warning: Option<String>,
+        pub(crate) machines: Vec<Target>,
+    }
+}
+
+record! {
+    /// Of `MachineChoice`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Target {
+        pub(crate) machine: String,
+        pub(crate) name: String,
+        pub(crate) place: String,
+    }
+}
+
+impl Target {
+    /// `bytes` is what a copy takes, if that is known.
+    pub(crate) fn placement(&self, bytes: Option<u64>) -> Placement {
+        match self.place.as_str() {
+            "primary" => Placement::Primary,
+            "has_copy" => Placement::HasCopy,
+            WILL_COPY => Placement::WillCopy { bytes },
+            "offline" => Placement::Offline,
+            // Also what only a newer daemon knows: there is nothing to say about it.
+            _ => Placement::Scratch,
+        }
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct CopyPlan {
+        pub(crate) from: String,
+        pub(crate) files: u64,
+        pub(crate) bytes: u64,
+        pub(crate) warnings: Vec<String>,
+        pub(crate) confirm: Option<String>,
+    }
+}
+
+record! {
+    pub(crate) struct ModelInfo {
+        id: String,
+        provider: String,
+    }
+}
+
+impl From<ModelInfo> for Model {
+    fn from(ModelInfo { id, provider }: ModelInfo) -> Self {
+        Self { id, provider }
+    }
+}
+
+record! {
+    /// Of `RevocationImpact`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Impact {
+        pub(crate) introduced: Vec<String>,
+        pub(crate) revoked: Vec<String>,
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct RouteOf<'a> {
+    pub(crate) message: &'a Message,
+}
+
+#[derive(Serialize)]
+pub(crate) struct StartOf<'a> {
+    pub(crate) thread: &'a NewThread,
+}
+
+#[derive(Serialize)]
+pub(crate) struct PlanOf<'a> {
+    pub(crate) project: &'a str,
+    pub(crate) to: &'a str,
+    pub(crate) from: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ModelsOf<'a> {
+    pub(crate) machine: Option<&'a str>,
+    pub(crate) refresh: bool,
+}
+
+/// For [`IMPACT_OF`] and [`REVOKE`].
+#[derive(Serialize)]
+pub(crate) struct RevocationOf<'a> {
+    pub(crate) node: &'a str,
+    pub(crate) keep_nodes: Vec<String>,
+    pub(crate) decline_revocations: Vec<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use std::fmt::Debug;
@@ -265,8 +373,8 @@ mod tests {
     use serde_json::{json, to_string, to_value};
     use test_case::test_case;
     use ukai_protocol::{
-        Ask, Event, NodeInfo, PROTOCOL_VERSION, Place, Push, REFUSED_CODE, Request, StartedThread,
-        ThreadState as State, TransferState,
+        Ask, Event, NodeInfo, PROTOCOL_VERSION, Place, Placement as Written, Push, REFUSED_CODE,
+        Request, StartedThread, ThreadState as State, TransferState,
     };
 
     use ukai_json::{FromJson, from_str};
@@ -282,6 +390,50 @@ mod tests {
     #[test_case(LIST_NODES, &json!({}), &Request::ListNodes {} ; "nodes")]
     #[test_case(LIST_PROJECTS, &json!({}), &Request::ListProjects {} ; "projects")]
     #[test_case(LIST_THREADS, &json!({}), &Request::ListThreads {} ; "threads")]
+    #[test_case(
+        ROUTE,
+        &RouteOf { message: &Message::default() },
+        &Request::RouteMessage { message: Box::default() };
+        "a_route"
+    )]
+    #[test_case(
+        START,
+        &StartOf { thread: &NewThread::default() },
+        &Request::StartThread { thread: Box::default() };
+        "a_start"
+    )]
+    #[test_case(
+        PLAN_COPY,
+        &PlanOf { project: NAME, to: NODE, from: None },
+        &Request::PlanCopy { project: NAME.to_owned(), to: NODE.to_owned(), from: None };
+        "a_plan"
+    )]
+    #[test_case(
+        LIST_MODELS,
+        &ModelsOf { machine: Some(NODE), refresh: true },
+        &Request::ListModels { machine: Some(NODE.to_owned()), refresh: true };
+        "models"
+    )]
+    #[test_case(
+        IMPACT_OF,
+        &revocation(),
+        &Request::RevocationImpactOf {
+            node: NODE.to_owned(),
+            keep_nodes: vec![NAME.to_owned()],
+            decline_revocations: Vec::new(),
+        };
+        "an_impact"
+    )]
+    #[test_case(
+        REVOKE,
+        &revocation(),
+        &Request::RevokeNode {
+            node: NODE.to_owned(),
+            keep_nodes: vec![NAME.to_owned()],
+            decline_revocations: Vec::new(),
+        };
+        "a_revocation"
+    )]
     fn requests_are_those_of_the_protocol(
         method: &str,
         params: &impl Serialize,
@@ -289,6 +441,14 @@ mod tests {
     ) {
         let request = json!({ "method": method, "params": params });
         assert_eq!(request, to_value(expected).unwrap());
+    }
+
+    fn revocation() -> RevocationOf<'static> {
+        RevocationOf {
+            node: NODE,
+            keep_nodes: vec![NAME.to_owned()],
+            decline_revocations: Vec::new(),
+        }
     }
 
     fn read_as<T: for<'json> FromJson<'json>>(written: &impl Serialize) -> T {
@@ -368,6 +528,75 @@ mod tests {
             jobs: 2,
         };
         assert_eq!(Thread::from(read_as::<ThreadInfo>(&written)), expected);
+    }
+
+    #[test_case(Written::Primary, Placement::Primary ; "primary")]
+    #[test_case(Written::HasCopy, Placement::HasCopy ; "has_copy")]
+    #[test_case(Written::WillCopy, Placement::WillCopy { bytes: Some(3) } ; "will_copy")]
+    #[test_case(Written::Scratch, Placement::Scratch ; "scratch")]
+    #[test_case(Written::Offline, Placement::Offline ; "offline")]
+    fn a_route_is_read_as_written(place: Written, expected: Placement) {
+        let written = ukai_protocol::Route {
+            text: MESSAGE.to_owned(),
+            project: None,
+            machine: NODE.to_owned(),
+            machine_chosen: true,
+            warning: Some(NAME.to_owned()),
+            machines: vec![ukai_protocol::MachineChoice {
+                machine: NODE.to_owned(),
+                name: NAME.to_owned(),
+                place,
+            }],
+        };
+        let route: Route = read_as(&written);
+        assert_eq!(route.machines[0].placement(Some(3)), expected);
+        let expected = Route {
+            text: MESSAGE.to_owned(),
+            project: None,
+            machine: NODE.to_owned(),
+            is_machine_chosen: true,
+            warning: Some(NAME.to_owned()),
+            machines: route.machines,
+        };
+        assert_read(&written, expected);
+    }
+
+    #[test]
+    fn answers_to_the_forms_are_read_as_written() {
+        let plan = ukai_protocol::CopyPlan {
+            from: NODE.to_owned(),
+            path: String::new(),
+            files: 1,
+            bytes: 2,
+            warnings: vec![NAME.to_owned()],
+            confirm: Some(MESSAGE.to_owned()),
+        };
+        let expected = CopyPlan {
+            from: NODE.to_owned(),
+            files: 1,
+            bytes: 2,
+            warnings: vec![NAME.to_owned()],
+            confirm: Some(MESSAGE.to_owned()),
+        };
+        assert_read(&plan, expected);
+        let impact = ukai_protocol::RevocationImpact {
+            introduced: vec![NODE.to_owned()],
+            revoked: vec![NAME.to_owned()],
+        };
+        let expected = Impact {
+            introduced: vec![NODE.to_owned()],
+            revoked: vec![NAME.to_owned()],
+        };
+        assert_read(&impact, expected);
+        let model = ukai_protocol::ModelInfo {
+            id: NAME.to_owned(),
+            provider: NODE.to_owned(),
+        };
+        let expected = Model {
+            id: NAME.to_owned(),
+            provider: NODE.to_owned(),
+        };
+        assert_eq!(Model::from(read_as::<ModelInfo>(&model)), expected);
     }
 
     fn assert_read<T>(written: &impl Serialize, expected: T)
