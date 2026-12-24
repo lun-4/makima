@@ -149,7 +149,7 @@ Each file begins with its states and rules. They are tested alone:
 How they work together:
 
 - **The way.** `Known::way` is where new streams go, or the reason why there is no way. Only `network.rs` writes it. `Core` compares it after each input and calls `Part::moved` on all parts if it is another one: daemon and threads connect or give up there. Pauses between dials belong to the network, and pauses between streams on a good link to whoever has the stream.
-- **Asking for others.** This is not in the skeleton yet. `Asker` gets `NewThread`, `Revocation` and `Thread(id)`. A part puts the request into `Out`, and `Core` gives it to `Questions` and the answer back. That is how a thread reads a journal without a worker and serves the session requests of plugins.
+- **Asking for others.** `Asker` gets `NewThread`, `Revocation` and `Thread(id)`. A part puts the request into `Out`, and `Core` gives it to `Questions` and the answer back. That is how a thread reads a journal without a worker and serves the session requests of plugins.
 
 **The types of the protocols stay out.** Measured in `120-ukai-core-wasm.md`: a core that reads with the enums of `makima-protocol` is 411 KB (gzip) for what the web needs, one with small types of its own 113 KB. So `SessionEvent`, `InputState`, `UiAction`, `ukai_protocol::Request` and the like are only used in tests, and `tests/architecture.rs` checks it. `wire.rs` has a type with the fields that count, and a test that it reads what the protocol's type writes. Names of methods, texts and small plain structs come from the protocol crates.
 
