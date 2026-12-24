@@ -710,14 +710,21 @@ fn ready_settles_every_server_status() {
 /// ends on the request timeout, which outlasts the hang guard. Shutdown has to
 /// preempt it, or quitting during startup hangs.
 #[cfg(unix)]
+fn start_silent_server() -> McpHandle {
+    let mut server = stdio_raw(&["sleep", "60"]);
+    server.timeout = config::MAX_TIMEOUT_MS;
+    let handle = start_with_config(make_config(vec![("slow-srv", server)])).unwrap();
+    let servers = handle.reader().load();
+    assert_eq!(servers.infos[0].status, McpServerStatus::Connecting);
+    handle
+}
+
+#[cfg(unix)]
 #[test]
 fn shutdown_preempts_an_in_flight_connect() {
     const BLOCKED: &str = "shutdown must not wait for an in-flight connect";
-    const NEVER_ANSWERED_TIMEOUT_MS: u64 = 3_600_000;
     smol::block_on(async {
-        let mut server = stdio_raw(&["sleep", "60"]);
-        server.timeout = NEVER_ANSWERED_TIMEOUT_MS;
-        let handle = start_with_config(make_config(vec![("slow-srv", server)])).unwrap();
+        let handle = start_silent_server();
         let (ack, acked) = flume::bounded(1);
         handle.send(McpCommand::Shutdown { ack });
         futures_lite::future::or(async { acked.recv_async().await.unwrap() }, async {
@@ -734,11 +741,8 @@ fn shutdown_preempts_an_in_flight_connect() {
 #[test]
 fn shutdown_preempts_an_in_flight_reconnect() {
     const BLOCKED: &str = "shutdown must not wait for an in-flight reconnect";
-    const NEVER_ANSWERED_TIMEOUT_MS: u64 = 3_600_000;
     smol::block_on(async {
-        let mut server = stdio_raw(&["sleep", "60"]);
-        server.timeout = NEVER_ANSWERED_TIMEOUT_MS;
-        let handle = start_with_config(make_config(vec![("slow-srv", server)])).unwrap();
+        let handle = start_silent_server();
         handle.send(McpCommand::Reconnect {
             server: "slow-srv".into(),
         });

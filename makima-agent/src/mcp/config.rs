@@ -13,7 +13,7 @@ use makima_config::locations::{MCP_FILE, existing_global_file};
 use makima_config::{GatedFile, ProjectConfig, expand_env, is_valid_server_name};
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
-const MAX_TIMEOUT_MS: u64 = 300_000;
+pub(super) const MAX_TIMEOUT_MS: u64 = 300_000;
 
 #[derive(Debug, Clone)]
 pub enum McpConfigError {
