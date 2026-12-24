@@ -1435,12 +1435,14 @@ fn replacement_preserves_unsaved_input_history(reset: bool) {
     release_runtime(runtime);
 }
 
-#[test_case(false, false; "lua_send")]
-#[test_case(true, false; "typed_input")]
-#[test_case(true, true; "typed_input_cleared_while_waking")]
+#[test_case(false, false, false; "lua_send")]
+#[test_case(true, false, false; "typed_input")]
+#[test_case(true, true, false; "typed_input_cleared_while_waking")]
+#[test_case(true, false, true; "typed_input_with_another_chat_in_front")]
 fn reactivation_persists_plan_fallback_before_first_provider_call(
     typed: bool,
     cleared_while_waking: bool,
+    switched_while_waking: bool,
 ) {
     use makima_agent::manager::{AgentResidency, GraphLifecycle};
     use makima_agent::tools::ToolAudience;
@@ -1450,6 +1452,7 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(
 
     const PLUGIN: &str = "tui-reactivation-fallback";
     const COMMAND: &str = "/reactivate-plan-child";
+    const ROOT_DRAFT: &str = "typed for the root meanwhile";
     const CHILD: &str = "saved-plan-child";
     const OBSERVED: &str = "reactivated child exposes read-only";
     const READ_ONLY: &str = "recovery_read_only";
@@ -1633,6 +1636,10 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(
                     event_loop.handle_input(Event::Key(key::QUIT.to_key_event()));
                     assert!(event_loop.sessions[0].app.input_box.is_empty());
                 }
+                if switched_while_waking {
+                    event_loop.sessions[0].app.active_chat = 0;
+                    event_loop.handle_input(Event::Paste(ROOT_DRAFT.into()));
+                }
                 loop {
                     let completion = event_loop.internal_rx.recv_timeout(PUMP_TIMEOUT).unwrap();
                     let woke = if let InternalEvent::AgentWoken { agent, result, .. } = &completion
@@ -1647,6 +1654,12 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(
                     if woke {
                         break;
                     }
+                }
+                if switched_while_waking {
+                    let app = &mut event_loop.sessions[0].app;
+                    assert_eq!(app.selected_agent_id(), Some(root));
+                    assert_eq!(app.input_box.buffer.value(), ROOT_DRAFT);
+                    app.active_chat = app.agent_chat_index[&child];
                 }
                 event_loop.handle_input(Event::Key(key::UNDO.to_key_event()));
                 let app = &event_loop.sessions[0].app;

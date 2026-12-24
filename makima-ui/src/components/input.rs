@@ -89,6 +89,17 @@ impl Submission {
     }
 }
 
+fn submission(buffer: &TextBuffer, images: &[ImageSource]) -> Option<Submission> {
+    let text = buffer.value().trim().to_string();
+    if text.is_empty() && images.is_empty() {
+        return None;
+    }
+    Some(Submission {
+        text,
+        images: images.to_vec(),
+    })
+}
+
 fn draft_buffer(draft: String) -> TextBuffer {
     let mut buffer = TextBuffer::new(draft);
     buffer.move_to_end();
@@ -119,6 +130,11 @@ impl ParkedInput {
         self.buffer = draft_buffer(draft);
         self.rest.history_index = None;
         self.rest.draft.clear();
+    }
+
+    fn clear(&mut self) {
+        self.set_draft(String::new());
+        self.rest.images.clear();
     }
 
     /// Like [`InputBox::unsaved_draft`]. An untouched recall is never parked.
@@ -369,14 +385,7 @@ impl InputBox {
     }
 
     fn current_submission(&self) -> Option<Submission> {
-        let text = self.buffer.value().trim().to_string();
-        if text.is_empty() && self.pending_images.is_empty() {
-            return None;
-        }
-        Some(Submission {
-            text,
-            images: self.pending_images.clone(),
-        })
+        submission(&self.buffer, &self.pending_images)
     }
 
     pub(crate) fn accept_submission(&mut self, sub: &Submission) {
@@ -388,11 +397,26 @@ impl InputBox {
         }
     }
 
+    /// Like [`Self::accept_submission`], for the input of a chat that is not
+    /// in front.
+    pub(crate) fn accept_parked(&mut self, parked: &mut ParkedInput, sub: &Submission) {
+        if submission(&parked.buffer, &parked.rest.images).as_ref() == Some(sub) {
+            self.record(sub.text.clone());
+            parked.clear();
+        } else {
+            parked.buffer.forget_undo();
+        }
+    }
+
     pub(crate) fn record_and_discard(&mut self, entry: String) {
+        self.record(entry);
+        self.discard();
+    }
+
+    fn record(&mut self, entry: String) {
         if let Some(save) = self.history.push(entry) {
             HISTORY_SAVES.queue(move || save.save());
         }
-        self.discard();
     }
 
     /// The history entry on screen, until it is edited.

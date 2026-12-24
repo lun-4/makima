@@ -9,11 +9,11 @@ use makima_agent::actor::{
 use makima_agent::{
     AgentId, AgentInput, AgentRef, EffectiveAgentConfig, SubmitOptions, SubmitWhen,
 };
-use makima_commands::COMPACT_COMMAND_NAME;
+use makima_commands::{COMPACT_COMMAND_NAME, SlashClass, classify_input};
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use super::{Action, App, Notice, Status};
+use super::{Action, App, Status, shell};
 
 use crate::agent::shared_queue::{QueueSender, visible_pending};
 use crate::components::input::Submission;
@@ -220,6 +220,10 @@ impl App {
     /// Submits raw keyboard input to the focused actor after reference expansion.
     /// The caller handles slash commands, `exit`, and shell prefixes.
     pub(crate) fn submit_prompt(&mut self, msg: QueuedMessage) -> SubmitOutcome {
+        self.submit_prompt_to(self.selected_agent_id(), msg)
+    }
+
+    fn submit_prompt_to(&mut self, agent: Option<AgentId>, msg: QueuedMessage) -> SubmitOutcome {
         if self.restore_in_progress {
             return SubmitOutcome::Rejected(RESTORE_IN_PROGRESS.into());
         }
@@ -239,30 +243,46 @@ impl App {
         };
         let mut msg = msg;
         msg.text = expanded;
-        self.submit_to_focused_actor(msg)
+        self.submit_to_actor(agent, msg)
     }
 
-    pub(super) fn submit_or_queue(&mut self, sub: &Submission, text: String) -> Vec<Action> {
-        let actions = match self.submit_prompt(QueuedMessage {
-            text,
+    /// Sends `sub`, which is no slash command, to `agent` and clears it from
+    /// the input of that agent's chat, which need not be in front.
+    pub(super) fn send_submission(
+        &mut self,
+        agent: Option<AgentId>,
+        sub: Submission,
+    ) -> Result<Vec<Action>, String> {
+        if let Some(prefix) = shell::parse_shell_prefix(&sub.text) {
+            return Ok(vec![Action::ShellCommand {
+                agent,
+                submission: sub,
+                command: prefix.command,
+                visible: prefix.visible,
+            }]);
+        }
+        let text = match classify_input(&sub.text) {
+            SlashClass::EscapedLiteral(literal) => literal,
+            SlashClass::Plain | SlashClass::Command(_) => &sub.text,
+        };
+        let msg = QueuedMessage {
+            text: text.to_owned(),
             images: sub.images.clone(),
-        }) {
+        };
+        let actions = match self.submit_prompt_to(agent, msg) {
             SubmitOutcome::Started(actions) => actions,
             SubmitOutcome::Queued => vec![],
-            SubmitOutcome::Rejected(error) => {
-                self.notify(Notice::error(error));
-                return vec![];
-            }
+            SubmitOutcome::Rejected(error) => return Err(error),
         };
-        self.accept_submission(sub);
-        actions
+        self.accept_submission_in(agent.and_then(|agent| self.chat_key(agent)), &sub);
+        Ok(actions)
     }
 
-    fn submit_to_focused_actor(&mut self, msg: QueuedMessage) -> SubmitOutcome {
-        if self.active_subagent_closed() {
-            return SubmitOutcome::Rejected(NO_SUBAGENT_ERR.into());
-        }
-        let Some(target) = self.focused_input_target() else {
+    fn submit_to_actor(&mut self, agent: Option<AgentId>, msg: QueuedMessage) -> SubmitOutcome {
+        let Some(target) = agent
+            .filter(|agent| self.chat_key(*agent).is_none() || !self.agent_closed(*agent))
+            .and_then(|agent| self.input_target(agent))
+        else {
             return SubmitOutcome::Rejected(NO_SUBAGENT_ERR.into());
         };
         let input = self.build_agent_input(&msg);

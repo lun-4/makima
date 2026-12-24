@@ -135,6 +135,7 @@ pub enum Action {
         submission: Submission,
     },
     ShellCommand {
+        agent: Option<AgentId>,
         submission: Submission,
         command: String,
         visible: bool,
