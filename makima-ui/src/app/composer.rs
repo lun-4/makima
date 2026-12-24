@@ -273,10 +273,23 @@ impl App {
         (!self.input_box.is_empty()).then(|| format!("{fate}{images}:\n{text}"))
     }
 
+    /// Whether the user changed the input, by clearing it too, and the session
+    /// was not seen to have that.
+    fn has_unsaved_input(&self) -> bool {
+        let typed = self.input_box.typed();
+        self.kept_draft.as_ref().map_or(!typed.is_empty(), |kept| {
+            (kept.own.is_some() && !kept.has_arrived)
+                || typed.text != kept.text
+                || typed.images != kept.images
+        })
+    }
+
     /// Goes on with what was typed in {old}, whose tab this session has now,
     /// unless it has a draft of its own. {old} keeps it too, as its draft: it
     /// was typed there. Only what a lost worker leaves behind can go nowhere
-    /// else, and is newer than what its session had.
+    /// else. The same session has its draft already, and only a change that did
+    /// not get there is newer. Clearing was not meant for a draft that nobody
+    /// saw here.
     pub(crate) fn take_over_input(&mut self, old: &mut Self) {
         let is_over = old.phase.is_over();
         if is_over {
@@ -291,9 +304,25 @@ impl App {
         }
         self.image_paste_rx.append(&mut old.image_paste_rx);
         let typed = old.input_box.typed();
-        if !typed.is_empty() && typed != self.input_box.typed() {
-            self.show_typed(typed);
-            self.notify(Notice::info(DRAFT_CARRIED));
+        let is_cleared = typed.is_empty();
+        let has_seen = || self.state.projection.draft() == old.state.projection.draft();
+        let goes_along = match is_same_session {
+            true => old.has_unsaved_input() && (!is_cleared || has_seen()),
+            false => !is_cleared,
+        };
+        let is_own = old
+            .kept_draft
+            .as_ref()
+            .is_some_and(|kept| kept.own.is_some());
+        if typed != self.input_box.typed() {
+            if goes_along {
+                self.show_typed(typed);
+                if !is_cleared {
+                    self.notify(Notice::info(DRAFT_CARRIED));
+                }
+            } else if is_own && let Some(told) = old.typed_after(REPLACED) {
+                self.notify(Notice::warn(told));
+            }
         }
         if is_over {
             old.input_box.discard();
@@ -536,6 +565,56 @@ mod tests {
         assert_eq!(images, stays.then_some(1));
     }
 
+    /// The session of {old} in another worker, which found {draft} in it.
+    fn restart(old: &mut App, draft: &str) -> App {
+        let mut next = test_app();
+        let journal = next.journal().unwrap();
+        journal.set_draft(MakimaId::generate(), Some(draft.into()), None);
+        next.restore_resumed_session();
+        Arc::make_mut(&mut next.state.projection).id = old.state.projection.id;
+        old.phase = Phase::WorkerLost { restarts: true };
+        next.take_over_input(old);
+        next.persist_input();
+        next
+    }
+
+    const FOUND: &str = "found on coming";
+
+    #[test_case("", FOUND => String::new(); "cleared")]
+    #[test_case("", TRANSCRIPT => TRANSCRIPT; "cleared, and another client wrote")]
+    #[test_case(FOUND, TRANSCRIPT => TRANSCRIPT; "unchanged, and another client wrote")]
+    #[test_case("mine", TRANSCRIPT => "mine"; "changed, and another client wrote")]
+    fn only_a_change_goes_along_into_the_same_session(typed: &str, restored: &str) -> String {
+        let mut old = test_app();
+        let journal = old.journal().unwrap();
+        journal.set_draft(MakimaId::generate(), Some(FOUND.into()), None);
+        old.restore_resumed_session();
+        old.input_box.set_input(typed.into());
+        // This client never hears that it arrived.
+        old.persist_input();
+
+        let next = restart(&mut old, restored);
+
+        let kept = next.journal().unwrap().projection();
+        let shown = next.input_box.buffer.value();
+        assert_eq!(kept.draft().map_or("", Draft::text), shown);
+        shown
+    }
+
+    #[test]
+    fn a_saved_draft_that_another_client_replaced_is_shown_after_a_restart() {
+        let mut old = test_app();
+        old.input_box.set_input("mine".into());
+        old.persist_input();
+        old.refresh_session_projection();
+
+        let next = restart(&mut old, TRANSCRIPT);
+
+        assert_eq!(next.input_box.buffer.value(), TRANSCRIPT);
+        let told = next.last_notice().unwrap();
+        assert!(told.contains(REPLACED) && told.contains("mine"), "{told}");
+    }
+
     #[test]
     fn a_session_with_a_draft_of_its_own_keeps_it() {
         let (mut old, mut next) = (test_app(), test_app());
@@ -568,6 +647,9 @@ mod tests {
         ("rewinds", User::rewind),
         ("rewinds", User::rewind),
         ("leaves and comes back", User::leave_and_come_back),
+        ("clears the input", User::clear),
+        ("the worker is replaced", User::replace_worker),
+        ("the worker is replaced", User::replace_worker),
     ];
 
     struct Waiting {
@@ -584,6 +666,8 @@ mod tests {
         app: App,
         texts: Vec<String>,
         images: Vec<String>,
+        /// Texts and images that must not come back.
+        cleared: Vec<String>,
         given: usize,
         sent: Arc<Mutex<Vec<Submission>>>,
         waiting: Vec<Waiting>,
@@ -614,6 +698,7 @@ mod tests {
                 app: test_app(),
                 texts: Vec::new(),
                 images: Vec::new(),
+                cleared: Vec::new(),
                 given: 0,
                 sent: Arc::default(),
                 waiting: Vec::new(),
@@ -789,6 +874,58 @@ mod tests {
             Some(prompt)
         }
 
+        fn clear(&mut self) {
+            if !self.app.phase.is_rewinding() {
+                let Submission { text, images } = self.app.input_box.typed();
+                self.cleared.extend(words(&text).chain(names(&images)));
+                self.app.input_box.clear();
+            }
+        }
+
+        /// While the connection is broken, so that the app does not hear of
+        /// what became of the draft.
+        fn replace_worker(&mut self) {
+            if !self.is_cut || self.app.phase.is_rewinding() {
+                return;
+            }
+            let found = self.draft();
+            let mut next = test_app();
+            next.hold_draft();
+            let mut old = mem::replace(&mut self.app, next);
+            self.write_as(MakimaId::generate(), &found);
+            self.app.restore_resumed_session();
+            Arc::make_mut(&mut self.app.state.projection).id = old.state.projection.id;
+            old.phase = Phase::WorkerLost { restarts: true };
+            self.app.take_over_input(&mut old);
+            self.waiting.clear();
+            self.remember_notices(&old);
+            self.is_cut = false;
+            self.go_on_with(&self.app.input_box.typed());
+        }
+
+        fn remember_notices(&mut self, app: &App) {
+            for notice in app.notices() {
+                self.shown += &notice.text;
+                self.shown += "\n";
+            }
+        }
+
+        /// {found} is the user's from here on, whose ever it was.
+        fn go_on_with(&mut self, found: &Submission) {
+            for text in words(&found.text) {
+                if !self.texts.contains(&text) {
+                    self.texts.push(text);
+                }
+            }
+            for image in names(&found.images) {
+                if !self.images.contains(&image) {
+                    self.images.push(image);
+                }
+            }
+            self.write();
+            self.frame();
+        }
+
         /// Whoever comes back finds the draft, whose ever it is, and goes on
         /// with it.
         fn leave_and_come_back(&mut self) {
@@ -805,31 +942,24 @@ mod tests {
                 self.fork();
             }
             let found = self.draft();
+            // Who leaves without a connection cannot clear the draft.
+            let is_found = |cleared: &String| {
+                words(&found.text)
+                    .chain(names(&found.images))
+                    .any(|name| name == *cleared)
+            };
+            self.cleared.retain(|cleared| !is_found(cleared));
             self.check(&found);
 
-            for notice in self.app.notices() {
-                self.shown += &notice.text;
-                self.shown += "\n";
-            }
-            self.app = test_app();
+            let old = mem::replace(&mut self.app, test_app());
+            self.remember_notices(&old);
             self.app.hold_draft();
             self.write_as(MakimaId::generate(), &found);
             self.app.restore_resumed_session();
             assert!(self.app.input_box.typed() == found, "{}", self.story());
-            for text in words(&found.text) {
-                if !self.texts.contains(&text) {
-                    self.texts.push(text);
-                }
-            }
-            for image in names(&found.images) {
-                if !self.images.contains(&image) {
-                    self.images.push(image);
-                }
-            }
             self.is_cut = false;
             self.other = MakimaId::generate();
-            self.write();
-            self.frame();
+            self.go_on_with(&found);
         }
 
         fn story(&self) -> String {
@@ -844,13 +974,18 @@ mod tests {
             let sent = self.sent.lock_unpoisoned();
             let waiting = self.waiting.iter().map(|waiting| &waiting.sent);
             let kept: Vec<&Submission> = sent.iter().chain(waiting).chain([held]).collect();
+            for name in words(&held.text).chain(names(&held.images)) {
+                let is_back = self.cleared.contains(&name);
+                assert!(!is_back, "{name} was cleared and is back. {story}");
+            }
 
             let texts: Vec<String> = kept.iter().flat_map(|kept| words(&kept.text)).collect();
             for text in &self.texts {
                 let count = texts.iter().filter(|kept| *kept == text).count();
                 assert!(count < 2, "{text} is there {count} times. {story}");
                 let is_shown = words(&shown).any(|shown| shown == *text);
-                assert!(count == 1 || is_shown, "{text} is lost. {story}");
+                let is_known = count == 1 || is_shown || self.cleared.contains(text);
+                assert!(is_known, "{text} is lost. {story}");
             }
             let images: Vec<String> = kept.iter().flat_map(|kept| names(&kept.images)).collect();
             let mut gone = 0;
@@ -858,7 +993,8 @@ mod tests {
                 let count = images.iter().filter(|kept| *kept == image).count();
                 assert!(count < 2, "{image} is there {count} times. {story}");
                 let is_read = self.reading.iter().all(|(_, reading)| reading != image);
-                gone += usize::from(count == 0 && is_read);
+                let is_cleared = self.cleared.contains(image);
+                gone += usize::from(count == 0 && is_read && !is_cleared);
             }
             // Images are shown by their number.
             let counts = shown.split("with images: ").skip(1);
