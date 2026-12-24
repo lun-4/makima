@@ -2100,7 +2100,12 @@ impl SessionClient {
     }
 
     /// Makes {model} the one of {tier}, or takes that back.
-    pub fn assign_tier(&self, model: ModelId, tier: ModelTier, assigned: bool) {
+    pub fn assign_tier(
+        &self,
+        model: ModelId,
+        tier: ModelTier,
+        assigned: bool,
+    ) -> Result<(), Unanswered<()>> {
         let params = AssignTierParams {
             session_id: self.0.session_id.clone(),
             assignment: TierAssignment {
@@ -2110,6 +2115,7 @@ impl SessionClient {
             assigned,
         };
         self.tell::<MODELS_ASSIGN>(&params);
+        self.told()
     }
 
     fn send_request<M: RequestMethod>(
@@ -2169,10 +2175,16 @@ impl SessionClient {
     }
 
     /// The projection has {title} after this, unless the worker is busy.
-    pub fn set_title(&self, title: String) {
+    pub fn set_title(&self, title: String) -> Result<(), Unanswered<()>> {
         let session_id = self.0.session_id.clone();
         self.tell::<SESSION_TITLE>(&TitleParams { session_id, title });
-        let _ = self.sync().recv_timeout(PATIENCE);
+        self.told()
+    }
+
+    /// Whether the worker heard what it was told last, as a notification has no
+    /// response that could fail.
+    fn told(&self) -> Result<(), Unanswered<()>> {
+        wait(self.sync(), PATIENCE, Ok, || Err(WORKER_GONE.into()))
     }
 
     /// Answers {ask} without waiting for anything. Nothing happens when it is

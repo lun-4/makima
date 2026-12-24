@@ -5,8 +5,8 @@ use makima_lua::{
     AgentLifecycle, ConfigureChange, KeymapTarget, RewindResult, SaveDefaults, Unanswered,
 };
 
-use crate::app::Notice;
 use crate::app::shell::ShellEvent;
+use crate::app::{App, Notice};
 use crate::command_runtime::CLOSED_TARGET_ERR;
 use crate::components::input::Submission;
 use crate::components::{Action, SessionReplacementKind};
@@ -250,16 +250,14 @@ impl EventLoop<'_> {
             Action::CancelPlanApproval => self.sessions[idx].end_plan_approval(),
             Action::RefreshProvider { slug } => self.refresh_provider(idx, slug),
             Action::AssignTier(model, tier) => {
-                self.sessions[idx]
-                    .handles
-                    .events
-                    .assign_tier(model, tier, true);
+                let rt = &mut self.sessions[idx];
+                let answer = rt.handles.events.assign_tier(model, tier, true);
+                rt.app.once_answered(answer, App::on_told);
             }
             Action::UnassignTier(model, tier) => {
-                self.sessions[idx]
-                    .handles
-                    .events
-                    .assign_tier(model, tier, false);
+                let rt = &mut self.sessions[idx];
+                let answer = rt.handles.events.assign_tier(model, tier, false);
+                rt.app.once_answered(answer, App::on_told);
             }
             Action::ToggleMcp(server_name, enabled) => {
                 let port = &self.sessions[idx].app.lua_event_handle;

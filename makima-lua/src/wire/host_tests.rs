@@ -252,7 +252,7 @@ fn session_opened_in_its_own_place_goes_on_as_it_is() {
     let after = client.open(in_its_place).unwrap();
 
     assert_eq!(after.root, before.root);
-    session.set_title(TITLE.into());
+    session.set_title(TITLE.into()).unwrap();
     session.sync().recv_timeout(HANG_GUARD).unwrap();
     assert_eq!(session.projection().unwrap().title(), TITLE);
 }

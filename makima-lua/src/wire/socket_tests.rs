@@ -20,8 +20,8 @@ use makima_agent::{
     SnapshotLine,
 };
 use makima_config::ToolKey;
-use makima_domain::LockExt;
 use makima_domain::id::MakimaId;
+use makima_domain::{LockExt, ModelId};
 use makima_protocol::acp::{PromptWhen, SESSION_REQUEST_PERMISSION};
 use makima_protocol::hello::{
     HELLO_REQUIRED_CODE, MAX_HELLO_BYTES, PROTOCOL_VERSION, UNSUPPORTED_PROTOCOL_VERSION_CODE,
@@ -30,6 +30,7 @@ use makima_protocol::hello::{
 use makima_protocol::method::{HELLO, SESSION_OPEN, SUBSCRIBE, SYNC, UI_ACTION};
 use makima_protocol::rpc::{INVALID_PARAMS, INVALID_REQUEST, Notification, PARSE_ERROR};
 use makima_protocol::session::{CloseReason, OpenParams, OpenReason, OpenSession};
+use makima_providers::ModelTier;
 use makima_storage::session_lock;
 use serde_json::{Value, json, to_value};
 use tempfile::TempDir;
@@ -996,6 +997,30 @@ fn a_frontend_never_gives_up_on_a_passage_and_waits_for_nothing_meanwhile() {
     tunnel.wait_told(false);
     client.sync().recv_timeout(HANG_GUARD).unwrap();
     assert_eq!(posts(&client), ["before", "meanwhile"]);
+}
+
+#[test]
+fn a_change_made_while_the_passage_is_lost_fails() {
+    let sessions = Sessions::new();
+    let address = sessions.served.address();
+    let cable = Cable::to(address.port);
+    let tunnel = Tunnel::through(&cable, &address);
+    let phone = Frontend::through(Arc::clone(&tunnel) as _).unwrap();
+    let id = sessions.open(&phone);
+    let client = follow(&phone, &id.to_string());
+    client.set_title(BEFORE.into()).unwrap();
+
+    cable.cut();
+    tunnel.wait_told(true);
+    let gone = || Err(Unanswered::Refused(WORKER_GONE.into()));
+    assert_eq!(client.set_title(AFTER.into()), gone());
+    let model = ModelId::new("test", "model");
+    assert_eq!(client.assign_tier(model, ModelTier::Strong, true), gone());
+
+    cable.plug_in();
+    tunnel.wait_told(false);
+    client.sync().recv_timeout(HANG_GUARD).unwrap();
+    assert_eq!(client.projection().unwrap().title(), BEFORE);
 }
 
 /// The network may not tell for a while that the other end is gone.

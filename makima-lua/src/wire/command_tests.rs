@@ -373,7 +373,8 @@ fn the_model_list_follows_the_catalog_and_the_tiers(wire: bool) {
     let assign = |assigned| {
         fixture
             .client
-            .assign_tier(unlisted.clone(), ModelTier::Strong, assigned);
+            .assign_tier(unlisted.clone(), ModelTier::Strong, assigned)
+            .unwrap();
     };
     assign(true);
     let listing = fixture.listing(|listing| !listing.assigned.is_empty());
@@ -404,7 +405,7 @@ fn an_agent_that_may_not_use_every_model_is_told_apart(wire: bool) {
     };
     fixture.orchestration.register_root(target, None);
     // The worker looks again with whatever happens next.
-    fixture.client.set_title(FIRST.into());
+    fixture.client.set_title(FIRST.into()).unwrap();
     let listing = fixture.listing(|listing| !listing.limits.is_empty());
     assert_eq!(listing.limits, [(fixture.root.id(), vec![first])]);
     assert_eq!(listing.models.len(), 2);

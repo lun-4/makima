@@ -188,8 +188,9 @@ impl Link for DirectLink {
     }
 
     /// Every look brings it up to date.
-    fn sync(&self, _: flume::Sender<()>) {
+    fn sync(&self, done: flume::Sender<()>) {
         self.drive();
+        let _ = done.send(());
     }
 
     /// A waiter that holds the session drives it itself.

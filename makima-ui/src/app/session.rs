@@ -93,8 +93,16 @@ impl App {
 
     pub(crate) fn set_title(&mut self, title: String) {
         if let Some(client) = &self.session_client {
-            client.set_title(title);
+            let answer = client.set_title(title);
             self.refresh_session_projection();
+            self.once_answered(answer, Self::on_told);
+        }
+    }
+
+    /// Tells the user of a change that did not reach the worker.
+    pub(crate) fn on_told(&mut self, told: Result<(), String>) {
+        if let Err(error) = told {
+            self.notify(Notice::error(error));
         }
     }
 
