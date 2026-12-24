@@ -3,7 +3,8 @@
 //! in one place.
 
 use std::io::{
-    BufRead, BufReader, Error as IoError, ErrorKind, Read, Result as IoResult, Seek, SeekFrom,
+    BufRead, BufReader, Cursor, Error as IoError, ErrorKind, Read, Result as IoResult, Seek,
+    SeekFrom,
 };
 
 use crate::runtime::LUA_MEMORY_LIMIT;
@@ -61,7 +62,7 @@ pub(crate) fn read_binary(
     size: u64,
     window: &ByteWindow,
 ) -> IoResult<Vec<u8>> {
-    read_byte_window(source, size, window, MAX_READ_BYTES)
+    read_byte_window(source, size, window, MAX_READ_BYTES, TAIL_SCAN_CHUNK)
 }
 
 fn too_large() -> IoError {
@@ -86,14 +87,29 @@ fn read_whole(source: impl Read, size: u64, max_bytes: u64) -> IoResult<Vec<u8>>
     Ok(bytes)
 }
 
+/// Files in /proc report a size of 0 and files in /sys one page, whatever they
+/// hold. So a window counted from the end trusts only a size past one scan
+/// chunk. A smaller file is read whole, and counted from the end of that.
+fn size_is_reliable(size: u64, tail_chunk: usize) -> bool {
+    size > tail_chunk as u64
+}
+
 fn read_byte_window(
     mut source: impl Read + Seek,
     size: u64,
     window: &ByteWindow,
     max_bytes: u64,
+    tail_chunk: usize,
 ) -> IoResult<Vec<u8>> {
     if *window == ByteWindow::default() {
         return read_whole(source, size, max_bytes);
+    }
+    if window.offset < 0 && !size_is_reliable(size, tail_chunk) {
+        let mut bytes = read_whole(source, size, max_bytes)?;
+        let start = (bytes.len() as u64).saturating_sub(window.offset.unsigned_abs());
+        bytes.drain(..start as usize);
+        bytes.truncate(window.len.unwrap_or(max_bytes).min(max_bytes) as usize);
+        return Ok(bytes);
     }
     let start = match u64::try_from(window.offset) {
         Ok(offset) => offset,
@@ -160,11 +176,28 @@ fn read_lines(mut reader: impl BufRead, limit: Option<u64>, max_bytes: u64) -> I
     utf8(out)
 }
 
+/// Reads the window of a source whose {size} is exact, from its end.
+fn read_tail_lines(
+    mut source: impl Read + Seek,
+    size: u64,
+    window: &LineWindow,
+    max_bytes: u64,
+    tail_chunk: usize,
+) -> IoResult<String> {
+    let start = tail_start(&mut source, size, window.offset.unsigned_abs(), tail_chunk)?;
+    source.seek(SeekFrom::Start(start))?;
+    read_lines(
+        BufReader::new(source.take(size - start)),
+        window.limit,
+        max_bytes,
+    )
+}
+
 /// Skipped lines do not count toward `max_bytes`, so tailing a huge log works.
 /// The exception is a source that reports no size: it may never end, as
 /// `/dev/zero` does, so what it skips has the same limit.
 fn read_line_window(
-    mut source: impl Read + Seek,
+    source: impl Read + Seek,
     size: u64,
     window: &LineWindow,
     max_bytes: u64,
@@ -174,13 +207,12 @@ fn read_line_window(
         return utf8(read_whole(source, size, max_bytes)?);
     }
     if window.offset < 0 {
-        let start = tail_start(&mut source, size, window.offset.unsigned_abs(), tail_chunk)?;
-        source.seek(SeekFrom::Start(start))?;
-        return read_lines(
-            BufReader::new(source.take(size - start)),
-            window.limit,
-            max_bytes,
-        );
+        if size_is_reliable(size, tail_chunk) {
+            return read_tail_lines(source, size, window, max_bytes, tail_chunk);
+        }
+        let bytes = read_whole(source, size, max_bytes)?;
+        let size = bytes.len() as u64;
+        return read_tail_lines(Cursor::new(bytes), size, window, max_bytes, tail_chunk);
     }
     let mut reader = BufReader::new(source);
     let mut skippable = if size == 0 { max_bytes } else { u64::MAX };
@@ -197,8 +229,6 @@ fn read_line_window(
 
 #[cfg(test)]
 mod tests {
-    use std::io::Cursor;
-
     use test_case::test_case;
 
     use super::*;
@@ -236,6 +266,7 @@ mod tests {
             content.len() as u64,
             &window,
             max_bytes,
+            SMALL_TAIL_CHUNK,
         )
     }
 
@@ -297,6 +328,24 @@ mod tests {
         let err = lines(content, offset, limit, TEST_READ_LIMIT, SMALL_TAIL_CHUNK).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::FileTooLarge);
         assert_eq!(err.to_string(), READ_LIMIT_ERR);
+    }
+
+    #[test_case(0; "proc_reports_nothing")]
+    #[test_case(4096; "sys_reports_a_page")]
+    fn tail_of_a_source_that_misreports_its_size(size: u64) {
+        let window = LineWindow {
+            offset: -2,
+            limit: Some(1),
+        };
+        assert_eq!(
+            read_text(Cursor::new(LOG), size, &window).unwrap(),
+            "charlie\n"
+        );
+        let window = ByteWindow {
+            offset: -5,
+            len: Some(2),
+        };
+        assert_eq!(read_binary(Cursor::new(LOG), size, &window).unwrap(), b"de");
     }
 
     /// Zeros without end and without a size, like `/dev/zero`. Fails once it

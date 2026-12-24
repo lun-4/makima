@@ -757,6 +757,9 @@ mod tests {
     const STRING_LIST_ERR: &str = "string list";
     const WINDOW_LOG: &str = "alpha\nbravo\ncharlie\ndelta";
     const BYTE_WINDOW_CONTENT: &[u8] = b"0123456789";
+    /// One line, which stays the same while a test runs.
+    #[cfg(target_os = "linux")]
+    const PROC_FILE: &str = "/proc/version";
     #[cfg(unix)]
     const OVERSIZED_TAIL: &str = "\nlast\n";
     #[cfg(unix)]
@@ -885,6 +888,22 @@ mod tests {
             call_read(&lua, "read_bytes", &file, opts);
         assert_eq!(err, None);
         assert_eq!(buffer.unwrap().to_vec(), expected);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn negative_offsets_read_the_tail_of_a_proc_file() {
+        let path = Path::new(PROC_FILE);
+        let content = std::fs::read(path).unwrap();
+        assert_eq!(std::fs::metadata(path).unwrap().len(), 0);
+
+        let lua = Lua::new();
+        let (line, _): (Option<LuaString>, Option<String>) =
+            call_read(&lua, "read", path, "{ offset = -1 }");
+        assert_eq!(line.unwrap().as_bytes(), content);
+        let (tail, _): (Option<Buffer>, Option<String>) =
+            call_read(&lua, "read_bytes", path, "{ offset = -5 }");
+        assert_eq!(tail.unwrap().to_vec(), content[content.len() - 5..]);
     }
 
     #[test_case("nil"; "whole_file")]
