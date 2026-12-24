@@ -42,7 +42,6 @@ pub(crate) struct DiffPayload {
 
 pub(crate) struct ToolCallReply {
     pub result: ToolCallResult,
-    pub snapshot: Option<BufferSnapshot>,
     pub header: Option<BufferSnapshot>,
     pub agent: Option<String>,
     pub live_buf: Option<Arc<SharedBuf>>,
@@ -112,15 +111,11 @@ impl ToolCallReply {
                 None
             }
         };
-        let (snapshot, live_buf) = body
-            .map(|h| (Some(h.buf.take()), Some(Arc::clone(&h.buf))))
-            .unwrap_or_default();
         Self {
             result,
-            snapshot,
             header: header.map(|h| h.buf.take()),
             agent: fields.agent,
-            live_buf,
+            live_buf: body.map(|h| Arc::clone(&h.buf)),
             format: LuaOutputFormat::from_name(fields.format.as_deref()),
             annotation: fields.annotation,
             instructions: fields.instructions.filter(|blocks| !blocks.is_empty()),
@@ -188,7 +183,6 @@ impl ToolCallReply {
     pub fn plain(result: ToolCallResult) -> Self {
         Self {
             result,
-            snapshot: None,
             header: None,
             agent: None,
             live_buf: None,

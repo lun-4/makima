@@ -3,6 +3,7 @@
 //! things only the real views produce (gutters, command headers, truncation).
 
 use crate::support::BUNDLE;
+use futures_lite::future::poll_once;
 use makima_agent::SubmitWhen;
 use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 use makima_providers::PreparedProvider;
@@ -1498,6 +1499,25 @@ fn exec_live_with(
     input: Value,
     shape: impl FnOnce(&mut ToolContext),
 ) -> Live {
+    exec_live_as(host, reg, tool, input, shape, Caller::Prompt)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Caller {
+    Prompt,
+    /// Gets no CPU time until the worker has sent the highlighted body, as on
+    /// a busy machine.
+    Starved,
+}
+
+fn exec_live_as(
+    host: &PluginHost,
+    reg: &ToolRegistry,
+    tool: &str,
+    input: Value,
+    shape: impl FnOnce(&mut ToolContext),
+    caller: Caller,
+) -> Live {
     let (tx, rx) = flume::unbounded();
     let event_tx = makima_agent::EventSender::new(tx);
     let mut ctx = makima_agent::tools::test_support::stub_ctx_with(
@@ -1513,7 +1533,19 @@ fn exec_live_with(
         .tool
         .parse(&input)
         .expect("parse failed");
-    let result = smol::block_on(async { inv.execute(&ctx).await });
+    let result = smol::block_on(async {
+        let mut call = inv.execute(&ctx);
+        if caller == Caller::Starved {
+            // The first poll only sends the request.
+            assert!(poll_once(&mut call).await.is_none());
+            let highlighted = |event: AgentEvent| {
+                matches!(event, AgentEvent::ToolSnapshot { snapshot, .. }
+                    if has_syntax_colors(&snapshot.lines))
+            };
+            while !highlighted(bounded(rx.recv_async()).await.unwrap().event) {}
+        }
+        call.await
+    });
     host.load_source("live_barrier", "").unwrap();
     let mut body = String::new();
     let mut spans = Vec::new();
@@ -1579,6 +1611,7 @@ fn index_dir_renders_identically_live_and_restored() {
 }
 
 const READ_TOOL: &str = "read";
+const BATCH_TOOL: &str = "batch";
 const RUST_SRC: &str = "fn main() {\n    let x = 42;\n    println!(\"{x}\");\n}\n";
 const RUST_LINES: usize = 4;
 
@@ -1632,6 +1665,35 @@ fn read_renders_identically_live_and_restored(limit: usize, path_key: &str) {
         restored.spans, live.spans,
         "restored read view must match the live one, colors included"
     );
+}
+
+/// The worker sends the highlighted body, the caller sends the body of the
+/// reply. The last one stays on screen, so a late caller must not send the
+/// plain lines the handler returned.
+#[test_case::test_case(false ; "read")]
+#[test_case::test_case(true ; "read_in_a_batch")]
+fn starved_caller_keeps_the_colors_of_a_live_read(in_batch: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("main.rs");
+    std::fs::write(&path, RUST_SRC).unwrap();
+    let reg = Arc::new(ToolRegistry::new());
+    let host = PluginHost::with_all_builtins(BUNDLE, Arc::clone(&reg)).unwrap();
+    let read_input = json!({ "path": path.to_str().unwrap(), "offset": 1, "limit": 0 });
+    let (tool, input) = if in_batch {
+        let children = json!([{ "tool": READ_TOOL, "parameters": read_input }]);
+        (BATCH_TOOL, json!({ "tool_calls": children }))
+    } else {
+        (READ_TOOL, read_input)
+    };
+
+    let with_tools = |ctx: &mut ToolContext| {
+        ctx.registry = Arc::clone(&reg);
+        let bindings = TurnToolBindings::capture(&reg, &ctx.local_tools, ctx.mcp.as_ref());
+        ctx.turn_bindings = Arc::new(bindings);
+    };
+    let live = exec_live_as(&host, &reg, tool, input, with_tools, Caller::Starved);
+
+    assert!(has_syntax_colors(&live.spans), "{}", live.body);
 }
 
 const OPEN_MODULE_DOCSTRING: &str = "\"\"\"Say what it does.\n\n";
