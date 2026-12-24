@@ -398,8 +398,9 @@ async fn keep_last_lines(
     pid: u32,
     kept: Arc<Mutex<VecDeque<String>>>,
 ) {
-    let mut lines = BufReader::new(output).lines();
+    let mut lines = BufReader::new(output).split(b'\n');
     while let Some(Ok(line)) = lines.next().await {
+        let line = String::from_utf8_lossy(&line).trim_end().to_owned();
         tracing::warn!(pid, line, "a session worker printed");
         let mut kept = kept.lock_unpoisoned();
         if kept.len() == KEPT_LINES {
@@ -740,6 +741,13 @@ impl Waiting {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_that_is_no_text_does_not_end_what_a_worker_prints() {
+        let kept = Arc::default();
+        smol::block_on(keep_last_lines(&b"\xff\nlast\n"[..], 1, Arc::clone(&kept)));
+        assert_eq!(*kept.lock_unpoisoned(), ["\u{fffd}", "last"]);
+    }
 
     /// The task that reads has not heard of it yet: here there is none.
     #[test]
