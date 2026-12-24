@@ -10,6 +10,7 @@
 local items = require("bars_items")
 
 local ID_SEPARATOR = "/"
+local CHAT_GONE = "Agent chat is unavailable"
 
 local home = makima.uv.os_homedir()
 -- Views by session id and by agent id, and each agent's `AgentRef`.
@@ -29,14 +30,18 @@ end
 
 -- A click on a breadcrumb segment switches to its {agent}'s chat, as a click
 -- on a row of the task switcher does. The chat already open has nowhere to
--- go, so its segment toggles the switcher.
+-- go, so its segment toggles the switcher. The agent or the session can have
+-- closed since the frame that was clicked.
 local function click_segment(id, session_id)
   clicks[id] = clicks[id]
     or function(agent)
-      if agent == sessions[session_id].active_agent then
+      local session, ref = sessions[session_id], refs[agent]
+      if not session or not ref then
+        makima.notify(CHAT_GONE, "warn")
+      elseif agent == session.active_agent then
         makima.ui.action("tasks", { anchor = id })
       else
-        makima.ui.focus_agent(refs[agent])
+        makima.ui.focus_agent(ref)
       end
     end
   return clicks[id]

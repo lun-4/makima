@@ -377,7 +377,7 @@ case("session_total_needs_another_chat", function()
 end)
 
 -- The plugin itself, against fake views and a recording bar.
-local batches, autocmds, actions, seeded_sessions, seeded_agents
+local batches, autocmds, actions, notices, seeded_sessions, seeded_agents
 local MAIN_REF, CHILD_REF = { ref = MAIN }, { ref = CHILD }
 
 makima.uv.os_homedir = function()
@@ -401,6 +401,10 @@ makima.ui.focus_agent = function(ref)
   actions[#actions + 1] = { "focus_agent", nil, ref }
   return true
 end
+makima.notify = function(message)
+  notices[#notices + 1] = message
+  return true
+end
 makima.api.create_autocmd = function(event, spec)
   autocmds[event] = spec.callback
 end
@@ -414,7 +418,7 @@ local function handle(ref)
 end
 
 local function setup(sessions, agents)
-  batches, autocmds, actions = {}, {}, {}
+  batches, autocmds, actions, notices = {}, {}, {}, {}
   seeded_sessions, seeded_agents = sessions, agents
   load_plugin()
 end
@@ -503,6 +507,19 @@ case("a_breadcrumb_click_switches_and_the_open_chat_toggles_the_switcher", funct
   current.on_click(CHILD)
   eq(actions[2][1], "tasks")
   eq(#actions, 2)
+end)
+
+case("a_breadcrumb_click_on_something_that_just_closed_says_so", function()
+  local child = agent_view({ agent = CHILD, name = "reviewer", subagent = true, parent = MAIN })
+  local session = session_view({ active_agent = CHILD, displayed_agent = CHILD })
+  setup({ session }, { { view = agent_view(), agent = MAIN_REF }, { view = child, agent = CHILD_REF } })
+  local ancestors, current = batches[1][SESSION .. "/ancestors"], batches[1][SESSION .. "/current"]
+  autocmds.AgentViewChanged({ data = agent_view({ closed = true }), agent = handle(MAIN_REF) })
+  ancestors.on_click(MAIN)
+  autocmds.SessionViewChanged({ data = session_view({ closed = true }) })
+  current.on_click(CHILD)
+  eq(#actions, 0)
+  eq(#notices, 2)
 end)
 
 case("dropped_items_are_cleared", function()

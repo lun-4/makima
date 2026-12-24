@@ -220,8 +220,8 @@ fn agent_views(lua: &Lua, session_id: Option<String>) -> LuaResult<Pair<Vec<Agen
 }
 
 /// The view of a session: its title, focus, permissions, storage state,
-/// working directory and branch, costs and tasks, as the interactive
-/// frontend shows them.
+/// working directory, branch and cost, as the interactive frontend shows
+/// them.
 ///
 /// @param session_id string? The session. Omit for the focused one.
 /// @return (table|nil, string|nil) The view, or nil and an error without an interactive UI or for an unknown session. It has `session_id`, `focused`, `title`, `displayed_agent?` (the agent whose chat is on screen, including a task picker preview), `active_agent?`, `yolo`, `restricted`, `storage` (`{ connected, since_ms?, refusal? }`), `save_error?`, `cwd`, `branch?`, `total_cost?`, `chat_count`, `input_prefix?` ("bash" while the input starts with `!`), `restoring` and `closed`.

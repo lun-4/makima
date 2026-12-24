@@ -8270,8 +8270,8 @@ makima.ui.session_view({session_id?})
 ```
 
 The view of a session: its title, focus, permissions, storage state,
-working directory and branch, costs and tasks, as the interactive
-frontend shows them.
+working directory, branch and cost, as the interactive frontend shows
+them.
 
 **Parameters:**
 
