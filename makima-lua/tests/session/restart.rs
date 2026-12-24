@@ -9,12 +9,14 @@ use std::{
 use crate::support::{CannedProvider, RestartHost, RestartOptions, TestSession};
 use makima_agent::session::writer::forget;
 use makima_agent::{
-    AgentActorHandle, AgentConfig, AgentId, AgentRef, McpSession, WakeError,
+    AgentActorHandle, AgentConfig, AgentId, AgentInput, AgentRef, ConfigChange, McpSession,
+    SubmitWhen, TurnOutcome, WakeError,
     manager::{AgentIncarnation, ReactivationError},
     mcp::{
         TOOL_SEARCH_TOOL_NAME,
         test_support::{stub_session_with_result, stub_upfront_session_with_result},
     },
+    message_labels::MessageConfigs,
     permissions::{PermissionCheck, PermissionSnapshot},
     session::coordinator::SessionCoordinatorHandle,
     tools::{BASH_TOOL_NAME, BATCH_TOOL_NAME, CODE_EXECUTION_TOOL_NAME, ToolContext},
@@ -28,8 +30,8 @@ use makima_lua::{
     test_support::{InMemoryFs, run_command},
 };
 use makima_providers::{
-    AgentError, ContentBlock, Effort, Invocation, Message, Model, ModelInfo, ModelSettings,
-    ModelTiers, PreparedProvider, ProviderBackend, ProviderEvent, ProviderRegistry,
+    AgentError, ContentBlock, Effort, Invocation, Message, Model, ModelInfo, ModelSelectionPatch,
+    ModelSettings, ModelTiers, PreparedProvider, ProviderBackend, ProviderEvent, ProviderRegistry,
     RegisteredProvider, RequestDelivery, StreamResponse, ThinkingConfig,
     login::{AuthSpec, AuthStatus, InteractionService},
     provider::{BoxFuture, Provider},
@@ -1019,6 +1021,95 @@ fn durable_child_model_change_publishes_prepared_journal_without_reacquiring_it(
         provider.requests.lock().unwrap()[2].model,
         UPDATED_CHILD_MODEL
     );
+}
+
+/// The model each of the root's messages is labelled with, oldest first.
+fn root_message_models(host: &RestartHost) -> Vec<String> {
+    let root = host.root.target.id();
+    let snapshot = host.manager.journal().snapshot();
+    let configs = MessageConfigs::project(&snapshot);
+    snapshot.histories[&root]
+        .ids
+        .iter()
+        .map(|id| {
+            let config = configs.message(root, *id).unwrap();
+            let recorded = configs.config(root, config).unwrap();
+            recorded.config.model.to_string()
+        })
+        .collect()
+}
+
+/// Model discovery refines details a config does not record, so the root's
+/// turns run at a generation no config carries. A model picked after a restart
+/// must not take that generation again.
+#[test]
+fn messages_keep_their_model_when_it_changes_after_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session =
+        TestSession::new(support::model_id(CHILD_MODEL), dir.path().to_str().unwrap());
+    session
+        .save(&StateDir::from_path(dir.path().into()))
+        .unwrap();
+    let host = RestartHost::open_with_root_turn(
+        dir.path(),
+        session.id,
+        Arc::new(InMemoryFs::new()),
+        Vec::new(),
+        RestartProvider::new(Vec::new()),
+        Arc::new(|_| Box::pin(std::future::ready(()))),
+    );
+    let coordinator = || SessionCoordinatorHandle::resolve(session.id).unwrap();
+    let generation = |host: &RestartHost| {
+        let actor = host.root.target.actor().unwrap();
+        actor.config_snapshot().unwrap().generation
+    };
+    let run_turn = |host: &RestartHost| {
+        let actor = host.root.target.actor().unwrap();
+        let ticket = actor
+            .submit(
+                AgentInput::new(SAVED_MESSAGE.into(), Vec::new()),
+                None,
+                SAVED_MESSAGE.into(),
+                SubmitWhen::Queue.into(),
+            )
+            .unwrap();
+        assert!(matches!(
+            smol::block_on(bounded(ticket.wait())),
+            TurnOutcome::Completed { .. }
+        ));
+    };
+    let config = host.root.target.effective_config().unwrap().unwrap();
+    let expected = PreparedProvider {
+        provider: Arc::clone(&config.provider),
+        model: config.model.clone(),
+    };
+    let mut replacement = expected.clone();
+    replacement.model.context_window += 1;
+    let refresh = ConfigChange::Refresh {
+        expected,
+        replacement,
+    };
+    let actor = host.root.target.actor().unwrap();
+    let operation = actor.reserve_prepared_operation(None).unwrap();
+    smol::block_on(bounded(operation.commit_when_ready(Some(refresh)))).unwrap();
+    run_turn(&host);
+    let before = generation(&host);
+    let root = host.root.target.id();
+    let configs = MessageConfigs::project(&host.manager.journal().snapshot());
+    let recorded = configs.config(root, configs.live(root).unwrap()).unwrap();
+    assert!(recorded.generation < before);
+
+    let host = host.restart_host(dir.path());
+    assert_eq!(generation(&host), before);
+    let updated = ModelSelectionPatch::from(support::model_id(UPDATED_CHILD_MODEL));
+    smol::block_on(bounded(coordinator().set_model(updated))).unwrap();
+    assert!(generation(&host) > before);
+    run_turn(&host);
+
+    let expected = [CHILD_MODEL, UPDATED_CHILD_MODEL];
+    assert_eq!(root_message_models(&host), expected);
+    let host = host.restart_host(dir.path());
+    assert_eq!(root_message_models(&host), expected);
 }
 
 #[test]
