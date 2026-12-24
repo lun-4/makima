@@ -1,4 +1,5 @@
 local shorten_path = require("makima.shorten_path")
+local regular_file = require("makima.regular_file")
 
 local DESCRIPTION =
   [[View an image file (png, jpeg, gif, webp) so you can actually see it; it is returned as vision input alongside the tool result. Use instead of `read` for images.
@@ -155,6 +156,10 @@ makima.api.register_tool({
     end
     if meta.is_dir then
       return fail("error: " .. path .. " is a directory")
+    end
+    local kind_err = regular_file.check(path, meta)
+    if kind_err then
+      return fail("error: " .. kind_err)
     end
     return load_image(path)
   end,

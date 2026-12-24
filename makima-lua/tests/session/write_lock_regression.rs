@@ -843,7 +843,7 @@ fn dispatched_handlers_serialize_on_the_lock() {
         assert!(!done.is_error, "edit B failed: {}", done.output.as_text());
         assert_eq!(
             probe.events(),
-            ["read", "write", "read", "write"],
+            ["stat", "read", "write", "stat", "read", "write"],
             "handlers must run strictly non-overlapping"
         );
         assert_eq!(file_content(&probe.fs, FILE), "ALPHA\nbeta\nGAMMA\n");
