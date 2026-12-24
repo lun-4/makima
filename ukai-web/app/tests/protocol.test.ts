@@ -2,12 +2,13 @@
 // in tests/daemon_workers/web.rs.
 
 import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
 import { test } from "node:test";
 import { updated } from "../src/buffer.ts";
 import { Cursor, Journal, type JournalRecord, type StoredMessage } from "../src/journal.ts";
 import { Draft, type Picture } from "../src/draft.ts";
 import { mentionIn } from "../src/mentions.ts";
-import { enrollingKey, merged, readTicket } from "../src/phone.ts";
+import { Phone, enrollingKey, merged, readTicket } from "../src/phone.ts";
 import { questionsOf } from "../src/question.ts";
 import { Fates } from "../src/revocation.ts";
 import { type Peer, RpcError } from "../src/rpc.ts";
@@ -244,17 +245,50 @@ test("a message that cannot go out any more stays", async () => {
   assert.match(said[0] ?? "", /not connected/);
 });
 
-test("a ticket is used with one key until it worked", () => {
+/** Gives the page a browser's storage with nothing in it. */
+function forgetful(): void {
   const kept = new Map<string, string>();
   const localStorage = {
     getItem: (key: string) => kept.get(key) ?? null,
     setItem: (key: string, value: string) => void kept.set(key, value),
+    removeItem: (key: string) => void kept.delete(key),
   };
   Object.assign(globalThis, { localStorage });
+}
+
+test("a ticket is used with one key until it worked", () => {
+  forgetful();
   const key = enrollingKey("a");
   assert.match(key, /^[0-9a-f]{64}$/);
   assert.equal(enrollingKey("a"), key);
   assert.notEqual(enrollingKey("b"), key);
+});
+
+/** The network part, which fails to load once and then finds no machine. */
+const NET = `
+  let loads = 0;
+  export default async () => {
+    if (!loads++) throw new Error("the network part did not load");
+  };
+  export const Node = {
+    start: async () => ({ connect: () => Promise.reject(new Error("the machine is off")) }),
+  };
+`;
+
+test("the network part is loaded again after it failed to", async () => {
+  const net = { url: `data:text/javascript,${encodeURIComponent(NET)}`, shortCircuit: true };
+  const hooks = registerHooks({ resolve: (name, context, next) => (name === "./net.js" ? net : next(name, context)) });
+  forgetful();
+  const kept = { key: "00", relay: "https://relay.example/", machines: ["a"], directory: {} };
+  localStorage.setItem("ukai.phone", JSON.stringify(kept));
+  const phone = Phone.stored("phone") as Phone;
+  const open = () => phone.open({ bytes: () => {}, closed: () => {} });
+  try {
+    await assert.rejects(open, /did not load/);
+    await assert.rejects(open, /the machine is off/);
+  } finally {
+    hooks.deregister();
+  }
 });
 
 test("a machine that stays out stays out when the question comes back", async () => {

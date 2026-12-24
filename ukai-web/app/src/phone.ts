@@ -155,9 +155,15 @@ export class Phone {
   }
 
   async #start(): Promise<Node> {
-    const net = await import("./net.js" as string);
-    await net.default();
-    return net.Node.start(unhex(this.#kept.key), this.#kept.relay);
+    try {
+      const net = await import("./net.js" as string);
+      await net.default();
+      return await net.Node.start(unhex(this.#kept.key), this.#kept.relay);
+    } catch (error) {
+      // It may only have failed to load, so the next one who needs it starts anew.
+      this.#node = undefined;
+      throw error;
+    }
   }
 
   async #dial(machine: string, secret?: string): Promise<Line> {
