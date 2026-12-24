@@ -1229,7 +1229,7 @@ t.case("every_model_has_the_price_of_the_api", function()
     by_tier[row.tier] = by_tier[row.tier] or row.pricing
   end
   t.same(price("claude-opus-4-6"), api["claude-opus-4-6"])
-  t.same(price("claude-opus-5-5[1m]"), api["claude-opus-5-5"] or api["claude-opus-5"])
+  t.same(price("claude-opus-5-5[1m]"), api["claude-opus-5-5"])
   t.same(price("claude-opus-4-1-20250805"), api["claude-opus-4-0"])
   t.same(price("opus"), by_tier.strong)
   t.same(price("haiku"), by_tier.weak)

@@ -57,7 +57,7 @@ fn home(name: &str, content: &str) -> TempDir {
         created_at: 1,
     };
     let records = journal_records(&encode_records(&records).unwrap()).unwrap();
-    store.publish_session(&lease, head, records).unwrap();
+    store.publish_session(&lease, head, 0, records).unwrap();
     home
 }
 

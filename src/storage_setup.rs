@@ -636,7 +636,7 @@ pub(crate) mod tests {
             record("header", format!(r#"{{"t":"header","v":4,"id":"{id}","model":{{"provider":"p","id":"m"}},"cwd":"/w","created_at":1}}"#)),
             record("usage", r#"{"t":"usage","token_usage":{},"usage_by_model":[{"provider":"p","id":"m","input":5}]}"#.to_owned()),
         ];
-        store.publish_session(&lease, head, records).unwrap();
+        store.publish_session(&lease, head, 0, records).unwrap();
     }
 
     fn spending_cwds((spending, warnings): (Spending, Vec<String>)) -> Vec<String> {

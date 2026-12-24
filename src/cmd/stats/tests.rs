@@ -231,7 +231,7 @@ fn a_generated_session_gives_the_numbers_worked_out_by_hand() {
         created_at: ms(evening) / 1000,
     };
     let records = journal_records(&encode_records(&records).unwrap()).unwrap();
-    store.publish_session(&lease, head, records).unwrap();
+    store.publish_session(&lease, head, 0, records).unwrap();
     let spending = read_spending(dir.path()).unwrap();
 
     assert_eq!(

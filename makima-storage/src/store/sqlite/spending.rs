@@ -327,7 +327,7 @@ mod tests {
             created_at: START_SECS,
         };
         let records = journal_records(&encode_records(records).unwrap()).unwrap();
-        store.publish_session(&lease, head, records).unwrap();
+        store.publish_session(&lease, head, 0, records).unwrap();
         id
     }
 
