@@ -202,9 +202,15 @@ impl Follower {
             News::Message(Rpc::Notification(told)) if told.method == JOURNAL_SAVED => {
                 self.saved = told.params["ord"].as_u64();
             }
+            // A replay has stored records only.
+            News::Ready => self.saved = self.last_ord(),
             _ => {}
         }
         news
+    }
+
+    fn last_ord(&self) -> Option<u64> {
+        (self.records.len() as u64).checked_sub(1)
     }
 
     fn wait_ready(&mut self) {
@@ -1007,16 +1013,26 @@ fn offline_replay() {
     laptop.wait_for("the news of the last turn", |laptop| {
         count(laptop).1.contains(&finished).then_some(())
     });
-    // Once everything is stored, a replay goes on where it was cut off.
+    // Once everything is stored, a replay goes on where it was cut off. An agent is idle a moment
+    // before the end of its turn is in the journal, so that may come just before the link breaks.
+    // Without word that it is stored, the replay starts over.
     desk.host.wait_idle(&id);
-    while follower.saved != Some(follower.records.len() as u64 - 1) {
-        follower.next("the journal to be stored");
+    loop {
+        while follower.saved != follower.last_ord() {
+            follower.next("the journal to be stored");
+        }
+        desk.host.daemon.set_reachable(false);
+        follower.wait_lost();
+        let cut_off = follower
+            .saved
+            .filter(|ord| Some(*ord) == follower.last_ord());
+        desk.host.daemon.set_reachable(true);
+        follower.wait_ready();
+        assert_eq!(follower.resumed, cut_off);
+        if cut_off.is_some() {
+            break;
+        }
     }
-    desk.host.daemon.set_reachable(false);
-    follower.wait_lost();
-    desk.host.daemon.set_reachable(true);
-    follower.wait_ready();
-    assert_eq!(follower.resumed, follower.saved);
     follower.drain();
     // The last turn may have ended for one of them only.
     while fresh.records.len() < follower.records.len() {
