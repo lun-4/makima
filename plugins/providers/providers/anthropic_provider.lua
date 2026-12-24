@@ -57,6 +57,8 @@ Claude models from 4.6 on have a 1M token context window, and Makima uses all of
 
 Anthropic's API has no fast mode for `claude-opus-5-6`. To use `/fast`, pick `claude-opus-5-5`.
 
+An `anthropic-beta` header that you set under `headers` is sent together with the beta names Makima needs.
+
 #### Amazon Bedrock
 
 If you already use Claude through AWS Bedrock, set `CLAUDE_CODE_USE_BEDROCK=1` and every Anthropic request goes through Bedrock instead, with the same models and features except fast mode. A Bedrock id such as `us.anthropic.claude-opus-4-8` works as a model too.
@@ -373,6 +375,29 @@ function M.fetch_usage(ctx, api)
   return M.parse_usage(body)
 end
 
+-- Adds the names in {betas} to the `anthropic-beta` header that {headers} may
+-- have from the user's configuration, each name once.
+local function join_betas(headers, betas)
+  local names = {}
+  local function add(value)
+    for part in value:gmatch("[^,]+") do
+      local name = util.trim(part)
+      if name ~= "" and not table.find(names, name) then
+        names[#names + 1] = name
+      end
+    end
+  end
+  for name, value in pairs(headers) do
+    if name:lower() == BETA_HEADER then
+      add(value)
+    end
+  end
+  add(betas or "")
+  if #names > 0 then
+    http.set_header(headers, BETA_HEADER, table.concat(names, ","))
+  end
+end
+
 -- Streams {request} to the Messages API at {api} (`base` origin and
 -- `headers(extra)`) for descriptor {model}.
 function M.stream(api, model, ctx, request, emit)
@@ -380,10 +405,10 @@ function M.stream(api, model, ctx, request, emit)
   request.fast = request.fast and model.supports_fast == true
   -- A gateway may refuse a beta it does not know.
   local binding = api.base == M.def.base_url and codec.binds_thinking(request.model.id)
-  local headers = api.headers(codec.headers({ [BETA_HEADER] = codec.beta_header(request, binding) }))
+  local headers = api.headers(codec.headers())
+  join_betas(headers, codec.beta_header(request, binding))
   local body = codec.build_request(request)
-  -- A configured header replaces ours.
-  if binding and (headers[BETA_HEADER] or ""):find(codec.BINDING_BETA, 1, true) then
+  if binding then
     codec.drop_stale_thinking(body)
   end
   return codec.post(ctx, api.base .. MESSAGES_PATH, headers, body, emit)

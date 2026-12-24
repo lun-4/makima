@@ -210,12 +210,30 @@ t.case("the_api_drops_thinking_that_a_changed_prefix_outdated", function()
   end
 end)
 
-t.case("stale_thinking_is_resent_without_it_where_the_beta_does_not_arrive", function()
-  for _, config in ipairs({ { base_url = PROXY }, { headers = { ["Anthropic-Beta"] = OAUTH_BETA } } }) do
-    local ctx, instance = prepared({ [KEY_ENV] = "k" }, "claude-opus-5-6", config, { stale.refusal(), sse_text("ok") })
-    stale.check_resend(ctx, instance, request("claude-opus-5-6"))
-    t.eq(header(ctx.requests[1].headers, "anthropic-beta"), config.headers and OAUTH_BETA)
+t.case("stale_thinking_is_resent_without_it_where_the_beta_is_not_sent", function()
+  local config = { base_url = PROXY }
+  local ctx, instance = prepared({ [KEY_ENV] = "k" }, "claude-opus-5-6", config, { stale.refusal(), sse_text("ok") })
+  stale.check_resend(ctx, instance, request("claude-opus-5-6"))
+  t.eq(header(ctx.requests[1].headers, "anthropic-beta"), nil)
+end)
+
+t.case("configured_betas_are_joined_with_ours", function()
+  local both = OAUTH_BETA .. "," .. BINDING_BETA
+  for configured, expected in pairs({
+    [OAUTH_BETA] = both,
+    [OAUTH_BETA .. ", " .. BINDING_BETA] = both,
+    [""] = BINDING_BETA,
+  }) do
+    for _, name in ipairs({ "anthropic-beta", "Anthropic-Beta" }) do
+      local config = { headers = { [name] = configured } }
+      local sent = stream({ [KEY_ENV] = "k" }, "claude-opus-5-6", nil, config)
+      t.eq(header(sent.headers, "anthropic-beta"), expected, configured)
+      t.same(makima.json.decode(sent.body).thinking.block_binding, DROP_BLOCK)
+    end
   end
+  local config = { base_url = PROXY, headers = { ["anthropic-beta"] = OAUTH_BETA } }
+  local sent = stream({ [KEY_ENV] = "k" }, "claude-opus-4-8", nil, config)
+  t.eq(header(sent.headers, "anthropic-beta"), OAUTH_BETA)
 end)
 
 t.case("models_around_fast_mode_have_their_own_price", function()

@@ -88,6 +88,8 @@ Claude models from 4.6 on have a 1M token context window, and Makima uses all of
 
 Anthropic's API has no fast mode for `claude-opus-5-6`. To use `/fast`, pick `claude-opus-5-5`.
 
+An `anthropic-beta` header that you set under `headers` is sent together with the beta names Makima needs.
+
 #### Amazon Bedrock
 
 If you already use Claude through AWS Bedrock, set `CLAUDE_CODE_USE_BEDROCK=1` and every Anthropic request goes through Bedrock instead, with the same models and features except fast mode. A Bedrock id such as `us.anthropic.claude-opus-4-8` works as a model too.
