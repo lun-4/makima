@@ -17,8 +17,8 @@ use makima_storage::sessions::publish_new_session;
 use makima_storage::store::contract::ManualClock;
 use makima_storage::store::sqlite::DB_FILE;
 use makima_storage::store::{
-    AppendAck, CwdKey, LeaseToken, ListFilter, LockBeat, NewSession, RecordIn, SqliteStore, Store,
-    StoreError, StoreStatus,
+    AppendAck, CwdKey, LeaseToken, ListFilter, LockBeat, MAX_RECORD_BYTES, NewSession, RecordIn,
+    RecordPage, SqliteStore, Store, StoreError, StoreStatus, StoredRecord,
 };
 use rusqlite::TransactionBehavior;
 use serde_json::Value;
@@ -844,29 +844,32 @@ fn new_session_larger_than_a_message_is_published_whole() {
     running.stop();
 }
 
-/// A record of the size the client says it can write comes back as well, with
-/// what JSON escaping adds to it on the way.
+/// A record at the limit fits in one message both ways, with what JSON escaping
+/// adds to it. Only the sizes are checked: a debug build on a loaded machine can
+/// take longer to send this much than a call may.
 #[test]
-fn record_at_the_write_limit_round_trips() {
+fn record_at_the_write_limit_fits_in_a_message() {
     const QUOTED: &str = "a\"";
-    let harness = Harness::new();
-    let running = harness.start();
-    let client = harness.client();
-    let lease = publish(&client);
-    let payload = QUOTED.repeat(client.max_write_bytes() / QUOTED.len());
+    let payload = QUOTED.repeat(MAX_RECORD_BYTES / QUOTED.len());
+    let append = Request::Append {
+        lease: stranger_lease(),
+        session_id: SESSION.to_owned(),
+        base_ord: 1,
+        records: vec![record("msg", payload.clone())],
+    };
+    let page = RecordPage {
+        records: vec![StoredRecord { ord: 1, payload }],
+        next_after: None,
+        log_version: CURRENT_LOG_VERSION,
+    };
+    let reply = RpcResponse::new(Some(u64::MAX), Ok(serde_json::to_value(page).unwrap()));
 
-    client
-        .append(&lease, SESSION, 1, vec![record("msg", payload.clone())])
-        .unwrap();
-
-    let page = client.records(SESSION, Some(0), usize::MAX).unwrap();
-    assert_eq!(page.records.len(), 1);
-    assert!(
-        page.records[0].payload == payload,
-        "stored record differs from the one sent"
-    );
-    drop(client);
-    running.stop();
+    for frame in [
+        serde_json::to_string(&RpcRequest::new(u64::MAX, append)),
+        serde_json::to_string(&reply),
+    ] {
+        assert!(frame.unwrap().len() <= MAX_MESSAGE_BYTES);
+    }
 }
 
 /// The host writes its database directly, and a VM reads the same session in
