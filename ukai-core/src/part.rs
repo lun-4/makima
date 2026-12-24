@@ -1,4 +1,5 @@
 use crate::{
+    json::{self, FromJson},
     known::Known,
     out::Out,
     time::Time,
@@ -41,13 +42,13 @@ pub(crate) fn json(value: &impl serde::Serialize) -> String {
     serde_json::to_string(value).unwrap_or_default()
 }
 
-/// `None`, and a log, for what this version does not understand.
-pub(crate) fn read<T: serde::de::DeserializeOwned>(
+/// Something from the wire. `None`, and a log, for what this version does not understand.
+pub(crate) fn read<T: for<'json> FromJson<'json>>(
     out: &mut Out,
     what: &str,
     raw: &Raw,
 ) -> Option<T> {
-    match serde_json::from_str(raw.text()) {
+    match json::from_str(raw.text()) {
         Ok(value) => Some(value),
         Err(error) => {
             out.log(format!("{what} is unknown: {error}"));

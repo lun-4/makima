@@ -10,7 +10,7 @@
 
 use std::time::Duration;
 
-use ukai_protocol::{EVENT, NodeInfo, REFUSED_CODE, Welcome};
+use ukai_protocol::{EVENT, REFUSED_CODE};
 
 use crate::{
     connection::{Call, Connection, Heard},
@@ -22,7 +22,7 @@ use crate::{
     time::{Pauses, Time},
     values::{Raw, StreamId},
     view::{Contact, Machine, View},
-    wire::{DIRECTORY_CHANGED, Failure, LIST_NODES, News},
+    wire::{Failure, LIST_NODES, News, Node, Welcome},
 };
 
 /// How long a connection may take to show that it is alive after the device woke up.
@@ -165,7 +165,7 @@ impl Daemon {
             Heard::TurnedAway(error) => self.turned_away(turn, error),
             Heard::Notice { method, params } if method == EVENT => {
                 let news = read::<News>(turn.out, NEWS, &params);
-                if news.is_some_and(|news| news.kind == DIRECTORY_CHANGED) {
+                if news == Some(News::DirectoryChanged) {
                     self.list_nodes(turn);
                 }
             }
@@ -212,9 +212,7 @@ impl Daemon {
         };
         match about {
             About::Nodes => {
-                if let Some(nodes) =
-                    read::<Option<Vec<NodeInfo>>>(turn.out, NODES, &answer).flatten()
-                {
+                if let Some(nodes) = read::<Option<Vec<Node>>>(turn.out, NODES, &answer).flatten() {
                     self.has_new_machines |= turn.known.nodes != nodes;
                     turn.known.nodes = nodes;
                 }
@@ -297,9 +295,9 @@ impl Part for Daemon {
             let machines = known.nodes.iter().map(|node| Machine {
                 id: node.id.clone(),
                 name: node.name.clone(),
-                is_online: node.online,
-                is_client: node.client_only,
-                answers: node.this,
+                is_online: node.is_online,
+                is_client: node.is_client,
+                answers: node.is_this,
                 is_this_device: known.node.as_ref() == Some(&node.id),
             });
             views.push(View::Machines(machines.collect()));

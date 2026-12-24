@@ -1,7 +1,9 @@
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::Error as _};
 use serde_json::value::RawValue;
+
+use crate::json::{FromJson, RawRef, Read, Reader};
 
 pub(crate) const KEY_BYTES: usize = 32;
 
@@ -36,33 +38,57 @@ impl fmt::Debug for Key {
 }
 
 /// JSON that the core passes on as it is. Its shape is that of the protocol it comes from.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(transparent)]
-pub struct Raw(Box<RawValue>);
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Raw(Box<str>);
 
 impl Raw {
     #[must_use]
     pub fn text(&self) -> &str {
-        self.0.get()
+        &self.0
     }
 }
 
 impl Default for Raw {
     fn default() -> Self {
-        Self(RawValue::NULL.to_owned())
+        Self(RawValue::NULL.get().into())
     }
 }
 
-impl From<&RawValue> for Raw {
-    fn from(value: &RawValue) -> Self {
-        Self(value.to_owned())
+impl From<RawRef<'_>> for Raw {
+    fn from(raw: RawRef<'_>) -> Self {
+        Self(raw.text().into())
     }
 }
 
-impl PartialEq for Raw {
-    fn eq(&self, other: &Self) -> bool {
-        self.text() == other.text()
+impl<'json> FromJson<'json> for Raw {
+    fn read(reader: &mut Reader<'json>) -> Read<Self> {
+        RawRef::read(reader).map(Self::from)
     }
 }
 
-impl Eq for Raw {}
+impl<'de> Deserialize<'de> for Raw {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Box::<RawValue>::deserialize(deserializer).map(|raw| Self(raw.into()))
+    }
+}
+
+impl Serialize for Raw {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let raw: &RawValue = serde_json::from_str(&self.0).map_err(S::Error::custom)?;
+        raw.serialize(serializer)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json::from_str;
+
+    #[test]
+    fn raw_json_goes_from_the_wire_to_the_shell_as_it_is() {
+        const TEXT: &str = r#"{"b": [1.50, "\u00e9"], "a":null}"#;
+        let raw: Raw = from_str(TEXT).unwrap();
+        assert_eq!(serde_json::to_string(&raw).unwrap(), TEXT);
+        assert_eq!(serde_json::from_str::<Raw>(TEXT).unwrap(), raw);
+    }
+}

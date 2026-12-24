@@ -1,6 +1,4 @@
-use ukai_protocol::NodeInfo;
-
-use crate::{effect::Via, input::Start, stored::Stored};
+use crate::{effect::Via, input::Start, stored::Stored, wire::Node};
 
 pub(crate) const NOT_CONNECTED: &str = "not connected";
 const LOGIN: &str = "login=";
@@ -20,7 +18,7 @@ pub(crate) struct Known {
     /// This device, once it is on the network. Written by the network part.
     pub(crate) node: Option<String>,
     /// Written by the daemon part, as the next one.
-    pub(crate) nodes: Vec<NodeInfo>,
+    pub(crate) nodes: Vec<Node>,
     /// The machine that answers.
     pub(crate) answering: Option<String>,
 }

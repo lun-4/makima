@@ -1,16 +1,16 @@
 use std::{borrow::Cow, collections::BTreeMap};
 
 use makima_protocol::rpc::{LINE_END, METHOD_NOT_FOUND};
-use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
-use ukai_protocol::{HELLO, Hello, PROTOCOL_VERSION, Welcome};
+use serde::Serialize;
+use ukai_protocol::{HELLO, Hello, PROTOCOL_VERSION};
 
 use crate::{
     effect::Via,
+    json::{RawRef, from_slice, record},
     lines::Lines,
     part::{Turn, json, read},
     values::{Raw, StreamId},
-    wire::Failure,
+    wire::{Failure, Welcome},
 };
 
 /// The first line of a stream between nodes makes it a client's connection.
@@ -38,19 +38,15 @@ impl Call {
     }
 }
 
-/// One message. What it carries is read only by who knows its type.
-#[derive(Deserialize)]
-struct Envelope<'a> {
-    #[serde(borrow, default)]
-    id: Option<&'a RawValue>,
-    #[serde(borrow, default)]
-    method: Option<Cow<'a, str>>,
-    #[serde(borrow, default)]
-    params: Option<&'a RawValue>,
-    #[serde(borrow, default)]
-    result: Option<&'a RawValue>,
-    #[serde(default)]
-    error: Option<Failure>,
+record! {
+    /// One message. What it carries is read only by who knows its type.
+    struct Envelope<'a> {
+        id: Option<RawRef<'a>>,
+        method: Option<Cow<'a, str>>,
+        params: Option<RawRef<'a>>,
+        result: Option<RawRef<'a>>,
+        error: Option<Failure>,
+    }
 }
 
 pub(crate) enum Heard<P> {
@@ -113,9 +109,10 @@ impl<P> Connection<P> {
     }
 
     /// So that nobody waits for it.
-    fn refuse(&self, turn: &mut Turn<'_>, id: &RawValue) {
+    fn refuse(&self, turn: &mut Turn<'_>, id: RawRef<'_>) {
         let message = json(&NOT_HERE);
         let error = format!("{{\"code\":{METHOD_NOT_FOUND},\"message\":{message}}}");
+        let id = id.text();
         let line = format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{error}}}{LINE_END}");
         turn.out.write(self.stream, &line);
     }
@@ -127,14 +124,14 @@ impl<P> Connection<P> {
     }
 
     fn hear(&mut self, turn: &mut Turn<'_>, line: &[u8]) -> Option<Heard<P>> {
-        let envelope = match serde_json::from_slice::<Envelope<'_>>(line) {
+        let envelope = match from_slice::<Envelope<'_>>(line) {
             Ok(envelope) => envelope,
             Err(error) => {
                 turn.out.log(format!("a message does not decode: {error}"));
                 return None;
             }
         };
-        let raw = |value: Option<&RawValue>| value.map(Raw::from).unwrap_or_default();
+        let raw = |value: Option<RawRef<'_>>| value.map(Raw::from).unwrap_or_default();
         if let Some(method) = envelope.method {
             if let Some(id) = envelope.id {
                 self.refuse(turn, id);
@@ -150,11 +147,60 @@ impl<P> Connection<P> {
             // About a message that could not be read, so no other answer comes.
             return answer.err().map(Heard::TurnedAway);
         };
-        let about = self.pending.remove(&id.get().parse().ok()?)?;
+        let about = self.pending.remove(&id.text().parse().ok()?)?;
         match (about, answer) {
             (Some(about), answer) => Some(Heard::Answer { about, answer }),
             (None, Ok(welcome)) => read(turn.out, WELCOME, &welcome).map(Heard::Welcome),
             (None, Err(error)) => Some(Heard::TurnedAway(error)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use makima_protocol::rpc::{Notification, Request, RequestId, Response, RpcError};
+    use serde_json::{Value, json, to_string};
+    use test_case::test_case;
+    use ukai_protocol::{EVENT, REFUSED_CODE};
+
+    use super::*;
+    use crate::json::from_str;
+
+    const ID: i64 = 7;
+    const ASKED: &str = "asked";
+
+    fn request() -> impl Serialize {
+        let id = RequestId::Text(ASKED.to_owned());
+        Request::new(id, ASKED, &json!({ "a": [1] })).unwrap()
+    }
+
+    fn result(result: Value) -> impl Serialize {
+        Response::result(RequestId::Number(ID), &result).unwrap()
+    }
+
+    fn failure() -> impl Serialize {
+        Response::error(None, RpcError::new(REFUSED_CODE, NOT_HERE))
+    }
+
+    fn notice() -> impl Serialize {
+        Notification::new(EVENT, &Value::Null).unwrap()
+    }
+
+    #[test_case(&request(), [Some("\"asked\""), Some(ASKED), Some(r#"{"a":[1]}"#), None], None ; "a_request")]
+    #[test_case(&notice(), [None, Some(EVENT), None, None], None ; "a_notice_without_params")]
+    #[test_case(&result(json!([])), [Some("7"), None, None, Some("[]")], None ; "a_result")]
+    #[test_case(&result(Value::Null), [Some("7"), None, None, None], None ; "an_empty_result")]
+    #[test_case(&failure(), [None; 4], Some(REFUSED_CODE) ; "an_error_about_nothing")]
+    fn envelopes_are_read_as_written(
+        written: &impl Serialize,
+        expected: [Option<&str>; 4],
+        code: Option<i64>,
+    ) {
+        let line = to_string(written).unwrap();
+        let read: Envelope<'_> = from_str(&line).unwrap();
+        let [id, params, result] =
+            [read.id, read.params, read.result].map(|it| it.map(RawRef::text));
+        assert_eq!([id, read.method.as_deref(), params, result], expected);
+        assert_eq!(read.error.map(|error| error.code), code);
     }
 }

@@ -7,6 +7,10 @@ const MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
 /// Types and methods, and nothing that does I/O.
 const DEPENDENCIES: &[&str] = &["makima-protocol", "serde", "serde_json", "ukai-protocol"];
 const TESTS: &str = "#[cfg(test)]";
+/// What reads JSON with serde: the slots, and what is passed on to the shell. All else comes over
+/// the wire, and `src/json.rs` reads it.
+const SERDE_READERS: &[&str] = &["stored.rs", "values.rs"];
+const SERDE_READER: &str = "serde_json::from_";
 /// Their readers alone are larger than the rest of the core.
 const LARGE_TYPES: &[&str] = &[
     "SessionEvent",
@@ -83,6 +87,21 @@ fn the_core_leaves_the_large_types_of_the_protocols_alone() {
             let mut words = line.split(|letter: char| !letter.is_alphanumeric());
             let large = words.find(|word| LARGE_TYPES.contains(word));
             assert_eq!(large, None, "{path}: {line}");
+        }
+    }
+}
+
+#[test]
+fn the_wire_is_read_without_serde() {
+    let mut files = Vec::new();
+    sources(Path::new(SOURCE), &mut files);
+    for (path, text) in files {
+        if SERDE_READERS.iter().any(|name| path.ends_with(name)) {
+            continue;
+        }
+        let code = text.lines().take_while(|line| *line != TESTS);
+        for line in code {
+            assert!(!line.contains(SERDE_READER), "{path}: {line}");
         }
     }
 }
