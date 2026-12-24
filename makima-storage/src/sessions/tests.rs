@@ -303,29 +303,62 @@ fn replay_child_fork(target_root: bool) {
     assert_eq!(rewritten.meta.child_drafts, child_drafts);
 }
 
-#[test_case(false; "root_chat")]
-#[test_case(true; "child_chat")]
-fn sending_a_draft_clears_it_in_its_own_chat(in_child: bool) {
-    const CHILD_DRAFT: &str = "typed for the child";
+enum DraftFrom {
+    Root,
+    Child,
+    /// A rewind of the child, which older builds log the same way.
+    ChildRewind,
+    /// A build with one draft for all chats.
+    OlderBuild,
+}
+
+#[test_case(&[(DraftFrom::Root, "r"), (DraftFrom::Child, "c"), (DraftFrom::Root, "")], "", "c"; "sent_in_the_main_chat")]
+#[test_case(&[(DraftFrom::Root, "r"), (DraftFrom::Child, "c"), (DraftFrom::Child, "")], "r", ""; "sent_in_the_child_chat")]
+#[test_case(&[(DraftFrom::ChildRewind, "c"), (DraftFrom::OlderBuild, "")], "", ""; "older_build_sent_a_rewound_prompt")]
+#[test_case(&[(DraftFrom::ChildRewind, "c"), (DraftFrom::OlderBuild, ""), (DraftFrom::OlderBuild, "r")], "r", ""; "older_build_typed_after_sending")]
+#[test_case(&[(DraftFrom::Root, "r"), (DraftFrom::Child, "c"), (DraftFrom::OlderBuild, "")], "r", ""; "older_build_sent_the_draft_it_showed")]
+#[test_case(&[(DraftFrom::Root, "r"), (DraftFrom::Child, "c"), (DraftFrom::OlderBuild, "c2")], "r", "c2"; "older_build_edited_the_draft_it_showed")]
+#[test_case(&[(DraftFrom::OlderBuild, "r"), (DraftFrom::Child, "c"), (DraftFrom::Root, "r2")], "r2", "c"; "older_log_continued_by_this_build")]
+fn drafts_are_replayed_as_their_build_meant_them(
+    drafts: &[(DraftFrom, &str)],
+    main: &str,
+    child_draft: &str,
+) {
     let (_tmp, dir) = state_dir();
     let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     session.push_message(user_message("root prompt"));
     let child = register_child(&mut session, LIVE_CHILD);
     session.save(&dir).unwrap();
-    let draft = |agent, text: Option<&str>| SessionRecord::<Value, Value, Value>::Draft {
-        agent,
-        text: text.map(str::to_owned),
-    };
-    let records = [
-        draft(None, Some(PENDING_DRAFT)),
-        draft(Some(child), Some(CHILD_DRAFT)),
-        draft(in_child.then_some(child), None),
-    ];
+    let root = session.root_agent_id();
+    let records: Vec<_> = drafts
+        .iter()
+        .map(|(from, text)| {
+            let text = (!text.is_empty()).then(|| (*text).to_owned());
+            let agent = match from {
+                DraftFrom::Root => root,
+                DraftFrom::Child => Some(child),
+                DraftFrom::OlderBuild => None,
+                DraftFrom::ChildRewind => {
+                    return SessionRecord::<Value, Value, Value>::Fork {
+                        agent: child,
+                        target: None,
+                        note_id: MakimaId::generate(),
+                        note: String::new(),
+                        conversation: ConversationState::fresh(None),
+                        input_draft: text,
+                        cleared_turns: Vec::new(),
+                    };
+                }
+            };
+            SessionRecord::Draft { agent, text }
+        })
+        .collect();
     append_jsonl(&dir, session.id, &encode_records(&records).unwrap());
 
     let meta = TestSession::load(session.id, &dir).unwrap().meta;
-    assert_eq!(meta.input_draft.is_some(), in_child);
-    assert_eq!(meta.child_drafts.contains_key(&child), !in_child);
+    let child_drafts = meta.child_drafts.get(&child);
+    assert_eq!(meta.input_draft.as_deref().unwrap_or_default(), main);
+    assert_eq!(child_drafts.map_or("", String::as_str), child_draft);
 }
 
 #[test]

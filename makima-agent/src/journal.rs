@@ -309,8 +309,8 @@ impl SessionJournalSnapshot {
         self.drafts_changed = true;
     }
 
-    /// How posts and drafts name the chat of `agent`: the main chat goes
-    /// without an id.
+    /// How posts name the chat of `agent`, and the key of its draft: the main
+    /// chat goes without an id.
     fn chat_id(&self, agent: AgentId) -> Option<AgentId> {
         self.latest_agent(agent)
             .and_then(|record| record.parent.map(|_| agent))
@@ -1305,7 +1305,8 @@ impl SessionJournal {
     }
 
     /// Keeps `draft` as the unsent prompt in the chat of `agent`. `None` is
-    /// the main chat.
+    /// the main chat, whose record names the root: a record without an agent
+    /// is how older builds wrote the one draft they had.
     pub fn set_draft(&self, agent: Option<AgentId>, draft: Option<String>) {
         let draft = draft.filter(|text| !text.is_empty());
         let mut state = self.lock();
@@ -1315,6 +1316,7 @@ impl SessionJournal {
         let snapshot = Arc::make_mut(&mut state.ready);
         snapshot.update_draft(agent, draft.as_deref());
         snapshot.updated_at = now_epoch();
+        let agent = agent.or(snapshot.root);
         if self.persistent {
             match state.unwritten.last_mut() {
                 // Every keystroke changes the draft of a held session.

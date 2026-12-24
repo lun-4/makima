@@ -312,7 +312,8 @@ fn drafts_waiting_for_the_writer_are_kept_per_chat() {
 
         let records = stored_records(&*storage.store().unwrap(), &session, 0);
         let drafts = records.iter().filter(|record| record["t"] == "draft");
-        assert_eq!(drafts.count(), 2);
+        let agents: Vec<_> = drafts.map(|record| record["agent"].clone()).collect();
+        assert_eq!(agents, [json!(root), json!(child)]);
         let saved = StoredSession::load(session.id, &storage).unwrap();
         let replayed = SessionJournal::from_session(&saved).unwrap().projection();
         for projection in [journal.projection(), replayed] {
