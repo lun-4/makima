@@ -720,7 +720,7 @@ impl RestartHost {
             ),
             persisted_options,
             model_policy: Arc::clone(&context.model_policy),
-            checkpoint: checkpoint.clone(),
+            checkpoint,
             mailbox: SessionMailbox::new(session_id),
         })
         .unwrap();
@@ -754,7 +754,7 @@ impl RestartHost {
         let root_completion = coordinator.clone();
         let services = Arc::new_cyclic(|services| {
             let (child_config, child_completion) =
-                child_persistence("restart fixture", services.clone(), checkpoint);
+                child_persistence("restart fixture", services.clone());
             let services = AgentOrchestration::new(Arc::default()).with_completion(Arc::new(
                 move |target, history| {
                     if target.id() != root_id {

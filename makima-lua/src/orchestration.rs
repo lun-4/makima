@@ -16,7 +16,6 @@ use makima_agent::manager::AgentIncarnation;
 use makima_agent::session::coordinator::{
     ConfigMutation, ModelPreparer, SessionCoordinatorHandle, publication_claim,
 };
-use makima_agent::session::writer::SessionWriter;
 use makima_agent::session::{FrontendObserver, FrontendServices, SessionHandle};
 use makima_agent::{
     AgentActorHandle, AgentEvent, AgentReactivator, AgentRef, ModeRegistry, SharedMessages,
@@ -415,14 +414,6 @@ pub type TurnCompletion =
 pub fn child_persistence(
     label: &'static str,
     services: Weak<AgentOrchestration>,
-    _writer: Arc<SessionWriter>,
-) -> (ConfigMutationReserver, TurnCompletion) {
-    journal_child_persistence(label, services)
-}
-
-fn journal_child_persistence(
-    label: &'static str,
-    services: Weak<AgentOrchestration>,
 ) -> (ConfigMutationReserver, TurnCompletion) {
     let config_services = services.clone();
     let reserver: ConfigMutationReserver = Arc::new(move |target, publication| {
@@ -624,8 +615,7 @@ impl FrontendServices for HeadlessServices<'_> {
             let coordinator = session.coordinator.clone();
             let orchestration = if session.is_persistent() {
                 Arc::new_cyclic(|services| {
-                    let (config, completion) =
-                        journal_child_persistence(self.label, services.clone());
+                    let (config, completion) = child_persistence(self.label, services.clone());
                     frontend_root(self.catalog, root.clone(), config, coordinator)
                         .with_completion(completion)
                 })

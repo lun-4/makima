@@ -3152,11 +3152,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
     let catalog = ModelCatalog::default();
     smol::block_on(catalog.apply(vec![model_id(STARTUP_MODEL), model_id(TARGET_MODEL)], None));
     let services = Arc::new_cyclic(|weak| {
-        let persistence = makima_lua::orchestration::child_persistence(
-            "SDK",
-            weak.clone(),
-            Arc::clone(&child_checkpoint),
-        );
+        let persistence = makima_lua::orchestration::child_persistence("SDK", weak.clone());
         let persist = persistence.1;
         makima_lua::orchestration::frontend_root(
             &catalog,

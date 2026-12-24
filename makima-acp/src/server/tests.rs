@@ -507,7 +507,7 @@ async fn managed_test_session(
         .unwrap();
     let services = Arc::new_cyclic(|services| {
         let (child_config, persist) =
-            makima_lua::orchestration::child_persistence("ACP", services.clone(), child_checkpoint);
+            makima_lua::orchestration::child_persistence("ACP", services.clone());
         let completion: TurnCompletion = match completion {
             Some(gate) => Arc::new(move |target, history| {
                 let gate = gate(target, history.clone());
