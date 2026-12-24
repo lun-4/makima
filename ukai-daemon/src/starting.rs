@@ -123,6 +123,16 @@ impl Pending {
         }
     }
 
+    /// Drops the first message, which the thread has now. When it was refused meanwhile, another one
+    /// is first and stays.
+    fn delivered(&self, text: &str) {
+        if let Some(prompts) = &mut *self.prompts.lock_unpoisoned()
+            && prompts.front().is_some_and(|first| first == text)
+        {
+            prompts.pop_front();
+        }
+    }
+
     /// Whether the last try failed. Another one is on its way after this, as `state` says.
     fn tries_again(&self, state: ThreadState) -> bool {
         let mut now = self.state.lock_unpoisoned();
@@ -495,12 +505,8 @@ impl Starter {
             };
             let is_last = prompt.is_none();
             if let Some(prompt) = prompt {
-                self.threads.prompt(id, prompt).await?;
-                pending
-                    .prompts
-                    .lock_unpoisoned()
-                    .as_mut()
-                    .map(VecDeque::pop_front);
+                self.threads.prompt(id, prompt.clone()).await?;
+                pending.delivered(&prompt);
             }
             // A daemon that dies right before this sends the message twice, and never not at all.
             if let Err(error) = self.keep(id, pending).await {
@@ -661,9 +667,7 @@ mod tests {
         }
     }
 
-    /// Two clients write at the same time, and the try of the first one fails.
-    #[test]
-    fn a_refused_message_leaves_those_that_came_after_it() {
+    fn pending_with(texts: &[&str]) -> Pending {
         let pending = Pending {
             project: String::new(),
             model: None,
@@ -673,10 +677,25 @@ mod tests {
             prompts: Mutex::new(Some(VecDeque::new())),
             resumes: AtomicBool::new(false),
         };
-        for text in ["refused", "accepted"] {
+        for text in texts {
             assert!(pending.queue(text).unwrap());
         }
+        pending
+    }
+
+    /// Two clients write at the same time, and the try of the first one fails.
+    #[test]
+    fn a_refused_message_leaves_those_that_came_after_it() {
+        let pending = pending_with(&["refused", "accepted"]);
         pending.refuse("refused");
+        assert_eq!(pending.prompts.into_inner().unwrap().unwrap(), ["accepted"]);
+    }
+
+    #[test]
+    fn a_message_refused_while_it_goes_out_takes_no_other_with_it() {
+        let pending = pending_with(&["refused", "accepted"]);
+        pending.refuse("refused");
+        pending.delivered("refused");
         assert_eq!(pending.prompts.into_inner().unwrap().unwrap(), ["accepted"]);
     }
 
