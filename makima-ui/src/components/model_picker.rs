@@ -258,23 +258,25 @@ impl ModelPicker {
                     .collect()
             })
             .unwrap_or_default();
+        let draft = self.draft.as_ref();
+        let in_use = [
+            draft.map(|draft| &draft.current.model),
+            draft.map(|draft| &draft.initial),
+            self.highlighted_model(),
+        ];
+        // A tier is taken away on the row of its model, listed or not.
+        let assigned = self.providers.tiers().assigned_models();
+        for model in in_use.into_iter().flatten().chain(&assigned) {
+            if !(entries.iter().chain(&full)).any(|entry| entry.model == *model) {
+                full.push(unlisted_model_entry(model, &self.providers));
+            }
+        }
         full.sort_by(|a, b| {
             a.provider_display
                 .cmp(&b.provider_display)
                 .then_with(|| a.model.id.cmp(&b.model.id))
         });
         entries.extend(full);
-        let draft = self.draft.as_ref();
-        let pinned = [
-            draft.map(|draft| &draft.current.model),
-            draft.map(|draft| &draft.initial),
-            self.highlighted_model(),
-        ];
-        for model in pinned.into_iter().flatten() {
-            if !entries.iter().any(|entry| entry.model == *model) {
-                entries.push(fallback_model_entry(model, &self.providers));
-            }
-        }
         entries
     }
 
@@ -678,11 +680,14 @@ impl Overlay for ModelPicker {
     }
 }
 
-fn fallback_model_entry(model: &ModelId, providers: &ProviderRegistry) -> ModelEntry {
+fn unlisted_model_entry(model: &ModelId, providers: &ProviderRegistry) -> ModelEntry {
     let override_tiers = providers.tiers().override_tiers(model);
+    let provider = providers.display_name(&model.provider);
     ModelEntry {
         model: model.clone(),
-        provider_display: model.provider.to_string(),
+        provider_display: provider
+            .unwrap_or_else(|| model.provider.clone())
+            .to_string(),
         suffix: None,
         tier: format_tier_label("", &override_tiers, false),
         override_tiers,
@@ -737,7 +742,7 @@ mod tests {
     use crate::repaint::Dirty;
     use arc_swap::ArcSwapOption;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use makima_providers::test_util::{offline_ids, offline_registry};
+    use makima_providers::test_util::{named_registry, offline_ids, offline_registry};
     use makima_providers::{
         Effort, ModelCapabilities, ModelId, ModelInfo, ModelOption, ModelSelection,
         ModelSelectionPatch, ModelSettings, ModelSettingsPatch, ModelTier, ProviderRegistry,
@@ -1243,6 +1248,40 @@ mod tests {
             matches!(picker.handle_key(event), ModelPickerAction::AssignTier(model, tier) if model == model_id(CURRENT) && tier == expected)
         );
         assert!(picker.is_open());
+    }
+
+    #[test]
+    fn unlisted_model_with_a_tier_keeps_a_row_to_take_it_away() {
+        let mut picker = picker(models(&[CURRENT]));
+        let hidden = model_id(THIRD);
+        let tiers = picker.providers.tiers().clone();
+        tiers.assign(hidden.clone(), ModelTier::Weak);
+        open(&mut picker, CURRENT);
+        highlight(&mut picker, THIRD);
+        let action = picker.handle_key(key(KeyCode::Char('#')));
+        let ModelPickerAction::UnassignTier(model, tier) = action else {
+            panic!("the row must offer to take the tier away");
+        };
+        assert_eq!((&model, tier), (&hidden, ModelTier::Weak));
+        tiers.unassign(&model, tier);
+        picker.close();
+        open(&mut picker, CURRENT);
+        assert!(!render(&mut picker, 80, 24).contains(&*hidden.id));
+    }
+
+    /// {OTHER} is current but not listed, and shares its provider with a
+    /// listed model.
+    #[test]
+    fn unlisted_current_model_joins_its_providers_section() {
+        const DISPLAY_NAME: &str = "Display Name";
+        let info = || vec![ModelInfo::id_only(CURRENT_ID.into())];
+        let registry = named_registry(ANTHROPIC, DISPLAY_NAME, info());
+        let mut picker = ModelPicker::new(models(&[CURRENT]), Arc::new(registry), cache());
+        open(&mut picker, OTHER);
+        let screen = render(&mut picker, 80, 24);
+        assert!(screen.contains(&*model_id(OTHER).id), "{screen}");
+        assert_eq!(screen.matches(DISPLAY_NAME).count(), 1, "{screen}");
+        assert!(!screen.contains(ANTHROPIC), "{screen}");
     }
 
     #[test]

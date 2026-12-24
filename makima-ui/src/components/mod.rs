@@ -417,13 +417,21 @@ impl DisplayRole {
 }
 
 #[cfg(test)]
-use makima_providers::ModelPricing;
+use makima_lua::orchestration::ModelCatalog;
+#[cfg(test)]
+use makima_providers::{ModelPricing, test_util::offline_models};
 
 #[cfg(test)]
 pub(crate) const TEST_CONTEXT_WINDOW: u32 = 200_000;
 
 #[cfg(test)]
 pub(crate) const TEST_MODEL_PROVIDER: &str = "anthropic";
+
+/// A catalog listing {models}, each `provider/id` text.
+#[cfg(test)]
+pub(crate) fn test_catalog(models: &[&str]) -> ModelCatalog {
+    ModelCatalog::new(Arc::new(offline_models(models)), Arc::default())
+}
 
 #[cfg(test)]
 pub(crate) fn test_pricing() -> ModelPricing {

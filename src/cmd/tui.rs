@@ -15,11 +15,11 @@ use makima_agent::model_tiers;
 use makima_agent::tools::ToolRegistry;
 use makima_config::project::{self, ProjectDecision, TrustAnswer};
 use makima_config::{Config, ProjectConfig, load_env_files};
-use makima_domain::Timeouts;
 use makima_domain::id::MakimaId;
+use makima_domain::{ModelPolicy, Timeouts};
 use makima_lua::PluginHost;
 use makima_lua::ui_sink::{HeadlessUi, HostUi};
-use makima_providers::model::{Model, ModelTier};
+use makima_providers::model::Model;
 use makima_providers::{ModelTiers, ProviderRegistry};
 use makima_storage::StateDir;
 use makima_ui::{AppSession, RunOutcome, StartupSessions};
@@ -165,34 +165,15 @@ fn build_stack(
     let providers = plugin_host
         .provider_registry(Timeouts::from(&config.provider), tiers.clone())
         .context("build provider registry")?;
-    let model_result =
-        setup::resolve_model(&providers, cli.model.as_ref(), &config.provider, storage);
-    let (model, needs_login) = match (model_result, fallback_model) {
-        (Ok(m), _) => (m, false),
-        (Err(e), Some(last_model)) => {
-            warnings.push(format!("{MODEL_FALLBACK_WARNING}: {e:#}"));
-            (last_model, false)
-        }
-        (Err(e), None) if !cli.print => {
-            let placeholder = [ModelTier::Strong, ModelTier::Medium, ModelTier::Weak]
-                .into_iter()
-                .find_map(|tier| {
-                    providers
-                        .id_for_tier_any(tier)
-                        .and_then(|model| providers.model(&model).ok())
-                        .filter(|model| model.allowed_by(&config.provider.model_policy))
-                })
-                .or_else(|| {
-                    providers
-                        .offline_ids(&config.provider.model_policy)
-                        .into_iter()
-                        .find_map(|model| providers.model(&model).ok())
-                })
-                .ok_or(e)?;
-            (placeholder, true)
-        }
-        (Err(e), None) => return Err(e),
-    };
+    let resolved = setup::resolve_model(&providers, cli.model.as_ref(), &config.provider, storage);
+    let StartModel { model, needs_login } = start_model(
+        resolved,
+        fallback_model,
+        &providers,
+        &config.provider.model_policy,
+        cli.print,
+        &mut warnings,
+    )?;
 
     Ok((
         Stack {
@@ -205,6 +186,47 @@ fn build_stack(
         },
         warnings,
     ))
+}
+
+struct StartModel {
+    model: Model,
+    needs_login: bool,
+}
+
+/// The model a generation starts on: {resolved}, else the last generation's
+/// {fallback}, else a placeholder under the login screen. {print} has no
+/// login screen, so it fails instead.
+fn start_model(
+    resolved: Result<Model>,
+    fallback: Option<Model>,
+    providers: &ProviderRegistry,
+    policy: &ModelPolicy,
+    print: bool,
+    warnings: &mut Vec<String>,
+) -> Result<StartModel> {
+    let error = match resolved {
+        Ok(model) => {
+            return Ok(StartModel {
+                model,
+                needs_login: false,
+            });
+        }
+        Err(error) => error,
+    };
+    if let Some(model) = fallback {
+        warnings.push(format!("{MODEL_FALLBACK_WARNING}: {error:#}"));
+        return Ok(StartModel {
+            model,
+            needs_login: false,
+        });
+    }
+    match providers.startup_placeholder(policy) {
+        Some(model) if !print => Ok(StartModel {
+            model,
+            needs_login: true,
+        }),
+        _ => Err(error),
+    }
 }
 
 fn initial_workspace(
@@ -537,9 +559,11 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
 mod tests {
     use super::*;
     use color_eyre::eyre::eyre;
-    use makima_config::RawConfig;
     use makima_config::locations::PROJECT_DIR;
-    use makima_providers::ModelId;
+    use makima_config::{ProviderConfig, RawConfig};
+    use makima_providers::login::AuthState;
+    use makima_providers::test_util::{FakeAuth, unchecked_registry};
+    use makima_providers::{ModelId, ModelInfo, ModelTier};
     use makima_storage::session_state::{StoredAgentConfig, StoredModeSnapshot};
     use std::fs;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -550,6 +574,8 @@ mod tests {
     const STARTUP_MODEL: &str = "openai/gpt-5";
     const HEADER_MODEL: &str = "openai/gpt-4.1";
     const FOLDED_MODEL: &str = "anthropic/claude-opus-4-6";
+    const LOGGED_OUT_PROVIDER: &str = "logged-out";
+    const PLACEHOLDER_ID: &str = "placeholder";
 
     fn combined() -> String {
         format!("{PROMPT}{PIPED_INPUT_SEPARATOR}{PIPED}")
@@ -573,6 +599,39 @@ mod tests {
         let flag = Cli::parse_from(args).prompt;
         let prompt = read_initial_prompt(flag, stdin.as_bytes(), piped).unwrap();
         assert_eq!(prompt, expected);
+    }
+
+    #[test_case(false, true ; "tui_opens_on_a_placeholder")]
+    #[test_case(true, false ; "print_fails")]
+    fn nothing_logged_in_asks_for_a_login(print: bool, starts: bool) {
+        let state = tempfile::tempdir().unwrap();
+        let providers = unchecked_registry(
+            vec![(
+                LOGGED_OUT_PROVIDER,
+                FakeAuth::new(AuthState::Missing),
+                vec![ModelInfo {
+                    tier: Some(ModelTier::Strong),
+                    ..ModelInfo::id_only(PLACEHOLDER_ID.into())
+                }],
+            )],
+            ModelTiers::default(),
+        );
+        let config = ProviderConfig::default();
+        let storage = StateDir::from_path(state.path().to_path_buf());
+        let start = start_model(
+            setup::resolve_model(&providers, None, &config, &storage),
+            None,
+            &providers,
+            &config.model_policy,
+            print,
+            &mut Vec::new(),
+        );
+        assert_eq!(start.is_ok(), starts);
+        if let Ok(start) = start {
+            assert!(start.needs_login);
+            let placeholder = ModelId::new(LOGGED_OUT_PROVIDER, PLACEHOLDER_ID);
+            assert_eq!(start.model.id, placeholder);
+        }
     }
 
     #[test_case(false, false, false ; "untrusted reload leaves the env alone")]

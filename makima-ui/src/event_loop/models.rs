@@ -7,7 +7,6 @@ use color_eyre::Result;
 use makima_agent::actor::ConfigChange;
 use makima_agent::config_change::{ConfigChangeError, prepare_model};
 use makima_agent::session::coordinator::ModelPreparer;
-use makima_domain::ModelPolicy;
 use makima_domain::id::MakimaId;
 use makima_lua::orchestration::{Discovery, ModelCatalog};
 use makima_providers::provider::Provider;
@@ -75,16 +74,15 @@ pub(super) fn restore_warning(model: &ModelId, error: &str, fallback: &Model) ->
     )
 }
 
-/// Runs {catalog}'s discovery; each applied batch's warnings flash and the
-/// loop re-projects the catalog.
+/// Runs {catalog}'s discovery; the warnings of what lands flash and the loop
+/// re-projects the listed models.
 pub(super) fn discover_models(
     catalog: &ModelCatalog,
-    policy: Arc<ModelPolicy>,
     active: String,
     warn_tx: flume::Sender<String>,
     internal_tx: flume::Sender<InternalEvent>,
 ) -> Discovery {
-    catalog.discover(policy, active, move |warnings| {
+    catalog.discover(active, move |warnings| {
         for warning in warnings {
             let _ = warn_tx.try_send(warning);
         }
@@ -260,7 +258,6 @@ impl EventLoop<'_> {
     pub(super) fn refresh_models(&mut self) {
         self.model_discovery = discover_models(
             &self.ctx.catalog,
-            Arc::clone(&self.ctx.model_policy),
             self.focused_model_slot()
                 .load()
                 .model

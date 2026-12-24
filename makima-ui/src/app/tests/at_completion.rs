@@ -1,4 +1,5 @@
 use super::*;
+use crate::components::test_catalog;
 use test_case::test_case;
 
 #[test]
@@ -946,10 +947,7 @@ fn at_a_prefix_in_plan_mode_hides_general() {
 #[test]
 fn at_m_prefix_lists_models() {
     let (_tmp, mut app, backend) = completion_app();
-    app.available_models.store(Some(Arc::new(vec![
-        model_id("ollama/glm-5"),
-        model_id("anthropic/claude"),
-    ])));
+    app.available_models = test_catalog(&["ollama/glm-5", "anthropic/claude"]);
     seed_models(&backend, &["ollama/glm-5", "anthropic/claude"]);
     for c in "@m:".chars() {
         app.update(Msg::Key(key(KeyCode::Char(c))));
@@ -988,8 +986,7 @@ fn mixed_list_includes_skills_subagents_and_models() {
     let (_tmp, mut app, backend) = completion_app();
     seed_skill(&backend, "review");
     seed_subagents(&backend, "build");
-    app.available_models
-        .store(Some(Arc::new(vec![model_id("ollama/glm-5")])));
+    app.available_models = test_catalog(&["ollama/glm-5"]);
     seed_models(&backend, &["ollama/glm-5"]);
     app.update(Msg::Key(key(KeyCode::Char('@'))));
     let deadline = Instant::now() + SETTLE_TIMEOUT;

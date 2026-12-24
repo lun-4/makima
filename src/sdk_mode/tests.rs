@@ -30,9 +30,10 @@ use makima_domain::ModelPolicy;
 use makima_domain::StoredThinking;
 use makima_domain::conversation::{ConversationRelation, ConversationState};
 use makima_lua::{PluginHost, orchestration::OrchestrationServices};
-use makima_providers::login::{AuthStatus, InteractionService};
+use makima_providers::login::{AuthState, AuthStatus, InteractionService};
 use makima_providers::model::FastSupport;
 use makima_providers::provider::{BoxFuture, Provider};
+use makima_providers::test_util::{FakeAuth, unchecked_registry};
 use makima_providers::{AUTH_FAILED_MESSAGE, ModelTiers, ProviderRegistry};
 use makima_providers::{
     ContentBlock, Invocation, ModelInfo, ModelSettings, PreparedProvider, ProviderBackend,
@@ -89,8 +90,8 @@ const REJECTED_ATTACHMENT: &str = "command rejected attachment";
 const STARTUP_MODEL: &str = "anthropic/claude-sonnet-4-20250514";
 const UNSTARTED_ROOT: &str = "root never starts";
 const TARGET_MODEL: &str = "openai/gpt-5";
-const SDK_DISCOVERED_MODEL: &str = "openai/sdk-discovered";
-const SDK_LATE_MODEL: &str = "openai/sdk-discovered-late";
+const SDK_DISCOVERED_MODEL: &str = "sdk-discovered/model";
+const SDK_LATE_MODEL: &str = "sdk-discovered-late/model";
 const RESTORED_MODEL: &str = "anthropic/claude-opus-4-6";
 const RESET_PROVIDER: &str = "sdk-reset";
 const RESET_MODEL: &str = "sdk-reset/offline";
@@ -1350,8 +1351,13 @@ impl ProviderBackend for GatedSdkBackend {
         Box::pin(async { Ok(None) })
     }
 
-    fn auth_status(&self, _: Value) -> Option<BoxFuture<'static, Result<AuthStatus, AgentError>>> {
-        None
+    fn auth_status(&self, _: Option<Value>) -> BoxFuture<'static, Result<AuthStatus, AgentError>> {
+        Box::pin(async {
+            Ok(AuthStatus {
+                state: AuthState::Configured,
+                detail: None,
+            })
+        })
     }
 
     fn logout(&self) -> Option<BoxFuture<'static, Result<(), AgentError>>> {
@@ -2952,6 +2958,29 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
         &model,
     );
     let (binding, root_target) = makima_lua::orchestration::root_binding();
+    let (discovered, late) = (
+        FakeAuth::new(AuthState::Missing),
+        FakeAuth::new(AuthState::Missing),
+    );
+    let logged_in = FakeAuth::new(AuthState::Configured);
+    let specs = [
+        (STARTUP_MODEL, &logged_in),
+        (TARGET_MODEL, &logged_in),
+        (SDK_DISCOVERED_MODEL, &discovered),
+        (SDK_LATE_MODEL, &late),
+    ]
+    .map(|(spec, auth)| (model_id(spec), auth.clone()));
+    let providers = Arc::new(unchecked_registry(
+        specs
+            .iter()
+            .map(|(model, auth)| {
+                let info = ModelInfo::id_only(model.id.to_string());
+                (&*model.provider, auth.clone(), vec![info])
+            })
+            .collect(),
+        ModelTiers::default(),
+    ));
+    smol::block_on(providers.check_auth(|| {}));
     let handle = headless::spawn_interactive_with_binding(
         InteractiveParams {
             config: AgentConfig {
@@ -2965,10 +2994,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
             answers: true,
             ..InteractiveParams::new(
                 model,
-                Arc::new(makima_providers::test_util::offline_ids(&[
-                    "anthropic",
-                    "openai",
-                ])),
+                Arc::clone(&providers),
                 Arc::default(),
                 lua_handle.mode_registry(),
                 ProjectConfig::for_project(&cwd),
@@ -3080,8 +3106,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
         &child_seed,
     ));
     smol::block_on(child_checkpoint.bind_journal(handle.manager.journal())).unwrap();
-    let catalog = ModelCatalog::default();
-    smol::block_on(catalog.apply(vec![model_id(STARTUP_MODEL), model_id(TARGET_MODEL)], None));
+    let catalog = ModelCatalog::new(Arc::clone(&providers), Arc::default());
     let services = Arc::new_cyclic(|weak| {
         let persistence = makima_lua::orchestration::child_persistence(
             "SDK",
@@ -3090,7 +3115,6 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
         );
         let persist = persistence.1;
         makima_lua::orchestration::frontend_root(
-            &catalog,
             trusted_root.clone(),
             persistence.0,
             coordinator.clone(),
@@ -3225,7 +3249,8 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
         TARGET_MODEL
     );
 
-    smol::block_on(catalog.apply(vec![model_id(SDK_DISCOVERED_MODEL)], None));
+    discovered.set(AuthState::Saved);
+    smol::block_on(catalog.check_auth(HANG_GUARD));
     assert!(
         OrchestrationServices::available_models(&*services, &agent)
             .unwrap()
@@ -3474,7 +3499,9 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
         initial_checkpoint_count + 2
     );
     catalog.attach(&services);
-    smol::block_on(catalog.apply(vec![model_id(SDK_LATE_MODEL)], None));
+    late.set(AuthState::Saved);
+    smol::block_on(providers.check_auth(|| {}));
+    smol::block_on(catalog.apply(&model_id(SDK_LATE_MODEL).provider));
     let options = coordinator.read().options();
     let values = &options.options[0].definition.values;
     for spec in [SDK_DISCOVERED_MODEL, SDK_LATE_MODEL] {
@@ -3489,7 +3516,7 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
         assert!(published_options.config.is_none());
         assert_eq!(published_options.options, options);
     }
-    smol::block_on(catalog.apply(vec![model_id(SDK_LATE_MODEL)], None));
+    smol::block_on(catalog.apply(&model_id(SDK_LATE_MODEL).provider));
     assert_eq!(
         checkpointed.lock_unpoisoned().len(),
         initial_checkpoint_count + 3
@@ -4599,6 +4626,77 @@ fn decode_permission_response_variants() {
         PermissionAnswer::DenyWithGuidance(msg) => assert_eq!(msg, "not now"),
         other => panic!("expected guidance, got {other:?}"),
     }
+}
+
+#[test]
+fn bare_model_id_waits_for_a_pending_check() {
+    let target = model_id(TARGET_MODEL);
+    let auth = FakeAuth::new(AuthState::Configured);
+    let providers = Arc::new(unchecked_registry(
+        vec![(
+            &*target.provider,
+            auth.clone(),
+            vec![ModelInfo::id_only(target.id.to_string())],
+        )],
+        ModelTiers::default(),
+    ));
+    let catalog = ModelCatalog::new(Arc::clone(&providers), Arc::default());
+    let bare = Value::from(&*target.id);
+    let unknown = Value::from("unknown-model");
+    smol::block_on(async {
+        auth.hold();
+        drop(providers.check_auth(|| {}));
+        let mut request = Box::pin(requested_model(Some(&bare), None, &catalog));
+        assert!(
+            futures_lite::future::poll_once(&mut request)
+                .await
+                .is_none()
+        );
+        auth.release();
+        assert_eq!(request.await, Some(target));
+
+        let mut settled = Box::pin(requested_model(Some(&unknown), None, &catalog));
+        let answer = futures_lite::future::poll_once(&mut settled).await;
+        assert_eq!(
+            answer,
+            Some(None),
+            "nothing is pending, so nothing is awaited"
+        );
+    });
+}
+
+/// Both providers have the id, and the one in use is only listed once its
+/// check lands. Nothing waits for that, and the other one never wins.
+#[test_case(None ; "check_running")]
+#[test_case(Some(AuthState::Failed) ; "check_failed")]
+#[test_case(Some(AuthState::Configured) ; "checked")]
+fn bare_model_id_stays_on_the_provider_in_use(checked: Option<AuthState>) {
+    let current = model_id("in-use/unlisted");
+    let auth = FakeAuth::new(checked.unwrap_or(AuthState::Configured));
+    if checked.is_none() {
+        auth.hold();
+    }
+    let models = || vec![ModelInfo::id_only("shared".into())];
+    let configured = FakeAuth::new(AuthState::Configured);
+    let providers = unchecked_registry(
+        vec![
+            ("other", configured, models()),
+            (&*current.provider, auth, models()),
+        ],
+        ModelTiers::default(),
+    );
+    let check = providers.check_auth(|| {});
+    if checked.is_some() {
+        smol::block_on(check);
+    }
+    let catalog = ModelCatalog::new(Arc::new(providers), Arc::default());
+    let requested = |id: &str| {
+        let id = Value::from(id);
+        let mut request = Box::pin(requested_model(Some(&id), Some(current.clone()), &catalog));
+        smol::block_on(futures_lite::future::poll_once(&mut request))
+    };
+    assert_eq!(requested("shared"), Some(Some(model_id("in-use/shared"))));
+    assert_eq!(requested("unlisted"), Some(Some(current.clone())));
 }
 
 #[test]
