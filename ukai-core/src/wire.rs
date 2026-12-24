@@ -7,7 +7,7 @@
 use std::{borrow::Cow, collections::BTreeMap};
 
 use serde::Serialize;
-use ukai_json::{RawRef, record, tagged};
+use ukai_json::{FromJson, RawRef, Read, Reader, from_str, record, tagged};
 
 use crate::{stored::SignedEntry, values::Raw};
 
@@ -116,6 +116,162 @@ record! {
     }
 }
 
+// Of a worker, for the files in `thread/`.
+
+/// Something that may have any shape. What cannot be read costs only itself.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct Maybe<T>(pub(crate) Option<T>);
+
+impl<T> Default for Maybe<T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<'json, T: FromJson<'json>> FromJson<'json> for Maybe<T> {
+    fn read(reader: &mut Reader<'json>) -> Read<Self> {
+        let raw = RawRef::<'json>::read(reader)?;
+        Ok(Self(from_str(raw.text()).ok()))
+    }
+}
+
+record! {
+    /// Of `makima_protocol::subscribe::JournalEvent`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Entry {
+        pub(crate) ord: Option<u64>,
+        pub(crate) is_live = "live": bool = default,
+        pub(crate) record: Maybe<Record>,
+    }
+}
+
+tagged! {
+    /// Of `makima_storage::sessions::SessionRecord`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) enum Record by "t" {
+        "group" => Group { records: Vec<Maybe<Record>> },
+        "agent" => Agent { agent = "d": AgentRecord },
+        // Only in the journals of old makimas one of them is missing.
+        "msg" => Message { id: Option<String>, agent: Option<String>, message = "d": Message },
+        "input" => Input { state = "d": InputRecord, messages: Vec<(String, Message)> },
+        "compaction" => Compaction { agent: String, ids: Vec<String> = default },
+        "fork" => Fork { agent: String, target: Option<String>, note_id: String },
+        "post" => Post { posted = "d": Posted },
+        "state" => State { state = "d": StateRecord },
+        "out" => Out { call = "id": String },
+        "title" => Title { title: String },
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct AgentRecord {
+        pub(crate) id: String,
+        pub(crate) parent: Option<String>,
+        pub(crate) label: Option<String>,
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct InputRecord {
+        pub(crate) agent: Option<String>,
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Message {
+        pub(crate) role: String,
+        pub(crate) content: Vec<Block>,
+        pub(crate) display_text: Option<String>,
+        pub(crate) kind: Option<String>,
+    }
+}
+
+tagged! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) enum Block by "type" {
+        "text" => Text { text: String },
+        "thinking" => Thinking { text = "thinking": String },
+        "tool_use" => Call { id: String, name: String, input: Raw = default },
+        "tool_result" => Outcome {
+            call = "tool_use_id": String,
+            content: String,
+            is_error: bool = default,
+        },
+        "image" => Picture { source: Picture },
+    }
+}
+
+record! {
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub(crate) struct Picture {
+        pub(crate) media_type: String,
+        pub(crate) data: String,
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Posted {
+        pub(crate) agent: Option<String>,
+        pub(crate) post: Post,
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Post {
+        pub(crate) text: String,
+        pub(crate) level: Option<String>,
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct StateRecord {
+        pub(crate) agent: Option<String>,
+        pub(crate) change: Change,
+    }
+}
+
+tagged! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) enum Change by "kind" {
+        "turn" => Turn { result: TurnResult },
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct TurnResult {
+        pub(crate) outcome: TurnOutcome,
+    }
+}
+
+record! {
+    /// The same in the journal and in a `SessionEvent`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct TurnOutcome {
+        /// Only of a turn that failed.
+        pub(crate) failure: Option<TurnFailure>,
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct TurnFailure {
+        pub(crate) user_message: String,
+    }
+}
+
+impl TurnOutcome {
+    pub(crate) fn reason(self) -> Option<String> {
+        self.failure.map(|failure| failure.user_message)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fmt::Debug;
@@ -125,8 +281,6 @@ mod tests {
     use serde_json::{json, to_string, to_value};
     use test_case::test_case;
     use ukai_protocol::{Event, NodeInfo, PROTOCOL_VERSION, REFUSED_CODE, Request};
-
-    use ukai_json::{FromJson, from_str};
 
     use super::*;
 
