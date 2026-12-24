@@ -145,6 +145,9 @@ class FakeCore(private val listener: CoreListener, private val scene: String) : 
         private var turn: Job? = null
         private var sends = 0UL
 
+        /** Longer than the screen, as answers can be. */
+        private val reply = if (scene == "long") Sample.REPLY + "\n\n" + Sample.REPLY else Sample.REPLY
+
         init {
             scope.launch {
                 delay(ANSWER_MS)
@@ -252,13 +255,13 @@ class FakeCore(private val listener: CoreListener, private val scene: String) : 
                 }
                 if (scene == "retry") to.live(Live("", "", "The provider is overloaded. Trying again in 8 s."))
                 if (scene == "retry") return@launch
-                for (count in 1..Sample.REPLY.length step LETTERS_AT_ONCE) {
-                    to.live(Live(Sample.REPLY.take(count), Sample.THOUGHT, null))
+                for (count in 1..reply.length step LETTERS_AT_ONCE) {
+                    to.live(Live(reply.take(count), Sample.THOUGHT, null))
                     delay(FRAME_MS)
                 }
                 to.live(Live("", "", null))
                 items += Item.Thinking(Sample.THOUGHT)
-                add(Item.Agent(Sample.REPLY))
+                add(Item.Agent(reply))
                 rest()
             }
         }

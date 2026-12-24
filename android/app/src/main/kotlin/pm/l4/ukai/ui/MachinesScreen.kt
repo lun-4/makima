@@ -37,7 +37,7 @@ fun MachinesScreen(client: Client, back: () -> Unit, forget: () -> Unit) {
     val world = client.world
     Column(Modifier.fillMaxSize().background(colors.background).statusBarsPadding()) {
         TopBar({ Text("Machines", style = Look.screenTitle) }, back)
-        ContactLine(client.contact)
+        ContactLine(client)
         Column(Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 24.dp)) {
             world?.workMachines?.forEach { machine ->
                 MachineView(machine, world, linkWords(client.contact, machine))

@@ -32,6 +32,10 @@ class Navigation(val client: Client, private val saved: SavedStateHandle) : View
         if (client.isEnrolled) saved.get<String>(OPEN)?.let(::open)
     }
 
+    /** The list of threads says already what became of a thread, unless a sheet is over it. */
+    fun showsItself(notice: Notice): Boolean =
+        !notice.isError && notice.thread != null && screen == null && answering?.id != notice.thread
+
     fun open(id: String) {
         close()
         answering?.close()

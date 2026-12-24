@@ -25,8 +25,13 @@ class UkaiApp : Application() {
 
     private fun watchNetwork(client: Client) {
         val changes = object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(network: Network) = client.core.networkChanged()
+            override fun onAvailable(network: Network) = client.network(true)
+
+            override fun onLost(network: Network) = client.network(false)
         }
-        getSystemService(ConnectivityManager::class.java).registerDefaultNetworkCallback(changes)
+        val networks = getSystemService(ConnectivityManager::class.java)
+        // Without a network there is no first call.
+        if (networks.activeNetwork == null) client.network(false)
+        networks.registerDefaultNetworkCallback(changes)
     }
 }

@@ -64,17 +64,16 @@ import pm.l4.ukai.Follow
 import pm.l4.ukai.OpenThread
 import pm.l4.ukai.Row as Line
 import pm.l4.ukai.duration
+import pm.l4.ukai.lostWords
 import pm.l4.ukai.placeOf
 import pm.l4.ukai.rows
-import pm.l4.ukai.shownHeader
 import pm.l4.ukai.shownTitle
-import pm.l4.ukai.span
 import pm.l4.ukai.textOf
 
 private const val ASK_SHARE = 0.32f
 private const val RUNNING_LINES = 3
 private const val THOUGHT_LINES = 3
-/** Beyond the end of any item. The list stops at its own end. */
+/** Beyond the end of any item. The list stops at its own end, but only if the item itself is there. */
 private const val PAST_END = 1_000_000
 
 @Composable
@@ -91,7 +90,7 @@ fun ThreadScreen(client: Client, thread: OpenThread, back: () -> Unit, hold: (Th
                 },
                 back = back,
             ) { info?.let { IconAction(Icons.more, "Stop or delete") { hold(it) } } }
-            LinkLine(client.contact, thread)
+            LinkLine(client, thread)
             Transcript(thread, Modifier.weight(1f))
             Bottom(client, thread, info, tallestAsk)
         }
@@ -99,12 +98,13 @@ fun ThreadScreen(client: Client, thread: OpenThread, back: () -> Unit, hold: (Th
 }
 
 @Composable
-private fun LinkLine(contact: Contact, thread: OpenThread) {
-    if (contact !is Contact.Connected) return ContactLine(contact)
+private fun LinkLine(client: Client, thread: OpenThread) {
+    val contact = client.contact
+    if (contact !is Contact.Connected || !client.hasNetwork) return ContactLine(client)
     when (val link = thread.link) {
         is ThreadLink.Lost -> {
             val now by rememberNow(everyMs = 1000)
-            Banner("No connection to this thread for ${span(link.sinceMs, now)}: ${link.reason}. Trying again.", isLive = true)
+            Banner(lostWords(link.reason, link.sinceMs, now), isLive = true)
         }
         ThreadLink.Opening, ThreadLink.Ready, ThreadLink.ReadOnly -> Unit
     }
@@ -120,7 +120,9 @@ private fun Transcript(thread: OpenThread, modifier: Modifier) {
         rows(thread.items, foldNewest = !isWorking && follow.isFollowing)
     }
     val unfolded = remember { mutableStateMapOf<String, Boolean>() }
-    FollowEnd(list, follow, { follow = it }, thread.items, thread.live, thread.outgoing, isWorking)
+    // Everything but the lines is in one item after them.
+    val end = lines.size
+    FollowEnd(list, end, follow, { follow = it }, lines, thread.live, thread.outgoing, thread.status)
     Box(modifier.fillMaxWidth()) {
         if (thread.items.isEmpty() && thread.link is ThreadLink.Opening) {
             Text("Opening…", Modifier.align(Alignment.Center), color = Look.colors.dim)
@@ -142,7 +144,7 @@ private fun Transcript(thread: OpenThread, modifier: Modifier) {
         if (!follow.isFollowing && list.canScrollForward) {
             NewBelow(follow.hasNews, Modifier.align(Alignment.BottomCenter)) {
                 follow = Follow()
-                list.requestScrollToItem(lines.size, PAST_END)
+                list.requestScrollToItem(end, PAST_END)
             }
         }
     }
@@ -150,7 +152,7 @@ private fun Transcript(thread: OpenThread, modifier: Modifier) {
 
 /** Keeps the end in sight while the transcript, or the keyboard, grows. */
 @Composable
-private fun FollowEnd(list: LazyListState, follow: Follow, change: (Follow) -> Unit, vararg content: Any?) {
+private fun FollowEnd(list: LazyListState, end: Int, follow: Follow, change: (Follow) -> Unit, vararg content: Any?) {
     val key = content.toList()
     var seen by remember { mutableStateOf<List<Any?>>(emptyList()) }
     SideEffect {
@@ -158,12 +160,13 @@ private fun FollowEnd(list: LazyListState, follow: Follow, change: (Follow) -> U
         seen = key
         if (follow.isFollowing) {
             // A request would take the list out of the user's hand.
-            if (!list.isScrollInProgress) list.requestScrollToItem(list.layoutInfo.totalItemsCount + 1, PAST_END)
+            if (!list.isScrollInProgress) list.requestScrollToItem(end, PAST_END)
         } else if (!follow.hasNews) {
             change(follow.grew())
         }
     }
     val now = rememberUpdatedState(follow)
+    val last = rememberUpdatedState(end)
     LaunchedEffect(list) {
         // On its own, as a short drag can be over before the state below is looked at.
         list.interactionSource.interactions.collect {
@@ -180,7 +183,7 @@ private fun FollowEnd(list: LazyListState, follow: Follow, change: (Follow) -> U
     }
     LaunchedEffect(list) {
         snapshotFlow { list.layoutInfo.viewportSize }.collect {
-            if (now.value.isFollowing) list.requestScrollToItem(list.layoutInfo.totalItemsCount, PAST_END)
+            if (now.value.isFollowing) list.requestScrollToItem(last.value, PAST_END)
         }
     }
 }
@@ -286,14 +289,14 @@ private fun Call(tool: Item.Tool, thread: OpenThread, isOpen: Boolean, toggle: (
                 .clip(BLOCK)
                 .clickable(onClickLabel = if (isOpen) "Fold" else "Show the output", onClick = toggle)
                 .padding(vertical = 7.dp)
-                .semantics(mergeDescendants = true) { if (hasFailed) contentDescription = "Failed: ${tool.name} ${shownHeader(tool)}" },
+                .semantics(mergeDescendants = true) { if (hasFailed) contentDescription = "Failed: ${tool.name} ${tool.header}" },
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (isRunning) Alive(8.dp)
             Text(tool.name, style = Look.mono, color = ink, fontWeight = FontWeight.Bold)
             Text(
-                shownHeader(tool),
+                tool.header,
                 Modifier.weight(1f),
                 style = Look.small,
                 color = if (hasFailed) colors.failed else colors.text,

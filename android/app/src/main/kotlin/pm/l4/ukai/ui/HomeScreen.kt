@@ -47,6 +47,7 @@ import net.ln4.ukai.core.ThreadState
 import net.ln4.ukai.core.World
 import pm.l4.ukai.Client
 import pm.l4.ukai.age
+import pm.l4.ukai.lostWords
 import pm.l4.ukai.machineName
 import pm.l4.ukai.placeOf
 import pm.l4.ukai.shownTitle
@@ -77,7 +78,7 @@ fun HomeScreen(client: Client, list: LazyListState, actions: HomeActions) {
         TopBar({ Text("Threads", style = Look.screenTitle) }, back = null) {
             IconAction(Icons.machine, "Machines", onClick = actions.machines)
         }
-        ContactLine(client.contact)
+        ContactLine(client)
         world?.warning?.let { Banner(it, isBad = true) }
         if (world == null) {
             Box(Modifier.weight(1f))
@@ -92,7 +93,7 @@ fun HomeScreen(client: Client, list: LazyListState, actions: HomeActions) {
                         Heading("Waiting for you", Modifier.padding(start = SIDE, top = 6.dp, bottom = 8.dp), Look.colors.needs)
                     }
                     items(waiting, key = { it.id }) { thread ->
-                        WaitingCard(world, thread, now, Modifier.animateItem()) { actions.answer(thread.id) }
+                        WaitingCard(world, thread, client.waitingSince[thread.id] ?: thread.updatedAtMs, now, Modifier.animateItem()) { actions.answer(thread.id) }
                     }
                 }
                 item(key = "filters") { Filters(world, project, machine, { project = it }, { machine = it }) }
@@ -115,8 +116,9 @@ fun HomeScreen(client: Client, list: LazyListState, actions: HomeActions) {
 
 /** Says only what is wrong. */
 @Composable
-fun ContactLine(contact: Contact) {
-    when (contact) {
+fun ContactLine(client: Client) {
+    if (!client.hasNetwork) return Banner("This phone is offline.")
+    when (val contact = client.contact) {
         is Contact.Connecting -> {
             var isSlow by remember { mutableStateOf(false) }
             LaunchedEffect(Unit) {
@@ -127,14 +129,14 @@ fun ContactLine(contact: Contact) {
         }
         is Contact.Lost -> {
             val now by rememberNow(everyMs = 1000)
-            Banner("No connection for ${span(contact.sinceMs, now)}: ${contact.reason}. Trying again.", isLive = true)
+            Banner(lostWords(contact.reason, contact.sinceMs, now), isLive = true)
         }
         is Contact.Connected, is Contact.Refused -> Unit
     }
 }
 
 @Composable
-private fun WaitingCard(world: World, thread: Thread, now: Long, modifier: Modifier, tap: () -> Unit) {
+private fun WaitingCard(world: World, thread: Thread, sinceMs: ULong, now: Long, modifier: Modifier, tap: () -> Unit) {
     val colors = Look.colors
     val asks = if (thread.state is ThreadState.WaitsForPermission) "Asks for permission" else "Asks a question"
     Row(
@@ -151,7 +153,7 @@ private fun WaitingCard(world: World, thread: Thread, now: Long, modifier: Modif
     ) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(thread.shownTitle, style = Look.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text("$asks · ${span(thread.updatedAtMs, now)}", style = Look.small, color = colors.needs)
+            Text("$asks · ${span(sinceMs, now)}", style = Look.small, color = colors.needs)
             Text(world.placeOf(thread), style = Look.small, color = colors.dim)
         }
         Icon(Icons.open, null, Modifier.padding(start = 8.dp).size(20.dp), tint = colors.needs)

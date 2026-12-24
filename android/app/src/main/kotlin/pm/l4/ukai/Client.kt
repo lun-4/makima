@@ -21,18 +21,37 @@ class Client(private val scope: CoroutineScope, makeCore: (CoreListener) -> Core
         private set
     var world by mutableStateOf<World?>(null)
         private set
+    var waitingSince by mutableStateOf(emptyMap<String, ULong>())
+        private set
+    var hasNetwork by mutableStateOf(true)
+        private set
     var notice by mutableStateOf<Notice?>(null)
         private set
     val drafts = Drafts()
+
+    /** Whether the world is as it was a moment ago, and not from before a connection was lost. */
+    private var isWatching = false
     val core = makeCore(this)
     var isEnrolled by mutableStateOf(core.isEnrolled())
         private set
 
-    override fun contact(contact: Contact) = onMain { this.contact = contact }
+    override fun contact(contact: Contact) = onMain {
+        this.contact = contact
+        if (contact !is Contact.Connected) isWatching = false
+    }
 
-    override fun world(world: World) = onMain { this.world = world }
+    override fun world(world: World) = onMain {
+        waitingSince = waitingSince(waitingSince, world, isWatching, System.currentTimeMillis())
+        isWatching = contact is Contact.Connected
+        this.world = world
+    }
 
     override fun notice(text: String, isError: Boolean, thread: String?) = onMain { notice = Notice(text, isError, thread) }
+
+    fun network(isThere: Boolean) = onMain {
+        hasNetwork = isThere
+        if (isThere) core.networkChanged()
+    }
 
     fun say(text: String) = notice(text, false, null)
 

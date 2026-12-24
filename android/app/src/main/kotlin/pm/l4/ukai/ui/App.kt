@@ -73,7 +73,10 @@ fun App(navigation: Navigation, readTicket: (String) -> Ticket?) {
             else -> Screens(navigation)
         }
         val open = (navigation.screen as? Screen.InThread)?.thread?.id
-        NoticeView(client.notice, open, client::hush, Modifier.align(Alignment.TopCenter)) { navigation.open(it) }
+        val isInSight = client.notice?.let(navigation::showsItself) == true
+        LaunchedEffect(client.notice, isInSight) { if (isInSight) client.hush() }
+        val notice = client.notice.takeUnless { isInSight }
+        NoticeView(notice, open, client::hush, Modifier.align(Alignment.TopCenter)) { navigation.open(it) }
     }
 }
 

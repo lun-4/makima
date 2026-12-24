@@ -1,7 +1,6 @@
 package pm.l4.ukai
 
 import java.util.Locale
-import net.ln4.ukai.core.Item
 import net.ln4.ukai.core.Machine
 import net.ln4.ukai.core.Placement
 import net.ln4.ukai.core.Thread
@@ -108,9 +107,18 @@ fun stateWords(thread: Thread): String = when {
     else -> "at rest"
 }
 
-/** A call that has no header of its own says what its output begins with. */
-fun shownHeader(tool: Item.Tool): String =
-    tool.header.takeUnless { it.isBlank() || it == tool.name } ?: tool.lines.firstOrNull { line -> line.any(Char::isLetterOrDigit) }.orEmpty()
+/** How long it has been matters only once it is long. */
+fun lostWords(reason: String, sinceMs: ULong, nowMs: Long): String =
+    if (secondsSince(sinceMs, nowMs) < MINUTE) "$reason. Trying again." else "No connection for ${span(sinceMs, nowMs)}. $reason. Trying again."
+
+/**
+ * Since when each thread has waited, by id. A machine tells only when its turn began. What waited already when
+ * the phone came to look gets that time, for want of a better one.
+ */
+fun waitingSince(before: Map<String, ULong>, world: World, wasWatching: Boolean, nowMs: Long): Map<String, ULong> =
+    world.threads.filter { it.waits }.associate { thread ->
+        thread.id to (before[thread.id] ?: if (wasWatching) nowMs.toULong() else thread.updatedAtMs)
+    }
 
 fun placementWords(place: Placement, copyBytes: ULong?): String? = when (place) {
     Placement.PRIMARY, Placement.SCRATCH -> null
