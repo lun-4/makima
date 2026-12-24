@@ -1839,6 +1839,36 @@ case("list_picker_on_delete_drops_the_row_and_keeps_the_filter", function()
   eq(table.concat(last, "|"), "match a|match c|❯ match")
 end)
 
+-- Presses {gaps} ms apart, each measured from the press before it.
+local function delete_presses(gaps)
+  local presses = {}
+  for i, gap in ipairs(gaps) do
+    presses[i] = { type = "key", key = "ctrl+d", advance_ms = gap }
+  end
+  return presses
+end
+
+local function rows_left_after(gaps)
+  local items = { "a", "b", "c", "d" }
+  list_picker_probe(delete_presses(gaps), items, {
+    on_delete = function()
+      return true
+    end,
+  })
+  return table.concat(items, ",")
+end
+
+case("list_picker_held_delete_key_deletes_one_row", function()
+  eq(rows_left_after({ 0, 500, 30, 30, 30, 30, 30 }), "b,c,d", "held from the first press")
+  eq(rows_left_after({ 0, 200, 500, 30, 30, 30, 30 }), "b,c,d", "held from the press that deletes")
+  eq(rows_left_after({ 0, 500, 30, 30, 1000 }), "b,c,d", "the next row is not armed when the key is let go")
+end)
+
+case("list_picker_second_delete_is_as_quick_as_the_first", function()
+  eq(rows_left_after({ 0, 150, 150, 150 }), "c,d")
+  eq(rows_left_after({ 0, 500, 30, 30, 1000, 150 }), "c,d", "also after the key was held")
+end)
+
 case("list_picker_on_delete_can_refuse", function()
   local items = { "kept" }
   local result = list_picker_probe({ CTRL_D, CTRL_D, ENTER }, items, {

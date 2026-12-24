@@ -1,3 +1,4 @@
+local HeldKey = require("makima.held_key")
 local TextInput = require("makima.text_input")
 
 local ListPicker = {}
@@ -368,6 +369,7 @@ function ListPicker.open(items, opts)
   width = win.width
   local height = win.height
   local confirming = nil
+  local delete_key = HeldKey.new()
 
   local function move_cursor(to)
     if #filtered > 0 then
@@ -431,6 +433,9 @@ function ListPicker.open(items, opts)
       filtered, original_indices = filter_items(items, input:value())
       move_cursor(1)
     elseif ev.type == "key" then
+      if ev.key ~= "ctrl+d" then
+        delete_key:release()
+      end
       if ev.key == "up" then
         move_cursor((cursor - 2) % math.max(#filtered, 1) + 1)
       elseif ev.key == "down" or next_keys[ev.key] then
@@ -443,7 +448,9 @@ function ListPicker.open(items, opts)
         win:close()
         return { type = "close" }
       elseif ev.key == "ctrl+d" then
-        if #filtered > 0 then
+        if delete_key:is_repeat() then
+          confirming = nil
+        elseif #filtered > 0 then
           if confirming == cursor then
             local index = original_indices[cursor]
             if not opts.on_delete then
@@ -458,6 +465,7 @@ function ListPicker.open(items, opts)
               end
               filtered, original_indices = filter_items(items, input:value())
             end
+            delete_key:watch()
             move_cursor(cursor)
           else
             confirming = cursor

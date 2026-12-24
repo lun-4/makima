@@ -114,7 +114,8 @@ impl LuaPicker {
         let mut picker = ListPicker::new()
             .with_picker(PickerId::Lua)
             .with_submit_keys(config.submit_keys.clone())
-            .with_delete_key(KeyEvent::new(DELETE_KEY, KeyModifiers::CONTROL));
+            .with_delete_key(KeyEvent::new(DELETE_KEY, KeyModifiers::CONTROL))
+            .after(&self.picker);
         if let Some(footer) = &config.footer {
             picker = picker.with_footer_line(hint_footer(footer));
         }
@@ -167,8 +168,12 @@ impl LuaPicker {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> LuaPickerAction {
+        self.handle_key_at(key, Instant::now())
+    }
+
+    fn handle_key_at(&mut self, key: KeyEvent, now: Instant) -> LuaPickerAction {
         let pre_index = self.picker.selected_index();
-        let action = self.picker.handle_key(key);
+        let action = self.picker.handle_key_at(key, now);
         match action {
             PickerAction::Select(_) => {
                 let idx = pre_index.expect("Select is only produced while a selection is open");
@@ -311,6 +316,7 @@ mod tests {
     use makima_lua::test_support;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use test_case::test_case;
 
     const EXPECT_CONFIRM_FLASH: &str = "Press Ctrl+D again to delete";
 
@@ -422,6 +428,32 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), PickerResult::Delete(0));
         assert!(!lp.is_open());
         assert_eq!(probe.try_recv_picker_event(), Some((2, PickerEvent::Done)));
+    }
+
+    /// `/memory` opens a new picker on the rows that are left after a delete.
+    #[test_case(&[0, 500, 30, 30, 30, 30], 1 ; "held_from_the_first_press")]
+    #[test_case(&[0, 200, 500, 30, 30, 1000], 1 ; "held_from_the_press_that_deletes")]
+    #[test_case(&[0, 150, 150, 150], 2 ; "pressed_twice_for_each")]
+    fn delete_key_presses_delete(gaps_ms: &[u64], expected: usize) {
+        let (handle, _probe) = test_support::probed_event_handle();
+        let mut lp = LuaPicker::new(handle);
+        let open = |lp: &mut LuaPicker, rows: usize| {
+            let (tx, _rx) = flume::bounded(1);
+            lp.open(1, vec![spec("row"); rows], PickerConfig::default(), tx);
+        };
+        let mut rows = 4;
+        let mut now = Instant::now();
+        open(&mut lp, rows);
+
+        for gap in gaps_ms {
+            now += Duration::from_millis(*gap);
+            if let LuaPickerAction::Delete(_) = lp.handle_key_at(ctrl_d(), now) {
+                rows -= 1;
+                open(&mut lp, rows);
+            }
+        }
+
+        assert_eq!(4 - rows, expected);
     }
 
     #[test]

@@ -9535,6 +9535,25 @@ M.EMPTY_OLD_STRING = "old_string must not be empty"
 function M.replace(content, old_string, new_string, replace_all, max_line_bytes)
 ```
 
+### `require("makima.held_key")`
+
+```lua
+-- Tells a key that is held down from one that is pressed again. A terminal
+-- sends the same event for both, so only the time between presses differs.
+function HeldKey.new()
+
+-- Call this when the key did something that holding it must not do again.
+function HeldKey:watch()
+
+-- Call this for every other key.
+function HeldKey:release()
+
+-- Whether this press of a watched key comes from holding it. The first repeat
+-- comes after a pause, so it looks like a new press. Only the one after it
+-- tells, and the caller then takes back what the first one started.
+function HeldKey:is_repeat()
+```
+
 ### `require("makima.lines")`
 
 ```lua

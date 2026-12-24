@@ -1,5 +1,5 @@
 use std::mem;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use makima_lua::normalize_key;
 use makima_match::{
@@ -30,6 +30,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
+/// A held key repeats faster than this, and a hand is slower.
+const REPEAT_GAP: Duration = Duration::from_millis(120);
 const SEARCH_ROW: u16 = 1;
 const DETAIL_RIGHT_PAD: u16 = 1;
 const LABEL_PREFIX_WIDTH: usize = 2;
@@ -113,6 +115,9 @@ pub struct ListPicker<T> {
     submit_keys: Vec<KeyEvent>,
     delete_key: Option<KeyEvent>,
     confirming_delete: Option<usize>,
+    /// The last press of the delete key since it deleted an item, until
+    /// another key comes.
+    last_delete_press: Option<Instant>,
 }
 
 struct FilteredItems {
@@ -455,6 +460,7 @@ impl<T: PickerItem> ListPicker<T> {
             submit_keys: Vec::new(),
             delete_key: None,
             confirming_delete: None,
+            last_delete_press: None,
         }
     }
 
@@ -475,6 +481,13 @@ impl<T: PickerItem> ListPicker<T> {
 
     pub fn with_delete_key(mut self, key: KeyEvent) -> Self {
         self.delete_key = Some(key);
+        self
+    }
+
+    /// For a picker that replaces `previous`, which may have closed on a
+    /// delete whose key is still held.
+    pub fn after(mut self, previous: &Self) -> Self {
+        self.last_delete_press = previous.last_delete_press;
         self
     }
 
@@ -612,13 +625,17 @@ impl<T: PickerItem> ListPicker<T> {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> PickerAction<T> {
+        self.handle_key_at(key, Instant::now())
+    }
+
+    pub(super) fn handle_key_at(&mut self, key: KeyEvent, now: Instant) -> PickerAction<T> {
         if self.state.is_none() {
             return PickerAction::Close;
         }
-        self.handle_ready_key(key)
+        self.handle_ready_key(key, now)
     }
 
-    fn handle_ready_key(&mut self, key: KeyEvent) -> PickerAction<T> {
+    fn handle_ready_key(&mut self, key: KeyEvent, now: Instant) -> PickerAction<T> {
         let s = self
             .state
             .as_mut()
@@ -633,9 +650,16 @@ impl<T: PickerItem> ListPicker<T> {
             .as_ref()
             .is_some_and(|k| key_matches(key, k))
         {
-            if let Some(sel) = s.selected_item_index() {
+            // The first repeat of a held key comes after a pause, so it looks
+            // like a new press. The one after it takes the arming back.
+            if let Some(last) = &mut self.last_delete_press
+                && now.duration_since(mem::replace(last, now)) < REPEAT_GAP
+            {
+                self.confirming_delete = None;
+            } else if let Some(sel) = s.selected_item_index() {
                 if self.confirming_delete == Some(sel) {
                     self.confirming_delete = None;
+                    self.last_delete_press = Some(now);
                     return PickerAction::Delete(sel);
                 }
                 self.confirming_delete = Some(sel);
@@ -643,6 +667,7 @@ impl<T: PickerItem> ListPicker<T> {
             return PickerAction::Consumed;
         }
         self.confirming_delete = None;
+        self.last_delete_press = None;
         if key::DELETE_WORD.matches(key) {
             s.search.remove_word_before_cursor();
             s.update_search_and_clamp();

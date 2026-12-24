@@ -591,6 +591,38 @@ case("deleting_the_focused_session_reopens_the_picker_without_it", function()
   assert(not last:find("second", 1, true), "the filter still applies")
 end)
 
+-- Presses ctrl+d {gaps} ms apart and answers which sessions are left.
+local function sessions_left_after(gaps, focused)
+  local rows = {}
+  for i, id in ipairs({ "one", "two", "three", "four" }) do
+    rows[i] = stored_row({ id = id, title = id, updated_at = NOW - i })
+  end
+  local presses = {}
+  for i, gap in ipairs(gaps) do
+    presses[i] = { type = "key", key = "ctrl+d", advance_ms = gap }
+  end
+  local live = focused and { live_row({ id = "one", title = "one" }) } or {}
+  picker(presses, nil, { live = live, rows = rows })
+  local left = {}
+  for i, row in ipairs(rows) do
+    left[i] = row.id
+  end
+  return table.concat(left, ",")
+end
+
+case("held_delete_key_deletes_one_session", function()
+  for _, focused in ipairs({ false, true }) do
+    eq(sessions_left_after({ 0, 500, 30, 30, 30, 30, 30 }, focused), "two,three,four")
+    eq(sessions_left_after({ 0, 200, 500, 30, 30, 30, 1000 }, focused), "two,three,four")
+  end
+end)
+
+case("second_session_delete_is_as_quick_as_the_first", function()
+  for _, focused in ipairs({ false, true }) do
+    eq(sessions_left_after({ 0, 150, 150, 150 }, focused), "three,four")
+  end
+end)
+
 case("right_preserves_current_and_open_labels", function()
   local reference = makima.time.at(NOW)
   local current, current_style = sh.right(live_row({ id = "a1" }), false, reference)

@@ -4,6 +4,7 @@
 -- while background agents keep working. A session open in another terminal
 -- is greyed out and cannot be opened from here.
 
+local HeldKey = require("makima.held_key")
 local TextInput = require("makima.text_input")
 local Spans = require("makima.spans")
 local trim = require("makima.lines").trim
@@ -39,6 +40,8 @@ local board = nil
 -- Filter text staged when the picker deletes the session hosting its own
 -- window; open() relaunches right away with it.
 local reopen_filter = nil
+-- Outlives the board, which the delete of the current session replaces.
+local delete_key = HeldKey.new()
 
 local function icon_of(s)
   if s.status == "needs_input" then
@@ -352,6 +355,7 @@ local function delete_current(s)
   reopen_filter = board.input:value()
   close()
   local _, err = makima.session.delete(s.id)
+  delete_key:watch()
   if err then
     makima.notify(err)
   end
@@ -373,6 +377,7 @@ local function delete_selected()
     return
   end
   local _, err = makima.session.delete(s.id)
+  delete_key:watch()
   if err then
     makima.notify(err)
     return
@@ -436,6 +441,9 @@ local function handle_rename_key(key)
 end
 
 local function handle_key(key)
+  if key ~= "ctrl+d" then
+    delete_key:release()
+  end
   if key == "ctrl+c" then
     close()
   elseif board.rename then
@@ -466,7 +474,12 @@ local function handle_key(key)
   elseif key == "ctrl+r" then
     start_rename()
   elseif key == "ctrl+d" then
-    delete_selected()
+    if delete_key:is_repeat() then
+      board.confirm = nil
+      render()
+    else
+      delete_selected()
+    end
   else
     local r = board.input:handle_key(key)
     if r ~= "ignored" then
