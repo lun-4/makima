@@ -207,6 +207,7 @@ end)
 
 t.case("rows_have_the_output_limit_and_price_of_their_model", function()
   for id, expected in pairs({
+    ["claude-haiku-5-5"] = { 128000, 0.10, 0.50, 0.125, 0.01 },
     ["claude-haiku-4-5"] = { 64000, 1.00, 5.00, 1.25, 0.10 },
     ["claude-sonnet-5"] = { 128000, 2.00, 10.00, 2.50, 0.20 },
     ["claude-sonnet-5-5"] = { 128000, 2.00, 10.00, 2.50, 0.10 },
@@ -371,7 +372,7 @@ t.case("the_first_model_of_a_tier_is_its_default", function()
   for _, model in ipairs(spec.models) do
     defaults[model.tier] = defaults[model.tier] or model.id
   end
-  t.same(defaults, { weak = "claude-haiku-4-5", medium = "claude-sonnet-5", strong = "claude-opus-5" })
+  t.same(defaults, { weak = "claude-haiku-5-5", medium = "claude-sonnet-5", strong = "claude-opus-5" })
 end)
 
 t.case("discover_pages_adds_long_context_rows_and_keeps_curated", function()

@@ -100,6 +100,9 @@ M.def = {
     supports_fast = false,
   },
   models = {
+    -- A prompt over 100,000 tokens costs five times as much. A price here cannot
+    -- depend on the prompt, so makima shows too little for those.
+    { id = "claude-haiku-5-5", tier = "weak", pricing = pricing(0.10, 0.50, 0.125, 0.01) },
     {
       id = "claude-haiku-4-5",
       tier = "weak",

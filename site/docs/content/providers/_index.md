@@ -57,7 +57,8 @@ Local servers list a host variable instead, and the `base_url` saved by `makima 
 
 | Tier | Model | Pricing (in/out per 1M tokens) | Limits |
 |------|-------|-------------------------------|--------|
-| weak | **claude-haiku-4-5** (default) | $1.00 / $5.00 | 200K ctx / 64K out |
+| weak | **claude-haiku-5-5** (default) | $0.10 / $0.50 | 200K ctx / 128K out |
+| weak | claude-haiku-4-5 | $1.00 / $5.00 | 200K ctx / 64K out |
 | medium | **claude-sonnet-5** (default) | $2.00 / $10.00 | 200K ctx / 128K out |
 | medium | claude-sonnet-5-5 | $2.00 / $10.00 | 200K ctx / 128K out |
 | medium | claude-sonnet-4-6 | $3.00 / $15.00 | 200K ctx / 128K out |
