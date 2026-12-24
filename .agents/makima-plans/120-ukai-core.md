@@ -1,19 +1,24 @@
 # ukai-core: the design
 
-One state machine in Rust has everything that a client of ukai decides. The Android app links it, the page runs it as wasm. What differs is only who carries out the effects. The code is in `ukai-core/`; its doc comments are the reference, and this says why it is so and how it gets built.
+One state machine in Rust has everything that a client of ukai decides. It is built once, as one file `ukai-core.wasm`, and every client runs that same file: the page in the browser, the Android app and the TUI in a wasm runtime. So a fix in the queue is one fix, and no client can drift through a feature, a target or code only it links (luna, 2026-12-24). What differs is only who carries out the effects. The code is in `ukai-core/`; its doc comments are the reference, and this says why it is so and how it gets built.
 
 ```
         ukai-core      no I/O, no async, no clock, no random bytes
          |     \
          |      makima-protocol, ukai-protocol (names, texts, plain structs), serde
          |
-   +-----+---------------------+
-   |                           |
-ukai-phone                  ukai-web/core  (wasm-bindgen, a workspace of its own like net/)
-smol, ukai-net, UniFFI         |
-   |                        app/src/shell.ts   WebSocket, or iroh from net.wasm
-android/ (Kotlin)           app/src/store.ts   what React reads
+   ukai-core-wasm   a workspace of its own like net/: plain exports, no wasm-bindgen
+         |          -> ukai-core.wasm, the one file every client runs
+   +-----+---------------------+---------------------------+
+   |                           |                           |
+ukai-core-host (Rust)       browser WebAssembly         ukai-core-host
+wasm runtime, JSON both     app/src/shell.ts            makima ukai (TUI)
+ways, typed Input/Effect    app/src/store.ts            src/ukai/ screens
+   |
+ukai-phone: smol, ukai-net, UniFFI -> android/ (Kotlin)
 ```
+
+The file has plain exports (`alloc`, `free`, `start`, `handle`, `received`, `last_panic`) with JSON in and out, so any runtime instantiates it with no imports. `ukai-core-host` is the one Rust host that the phone and the TUI share: it embeds the file, runs it in a wasm runtime (wasmtime, or wasmi if wasmtime is too big for Android; step 3 measures both against the targets of `120-ukai-core-wasm.md`), and turns JSON into the core's serde types. It may name those types, never call the core's logic natively: `tests/architecture.rs` of the host checks that.
 
 `net.wasm` stays apart: a page on loopback never loads it. `makima-domain` gets the `js` feature of `uuid` for wasm, since it makes ids. The core makes none.
 
@@ -187,7 +192,7 @@ It gives `Drawn` 16 ms after the listener came back. Kotlin gets one listener wi
 
 | | Lines |
 |---|---|
-| `ukai-web/core/src/lib.rs`: `new(start)`, `handle(now, input)`, `received(now, stream, bytes)`. Effects as JSON, the bytes of writes beside them | 80 |
+| `core.ts`: loads `ukai-core.wasm` and calls its exports `start`, `handle(now, input)`, `received(now, stream, bytes)`. Effects as JSON, the bytes of writes beside them | 80 |
 | `shell.ts`: the queue of inputs, WebSocket, streams of `net.js`, `localStorage`, timer, questions as promises | 200 |
 | `store.ts`: puts views into one object that React reads with `useSyncExternalStore`, and gives `Drawn` after 16 ms | 120 |
 | `pictures.ts`: reads files into base64 | 50 |
@@ -208,11 +213,13 @@ Each step leaves everything green. Nobody uses the core before steps 3 and 4, so
 | **2a** | C | `thread/setup.rs`, `thread/surfaces.rs` | windows, editor and pickers replay |
 | **2b** | B | `makima-docgen/src/gen_web.rs`, `app/src/generated/core.ts` | types are generated and checked |
 | **2c** | all | each their own files | every scenario passes |
-| **3** | A | `ukai-phone/`, `android/`, `tests/daemon_workers/phone.rs` | that suite passes, and the old modules are deleted in the same commit |
+| **2d** | A | `ukai-core-wasm/` (plain exports, built like `net/`, with the reader at `opt-level = 3` in its own profile), `ukai-core-host/` | the scenarios pass once more through the `.wasm` in the host, not natively |
+| **3** | A | `ukai-phone/` on `ukai-core-host`, `android/`, `tests/daemon_workers/phone.rs`. Measure wasmtime and wasmi on the phone first | that suite passes, and the old modules are deleted in the same commit |
 | **4** | D | `ukai-web/`, `ukai-daemon/src/web.rs`, `tests/daemon_workers/web.rs` | that suite passes, and the 14 files are deleted in the same commit |
 | **5** | B | `AGENTS.md`, `site/docs/`, `justfile`, CI | |
+| **6** | D | `src/ukai/` and what of `ukai-client` the TUI uses for threads and lists, on `ukai-core-host` | the ukai TUI tests pass, and the logic it had of its own is deleted |
 
-Steps 1a to 1d run at once, as do 3 and 4. Step 4 needs 2a, step 3 does not.
+Steps 1a to 1d run at once, as do 3 and 4. Step 4 needs 2a and 2d, step 3 needs 2d, step 6 needs 2d and 4.
 
 What is right is in `120-ukai-core-behaviour.md`, and its ids are the goals above. `ukai-core/scenarios/` has them as sessions to play. Their steps map onto the interface one to one: `on`/`say` is `Received`, `cut` is `Closed`, `link` is `LinkUp` or `LinkLost`, `wait` is time with a `Tick` when it is due, `restart` is a new core with the saved slots, `see` looks at the last view of each part. Two need a line in the runner: `history` is read with `Recall`, and `enrolled` is any `Contact` but `Out` and `Enrolling`. A writes the runner first, with a list of the scenarios that do not pass yet, so that everybody can use it from the beginning.
 
@@ -220,9 +227,10 @@ What is right is in `120-ukai-core-behaviour.md`, and its ids are the goals abov
 
 1. **Who paces the screen**: `Drawn` from the shell, not a frame timer in the core. Fewer states, and real back-pressure.
 2. **Older items on demand**, not streamed by themselves. Android calls `Earlier` near the top of its list.
-3. **UniFFI outside the core** with remote declarations, which repeats the types once. The alternative is a feature with derives in the core, which is shorter and breaks the rule. If remote types cannot say something, `api.rs` converts by hand, for about 150 lines more.
-4. **Every text with a `/` goes to the worker as a command**, known or not. It refuses what it lacks, and the text comes back into the field. So a typo never reaches the model. The list of commands only tells a refusal from a command that ran and failed.
-5. **Drafts outlive the app**, which no client does today. It is what makes a panic harmless.
-6. **The committed page.** With the core in it, `dist/` changes with every rule. It should be built in CI and by `just web`, and not be committed. That is for luna to decide before step 4.
+3. **One `.wasm` for every client** (decided by luna). The phone and the TUI do not link the core's logic natively; they run the same file through `ukai-core-host`.
+4. **UniFFI outside the core** with remote declarations, which repeats the types once. The alternative is a feature with derives in the core, which is shorter and breaks the rule. If remote types cannot say something, `api.rs` converts by hand, for about 150 lines more.
+5. **Every text with a `/` goes to the worker as a command**, known or not. It refuses what it lacks, and the text comes back into the field. So a typo never reaches the model. The list of commands only tells a refusal from a command that ran and failed.
+6. **Drafts outlive the app**, which no client does today. It is what makes a panic harmless.
+7. **The committed page.** Done: `dist/` is no longer in git, CI and nix build it (`7684f3588` on `luna.120-ukai`). `ukai-core.wasm` is built the same way.
 
 What is taste in the behaviour (a message that comes back while another is written, drafts, threads on a machine that is off, asks during a lost link, stop) is at the end of `120-ukai-core-behaviour.md`. The design follows the first choice there each time.

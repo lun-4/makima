@@ -14,7 +14,7 @@ The probe core covers enrolment, greeting, dialing, lists, starting, threads wit
 
 With serde's derives over the same small types it is 196 KB and 364 ms, or 286 KB and 212 ms at `opt-level = 3`. Neither meets the targets.
 
-**Decided (2026-12-24): the own reader for what comes over the wire, serde for what goes between core and shell, both ways.** It meets both targets with 147 KB and 143 ms. The time is that of the own reader alone, because the wire is where the bytes are; serde at the shell costs 32 KB and no time. In exchange the shell's types need no macros, and a native shell (the phone, later the TUI) hands the core Rust values with no JSON at all.
+**Decided (2026-12-24): the own reader for what comes over the wire, serde for what goes between core and shell, both ways.** It meets both targets with 147 KB and 143 ms. The time is that of the own reader alone, because the wire is where the bytes are; serde at the shell costs 32 KB and no time. In exchange the shell's types need no macros. Every client runs the same `.wasm` (see `120-ukai-core.md`), so the shell boundary is JSON in all three; the Rust host reads it into the same serde types.
 
 ### Every variant
 
@@ -83,7 +83,7 @@ Points 1 to 13 were written before the timings, as judgement. The design in `120
 ## What to do
 
 1. **Put the own reader into `ukai-core`** before steps 1a to 1d add many types, for what comes over the wire only (decided above). The probe's reader (`probe/reader/src/lib.rs`) is a pull parser, `FromJson` and `ToJson`, and the macros `record!`, `tagged!`, `told!`. The walk over an object is one function that takes `&mut dyn FnMut`. It needs tests and fuzzing against serde_json. What goes between core and shell keeps serde.
-2. **Keep the ids out of the wasm.** `makima-domain` now has uuid's `js` feature for wasm. The probe with that feature had imports of wasm-bindgen and could not be instantiated with `{}`. Either run wasm-bindgen over the core, or keep `generate()` and uuid out of the wasm build.
+2. **Keep the ids out of the wasm.** `makima-domain` now has uuid's `js` feature for wasm. The probe with that feature had imports of wasm-bindgen and could not be instantiated with `{}`. Since every client runs the file with no imports, keep `generate()` and uuid out of the wasm build.
 3. **Two files, not one.** A page on loopback needs about 115 KB and not the 868 KB of net. The study measured 1,094 KB for both in one.
 4. **Main thread, no worker.** The longest chunk takes 9 ms at 6x. A worker also needs a Trusted Types policy: with today's `trusted-types 'none'`, `new Worker(..)` throws. With one, on a busy box: 56 ms to start, 0.2 ms at p99 for a delta and back.
 5. **Policy of the daemon** (`CONTENT_POLICY` in `ukai-daemon/src/web.rs`): `script-src 'self' 'wasm-unsafe-eval'`. Tried in Chrome: without it compiling fails, with it wasm works, and `eval`, `new Function` and inline scripts stay blocked. The hosted page has it already. `compileStreaming` refuses anything but the type `application/wasm`.
