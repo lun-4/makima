@@ -3828,8 +3828,9 @@ makima.fs.read({path}, {opts?})
 
 Read the file at {path} as a UTF-8 string. Pass {opts} to read only some
 lines, such as the end of a log.
-Returns nil plus an error message if the text read is over 512 MiB or not
-valid UTF-8. Skipped lines do not count, so tailing a huge log works.
+Returns nil plus an error message if the text read is over 128 MiB, not
+valid UTF-8, or more than the plugin VM has room for. Skipped lines do not
+count, so tailing a huge log works.
 Use `read_bytes` for binary files.
 
 Requires the `fs_read` [plugin permission](#plugin-permissions).
@@ -3862,7 +3863,8 @@ makima.fs.read_bytes({path}, {opts?})
 
 Read the file at {path} as raw bytes in a Luau buffer. Pass {opts} to read
 a byte range.
-Returns nil plus an error message if the bytes read are over 512 MiB.
+Returns nil plus an error message if the bytes read are over 128 MiB or
+more than the plugin VM has room for.
 Use it for binary files or data headed for `makima.base64.encode`.
 
 Requires the `fs_read` [plugin permission](#plugin-permissions).

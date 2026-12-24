@@ -56,7 +56,8 @@ use crate::{
 };
 
 pub use crate::api::fs::{
-    ByteWindow, FsBackend, FsError, FsMeta, InMemoryFs, InMemoryOffloadBackend, LineWindow, RealFs,
+    ByteWindow, FsBackend, FsError, FsMeta, InMemoryFs, InMemoryOffloadBackend, LineWindow,
+    MAX_READ_BYTES, READ_MEMORY_ERR, RealFs,
 };
 
 /// Synthetic state dir for hosts booted by [`spawn_host_for_tests`].

@@ -24,7 +24,7 @@ use makima_agent::GrepFileEntry;
 use makima_agent::tools::grep::GrepParams;
 use makima_lua_macro::{lua_fn, lua_table};
 use makima_storage::paths::expand_tilde;
-use mlua::{Buffer, Lua, Result as LuaResult, Value};
+use mlua::{Buffer, Error as LuaError, Lua, Result as LuaResult, String as LuaString, Value};
 use serde::{Deserialize, Serialize};
 
 use crate::api::util::convert::bytes_arg;
@@ -33,11 +33,13 @@ use crate::api::util::lua_serde::{
 };
 use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
 use crate::plugin_permissions::PluginPermissions;
-use crate::runtime::validate_fs_mutation;
+use crate::runtime::{LUA_MEMORY_LIMIT, validate_fs_mutation};
 
 #[cfg(debug_assertions)]
 pub use in_memory::{InMemoryFs, InMemoryOffloadBackend};
 pub use real::RealFs;
+#[cfg(debug_assertions)]
+pub use window::MAX_READ_BYTES;
 pub use window::{ByteWindow, LineWindow};
 
 /// `dir` entry type tags, shared by both backends and asserted by tests.
@@ -54,6 +56,10 @@ const ROOT_MARKER_ERR: &str = "fs.root: marker must be a string or list of strin
 const GLOB_PATTERNS_ERR: &str = "glob: patterns must be a string or array of strings";
 const SORT_MTIME: &str = "mtime";
 const DEFAULT_DIR_DEPTH: u32 = 1;
+/// How many times its size a read should find free: plugins split and join
+/// what they read, and those copies come on top of it.
+const READ_ROOM_FACTOR: usize = 4;
+pub const READ_MEMORY_ERR: &str = "not enough memory left in the plugin VM for this read";
 
 /// Metadata as seen by plugins.
 #[derive(Debug)]
@@ -272,10 +278,29 @@ fn path_to_string(p: &Path) -> LuaResult<String> {
         .ok_or_else(|| mlua::Error::runtime("non-utf8 path"))
 }
 
+/// Creates the Lua value for a read of {len} bytes. Luau refuses an allocation
+/// past the memory limit without collecting garbage first, so earlier reads
+/// nobody holds any more would fail this one, or the next plugin's work.
+fn read_into_vm<T>(
+    lua: &Lua,
+    len: usize,
+    create: impl FnOnce() -> LuaResult<T>,
+) -> LuaResult<Pair<T>> {
+    if lua.used_memory() + READ_ROOM_FACTOR * len > LUA_MEMORY_LIMIT {
+        lua.gc_collect()?;
+    }
+    match create() {
+        Ok(value) => Ok((Some(value), None)),
+        Err(LuaError::MemoryError(_)) => Ok(err_pair(READ_MEMORY_ERR)),
+        Err(error) => Err(error),
+    }
+}
+
 /// Read the file at {path} as a UTF-8 string. Pass {opts} to read only some
 /// lines, such as the end of a log.
-/// Returns nil plus an error message if the text read is over 512 MiB or not
-/// valid UTF-8. Skipped lines do not count, so tailing a huge log works.
+/// Returns nil plus an error message if the text read is over 128 MiB, not
+/// valid UTF-8, or more than the plugin VM has room for. Skipped lines do not
+/// count, so tailing a huge log works.
 /// Use `read_bytes` for binary files.
 ///
 /// @param path string Absolute or relative file path. `~/` is expanded to the home directory.
@@ -289,15 +314,17 @@ fn path_to_string(p: &Path) -> LuaResult<String> {
 /// end
 /// local tail = makima.fs.read("server.log", { offset = -50 })
 #[lua_fn(guard = FsRead)]
-async fn read(lua: Lua, path: String, opts: Option<ReadOpts>) -> LuaResult<Pair<String>> {
+async fn read(lua: Lua, path: String, opts: Option<ReadOpts>) -> LuaResult<Pair<LuaString>> {
     let abs = make_absolute(&path)?;
     let window = opts.unwrap_or_default().into();
-    Ok(pair(backend(&lua)?.read(abs, window).await))
+    let text = try_pair!(backend(&lua)?.read(abs, window).await);
+    read_into_vm(&lua, text.len(), || lua.create_string(&text))
 }
 
 /// Read the file at {path} as raw bytes in a Luau buffer. Pass {opts} to read
 /// a byte range.
-/// Returns nil plus an error message if the bytes read are over 512 MiB.
+/// Returns nil plus an error message if the bytes read are over 128 MiB or
+/// more than the plugin VM has room for.
 /// Use it for binary files or data headed for `makima.base64.encode`.
 ///
 /// @param path string Absolute or relative file path. `~/` is expanded to the home directory.
@@ -317,7 +344,7 @@ async fn read_bytes(
     let abs = make_absolute(&path)?;
     let window = opts.unwrap_or_default().into();
     let bytes = try_pair!(backend(&lua)?.read_bytes(abs, window).await);
-    Ok((Some(lua.create_buffer(bytes)?), None))
+    read_into_vm(&lua, bytes.len(), || lua.create_buffer(&bytes))
 }
 
 /// Get metadata for the file or directory at {path}.

@@ -8,15 +8,15 @@ use std::io::{
 
 use crate::runtime::LUA_MEMORY_LIMIT;
 
-/// Luau allows strings and buffers up to 1 GiB, but the VM budget binds
-/// first: a read the VM cannot hold would die with a Lua memory error.
-pub(crate) const MAX_READ_BYTES: u64 = LUA_MEMORY_LIMIT as u64;
-pub(crate) const READ_LIMIT_ERR: &str = "file exceeds the 536870912-byte read limit";
+/// All plugins share one VM, so a read gets a quarter of its budget. The rest
+/// holds the copies a plugin makes of the text and what other plugins keep.
+pub const MAX_READ_BYTES: u64 = LUA_MEMORY_LIMIT as u64 / 4;
+pub(crate) const READ_LIMIT_ERR: &str = "file exceeds the 134217728-byte read limit";
 pub(crate) const NON_UTF8_CONTENT_ERR: &str = "non-utf8 content; use read_bytes";
 const TAIL_SCAN_CHUNK: usize = 64 * 1024;
 
 const _: () = assert!(
-    MAX_READ_BYTES == 536_870_912,
+    MAX_READ_BYTES == 134_217_728,
     "READ_LIMIT_ERR names the cap"
 );
 
