@@ -1604,7 +1604,7 @@ fn open_help(app: &mut App) {
 }
 
 fn open_search(app: &mut App) {
-    app.search_modal.open(0, true);
+    app.search_modal.open(app.chats[0].scroll_place());
 }
 
 fn focus_queue(app: &mut App) {

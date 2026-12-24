@@ -5,7 +5,7 @@ use crate::components::Overlay;
 use crate::components::coherent_completion::Published;
 use crate::components::keybindings::key;
 use crate::components::list_view::{ListViewport, SearchLine, match_row, no_matches_line};
-use crate::components::messages::RowName;
+use crate::components::messages::{RowName, ScrollPlace};
 use crate::components::modal::{Modal, ModalSize};
 use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u16};
 use crate::text_buffer::TextBuffer;
@@ -33,7 +33,7 @@ pub enum SearchAction {
     Consumed,
     Navigate,
     Select(RowName),
-    Close(Option<(u32, bool)>),
+    Close(Option<ScrollPlace>),
 }
 
 pub struct SearchModal {
@@ -41,7 +41,7 @@ pub struct SearchModal {
     publication: Published<String, Vec<SearchMatch>>,
     viewport: ListViewport,
     open: bool,
-    saved_scroll: Option<(u32, bool)>,
+    opened_at: Option<ScrollPlace>,
     scrollbar_hit: Option<ScrollbarHit>,
     row_hits: Vec<(Rect, usize)>,
     popup: Rect,
@@ -56,7 +56,7 @@ impl SearchModal {
             publication: Published::default(),
             viewport: ListViewport::default(),
             open: false,
-            saved_scroll: None,
+            opened_at: None,
             scrollbar_hit: None,
             row_hits: Vec::new(),
             popup: Rect::default(),
@@ -69,10 +69,10 @@ impl SearchModal {
         self.publication.value().map_or(&[], Vec::as_slice)
     }
 
-    pub fn open(&mut self, scroll_top: u32, auto_scroll: bool) {
+    pub fn open(&mut self, place: ScrollPlace) {
         self.reset();
         self.open = true;
-        self.saved_scroll = Some((scroll_top, auto_scroll));
+        self.opened_at = Some(place);
     }
 
     pub fn close(&mut self) {
@@ -84,7 +84,7 @@ impl SearchModal {
         self.search.clear();
         self.publication.commit_sync(String::new(), Vec::new());
         self.viewport.reset();
-        self.saved_scroll = None;
+        self.opened_at = None;
         self.input_area = Rect::default();
         self.row_hits.clear();
         self.scrollbar_hit = None;
@@ -100,12 +100,12 @@ impl SearchModal {
 
     pub fn handle_key(&mut self, key: KeyEvent) -> SearchAction {
         match key.code {
-            KeyCode::Esc => SearchAction::Close(self.saved_scroll.take()),
+            KeyCode::Esc => SearchAction::Close(self.opened_at.take()),
             KeyCode::Enter => {
                 if let Some(m) = self.matches().get(self.viewport.selected) {
                     SearchAction::Select(m.row.clone())
                 } else {
-                    SearchAction::Close(self.saved_scroll.take())
+                    SearchAction::Close(self.opened_at.take())
                 }
             }
             KeyCode::Up => {
@@ -364,7 +364,7 @@ mod tests {
     #[test_case(u16::MAX as usize + 2; "over_maximum")]
     fn large_search_saturates_rendered_ranges(count: usize) {
         let mut modal = SearchModal::new();
-        modal.open(0, true);
+        modal.open(ScrollPlace::default());
         let query = "item".to_string();
         modal.search = TextBuffer::new(query.clone());
         let matches = (0..count)
@@ -433,7 +433,7 @@ mod tests {
 
     fn modal_with_query(query: &str, texts: &[&str]) -> SearchModal {
         let mut modal = SearchModal::new();
-        modal.open(0, true);
+        modal.open(ScrollPlace::default());
         modal.search = TextBuffer::new(query.into());
         let row = |(index, text): (usize, &&str)| (RowName::Message(index), (*text).to_owned());
         modal.update_matches(|| texts.iter().enumerate().map(row).collect());

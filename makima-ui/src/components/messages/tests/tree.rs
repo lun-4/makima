@@ -206,6 +206,28 @@ fn search_finds_and_opens_a_folded_step() {
     assert!(shown.contains(&step_output(INDEX)), "{shown}");
 }
 
+/// A preview opens the list that hides its match, which can stand above what
+/// was on the screen.
+#[test_case(50, "line 140" ; "in_the_middle")]
+#[test_case(0, "line 190" ; "at_the_end")]
+fn leaving_the_search_returns_to_what_was_read(scrolled: i32, read: &str) {
+    let mut panel = panel_with_script();
+    let below: Vec<_> = (0..200).map(|line| format!("line {line}")).collect();
+    panel.push(DisplayMessage::new(DisplayRole::Error, below.join("\n")));
+    screen(&mut panel);
+    panel.scroll(scrolled);
+    let before = row_of(&screen(&mut panel), read);
+    let pinned = panel.auto_scroll();
+    assert_eq!(pinned, scrolled == 0);
+
+    let place = panel.scroll_place();
+    panel.scroll_to_row(&call_row(&step_id(700)));
+    assert!(screen(&mut panel).contains(&step_output(700)));
+    panel.return_to(place);
+    assert_eq!(row_of(&screen(&mut panel), read), before);
+    assert_eq!(panel.auto_scroll(), pinned);
+}
+
 /// The way to a call can lead through more than one list of steps.
 #[test]
 fn search_opens_every_list_on_the_way() {

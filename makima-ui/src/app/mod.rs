@@ -1660,11 +1660,11 @@ impl App {
                         chat.set_highlight_row(None);
                         self.search_modal.close();
                     }
-                    SearchAction::Close(saved) => {
+                    SearchAction::Close(place) => {
                         let chat = &mut self.chats[self.active_chat];
                         chat.set_highlight_row(None);
-                        if let Some((top, auto)) = saved {
-                            chat.restore_scroll(top, auto);
+                        if let Some(place) = place {
+                            chat.return_to(place);
                         }
                         self.search_modal.close();
                     }
@@ -2485,9 +2485,8 @@ impl App {
                 self.file_picker.open(&self.focused_cwd().to_string_lossy());
             }
             BuiltinAction::Search => {
-                let top = self.chats[self.active_chat].scroll_top();
-                let auto = self.chats[self.active_chat].auto_scroll();
-                self.search_modal.open(top, auto);
+                let place = self.chats[self.active_chat].scroll_place();
+                self.search_modal.open(place);
             }
             BuiltinAction::Tasks => {
                 if self.task_picker.is_open() {

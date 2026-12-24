@@ -12,7 +12,7 @@ use crate::call_rows::{CallRows, ToolUse, restore_items};
 use crate::components::keybindings::key;
 use crate::components::messages::RowName;
 use crate::components::messages::labels::MessageLabels;
-use crate::components::messages::{COMPACTION_TOOL, MessagesPanel, PromptProgress};
+use crate::components::messages::{COMPACTION_TOOL, MessagesPanel, PromptProgress, ScrollPlace};
 use crate::components::{DisplayMessage, DisplayRole, LabelOrigin, RetryInfo};
 
 use crate::selection::Selection;
@@ -384,6 +384,15 @@ impl Chat {
         self.messages_panel.scroll_to_row(row);
     }
 
+    pub fn scroll_place(&self) -> ScrollPlace {
+        self.messages_panel.scroll_place()
+    }
+
+    pub fn return_to(&mut self, place: ScrollPlace) {
+        self.messages_panel.return_to(place);
+    }
+
+    #[cfg(test)]
     pub fn restore_scroll(&mut self, scroll_top: u32, auto_scroll: bool) {
         self.messages_panel.restore_scroll(scroll_top, auto_scroll);
     }

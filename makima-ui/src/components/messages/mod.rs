@@ -11,7 +11,7 @@ use self::mark::{GUTTER, Marks, content_area};
 use self::render::{Decor, RenderCursor};
 use self::rows::Row;
 pub(crate) use self::segment::RowName;
-use self::segment::{Segment, SegmentCache};
+use self::segment::{Anchor, Segment, SegmentCache};
 
 use self::labels::MessageLabels;
 use super::tool_display::{
@@ -80,6 +80,15 @@ pub struct PromptProgress {
 enum SnapshotPart {
     Body,
     Header(Option<AgentId>),
+}
+
+/// Where the view stood, to return to after rows opened or closed around it.
+#[derive(Default)]
+pub struct ScrollPlace {
+    top: u32,
+    /// Missing on text that still streams, which is no row yet.
+    anchor: Option<Anchor>,
+    auto_scroll: bool,
 }
 
 struct PendingSplashFrame {
@@ -823,6 +832,23 @@ impl MessagesPanel {
         }
     }
 
+    pub fn scroll_place(&self) -> ScrollPlace {
+        ScrollPlace {
+            top: self.scroll_top,
+            anchor: self.cache.anchor_at(self.scroll_top, self.viewport_width),
+            auto_scroll: self.auto_scroll,
+        }
+    }
+
+    pub fn return_to(&mut self, place: ScrollPlace) {
+        self.scroll_top = place
+            .anchor
+            .and_then(|anchor| self.cache.anchor_offset(&anchor, self.viewport_width))
+            .unwrap_or(place.top);
+        self.auto_scroll = place.auto_scroll;
+    }
+
+    #[cfg(test)]
     pub fn restore_scroll(&mut self, scroll_top: u32, auto_scroll: bool) {
         self.scroll_top = scroll_top;
         self.auto_scroll = auto_scroll;
