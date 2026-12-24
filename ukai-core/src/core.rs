@@ -11,7 +11,7 @@ use crate::{
     part::{Part, Turn},
     questions::{Answered, Asker, Questions},
     revocation::Revoking,
-    stored::{SLOT, Stored},
+    stored::{Drafts, SLOT, Stored},
     time::Time,
     values::SaveId,
     view::View,
@@ -46,13 +46,15 @@ impl Core {
     #[must_use]
     pub fn new(start: &Start) -> Self {
         let loaded = Stored::load(&start.stored);
+        let (drafts, drafts_problem) = Drafts::load(&start.stored);
         let mut out = Out::default();
-        if let Some(problem) = loaded.problem {
+        for problem in loaded.problem.into_iter().chain(drafts_problem) {
             let text = format!("What this device had stored cannot be read: {problem}");
             out.notice(text, true);
         }
         let saved = (!loaded.is_moved).then(|| loaded.stored.clone());
         let mut known = Known::new(start, loaded.stored);
+        known.drafts = drafts;
         Self {
             network: Network::new(start, &mut known),
             daemon: Daemon::new(),
@@ -91,6 +93,7 @@ impl Core {
         }
         self.pass_on(now);
         self.save();
+        self.known.drafts.save(now, &mut self.out);
         self.show();
         self.tell_deadline(now);
         self.out.take()
@@ -159,6 +162,7 @@ impl Core {
             }
             Input::Asleep => {
                 let mut turn = turn_of(now, &mut self.known, &mut self.out);
+                turn.known.drafts.hurry();
                 self.network.asleep(&mut turn);
                 self.daemon.asleep(&mut turn);
             }
@@ -223,6 +227,7 @@ impl Core {
     }
 
     fn forget(&mut self, now: Time) {
+        self.known.drafts.forget();
         let (mut turn, parts) = self.split(now);
         for part in parts {
             part.forgot(&mut turn);
@@ -285,8 +290,10 @@ impl Core {
     }
 
     fn tell_deadline(&mut self, now: Time) {
-        let (_, parts) = self.split(now);
-        let next = parts.into_iter().filter_map(|part| part.deadline()).min();
+        let (turn, parts) = self.split(now);
+        let of_drafts = turn.known.drafts.deadline();
+        let of_parts = parts.into_iter().filter_map(|part| part.deadline());
+        let next = of_parts.chain(of_drafts).min();
         if self.wake_at != next {
             self.wake_at = next;
             self.out.push(Effect::WakeAt(next));

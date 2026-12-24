@@ -14,6 +14,7 @@
 //! - `CONFIRM_CODE` and `PRIMARY_OFFLINE_CODE` become a
 //!   [`StartQuestion`](crate::view::StartQuestion), or a reason if there is no copy to choose. The
 //!   answer starts exactly what was asked about.
+//! - The text is a draft, which outlives the form and the app.
 //! - A form that is closed while its thread starts opens nothing, and a failure is a notice.
 //! - A thread that was just started may not be in the list yet: who follows it waits 2 s for that.
 
@@ -28,6 +29,7 @@ use crate::{
     known::Known,
     part::{Part, Turn, read},
     questions::{Asker, Topic},
+    stored::Drafts,
     time::Time,
     values::{AskId, Raw, StreamId},
     view::{
@@ -64,7 +66,6 @@ enum Step {
 #[derive(Default)]
 pub(crate) struct Form {
     is_open: bool,
-    /// Outlives a form that is closed.
     writing: Writing,
     project: Option<String>,
     /// Only if the user named it.
@@ -132,8 +133,10 @@ impl Form {
             return;
         }
         let mut writing = mem::take(&mut self.writing);
-        // A new screen has nothing in its field yet.
-        writing.change(writing.field().text.clone(), writing.caret());
+        let text = turn.known.drafts.get(Drafts::NEW_THREAD).to_owned();
+        let caret = text.len();
+        // A new screen has nothing in its field yet, so this is a new revision in any case.
+        writing.change(text, caret);
         *self = Self {
             is_open: true,
             writing,
@@ -153,7 +156,13 @@ impl Form {
         }
     }
 
+    fn keep_draft(&self, known: &mut Known) {
+        let text = &self.writing.field().text;
+        known.drafts.set(Drafts::NEW_THREAD, text);
+    }
+
     fn typed(&mut self, turn: &mut Turn<'_>) {
+        self.keep_draft(turn.known);
         if let Some((from, candidates)) = self.candidates(turn.known) {
             self.writing.offer(from, candidates);
         }
@@ -224,6 +233,7 @@ impl Form {
         // More may have been typed until the answer came.
         if !named.is_empty() && named == self.routed_text {
             self.writing.change(text, caret);
+            self.keep_draft(turn.known);
         }
         self.measure(turn);
         self.follow_mentions(turn);
@@ -297,6 +307,7 @@ impl Form {
             Ok(answer) => match read::<Started>(turn.out, START, answer) {
                 Some(Started { thread }) => {
                     self.writing.change(String::new(), 0);
+                    self.keep_draft(turn.known);
                     self.started = self.is_open.then_some(thread);
                     self.close();
                     return;
@@ -800,6 +811,44 @@ mod tests {
         let field = form(&mut desk).field;
         assert_eq!(field.text, " fix it ");
         assert_ne!(field.revision, OPENED);
+    }
+
+    #[test]
+    fn the_text_outlives_the_app() {
+        let reopened = |desk: &mut Desk| {
+            desk.restart();
+            act(desk, NewThreadAction::Open { project: None });
+            form(desk).field
+        };
+        let mut desk = opened();
+        write(&mut desk, OPENED, "half");
+        write(&mut desk, OPENED, "half a thought");
+        desk.wait(1_000);
+        let field = reopened(&mut desk);
+        assert_eq!(field.text, "half a thought");
+
+        // The app may be killed any time once it is in the background.
+        write(&mut desk, field.revision, "a whole");
+        write(&mut desk, field.revision, "a whole thought");
+        desk.sleep();
+        let field = reopened(&mut desk);
+        assert_eq!(field.text, "a whole thought");
+
+        act(&mut desk, NewThreadAction::Start);
+        desk.answer(ROUTE, &route("a whole thought", None, "desk"));
+        desk.answer(START, &json!({ "machine": "desk", "thread": THREAD }));
+        desk.wait(1_000);
+        assert_eq!(reopened(&mut desk).text, "");
+    }
+
+    #[test]
+    fn a_forgotten_device_has_no_draft() {
+        let mut desk = opened();
+        write(&mut desk, OPENED, "half a thought");
+        desk.act(Action::Forget);
+        desk.restart();
+        act(&mut desk, NewThreadAction::Open { project: None });
+        assert_eq!(form(&mut desk).field.text, "");
     }
 
     #[test]

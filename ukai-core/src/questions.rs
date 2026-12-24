@@ -267,7 +267,7 @@ pub(crate) mod desk {
     use ukai_protocol::HELLO;
 
     use crate::{
-        Action, Effect, Input,
+        Action, Effect, Input, Start,
         replay::Replay,
         values::StreamId,
         view::View,
@@ -276,6 +276,10 @@ pub(crate) mod desk {
 
     pub(crate) struct Desk {
         replay: Replay,
+        /// With all that was saved.
+        start: Start,
+        machines: Vec<String>,
+        projects: Vec<String>,
         /// What was asked and not answered yet.
         waiting: Vec<(StreamId, Value)>,
         views: Vec<View>,
@@ -287,22 +291,48 @@ pub(crate) mod desk {
             let mut start = Replay::start("");
             start.is_served = true;
             let mut desk = Self {
-                replay: Replay::new(start),
+                replay: Replay::new(start.clone()),
+                start,
+                machines: machines.iter().map(ToString::to_string).collect(),
+                projects: projects.iter().map(ToString::to_string).collect(),
                 waiting: Vec::new(),
                 views: Vec::new(),
             };
-            desk.give(Input::Awake);
+            desk.connect();
+            desk
+        }
+
+        /// The app is killed, and comes back with what it had saved.
+        pub(crate) fn restart(&mut self) {
+            self.replay = Replay::new(self.start.clone());
+            self.waiting.clear();
+            self.views.clear();
+            self.connect();
+        }
+
+        fn connect(&mut self) {
+            self.give(Input::Awake);
+            let machines = &self.machines;
             let nodes = machines
                 .iter()
                 .map(|name| json!({ "id": name, "name": name, "online": true, "this": false }));
-            let projects = projects.iter().map(|name| {
+            let projects = self.projects.iter().map(|name| {
                 let primary = json!({ "machine": machines[0], "path": "/" });
                 json!({ "id": name, "name": name, "primary": primary, "copies": [] })
             });
-            desk.answer(LIST_NODES, &nodes.collect());
-            desk.answer(LIST_PROJECTS, &projects.collect());
-            desk.answer(LIST_THREADS, &json!([]));
-            desk
+            let (nodes, projects) = (nodes.collect(), projects.collect());
+            self.answer(LIST_NODES, &nodes);
+            self.answer(LIST_PROJECTS, &projects);
+            self.answer(LIST_THREADS, &json!([]));
+        }
+
+        pub(crate) fn wait(&mut self, ms: u64) {
+            self.replay.wait(ms);
+            self.give(Input::Tick);
+        }
+
+        pub(crate) fn sleep(&mut self) {
+            self.give(Input::Asleep);
         }
 
         pub(crate) fn act(&mut self, action: Action) {
@@ -325,6 +355,10 @@ pub(crate) mod desk {
                             }
                         }
                         Effect::Close { stream } => self.waiting.retain(|(of, _)| *of != stream),
+                        Effect::Save { slot, text, .. } => {
+                            self.start.stored.remove(&slot);
+                            self.start.stored.extend(text.map(|text| (slot, text)));
+                        }
                         Effect::Show(views) => {
                             self.views.extend(views);
                             inputs.push_back(Input::Drawn);

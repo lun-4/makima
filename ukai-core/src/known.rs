@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use crate::{
     effect::Via,
     input::Start,
-    stored::Stored,
+    stored::{Drafts, Stored},
     view::{Contact, Project, Thread},
     wire::Node,
 };
@@ -27,6 +27,8 @@ pub(crate) struct Known {
     pub(crate) standing: Option<Contact>,
     /// Written by any part. [`Core`](crate::Core) saves it once the input is handled.
     pub(crate) stored: Stored,
+    /// Written by the parts where the user writes, and saved in the same way.
+    pub(crate) drafts: Drafts,
     /// Save it even if nothing changed: the network part waits until it is safe.
     pub(crate) must_save: bool,
     /// Lets a browser in once. Written by the daemon part.
@@ -57,6 +59,7 @@ impl Known {
             is_direct: start.is_served,
             standing: None,
             stored,
+            drafts: Drafts::default(),
             must_save: false,
             code: login_code(&start.text),
             node: None,
