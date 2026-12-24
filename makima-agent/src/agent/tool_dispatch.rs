@@ -483,7 +483,12 @@ impl<'a> Hook<'a> {
         }
         debug!(tool = %self.tool, "output hook rewrote the output");
         let output = mem::replace(&mut done.output, ToolOutput::Plain(String::new().into()));
-        match hook_output::rewrite(output, text, &given, answer) {
+        let left = if denied {
+            Ok(hook_output::withhold(output, text))
+        } else {
+            hook_output::rewrite(output, text, &given, answer)
+        };
+        match left {
             Ok(output) => {
                 done.output = output;
                 denied

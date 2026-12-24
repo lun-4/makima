@@ -107,6 +107,16 @@ pub(crate) fn rewrite(
     }))
 }
 
+/// What is left of {output} once a hook held it back for {reason}: that, and
+/// the instructions, which are not the hook's to drop.
+pub(crate) fn withhold(output: ToolOutput, reason: String) -> ToolOutput {
+    ToolOutput::Plain(TextOutput {
+        text: reason,
+        instructions: output.owned_instructions(),
+        state: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use makima_providers::{ImageMediaType, ImageSource};

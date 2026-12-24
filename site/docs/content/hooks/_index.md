@@ -170,6 +170,10 @@ An `output` that is no longer a valid diff fails the call, with an error that
 names the slot. Two things are not a layer's to change: the instruction files
 that a `read` loads, which are not part of `text`, and the pixels of an image.
 
+To hold back the whole result, pixels included, return `nil` and a reason, as an
+input layer does to [block a command](#blocking-a-command). The reason takes the
+place of the result, and the call fails.
+
 An output slot sees neither the input nor a tool at work. What the model wrote
 into a call stays in the conversation, and what a tool draws while it runs is on
 the screen until it ends.

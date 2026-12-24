@@ -16,6 +16,7 @@ use makima_config::{
     DefaultEffect, Effect, Permission, PermissionRule, PermissionsConfig, ProjectConfig, ToolKey,
 };
 use makima_domain::id::AgentId;
+use makima_providers::{ImageMediaType, ImageSource};
 use test_case::test_case;
 
 use super::*;
@@ -45,6 +46,7 @@ use crate::tools::{
     PermissionScopes, RequestTools, TOOL_NAME_FIELD, Tool, ToolAudience, ToolExecResult,
     ToolFilter, ToolHook, local_tool,
 };
+use crate::types::tool_results;
 use crate::{
     ActorBackend, AgentLimits, AgentManagerHandle, AgentMetadata, AgentRef, BackendResult,
     CurrentManagedTurn, DoneReason, EffectiveAgentConfig, Envelope, RunSettings, TurnContext,
@@ -77,6 +79,8 @@ const HOOK_FIELD_TYPE: &str = "string";
 const HOOK_DIFF_COMMAND: &str = "apply";
 const HOOK_DIFF_PATH: &str = "/tmp/diffed.txt";
 const HOOK_DIFF_SUMMARY: &str = "1 file changed";
+const HOOK_IMAGE_COMMAND: &str = "draw";
+const HOOK_PIXELS: &str = "cGl4ZWxz";
 const HOOK_ESCAPED_PATH: &str = "/tmp/not-the-plan.md";
 const PRE_HOOK_REJECTION: &str = "not during a handoff";
 const PRE_HOOK_ABORT: &str = "handoff only";
@@ -475,18 +479,21 @@ fn ran(command: &str) -> String {
     format!("ran {command}")
 }
 
-/// One command answers with a shape the UI renders from fields, the one
-/// kind of output a hook may not touch.
+/// Two commands answer with more than a text.
 fn output_of(command: &str) -> ToolOutput {
-    if command == HOOK_DIFF_COMMAND {
-        return ToolOutput::Diff {
+    match command {
+        HOOK_DIFF_COMMAND => ToolOutput::Diff {
             path: HOOK_DIFF_PATH.to_owned(),
             before: String::new(),
             after: String::new(),
             summary: HOOK_DIFF_SUMMARY.to_owned(),
-        };
+        },
+        HOOK_IMAGE_COMMAND => ToolOutput::Image {
+            source: ImageSource::new(ImageMediaType::Png, HOOK_PIXELS.into()),
+            text: ran(command),
+        },
+        _ => ToolOutput::Plain(ran(command).into()),
     }
-    ToolOutput::Plain(ran(command).into())
 }
 
 /// Shared by the mock and the assertion, so the test cannot pass against
@@ -1140,6 +1147,21 @@ fn the_output_stage_decides_what_the_model_reads(
 
         assert_eq!(done.is_error, is_error);
         assert_eq!(done.output.as_text(), expected);
+    });
+}
+
+/// A denial holds back all of a result, not only the text of it.
+#[test_case(HOOK_PLAIN ; "a_text")]
+#[test_case(HOOK_DIFF_COMMAND ; "a_diff")]
+#[test_case(HOOK_IMAGE_COMMAND ; "an_image")]
+fn a_denied_output_is_only_the_reason(command: &str) {
+    smol::block_on(async {
+        let (ctx, _hook) = plain_hooked_ctx(RecordingHook::answering(deny_the_output));
+        let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(command)).await;
+
+        assert!(matches!(&done.output, ToolOutput::Plain(text) if text.text == HOOK_DENY_REASON));
+        let told = tool_results(vec![done]).content;
+        assert_eq!(told.len(), 1, "{told:?}");
     });
 }
 
