@@ -29,17 +29,12 @@ local BEDROCK_MAX_IMAGE_BYTES = 3750000
 local BEDROCK_MAX_REQUEST_IMAGE_BYTES = 15000000
 local MAX_IMAGES = 100
 local LONG_CONTEXT_MAX_IMAGES = 600
--- The rows that https://platform.claude.com/docs/en/models/overview gives a 1M
--- window. A model with 200k refuses more than 100 images, `-1m` or not.
-local LONG_CONTEXT_MODELS = {
-  "claude-fable-5",
-  "claude-opus-5",
-  "claude-opus-4-8",
-  "claude-opus-4-7",
-  "claude-opus-4-6",
-  "claude-sonnet-5",
-  "claude-sonnet-4-6",
-}
+-- https://platform.claude.com/docs/en/models/overview gives the Claude 4 models
+-- before 4.6 a 200k window and every later model 1M.
+local CLAUDE_4 = "claude%-%a+%-4[%-%.]?(%d*)"
+local LONG_CONTEXT_SINCE_MINOR = 6
+local MAX_MINOR_DIGITS = 2
+local NO_LONG_CONTEXT = '%s has no 1M context window, use it without "-1m"'
 local FIVE_HOURS = 5
 local MONEY_EXPONENT = 2
 local USD = "USD"
@@ -52,17 +47,18 @@ local SONNET = pricing(3.00, 15.00, 3.75, 0.30)
 local OPUS = pricing(5.00, 25.00, 6.25, 0.50)
 local FAST_OPUS = pricing(5.00, 25.00, 6.25, 0.50, { input = 10.00, output = 50.00 })
 
-local function has_long_context(id)
-  for _, prefix in ipairs(LONG_CONTEXT_MODELS) do
-    if id:sub(1, #prefix) == prefix then
-      return true
-    end
+-- The config error for a `-1m` {id} whose model has a 200k window, or nil. A
+-- longer number where the minor version goes is a release date.
+local function refuse(id)
+  local bare, long = codec.strip_long_context(id)
+  local minor = long and bare:match(CLAUDE_4)
+  if minor and (#minor > MAX_MINOR_DIGITS or (tonumber(minor) or 0) < LONG_CONTEXT_SINCE_MINOR) then
+    return http.config_error(NO_LONG_CONTEXT:format(bare))
   end
-  return false
 end
 
 local NOTES = [[
-Add `-1m` to any Claude model, like `claude-sonnet-4-6-1m`, to use the 1M token context window.
+Add `-1m` to a Claude model, like `claude-sonnet-4-6-1m`, to use the 1M token context window. Claude 4 models before 4.6 have a 200K window and refuse it.
 
 #### Amazon Bedrock
 
@@ -132,13 +128,11 @@ M.def = {
     },
   },
   -- A `-1m` id is its base row with the long context window, which makes room
-  -- for more images on the models known to have it.
+  -- for more images.
   adjust = function(model)
     if select(2, codec.strip_long_context(model.id)) then
       model.context_window = codec.LONG_CONTEXT_WINDOW
-      if has_long_context(model.id) then
-        model.max_images = LONG_CONTEXT_MAX_IMAGES
-      end
+      model.max_images = LONG_CONTEXT_MAX_IMAGES
     end
     if bedrock.enabled() then
       model.max_image_bytes = BEDROCK_MAX_IMAGE_BYTES
@@ -364,6 +358,7 @@ end
 -- How a gateway or custom section reaches this provider (see `routes.lua`).
 M.ROUTE = {
   def = M.def,
+  refuse = refuse,
   stream = function(client, model, ctx, request, emit)
     return M.stream(messages_api(client), model, ctx, request, emit)
   end,
@@ -424,6 +419,10 @@ function M.provider()
   end
 
   function spec.prepare(ctx, info, config)
+    local refused = refuse(info.id)
+    if refused then
+      return nil, refused
+    end
     local model = compat.describe(M.def, info)
     local instance, err
     if bedrock.enabled() then

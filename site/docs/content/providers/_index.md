@@ -71,7 +71,7 @@ Local servers list a host variable instead, and the `base_url` saved by `makima 
 | strong | claude-opus-4-0 | $15.00 / $75.00 | 200K ctx / 32K out |
 | strong | claude-opus-4-1 | $15.00 / $75.00 | 200K ctx / 32K out |
 
-Add `-1m` to any Claude model, like `claude-sonnet-4-6-1m`, to use the 1M token context window.
+Add `-1m` to a Claude model, like `claude-sonnet-4-6-1m`, to use the 1M token context window. Claude 4 models before 4.6 have a 200K window and refuse it.
 
 #### Amazon Bedrock
 

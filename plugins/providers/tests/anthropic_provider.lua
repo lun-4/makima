@@ -11,6 +11,7 @@ local LONG_CONTEXT_BETA = "context-1m-2025-08-07"
 local OAUTH_BETA = "oauth-2025-04-20"
 local RESET_MS = 1770415200000
 local WEEK_RESET_MS = 1770595200000
+local BEDROCK_ENV = { CLAUDE_CODE_USE_BEDROCK = "1", AWS_REGION = "us-east-1", AWS_BEARER_TOKEN_BEDROCK = "token" }
 
 local spec = anthropic.provider()
 
@@ -178,6 +179,55 @@ t.case("long_context_strips_the_suffix_and_adds_the_beta", function()
   t.eq(header(sent.headers, "anthropic-beta"), FAST_BETA .. "," .. LONG_CONTEXT_BETA)
 end)
 
+t.case("long_context_is_refused_on_a_model_with_a_200k_window", function()
+  local function refused(env, id)
+    t.with_env(env, function()
+      local instance, err = spec.prepare(t.provider_ctx({}), { id = id .. "-1m" }, {})
+      t.eq(instance, nil, id)
+      t.eq(err.kind, http.CONFIG_KIND, id)
+      t.eq(err.message, id .. ' has no 1M context window, use it without "-1m"')
+    end)
+  end
+  for _, id in ipairs({
+    "claude-opus-4",
+    "claude-opus-4-0",
+    "claude-opus-4-20250514",
+    "claude-opus-4-1",
+    "claude-opus-4-1-20250805",
+    "claude-opus-4-5",
+    "claude-opus-4-5-20251101",
+    "claude-sonnet-4",
+    "claude-sonnet-4-0",
+    "claude-sonnet-4-20250514",
+    "claude-sonnet-4-5",
+    "claude-sonnet-4-5-20250929",
+    "claude-haiku-4-5",
+    "claude-haiku-4-5-20251001",
+  }) do
+    refused({ [KEY_ENV] = "k" }, id)
+  end
+  refused(BEDROCK_ENV, "us.anthropic.claude-haiku-4-5-20251001-v1:0")
+end)
+
+t.case("long_context_is_taken_by_later_and_unknown_models", function()
+  for _, id in ipairs({
+    "claude-opus-4-6",
+    "claude-opus-4-7",
+    "claude-sonnet-4-6",
+    "claude-opus-5",
+    "claude-opus-5-6",
+    "claude-haiku-5-5",
+    "claude-fable-5",
+    "claude-unlisted",
+  }) do
+    local _, _, model = prepared({ [KEY_ENV] = "k" }, id .. "-1m")
+    t.eq(model.context_window, codec.LONG_CONTEXT_WINDOW, id)
+    t.eq(model.max_images, 600, id)
+  end
+  local _, _, short = prepared({ [KEY_ENV] = "k" }, "claude-haiku-4-5")
+  t.eq(short.context_window, codec.CONTEXT_WINDOW)
+end)
+
 t.case("prepare_describes_snapshots_long_context_and_unknown_models", function()
   local _, _, snapshot = prepared({ [KEY_ENV] = "k" }, "claude-sonnet-4-5-20250929")
   t.eq(snapshot.max_output_tokens, 64000)
@@ -204,7 +254,6 @@ end)
 
 t.case("image_limits_follow_the_model_and_the_endpoint", function()
   local api = { [KEY_ENV] = "k" }
-  local bedrock = { CLAUDE_CODE_USE_BEDROCK = "1", AWS_REGION = "us-east-1", AWS_BEARER_TOKEN_BEDROCK = "token" }
   local function limits(env, id)
     local _, _, model = prepared(env, id)
     return { model.max_image_edge, model.max_image_bytes, model.max_images, model.max_request_image_bytes }
@@ -212,20 +261,7 @@ t.case("image_limits_follow_the_model_and_the_endpoint", function()
   t.same(limits(api, "claude-sonnet-4-5-20250929"), { 1568, 7500000, 100 })
   t.same(limits(api, "claude-opus-4-8"), { 2576, 7500000, 100 })
   t.same(limits(api, "claude-opus-4-8-1m"), { 2576, 7500000, 600 })
-  for id, images in pairs({
-    ["claude-opus-4-6-1m"] = 600,
-    ["claude-sonnet-4-6-1m"] = 600,
-    ["claude-opus-5-6-1m"] = 600,
-    ["claude-fable-5-1m"] = 600,
-    ["claude-haiku-4-5-1m"] = 100,
-    ["claude-sonnet-4-5-20250929-1m"] = 100,
-    ["claude-opus-4-5-1m"] = 100,
-    ["claude-opus-4-1-1m"] = 100,
-    ["claude-unlisted-1m"] = 100,
-  }) do
-    t.eq(limits(api, id)[3], images, id)
-  end
-  t.same(limits(bedrock, "claude-opus-4-8"), { 2576, 3750000, 100, 15000000 })
+  t.same(limits(BEDROCK_ENV, "claude-opus-4-8"), { 2576, 3750000, 100, 15000000 })
 end)
 
 t.case("curated_models_cover_every_tier", function()

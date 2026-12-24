@@ -223,6 +223,10 @@ function M.instance(info, config, api_for)
   if overrides.base and not M.ROUTES[overrides.base] then
     makima.log.warn(string.format("aperture: base %q is not a provider it routes to, ignoring", overrides.base))
   end
+  local refused = route and route.refuse and route.refuse(model_id)
+  if refused then
+    return nil, refused
+  end
   local api, err = api_for(M.prefix(route, overrides))
   if not api then
     return nil, err
