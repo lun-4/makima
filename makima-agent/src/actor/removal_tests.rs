@@ -23,6 +23,7 @@ const REMOVED: &str = "removed";
 const NEXT: &str = "next";
 const LAST: &str = "last";
 const PREAMBLE: &str = "own preamble";
+const SHELL_OUTPUT: &str = "I ran: $ ls";
 const PLAN_FILE: &str = "plan.md";
 const COMPACT_RUN: u64 = 1;
 
@@ -371,6 +372,39 @@ fn a_message_held_after_a_failure_can_be_removed() {
         });
         assert_eq!(settled.unwrap().turn_id(), Some(failed.turn_id()));
         assert_eq!(ran(&state), [RUNNING]);
+        actor.shutdown();
+    });
+}
+
+/// `!` output waits for the user's next message. Removing the message that
+/// took it lets it wait again.
+#[test_case(false; "alone")]
+#[test_case(true; "with_a_joined_message")]
+fn shell_output_outlives_the_removed_message(joined: bool) {
+    smol::block_on(async {
+        let gate = Gate::new();
+        let (backend, _) = preparing(ScriptedBackend::gated(Arc::clone(&gate)));
+        let state = Arc::clone(&backend.state);
+        let (_manager, actor, journal) = journaled_root(backend).await;
+        submit(&actor, RUNNING);
+        until(|| state.entered.load(Ordering::SeqCst) == 1).await;
+        actor.record_preamble(SHELL_OUTPUT.into()).unwrap();
+        submit_prepared(&actor, REMOVED).await;
+        let waiting = || compact_scope(&journal, actor.agent_id()).preambles.len();
+        assert_eq!(waiting(), 0);
+        let mut expected = vec![RUNNING];
+        if joined {
+            submit(&actor, NEXT);
+            expected.push(NEXT);
+        }
+        assert!(remove(&actor, REMOVED).is_some());
+        assert_eq!(waiting(), 1);
+        let last = submit(&actor, LAST);
+        assert_eq!(waiting(), 0);
+        gate.open();
+        last.wait().await;
+        expected.extend([SHELL_OUTPUT, LAST]);
+        assert_eq!(history_texts(&actor), expected);
         actor.shutdown();
     });
 }

@@ -188,6 +188,7 @@ pub use crate::agent::compaction::CompactionStatus;
 pub(crate) use types::ManagedTurnAdmission;
 
 use std::collections::{HashMap, VecDeque};
+use std::mem;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex};
 
@@ -500,13 +501,14 @@ impl ActorInner {
         .collect())
     }
 
+    /// Returns the input's size and the pending preambles it took.
     fn admit_input(
         &self,
         state: &mut ActorState,
         ticket: TurnTicket,
         input: &mut AgentInput,
         eligible: bool,
-    ) -> Result<usize, ActorError> {
+    ) -> Result<(usize, Vec<(MakimaId, String)>), ActorError> {
         let turn = ticket.turn_id();
         let user = eligible && ticket.provenance().origin == TurnOrigin::User;
         let release = eligible && state.input_held && self.queue.holds(&ticket.provenance().origin);
@@ -536,14 +538,13 @@ impl ActorInner {
                     policy_generation: None,
                 },
             )?;
-            state.preambles.clear();
             self.register_ticket(turn, ticket);
             state.input_held = false;
-        } else {
-            self.admit_ticket(turn, ticket, Some(input), release, state.policy_generation)?;
-            state.input_held &= !release;
+            return Ok((bytes, mem::take(&mut state.preambles)));
         }
-        Ok(bytes)
+        self.admit_ticket(turn, ticket, Some(input), release, state.policy_generation)?;
+        state.input_held &= !release;
+        Ok((bytes, Vec::new()))
     }
 
     fn record_input_change(&self, generation: u64, change: StateChange) -> Result<(), ActorError> {
@@ -1941,33 +1942,49 @@ impl AgentActorHandle {
             return None;
         }
         let inbox = state.instructions.get(&turn_id)?;
+        let mut changes: Vec<_> = inbox
+            .preambles
+            .iter()
+            .map(|(id, message)| StateChange::Preamble {
+                id: *id,
+                message: message.clone(),
+            })
+            .collect();
         if let Some(next) = inbox.pending.front()
             && next.journal_id.is_some()
         {
-            self.inner
-                .record_input_change(
-                    generation,
-                    StateChange::TurnInput {
-                        turn: turn_id,
-                        input: Some(serde_json::to_value(&next.input).ok()?),
-                        promoted: next.journal_id,
-                        preambles: Vec::new(),
-                        after_message: None,
-                        policy_generation: None,
-                    },
-                )
-                .inspect_err(|error| {
-                    warn!(agent_id = %self.inner.agent_id, %turn_id, %error, "queued submission removal could not be journaled");
-                })
-                .ok()?;
+            changes.push(StateChange::TurnInput {
+                turn: turn_id,
+                input: Some(serde_json::to_value(&next.input).ok()?),
+                promoted: next.journal_id,
+                preambles: Vec::new(),
+                after_message: None,
+                policy_generation: None,
+            });
         }
+        let changes = changes
+            .into_iter()
+            .map(|change| JournalChange {
+                agent: Some(self.inner.agent_id),
+                generation,
+                change,
+            })
+            .collect();
+        self.inner
+            .commit_changes(changes)
+            .inspect_err(|error| {
+                warn!(agent_id = %self.inner.agent_id, %turn_id, %error, "queued submission removal could not be journaled");
+            })
+            .ok()?;
         let inbox = state.instructions.get_mut(&turn_id)?;
         let submission = inbox.initial.take()?;
+        let preambles = mem::take(&mut inbox.preambles);
         let next = inbox.pending.pop_front().map(|entry| {
             inbox.initial = Some(entry.presentation);
             inbox.drained = vec![(entry.provenance, entry.bytes)];
             entry.input
         });
+        state.preambles.splice(..0, preambles);
         let Some(next) = next else {
             let cut = self
                 .capture_turn_cancel(&mut state, turn_id, TurnCancellationReason::User)
@@ -2288,7 +2305,7 @@ impl AgentActorHandle {
             let ticket = TurnTicket::new(turn_id, self.inner.identity.clone())
                 .with_provenance(options.provenance);
             let reason = state.cancelled_correlations.get(&correlation).copied();
-            let bytes =
+            let (bytes, preambles) =
                 self.inner
                     .admit_input(&mut state, ticket.clone(), &mut input, reason.is_none())?;
             state.turn_work.insert(turn_id, work);
@@ -2308,6 +2325,7 @@ impl AgentActorHandle {
             inbox.submit_operation = Some(id);
             inbox.operation = id;
             inbox.batchable = batchable;
+            inbox.preambles = preambles;
             inbox.initial = Some(state.pending_submission(turn_id, &input, options.presentation));
             state.delivery_suspended = false;
             state.instructions.insert(turn_id, inbox);
@@ -2367,7 +2385,7 @@ impl AgentActorHandle {
         let ticket = TurnTicket::new(turn_id, self.inner.identity.clone())
             .with_provenance(options.provenance);
         let reason = state.cancelled_correlations.get(&correlation).copied();
-        let bytes =
+        let (bytes, preambles) =
             self.inner
                 .admit_input(&mut state, ticket.clone(), &mut input, reason.is_none())?;
         state.turn_work.insert(turn_id, work);
@@ -2390,6 +2408,7 @@ impl AgentActorHandle {
         let presentation = state.pending_submission(turn_id, &input, options.presentation);
         if let Some(inbox) = state.instructions.get_mut(&turn_id) {
             inbox.initial = Some(presentation);
+            inbox.preambles = preambles;
             inbox.drained.push((ticket.provenance().clone(), bytes));
             inbox.operation = after;
         }
