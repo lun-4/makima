@@ -162,6 +162,16 @@ local function claude_version(model_id)
   end
 end
 
+-- The release a Claude id names, such as `opus 5.6`, and its family. Dated,
+-- prefixed and `-1m` ids name the same release as the plain one. Nil for an id
+-- without a version.
+function M.release(model_id)
+  local version, family = claude_version(model_id)
+  if version then
+    return string.format("%s %d.%d", family or "", version[1], version[2]), family
+  end
+end
+
 -- Claude 5 models, and Opus from 4.7, take adaptive thinking and reject
 -- `type = "enabled"`.
 function M.requires_adaptive(model_id)

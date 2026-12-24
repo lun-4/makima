@@ -28,6 +28,8 @@ local BEDROCK_MAX_IMAGE_BYTES = 3750000
 -- it take about 4 MB.
 local BEDROCK_MAX_REQUEST_IMAGE_BYTES = 15000000
 local NO_LONG_CONTEXT = '%s has no 1M context window, use it without "-1m"'
+-- For a release without a row.
+local FAMILY_TIERS = { haiku = "weak", sonnet = "medium", opus = "strong", fable = "strong", mythos = "strong" }
 local FIVE_HOURS = 5
 local MONEY_EXPONENT = 2
 local USD = "USD"
@@ -71,9 +73,23 @@ You need `AWS_REGION` and one of these for auth:
 
 `ANTHROPIC_MODEL` overrides the model and `ANTHROPIC_BEDROCK_BASE_URL` the endpoint. Makima still shows the model you picked, with the limits and the price of the one it calls. These names match Claude Code, so a Bedrock setup from there works here as is.]]
 
--- The first row of a tier is its default. An id without a row takes the row it
--- starts with, so a model that has no fast mode needs one next to a model that
--- does: https://platform.claude.com/docs/en/build-with-claude/fast-mode
+-- The id in the model table that names the same release as {id}, or a text that
+-- no row starts. A newer release has a price of its own and may have no fast
+-- mode, so it never takes the row of an older one.
+local function row_id(id)
+  local release = codec.release(id)
+  for _, row in ipairs(release and M.def.models or {}) do
+    for _, known in ipairs({ row.id, table.unpack(row.aliases or {}) }) do
+      if codec.release(known) == release then
+        return known
+      end
+    end
+  end
+  return release
+end
+
+-- The first row of a tier is its default.
+-- https://platform.claude.com/docs/en/build-with-claude/fast-mode
 M.def = {
   id = "anthropic",
   display_name = "Anthropic",
@@ -157,8 +173,9 @@ M.def = {
       pricing = pricing(15.00, 75.00, 18.75, 1.50),
     },
   },
-  row_id = codec.claude_name,
+  row_id = row_id,
   adjust = function(model)
+    model.tier = model.tier or FAMILY_TIERS[select(2, codec.release(model.id))]
     model.context_window, model.max_images, model.max_request_image_bytes = codec.limits(model)
     if bedrock.enabled() then
       model.supports_fast = false
@@ -427,7 +444,15 @@ end
 function M.provider()
   local spec = compat.provider(M.def)
   local key_status = spec.auth_status
-  with_unlisted_ids(spec.models)
+  local listed = {}
+
+  local function list(rows)
+    for _, row in ipairs(rows) do
+      listed[row.id] = true
+    end
+    return with_unlisted_ids(rows)
+  end
+  list(spec.models)
 
   function spec.auth_status(ctx, config)
     if bedrock.enabled() then
@@ -439,23 +464,26 @@ function M.provider()
   function spec.discover(ctx, config)
     local api = not bedrock.enabled() and client(ctx, config)
     if not api then
-      return with_unlisted_ids(compat.descriptors(M.def))
+      return list(compat.descriptors(M.def))
     end
     local rows, err = M.list_models(ctx, api)
     if not rows then
       return nil, err
     end
-    return with_unlisted_ids(compat.merge(M.def, rows))
+    return list(compat.merge(M.def, rows))
   end
 
   -- The descriptor keeps the id the user chose, with the limits and the price of
-  -- the model that Bedrock is told to call instead.
+  -- the model that Bedrock is told to call instead. For an id that was not
+  -- listed, the host copies the fields of the listed one it starts with, which
+  -- may be an older release, so only the id counts then.
   function spec.prepare(ctx, info, config)
-    local called = info
+    local named = info.id
     if bedrock.enabled() then
-      local _, named = bedrock.called(info.id)
-      called = named == info.id and info or { id = named }
+      named = select(2, bedrock.called(info.id))
     end
+    local known = named == info.id and listed[(codec.strip_long_context(named))]
+    local called = known and info or { id = named }
     local refused = refuse(called.id)
     if refused then
       return nil, refused

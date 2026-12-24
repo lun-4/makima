@@ -234,6 +234,55 @@ t.case("models_around_fast_mode_have_their_own_price", function()
   end
 end)
 
+-- The host hands `prepare` the fields of the listed model that an unlisted id
+-- starts with.
+t.case("a_new_release_takes_nothing_from_an_older_one", function()
+  local older
+  for _, model in ipairs(spec.models) do
+    older = model.id == "claude-opus-5" and model or older
+  end
+  local inherited = table.clone(older)
+  inherited.id = "claude-opus-5-7"
+  t.with_env({ [KEY_ENV] = "k" }, function()
+    local ctx = t.provider_ctx({ sse_text("ok") })
+    local instance, model = spec.prepare(ctx, inherited, {})
+    t.eq(model.pricing, nil)
+    t.eq(model.supports_fast, false)
+    t.eq(model.tier, "strong")
+    assert(instance.stream(ctx, request(model.id, { model = model, fast = true }), t.recorder()))
+    t.eq(makima.json.decode(ctx.requests[1].body).speed, nil)
+    t.eq(header(ctx.requests[1].headers, "anthropic-beta"), BINDING_BETA)
+  end)
+  for id, tier in pairs({
+    ["claude-sonnet-5-10"] = "medium",
+    ["claude-fable-5-3"] = "strong",
+    ["claude-haiku-6"] = "weak",
+    ["claude-opus-6"] = "strong",
+    ["claude-nova-7"] = false,
+  }) do
+    local _, _, model = prepared({ [KEY_ENV] = "k" }, id)
+    t.eq(model.pricing, nil, id)
+    t.eq(model.supports_fast, false, id)
+    t.eq(model.tier or false, tier, id)
+    t.eq(model.context_window, codec.LONG_CONTEXT_WINDOW, id)
+  end
+end)
+
+t.case("every_id_of_a_release_takes_its_row", function()
+  for id, plain in pairs({
+    ["claude-haiku-4-5-20251001"] = "claude-haiku-4-5",
+    ["claude-sonnet-4-20250514"] = "claude-sonnet-4",
+    ["claude-opus-4"] = "claude-opus-4-0",
+    ["claude-opus-5-5-1m"] = "claude-opus-5-5",
+    ["claude-mythos-5-1"] = "claude-fable-5-1",
+  }) do
+    local _, _, model = prepared({ [KEY_ENV] = "k" }, id)
+    local _, _, expected = prepared({ [KEY_ENV] = "k" }, plain)
+    model.id, expected.id = nil, nil
+    t.same(model, expected, id)
+  end
+end)
+
 t.case("rows_have_the_output_limit_and_price_of_their_model", function()
   for id, expected in pairs({
     ["claude-haiku-5-5"] = { 128000, 0.10, 0.50, 0.125, 0.01 },
