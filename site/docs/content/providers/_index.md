@@ -274,7 +274,7 @@ With a ChatGPT login the model list comes from the Codex backend's own `/models`
 | medium | gemini-3.7-flash | $0.75 / $3.75 | 1048K ctx / 65K out |
 | strong | **gemini-2.5-pro** (default) | $1.25 / $10.00 | 1048K ctx / 65K out |
 
-Authenticates with Application Default Credentials: an `authorized_user` file from `gcloud auth application-default login`, or the metadata server of the machine Makima runs on. Service account files are rejected. The project comes from `GOOGLE_CLOUD_PROJECT` or `project` in `providers.toml`, the location from `GOOGLE_CLOUD_LOCATION` or `location` (default `global`).
+Authenticates with Application Default Credentials: an `authorized_user` file from `gcloud auth application-default login`, or the metadata server of the machine Makima runs on. Service account files are rejected. Without an ADC file you count as logged in only while the metadata server answers, so a project alone lists no models. The project comes from `GOOGLE_CLOUD_PROJECT` or `project` in `providers.toml`, the location from `GOOGLE_CLOUD_LOCATION` or `location` (default `global`).
 
 ### Aperture
 

@@ -34,6 +34,9 @@ local WINDOWS = "Windows_NT"
 local FORM_TYPE = "application/x-www-form-urlencoded"
 local JSON_TYPE = "application/json"
 local REFRESH_MARGIN_SECS = 60
+-- How long `auth_status` waits for each step of the metadata server's answer.
+-- It answers at once where it exists, and elsewhere its name does not resolve.
+M.METADATA_CHECK_SECS = 1
 local OK = 200
 local UNAUTHORIZED = 401
 local CONTEXT_WINDOW = 1048576
@@ -191,7 +194,8 @@ function M.build_request(request)
   return body
 end
 
-local function token_response(ctx, source)
+-- {timeout} bounds each step of a metadata request, in seconds.
+local function token_response(ctx, source, timeout)
   if not source.metadata then
     return http.send(ctx, {
       url = source.token_uri,
@@ -206,7 +210,13 @@ local function token_response(ctx, source)
       }),
     })
   end
-  local response, err = ctx.send({ url = M.METADATA_TOKEN_URL, headers = { ["Metadata-Flavor"] = "Google" } })
+  local response, err = ctx.send({
+    url = M.METADATA_TOKEN_URL,
+    headers = { ["Metadata-Flavor"] = "Google" },
+    connect_timeout = timeout,
+    low_speed_timeout = timeout,
+    idle_timeout = timeout,
+  })
   if not response then
     return nil, http.config_error(M.METADATA_UNAVAILABLE .. tostring(err))
   end
@@ -217,8 +227,8 @@ local function token_response(ctx, source)
 end
 
 -- A fresh access token as `{ value, expires_at }` (epoch seconds).
-local function fetch_token(ctx, source)
-  local response, err = token_response(ctx, source)
+local function fetch_token(ctx, source, timeout)
+  local response, err = token_response(ctx, source, timeout)
   if not response then
     return nil, err
   end
@@ -295,12 +305,20 @@ local function login(_, ui)
   return true
 end
 
-local function auth_status(_, config)
+-- A project alone is no login: without an ADC file the metadata server has to
+-- hand out a token, which it does only on Google Cloud.
+local function auth_status(ctx, config)
   local settings, err = M.settings(config)
+  local metadata = settings and settings.source.metadata
+  if metadata then
+    local token
+    token, err = fetch_token(ctx, settings.source, M.METADATA_CHECK_SECS)
+    settings = token and settings
+  end
   if not settings then
     return { state = "missing", detail = http.message(err) }
   end
-  local via = settings.source.metadata and "metadata server" or "ADC"
+  local via = metadata and "metadata server" or "ADC"
   return { state = "env", detail = string.format("via %s, project %s", via, settings.project) }
 end
 
@@ -311,7 +329,7 @@ function M.provider()
     docs = {
       env = { "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "GOOGLE_APPLICATION_CREDENTIALS" },
       endpoint = GLOBAL_HOST,
-      notes = "Authenticates with Application Default Credentials: an `authorized_user` file from `gcloud auth application-default login`, or the metadata server of the machine Makima runs on. Service account files are rejected. The project comes from `GOOGLE_CLOUD_PROJECT` or `project` in `providers.toml`, the location from `GOOGLE_CLOUD_LOCATION` or `location` (default `global`).",
+      notes = "Authenticates with Application Default Credentials: an `authorized_user` file from `gcloud auth application-default login`, or the metadata server of the machine Makima runs on. Service account files are rejected. Without an ADC file you count as logged in only while the metadata server answers, so a project alone lists no models. The project comes from `GOOGLE_CLOUD_PROJECT` or `project` in `providers.toml`, the location from `GOOGLE_CLOUD_LOCATION` or `location` (default `global`).",
     },
     models = compat.descriptors(M.def),
     auth = { { id = "adc", label = "Application Default Credentials", login = login } },
