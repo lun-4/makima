@@ -305,6 +305,7 @@ impl JournalSpending {
                 }
                 continue;
             }
+            ledger.forget_unlisted(&snapshot.by_model);
             for (model, usage) in snapshot.by_model {
                 ledger.advance(&model, usage.into(), usage.cost, &shares);
             }
@@ -332,9 +333,20 @@ struct RunningTotal {
 }
 
 impl Ledger {
-    /// Counters go down where a closed subagent took its usage with it. What
-    /// it spent was counted before, so the drop adds nothing and the next
-    /// step counts from the lower total.
+    /// A snapshot lists every model of the session, and makima goes on from
+    /// the last one alone. So a model it does not list starts from zero when
+    /// it returns.
+    fn forget_unlisted(&mut self, listed: &[(ModelId, StoredTokenUsage)]) {
+        self.totals.retain(|(provider, id), _| {
+            listed.iter().any(|(model, _)| {
+                model.id == *id && provider.as_ref().is_none_or(|it| model.provider == *it)
+            })
+        });
+    }
+
+    /// No known version of makima writes a lower total into the same journal.
+    /// Should one go down, what it held was counted before: the drop adds
+    /// nothing, and the next step counts from the lower total.
     fn advance(
         &mut self,
         model: &ModelId,
@@ -727,8 +739,7 @@ mod tests {
         assert_eq!(tokens_by_hour(&records), [(hours, 5)]);
     }
 
-    /// Makima once dropped the usage of a subagent when it closed. What it
-    /// spent stays counted, and nothing is counted twice.
+    /// What was spent before stays counted, and nothing is counted twice.
     #[test]
     fn a_counter_that_goes_down_adds_nothing() {
         let records = [
@@ -741,6 +752,53 @@ mod tests {
             msg(START_MS + 2 * HOUR_MS),
         ];
         assert_eq!(tokens_by_hour(&records), [(0, 1500), (2, 100)]);
+    }
+
+    #[test]
+    fn a_model_that_was_gone_starts_from_zero() {
+        let small = |input, cost| total(PROVIDER, OTHER_MODEL, input, cost);
+        let large = |input| total(PROVIDER, MODEL, input, Some(f64::from(input)));
+        let records = [
+            header(LOG_FORMAT_VERSION),
+            usage(&[large(100), small(1000, None)]),
+            msg(START_MS),
+            usage(&[large(200)]),
+            msg(START_MS + HOUR_MS),
+            usage(&[large(200), small(900, Some(9.0))]),
+            msg(START_MS + 2 * HOUR_MS),
+        ];
+        let model = |id| format!("{PROVIDER}/{id}");
+        assert_eq!(
+            spent(&records),
+            [
+                (0, model(MODEL), 100, SpendCost::Recorded(100.0)),
+                (0, model(OTHER_MODEL), 1000, SpendCost::Unrecorded),
+                (1, model(MODEL), 100, SpendCost::Recorded(100.0)),
+                (2, model(OTHER_MODEL), 900, SpendCost::Recorded(9.0)),
+            ]
+        );
+    }
+
+    /// Only a whole snapshot says that a model is gone.
+    #[test_case(json!({"t": "usage", "usage_by_model": [total(PROVIDER, MODEL, 5, None), {"provider": PROVIDER}]}) ; "partly_written")]
+    #[test_case(json!({"t": "group", "records": [unpriced(5), msg(START_MS)]}) ; "in_a_group")]
+    #[test_case(json!({"t": "meta", "updated_at": START_SECS, "token_usage": {"input_tokens": 1005}}) ; "without_models")]
+    fn an_incomplete_snapshot_counts_nothing_twice(incomplete: Value) {
+        let whole = |input| {
+            usage(&[
+                total(PROVIDER, MODEL, input, None),
+                total(PROVIDER, OTHER_MODEL, 1000, None),
+            ])
+        };
+        let records = [
+            header(LOG_FORMAT_VERSION),
+            whole(5),
+            msg(START_MS),
+            incomplete,
+            whole(7),
+            msg(START_MS + HOUR_MS),
+        ];
+        assert_eq!(tokens_by_hour(&records), [(0, 5), (0, 1000), (1, 2)]);
     }
 
     /// Reopening a session prices its old tokens, so the next snapshot holds
