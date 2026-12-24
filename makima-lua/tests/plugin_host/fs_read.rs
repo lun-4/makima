@@ -95,9 +95,11 @@ fn a_read_the_vm_has_no_room_for_returns_nil_err() {
 #[test_case("edit", json!({ "old_string": "a", "new_string": "b" }); "edit")]
 #[test_case("multiedit", json!({ "edits": [{ "old_string": "a", "new_string": "b" }] }); "multiedit")]
 #[test_case("view_image", json!({}); "view_image")]
+#[test_case("index", json!({}); "index")]
 fn file_tools_refuse_a_fifo(tool: &str, mut input: Value) {
     let tmp = TempDir::new().unwrap();
-    let fifo = tmp.path().join("fifo");
+    // A name of source code, which is all that `index` opens.
+    let fifo = tmp.path().join("fifo.rs");
     make_fifo(&fifo).unwrap();
     input["path"] = json!(fifo);
     let (reg, _host) = builtins_host();
