@@ -412,6 +412,9 @@ impl CallScope {
                 return Err(MoveError::Cancelled);
             }
             state.home = Some(home);
+            // Under the lock, which the end of the call takes before it is told.
+            self.feed
+                .moved(Arc::clone(&self.spec.tool), self.spec.summary.clone());
         }
         if let Some(moves) = &self.moves {
             let _ = moves.try_send(self.id().to_owned());
@@ -567,6 +570,7 @@ impl Drop for CallGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::AgentEvent;
     use test_case::test_case;
 
     const CALL_ID: &str = "toolu_1";
@@ -661,6 +665,30 @@ mod tests {
         scope.move_to(home()).unwrap();
         smol::block_on(listener);
         assert_eq!(scope.home(), Some(home()));
+    }
+
+    /// A call can end as soon as it moved, long before the turn takes its
+    /// receipt.
+    #[test]
+    fn a_move_is_told_before_the_end() {
+        let (events, told) = flume::unbounded();
+        let call = ModelCall {
+            events: EventSender::new(events),
+            ..ModelCall::stub(CALL_ID, TOOL)
+        };
+        let scope = CallScope::new(call, &CancelToken::none());
+        scope.move_home(MovedBy::Tool).unwrap();
+        scope.settle(ToolDoneEvent::error(CALL_ID, ""));
+
+        let told: Vec<_> = told.drain().map(|envelope| envelope.event).collect();
+        assert!(
+            matches!(
+                told.as_slice(),
+                [AgentEvent::ToolMoved { .. }, AgentEvent::ToolDone(done)]
+                    if done.answers == Answers::Background
+            ),
+            "{told:?}"
+        );
     }
 
     #[test]

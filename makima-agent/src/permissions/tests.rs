@@ -1227,8 +1227,9 @@ fn an_ask_nobody_waits_for_is_withdrawn(ending: Option<NoAnswer>) {
         }
         let told: Vec<_> = events
             .drain()
-            .map(|envelope| match envelope.event {
-                AgentEvent::PermissionWithdrawn { call, ask } => (call.id, ask),
+            .filter_map(|envelope| match envelope.event {
+                AgentEvent::PermissionWithdrawn { call, ask } => Some((call.id, ask)),
+                AgentEvent::ToolMoved { .. } => None,
                 other => panic!("unexpected {other:?}"),
             })
             .collect();

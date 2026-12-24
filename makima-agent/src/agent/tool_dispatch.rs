@@ -1471,9 +1471,6 @@ async fn execute_tool_calls(
                     task.detach();
                 }
                 let tool: Arc<str> = Arc::from(scope.tool());
-                scope
-                    .feed()
-                    .moved(Arc::clone(&tool), scope.summary().to_owned());
                 moved.push(Arc::clone(scope));
                 results.push(ToolDoneEvent {
                     is_error: false,
