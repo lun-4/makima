@@ -137,11 +137,14 @@ local function load_preference()
   if not path then
     return nil
   end
-  local content = makima.fs.read(path)
-  if not content then
-    return nil, makima.fs.metadata(path) ~= nil
+  -- Bytes, because a failed read must stay apart from content that is not
+  -- UTF-8. Only broken content is repaired: after a failed read the saved
+  -- choice may still be fine.
+  local bytes = makima.fs.read_bytes(path)
+  if not bytes then
+    return nil
   end
-  local decoded, value = pcall(makima.json.decode, content)
+  local decoded, value = pcall(makima.json.decode, buffer.tostring(bytes))
   if decoded and type(value) == "table" and type(value.name) == "string" then
     return value.name, false
   end
