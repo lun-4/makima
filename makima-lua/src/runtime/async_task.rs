@@ -1,5 +1,5 @@
 use super::gate::{GateGuard, InflightGate, covered, drain_mutations};
-use super::restore::send_render_event;
+use super::restore::send_live_body;
 use super::task::{
     CommandTaskInvocation, DelegatedTool, TaskCell, TaskHandle, TaskScope, bind_plugin_owner,
     lock_cell, resolve_root_buf, run_detached,
@@ -368,16 +368,7 @@ pub(super) fn spawn_async_task(
         {
             // Not `read_if_dirty`: the consume-once flag races the UI's
             // per-frame poll.
-            send_render_event(
-                &live.event_tx,
-                &live.tool_use_id,
-                "async_snapshot",
-                makima_agent::AgentEvent::ToolSnapshot {
-                    id: live.tool_use_id.clone(),
-                    snapshot: makima_agent::BufferSnapshot::from_arc(buf.read()),
-                    theme_gen: None,
-                },
-            );
+            send_live_body(&live.event_tx, &live.tool_use_id, "async_snapshot", &buf);
         }
 
         drop(scope);

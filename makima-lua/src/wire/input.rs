@@ -381,7 +381,10 @@ impl SessionInput {
             SeatNews::Ask(..) => return Ok(()),
         };
         let shown = run.as_ref().and_then(|run| run.shown);
-        let came_to = carry_out(pinned.as_deref(), outcome, shown);
+        let came_to = match (outcome, &self.commands) {
+            (Outcome::Failed(error), Some(seat)) => Err(seat.explain(&error)),
+            (outcome, _) => carry_out(pinned.as_deref(), outcome, shown),
+        };
         match (run, came_to) {
             (Some(run), came_to) => self.answer::<COMMANDS_RUN>(run.request, came_to, ready),
             (None, came_to) => {

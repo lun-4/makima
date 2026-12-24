@@ -12,11 +12,13 @@ use makima_agent::modes;
 use makima_agent::plan_state;
 use makima_agent::session::options::SessionOptionError;
 use makima_agent::tools::{
-    Deadline, RequestTools, ToolAudience, ToolContext, TurnToolBindings, TurnToolRoute,
+    Deadline, RequestTools, ToolAudience, ToolContext, ToolFilter, TurnToolBindings, TurnToolRoute,
+    is_builtin_tool,
 };
 use makima_providers::{ModelError, ModelSelection, ModelSelectionPatch, ModelSettings};
 use makima_storage::session_state::{
     SessionStateView, StoredAgentConfig, StoredAgentRecord, StoredAgentSpec, StoredForkInputs,
+    StoredForkTool, StoredToolRoute,
 };
 use mlua::Lua;
 use serde_json::Value;
@@ -179,6 +181,7 @@ pub(super) async fn prepare(
     if let Some(mcp) = &template.mcp {
         mcp.ready().await;
     }
+    let spec = &permitted_spec(spec, &template);
     let (tools, frozen) = match &spec.fork {
         Some(fork) => {
             let (tools, frozen) = restore_fork_tools(spec, fork, &mut template);
@@ -199,6 +202,34 @@ pub(super) async fn prepare(
     })
 }
 
+/// The saved spec without the tools that the current configuration blocks. The
+/// record itself keeps them, so a later run without the block restores them.
+///
+/// An allowlist and the model's capabilities speak only about registry tools,
+/// so only the denylist takes MCP and host tools away, as at dispatch. A
+/// blocked tool goes even when its plugin or MCP server is gone, or its absence
+/// would fail the restore. A fork's `tool_search` stays, because its catalog
+/// needs more than a yes or no: [`RequestInputs::restored`] renews it.
+fn permitted_spec(spec: &StoredAgentSpec, template: &ToolContext) -> StoredAgentSpec {
+    let filter = ToolFilter::from_config(&template.config, &template.model, &[]);
+    let permits = |name: &str| {
+        if template.registry.has(name) || is_builtin_tool(name) {
+            filter.matches(name)
+        } else {
+            filter.matches_mcp(&internal_tool_name(name))
+        }
+    };
+    let mut spec = spec.clone();
+    spec.tools
+        .retain(|definition| definition_name(definition).is_none_or(permits));
+    if let Some(fork) = &mut spec.fork {
+        fork.tools.retain(|StoredForkTool { descriptor, .. }| {
+            descriptor.route == StoredToolRoute::ToolSearch || permits(&descriptor.name)
+        });
+    }
+    spec
+}
+
 /// Resolves each saved schema of a fork to its current registration, which
 /// becomes its new pin. A schema that no longer resolves is dropped, so the
 /// fork no longer sends exactly what its source did.
@@ -216,6 +247,7 @@ fn restore_fork_tools(
     let inputs = RequestInputs::restored(
         spec.system.clone(),
         &fork.tools,
+        &ToolFilter::from_config(&template.config, &template.model, &[]),
         Arc::clone(&template.turn_bindings),
         Arc::clone(&template.local_tools),
         template.mcp.clone(),
@@ -333,7 +365,8 @@ mod tests {
     use makima_agent::tools::registry::{ToolRegistry, ToolSource};
     use makima_agent::tools::test_support::{mock_off_tool, mock_tool, stub_ctx};
     use makima_agent::tools::{
-        ToolAudience, ToolFilter, TurnToolBindings, TurnToolRoute, local_tool,
+        BASH_TOOL_NAME, READ_TOOL_NAME, ToolAudience, ToolFilter, TurnToolBindings, TurnToolRoute,
+        local_tool,
     };
     use makima_agent::{AgentId, AgentMode};
     use makima_providers::{ModelInfo, test_util::offline_registry};
@@ -345,13 +378,17 @@ mod tests {
     use mlua::Lua;
     use serde_json::{Value, json};
 
-    use super::{prepare, restore_fork_tools, restore_tools, structured_output};
-    use crate::api::agent::SessionProviderPreparer;
+    use super::{permitted_spec, prepare, restore_fork_tools, restore_tools, structured_output};
+    use crate::api::agent::{SessionProviderPreparer, definition_name};
     use crate::api::util::ctx::AgentContext;
 
     const TOOL: &str = "restored_tool";
+    const GONE: &str = "gone_tool";
     const ROOT_LOCAL: &str = "root_local";
     const MCP_TOOL: &str = "server__lookup";
+    const MCP_KEY: &str = "server.lookup";
+    const MCP_SERVER_KEY: &str = "server.*";
+    const MCP_LIKE_TOOL: &str = "plugin__tool";
     const SERVER: &str = "server";
     const SAVED_DESCRIPTION: &str = "saved description";
     const ROOT_REPLY: &str = "root handler must not be inherited";
@@ -492,7 +529,7 @@ mod tests {
                 },
             )
             .unwrap();
-        template.tool_filter = Arc::new(ToolFilter::Only(Vec::new()));
+        template.tool_filter = Arc::new(ToolFilter::only(Vec::new()));
         let definitions = vec![
             json!({"name": TOOL, "description": SAVED_DESCRIPTION, "input_schema": {"type": "object", "properties": {"old_field": {"type": "string"}}}}),
         ];
@@ -511,7 +548,6 @@ mod tests {
     /// and so is an attachment, which only its live owner could re-pin.
     #[test]
     fn fork_reactivation_drops_unresolved_schemas() {
-        const GONE: &str = "gone_tool";
         const OFF: &str = "off_tool";
         const FROZEN_SYSTEM: &str = "frozen fork system";
         let mut template = stub_ctx(&AgentMode::Build);
@@ -564,6 +600,39 @@ mod tests {
             Some(TurnToolRoute::Native(_))
         ));
         assert!(template.tool_filter.matches(MCP_TOOL) && !template.tool_filter.matches(GONE));
+    }
+
+    #[test_case::test_case(&[], &[TOOL, GONE], &[READ_TOOL_NAME, MCP_LIKE_TOOL, BASH_TOOL_NAME, MCP_TOOL, structured_output::TOOL_NAME]; "denylist")]
+    #[test_case::test_case(&[], &[MCP_KEY], &[READ_TOOL_NAME, TOOL, MCP_LIKE_TOOL, GONE, BASH_TOOL_NAME, structured_output::TOOL_NAME]; "mcp_tool")]
+    #[test_case::test_case(&[READ_TOOL_NAME], &[MCP_SERVER_KEY, "plugin.*"], &[READ_TOOL_NAME, GONE, structured_output::TOOL_NAME]; "allowlist_and_mcp_servers")]
+    #[test_case::test_case(&[], &["plugin.*"], &[READ_TOOL_NAME, TOOL, MCP_LIKE_TOOL, GONE, BASH_TOOL_NAME, MCP_TOOL, structured_output::TOOL_NAME]; "server_named_like_a_plugin_tool")]
+    #[test_case::test_case(&[READ_TOOL_NAME], &[], &[READ_TOOL_NAME, GONE, MCP_TOOL, structured_output::TOOL_NAME]; "allowlist")]
+    fn permitted_spec_leaves_out_blocked_tools(allowed: &[&str], denied: &[&str], kept: &[&str]) {
+        let mut template = stub_ctx(&AgentMode::Build);
+        template.registry = Arc::new(ToolRegistry::new());
+        let registered = [READ_TOOL_NAME, TOOL, MCP_LIKE_TOOL];
+        for name in registered {
+            let plugin = name.into();
+            template
+                .registry
+                .register(
+                    mock_tool(name, ToolAudience::MODEL),
+                    ToolSource::Lua { plugin },
+                )
+                .unwrap();
+        }
+        let owned = |names: &[&str]| names.iter().map(|name| (*name).into()).collect();
+        template.config.allowed_tools = owned(allowed);
+        template.config.disabled_tools = owned(denied);
+        let unregistered = [GONE, BASH_TOOL_NAME, MCP_TOOL, structured_output::TOOL_NAME];
+        let saved = [&registered[..], &unregistered]
+            .concat()
+            .iter()
+            .map(|name| json!({"name": name}))
+            .collect();
+        let permitted = permitted_spec(&spec(saved, None), &template);
+        let names: Vec<_> = permitted.tools.iter().filter_map(definition_name).collect();
+        assert_eq!(names, kept);
     }
 
     #[test_case::test_case(ToolAudience::empty(); "private")]

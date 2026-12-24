@@ -15,7 +15,7 @@ use makima_agent::session::coordinator::{
     ModelPreparer, SessionCoordinatorHandle, canonical_directory, publication_claim,
 };
 use makima_agent::session::options::{DISABLED_VALUE, ENABLED_VALUE, YOLO_OPTION_ID};
-use makima_agent::{AgentRef, CancelToken, Envelope, ModeRegistry};
+use makima_agent::{AgentRef, CancelToken, Envelope, McpHandle, ModeRegistry};
 use makima_domain::ModelPolicy;
 use makima_protocol::config::{ConfigureChange, Configured, SaveDefaults};
 use makima_providers::provider::BoxFuture;
@@ -40,6 +40,7 @@ pub struct SessionControl {
     pub model_policy: Arc<ModelPolicy>,
     pub modes: Arc<ModeRegistry>,
     pub storage: StateDir,
+    pub mcp: Option<McpHandle>,
     /// Cancelled once the session closes or loses its lease.
     pub lifetime: CancelToken,
     /// Where the root's turns report. Weak, so that a stream which may start

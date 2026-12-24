@@ -393,6 +393,7 @@ impl FrontendServices for SdkServices<'_> {
                 &params.initial_wd,
                 params.project_config.clone(),
                 self.params.command_registry.clone(),
+                &params.config.disabled_tools,
             )
             .await;
             Ok(())

@@ -203,7 +203,9 @@ export type ConfigState = { session_id: string; agent: AgentId; config?: AgentCo
 
 export type AgentConfig = { generation: number; model: ConfiguredModel; settings: ModelSettings; workflow: boolean; mode: Mode; cwd: string };
 
-export type ConfiguredModel = { id: ModelId; context_window: number; thinking?: ThinkingSupport; fast?: FastSupport; vision: boolean };
+export type ConfiguredModel = { id: ModelId; context_window: number; thinking?: ThinkingSupport; fast?: FastSupport; vision: boolean; image_limits?: ImageLimits };
+
+export type ImageLimits = { max_image_edge: number; max_image_bytes: number; max_images: number; max_request_image_bytes?: number };
 
 export type Mode = { id: string; label?: string; plan_path?: string; tools?: Array<string> };
 
@@ -308,7 +310,7 @@ export type FilesExistParams = { dir: string; paths: Array<string> };
 
 export type FilesExist = { exist: Array<boolean> };
 
-export type ClientNotice = { session_id: string; text: string; level: NoticeLevel; key?: string; agent_id?: string; timeout_ms?: number };
+export type ClientNotice = { session_id: string; text: string; level: NoticeLevel; key?: string; agent_id?: string; turn_id?: string; timeout_ms?: number };
 
 export type WorkerNotice = { session_id?: MakimaId; level: NoticeLevel; text: string };
 

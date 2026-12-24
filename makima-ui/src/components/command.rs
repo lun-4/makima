@@ -1110,9 +1110,13 @@ impl CommandPalette {
         self.worker = Some(Box::new(worker));
     }
 
+    fn menu_changed(&self, menu: &Arc<CommandMenu>) -> bool {
+        !Arc::ptr_eq(menu, &self.menu) && *menu != self.menu
+    }
+
     pub fn sync(&mut self, input: &str) -> Dirty {
         let menu = self.menu_reader.load();
-        let menu_changed = !Arc::ptr_eq(&menu, &self.menu) && menu != self.menu;
+        let menu_changed = self.menu_changed(&menu);
         if menu_changed {
             self.nucleo = Self::build_nucleo(&menu);
             self.menu_revision += 1;
@@ -1189,7 +1193,21 @@ impl CommandPalette {
     }
 
     pub fn tick(&mut self) -> Dirty {
-        self.tick_commands() | self.poll_argument_response()
+        self.follow_menu() | self.tick_commands() | self.poll_argument_response()
+    }
+
+    /// Commands come and go while the user types one, as MCP prompts do when
+    /// their server connects.
+    fn follow_menu(&mut self) -> Dirty {
+        let Some((input, cursor, mode)) = self.latest_argument_context.clone() else {
+            return Dirty::NO;
+        };
+        if !self.menu_changed(&self.menu_reader.load()) {
+            return Dirty::NO;
+        }
+        let dirty = self.sync(&input);
+        self.sync_arguments(&input, cursor, &mode);
+        dirty
     }
 
     #[cfg(test)]
@@ -3156,6 +3174,34 @@ mod tests {
         assert_command_window(&mut palette, 15..20, 19);
         assert_command_window(&mut palette, 10..20, 19);
         assert_command_window(&mut palette, 17..20, 19);
+    }
+
+    #[test]
+    fn a_typed_command_follows_the_ones_that_come_and_go() {
+        const TYPED: &str = "/late";
+        const LATE: &str = "/late:hello";
+        let registry = CommandRegistry::new();
+        let producer = registry.create_producer(ProducerPrecedence::Mcp);
+        let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
+        let mut palette = registry_palette(registry, target, CompletionProviders::default());
+        let _ = palette.sync(TYPED);
+        palette.sync_arguments(TYPED, TYPED.len(), "");
+        settle(&mut palette);
+        assert!(palette.selected_command().is_none());
+        let selected_after = |palette: &mut CommandPalette, commands: &[&str]| {
+            let commands = commands.iter().map(|name| registration(name, "")).collect();
+            producer.replace(commands).unwrap();
+            let _ = palette.tick();
+            settle(palette);
+            palette
+                .selected_command()
+                .map(|command| command.name.to_string())
+        };
+
+        assert_eq!(selected_after(&mut palette, &[LATE]).as_deref(), Some(LATE));
+        assert_eq!(selected_after(&mut palette, &[]), None);
+        palette.close();
+        assert_eq!(selected_after(&mut palette, &[LATE]), None);
     }
 
     #[test]

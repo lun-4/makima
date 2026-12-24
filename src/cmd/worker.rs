@@ -255,6 +255,12 @@ fn serve(cli: &Cli, launch: Launch, launcher: &LauncherEnd) -> Result<()> {
     } = startup;
     warnings.extend(super::unmatched_permission_rules(&stack.config.permissions));
     super::check_disallowed_tools(cli, ToolRegistry::global())?;
+    super::check_disallowed_servers(
+        &stack.config.agent,
+        ToolRegistry::global(),
+        &cwd,
+        &trust.project_config,
+    )?;
 
     let commands = stack.plugin_host.command_registry();
     let _standard_commands = StandardCommands::register(&commands, &stack.commands)

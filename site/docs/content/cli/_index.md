@@ -78,9 +78,15 @@ ACP applies the global flags too, so `makima --allowed-tools read,grep --yolo ac
 
 `--allowed-tools` / `--disallowed-tools` accept Claude Code PascalCase (`Read,Edit,Bash`) or snake_case (`read,edit,bash`). Makima lowercases PascalCase to snake_case, so `CodeExecution` works but `MultiEdit` errors: it normalizes to `multi_edit`, and the tool is called `multiedit`. Write `multiedit` or `edit_lines` as-is. An unknown name in either list stops Makima with an error that lists the tools to choose from. The optional edit tools (`edit_lines`, `insert_lines`, `multiedit`) are valid names even while their option is off; listing one does nothing until you turn the option on.
 
-`--allowed-tools` knows only the built-in tools. The name of a plugin is not enough: `task` is an error, `task_spawn` is a tool. `--disallowed-tools` takes any tool that a loaded plugin provides, your own plugins included, because Makima checks it after the plugins have loaded. Any other name stops the run, so a script never carries on with a tool it meant to block. That includes Claude Code tools Makima does not have, such as `NotebookEdit`, and the tool of a plugin you turned off: after `plugins.webfetch = { enabled = false }`, drop `webfetch` from the list.
+`--allowed-tools` knows only the built-in tools. The name of a plugin is not enough: `task` is an error, `task_spawn` is a tool. `--disallowed-tools` takes any tool that a loaded plugin provides, your own plugins included, because Makima checks it after the plugins have loaded. Any other name stops the run, so a typo does not leave a tool on. The one exception is a tool name that a configured MCP server does not publish: it only gets a warning, described below. The names that stop the run include Claude Code tools Makima does not have, such as `NotebookEdit`, and the tool of a plugin you turned off: after `plugins.webfetch = { enabled = false }`, drop `webfetch` from the list.
 
-`--disallowed-tools` cannot block MCP tools yet, and their names are an error too. Use a [deny rule](/docs/permissions/#mcp-tool-permissions) to refuse their calls instead.
+`--disallowed-tools` blocks MCP tools too. Name one as `server.tool`, `server__tool`, or `mcp__server__tool` (the Claude Code form), and a whole server as `server.*` or `mcp__server`. If one of your servers is itself named `mcp`, a name like `mcp__srv__get` has two meanings, and Makima stops with an error: write `srv.get`, or `mcp.srv__get` for the tool of the server `mcp`. The model is not offered a blocked tool, [`tool_search`](/docs/mcp/) does not find it, and nobody can call it: not the model, not a subagent, not a `code_execution` script. You can block `tool_search` itself, and then every MCP tool is sent upfront instead of deferred.
+
+A server name holds only letters, digits and `-`, so `mcp__my_srv__get` names no server: write the server as `mcp.toml` names it. Naming a server that no `mcp.toml` configures stops Makima at startup. A disabled server counts as configured. A server lists its tools only once it connects, so a tool name it does not publish is reported then, and the run goes on. The TUI shows a warning, `--print` and SDK mode write it to stderr, and ACP sends it as a message in the session. A script that depends on the block should check stderr for it. ACP clients bring their own servers, so ACP checks the server names for each new session, and the session fails to open on an unknown one.
+
+`--allowed-tools` lets every MCP tool through, whatever it lists.
+
+Both lists hold for every agent in the run, subagents and forks restored from a saved session included. For `--disallowed-tools` that covers MCP tools and `tool_search` too, and a restored fork no longer sees a blocked MCP tool in its saved `tool_search` list. The session keeps the tools a subagent was saved with, so a later run without the flag gives them back.
 
 ### Permission modes (SDK)
 
@@ -273,7 +279,7 @@ Uses the same install locations as the install scripts.
 
 ```bash
 makima acp
-makima acp -m anthropic/claude-sonnet-4-6
+makima acp -m anthropic/claude-sonnet-5-6
 makima acp --yolo
 makima --no-jit acp
 ```
@@ -308,7 +314,7 @@ Debug helper for inspecting the prompt and tool surface the agent sees. `--plan`
 cd ~/code/my-app && makima
 
 # One-shot with YOLO and a model pin
-makima --print --yolo -m anthropic/claude-sonnet-4-6 -p "summarize the architecture"
+makima --print --yolo -m anthropic/claude-sonnet-5-6 -p "summarize the architecture"
 
 # Resume yesterday's session
 makima -l

@@ -11,13 +11,14 @@ use makima_agent::tools::hook::{
     HookCall, HookStage, OUTPUT_TEXT, OUTPUT_TRAILER, ToolHook, Verdict,
 };
 use makima_agent::tools::offload::OffloadStore;
+#[cfg(unix)]
+use makima_agent::tools::offload::{INSPECTION_ADVICE, MAX_OFFLOAD_FILE_BYTES};
 use makima_agent::tools::truncation::LINE_CUT_PREFIX;
 use makima_agent::tools::{
-    BUILTIN_TOOLS, BoxFuture, CallOrigin, Deadline, DescriptionContext, ExecFuture,
-    FILE_TRUNCATED_MARKER, HeaderFuture, HeaderResult, ParseError, QuestionMode, Tool,
-    ToolAudience, ToolContext, ToolExecResult, ToolFilter, ToolInvocation, ToolLive, ToolRegistry,
-    ToolSource, TurnToolBindings, format_line_truncated_marker, test_support::stub_ctx_with,
-    timeout_annotation,
+    BUILTIN_TOOLS, BoxFuture, CallOrigin, Deadline, DescriptionContext, ExecFuture, HeaderFuture,
+    HeaderResult, ParseError, QuestionMode, Tool, ToolAudience, ToolContext, ToolExecResult,
+    ToolFilter, ToolInvocation, ToolLive, ToolRegistry, ToolSource, TurnToolBindings,
+    format_line_truncated_marker, test_support::stub_ctx_with, timeout_annotation,
 };
 use makima_agent::{
     AgentEvent, AgentId, AgentMode, CallScope, CancelToken, EventSender, Instructions, SharedBuf,
@@ -34,7 +35,9 @@ use makima_lua::test_support::EventHandleTestExt;
 use makima_lua::test_support::bounded;
 use makima_lua::test_support::{HANG_GUARD, poll_until_within};
 use makima_lua::test_support::{InMemoryFs, InMemoryOffloadBackend, run_command, wait_for_buf};
-use makima_lua::test_support::{MAX_INFLIGHT_TOOLS, RESERVED_STRATEGY_ERROR};
+use makima_lua::test_support::{
+    MAX_INFLIGHT_TOOLS, NO_OFFLOAD_STORE_MSG, OUTPUT_HOOKED_MSG, RESERVED_STRATEGY_ERROR,
+};
 use makima_lua::{
     PluginError, PluginHost, SessionRequest, UiAction, WARM_TOOL_CAP, WinCommand, WinEvent,
 };
@@ -51,6 +54,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const BASH_PROBE_COMMAND: &str = "printf '%s%s\\n' X Y";
+
+const JOB_BAD_CWD_ERR_PREFIX: &str = "cwd is not a directory: ";
 
 const SHELL_PROBE_OUTPUT: &str = "Ready";
 
@@ -691,7 +696,7 @@ mod nested_bash {
 
         let model = dispatch_bash_probe(&ctx, "bash");
         assert!(model.contains(&RTK_REWRITTEN_START.to_string()), "{model}");
-        let saved = std::fs::read_to_string(only_offloaded_file(model_dir.path())).unwrap();
+        let saved = only_offloaded(model_dir.path());
         assert!(saved.contains(&seq_output(RTK_REWRITTEN_START)), "{saved}");
 
         let nested_dir = tempfile::tempdir().unwrap();
@@ -702,12 +707,20 @@ mod nested_bash {
     }
 }
 
+/// The one file offloaded under {dir}. An offload log is complete once the
+/// reply that names it lands.
 #[cfg(unix)]
-fn only_offloaded_file(dir: &Path) -> PathBuf {
-    let mut files = std::fs::read_dir(dir).unwrap();
-    let path = files.next().unwrap().unwrap().path();
-    assert!(files.next().is_none(), "expected one offloaded file");
-    path
+fn only_offloaded(dir: &Path) -> String {
+    let files: Vec<_> = std::fs::read_dir(dir).unwrap().collect();
+    assert_eq!(files.len(), 1, "expected one offloaded file");
+    std::fs::read_to_string(files[0].as_ref().unwrap().path()).unwrap()
+}
+
+/// [`only_offloaded`] for a store in an `InMemoryFs`, with its path.
+fn only_in_memory_offload(fs: &InMemoryFs) -> (PathBuf, Vec<u8>) {
+    let mut files = fs.files();
+    assert_eq!(files.len(), 1, "expected one offloaded file");
+    files.remove(0)
 }
 
 mod bash;
@@ -715,6 +728,8 @@ mod capabilities;
 mod clicks;
 mod commands;
 mod dispatch;
+#[cfg(unix)]
+mod fs_read;
 mod in_memory_host;
 mod jobs;
 mod output_limits;

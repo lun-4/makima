@@ -15,7 +15,7 @@ use std::time::Instant;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use color_eyre::eyre::{Result, ensure};
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
-use makima_providers::ImageSource;
+use makima_providers::{ImageSource, MAX_IMAGE_PIXELS};
 use ratatui::layout::Size;
 use ratatui_image::{
     FontSize,
@@ -23,7 +23,6 @@ use ratatui_image::{
     sliced::SlicedProtocol,
 };
 
-use crate::image::{MAX_DECODE_ALLOC, MAX_ENCODED_IMAGE_LEN, size_limit_error, within_pixel_limit};
 use crate::repaint::Dirty;
 #[cfg(unix)]
 use crate::terminal;
@@ -32,6 +31,9 @@ use crate::terminal_da;
 use crate::terminal_da::Da1Feature;
 
 const MAX_IMAGE_ROWS: u16 = 20;
+/// Decoder allocation bound: [`MAX_IMAGE_PIXELS`] at four bytes (RGBA) each. A
+/// tool returns the file it read, so no smaller limit would show all of them.
+const MAX_DECODE_ALLOC: u64 = MAX_IMAGE_PIXELS * 4;
 const FALLBACK_FONT_SIZE: FontSize = FontSize::new(10, 20);
 const DECODE_THREAD: &str = "inline-image";
 const PROBE_TIMEOUT: Duration = Duration::from_millis(350);
@@ -533,10 +535,6 @@ impl InlineImage {
 }
 
 fn encode(source: &ImageSource, picker: &Picker, width: u16) -> Result<SlicedProtocol> {
-    ensure!(
-        source.data.len() <= MAX_ENCODED_IMAGE_LEN,
-        size_limit_error("Image")
-    );
     let bytes = STANDARD.decode(source.data.as_ref())?;
     let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let mut limits = Limits::default();
@@ -545,7 +543,7 @@ fn encode(source: &ImageSource, picker: &Picker, width: u16) -> Result<SlicedPro
     let decoder = reader.into_decoder()?;
     let (w, h) = decoder.dimensions();
     ensure!(
-        within_pixel_limit(u64::from(w) * u64::from(h)),
+        u64::from(w) * u64::from(h) <= MAX_IMAGE_PIXELS,
         "Image exceeds pixel limit"
     );
     let image = DynamicImage::from_decoder(decoder)?;
@@ -862,6 +860,20 @@ mod tests {
         let contains_tmux_dcs = (0..IMAGE_HEIGHT)
             .any(|y| (0..IMAGE_WIDTH).any(|x| buf[(x, y)].symbol().contains(TMUX_DCS_PREFIX)));
         assert!(contains_tmux_dcs);
+        Ok(())
+    }
+
+    #[test]
+    fn a_4k_screenshot_is_shown() -> Result<()> {
+        let mut png = Cursor::new(Vec::new());
+        DynamicImage::new_rgba8(3840, 2160).write_to(&mut png, ImageFormat::Png)?;
+        let source = ImageSource::new(ImageMediaType::Png, STANDARD.encode(png.get_ref()).into());
+        let graphics = DetectedGraphics {
+            protocol: ProtocolType::Kitty,
+            is_tmux: false,
+        };
+        let picker = create_picker(Some(graphics), true, FALLBACK_FONT_SIZE, |_| None).unwrap();
+        encode(&source, &picker, IMAGE_WIDTH)?;
         Ok(())
     }
 

@@ -213,9 +213,10 @@ impl makima_commands::CommandHost for SessionCommandHost {
         let operation = match request {
             HostRequest::Context(context) => {
                 let response = match context {
-                    HostContextRequest::Models => HostContextResponse::Models(
-                        self.providers.offline_ids(read.model_policy()).into(),
-                    ),
+                    HostContextRequest::Models => HostContextResponse::Models {
+                        listed: self.providers.offline_ids(read.model_policy()).into(),
+                        unlisted: self.providers.unlisted_ids(read.model_policy()).into(),
+                    },
                     HostContextRequest::ThemeNames => HostContextResponse::Unavailable,
                     HostContextRequest::WorkingDirectory => {
                         read.cwd().map_or(HostContextResponse::Unavailable, |cwd| {
@@ -421,8 +422,35 @@ fn parsed_argument<T>(
 }
 
 /// Resolves the text a `/model` argument names by fuzzy matching it against
-/// `models`, as the user reads them.
-pub fn resolve_model(argument: &str, models: &[ModelId]) -> Result<ModelId, CommandError> {
+/// `listed`, as the user reads them. An `unlisted` id counts when the text is
+/// that whole id, or when nothing listed matches.
+pub fn resolve_model(
+    argument: &str,
+    listed: &[ModelId],
+    unlisted: &[ModelId],
+) -> Result<ModelId, CommandError> {
+    let whole: Vec<ModelId> = unlisted
+        .iter()
+        .filter(|model| *model.id == *argument)
+        .cloned()
+        .collect();
+    for models in [&whole, listed, unlisted] {
+        match match_model(argument, models) {
+            Resolution::Unique(index) => return Ok(models[index].clone()),
+            Resolution::NoMatch => {}
+            Resolution::Ambiguous => {
+                return Err(CommandError::Producer(Arc::from(format!(
+                    "ambiguous model: {argument}"
+                ))));
+            }
+        }
+    }
+    Err(CommandError::Producer(Arc::from(format!(
+        "no model matches: {argument}"
+    ))))
+}
+
+fn match_model(argument: &str, models: &[ModelId]) -> Resolution {
     let labels: Vec<String> = models.iter().map(ToString::to_string).collect();
     let candidates = models
         .iter()
@@ -432,15 +460,7 @@ pub fn resolve_model(argument: &str, models: &[ModelId]) -> Result<ModelId, Comm
             fields: vec![label, &model.provider, &model.id],
         })
         .collect::<Vec<_>>();
-    match fuzzy_resolve_candidates(argument, &candidates) {
-        Resolution::Unique(index) => Ok(models[index].clone()),
-        Resolution::NoMatch => Err(CommandError::Producer(Arc::from(format!(
-            "no model matches: {argument}"
-        )))),
-        Resolution::Ambiguous => Err(CommandError::Producer(Arc::from(format!(
-            "ambiguous model: {argument}"
-        )))),
-    }
+    fuzzy_resolve_candidates(argument, &candidates)
 }
 
 impl CommandBehavior for BuiltinBehavior {
@@ -491,14 +511,14 @@ impl CommandBehavior for BuiltinBehavior {
                     let model = match query.model {
                         Some(ModelName::Id(model)) => Some(model),
                         Some(ModelName::Query { query }) => {
-                            let HostContextResponse::Models(models) =
+                            let HostContextResponse::Models { listed, unlisted } =
                                 host_context(&invocation, HostContextRequest::Models).await?
                             else {
                                 return Err(CommandError::Producer(Arc::from(
                                     "model resolution is unavailable",
                                 )));
                             };
-                            Some(resolve_model(&query, &models)?)
+                            Some(resolve_model(&query, &listed, &unlisted)?)
                         }
                         None => None,
                     };

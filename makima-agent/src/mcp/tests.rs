@@ -6,9 +6,14 @@ use super::*;
 use crate::test_util::HANG_GUARD;
 use async_lock::Mutex as AsyncMutex;
 use config::{RawServerConfig, RawStdioFields, RawTransport};
+use makima_config::GatedFile;
+use makima_config::locations::PROJECT_DIR;
 use makima_providers::Role;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use test_case::test_case;
+
+const BROKEN_MCP_TOML: &str = "[mcp.srv\n";
+const BLOCKED_TOOL: &str = "srv.get";
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
@@ -77,7 +82,7 @@ fn bound_search_survives_unrelated_publication_change() {
 
     assert!(session.published_is_current(&published));
     let result = session
-        .search_bound_tools(&published, "pinned", CallOrigin::Model)
+        .search_bound_tools(&published, &ToolFilter::All, "pinned", CallOrigin::Model)
         .unwrap();
     assert!(result.contains("stub__pinned"), "got: {result}");
     assert!(!result.contains("other__unrelated"), "got: {result}");
@@ -97,7 +102,7 @@ fn bound_search_survives_unrelated_publication_change() {
     }]);
     session.handle.published.store(Arc::new(replaced));
     let result = session
-        .search_bound_tools(&published, "pinned", CallOrigin::Model)
+        .search_bound_tools(&published, &ToolFilter::All, "pinned", CallOrigin::Model)
         .unwrap();
     assert!(result.contains(SEARCH_NO_MATCH), "got: {result}");
 }
@@ -327,7 +332,7 @@ fn always_load_entry(name: &str, transport: Arc<dyn McpTransport>) -> ServerEntr
 fn extend_tools_skips_deferral_at_or_below_threshold() {
     let (_inner, handle) = setup_with_defer(vec![fake_entry("srv", FakeTransport::new())], 1);
     let mut tools = json!([]);
-    handle.extend_tools(&mut tools);
+    handle.extend_tools(&ToolFilter::All, &mut tools);
     assert_eq!(tool_names(&tools), vec![WIRE_TOOL_NAME]);
 }
 
@@ -341,7 +346,7 @@ fn defer_threshold_ignores_always_load_tools() {
         1,
     );
     let mut tools = json!([]);
-    handle.extend_tools(&mut tools);
+    handle.extend_tools(&ToolFilter::All, &mut tools);
     assert_eq!(tool_names(&tools), vec!["eager__tool", "lazy__tool"]);
 }
 
@@ -349,7 +354,7 @@ fn defer_threshold_ignores_always_load_tools() {
 fn extend_tools_defers_behind_tool_search_by_default() {
     let (_inner, handle) = setup(vec![fake_entry("srv", FakeTransport::new())]);
     let mut tools = json!([]);
-    handle.extend_tools(&mut tools);
+    handle.extend_tools(&ToolFilter::All, &mut tools);
     assert_eq!(tool_names(&tools), vec![TOOL_SEARCH_TOOL_NAME]);
     let catalog = tools[0]["description"].as_str().unwrap();
     assert!(catalog.contains("srv: tool"), "catalog groups by server");
@@ -363,7 +368,7 @@ fn extend_tools_includes_always_load_server_upfront() {
         fake_entry("lazy", FakeTransport::new()),
     ]);
     let mut tools = json!([]);
-    handle.extend_tools(&mut tools);
+    handle.extend_tools(&ToolFilter::All, &mut tools);
     let names = tool_names(&tools);
     assert!(names.contains(&"eager__tool"));
     assert!(names.contains(&TOOL_SEARCH_TOOL_NAME));
@@ -373,11 +378,13 @@ fn extend_tools_includes_always_load_server_upfront() {
 #[test]
 fn search_loads_tools_into_next_extend() {
     let (_inner, handle) = setup(vec![fake_entry("srv", FakeTransport::new())]);
-    let result = handle.search_tools("TOOL", CallOrigin::Model).unwrap();
+    let result = handle
+        .search_tools(&ToolFilter::All, "TOOL", CallOrigin::Model)
+        .unwrap();
     assert!(result.contains(WIRE_TOOL_NAME), "got: {result}");
 
     let mut tools = json!([]);
-    handle.extend_tools(&mut tools);
+    handle.extend_tools(&ToolFilter::All, &mut tools);
     assert_eq!(tool_names(&tools), vec![WIRE_TOOL_NAME]);
 }
 
@@ -385,11 +392,15 @@ fn search_loads_tools_into_next_extend() {
 fn search_reports_no_match_without_loading() {
     let (_inner, handle) = setup(vec![fake_entry("srv", FakeTransport::new())]);
     let result = handle
-        .search_tools("nonexistent-capability", CallOrigin::Model)
+        .search_tools(
+            &ToolFilter::All,
+            "nonexistent-capability",
+            CallOrigin::Model,
+        )
         .unwrap();
     assert!(result.contains(SEARCH_NO_MATCH), "got: {result}");
     let mut tools = json!([]);
-    handle.extend_tools(&mut tools);
+    handle.extend_tools(&ToolFilter::All, &mut tools);
     assert_eq!(tool_names(&tools), vec![TOOL_SEARCH_TOOL_NAME]);
 }
 
@@ -407,7 +418,9 @@ fn search_caps_loads_and_reports_overflow() {
         .collect();
     let (_inner, handle) = setup(vec![entry]);
 
-    let result = handle.search_tools("tool", CallOrigin::Model).unwrap();
+    let result = handle
+        .search_tools(&ToolFilter::All, "tool", CallOrigin::Model)
+        .unwrap();
     let expected = format!(
         "{SEARCH_OVERFLOW_PREFIX}`srv__tool-{}`, `srv__tool-{}`",
         MAX_SEARCH_LOADS,
@@ -426,7 +439,9 @@ fn search_matches_across_name_and_description_tokens() {
         tool_def("srv", "create_issue", "Open a ticket", json!({})),
     ];
     let (_inner, handle) = setup(vec![entry_with_tools("srv", tools)]);
-    let result = handle.search_tools("issue", CallOrigin::Model).unwrap();
+    let result = handle
+        .search_tools(&ToolFilter::All, "issue", CallOrigin::Model)
+        .unwrap();
     let pos = |name: &str| {
         result
             .find(name)
@@ -462,7 +477,9 @@ fn search_exact_name_outranks_keyword_matches(prefix: &str) {
     let (_inner, handle) = setup(vec![entry_with_tools("srv", tools)]);
     // Alphabetical tie-break alone would leave the last tool in overflow.
     let last = format!("{prefix}{MAX_SEARCH_LOADS}");
-    let result = handle.search_tools(&last, CallOrigin::Model).unwrap();
+    let result = handle
+        .search_tools(&ToolFilter::All, &last, CallOrigin::Model)
+        .unwrap();
     let overflow = result
         .lines()
         .find(|l| l.starts_with(SEARCH_OVERFLOW_PREFIX))
@@ -481,7 +498,9 @@ fn search_ranks_name_hits_above_description_hits() {
         tool_def("srv", "create_issue", "Open a ticket", json!({})),
     ];
     let (_inner, handle) = setup(vec![entry_with_tools("srv", tools)]);
-    let result = handle.search_tools("issue", CallOrigin::Model).unwrap();
+    let result = handle
+        .search_tools(&ToolFilter::All, "issue", CallOrigin::Model)
+        .unwrap();
     let pos = |name: &str| {
         result
             .find(name)
@@ -503,7 +522,7 @@ fn search_multi_word_query_matches_any_keyword() {
     )];
     let (_inner, handle) = setup(vec![entry_with_tools("srv", tools)]);
     let result = handle
-        .search_tools("pull request", CallOrigin::Model)
+        .search_tools(&ToolFilter::All, "pull request", CallOrigin::Model)
         .unwrap();
     assert!(result.contains("srv__create_pr"), "got: {result}");
 }
@@ -513,7 +532,9 @@ fn search_matches_schema_parameter_names() {
     let schema = json!({"type": "object", "properties": {"labels": {"type": "array"}}});
     let tools = vec![tool_def("srv", "update", "Update a thing", schema)];
     let (_inner, handle) = setup(vec![entry_with_tools("srv", tools)]);
-    let result = handle.search_tools("labels", CallOrigin::Model).unwrap();
+    let result = handle
+        .search_tools(&ToolFilter::All, "labels", CallOrigin::Model)
+        .unwrap();
     assert!(result.contains("srv__update"), "got: {result}");
 }
 
@@ -521,8 +542,8 @@ fn search_matches_schema_parameter_names() {
 fn extend_tools_never_duplicates_existing_names() {
     let (_inner, handle) = setup(vec![always_load_entry("eager", FakeTransport::new())]);
     let mut tools = json!([]);
-    handle.extend_tools(&mut tools);
-    handle.extend_tools(&mut tools);
+    handle.extend_tools(&ToolFilter::All, &mut tools);
+    handle.extend_tools(&ToolFilter::All, &mut tools);
     assert_eq!(tool_names(&tools), vec!["eager__tool"]);
 }
 
@@ -542,7 +563,7 @@ fn new_seeds_loads_only_from_wire_names_in_history() {
     }];
     let restored = McpSession::new(session.handle.clone(), &history);
     let mut tools = json!([]);
-    restored.extend_tools(&mut tools);
+    restored.extend_tools(&ToolFilter::All, &mut tools);
     assert_eq!(
         tool_names(&tools),
         vec![WIRE_TOOL_NAME],
@@ -561,7 +582,7 @@ fn mid_session_loads_never_flip_remainder_into_context() {
     handle.mark_loaded("srv.alpha", CallOrigin::Model);
     handle.mark_loaded("srv.beta", CallOrigin::Model);
     let mut tools = json!([]);
-    handle.extend_tools(&mut tools);
+    handle.extend_tools(&ToolFilter::All, &mut tools);
     let names = tool_names(&tools);
     assert!(names.contains(&"srv__alpha") && names.contains(&"srv__beta"));
     assert!(
@@ -583,7 +604,7 @@ fn mark_loaded_declares_tool_and_drops_empty_catalog() {
     let (_inner, handle) = setup(vec![fake_entry("srv", FakeTransport::new())]);
     handle.mark_loaded(TOOL_NAME, CallOrigin::Model);
     let mut tools = json!([]);
-    handle.extend_tools(&mut tools);
+    handle.extend_tools(&ToolFilter::All, &mut tools);
     assert_eq!(
         tool_names(&tools),
         vec![WIRE_TOOL_NAME],
@@ -605,7 +626,9 @@ fn resolve_maps_published_names_only(name: &str, expected: Option<&str>) {
 #[test]
 fn nested_search_names_matches_without_promising_a_next_request() {
     let (_inner, handle) = setup(vec![fake_entry("srv", FakeTransport::new())]);
-    let result = handle.search_tools("tool", CallOrigin::Nested).unwrap();
+    let result = handle
+        .search_tools(&ToolFilter::All, "tool", CallOrigin::Nested)
+        .unwrap();
     assert!(result.contains(WIRE_TOOL_NAME), "got: {result}");
     assert!(!result.contains(SEARCH_HEADER_MODEL.0), "got: {result}");
 }
@@ -618,7 +641,7 @@ fn existing_wire_name_stays_out_of_catalog() {
     ];
     let (_inner, handle) = setup(vec![entry_with_tools("srv", defs)]);
     let mut tools = json!([{ "name": "srv__alpha" }]);
-    handle.extend_tools(&mut tools);
+    handle.extend_tools(&ToolFilter::All, &mut tools);
     assert_eq!(
         tool_names(&tools),
         vec!["srv__alpha", TOOL_SEARCH_TOOL_NAME],
@@ -641,7 +664,7 @@ fn history_seeding_handles_tool_names_with_double_underscores() {
     }];
     let restored = McpSession::new(session.handle.clone(), &history);
     let mut tools = json!([]);
-    restored.extend_tools(&mut tools);
+    restored.extend_tools(&ToolFilter::All, &mut tools);
     assert_eq!(
         tool_names(&tools),
         vec!["srv__do__thing"],
@@ -652,7 +675,9 @@ fn history_seeding_handles_tool_names_with_double_underscores() {
 #[test]
 fn search_ignores_always_load_tools() {
     let (_inner, handle) = setup(vec![always_load_entry("eager", FakeTransport::new())]);
-    let result = handle.search_tools("tool", CallOrigin::Model).unwrap();
+    let result = handle
+        .search_tools(&ToolFilter::All, "tool", CallOrigin::Model)
+        .unwrap();
     assert!(
         result.contains(SEARCH_NO_MATCH),
         "always_load tools are already declared: {result}"
@@ -663,14 +688,16 @@ fn search_ignores_always_load_tools() {
 fn search_loads_stay_scoped_to_their_session() {
     let (_inner, session_a) = setup(vec![fake_entry("srv", FakeTransport::new())]);
     let session_b = session_a.fresh();
-    session_a.search_tools("tool", CallOrigin::Model).unwrap();
+    session_a
+        .search_tools(&ToolFilter::All, "tool", CallOrigin::Model)
+        .unwrap();
 
     let mut tools_a = json!([]);
-    session_a.extend_tools(&mut tools_a);
+    session_a.extend_tools(&ToolFilter::All, &mut tools_a);
     assert_eq!(tool_names(&tools_a), vec![WIRE_TOOL_NAME]);
 
     let mut tools_b = json!([]);
-    session_b.extend_tools(&mut tools_b);
+    session_b.extend_tools(&ToolFilter::All, &mut tools_b);
     assert_eq!(tool_names(&tools_b), vec![TOOL_SEARCH_TOOL_NAME]);
 }
 
@@ -813,7 +840,7 @@ fn disable_purges_entry_and_published_view() {
 
         assert!(handle.has_tool(TOOL_NAME));
         let mut tools = json!([]);
-        handle.extend_tools(&mut tools);
+        handle.extend_tools(&ToolFilter::All, &mut tools);
         assert_eq!(tools[0]["name"], TOOL_SEARCH_TOOL_NAME);
 
         let (tx, _rx) = flume::unbounded();
@@ -826,7 +853,7 @@ fn disable_purges_entry_and_published_view() {
         assert_eq!(entry.status, McpServerStatus::Disabled);
         assert!(!handle.has_tool(TOOL_NAME));
         let mut tools = json!([]);
-        handle.extend_tools(&mut tools);
+        handle.extend_tools(&ToolFilter::All, &mut tools);
         assert!(tools.as_array().unwrap().is_empty());
     });
 }
@@ -955,4 +982,27 @@ fn is_valid_tool_name_enforces_wire_format() {
     assert!(!is_valid_tool_name("tool!"));
     assert!(!is_valid_tool_name("*"));
     assert!(!is_valid_tool_name(&"a".repeat(65)));
+}
+
+/// A broken `mcp.toml` loses its servers, so the error names the cause too,
+/// as the startup check of the CLI does.
+#[test]
+fn unknown_server_after_the_merge_carries_the_config_error() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(PROJECT_DIR)).unwrap();
+    let project = ProjectConfig::for_project(dir.path());
+    std::fs::write(project.gated_path(GatedFile::Mcp).unwrap(), BROKEN_MCP_TOML).unwrap();
+    let started = smol::block_on(start_with_extra_and_commands(
+        dir.path(),
+        project,
+        Vec::new(),
+        CommandRegistry::new(),
+        &[BLOCKED_TOOL.to_owned()],
+        &ToolRegistry::new(),
+    ));
+    let Err(message) = started else {
+        panic!("an unknown server must fail the start");
+    };
+    assert!(message.contains(UNKNOWN_SERVER_ERR), "{message}");
+    assert!(message.contains(MCP_CONFIG_ERR), "{message}");
 }

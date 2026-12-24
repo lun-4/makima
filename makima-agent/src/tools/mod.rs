@@ -53,7 +53,8 @@ use crate::agent::LoadedInstructions;
 use crate::cancel::{CancelMap, CancelToken};
 use crate::context::RootContext;
 use crate::mcp::{
-    McpPublishedBinding, McpSession, McpToolBinding, TOOL_SEARCH_TOOL_NAME, wire_tool_name,
+    McpPublishedBinding, McpSession, McpToolBinding, TOOL_SEARCH_TOOL_NAME, blocked_mcp_key,
+    is_blocked, wire_tool_name,
 };
 use crate::paths;
 use crate::permissions::PermissionManager;
@@ -77,20 +78,56 @@ pub struct DescriptionContext<'a> {
     pub mcp: bool,
 }
 
+/// Which tools a run may offer and call. Registry and host tools go by
+/// [`matches`](Self::matches); MCP tools and `tool_search` by
+/// [`matches_mcp`](Self::matches_mcp), which only an exclusion can turn down:
+/// `Only` names registry tools, and MCP tools pass it on purpose.
 #[derive(Debug, Clone, Default)]
 pub enum ToolFilter {
     #[default]
     All,
-    Only(Vec<String>),
+    /// `blocked` keeps what was excluded after the fact, so the MCP keys
+    /// among it still hold.
+    Only {
+        allowed: Vec<String>,
+        blocked: Vec<String>,
+    },
     AllExcept(Vec<String>),
 }
 
 impl ToolFilter {
+    pub fn only(allowed: Vec<String>) -> Self {
+        Self::Only {
+            allowed,
+            blocked: Vec::new(),
+        }
+    }
+
     pub fn matches(&self, name: &str) -> bool {
         match self {
             Self::All => true,
-            Self::Only(allowed) => allowed.iter().any(|n| n == name),
+            Self::Only { allowed, .. } => allowed.iter().any(|n| n == name),
             Self::AllExcept(blocked) => !blocked.iter().any(|n| n == name),
+        }
+    }
+
+    /// For an MCP tool by its qualified name (`server.tool`), or `tool_search`.
+    pub fn matches_mcp(&self, qualified: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only { blocked, .. } | Self::AllExcept(blocked) => {
+                !is_blocked(blocked, qualified)
+            }
+        }
+    }
+
+    /// Whether an exclusion can concern MCP: a tool, a server or `tool_search`.
+    pub fn excludes_mcp(&self) -> bool {
+        match self {
+            Self::All => false,
+            Self::Only { blocked, .. } | Self::AllExcept(blocked) => blocked
+                .iter()
+                .any(|name| name == TOOL_SEARCH_TOOL_NAME || blocked_mcp_key(name).is_some()),
         }
     }
 
@@ -100,18 +137,21 @@ impl ToolFilter {
         }
         match self {
             Self::All => Self::AllExcept(names.iter().map(|s| (*s).to_owned()).collect()),
-            Self::Only(allowed) => Self::Only(
-                allowed
-                    .into_iter()
-                    .filter(|n| !names.iter().any(|x| *x == n))
-                    .collect(),
-            ),
-            Self::AllExcept(mut blocked) => {
-                for &n in names {
-                    if !blocked.iter().any(|b| b == n) {
-                        blocked.push(n.to_owned());
-                    }
+            Self::Only {
+                allowed,
+                mut blocked,
+            } => {
+                push_unique(&mut blocked, names);
+                Self::Only {
+                    allowed: allowed
+                        .into_iter()
+                        .filter(|n| !names.iter().any(|x| *x == n))
+                        .collect(),
+                    blocked,
                 }
+            }
+            Self::AllExcept(mut blocked) => {
+                push_unique(&mut blocked, names);
                 Self::AllExcept(blocked)
             }
         }
@@ -122,7 +162,7 @@ impl ToolFilter {
         let base = if config.allowed_tools.is_empty() {
             Self::All
         } else {
-            Self::Only(
+            Self::only(
                 config
                     .allowed_tools
                     .iter()
@@ -139,6 +179,14 @@ impl ToolFilter {
         let mut exclude: Vec<&str> = extra_exclude.to_vec();
         exclude.extend(capability_exclusions(model));
         Self::configured(config).excluding(&exclude)
+    }
+}
+
+fn push_unique(list: &mut Vec<String>, names: &[&str]) {
+    for &name in names {
+        if !list.iter().any(|existing| existing == name) {
+            list.push(name.to_owned());
+        }
     }
 }
 
@@ -246,8 +294,9 @@ impl RequestTools {
     /// For an array the host built itself, like a Lua subagent publishing what
     /// its caller picked. The filter is read back off that array, so the names
     /// the model was shown and the names a script may reach are one set, and
-    /// the caller's `only`/`except` never has to be passed twice. MCP names are
-    /// never matched against this filter and stay reachable.
+    /// the caller's `only`/`except` never has to be passed twice. MCP names
+    /// pass the published names and stay reachable, unless the config's
+    /// `disabled_tools` blocks them.
     ///
     /// An array nobody can read a name out of says nothing about intent, so it
     /// falls back to the config's filter instead of an `Only` of nothing that
@@ -263,7 +312,11 @@ impl RequestTools {
         });
         let filter = published.map_or_else(
             || ToolFilter::from_config(config, model, &[]),
-            ToolFilter::Only,
+            |names| {
+                let disabled: Vec<&str> =
+                    config.disabled_tools.iter().map(String::as_str).collect();
+                ToolFilter::only(names).excluding(&disabled)
+            },
         );
         Self {
             definitions: Arc::new(definitions),
@@ -466,15 +519,25 @@ impl TurnToolBindings {
         self.mcp_published = Some(published);
     }
 
-    pub fn extend_mcp_tools(&self, mcp: &McpSession, tools: &mut Value) {
+    /// How many MCP servers were still connecting when their tools were taken.
+    /// A request with these bindings goes out without the tools of those.
+    pub(crate) fn connecting_mcp_servers(&self) -> Option<usize> {
+        self.mcp_published
+            .as_ref()
+            .map(McpPublishedBinding::connecting_count)
+            .filter(|count| *count > 0)
+    }
+
+    pub fn extend_mcp_tools(&self, mcp: &McpSession, filter: &ToolFilter, tools: &mut Value) {
         if let Some(binding) = &self.mcp_published {
-            mcp.extend_bound_tools(binding, tools);
+            mcp.extend_bound_tools(binding, filter, tools);
         }
     }
 
     pub fn search_mcp_tools(
         &self,
         mcp: &McpSession,
+        filter: &ToolFilter,
         query: &str,
         origin: CallOrigin,
     ) -> Result<String, String> {
@@ -482,7 +545,7 @@ impl TurnToolBindings {
             .mcp_published
             .as_ref()
             .ok_or("MCP unavailable this turn")?;
-        mcp.search_bound_tools(binding, query, origin)
+        mcp.search_bound_tools(binding, filter, query, origin)
     }
 
     pub fn get(&self, name: &str) -> Option<&TurnToolRoute> {

@@ -1,10 +1,13 @@
 use super::*;
 use crate::{
     AgentLimits, AgentManagerHandle,
+    agent::History,
     journal::{JournalChange, JournalCommit},
+    message_labels::MessageConfigs,
 };
 use makima_domain::ModelId;
 use makima_domain::id::{AgentId, TurnId};
+use makima_providers::{ModelInfo, test_util::offline_registry};
 use makima_storage::{
     StateDir, checkpoint::CheckpointClaim, checkpoint::CheckpointPublication,
     plans::PLAN_STATE_KEY, plans::PLAN_STATE_VERSION, plans::PlanEntry, plans::PlanSlot,
@@ -16,6 +19,9 @@ use tempfile::TempDir;
 use test_case::test_case;
 
 const MODEL: &str = "test/model";
+const MODEL_ID: &str = "model";
+const UNLISTED_MODEL_ID: &str = "model-by-its-old-id";
+const UNLISTED_MODEL: &str = "test/model-by-its-old-id";
 const CWD: &str = "/tmp";
 const CHILD_KEY: &str = "child";
 const TOOL: &str = "tool";
@@ -76,6 +82,8 @@ pub(crate) fn for_each_durable_prefix(
 #[test_case(MODEL, false, false, MODEL, None; "recorded")]
 #[test_case(MODEL, true, false, STARTUP_MODEL, None; "explicit")]
 #[test_case(MODEL, false, true, STARTUP_MODEL, Some(POLICY_REJECTION); "policy_fallback")]
+#[test_case(UNLISTED_MODEL, false, false, UNLISTED_MODEL, None; "unlisted_id")]
+#[test_case(UNLISTED_MODEL, false, true, STARTUP_MODEL, Some(POLICY_REJECTION); "policy_excludes_the_listed_id")]
 #[test_case(UNAVAILABLE_MODEL, false, false, STARTUP_MODEL, Some(UNAVAILABLE_MODEL); "unavailable_fallback")]
 fn open_session_selects_authoritative_model(
     recorded: &str,
@@ -87,9 +95,13 @@ fn open_session_selects_authoritative_model(
     let tmp = TempDir::new().unwrap();
     let storage = StateDir::from_path(tmp.path().to_path_buf());
     let startup = Model::from_id(ModelId::parse(STARTUP_MODEL).unwrap());
-    let providers = makima_providers::test_util::offline_ids(&["test", "startup"]);
+    let info = ModelInfo {
+        unlisted_ids: vec![UNLISTED_MODEL_ID.into()],
+        ..ModelInfo::id_only(MODEL_ID.into())
+    };
+    let providers = offline_registry(vec![("test", vec![info]), ("startup", Vec::new())]);
     let excluded = if excluded {
-        vec![recorded.to_owned()]
+        vec![MODEL.to_owned()]
     } else {
         Vec::new()
     };
@@ -605,6 +617,7 @@ fn disabled_continuation_holds_unstarted_input_on_its_agent(continue_turns: bool
                 promoted: None,
                 preambles: Vec::new(),
                 after_message: None,
+                policy_generation: None,
             },
         ] {
             session.push_state(StoredStateRecord {
@@ -893,6 +906,7 @@ fn publish_legacy_queue(storage: &StateDir, version: u32, in_meta: bool) -> Maki
                 log_version: version,
                 created_at: 1,
             },
+            0,
             journal_records(&encode_records(&records).unwrap()).unwrap(),
         )
         .unwrap();
@@ -948,6 +962,41 @@ fn legacy_queued_records_restore_as_held_root_input(version: u32, in_meta: bool)
         assert_eq!(held_root_queue(session), LEGACY_QUEUED);
         drop((writer, lease));
     }
+}
+
+/// The queue is admitted before the config that resolves the old mode is
+/// recorded, and its messages still find that config.
+#[test]
+fn legacy_queued_turn_is_labelled_with_the_restored_config() {
+    let tmp = TempDir::new().unwrap();
+    let storage = StateDir::from_path(tmp.path().to_path_buf());
+    let opening = open_session(
+        &storage,
+        SessionSource::Existing(publish_legacy_queue(&storage, 3, false)),
+        OpenModel {
+            startup: &Model::from_id(ModelId::parse(MODEL).unwrap()),
+            explicit: false,
+            providers: &makima_providers::test_util::offline_ids(&["test"]),
+            policy: &ModelPolicy::new(&[], &[]).unwrap(),
+        },
+        Some(CWD),
+    )
+    .unwrap();
+    let (_writer, _lease, recovered) =
+        smol::block_on(opening.recover(&storage, &ModeRegistry::builtin())).unwrap();
+    let session = recovered.session();
+    let root = session.root_agent_id().unwrap();
+    let admitted = &session.latest_state().unwrap().scopes[&Some(root)].admitted;
+    let turn = *admitted.first_key_value().unwrap().0;
+
+    let journal = recovered.journal();
+    let mut history = History::new(Vec::new()).with_journal(root, Arc::clone(&journal));
+    history.append_turn_input(turn, vec![Message::user(LEGACY_QUEUED[0].into())]);
+    let snapshot = journal.snapshot();
+    let configs = MessageConfigs::project(&snapshot);
+    let label = configs.message(root, snapshot.histories[&root].ids[0]);
+    let config = label.and_then(|seq| configs.config(root, seq));
+    assert_eq!(config.unwrap().config.model.to_string(), MODEL);
 }
 
 #[test]

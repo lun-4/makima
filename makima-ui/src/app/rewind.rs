@@ -5,6 +5,7 @@ use crate::components::list_picker::{PickerAction, PickerItem};
 use crate::repaint::Dirty;
 use crossterm::event::KeyEvent;
 use makima_lua::{RewindOffer, RewindTarget};
+use makima_providers::IMAGE_PLACEHOLDER;
 
 pub(super) const REWIND_WARNING: &str =
     "Only conversation context changes. Files and running tasks stay unchanged.";
@@ -50,20 +51,20 @@ pub(super) fn rewind_entries(targets: &[RewindTarget]) -> Vec<RewindEntry> {
         .rev()
         .chain(planning)
         .map(|(index, target)| {
-            let (text, section, planning) = match target {
+            let (label, section, planning) = match target {
                 RewindTarget::Prompt { text, cut_off } => {
                     let section = if *cut_off {
                         REWOUND_SECTION
                     } else {
                         CURRENT_SECTION
                     };
-                    (text.as_deref(), section, false)
+                    (text.as_deref().unwrap_or(IMAGE_PLACEHOLDER), section, false)
                 }
-                RewindTarget::PlanningSession => (None, PLANNING_SECTION, true),
+                RewindTarget::PlanningSession => (PLANNING_LABEL, PLANNING_SECTION, true),
             };
             RewindEntry {
                 index,
-                label: text.unwrap_or(PLANNING_LABEL).to_owned(),
+                label: label.to_owned(),
                 section: section.into(),
                 planning,
             }

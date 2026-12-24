@@ -1,5 +1,6 @@
 local copilot = require("providers.copilot")
 local http = require("providers.http")
+local stale = require("tests.support.stale_thinking")
 local t = require("makima.test_helpers")
 
 local TOKEN_ENV = "GH_COPILOT_TOKEN"
@@ -259,6 +260,14 @@ t.case("discovered_routes_pick_the_wire_protocol", function()
   sent = ctx.requests[2]
   t.eq(sent.url, ENTERPRISE .. "/responses")
   t.same(body(sent).reasoning, { effort = "none" })
+end)
+
+t.case("stale_thinking_is_resent_without_it", function()
+  local ctx = t.provider_ctx({ graphql(ENTERPRISE), stale.refusal(), messages_sse("ok") })
+  t.with_env({ [TOKEN_ENV] = "tok" }, function()
+    local model = { id = "claude-opus-5-6", provider_data = { route = "messages" } }
+    stale.check_resend(ctx, assert(spec.prepare(ctx, model, {})), request(model.id))
+  end)
 end)
 
 t.case("unlisted_models_guess_their_route_once", function()

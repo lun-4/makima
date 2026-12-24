@@ -155,7 +155,7 @@ impl App {
     }
 
     /// The live config of chat {index}'s agent; a dormant one has none.
-    fn chat_config(&self, index: usize) -> Option<Arc<ShownConfig>> {
+    pub(super) fn chat_config(&self, index: usize) -> Option<Arc<ShownConfig>> {
         self.agent_config(self.chats[index].agent_id?)
     }
 

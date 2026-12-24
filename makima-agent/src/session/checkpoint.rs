@@ -77,6 +77,9 @@ impl SessionWriter {
         self.drain().await
     }
 
+    /// Resolves once every record queued before it is saved, or with the error
+    /// of a write that fails, also while its retry waits. [`Self::settle`] waits
+    /// for the retries.
     pub async fn drain(&self) -> Result<(), CheckpointError> {
         self.drained().await?;
         Ok(())

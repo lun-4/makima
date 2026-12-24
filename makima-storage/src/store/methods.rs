@@ -7,7 +7,7 @@
 macro_rules! store_methods {
     ($then:ident) => {
         $then! {
-            write publish_session(lease: &$crate::store::LeaseToken, head: $crate::store::NewSession, records: Vec<$crate::store::RecordIn>) -> $crate::store::AppendAck;
+            write publish_session(lease: &$crate::store::LeaseToken, head: $crate::store::NewSession, staged: u64, records: Vec<$crate::store::RecordIn>) -> $crate::store::AppendAck;
             write publish_stage(lease: &$crate::store::LeaseToken, session_id: &str, base_ord: u64, records: Vec<$crate::store::RecordIn>) -> ();
             write append(lease: &$crate::store::LeaseToken, session_id: &str, base_ord: u64, records: Vec<$crate::store::RecordIn>) -> $crate::store::AppendAck;
             write rewrite_legacy_stage(lease: &$crate::store::LeaseToken, session_id: &str, base_ord: u64, records: Vec<$crate::store::RecordIn>) -> ();

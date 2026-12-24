@@ -116,8 +116,8 @@ fn build_stack(
                 .find_map(|tier| {
                     providers
                         .id_for_tier_any(tier)
-                        .filter(|model| config.provider.model_policy.allows(model))
                         .and_then(|model| providers.model(&model).ok())
+                        .filter(|model| model.allowed_by(&config.provider.model_policy))
                 })
                 .or_else(|| {
                     providers
