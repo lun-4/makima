@@ -1228,8 +1228,6 @@ impl App {
         }
     }
 
-    /// The root agent's run error stays until that agent runs again, so it
-    /// is keyed to the agent and never expires on its own.
     pub(crate) fn notify_command_error(&mut self, error: CommandError) {
         let missing_prompt = match &error {
             CommandError::UnknownCommand(name) => self.mcp_picker.snapshot().missing_command(name),
@@ -1240,6 +1238,8 @@ impl App {
         ));
     }
 
+    /// The root agent's run error stays until that agent runs again, so it
+    /// is keyed to the agent and never expires on its own.
     fn notify_run_error(&mut self, message: String, turn: Option<makima_agent::TurnId>) {
         let root = self.chats[0].agent_id;
         self.notify(
