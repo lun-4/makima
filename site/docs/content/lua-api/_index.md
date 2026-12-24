@@ -8531,7 +8531,7 @@ Sets the label before assistant messages (`makima>` by default, from `[agent] id
 
 **Parameters:**
 
-- `fn` (`fun(ctx: nil, m: MessageLabelContext): string?|nil`) Called once per (agent, generation) with `m = { agent = { id, name?, parent? }, model, mode, generation }`. `model` is the model the agent ran at that generation: a resolved model, or a plain selection (`provider`, `id`, `thinking`, `fast`) when the catalog no longer lists it. `ctx` is nil. Return the label text; nil or an error keeps the default and logs a warning. Pass nil to withdraw your policy.
+- `fn` (`fun(ctx: nil, m: MessageLabelContext): string?|nil`) Called once for each config an agent ran under, with `m = { agent = { id, name?, parent? }, model, mode, generation }`. `generation` is the policy generation that config was recorded at. `model` is its model: a resolved model, or a plain selection (`provider`, `id`, `thinking`, `fast`) when the catalog no longer lists it. `ctx` is nil. Return the label text; nil or an error keeps the default and logs a warning. Pass nil to withdraw your policy.
 
 **Example:**
 
@@ -8553,7 +8553,7 @@ Sets the label before thinking blocks and on the collapsed thinking indicator (`
 
 **Parameters:**
 
-- `fn` (`fun(ctx: nil, m: MessageLabelContext): string?|nil`) Called once per (agent, generation) with `m = { agent = { id, name?, parent? }, model, mode, generation }`. `model` is the model the agent ran at that generation: a resolved model, or a plain selection (`provider`, `id`, `thinking`, `fast`) when the catalog no longer lists it. `ctx` is nil. Return the label text; nil or an error keeps the default and logs a warning. Pass nil to withdraw your policy.
+- `fn` (`fun(ctx: nil, m: MessageLabelContext): string?|nil`) Called once for each config an agent ran under, with `m = { agent = { id, name?, parent? }, model, mode, generation }`. `generation` is the policy generation that config was recorded at. `model` is its model: a resolved model, or a plain selection (`provider`, `id`, `thinking`, `fast`) when the catalog no longer lists it. `ctx` is nil. Return the label text; nil or an error keeps the default and logs a warning. Pass nil to withdraw your policy.
 
 **Example:**
 

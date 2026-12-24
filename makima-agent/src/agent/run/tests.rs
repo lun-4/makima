@@ -3591,7 +3591,11 @@ fn mode_allowlist_filters_mcp_tools() {
         .mcp
         .as_ref()
         .unwrap()
-        .search_tools("probe", crate::tools::CallOrigin::Model)
+        .search_tools(
+            &crate::tools::ToolFilter::All,
+            "probe",
+            crate::tools::CallOrigin::Model,
+        )
         .unwrap();
     let tools = agent.request_tools().unwrap();
     let names: Vec<&str> = tools
@@ -3627,7 +3631,11 @@ fn plan_mode_advertises_mcp_search_and_loaded_tools() {
         .mcp
         .as_ref()
         .unwrap()
-        .search_tools("probe", crate::tools::CallOrigin::Model)
+        .search_tools(
+            &crate::tools::ToolFilter::All,
+            "probe",
+            crate::tools::CallOrigin::Model,
+        )
         .unwrap();
     let tools = agent.request_tools().unwrap();
     let names = tool_names(&tools);

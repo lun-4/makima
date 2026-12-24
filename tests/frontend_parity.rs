@@ -39,6 +39,7 @@ use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
+use makima_agent::mcp::unknown_tools_warning;
 use makima_agent::permissions::PERMISSION_DENIED_PREFIX;
 use makima_agent::tools::{BASH_TOOL_NAME, TASK_SPAWN_TOOL_NAME};
 use makima_agent::{AgentInput, AgentMode, ModeDef, ModeId, ToolOutput};
@@ -134,6 +135,25 @@ const RESUME_TOOL: &str = "parity_resume_command";
 const RESUME_COMMAND: &str = "/parity_resumed";
 const DISALLOWED_TOOLS_FLAG: &str = "--disallowed-tools";
 const UNKNOWN_TOOL: &str = "not_a_tool";
+const MCP_FILE: &str = "mcp.toml";
+const MCP_UNKNOWN_TOOL: &str = "srv.typo";
+const MCP_TOOL: &str = "srv__get";
+/// An MCP server `srv` that publishes `get`.
+const MCP_CONFIG: &str = r#"
+[mcp.srv]
+command = ["sh", "-c", '''
+while read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -n "$id" ] || continue
+  case $line in
+    *'"initialize"'*) result='{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"srv","version":"1"}}' ;;
+    *'"tools/list"'*) result='{"tools":[{"name":"get","inputSchema":{"type":"object"}}]}' ;;
+    *) result='{}' ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$result"
+done
+''']
+"#;
 const RESUME_OUTPUT: &str = "resumed command ran";
 const HELD_PROMPT: &str = "held prompt";
 const PLAN_CONTENT: &str = "Implement the saved plan.";
@@ -252,6 +272,53 @@ fn unknown_disallowed_tool_stops_startup(frontend: Frontend) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success(), "{stderr}");
     assert!(stderr.contains(UNKNOWN_TOOL), "{stderr}");
+}
+
+/// Only a connected server can tell that it lacks a blocked tool, so the run
+/// goes on, but the user has to see the warning: on stderr, or in the session
+/// of an ACP client.
+#[test_case(Frontend::Print ; "print")]
+#[test_case(Frontend::Sdk ; "sdk")]
+#[test_case(Frontend::Acp ; "acp")]
+fn unknown_tool_of_a_connected_server_is_reported(frontend: Frontend) {
+    let (base_url, bodies) = mock_server();
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &base_url, BLANK);
+    let config = home.path().join(".config").join(APP_DIR);
+    std::fs::write(config.join(MCP_FILE), MCP_CONFIG).unwrap();
+    let work = home.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+
+    let args = with_flags(&[DISALLOWED_TOOLS_FLAG, MCP_UNKNOWN_TOOL], frontend);
+    let mut child = spawn_makima(home.path(), &work, args);
+    let stderr = drain(child.stderr.take().unwrap());
+    let mut stdin = child.stdin.take().unwrap();
+    let warning = unknown_tools_warning(&[MCP_UNKNOWN_TOOL]);
+    match frontend {
+        Frontend::Print => {}
+        Frontend::Sdk => send(&mut stdin, sdk_user(PROMPT)),
+        Frontend::Acp => {
+            let (responses, _) = acp_prompt(&mut child, &mut stdin, &work);
+            expect(&responses, |message| {
+                let update = &message["params"]["update"];
+                update["sessionUpdate"] == "agent_message_chunk"
+                    && update["content"]["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains(&warning))
+            });
+        }
+    }
+    drop(stdin);
+    let body = bodies.recv_timeout(TIMEOUT);
+    let _ = child.kill();
+    let _ = child.wait();
+    let stderr = stderr.join().unwrap();
+    let body = body.unwrap_or_else(|_| panic!("{NO_REQUEST}; makima stderr:\n{stderr}"));
+    // The first turn of an ACP session does not wait for the servers.
+    if !matches!(frontend, Frontend::Acp) {
+        assert!(tool_names(&body).contains(&MCP_TOOL), "{body}");
+        assert_eq!(stderr.matches(&warning).count(), 1, "{stderr}");
+    }
 }
 
 /// The providers plugin leaves out a `providers.toml` section it cannot
@@ -1262,6 +1329,7 @@ fn eof_preserves_held_input(frontend: Frontend) {
             promoted: None,
             preambles: Vec::new(),
             after_message: None,
+            policy_generation: None,
         },
         StateChange::InputHold {
             held: true,
