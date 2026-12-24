@@ -95,6 +95,11 @@ impl FloatWindow {
         )
     }
 
+    /// A question form. The app decides when it shows and has the keys.
+    fn is_form(&self) -> bool {
+        self.config.split == Split::Below && self.config.needs_input
+    }
+
     /// Positive `delta` scrolls up (closer to the top of the buffer, smaller
     /// `scroll_offset`), negative scrolls down. The cursor is left alone on
     /// purpose so the user can scroll past it and scroll back.
@@ -174,7 +179,8 @@ impl FloatManager {
 
     /// The one path windows take to leave the manager. Routing every removal
     /// here is what keeps the close event, the window list, and `focused_id`
-    /// from ever drifting apart.
+    /// from ever drifting apart. Focus never falls back to a question form:
+    /// one that waits its turn is hidden, and would take keys unseen.
     fn remove_windows(&mut self, should_remove: impl Fn(&FloatWindow) -> bool) {
         let focus_lost = self
             .focused_id
@@ -194,7 +200,7 @@ impl FloatManager {
                 .windows
                 .iter()
                 .rev()
-                .find(|w| w.config.split != Split::Panel)
+                .find(|w| w.config.split != Split::Panel && !w.is_form())
                 .map(|w| w.id);
             self.focused_rect = None;
         }
@@ -296,19 +302,13 @@ impl FloatManager {
     /// True when a below-split input window (the ask form) is live. Mirrors
     /// the `visible` gate so a hidden window does not count.
     pub fn below_is_input(&self) -> bool {
-        self.windows
-            .iter()
-            .any(|w| w.visible && w.config.split == Split::Below && w.config.needs_input)
+        self.windows.iter().any(|w| w.visible && w.is_form())
     }
 
     /// Promotes the below-split input window to focused (used on deferral
     /// promotion). No-op if none exists.
     pub fn focus_input_window(&mut self) {
-        if let Some(w) = self
-            .windows
-            .iter()
-            .find(|w| w.visible && w.config.split == Split::Below && w.config.needs_input)
-        {
+        if let Some(w) = self.windows.iter().find(|w| w.visible && w.is_form()) {
             self.focused_id = Some(w.id);
             self.focused_rect = None;
         }
@@ -578,7 +578,7 @@ impl FloatManager {
             if !win.config.footer.is_empty() {
                 b = b.title_bottom(hint_footer(&win.config.footer).right_aligned());
             }
-            if win.config.split == Split::Below && win.config.needs_input {
+            if win.is_form() {
                 // The active input window is the one surface that can be
                 // deferred, so advertise the Alt+M affordance on it.
                 b = b.title_bottom(hint_footer(&[(DEFER_INPUT.label, "defer")]).left_aligned());

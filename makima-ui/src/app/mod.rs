@@ -4025,6 +4025,9 @@ impl App {
     /// promotion (the event loop drains it).
     pub(crate) fn promote_deferred_if_ready(&mut self) -> Dirty {
         self.reconcile_active();
+        if self.question_active() && !self.float_mgr.is_focused() {
+            self.float_mgr.focus_input_window();
+        }
         if self.any_input_active() {
             return Dirty::NO;
         }

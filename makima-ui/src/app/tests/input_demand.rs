@@ -529,6 +529,57 @@ fn alt_m_defers_active_question_until_submit() {
     );
 }
 
+/// Opens a focused centered popup and returns what its plugin holds.
+fn open_popup(
+    app: &mut App,
+) -> (
+    flume::Receiver<makima_lua::WinEvent>,
+    flume::Sender<makima_lua::WinCommand>,
+) {
+    let (event_tx, event_rx) = flume::bounded(8);
+    let (cmd_tx, cmd_rx) = flume::bounded(8);
+    let buf = Arc::new(makima_agent::SharedBuf::new());
+    let config = makima_lua::FloatConfig::default();
+    assert!(app.handle_open_win(buf, config, true, event_tx, cmd_rx));
+    (event_rx, cmd_tx)
+}
+
+/// Enter in a form submits its first option, so a form nobody sees must never
+/// get the keys.
+#[test]
+fn closing_a_popup_never_focuses_a_held_question() {
+    let mut app = test_app();
+    let (active, form_events, _form) = open_question_win(&mut app, true);
+    assert!(active);
+    app.update(Msg::Key(alt_m()));
+    let (_popup_events, popup) = open_popup(&mut app);
+    assert!(app.float_mgr.is_focused());
+
+    popup.send(makima_lua::WinCommand::Close).unwrap();
+    let _ = app.tick();
+    app.update(Msg::Key(key(KeyCode::Char('h'))));
+
+    assert!(form_events.is_empty(), "the hidden form got a key");
+    assert_eq!(app.input_box.buffer.value(), "h");
+    assert!(app.held_input_pending(), "the question is still held");
+}
+
+#[test]
+fn closing_a_popup_gives_the_keys_back_to_the_active_question() {
+    let mut app = test_app();
+    let (active, form_events, _form) = open_question_win(&mut app, true);
+    assert!(active);
+    let (_popup_events, popup) = open_popup(&mut app);
+    app.update(Msg::Key(key(KeyCode::Char('h'))));
+    assert!(form_events.is_empty(), "the popup has the keys");
+
+    popup.send(makima_lua::WinCommand::Close).unwrap();
+    let _ = app.tick();
+    app.update(Msg::Key(key(KeyCode::Char('h'))));
+
+    assert_eq!(form_events.len(), 1);
+}
+
 #[test]
 fn alt_m_toggles_back_to_the_held_permission() {
     let mut app = test_app();
