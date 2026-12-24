@@ -51,6 +51,9 @@ import pm.l4.ukai.key
 /** An ask can take the place of another one under the finger, so it takes no answer at first. */
 private const val DEAF_MS = 450L
 
+/** The machine widens the rule, and does not say to what. */
+private const val WIDER = "These also allow what is alike: after \"git log\", every git command."
+
 private val LONGER = listOf(
     PermissionChoice.AllowThread to "Allow in this thread",
     PermissionChoice.AllowProject to "Always allow in this project",
@@ -111,6 +114,7 @@ private fun Permission(ask: Ask.Permission, tallest: Dp, listens: Boolean, answe
     )
     AnimatedVisibility(isUnfolded) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(WIDER, style = Look.small, color = colors.dim)
             LONGER.filter { it.first in ask.choices }.forEach { (choice, label) ->
                 Action(label, Kind.PLAIN, Modifier.fillMaxWidth(), listens) { answer(choice) }
             }
