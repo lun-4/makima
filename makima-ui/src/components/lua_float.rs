@@ -114,6 +114,26 @@ impl FloatWindow {
         }
     }
 
+    /// Takes in what the plugin wrote and asked for. False once the plugin has
+    /// closed the window.
+    fn sync(&mut self, dirty: &mut Dirty) -> bool {
+        if let Some(lines) = self.buf.read_if_dirty() {
+            self.cached_lines = lines;
+            self.bring_cursor_into_view(false);
+            *dirty = Dirty::YES;
+        }
+        loop {
+            match self.cmd_rx.try_recv() {
+                Ok(WinCommand::SetConfig(patch)) => self.config.apply_patch(patch),
+                Ok(WinCommand::SetCursor(row)) => self.set_cursor(row),
+                Ok(WinCommand::SetVisible(visible)) => self.visible = visible,
+                Ok(WinCommand::Close) | Err(flume::TryRecvError::Disconnected) => return false,
+                Err(flume::TryRecvError::Empty) => return true,
+            }
+            *dirty = Dirty::YES;
+        }
+    }
+
     fn set_cursor(&mut self, row: usize) {
         let cursor_moved = row != self.cursor;
         self.cursor = row;
@@ -260,30 +280,8 @@ impl FloatManager {
         let mut dirty = Dirty::NO;
 
         for win in &mut self.windows {
-            if let Some(lines) = win.buf.read_if_dirty() {
-                win.cached_lines = lines;
-                win.bring_cursor_into_view(false);
-                dirty = Dirty::YES;
-            }
-
-            loop {
-                match win.cmd_rx.try_recv() {
-                    Ok(WinCommand::SetConfig(patch)) => {
-                        win.config.apply_patch(patch);
-                    }
-                    Ok(WinCommand::SetCursor(row)) => {
-                        win.set_cursor(row);
-                    }
-                    Ok(WinCommand::SetVisible(v)) => {
-                        win.visible = v;
-                    }
-                    Ok(WinCommand::Close) | Err(flume::TryRecvError::Disconnected) => {
-                        closed_ids.push(win.id);
-                        break;
-                    }
-                    Err(flume::TryRecvError::Empty) => break,
-                }
-                dirty = Dirty::YES;
+            if !win.sync(&mut dirty) {
+                closed_ids.push(win.id);
             }
         }
 
@@ -458,9 +456,32 @@ impl FloatManager {
     }
 
     pub fn scroll_window(&mut self, id: u32, delta: i32) {
-        if let Some(win) = self.windows.iter_mut().find(|win| win.id == id) {
-            win.scroll_by(delta);
+        self.user_scroll(id, |win| win.scroll_by(delta));
+    }
+
+    /// Runs {scroll} for the user, and tells the plugin the new place. What the
+    /// plugin sent before counts first: it was meant for the old place, and
+    /// would undo the scroll.
+    fn user_scroll(&mut self, id: u32, scroll: impl FnOnce(&mut FloatWindow)) {
+        let Some(win) = self.windows.iter_mut().find(|win| win.id == id) else {
+            return;
+        };
+        let mut dirty = Dirty::NO;
+        if !win.sync(&mut dirty) {
+            self.remove_windows(|win| win.id == id);
+            return;
         }
+        let before = win.scroll_offset;
+        scroll(win);
+        if win.scroll_offset != before {
+            let top = saturating_u16(1 + win.layout().reserved_top + win.scroll_offset);
+            let _ = win.event_tx.try_send(WinEvent::Scroll { top });
+        }
+    }
+
+    /// A click outside the focused window {id}.
+    pub fn dismiss(&mut self, id: u32) {
+        self.remove_windows(|win| win.id == id && win.config.close_on_click_outside);
     }
 
     /// Delivers a click to the focused float, translating the pointer to a
@@ -526,11 +547,10 @@ impl FloatManager {
     }
 
     pub fn scroll_to_line(&mut self, id: u32, line: u16) {
-        let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else {
-            return;
-        };
-        let max_offset = win.layout().max_offset(win.viewport_h);
-        win.scroll_offset = (line as usize).min(max_offset);
+        self.user_scroll(id, |win| {
+            let max_offset = win.layout().max_offset(win.viewport_h);
+            win.scroll_offset = (line as usize).min(max_offset);
+        });
     }
 
     pub fn panel_reqs(&self) -> Vec<(usize, u16)> {
@@ -1284,6 +1304,63 @@ mod tests {
         let buf = make_buf(lines);
         mgr.open(buf, make_config(), true, event_tx, cmd_rx);
         (event_rx, cmd_tx)
+    }
+
+    fn scrolls(events: &flume::Receiver<WinEvent>) -> Vec<u16> {
+        events
+            .drain()
+            .filter_map(|event| match event {
+                WinEvent::Scroll { top } => Some(top),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// {top} counts rows as a click does, so the pinned ones come first.
+    #[test]
+    fn a_plugin_hears_where_the_user_scrolled() {
+        const PINNED: usize = 2;
+        const ROWS: usize = 20;
+        const LAST: u16 = (ROWS - PINNED + 1 - VIEWPORT as usize + PINNED) as u16;
+        const VIEWPORT: u16 = 5;
+        let mut mgr = FloatManager::new();
+        let (events, _commands) = open_with_lines(&mut mgr, &["row"; ROWS]);
+        mgr.windows[0].config.reserved_top = PINNED;
+        mgr.windows[0].refresh_layout(VIEWPORT);
+
+        mgr.scroll_window(0, 1);
+        assert!(scrolls(&events).is_empty(), "already at the top");
+        mgr.scroll_window(0, -3);
+        mgr.scroll_to_line(0, 1);
+        mgr.scroll_to_line(0, u16::MAX);
+        assert_eq!(scrolls(&events), [6, 4, LAST]);
+    }
+
+    /// Commands wait for the next tick, so a plugin that follows its output
+    /// has often just moved the cursor when the user scrolls away.
+    #[test]
+    fn a_cursor_move_from_before_a_scroll_does_not_undo_it() {
+        const ROWS: usize = 20;
+        let mut mgr = FloatManager::new();
+        let (events, commands) = open_with_lines(&mut mgr, &["row"; ROWS]);
+        mgr.windows[0].refresh_layout(5);
+        commands.send(WinCommand::SetCursor(ROWS - 1)).unwrap();
+
+        mgr.scroll_window(0, 2);
+        let _ = mgr.tick();
+
+        assert_eq!(scrolls(&events), [14]);
+        assert_eq!(mgr.scroll_line(0), Some(13));
+    }
+
+    #[test]
+    fn scrolling_a_window_its_plugin_just_closed_removes_it() {
+        let mut mgr = FloatManager::new();
+        let (events, commands) = open_with_lines(&mut mgr, &["row"; 20]);
+        commands.send(WinCommand::Close).unwrap();
+        mgr.scroll_window(0, -1);
+        assert!(!mgr.is_open());
+        assert!(matches!(events.drain().last(), Some(WinEvent::Close)));
     }
 
     #[test_case(true ; "visible")]

@@ -421,7 +421,7 @@ pub struct App {
     pub(super) login_picker: LoginPicker,
     pub(super) mcp_picker: McpPicker,
     pub(super) help_modal: HelpModal,
-    pub(super) float_mgr: FloatManager,
+    pub(crate) float_mgr: FloatManager,
     pub(super) search_modal: SearchModal,
     pub(super) file_picker: FilePickerModal,
     pub(super) file_completion: FileCompletionMenu,

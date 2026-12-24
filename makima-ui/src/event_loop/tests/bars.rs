@@ -20,7 +20,7 @@ use crate::components::bar::{self, BarRows, CUT_MARK};
 use crate::theme::{self, Theme};
 
 const WIDE: u16 = 200;
-const HEIGHT: u16 = 24;
+pub(super) const HEIGHT: u16 = 24;
 /// The narrowest frame the guarantees are checked at.
 const NARROWEST: u16 = 10;
 const GIT_DIR: &str = ".git";

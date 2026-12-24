@@ -1,7 +1,8 @@
-use super::bars::{draw, load_builtins, publish, row};
+use super::bars::{HEIGHT, draw, load_builtins, publish, row};
 use super::focus::select_restored_chat;
 use super::*;
 use crate::app::tests::settle_command_palette;
+use crossterm::event::MouseEvent;
 use makima_agent::test_util::TINY_PNG;
 use makima_agent::{ImageMediaType, ImageSource};
 
@@ -16,12 +17,17 @@ const ANSWER: &str = "a missing import";
 const TURN_REPLY: &str = "the build is fixed";
 const NO_AGENT: &str = "this chat has no agent to ask";
 const WIDTH: u16 = 100;
+const ITEM: &str = "item ";
+/// The window, the first float of the session.
+const FLOAT: u32 = 0;
+/// The question and the empty row under it.
+const QUESTION_ROWS: u32 = 2;
 
 /// A request whose reply streams what the test sends as {text}, and ends when
 /// the test drops it.
 struct StreamedRequest {
     messages: Vec<Message>,
-    text: flume::Sender<&'static str>,
+    text: flume::Sender<String>,
 }
 
 struct StreamingProvider(flume::Sender<StreamedRequest>);
@@ -49,9 +55,9 @@ impl Provider for StreamingProvider {
                 .unwrap();
             let mut reply = String::new();
             while let Ok(delta) = deltas.recv_async().await {
-                reply.push_str(delta);
+                reply.push_str(&delta);
                 events
-                    .send(makima_providers::ProviderEvent::TextDelta { text: delta.into() })
+                    .send(makima_providers::ProviderEvent::TextDelta { text: delta })
                     .unwrap();
             }
             Ok(StreamResponse {
@@ -114,6 +120,20 @@ impl Tui<'_, '_> {
     fn press(&self, code: KeyCode) {
         let key = crate::components::key(code);
         self.keyboard.send(Event::Key(key)).unwrap();
+    }
+
+    fn mouse(&self, kind: MouseEventKind, column: u16, row: u16) {
+        let event = MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        self.keyboard.send(Event::Mouse(event)).unwrap();
+    }
+
+    fn wheel_up(&self) {
+        self.mouse(MouseEventKind::ScrollUp, WIDTH / 2, HEIGHT / 2);
     }
 
     fn enter(&mut self, text: &str) {
@@ -196,15 +216,15 @@ fn btw_shows_its_answer_during_a_turn() {
         ));
 
         tui.shows(QUESTION_ROW);
-        btw.text.send(ANSWER_START).unwrap();
+        btw.text.send(ANSWER_START.into()).unwrap();
         tui.shows(ANSWER_START);
-        btw.text.send(ANSWER_END).unwrap();
+        btw.text.send(ANSWER_END.into()).unwrap();
         drop(btw);
         tui.shows(ANSWER);
         tui.press(KeyCode::Esc);
         tui.hides(QUESTION_ROW);
 
-        turn.text.send(TURN_REPLY).unwrap();
+        turn.text.send(TURN_REPLY.into()).unwrap();
         drop(turn);
         tui.shows(TURN_REPLY);
         tui.run_until("the turn to end", |tui, screen| {
@@ -218,12 +238,85 @@ fn btw_shows_its_answer_during_a_turn() {
     });
 }
 
+/// The first of the numbered rows on {screen}.
+fn first_item(screen: &str) -> Option<u32> {
+    let (_, rest) = screen.split_once(ITEM)?;
+    rest.split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// Text that arrives later moves neither what the wheel nor what a key showed,
+/// and the keys go on from where the wheel left the view.
+#[test]
+fn btw_keeps_the_place_the_user_scrolled_to() {
+    const PART: u32 = 40;
+    with_tui(|mut tui| {
+        tui.enter(COMMAND);
+        let btw = tui.request();
+        let mut sent = 0;
+        let mut stream = |tui: &mut Tui<'_, '_>| {
+            let part: String = (sent + 1..=sent + PART)
+                .map(|item| format!("- {ITEM}{item}\n"))
+                .collect();
+            sent += PART;
+            btw.text.send(part).unwrap();
+            let rows = sent + QUESTION_ROWS;
+            tui.run_until("the text to show", |tui, _| {
+                (tui.event_loop.sessions[0].app.float_mgr.content_len(FLOAT) == Some(rows as u16))
+                    .then_some(())
+            });
+        };
+        let place = |tui: &mut Tui<'_, '_>, what: &str, place: &dyn Fn(u32) -> bool| {
+            tui.run_until(what, |_, screen| {
+                first_item(screen).filter(|item| place(*item))
+            })
+        };
+        stream(&mut tui);
+        let end = place(&mut tui, "the end", &|item| item > 1);
+
+        tui.wheel_up();
+        let scrolled = place(&mut tui, "the wheel to scroll", &|item| item < end);
+        stream(&mut tui);
+        stream(&mut tui);
+        assert_eq!(place(&mut tui, "a frame", &|_| true), scrolled);
+
+        tui.press(KeyCode::Up);
+        place(&mut tui, "the key to go on from there", &|item| {
+            item == scrolled - 1
+        });
+        stream(&mut tui);
+        stream(&mut tui);
+        assert_eq!(place(&mut tui, "a frame", &|_| true), scrolled - 1);
+    });
+}
+
+#[test]
+fn a_click_outside_closes_the_btw_window_and_drops_its_request() {
+    with_tui(|mut tui| {
+        tui.enter(COMMAND);
+        let btw = tui.request();
+        tui.shows(QUESTION_ROW);
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            tui.mouse(kind, 0, 0);
+        }
+        tui.hides(QUESTION_ROW);
+        tui.run_until("the request to end", |_, _| {
+            btw.text.is_disconnected().then_some(())
+        });
+    });
+}
+
 #[test]
 fn closing_the_btw_window_drops_its_request() {
     with_tui(|mut tui| {
         tui.enter(COMMAND);
         let btw = tui.request();
-        btw.text.send(ANSWER_START).unwrap();
+        btw.text.send(ANSWER_START.into()).unwrap();
         tui.shows(ANSWER_START);
         tui.press(KeyCode::Esc);
         tui.hides(QUESTION_ROW);

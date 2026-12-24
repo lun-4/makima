@@ -332,6 +332,8 @@ pub struct FloatConfig {
     /// Opt in to corner stacking: the UI offsets this window past the other
     /// stacked windows sharing its anchor. Open time only, so no patch field.
     pub stack: bool,
+    /// Open time only, like `stack`.
+    pub close_on_click_outside: bool,
 }
 
 impl Default for FloatConfig {
@@ -355,6 +357,7 @@ impl Default for FloatConfig {
             visible: true,
             needs_input: false,
             stack: false,
+            close_on_click_outside: false,
         }
     }
 }
@@ -413,10 +416,25 @@ pub struct FloatConfigPatch {
 }
 
 pub enum WinEvent {
-    Key { key: String },
-    Resize { width: u16, height: u16 },
-    Paste { text: String },
-    Click { row: u16, col: u16 },
+    Key {
+        key: String,
+    },
+    Resize {
+        width: u16,
+        height: u16,
+    },
+    Paste {
+        text: String,
+    },
+    Click {
+        row: u16,
+        col: u16,
+    },
+    /// The user moved the view, and {top} is its first row, counted as in a
+    /// click.
+    Scroll {
+        top: u16,
+    },
     Close,
 }
 

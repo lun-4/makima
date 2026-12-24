@@ -52,7 +52,11 @@ local function on_screen(events, fn)
         screen.offset = math.max(math.min(screen.offset, row - 1), row - HEIGHT)
       end,
       recv = function()
-        return table.remove(events, 1) or { type = "timeout" }
+        local event = table.remove(events, 1) or { type = "timeout" }
+        if event.type == "scroll" then
+          screen.offset = event.top - 1
+        end
+        return event
       end,
       close = function()
         screen.closed = true
@@ -119,6 +123,26 @@ case("the_view_follows_the_end_until_the_user_scrolls_up", function()
     ends_with(21, "follows again")
     window:poll()
     eq(screen.offset, 0, "at the top")
+  end)
+end)
+
+case("the_view_stays_where_the_mouse_left_it", function()
+  local events = {
+    { type = "scroll", top = 4 },
+    key("down"),
+    { type = "scroll", top = 18 },
+  }
+  on_screen(events, function(screen)
+    local window = AnswerWindow.open(QUESTION)
+    window:show(numbered(10))
+    window:poll()
+    window:show(numbered(20))
+    eq(screen.offset, 3, "stays")
+    window:poll()
+    eq(screen.offset, 4, "a key goes on from there")
+    window:poll()
+    window:show(numbered(30))
+    eq(screen.shown():match("item (%d+)$"), "30", "follows once it is at the end")
   end)
 end)
 

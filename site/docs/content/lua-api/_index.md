@@ -8500,6 +8500,7 @@ and close the window when you are done.
   - `focus` (`boolean`) whether the window takes keyboard focus on open. Default true.
   - `visible` (`boolean`) whether the window is initially visible. Default true.
   - `needs_input` (`boolean`) whether the window means the session needs user input. Default false.
+  - `close_on_click_outside` (`boolean`) close the focused floating window when the user clicks outside it. Your loop gets a `close` event. Default false.
 
 **Returns:** ([`Win`](#makima-ui-Win)) Window handle.
 
@@ -8645,6 +8646,7 @@ Event tables by type:
 - `{type="resize", width, height}` -- terminal was resized.
 - `{type="paste", text}` -- bracketed paste.
 - `{type="click", row, col}` -- mouse click in the content; row is 1-based, 0 means the border/title/footer.
+- `{type="scroll", top}` -- the user scrolled the view with the mouse; top is its first row, counted as in a click. A later `set_cursor` to a row out of view scrolls again, so a window that redraws should keep this place.
 - `{type="close"}` -- window was closed externally.
 - `{type="timeout"}` -- no event arrived within {timeout_ms}.
 

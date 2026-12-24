@@ -1,5 +1,6 @@
 -- The window that shows a /btw answer. It follows the end of the answer until
--- the user scrolls up, and again once they are back at the end.
+-- the user scrolls up with a key or the mouse, and again once they are back at
+-- the end.
 
 local text_lines = require("makima.lines")
 local tool_text = require("makima.tool_text")
@@ -36,6 +37,7 @@ function AnswerWindow.open(question)
     title = TITLE,
     width = WIDTH,
     footer = { { "Esc", "close" } },
+    close_on_click_outside = true,
   })
   local self = setmetatable({
     question = question,
@@ -86,11 +88,16 @@ function AnswerWindow:show(answer)
   end
 end
 
+-- Keeps row {top} first from now on, or the end if that is where it is.
+function AnswerWindow:stay_at(top)
+  self.top = top < self.end_top and top or nil
+end
+
 -- Puts row {top} first. The host scrolls just far enough to show the cursor,
 -- so the cursor visits both ends of the view.
 function AnswerWindow:scroll_to(top)
   top = math.max(math.min(top, self.end_top), 1)
-  self.top = top < self.end_top and top or nil
+  self:stay_at(top)
   self.win:set_cursor(top)
   self.win:set_cursor(top + self.height - 1)
 end
@@ -122,6 +129,8 @@ function AnswerWindow:poll(timeout_ms)
   if event.type == "resize" then
     self.width, self.height = event.width, event.height
     self:draw()
+  elseif event.type == "scroll" then
+    self:stay_at(event.top)
   elseif event.type == "key" then
     if CLOSE_KEYS[event.key] then
       self:close()

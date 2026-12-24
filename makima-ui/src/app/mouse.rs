@@ -425,6 +425,10 @@ impl App {
                 self.help_modal.handle_key(key);
                 vec![]
             }
+            Surface::Float(id) => {
+                self.float_mgr.dismiss(id);
+                vec![]
+            }
             _ => vec![],
         }
     }

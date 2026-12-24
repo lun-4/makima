@@ -1461,8 +1461,10 @@ fn open_scrollbar_window(app: &mut App, split: makima_lua::Split) {
         ..makima_lua::FloatConfig::default()
     };
     let (event_tx, _event_rx) = flume::bounded(8);
-    let (_cmd_tx, cmd_rx) = flume::bounded(8);
+    let (cmd_tx, cmd_rx) = flume::bounded(8);
     app.float_mgr.open(buf, config, false, event_tx, cmd_rx);
+    // A window goes once its plugin lets go of it.
+    std::mem::forget(cmd_tx);
 }
 
 fn scrollbar_mouse_frame(app: &mut App, kind: MouseEventKind, x: u16, y: u16) {
