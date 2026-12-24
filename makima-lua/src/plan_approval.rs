@@ -541,7 +541,6 @@ fn read_plan(path: &Path) -> Result<PlanContent, String> {
     })
 }
 
-/// The first prompt of an implementation.
 pub fn implementation_prompt(plan: &PlanContent, parallel: bool) -> String {
     let PlanContent { path, content } = plan;
     let parallel = if parallel {

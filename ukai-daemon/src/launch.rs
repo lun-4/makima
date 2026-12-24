@@ -15,7 +15,6 @@ use ukai_plugins::{
     contracts::{Network, Request, Spec},
 };
 
-/// What a worker needs to run.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LaunchRequest {
     /// Runs the worker without a sandbox. The program comes first.

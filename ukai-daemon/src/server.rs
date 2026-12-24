@@ -258,7 +258,6 @@ impl Clients {
         closed
     }
 
-    /// Ends the connections of a device.
     fn cut_device(&self, node: NodeId) {
         self.devices
             .lock_unpoisoned()

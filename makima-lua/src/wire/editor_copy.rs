@@ -260,7 +260,6 @@ mod tests {
     const AFTER: &str = "after";
     const OTHER: &str = "what somebody else wrote";
 
-    /// Opens a file of a session, and edits it.
     fn open(
         session: MakimaId,
         file: Option<&str>,

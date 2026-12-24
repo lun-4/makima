@@ -27,7 +27,6 @@ pub trait Launcher: Send + Sync {
     fn launch(&self, fallback: Option<ModelId>) -> Result<TabWorker, String>;
 }
 
-/// The process of one worker.
 pub trait WorkerProcess: Send + Sync {
     /// Why the process is over, once it is.
     fn ended(&self) -> Option<String>;

@@ -20,7 +20,6 @@ use super::{EventLoop, InternalEvent, Place, RuntimeTarget, SessionRuntime, assi
 
 pub(super) const RUNTIME_GONE_ERR: &str = "session closed while its model was preparing";
 
-/// What a session is being opened for.
 pub(super) enum Opening {
     NewTab(NewTab),
     /// {session} is known unless it is a new one.
@@ -30,7 +29,6 @@ pub(super) enum Opening {
     },
 }
 
-/// Which worker opens a session.
 enum OpenIn {
     /// That of the tab whose place the session takes.
     Tab(Box<TabCtx>),

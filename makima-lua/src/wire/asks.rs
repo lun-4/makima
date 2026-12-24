@@ -576,7 +576,6 @@ impl AskAnswer {
     }
 }
 
-/// Whether a session asks the user with {method}.
 pub(super) fn is_ask(method: &str) -> bool {
     method::find(method)
         .is_some_and(|method| method.is_request && method.route == Route::FromSession)

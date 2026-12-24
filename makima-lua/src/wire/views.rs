@@ -77,7 +77,6 @@ struct ViewEvent {
 }
 
 impl ViewPublisher {
-    /// Publishes {sessions} with their agents in {calls} and their branches.
     pub(super) fn publish(
         &mut self,
         host: &EventHandle,
@@ -127,7 +126,6 @@ impl ViewPublisher {
         }
     }
 
-    /// The session the client focuses.
     pub(super) fn focused(&self) -> Option<&str> {
         self.sessions
             .iter()

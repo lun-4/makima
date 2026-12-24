@@ -47,7 +47,6 @@ use crate::tool_calls::{SessionSource, ToolBodyRequest, ToolCalls};
 pub(super) const HOST_STOPPED: &str = "the plugin host stopped";
 const UNKNOWN_CALL: &str = "no finished tool call with this id has a body to draw";
 
-/// A click on a tool call.
 pub struct ToolClickRequest {
     /// Row 0 is the header. Without a finished body to draw again, `clicks`
     /// is empty.
@@ -316,7 +315,6 @@ impl HostBridge {
         orchestration.select(selected);
     }
 
-    /// The session the client focuses, and its root.
     pub(super) fn focused(&self) -> Option<(&str, &AgentRef)> {
         let session = self.focused_session()?;
         Some((session, self.calls.root(session)?))

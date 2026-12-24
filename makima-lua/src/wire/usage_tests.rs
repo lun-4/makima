@@ -184,7 +184,6 @@ fn log_in(provider: &Arc<dyn Provider>) {
     smol::block_on(provider.reload_auth()).unwrap();
 }
 
-/// Opens {session} with a root on {provider}.
 fn open(port: &LuaPort, session: &str, provider: &Arc<dyn Provider>) {
     let config = EffectiveAgentConfig::new(
         RunSettings {

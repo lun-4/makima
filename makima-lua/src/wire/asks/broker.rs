@@ -75,7 +75,6 @@ pub(super) struct AskBroker {
     last_request: u64,
 }
 
-/// A client that follows one session.
 #[derive(Debug)]
 struct AttachedClient {
     id: ClientId,

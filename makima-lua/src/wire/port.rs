@@ -195,7 +195,6 @@ impl Drop for CallInbox {
 }
 
 pub(super) enum PortMessage {
-    /// A notification to the host.
     Tell(Notification),
     Click {
         click: ToolClick,
@@ -323,7 +322,7 @@ impl LuaPort {
         self.route.is_closed()
     }
 
-    /// Hands a host {notice} about session {session_id} to `makima.notify`.
+    /// See [`EventHandle::notify`].
     pub fn notify(&self, session_id: String, notice: HostNotice) {
         self.tell::<NOTIFY>(&wire_notice(session_id, notice));
     }

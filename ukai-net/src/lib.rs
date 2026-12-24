@@ -78,7 +78,6 @@ pub enum NetError {
     Io(#[from] io::Error),
 }
 
-/// Where a node can be reached.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct Address(EndpointAddr);

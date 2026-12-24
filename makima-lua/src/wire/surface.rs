@@ -201,7 +201,6 @@ impl Pushed for BarPush {
     }
 }
 
-/// The commands, read from their registry.
 struct MenuPush {
     registry: CommandRegistry,
     changes: RegistrySubscription,

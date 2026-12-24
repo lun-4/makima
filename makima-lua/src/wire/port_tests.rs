@@ -139,7 +139,6 @@ fn root_with_id(id: AgentId) -> (AgentManagerHandle, AgentRef) {
     (manager, root)
 }
 
-/// A directory with {branch} checked out.
 fn checkout(dir: &Path, branch: &str) {
     let git = dir.join(".git");
     fs::create_dir_all(&git).unwrap();
@@ -505,7 +504,6 @@ fn session(title: &str, agents: &[AgentId]) -> FrontendSession {
     }
 }
 
-/// {session} in {dir}.
 fn working_in(dir: &Path, session: FrontendSession) -> FrontendSession {
     FrontendSession {
         view: Arc::new(SessionView {

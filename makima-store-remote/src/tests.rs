@@ -477,7 +477,6 @@ fn silent_connection_lease_goes_stale() {
     running.stop();
 }
 
-/// Accepts one client and welcomes it.
 async fn welcome(listener: &TcpListener) -> WebSocketStream<TcpStream> {
     let (stream, _) = listener.accept().await.unwrap();
     let mut ws = accept_async(stream).await.unwrap();
@@ -732,7 +731,6 @@ fn wait_for_refusal(store: &RemoteStore) -> String {
     }
 }
 
-/// Waits until the client no longer reports a refusal.
 fn wait_for_no_refusal(store: &RemoteStore) {
     loop {
         let changed = store.subscribe_status();

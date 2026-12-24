@@ -43,7 +43,6 @@ pub fn dispatch(handle: &EventHandle, root: &AgentRef, envelope: &Envelope) {
     }
 }
 
-/// The agent {envelope} is about.
 fn envelope_agent(root: &AgentRef, envelope: &Envelope) -> AgentRef {
     match &envelope.subagent {
         Some(subagent) => root.manager().reference(subagent.agent_id),

@@ -319,7 +319,6 @@ impl Viewport {
     }
 }
 
-/// The form of the `question` tool.
 pub struct QuestionForm {
     title: String,
     questions: Vec<Question>,

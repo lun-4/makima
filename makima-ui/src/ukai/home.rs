@@ -151,7 +151,6 @@ impl Teller {
     }
 }
 
-/// A thread that is being opened.
 struct Opening {
     thread: ThreadInfo,
     link: Arc<Link>,
@@ -634,7 +633,6 @@ impl Home {
         self.route();
     }
 
-    /// Asks where the message of the form goes.
     fn route(&mut self) {
         let question = self.form.as_ref().map(Compose::question);
         if let Some(message) = question {
@@ -828,8 +826,6 @@ impl Home {
         };
         self.ask(request, |models| Answer::Models { machine, models });
     }
-
-    // Projects
 
     fn copy(&self, project: String, to: String, from: Option<String>) {
         let request = ask::PlanCopy {
@@ -1106,8 +1102,6 @@ impl Home {
         }
     }
 
-    // Threads
-
     fn thread_key(&mut self, key: char) {
         if key == 'n' {
             return self.begin(self.project_here());
@@ -1204,8 +1198,6 @@ impl Home {
         let is_home = env::home_dir().is_some_and(|home| home.starts_with(&self.cwd));
         (!is_known && !is_home).then_some(self.cwd.as_path())
     }
-
-    // Keys
 
     pub(super) fn handle(&mut self, event: Event) -> Option<Go> {
         match event {
@@ -1521,8 +1513,6 @@ impl Home {
         };
         self.send(request, done);
     }
-
-    // Drawing
 
     pub(super) fn draw(&mut self, frame: &mut Frame) {
         let t = theme::current();

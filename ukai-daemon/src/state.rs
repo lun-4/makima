@@ -276,7 +276,6 @@ impl State {
         Ok(self.store.revoke_device_tokens(&self.node.to_string())?)
     }
 
-    /// The node that a device token was given to.
     pub(crate) fn device_of(&self, token: &str) -> Result<Option<NodeId>, StateError> {
         let device = self.store.device_of(token)?;
         Ok(device.and_then(|node| NodeId::try_from(node).ok()))
