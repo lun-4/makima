@@ -337,6 +337,52 @@ fn projects_are_added_relocated_and_removed_without_touching_folders() {
     running.stop();
 }
 
+/// It would take an old list for the current one if it stayed connected.
+#[test]
+fn a_client_that_missed_events_is_hung_up_on() {
+    /// More than fits on the way to somebody who does not read.
+    const BIG: usize = 16 << 20;
+    /// Together more than the daemon keeps for a client, and the answers alone less.
+    const ANSWERS: usize = 900;
+    const CHANGES: usize = 200;
+    let machine = Machine::new();
+    let running = machine.start().unwrap();
+    let (mut stalled, mut client) = (machine.client(), machine.client());
+    // The refusal names it.
+    let big = Request::RemoveProject {
+        project: "x".repeat(BIG),
+    };
+    stalled.send_request(&big).unwrap();
+    for _ in 0..ANSWERS {
+        stalled.send_request(&Request::ListNodes {}).unwrap();
+    }
+    let last = Request::AddProject {
+        path: machine.folder("app"),
+        name: None,
+    };
+    stalled.send_request(&last).unwrap();
+    wait_until(&mut client, |client| !projects(client).is_empty());
+
+    let project = projects(&mut client).remove(0).id;
+    let folders = ["one", "other"].map(|name| machine.folder(name));
+    for path in folders.iter().cycle().take(CHANGES) {
+        let relocate = Request::RelocatePrimary {
+            project: project.clone(),
+            path: path.clone(),
+        };
+        client.request::<ProjectInfo>(&relocate).unwrap();
+    }
+
+    let over = loop {
+        if let Err(over) = stalled.next_event() {
+            break over;
+        }
+    };
+    assert!(matches!(over, ClientError::Closed), "{over}");
+    drop((stalled, client));
+    running.stop();
+}
+
 #[test]
 fn a_newer_schema_warns_clients_attached_now_and_later() {
     let machine = Machine::new();

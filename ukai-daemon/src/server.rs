@@ -675,6 +675,9 @@ async fn converse(
 ) -> io::Result<()> {
     let (outbox, queue) = flume::bounded::<String>(MAX_QUEUED);
     shared.clients.attach(&outbox);
+    // Only the list keeps it, so a client that is dropped from there for not reading is hung up on.
+    let listed = outbox.downgrade();
+    drop(outbox);
     let opened = {
         let mut write = pin!(async {
             while let Ok(line) = queue.recv_async().await {
@@ -696,9 +699,13 @@ async fn converse(
                         smol::unblock(move || answer(&line, &shared)).await
                     }
                 };
-                if let Some(answer) = answer
-                    && outbox.send_async(answer).await.is_err()
-                {
+                let Some(answer) = answer else {
+                    continue;
+                };
+                let Some(outbox) = listed.upgrade() else {
+                    break;
+                };
+                if outbox.send_async(answer).await.is_err() {
                     break;
                 }
             }
@@ -706,8 +713,9 @@ async fn converse(
         };
         let ended = async { write.as_mut().await.map(|()| None) };
         let opened = read.or(ended).await;
-        shared.clients.detach(&outbox);
-        drop(outbox);
+        if let Some(outbox) = listed.upgrade() {
+            shared.clients.detach(&outbox);
+        }
         let Some(opened) = opened? else {
             return Ok(());
         };
