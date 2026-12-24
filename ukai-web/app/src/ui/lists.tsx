@@ -1,13 +1,14 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { Daemon } from "../daemon.ts";
 import type {
   CommandInfo,
   CopyInfo,
+  Invitation,
   NodeInfo,
   ProjectInfo,
   ThreadInfo,
 } from "../generated/ukai.ts";
-import { Pick, type Question, age } from "./parts.tsx";
+import { Dialog, Pick, QrCode, type Question, age } from "./parts.tsx";
 import { Fates } from "../revocation.ts";
 import { relocation } from "./thread.tsx";
 
@@ -229,8 +230,45 @@ export function Projects(props: {
   );
 }
 
+/** Shows what lets a device in, until one that was not {@link known} is there. */
+function AddDevice(props: { daemon: Daemon; invitation: Invitation; known: string[]; close: () => void }) {
+  const { daemon, invitation, known, close } = props;
+  const newcomer = daemon.nodes.find((node) => !known.includes(node.id));
+  useEffect(() => {
+    if (!newcomer) return;
+    daemon.say(`${newcomer.name} is one of your devices now`);
+    close();
+  }, [newcomer?.id]);
+  const command = `makima daemon enroll ${invitation.ticket}`;
+  const copy = () =>
+    void navigator.clipboard.writeText(command).then(() => daemon.say("Copied"), daemon.complain);
+  return (
+    <Dialog title="Add a device" close={close}>
+      <div className="invitation">
+        {invitation.qr.length > 0 && <QrCode rows={invitation.qr} label="QR code that adds a device" />}
+        <p>
+          <b>A phone:</b> scan the code with the ukai app
+          {invitation.url ? " or the camera." : ", or paste the command below into the web client there."}
+        </p>
+        <p>
+          <b>A machine:</b> run this there, with a daemon running:
+        </p>
+        <code className="command">{command}</code>
+        <p className="dim">This works once, for 10 minutes.</p>
+      </div>
+      <footer>
+        <button type="button" onClick={copy}>
+          Copy the command
+        </button>
+      </footer>
+    </Dialog>
+  );
+}
+
 export function Machines({ daemon, ask }: { daemon: Daemon; ask: Ask }) {
   const [commands, setCommands] = useState<CommandInfo[]>();
+  const [invited, setInvited] = useState<{ invitation: Invitation; known: string[] }>();
+  const [inviting, setInviting] = useState(false);
   const revoke = async (node: NodeInfo) => {
     // A machine that was shut out before may have no name here.
     const fates = new Fates((id) => `${daemon.machine(id)} (${id.slice(0, 8)})`);
@@ -267,30 +305,17 @@ export function Machines({ daemon, ask }: { daemon: Daemon; ask: Ask }) {
       daemon.complain(error);
     }
   };
-  const show = (title: string, text: string, help: string) =>
-    ask({ title, text: [help], input: text, yes: "Done", then: () => {} });
-  const ticket = async () => {
+  const add = async () => {
+    const known = daemon.nodes.map((node) => node.id);
+    setInviting(true);
     try {
-      const text = await daemon.ask("_ukai/nodes/ticket", {});
-      show(
-        "Let a machine in",
-        `makima daemon enroll ${text}`,
-        "Run this on the other machine, with a daemon running there. It works once, for 10 minutes:",
-      );
+      const invitation = await daemon.ask("_ukai/nodes/invite", {});
+      if (!invitation.qr) throw new Error("the daemon has an older version of ukai: update makima there");
+      setInvited({ invitation, known });
     } catch (error) {
       daemon.complain(error);
-    }
-  };
-  const phone = async () => {
-    try {
-      const { ticket: text, url } = await daemon.ask("_ukai/nodes/invite", {});
-      show(
-        "Let a phone in",
-        url ?? text,
-        "Open this on the phone. It works once, for 10 minutes. `makima ukai phone` shows it as a QR code:",
-      );
-    } catch (error) {
-      daemon.complain(error);
+    } finally {
+      setInviting(false);
     }
   };
   const listCommands = async () => {
@@ -349,12 +374,10 @@ export function Machines({ daemon, ask }: { daemon: Daemon; ask: Ask }) {
           </li>
         ))}
       </ul>
+      {invited && <AddDevice {...invited} daemon={daemon} close={() => setInvited(undefined)} />}
       <div className="choices">
-        <button type="button" onClick={() => void ticket()}>
-          Add a machine
-        </button>
-        <button type="button" onClick={() => void phone()}>
-          Add a phone
+        <button type="button" disabled={inviting} onClick={() => void add()}>
+          Add a device
         </button>
         <button type="button" onClick={() => void listCommands()}>
           Commands

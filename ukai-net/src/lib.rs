@@ -5,15 +5,18 @@ mod streams;
 #[cfg(feature = "test-support")]
 pub mod test_support;
 
-use std::{io, net::SocketAddr, time::Duration};
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
 
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey,
+    Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr,
     address_lookup::memory::MemoryLookup,
     endpoint::{Connection, QuicTransportConfig, RecvStream, SendStream, VarInt, presets},
 };
 use iroh_mdns_address_lookup::MdnsAddressLookup;
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
@@ -36,7 +39,9 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a closing link waits for the peer to have read its last line.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
-const RELAY_TIMEOUT: Duration = Duration::from_secs(15);
+const RELAY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Of those that [`Address::places`] names. More would make its QR code hard to scan.
+const MAX_DIRECT: usize = 4;
 const DONE: u32 = 0;
 /// A link that is silent for so long is gone. A node says something every 5 seconds.
 const SILENCE_LIMIT_MS: u32 = 15_000;
@@ -74,16 +79,11 @@ pub enum NetError {
     Unreachable(String),
     #[error("networking has stopped")]
     Stopped,
-    #[error("this machine uses no relay, and a phone's browser can reach it through nothing else")]
-    NoRelay,
-    #[error("no relay answers, and a phone's browser can reach this machine through nothing else")]
-    RelayAway,
     #[error(transparent)]
     Io(#[from] io::Error),
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(transparent)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Address(EndpointAddr);
 
 impl Address {
@@ -100,6 +100,49 @@ impl Address {
     pub fn node(&self) -> [u8; 32] {
         *self.0.id.as_bytes()
     }
+
+    /// Where the node is: the url of its relay if it has one, then the direct addresses that are
+    /// most likely to help. Those are an ip, a colon and a port. An IPv6 address has no brackets,
+    /// which a shell would take for a pattern.
+    #[must_use]
+    pub fn places(&self) -> Vec<String> {
+        let relay = self.0.relay_urls().take(1).map(ToString::to_string);
+        let mut direct: Vec<&SocketAddr> = self
+            .0
+            .ip_addrs()
+            .filter(|address| !is_link_local(address.ip()))
+            .collect();
+        direct.sort_by_key(|address| (address.is_ipv6(), is_of_containers(address.ip())));
+        let direct = direct.into_iter().take(MAX_DIRECT);
+        let direct = direct.map(|address| format!("{}:{}", address.ip(), address.port()));
+        relay.chain(direct).collect()
+    }
+
+    /// The reverse of [`Self::places`]. `None` when something in it is no node or no place.
+    pub fn at<'a>(node: [u8; 32], places: impl IntoIterator<Item = &'a str>) -> Option<Self> {
+        let node = EndpointId::from_bytes(&node).ok()?;
+        let places: Vec<TransportAddr> = places.into_iter().map(place).collect::<Option<_>>()?;
+        Some(Self(EndpointAddr::from_parts(node, places)))
+    }
+}
+
+fn place(text: &str) -> Option<TransportAddr> {
+    if text.contains("://") {
+        return text.parse().ok().map(TransportAddr::Relay);
+    }
+    let (ip, port) = text.rsplit_once(':')?;
+    let address = SocketAddr::new(ip.parse().ok()?, port.parse().ok()?);
+    Some(TransportAddr::Ip(address))
+}
+
+/// It means nothing on another machine.
+fn is_link_local(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V6(ip) if ip.is_unicast_link_local())
+}
+
+/// Docker takes its bridges from this range, and a machine may have many.
+fn is_of_containers(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(ip) if matches!(ip.octets(), [172, 16..=31, ..]))
 }
 
 /// An ordered stream of lines each way. iroh proved that the other end holds `peer`'s key; whether
@@ -154,19 +197,18 @@ impl Net {
         Address(self.endpoint.addr())
     }
 
-    /// The url of the relay that this node is behind. Blocks until there is one: a node that just
-    /// started takes a few seconds to choose.
-    pub fn relay(&self) -> Result<String, NetError> {
-        if !self.uses_relay {
-            return Err(NetError::NoRelay);
+    /// As [`Self::address`], with the relay if one can be reached. Blocks for a short time at most: a
+    /// node that just started takes a moment to choose one, and one without a network never does.
+    #[must_use]
+    pub fn address_with_relay(&self) -> Address {
+        if let Some(runtime) = self.runtime.as_ref().filter(|_| self.uses_relay) {
+            let online =
+                runtime.block_on(async { timeout(RELAY_TIMEOUT, self.endpoint.online()).await });
+            if online.is_err() {
+                tracing::warn!("no relay answers");
+            }
         }
-        let runtime = self.runtime.as_ref().ok_or(NetError::Stopped)?;
-        let online =
-            runtime.block_on(async { timeout(RELAY_TIMEOUT, self.endpoint.online()).await });
-        online.map_err(|_| NetError::RelayAway)?;
-        let address = self.endpoint.addr();
-        let relay = address.relay_urls().next().ok_or(NetError::RelayAway)?;
-        Ok(relay.to_string())
+        self.address()
     }
 
     /// Remembers an address, for when discovery does not know it.

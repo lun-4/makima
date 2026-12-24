@@ -152,7 +152,7 @@ makima daemon enroll <TICKET>
 makima daemon revoke <NODE> [--keep NODE]... [--decline NODE]... [--yes]
 makima ukai
 makima ukai web [--log-out | --export DIR]
-makima ukai phone
+makima ukai invite
 makima ukai nodes
 makima ukai project add [PATH] [--name NAME]
 makima ukai project list
@@ -201,7 +201,7 @@ If the daemon goes away before it has the session, the session stays with your m
 
 #### Machines and projects
 
-To join two machines, run `enroll --print-ticket` on one and `enroll <TICKET>` on the other, with a daemon running on both. A ticket lets in one machine, within 10 minutes. If the connection breaks before both know each other, `enroll` says so, and the same ticket works again on that machine. Machines connect directly where they can and through [iroh](https://www.iroh.computer/) relays where they cannot; the traffic is encrypted end to end either way. `--relay` picks your own relay, and `--no-discovery` keeps this machine's address out of iroh's public lookup. On the local network, daemons find each other by mDNS, without the internet; `--no-local-discovery` turns that off.
+To add a machine or a phone, run `ukai invite` on a machine you have. It prints a QR code for the phone, and the `enroll <TICKET>` command for the machine, which needs a daemon running too. `enroll --print-ticket` prints the ticket alone, for scripts. A ticket lets in one device, within 10 minutes. If the connection breaks before both know each other, `enroll` says so, and the same ticket works again on that device. Machines connect directly where they can and through [iroh](https://www.iroh.computer/) relays where they cannot; the traffic is encrypted end to end either way. `--relay` picks your own relay, and `--no-discovery` keeps this machine's address out of iroh's public lookup. On the local network, daemons find each other by mDNS, without the internet; `--no-local-discovery` turns that off.
 
 Every enrolled machine is fully trusted. `revoke` shuts one out for good, for example a stolen laptop. It lists the machines the revoked one had let in, which go with it unless you `--keep` them. It also lists the machines that any of those who go had revoked. These stay out unless you `--decline` that. Whom you keep changes both lists, so they are shown for your choice. A machine that another one of yours let in, before the machine you revoke from heard of it, is shut out too until you enroll it again.
 
@@ -241,7 +241,7 @@ A thread that asks for approval waits, and `list` says `waits for you`. Run `mak
 
 `web` prints an address that logs one browser in, once and within two minutes. `--log-out` ends all browser sessions of this machine.
 
-`phone` prints a QR code that makes a phone one of your devices, once and within 10 minutes. The phone needs the page from an `https://` server: `web --export` writes the files, and `daemon --phone-page` says where you put them, so that the code opens them by itself. The [ukai guide](/docs/ukai/#on-your-phone) goes through it.
+A phone scans the QR code of `invite`; `phone` is another name for it. The phone's browser needs a relay, and the page from an `https://` server: `web --export` writes the files, and `daemon --phone-page` says where you put them, so that the code opens them by itself. The [ukai guide](/docs/ukai/#on-your-phone) goes through it.
 
 #### Plugins of the daemon
 

@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const PROTOCOL_VERSION: u32 = 1;
+/// In [`Invitation::qr`].
+pub const DARK_MODULE: &str = "#";
 pub const HELLO: &str = "_ukai/hello";
 pub const EVENT: &str = "_ukai/event";
 pub const REFUSED_CODE: i64 = -32001;
@@ -131,9 +133,8 @@ pub enum Mark {
 // `"method" => Name { params } -> Answer, Mark;`
 requests! {
     "_ukai/nodes/list" => ListNodes {} -> Vec<NodeInfo>;
-    "_ukai/nodes/ticket" => CreateTicket {} -> String;
-    // A ticket for a phone, once this machine can be reached from anywhere.
-    "_ukai/nodes/invite" => InvitePhone {} -> Invitation;
+    // Lets in one device, a machine or a phone.
+    "_ukai/nodes/invite" => Invite {} -> Invitation;
     "_ukai/nodes/enroll" => Enroll { ticket: String } -> Enrolled, ChangesDirectory;
     // What a revocation with the same choices would do.
     "_ukai/nodes/impact" => RevocationImpactOf {
@@ -265,13 +266,25 @@ pub struct NodeInfo {
     pub client_only: bool,
 }
 
-/// What a phone needs to become one of the user's devices.
+/// What a machine or a phone needs to become one of the user's devices.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Invitation {
     pub ticket: String,
-    /// Opens the web client on the phone with the ticket. Without one, the user has not said where
+    /// Opens the web client on a phone with the ticket. Without one, the user has not said where
     /// phones find the page.
     pub url: Option<String>,
+    /// The QR code of `url`, or else of `ticket`: a string for each row, and in it a character for
+    /// each module, [`DARK_MODULE`] or another one. Whoever draws it puts light around it. Empty if
+    /// the text is too long for one.
+    pub qr: Vec<String>,
+}
+
+impl Invitation {
+    /// Run on a machine, this makes it one of the user's.
+    #[must_use]
+    pub fn command(&self) -> String {
+        format!("makima daemon enroll {}", self.ticket)
+    }
 }
 
 /// What revoking a node takes with it unless the user decides otherwise.

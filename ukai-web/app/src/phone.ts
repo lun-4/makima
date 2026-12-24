@@ -5,34 +5,33 @@
 import {
   type Entry,
   PEER_PROTOCOL_VERSION,
-  PHONE_SECRET_CHARS,
-  PHONE_TICKET_PREFIX,
   type Peer,
   REVOKED,
   type SignedEntry,
+  TICKET_PREFIX,
+  TICKET_SECRET_CHARS,
 } from "./generated/peer.ts";
 import type { NodeInfo } from "./generated/ukai.ts";
 import type { Link, Node, Stream } from "./net.d.ts";
 import { type Open, Lines, chunks } from "./wire.ts";
 
-const NODE_CHARS = 64;
+const TICKET = new RegExp(`${TICKET_PREFIX}([0-9a-f]{64})([0-9a-f]{${TICKET_SECRET_CHARS}})(\\S*)`);
 const STORED = "ukai.phone";
 /** The key that a ticket is being used with, until that is done. */
 const ENROLLING = "ukai.phone.enrolling";
 const DIAL_LIMIT_MS = 15_000;
+export const NO_RELAY =
+  "This code names no relay, and a browser can reach your machine through nothing else. Start `makima daemon` there without `--relay off`, check that it is online, and make a new code.";
 
-export type Ticket = { node: string; secret: string; relay: string };
+/** Without a relay it is of no use to a browser. */
+export type Ticket = { node: string; secret: string; relay: string | undefined };
 
-/** `undefined` when the text is no ticket. */
+/** Finds it anywhere in a text. `undefined` when there is none. */
 export function readTicket(text: string): Ticket | undefined {
-  const at = text.indexOf(PHONE_TICKET_PREFIX);
-  if (at < 0) return undefined;
-  const rest = text.slice(at + PHONE_TICKET_PREFIX.length).trim();
-  const node = rest.slice(0, NODE_CHARS);
-  const secret = rest.slice(NODE_CHARS, NODE_CHARS + PHONE_SECRET_CHARS);
-  const relay = rest.slice(NODE_CHARS + PHONE_SECRET_CHARS);
-  const isHex = /^[0-9a-f]+$/.test(node + secret) && secret.length === PHONE_SECRET_CHARS;
-  return isHex && /^https?:\/\/[^\s]+$/.test(relay) ? { node, secret, relay } : undefined;
+  const [, node, secret, places] = TICKET.exec(text) ?? [];
+  if (!node || !secret) return undefined;
+  const relay = places?.split(",").find((place) => /^https?:\/\/./.test(place));
+  return { node, secret, relay };
 }
 
 type Kept = {
@@ -133,6 +132,7 @@ export class Phone {
   /** Makes this browser one of the user's devices. It gets a key of its own, which stays here. */
   static async enroll(ticket: Ticket, name: string): Promise<Phone> {
     const { node, relay, secret } = ticket;
+    if (!relay) throw new Error(NO_RELAY);
     const key = enrollingKey(secret);
     const phone = new Phone({ key, relay, machines: [node], directory: {} }, name);
     await phone.#hold(phone.#dial(node, secret));

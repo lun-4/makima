@@ -18,7 +18,7 @@ use jiff::{Timestamp, tz::TimeZone};
 use makima_storage::auth::AUTH_DIR;
 use makima_storage::plans::PLANS_DIR;
 use makima_storage::{StateDir, now_millis, paths};
-use makima_ui::{Said, format_size, qr_code, transcript};
+use makima_ui::{Said, format_size, invitation_help, qr_lines, transcript};
 use smol::channel;
 use tracing::error;
 use ukai_client::Failure;
@@ -28,8 +28,8 @@ use ukai_daemon::{
 };
 use ukai_plugins::{Sources, check_config};
 use ukai_protocol::{
-    CommandInfo, CopyInfo, CopyPlan, EntryInfo, EntryState, Event, Invitation, Message, NewThread,
-    NodeInfo, Place, ProjectInfo, Remedy, RevocationImpact, StartedThread, ThreadInfo, ThreadState,
+    CommandInfo, CopyInfo, CopyPlan, EntryInfo, EntryState, Event, Message, NewThread, NodeInfo,
+    Place, ProjectInfo, Remedy, RevocationImpact, StartedThread, ThreadInfo, ThreadState,
     TransferState, ask,
 };
 
@@ -59,8 +59,6 @@ pub const DEFAULTS_MSG: &str = "going on without ukai.luau; workers start withou
 pub const NO_THREADS_MSG: &str = "no threads yet; start one with `makima ukai thread start`";
 pub const DELETE_THREAD_PROMPT: &str = "delete it for good? [y/N] ";
 pub const LOGGED_OUT_MSG: &str = "every browser of this machine has to log in again";
-pub const SCAN_MSG: &str = "scan it with your phone; it works once, for 10 minutes";
-pub const NO_PHONE_PAGE_MSG: &str = "open the web client on your phone and scan or paste this; it works once, for 10 minutes. With `makima daemon --phone-page <URL>` the code opens the page by itself";
 pub const EXPORTED_MSG: &str =
     "put these on an https:// server, and tell the daemon where with --phone-page";
 pub const FOLDER_GONE_MSG: &str = "the folder is gone, so the thread can only be read";
@@ -240,17 +238,12 @@ pub fn run(
             let address = client.request(ask::LogInBrowser {})?;
             writeln!(out, "{address}")?;
         }
-        UkaiAction::Phone => {
-            let Invitation { ticket, url } = client.request(ask::InvitePhone {})?;
-            let text = url.as_ref().unwrap_or(&ticket);
-            print_lines(&mut out, qr_code(text).unwrap_or_default())?;
+        UkaiAction::Invite => {
+            let invitation = client.request(ask::Invite {})?;
+            print_lines(&mut out, qr_lines(&invitation.qr))?;
+            let text = invitation.url.as_ref().unwrap_or(&invitation.ticket);
             writeln!(out, "{text}")?;
-            let help = if url.is_some() {
-                SCAN_MSG
-            } else {
-                NO_PHONE_PAGE_MSG
-            };
-            writeln!(out, "{help}")?;
+            print_lines(&mut out, invitation_help(&invitation))?;
         }
         UkaiAction::Thread { action } => threads(&mut client, action, input, out)?,
         UkaiAction::Models { on, refresh } => {
@@ -586,8 +579,8 @@ pub fn membership(
     let mut client = Client::connect(state, CLIENT_NAME)?;
     match action {
         DaemonAction::Enroll { ticket: None, .. } => {
-            let ticket = client.request(ask::CreateTicket {})?;
-            writeln!(out, "{ticket}")?;
+            let invitation = client.request(ask::Invite {})?;
+            writeln!(out, "{}", invitation.ticket)?;
         }
         DaemonAction::Enroll {
             ticket: Some(ticket),
@@ -1043,7 +1036,12 @@ mod tests {
             output(on_project(ProjectAction::Remove { project }), state).unwrap();
             assert!(folder.is_dir());
 
-            assert!(member(enroll_with(print_ticket(state)), state, "").is_err());
+            let ticket = print_ticket(state);
+            assert!(ticket.starts_with("ukai1") && ticket.split_whitespace().count() == 1);
+            assert!(member(enroll_with(ticket), state, "").is_err());
+            let invitation = output(UkaiAction::Invite, state).unwrap();
+            assert!(invitation.contains("makima daemon enroll ukai1"));
+            assert!(invitation.contains("██"), "{invitation}");
             let revoke = DaemonAction::Revoke {
                 node: "0a".repeat(32),
                 keep: Vec::new(),

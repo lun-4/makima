@@ -35,7 +35,8 @@ use ukai_daemon::{
 use ukai_directory::{Body, Directory, Key, Node, NodeId, SignedEntry};
 use ukai_net::{Link, Net};
 use ukai_protocol::{
-    Event, Hello, NodeInfo, PROTOCOL_VERSION, ProjectInfo, Refusal, Request, RevocationImpact,
+    Event, Hello, Invitation, NodeInfo, PROTOCOL_VERSION, ProjectInfo, Refusal, Request,
+    RevocationImpact,
 };
 
 const ELSEWHERE: &str = "elsewhere";
@@ -43,6 +44,7 @@ const CLIENT: &str = "test";
 /// How nodes talk to each other.
 const PEER_VERSION: u32 = 2;
 const VERSION: &str = "1.2.3";
+const ACTOR_SECRET: &str = "5ec2e75ec2e75ec2e75ec2e75ec2e75e";
 const NEVER: Duration = Duration::from_secs(3600);
 const OFTEN: Duration = Duration::from_millis(50);
 /// A dial to a node that is gone hangs for 15 seconds, so more of them would pile up.
@@ -468,7 +470,8 @@ fn sees_online(client: &mut Client, other: &str, online: bool) -> bool {
 }
 
 fn ticket(client: &mut Client) -> String {
-    client.request(&Request::CreateTicket {}).unwrap()
+    let invitation: Invitation = client.request(&Request::Invite {}).unwrap();
+    invitation.ticket
 }
 
 fn enroll(client: &mut Client, ticket: &str) -> Result<Value, ClientError> {
@@ -519,9 +522,7 @@ fn enroll_spends_a_ticket_and_projects_spread() {
     let lifetime = TICKET_LIFETIME.as_millis() as u64;
     desk.clock.fetch_add(lifetime, Ordering::Relaxed);
     refused(&mut at_tablet, &late);
-    tablet.clock.fetch_add(lifetime * 3, Ordering::Relaxed);
     let fresh = ticket(&mut at_desk);
-    refused(&mut at_tablet, &fresh);
     assert!(enroll(&mut at_tablet, "ukai1nonsense").is_err());
     assert!(
         enroll(&mut at_desk, &fresh).is_err(),
@@ -566,11 +567,8 @@ impl Actor {
 
     /// A ticket as a daemon would print it.
     fn ticket(&self) -> String {
-        let ticket =
-            json!({ "address": self.net.address(), "secret": "s", "expires_ms": u64::MAX });
-        let bytes = ticket.to_string().into_bytes();
-        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-        format!("ukai1{hex}")
+        let places = self.net.address().places().join(",");
+        format!("ukai1{}{ACTOR_SECRET}{places}", self.node())
     }
 
     /// What it says about itself, as the first entry of its directory.
@@ -622,6 +620,43 @@ fn an_enrollment_names_the_machine_to_update(version: u32, says: &str) {
     laptop_up.stop();
 }
 
+/// Nothing in a ticket says for which of the two it is.
+#[test]
+fn a_phone_and_a_machine_come_in_with_the_same_ticket() {
+    let (desk, laptop) = (Machine::new(), Machine::new());
+    let (desk_up, mut at_desk) = desk.up();
+    let (laptop_up, mut at_laptop) = laptop.up();
+    let answer = |phone: &Actor, ticket: &str| {
+        let link = phone.dial(&desk_up);
+        let mut hello = hello(Some(copies::secret_of(ticket)));
+        hello["client_only"] = json!(true);
+        say(&link, &hello);
+        assert_eq!(hear(&link)["type"], "hello");
+        hear(&link)
+    };
+    let used = ticket(&mut at_desk);
+    let phone = Actor::new(9);
+    assert_eq!(answer(&phone, &used)["type"], "welcome");
+    let id = phone.node();
+    let is_phone = |node: &NodeInfo| node.id == id && node.client_only;
+    assert!(nodes(&mut at_desk).iter().any(is_phone));
+    let refused = enroll(&mut at_laptop, &used).unwrap_err().to_string();
+    assert!(refused.contains(BAD_SECRET), "{refused}");
+
+    let next = ticket(&mut at_desk);
+    enroll(&mut at_laptop, &format!("makima daemon enroll {next}\n")).unwrap();
+    let late = ticket(&mut at_desk);
+    let lifetime = TICKET_LIFETIME.as_millis() as u64;
+    desk.clock.fetch_add(lifetime, Ordering::Relaxed);
+    let other = Actor::new(8);
+    for ticket in [next, late] {
+        assert_eq!(answer(&other, &ticket)["reason"], BAD_SECRET);
+    }
+    drop((phone, other, at_desk, at_laptop));
+    desk_up.stop();
+    laptop_up.stop();
+}
+
 /// Wherever the newcomer is cut off, it gets in with the ticket that it has.
 #[test_case(0 ; "before its hello was answered")]
 #[test_case(1 ; "before it was welcomed")]
@@ -631,7 +666,6 @@ fn an_enrollment_that_broke_off_goes_on_with_the_same_ticket(heard: usize) {
     let (desk_up, mut at_desk) = desk.up();
     let ticket = ticket(&mut at_desk);
     let secret = copies::secret_of(&ticket);
-    let secret = secret.as_str().unwrap();
     let newcomer = Actor::new(9);
     let link = newcomer.dial(&desk_up);
     say(&link, &hello(Some(secret)));
@@ -675,7 +709,7 @@ fn an_enrollment_is_reported_once_it_lasts(says: usize, enrolls: bool) {
             (enrolled, at_laptop)
         });
         let link = issuer.net.links().recv().unwrap();
-        assert_eq!(hear(&link)["secret"], "s");
+        assert_eq!(hear(&link)["secret"], ACTOR_SECRET);
         say(&link, &hello(None));
         assert_eq!(hear(&link)["type"], "welcome");
         let rest = [
@@ -718,7 +752,7 @@ fn a_node_that_is_revoked_while_it_is_greeted_stays_out() {
     let newcomer = Actor::new(9);
     let id = newcomer.node();
     let link = newcomer.dial(&desk_up);
-    say(&link, &hello(secret.as_str()));
+    say(&link, &hello(Some(secret)));
     assert_eq!(hear(&link)["type"], "hello");
     assert_eq!(hear(&link)["type"], "welcome");
     wait_until(&mut at_desk, |client| {
@@ -746,7 +780,7 @@ fn a_stranger_that_a_trusted_node_speaks_of_is_not_let_in() {
     let (member, stranger) = (Actor::new(9), Actor::new(8));
     let link = member.dial(&desk_up);
     for line in [
-        hello(secret.as_str()),
+        hello(Some(secret)),
         json!({ "type": "welcome" }),
         json!({ "type": "entries", "entries": [member.entry(), stranger.entry()] }),
         // The answer to this comes after the entries were taken.

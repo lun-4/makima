@@ -892,8 +892,7 @@ async fn perform(request: Request, shared: &Shared) -> Result<Value, RequestErro
     let changes_directory = request.is(Mark::ChangesDirectory);
     let answer = match request {
         Request::ListNodes {} => ask::ListNodes::written(mesh.nodes()),
-        Request::CreateTicket {} => ask::CreateTicket::written(mesh.create_ticket()?),
-        Request::InvitePhone {} => ask::InvitePhone::written(mesh.invite_phone()?),
+        Request::Invite {} => ask::Invite::written(mesh.invite()),
         Request::Enroll { ticket } => ask::Enroll::written(mesh.enroll(&ticket)?),
         Request::RevocationImpactOf {
             node,

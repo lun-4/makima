@@ -37,7 +37,7 @@ use daemon::Daemon;
 use home::{Departure, Go, Home, Wake};
 pub use look::web_look;
 pub use parts::format_size;
-pub use qr::qr_code;
+pub use qr::{invitation_help, qr_lines};
 pub use transcript::{Said, transcript};
 
 const WINDOW_TITLE: &str = "ukai";

@@ -6,7 +6,7 @@ import { createRoot } from "react-dom/client";
 import { Daemon } from "./daemon.ts";
 import look from "./generated/look.ts";
 import type { NodeInfo, ProjectInfo } from "./generated/ukai.ts";
-import { Phone, readTicket } from "./phone.ts";
+import { NO_RELAY, Phone, readTicket } from "./phone.ts";
 import { textOf } from "./rpc.ts";
 import { useStore } from "./ui/store.ts";
 import { Thread } from "./thread.ts";
@@ -55,7 +55,8 @@ function Enroll() {
   const [name, setName] = useState(daemon.name);
   const [problem, setProblem] = useState("");
   const [busy, setBusy] = useState(false);
-  const found = ticket ?? readTicket(text);
+  const found = readTicket(text) ?? ticket;
+  const trouble = found && !found.relay ? NO_RELAY : problem;
   const enroll = () => {
     if (!found || busy) return;
     setBusy(true);
@@ -70,10 +71,10 @@ function Enroll() {
     <main className="gate">
       <h1>ukai</h1>
       <p>Make this phone one of your devices, and use the threads of all your machines from here.</p>
-      {!ticket && (
+      {!ticket?.relay && (
         <>
           <p className="dim">
-            Run <code>makima ukai phone</code> on one of your machines and scan the code, or paste its text:
+            Run <code>makima ukai invite</code> on one of your machines and scan the code, or paste its text:
           </p>
           <textarea rows={4} value={text} aria-label="Ticket" onChange={(event) => setText(event.target.value)} />
         </>
@@ -82,12 +83,12 @@ function Enroll() {
         What your other devices call it
         <input value={name} onChange={(event) => setName(event.target.value)} />
       </label>
-      {problem && (
+      {trouble && (
         <p className="problem" role="alert">
-          {problem}
+          {trouble}
         </p>
       )}
-      <button type="button" className="good" disabled={!found || busy} onClick={enroll}>
+      <button type="button" className="good" disabled={!found?.relay || busy} onClick={enroll}>
         {busy ? "Connecting…" : "Connect"}
       </button>
       <p className="dim">Whoever has this phone can run commands on your machines. If you lose it, revoke it.</p>

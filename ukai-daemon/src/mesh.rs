@@ -23,16 +23,12 @@ use ukai_protocol::{Enrolled, Event, Invitation, NodeInfo, RevocationImpact};
 use crate::{
     server::Clients,
     state::{State, StateError},
+    ticket::{TICKET_SECRET_CHARS, Ticket, qr},
 };
 
 /// 2: a node says whose ticket it came in with.
 const PEER_PROTOCOL_VERSION: u32 = 2;
 pub const TICKET_LIFETIME: Duration = Duration::from_secs(600);
-const TICKET_PREFIX: &str = "ukai1";
-/// Then the node, a secret, and the url of its relay. It is short, to fit a QR code.
-const PHONE_TICKET_PREFIX: &str = "phone1";
-/// 128 bits, for something that works once and for 10 minutes.
-const PHONE_SECRET_CHARS: usize = 32;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(20);
 
 pub const REVOKED: &str = "this node was revoked";
@@ -41,10 +37,8 @@ pub const BAD_SECRET: &str = "the enrollment ticket was used or has expired";
 
 #[derive(Debug, Error)]
 pub enum MeshError {
-    #[error("that is not an enrollment ticket")]
+    #[error("that is no enrollment ticket, or one of another version of ukai")]
     BadTicket,
-    #[error("{BAD_SECRET}")]
-    Expired,
     #[error("a node cannot enroll with itself")]
     OwnTicket,
     #[error("the other node refused: {0}")]
@@ -77,33 +71,6 @@ pub enum MeshError {
     Net(#[from] NetError),
     #[error(transparent)]
     State(#[from] StateError),
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct Ticket {
-    address: Address,
-    secret: String,
-    expires_ms: u64,
-}
-
-impl Ticket {
-    fn encode(&self) -> Result<String, StateError> {
-        let bytes = serde_json::to_vec(self)?;
-        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-        Ok(format!("{TICKET_PREFIX}{hex}"))
-    }
-
-    fn decode(text: &str) -> Option<Self> {
-        let hex = text.trim().strip_prefix(TICKET_PREFIX)?;
-        if !hex.is_ascii() || hex.len() % 2 != 0 {
-            return None;
-        }
-        let bytes: Vec<u8> = (0..hex.len())
-            .step_by(2)
-            .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).ok())
-            .collect::<Option<_>>()?;
-        serde_json::from_slice(&bytes).ok()
-    }
 }
 
 /// What nodes say to each other. Each side says hello, then welcomes or refuses the other. Nothing
@@ -674,53 +641,32 @@ impl Mesh {
         self.clients.cut_distrusted(&directory);
     }
 
-    /// Answers when it expires.
-    fn issue(&self, secret: &str) -> u64 {
+    /// Makes a ticket. Blocks for a moment if no relay is known yet.
+    pub(crate) fn invite(&self) -> Invitation {
+        let address = self.net.address_with_relay();
+        let mut secret = generate_token();
+        secret.truncate(TICKET_SECRET_CHARS);
         let now = (self.state.now)();
         let expires_ms = now + TICKET_LIFETIME.as_millis() as u64;
-        let mut tickets = self.tickets.lock_unpoisoned();
-        tickets.retain(|_, expires| *expires > now);
-        tickets.insert(secret.to_owned(), expires_ms);
-        expires_ms
-    }
-
-    /// A phone reaches this node through its relay only. Blocks until there is one.
-    pub(crate) fn invite_phone(&self) -> Result<Invitation, MeshError> {
-        let relay = self.net.relay()?;
-        let mut secret = generate_token();
-        secret.truncate(PHONE_SECRET_CHARS);
-        self.issue(&secret);
-        let node = self.state.node;
-        let ticket = format!("{PHONE_TICKET_PREFIX}{node}{secret}{relay}");
-        let url = self.phone_page.as_ref();
-        Ok(Invitation {
-            // Nobody but the page itself sees what is behind the `#`.
-            url: url.map(|page| format!("{page}#{ticket}")),
-            ticket,
-        })
-    }
-
-    pub(crate) fn create_ticket(&self) -> Result<String, MeshError> {
-        let secret = generate_token();
-        let expires_ms = self.issue(&secret);
-        Ok(Ticket {
-            address: self.address(),
-            secret,
-            expires_ms,
+        {
+            let mut tickets = self.tickets.lock_unpoisoned();
+            tickets.retain(|_, expires| *expires > now);
+            tickets.insert(secret.clone(), expires_ms);
         }
-        .encode()?)
+        let ticket = Ticket { address, secret }.to_string();
+        // Nobody but the page itself sees what is behind the `#`.
+        let page = self.phone_page.as_ref();
+        let url = page.map(|page| format!("{page}#{ticket}"));
+        Invitation {
+            qr: qr(url.as_ref().unwrap_or(&ticket)),
+            ticket,
+            url,
+        }
     }
 
     /// Joins the mesh of the node that made the ticket. Blocks until it answered.
     pub(crate) fn enroll(&self, ticket: &str) -> Result<Enrolled, MeshError> {
-        let Ticket {
-            address,
-            secret,
-            expires_ms,
-        } = Ticket::decode(ticket).ok_or(MeshError::BadTicket)?;
-        if expires_ms <= (self.state.now)() {
-            return Err(MeshError::Expired);
-        }
+        let Ticket { address, secret } = Ticket::find(ticket).ok_or(MeshError::BadTicket)?;
         let node = address.node();
         if node == *self.state.node.as_bytes() {
             return Err(MeshError::OwnTicket);

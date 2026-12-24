@@ -50,19 +50,19 @@ systemctl --user enable --now makima-daemon
 loginctl enable-linger    # it goes on after you log out
 ```
 
-**3. On the laptop**, ask for a ticket. It lets in one machine and works for 10 minutes:
+**3. On the laptop**, ask for a code. It lets in one device, a machine or a [phone](#on-your-phone), and works for 10 minutes:
 
 ```bash
-makima daemon enroll --print-ticket
+makima ukai invite
 ```
 
-**4. On the desk**, use it:
+**4. On the desk**, run the command that it printed:
 
 ```bash
 makima daemon enroll <TICKET>
 ```
 
-In the TUI, `t` under **Machines** makes the ticket and `e` takes it. The two know each other now, and find each other again after a restart and in another network. All your machines trust each other fully, so only let in what is yours.
+In the TUI, `a` under **Machines** shows the same, and `e` takes a ticket. In the web client it is **Add a device**. The two know each other now, and find each other again after a restart and in another network. All your machines trust each other fully, so only let in what is yours.
 
 **5. On the laptop**, open the TUI in the folder you work on, and press `a`:
 
@@ -169,13 +169,7 @@ makima ukai web --export site/       # copy this folder to your web server
 makima daemon --phone-page https://example.org/ukai/
 ```
 
-Then show the code and scan it with the phone's camera:
-
-```bash
-makima ukai phone
-```
-
-In the TUI, `p` under **Machines** does the same. The code works once and for 10 minutes. The phone gets a key of its own, which never leaves its browser, and from then on it reaches all your machines. If one is off, it goes through another. Export the files again after you update makima.
+Then make a code as [for a machine](#from-nothing-to-a-thread-on-the-desk), with `makima ukai invite`, and scan it with the phone's camera. The phone gets a key of its own, which never leaves its browser, and from then on it reaches all your machines. If one is off, it goes through another. Export the files again after you update makima.
 
 A few things to know about it:
 

@@ -27,7 +27,7 @@ fn behind(relay: &TestRelay) -> Machine {
 }
 
 fn ticket(machine: &mut Machine) -> String {
-    let Invitation { ticket, .. } = machine.ask(&Request::InvitePhone {});
+    let Invitation { ticket, .. } = machine.ask(&Request::Invite {});
     ticket
 }
 

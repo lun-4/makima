@@ -118,12 +118,20 @@ test("a diff that does not fit asks for a snapshot", () => {
 });
 
 test("a ticket is read from an address or alone, and nothing else is one", () => {
-  const ticket = `phone1${"a".repeat(64)}${"b".repeat(32)}https://relay.example/`;
-  const found = { node: "a".repeat(64), secret: "b".repeat(32), relay: "https://relay.example/" };
-  assert.deepEqual(readTicket(ticket), found);
-  assert.deepEqual(readTicket(`https://page.example/#${ticket}`), found);
-  assert.equal(readTicket("phone1xyz"), undefined);
-  assert.equal(readTicket(ticket.replace("https:", "javascript:")), undefined);
+  const relay = "https://relay.example/";
+  const nowhere = `ukai1${"a".repeat(64)}${"b".repeat(32)}`;
+  const direct = "192.168.1.2:4000,2001:db8::1:4000";
+  const ticket = `${nowhere}${relay},${direct}`;
+  const found = { node: "a".repeat(64), secret: "b".repeat(32), relay };
+  for (const text of [ticket, `https://ukai1.example/#${ticket}`, `makima daemon enroll ${ticket}\n`]) {
+    assert.deepEqual(readTicket(text), found);
+  }
+  for (const text of [nowhere, nowhere + direct, ticket.replace("https:", "javascript:")]) {
+    assert.deepEqual(readTicket(text), { ...found, relay: undefined });
+  }
+  for (const text of ["", "ukai1xyz", ticket.replace("ukai1", "phone1"), nowhere.slice(0, -1)]) {
+    assert.equal(readTicket(text), undefined);
+  }
 });
 
 test("the newest entry of an author about something is kept", () => {

@@ -74,12 +74,7 @@ impl Tab {
                 ("l", "relocate"),
                 ("x", "remove"),
             ],
-            Self::Machines => &[
-                ("t", "ticket"),
-                ("p", "phone"),
-                ("e", "enroll"),
-                ("r", "revoke"),
-            ],
+            Self::Machines => &[("a", "add"), ("e", "enroll"), ("r", "revoke")],
             Self::Plugins => &[
                 ("Enter", "details"),
                 ("r", "reload"),
@@ -94,7 +89,7 @@ impl Tab {
         match self {
             Self::Threads => "No threads yet. Press n to start one.",
             Self::Projects => "No projects yet. Press a to add a folder.",
-            Self::Machines => "Only this machine so far. Press t for a ticket, or p for a phone.",
+            Self::Machines => "Only this machine so far. Press a to add another one or a phone.",
             Self::Plugins => "The daemon runs no plugins.",
         }
     }

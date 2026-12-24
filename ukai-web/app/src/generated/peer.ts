@@ -3,10 +3,6 @@
 
 export const PEER_PROTOCOL_VERSION = 2;
 
-export const PHONE_TICKET_PREFIX = "phone1";
-
-export const PHONE_SECRET_CHARS = 32;
-
 export const REVOKED = "this node was revoked";
 
 export type Peer =
@@ -17,6 +13,10 @@ export type Peer =
   | { type: "entries"; entries: Array<SignedEntry> };
 
 export type Contracts = Record<string, Version>;
+
+export const TICKET_PREFIX = "ukai1";
+
+export const TICKET_SECRET_CHARS = 32;
 
 export type Stamp = { wall_ms: number; counter: number };
 
