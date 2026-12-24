@@ -76,14 +76,19 @@ pub trait Provider: Any + Send + Sync {
 
 /// A provider whose every request asks the user to log in.
 pub fn unconfigured() -> Arc<dyn Provider> {
-    Arc::new(UnconfiguredProvider)
+    failing(NOT_CONFIGURED.into())
 }
 
-struct UnconfiguredProvider;
+/// A provider whose every request fails with {message}.
+pub fn failing(message: Arc<str>) -> Arc<dyn Provider> {
+    Arc::new(FailingProvider(message))
+}
+
+struct FailingProvider(Arc<str>);
 
 const NOT_CONFIGURED: &str = "no provider configured — run /login or `makima auth login`";
 
-impl Provider for UnconfiguredProvider {
+impl Provider for FailingProvider {
     fn stream_message<'a>(
         &'a self,
         _model: &'a Model,
@@ -98,7 +103,7 @@ impl Provider for UnconfiguredProvider {
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async {
             Err(AgentError::Config {
-                message: NOT_CONFIGURED.to_string(),
+                message: self.0.to_string(),
             })
         })
     }

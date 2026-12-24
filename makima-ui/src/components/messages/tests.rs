@@ -6,6 +6,8 @@ use crate::repaint::expect::{OWED, QUIET};
 use crate::selection::{Selection, SelectionZone};
 use crate::theme::InMemoryThemesProvider;
 use makima_agent::EventSender;
+use makima_agent::mcp::MCP_SERVERS_NOT_READY;
+use makima_agent::message_labels::ConfigSeq;
 use makima_agent::session::SessionEventPump;
 use makima_agent::test_util::MockBackend;
 use makima_agent::tools::{
@@ -1384,7 +1386,7 @@ fn user_annotation_renders_below_message() {
     panel.push(DisplayMessage::new(DisplayRole::User, "hello".into()));
     rebuild(&mut panel);
 
-    panel.annotate_last_user_message("2 MCP servers are not ready; no MCP tools exposed".into());
+    panel.annotate_last_user_message(MCP_SERVERS_NOT_READY.into());
     rebuild(&mut panel);
 
     let lines = panel.cache.segments()[0]
@@ -1393,7 +1395,7 @@ fn user_annotation_renders_below_message() {
         .map(|line| line.to_string())
         .collect::<Vec<_>>();
     assert!(lines[0].contains("hello"));
-    assert!(lines[1].contains("2 MCP servers are not ready"));
+    assert!(lines[1].contains(MCP_SERVERS_NOT_READY));
 }
 
 #[test]
@@ -3204,13 +3206,14 @@ fn theme_switch_repaints_highlighted_code() {
 const WIDE_ASSISTANT_LABEL: &str = "モデル";
 const RELABELLED: &str = "next";
 const LABELLED_MODEL: &str = "m-ü";
+const SWITCHED_MODEL: &str = "m-2";
 const LABELLED_TEXT: &str = "Hello world";
 const UNLABELLED_TEXT: &str = "summary";
 const LONG_THINKING: &str = "one\ntwo\nthree\nfour\nfive";
 
-fn labelled(role: DisplayRole, text: &str, generation: Option<u64>) -> DisplayMessage {
+fn labelled(role: DisplayRole, text: &str, config: Option<ConfigSeq>) -> DisplayMessage {
     DisplayMessage {
-        label_origin: LabelOrigin::Generation(generation),
+        label_origin: LabelOrigin::Config(config),
         ..DisplayMessage::new(role, text.into())
     }
 }
@@ -3222,7 +3225,8 @@ fn line_text(panel: &MessagesPanel, row: u32) -> String {
 
 /// Labels a policy returns replace the defaults once the host replies, a
 /// message of no turn keeps the default, and selection columns follow the
-/// label's display width. A new registration drops the cached answer.
+/// label's display width. A new registration drops the cached answer, and a
+/// second config gets its own even when it reuses the first one's generation.
 #[test]
 fn plugin_labels_render_and_select_by_display_width() {
     use makima_agent::journal::{JournalChange, JournalCommit, SessionJournal};
@@ -3243,27 +3247,33 @@ fn plugin_labels_render_and_select_by_display_width() {
     .unwrap();
     let agent = AgentId::generate();
     let journal = SessionJournal::default();
-    journal
-        .commit(JournalCommit {
-            changes: vec![JournalChange {
-                agent: Some(agent),
-                generation: 1,
-                change: StateChange::Config(StoredAgentConfig {
-                    cwd: String::new(),
-                    model: ModelId::new("p", LABELLED_MODEL),
-                    thinking: None,
-                    fast: false,
-                    workflow: false,
-                    compaction: None,
-                    mode: ModeDef::default_for(ModeId::Build).stored_snapshot(&AgentMode::Build),
-                    options: Default::default(),
-                }),
-            }],
-            ..Default::default()
-        })
-        .unwrap();
+    let run_model = |model: &str| {
+        journal
+            .commit(JournalCommit {
+                changes: vec![JournalChange {
+                    agent: Some(agent),
+                    generation: 1,
+                    change: StateChange::Config(StoredAgentConfig {
+                        cwd: String::new(),
+                        model: ModelId::new("p", model),
+                        thinking: None,
+                        fast: false,
+                        workflow: false,
+                        compaction: None,
+                        mode: ModeDef::default_for(ModeId::Build)
+                            .stored_snapshot(&AgentMode::Build),
+                        options: Default::default(),
+                    }),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+    };
+    run_model(LABELLED_MODEL);
     let mut labels = MessageLabels::new(host.event_handle().into());
     labels.observe(&Arc::new(journal.snapshot()));
+    let config = labels.configs().live(agent);
+    assert!(config.is_some());
     let mut panel = MessagesPanel::new(
         UiConfig {
             copy_markdown: false,
@@ -3272,8 +3282,8 @@ fn plugin_labels_render_and_select_by_display_width() {
         host.event_handle().into(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
-    panel.push(labelled(DisplayRole::Assistant, LABELLED_TEXT, Some(1)));
-    panel.push(labelled(DisplayRole::Thinking, LONG_THINKING, Some(1)));
+    panel.push(labelled(DisplayRole::Assistant, LABELLED_TEXT, config));
+    panel.push(labelled(DisplayRole::Thinking, LONG_THINKING, config));
     panel.push(labelled(DisplayRole::Assistant, UNLABELLED_TEXT, None));
     let settle = |panel: &mut MessagesPanel, labels: &mut MessageLabels| {
         let _ = panel.sync_labels(agent, labels);
@@ -3316,4 +3326,24 @@ fn plugin_labels_render_and_select_by_display_width() {
         line_text(&panel, 0),
         format!("{RELABELLED}> {LABELLED_TEXT}")
     );
+
+    run_model(SWITCHED_MODEL);
+    labels.observe(&Arc::new(journal.snapshot()));
+    panel.push(DisplayMessage::new(
+        DisplayRole::Thinking,
+        LONG_THINKING.into(),
+    ));
+    settle(&mut panel, &mut labels);
+    let heights = panel.segment_heights().to_vec();
+    let switched_row = heights[..heights.len() - 1].iter().sum::<u16>();
+    for (row, model) in [
+        (thinking_row, LABELLED_MODEL),
+        (switched_row, SWITCHED_MODEL),
+    ] {
+        let line = line_text(&panel, u32::from(row));
+        assert!(
+            line.starts_with(&format!("{model}[thinking]> ...")),
+            "{line}"
+        );
+    }
 }

@@ -1,17 +1,26 @@
 // pack.mjs <file>..: puts files into ../dist as gzip, without a date, so that the same file is the
-// same there. Then it writes down what they were built from, which a test in Rust compares.
+// same there. Then it writes down what they were built from, which build.rs compares.
+// pack.mjs --current <part>: succeeds if that part does not have to be built again.
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { basename, dirname, join, relative } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 
 const crate = dirname(dirname(fileURLToPath(import.meta.url)));
-const dist = join(crate, "dist");
-const SOURCES = {
-  net: ["net/Cargo.toml", "net/Cargo.lock", "net/build.sh", "net/src"],
-  app: ["app/package.json", "app/package-lock.json", "app/build.mjs", "app/tsconfig.json", "app/src"],
+const PARTS = {
+  net: {
+    built: ["net.js", "net.wasm"],
+    sources: ["net/Cargo.toml", "net/Cargo.lock", "net/build.sh", "net/src"],
+  },
+  app: {
+    built: ["index.html", "app.css", "app.js"],
+    sources: ["app/package.json", "app/package-lock.json", "app/build.mjs", "app/tsconfig.json", "app/src"],
+  },
 };
+
+const packed = (file) => `dist/${basename(file)}.gz`;
+const sumsFile = (part) => join(crate, "dist", `${part}.sums`);
 
 function files(path) {
   try {
@@ -22,20 +31,33 @@ function files(path) {
   }
 }
 
-export function pack(part, built) {
-  mkdirSync(dist, { recursive: true });
-  const lines = [];
-  const note = (path) => {
-    const sum = createHash("sha256").update(readFileSync(path)).digest("hex");
-    lines.push(`${sum}  ${relative(crate, path)}`);
-  };
-  for (const file of built) {
-    const packed = join(dist, `${basename(file)}.gz`);
-    writeFileSync(packed, gzipSync(readFileSync(file), { level: 9 }));
-    note(packed);
-  }
-  for (const file of SOURCES[part].flatMap(files)) note(join(crate, file));
-  writeFileSync(join(dist, `${part}.sums`), lines.join("\n") + "\n");
+function sums(part) {
+  const { built, sources } = PARTS[part];
+  const lines = [...built.map(packed), ...sources.flatMap(files)].map((path) => {
+    const sum = createHash("sha256").update(readFileSync(join(crate, path))).digest("hex");
+    return `${sum}  ${path}\n`;
+  });
+  return lines.join("");
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) pack("net", process.argv.slice(2));
+export function pack(part, built) {
+  mkdirSync(join(crate, "dist"), { recursive: true });
+  for (const file of built) {
+    writeFileSync(join(crate, packed(file)), gzipSync(readFileSync(file), { level: 9 }));
+  }
+  writeFileSync(sumsFile(part), sums(part));
+}
+
+function isCurrent(part) {
+  try {
+    return readFileSync(sumsFile(part), "utf8") === sums(part);
+  } catch {
+    return false;
+  }
+}
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  const [first, ...rest] = process.argv.slice(2);
+  if (first === "--current") process.exitCode = isCurrent(rest[0]) ? 0 : 1;
+  else pack("net", [first, ...rest]);
+}

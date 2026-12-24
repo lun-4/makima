@@ -8,7 +8,6 @@
 //! - After a stop, events up to the fence of `SESSION_CANCELLED` count for nothing.
 //! - Why a turn failed is also in the journal, in the `state` record with the change `turn`, for
 //!   whoever was away.
-#![allow(dead_code, reason = "`mod.rs` is not built yet")]
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -200,6 +199,10 @@ impl Lives {
     pub(crate) fn rests(&mut self, journal: &Journal) {
         self.working.clear();
         self.replaced(journal);
+    }
+
+    pub(crate) fn is_working(&self, agent: &str) -> bool {
+        self.working.contains(agent)
     }
 
     /// What plugins call the agent on screen, as [`Items`](super::items::Items) knows it.

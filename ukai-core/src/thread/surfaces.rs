@@ -28,7 +28,6 @@
 //!  |   \-- link lost, and it opens again with the same content --> Open, with what was written
 //!  +--- it was refused
 //! ```
-#![allow(dead_code, reason = "`mod.rs` is not built yet")]
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -57,8 +56,8 @@ use crate::{
     values::Raw,
     view::{Field, Surface, ThreadPart},
     wire::{
-        Bars, CommandWants, Entries, Failure, Key, Keymap, Maybe, Scope, Scoped, ScreenAct, Toast,
-        Toasts, WindowChanged, WindowCommand, WindowOpened, WindowTold,
+        Bars, CommandWants, Entries, Failure, Key, Keymap, Maybe, Scope, Scoped, ScreenAct,
+        ThreadsAsk, Toast, Toasts, WindowChanged, WindowCommand, WindowOpened, WindowTold,
     },
 };
 
@@ -110,10 +109,10 @@ pub(crate) enum Todo {
         code: i64,
         message: String,
     },
-    /// A plugin wants something of threads, in the shape of `makima_protocol::session`.
+    /// A plugin wants something of threads.
     Session {
         request: Raw,
-        asked: Raw,
+        asked: ThreadsAsk,
     },
     /// Show the form for a new thread.
     NewThread,

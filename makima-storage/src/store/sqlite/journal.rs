@@ -257,11 +257,14 @@ pub(super) fn publish(
     conn: &Connection,
     lease: &LeaseToken,
     session: &NewSession,
+    staged: u64,
     records: &[RecordIn],
     now: SystemTime,
 ) -> Result<AppendAck, StoreError> {
     match head(conn, &session.id)? {
-        Some(head) if head.phase == LIVE => return append(conn, lease, &session.id, 0, records),
+        Some(head) if head.phase == LIVE => {
+            return append(conn, lease, &session.id, staged, records);
+        }
         Some(_) => return Err(conflict(&session.id, 0)),
         None => {}
     }
@@ -272,7 +275,7 @@ pub(super) fn publish(
     )?;
     insert_session(conn, session, LIVE, now)?;
     let mut fold = SummaryFold::default();
-    let staged = move_staged(conn, &session.id, &mut fold)?;
+    move_staged(conn, &session.id, staged, &mut fold)?;
     insert_records(conn, &session.id, staged, records, &mut fold)?;
     write_summary(
         conn,
@@ -318,16 +321,19 @@ fn stage(
     Ok(())
 }
 
-/// Moves what [`publish_stage`] staged into the journal; the count moved.
+/// Moves the `count` records [`publish_stage`] staged into the journal, and
+/// drops any others.
 fn move_staged(
     conn: &Connection,
     session_id: &str,
+    count: u64,
     fold: &mut SummaryFold,
-) -> Result<u64, StoreError> {
+) -> Result<(), StoreError> {
     let mut staged = conn.prepare(
-        "SELECT ord, kind, payload FROM legacy_rewrites WHERE session_id = ?1 ORDER BY ord",
+        "SELECT ord, kind, payload FROM legacy_rewrites
+         WHERE session_id = ?1 AND ord < ?2 ORDER BY ord",
     )?;
-    let mut rows = staged.query([session_id])?;
+    let mut rows = staged.query(params![session_id, count])?;
     let mut insert = conn.prepare_cached(
         "INSERT INTO records (session_id, ord, kind, payload) VALUES (?1, ?2, ?3, ?4)",
     )?;
@@ -342,11 +348,14 @@ fn move_staged(
         next_ord += 1;
     }
     drop(rows);
+    if next_ord != count {
+        return Err(conflict(session_id, next_ord));
+    }
     conn.execute(
         "DELETE FROM legacy_rewrites WHERE session_id = ?1",
         [session_id],
     )?;
-    Ok(next_ord)
+    Ok(())
 }
 
 /// An empty journal: the summary columns start at the defaults the first
@@ -677,7 +686,8 @@ pub(super) fn mark_deleted(
 /// claimed, nor can a deleted one with any earlier lease but the one its
 /// delete ran under: a stalled owner's beat would otherwise take it back as
 /// if it were a session not yet published, even when the deleter took the
-/// stale lease over first.
+/// stale lease over first. A session taken over before it was published
+/// starts without the plugin state of its last owner.
 pub(super) fn claim(
     conn: &Connection,
     session_id: &str,
@@ -687,7 +697,8 @@ pub(super) fn claim(
     now: SystemTime,
 ) -> Result<Option<LeaseToken>, StoreError> {
     check_session_id(session_id)?;
-    if head(conn, session_id)?.is_some_and(|head| head.phase != LIVE) {
+    let head = head(conn, session_id)?;
+    if head.as_ref().is_some_and(|head| head.phase != LIVE) {
         return Ok(None);
     }
     if let Some(previous) = previous
@@ -699,11 +710,17 @@ pub(super) fn claim(
     let kept = previous
         .filter(|previous| previous.session_id == session_id)
         .map(|previous| previous.token.as_str());
-    let free = lease_row(conn, session_id)?.is_none_or(|(token, at)| {
-        kept == Some(token.as_str()) || !is_fresh(from_epoch_ms(at), now)
-    });
-    if !free {
-        return Ok(None);
+    let other = lease_row(conn, session_id)?.filter(|(token, _)| kept != Some(token.as_str()));
+    if let Some((_, at)) = other {
+        if is_fresh(from_epoch_ms(at), now) {
+            return Ok(None);
+        }
+        if head.is_none() {
+            conn.execute(
+                "DELETE FROM plugin_state WHERE session_id = ?1",
+                [session_id],
+            )?;
+        }
     }
     let token = match kept {
         Some(token) => token.to_owned(),

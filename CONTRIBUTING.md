@@ -10,6 +10,16 @@ Regarding AI use in PRs, describe how you used AI, even include the prompts if u
 
 Useful commands are in the `justfile` file, most useful probably is `just ci` that runs locally basically everything we run in the CI automatically to block PRs.
 
+`cargo build` needs nothing but Rust and a C compiler. `just test` and `just ci` also build ukai's web client, once and then only when it changed. For that you need node, and for its part in wasm:
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install --locked wasm-bindgen-cli@0.2.130   # the version in ukai-web/net/Cargo.toml
+# wasm-opt (from binaryen), and clang or zig, from your package manager
+```
+
+`nix develop` has all of it. `just web` builds only the page, which is enough to use it in a browser on your own machine.
+
 Rebuilds are slow mostly because of the linker, so dev builds skip debug info for the dependencies and for the C we build from source (`profile.dev.build-override` is where `cc` picks up `-g`). Our own crates keep theirs, so debugging makima feels the same as always, and if you ever want to step into a dependency, add `[profile.dev.package.<name>] debug = true`, or comment out `[profile.dev.package."*"]` in `Cargo.toml` to get all of them back.
 
 My most useful prompts:

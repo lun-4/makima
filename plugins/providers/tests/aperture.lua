@@ -125,6 +125,15 @@ t.case("anthropic_route_keeps_bare_host_and_vendor_id", function()
   t.eq(makima.json.decode(req.body).model, "anthropic/" .. ROUTED_MODEL)
 end)
 
+t.case("anthropic_route_refuses_long_context_as_anthropic_does", function()
+  t.with_env({ APERTURE_HOST = HOST }, function()
+    local instance, err = spec.prepare(t.provider_ctx({}), { id = "anthropic/" .. ROUTED_MODEL .. "-1m" }, {})
+    t.eq(instance, nil)
+    t.eq(err.kind, http.CONFIG_KIND)
+    t.has(err.message, ROUTED_MODEL .. " has no 1M context window")
+  end)
+end)
+
 t.case("google_route_uses_v1beta_and_bare_id", function()
   local req = sent("gemini/gemini-pro-latest", gemini_sse(), overrides("gemini", { base = "google" }))
   t.eq(req.url, HOST .. "/v1beta/models/gemini-pro-latest:streamGenerateContent?alt=sse")
@@ -170,6 +179,17 @@ t.case("routed_models_take_the_routed_tables", function()
   t.eq(described("ollama/qwen3").supports_thinking, false)
 end)
 
+t.case("claude_has_the_window_and_the_images_of_the_anthropic_provider", function()
+  for id, expected in pairs({
+    ["anthropic/claude-opus-5"] = { 1000000, 600, 110000000 },
+    ["anthropic/claude-opus-5-1m"] = { 1000000, 600, 110000000 },
+    ["anthropic/claude-haiku-4-5"] = { 200000, 100, 110000000 },
+  }) do
+    local model = described(id)
+    t.same({ model.context_window, model.max_images, model.max_request_image_bytes }, expected, id)
+  end
+end)
+
 t.case("overrides_win_over_routed_tables", function()
   local model = described(
     "anthropic/" .. ROUTED_MODEL,
@@ -182,8 +202,16 @@ t.case("overrides_win_over_routed_tables", function()
   t.eq(model.context_window, OVERRIDDEN_CONTEXT)
   t.eq(model.supports_vision, false)
   t.eq(model.supports_thinking, false)
-  local qwen = described("ollama/qwen3", overrides("ollama", { models = { qwen3 = { supports_thinking = true } } }))
+  local qwen = described(
+    "ollama/qwen3",
+    overrides(
+      "ollama",
+      { max_images = 1, max_request_image_bytes = 4000000, models = { qwen3 = { supports_thinking = true } } }
+    )
+  )
   t.eq(qwen.supports_thinking, true)
+  t.eq(qwen.max_images, 1)
+  t.eq(qwen.max_request_image_bytes, 4000000)
   local gemma = described("ikora-openai/gemma4", overrides("ikora-openai", { base = "llama-cpp" }))
   t.eq(gemma.supports_thinking, true)
 end)

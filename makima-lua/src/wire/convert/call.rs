@@ -69,6 +69,7 @@ pub(in crate::wire) fn wire_notice(
         level,
         key,
         agent_id,
+        turn_id,
         timeout_ms,
     } = notice;
     frontend::ClientNotice {
@@ -77,6 +78,7 @@ pub(in crate::wire) fn wire_notice(
         level: level.into(),
         key,
         agent_id,
+        turn_id,
         timeout_ms,
     }
 }
@@ -88,6 +90,7 @@ pub(in crate::wire) fn host_notice(notice: frontend::ClientNotice) -> (String, H
         level,
         key,
         agent_id,
+        turn_id,
         timeout_ms,
     } = notice;
     (
@@ -97,6 +100,7 @@ pub(in crate::wire) fn host_notice(notice: frontend::ClientNotice) -> (String, H
             level: level.into(),
             key,
             agent_id,
+            turn_id,
             timeout_ms,
         },
     )

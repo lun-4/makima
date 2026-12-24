@@ -3,7 +3,6 @@
 //! screen keeps only what is shown.
 //!
 //! [`Journal`]: super::journal::Journal
-#![allow(dead_code, reason = "`mod.rs` is not built yet")]
 
 use std::collections::BTreeMap;
 
@@ -206,9 +205,8 @@ impl Transcript {
             }
             Told::Input { state, messages } => {
                 if let Some(agent) = state.agent {
-                    let of = self.of(agent);
                     for (id, message) in messages {
-                        of.add(Some(id), message);
+                        self.of(agent.clone()).add(Some(id), message);
                     }
                 }
             }

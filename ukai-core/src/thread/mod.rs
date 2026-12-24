@@ -6,6 +6,7 @@
 //!      |                         ^                                                          |
 //!      |                         +------------------- its pause is over --------------------+
 //!      +-- the folder is gone --> Reading --> ReadOnly
+//!      +-- the list does not have it --> Unlisted, and after 2 s it is not there
 //! ```
 //!
 //! - Every line goes to the files in the order it came: what a worker sends before an answer counts
@@ -13,13 +14,17 @@
 //! - During a replay nothing is shown. What was there before stays on screen until `Ready`.
 //! - With the stream, everything that was asked is void. A message without a confirmation goes back
 //!   into the field, and a notice says that it may have arrived. [Asks](asks) stay.
-//! - `Leave` ends it once no message waits for its confirmation. The draft stays in the core.
+//! - `Leave` ends it once no message waits for its confirmation. The draft stays in the core. If the
+//!   thread is opened again before that, it gets a stream of its own.
+//! - A screen that opens a thread begins with [`ThreadLink::Opening`](crate::view::ThreadLink) and
+//!   nothing else.
 
 mod asks;
 mod buffer;
 mod calls;
 mod commands;
 mod composer;
+mod errands;
 mod items;
 mod journal;
 mod live;
@@ -32,6 +37,2045 @@ mod writers;
 #[cfg(test)]
 #[path = "../../tests/thread/journals.rs"]
 mod journals;
+
+use std::{collections::BTreeMap, mem, time::Duration};
+
+use makima_protocol::{
+    acp::{SESSION_CANCEL, SESSION_PROMPT},
+    method::{
+        ANSWERED, APPEARANCE, ASK_WITHDRAWN, COMMANDS_COMPLETE_UPDATE, COMMANDS_LIST,
+        COMMANDS_NEWS, COMMANDS_RUN, FILES_COMPLETE, FILES_LIST, JOURNAL, JOURNAL_SAVED,
+        JOURNAL_START, MESSAGE_LABEL, MODELS_LIST, MODES_LIST, QUEUE_REMOVE, SESSION_ADMITTED,
+        SESSION_BACKGROUND, SESSION_CANCELLED, SESSION_CONFIG, SESSION_EVENT, SESSION_INPUT,
+        SESSION_STATE, SESSION_SYNC, STATE_GET, STATE_SET, SUBSCRIBE, TOOL_BUF, TOOL_HEADERS,
+        TOOL_REDRAWN, UNSUBSCRIBED,
+    },
+    queue::{FIELD_IN_USE, RAN_ALREADY},
+    subscribe::{SessionParams, SubscribeParams},
+};
+use serde::Serialize;
+use ukai_json::from_str;
+use ukai_protocol::REFUSED_CODE;
+
+use self::{
+    asks::Asks,
+    calls::Calls,
+    commands::{Commands, Search, Wish},
+    composer::{Composer, MOST_RECALLED, Message, Picture, refuse_pictures},
+    errands::{Errand, Reading, Reply, Step as ErrandStep},
+    items::Items,
+    journal::{Cursor, Journal},
+    live::Lives,
+    queue::Queue,
+    setup::Setups,
+    surfaces::{Surfaces, Todo},
+    writers::Writer,
+};
+use crate::{
+    action::{ComposeAction, ThreadAction},
+    connection::{Call, Connection, Heard, NOT_HERE, Question},
+    input::Start,
+    known::{Known, NOT_CONNECTED},
+    part::{Part, Turn, json, read},
+    questions::{Asker, BROKEN},
+    time::{Pauses, Time},
+    values::{AskId, QuestionId, Raw, StreamId},
+    view::{Agent, Notice, Place, Thread as Listed, ThreadLink, ThreadPart, View},
+    wire::{
+        Admission, AskOver, Attachment, Body, BufferNews, CancelMeta, CancelOf, CommandList,
+        CommandNews, CommandOutcome, CommandReport, Completion, ConfigNews, Content, Entry,
+        Failure, Happened, Headers, History, HistoryOf, OPEN_THREAD, Page, PathCompletion,
+        PromptMeta, PromptOf, READ_THREAD, ReadOf, Redrawn, ReplayStart, RunOf, START, SavedUpTo,
+        Standing, Started, Stopped, Subscribed, ThreadOf, ThreadsAsk, UnqueueOf, Unqueued, Walked,
+        Workplace, WriterName,
+    },
+};
+
+/// How long a thread that was just started may be missing in the list.
+const LISTED_LIMIT: Duration = Duration::from_secs(2);
+/// As for the connection of the daemon part.
+const ALIVE_LIMIT: Duration = Duration::from_secs(4);
+const IDLE: &str = "idle";
+/// A message joins the turn that runs.
+const JOIN: &str = "join";
+const USER: &str = "user";
+const NOT_THERE: &str = "This thread is not there.";
+const CLOSED_THERE: &str = "Another client closed this thread";
+const OPENING: &str = "The thread is still being opened";
+const READ_ONLY: &str = "The folder of this thread is gone, so nothing can run there";
+const MAY_HAVE_ARRIVED: &str =
+    "The link broke, and this may have arrived. Look before you send it again.";
+const LACKS_PICTURES: &str =
+    "The link broke while a message was taken back, and its pictures did not come back with it";
+const NO_PICTURE: &str = "this picture is not there";
+
+/// What an answer of the worker is about.
+enum About {
+    Open,
+    Subscribe,
+    /// All asks are here.
+    Asked,
+    /// It is alive, which is all there is to know.
+    Alive,
+    Prompt {
+        agent: String,
+    },
+    Run {
+        is_known: bool,
+    },
+    /// The worker is past the command of this request.
+    Ran(i64),
+    /// Something that waits is to leave the queue.
+    Delete,
+    Edit,
+    Stop,
+    Headers,
+    Body(String),
+    Search(Search),
+    History,
+    /// What plugins call somebody who writes.
+    Name(Writer),
+    /// What the user wrote into a file.
+    Saved,
+    /// Only a failure is told.
+    Told,
+}
+
+enum Step {
+    /// There is no way to its machine yet, or it is not known.
+    Unreachable,
+    /// It is not in the list. After the time, or without one, it is not there.
+    Unlisted {
+        until: Option<Time>,
+    },
+    Opening,
+    Subscribing,
+    Ready,
+    /// The daemon reads the journal out, page by page.
+    Reading {
+        ask: AskId,
+        journal: Box<Journal>,
+    },
+    ReadOnly,
+    /// Without a time, only the user or another way changes something.
+    Resting {
+        until: Option<Time>,
+    },
+}
+
+/// What the screen has.
+#[derive(Default)]
+struct Told {
+    link: Option<ThreadLink>,
+    title: String,
+    agents: (Vec<Agent>, Option<String>),
+}
+
+struct Thread {
+    id: String,
+    appearance: Raw,
+    /// Nobody looks at it any more.
+    is_left: bool,
+    step: Step,
+    connection: Option<Connection<About>>,
+    lost: Option<(Time, String)>,
+    pauses: Pauses,
+    alive_by: Option<Time>,
+    journal: Journal,
+    /// From a replay that started over. It takes the place of the other one once it is complete.
+    coming: Option<Journal>,
+    cursor: Cursor,
+    lives: Lives,
+    calls: Calls,
+    items: Items,
+    asks: Asks,
+    queue: Queue,
+    commands: Commands,
+    workplaces: BTreeMap<String, Workplace>,
+    /// Requests of the worker that wait for the daemon.
+    errands: BTreeMap<AskId, (Raw, Errand)>,
+    /// The same, for what a thread has.
+    readings: BTreeMap<AskId, (Raw, Box<Reading>)>,
+    setups: Setups,
+    surfaces: Surfaces,
+    /// To be on screen next.
+    wanted: Option<Place>,
+    told: Told,
+}
+
+impl Thread {
+    fn new(id: String, screen: &Look) -> Self {
+        let surfaces = Surfaces::new(&id, screen.is_rich);
+        Self {
+            id,
+            appearance: screen.appearance.clone(),
+            is_left: false,
+            step: Step::Unreachable,
+            connection: None,
+            lost: None,
+            pauses: Pauses::default(),
+            alive_by: None,
+            journal: Journal::default(),
+            coming: None,
+            cursor: Cursor::default(),
+            lives: Lives::default(),
+            calls: Calls::new(screen.is_rich),
+            items: Items::default(),
+            asks: Asks::default(),
+            queue: Queue::default(),
+            commands: Commands::default(),
+            workplaces: BTreeMap::new(),
+            errands: BTreeMap::new(),
+            readings: BTreeMap::new(),
+            setups: Setups::new(screen.is_rich),
+            surfaces,
+            wanted: None,
+            told: Told::default(),
+        }
+    }
+
+    fn is_ready(&self) -> bool {
+        matches!(self.step, Step::Ready)
+    }
+
+    /// The agent on screen, once one is known.
+    fn agent(&self) -> Option<String> {
+        let agent = self.items.agent(&self.journal);
+        (!agent.is_empty()).then(|| agent.to_owned())
+    }
+
+    /// Why nothing can be sent.
+    fn barred(&self) -> Option<&str> {
+        match self.step {
+            Step::Ready => None,
+            Step::Reading { .. } | Step::ReadOnly => Some(READ_ONLY),
+            _ if self.lost.is_some() => Some(NOT_CONNECTED),
+            _ => Some(OPENING),
+        }
+    }
+
+    fn tell(&self, turn: &mut Turn<'_>, text: String, is_error: bool) {
+        let thread = self.is_left.then(|| self.id.clone());
+        turn.out.tell(Notice {
+            text,
+            is_error,
+            thread,
+        });
+    }
+
+    fn ask(&mut self, turn: &mut Turn<'_>, call: &Call, about: About) -> Option<i64> {
+        let connection = self.connection.as_mut()?;
+        Some(connection.ask(turn, call, about))
+    }
+
+    fn notify(&self, turn: &mut Turn<'_>, call: &Call) {
+        if let Some(connection) = &self.connection {
+            connection.tell(turn, call);
+        }
+    }
+
+    fn session(&self) -> SessionParams {
+        SessionParams {
+            session_id: self.id.clone(),
+        }
+    }
+
+    // The link
+
+    /// Follows what is known of the thread, for as long as nothing is on its way.
+    fn look_around(&mut self, turn: &mut Turn<'_>) {
+        match self.step {
+            Step::Unreachable | Step::Unlisted { .. } => self.reach(turn),
+            Step::ReadOnly if turn.known.has_threads => {
+                let info = turn.known.thread(&self.id);
+                if info.is_none_or(|info| !info.is_read_only) {
+                    self.step = Step::Unreachable;
+                    self.reach(turn);
+                }
+            }
+            Step::Ready => {
+                let Self {
+                    id,
+                    journal,
+                    calls,
+                    items,
+                    ..
+                } = self;
+                if let Some(call) = items.ask_headers(id, journal, calls) {
+                    self.ask(turn, &call, About::Headers);
+                }
+                for (writer, call) in self.items.ask_writers(&self.journal) {
+                    self.ask(turn, &call, About::Name(writer));
+                }
+                let root = self.journal.root().unwrap_or_default();
+                let is_working = self.lives.is_working(root);
+                let views = self.setups.views(&self.id, &self.journal, is_working);
+                if let Some(views) = views {
+                    self.notify(turn, &views);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn reach(&mut self, turn: &mut Turn<'_>) {
+        let Some(info) = turn.known.thread(&self.id) else {
+            if !turn.known.has_threads {
+                self.step = Step::Unreachable;
+            } else if !matches!(self.step, Step::Unlisted { .. }) {
+                let until = Some(turn.now.after(LISTED_LIMIT));
+                self.step = Step::Unlisted { until };
+            }
+            return;
+        };
+        let machine = info.machine.clone();
+        let (is_online, is_read_only) = (info.is_online, info.is_read_only);
+        self.step = Step::Unreachable;
+        let via = match &turn.known.way {
+            Ok(via) => *via,
+            Err(reason) => return self.away(turn.now, reason.clone()),
+        };
+        if !is_online {
+            let name = turn.known.machine_name(&machine).unwrap_or(&machine);
+            self.away(turn.now, format!("{name} is offline"));
+        } else if is_read_only {
+            let ask = self.read_on(turn, &machine, None);
+            let journal = Box::default();
+            self.step = Step::Reading { ask, journal };
+        } else {
+            self.connection = Some(Connection::open(turn, via));
+            self.step = Step::Opening;
+        }
+    }
+
+    /// The time does not start anew with each try.
+    fn away(&mut self, now: Time, reason: String) {
+        let since = self.lost.as_ref().map_or(now, |(since, _)| *since);
+        self.lost = Some((since, reason));
+    }
+
+    /// Everything that was asked is void.
+    fn void(&mut self, turn: &mut Turn<'_>, composer: &mut Composer) {
+        self.alive_by = None;
+        self.coming = None;
+        self.errands.clear();
+        self.readings.clear();
+        self.setups.lost();
+        self.surfaces.lost();
+        self.lives.lost();
+        self.calls.lost();
+        self.items.lost();
+        self.asks.lost();
+        self.commands.lost();
+        let returned = self.queue.lost();
+        composer.take_back(turn.known, returned.messages);
+        if returned.may_have_arrived {
+            self.tell(turn, MAY_HAVE_ARRIVED.to_owned(), true);
+        }
+        if returned.lacks_pictures {
+            self.tell(turn, LACKS_PICTURES.to_owned(), true);
+        }
+    }
+
+    fn lost(&mut self, turn: &mut Turn<'_>, composer: &mut Composer, reason: String) {
+        self.hang_up(turn, composer);
+        self.away(turn.now, reason);
+        let until = Some(turn.now.after(self.pauses.next()));
+        self.step = Step::Resting { until };
+    }
+
+    fn hang_up(&mut self, turn: &mut Turn<'_>, composer: &mut Composer) {
+        if let Some(connection) = self.connection.take() {
+            turn.out.close(connection.stream);
+        }
+        self.void(turn, composer);
+    }
+
+    /// What a daemon reads out needs no link of its own to stay on screen.
+    fn rests(&mut self) {
+        if !matches!(self.step, Step::ReadOnly) {
+            self.step = Step::Unreachable;
+        }
+    }
+
+    /// The daemon let go of the stream, and has the worker at its other end from here on.
+    fn opened(&mut self, turn: &mut Turn<'_>) {
+        self.notify(turn, &Call::new(APPEARANCE, &self.appearance));
+        let after_ord = self.cursor.after();
+        let params = SubscribeParams {
+            session_id: self.id.clone(),
+            after_ord,
+            log_version: after_ord.and(self.cursor.log_version),
+            held: false,
+        };
+        self.ask(turn, &Call::new(SUBSCRIBE, &params), About::Subscribe);
+        self.step = Step::Subscribing;
+    }
+
+    /// Everything up to now is here.
+    fn subscribed(&mut self, turn: &mut Turn<'_>, how: &Subscribed) {
+        self.cursor.caught_up(how.log_version, how.next_ord);
+        if let Some(journal) = self.coming.take() {
+            self.journal = journal;
+            self.lives.replaced(&self.journal);
+            self.items.replaced();
+        }
+        self.lives.ready();
+        self.step = Step::Ready;
+        self.lost = None;
+        self.pauses.worked();
+        let sync = Call::new(SESSION_SYNC, &self.session());
+        self.ask(turn, &sync, About::Asked);
+        self.ask_history(turn);
+        for (call, asked) in self.calls.ask_again(&self.journal) {
+            self.ask(turn, &asked, About::Body(call));
+        }
+        self.surfaces.ready();
+    }
+
+    fn ask_history(&mut self, turn: &mut Turn<'_>) {
+        let limit = MOST_RECALLED;
+        let call = Call::new(STATE_GET, &HistoryOf::InputHistory { limit });
+        self.ask(turn, &call, About::History);
+    }
+
+    // Without a worker
+
+    fn read_on(&self, turn: &mut Turn<'_>, machine: &str, after_ord: Option<u64>) -> AskId {
+        let of = ReadOf {
+            machine,
+            thread: &self.id,
+            after_ord,
+        };
+        let asker = Asker::Thread(self.id.clone());
+        turn.out.ask(asker, Call::new(READ_THREAD, &of))
+    }
+
+    /// For a plugin, maybe of another thread.
+    fn read_for(
+        &mut self,
+        turn: &mut Turn<'_>,
+        question: Raw,
+        reading: Box<Reading>,
+        after_ord: Option<u64>,
+    ) {
+        let of = ReadOf {
+            machine: &reading.machine,
+            thread: &reading.thread,
+            after_ord,
+        };
+        let asker = Asker::Thread(self.id.clone());
+        let ask = turn.out.ask(asker, Call::new(READ_THREAD, &of));
+        self.readings.insert(ask, (question, reading));
+    }
+
+    fn read_page(
+        &mut self,
+        turn: &mut Turn<'_>,
+        composer: &mut Composer,
+        mut journal: Box<Journal>,
+        answer: &Result<Raw, Failure>,
+    ) {
+        let page: Page = match answer {
+            Ok(answer) => match read(turn.out, READ_THREAD, answer) {
+                Some(page) => page,
+                None => return self.lost(turn, composer, NOT_HERE.to_owned()),
+            },
+            Err(failure) => return self.lost(turn, composer, failure.message.clone()),
+        };
+        for (_, record) in &page.records {
+            journal.read(turn.out, record);
+        }
+        let last = page.records.last().map(|(ord, _)| *ord);
+        let info = turn.known.thread(&self.id);
+        if let Some(info) = info.filter(|_| page.has_more && last.is_some()) {
+            let machine = info.machine.clone();
+            let ask = self.read_on(turn, &machine, last);
+            self.step = Step::Reading { ask, journal };
+            return;
+        }
+        self.journal = *journal;
+        self.cursor = Cursor::default();
+        self.lives.rests(&self.journal);
+        self.items.replaced();
+        self.asks.rest();
+        self.queue.rests();
+        self.surfaces.rest();
+        self.step = Step::ReadOnly;
+        self.lost = None;
+        self.pauses.worked();
+    }
+
+    /// What the daemon said to something that this thread asked.
+    fn answered(
+        &mut self,
+        turn: &mut Turn<'_>,
+        composer: &mut Composer,
+        ask: AskId,
+        answer: &Result<Raw, Failure>,
+    ) {
+        if matches!(&self.step, Step::Reading { ask: it, .. } if *it == ask) {
+            if let Step::Reading { journal, .. } = mem::replace(&mut self.step, Step::Unreachable) {
+                self.read_page(turn, composer, journal, answer);
+            }
+        } else if let Some((question, errand)) = self.errands.remove(&ask) {
+            let said = match (errand, answer) {
+                (Errand::Start { .. }, Ok(answer)) => Ok(read::<Started>(turn.out, START, answer)),
+                (Errand::Change, Ok(_)) => Ok(None),
+                (_, Err(failure)) => Err(failure),
+            };
+            let (reply, place) = errands::end(errand, said);
+            self.reply(turn, &question, reply);
+            self.wanted = place.or(self.wanted.take());
+        } else if let Some((question, mut reading)) = self.readings.remove(&ask) {
+            let page = match answer {
+                Ok(answer) => read::<Page>(turn.out, READ_THREAD, answer),
+                Err(failure) => {
+                    return self.reply(turn, &question, errands::refusal(&failure.message));
+                }
+            };
+            let Some(page) = page else {
+                return self.reply(turn, &question, errands::refusal(NOT_HERE));
+            };
+            match reading.read(turn.out, &page) {
+                Some(last) => self.read_for(turn, question, reading, Some(last)),
+                None => self.reply(turn, &question, reading.end(turn.known)),
+            }
+        }
+    }
+
+    // What the worker says
+
+    fn hear(&mut self, turn: &mut Turn<'_>, composer: &mut Composer, heard: Heard<About>) {
+        match heard {
+            Heard::Welcome(_) => {
+                let machine = turn.known.thread(&self.id).map(|it| it.machine.clone());
+                let of = ThreadOf {
+                    machine: &machine.unwrap_or_default(),
+                    thread: &self.id,
+                };
+                self.ask(turn, &Call::new(OPEN_THREAD, &of), About::Open);
+            }
+            Heard::TurnedAway(failure) => {
+                self.lost(turn, composer, failure.message);
+                // The daemon part tells the user what to do about it.
+                if failure.code == REFUSED_CODE {
+                    self.step = Step::Resting { until: None };
+                }
+            }
+            Heard::Notice { method, params } => {
+                // Whoever left only waits until the worker has everything.
+                if !self.is_left || method == SESSION_ADMITTED {
+                    self.hear_notice(turn, composer, &method, &params);
+                }
+            }
+            Heard::Question(question) => {
+                if !self.is_left {
+                    self.hear_question(turn, composer, &question);
+                }
+            }
+            Heard::Answer {
+                request,
+                about,
+                answer,
+            } => self.hear_answer(turn, composer, request, about, answer),
+        }
+    }
+
+    fn hear_notice(
+        &mut self,
+        turn: &mut Turn<'_>,
+        composer: &mut Composer,
+        method: &str,
+        params: &Raw,
+    ) {
+        let out = &mut *turn.out;
+        match method {
+            JOURNAL_START => {
+                if let Some(ReplayStart { after_ord }) = read(out, method, params) {
+                    self.cursor.started(after_ord);
+                    self.coming = after_ord.is_none().then(Journal::default);
+                }
+            }
+            JOURNAL => {
+                let Some(Entry {
+                    ord,
+                    is_live,
+                    record,
+                }) = read(out, method, params)
+                else {
+                    return;
+                };
+                self.cursor.received(ord, is_live);
+                if let Some(coming) = &mut self.coming {
+                    coming.apply(out, record);
+                    return;
+                }
+                let change = self.journal.apply(out, record);
+                self.lives.recorded(&change);
+                self.calls.recorded(&change);
+                self.items.recorded(&self.journal, &change);
+            }
+            JOURNAL_SAVED => {
+                if let Some(SavedUpTo { ord }) = read(out, method, params) {
+                    self.cursor.saved(ord);
+                }
+            }
+            SESSION_EVENT => {
+                if let Some(happened) = read(out, method, params) {
+                    self.happened(turn, happened);
+                }
+            }
+            SESSION_INPUT => {
+                if let Some(standing) = read::<Standing>(out, method, params) {
+                    self.lives.stands(&standing.agent, standing.status == IDLE);
+                    self.queue.stands(standing);
+                }
+            }
+            SESSION_CONFIG => {
+                if let Some(news) = read::<ConfigNews>(out, method, params) {
+                    let config = news.config.as_ref();
+                    let workplace = config.and_then(|it| read::<Workplace>(out, method, it));
+                    match workplace {
+                        Some(workplace) => self.workplaces.insert(news.agent.clone(), workplace),
+                        None => self.workplaces.remove(&news.agent),
+                    };
+                    let journal = self.coming.as_ref().unwrap_or(&self.journal);
+                    self.setups.configured(journal, news);
+                }
+            }
+            SESSION_STATE => {
+                if let Some(news) = read(out, method, params) {
+                    self.setups.stands(&news);
+                }
+            }
+            MODES_LIST => {
+                if let Some(modes) = read(out, method, params) {
+                    self.setups.have_modes(modes);
+                }
+            }
+            MODELS_LIST => {
+                if let Some(models) = read(out, method, params) {
+                    self.setups.have_models(models);
+                }
+            }
+            SESSION_ADMITTED => {
+                // A refused one is answered with an error, and that gives it back.
+                if let Some(Admission { request, outcome }) = read(out, method, params)
+                    && outcome.admitted.is_some()
+                    && let Ok(request) = request.text().parse()
+                {
+                    self.queue.confirmed(request);
+                }
+            }
+            SESSION_CANCELLED => {
+                if let Some(Stopped { agent, outcome }) = read(out, method, params) {
+                    if let Some(fence) = outcome.fence {
+                        self.lives.stopped(&agent, fence);
+                    }
+                    if let Some(reason) = outcome.refused {
+                        out.notice(reason, true);
+                    }
+                }
+            }
+            ANSWERED => {
+                if let Some(over) = read::<AskOver>(out, method, params) {
+                    self.asks.answered(out, &over);
+                }
+            }
+            ASK_WITHDRAWN => {
+                if let Some(over) = read(out, method, params) {
+                    self.asks.withdrawn(&over);
+                }
+            }
+            TOOL_BUF => {
+                let news = read::<BufferNews>(out, method, params);
+                let resync = news.and_then(|news| self.calls.updated(&self.id, news));
+                if let Some(resync) = resync {
+                    self.notify(turn, &resync);
+                }
+            }
+            TOOL_REDRAWN => {
+                if let Some(Redrawn { id, body }) = read(out, method, params) {
+                    self.calls.drawn(&id, Body { body });
+                }
+            }
+            COMMANDS_LIST => {
+                if let Some(CommandList { commands }) = read(out, method, params) {
+                    self.commands.listed(commands);
+                }
+            }
+            COMMANDS_NEWS => {
+                match read::<CommandReport>(out, method, params).map(|report| report.news) {
+                    Some(CommandNews::Ran { outcome }) => self.ran(turn, outcome),
+                    Some(CommandNews::Failed { message }) => out.notice(message, true),
+                    Some(CommandNews::Unknown) | None => {}
+                }
+            }
+            COMMANDS_COMPLETE_UPDATE => {
+                if let Some(completion) = read::<Completion>(out, method, params) {
+                    self.commands.completed(composer.writing(), completion);
+                }
+            }
+            UNSUBSCRIBED => self.lost(turn, composer, CLOSED_THERE.to_owned()),
+            _ => {
+                if self.surfaces.hear(out, turn.now, method, params) {
+                    self.do_todos(turn, composer);
+                }
+            }
+        }
+    }
+
+    /// What plugins or the user want, as [`Surfaces`] understood it.
+    fn do_todos(&mut self, turn: &mut Turn<'_>, composer: &mut Composer) {
+        for todo in self.surfaces.take_todos() {
+            match todo {
+                Todo::Tell(call) => self.notify(turn, &call),
+                Todo::Save(call) => {
+                    self.ask(turn, &call, About::Saved);
+                }
+                Todo::Reply(reply) => self.answer(turn, &reply),
+                Todo::Refuse {
+                    request,
+                    code,
+                    message,
+                } => self.reply(turn, &request, Reply::Refusal(code, message)),
+                Todo::Session { request, asked } => self.run(turn, request, asked),
+                Todo::NewThread => self.wanted = Some(Place::NewThread),
+                Todo::Turn { is_next } => self.turn_on(is_next),
+                Todo::DeleteNewest => {
+                    let agent = self.items.agent(&self.journal);
+                    if let Some(id) = self.queue.newest(agent) {
+                        self.unqueue(turn, &id, false);
+                    }
+                }
+                Todo::Mention => {
+                    composer.mention(turn.known);
+                    self.look_for(turn, composer);
+                }
+                Todo::NamesChanged { is_thinking } => self.items.names_changed(is_thinking),
+            }
+        }
+    }
+
+    /// Shows the agent after or before the one on screen.
+    fn turn_on(&mut self, is_next: bool) {
+        let agents = self.journal.agents();
+        let shown = self.items.agent(&self.journal);
+        let place = agents.iter().position(|agent| agent.id == shown);
+        let place = place.and_then(|place| {
+            if is_next {
+                place.checked_add(1)
+            } else {
+                place.checked_sub(1)
+            }
+        });
+        if let Some(agent) = place.and_then(|place| agents.into_iter().nth(place)) {
+            let agent = Some(agent.id).filter(|id| self.journal.root() != Some(id));
+            self.items.turn_to(agent);
+        }
+    }
+
+    /// Does what a plugin asks about threads.
+    fn run(&mut self, turn: &mut Turn<'_>, question: Raw, asked: ThreadsAsk) {
+        let Some(here) = turn.known.thread(&self.id) else {
+            return self.refuse(turn, &question);
+        };
+        match errands::begin(turn.known, here, asked) {
+            ErrandStep::Reply(reply) => self.reply(turn, &question, reply),
+            ErrandStep::Go(place, reply) => {
+                self.wanted = Some(place);
+                self.reply(turn, &question, reply);
+            }
+            ErrandStep::Ask(call, errand) => {
+                let ask = turn.out.ask(Asker::Thread(self.id.clone()), call);
+                self.errands.insert(ask, (question, errand));
+            }
+            ErrandStep::Read(reading) => self.read_for(turn, question, reading, None),
+        }
+    }
+
+    fn happened(&mut self, turn: &mut Turn<'_>, happened: Happened) {
+        let journal = self.coming.as_mut().unwrap_or(&mut self.journal);
+        let agent = happened.agent().or(journal.root()).map(str::to_owned);
+        let Some(agent) = agent else {
+            return;
+        };
+        let subagent = happened.subagent.as_ref();
+        if let Some(described) = subagent.and_then(|it| it.described.as_ref()) {
+            journal.name(&agent, &described.name);
+        }
+        self.lives.happened(turn.out, &agent, &happened);
+        self.setups.happened(journal, &agent, &happened.event);
+        self.calls.happened(journal, happened.event);
+    }
+
+    /// What came of a command.
+    fn ran(&self, turn: &mut Turn<'_>, outcome: CommandOutcome) {
+        match outcome {
+            CommandOutcome::Text { text } => self.tell(turn, text, false),
+            CommandOutcome::Aside => self.tell(turn, NOT_HERE.to_owned(), true),
+            CommandOutcome::Unknown => {}
+        }
+    }
+
+    fn hear_question(&mut self, turn: &mut Turn<'_>, composer: &mut Composer, question: &Question) {
+        let Question { id, method, params } = question;
+        let (out, now) = (&mut *turn.out, turn.now);
+        if self.surfaces.asked(out, now, id.clone(), method, params) {
+            return self.do_todos(turn, composer);
+        }
+        let info = turn.known.thread(&self.id);
+        let machine = info.map_or("", |info| &info.machine);
+        let machine = turn.known.machine_name(machine).unwrap_or(machine);
+        let Some(ask) = asks::ask(turn.out, method, params, machine) else {
+            return self.refuse(turn, id);
+        };
+        if let Some(reply) = self.asks.asked(id.clone(), ask) {
+            self.answer(turn, &reply);
+        }
+    }
+
+    fn refuse(&self, turn: &mut Turn<'_>, question: &Raw) {
+        if let Some(connection) = &self.connection {
+            connection.refuse_unknown(turn, question);
+        }
+    }
+
+    fn reply(&self, turn: &mut Turn<'_>, question: &Raw, reply: Reply) {
+        let Some(connection) = &self.connection else {
+            return;
+        };
+        match reply {
+            Reply::Answer(result) => connection.answer(turn, question, &result),
+            Reply::Refusal(code, reason) => connection.refuse(turn, question, code, &reason),
+        }
+    }
+
+    fn answer(&self, turn: &mut Turn<'_>, asks::Reply { request, result }: &asks::Reply) {
+        if let Some(connection) = &self.connection {
+            connection.answer(turn, request, result);
+        }
+    }
+
+    fn hear_answer(
+        &mut self,
+        turn: &mut Turn<'_>,
+        composer: &mut Composer,
+        request: i64,
+        about: About,
+        answer: Result<Raw, Failure>,
+    ) {
+        match (about, answer) {
+            (About::Open, Ok(_)) => self.opened(turn),
+            (About::Subscribe, Ok(answer)) => {
+                match read::<Subscribed>(turn.out, SUBSCRIBE, &answer) {
+                    Some(how) => {
+                        self.subscribed(turn, &how);
+                        self.do_todos(turn, composer);
+                    }
+                    None => self.lost(turn, composer, NOT_HERE.to_owned()),
+                }
+            }
+            (About::Open | About::Subscribe, Err(failure)) => {
+                self.lost(turn, composer, failure.message);
+            }
+            (About::Asked, Ok(_)) => self.asks.synced(),
+            (About::Prompt { .. }, Ok(_)) => self.queue.confirmed(request),
+            (About::Prompt { agent }, Err(failure)) => match self.queue.answered(request) {
+                Some(message) => self.give_back(turn, composer, message, failure),
+                // The agent had it, and its turn failed.
+                None => self.lives.failed(&agent, &failure.message),
+            },
+            (About::Run { .. }, Ok(outcome)) => {
+                self.queue.answered(request);
+                if let Some(outcome) = read(turn.out, COMMANDS_RUN, &outcome) {
+                    self.ran(turn, outcome);
+                }
+            }
+            (About::Run { is_known }, Err(failure)) => match self.queue.answered(request) {
+                Some(message) if !is_known => self.give_back(turn, composer, message, failure),
+                _ => self.tell(turn, failure.message, true),
+            },
+            (About::Ran(command), _) => self.queue.confirmed(command),
+            (about @ (About::Delete | About::Edit | About::Stop), answer) => {
+                let is_stop = matches!(about, About::Stop);
+                self.unqueued(turn, composer, request, is_stop, answer);
+            }
+            (About::Headers, Ok(headers)) => {
+                if let Some(headers) = read::<Headers>(turn.out, TOOL_HEADERS, &headers) {
+                    self.calls.headed(headers);
+                }
+            }
+            (About::Body(call), Ok(body)) => {
+                if let Some(body) = read::<Body>(turn.out, &call, &body) {
+                    self.calls.drawn(&call, body);
+                }
+            }
+            (About::Search(search), answer) => self.found(turn, composer, search, answer.ok()),
+            (About::History, Ok(history)) => {
+                if let Some(History { entries }) = read(turn.out, STATE_GET, &history) {
+                    composer.remembers(entries);
+                }
+            }
+            (About::Name(writer), Ok(name)) => {
+                let name = read::<WriterName>(turn.out, MESSAGE_LABEL, &name);
+                self.items.named(writer, name.and_then(|name| name.label));
+            }
+            (About::Saved, answer) => {
+                self.surfaces.saved(turn.out, answer.as_ref().map(drop));
+                self.do_todos(turn, composer);
+            }
+            (About::Told, Err(failure)) => self.tell(turn, failure.message, true),
+            (
+                About::Asked | About::Headers | About::Body(_) | About::History | About::Name(_),
+                Err(Failure { message, .. }),
+            ) => turn.out.log(format!("a worker did not answer: {message}")),
+            (About::Alive | About::Told, _) => {}
+        }
+    }
+
+    /// What went in before a stop is stopped with its turn, without a word. If nobody knows, the
+    /// message comes back: twice is better than not at all.
+    fn unqueued(
+        &mut self,
+        turn: &mut Turn<'_>,
+        composer: &mut Composer,
+        request: i64,
+        is_stop: bool,
+        answer: Result<Raw, Failure>,
+    ) {
+        let answer = answer.map(|answer| read::<Unqueued>(turn.out, QUEUE_REMOVE, &answer));
+        let found = match answer {
+            Ok(Some(Unqueued {
+                removed: Some(_),
+                images,
+            })) => Some(pictures(images)),
+            Ok(Some(_)) => {
+                if !is_stop {
+                    self.tell(turn, RAN_ALREADY.to_owned(), false);
+                }
+                None
+            }
+            Ok(None) => Some(Vec::new()),
+            Err(failure) => {
+                if !is_stop {
+                    self.tell(turn, failure.message, true);
+                }
+                is_stop.then(Vec::new)
+            }
+        };
+        let messages = self.queue.removed(request, found);
+        composer.take_back(turn.known, messages);
+    }
+
+    fn give_back(
+        &mut self,
+        turn: &mut Turn<'_>,
+        composer: &mut Composer,
+        message: Message,
+        failure: Failure,
+    ) {
+        composer.take_back(turn.known, vec![message]);
+        self.tell(turn, failure.message, true);
+    }
+
+    fn found(
+        &mut self,
+        turn: &mut Turn<'_>,
+        composer: &mut Composer,
+        search: Search,
+        answer: Option<Raw>,
+    ) {
+        match search {
+            Search::Walk(walk) => {
+                let found = answer.and_then(|it| read::<Walked>(turn.out, FILES_LIST, &it));
+                let wish = self.commands.walked(composer.writing(), walk, found);
+                self.wish(turn, wish);
+            }
+            Search::Paths(question) => {
+                let found =
+                    answer.and_then(|it| read::<PathCompletion>(turn.out, FILES_COMPLETE, &it));
+                if let Some(found) = found {
+                    self.commands.pointed(composer.writing(), question, found);
+                }
+            }
+        }
+    }
+
+    // What the user does
+
+    fn act(&mut self, turn: &mut Turn<'_>, composer: &mut Composer, act: ThreadAction) {
+        match act {
+            ThreadAction::Earlier => self.items.earlier(),
+            ThreadAction::Agent { agent } => {
+                let agent = agent.filter(|agent| self.journal.root() != Some(agent));
+                self.items.turn_to(agent);
+            }
+            ThreadAction::Look { call, is_seen } => {
+                let agent = self.agent().unwrap_or_default();
+                let asked = self.calls.look(&self.journal, &agent, &call, is_seen);
+                if let Some(asked) = asked.filter(|_| self.is_ready()) {
+                    self.ask(turn, &asked, About::Body(call));
+                }
+            }
+            ThreadAction::Click { call, line } => {
+                if self.is_ready()
+                    && let Some(clicked) = self.calls.click(&self.journal, &call, line)
+                {
+                    self.notify(turn, &clicked);
+                }
+            }
+            ThreadAction::Picture {
+                question,
+                item,
+                picture,
+            } => {
+                let agent = self.agent().unwrap_or_default();
+                let picture = self
+                    .journal
+                    .picture(&agent, item as usize, picture as usize);
+                let picture = picture.map(|it| ShownPicture {
+                    media_type: &it.media_type,
+                    data: &it.data,
+                });
+                answer_picture(turn, question, picture);
+            }
+            ThreadAction::Compose(act) => self.compose(turn, composer, act),
+            ThreadAction::Stop => self.stop(turn),
+            ThreadAction::Background => {
+                if self.is_ready() {
+                    let call = Call::new(SESSION_BACKGROUND, &self.session());
+                    self.ask(turn, &call, About::Told);
+                }
+            }
+            ThreadAction::DeleteQueued { id } => self.unqueue(turn, &id, false),
+            ThreadAction::EditQueued { id } => {
+                if composer.is_empty() {
+                    self.unqueue(turn, &id, true);
+                } else {
+                    turn.out.notice(FIELD_IN_USE.to_owned(), false);
+                }
+            }
+            ThreadAction::Permit { ask, choice } => {
+                let reply = self.asks.permit(&ask, choice);
+                self.answer_all(turn, reply);
+            }
+            ThreadAction::Answer { ask, answers } => {
+                let reply = self.asks.answer(&ask, answers);
+                self.answer_all(turn, reply);
+            }
+            ThreadAction::Done { ask } => {
+                let reply = self.asks.done(&ask);
+                self.answer_all(turn, reply);
+            }
+            ThreadAction::Configure(change) => {
+                if let Some(reason) = self.barred() {
+                    return turn.out.notice(reason.to_owned(), true);
+                }
+                let agent = self.agent().unwrap_or_default();
+                let call = Setups::configure(&self.id, &agent, &change);
+                self.ask(turn, &call, About::Told);
+            }
+            ThreadAction::Surface { name, id, event } => {
+                let agent = self.items.agent(&self.journal);
+                let (out, now) = (&mut *turn.out, turn.now);
+                self.surfaces.event(out, now, agent, (&name, id), &event);
+                self.do_todos(turn, composer);
+            }
+        }
+    }
+
+    fn answer_all(&self, turn: &mut Turn<'_>, reply: Option<asks::Reply>) {
+        if let Some(reply) = reply {
+            self.answer(turn, &reply);
+        }
+    }
+
+    fn compose(&mut self, turn: &mut Turn<'_>, composer: &mut Composer, act: ComposeAction) {
+        let known = &mut *turn.known;
+        match act {
+            ComposeAction::Write(written) => {
+                if composer.write(known, written) {
+                    self.look_for(turn, composer);
+                }
+            }
+            ComposeAction::Take { choice } => {
+                if composer.choose(known, choice) {
+                    self.look_for(turn, composer);
+                }
+            }
+            ComposeAction::Recall { is_older } => composer.recall(is_older),
+            ComposeAction::Attach {
+                id,
+                name,
+                media_type,
+                bytes,
+            } => {
+                let agent = self.items.agent(&self.journal);
+                let workplace = self.workplaces.get(agent);
+                if workplace.is_some_and(|it| !it.model.has_vision) {
+                    return refuse_pictures(turn.out);
+                }
+                let picture = Picture {
+                    name,
+                    media_type,
+                    data: String::new(),
+                };
+                composer.attach(turn.out, id, picture, bytes);
+            }
+            ComposeAction::Attached { id, data } => composer.attached(turn.out, id, data),
+            ComposeAction::Detach { id } => composer.detach(id),
+            ComposeAction::Send => {
+                let agent = self.agent().unwrap_or_default();
+                let message = composer.send(known, turn.out, &agent, self.barred());
+                if let Some(message) = message {
+                    self.send(turn, composer, agent, message);
+                }
+            }
+            ComposeAction::Unhold => composer.unhold(),
+        }
+    }
+
+    /// Looks for candidates for what was typed.
+    fn look_for(&mut self, turn: &mut Turn<'_>, composer: &mut Composer) {
+        let agent = self.items.agent(&self.journal);
+        let workplace = self.workplaces.get(agent);
+        let cwd = match workplace {
+            Some(workplace) => &workplace.cwd,
+            None => turn.known.thread(&self.id).map_or("", |info| &info.cwd),
+        };
+        let place = commands::Place {
+            session: &self.id,
+            agent: Some(agent).filter(|agent| !agent.is_empty()),
+            cwd,
+            mode: workplace.map_or("", |workplace| &workplace.mode.id),
+        };
+        let is_linked = matches!(self.step, Step::Ready);
+        let wishes = self.commands.look(composer.writing(), &place, is_linked);
+        for wish in wishes {
+            self.wish(turn, Some(wish));
+        }
+    }
+
+    fn wish(&mut self, turn: &mut Turn<'_>, wish: Option<Wish>) {
+        match wish {
+            Some((Some(search), call)) => {
+                self.ask(turn, &call, About::Search(search));
+            }
+            Some((None, call)) => self.notify(turn, &call),
+            None => {}
+        }
+    }
+
+    /// Only over a link that is [ready](Step::Ready).
+    fn send(
+        &mut self,
+        turn: &mut Turn<'_>,
+        composer: &mut Composer,
+        agent: String,
+        message: Message,
+    ) {
+        self.lives.sent(&agent);
+        let Message { text, pictures } = &message;
+        let pictures = pictures.iter().map(|picture| Content::Image {
+            data: &picture.data,
+            mime_type: &picture.media_type,
+        });
+        let written = (!text.is_empty()).then_some(Content::Text { text });
+        let content = pictures.chain(written).collect();
+        let named = Some(agent.as_str()).filter(|agent| !agent.is_empty());
+        let is_command = Commands::is_command(text);
+        let is_known = !is_command || self.commands.knows(text);
+        let request = if is_command {
+            let run = RunOf {
+                session_id: &self.id,
+                agent: named,
+                input: content,
+            };
+            let request = self.ask(
+                turn,
+                &Call::new(COMMANDS_RUN, &run),
+                About::Run { is_known },
+            );
+            // The answer comes when the command ends. The worker takes one after the other, so once
+            // it answers this it has the command.
+            let sync = Call::new(SESSION_SYNC, &self.session());
+            request.inspect(|request| {
+                self.ask(turn, &sync, About::Ran(*request));
+            })
+        } else {
+            let prompt = PromptOf {
+                session_id: &self.id,
+                prompt: content,
+                meta: PromptMeta {
+                    agent: named.filter(|agent| self.journal.root() != Some(agent)),
+                    when: JOIN,
+                    origin: USER,
+                    draws: false,
+                },
+            };
+            let agent = agent.clone();
+            self.ask(
+                turn,
+                &Call::new(SESSION_PROMPT, &prompt),
+                About::Prompt { agent },
+            )
+        };
+        if composer.remember(text) {
+            let push = HistoryOf::PushInputHistory {
+                entry: text,
+                limit: MOST_RECALLED,
+            };
+            self.ask(turn, &Call::new(STATE_SET, &push), About::Alive);
+            // Other clients add to it too.
+            self.ask_history(turn);
+        }
+        if let Some(request) = request {
+            self.queue.sends(request, agent, message, !is_known);
+        }
+    }
+
+    fn unqueue(&mut self, turn: &mut Turn<'_>, id: &str, is_edited: bool) {
+        if let Some(reason) = self.barred() {
+            return turn.out.notice(reason.to_owned(), true);
+        }
+        let agent = self.agent().unwrap_or_default();
+        let Some((id, waits)) = self.queue.entry(&agent, id) else {
+            return turn.out.notice(RAN_ALREADY.to_owned(), false);
+        };
+        let about = if is_edited {
+            About::Edit
+        } else {
+            About::Delete
+        };
+        let request = self.remove(turn, &agent, &id, about);
+        if let Some(request) = request.filter(|_| is_edited) {
+            self.queue.takes_back(vec![(request, waits)]);
+        }
+    }
+
+    fn remove(&mut self, turn: &mut Turn<'_>, agent: &str, id: &Raw, about: About) -> Option<i64> {
+        let of = UnqueueOf {
+            session_id: &self.id,
+            agent,
+            id,
+        };
+        let call = Call::new(QUEUE_REMOVE, &of);
+        self.ask(turn, &call, about)
+    }
+
+    /// Whatever waits would end with the turn, and nobody would have it.
+    fn stop(&mut self, turn: &mut Turn<'_>) {
+        let Some(agent) = self.agent().filter(|_| self.is_ready()) else {
+            return;
+        };
+        let mut asked = Vec::new();
+        for (id, waits) in self.queue.messages(&agent) {
+            let request = self.remove(turn, &agent, &id, About::Stop);
+            asked.extend(request.map(|request| (request, waits)));
+        }
+        if !asked.is_empty() {
+            self.queue.takes_back(asked);
+        }
+        let cancel = CancelOf {
+            session_id: &self.id,
+            meta: CancelMeta {
+                agent: Some(&agent),
+                displayed: self.queue.presentation(&agent),
+            },
+        };
+        self.notify(turn, &Call::new(SESSION_CANCEL, &cancel));
+    }
+
+    // Time and the screen
+
+    fn deadline(&self) -> Option<Time> {
+        let of_step = match self.step {
+            Step::Unlisted { until } | Step::Resting { until } => until,
+            _ => None,
+        };
+        let of_link = of_step.into_iter().chain(self.alive_by);
+        of_link.chain(self.surfaces.deadline()).min()
+    }
+
+    fn late(&mut self, turn: &mut Turn<'_>, composer: &mut Composer) {
+        let is_over = |at: Time| at <= turn.now;
+        if self.alive_by.is_some_and(is_over) {
+            let info = turn.known.thread(&self.id);
+            let machine = info.map(|info| info.machine.as_str());
+            let reason = turn.known.silence_of(machine);
+            return self.lost(turn, composer, reason);
+        }
+        match self.step {
+            Step::Unlisted { until } if until.is_some_and(is_over) => {
+                self.step = Step::Unlisted { until: None };
+                self.away(turn.now, NOT_THERE.to_owned());
+            }
+            Step::Resting { until } if until.is_some_and(is_over) => self.step = Step::Unreachable,
+            _ => {}
+        }
+        self.surfaces.late(turn.now);
+        self.do_todos(turn, composer);
+    }
+
+    fn link(&self) -> ThreadLink {
+        match (&self.step, &self.lost) {
+            (Step::Ready, _) => ThreadLink::Ready,
+            (Step::ReadOnly, _) => ThreadLink::ReadOnly,
+            (_, Some((since, reason))) => ThreadLink::Lost {
+                since: *since,
+                reason: reason.clone(),
+            },
+            (_, None) => ThreadLink::Opening,
+        }
+    }
+
+    fn show(&mut self, known: &Known, composer: &mut Composer, parts: &mut Vec<ThreadPart>) {
+        let link = self.link();
+        if self.told.link.as_ref() != Some(&link) {
+            self.told.link = Some(link.clone());
+            parts.push(ThreadPart::Link(link));
+        }
+        let info: Option<&Listed> = known.thread(&self.id);
+        let title = self
+            .journal
+            .title()
+            .or(info.map(|info| info.title.as_str()));
+        if let Some(title) = title.filter(|title| self.told.title != *title) {
+            title.clone_into(&mut self.told.title);
+            parts.push(ThreadPart::Title(title.to_owned()));
+        }
+        if !matches!(self.step, Step::Subscribing) {
+            let shown = self.agent();
+            let agents = (self.journal.agents(), shown.clone());
+            if self.told.agents != agents {
+                self.told.agents.clone_from(&agents);
+                let (agents, shown) = agents;
+                parts.push(ThreadPart::Agents { agents, shown });
+            }
+            let agent = shown.unwrap_or_default();
+            self.items.show(&self.journal, &mut self.calls, parts);
+            let writer = self.items.live_writer(&self.journal);
+            self.lives.written_by(writer);
+            self.lives.show(&agent, parts);
+            self.setups.show(&agent, parts);
+            self.surfaces.show(&agent, parts);
+            self.calls.show(&self.journal, parts);
+            self.queue.show(&agent, parts);
+        }
+        self.asks.show(parts);
+        composer.show(parts);
+    }
+}
+
+#[derive(Serialize)]
+struct ShownPicture<'a> {
+    #[serde(rename = "type")]
+    media_type: &'a str,
+    data: &'a str,
+}
+
+/// Exactly one answer, whatever became of the thread.
+fn answer_picture(turn: &mut Turn<'_>, question: QuestionId, picture: Option<ShownPicture<'_>>) {
+    let picture = picture.and_then(|picture| from_str(&json(&picture)).ok());
+    let answer = picture.ok_or_else(|| NO_PICTURE.to_owned());
+    turn.out.answer(question, answer);
+}
+
+/// Those of a message that came out of the queue, which has no names for them.
+fn pictures(images: Vec<Attachment>) -> Vec<Picture> {
+    let images = images.into_iter().filter_map(|image| match image {
+        Attachment::Image { data, media_type } => Some((data, media_type)),
+        Attachment::Unknown => None,
+    });
+    let pictures = (1..)
+        .zip(images)
+        .map(|(number, (data, media_type))| Picture {
+            name: format!("image {number}"),
+            media_type,
+            data,
+        });
+    pictures.collect()
+}
+
+/// Of the [`Screen`](crate::Screen).
+struct Look {
+    is_rich: bool,
+    appearance: Raw,
+}
+
+/// Every thread that somebody looks at, or that still has something to send.
+pub(crate) struct Threads {
+    look: Look,
+    is_awake: bool,
+    open: BTreeMap<String, Thread>,
+    /// Nobody looks at them any more. They go once the worker has what was sent.
+    leaving: Vec<Thread>,
+    /// By thread, also of those that were left with more in the field than a text.
+    composers: BTreeMap<String, Composer>,
+}
+
+impl Threads {
+    pub(crate) fn new(start: &Start) -> Self {
+        Self {
+            look: Look {
+                is_rich: start.screen.is_rich,
+                appearance: start.screen.appearance.clone(),
+            },
+            is_awake: false,
+            open: BTreeMap::new(),
+            leaving: Vec::new(),
+            composers: BTreeMap::new(),
+        }
+    }
+
+    pub(crate) fn open(&mut self, turn: &mut Turn<'_>, id: String) {
+        if self.open.contains_key(&id) {
+            return;
+        }
+        let composer = self.composers.entry(id.clone());
+        let composer = composer.or_insert_with(|| Composer::new(id.clone(), turn.known));
+        composer.opens();
+        turn.known.open_threads.insert(id.clone());
+        let thread = Thread::new(id.clone(), &self.look);
+        self.open.insert(id, thread);
+    }
+
+    pub(crate) fn leave(&mut self, turn: &mut Turn<'_>, id: &str) {
+        turn.known.open_threads.remove(id);
+        if let Some(mut thread) = self.open.remove(id) {
+            thread.is_left = true;
+            self.leaving.push(thread);
+            self.sweep(turn);
+        }
+    }
+
+    pub(crate) fn act(&mut self, turn: &mut Turn<'_>, id: &str, act: ThreadAction) {
+        // A picture may be read when its thread was left already.
+        let mut threads = self.open.get_mut(id).into_iter().chain(&mut self.leaving);
+        let thread = threads.find(|thread| thread.id == id);
+        match (thread, self.composers.get_mut(id), act) {
+            (Some(thread), Some(composer), act) => {
+                thread.act(turn, composer, act);
+                self.deliver(turn, id);
+                self.sweep(turn);
+            }
+            (_, _, ThreadAction::Picture { question, .. }) => answer_picture(turn, question, None),
+            (_, Some(composer), ThreadAction::Compose(ComposeAction::Attached { id, data })) => {
+                composer.attached(turn.out, id, data);
+            }
+            _ => {}
+        }
+    }
+
+    /// Sends a message that waited for its pictures.
+    fn deliver(&mut self, turn: &mut Turn<'_>, id: &str) {
+        let Some(composer) = self.composers.get_mut(id) else {
+            return;
+        };
+        let Some(agent) = composer.due() else {
+            return;
+        };
+        let mut threads = self.open.get_mut(id).into_iter().chain(&mut self.leaving);
+        let Some(thread) = threads.find(|it| it.id == id && it.is_ready()) else {
+            return composer.stays(turn.out, NOT_CONNECTED);
+        };
+        let message = composer.take(turn.known);
+        if message != Message::default() {
+            thread.send(turn, composer, agent, message);
+        }
+    }
+
+    /// Lets go of what was left and has nothing to wait for any more.
+    fn sweep(&mut self, turn: &mut Turn<'_>) {
+        let Self {
+            open,
+            leaving,
+            composers,
+            ..
+        } = self;
+        leaving.retain_mut(|thread| {
+            let is_held = composers.get(&thread.id).is_some_and(Composer::is_held);
+            let is_busy = !thread.queue.is_settled() || thread.surfaces.is_saving();
+            let is_kept = thread.is_ready() && (is_held || is_busy);
+            if !is_kept {
+                thread.surfaces.left(turn.out);
+            }
+            if !is_kept && let Some(connection) = thread.connection.take() {
+                turn.out.close(connection.stream);
+            }
+            is_kept
+        });
+        composers.retain(|id, composer| {
+            let is_followed = open.contains_key(id) || leaving.iter().any(|it| it.id == *id);
+            if !is_followed && composer.is_held() {
+                composer.stays(turn.out, NOT_CONNECTED);
+            }
+            is_followed || composer.has_pictures()
+        });
+    }
+
+    /// Follows the lists, for the threads that wait for something there.
+    pub(crate) fn look_around(&mut self, turn: &mut Turn<'_>) {
+        if self.is_awake {
+            for thread in self.open.values_mut() {
+                thread.look_around(turn);
+            }
+        }
+    }
+
+    pub(crate) fn awake(&mut self, turn: &mut Turn<'_>) {
+        self.is_awake = true;
+        for thread in self.open.values_mut() {
+            match thread.step {
+                Step::Resting { .. } => thread.step = Step::Unreachable,
+                Step::Ready if thread.alive_by.is_none() => {
+                    thread.alive_by = Some(turn.now.after(ALIVE_LIMIT));
+                    let sync = Call::new(SESSION_SYNC, &thread.session());
+                    thread.ask(turn, &sync, About::Alive);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub(crate) fn asleep(&mut self, turn: &mut Turn<'_>) {
+        self.is_awake = false;
+        self.each(turn, &mut |turn, thread, composer| {
+            thread.hang_up(turn, composer);
+            thread.rests();
+        });
+        self.sweep(turn);
+    }
+
+    fn each(
+        &mut self,
+        turn: &mut Turn<'_>,
+        act: &mut dyn FnMut(&mut Turn<'_>, &mut Thread, &mut Composer),
+    ) {
+        for thread in self.open.values_mut().chain(&mut self.leaving) {
+            if let Some(composer) = self.composers.get_mut(&thread.id) {
+                act(turn, thread, composer);
+            }
+        }
+    }
+
+    /// The thread that has this stream.
+    fn of(&mut self, stream: StreamId) -> Option<(&mut Thread, &mut Composer)> {
+        let is_it = |thread: &&mut Thread| {
+            let connection = thread.connection.as_ref();
+            connection.is_some_and(|connection| connection.stream == stream)
+        };
+        let mut threads = self.open.values_mut().chain(&mut self.leaving);
+        let thread = threads.find(is_it)?;
+        let composer = self.composers.get_mut(&thread.id)?;
+        Some((thread, composer))
+    }
+}
+
+impl Part for Threads {
+    fn moved(&mut self, turn: &mut Turn<'_>) {
+        self.each(turn, &mut |turn, thread, composer| {
+            thread.connection = None;
+            thread.void(turn, composer);
+            thread.rests();
+        });
+        self.sweep(turn);
+    }
+
+    fn received(&mut self, turn: &mut Turn<'_>, stream: StreamId, bytes: &[u8]) -> bool {
+        let Some((thread, composer)) = self.of(stream) else {
+            return false;
+        };
+        thread.alive_by = None;
+        let connection = thread.connection.as_mut();
+        let heard = connection.map(|connection| connection.received(turn, bytes));
+        for heard in heard.unwrap_or_default() {
+            thread.hear(turn, composer, heard);
+            if thread.connection.is_none() {
+                break;
+            }
+        }
+        self.sweep(turn);
+        true
+    }
+
+    fn closed(&mut self, turn: &mut Turn<'_>, stream: StreamId, reason: Option<&str>) -> bool {
+        let Some((thread, composer)) = self.of(stream) else {
+            return false;
+        };
+        thread.connection = None;
+        thread.lost(turn, composer, reason.unwrap_or(BROKEN).to_owned());
+        self.sweep(turn);
+        true
+    }
+
+    fn answered(
+        &mut self,
+        turn: &mut Turn<'_>,
+        asker: &Asker,
+        ask: AskId,
+        answer: &Result<Raw, Failure>,
+    ) -> bool {
+        let Asker::Thread(id) = asker else {
+            return false;
+        };
+        if let Some(thread) = self.open.get_mut(id)
+            && let Some(composer) = self.composers.get_mut(id)
+        {
+            thread.answered(turn, composer, ask, answer);
+        }
+        true
+    }
+
+    /// The threads are closed, and nobody has to leave them.
+    fn forgot(&mut self, turn: &mut Turn<'_>) {
+        for thread in self.open.values().chain(&self.leaving) {
+            if let Some(connection) = &thread.connection {
+                turn.out.close(connection.stream);
+            }
+        }
+        self.open.clear();
+        self.leaving.clear();
+        self.composers.clear();
+        turn.known.open_threads.clear();
+    }
+
+    fn deadline(&self) -> Option<Time> {
+        let threads = self.open.values().chain(&self.leaving);
+        threads.filter_map(Thread::deadline).min()
+    }
+
+    fn late(&mut self, turn: &mut Turn<'_>) {
+        self.each(turn, &mut |turn, thread, composer| {
+            thread.late(turn, composer)
+        });
+        self.sweep(turn);
+    }
+
+    fn show(&mut self, known: &Known, views: &mut Vec<View>) {
+        for (id, thread) in &mut self.open {
+            let mut parts = Vec::new();
+            if let Some(composer) = self.composers.get_mut(id) {
+                thread.show(known, composer, &mut parts);
+            }
+            views.extend(parts.into_iter().map(|part| View::Thread {
+                thread: id.clone(),
+                part,
+            }));
+            views.extend(thread.wanted.take().map(View::Go));
+        }
+    }
+}
+
 #[cfg(test)]
-#[path = "../../tests/thread/played.rs"]
-mod played;
+mod tests {
+    use makima_protocol::method::{
+        EDITOR_SAVE, SESSION_CONFIG, SESSION_CONFIGURE, SESSION_INPUT, UI_ACTION, VIEWS, WIN_EVENT,
+        WIN_OPEN,
+    };
+    use serde_json::{Value, json};
+    use test_case::test_case;
+
+    use super::*;
+    use crate::{
+        action::{Action, Written},
+        effect::Effect,
+        input::Input,
+        replay::Replay,
+    };
+
+    const MAIN: StreamId = StreamId(1);
+    const WORKER: StreamId = StreamId(2);
+    const THREAD: &str = "a thread";
+    const OTHER: &str = "another thread";
+    const ROOT: &str = "root";
+    const DESK: &str = "desk";
+    const TEXT: &str = "hello";
+    const IMAGE: u32 = 1;
+    const PNG: &str = "image/png";
+    const REASON: &str = "the disk is full";
+    const QUESTION: QuestionId = QuestionId(3);
+    const TITLE: &str = "a title";
+    /// Of a field into which the core did not write since its thread was opened.
+    const FIELD_REVISION: u32 = 2;
+
+    fn listed(id: &str) -> Value {
+        json!({ "id": id, "machine": DESK, "project": null, "cwd": "/home", "title": TITLE,
+            "updated_at": 5, "state": { "state": "waiting", "on": "question" }, "online": true })
+    }
+
+    fn answer(id: u64, result: &Value) -> Value {
+        json!({ "id": id, "result": result })
+    }
+
+    fn act(act: ThreadAction) -> Input {
+        let thread = THREAD.to_owned();
+        Input::Act(Action::Thread { thread, act })
+    }
+
+    fn compose(replay: &mut Replay, act_: ComposeAction) -> Vec<Effect> {
+        replay.give(act(ThreadAction::Compose(act_)))
+    }
+
+    fn write(replay: &mut Replay, text: &str) {
+        let written = Written {
+            revision: FIELD_REVISION,
+            text: text.to_owned(),
+            caret: u32::MAX,
+        };
+        compose(replay, ComposeAction::Write(written));
+    }
+
+    fn attach(replay: &mut Replay) {
+        let name = "one.png".to_owned();
+        let attach = ComposeAction::Attach {
+            id: IMAGE,
+            name,
+            media_type: PNG.to_owned(),
+            bytes: 1,
+        };
+        compose(replay, attach);
+    }
+
+    /// A thread that is ready, on a page.
+    fn ready() -> Replay {
+        let mut start = Replay::start("");
+        start.is_served = true;
+        let mut replay = Replay::new(start);
+        replay.give(Input::Awake);
+        replay.says(MAIN, &answer(1, &json!({ "node": DESK })));
+        let node = json!({ "id": DESK, "name": DESK, "online": true, "this": true });
+        replay.says(MAIN, &answer(2, &json!([node])));
+        replay.says(MAIN, &answer(3, &json!([])));
+        replay.says(MAIN, &answer(4, &json!([listed(THREAD), listed(OTHER)])));
+        let thread = THREAD.to_owned();
+        let effects = replay.give(Input::Act(Action::Open { thread }));
+        assert_eq!(Replay::opened(&effects), [WORKER]);
+        replay.says(WORKER, &answer(1, &json!({ "node": DESK })));
+        replay.says(WORKER, &answer(2, &Value::Null));
+        let record = json!({ "t": "agent", "d": { "id": ROOT } });
+        for (method, params) in [
+            (JOURNAL_START, json!({})),
+            (JOURNAL, json!({ "ord": 0, "record": record })),
+        ] {
+            replay.says(WORKER, &json!({ "method": method, "params": params }));
+        }
+        replay.says(
+            WORKER,
+            &answer(3, &json!({ "log_version": 1, "next_ord": 1 })),
+        );
+        replay.give(Input::Drawn);
+        replay
+    }
+
+    fn asks(replay: &mut Replay, request: &Value) -> Vec<Effect> {
+        let params = json!({ "type": "session", "request": request });
+        replay.says(
+            WORKER,
+            &json!({ "id": "x", "method": UI_ACTION, "params": params }),
+        )
+    }
+
+    fn methods(effects: &[Effect], stream: StreamId) -> Vec<String> {
+        let written = Replay::written(effects, stream).into_iter();
+        let methods = written.map(|it| it["method"].as_str().unwrap_or_default().to_owned());
+        methods.collect()
+    }
+
+    fn closes(effects: &[Effect]) -> bool {
+        effects.contains(&Effect::Close { stream: WORKER })
+    }
+
+    #[test]
+    fn a_worker_that_only_looks_alive_is_given_up() {
+        let mut replay = ready();
+        let effects = replay.give(Input::Awake);
+        assert_eq!(methods(&effects, WORKER), [SESSION_SYNC]);
+        replay.says(MAIN, &json!({ "id": 5, "result": [] }));
+        replay.wait(4_000);
+        assert!(closes(&replay.give(Input::Tick)));
+        replay.assert_same_again();
+    }
+
+    #[test]
+    fn asleep_it_lets_go_and_awake_it_goes_on() {
+        let mut replay = ready();
+        assert!(closes(&replay.give(Input::Asleep)));
+        replay.wait(60_000);
+        assert!(Replay::opened(&replay.give(Input::Tick)).is_empty());
+        // One for the lists, and one for the thread that is still known.
+        assert_eq!(Replay::opened(&replay.give(Input::Awake)).len(), 2);
+    }
+
+    #[test]
+    fn a_plugin_hears_of_all_threads() {
+        let effects = asks(&mut ready(), &json!({ "type": "list" }));
+        let reply = &Replay::written(&effects, WORKER)[0];
+        assert_eq!(reply["id"], "x");
+        let row = |id: &str| {
+            json!({ "id": id, "title": TITLE, "status": "needs_input", "updated_at": 5,
+                "cwd": "/home", "machine": DESK })
+        };
+        assert_eq!(reply["result"], json!([row(THREAD), row(OTHER)]));
+    }
+
+    #[test_case(None ; "that_starts")]
+    #[test_case(Some(REASON) ; "that_does_not")]
+    fn a_plugin_starts_a_thread(problem: Option<&str>) {
+        const ERRAND: StreamId = StreamId(3);
+        let mut replay = ready();
+        let new = json!({ "type": "new", "prompt": TEXT, "focus": true });
+        assert_eq!(Replay::opened(&asks(&mut replay, &new)), [ERRAND]);
+        let effects = replay.says(ERRAND, &answer(1, &json!({ "node": DESK })));
+        let asked = &Replay::written(&effects, ERRAND)[0]["params"]["thread"];
+        assert_eq!(
+            (&asked["prompt"], &asked["cwd"]),
+            (&json!(TEXT), &json!("/home"))
+        );
+        let said = match problem {
+            Some(message) => json!({ "id": 2, "error": { "code": 1, "message": message } }),
+            None => answer(2, &json!({ "machine": DESK, "thread": OTHER })),
+        };
+        let mut effects = replay.says(ERRAND, &said);
+        let reply = Replay::written(&effects, WORKER).remove(0);
+        effects.extend(replay.give(Input::Drawn));
+        let thread = OTHER.to_owned();
+        let goes = Replay::views(&effects).contains(&View::Go(Place::Thread { thread }));
+        assert_eq!(goes, problem.is_none());
+        match problem {
+            Some(message) => assert_eq!(reply["error"]["message"], message),
+            None => assert_eq!(reply["result"], OTHER),
+        }
+    }
+
+    /// All that is shown once the screen has drawn what was there before.
+    fn drawn(replay: &mut Replay, mut effects: Vec<Effect>) -> Vec<Effect> {
+        effects.extend(replay.give(Input::Drawn));
+        effects
+    }
+
+    /// The state of a surface that came last.
+    fn surface(effects: &[Effect], wanted: &str) -> Option<Value> {
+        let views = Replay::views(effects).into_iter();
+        let mut states = views.filter_map(|view| match view {
+            View::Thread {
+                part: ThreadPart::Surface(surface),
+                ..
+            } if surface.name == wanted => surface.state,
+            _ => None,
+        });
+        let state = states.next_back()?;
+        serde_json::from_str(state.text()).ok()
+    }
+
+    fn touch(replay: &mut Replay, name: &str, id: u64, event: &Value) -> Vec<Effect> {
+        let event = from_str(&event.to_string()).unwrap();
+        let name = name.to_owned();
+        replay.give(act(ThreadAction::Surface { name, id, event }))
+    }
+
+    #[test]
+    fn a_window_of_a_plugin_goes_both_ways() {
+        let mut replay = ready();
+        let window = json!({ "win": 3, "config": { "title": TITLE }, "focus": true, "sized_by": 1,
+            "buffer": { "version": 0, "lines": [] } });
+        let effects = replay.says(WORKER, &json!({ "method": WIN_OPEN, "params": window }));
+        let effects = drawn(&mut replay, effects);
+        assert_eq!(
+            surface(&effects, "window").unwrap()["config"]["title"],
+            TITLE
+        );
+        let event = json!({ "type": "close" });
+        let sent = &Replay::written(&touch(&mut replay, "window", 3, &event), WORKER)[0];
+        assert_eq!(sent["method"], WIN_EVENT);
+        assert_eq!(sent["params"], json!({ "win": 3, "event": event }));
+        replay.assert_same_again();
+    }
+
+    #[test]
+    fn a_thread_that_was_left_waits_until_a_file_is_saved() {
+        let mut replay = ready();
+        let file = json!({ "type": "open_editor", "edit": "e", "file_name": "a", "content": "" });
+        let asked = json!({ "id": "x", "method": UI_ACTION, "params": file });
+        let effects = replay.says(WORKER, &asked);
+        let shown = surface(&drawn(&mut replay, effects), "editor").unwrap();
+        let revision = &shown["field"]["revision"];
+        let write = json!({ "type": "write", "revision": revision, "text": TEXT, "caret": 0 });
+        touch(&mut replay, "editor", 1, &write);
+        let effects = touch(&mut replay, "editor", 1, &json!({ "type": "save" }));
+        let saved = &Replay::written(&effects, WORKER)[0];
+        assert_eq!(
+            (&saved["method"], &saved["params"]["content"]),
+            (&json!(EDITOR_SAVE), &json!(TEXT))
+        );
+        let thread = THREAD.to_owned();
+        assert!(!closes(&replay.give(Input::Act(Action::Leave { thread }))));
+        let id = saved["id"].as_u64().unwrap();
+        assert!(closes(&replay.says(WORKER, &answer(id, &Value::Null))));
+    }
+
+    #[test]
+    fn plugins_see_the_setup_and_the_user_changes_it() {
+        let mut replay = ready();
+        let model = json!({ "id": { "provider": "mock", "id": "slow" }, "context_window": 1, "vision": true });
+        let config = json!({ "generation": 0, "model": model, "settings": { "thinking": "off", "fast": false },
+            "workflow": false, "mode": { "id": "build" }, "cwd": "/home" });
+        let params = json!({ "agent": ROOT, "config": config });
+        let effects = replay.says(
+            WORKER,
+            &json!({ "method": SESSION_CONFIG, "params": params }),
+        );
+        assert_eq!(methods(&effects, WORKER), [VIEWS]);
+        let params = json!({ "agent": ROOT, "status": "running", "presentation": 1 });
+        let running = json!({ "method": SESSION_INPUT, "params": params });
+        let effects = replay.says(WORKER, &running);
+        let views = &Replay::written(&effects, WORKER)[0]["params"];
+        assert_eq!(views["agents"][0]["status"], "streaming");
+        assert!(methods(&replay.says(WORKER, &running), WORKER).is_empty());
+        let change = json!({ "type": "toggle_fast" });
+        let raw = from_str(&change.to_string()).unwrap();
+        let effects = replay.give(act(ThreadAction::Configure(raw)));
+        let sent = &Replay::written(&effects, WORKER)[0];
+        assert_eq!(
+            (&sent["method"], &sent["params"]["change"]),
+            (&json!(SESSION_CONFIGURE), &change)
+        );
+    }
+
+    #[test_case("messages" ; "its_messages")]
+    #[test_case("read" ; "all_of_it")]
+    fn a_plugin_reads_another_thread(wanted: &str) {
+        const PAGES: [StreamId; 2] = [StreamId(3), StreamId(4)];
+        let mut replay = ready();
+        let message =
+            |id: &str| json!({ "role": "user", "content": [{ "type": "text", "text": id }] });
+        let record =
+            |id: &str| json!({ "t": "msg", "id": id, "agent": ROOT, "d": message(id) }).to_string();
+        let asked = json!({ "type": wanted, "id": OTHER, "last": 1 });
+        let mut effects = asks(&mut replay, &asked);
+        for (number, page) in PAGES.into_iter().enumerate() {
+            assert_eq!(Replay::opened(&effects), [page]);
+            let asked = replay.says(page, &answer(1, &json!({ "node": DESK })));
+            let params = &Replay::written(&asked, page)[0]["params"];
+            assert_eq!(params["thread"], OTHER);
+            assert_eq!(
+                params["after_ord"],
+                if number == 0 { Value::Null } else { json!(0) }
+            );
+            let records = json!([[number, record(&number.to_string())]]);
+            let said = json!({ "records": records, "more": number == 0 });
+            effects = replay.says(page, &answer(2, &said));
+        }
+        let result = &Replay::written(&effects, WORKER)[0]["result"];
+        if wanted == "read" {
+            assert_eq!(
+                (&result["title"], &result["updated_at"]),
+                (&json!(TITLE), &json!(5))
+            );
+            assert_eq!(result["usage"]["total"]["input"], 0);
+        } else {
+            assert_eq!(*result, json!([message("1")]));
+        }
+    }
+
+    #[test_case(1, true ; "with_pictures")]
+    #[test_case(0, false ; "without")]
+    fn a_link_that_breaks_while_a_message_comes_back(images: u32, is_told: bool) {
+        let mut replay = ready();
+        let id = json!({ "submission": 1 });
+        let queue = json!([{ "id": id, "type": "message", "text": TEXT, "images": images }]);
+        let params =
+            json!({ "agent": ROOT, "status": "running", "presentation": 1, "queue": queue });
+        replay.says(
+            WORKER,
+            &json!({ "method": SESSION_INPUT, "params": params }),
+        );
+        replay.give(Input::Drawn);
+        replay.give(act(ThreadAction::EditQueued { id: id.to_string() }));
+        let reason = None;
+        let effects = replay.give(Input::Closed {
+            stream: WORKER,
+            reason,
+        });
+        let effects = drawn(&mut replay, effects);
+        let views = Replay::views(&effects);
+        let is_it = |view: &View| matches!(view, View::Notice(it) if it.text == LACKS_PICTURES);
+        assert_eq!(views.iter().any(is_it), is_told);
+    }
+
+    #[test_case(&json!({ "type": "delete", "id": "gone" }) ; "about_a_thread_that_is_gone")]
+    #[test_case(&json!({ "type": "from_the_future" }) ; "that_is_unknown")]
+    fn a_request_is_refused(request: &Value) {
+        let effects = asks(&mut ready(), request);
+        assert!(Replay::written(&effects, WORKER)[0]["error"].is_object());
+    }
+
+    #[test]
+    fn a_picture_is_answered_for_also_without_its_thread() {
+        let mut replay = ready();
+        let thread = THREAD.to_owned();
+        replay.give(Input::Act(Action::Leave { thread }));
+        let effects = replay.give(act(ThreadAction::Picture {
+            question: QUESTION,
+            item: 0,
+            picture: 0,
+        }));
+        let answer = Err(NO_PICTURE.to_owned());
+        assert_eq!(
+            effects,
+            [Effect::Answer {
+                question: QUESTION,
+                answer
+            }]
+        );
+    }
+
+    #[test_case(Ok(String::new()), &[SESSION_PROMPT, STATE_SET, STATE_GET] ; "goes_out_once_it_is_read")]
+    #[test_case(Err(REASON.to_owned()), &[] ; "stays_if_it_cannot_be_read")]
+    fn a_message_that_waits_for_a_picture_outlives_its_screen(
+        data: Result<String, String>,
+        expected: &[&str],
+    ) {
+        let mut replay = ready();
+        attach(&mut replay);
+        write(&mut replay, TEXT);
+        compose(&mut replay, ComposeAction::Send);
+        let thread = THREAD.to_owned();
+        assert!(!closes(&replay.give(Input::Act(Action::Leave { thread }))));
+        let effects = compose(&mut replay, ComposeAction::Attached { id: IMAGE, data });
+        assert_eq!(methods(&effects, WORKER), expected);
+        assert_eq!(closes(&effects), expected.is_empty());
+    }
+
+    #[test]
+    fn a_thread_is_only_missing_in_a_list_that_is_there() {
+        let mut replay = ready();
+        let thread = "a new one".to_owned();
+        replay.give(Input::Act(Action::Open { thread }));
+        replay.give(Input::Closed {
+            stream: MAIN,
+            reason: None,
+        });
+        replay.wait(2_000);
+        let mut effects = replay.give(Input::Tick);
+        effects.extend(replay.give(Input::Drawn));
+        let is_missing = |view: &View| {
+            let lost = ThreadLink::Lost {
+                since: replay.now(),
+                reason: NOT_THERE.to_owned(),
+            };
+            matches!(view, View::Thread { part: ThreadPart::Link(link), .. } if *link == lost)
+        };
+        assert!(!Replay::views(&effects).iter().any(is_missing));
+    }
+
+    #[test]
+    fn what_was_forgotten_is_not_followed() {
+        let mut replay = ready();
+        write(&mut replay, TEXT);
+        assert!(closes(&replay.give(Input::Act(Action::Forget))));
+        assert!(compose(&mut replay, ComposeAction::Send).is_empty());
+    }
+}

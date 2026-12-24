@@ -12,12 +12,11 @@ use crate::{
     questions::{Answered, Asker, Questions},
     revocation::Revoking,
     stored::{Drafts, SLOT, Stored},
+    thread::Threads,
     time::Time,
     values::SaveId,
     view::View,
 };
-
-const NOT_BUILT: &str = "not built yet";
 
 /// A client of ukai. See the [crate] for what whoever holds it has to do.
 pub struct Core {
@@ -28,6 +27,7 @@ pub struct Core {
     questions: Questions,
     new_thread: Form,
     revoking: Revoking,
+    threads: Threads,
     /// As the parts know it.
     way: Result<Via, String>,
     /// As it is in its slot, or on the way there.
@@ -61,6 +61,7 @@ impl Core {
             questions: Questions::default(),
             new_thread: Form::default(),
             revoking: Revoking::default(),
+            threads: Threads::new(start),
             way: known.way.clone(),
             known,
             out,
@@ -91,6 +92,8 @@ impl Core {
                 part.late(&mut turn);
             }
         }
+        let mut turn = turn_of(now, &mut self.known, &mut self.out);
+        self.threads.look_around(&mut turn);
         self.pass_on(now);
         self.save();
         self.known.drafts.save(now, &mut self.out);
@@ -123,7 +126,7 @@ impl Core {
     }
 
     /// Every part, with what they have at hand.
-    fn split(&mut self, now: Time) -> (Turn<'_>, [&mut dyn Part; 5]) {
+    fn split(&mut self, now: Time) -> (Turn<'_>, [&mut dyn Part; 6]) {
         let Self {
             known,
             out,
@@ -132,9 +135,10 @@ impl Core {
             questions,
             new_thread,
             revoking,
+            threads,
             ..
         } = self;
-        let parts: [&mut dyn Part; 5] = [network, daemon, questions, new_thread, revoking];
+        let parts: [&mut dyn Part; 6] = [network, daemon, questions, new_thread, revoking, threads];
         (Turn { now, known, out }, parts)
     }
 
@@ -159,12 +163,14 @@ impl Core {
                 let mut turn = turn_of(now, &mut self.known, &mut self.out);
                 self.network.awake(&mut turn);
                 self.daemon.awake(&mut turn);
+                self.threads.awake(&mut turn);
             }
             Input::Asleep => {
                 let mut turn = turn_of(now, &mut self.known, &mut self.out);
                 turn.known.drafts.hurry();
                 self.network.asleep(&mut turn);
                 self.daemon.asleep(&mut turn);
+                self.threads.asleep(&mut turn);
             }
             Input::Joined { node } => self.known.node = Some(node),
             Input::Saved { save, problem } => self.was_saved(now, save, problem),
@@ -220,8 +226,17 @@ impl Core {
                 let mut turn = turn_of(now, &mut self.known, &mut self.out);
                 self.new_thread.act(&mut turn, act);
             }
-            Action::Open { .. } | Action::Leave { .. } | Action::Thread { .. } => {
-                self.out.log(NOT_BUILT.to_owned())
+            Action::Open { thread } => {
+                let mut turn = turn_of(now, &mut self.known, &mut self.out);
+                self.threads.open(&mut turn, thread);
+            }
+            Action::Leave { thread } => {
+                let mut turn = turn_of(now, &mut self.known, &mut self.out);
+                self.threads.leave(&mut turn, &thread);
+            }
+            Action::Thread { thread, act } => {
+                let mut turn = turn_of(now, &mut self.known, &mut self.out);
+                self.threads.act(&mut turn, &thread, act);
             }
         }
     }
@@ -282,6 +297,7 @@ impl Core {
         self.questions.show(&self.known, &mut views);
         self.new_thread.show(&self.known, &mut views);
         self.revoking.show(&self.known, &mut views);
+        self.threads.show(&self.known, &mut views);
         views.extend(self.out.take_notices().into_iter().map(View::Notice));
         if !views.is_empty() {
             self.is_drawing = true;

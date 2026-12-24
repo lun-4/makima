@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use makima_lua_macro::lua_fn;
 use mlua::{FromLua, Function, Lua, Result as LuaResult, Table, Value};
 use serde::Deserialize;
@@ -28,39 +30,41 @@ fn split(
     s: mlua::String,
     sep: mlua::String,
     opts: Option<SplitOpts>,
-) -> LuaResult<Vec<mlua::String>> {
+) -> LuaResult<Table> {
     let SplitOpts { plain, trimempty } = opts.unwrap_or_default();
     let bytes = s.as_bytes();
-    let mut parts: Vec<mlua::String> = Vec::new();
+    let mut pieces: Vec<Range<usize>> = Vec::new();
 
     if sep.as_bytes().is_empty() {
-        for i in 0..bytes.len() {
-            parts.push(lua.create_string(&bytes[i..=i])?);
+        pieces.extend((0..bytes.len()).map(|at| at..at + 1));
+    } else {
+        let find: Function = lua.globals().get::<Table>("string")?.get("find")?;
+        let mut start = 1i64;
+        while let (Some(i), Some(j)) =
+            find.call::<(Option<i64>, Option<i64>)>((&s, &sep, start, plain))?
+        {
+            if j < start {
+                return Err(mlua::Error::runtime(INFINITE_LOOP_MSG));
+            }
+            pieces.push(start as usize - 1..i as usize - 1);
+            start = j + 1;
         }
-        return Ok(parts);
+        pieces.push(start as usize - 1..bytes.len());
     }
-
-    let find: Function = lua.globals().get::<Table>("string")?.get("find")?;
-    let mut start = 1i64;
-    while let (Some(i), Some(j)) =
-        find.call::<(Option<i64>, Option<i64>)>((&s, &sep, start, plain))?
-    {
-        if j < start {
-            return Err(mlua::Error::runtime(INFINITE_LOOP_MSG));
-        }
-        parts.push(lua.create_string(&bytes[start as usize - 1..i as usize - 1])?);
-        start = j + 1;
-    }
-    parts.push(lua.create_string(&bytes[start as usize - 1..])?);
 
     if trimempty {
-        while parts.last().is_some_and(|p| p.as_bytes().is_empty()) {
-            parts.pop();
+        while pieces.last().is_some_and(Range::is_empty) {
+            pieces.pop();
         }
-        let leading = parts.iter().take_while(|p| p.as_bytes().is_empty()).count();
-        parts.drain(..leading);
+        let leading = pieces.iter().take_while(|piece| piece.is_empty()).count();
+        pieces.drain(..leading);
     }
-    Ok(parts)
+    // One string at a time: mlua panics when about a million are held at once.
+    let list = lua.create_table_with_capacity(pieces.len(), 0)?;
+    for (index, piece) in pieces.into_iter().enumerate() {
+        list.raw_set(index + 1, lua.create_string(&bytes[piece])?)?;
+    }
+    Ok(list)
 }
 
 #[derive(Default, Deserialize)]
@@ -110,6 +114,18 @@ mod tests {
     #[test_case(r#"makima.split("a\nb\n", "\n")"#, &["a", "b", ""] ; "newline_trailing_empty")]
     fn split_matches_vim_split(chunk: &str, expected: &[&str]) {
         assert_eq!(eval(chunk).unwrap(), expected);
+    }
+
+    /// mlua can hold about a million references at once.
+    #[test]
+    fn splits_into_more_pieces_than_mlua_holds_references() {
+        const PIECES: usize = 1_100_000;
+        let lua = Lua::new();
+        let makima = lua.create_table().unwrap();
+        split__register(&makima, &lua).unwrap();
+        let split: Function = makima.get("split").unwrap();
+        let pieces: Table = split.call(("x".repeat(PIECES), "")).unwrap();
+        assert_eq!(pieces.raw_len(), PIECES);
     }
 
     #[test_case(r#"makima.split("ab", "x*")"#, INFINITE_LOOP_MSG ; "empty_match_pattern")]

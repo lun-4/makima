@@ -992,6 +992,7 @@ async fn perform(request: Request, shared: &Shared) -> Result<Value, RequestErro
         Request::LogInBrowser {} => {
             let address = shared.web.as_ref();
             let address = address.map_err(|error| RequestError::Web(Arc::clone(error)))?;
+            ukai_web::check_page().map_err(|why| RequestError::Web(why.into()))?;
             let code = shared.logins.issue((state.now)());
             // A browser sends what is behind the `#` to nobody, and the page takes it away at once.
             ask::LogInBrowser::written(format!("http://{address}/#login={code}"))

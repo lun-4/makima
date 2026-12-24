@@ -28,8 +28,8 @@ mod watchdog;
 mod worker;
 pub(crate) use self::async_task::{DeferQueue, DeferredCallback, PendingAsyncTask, TaskCall};
 pub(crate) use self::plugins::{
-    LoadingPlugin, committed_plugin_generation, loading_plugin, loading_plugin_generation,
-    loading_plugin_is, require_plugin_load,
+    LUA_MEMORY_LIMIT, LoadingPlugin, committed_plugin_generation, loading_plugin,
+    loading_plugin_generation, loading_plugin_is, require_plugin_load,
 };
 pub(crate) use self::request::{
     Lane, Request, RequestLanes, RequestTx, SplashFrameRequest, reply_to,
@@ -55,7 +55,9 @@ pub(crate) use self::commands::{
 pub(crate) mod test_util;
 pub(crate) use self::gate::{MutationGuard, under_inflight_slot, validate_fs_mutation};
 pub use self::restore::RestoreItem;
-pub(crate) use self::restore::{ClickFallback, RestoreReply, RestoreSink, send_render_event};
+pub(crate) use self::restore::{
+    ClickFallback, RestoreReply, RestoreSink, send_live_body, send_render_event,
+};
 
 pub const COMMAND_HANDLER_UNAVAILABLE: &str = "command handler is unavailable";
 static NEXT_COMMAND_GENERATION: AtomicU64 = AtomicU64::new(1);

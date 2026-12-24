@@ -9,3 +9,5 @@ runs.csv
 .ssh/
 AGENTS.local.md
 node_modules/
+/ukai-web/dist/
+/ukai-web/net/target/

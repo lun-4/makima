@@ -22,6 +22,8 @@ cd makima
 cargo build --release
 ```
 
+to have [ukai's web client](https://makima.ln4.net/docs/ukai/#in-a-browser) in it, run `just web-all` before `cargo build`. without it everything else works the same.
+
 2. get prebuilt binaries from [the latest release](https://github.com/lun-4/makima/releases/latest).
 
 ## inspirations

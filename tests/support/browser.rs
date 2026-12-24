@@ -75,6 +75,7 @@ impl Drop for Browser {
 
 impl Browser {
     pub fn start() -> Self {
+        ukai_web::check_whole().unwrap();
         let program = program();
         let profile = tempfile::tempdir().unwrap();
         let mut process = Command::new(&program)

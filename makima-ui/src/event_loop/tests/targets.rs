@@ -492,12 +492,13 @@ fn model_spec_requests_follow_the_pinned_target_policy() {
         let probe = probe(event_loop, ProbeFor::Host(request));
         probe.release();
         run_command(event_loop, 0, PROBE_COMMAND).unwrap();
-        let Ok(HostResponse::Context(makima_commands::HostContextResponse::Models(models))) =
-            probe.response.recv().unwrap()
+        let Ok(HostResponse::Context(makima_commands::HostContextResponse::Models {
+            listed, ..
+        })) = probe.response.recv().unwrap()
         else {
             panic!("models request failed");
         };
-        assert_eq!(&*models, [model_id(ALLOWED)]);
+        assert_eq!(&*listed, [model_id(ALLOWED)]);
         let complete = |event_loop: &EventLoop<'_>, idx: usize| {
             let events = &event_loop.sessions[idx].handles.events;
             let updates = events.complete(CompleteParams {

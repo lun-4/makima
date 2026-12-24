@@ -11,7 +11,6 @@
 //! asks stay on screen and can be answered: the answer goes out when the worker asks again. What it
 //! does not ask again was settled meanwhile: a `SESSION_SYNC` behind the subscription is answered
 //! when all of them are here. An ask that comes again keeps its place. The first answer counts.
-#![allow(dead_code, reason = "`mod.rs` is not built yet")]
 
 use std::mem;
 

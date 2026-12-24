@@ -7,7 +7,7 @@ use makima_protocol::config;
 use makima_protocol::model::{FastSupport as WireFast, ThinkingSupport as WireThinking};
 use makima_providers::model::FastSupport;
 use makima_providers::{
-    Model, ModelCapabilities, ModelId, ModelSelection, ModelSettings, ThinkingSupport,
+    ImageLimits, Model, ModelCapabilities, ModelId, ModelSelection, ModelSettings, ThinkingSupport,
 };
 
 /// Everything a frontend reads of an agent's configuration.
@@ -32,6 +32,7 @@ pub struct ShownModel {
     pub thinking: Option<ThinkingSupport>,
     pub fast: Option<FastSupport>,
     pub vision: bool,
+    pub image_limits: ImageLimits,
 }
 
 impl ShownModel {
@@ -93,7 +94,38 @@ impl From<&Model> for ShownModel {
             thinking: model.thinking_support,
             fast: model.fast_support,
             vision: model.supports_vision(),
+            image_limits: model.image_limits.clone(),
         }
+    }
+}
+
+fn wire_limits(limits: ImageLimits) -> config::ImageLimits {
+    let ImageLimits {
+        max_image_edge,
+        max_image_bytes,
+        max_images,
+        max_request_image_bytes,
+    } = limits;
+    config::ImageLimits {
+        max_image_edge,
+        max_image_bytes,
+        max_images,
+        max_request_image_bytes,
+    }
+}
+
+fn shown_limits(limits: config::ImageLimits) -> ImageLimits {
+    let config::ImageLimits {
+        max_image_edge,
+        max_image_bytes,
+        max_images,
+        max_request_image_bytes,
+    } = limits;
+    ImageLimits {
+        max_image_edge,
+        max_image_bytes,
+        max_images,
+        max_request_image_bytes,
     }
 }
 
@@ -108,6 +140,7 @@ impl From<ShownConfig> for config::AgentConfig {
                     thinking,
                     fast,
                     vision,
+                    image_limits,
                 },
             settings,
             workflow,
@@ -132,6 +165,8 @@ impl From<ShownConfig> for config::AgentConfig {
                     FastSupport::Unsupported => WireFast::Unsupported,
                 }),
                 vision,
+                image_limits: (image_limits != ImageLimits::default())
+                    .then(|| wire_limits(image_limits)),
             },
             settings,
             workflow,
@@ -159,6 +194,7 @@ impl From<config::AgentConfig> for ShownConfig {
                     thinking,
                     fast,
                     vision,
+                    image_limits,
                 },
             settings,
             workflow,
@@ -187,6 +223,7 @@ impl From<config::AgentConfig> for ShownConfig {
                     WireFast::Unsupported => FastSupport::Unsupported,
                 }),
                 vision,
+                image_limits: image_limits.map_or_else(Default::default, shown_limits),
             },
             settings,
             workflow,
@@ -210,7 +247,9 @@ mod tests {
     use makima_agent::{AgentMode, ModeId};
     use makima_protocol::config::AgentConfig;
     use makima_providers::model::FastSupport;
-    use makima_providers::{Effort, ModelId, ModelSettings, ThinkingConfig, ThinkingSupport};
+    use makima_providers::{
+        Effort, ImageLimits, ModelId, ModelSettings, ThinkingConfig, ThinkingSupport,
+    };
     use serde_json::{from_value, to_value};
     use test_case::test_case;
 
@@ -231,6 +270,11 @@ mod tests {
                 thinking: Some(ThinkingSupport::Required),
                 fast: Some(FastSupport::Pending),
                 vision: true,
+                image_limits: ImageLimits {
+                    max_images: 7,
+                    max_request_image_bytes: Some(9),
+                    ..ImageLimits::default()
+                },
             },
             settings: ModelSettings {
                 thinking: ThinkingConfig::Effort(Effort::High),

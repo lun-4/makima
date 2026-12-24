@@ -4,7 +4,6 @@
 //! In: tool events, buffer updates, and which calls somebody looks at. Out: which calls look
 //! different, and [`ThreadPart::Body`](crate::view::ThreadPart::Body). A diff that does not fit asks
 //! for a snapshot. A body is asked for once somebody looks, and again after a lost link.
-#![allow(dead_code, reason = "`mod.rs` is not built yet")]
 
 use std::{
     collections::{BTreeMap, BTreeSet},

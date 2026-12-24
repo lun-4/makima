@@ -18,7 +18,7 @@ use crate::template::{IDENTITY_NAME_VAR, env_vars_for};
 use crate::{AgentMode, AgentRef, HistorySnapshot, ManagerError, ModeDef, ModeRegistry};
 
 use super::request_inputs::RequestInputs;
-use super::streaming::{end_conversation_detached, fresh_id, provider_messages};
+use super::streaming::{end_conversation_detached, fresh_id, provider_messages_until};
 use super::{
     Instructions, UNAVAILABLE_RESULT, build_system_prompt_with_def, close_dangling_tool_calls,
 };
@@ -241,7 +241,11 @@ async fn run_isolated_turn(request: IsolatedTurnRequest, output: flume::Sender<I
     let mut rejections = 0;
     let terminal = loop {
         let mut previous = previous.clone();
-        let messages = provider_messages(&inputs.model, &history, previous.as_mut()).await;
+        let Some(messages) =
+            provider_messages_until(&cancel, &inputs.model, &history, previous.as_mut()).await
+        else {
+            break IsolatedTurnEvent::Cancelled;
+        };
         let (provider_tx, provider_rx) = flume::unbounded();
         let forwarder = smol::spawn({
             let output = output.clone();
@@ -320,10 +324,13 @@ async fn run_isolated_turn(request: IsolatedTurnRequest, output: flume::Sender<I
 
 #[cfg(test)]
 mod tests {
+    use futures_lite::future::poll_once;
     use makima_domain::ModelId;
+    use std::pin::pin;
     use std::sync::Mutex;
 
     use makima_providers::provider::{BoxFuture, Provider};
+    use makima_providers::test_util::noise_image;
     use makima_providers::{
         ConversationRelation, Effort, Model, ModelSettings, ProviderEvent, RequestDelivery,
         StopReason, StreamResponse, ThinkingConfig, ThinkingSupport, TokenUsage,
@@ -570,6 +577,33 @@ mod tests {
         smol::block_on(async {
             let events = run_with_outcome(ProviderOutcome::Failure, CancelToken::none()).await;
             assert!(matches!(events.last(), Some(IsolatedTurnEvent::Error(_))));
+        });
+    }
+
+    /// Each image takes at least one more poll, so a turn that goes on with them
+    /// is not done at the poll after the cancel.
+    #[test]
+    fn a_cancel_stops_an_isolated_turn_whose_images_are_still_prepared() {
+        const SIDE: u32 = 2000;
+        const IMAGES: usize = 12;
+        smol::block_on(async {
+            let (provider, captured) = CapturingProvider::new(ProviderOutcome::Pending);
+            let images = (0..IMAGES).map(|_| noise_image(SIDE, 2)).collect();
+            let history = vec![Message::user_with_images(String::new(), images)];
+            let (trigger, cancel) = CancelToken::new();
+            let mut request = request(provider, history, None, cancel);
+            let inputs = Arc::make_mut(&mut request.inputs);
+            Arc::make_mut(&mut inputs.model).vision = Some(true);
+            let (tx, rx) = flume::unbounded();
+            let mut turn = pin!(run_isolated_turn(request, tx));
+            assert!(poll_once(turn.as_mut()).await.is_none());
+            trigger.cancel();
+            assert!(poll_once(turn.as_mut()).await.is_some());
+            assert!(matches!(
+                rx.drain().last(),
+                Some(IsolatedTurnEvent::Cancelled)
+            ));
+            assert!(captured.lock().unwrap().is_empty(), "nothing must be sent");
         });
     }
 

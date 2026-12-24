@@ -453,6 +453,7 @@ fn ask_raw(address: &str, request: &str) -> String {
 /// Other pages in the same browser, and names that were made to point at this machine.
 #[test]
 fn the_web_server_answers_nobody_else() {
+    ukai_web::check_page().unwrap();
     let desk = Machine::new();
     let web = desk.web();
     let page = ask_raw(&web, &format!("GET / HTTP/1.1\nhost: {web}\n\n"));

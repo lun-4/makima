@@ -39,6 +39,8 @@ pub(crate) struct Known {
     pub(crate) nodes: Vec<Node>,
     pub(crate) projects: Vec<Project>,
     pub(crate) threads: Vec<Thread>,
+    /// The threads came over the connection that is there now. Written by the daemon part.
+    pub(crate) has_threads: bool,
     /// The machine that answers.
     pub(crate) answering: Option<String>,
     /// The ids of threads that are on screen, which tell their news themselves. Written by the
@@ -66,6 +68,7 @@ impl Known {
             nodes: Vec::new(),
             projects: Vec::new(),
             threads: Vec::new(),
+            has_threads: false,
             answering: None,
             open_threads: BTreeSet::new(),
         }
@@ -85,6 +88,10 @@ impl Known {
     pub(crate) fn machine_name(&self, id: &str) -> Option<&str> {
         let node = self.nodes.iter().find(|node| node.id == id);
         node.map(|node| node.name.as_str())
+    }
+
+    pub(crate) fn thread(&self, id: &str) -> Option<&Thread> {
+        self.threads.iter().find(|thread| thread.id == id)
     }
 
     pub(crate) fn silence_of(&self, machine: Option<&str>) -> String {

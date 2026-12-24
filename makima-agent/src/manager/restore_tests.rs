@@ -2,7 +2,6 @@
 use crate::{
     ActorError, AgentConfig, CancelToken,
     actor::{AgentContextSnapshot, MAX_PENDING_INSTRUCTION_BYTES},
-    session::writer::SessionWriter,
 };
 use makima_domain::ModelId;
 
@@ -22,7 +21,9 @@ use std::{
 
 use futures_lite::future::{or, poll_once, yield_now};
 use makima_domain::id::MakimaId;
-use makima_providers::{Message, Model, ObservationSource, provider::unconfigured};
+use makima_providers::{
+    ContentBlock, Message, Model, ObservationSource, PreparedProvider, Role, provider::unconfigured,
+};
 use makima_providers::{TokenUsage, provider::BoxFuture};
 use makima_storage::StateDir;
 use makima_storage::checkpoint::CheckpointPublication;
@@ -39,7 +40,6 @@ use super::{
     ReactivationError, ResidentAgent, ResidentInitialization, RetainedTurn, SubmitError,
     SubmitOptions, WakeError,
 };
-use crate::CompactionOutcome;
 use crate::SubmitWhen;
 use crate::{
     ActorBackend, ActorLifecycle, AgentId, AgentInput, AgentMode, BackendResult, History,
@@ -52,12 +52,16 @@ use crate::{
     journal::{
         JournalChange, JournalCommit, JournalIncarnation, SessionJournal, SessionJournalSnapshot,
     },
+    message_labels::MessageConfigs,
+    session::writer::SessionWriter,
     test_util::{HANG_GUARD, MockBackend, poll_until},
 };
+use crate::{CompactionOutcome, ConfigChange, ConfigPatch};
 
 type StoredSession = Session<Message, TokenUsage, crate::ToolOutput>;
 
 const MODEL: &str = "anthropic/claude-sonnet-4-20250514";
+const SWITCHED_MODEL: &str = "anthropic/claude-opus-4-8";
 const HISTORY_TEXT: &str = "restored history";
 const INITIALIZATION_ERROR: &str = "initialization rejected";
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
@@ -2994,6 +2998,7 @@ fn restored_queued_input_is_listed_before_it_runs(child: bool) {
                     promoted: None,
                     preambles: Vec::new(),
                     after_message: None,
+                    policy_generation: None,
                 },
             ]
         }));
@@ -3233,6 +3238,7 @@ fn root_continuation_suppression_holds_unstarted_input() {
                     promoted: None,
                     preambles: Vec::new(),
                     after_message: None,
+                    policy_generation: None,
                 },
             ]
             .into_iter()
@@ -3254,4 +3260,213 @@ fn root_continuation_suppression_holds_unstarted_input() {
         scope.admitted.keys().copied().collect::<Vec<_>>(),
         [unstarted]
     );
+}
+
+/// Each reply is the id of the model its turn ran under, sent before the
+/// turn waits for `finish`.
+fn replying_resident(
+    model: ModelId,
+    replied: &flume::Sender<()>,
+    finish: &flume::Receiver<()>,
+) -> ResidentAgent {
+    let (replied, finish) = (replied.clone(), finish.clone());
+    let backend = MockBackend::STRICT.with_turn(move |mut history, context, input, _| {
+        let (replied, finish) = (replied.clone(), finish.clone());
+        Box::pin(async move {
+            let (agent, turn) = (context.agent_id, context.turn_id.unwrap());
+            let model = context.policy.unwrap().model.id.to_string();
+            let asked = (!input.message.is_empty()).then(|| Message::user(input.message));
+            let mut batch = history.input_batch().await;
+            batch.append_turn_input(turn, asked.into_iter().collect());
+            batch.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text { text: model }],
+                ..Default::default()
+            });
+            drop(batch);
+            replied.send(()).unwrap();
+            let usage = TokenUsage::default();
+            BackendResult::EnteredRun(match context.cancel.race(finish.recv_async()).await {
+                Ok(_) => {
+                    crate::TurnOutcome::completed(agent, turn, usage, 0, crate::DoneReason::EndTurn)
+                }
+                Err(_) => crate::TurnOutcome::cancelled(
+                    agent,
+                    turn,
+                    usage,
+                    0,
+                    crate::TurnCancellationReason::Shutdown,
+                ),
+            })
+        })
+    });
+    let mut config = config();
+    config.settings.model = Model::from_id(model);
+    ResidentAgent {
+        backend: Box::new(backend),
+        config,
+        ..resident()
+    }
+}
+
+fn switch_model(model: &str) -> ConfigChange {
+    ConfigChange::Patch(ConfigPatch {
+        model: Some(PreparedProvider {
+            provider: unconfigured(),
+            model: Model::from_id(ModelId::parse(model).unwrap()),
+        }),
+        ..Default::default()
+    })
+}
+
+/// The model each reply of {agent} names, and the one its label shows.
+fn reply_labels(journal: &SessionJournal, agent: AgentId) -> Vec<(String, String)> {
+    let snapshot = journal.snapshot();
+    let configs = MessageConfigs::project(&snapshot);
+    let history = &snapshot.histories[&agent];
+    history
+        .messages
+        .iter()
+        .zip(history.ids.iter())
+        .filter(|(message, _)| message.role == Role::Assistant)
+        .map(|(message, id)| {
+            let label = configs.message(agent, *id).unwrap();
+            let config = &configs.config(agent, label).unwrap().config;
+            let [ContentBlock::Text { text }] = &message.content[..] else {
+                panic!("the backend replies with one text")
+            };
+            (text.clone(), config.model.to_string())
+        })
+        .collect()
+}
+
+fn labelled(models: &[&str]) -> Vec<(String, String)> {
+    let pair = |model: &&str| (model.to_string(), model.to_string());
+    models.iter().map(pair).collect()
+}
+
+#[test]
+fn turn_sent_during_a_model_switch_is_labelled_with_the_new_model() {
+    smol::block_on(async {
+        let records = records();
+        let id = records[0].id;
+        let journal = journal(&records);
+        let manager = restore(&journal, AgentLimits::default()).unwrap();
+        let (replied, _replies) = flume::unbounded();
+        let (finish, finished) = flume::unbounded();
+        manager
+            .ensure_resident_with(id, |_| async {
+                let model = ModelId::parse(MODEL).unwrap();
+                Ok(replying_resident(model, &replied, &finished))
+            })
+            .await
+            .unwrap();
+        let actor = manager.actor(id).unwrap();
+
+        let switch = actor.reserve_prepared_operation(None).unwrap();
+        let ticket = actor
+            .submit(
+                AgentInput::new(HISTORY_TEXT.into(), Vec::new()),
+                None,
+                HISTORY_TEXT.into(),
+                SubmitWhen::Queue.into(),
+            )
+            .unwrap();
+        switch
+            .commit_when_ready(Some(switch_model(SWITCHED_MODEL)))
+            .await
+            .unwrap();
+        finish.send(()).unwrap();
+        ticket.wait().await;
+
+        assert_eq!(reply_labels(&journal, id), labelled(&[SWITCHED_MODEL]));
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+    });
+}
+
+/// The model is switched while one turn runs and another waits. Both keep
+/// their model unless a restart intervenes. After one they run under the
+/// switched model, and what the interrupted turn wrote before keeps its label.
+#[test_case(false, &[MODEL, MODEL]; "same_process")]
+#[test_case(true, &[MODEL, SWITCHED_MODEL, SWITCHED_MODEL]; "restarted")]
+fn replies_are_labelled_with_their_model_when_it_changes_mid_turn(
+    restarted: bool,
+    expected: &[&str],
+) {
+    smol::block_on(async {
+        let records = records();
+        let id = records[0].id;
+        let directory = tempfile::tempdir().unwrap();
+        let state = StateDir::from_path(directory.path().to_path_buf());
+        let mut stored = StoredSession::new(ModelId::parse(MODEL).unwrap(), ".");
+        stored.bind_root_id(id).unwrap();
+        journal(&records)
+            .checkpoint_snapshot()
+            .unwrap()
+            .apply_to(&mut stored)
+            .unwrap();
+        let journal = Arc::new(SessionJournal::from_session(&stored).unwrap());
+        journal
+            .bind_writer(SessionWriter::open_session(&state, &stored).unwrap())
+            .unwrap();
+        let manager = restore(&journal, AgentLimits::default()).unwrap();
+        let (replied, replies) = flume::unbounded();
+        let (finish, finished) = flume::unbounded();
+        let (_never, unfinished) = flume::unbounded();
+        manager
+            .ensure_resident_with(id, |_| async {
+                let model = ModelId::parse(MODEL).unwrap();
+                let finish = if restarted { &unfinished } else { &finished };
+                Ok(replying_resident(model, &replied, finish))
+            })
+            .await
+            .unwrap();
+        let actor = manager.actor(id).unwrap();
+        let turns = [(); 2].map(|()| {
+            actor
+                .submit(
+                    AgentInput::new(HISTORY_TEXT.into(), Vec::new()),
+                    None,
+                    HISTORY_TEXT.into(),
+                    SubmitWhen::Queue.into(),
+                )
+                .unwrap()
+                .turn_id()
+        });
+        replies.recv_async().await.unwrap();
+        actor
+            .reserve_prepared_operation(None)
+            .unwrap()
+            .commit_when_ready(Some(switch_model(SWITCHED_MODEL)))
+            .await
+            .unwrap();
+
+        let (journal, manager) = if restarted {
+            // The log as a crash leaves it, before the shutdown settles turns.
+            journal.flush().await.unwrap();
+            let saved = StoredSession::load(stored.id, &state).unwrap();
+            let reopened = Arc::new(SessionJournal::from_session(&saved).unwrap());
+            assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+            let manager = restore(&reopened, AgentLimits::default()).unwrap();
+            manager
+                .ensure_resident_with(id, |input| {
+                    let resident =
+                        replying_resident(input.config.unwrap().model, &replied, &finished);
+                    async { Ok(resident) }
+                })
+                .await
+                .unwrap();
+            (reopened, manager)
+        } else {
+            (journal, manager)
+        };
+        let actor = manager.actor(id).unwrap();
+        for turn in turns {
+            finish.send(()).unwrap();
+            actor.turn_ticket(turn).unwrap().wait().await;
+        }
+
+        assert_eq!(reply_labels(&journal, id), labelled(expected));
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+    });
 }

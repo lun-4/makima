@@ -4,7 +4,6 @@
 //! In: what the worker says of the setup, and what turns cost. Out:
 //! [`Setup`](crate::view::Setup), and `VIEWS` whenever it is another one. Only a
 //! [rich](crate::Screen::is_rich) screen tells plugins what it shows.
-#![allow(dead_code, reason = "`mod.rs` is not built yet")]
 
 use std::{collections::BTreeMap, mem};
 
@@ -207,11 +206,6 @@ impl Setups {
             self.context.size = size.unwrap_or(self.context.size);
             self.context.window = window.unwrap_or(self.context.window);
         }
-    }
-
-    /// Where the agent works.
-    pub(crate) fn cwd(&self, agent: &str) -> Option<String> {
-        self.setup(agent).map(|setup| setup.cwd)
     }
 
     fn setup(&self, agent: &str) -> Option<AgentSetup> {
@@ -447,7 +441,6 @@ mod tests {
         let gone = json!({ "session_id": SESSION, "agent": AGENT });
         setups.configured(&journal(), known(&gone));
         assert_eq!(shown(&mut setups, AGENT).unwrap().config, None);
-        assert_eq!(setups.cwd(AGENT), None);
     }
 
     #[test]

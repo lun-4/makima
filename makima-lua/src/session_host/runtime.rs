@@ -256,6 +256,7 @@ impl HostCtx {
             model_policy: Arc::clone(&self.model_policy),
             modes: self.events.mode_registry(),
             storage: self.storage.clone(),
+            mcp: self.mcp_handle.clone(),
             lifetime,
             events: session.agent_sender().downgrade(),
             linked: self.linked.clone(),

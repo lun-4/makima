@@ -80,10 +80,11 @@ impl Store for Unblocked {
         &self,
         lease: &LeaseToken,
         head: NewSession,
+        staged: u64,
         records: Vec<RecordIn>,
     ) -> Result<AppendAck, StoreError> {
         let lease = lease.clone();
-        self.run(move |store| store.publish_session(&lease, head, records))
+        self.run(move |store| store.publish_session(&lease, head, staged, records))
     }
 
     fn append(

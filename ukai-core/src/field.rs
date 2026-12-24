@@ -38,6 +38,11 @@ impl Writing {
         letter.map_or(text.len(), |(at, _)| at)
     }
 
+    /// What is before the caret.
+    pub(crate) fn before(&self) -> &str {
+        &self.field.text[..self.caret()]
+    }
+
     /// Whether it counts.
     pub(crate) fn write(&mut self, written: Written) -> bool {
         let Written {

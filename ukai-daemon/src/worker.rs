@@ -289,6 +289,7 @@ impl Worker {
             level: NoticeLevel::Warn,
             key: None,
             agent_id: None,
+            turn_id: None,
             timeout_ms: Some(0),
         };
         self.control.notify::<NOTIFY>(&notice)

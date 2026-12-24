@@ -4,7 +4,7 @@
 //! there, and what is read is declared here, for the own reader, [`ukai_json`]. Whatever is
 //! here has a test that the protocol's type is read or written the same.
 
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{borrow::Cow, collections::BTreeMap, ops::Range};
 
 use serde::Serialize;
 use ukai_json::{FromJson, RawRef, Read, Reader, from_str, record, tagged};
@@ -700,7 +700,6 @@ record! {
 
 impl Happened {
     /// Who did it. Without a name it was the main agent.
-    #[allow(dead_code, reason = "`thread/mod.rs` is not built yet")]
     pub(crate) fn agent(&self) -> Option<&str> {
         let subagent = self.subagent.as_ref().and_then(|entry| {
             let described = entry.described.as_ref().map(|it| &it.agent);
@@ -961,6 +960,395 @@ record! {
     }
 }
 
+// Of a worker and the daemon, for the link of a thread, its queue, its composer and its commands.
+
+pub(crate) const OPEN_THREAD: &str = "_ukai/thread/open";
+pub(crate) const READ_THREAD: &str = "_ukai/threads/read";
+pub(crate) const RENAME_THREAD: &str = "_ukai/threads/rename";
+pub(crate) const DELETE_THREAD: &str = "_ukai/threads/delete";
+
+/// For [`OPEN_THREAD`] and [`DELETE_THREAD`].
+#[derive(Serialize)]
+pub(crate) struct ThreadOf<'a> {
+    pub(crate) machine: &'a str,
+    pub(crate) thread: &'a str,
+}
+
+#[derive(Serialize)]
+pub(crate) struct ReadOf<'a> {
+    pub(crate) machine: &'a str,
+    pub(crate) thread: &'a str,
+    pub(crate) after_ord: Option<u64>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct RenameOf<'a> {
+    pub(crate) machine: &'a str,
+    pub(crate) thread: &'a str,
+    pub(crate) title: &'a str,
+}
+
+record! {
+    /// Of `ukai_protocol::Records`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Page {
+        pub(crate) records: Vec<(u64, String)>,
+        pub(crate) has_more = "more": bool,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::subscribe::JournalStart`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct ReplayStart {
+        pub(crate) after_ord: Option<u64>,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::subscribe::JournalSaved`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct SavedUpTo {
+        pub(crate) ord: u64,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::subscribe::SubscribeResult`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Subscribed {
+        pub(crate) log_version: Option<u32>,
+        pub(crate) next_ord: Option<u64>,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::input::InputState`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Standing {
+        pub(crate) agent: String,
+        pub(crate) status: String,
+        pub(crate) is_held = "held": bool = default,
+        pub(crate) presentation: u64,
+        pub(crate) queue: Vec<Queueing> = default,
+    }
+}
+
+tagged! {
+    /// Of `makima_protocol::queue::QueueEntry`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) enum Queueing by "type" {
+        "message" => Message {
+            id: Raw,
+            text: String,
+            is_displayed = "already_displayed": bool = default,
+            images: u32 = default,
+            goes_in: Option<String>,
+        },
+        "compact" => Compaction { id: Raw, instructions: Option<String>, goes_in: Option<String> },
+    }
+}
+
+record! {
+    /// Of `makima_protocol::queue::QueueRemoveResult`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Unqueued {
+        pub(crate) removed: Option<Raw>,
+        pub(crate) images: Vec<Attachment> = default,
+    }
+}
+
+tagged! {
+    /// Of `makima_protocol::acp::ContentBlock`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) enum Attachment by "type" {
+        "image" => Image { data: String, media_type = "mimeType": String },
+    }
+}
+
+record! {
+    /// Of `makima_protocol::input::Admitted`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Admission {
+        pub(crate) request: Raw,
+        pub(crate) outcome: AdmissionOutcome,
+    }
+}
+
+record! {
+    /// It is there unless the message was refused.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct AdmissionOutcome {
+        pub(crate) admitted: Option<Raw>,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::input::Cancelled`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Stopped {
+        pub(crate) agent: String,
+        pub(crate) outcome: StopOutcome,
+    }
+}
+
+record! {
+    /// It has one of both.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct StopOutcome {
+        pub(crate) fence: Option<u64>,
+        pub(crate) refused: Option<String>,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::config::AgentConfig`: what counts for whoever writes to the agent.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Workplace {
+        pub(crate) cwd: String,
+        pub(crate) mode: ModeId,
+        pub(crate) model: Sight,
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct ModeId {
+        pub(crate) id: String,
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Sight {
+        pub(crate) has_vision = "vision": bool,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::tool::ToolRedrawn`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Redrawn {
+        pub(crate) id: String,
+        pub(crate) body: Option<Buffer>,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::state::StateValue`, for the history.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct History {
+        pub(crate) entries: Vec<String>,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::command::CommandList`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct CommandList {
+        pub(crate) commands: Vec<CommandInfo>,
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct CommandInfo {
+        /// With its slash.
+        pub(crate) name: String,
+        pub(crate) description: String,
+    }
+}
+
+tagged! {
+    /// Of `makima_protocol::command::CommandOutcome`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) enum CommandOutcome by "type" {
+        "text" => Text { text: String },
+        "aside" => Aside,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::command::CommandNewsParams`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct CommandReport {
+        pub(crate) news: CommandNews,
+    }
+}
+
+tagged! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) enum CommandNews by "type" {
+        "ran" => Ran { outcome: CommandOutcome },
+        "failed" => Failed { message: String },
+    }
+}
+
+record! {
+    /// Of `makima_protocol::command::CompletionUpdate`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Completion {
+        pub(crate) question: u64,
+        pub(crate) items: Vec<CompletionItem>,
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct CompletionItem {
+        pub(crate) label: String,
+        pub(crate) insertion: String,
+        pub(crate) description: Option<String>,
+        pub(crate) goes_on = "descend": bool = default,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::files::FilesList`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Walked {
+        pub(crate) paths: Vec<String>,
+        pub(crate) is_done = "done": bool,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::files::FilesCompletion`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct PathCompletion {
+        pub(crate) candidates: Vec<PathCandidate>,
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct PathCandidate {
+        pub(crate) path: String,
+        pub(crate) is_folder = "directory": bool,
+    }
+}
+
+tagged! {
+    /// Of the requests in `makima_protocol::session`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) enum ThreadsAsk by "type" {
+        "list" => List,
+        "list_all" => ListAll,
+        "live" => Live,
+        "new" => New { prompt: Option<String>, is_focused = "focus": bool },
+        "focus" => Focus { id: String },
+        "delete" => Delete { id: String },
+        "set_title" => Rename { id: String, title: String },
+        "read" => Read { id: String },
+        "messages" => Messages { id: String, last: Option<u64> },
+    }
+}
+
+/// For a stored thread, in the shape that `makima.session.list` gives to plugins.
+#[derive(Debug, Eq, PartialEq, Serialize)]
+pub(crate) struct ThreadRow<'a> {
+    pub(crate) id: &'a str,
+    pub(crate) title: &'a str,
+    pub(crate) status: &'a str,
+    /// In seconds.
+    pub(crate) updated_at: u64,
+    pub(crate) cwd: &'a str,
+    pub(crate) machine: &'a str,
+}
+
+/// Of `makima_protocol::acp::ContentBlock`.
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum Content<'a> {
+    #[serde(rename_all = "camelCase")]
+    Image {
+        data: &'a str,
+        mime_type: &'a str,
+    },
+    Text {
+        text: &'a str,
+    },
+}
+
+/// Of `makima_protocol::acp::PromptParams`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PromptOf<'a> {
+    pub(crate) session_id: &'a str,
+    pub(crate) prompt: Vec<Content<'a>>,
+    #[serde(rename = "_meta")]
+    pub(crate) meta: PromptMeta<'a>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct PromptMeta<'a> {
+    /// Absent for the main one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) agent: Option<&'a str>,
+    pub(crate) when: &'a str,
+    pub(crate) origin: &'a str,
+    pub(crate) draws: bool,
+}
+
+/// Of `makima_protocol::acp::CancelParams`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CancelOf<'a> {
+    pub(crate) session_id: &'a str,
+    #[serde(rename = "_meta")]
+    pub(crate) meta: CancelMeta<'a>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct CancelMeta<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) agent: Option<&'a str>,
+    pub(crate) displayed: u64,
+}
+
+/// Of `makima_protocol::command::CommandRunParams`.
+#[derive(Serialize)]
+pub(crate) struct RunOf<'a> {
+    pub(crate) session_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) agent: Option<&'a str>,
+    pub(crate) input: Vec<Content<'a>>,
+}
+
+/// Of `makima_protocol::queue::QueueRemoveParams`.
+#[derive(Serialize)]
+pub(crate) struct UnqueueOf<'a> {
+    pub(crate) session_id: &'a str,
+    pub(crate) agent: &'a str,
+    pub(crate) id: &'a Raw,
+}
+
+/// Of `makima_protocol::command::CompleteParams`.
+#[derive(Serialize)]
+pub(crate) struct CompleteOf<'a> {
+    pub(crate) session_id: &'a str,
+    pub(crate) completion: u64,
+    pub(crate) question: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) agent: Option<&'a str>,
+    pub(crate) name: &'a str,
+    pub(crate) arguments: &'a str,
+    pub(crate) argument: &'a str,
+    pub(crate) index: usize,
+    pub(crate) range: Range<usize>,
+    pub(crate) mode: &'a str,
+}
+
+/// Of `makima_protocol::state`, for the history.
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub(crate) enum HistoryOf<'a> {
+    InputHistory { limit: usize },
+    PushInputHistory { entry: &'a str, limit: usize },
+}
+
+// For what plugins show, and how agents are set up.
+
 record! {
     /// Of `makima_protocol::config::ConfigState`.
     #[derive(Debug, Eq, PartialEq)]
@@ -1108,7 +1496,15 @@ tagged! {
             file_name: String,
             content: String,
         },
-        "session" => Session { request: Raw },
+        "session" => Session { request: ThreadsAsk },
+    }
+}
+
+record! {
+    /// Of `makima_protocol::frontend::LabelResult`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct WriterName {
+        pub(crate) label: Option<String>,
     }
 }
 
@@ -1284,16 +1680,22 @@ mod tests {
     use std::fmt::Debug;
 
     use makima_protocol::{
-        acp::{PermissionParams, PermissionToolCall},
+        acp::{self, ContentBlock, PermissionParams, PermissionToolCall},
         ask::{self, Answered, AuthRequiredParams},
         buffer::{self, BufferDiff, BufferSnapshot, Span, Style},
+        command, config,
         event::{
             self, CompactionStatus, SessionEvent, SessionEventParams, ToolFinished, ToolStarted,
             WorkKind,
         },
-        rpc::RpcError,
-        subscribe::JournalEvent,
-        tool::{ToolBody, ToolBufUpdate, ToolHeader, ToolHeaders, ToolPart},
+        files, input,
+        queue::{self, GoesIn, QueueEntry, QueueEntryId, QueueEntryKind},
+        rpc::{RequestId, RpcError},
+        session::SessionRequest,
+        state::{StateGetParams, StateSetParams, StateValue},
+        subscribe::{self, JournalEvent},
+        tool::{ToolBody, ToolBufUpdate, ToolHeader, ToolHeaders, ToolPart, ToolRedrawn},
+        ui::{NoticeLevel, UiAction},
     };
     use serde::Serialize;
     use serde_json::{json, to_string, to_value};
@@ -1925,6 +2327,493 @@ mod tests {
             ord,
             is_live: live,
             record: Maybe(Some(Record::Title { title })),
+        };
+        assert_read(&written, expected);
+    }
+
+    const ENTRY: QueueEntryId = QueueEntryId::Submission(4);
+
+    fn raw(value: &impl Serialize) -> Raw {
+        read_as(value)
+    }
+
+    fn assert_written(written: &impl Serialize, expected: &impl Serialize) {
+        assert_eq!(to_value(written).unwrap(), to_value(expected).unwrap());
+    }
+
+    #[test_case(
+        OPEN_THREAD,
+        &ThreadOf { machine: NODE, thread: TOKEN },
+        &Request::OpenThread { machine: NODE.to_owned(), thread: TOKEN.to_owned() };
+        "to_open"
+    )]
+    #[test_case(
+        DELETE_THREAD,
+        &ThreadOf { machine: NODE, thread: TOKEN },
+        &Request::DeleteThread { machine: NODE.to_owned(), thread: TOKEN.to_owned() };
+        "to_delete"
+    )]
+    #[test_case(
+        READ_THREAD,
+        &ReadOf { machine: NODE, thread: TOKEN, after_ord: None },
+        &Request::ReadThread { machine: NODE.to_owned(), thread: TOKEN.to_owned(), after_ord: None };
+        "to_read"
+    )]
+    #[test_case(
+        RENAME_THREAD,
+        &RenameOf { machine: NODE, thread: TOKEN, title: NAME },
+        &Request::RenameThread {
+            machine: NODE.to_owned(),
+            thread: TOKEN.to_owned(),
+            title: NAME.to_owned(),
+        };
+        "to_rename"
+    )]
+    fn requests_about_a_thread_are_those_of_the_protocol(
+        method: &str,
+        params: &impl Serialize,
+        expected: &Request,
+    ) {
+        requests_are_those_of_the_protocol(method, params, expected);
+    }
+
+    fn content() -> Vec<ContentBlock> {
+        let image = ContentBlock::Image {
+            data: TOKEN.to_owned(),
+            mime_type: NODE.to_owned(),
+        };
+        let text = NAME.to_owned();
+        vec![image, ContentBlock::Text { text }]
+    }
+
+    fn written_content() -> Vec<Content<'static>> {
+        let image = Content::Image {
+            data: TOKEN,
+            mime_type: NODE,
+        };
+        vec![image, Content::Text { text: NAME }]
+    }
+
+    #[test]
+    fn messages_are_written_as_the_protocol_does() {
+        let prompt = PromptOf {
+            session_id: TOKEN,
+            prompt: written_content(),
+            meta: PromptMeta {
+                agent: Some(AGENT),
+                when: "join",
+                origin: "user",
+                draws: false,
+            },
+        };
+        let expected = acp::PromptParams {
+            session_id: TOKEN.to_owned(),
+            prompt: content(),
+            meta: acp::PromptMeta {
+                agent: AGENT.parse().ok(),
+                ..acp::PromptMeta::default()
+            },
+        };
+        assert_written(&prompt, &expected);
+        let run = RunOf {
+            session_id: TOKEN,
+            agent: None,
+            input: written_content(),
+        };
+        let expected = command::CommandRunParams {
+            session_id: TOKEN.to_owned(),
+            agent: None,
+            incarnation: None,
+            input: content(),
+            shown: None,
+        };
+        assert_written(&run, &expected);
+        let cancel = CancelOf {
+            session_id: TOKEN,
+            meta: CancelMeta {
+                agent: Some(AGENT),
+                displayed: 3,
+            },
+        };
+        let expected = acp::CancelParams {
+            session_id: TOKEN.to_owned(),
+            meta: acp::CancelMeta {
+                agent: AGENT.parse().ok(),
+                displayed: 3,
+            },
+        };
+        assert_written(&cancel, &expected);
+        let unqueue = UnqueueOf {
+            session_id: TOKEN,
+            agent: AGENT,
+            id: &raw(&ENTRY),
+        };
+        let expected = queue::QueueRemoveParams {
+            session_id: TOKEN.to_owned(),
+            agent: AGENT.parse().unwrap(),
+            id: ENTRY,
+        };
+        assert_written(&unqueue, &expected);
+    }
+
+    #[test]
+    fn what_the_composer_asks_is_written_as_the_protocol_does() {
+        let complete = CompleteOf {
+            session_id: TOKEN,
+            completion: 1,
+            question: 2,
+            agent: None,
+            name: NAME,
+            arguments: "a b",
+            argument: "b",
+            index: 1,
+            range: 2..3,
+            mode: NODE,
+        };
+        let expected = command::CompleteParams {
+            session_id: TOKEN.to_owned(),
+            completion: 1,
+            question: 2,
+            agent: None,
+            name: NAME.to_owned(),
+            arguments: "a b".to_owned(),
+            argument: "b".to_owned(),
+            index: 1,
+            range: 2..3,
+            mode: NODE.to_owned(),
+        };
+        assert_written(&complete, &expected);
+        let limit = 9;
+        assert_written(
+            &HistoryOf::InputHistory { limit },
+            &StateGetParams::InputHistory { limit },
+        );
+        let entry = NAME.to_owned();
+        assert_written(
+            &HistoryOf::PushInputHistory { entry: NAME, limit },
+            &StateSetParams::PushInputHistory { entry, limit },
+        );
+    }
+
+    fn entry(kind: QueueEntryKind, goes_in: Option<GoesIn>) -> QueueEntry {
+        QueueEntry {
+            id: ENTRY,
+            kind,
+            goes_in,
+        }
+    }
+
+    #[test]
+    fn a_queue_is_read_as_written() {
+        let message = QueueEntryKind::Message {
+            turn_id: AGENT.parse().unwrap(),
+            text: NAME.to_owned(),
+            already_displayed: true,
+            images: 2,
+        };
+        let instructions = Some(MESSAGE.to_owned());
+        let written = input::InputState {
+            session_id: String::new(),
+            agent: AGENT.parse().unwrap(),
+            lifecycle: input::AgentLifecycle::Live,
+            incarnation: None,
+            status: input::TurnStatus::Idle,
+            held: true,
+            compaction_pending: false,
+            presentation: 3,
+            queue: vec![
+                entry(message, Some(GoesIn::NextStep)),
+                entry(QueueEntryKind::Compact { instructions }, None),
+            ],
+            background_calls: 0,
+        };
+        let expected = Standing {
+            agent: AGENT.to_owned(),
+            status: "idle".to_owned(),
+            is_held: true,
+            presentation: 3,
+            queue: vec![
+                Queueing::Message {
+                    id: raw(&ENTRY),
+                    text: NAME.to_owned(),
+                    is_displayed: true,
+                    images: 2,
+                    goes_in: Some("next_step".to_owned()),
+                },
+                Queueing::Compaction {
+                    id: raw(&ENTRY),
+                    instructions: Some(MESSAGE.to_owned()),
+                    goes_in: None,
+                },
+            ],
+        };
+        assert_read(&written, expected);
+        let removed = entry(QueueEntryKind::Compact { instructions: None }, None);
+        let written = queue::QueueRemoveResult {
+            removed: Some(removed.clone()),
+            images: content(),
+        };
+        let image = Attachment::Image {
+            data: TOKEN.to_owned(),
+            media_type: NODE.to_owned(),
+        };
+        let expected = Unqueued {
+            removed: Some(raw(&removed)),
+            images: vec![image, Attachment::Unknown],
+        };
+        assert_read(&written, expected);
+    }
+
+    #[test]
+    fn what_became_of_a_message_is_read_as_written() {
+        let admission = input::Admission {
+            presentation: 3,
+            starting: false,
+        };
+        let refusal = input::AdmissionOutcome::Refused(MESSAGE.to_owned());
+        for (outcome, admitted) in [
+            (
+                input::AdmissionOutcome::Admitted(admission),
+                Some(raw(&admission)),
+            ),
+            (refusal, None),
+        ] {
+            let written = input::Admitted {
+                session_id: String::new(),
+                request: RequestId::Number(7),
+                agent: AGENT.parse().unwrap(),
+                outcome,
+            };
+            let expected = Admission {
+                request: raw(&7),
+                outcome: AdmissionOutcome { admitted },
+            };
+            assert_read(&written, expected);
+        }
+        for (outcome, fence, refused) in [
+            (input::CancelOutcome::Fence(4), Some(4), None),
+            (
+                input::CancelOutcome::Refused(NAME.to_owned()),
+                None,
+                Some(NAME.to_owned()),
+            ),
+        ] {
+            let written = input::Cancelled {
+                session_id: String::new(),
+                agent: AGENT.parse().unwrap(),
+                outcome,
+            };
+            let expected = Stopped {
+                agent: AGENT.to_owned(),
+                outcome: StopOutcome { fence, refused },
+            };
+            assert_read(&written, expected);
+        }
+    }
+
+    #[test]
+    fn a_replay_is_read_as_written() {
+        let start = subscribe::JournalStart {
+            session_id: String::new(),
+            after_ord: Some(3),
+        };
+        let after_ord = Some(3);
+        assert_read(&start, ReplayStart { after_ord });
+        let saved = subscribe::JournalSaved {
+            session_id: String::new(),
+            ord: 3,
+        };
+        assert_read(&saved, SavedUpTo { ord: 3 });
+        let written = subscribe::SubscribeResult {
+            log_version: Some(4),
+            next_ord: Some(9),
+        };
+        let expected = Subscribed {
+            log_version: Some(4),
+            next_ord: Some(9),
+        };
+        assert_read(&written, expected);
+        let records = vec![(3, MESSAGE.to_owned())];
+        let written = ukai_protocol::Records {
+            records: records.clone(),
+            more: true,
+        };
+        let has_more = true;
+        assert_read(&written, Page { records, has_more });
+    }
+
+    #[test]
+    fn a_workplace_is_read_as_written() {
+        let id = json!({ "provider": NAME, "id": NODE });
+        let model = json!({ "id": id, "context_window": 1, "vision": true });
+        let config = json!({ "generation": 0, "model": model, "settings": { "thinking": "off", "fast": false }, "workflow": false,
+            "mode": { "id": NAME }, "cwd": NODE });
+        let written: config::AgentConfig = serde_json::from_value(config).unwrap();
+        let written = config::ConfigState {
+            session_id: String::new(),
+            agent: AGENT.parse().unwrap(),
+            config: Some(written),
+        };
+        let news: ConfigNews = from_str(&to_string(&written).unwrap()).unwrap();
+        assert_eq!(news.agent, AGENT);
+        let expected = Workplace {
+            cwd: NODE.to_owned(),
+            mode: ModeId {
+                id: NAME.to_owned(),
+            },
+            model: Sight { has_vision: true },
+        };
+        assert_eq!(from_str(news.config.unwrap().text()), Ok(expected));
+    }
+
+    #[test]
+    fn commands_are_read_as_written() {
+        let info = command::CommandInfo {
+            name: NAME.to_owned(),
+            alias_of: None,
+            description: MESSAGE.to_owned(),
+            argument_hint: None,
+            arguments: command::CommandArguments::Raw {
+                required: false,
+                name: None,
+            },
+            client_completion: None,
+        };
+        let commands = vec![info];
+        let expected = CommandInfo {
+            name: NAME.to_owned(),
+            description: MESSAGE.to_owned(),
+        };
+        let written = command::CommandList { commands };
+        let commands = vec![expected];
+        assert_read(&written, CommandList { commands });
+        let text = NAME.to_owned();
+        let outcome = command::CommandOutcome::Text { text };
+        let ran = command::CommandNews::Ran { outcome };
+        let text = NAME.to_owned();
+        let outcome = CommandOutcome::Text { text };
+        let message = MESSAGE.to_owned();
+        let failed = command::CommandNews::Failed { message };
+        let message = MESSAGE.to_owned();
+        for (news, expected) in [
+            (ran, CommandNews::Ran { outcome }),
+            (failed, CommandNews::Failed { message }),
+            (command::CommandNews::ContextReloaded, CommandNews::Unknown),
+        ] {
+            let session_id = String::new();
+            let written = command::CommandNewsParams { session_id, news };
+            assert_read(&written, CommandReport { news: expected });
+        }
+        let done = command::CommandOutcome::Completed;
+        assert_read(&done, CommandOutcome::Unknown);
+        let written = command::FrontendParams {
+            session_id: String::new(),
+            request: command::FrontendRequest::ResetSession,
+        };
+        let kind = "reset_session".to_owned();
+        let request = CommandWish { kind };
+        assert_read(&written, CommandWants { request });
+    }
+
+    #[test]
+    fn candidates_are_read_as_written() {
+        let item = command::CompletionItem {
+            label: NAME.to_owned(),
+            insertion: NODE.to_owned(),
+            description: Some(MESSAGE.to_owned()),
+            descend: true,
+        };
+        let written = command::CompletionUpdate {
+            session_id: String::new(),
+            completion: 1,
+            question: 2,
+            finished: true,
+            items: vec![item],
+        };
+        let item = CompletionItem {
+            label: NAME.to_owned(),
+            insertion: NODE.to_owned(),
+            description: Some(MESSAGE.to_owned()),
+            goes_on: true,
+        };
+        let expected = Completion {
+            question: 2,
+            items: vec![item],
+        };
+        assert_read(&written, expected);
+        let paths = vec![NAME.to_owned()];
+        let written = files::FilesList { paths, done: true };
+        let paths = vec![NAME.to_owned()];
+        let is_done = true;
+        assert_read(&written, Walked { paths, is_done });
+        let candidate = files::PathCandidate {
+            path: NAME.to_owned(),
+            directory: true,
+        };
+        let written = files::FilesCompletion {
+            candidates: vec![candidate],
+        };
+        let candidate = PathCandidate {
+            path: NAME.to_owned(),
+            is_folder: true,
+        };
+        let candidates = vec![candidate];
+        assert_read(&written, PathCompletion { candidates });
+        let entries = vec![NAME.to_owned()];
+        let written = StateValue::InputHistory { entries };
+        let entries = vec![NAME.to_owned()];
+        assert_read(&written, History { entries });
+    }
+
+    #[test]
+    fn a_body_that_was_drawn_again_is_read_as_written() {
+        let written = ToolRedrawn {
+            id: CALL.to_owned(),
+            agent: None,
+            theme: 0,
+            body: ToolBody {
+                body: Some(snapshot()),
+                header: None,
+                agent: None,
+            },
+        };
+        let expected = Redrawn {
+            id: CALL.to_owned(),
+            body: Some(buffer()),
+        };
+        assert_read(&written, expected);
+    }
+
+    #[test_case(SessionRequest::List, ThreadsAsk::List ; "near_ones")]
+    #[test_case(SessionRequest::ListAll, ThreadsAsk::ListAll ; "all")]
+    #[test_case(SessionRequest::Live, ThreadsAsk::Live ; "live_ones")]
+    #[test_case(
+        SessionRequest::New { prompt: Some(NAME.to_owned()), focus: true },
+        ThreadsAsk::New { prompt: Some(NAME.to_owned()), is_focused: true };
+        "a_new_one"
+    )]
+    #[test_case(SessionRequest::Focus { id: NODE.to_owned() }, ThreadsAsk::Focus { id: NODE.to_owned() } ; "to_open")]
+    #[test_case(SessionRequest::Delete { id: NODE.to_owned() }, ThreadsAsk::Delete { id: NODE.to_owned() } ; "no_longer")]
+    #[test_case(
+        SessionRequest::SetTitle { id: NODE.to_owned(), title: NAME.to_owned() },
+        ThreadsAsk::Rename { id: NODE.to_owned(), title: NAME.to_owned() };
+        "with_a_title"
+    )]
+    fn requests_for_threads_are_read_as_written(request: SessionRequest, expected: ThreadsAsk) {
+        let written = UiAction::Session { request };
+        let expected = ScreenAct::Session { request: expected };
+        assert_read(&written, expected);
+    }
+
+    #[test]
+    fn a_notice_of_a_plugin_is_read_as_written() {
+        let written = UiAction::Notice {
+            text: NAME.to_owned(),
+            level: NoticeLevel::Error,
+        };
+        let expected = ScreenAct::Notice {
+            text: NAME.to_owned(),
+            level: "error".to_owned(),
         };
         assert_read(&written, expected);
     }

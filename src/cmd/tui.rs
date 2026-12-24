@@ -80,6 +80,12 @@ fn run_headless(
         eprintln!("warning: {warning}");
     }
     super::check_disallowed_tools(&cli, ToolRegistry::global())?;
+    super::check_disallowed_servers(
+        &stack.config.agent,
+        ToolRegistry::global(),
+        &cwd,
+        &trust.project_config,
+    )?;
     let sdk = cli.is_sdk_mode();
     let initial_prompt = if sdk {
         None

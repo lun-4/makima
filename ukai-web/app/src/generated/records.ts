@@ -53,7 +53,7 @@ export type StateChange =
   | { kind: "input_hold"; held: boolean; every_origin?: boolean }
   | { kind: "preamble"; id: MakimaId; message: string }
   | { kind: "admitted"; turn: TurnId; origin: StoredTurnOrigin }
-  | { kind: "turn_input"; turn: TurnId; input: unknown | null; promoted?: MakimaId; preambles?: Array<MakimaId>; after_message?: MakimaId }
+  | { kind: "turn_input"; turn: TurnId; input: unknown | null; promoted?: MakimaId; preambles?: Array<MakimaId>; after_message?: MakimaId; policy_generation?: number }
   | { kind: "joined_input"; turn: TurnId; id: MakimaId; input: StoredJoinedInput | null }
   | ({ kind: "config" } & StoredAgentConfig)
   | { kind: "rules"; rules: Array<StoredRule>; yolo: boolean | null }
@@ -176,7 +176,7 @@ export type StoredCallStatus =
   | "lost"
   | "interrupted";
 
-export type StoredJoinedInput = { input: unknown; mcp_startup_notice: number | null };
+export type StoredJoinedInput = { input: unknown };
 
 export type Role =
   | "user"

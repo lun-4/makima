@@ -38,6 +38,22 @@ pub struct ConfiguredModel {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fast: Option<FastSupport>,
     pub vision: bool,
+    /// Absent for the limits of a model that declares none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_limits: Option<ImageLimits>,
+}
+
+/// What the model takes in a request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageLimits {
+    /// Longest side of an image, in pixels.
+    pub max_image_edge: u32,
+    /// Size of an image, in bytes before base64.
+    pub max_image_bytes: usize,
+    pub max_images: usize,
+    /// Size of all images in a request together, in base64.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_request_image_bytes: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

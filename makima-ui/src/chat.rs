@@ -725,6 +725,20 @@ impl Chat {
         self.enable_auto_scroll();
     }
 
+    pub fn show_cancel_notice(&mut self, text: &str) {
+        self.messages_panel.push_cancel_notice(text.into());
+    }
+
+    /// Shows input that a cancelled run had taken above its cancel notice.
+    pub fn show_cancelled_input(&mut self, text: String, images: Vec<ImageSource>) {
+        self.messages_panel
+            .insert_above_cancel_notice(DisplayMessage::with_images(
+                DisplayRole::User,
+                text,
+                images,
+            ));
+    }
+
     pub fn shell_tool_start(&mut self, event: ToolStartEvent) {
         self.messages_panel.tool_start(event);
     }

@@ -1,9 +1,11 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{BufWriter, Write};
 use std::iter;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use agent_client_protocol_schema::{
@@ -21,7 +23,8 @@ use flume::{Receiver, Sender};
 use makima_agent::cancel::SessionCancellation;
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::headless::{
-    self, FrontendProfile, InteractiveInputSender, InteractiveParams, WorkCancel, call_names,
+    self, FrontendProfile, InteractiveInputSender, InteractiveParams, ProviderPreparation,
+    WorkCancel, call_names,
 };
 use makima_agent::permissions::PermissionAnswer;
 use makima_agent::session::coordinator::{SessionCoordinatorError, SessionCoordinatorHandle};
@@ -31,11 +34,11 @@ use makima_agent::session::{
     AnswerKey, AnswerRouter, Durability, FrontendServices, OpenRequest, OpenSessionError,
     PrepareOptions, SessionHandle, SessionSource, prepare,
 };
-use makima_agent::tools::QuestionMode;
+use makima_agent::tools::{QuestionMode, ToolRegistry};
 use makima_agent::{AgentManagerHandle, AgentRef, CancelScope, ModeError, TurnId, TurnTicket};
 use makima_commands::{
-    AgentTurn, CommandFuture, CommandOutcome, CommandRegistry, InputDispatch, PresentedCommand,
-    TargetHandle,
+    AgentTurn, CommandError, CommandFuture, CommandOutcome, CommandRegistry, InputDispatch,
+    PresentedCommand, TargetHandle,
 };
 use makima_config::project::{self, TrustMode};
 use makima_config::{PermissionsConfig, ProjectConfig, TrustConfig};
@@ -45,11 +48,15 @@ use makima_lua::orchestration::{
     AgentOrchestration, BoundHeadless, HeadlessServices, ModelCatalog, PinnedCommandHost,
     PinnedCommandTarget, TrustedTarget,
 };
-use makima_providers::provider::BoxFuture;
-use makima_providers::{Message, TokenUsage};
+use makima_providers::provider::{BoxFuture, failing};
+use makima_providers::{Message, PreparedProvider, ProviderRegistry, TokenUsage};
 use makima_storage::StateDir;
 use makima_storage::session_lock;
 use makima_storage::session_state::StoredAgentConfig;
+#[cfg(target_os = "linux")]
+use rustix::event::{PollFd, PollFlags, poll};
+#[cfg(target_os = "linux")]
+use rustix::io::retry_on_intr;
 use serde::Serialize;
 use serde_json::Value;
 use smol::io::AsyncBufReadExt;
@@ -378,7 +385,12 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
 
     finish(
         &mut server,
-        &output_closed,
+        smol::future::or(
+            async {
+                let _ = output_closed.recv_async().await;
+            },
+            reader_gone(std::io::stdout()),
+        ),
         params.config.background_wait_limit(),
     )
     .await;
@@ -391,7 +403,11 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
 /// The client closed its input: the prompt still dispatching and the work in
 /// flight end first, unless {output_closed} disconnects, as nobody would read
 /// what they report. Then the session closes.
-async fn finish(server: &mut Server, output_closed: &Receiver<()>, wait_limit: Option<Duration>) {
+async fn finish(
+    server: &mut Server,
+    output_gone: impl Future<Output = ()>,
+    wait_limit: Option<Duration>,
+) {
     if let Some(session) = &server.session {
         refuse_asks(session);
     }
@@ -404,10 +420,7 @@ async fn finish(server: &mut Server, output_closed: &Receiver<()>, wait_limit: O
             finish_in_flight(session, wait_limit).await;
         }
     };
-    smol::future::or(finished, async {
-        let _ = output_closed.recv_async().await;
-    })
-    .await;
+    smol::future::or(finished, output_gone).await;
     close_session(server).await;
 }
 
@@ -425,6 +438,27 @@ async fn write_messages(out_rx: Receiver<Value>, output: impl Write) {
             return;
         }
     }
+}
+
+/// Resolves once nobody can read {output} any more. The writer only learns
+/// that from its next write, and work that waits writes nothing.
+#[cfg(target_os = "linux")]
+async fn reader_gone(output: impl AsFd + Send + 'static) {
+    let polled = smol::unblock(move || {
+        // A lost reader is reported even when no event is asked for.
+        let mut output = [PollFd::new(&output, PollFlags::empty())];
+        retry_on_intr(|| poll(&mut output, None))
+    })
+    .await;
+    if let Err(error) = polled {
+        warn!(%error, "cannot watch the acp output");
+        smol::future::pending().await
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn reader_gone<T>(_output: T) {
+    smol::future::pending().await
 }
 
 async fn read_stdin(tx: Sender<String>) -> std::io::Result<()> {
@@ -500,7 +534,7 @@ async fn handle_request(
         "session/set_config_option" => handle_set_config(srv, raw).await,
         _ => Err(AcpError::method_not_found()),
     };
-    respond_request(srv, method, id, result);
+    respond_request(srv, method, id, result, &params.config.disabled_tools);
 }
 
 fn respond_request(
@@ -508,12 +542,40 @@ fn respond_request(
     method: &str,
     id: RequestId,
     result: Result<AgentResponse, AcpError>,
+    blocked: &[String],
 ) {
     let session_started = matches!(method, "session/new" | "session/load") && result.is_ok();
     srv.respond(id, result);
     if session_started {
         emit_current_commands(srv);
+        notify_unknown_blocked_tools(srv, blocked);
     }
+}
+
+/// Tells the client, once the session's MCP servers have connected, which
+/// names in `blocked` none of them publishes. Ends with the servers, which
+/// closing the session shuts down.
+fn notify_unknown_blocked_tools(srv: &Server, blocked: &[String]) {
+    let Some(session) = &srv.session else { return };
+    let Some(mcp) = session.handle.mcp().cloned() else {
+        return;
+    };
+    let blocked = blocked.to_vec();
+    let out_tx = srv.out_tx.clone();
+    let session_id = SessionId::from(session.handle.session_id.to_string());
+    smol::spawn(async move {
+        if let Some(warning) = mcp
+            .blocked_tools_warning(&blocked, ToolRegistry::global())
+            .await
+        {
+            session_update(
+                &out_tx,
+                &session_id,
+                translate::text_delta(&format!("{warning}\n")),
+            );
+        }
+    })
+    .detach();
 }
 
 fn load_permissions(project_config: &ProjectConfig) -> Result<PermissionsConfig, AcpError> {
@@ -720,8 +782,9 @@ impl FrontendServices for AcpServices<'_> {
                 self.servers,
                 project.clone(),
                 self.params,
+                &params.config.disabled_tools,
             )
-            .await;
+            .await?;
             params.project_config = project;
             params.permissions_config = permissions;
             Ok(())
@@ -761,6 +824,30 @@ fn interactive_params(params: &AcpParams, cwd: PathBuf, elicitation: bool) -> In
     }
 }
 
+/// Prepares the model of a saved session. One its provider refuses still opens
+/// the session, so the client can pick another: {refusal} gets the reason, and
+/// every turn fails with it until then.
+fn saved_preparation(
+    providers: Arc<ProviderRegistry>,
+    refusal: Arc<OnceLock<Arc<str>>>,
+) -> ProviderPreparation {
+    Box::new(|model| {
+        Box::pin(async move {
+            Ok(match providers.prepare(model.clone()).await {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    let reason: Arc<str> = error.user_message().into();
+                    let _ = refusal.set(format!("cannot use {}: {reason}", model.id).into());
+                    PreparedProvider {
+                        model,
+                        provider: failing(reason),
+                    }
+                }
+            })
+        })
+    })
+}
+
 async fn open_acp_session(
     srv: &mut Server,
     params: &AcpParams,
@@ -777,6 +864,13 @@ async fn open_acp_session(
         validated_project,
         permission_error: None,
     };
+    let providers = Arc::clone(&params.providers);
+    let refusal = Arc::new(OnceLock::new());
+    let preparation = if matches!(source, SessionSource::Existing(_)) {
+        saved_preparation(providers, Arc::clone(&refusal))
+    } else {
+        headless::default_preparation(providers)
+    };
     let prepared = match prepare(
         OpenRequest {
             params: interactive_params(params, cwd, srv.elicitation),
@@ -789,7 +883,7 @@ async fn open_acp_session(
             },
             options: srv.lua_event_handle.session_option_catalog(),
             model_options: srv.catalog.snapshot(),
-            prepare: headless::default_preparation(Arc::clone(&params.providers)),
+            prepare: preparation,
             services: &mut services,
         },
         PrepareOptions::default(),
@@ -828,6 +922,13 @@ async fn open_acp_session(
     close_session(srv).await;
     bound.activate();
     let snapshot = install_session(srv, params, handle, bound);
+    if let Some(refusal) = refusal.get() {
+        session_update(
+            &srv.out_tx,
+            &SessionId::from(id.to_string()),
+            translate::text_delta(&format!("{refusal}\n")),
+        );
+    }
     Ok((snapshot, mode))
 }
 
@@ -1260,12 +1361,17 @@ async fn run_dispatch(
             respond_prompt(&srv.out_tx, id.clone(), StopReason::EndTurn);
             Ok(())
         }
-        InputDispatch::Dispatched(CommandOutcome::Failed(error)) => Err(command_error(error)),
+        InputDispatch::Dispatched(CommandOutcome::Failed(error)) => {
+            let missing_prompt = match (&error, session.handle.mcp()) {
+                (CommandError::UnknownCommand(name), Some(mcp)) => {
+                    mcp.reader().load().missing_command(name)
+                }
+                _ => None,
+            };
+            let message = missing_prompt.unwrap_or_else(|| error.to_string());
+            Err(AcpError::new(INVALID_PARAMS_CODE, message))
+        }
     }
-}
-
-fn command_error(error: makima_commands::CommandError) -> AcpError {
-    AcpError::new(INVALID_PARAMS_CODE, error.to_string())
 }
 
 fn config_error(error: ConfigChangeError) -> AcpError {
