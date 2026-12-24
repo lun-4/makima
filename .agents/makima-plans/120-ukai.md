@@ -368,12 +368,12 @@ lunette (`philpax/lunette`) implements the same model for a different host: a sy
 | Layer | Share? | Notes |
 |---|---|---|
 | Lifecycle graph (`crates/lunette/src/plugin/graph/`) | yes, now (`cordis-graph`) | pure `std`, proptest models, a "host asks for the next action, reports completion" API. see the graph changes below the table |
-| Runtime above the graph: effect ledger, authority, drain driver, intercept merging, loader with groups and includes, module-graph reload | no; makima owns `cordis-runtime` | designed for ukai and makima only. Its drain driver steps actions through a host trait returning `Done` or `Pending(token)` and completes later from a Lua-free queue (V8, L3). lunette's drain is entangled with its reentrancy guards and Lua values, so adopting it would mean rewriting working code |
+| Runtime above the graph: effect ledger, authority, drain driver, intercept merging, loader with groups and includes, module-graph reload | later (`cordis-runtime` depends on no makima crate, and a test keeps it so) | It does not cover what lunette needs yet: operations on single entries and children, a snapshot, early disposal that raises. `.agents/lunette-cordis-integration.md` has the list. Its drain driver steps actions through a host trait returning `Done` or `Pending(token)` and completes later from a Lua-free queue (V8, L3). lunette's drain is entangled with its reentrancy guards and Lua values, so adopting it would mean rewriting working code |
 | Attachment to Lua (`plugin/attachment/`) | no, per host | synchronous, `Rc<RefCell>`, tied to lunette's declarations; its contract token holds a `Weak` that breaks under makima's mlua `send` feature |
 | Luau facade (`lua/lunette-plugin/`) | mostly per host | lunette's is synchronous; ukai needs awaited drains, late publication and narrowing patches. `compose.luau` can be shared if the patch shape agrees; lunette could add `contract` as an alias of `capability` so docs share one word (L0) |
 | Luau type model (`crates/lunette-luau`, the `Typed` trait) | later, if both want it | no dependencies; only without its `mlua` feature until both sides use one mlua version |
 | Declaration rendering (`src/lua/declarations`) | later, signature model only | tied to lunette: `render.rs:5-26` imports windows, seats, audio and glyphs, `declarations/mod.rs:24-28` imports textures and control handles, and registration uses mlua directly. makima already has `#[lua_fn]` metadata, so it needs a rendering backend, not lunette's macros |
-| Type checker (`lunette-lovr/src/analyze.cpp`, `analyze.rs`) | yes, now (`luau-check`) | clean C API over `Luau/Frontend.h`. It must vendor upstream Luau Analysis at a pinned tag, because makima's `luau0-src` has no `Analysis` (L4) |
+| Type checker (`lunette-lovr/src/analyze.cpp`, `analyze.rs`) | no; `luau-check` stays with the hosts on upstream Luau | It cannot sit beside lunette's patched Luau in one binary, and lacks its lints and declarations. Clean C API over `Luau/Frontend.h`. It must vendor upstream Luau Analysis at a pinned tag, because makima's `luau0-src` has no `Analysis` (L4) |
 | Tiered native compilation (what Phil called the faux-JIT: `execution/promoter.rs`, `compileHot`) | no | needs patches in lunette's Luau fork; little value for makima's I/O-bound Lua, which already enables `luau-jit` |
 | Host contracts, LÖVR and compositor bindings, iroh, Store, sandbox and watchdog | no | host-specific |
 
@@ -382,20 +382,18 @@ Graph changes ukai makes in its copy of `cordis-graph`: `Action::CancelLoad` and
 Target layout:
 
 ```
-shared, developed in makima first, split to a neutral MIT repo later:
+free of makima and ukai, split to a neutral MIT repo later:
   cordis-graph    pure std: lifecycle, planning, ids, diagnostics, proptest model   (from lunette 1d5b1e3)
   luau-check      Luau analyzer with its own vendored Analysis                       (from lunette-lovr)
-
-makima-owned:
   cordis-runtime  pure: effect ledger, authority, step/complete drains, intercept merging, loader (groups, includes, reconcile), module-graph reload
   luau host crate VM creation, memory limit, sandbox, watchdog (R1)
 
-lunette: cordis-graph, luau-check (optional) + its own attachment and facade
+lunette: cordis-graph + its own attachment, analyzer and facade
 ukai:    cordis-graph, luau-check, cordis-runtime, luau host crate + its own attachment and facade
 makima:  the same as ukai, under #347
 ```
 
-Location and governance: both shared crates live in makima's workspace while ukai is built, pinned to nothing external. Once both hosts run them, they move to a small standalone MIT repository with philpax and luna as maintainers, consumed by git revision (crates.io as 0.x only after both hosts ship on one API; check the `cordis-*` names with the paper's authors first). Either maintainer merges fixes; changes to the state machine need both, plus a model test. Each host may stay on an older revision, and either may fork.
+Location and governance: the shared crates live in makima's workspace while ukai is built, pinned to nothing external. Once both hosts run them, they move to a small standalone MIT repository with philpax and luna as maintainers, consumed by git revision (crates.io as 0.x only after both hosts ship on one API; check the `cordis-*` names with the paper's authors first). Either maintainer merges fixes; changes to the state machine need both, plus a model test. Each host may stay on an older revision, and either may fork.
 
 Blockers, in order:
 1. **License:** philpax approved using his code under MIT (philpax/lunette#102); ask him to note it on the issue so the approval is written down. The whole repo cannot become MIT, because lunette incorporates GPL-3.0-only WayVR code (`crates/lunette-compositor/src/wayvr/`, `crates/lunette/src/import/shm.rs`, the `wlx-capture` dependency). The crates ukai shares contain none of it and have only two authors (philpax, lun-4), so each split crate is relicensed MIT on its own while the lunette binary stays GPL.
