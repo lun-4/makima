@@ -10,6 +10,7 @@ use ukai_daemon::{CONTENT_POLICY, REVOKED, Relay, WRONG_HOST, WRONG_ORIGIN};
 use super::super::browser::{Browser, Page, Screen};
 use test_case::test_case;
 
+use super::waiting::{self, Screen as Client};
 use super::*;
 
 const NOT_CONNECTED: &str = "Not connected for";
@@ -818,4 +819,63 @@ fn assert_quiet_but_for_the_link(page: &Page) {
     let mut others = page.complaints();
     others.retain(|complaint| !complaint.contains("WebSocket") && !complaint.contains("ERR_"));
     assert_eq!(others, Vec::<String>::new());
+}
+
+struct Tab {
+    page: Page,
+    _browser: Browser,
+}
+
+impl Client for Tab {
+    fn send(&mut self, text: &str) {
+        self.page.click("Message");
+        self.page
+            .eval("document.querySelector('.composer textarea').select()");
+        self.page.write(text);
+        self.page.click("Send");
+    }
+
+    fn wait_listed(&mut self, text: &str, words: &str) {
+        self.page.wait_until(&format!(
+            "[...document.querySelectorAll('.queue li')].some((it) => it.innerText.includes({}) && it.innerText.includes({}))",
+            json!(text),
+            json!(words)
+        ));
+    }
+
+    fn wait_gone(&mut self, text: &str) {
+        self.page.wait_until(&format!(
+            "![...document.querySelectorAll('.queue li')].some((it) => it.innerText.includes({}))",
+            json!(text)
+        ));
+    }
+
+    fn delete(&mut self, text: &str) {
+        self.page.picture("queue");
+        self.page.click(&format!("Delete: {text}"));
+    }
+
+    fn edit(&mut self, text: &str) {
+        self.page.click(&format!("Edit: {text}"));
+        self.page.wait_until(&format!(
+            "document.querySelector('.composer textarea').value === {}",
+            json!(text)
+        ));
+    }
+}
+
+#[test]
+fn waiting_messages() {
+    let (home, discovery) = waiting::home();
+    waiting::scenario(Machine::with(home), &discovery, |desk, _| {
+        let browser = Browser::start();
+        let page = desk.browse(&browser, Screen::Phone);
+        page.click(PROMPT);
+        page.wait_until("document.querySelector('.composer') !== null");
+        page.wait_for_text(WORKING);
+        Tab {
+            page,
+            _browser: browser,
+        }
+    });
 }

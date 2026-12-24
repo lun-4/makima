@@ -252,7 +252,7 @@ impl SessionControl {
             provider: Arc::clone(&current.provider),
             model: current.model.clone(),
         };
-        let ticket = self.reserve(target, incarnation)?;
+        let ticket = self.reserve(target, incarnation)?.unasked()?;
         let policy = Arc::clone(&self.model_policy);
         let prepare = Arc::clone(&self.prepare_model);
         Ok(Box::pin(async move {

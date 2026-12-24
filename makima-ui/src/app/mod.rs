@@ -141,6 +141,7 @@ pub(crate) use phase::{LOCK_LOST_ERR, Phase};
 #[cfg(test)]
 pub(crate) use queue::REPLACEMENT_IN_PROGRESS;
 pub(crate) use queue::{EMPTY_PROMPT_ERR, MessageQueue, SubmitOutcome};
+use queue::{Removal, removal_of};
 use session_state::{ConfigSource, SessionState};
 
 const CANCEL_MSG: &str = "Cancelled.";
@@ -2040,18 +2041,25 @@ impl App {
             return Some(self.handle_picker_key(PickerId::File, key));
         }
 
+        if self.queue.lost_focus() {
+            if removal_of(key).is_some() {
+                self.remove_focused_queued(Removal::Delete);
+                return Some(vec![]);
+            }
+            self.queue.unfocus();
+        }
+
         if !key::BACKGROUND.matches(key) && self.queue.focus().is_some() {
+            if let Some(removal) = removal_of(key) {
+                self.remove_focused_queued(removal);
+                return Some(vec![]);
+            }
             match key.code {
                 KeyCode::Up => self.queue.move_focus_up(),
                 KeyCode::Down => self.queue.move_focus_down(),
-                KeyCode::Enter => {
-                    self.queue.remove_focused();
-                }
                 KeyCode::Esc => self.queue.unfocus(),
                 _ if key::QUIT.matches(key) => self.queue.unfocus(),
-                _ if key::POP_QUEUE.matches(key) => {
-                    self.queue.pop_newest();
-                }
+                _ if key::POP_QUEUE.matches(key) => self.pop_newest_queued(),
                 _ => {}
             }
             return Some(vec![]);
@@ -2307,9 +2315,7 @@ impl App {
             }
             BuiltinAction::PlanSubmit => return self.submit_plan(),
             BuiltinAction::EditInput => return vec![Action::EditInputInEditor],
-            BuiltinAction::PopQueue => {
-                self.queue.pop_newest();
-            }
+            BuiltinAction::PopQueue => self.pop_newest_queued(),
             BuiltinAction::PrevChat => self.active_chat = self.active_chat.saturating_sub(1),
             BuiltinAction::NextChat => {
                 self.active_chat = (self.active_chat + 1).min(self.chats.len() - 1);

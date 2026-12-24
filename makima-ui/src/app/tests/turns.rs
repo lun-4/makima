@@ -529,7 +529,7 @@ fn ctrl_q_pops_newest_visible_item() {
         app.queue
             .panel_entries()
             .iter()
-            .map(|entry| entry.text.as_ref())
+            .map(|entry| entry.text.as_str())
             .collect::<Vec<_>>(),
         ["queued", "second"]
     );

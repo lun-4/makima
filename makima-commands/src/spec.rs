@@ -459,7 +459,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         Queue,
         "/queue",
         &[],
-        "Remove items from queue",
+        "Delete or edit messages that wait",
         typed & [],
         NO_ARGUMENT_COMPLETIONS,
         INTERACTIVE,

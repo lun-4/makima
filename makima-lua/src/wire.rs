@@ -87,7 +87,7 @@ use link::{Connection, Peer};
 pub use patience::{Late, Unanswered};
 pub use port::LuaPort;
 pub use session::{
-    CapabilitiesAnswer, LoginTalk, RewindOffer, SessionClient, SessionNews, WORKER_GONE,
+    CapabilitiesAnswer, LoginTalk, Removed, RewindOffer, SessionClient, SessionNews, WORKER_GONE,
 };
 pub use session_call::{ApprovalNews, CommandEvent, Prompt};
 use socket::{Dialer, Way, WireLimits, WorkerServer};

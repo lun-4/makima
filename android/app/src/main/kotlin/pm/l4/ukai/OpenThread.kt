@@ -7,6 +7,7 @@ import net.ln4.ukai.core.Ask
 import net.ln4.ukai.core.Item
 import net.ln4.ukai.core.Live
 import net.ln4.ukai.core.PermissionChoice
+import net.ln4.ukai.core.Queued
 import net.ln4.ukai.core.Sent
 import net.ln4.ukai.core.ThreadLink
 import net.ln4.ukai.core.ThreadListener
@@ -66,6 +67,11 @@ class OpenThread(val id: String, private val client: Client) : ThreadListener {
             client.notice("Your message is back: ${outcome.reason}.", true, this.id)
         }
     }
+
+    fun delete(waiting: Queued) = handle.deleteQueued(waiting.id)
+
+    /** Takes a message that waits back into the field. */
+    fun edit(waiting: Queued) = handle.editQueued(waiting.id, client.drafts[id].isNotBlank())
 
     override fun unqueued(text: String) = client.onMain { client.drafts.giveBack(id, text) }
 

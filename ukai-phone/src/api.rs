@@ -76,7 +76,7 @@ pub trait ThreadListener: Send + Sync {
     fn link(&self, link: ThreadLink);
     /// Once for each [`send`](crate::ThreadHandle::send).
     fn sent(&self, id: u64, outcome: Sent);
-    /// A message that waited for the turn which the user stopped. It is the user's again.
+    /// A message that waited, and was taken back or its turn stopped. It is the user's again.
     fn unqueued(&self, text: String);
 }
 
@@ -325,10 +325,23 @@ pub struct Live {
 #[derive(Clone, Debug, Default, Eq, PartialEq, uniffi::Record)]
 pub struct ThreadStatus {
     pub working: bool,
-    /// Messages that wait for the running turn.
-    pub queued: Vec<String>,
+    /// What waits, in the order it goes in.
+    pub queued: Vec<Queued>,
     /// Why the last turn came to nothing.
     pub failure: Option<String>,
+}
+
+/// A message, or a compaction, that the agent does not have yet.
+#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+pub struct Queued {
+    /// For [`delete_queued`](crate::ThreadHandle::delete_queued) and
+    /// [`edit_queued`](crate::ThreadHandle::edit_queued).
+    pub id: String,
+    pub text: String,
+    /// The app has no place for them, so such a message can only be deleted.
+    pub images: u32,
+    /// Tells the user when it goes in, if the machine says so.
+    pub waits: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, uniffi::Enum)]

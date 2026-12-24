@@ -2,6 +2,7 @@
 
 use std::sync::{Mutex, PoisonError};
 
+use makima_protocol::queue::{FIELD_IN_USE, RAN_ALREADY};
 use smol::block_on;
 use ukai_daemon::REVOKED;
 use ukai_phone::{
@@ -14,13 +15,17 @@ use ukai_phone::{
     parse_ticket,
 };
 
+use super::waiting::{self, Screen};
 use super::*;
 
 /// More than an agent takes while it works.
 const TOO_LONG: usize = 300 << 10;
 
 fn behind(relay: &TestRelay) -> Machine {
-    let home = Home::new();
+    with_relay(Home::new(), relay)
+}
+
+fn with_relay(home: Home, relay: &TestRelay) -> Machine {
     let relay = Relay::Custom(relay.url());
     let host = Host::start_behind(&home.place, NetworkAccess::Host, relay, None);
     Machine::on(home, host)
@@ -466,7 +471,10 @@ fn a_phone_works_with_a_thread() {
     let waits = open.handle.send("said too early".to_owned());
     assert_eq!(open.wait_sent(waits), Sent::Taken);
     open.wait_for("the message to queue", |open| {
-        (open.status.queued == ["said too early"]).then_some(())
+        let mut queued = open.status.queued.iter();
+        queued
+            .any(|entry| entry.text == "said too early")
+            .then_some(())
     });
     open.handle.cancel();
     open.wait_for("the message to come back", |open| {
@@ -803,4 +811,78 @@ fn a_phone_starts_a_thread_that_needs_a_copy() {
     assert_eq!(open.count(ANSWER), 1);
     desk.stop();
     laptop.stop();
+}
+
+struct InApp {
+    app: App,
+    open: Open,
+}
+
+impl InApp {
+    fn id(&self, text: &str) -> String {
+        let mut queued = self.open.status.queued.iter();
+        let entry = queued.find(|entry| entry.text == text).unwrap();
+        entry.id.clone()
+    }
+}
+
+impl Screen for InApp {
+    fn send(&mut self, text: &str) {
+        let sent = self.open.handle.send(text.to_owned());
+        assert_eq!(self.open.wait_sent(sent), Sent::Taken);
+    }
+
+    fn wait_listed(&mut self, text: &str, words: &str) {
+        self.open.wait_for(words, |open| {
+            let mut queued = open.status.queued.iter();
+            queued
+                .any(|entry| entry.text == text && entry.waits.as_deref() == Some(words))
+                .then_some(())
+        });
+    }
+
+    fn wait_gone(&mut self, text: &str) {
+        self.open.wait_for("the message to go", |open| {
+            let mut queued = open.status.queued.iter();
+            queued.all(|entry| entry.text != text).then_some(())
+        });
+    }
+
+    fn delete(&mut self, text: &str) {
+        let id = self.id(text);
+        self.open.handle.delete_queued(id.clone());
+        self.wait_gone(text);
+        assert!(self.open.unqueued.is_empty());
+        // A second tap is too late.
+        self.open.handle.delete_queued(id);
+        self.app.wait_for("the reason", |app| {
+            let mut notices = app.notices.iter();
+            notices.any(|text| text == RAN_ALREADY).then_some(())
+        });
+    }
+
+    fn edit(&mut self, text: &str) {
+        let id = self.id(text);
+        self.open.handle.edit_queued(id.clone(), true);
+        self.app.wait_for("the refusal", |app| {
+            let mut notices = app.notices.iter();
+            notices.any(|text| text == FIELD_IN_USE).then_some(())
+        });
+        self.open.handle.edit_queued(id, false);
+        self.open.wait_for("the message to come back", |open| {
+            (open.unqueued == [text]).then_some(())
+        });
+    }
+}
+
+#[test]
+fn waiting_messages() {
+    let relay = TestRelay::start();
+    let (home, discovery) = waiting::home();
+    waiting::scenario(with_relay(home, &relay), &discovery, |desk, id| {
+        let app = App::enrolled(&Arc::default(), desk);
+        let mut open = app.open(id);
+        open.wait_link(&ThreadLink::Ready);
+        InApp { app, open }
+    });
 }

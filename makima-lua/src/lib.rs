@@ -84,7 +84,9 @@ pub use makima_protocol::login::{LoginNews, LoginNotice, LoginOption, LoginPromp
 pub use makima_protocol::mcp::{McpList, McpServer, McpStatus};
 pub use makima_protocol::mode::{ModeInfo, ModeList};
 pub use makima_protocol::plan::{ApproveParams, Approved, Implementation, PlanChange, PlanContent};
-pub use makima_protocol::queue::{QueueEntry, QueueEntryId, QueueEntryKind};
+pub use makima_protocol::queue::{
+    FIELD_IN_USE, GoesIn, QueueEntry, QueueEntryId, QueueEntryKind, RAN_ALREADY,
+};
 pub use makima_protocol::rewind::{RewindResult, RewindTarget};
 pub use makima_protocol::session::{
     CloseReason, Closed, Handover, Interrupted, OpenParams, OpenReason, OpenSession, OpenedSession,
@@ -106,7 +108,7 @@ pub use wire::files::{FileFeed, WalkStatus};
 pub use wire::{
     ApprovalNews, AskAnswer, AskNews, Asked, AskedFor, BodySink, CapabilitiesAnswer, CommandEvent,
     EditorCopy, Frontend, FrontendSession, HostEnd, Late, Leaving, LoginTalk, LuaPort, McpReader,
-    Passage, Prompt, RestoreBatch, RewindOffer, ServedWorker, SessionClient, SessionNews,
+    Passage, Prompt, Removed, RestoreBatch, RewindOffer, ServedWorker, SessionClient, SessionNews,
     ShownConfig, ShownModel, SplashFeed, Surfaces, ToolClickRequest, Unanswered, WORKER_GONE,
     WorkerAddress, activation, question, unsaved_edits,
 };

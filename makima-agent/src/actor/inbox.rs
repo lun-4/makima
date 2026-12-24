@@ -91,6 +91,8 @@ pub(super) struct InstructionInbox {
     pub drained: Vec<(TurnProvenance, usize)>,
     pub submit_operation: Option<u64>,
     pub policy: Option<Arc<EffectiveAgentConfig>>,
+    /// Of {policy}.
+    pub generation: u64,
     pub initial: Option<PendingSubmission>,
     pub operation: u64,
     pub batchable: bool,
@@ -107,6 +109,7 @@ impl InstructionInbox {
             drained: Vec::new(),
             submit_operation: None,
             policy: None,
+            generation: 0,
             initial: None,
             operation: 0,
             batchable: false,

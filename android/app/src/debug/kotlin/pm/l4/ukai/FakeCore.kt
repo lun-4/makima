@@ -20,6 +20,7 @@ import net.ln4.ukai.core.NewThread
 import net.ln4.ukai.core.NoHandle
 import net.ln4.ukai.core.PermissionChoice
 import net.ln4.ukai.core.Placement
+import net.ln4.ukai.core.Queued
 import net.ln4.ukai.core.Route
 import net.ln4.ukai.core.Sent
 import net.ln4.ukai.core.Started
@@ -144,6 +145,7 @@ class FakeCore(private val listener: CoreListener, private val scene: String) : 
         private var asks = Sample.asks(id)
         private var turn: Job? = null
         private var sends = 0UL
+        private var queued = Sample.queued(id)
 
         /** Longer than the screen, as answers can be. */
         private val reply = if (scene == "long") Sample.REPLY + "\n\n" + Sample.REPLY else Sample.REPLY
@@ -154,7 +156,7 @@ class FakeCore(private val listener: CoreListener, private val scene: String) : 
                 to.items(0u, items.toList())
                 val failure = (info?.state as? ThreadState.Failed)?.reason
                 val works = info?.state is ThreadState.Working || asks.isNotEmpty()
-                to.status(ThreadStatus(works, if (id == "docs") listOf("And add a diagram") else emptyList(), failure))
+                to.status(ThreadStatus(works, queued, failure))
                 to.asks(asks)
                 to.link(
                     when {
@@ -179,8 +181,26 @@ class FakeCore(private val listener: CoreListener, private val scene: String) : 
             return sent
         }
 
+        override fun deleteQueued(id: String) {
+            unqueue(id)
+        }
+
+        override fun editQueued(id: String, isWritten: Boolean) {
+            if (isWritten) return listener.notice("Send or clear what you are writing first", false, this.id)
+            unqueue(id)?.let { to.unqueued(it.text) }
+        }
+
+        private fun unqueue(id: String): Queued? {
+            val gone = queued.find { it.id == id }
+            if (gone == null) listener.notice("Too late: the agent has this already", false, this.id)
+            queued = queued.filter { it.id != id }
+            to.status(ThreadStatus(true, queued, null))
+            return gone
+        }
+
         override fun cancel() {
             turn?.cancel()
+            queued = emptyList()
             scope.launch {
                 to.live(Live("", "", null))
                 asks = emptyList()
@@ -247,7 +267,7 @@ class FakeCore(private val listener: CoreListener, private val scene: String) : 
         private fun reply() {
             turn?.cancel()
             turn = scope.launch {
-                to.status(ThreadStatus(true, emptyList(), null))
+                to.status(ThreadStatus(true, queued, null))
                 delay(900)
                 for (count in 1..Sample.THOUGHT.length step LETTERS_AT_ONCE) {
                     to.live(Live("", Sample.THOUGHT.take(count), null))
@@ -267,6 +287,7 @@ class FakeCore(private val listener: CoreListener, private val scene: String) : 
         }
 
         private fun rest() {
+            queued = emptyList()
             to.status(ThreadStatus(false, emptyList(), null))
             setState(id, ThreadState.Idle)
         }

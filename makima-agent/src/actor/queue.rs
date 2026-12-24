@@ -294,19 +294,26 @@ impl ActorQueue {
             .expect("actor queue notify receiver taken once")
     }
 
-    /// Extracts a same-policy compaction without crossing ordered work.
-    pub(crate) fn pop_interrupt(
-        &self,
-        generation: u64,
-    ) -> Option<(ExtractedCommand, MakimaId, u64)> {
+    /// Whether {work} is a compaction for the turn that runs with policy
+    /// {turn}: nobody asked for another policy between them.
+    fn is_interrupt(work: &ActorWork, turn: u64) -> bool {
+        matches!(work, ActorWork::Compact { generation, asked_generation, .. }
+            if (*asked_generation..=*generation).contains(&turn))
+    }
+
+    pub(super) fn has_interrupt(&self, turn: u64) -> bool {
+        let items = self.items.lock_unpoisoned();
+        items
+            .front()
+            .is_some_and(|work| Self::is_interrupt(work, turn))
+    }
+
+    /// Extracts a compaction for that turn without crossing ordered work.
+    pub(crate) fn pop_interrupt(&self, turn: u64) -> Option<(ExtractedCommand, MakimaId, u64)> {
         let mut items = self.items.lock_unpoisoned();
-        match items.front() {
-            Some(ActorWork::Compact {
-                generation: compact_generation,
-                ..
-            }) if *compact_generation == generation => {}
-            _ => return None,
-        }
+        items
+            .front()
+            .filter(|work| Self::is_interrupt(work, turn))?;
         match items.pop_front()? {
             ActorWork::Compact {
                 instructions,
@@ -405,6 +412,7 @@ mod tests {
             run_id: generation,
             instructions: Some(INSTRUCTIONS.into()),
             generation,
+            asked_generation: generation,
             policy: None,
             work: ActorWorkIdentity::new(
                 AgentId::generate(),

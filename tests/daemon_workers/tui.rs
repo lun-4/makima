@@ -1,8 +1,11 @@
 //! The ukai TUI in a real terminal, with threads on this machine and another
 //! one.
 
-use super::super::rc::{ENTER, INTERRUPT, MODEL_ARG};
+use test_case::test_case;
+
+use super::super::rc::{ENTER, INTERRUPT, MODEL_ARG, open_attached};
 use super::super::terminal::Tui;
+use super::waiting::{self, Screen};
 use super::*;
 
 const TAB: &[u8] = b"\t";
@@ -499,4 +502,91 @@ fn without_a_daemon_the_tui_says_how_to_start_one() {
     tui.wait_for_text("No daemon to talk to");
     tui.type_keys(b"q");
     assert!(tui.wait().success());
+}
+
+const EDIT: &[u8] = b"e";
+const BACKSPACE: &[u8] = b"\x7f";
+const FOCUSED: &str = "e to edit";
+
+struct Panel {
+    tui: Tui,
+    waiting: Vec<String>,
+    in_field: usize,
+}
+
+impl Panel {
+    fn focus(&mut self, text: &str) {
+        self.tui.type_keys(b"/queue");
+        self.tui.type_keys(ENTER);
+        self.tui.wait_for_text(FOCUSED);
+        let place = self.waiting.iter().position(|waiting| waiting == text);
+        let place = place.unwrap();
+        for _ in 0..place {
+            self.tui.type_keys(DOWN);
+        }
+        self.waiting.remove(place);
+    }
+}
+
+impl Screen for Panel {
+    fn send(&mut self, text: &str) {
+        self.tui.type_keys(&BACKSPACE.repeat(self.in_field));
+        self.in_field = 0;
+        self.tui.type_keys(text.as_bytes());
+        self.tui.type_keys(ENTER);
+        self.waiting.push(text.to_owned());
+    }
+
+    fn wait_listed(&mut self, text: &str, words: &str) {
+        self.tui.wait_for_text(text);
+        self.tui.wait_for_text(words);
+    }
+
+    fn wait_gone(&mut self, text: &str) {
+        self.waiting.retain(|waiting| waiting != text);
+        for words in ["Queue", FOCUSED] {
+            if self.waiting.is_empty() {
+                self.tui.wait_for_frame(words, false);
+            }
+        }
+    }
+
+    fn delete(&mut self, text: &str) {
+        self.focus(text);
+        self.tui.type_keys(ENTER);
+        self.tui.wait_for_frame(text, false);
+        self.tui.type_keys(ESCAPE);
+        self.tui.wait_for_frame(FOCUSED, false);
+    }
+
+    fn edit(&mut self, text: &str) {
+        self.focus(text);
+        self.tui.type_keys(EDIT);
+        self.tui.wait_for_frame(FOCUSED, false);
+        self.tui.type_keys(b"!");
+        self.tui.wait_for_text(&format!("{text}!"));
+        self.in_field = text.len() + 1;
+    }
+}
+
+#[test_case(false ; "in a thread")]
+#[test_case(true ; "in a tab")]
+fn waiting_messages(in_a_tab: bool) {
+    let (home, discovery) = waiting::home();
+    waiting::scenario(Machine::with(home), &discovery, |desk, id| {
+        let tui = if in_a_tab {
+            open_attached(&desk.home, &["-c", id])
+        } else {
+            let mut tui = open(desk);
+            tui.wait_for_text(PROMPT);
+            tui.type_keys(ENTER);
+            tui.wait_for_text(BACK);
+            tui
+        };
+        Panel {
+            tui,
+            waiting: Vec::new(),
+            in_field: 0,
+        }
+    });
 }

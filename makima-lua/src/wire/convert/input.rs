@@ -13,7 +13,7 @@ use makima_protocol::acp::{
     StopReason,
 };
 use makima_protocol::input::{AgentLifecycle, Incarnation, InputState, TurnStatus};
-use makima_protocol::queue::{QueueEntry, QueueEntryId, QueueEntryKind};
+use makima_protocol::queue::{GoesIn, QueueEntry, QueueEntryId, QueueEntryKind, QueueRemoveResult};
 use makima_protocol::rpc::{INTERNAL_ERROR, RpcError};
 
 use crate::wire::Prompt;
@@ -51,6 +51,7 @@ pub(in crate::wire) fn wire_input(
         compaction_pending,
         presentation,
         queue,
+        joined,
         background_calls,
     } = actor.unwrap_or(ActorInput {
         status: ActorStatus::Idle,
@@ -58,8 +59,14 @@ pub(in crate::wire) fn wire_input(
         compaction_pending: false,
         presentation: 0,
         queue: Vec::new(),
+        joined: 0,
         background_calls: 0,
     });
+    let goes_in = |place| match status {
+        ActorStatus::Idle => None,
+        _ if place < joined => Some(GoesIn::NextStep),
+        ActorStatus::Running(_) | ActorStatus::Compacting(_) => Some(GoesIn::AfterTurn),
+    };
     InputState {
         session_id: session_id.to_owned(),
         agent,
@@ -73,12 +80,31 @@ pub(in crate::wire) fn wire_input(
         held,
         compaction_pending,
         presentation,
-        queue: queue.into_iter().map(wire_entry).collect(),
+        queue: queue
+            .into_iter()
+            .enumerate()
+            .map(|(place, entry)| QueueEntry {
+                goes_in: goes_in(place),
+                ..wire_entry(entry)
+            })
+            .collect(),
         background_calls,
     }
 }
 
-pub(in crate::wire) fn wire_entry(entry: PendingQueueEntry) -> QueueEntry {
+/// {entry} once it waits no more, with what it had besides its text.
+pub(in crate::wire) fn wire_removed(entry: PendingQueueEntry) -> QueueRemoveResult {
+    let images = match &entry {
+        PendingQueueEntry::Message(message) => wire_content(String::new(), message.images.clone()),
+        PendingQueueEntry::Compact { .. } => Vec::new(),
+    };
+    QueueRemoveResult {
+        removed: Some(wire_entry(entry)),
+        images,
+    }
+}
+
+fn wire_entry(entry: PendingQueueEntry) -> QueueEntry {
     match entry {
         PendingQueueEntry::Message(message) => wire_message(message),
         PendingQueueEntry::Compact {
@@ -88,11 +114,12 @@ pub(in crate::wire) fn wire_entry(entry: PendingQueueEntry) -> QueueEntry {
         } => QueueEntry {
             id: QueueEntryId::Operation(operation_id),
             kind: QueueEntryKind::Compact { instructions },
+            goes_in: None,
         },
     }
 }
 
-pub(in crate::wire) fn wire_message(message: PendingSubmission) -> QueueEntry {
+fn wire_message(message: PendingSubmission) -> QueueEntry {
     let SubmissionId(id) = message.id;
     QueueEntry {
         id: QueueEntryId::Submission(id),
@@ -100,7 +127,9 @@ pub(in crate::wire) fn wire_message(message: PendingSubmission) -> QueueEntry {
             turn_id: message.turn_id,
             text: message.text,
             already_displayed: message.already_displayed,
+            images: message.images.len(),
         },
+        goes_in: None,
     }
 }
 

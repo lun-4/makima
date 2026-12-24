@@ -14,7 +14,7 @@ use makima_providers::provider::ModelBatch;
 use makima_providers::{Model, ModelId, ModelTier, ProviderRegistry};
 use tracing::warn;
 
-use super::{AgentOrchestration, commit_config_change};
+use super::{AgentOrchestration, reserve_config_change};
 use crate::model_capabilities::ModelCapabilityCache;
 
 /// How long a one-shot run waits for its own provider's models before its
@@ -371,9 +371,11 @@ impl ModelCatalog {
                             let unchanged = || ConfigChange::Patch(ConfigPatch::default());
                             Ok((publication_claim(), change.unwrap_or_else(unchanged)))
                         };
-                        if let Err(error) =
-                            commit_config_change(&*orchestration, &target, refresh).await
-                        {
+                        let refreshed = async {
+                            let ticket = reserve_config_change(&*orchestration, &target)?;
+                            ticket.unasked()?.commit(refresh).await
+                        };
+                        if let Err(error) = refreshed.await {
                             warn!(agent = %target.id(), %error, "failed to refresh discovered model");
                         }
                     }

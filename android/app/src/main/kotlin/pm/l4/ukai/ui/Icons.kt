@@ -34,6 +34,8 @@ object Icons {
     val close = icon("close", "M6 6 L18 18 M18 6 L6 18")
     val check = icon("check", "M5 12.5 L10 17.5 L19 7")
     val copy = icon("copy", "M9 9 H19 V19 H9 Z M15 9 V5 H5 V15 H9")
+    val edit = icon("edit", "M5 19 L6 15 L16 5 L19 8 L9 18 Z M14 7 L17 10")
+    val delete = icon("delete", "M5 7 H19 M9 7 V4.5 H15 V7 M7 7 L8 19.5 H16 L17 7 M10.5 10.5 V16 M13.5 10.5 V16")
     val folder = icon("folder", "M4 6 H10 L12 8.5 H20 V18.5 H4 Z")
     val machine = icon("machine", "M4 5 H20 V16 H4 Z M9 20 H15 M12 16 V20")
     val phone = icon("phone", "M7.5 3.5 H16.5 V20.5 H7.5 Z M11 17.5 H13")

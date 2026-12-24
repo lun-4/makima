@@ -657,7 +657,7 @@ fn open_tui(home: &Home, args: &[&str]) -> Tui {
 }
 
 /// Shows {session} in a makima that got it from the daemon.
-fn open_attached(home: &Home, args: &[&str]) -> Tui {
+pub(super) fn open_attached(home: &Home, args: &[&str]) -> Tui {
     let tui = open_tui(home, args);
     tui.wait_for_text(ON_DAEMON);
     assert!(tui.workers().is_empty(), "nothing of the project runs here");

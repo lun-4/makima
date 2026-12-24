@@ -58,6 +58,7 @@ import {
   NO_CLIENT_ATTACHED_CODE,
   type Notices,
   type EditorResult,
+  FIELD_IN_USE,
   type FrontendAnswer,
   type FrontendRequest,
   type OpenEditor,
@@ -67,9 +68,11 @@ import {
   type PickerResult,
   QUESTION,
   QUEUE_REMOVE,
+  type QueueEntry,
   type QueueEntryId,
   type QuestionParams,
   type QuestionResult,
+  RAN_ALREADY,
   SESSION_ADMITTED,
   SESSION_BACKGROUND,
   SESSION_CANCEL,
@@ -121,6 +124,7 @@ import type { NewThread, Records, ThreadInfo } from "./generated/ukai.ts";
 import { Cursor, Journal, type JournalRecord } from "./journal.ts";
 import { fileMention } from "./mentions.ts";
 import { Pauses } from "./pauses.ts";
+import { isListed, label, waits } from "./queue.ts";
 import { type Answers, LOST, type Notice, type Question, type Reply, type Requests, Rpc, RpcError, textOf } from "./rpc.ts";
 import { Store } from "./store.ts";
 
@@ -294,6 +298,13 @@ export class Thread extends Store {
   get works(): boolean {
     const input = this.agent ? this.inputs.get(this.agent) : undefined;
     return input !== undefined && input.status !== "idle";
+  }
+
+  /** What waits, in the order it goes in. */
+  get queue(): { entry: QueueEntry; text: string; waits: string | undefined }[] {
+    const input = this.agent ? this.inputs.get(this.agent) : undefined;
+    const listed = input?.queue?.filter(isListed) ?? [];
+    return listed.map((entry) => ({ entry, text: label(entry), waits: input && waits(entry, input) }));
   }
 
   /** Nobody looks at it any more. What was sent goes out first. */
@@ -972,10 +983,32 @@ export class Thread extends Store {
     void this.#ask(SESSION_BACKGROUND, { session_id: this.id }).catch(this.daemon.complain);
   }
 
-  async unqueue(id: QueueEntryId): Promise<void> {
+  async deleteQueued(id: QueueEntryId): Promise<void> {
+    await this.#unqueue(id);
+  }
+
+  /** Takes a message that waits back into the field. */
+  async editQueued(id: QueueEntryId): Promise<void> {
+    const { draft } = this;
+    if (!draft.isEmpty) return this.daemon.say(FIELD_IN_USE);
+    const gone = await this.#unqueue(id);
+    if (!gone) return;
+    const text = label(gone.entry);
+    if (draft.isEmpty && !draft.left) draft.takeBack(text, gone.images);
+    else this.daemon.say(`You wrote something else meanwhile. This was not sent:\n${text}`, true);
+  }
+
+  async #unqueue(id: QueueEntryId): Promise<{ entry: QueueEntry; images: ContentBlock[] } | undefined> {
     const { agent } = this;
-    if (!agent) return;
-    await this.#ask(QUEUE_REMOVE, { session_id: this.id, agent, id }).catch(this.daemon.complain);
+    if (!agent) return undefined;
+    try {
+      const { removed, images } = await this.#ask(QUEUE_REMOVE, { session_id: this.id, agent, id });
+      if (removed) return { entry: removed, images: images ?? [] };
+      this.daemon.say(RAN_ALREADY);
+    } catch (error) {
+      this.daemon.complain(error);
+    }
+    return undefined;
   }
 
   async configure(change: ConfigureChange): Promise<void> {
@@ -1010,8 +1043,8 @@ export class Thread extends Store {
         this.view?.restore(Infinity);
         return;
       case "pop_queue": {
-        const newest = agent ? this.inputs.get(agent)?.queue?.at(-1) : undefined;
-        if (newest) void this.unqueue(newest.id);
+        const newest = this.queue.at(-1);
+        if (newest) void this.deleteQueued(newest.entry.id);
         return;
       }
       case "prev_chat":

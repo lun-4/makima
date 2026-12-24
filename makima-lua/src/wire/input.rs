@@ -9,7 +9,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
 use futures_lite::future::{or, pending};
-use makima_agent::actor::ConfigCommit;
+use makima_agent::actor::{ConfigCommit, PendingQueueEntry};
 use makima_agent::agent::isolated_turn::IsolatedTurnEvent;
 use makima_agent::input_watch::{InputMarks, InputWatch};
 use makima_agent::permissions::PermissionManager;
@@ -51,9 +51,7 @@ use makima_protocol::method::{
 };
 use makima_protocol::model::{AssignTierParams, CapabilitiesParams, TierAssignment};
 use makima_protocol::plan::{ApproveCancel, ApproveParams, PlanChange, PlanParams, PlanReadParams};
-use makima_protocol::queue::{
-    QueueEntry, QueueEntryId, QueueList, QueueListParams, QueueRemoveParams, QueueRemoveResult,
-};
+use makima_protocol::queue::{QueueEntryId, QueueList, QueueListParams, QueueRemoveParams};
 use makima_protocol::rewind::{
     RewindCancel, RewindCommit, RewindOffer, RewindParams, RewindResult, RewindTarget,
 };
@@ -66,7 +64,7 @@ use makima_protocol::tool::{ToolHeaders, ToolHeadersParams};
 use super::config::ShownConfig;
 use super::convert::input::{
     agent_incarnation, agent_input, prompt_result, submit_when, turn_origin, wire_content,
-    wire_entry, wire_incarnation, wire_input, wire_lifecycle, wire_message,
+    wire_incarnation, wire_input, wire_lifecycle, wire_removed,
 };
 use super::convert::model::{model_tier, wire_capabilities, wire_models};
 use super::{encode_error, encode_result, unknown_method};
@@ -791,7 +789,8 @@ impl SessionInput {
                     id: entry,
                 } = read::<QUEUE_REMOVE>(params)?;
                 let removed = self.remove_queued(agent, entry);
-                self.answer::<QUEUE_REMOVE>(id, Ok(QueueRemoveResult { removed }), ready)
+                let removed = removed.map(wire_removed).unwrap_or_default();
+                self.answer::<QUEUE_REMOVE>(id, Ok(removed), ready)
             }
             REWIND => {
                 let RewindParams {
@@ -1149,13 +1148,13 @@ impl SessionInput {
     }
 
     /// `None` when the entry already ran.
-    fn remove_queued(&self, agent: AgentId, entry: QueueEntryId) -> Option<QueueEntry> {
+    fn remove_queued(&self, agent: AgentId, entry: QueueEntryId) -> Option<PendingQueueEntry> {
         let actor = self.root.manager().actor(agent).ok()?;
         match entry {
-            QueueEntryId::Submission(id) => {
-                actor.remove_submission(SubmissionId(id)).map(wire_message)
-            }
-            QueueEntryId::Operation(id) => actor.remove_pending_compact(id).map(wire_entry),
+            QueueEntryId::Submission(id) => actor
+                .remove_submission(SubmissionId(id))
+                .map(PendingQueueEntry::Message),
+            QueueEntryId::Operation(id) => actor.remove_pending_compact(id),
         }
     }
 

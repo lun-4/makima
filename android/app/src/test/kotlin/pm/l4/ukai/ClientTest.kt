@@ -20,6 +20,7 @@ import net.ln4.ukai.core.NoHandle
 import net.ln4.ukai.core.PermissionChoice
 import net.ln4.ukai.core.Placement
 import net.ln4.ukai.core.Project
+import net.ln4.ukai.core.Queued
 import net.ln4.ukai.core.Route
 import net.ln4.ukai.core.Sent
 import net.ln4.ukai.core.Started
@@ -40,6 +41,7 @@ private const val THREAD = "t"
 private class ScriptedCore : CoreInterface {
     val routes = mutableListOf<CompletableDeferred<Route>>()
     val started = mutableListOf<NewThread>()
+    val unqueued = mutableListOf<String>()
     var outcome: Started = Started.Thread("desk", "made")
     /** Told while `send` still runs, as the core may on its own thread. */
     var whileSending: (ULong) -> Unit = {}
@@ -61,6 +63,8 @@ private class ScriptedCore : CoreInterface {
         private var sends = 0UL
         override fun send(text: String): ULong = (++sends).also(whileSending)
         override fun answerPermission(ask: String, choice: PermissionChoice) = Unit
+        override fun deleteQueued(id: String) { unqueued += "delete $id" }
+        override fun editQueued(id: String, isWritten: Boolean) { unqueued += "edit $id $isWritten" }
         override fun leave() = Unit
     }
 }
@@ -180,6 +184,18 @@ class ClientTest {
         form.type(TextFieldValue("mail a@d"))
         form.type(TextFieldValue("mail a@d", TextRange(8)))
         assertTrue(form.mentions(world).isEmpty())
+    }
+
+    @Test
+    fun a_waiting_message_is_edited_only_in_a_free_field() = runTest {
+        val client = client()
+        val thread = OpenThread(THREAD, client)
+        val waiting = Queued("message 1", "first", 0u, null)
+        thread.edit(waiting)
+        client.drafts[THREAD] = "something"
+        thread.edit(waiting)
+        thread.delete(waiting)
+        assertEquals(listOf("edit message 1 false", "edit message 1 true", "delete message 1"), core.unqueued)
     }
 
     @Test

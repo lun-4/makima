@@ -1,13 +1,12 @@
 //! What the focused agent has yet to take, and how input reaches an agent.
 
-use std::borrow::Cow;
 use std::sync::Arc;
 
+use crossterm::event::{KeyCode, KeyEvent};
 use makima_agent::{AgentId, AgentInput, ImageSource};
-use makima_commands::COMPACT_COMMAND_NAME;
 use makima_lua::{
-    Admission, InputState, Prompt, PromptWhen, QueueEntry as PendingEntry, QueueEntryId,
-    QueueEntryKind, SessionClient, Unanswered,
+    Admission, FIELD_IN_USE, InputState, Prompt, PromptWhen, QueueEntry as PendingEntry,
+    QueueEntryId, QueueEntryKind, RAN_ALREADY, Removed, SessionClient, Unanswered,
 };
 
 use super::late::Sent;
@@ -23,6 +22,7 @@ mod test_support;
 pub(crate) const REPLACEMENT_IN_PROGRESS: &str =
     "This tab is opening another session; your prompt is kept";
 pub(crate) const EMPTY_PROMPT_ERR: &str = "prompt is empty";
+const TAKEN_BACK: &str = "You wrote something else meanwhile";
 const ANOTHER_CHAT: &str = "You went to another agent meanwhile";
 pub(crate) const NO_SUBAGENT_ERR: &str = "subagent is no longer accepting messages";
 
@@ -37,6 +37,23 @@ pub(crate) enum SubmitOutcome {
     Rejected(String),
 }
 
+/// What the user wants with an entry that waits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Removal {
+    Delete,
+    /// Back into the input box.
+    Edit,
+}
+
+/// What {key} does with the focused entry.
+pub(super) fn removal_of(key: KeyEvent) -> Option<Removal> {
+    match key.code {
+        KeyCode::Enter => Some(Removal::Delete),
+        KeyCode::Char('e') if key.modifiers.is_empty() => Some(Removal::Edit),
+        _ => None,
+    }
+}
+
 /// Whom input goes to.
 #[derive(Default)]
 pub(crate) struct MessageQueue {
@@ -48,34 +65,20 @@ pub(crate) struct MessageQueue {
     cancelled_through: u64,
 }
 
-/// The pending work a queue panel shows: compacts, and messages whose bubble
-/// is not drawn yet, in the order they run.
+/// The pending work a queue panel shows, in the order it runs.
 fn visible(state: &InputState) -> impl Iterator<Item = &PendingEntry> {
-    state.queue.iter().filter(|entry| match &entry.kind {
-        QueueEntryKind::Message {
-            already_displayed, ..
-        } => !already_displayed,
-        QueueEntryKind::Compact { .. } => true,
-    })
+    state.queue.iter().filter(|entry| entry.is_listed())
 }
 
-fn panel_entry(entry: &PendingEntry) -> QueueEntry<'static> {
-    match &entry.kind {
-        QueueEntryKind::Message { text, .. } => QueueEntry {
-            text: Cow::Owned(text.clone()),
-            color: theme::current().foreground,
+fn panel_entry(entry: &PendingEntry, held: bool) -> QueueEntry {
+    let foreground = theme::current().foreground;
+    QueueEntry {
+        text: entry.label().into_owned(),
+        color: match &entry.kind {
+            QueueEntryKind::Message { .. } => foreground,
+            QueueEntryKind::Compact { .. } => theme::current().queue.fg.unwrap_or(foreground),
         },
-        QueueEntryKind::Compact { instructions } => QueueEntry {
-            text: instructions
-                .as_ref()
-                .map_or(Cow::Borrowed(COMPACT_COMMAND_NAME), |extra| {
-                    Cow::Owned(format!("{COMPACT_COMMAND_NAME} {extra}"))
-                }),
-            color: theme::current()
-                .queue
-                .fg
-                .unwrap_or(theme::current().foreground),
-        },
+        waits: entry.waits(held),
     }
 }
 
@@ -134,12 +137,14 @@ impl MessageQueue {
         self.target().map_or(0, |state| visible(&state).count())
     }
 
-    fn remove(&self, index: usize) {
-        if let (Some(session), Some(agent), Some(entry)) =
-            (&self.session, self.target_id, self.entry_at(index))
-        {
-            session.remove_queued(agent, entry);
-        }
+    fn remove(&self, index: usize) -> Option<Result<Option<Removed>, Unanswered<Option<Removed>>>> {
+        let session = self.session.as_ref()?;
+        Some(session.remove_queued(self.target_id?, self.entry_at(index)?))
+    }
+
+    /// Whether the focused entry went in, so that no key can reach it any more.
+    pub(crate) fn lost_focus(&self) -> bool {
+        self.focused.is_some() && self.focus().is_none()
     }
 
     pub(crate) fn unfocus_root(&mut self) {
@@ -175,29 +180,12 @@ impl MessageQueue {
         }
     }
 
-    /// Removes the focused entry and moves focus to whatever now sits in its
-    /// row, so repeated removals walk down the list.
-    pub(crate) fn remove_focused(&mut self) {
-        let Some(index) = self.focus() else {
-            return;
-        };
-        self.remove(index);
-        self.unfocus();
-        let len = self.len();
-        if len > 0 {
-            self.set_focus_at(index.min(len - 1));
-        }
-    }
-
-    pub(crate) fn pop_newest(&mut self) {
-        if let Some(index) = self.len().checked_sub(1) {
-            self.remove(index);
-        }
-    }
-
-    pub(crate) fn panel_entries(&self) -> Vec<QueueEntry<'static>> {
-        self.target()
-            .map_or_else(Vec::new, |state| visible(&state).map(panel_entry).collect())
+    pub(crate) fn panel_entries(&self) -> Vec<QueueEntry> {
+        self.target().map_or_else(Vec::new, |state| {
+            visible(&state)
+                .map(|entry| panel_entry(entry, state.held))
+                .collect()
+        })
     }
 
     pub(crate) fn set_focus_at(&mut self, index: usize) {
@@ -208,6 +196,55 @@ impl MessageQueue {
 }
 
 impl App {
+    /// Removes the focused entry. To delete, focus moves to whatever now sits
+    /// in its row, so repeated removals walk down the list.
+    pub(crate) fn remove_focused_queued(&mut self, removal: Removal) {
+        let Some(index) = self.queue.focus() else {
+            if self.queue.lost_focus() {
+                self.queue.unfocus();
+                self.notify(Notice::info(RAN_ALREADY));
+            }
+            return;
+        };
+        if removal == Removal::Edit && !self.input_box.is_empty() {
+            return self.notify(Notice::warn(FIELD_IN_USE));
+        }
+        self.remove_queued(index, removal);
+        self.queue.unfocus();
+        let len = self.queue.len();
+        if removal == Removal::Delete && len > 0 {
+            self.queue.set_focus_at(index.min(len - 1));
+        }
+    }
+
+    pub(crate) fn pop_newest_queued(&mut self) {
+        if let Some(index) = self.queue.len().checked_sub(1) {
+            self.remove_queued(index, Removal::Delete);
+        }
+    }
+
+    fn remove_queued(&mut self, index: usize, removal: Removal) {
+        let Some(answer) = self.queue.remove(index) else {
+            return;
+        };
+        self.once_answered(answer, move |app, removed| match (removed, removal) {
+            (Ok(Some(Removed { text, images })), Removal::Edit) => {
+                app.take_back(text, images);
+            }
+            (Ok(Some(_)), Removal::Delete) => {}
+            (Ok(None), _) => app.notify(Notice::info(RAN_ALREADY)),
+            (Err(error), _) => app.notify(Notice::error(error)),
+        });
+    }
+
+    fn take_back(&mut self, text: String, images: Vec<ImageSource>) {
+        if self.input_box.is_empty() {
+            self.show_typed(Submission { text, images });
+        } else {
+            self.give_back(text, images, TAKEN_BACK);
+        }
+    }
+
     /// Submits raw keyboard input to the focused actor after reference expansion.
     /// The caller handles slash commands, `exit`, and shell prefixes.
     pub(crate) fn submit_prompt(&mut self, msg: QueuedMessage) -> SubmitOutcome {

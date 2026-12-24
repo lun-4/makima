@@ -29,7 +29,10 @@ use makima_protocol::{
         SESSION_ADMITTED, SESSION_EVENT, SESSION_INPUT, SESSION_SYNC, SUBSCRIBE, TOOL_BODY,
         TOOL_BUF, TOOL_BUF_RESYNC, TOOL_HEADERS, UI_ACTION, UNSUBSCRIBED, read,
     },
-    queue::{QueueEntryKind, QueueRemoveParams, QueueRemoveResult},
+    queue::{
+        FIELD_IN_USE, QueueEntry, QueueEntryId, QueueEntryKind, QueueRemoveParams,
+        QueueRemoveResult, RAN_ALREADY,
+    },
     rpc::{METHOD_NOT_FOUND, Message, Notification, Request, RequestId, Response, RpcError},
     subscribe::{SessionParams, SubscribeParams, SubscribeResult},
     tool::{
@@ -44,7 +47,7 @@ use ukai_protocol::{ThreadInfo, ask};
 
 use crate::{
     api::{
-        Ask, Contact, CoreError, Live, PermissionChoice, Sent, ThreadLink, ThreadListener,
+        Ask, Contact, CoreError, Live, PermissionChoice, Queued, Sent, ThreadLink, ThreadListener,
         ThreadStatus,
     },
     asks::{answered, id_of, login, permission, permitted, question},
@@ -68,7 +71,6 @@ const READ_ONLY: &str = "the folder of the thread is gone, so nothing can run th
 const MAYBE_LOST: &str = "the link broke, and it may have arrived. Look before you send it again";
 const NOT_HERE: &str = "a phone cannot do that";
 const CLOSED_THERE: &str = "the thread was closed there";
-const COMPACT: &str = "/compact";
 const FAILED: &str = "failed";
 /// What a worker folds of a call's output, by kind of tool. A phone opens a call to see all of it.
 const TOOL_KINDS: [&str; 9] = [
@@ -92,6 +94,10 @@ pub(crate) enum Command {
         text: String,
     },
     Cancel,
+    Unqueue {
+        id: String,
+        why: Removal,
+    },
     Close,
     Permission {
         ask: String,
@@ -107,6 +113,16 @@ pub(crate) enum Command {
     Body {
         call: String,
         reply: Sender<String>,
+    },
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum Removal {
+    /// Its turn is stopped.
+    Stopped,
+    Deleted,
+    Edited {
+        is_written: bool,
     },
 }
 
@@ -144,6 +160,19 @@ impl ThreadHandle {
     /// Stops the turn.
     pub fn cancel(&self) {
         self.command(Command::Cancel);
+    }
+
+    /// Deletes what waits. A notice tells when it went in before that.
+    pub fn delete_queued(&self, id: String) {
+        let why = Removal::Deleted;
+        self.command(Command::Unqueue { id, why });
+    }
+
+    /// Takes a message that waits back into the field, by way of [`ThreadListener::unqueued`]. While
+    /// something else `is_written` there, it stays where it is and a notice says so.
+    pub fn edit_queued(&self, id: String, is_written: bool) {
+        let why = Removal::Edited { is_written };
+        self.command(Command::Unqueue { id, why });
     }
 
     /// Nobody looks at it any more. What was sent still goes out, and only that is told of.
@@ -186,8 +215,11 @@ enum Pending {
         call: String,
         reply: Sender<String>,
     },
-    /// The text of the message that is to leave the queue.
-    Unqueue(String),
+    /// The text of what is to leave the queue.
+    Unqueue {
+        text: String,
+        why: Removal,
+    },
 }
 
 struct Waiting {
@@ -306,8 +338,11 @@ impl Follower {
                 Pending::Body { call, reply } => {
                     let _ = reply.send(self.calls.text(&call, &self.journal));
                 }
-                // Twice is better than not at all.
-                Pending::Unqueue(text) => self.listener.unqueued(text),
+                // Twice is better than not at all. One that was to be deleted shows again if it is
+                // still there.
+                Pending::Unqueue { text, why } if why != Removal::Deleted => {
+                    self.listener.unqueued(text);
+                }
                 _ => {}
             }
         }
@@ -344,6 +379,7 @@ impl Follower {
             Command::Body { call, reply } => {
                 let _ = reply.send(self.calls.text(&call, &self.journal));
             }
+            Command::Unqueue { .. } => self.notice(why.to_owned(), true),
             // The app hears by itself that nothing waits any more.
             Command::Cancel
             | Command::Permission { .. }
@@ -566,15 +602,13 @@ impl Follower {
 
     fn status(&self) -> ThreadStatus {
         let input = self.input.as_ref();
-        let queue = input.into_iter().flat_map(|input| &input.queue);
+        let queue = input.into_iter().flat_map(|input| {
+            let listed = input.queue.iter().filter(|entry| entry.is_listed());
+            listed.map(|entry| queued(entry, input.held))
+        });
         ThreadStatus {
             working: input.is_some_and(|input| input.status != TurnStatus::Idle),
-            queued: queue
-                .map(|entry| match &entry.kind {
-                    QueueEntryKind::Message { text, .. } => text.clone(),
-                    QueueEntryKind::Compact { .. } => COMPACT.to_owned(),
-                })
-                .collect(),
+            queued: queue.collect(),
             failure: self.failure.clone(),
         }
     }
@@ -620,7 +654,7 @@ impl Follower {
                 Ok(())
             }
             Command::Cancel => {
-                self.unqueue(wire).await?;
+                self.unqueue_all(wire).await?;
                 let input = self.input.as_ref();
                 let cancel = CancelParams {
                     session_id: self.id.clone(),
@@ -630,6 +664,21 @@ impl Follower {
                     },
                 };
                 wire.tell::<SESSION_CANCEL>(&cancel).await
+            }
+            Command::Unqueue {
+                why: Removal::Edited { is_written: true },
+                ..
+            } => {
+                self.notice(FIELD_IN_USE.to_owned(), false);
+                Ok(())
+            }
+            Command::Unqueue { id, why } => {
+                let mut queue = self.input.iter().flat_map(|input| &input.queue);
+                let Some(entry) = queue.find(|entry| key(entry.id) == id).cloned() else {
+                    self.notice(RAN_ALREADY.to_owned(), false);
+                    return Ok(());
+                };
+                self.unqueue(wire, &entry, why).await
             }
             Command::Permission { ask, choice } => {
                 let is_it = |ask: &Ask| matches!(ask, Ask::Permission { .. });
@@ -669,24 +718,34 @@ impl Follower {
     }
 
     /// Whatever waits would end with the turn, and nobody would have it.
-    async fn unqueue(&mut self, wire: &mut Wire) -> Result<(), Failure> {
+    async fn unqueue_all(&mut self, wire: &mut Wire) -> Result<(), Failure> {
+        let queue = self.input.as_ref().map(|input| input.queue.clone());
+        // The newest first, as each text that comes back goes before the others.
+        for entry in queue.unwrap_or_default().iter().rev() {
+            if matches!(entry.kind, QueueEntryKind::Message { .. }) {
+                self.unqueue(wire, entry, Removal::Stopped).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn unqueue(
+        &mut self,
+        wire: &mut Wire,
+        entry: &QueueEntry,
+        why: Removal,
+    ) -> Result<(), Failure> {
         let Some(input) = &self.input else {
             return Ok(());
         };
-        let agent = input.agent;
-        // The newest first, as each text that comes back goes before the others.
-        for entry in input.queue.clone().into_iter().rev() {
-            let QueueEntryKind::Message { text, .. } = entry.kind else {
-                continue;
-            };
-            let remove = QueueRemoveParams {
-                session_id: self.id.clone(),
-                agent,
-                id: entry.id,
-            };
-            let id = wire.ask::<QUEUE_REMOVE>(&remove).await?;
-            self.pending.insert(id, Pending::Unqueue(text));
-        }
+        let remove = QueueRemoveParams {
+            session_id: self.id.clone(),
+            agent: input.agent,
+            id: entry.id,
+        };
+        let id = wire.ask::<QUEUE_REMOVE>(&remove).await?;
+        let text = entry.label().into_owned();
+        self.pending.insert(id, Pending::Unqueue { text, why });
         Ok(())
     }
 
@@ -1047,11 +1106,26 @@ impl Follower {
                 },
             },
             Pending::Sync(request) => self.confirm(request),
-            Pending::Unqueue(text) => match response.into_result::<QueueRemoveResult>() {
-                Ok(QueueRemoveResult { removed: Some(_) }) => self.listener.unqueued(text),
-                Ok(QueueRemoveResult { removed: None }) => {}
-                Err(error) => tracing::debug!(%error, "a message stays in the queue"),
-            },
+            Pending::Unqueue { text, why } => {
+                let answer = response.into_result::<QueueRemoveResult>();
+                match (answer.map(|answer| answer.removed.is_some()), why) {
+                    (Ok(true), Removal::Deleted) => {}
+                    (Ok(true), Removal::Edited { .. } | Removal::Stopped) => {
+                        self.listener.unqueued(text)
+                    }
+                    // What the agent has already is stopped with its turn.
+                    (Ok(false), Removal::Stopped) => {}
+                    (Ok(false), Removal::Deleted | Removal::Edited { .. }) => {
+                        self.notice(RAN_ALREADY.to_owned(), false);
+                    }
+                    (Err(error), Removal::Stopped) => {
+                        tracing::debug!(%error, "a message stays in the queue");
+                    }
+                    (Err(error), Removal::Deleted | Removal::Edited { .. }) => {
+                        self.notice(error.message, true);
+                    }
+                }
+            }
             Pending::Headers => {
                 let headers: Result<ToolHeaders, _> = response.into_result();
                 for header in headers.unwrap_or_default().headers {
@@ -1091,6 +1165,25 @@ impl Follower {
             self.pending.insert(id, Pending::Headers);
         }
         Ok(())
+    }
+}
+
+fn key(id: QueueEntryId) -> String {
+    match id {
+        QueueEntryId::Submission(id) => format!("message {id}"),
+        QueueEntryId::Operation(id) => format!("operation {id}"),
+    }
+}
+
+fn queued(entry: &QueueEntry, held: bool) -> Queued {
+    Queued {
+        id: key(entry.id),
+        text: entry.label().into_owned(),
+        images: match entry.kind {
+            QueueEntryKind::Message { images, .. } => images as u32,
+            QueueEntryKind::Compact { .. } => 0,
+        },
+        waits: entry.waits(held).map(str::to_owned),
     }
 }
 

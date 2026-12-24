@@ -167,7 +167,6 @@ function Conversation({ thread, children }: { thread: Thread; children: ReactNod
   const items = thread.journal.items(agent);
   const live = agent ? thread.live.get(agent) : undefined;
   const failure = agent && thread.failures.get(agent);
-  const queue = (agent && thread.inputs.get(agent)?.queue) || [];
   const shown = items.slice(-most);
   const known = new Set(items.flatMap((item) => (item.kind === "tool" ? [item.id] : [])));
   const coming = [...(live?.coming ?? [])].filter(([id]) => !known.has(id));
@@ -277,17 +276,35 @@ function Conversation({ thread, children }: { thread: Thread; children: ReactNod
             {failure}
           </p>
         )}
-        {queue.map((entry, index) => (
-          <div key={index} className="queued">
-            <span className="pre">{entry.type === "message" ? entry.text : "/compact"}</span>
-            <button type="button" className="quiet" aria-label="Take it back" onClick={() => void thread.unqueue(entry.id)}>
-              ✕
-            </button>
-          </div>
-        ))}
         {children}
       </div>
     </div>
+  );
+}
+
+/** Right above the field, where the conversation does not move it away. */
+function Queue({ thread }: { thread: Thread }) {
+  const { queue } = thread;
+  if (!queue.length) return null;
+  return (
+    <ul className="queue" aria-label="Waiting">
+      {queue.map(({ entry, text, waits }) => (
+        <li key={JSON.stringify(entry.id)}>
+          <div>
+            <span className="pre">{text}</span>
+            <span className="dim">
+              {[waits, entry.type === "message" && entry.images && `images: ${entry.images}`].filter(Boolean).join(", ")}
+            </span>
+          </div>
+          <button type="button" aria-label={`Edit: ${text}`} onClick={() => void thread.editQueued(entry.id)}>
+            Edit
+          </button>
+          <button type="button" className="bad" aria-label={`Delete: ${text}`} onClick={() => void thread.deleteQueued(entry.id)}>
+            Delete
+          </button>
+        </li>
+      ))}
+    </ul>
   );
 }
 
@@ -577,6 +594,7 @@ export function ThreadView(props: {
       {!thread.ready && !thread.lost && <p className="note">Opening the thread…</p>}
       <Conversation thread={thread}>{null}</Conversation>
       <Asks thread={thread} />
+      {!thread.readOnly && <Queue thread={thread} />}
       {!thread.readOnly && <Hints thread={thread} />}
       {!thread.readOnly && <Composer thread={thread} />}
       <Bar thread={thread} row="bottom" />

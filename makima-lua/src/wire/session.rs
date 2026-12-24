@@ -63,7 +63,7 @@ use makima_protocol::model::{AssignTierParams, CapabilitiesParams, TierAssignmen
 use makima_protocol::plan::{
     ApproveCancel, ApproveParams, PlanChange, PlanContent, PlanParams, PlanReadParams,
 };
-use makima_protocol::queue::{QueueEntry, QueueEntryId, QueueRemoveParams, QueueRemoveResult};
+use makima_protocol::queue::{QueueEntryId, QueueRemoveParams, QueueRemoveResult};
 use makima_protocol::rewind::{
     self, RewindCancel, RewindCommit, RewindParams, RewindResult, RewindTarget,
 };
@@ -90,7 +90,7 @@ use super::convert::event::{
     actor_event, agent_event, root_news, subagent_info, wire_event, wire_subagent, wire_work,
     work_identity,
 };
-use super::convert::input::{wire_content, wire_incarnation};
+use super::convert::input::{question, wire_content, wire_incarnation};
 use super::convert::model::{model_capabilities, model_listing, wire_tier};
 use super::convert::wire_lines;
 use super::input::{Answer, InputWoken, SessionInput, Shared};
@@ -105,6 +105,13 @@ use crate::WARM_TOOL_CAP;
 use crate::orchestration::ModelListing;
 use crate::session_commands::SeatNews;
 use crate::tool_calls::SessionSource;
+
+/// What waited in a queue, and is the user's again.
+#[derive(Debug, PartialEq)]
+pub struct Removed {
+    pub text: String,
+    pub images: Vec<ImageSource>,
+}
 
 /// Changes of a tool buffer within one interval travel as one diff.
 const UPDATE_INTERVAL: Duration = Duration::from_millis(16);
@@ -1907,18 +1914,25 @@ impl SessionClient {
         wait(self.sync(), PATIENCE, move |()| fence(), after)
     }
 
-    /// Takes {entry} out of {agent}'s queue. `None` when it ran before, or when
-    /// the worker is too busy to say: [`Self::input`] tells what is left.
-    pub fn remove_queued(&self, agent: AgentId, entry: QueueEntryId) -> Option<QueueEntry> {
+    /// Takes {entry} out of {agent}'s queue. `None` when it ran before.
+    pub fn remove_queued(
+        &self,
+        agent: AgentId,
+        entry: QueueEntryId,
+    ) -> Result<Option<Removed>, Unanswered<Option<Removed>>> {
         let params = QueueRemoveParams {
             session_id: self.0.session_id.clone(),
             agent,
             id: entry,
         };
-        self.ask::<QUEUE_REMOVE>(&params)
-            .inspect_err(|error| tracing::warn!(?error, "queued input was not removed"))
-            .ok()
-            .and_then(|QueueRemoveResult { removed }| removed)
+        self.ask_for::<QUEUE_REMOVE, _>(&params, |QueueRemoveResult { removed, images }| {
+            let text = removed?.label().into_owned();
+            let images = question(images).map(|(_, images)| images);
+            Some(Removed {
+                text,
+                images: images.unwrap_or_default(),
+            })
+        })
     }
 
     /// Queues a compaction for {agent}, as long as {incarnation} runs.

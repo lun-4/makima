@@ -26,6 +26,8 @@ use super::*;
 mod phone;
 #[path = "tui.rs"]
 mod tui;
+#[path = "waiting.rs"]
+mod waiting;
 #[path = "web.rs"]
 mod web;
 

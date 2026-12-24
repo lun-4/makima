@@ -1,4 +1,6 @@
 use super::*;
+use crate::app::queue::Removal;
+use makima_lua::{FIELD_IN_USE, RAN_ALREADY};
 use test_case::test_case;
 
 /// A host turn can start before the app hears of it. Typed input that folds
@@ -276,7 +278,7 @@ fn focused_queue_removes_the_selected_compact_with_a_shared_run_id() {
     actor.push_compact(app.run_id, Some(SECOND.into())).unwrap();
     app.sync_focused_queue();
     app.queue.set_focus_at(1);
-    app.queue.remove_focused();
+    app.remove_focused_queued(Removal::Delete);
     let entries = actor.pending_queue();
     assert_eq!(entries.len(), 1);
     assert!(
@@ -306,11 +308,44 @@ fn focused_queue_preserves_compact_and_stale_removal_identity() {
         .unwrap();
     actor.remove_submission(first.id).unwrap();
     assert_eq!(app.queue.focus(), None);
-    app.queue.remove_focused();
+    app.remove_focused_queued(Removal::Delete);
     assert_eq!(app.queue.len(), 2);
     assert_eq!(app.queue.panel_entries()[0].text, COMPACT_WITH_GUIDANCE);
     app.queue.set_focus_at(0);
-    app.queue.remove_focused();
+    app.remove_focused_queued(Removal::Delete);
     assert_eq!(app.queue.len(), 1);
     assert_eq!(app.queue.panel_entries()[0].text, "after compact");
+}
+
+#[test]
+fn queue_edit_takes_the_message_back_into_the_input() {
+    let mut app = app_with_queued_message();
+    app.queue.set_focus_at(0);
+    app.input_box.set_input("unsent".into());
+    app.update(Msg::Key(key(KeyCode::Char('e'))));
+    assert_eq!(app.queue.len(), 1, "it would replace what is typed");
+    assert_eq!(app.last_notice().unwrap(), FIELD_IN_USE);
+
+    app.input_box.set_input(String::new());
+    app.update(Msg::Key(key(KeyCode::Char('e'))));
+    assert!(app.queue.is_empty());
+    assert_eq!(app.input_box.buffer.value(), "queued");
+}
+
+#[test_case(KeyCode::Enter; "delete")]
+#[test_case(KeyCode::Char('e'); "edit")]
+fn queue_says_so_when_the_focused_message_went_in(code: KeyCode) {
+    let (mut app, rx) = app_with_subagent_actor(TASK_ID);
+    type_and_submit(&mut app, "active");
+    received_input(&rx);
+    type_and_submit(&mut app, "waits");
+    app.sync_focused_queue();
+    app.queue.set_focus_at(0);
+    let actor = selected_agent(&app).actor().unwrap();
+    let entry = actor.pending_submissions().remove(0);
+    actor.remove_submission(entry.id).unwrap();
+    app.input_box.set_input("a draft".into());
+    app.update(Msg::Key(key(code)));
+    assert_eq!(app.last_notice().unwrap(), RAN_ALREADY);
+    assert_eq!(app.input_box.buffer.value(), "a draft");
 }

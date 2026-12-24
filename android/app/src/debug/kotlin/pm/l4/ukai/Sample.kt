@@ -10,6 +10,7 @@ import net.ln4.ukai.core.Project
 import net.ln4.ukai.core.ProjectCopy
 import net.ln4.ukai.core.Question
 import net.ln4.ukai.core.QuestionOption
+import net.ln4.ukai.core.Queued
 import net.ln4.ukai.core.Thread
 import net.ln4.ukai.core.ThreadState
 import net.ln4.ukai.core.ToolState
@@ -127,6 +128,15 @@ object Sample {
                     Question("What is the release called?", false, emptyList()),
                 ),
             ),
+        )
+        else -> emptyList()
+    }
+
+    fun queued(id: String): List<Queued> = when (id) {
+        "docs" -> listOf(
+            Queued("message 1", "And add a diagram", 0u, "Goes in at the next step"),
+            Queued("message 2", "Like in this picture", 1u, "Goes in at the next step"),
+            Queued("message 3", "Then read the whole page again as somebody who has never heard of a relay, and shorten it", 0u, "Goes in after this turn"),
         )
         else -> emptyList()
     }

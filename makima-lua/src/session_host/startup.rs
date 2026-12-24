@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use makima_agent::actor::ConfigChange;
-use makima_agent::config_change::ConfigChangeError;
+use makima_agent::config_change::{ConfigChangeError, ConfigChangeTicket};
 use makima_domain::LockExt;
 use makima_domain::id::MakimaId;
 use makima_protocol::ui::NoticeLevel;
@@ -210,6 +210,7 @@ impl SessionHost {
                     .validate_live()
                     .map_err(ConfigChangeError::from)
                     .and_then(|()| reserve_config_change(target, None, &runtime.coordinator, None))
+                    .and_then(ConfigChangeTicket::unasked)
                     .map(|ticket| (ticket, Arc::clone(&runtime.model_slot)))
             });
         let host = self.downgrade();

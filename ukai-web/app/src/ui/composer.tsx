@@ -39,11 +39,12 @@ export function Composer({ thread }: { thread: Thread }) {
 
   // It may have waited for an image, so the field is emptied when it goes and not when Enter is hit.
   useEffect(() => {
-    if (!draft.sent) return;
+    if (!draft.sent && !draft.taken) return;
     setShown(draft.text);
     setChoices([]);
     asked.current += 1;
-  }, [draft, draft.sent]);
+    if (draft.taken) input.current?.focus();
+  }, [draft, draft.sent, draft.taken]);
 
   // What a command may be called with comes from the worker, bit by bit.
   const { items } = thread.completion;

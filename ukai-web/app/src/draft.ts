@@ -1,6 +1,7 @@
 // The images of the message that is being written. To read one takes a moment, and a message that is
 // sent meanwhile waits for it.
 
+import type { ContentBlock } from "./generated/makima.ts";
 import { textOf } from "./rpc.ts";
 
 const PICTURES = ["image/png", "image/jpeg", "image/gif", "image/webp"];
@@ -40,6 +41,8 @@ export class Draft {
   agent: string | undefined;
   /** How many messages went out, for the field to know when it is to be empty. */
   sent = 0;
+  /** How many messages came back into the field. */
+  taken = 0;
   /** How many images are still being read. */
   reading = 0;
   /** Nobody sees the field any more. */
@@ -91,6 +94,21 @@ export class Draft {
   remove(gone: Picture): void {
     URL.revokeObjectURL(gone.url);
     this.pictures = this.pictures.filter((picture) => picture !== gone);
+    this.desk.changed();
+  }
+
+  /** Puts a message that waited back into the field, which is empty. */
+  takeBack(text: string, blocks: ContentBlock[]): void {
+    this.text = text;
+    this.pictures = blocks.flatMap((block) => {
+      if (block.type !== "image") return [];
+      const { data, mimeType: type } = block;
+      const bytes = Uint8Array.from(atob(data), (letter) => letter.charCodeAt(0));
+      const url = URL.createObjectURL(new Blob([bytes], { type }));
+      const id = ++this.#count;
+      return [{ id, name: `image ${id}`, type, data, url }];
+    });
+    this.taken += 1;
     this.desk.changed();
   }
 

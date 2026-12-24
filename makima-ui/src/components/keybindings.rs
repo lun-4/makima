@@ -606,7 +606,13 @@ pub const KEYBINDS: &[Keybind] = &[
     },
     Keybind {
         label: KeyLabel::Single("Enter"),
-        description: "Remove item",
+        description: "Delete item",
+        context: KeybindContext::QueueFocus,
+        platform: Platform::All,
+    },
+    Keybind {
+        label: KeyLabel::Single("e"),
+        description: "Take item back into the input to edit it",
         context: KeybindContext::QueueFocus,
         platform: Platform::All,
     },

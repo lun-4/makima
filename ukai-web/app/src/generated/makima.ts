@@ -781,23 +781,39 @@ export type Approved =
 
 export type Implementation = { run: number; path: string; content: string; prompt: string; model: ModelId };
 
+export const COMPACTION = "/compact";
+
+export const GOES_IN_NEXT_STEP = "Goes in at the next step";
+
+export const GOES_IN_AFTER_TURN = "Goes in after this turn";
+
+export const GOES_IN_WITH_NEXT_MESSAGE = "Goes in with your next message";
+
+export const RAN_ALREADY = "Too late: the agent has this already";
+
+export const FIELD_IN_USE = "Send or clear what you are writing first";
+
 export type QueueListParams = { session_id: string; agent: AgentId };
 
 export type QueueList = { entries: Array<QueueEntry> };
 
-export type QueueEntry = { id: QueueEntryId } & QueueEntryKind;
+export type QueueEntry = { id: QueueEntryId; goes_in?: GoesIn } & QueueEntryKind;
+
+export type GoesIn =
+  | "next_step"
+  | "after_turn";
 
 export type QueueEntryId =
   | { submission: number }
   | { operation: number };
 
 export type QueueEntryKind =
-  | { type: "message"; turn_id: TurnId; text: string; already_displayed?: boolean }
+  | { type: "message"; turn_id: TurnId; text: string; already_displayed?: boolean; images?: number }
   | { type: "compact"; instructions?: string };
 
 export type QueueRemoveParams = { session_id: string; agent: AgentId; id: QueueEntryId };
 
-export type QueueRemoveResult = { removed?: QueueEntry };
+export type QueueRemoveResult = { removed?: QueueEntry; images?: Array<ContentBlock> };
 
 export const EXPANSION_REFUSED_CODE = -32012;
 

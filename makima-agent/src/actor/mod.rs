@@ -167,6 +167,8 @@ pub struct ActorInput {
     pub compaction_pending: bool,
     pub presentation: u64,
     pub queue: Vec<PendingQueueEntry>,
+    /// How many of them, from the first, the running turn takes at its next step.
+    pub joined: usize,
     /// Calls that the model knows to run in the background.
     pub background_calls: usize,
 }
@@ -257,6 +259,8 @@ pub enum ActorWork {
         run_id: u64,
         instructions: Option<String>,
         generation: u64,
+        /// Of the last change before it that somebody asked for.
+        asked_generation: u64,
         policy: Option<Arc<EffectiveAgentConfig>>,
         work: ActorWorkIdentity,
         journal_id: MakimaId,
@@ -709,6 +713,8 @@ impl ActorInner {
 
 pub(crate) struct ProcessingWork {
     turn_id: Option<TurnId>,
+    /// Of the policy that a turn runs with.
+    generation: u64,
     /// A standalone compaction, which a local cancel stops like a turn.
     compact: bool,
     correlations: Vec<String>,
@@ -717,12 +723,13 @@ pub(crate) struct ProcessingWork {
 
 impl ProcessingWork {
     fn new(work: &ActorWork) -> Self {
-        let turn_id = match work {
-            ActorWork::Turn(admission) => Some(admission.turn_id),
-            _ => None,
+        let (turn_id, generation) = match work {
+            ActorWork::Turn(admission) => (Some(admission.turn_id), admission.generation),
+            _ => (None, 0),
         };
         Self {
             turn_id,
+            generation,
             compact: matches!(work, ActorWork::Compact { .. }),
             correlations: work.correlations(),
             cancellation_reason: None,
@@ -827,6 +834,7 @@ fn drive_operations(inner: &Arc<ActorInner>, state: &mut ActorState) {
             && let Some(inbox) = state.instructions.get_mut(&ticket.turn_id())
         {
             inbox.policy = state.policy.clone();
+            inbox.generation = state.policy_generation;
         }
         if let ActorOperation::Turn {
             policy_constraint: Some(constraint),
@@ -1104,6 +1112,7 @@ fn materialize(
             }
             if let Some(inbox) = state.instructions.get_mut(&ticket.turn_id()) {
                 inbox.policy = state.policy.clone();
+                inbox.generation = state.policy_generation;
                 if let Some(initial) = &mut inbox.initial {
                     initial.mcp_startup_notice = initial.mcp_startup_notice.or(snapshot
                         .as_ref()
@@ -1133,6 +1142,7 @@ fn materialize(
             run_id,
             instructions,
             generation: state.policy_generation,
+            asked_generation: state.asked_generation,
             policy: state.policy.clone(),
             work: ActorWorkIdentity::new(
                 inner.agent_id,
@@ -1775,6 +1785,7 @@ impl AgentActorHandle {
             compaction_pending: state.compaction_pending(&self.inner.queue),
             presentation: state.presentation,
             queue: self.queue_of(&state),
+            joined: self.joined(&state),
             background_calls: state.calls.iter().filter(|call| call.receipted).count(),
         }
     }
@@ -1787,6 +1798,20 @@ impl AgentActorHandle {
             && !state.input_held
             && state.idle.is_none()
             && !state.has_pending_work(&self.inner.queue)
+    }
+
+    /// See [`ActorInput::joined`].
+    fn joined(&self, state: &ActorState) -> usize {
+        let Some(work) = &state.processing else {
+            return 0;
+        };
+        let Some(turn) = work.turn_id else {
+            return 0;
+        };
+        let messages = state.instructions.get(&turn).map_or(0, |inbox| {
+            usize::from(inbox.initial.is_some()) + inbox.pending.len()
+        });
+        messages + usize::from(self.inner.queue.has_interrupt(work.generation))
     }
 
     fn queue_of(&self, state: &ActorState) -> Vec<PendingQueueEntry> {
@@ -2153,6 +2178,44 @@ impl AgentActorHandle {
         }
     }
 
+    /// The turn that a message sent now goes into: the running one, or one
+    /// that waits, as long as nothing came after it that separates them.
+    fn joinable(&self, state: &ActorState, batchable: bool) -> Option<TurnId> {
+        if state.input_held || !batchable {
+            return None;
+        }
+        let active =
+            state
+                .processing
+                .as_ref()
+                .and_then(|work| work.turn_id)
+                .or(match state.status {
+                    ActorStatus::Running(id) => Some(id),
+                    ActorStatus::Idle | ActorStatus::Compacting(_) => None,
+                });
+        let accepts = |inbox: &inbox::InstructionInbox| inbox.open && inbox.batchable;
+        active
+            .filter(|id| {
+                state.instructions.get(id).is_some_and(|inbox| {
+                    accepts(inbox)
+                        && inbox.policy.is_some() == state.policy.is_some()
+                        && state.asked_generation <= inbox.generation
+                        && !state
+                            .operations
+                            .iter()
+                            .any(|work| work.separates() && work.id() > inbox.operation)
+                        && self.inner.queue.is_empty()
+                })
+            })
+            .or_else(|| {
+                let last = Some(state.next_operation_id);
+                let mut inboxes = state.instructions.iter();
+                inboxes.find_map(|(id, inbox)| {
+                    (accepts(inbox) && inbox.submit_operation == last).then_some(*id)
+                })
+            })
+    }
+
     fn join_or_admit(
         &self,
         mut input: AgentInput,
@@ -2171,44 +2234,7 @@ impl AgentActorHandle {
                 return Err(lifecycle_error(state.lifecycle));
             }
             self.inner.validate_effect_admission()?;
-            let active =
-                state
-                    .processing
-                    .as_ref()
-                    .and_then(|work| work.turn_id)
-                    .or(match state.status {
-                        ActorStatus::Running(id) => Some(id),
-                        ActorStatus::Idle | ActorStatus::Compacting(_) => None,
-                    });
-            let target = active
-                .filter(|_| !state.input_held)
-                .filter(|id| {
-                    state.instructions.get(id).is_some_and(|inbox| {
-                        inbox.open
-                            && batchable
-                            && inbox.batchable
-                            && match (&inbox.policy, &state.policy) {
-                                (Some(active), Some(current)) => Arc::ptr_eq(active, current),
-                                (None, None) => true,
-                                _ => false,
-                            }
-                            && !state
-                                .operations
-                                .iter()
-                                .any(|work| work.id() > inbox.operation)
-                            && self.inner.queue.is_empty()
-                    })
-                })
-                .or_else(|| {
-                    state.instructions.iter().find_map(|(id, inbox)| {
-                        (!state.input_held
-                            && inbox.open
-                            && batchable
-                            && inbox.batchable
-                            && inbox.submit_operation == Some(state.next_operation_id))
-                        .then_some(*id)
-                    })
-                });
+            let target = self.joinable(&state, batchable);
             if let Some(target) = target.filter(|_| {
                 options.provenance.origin != TurnOrigin::User || state.preambles.is_empty()
             }) {
@@ -2224,36 +2250,16 @@ impl AgentActorHandle {
                     && !deferred_constraint
                 {
                     let generation = state.policy_generation;
-                    let operation_boundary = state.next_operation_id;
                     let policy = state.instructions[&target].policy.clone().unwrap();
                     drop(state);
                     constraint(&policy).map_err(ActorError::InvalidConfig)?;
                     state = self.inner.state.lock_unpoisoned();
-                    if state.input_held
+                    if state.lifecycle != ActorLifecycle::Open
+                        || self.joinable(&state, batchable) != Some(target)
+                        || state.policy_generation != generation
                         || (options.provenance.origin == TurnOrigin::User
                             && !state.preambles.is_empty())
-                        || state.policy_generation != generation
-                        || state.next_operation_id != operation_boundary
                         || state.cancelled_correlations.contains_key(&correlation)
-                        || state.lifecycle != ActorLifecycle::Open
-                        || state.instructions.get(&target).is_none_or(|inbox| {
-                            !inbox.open
-                                || !batchable
-                                || !inbox.batchable
-                                || (inbox.submit_operation != Some(operation_boundary)
-                                    && (state
-                                        .operations
-                                        .iter()
-                                        .any(|work| work.id() > inbox.operation)
-                                        || !self.inner.queue.is_empty()
-                                        || inbox
-                                            .policy
-                                            .as_ref()
-                                            .zip(state.policy.as_ref())
-                                            .is_some_and(|(active, current)| {
-                                                !Arc::ptr_eq(active, current)
-                                            })))
-                        })
                     {
                         continue;
                     }

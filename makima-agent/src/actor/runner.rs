@@ -243,6 +243,7 @@ impl Runner {
                 run_id,
                 instructions,
                 generation,
+                asked_generation: _,
                 policy,
                 work,
                 journal_id,

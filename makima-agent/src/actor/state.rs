@@ -76,6 +76,9 @@ pub(crate) struct ActorState {
     pub(crate) extracted_compaction: Option<ExtractedCompaction>,
     pub(crate) cancellation_generation: u64,
     pub(crate) policy_generation: u64,
+    /// The generation of the last change that somebody asked for. Work from
+    /// before it takes no messages that were sent after it.
+    pub(super) asked_generation: u64,
     pub(crate) policy: Option<Arc<EffectiveAgentConfig>>,
     pub(crate) latest: Option<TurnOutcome>,
     pub(super) latest_history_turn: Option<(TurnId, u64, usize)>,
@@ -135,6 +138,11 @@ impl ActorOperation {
             Self::Prepared(pending) => pending.id,
             Self::Turn { id: after, .. } | Self::Compact { id: after, .. } => *after,
         }
+    }
+
+    /// Whether messages sent after it stay out of the work before it.
+    pub(super) fn separates(&self) -> bool {
+        !matches!(self, Self::Prepared(pending) if pending.unasked)
     }
 
     pub(super) fn projection(&self) -> Option<QueueProjection> {
@@ -540,6 +548,7 @@ impl ActorState {
             extracted_compaction: None,
             cancellation_generation: 0,
             policy_generation: 0,
+            asked_generation: 0,
             policy,
             latest: None,
             latest_history_turn: None,

@@ -49,9 +49,9 @@ use super::socket_tests::Cable;
 use super::*;
 use crate::test_support::{HANG_GUARD, hostless_handle};
 use crate::{
-    Admission, AgentLifecycle, AsideNews, ConfigureChange, InputState, Interrupted, PlanChange,
-    PromptWhen, QueueEntryKind, SessionNews, SessionServices, SessionSource, SessionState,
-    ShellNews, TurnStatus, Unanswered,
+    Admission, AgentLifecycle, AsideNews, ConfigureChange, GoesIn, InputState, Interrupted,
+    PlanChange, PromptWhen, QueueEntryKind, SessionNews, SessionServices, SessionSource,
+    SessionState, ShellNews, TurnStatus, Unanswered,
 };
 
 const SESSION: &str = "session";
@@ -533,10 +533,35 @@ fn a_removed_entry_is_gone_with_the_answer(wire: bool) {
     fixture.running(FIRST);
     fixture.prompt(SECOND, None).unwrap();
     let entry = fixture.input().queue[0].clone();
-    let removed = fixture.client.remove_queued(root, entry.id);
-    assert_eq!(removed, Some(entry.clone()));
+    assert_eq!(entry.goes_in, Some(GoesIn::NextStep));
+    let removed = fixture.client.remove_queued(root, entry.id).unwrap();
+    assert_eq!(removed.unwrap().text, SECOND);
     assert!(fixture.client.input(root).unwrap().queue.is_empty());
-    assert_eq!(fixture.client.remove_queued(root, entry.id), None);
+    let again = fixture.client.remove_queued(root, entry.id).unwrap();
+    assert_eq!(again, None);
+}
+
+#[test]
+fn a_removed_message_comes_with_its_images() {
+    let fixture = Fixture::new(true);
+    let root = fixture.root.id();
+    fixture.prompt(FIRST, Some(0)).unwrap();
+    fixture.running(FIRST);
+    let image = ImageSource::new(ImageMediaType::Png, "aW1n".into());
+    fixture
+        .client
+        .prompt(Prompt {
+            images: vec![image.clone()],
+            ..typed(root, SECOND)
+        })
+        .unwrap();
+    let entry = fixture.input().queue[0].clone();
+    assert!(matches!(
+        entry.kind,
+        QueueEntryKind::Message { images: 1, .. }
+    ));
+    let removed = fixture.client.remove_queued(root, entry.id).unwrap();
+    assert_eq!(removed.unwrap().images, [image]);
 }
 
 #[test]
@@ -545,10 +570,13 @@ fn an_entry_consumed_before_its_removal_stays_consumed() {
     fixture.prompt(FIRST, Some(0)).unwrap();
     fixture.running(FIRST);
     fixture.queue(SECOND);
-    let entry = fixture.input().queue[0].id;
+    let entry = fixture.input().queue[0].clone();
+    assert_eq!(entry.goes_in, Some(GoesIn::AfterTurn));
+    let entry = entry.id;
     fixture.release.send(()).unwrap();
     fixture.running(SECOND);
     let removed = fixture.client.remove_queued(fixture.root.id(), entry);
+    let removed = removed.unwrap();
     assert_eq!(removed, None);
     assert!(fixture.input().queue.is_empty());
 }

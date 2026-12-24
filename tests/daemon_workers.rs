@@ -32,8 +32,8 @@ use std::os::linux::net::SocketAddrExt;
 use std::os::unix::net::{SocketAddr as UnixAddr, UnixListener};
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -109,7 +109,12 @@ struct Provider {
     base_url: String,
     turns: flume::Receiver<Turn>,
     refusals: flume::Sender<u16>,
+    /// What its list of models says, once it is asked and this says so.
+    listings: Listings,
 }
+
+/// Without a channel the list is empty, and there at once.
+type Listings = Arc<Mutex<Option<flume::Receiver<Value>>>>;
 
 struct Turn {
     request: String,
@@ -172,16 +177,20 @@ impl Provider {
         let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
         let (started, turns) = flume::unbounded();
         let (refusals, refused) = flume::unbounded();
+        let listings = Listings::default();
+        let listed = Arc::clone(&listings);
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let (started, refused) = (started.clone(), refused.clone());
-                thread::spawn(move || serve(stream.unwrap(), &started, &refused));
+                let listed = listed.lock().unwrap().clone();
+                thread::spawn(move || serve(stream.unwrap(), &started, &refused, listed));
             }
         });
         Self {
             base_url,
             turns,
             refusals,
+            listings,
         }
     }
 
@@ -201,7 +210,12 @@ impl Provider {
     }
 }
 
-fn serve(mut stream: TcpStream, started: &flume::Sender<Turn>, refused: &flume::Receiver<u16>) {
+fn serve(
+    mut stream: TcpStream,
+    started: &flume::Sender<Turn>,
+    refused: &flume::Receiver<u16>,
+    listed: Option<flume::Receiver<Value>>,
+) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut head = String::new();
     while !head.ends_with("\r\n\r\n") {
@@ -210,7 +224,13 @@ fn serve(mut stream: TcpStream, started: &flume::Sender<Turn>, refused: &flume::
         }
     }
     if !head.starts_with("POST") {
-        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 11\r\n\r\n{\"data\":[]}");
+        let models = listed.map_or(Ok(json!([])), |listed| listed.recv());
+        let Ok(models) = models else {
+            return;
+        };
+        let body = json!({ "data": models }).to_string();
+        let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len());
+        let _ = stream.write_all(format!("{head}{body}").as_bytes());
         return;
     }
     let length = head
@@ -332,6 +352,15 @@ impl Place {
         env
     }
 
+    fn command(&self) -> Command {
+        let mut command = Command::new(PROGRAM);
+        command
+            .current_dir(self.project())
+            .env_clear()
+            .envs(self.env());
+        command
+    }
+
     fn lease(&self, session: &str) -> Option<LeaseToken> {
         let owned = UkaiStore::open(&self.ukai()).unwrap().owned_sessions();
         let mut owned = owned.unwrap().into_iter();
@@ -420,6 +449,19 @@ impl Home {
         fs::read_to_string(logs.join(LOG_FILE)).unwrap_or_default()
     }
 
+    /// The provider tells how large the model's context is, with [`Host::learn`].
+    fn discover(&self) -> flume::Sender<Value> {
+        let path = self.place.config().join("providers.toml");
+        let providers = fs::read_to_string(&path).unwrap();
+        let providers = providers
+            .replace("discover_models = false", "discover_models = true")
+            .replace("context_window = 128000\n", "");
+        fs::write(path, providers).unwrap();
+        let (tell, listed) = flume::unbounded();
+        *self.provider.listings.lock().unwrap() = Some(listed);
+        tell
+    }
+
     /// The model takes pictures from now on.
     fn let_it_see(&self) {
         let providers = self.place.config().join("providers.toml");
@@ -433,12 +475,7 @@ impl Home {
 
     /// makima as a user of this home starts it.
     fn command(&self) -> Command {
-        let mut command = Command::new(PROGRAM);
-        command
-            .current_dir(self.place.project())
-            .env_clear()
-            .envs(self.place.env());
-        command
+        self.place.command()
     }
 }
 
@@ -676,6 +713,18 @@ impl Host {
     fn wait_resting(&self, session: &str) {
         self.wait_for(session, "the worker to leave", |state| {
             *state == ThreadState::Resting
+        });
+    }
+
+    /// The thread's worker hears only now how large the context is, as it does shortly after its
+    /// start, and has it once this returns.
+    fn learn(&self, session: &str, discovery: &flume::Sender<Value>, window: u32) {
+        let client = self.attach(session);
+        client.answer_to(1);
+        let model = json!({ "id": "slow", "context_length": window });
+        discovery.send(json!([model])).unwrap();
+        client.wait_for("the new facts", |message| {
+            message.to_string().contains(&window.to_string())
         });
     }
 

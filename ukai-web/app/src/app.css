@@ -571,15 +571,32 @@ p.works::after {
   content: "…";
 }
 
-.queued {
+.queue {
+  flex-shrink: 0;
+  max-height: 30dvh;
+  overflow-y: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--line);
+}
+
+.queue li {
   display: flex;
-  align-self: flex-end;
   align-items: center;
-  max-width: 85%;
-  padding-left: 0.8rem;
-  border: 1px dashed var(--line);
-  border-radius: 12px;
-  color: var(--dim);
+  gap: 0.5rem;
+  padding: 0.4rem 0.75rem;
+}
+
+.queue li > div {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+
+.queue .pre {
+  max-height: 3lh;
+  overflow: hidden;
 }
 
 .tool {

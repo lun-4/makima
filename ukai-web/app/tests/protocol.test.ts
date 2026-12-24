@@ -11,6 +11,7 @@ import { Draft, type Picture } from "../src/draft.ts";
 import { fileIn, fileMention, mentionIn } from "../src/mentions.ts";
 import { Phone, enrollingKey, merged, readTicket } from "../src/phone.ts";
 import { questionsOf } from "../src/question.ts";
+import { isListed, label, waits } from "../src/queue.ts";
 import { Fates } from "../src/revocation.ts";
 import { type Peer, RpcError } from "../src/rpc.ts";
 import { Thread } from "../src/thread.ts";
@@ -220,6 +221,27 @@ function writing(isConnected = true) {
   });
   return { draft, sent, said };
 }
+
+test("what waits says when it goes in, as in makima-protocol", () => {
+  const message = { id: { submission: 1 }, type: "message", turn_id: "t", text: "hi" } as const;
+  const compact = { id: { operation: 1 }, type: "compact", instructions: "short" } as const;
+  assert.deepEqual([label(message), label(compact)], ["hi", "/compact short"]);
+  assert.deepEqual([isListed(message), isListed({ ...message, already_displayed: true })], [true, false]);
+  assert.equal(waits(message, {}), undefined);
+  assert.match(waits({ ...message, goes_in: "next_step" }, { held: true }) ?? "", /next step/);
+  assert.match(waits({ ...message, goes_in: "after_turn" }, {}) ?? "", /after this turn/);
+  assert.match(waits({ ...message, goes_in: "after_turn" }, { held: true }) ?? "", /next message/);
+});
+
+test("a message that is taken back is in the field with its images", () => {
+  const { draft } = writing();
+  draft.takeBack("look", [
+    { type: "text", text: "look" },
+    { type: "image", data: "aW1n", mimeType: "image/png" },
+  ]);
+  assert.equal(draft.text, "look");
+  assert.deepEqual(draft.pictures.map(({ type, data }) => [type, data]), [["image/png", "aW1n"]]);
+});
 
 test("a message waits for the images that are still being read", async () => {
   const { draft, sent } = writing();

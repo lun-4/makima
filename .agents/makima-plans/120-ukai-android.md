@@ -42,13 +42,14 @@ CoreListener:   contact(Connecting | Connected{machine, direct} | Lost{since_ms,
                 world(World{machines, projects, threads, warning?})
                 notice(text, is_error, thread?)
 ThreadHandle:   send(text) -> id / cancel() / close()
+                delete_queued(id) / edit_queued(id, is_written)   // a notice says when it is too late, or the field is in use
                 answer_permission(ask, choice) / answer_question(ask, answers?)     // none: dismissed
                 answer_other(ask)                  // "try again", after a login on the machine
                 tool_body(call) -> text
 ThreadListener: items(from, items)                 // replaces everything from index `from`
                 live(Live{text, thinking, retry?}) // about once per frame at most
                 asks([Permission{id, from?, tool, scope, choices} | Question{id, from?, questions} | Other{id, from?, text}])
-                status(ThreadStatus{working, queued, failure?})
+                status(ThreadStatus{working, queued: [Queued{id, text, images, waits?}], failure?})
                 link(Opening | Ready | ReadOnly | Lost{since_ms, reason})
                 sent(id, Taken | Returned{text, reason})     // exactly once for each send()
 Item = User{text, images} | Agent{text} | Thinking{text} | Note{text, is_error}
@@ -81,7 +82,7 @@ Names may follow Rust and Kotlin habits. A change of meaning is written here fir
 
 - `ThreadHandle::close` is `leave` in Kotlin, through `android/uniffi.toml`: UniFFI makes every object `AutoCloseable` with a `close()` of its own. Nothing to do in `ukai-phone`.
 - The app uses the generated types as they are, also in its fake core, which implements `CoreInterface` and extends `ThreadHandle(NoHandle)`. So a change of the interface shows as a compile error there.
-- `ThreadListener::unqueued(text)`: a message that waited for the turn which the user stopped. It is the user's again, and comes besides `sent`.
+- `ThreadListener::unqueued(text)`: a message that waited for the turn which the user stopped, or that was taken back with `edit_queued`. It is the user's again, and comes besides `sent`.
 - `Contact::Lost` and `ThreadLink::Lost` carry a sentence without its full stop, with the machine's name: "kotys does not answer".
 - `Item.Tool.state`, `ThreadStatus.queued`, `Started.next`, `CopyPlan`: good as committed, nothing to change.
 

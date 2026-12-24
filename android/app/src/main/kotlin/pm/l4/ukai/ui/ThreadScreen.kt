@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -71,6 +72,8 @@ import pm.l4.ukai.shownTitle
 import pm.l4.ukai.textOf
 
 private const val ASK_SHARE = 0.32f
+private const val WAITING_SHARE = 0.26f
+private const val WAITING_LINES = 2
 private const val RUNNING_LINES = 3
 private const val THOUGHT_LINES = 3
 /** Beyond the end of any item. The list stops at its own end, but only if the item itself is there. */
@@ -81,6 +84,7 @@ fun ThreadScreen(client: Client, thread: OpenThread, back: () -> Unit, hold: (Th
     val info = client.world?.threads?.find { it.id == thread.id }
     BoxWithConstraints(Modifier.fillMaxSize().background(Look.colors.background).statusBarsPadding()) {
         val tallestAsk = maxHeight * ASK_SHARE
+        val tallestWaiting = maxHeight * WAITING_SHARE
         Column {
             TopBar(
                 title = {
@@ -92,6 +96,7 @@ fun ThreadScreen(client: Client, thread: OpenThread, back: () -> Unit, hold: (Th
             ) { info?.let { IconAction(Icons.more, "Stop or delete") { hold(it) } } }
             LinkLine(client, thread)
             Transcript(thread, Modifier.weight(1f))
+            Waiting(thread, maxHeight = tallestWaiting)
             Bottom(client, thread, info, tallestAsk)
         }
     }
@@ -226,6 +231,12 @@ private fun ItemView(item: Item, thread: OpenThread, key: String, unfolded: Muta
     }
 }
 
+private fun imageCount(images: Int): String? = when (images) {
+    0 -> null
+    1 -> "1 image"
+    else -> "$images images"
+}
+
 @Composable
 private fun UserBlock(text: String, images: Int = 0, note: String? = null) {
     val colors = Look.colors
@@ -233,7 +244,7 @@ private fun UserBlock(text: String, images: Int = 0, note: String? = null) {
         Modifier.padding(vertical = 6.dp).fillMaxWidth().background(colors.high, BLOCK).padding(horizontal = 14.dp, vertical = 11.dp),
     ) {
         if (text.isNotEmpty()) SelectionContainer { Text(text) }
-        if (images > 0) Text(if (images == 1) "1 image" else "$images images", style = Look.small, color = colors.dim)
+        imageCount(images)?.let { Text(it, style = Look.small, color = colors.dim) }
         note?.let { Text(it, Modifier.padding(top = 4.dp), style = Look.label, color = colors.dim) }
     }
 }
@@ -369,8 +380,37 @@ private fun End(thread: OpenThread) {
                 color = colors.failed,
             )
         }
-        status.queued.forEach { UserBlock(it, note = "Waits for this turn to end") }
         thread.outgoing.forEach { UserBlock(it.text, note = "Sending…") }
+    }
+}
+
+/**
+ * What the agent does not have yet. It is right above the field, in reach of a thumb, and the newest
+ * is at the lower edge: what goes in leaves at the upper one, and moves nothing under a finger.
+ */
+@Composable
+private fun Waiting(thread: OpenThread, maxHeight: Dp) {
+    val waiting = thread.status.queued
+    if (waiting.isEmpty()) return
+    val colors = Look.colors
+    LazyColumn(
+        Modifier.fillMaxWidth().topLine(colors.line).background(colors.raised).heightIn(max = maxHeight),
+        reverseLayout = true,
+        contentPadding = PaddingValues(vertical = 4.dp),
+    ) {
+        items(waiting.asReversed(), key = { it.id }) { entry ->
+            val spoken = entry.text.ifBlank { "the images" }
+            Row(Modifier.padding(start = SIDE, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f).padding(vertical = 6.dp).semantics(mergeDescendants = true) {}) {
+                    if (entry.text.isNotBlank()) Text(entry.text, maxLines = WAITING_LINES, overflow = TextOverflow.Ellipsis)
+                    val notes = listOfNotNull(entry.waits, imageCount(entry.images.toInt()))
+                    if (notes.isNotEmpty()) Text(notes.joinToString(", "), style = Look.label, color = colors.dim)
+                }
+                // The field takes no images, and they would be lost.
+                if (entry.images == 0u) IconAction(Icons.edit, "Edit: $spoken") { thread.edit(entry) }
+                IconAction(Icons.delete, "Delete: $spoken") { thread.delete(entry) }
+            }
+        }
     }
 }
 

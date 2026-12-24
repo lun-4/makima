@@ -20,7 +20,7 @@ The active registry combines built-ins, custom Markdown commands, MCP prompts, a
 | `/new` | Start a new session | none |  | all |
 | `/clear` | Alias for `/new` | none |  | all |
 | `/help` | Show keybindings | none |  | TUI only |
-| `/queue` | Remove items from queue | none |  | TUI only |
+| `/queue` | Delete or edit messages that wait | none |  | TUI only |
 | `/model` | Switch model | typed | [model] [thinking=value] [fast=true\|false] | all |
 | `/theme` | Switch color theme | typed | [theme] | TUI only |
 | `/mcp` | Configure MCP servers | none |  | TUI only |
