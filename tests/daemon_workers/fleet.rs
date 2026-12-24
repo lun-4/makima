@@ -149,7 +149,7 @@ fn connect(place: &Place, name: &str) -> Ukai {
 
 /// `newcomer` joins `issuer`, and both see each other.
 fn join(issuer: &mut Machine, newcomer: &mut Machine) -> Enrolled {
-    let ticket: String = issuer.ask(&Request::CreateTicket {});
+    let Invitation { ticket, .. } = issuer.ask(&Request::Invite {});
     let enrolled = newcomer.ask(&Request::Enroll { ticket });
     let (issuer_node, newcomer_node) = (issuer.node.clone(), newcomer.node.clone());
     issuer.wait_for("the newcomer", |one| {
@@ -453,11 +453,12 @@ fn a_daemon_does_what_its_flags_say() {
     let reads = thread::spawn(move || said.for_each(drop));
     let mut client = connect(&home.place, "test");
 
-    let invitation: Invitation = client.request(&Request::InvitePhone {}).unwrap();
+    let invitation: Invitation = client.request(&Request::Invite {}).unwrap();
     let url = invitation.url.unwrap();
-    assert!(url.starts_with(&format!("{PAGE}#")), "{url}");
+    assert_eq!(url, format!("{PAGE}#{}", invitation.ticket));
+    assert!(url.contains(&relay.url()), "{url}");
 
-    let ticket: String = desk.ask(&Request::CreateTicket {});
+    let Invitation { ticket, .. } = desk.ask(&Request::Invite {});
     let _: Enrolled = client.request(&Request::Enroll { ticket }).unwrap();
     poll_until("the project", || {
         let known: Vec<ProjectInfo> = client.request(&Request::ListProjects {}).unwrap();

@@ -386,14 +386,9 @@ impl Puppet {
     }
 }
 
-pub(crate) fn secret_of(ticket: &str) -> Value {
-    let hex = ticket.strip_prefix("ukai1").unwrap();
-    let bytes: Vec<u8> = (0..hex.len())
-        .step_by(2)
-        .map(|at| u8::from_str_radix(&hex[at..at + 2], 16).unwrap())
-        .collect();
-    let ticket: Value = serde_json::from_slice(&bytes).unwrap();
-    ticket["secret"].clone()
+/// It comes after the prefix and the node.
+pub(crate) fn secret_of(ticket: &str) -> &str {
+    &ticket["ukai1".len() + 64..][..32]
 }
 
 /// A project as a real source streams it, in two halves.

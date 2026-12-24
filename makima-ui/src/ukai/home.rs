@@ -65,7 +65,6 @@ const GOES_ON: &str = "This screen goes on by itself once there is one.";
 const THREADS_WAIT: &str = "Its threads stopped with it, and go on when it runs again. Threads on other machines go on without it.";
 const ASKING_MODELS: &str = "Asking for the models...";
 pub(super) const ASKING_MODELS_AGAIN: &str = "Asking the providers for their models...";
-const TICKET_HELP: &str = "Run this on the other machine, with a daemon running there. The ticket works once, for 10 minutes:";
 const REVOKE_HELP: &str = "It is shut out of all your machines for good, for example because it was stolen. What it has open ends at once. It can only come back as a new machine, with a new ticket.";
 const NOT_A_PROJECT: &str = "is not a project yet. Press a to add it.";
 const NOWHERE_TO_COPY: &str = "every machine that is online has this project already";
@@ -85,7 +84,6 @@ pub(super) enum Answer {
         title: String,
         text: Vec<String>,
     },
-    Ticket(String),
     Invitation(Invitation),
     /// What revoking {node} means after that was {decided}.
     Impact {
@@ -546,16 +544,9 @@ impl Home {
             Answer::Done(text) => self.say(text),
             Answer::Failed(text) => self.complain(text),
             Answer::Note { title, text } => self.show(Above::note(title, text, None)),
-            Answer::Ticket(ticket) => {
-                let command = format!("makima daemon enroll {ticket}");
-                let text = vec![TICKET_HELP.to_owned(), String::new(), command.clone()];
-                self.show(Above::note(" Let a machine in ", text, Some(command)));
-            }
-            Answer::Invitation(Invitation { ticket, url }) => {
+            Answer::Invitation(invitation) => {
                 self.said = None;
-                let opens = url.is_some();
-                let text = url.unwrap_or(ticket);
-                self.show(Above::Code { text, opens });
+                self.show(Above::Invite(invitation));
             }
             Answer::Impact {
                 node,
@@ -1046,10 +1037,9 @@ impl Home {
 
     fn machine_key(&mut self, key: char) {
         match key {
-            't' => self.ask(ask::CreateTicket {}, Answer::Ticket),
-            'p' => {
+            'a' => {
                 self.say("Asking for a way to reach this machine...");
-                self.ask(ask::InvitePhone {}, Answer::Invitation);
+                self.ask(ask::Invite {}, Answer::Invitation);
             }
             'e' => {
                 self.above = Some(Above::prompt(
@@ -1384,13 +1374,15 @@ impl Home {
                 KeyCode::Char('n') => {}
                 _ => self.above = Some(Above::Confirm { title, text, deed }),
             },
-            Some(Above::Code { text, opens }) => {
+            Some(Above::Invite(invitation)) => {
                 if key.code == KeyCode::Char('c') {
-                    match self.clipboard.copy_text(&text) {
+                    match self.clipboard.copy_text(&invitation.command()) {
                         Ok(_) => self.say("Copied"),
                         Err(error) => self.complain(error),
                     }
-                    self.above = Some(Above::Code { text, opens });
+                }
+                if key.code != KeyCode::Enter {
+                    self.above = Some(Above::Invite(invitation));
                 }
             }
             Some(Above::Note {

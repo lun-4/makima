@@ -3,6 +3,8 @@
 
 export const PROTOCOL_VERSION = 1;
 
+export const DARK_MODULE = "#";
+
 export const HELLO = "_ukai/hello";
 
 export const EVENT = "_ukai/event";
@@ -23,7 +25,6 @@ export type Welcome = { protocol_version: number; makima_version: string; node: 
 
 export type Requests = {
   "_ukai/nodes/list": Record<string, never>;
-  "_ukai/nodes/ticket": Record<string, never>;
   "_ukai/nodes/invite": Record<string, never>;
   "_ukai/nodes/enroll": { ticket: string };
   "_ukai/nodes/impact": { node: string; keep_nodes: Array<string>; decline_revocations: Array<string> };
@@ -60,7 +61,6 @@ export type Requests = {
 
 export type Answers = {
   "_ukai/nodes/list": Array<NodeInfo>;
-  "_ukai/nodes/ticket": string;
   "_ukai/nodes/invite": Invitation;
   "_ukai/nodes/enroll": Enrolled;
   "_ukai/nodes/impact": RevocationImpact;
@@ -101,7 +101,7 @@ export type OfferedThread = { session: string; cwd: string; pid: number; port: n
 
 export type NodeInfo = { id: string; name: string; online: boolean; this: boolean; client_only: boolean };
 
-export type Invitation = { ticket: string; url: string | null };
+export type Invitation = { ticket: string; url: string | null; qr: Array<string> };
 
 export type RevocationImpact = { introduced: Array<string>; revoked: Array<string> };
 

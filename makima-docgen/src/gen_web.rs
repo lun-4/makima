@@ -72,6 +72,7 @@ export type ImageSource = { type: "base64"; media_type: ImageMediaType; data: st
 /// What nodes say to each other when they meet, for a phone that is one.
 const PEER_SOURCES: &[&str] = &[
     "ukai-daemon/src/mesh.rs",
+    "ukai-daemon/src/ticket.rs",
     "ukai-directory/src/clock.rs",
     "ukai-directory/src/directory.rs",
     "ukai-directory/src/entry.rs",
@@ -81,8 +82,8 @@ const PEER: &[&str] = &[
     "Peer",
     "Entry",
     "PEER_PROTOCOL_VERSION",
-    "PHONE_TICKET_PREFIX",
-    "PHONE_SECRET_CHARS",
+    "TICKET_PREFIX",
+    "TICKET_SECRET_CHARS",
     "REVOKED",
 ];
 /// Types that are written as another one.

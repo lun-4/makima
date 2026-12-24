@@ -539,8 +539,9 @@ pub enum UkaiAction {
         #[arg(long, value_name = "DIR", conflicts_with = "log_out")]
         export: Option<PathBuf>,
     },
-    /// Show a QR code that makes a phone one of your devices; it works once, for 10 minutes
-    Phone,
+    /// Show a QR code and a command that add a phone or a machine; they work once, for 10 minutes
+    #[command(alias = "phone")]
+    Invite,
     /// Start and use threads on any of your machines
     Thread {
         #[command(subcommand)]
@@ -873,6 +874,16 @@ mod tests {
     #[test]
     fn normalize_tool_name_multi_edit_rejects_snake_variant() {
         assert!(normalize_tool_name("MultiEdit").is_err());
+    }
+
+    #[test_case("invite")]
+    #[test_case("phone")]
+    fn a_device_is_invited_by_either_name(name: &str) {
+        let cli = Cli::parse_from(["makima", "ukai", name]);
+        let Some(Command::Ukai { action }) = cli.command else {
+            panic!("not a ukai command");
+        };
+        assert!(matches!(action, Some(UkaiAction::Invite)));
     }
 
     #[test_case(&["makima"] => (None, false, false) ; "no_session_flags")]

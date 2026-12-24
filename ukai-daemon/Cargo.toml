@@ -19,6 +19,7 @@ makima-domain = { workspace = true }
 makima-protocol = { workspace = true }
 makima-storage = { workspace = true }
 makima-store-remote = { workspace = true }
+qrcode = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 smol = { workspace = true }

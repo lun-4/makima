@@ -4,6 +4,7 @@ use std::io::{BufReader as IoReader, Write as _};
 use std::net::TcpStream;
 
 use makima_protocol::method::BAR;
+use qrcode::{Color, EcLevel, QrCode};
 use ukai_daemon::{CONTENT_POLICY, REVOKED, Relay, WRONG_HOST, WRONG_ORIGIN};
 
 use super::super::browser::{Browser, Page, Screen};
@@ -641,6 +642,84 @@ fn page_elsewhere() -> String {
     format!("http://{address}/")
 }
 
+/// The modules of the code on the page, row by row. A module is dark where the shape is filled.
+fn code_on(page: &Page) -> Value {
+    page.eval(
+        "(() => {
+            const code = document.querySelector('.dialog svg.qr');
+            const { x, width } = code.viewBox.baseVal;
+            const count = [...Array(width + 2 * x).keys()];
+            const shape = code.querySelector('path');
+            const isDark = (x, y) => shape.isPointInFill(new DOMPoint(x + 0.5, y + 0.5));
+            return count.map((y) => count.map((x) => isDark(x, y)));
+        })()",
+    )
+}
+
+/// One button and one code for phones and machines.
+#[test]
+fn a_device_is_added_from_the_page() {
+    const HEARS_COPIES: &str = "void Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText: async (text) => { window.copied = text; } },
+    })";
+    const LEAST_WIDTH: f64 = 250.0;
+    let phone_page = "https://phone.example/ukai/";
+    let relay = TestRelay::start();
+    let home = Home::new();
+    let host = Host::start_behind(
+        &home.place,
+        NetworkAccess::Host,
+        Relay::Custom(relay.url()),
+        Some(phone_page.to_owned()),
+    );
+    let mut desk = Machine::on(home, host);
+    let mut laptop = Machine::new();
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Phone);
+    page.click("Machines");
+    page.click("Add a device");
+    page.wait_for_text("makima daemon enroll");
+    page.picture("add-device-phone");
+    page.eval(HEARS_COPIES);
+    page.click("Copy the command");
+    let command = page.eval("window.copied");
+    let command = command.as_str().unwrap();
+    let ticket = command.split(' ').next_back().unwrap();
+    assert!(ticket.contains(&relay.url()), "{ticket}");
+
+    let url = format!("{phone_page}#{ticket}");
+    let code = QrCode::with_error_correction_level(url, EcLevel::L).unwrap();
+    let modules: Vec<bool> = code
+        .to_colors()
+        .into_iter()
+        .map(|module| module == Color::Dark)
+        .collect();
+    let rows: Vec<&[bool]> = modules.chunks(code.width()).collect();
+    assert_eq!(code_on(&page), json!(rows));
+    let width = page.eval("document.querySelector('.qr').getBoundingClientRect().width");
+    assert!(width.as_f64().unwrap() > LEAST_WIDTH, "{width}");
+
+    let ticket = command.to_owned();
+    let _: Enrolled = laptop.ask(&Request::Enroll { ticket });
+    page.wait_for_text("is one of your devices now");
+    page.wait_until("document.querySelector('.dialog') === null");
+    assert_quiet(&page);
+    drop(browser);
+    desk.stop();
+    laptop.stop();
+}
+
+#[test]
+fn a_code_without_a_relay_says_why_a_browser_cannot_use_it() {
+    let mut desk = Machine::new();
+    let Invitation { ticket, .. } = desk.ask(&Request::Invite {});
+    let browser = Browser::start();
+    let page = browser.open(&format!("{}#{ticket}", page_elsewhere()), Screen::Phone);
+    page.wait_for_text("This code names no relay");
+    drop(browser);
+    desk.stop();
+}
+
 /// A phone is let in with a code, uses the threads of every machine through a relay, finds another
 /// machine when the one it knows is away, and is shut out for good.
 #[test]
@@ -662,7 +741,7 @@ fn phone_client() {
         .unwrap()
         .thread;
     let turn = laptop.home.provider.next_turn();
-    let Invitation { url, .. } = desk.ask(&Request::InvitePhone {});
+    let Invitation { url, .. } = desk.ask(&Request::Invite {});
 
     let browser = Browser::start();
     let page = browser.open(&url.unwrap(), Screen::Phone);

@@ -8,7 +8,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
-use ukai_protocol::{NewThread, Request, TransferState};
+use ukai_protocol::{Invitation, NewThread, Request, TransferState};
 use unicode_width::UnicodeWidthStr;
 
 use crate::components::keybindings::key;
@@ -44,7 +44,7 @@ const REVOKE_HELP: &[&str] = &[
 ];
 const LET_IN: &str = "Machines it let in";
 const REVOKED: &str = "Machines revoked by what goes";
-const TICKET_HINT: &[(&str, &str)] = &[("c", "copy the command"), ("Esc", "close")];
+pub(super) const COPY_HINT: &[(&str, &str)] = &[("c", "copy the command"), ("Esc", "close")];
 
 pub fn format_size(bytes: u64) -> String {
     let mut value = bytes as f64;
@@ -457,12 +457,8 @@ pub(super) enum Above {
         /// What a key copies, if there is something to copy.
         copies: Option<String>,
     },
-    /// Something for a phone to scan.
-    Code {
-        text: String,
-        /// Whether it opens the web client, or is only the ticket.
-        opens: bool,
-    },
+    /// What lets a machine or a phone in.
+    Invite(Invitation),
 }
 
 impl Above {
@@ -510,7 +506,7 @@ impl Above {
                 copies,
             } => {
                 let hint = match copies {
-                    Some(_) => TICKET_HINT,
+                    Some(_) => COPY_HINT,
                     None => NOTE_HINT,
                 };
                 boxed(frame, area, title, text, hint);
@@ -549,7 +545,7 @@ impl Above {
                 let picker = &mut revocation.picker;
                 picker.view_with_footer_lines(frame, area, foot);
             }
-            Self::Code { text, opens } => qr::draw(frame, area, text, *opens),
+            Self::Invite(invitation) => qr::draw(frame, area, invitation),
         }
     }
 }

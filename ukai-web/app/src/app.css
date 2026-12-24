@@ -803,6 +803,26 @@ legend {
   gap: 0.5rem;
 }
 
+.invitation {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.qr {
+  flex-shrink: 0;
+  align-self: center;
+  width: min(100%, 22rem);
+  aspect-ratio: 1;
+}
+
+.invitation .command {
+  flex-shrink: 0;
+  user-select: all;
+}
+
 .checks {
   min-height: 0;
   overflow-y: auto;

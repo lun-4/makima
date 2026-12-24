@@ -62,6 +62,7 @@ tree-sitter = { workspace = true }
 tree-sitter-rust = { workspace = true }
 async-tungstenite = { workspace = true }
 base64 = { workspace = true }
+qrcode = { workspace = true }
 ukai-net = { workspace = true, features = ["test-support"] }
 
 [workspace]

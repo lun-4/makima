@@ -44,7 +44,6 @@ shell-words = { workspace = true }
 open = { workspace = true }
 ukai-client = { workspace = true }
 ukai-protocol = { workspace = true }
-qrcode = { workspace = true }
 
 
 [target.'cfg(windows)'.dependencies]

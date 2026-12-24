@@ -1,4 +1,5 @@
 import { type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from "react";
+import { DARK_MODULE } from "../generated/ukai.ts";
 import { textOf } from "../rpc.ts";
 
 const DAY = 86_400;
@@ -68,6 +69,29 @@ export function Dialog(props: {
         {props.children}
       </div>
     </div>
+  );
+}
+
+/** What a camera needs of light around a code, in modules. */
+const QUIET_ZONE = 4;
+
+/** Dark on light in every theme, as not every camera reads the reverse. */
+export function QrCode({ rows, label }: { rows: string[]; label: string }) {
+  const side = rows.length + 2 * QUIET_ZONE;
+  const dark = rows.flatMap((row, y) =>
+    [...row].flatMap((module, x) => (module === DARK_MODULE ? [`M${x} ${y}h1v1h-1z`] : [])),
+  );
+  return (
+    <svg
+      className="qr"
+      role="img"
+      aria-label={label}
+      viewBox={`${-QUIET_ZONE} ${-QUIET_ZONE} ${side} ${side}`}
+      shapeRendering="crispEdges"
+    >
+      <rect x={-QUIET_ZONE} y={-QUIET_ZONE} width={side} height={side} fill="#fff" />
+      <path d={dark.join("")} fill="#000" />
+    </svg>
   );
 }
 

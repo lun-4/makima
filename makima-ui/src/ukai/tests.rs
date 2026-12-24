@@ -7,15 +7,16 @@ use ratatui::backend::TestBackend;
 use test_case::test_case;
 use ukai_client::ClientError;
 use ukai_protocol::{
-    Ask, CopyInfo, CopyPlan, EntryInfo, EntryState, MachineChoice, Message, ModelInfo, NodeInfo,
-    Place, Placement, ProjectInfo, Request, RevocationImpact, Route, ThreadInfo, ThreadState,
-    TransferState,
+    Ask, CopyInfo, CopyPlan, EntryInfo, EntryState, Invitation, MachineChoice, Message, ModelInfo,
+    NodeInfo, Place, Placement, ProjectInfo, Request, RevocationImpact, Route, ThreadInfo,
+    ThreadState, TransferState,
 };
 
 use super::compose::{Compose, Field, NO_PROJECT, Wish};
 use super::daemon::{Contact, World, telling};
 use super::home::{ASKING_MODELS_AGAIN, Answer, DAEMON_LOST, Go, Home, LOOKING, NO_DAEMON};
 use super::parts::{Decided, Fate, Revocation, percent};
+use super::qr::qr_lines;
 
 const DESK: &str = "desk-id";
 const LAPTOP: &str = "laptop-id";
@@ -311,6 +312,30 @@ fn a_revocation_asks_what_happens_to_the_others() {
     assert!(screen.row("stays ").contains("desk"));
     screen.key(KeyCode::Enter);
     assert!(!screen.text().contains("comes back"));
+}
+
+#[test_case(BIG, true ; "big")]
+#[test_case(SMALL, false ; "small")]
+fn a_device_is_added_with_a_code_or_with_its_text(size: (u16, u16), has_room: bool) {
+    const TICKET: &str = "ukai1abc";
+    let invitation = Invitation {
+        ticket: TICKET.to_owned(),
+        url: None,
+        qr: vec!["#.".repeat(28) + "#"; 57],
+    };
+    let code = qr_lines(&invitation.qr);
+    let mut screen = Screen::of(world());
+    screen.home.take(Answer::Invitation(invitation));
+    let rows = screen.draw(size);
+    let shown = rows.join("\n");
+    let drawn = rows.windows(code.len()).any(|rows| {
+        let mut both = rows.iter().zip(&code);
+        both.all(|(row, line)| row.contains(line.as_str()))
+    });
+    assert_eq!(drawn, has_room, "{shown}");
+    assert_eq!(shown.contains("make this window larger"), !has_room);
+    assert!(shown.contains(&format!("makima daemon enroll {TICKET}")));
+    assert!(shown.contains("copy the command"), "{shown}");
 }
 
 #[test]

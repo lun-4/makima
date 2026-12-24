@@ -16,6 +16,7 @@ mod server;
 mod starting;
 mod state;
 mod threads;
+mod ticket;
 mod web;
 mod worker;
 
