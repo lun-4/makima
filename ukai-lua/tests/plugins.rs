@@ -7,6 +7,7 @@ use std::{
 };
 
 use cordis_runtime::{ContractKey, Entry, Event, Layer, Limits};
+use futures::FutureExt;
 use luau_check::{Definitions, Diagnostic, ModuleResolver, check};
 use serde_json::{Value, json};
 use test_case::test_case;
@@ -351,6 +352,33 @@ fn a_provider_publishes_from_a_task_and_its_consumers_wait() {
     ));
     fixture.settle();
     assert_eq!(fixture.greet("test/relay").unwrap(), "late luna");
+}
+
+#[test]
+fn a_provider_serves_while_the_task_that_published_goes_on() {
+    let lasting = "
+        local plugin = require '@ukai-plugin'
+        local greeter = require '@test/greeter'
+        return plugin.define<<{}>> {
+          name = 'lasting', provides = { greeter },
+          init = function(context, settings, publish)
+            context:spawn(function()
+              publish(greeter, { greet = function(self, name) return 'lasting ' .. name end })
+              while true do coroutine.yield() end
+            end)
+          end,
+        }";
+    let mut fixture = Fixture::new(sources(&[("@test/lasting", lasting)]));
+    fixture
+        .host
+        .compose(&plan(&[plugin("lasting"), plugin("relay")]))
+        .unwrap();
+    fixture.host.settle(fixture.now).unwrap();
+    let now = fixture.now;
+    let moved = fixture.host.wait_for_task(|| now).now_or_never();
+    assert!(matches!(moved, Some(Ok(true))));
+    fixture.host.settle(now).unwrap();
+    assert_eq!(fixture.greet("test/relay").unwrap(), "lasting luna");
 }
 
 #[test_case("while true do end" ; "plain_loop")]

@@ -9,6 +9,7 @@ use std::{
     future::{Future, poll_fn},
     pin::pin,
     sync::{Arc, Mutex, MutexGuard, Weak, atomic::AtomicBool},
+    task::Poll,
     time::{Duration, Instant},
 };
 
@@ -290,6 +291,13 @@ impl State {
             .ok_or_else(|| mlua::Error::runtime(ACTIVATION_ENDED))
     }
 
+    /// An activation that published everything and still counts as loading.
+    fn published(&self) -> Option<ActivationId> {
+        self.activations.values().find_map(|(id, live)| {
+            (live.loading && !live.initialising && live.unpublished.is_empty()).then_some(*id)
+        })
+    }
+
     fn next_task(&mut self) -> TaskId {
         self.last_task += 1;
         TaskId(self.last_task)
@@ -565,6 +573,7 @@ impl Host {
     /// Runs steps until only awaited work is left.
     pub fn settle(&mut self, now: Instant) -> Result<(), RuntimeError> {
         loop {
+            self.finish_published(now)?;
             self.start_spawned();
             let step = lock(&self.state).runtime.next_step(now)?;
             let Some(step) = step else {
@@ -582,11 +591,20 @@ impl Host {
         lock(&self.state).runtime.next_deadline()
     }
 
-    /// Waits for one drain or task to finish. `false` means none was running.
+    /// Waits for one drain or task to finish, or to publish the last contract of its activation.
+    /// `false` means none was running.
     pub async fn wait_for_task(&mut self, now: impl Fn() -> Instant) -> Result<bool, RuntimeError> {
         self.start_spawned();
-        let Some(done) = self.tasks.next().await else {
-            return Ok(false);
+        let done = poll_fn(|context| match self.tasks.poll_next_unpin(context) {
+            Poll::Pending if lock(&self.state).published().is_some() => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(done) => Poll::Ready(Some(done)),
+        })
+        .await;
+        let done = match done {
+            None => return Ok(true),
+            Some(None) => return Ok(false),
+            Some(Some(done)) => done,
         };
         match done {
             TaskDone::Cancelled => {}
@@ -655,6 +673,17 @@ impl Host {
         match result {
             Err(reason) => self.finish_load(id, Err(reason), now),
             Ok(()) => self.finish_if_published(id, now),
+        }
+    }
+
+    /// A task may go on after it published, so this does not wait for its end.
+    fn finish_published(&mut self, now: Instant) -> Result<(), RuntimeError> {
+        loop {
+            let published = lock(&self.state).published();
+            let Some(id) = published else {
+                return Ok(());
+            };
+            self.finish_load(id, Ok(()), now)?;
         }
     }
 
