@@ -1,0 +1,95 @@
+package pm.l4.ukai
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
+import android.security.keystore.KeyProperties
+import android.util.AtomicFile
+import java.io.File
+import java.io.FileNotFoundException
+import java.io.IOException
+import java.security.GeneralSecurityException
+import java.security.KeyStore
+import javax.crypto.AEADBadTagException
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+import net.ln4.ukai.core.Store
+import net.ln4.ukai.core.StoreException
+
+private const val KEYS = "AndroidKeyStore"
+private const val KEY = "ukai"
+private const val CIPHER = "AES/GCM/NoPadding"
+private const val KEY_BITS = 256
+private const val TAG_BITS = 128
+private const val NONCE_BYTES = 12
+
+/**
+ * The key of this phone and what it knows of the machines, encrypted by a key that does not leave the
+ * phone's key store. The file is in no backup, and would be of no use in one.
+ */
+class SealedStore(context: Context) : Store {
+    private val file = AtomicFile(File(context.noBackupFilesDir, "phone"))
+
+    override fun load(): ByteArray? {
+        val sealed = try {
+            file.readFully()
+        } catch (_: FileNotFoundException) {
+            return null
+        }
+        return failing {
+            val key = known() ?: return null
+            try {
+                val cipher = Cipher.getInstance(CIPHER)
+                cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, sealed, 0, NONCE_BYTES))
+                cipher.doFinal(sealed, NONCE_BYTES, sealed.size - NONCE_BYTES)
+            } catch (_: AEADBadTagException) {
+                null
+            } catch (_: KeyPermanentlyInvalidatedException) {
+                null
+            }
+        }
+    }
+
+    override fun save(bytes: ByteArray) {
+        if (bytes.isEmpty()) return file.delete()
+        failing {
+            val cipher = Cipher.getInstance(CIPHER)
+            cipher.init(Cipher.ENCRYPT_MODE, known() ?: made())
+            val stream = file.startWrite()
+            try {
+                stream.write(cipher.iv + cipher.doFinal(bytes))
+                file.finishWrite(stream)
+            } catch (error: Exception) {
+                file.failWrite(stream)
+                throw error
+            }
+        }
+    }
+
+    private fun known(): SecretKey? = KeyStore.getInstance(KEYS).run {
+        load(null)
+        getKey(KEY, null) as SecretKey?
+    }
+
+    private fun made(): SecretKey = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYS).run {
+        val uses = KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        init(
+            KeyGenParameterSpec.Builder(KEY, uses)
+                .setKeySize(KEY_BITS)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .build(),
+        )
+        generateKey()
+    }
+
+    private inline fun <T> failing(work: () -> T): T = try {
+        work()
+    } catch (error: GeneralSecurityException) {
+        throw StoreException.Failed("The key store of this phone failed: ${textOf(error)}")
+    } catch (error: IOException) {
+        throw StoreException.Failed("The key of this phone cannot be stored: ${textOf(error)}")
+    }
+}

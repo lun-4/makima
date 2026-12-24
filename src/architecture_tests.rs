@@ -235,6 +235,20 @@ const STORAGE_CRATE: &str = "makima-storage";
 const STORAGE_SOURCE: &str = "makima-storage/src";
 const STORE_REMOTE_CRATE: &str = "makima-store-remote";
 const UKAI_DAEMON_CRATE: &str = "ukai-daemon";
+const PHONE_CRATE: &str = "ukai-phone";
+/// What only a machine has: its store, its workers and their plugins.
+const MACHINE_CRATES: &[&str] = &[
+    "luau-host",
+    "makima-agent",
+    "makima-lua",
+    "makima-providers",
+    "makima-storage",
+    "makima-store-remote",
+    "ukai-client",
+    "ukai-daemon",
+    "ukai-lua",
+    "ukai-plugins",
+];
 const SQLITE_CRATE: &str = "rusqlite";
 const WEBSOCKET_CRATES: &[&str] = &["async-tungstenite", "tungstenite"];
 /// Stores that are always the same one.
@@ -951,6 +965,26 @@ fn only_ukai_net_depends_on_tokio() {
             );
         }
     }
+}
+
+/// SQLite, curl, Luau and `fork` do not belong on a phone.
+#[test]
+fn the_phone_carries_nothing_of_a_machine() {
+    let manifests: BTreeMap<String, String> = workspace_manifests().into_iter().collect();
+    let mut seen = BTreeSet::new();
+    let mut left = vec![PHONE_CRATE.to_owned()];
+    while let Some(name) = left.pop() {
+        assert!(
+            !MACHINE_CRATES.contains(&name.as_str()),
+            "{PHONE_CRATE} depends on {name}, itself or through {seen:?}"
+        );
+        if let Some(manifest) = manifests.get(&name)
+            && seen.insert(name)
+        {
+            left.extend(production_dependencies(manifest));
+        }
+    }
+    assert!(seen.contains(NET_CRATE));
 }
 
 #[test]

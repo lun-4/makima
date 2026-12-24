@@ -73,6 +73,8 @@ const REFUSED: &str = "the model is on holiday";
 /// Says so once it runs, and ends when there is a file `go`.
 const WAITS: &str =
     "touch started; for i in $(seq 6000); do [ -e go ] && break; sleep 0.01; done; echo went";
+/// The end of a turn.
+const DONE: &str = "data: [DONE]\n\n";
 const PHONE: &str = "phone";
 const HOME_ENV: &str = "MAKIMA_TEST_DAEMON_HOME";
 const PORT_ENV: &str = "MAKIMA_TEST_DAEMON_PORT";
@@ -117,6 +119,12 @@ struct Turn {
 }
 
 impl Turn {
+    /// Goes on writing after that.
+    fn say(&self, text: &str) {
+        let text = chunk(json!({ "content": text }), None);
+        self.reply.send(text).unwrap();
+    }
+
     fn finish(self, text: &str) {
         let text = chunk(json!({ "content": text }), None);
         self.end(&text, "stop");
@@ -146,9 +154,7 @@ impl Turn {
 
     fn end(self, body: &str, reason: &str) {
         let end = chunk(json!({}), Some(reason));
-        self.reply
-            .send(format!("{body}{end}data: [DONE]\n\n"))
-            .unwrap();
+        self.reply.send(format!("{body}{end}{DONE}")).unwrap();
     }
 
     fn assert_cancelled(&self) {
@@ -182,6 +188,10 @@ impl Provider {
     /// Answers the next request with this HTTP status. It shows up as no turn.
     fn refuse_next(&self, status: u16) {
         self.refusals.send(status).unwrap();
+    }
+
+    fn has_turn(&self) -> bool {
+        !self.turns.is_empty()
     }
 
     fn next_turn(&self) -> Turn {
@@ -233,13 +243,15 @@ fn serve(mut stream: TcpStream, started: &flume::Sender<Turn>, refused: &flume::
         let _ = reader.read(&mut [0]);
         drop(run);
     });
-    if let Ok(reply) = replies.recv() {
+    for reply in replies {
         let _ = stream.write_all(reply.as_bytes());
-        let _ = stream.shutdown(std::net::Shutdown::Both);
-    } else {
-        // Nobody finishes the turn. It ends with the client.
-        thread::park();
+        if reply.ends_with(DONE) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            return;
+        }
     }
+    // Nobody finishes the turn. It ends with the client.
+    thread::park();
 }
 
 /// Keeps `port` from the other tests until this process ends. It is free while a daemon restarts, and

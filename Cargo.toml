@@ -64,6 +64,7 @@ async-tungstenite = { workspace = true }
 base64 = { workspace = true }
 qrcode = { workspace = true }
 ukai-net = { workspace = true, features = ["test-support"] }
+ukai-phone = { workspace = true }
 
 [workspace]
 members = [
@@ -95,6 +96,7 @@ members = [
   "ukai-directory",
   "ukai-lua",
   "ukai-net",
+  "ukai-phone",
   "ukai-plugins",
   "ukai-protocol",
   "ukai-transfer",
@@ -142,6 +144,7 @@ ukai-daemon = { path = "ukai-daemon" }
 ukai-directory = { path = "ukai-directory" }
 ukai-lua = { path = "ukai-lua" }
 ukai-net = { path = "ukai-net" }
+ukai-phone = { path = "ukai-phone" }
 ukai-plugins = { path = "ukai-plugins" }
 ukai-protocol = { path = "ukai-protocol" }
 ukai-transfer = { path = "ukai-transfer" }
@@ -166,6 +169,8 @@ ed25519-dalek = "3"
 iroh = "=1.7.0"
 iroh-mdns-address-lookup = "=0.6.1"
 iroh-relay = { version = "=1.7.0", features = ["server"] }
+uniffi = "0.33"
+jni = "0.21"
 tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread", "time"] }
 hmac = { version = "0.12", default-features = false }
 base64 = "0.22"

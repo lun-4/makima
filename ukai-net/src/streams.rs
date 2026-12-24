@@ -1,7 +1,11 @@
 //! Raw byte streams, seen as blocking readers and writers. A slow reader slows the writer down.
 
-use std::io::{self, Read, Write};
+use std::{
+    io::{self, Read, Write},
+    pin::pin,
+};
 
+use futures_lite::StreamExt;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use tokio::{runtime::Handle, time::timeout};
 
@@ -47,6 +51,25 @@ impl Streams {
     /// Ends the link and all of its streams at once, with whatever is still on its way.
     pub fn cut(&self) {
         self.connection.close(CUT.into(), &[]);
+    }
+
+    /// Whether the link goes to the peer without a relay, now and after each change. The channel
+    /// closes with the link.
+    #[must_use]
+    pub fn directness(&self) -> flume::Receiver<bool> {
+        let (told, news) = flume::unbounded();
+        let connection = self.connection.clone();
+        self.runtime.spawn(async move {
+            let mut changes = pin!(connection.paths_stream());
+            let mut last = None;
+            while let Some(paths) = changes.next().await {
+                let is_direct = paths.iter().any(|path| path.is_selected() && path.is_ip());
+                if last.replace(is_direct) != Some(is_direct) && told.send(is_direct).is_err() {
+                    return;
+                }
+            }
+        });
+        news
     }
 
     /// The streams the peer opens. They wait unread until this is called, so call it only once the

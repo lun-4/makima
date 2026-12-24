@@ -65,6 +65,19 @@ fn a_node_that_stops_ends_its_links() {
     assert!(at_desk.incoming.is_disconnected());
 }
 
+#[test]
+fn a_link_tells_whether_it_goes_through_a_relay() {
+    let (desk, phone) = (node(1), node(2));
+    let (at_desk, at_phone) = connect(&desk, &phone);
+    let directness = at_phone.streams.directness();
+    while !directness.recv_timeout(PATIENCE).unwrap() {}
+    drop(at_desk);
+    assert!(
+        directness.iter().all(|is_direct| is_direct),
+        "nobody uses a relay"
+    );
+}
+
 fn open(from: &Link, accepted: &flume::Receiver<ByteStream>) -> (ByteStream, ByteStream) {
     let mut opened = from.streams.open().recv_timeout(PATIENCE).unwrap().unwrap();
     opened.writer.write_all(b"ask").unwrap();

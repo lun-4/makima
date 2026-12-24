@@ -16,14 +16,14 @@ use serde::{Deserialize, Serialize};
 use smol::{LocalExecutor, Timer};
 use thiserror::Error;
 use ukai_directory::{Body, Choices, Digest, Key, Node, NodeId, SignedEntry};
-use ukai_net::{Address, ByteStream, Link, Net, NetError, Streams};
+use ukai_net::{Address, ByteStream, Link, Net, NetError, Streams, TICKET_SECRET_CHARS, Ticket};
 use ukai_plugins::contracts::{Version, crossing};
 use ukai_protocol::{Enrolled, Event, Invitation, NodeInfo, RevocationImpact};
 
 use crate::{
+    qr::qr,
     server::Clients,
     state::{State, StateError},
-    ticket::{TICKET_SECRET_CHARS, Ticket, qr},
 };
 
 /// 2: a node says whose ticket it came in with.
