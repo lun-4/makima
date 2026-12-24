@@ -14,6 +14,7 @@ pub use call_feed::{Answers, CallFeed, CallRef, CallStatus, CallView};
 pub(crate) use call_feed::{StartedCall, pending};
 pub(crate) use call_ids::{CallIdSource, CallIds, uses_call_id};
 pub use call_saver::CallSaver;
+pub(crate) use call_scope::CALL_CANCELLED;
 pub use call_scope::{
     CallGuard, CallHome, CallOrigin, CallScope, CallSpec, ModelCall, MoveError, MovedBy,
 };

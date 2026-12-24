@@ -171,6 +171,15 @@ impl CallFeed {
         Self::new(call.into(), Some(events), view)
     }
 
+    /// Ends a call that was announced and never got a feed of its own.
+    pub(crate) fn end_announced(id: String, tool: Arc<str>, reason: &str, events: EventSender) {
+        let feed = Self::of_ended(id, Arc::clone(&tool), events);
+        feed.end(ToolDoneEvent {
+            cut_short: true,
+            ..ToolDoneEvent::failed(feed.call.clone(), tool, reason)
+        });
+    }
+
     pub fn call(&self) -> &CallRef {
         &self.call
     }

@@ -17,7 +17,7 @@ use crate::cancel::{CancelToken, CancelTrigger};
 use crate::tools::offload::OutputLimits;
 use crate::types::{AgentId, EventSender, ToolDoneEvent};
 
-const CALL_CANCELLED: &str = "cancelled";
+pub(crate) const CALL_CANCELLED: &str = "cancelled";
 /// The call around a nested stub.
 const STUB_CALLER: &str = "caller";
 /// A tool that was told to stop can still finish what it had begun.
