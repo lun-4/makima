@@ -2,6 +2,7 @@ local shorten_path = require("makima.shorten_path")
 local ToolView = require("makima.tool_view")
 local output_limits = require("makima.output_limits")
 local long_lines = require("makima.long_lines")
+local regular_file = require("makima.regular_file")
 
 local DESCRIPTION = [[Write content to a file, replacing existing content.
 
@@ -21,6 +22,10 @@ local function existing_text(path)
   end
   if not meta then
     return ""
+  end
+  local kind_err = regular_file.check(path, meta)
+  if kind_err then
+    return nil, kind_err
   end
   local bytes, read_err = makima.fs.read_bytes(path)
   if not bytes then

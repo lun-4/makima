@@ -118,7 +118,7 @@ Good for small servers you rely on every turn. On a big server it defeats the po
 
 ## Naming and namespacing
 
-Server names are ASCII alphanumeric, hyphens ok (no dots). Tools get prefixed with their server name: a `read` tool on the `filesystem` server becomes `filesystem__read`. Because of this, `__` is reserved and names can't collide with built-in tools.
+Server names are ASCII alphanumeric, hyphens ok (no dots). Tools get prefixed with their server name: a `read` tool on the `filesystem` server becomes `filesystem__read`. Because of this, `__` is reserved and names can't collide with built-in tools. A server can be named `mcp`, but then a name that starts with `mcp__` has two meanings in [`--disallowed-tools`](/docs/cli/#tool-name-lists), and you have to write it with a dot.
 
 Permission rules for MCP tools use the same nested form under `[mcp.<server>]` in `permissions.toml`. See [Permissions](/docs/permissions/#mcp-tool-permissions).
 
