@@ -12,6 +12,7 @@ use makima_domain::{ModelId, Post, PostLevel, StoredTokenUsage};
 use makima_providers::test_util::noise_image;
 use makima_providers::{ContentBlock, ImageSource, Message, TokenUsage, compress_image};
 use makima_storage::StateDir;
+use makima_storage::checkpoint::CheckpointError;
 use makima_storage::session_lock::{self, LockBeat, STALE_AFTER};
 use makima_storage::session_state::StateChange;
 use makima_storage::sessions::{LegacyPlan, SESSIONS_DIR, SessionMeta, StoredPost, load_jsonl};
@@ -255,6 +256,76 @@ fn atomic_write_of_unknown_outcome_fails_after_bounded_attempts() {
     });
 }
 
+/// The error a drain of `writer` is answered with while the store fails.
+async fn drain_error(writer: &SessionWriter) -> CheckpointError {
+    const NEVER_ANSWERED: &str = "the drain was never answered";
+    or(writer.drain(), async {
+        smol::Timer::after(HANG_GUARD).await;
+        panic!("{NEVER_ANSWERED}");
+    })
+    .await
+    .unwrap_err()
+}
+
+/// The write already failed, or is being retried, when the drain arrives, so
+/// the drain is not answered along with it.
+#[test_case(false; "plain")]
+#[test_case(true; "atomic")]
+fn drain_behind_a_retried_write_reports_the_failure(atomic: bool) {
+    smol::block_on(async {
+        const NEVER_SENT: &str = "the write never reached the store";
+        let tmp = tempfile::tempdir().unwrap();
+        let (gate, appends) = failing_appends(usize::MAX, StoreError::Disconnected);
+        let (writer, _store) = gated_writer(tmp.path(), &session(), gate);
+        writer.append(Vec::new()).await.unwrap();
+        let _receipt = match atomic {
+            true => writer.append_fork(fork()),
+            false => writer.append(vec![output("unsaved")]),
+        };
+        poll_until(HANG_GUARD, || {
+            (appends.load(Ordering::SeqCst) > 0).then_some(())
+        })
+        .await
+        .expect(NEVER_SENT);
+
+        let error = drain_error(&writer).await.to_string();
+
+        assert!(
+            error.contains(&StoreError::Disconnected.to_string()),
+            "{error}"
+        );
+        assert_eq!(writer.status().unsaved_records, 1, "the record is kept");
+        writer.close().await.unwrap();
+    });
+}
+
+/// After an atomic write of unknown outcome the writer reads the journal head
+/// until the store answers. A drain that waits for it reports the failure.
+#[test]
+fn drain_while_the_journal_head_is_unreadable_reports_the_failure() {
+    smol::block_on(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let broken = Arc::new(AtomicBool::new(false));
+        let gate_broken = Arc::clone(&broken);
+        let (writer, _store) = gated_writer(tmp.path(), &session(), move |call| match call {
+            GateCall::Head | GateCall::Append(_) if gate_broken.load(Ordering::SeqCst) => {
+                Err(injected())
+            }
+            _ => Ok(()),
+        });
+        writer.append(Vec::new()).await.unwrap();
+        broken.store(true, Ordering::SeqCst);
+        let error = writer.append_fork(fork()).await.unwrap_err();
+        assert!(error.message.contains(OUTCOME_UNKNOWN), "{error:?}");
+
+        let error = drain_error(&writer).await.to_string();
+
+        assert!(error.contains(INJECTED), "{error}");
+        broken.store(false, Ordering::SeqCst);
+        writer.append(vec![output("after")]).await.unwrap();
+    });
+}
+
 #[test]
 fn synchronous_receipt_wait_does_not_need_the_global_executor() {
     const ID: &str = "synchronous";
@@ -302,7 +373,7 @@ fn failed_receipt_retains_records_and_retries() {
         assert!(journal.persistence_error().is_some());
 
         release_retry.send(()).unwrap();
-        writer.append(Vec::new()).await.unwrap();
+        writer.settle().await.unwrap();
         assert!(writer.status().error.is_none());
         assert!(journal.persistence_error().is_none());
         let records = stored_records(&*store, &session, 0);
@@ -359,7 +430,7 @@ fn plain_appends_retry_past_attempt_limit(error: StoreError) {
         writer.append(Vec::new()).await.unwrap();
 
         assert!(writer.append(vec![output(QUEUED)]).await.is_err());
-        writer.append(Vec::new()).await.unwrap();
+        writer.settle().await.unwrap();
 
         assert_eq!(appends.load(Ordering::SeqCst), FAILED_APPENDS + 1);
         let records = stored_records(&*store, &session, 0);
@@ -425,7 +496,7 @@ fn writer_retries_remote_timeout(committed: bool) {
 
         writer.append_fork(fork()).await.unwrap();
         assert!(writer.append(vec![output(PLAIN)]).await.is_err());
-        writer.append(Vec::new()).await.unwrap();
+        writer.settle().await.unwrap();
 
         assert_eq!(appends.load(Ordering::SeqCst), 2 * (TIMEOUTS + 1));
         let records = stored_records(&*store, &session, published);

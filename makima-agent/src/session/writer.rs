@@ -132,6 +132,11 @@ impl Payload {
             Self::Fork(_) | Self::Recovery(_) | Self::AgentRevision(_)
         )
     }
+
+    /// An append without records asks whether everything before it is saved.
+    fn is_drain(&self) -> bool {
+        matches!(self, Self::Records(records) if records.is_empty())
+    }
 }
 
 pub type StoredSession = Session<Message, TokenUsage, ToolOutput>;
@@ -601,7 +606,7 @@ impl Actor {
                 return false;
             }
             if let Some(error) = &ordinary_error {
-                self.fail_atomic(error);
+                self.fail_queued(error, Payload::is_atomic);
             }
             let lease = self
                 .pending
@@ -644,7 +649,7 @@ impl Actor {
             }
             let error = writer_error(self.session_id, error);
             self.report(Some(error.clone()));
-            self.fail_atomic(&error);
+            self.fail_queued(&error, Payload::is_atomic);
             for request in self
                 .pending
                 .iter_mut()
@@ -880,9 +885,10 @@ impl Actor {
             if self.close_if_requested() {
                 return Written::Ended(false);
             }
-            if !batch.atomic {
-                self.fail_atomic(&error);
-            }
+            let plain = !batch.atomic;
+            self.fail_queued(&error, |payload| {
+                payload.is_drain() || (plain && payload.is_atomic())
+            });
         }
     }
 
@@ -899,8 +905,8 @@ impl Actor {
 
     /// Reads the journal head until the store answers, so the next batch is
     /// encoded after whatever an atomic write of unknown outcome left.
-    /// Atomic writes queued meanwhile fail at once. False once the writer
-    /// closed.
+    /// Atomic writes and drains queued meanwhile fail at once. False once the
+    /// writer closed.
     async fn resync(&mut self) -> bool {
         let mut backoff = self.initial_backoff;
         loop {
@@ -922,7 +928,7 @@ impl Actor {
             let unreachable = failure(&SessionError::Store(error.clone())) == Failure::Unreachable;
             let error = writer_error(self.session_id, error);
             self.report(Some(error.clone()));
-            self.fail_atomic(&error);
+            self.fail_queued(&error, |payload| payload.is_drain() || payload.is_atomic());
             self.back_off(backoff, status_changed, unreachable).await;
             backoff = (backoff * 2).min(MAX_BACKOFF);
             self.pending.extend(self.rx.try_iter());
@@ -946,12 +952,13 @@ impl Actor {
         }
     }
 
-    /// While plain records wait for a retry, atomic writes queued behind them
-    /// fail at once instead of waiting.
-    fn fail_atomic(&mut self, error: &WriterError) {
+    /// Fails the queued requests that {fails} picks with the {error} of the
+    /// write ahead of them, instead of keeping them waiting for a retry that
+    /// may never land.
+    fn fail_queued(&mut self, error: &WriterError, fails: impl Fn(&Payload) -> bool) {
         let status = &self.status;
         self.pending.retain(|request| {
-            if !request.payload.is_atomic() {
+            if !fails(&request.payload) {
                 return true;
             }
             status.lock_unpoisoned().unsaved_records -= request.payload.count();
