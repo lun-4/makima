@@ -44,6 +44,7 @@ struct Told {
     thinking: usize,
     coming: Vec<String>,
     retry: Option<String>,
+    writer: Option<String>,
     status: Status,
     /// What it has is of another agent, or of an answer that is over.
     is_void: bool,
@@ -60,6 +61,7 @@ pub(crate) struct Lives {
     /// The last presentation that counts for nothing, of agents that were stopped.
     fences: BTreeMap<String, u64>,
     was_ready: bool,
+    writer: Option<String>,
     told: Told,
 }
 
@@ -88,9 +90,9 @@ impl Lives {
                 self.goes_on(agent).retry = Some(retry);
             }
             Happening::CallStarted { .. } | Happening::Compacting => self.sent(agent),
-            Happening::AnswerDone => self.over(agent),
+            Happening::AnswerDone { .. } => self.over(agent),
             Happening::TurnDone { outcome } => self.ended(agent, outcome.reason()),
-            Happening::Compacted { status, error } if status == FAILED => {
+            Happening::Compacted { status, error, .. } if status == FAILED => {
                 let error = error.as_deref().unwrap_or(NOBODY_KNOWS);
                 self.ended(agent, Some(&format!("The compaction failed: {error}")));
             }
@@ -199,6 +201,15 @@ impl Lives {
         self.replaced(journal);
     }
 
+    pub(crate) fn is_working(&self, agent: &str) -> bool {
+        self.working.contains(agent)
+    }
+
+    /// What plugins call the agent on screen, as [`Items`](super::items::Items) knows it.
+    pub(crate) fn written_by(&mut self, writer: Option<String>) {
+        self.writer = writer;
+    }
+
     /// What changed of `agent`, which is on screen.
     pub(crate) fn show(&mut self, agent: &str, parts: &mut Vec<ThreadPart>) {
         let nothing = Writing::default();
@@ -217,17 +228,20 @@ impl Lives {
         let coming = writing.coming.iter().map(|(_, name)| name.clone());
         let coming: Vec<String> = coming.collect();
         let is_longer = writing.text.len() > told.text || writing.thinking.len() > told.thinking;
-        if is_anew || is_longer || coming != told.coming || writing.retry != told.retry {
+        let is_written = !writing.text.is_empty() || !writing.thinking.is_empty();
+        let writer = self.writer.clone().filter(|_| is_written);
+        let is_other = coming != told.coming || writing.retry != told.retry;
+        if is_anew || is_longer || is_other || writer != told.writer {
             parts.push(ThreadPart::Live(Live {
                 is_anew,
                 text: writing.text[told.text..].to_owned(),
                 thinking: writing.thinking[told.thinking..].to_owned(),
-                writer: None,
+                writer: writer.clone(),
                 coming: coming.clone(),
                 retry: writing.retry.clone(),
             }));
             (told.text, told.thinking) = (writing.text.len(), writing.thinking.len());
-            told.coming = coming;
+            (told.coming, told.writer) = (coming, writer);
             told.retry.clone_from(&writing.retry);
         }
         let status = Status {
@@ -436,6 +450,19 @@ mod tests {
         assert_eq!(failure(&mut lives).as_deref(), Some(REASON));
         lives.sent(ROOT);
         assert_eq!(failure(&mut lives), None);
+    }
+
+    #[test]
+    fn a_name_that_comes_later_is_told() {
+        let mut lives = lives(&[text("Hello")]);
+        show(&mut lives, ROOT);
+        lives.written_by(Some("slow".to_owned()));
+        let writer = Some("slow".to_owned());
+        let named = Live {
+            writer,
+            ..live(false, "")
+        };
+        assert_eq!(show(&mut lives, ROOT).0, Some(named));
     }
 
     #[test]

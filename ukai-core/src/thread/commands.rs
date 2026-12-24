@@ -22,8 +22,9 @@ use crate::{
 };
 
 const SLASH: char = '/';
-const MARK: char = '@';
-const BLANK: char = ' ';
+/// Begins the path of a file.
+pub(crate) const MARK: char = '@';
+pub(crate) const BLANK: char = ' ';
 const ESCAPE: char = '\\';
 const QUOTES: [char; 2] = ['"', '\''];
 const MOST_CHOICES: usize = 50;

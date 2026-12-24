@@ -34,11 +34,30 @@ struct Sent {
     is_confirmed: bool,
 }
 
+/// What is known here of something in the worker's queue.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct Waits {
+    pub(crate) text: String,
+    /// How many. Only the worker has them.
+    pub(crate) pictures: u32,
+}
+
+/// What a link that is gone gives back.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub(crate) struct Returned {
+    /// The oldest first.
+    pub(crate) messages: Vec<Message>,
+    /// One of them was on its way to the worker.
+    pub(crate) may_have_arrived: bool,
+    /// One of them had pictures that only the worker has.
+    pub(crate) lacks_pictures: bool,
+}
+
 /// Something on its way out of the worker's queue.
 enum Removing {
     Asked {
         request: i64,
-        text: String,
+        waiting: Waits,
     },
     Removed(Message),
     /// The agent has it already.
@@ -73,6 +92,17 @@ impl Queueing {
             } => format!("{COMPACTION} {instructions}"),
             Self::Compaction { .. } => COMPACTION.to_owned(),
             Self::Unknown => String::new(),
+        }
+    }
+
+    fn waits(&self) -> Waits {
+        let pictures = match self {
+            Self::Message { images, .. } => *images,
+            Self::Compaction { .. } | Self::Unknown => 0,
+        };
+        Waits {
+            text: self.label(),
+            pictures,
         }
     }
 
@@ -148,29 +178,37 @@ impl Queue {
         self.standings.get(agent).map_or(0, |it| it.presentation)
     }
 
-    /// The entry with this id, and its text.
-    pub(crate) fn entry(&self, agent: &str, id: &str) -> Option<(Raw, String)> {
+    /// The entry with this id.
+    pub(crate) fn entry(&self, agent: &str, id: &str) -> Option<(Raw, Waits)> {
         let mut entries = self.standings.get(agent)?.queue.iter();
         let is_it = |entry: &&Queueing| entry.id().is_some_and(|it| it.text() == id);
         let entry = entries.find(is_it)?;
-        Some((entry.id()?.clone(), entry.label()))
+        Some((entry.id()?.clone(), entry.waits()))
+    }
+
+    /// The id of what waits last, of all that is listed.
+    pub(crate) fn newest(&self, agent: &str) -> Option<String> {
+        let standing = self.standings.get(agent)?;
+        let mut entries = standing.queue.iter().rev();
+        let queued = entries.find_map(|entry| entry.queued(standing.is_held));
+        queued.map(|queued| queued.id)
     }
 
     /// The messages that a stop would throw away, in their order.
-    pub(crate) fn messages(&self, agent: &str) -> Vec<(Raw, String)> {
+    pub(crate) fn messages(&self, agent: &str) -> Vec<(Raw, Waits)> {
         let entries = self.standings.get(agent).into_iter();
         let entries = entries.flat_map(|standing| &standing.queue);
         let messages = entries.filter_map(|entry| match entry {
-            Queueing::Message { id, text, .. } => Some((id.clone(), text.clone())),
+            Queueing::Message { id, .. } => Some((id.clone(), entry.waits())),
             Queueing::Compaction { .. } | Queueing::Unknown => None,
         });
         messages.collect()
     }
 
     /// The worker was asked to give back these, by request, in the order they waited.
-    pub(crate) fn takes_back(&mut self, asked: Vec<(i64, String)>) {
+    pub(crate) fn takes_back(&mut self, asked: Vec<(i64, Waits)>) {
         let asked = asked.into_iter();
-        let removing = asked.map(|(request, text)| Removing::Asked { request, text });
+        let removing = asked.map(|(request, waiting)| Removing::Asked { request, waiting });
         self.removing.push(removing.collect());
     }
 
@@ -186,8 +224,8 @@ impl Queue {
         let all = &mut self.removing[place];
         for removing in all.iter_mut().filter(|it| is_it(it)) {
             *removing = match (mem::replace(removing, Removing::Gone), &pictures) {
-                (Removing::Asked { text, .. }, Some(pictures)) => Removing::Removed(Message {
-                    text,
+                (Removing::Asked { waiting, .. }, Some(pictures)) => Removing::Removed(Message {
+                    text: waiting.text,
                     pictures: pictures.clone(),
                 }),
                 _ => Removing::Gone,
@@ -199,17 +237,23 @@ impl Queue {
         back(self.removing.remove(place)).collect()
     }
 
-    /// The link is gone. Gives what comes back, the oldest first, and whether any of it may have
-    /// arrived. What was on its way out of the queue comes back in any case: twice is better than
-    /// not at all.
-    pub(crate) fn lost(&mut self) -> (Vec<Message>, bool) {
+    /// The link is gone. What was on its way out of the queue comes back in any case: twice is
+    /// better than not at all.
+    pub(crate) fn lost(&mut self) -> Returned {
+        let has_more =
+            |it: &Removing| matches!(it, Removing::Asked { waiting, .. } if waiting.pictures > 0);
+        let lacks_pictures = self.removing.iter().flatten().any(has_more);
         let removing = mem::take(&mut self.removing).into_iter().flat_map(back);
         let mut messages: Vec<Message> = removing.collect();
         let sent = mem::take(&mut self.sent).into_values();
         let unconfirmed: Vec<Sent> = sent.filter(|sent| !sent.is_confirmed).collect();
-        let is_doubtful = !unconfirmed.is_empty();
+        let may_have_arrived = !unconfirmed.is_empty();
         messages.extend(unconfirmed.into_iter().map(|sent| sent.message));
-        (messages, is_doubtful)
+        Returned {
+            messages,
+            may_have_arrived,
+            lacks_pictures,
+        }
     }
 
     /// Whether nothing would be missed if the link ended now.
@@ -244,8 +288,8 @@ impl Queue {
 
 fn back(removing: Vec<Removing>) -> impl Iterator<Item = Message> {
     removing.into_iter().filter_map(|removing| match removing {
-        Removing::Asked { text, .. } => Some(Message {
-            text,
+        Removing::Asked { waiting, .. } => Some(Message {
+            text: waiting.text,
             pictures: Vec::new(),
         }),
         Removing::Removed(message) => Some(message),
@@ -272,9 +316,14 @@ mod tests {
         }
     }
 
+    /// The second one has a picture.
     fn removing() -> Queue {
+        let waits = |text: &str, pictures| Waits {
+            text: text.to_owned(),
+            pictures,
+        };
         let mut queue = Queue::default();
-        queue.takes_back(vec![(1, FIRST.to_owned()), (2, SECOND.to_owned())]);
+        queue.takes_back(vec![(1, waits(FIRST, 0)), (2, waits(SECOND, 1))]);
         queue
     }
 
@@ -288,11 +337,17 @@ mod tests {
         assert!(queue.is_settled());
     }
 
-    #[test]
-    fn what_went_in_already_does_not_come_back() {
+    #[test_case(1, SECOND, true ; "with_a_picture")]
+    #[test_case(2, FIRST, false ; "without_one")]
+    fn a_lost_link_gives_back_all_but_what_went_in(gone: i64, text: &str, lacks_pictures: bool) {
         let mut queue = removing();
-        queue.removed(1, None);
-        assert_eq!(queue.lost(), (vec![message(SECOND)], false));
+        queue.removed(gone, None);
+        let expected = Returned {
+            messages: vec![message(text)],
+            may_have_arrived: false,
+            lacks_pictures,
+        };
+        assert_eq!(queue.lost(), expected);
     }
 
     #[test_case(false, false, &[FIRST], true ; "a_message_on_its_way")]
@@ -310,8 +365,12 @@ mod tests {
             queue.confirmed(1);
         }
         assert_eq!(queue.is_settled(), is_confirmed);
-        let expected = expected.iter().map(|text| message(text)).collect();
-        assert_eq!(queue.lost(), (expected, may_have_arrived));
+        let expected = Returned {
+            messages: expected.iter().map(|text| message(text)).collect(),
+            may_have_arrived,
+            lacks_pictures: false,
+        };
+        assert_eq!(queue.lost(), expected);
     }
 
     #[test]
@@ -343,7 +402,8 @@ mod tests {
         let texts: Vec<&str> = waiting.queued.iter().map(|it| it.text.as_str()).collect();
         assert_eq!(texts, [FIRST, COMPACTION]);
         assert!(waiting.sending.is_empty());
-        let (id, text) = queue.entry(ROOT, &waiting.queued[1].id).unwrap();
+        let newest = queue.newest(ROOT).unwrap();
+        let (id, Waits { text, .. }) = queue.entry(ROOT, &newest).unwrap();
         assert_eq!(
             (id.text(), text.as_str()),
             (r#"{"operation":5}"#, COMPACTION)

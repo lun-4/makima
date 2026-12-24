@@ -20,6 +20,7 @@ mod gen_tools;
 mod gen_ukai;
 mod gen_web;
 mod lua_util;
+mod samples;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -38,7 +39,7 @@ type Page = (&'static str, fn() -> Result<String>);
 /// What the web client takes from the Rust side.
 const WEB_DIR: &str = "ukai-web/app/src/generated";
 
-const PAGES: [Page; 14] = [
+const PAGES: [Page; 16] = [
     ("tools", || Ok(gen_tools::generate())),
     ("plugins", || Ok(gen_plugins::generate())),
     ("providers", || Ok(gen_providers::generate())),
@@ -53,6 +54,8 @@ const PAGES: [Page; 14] = [
     ("records.ts", gen_web::records),
     ("peer.ts", gen_web::peer),
     ("look.ts", gen_web::look),
+    ("core.ts", gen_web::core),
+    ("core.samples.ts", gen_web::core_samples),
 ];
 
 fn page_path(section: &str) -> PathBuf {

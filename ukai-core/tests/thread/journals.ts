@@ -13,8 +13,10 @@ function shown(item: Item): unknown[] {
       return [item.kind, item.text, item.pictures.map(({ type, data }) => [type, data])];
     case "tool":
       return [item.kind, item.id, item.name, item.input];
-    default:
+    case "note":
       return [item.kind, item.text];
+    default:
+      return [item.kind, item.text, item.generation ?? null];
   }
 }
 
@@ -29,6 +31,9 @@ function read(records: JournalRecord[]): unknown {
       name: journal.labels.get(agent) ?? "",
       items: journal.items(agent).map(shown),
     })),
+    messages: journal.messages(journal.root),
+    newest: journal.messages(journal.root, 2),
+    usage: journal.usage(),
     results: Object.fromEntries(
       [...journal.results].map(([call, { content, is_error }]) => [call, [content, is_error]]),
     ),

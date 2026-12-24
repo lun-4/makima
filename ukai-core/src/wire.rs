@@ -6,7 +6,6 @@
 
 use std::{borrow::Cow, collections::BTreeMap, ops::Range};
 
-use makima_protocol::tool::ToolClickTarget;
 use serde::Serialize;
 use ukai_json::{FromJson, RawRef, Read, Reader, from_str, record, tagged};
 use ukai_protocol::{Message as RouteMessage, NewThread};
@@ -367,7 +366,7 @@ pub(crate) struct RevocationOf<'a> {
 // Of a worker, for the files in `thread/`.
 
 /// Something that may have any shape. What cannot be read costs only itself.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Maybe<T>(pub(crate) Option<T>);
 
 impl<T> Default for Maybe<T> {
@@ -408,6 +407,63 @@ tagged! {
         "state" => State { state = "d": StateRecord },
         "out" => Out { call = "id": String },
         "title" => Title { title: String },
+    }
+}
+
+tagged! {
+    /// The same records, for who wants the messages as they are.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) enum Told by "t" {
+        "group" => Group { records: Vec<Maybe<Told>> },
+        "agent" => Agent { agent = "d": AgentRecord },
+        "msg" => Message { id: Option<String>, agent: Option<String>, message = "d": Raw },
+        "input" => Input { state = "d": InputRecord, messages: Vec<(String, Raw)> },
+        "compaction" => Compaction {
+            agent: String,
+            ids: Vec<String> = default,
+            messages: Vec<Raw>,
+        },
+        "fork" => Fork {
+            agent: String,
+            target: Option<String>,
+            note_id: String,
+            note: String,
+        },
+        "post" => Post { posted = "d": Posted },
+        "title" => Title { title: String },
+        "usage" => Usage {
+            total = "token_usage": TokensUsed,
+            models = "usage_by_model": Vec<ModelSpent> = default,
+        },
+        "meta" => Meta {
+            total = "token_usage": TokensUsed,
+            models = "usage_by_model": Vec<ModelSpent> = default,
+        },
+    }
+}
+
+record! {
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+    pub(crate) struct TokensUsed {
+        pub(crate) input = "input_tokens": u64 = default,
+        pub(crate) output = "output_tokens": u64 = default,
+        pub(crate) cache_creation = "cache_creation_input_tokens": u64 = default,
+        pub(crate) cache_read = "cache_read_input_tokens": u64 = default,
+    }
+}
+
+record! {
+    /// Of `makima_domain::StoredTokenUsage`, with its model.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct ModelSpent {
+        pub(crate) provider: String,
+        pub(crate) id: String,
+        pub(crate) input: u64 = default,
+        pub(crate) output: u64 = default,
+        pub(crate) cache_creation: u64 = default,
+        pub(crate) cache_read: u64 = default,
+        /// A number.
+        pub(crate) cost: Option<Raw>,
     }
 }
 
@@ -480,6 +536,7 @@ record! {
     #[derive(Debug, Eq, PartialEq)]
     pub(crate) struct StateRecord {
         pub(crate) agent: Option<String>,
+        pub(crate) generation: u64 = default,
         pub(crate) change: Change,
     }
 }
@@ -488,6 +545,116 @@ tagged! {
     #[derive(Debug, Eq, PartialEq)]
     pub(crate) enum Change by "kind" {
         "turn" => Turn { result: TurnResult },
+        "admitted" => Admitted { turn: String },
+        "turn_input" => TurnInput {
+            turn: String,
+            input: Option<Raw>,
+            promoted: Option<String>,
+            preambles: Vec<String> = default,
+        },
+        "config" => Config {
+            model: ModelName,
+            thinking: Option<Thinking>,
+            is_fast = "fast": bool,
+            mode: ModeName,
+        },
+        "background_call" => Job {
+            id: String,
+            call: Option<JobCall>,
+            result: Option<JobResult>,
+        },
+    }
+}
+
+record! {
+    /// Of `makima_domain::ModelId`.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub(crate) struct ModelName {
+        pub(crate) provider: String,
+        pub(crate) id: String,
+    }
+}
+
+record! {
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub(crate) struct ModeName {
+        pub(crate) id: String,
+        pub(crate) label: Option<String>,
+    }
+}
+
+record! {
+    /// How a model thinks, as records and views say it.
+    #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+    pub(crate) struct Thinking {
+        pub(crate) kind: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub(crate) level: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub(crate) tokens: Option<u32>,
+    }
+}
+
+/// The same, as settings say it: in a word, or as a budget in tokens.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(untagged)]
+pub(crate) enum Setting {
+    Word(String),
+    Tokens(u32),
+}
+
+impl<'json> FromJson<'json> for Setting {
+    fn read(reader: &mut Reader<'json>) -> Read<Self> {
+        let raw = RawRef::<'json>::read(reader)?;
+        let tokens = from_str(raw.text()).map(Self::Tokens);
+        tokens.or_else(|_| from_str(raw.text()).map(Self::Word))
+    }
+}
+
+impl Setting {
+    const OFF: &str = "off";
+    const ADAPTIVE: &str = "adaptive";
+    const EFFORT: &str = "effort";
+    const BUDGET: &str = "budget";
+
+    /// Without any, a model does not think.
+    pub(crate) fn of(thinking: Option<&Thinking>) -> Self {
+        let Some(thinking) = thinking else {
+            return Self::Word(Self::OFF.to_owned());
+        };
+        let level = thinking.level.as_ref().unwrap_or(&thinking.kind);
+        let word = || Self::Word(level.clone());
+        thinking.tokens.map_or_else(word, Self::Tokens)
+    }
+
+    pub(crate) fn thinking(&self) -> Thinking {
+        let (kind, level, tokens) = match self {
+            Self::Tokens(tokens) => (Self::BUDGET, None, Some(*tokens)),
+            Self::Word(word) if word == Self::OFF || word == Self::ADAPTIVE => {
+                (word.as_str(), None, None)
+            }
+            Self::Word(level) => (Self::EFFORT, Some(level.clone()), None),
+        };
+        Thinking {
+            kind: kind.to_owned(),
+            level,
+            tokens,
+        }
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct JobCall {
+        pub(crate) id = "tool_use_id": String,
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct JobResult {
+        pub(crate) status: String,
+        pub(crate) text: String = default,
     }
 }
 
@@ -592,10 +759,21 @@ tagged! {
             run: Option<ToolRun>,
         },
         "background_lost" => JobLost { id: String, reason: String },
-        "turn_complete" => AnswerDone,
+        "turn_complete" => AnswerDone {
+            context_size: Option<u32>,
+            context_window: u32 = default,
+            // A number.
+            cost: Option<Raw>,
+        },
         "turn_outcome" => TurnDone { outcome: TurnOutcome },
         "compaction_started" => Compacting,
-        "compaction_done" => Compacted { status: String, error: Option<String> },
+        "compaction_done" => Compacted {
+            status: String,
+            error: Option<String>,
+            context_size: Option<u32>,
+            // A number.
+            cost: Option<Raw>,
+        },
         "retry" => Retry { attempt: u32, message: String },
         "control_error" => Refused { message: String },
     }
@@ -924,15 +1102,6 @@ record! {
 }
 
 record! {
-    /// Of `makima_protocol::config::ConfigState`.
-    #[derive(Debug, Eq, PartialEq)]
-    pub(crate) struct ConfigNews {
-        pub(crate) agent: String,
-        pub(crate) config: Option<Workplace>,
-    }
-}
-
-record! {
     /// Of `makima_protocol::config::AgentConfig`: what counts for whoever writes to the agent.
     #[derive(Debug, Eq, PartialEq)]
     pub(crate) struct Workplace {
@@ -1060,15 +1229,6 @@ record! {
 }
 
 tagged! {
-    /// Of what a worker wants of the screen, as far as no plugin draws it.
-    #[derive(Debug, Eq, PartialEq)]
-    pub(crate) enum ScreenNews by "type" {
-        "notice" => Notice { text: String, level: String },
-        "session" => Threads { request: ThreadsAsk },
-    }
-}
-
-tagged! {
     /// Of the requests in `makima_protocol::session`.
     #[derive(Debug, Eq, PartialEq)]
     pub(crate) enum ThreadsAsk by "type" {
@@ -1079,22 +1239,8 @@ tagged! {
         "focus" => Focus { id: String },
         "delete" => Delete { id: String },
         "set_title" => Rename { id: String, title: String },
-    }
-}
-
-record! {
-    /// Of `makima_protocol::command::FrontendParams`.
-    #[derive(Debug, Eq, PartialEq)]
-    pub(crate) struct CommandNeed {
-        pub(crate) request: CommandNeeds,
-    }
-}
-
-tagged! {
-    #[derive(Debug, Eq, PartialEq)]
-    pub(crate) enum CommandNeeds by "type" {
-        "reset_session" => NewThread,
-        "theme_names" => ThemeNames,
+        "read" => Read { id: String },
+        "messages" => Messages { id: String, last: Option<u64> },
     }
 }
 
@@ -1193,17 +1339,6 @@ pub(crate) struct CompleteOf<'a> {
     pub(crate) mode: &'a str,
 }
 
-/// Of `makima_protocol::tool::ToolClick`.
-#[derive(Serialize)]
-pub(crate) struct ClickOf<'a> {
-    pub(crate) id: &'a str,
-    pub(crate) target: ToolClickTarget,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) agent: Option<&'a str>,
-    pub(crate) clicks: &'a [ToolClickTarget],
-    pub(crate) detached: bool,
-}
-
 /// Of `makima_protocol::state`, for the history.
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1211,6 +1346,334 @@ pub(crate) enum HistoryOf<'a> {
     InputHistory { limit: usize },
     PushInputHistory { entry: &'a str, limit: usize },
 }
+
+// For what plugins show, and how agents are set up.
+
+record! {
+    /// Of `makima_protocol::config::ConfigState`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct ConfigNews {
+        pub(crate) agent: String,
+        /// Absent for an agent that does not run now.
+        pub(crate) config: Option<Raw>,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::config::AgentConfig`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct AgentSetup {
+        pub(crate) model: ConfiguredModel,
+        pub(crate) settings: AgentSettings,
+        pub(crate) has_workflow = "workflow": bool,
+        pub(crate) mode: ModeName,
+        pub(crate) cwd: String,
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct ConfiguredModel {
+        pub(crate) id: ModelName,
+        pub(crate) context_window: u32,
+        /// Whether it can think: `no`, `yes` or `required`.
+        pub(crate) thinking: Option<String>,
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct AgentSettings {
+        pub(crate) thinking: Setting,
+        pub(crate) is_fast = "fast": bool,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::session::SessionState`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct SessionNews {
+        pub(crate) allows_everything = "yolo": bool,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::mode::ModeList`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Modes {
+        pub(crate) modes: Raw,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::model::ModelList`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Models {
+        pub(crate) models: Vec<Scoped<ListedModel>>,
+        /// For agents that may not use all of them.
+        pub(crate) limits: Vec<AgentModels> = default,
+    }
+}
+
+record! {
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub(crate) struct ListedModel {
+        pub(crate) model: ModelName,
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct AgentModels {
+        pub(crate) agent: String,
+        pub(crate) models: Vec<ModelName>,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::window::WindowOpen`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct WindowOpened {
+        pub(crate) win: u64,
+        pub(crate) config: BTreeMap<String, Raw>,
+        pub(crate) focus: bool,
+        pub(crate) buffer: Buffer,
+        pub(crate) size: Option<Raw>,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::window::WindowUpdate`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct WindowChanged {
+        pub(crate) win: u64,
+        pub(crate) update: BufferUpdate,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::window::WindowCommandParams`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct WindowTold {
+        pub(crate) win: u64,
+        pub(crate) command: WindowCommand,
+    }
+}
+
+tagged! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) enum WindowCommand by "type" {
+        // Only the fields that change. `null` takes a field away.
+        "set_config" => Config { config: BTreeMap<String, Raw> },
+        "set_cursor" => Cursor { line: u64 },
+        "set_visible" => Visible { visible: Raw },
+        "set_size" => Size { size: Raw },
+        "close" => Close,
+    }
+}
+
+tagged! {
+    /// Of `makima_protocol::ui`, what the worker wants of the screen.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) enum ScreenAct by "type" {
+        "notice" => Notice { text: String, level: String },
+        "set_window_title" => Title { title: Raw },
+        "message_label_changed" => NamesChanged { label: String },
+        "builtin" => Builtin { action: String, anchor: Option<u32> },
+        "win_rest_view" => Scroll { scroll_top: Raw },
+        "win_save_view" => Scrolled,
+        "open_list_picker" => Pick {
+            picker: u64,
+            // Where the user begins.
+            cursor: Option<u64>,
+            tells_first = "notify_initial": bool = default,
+            timeout_ms: Option<u64>,
+        },
+        "open_editor" => Edit {
+            edit: String,
+            session_id: Option<String>,
+            path: Option<String>,
+            file_name: String,
+            content: String,
+        },
+        "session" => Session { request: ThreadsAsk },
+    }
+}
+
+record! {
+    /// Of `makima_protocol::frontend::LabelResult`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct WriterName {
+        pub(crate) label: Option<String>,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::command::FrontendParams`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct CommandWants {
+        pub(crate) request: CommandWish,
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct CommandWish {
+        pub(crate) kind = "type": String,
+    }
+}
+
+record! {
+    /// Of `BarSnapshot` in `makima_protocol::status`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Bars {
+        pub(crate) items: Vec<Scoped<BarScope>>,
+        pub(crate) provider_stale: bool = default,
+    }
+}
+
+record! {
+    /// Of `ToastSnapshot` there.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Toasts {
+        pub(crate) entries: Vec<Scoped<Toast>>,
+    }
+}
+
+/// Something that is passed on, with what the core reads of it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Scoped<T> {
+    pub(crate) raw: Raw,
+    pub(crate) known: T,
+}
+
+impl<'json, T: FromJson<'json>> FromJson<'json> for Scoped<T> {
+    fn read(reader: &mut Reader<'json>) -> Read<Self> {
+        let raw = RawRef::<'json>::read(reader)?;
+        Ok(Self {
+            known: from_str(raw.text())?,
+            raw: raw.into(),
+        })
+    }
+}
+
+record! {
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub(crate) struct BarScope {
+        pub(crate) item: InScope,
+    }
+}
+
+record! {
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub(crate) struct InScope {
+        pub(crate) scope: Maybe<Scope>,
+    }
+}
+
+record! {
+    /// It has one of both. What is for everybody is a word instead.
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub(crate) struct Scope {
+        pub(crate) session: Option<String>,
+        pub(crate) agent: Option<String>,
+    }
+}
+
+record! {
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub(crate) struct Toast {
+        pub(crate) id: u32,
+        /// Another one once it was shown anew.
+        pub(crate) epoch: u32,
+        pub(crate) spec: ToastSpec,
+    }
+}
+
+record! {
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub(crate) struct ToastSpec {
+        pub(crate) scope: Maybe<Scope>,
+        pub(crate) timeout_ms: Option<u64>,
+    }
+}
+
+record! {
+    /// Of `HintSnapshot` there, and of `makima_protocol::key::KeymapSnapshot`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Entries {
+        pub(crate) entries: Vec<Raw>,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::key::KeymapEntry`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Keymap {
+        pub(crate) id: u64,
+        pub(crate) key: Key,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::key::KeyEvent`.
+    #[derive(Debug)]
+    pub(crate) struct Key {
+        code: KeyCode,
+        has_ctrl = "ctrl": bool = default,
+        has_alt = "alt": bool = default,
+        has_shift = "shift": bool = default,
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum KeyCode {
+    Letter(String),
+    Function(u32),
+    Named(String),
+}
+
+record! {
+    struct KeyNumbers {
+        letter = "char": Option<String>,
+        function = "f": Option<u32>,
+    }
+}
+
+impl<'json> FromJson<'json> for KeyCode {
+    fn read(reader: &mut Reader<'json>) -> Read<Self> {
+        let raw = RawRef::<'json>::read(reader)?;
+        let code = match from_str(raw.text()) {
+            Ok(KeyNumbers {
+                letter: Some(letter),
+                ..
+            }) => Some(Self::Letter(letter)),
+            Ok(KeyNumbers { function, .. }) => function.map(Self::Function),
+            Err(_) => None,
+        };
+        code.map_or_else(|| from_str(raw.text()).map(Self::Named), Ok)
+    }
+}
+
+/// A capital letter is written with shift or without it.
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool {
+        let same = |key: &Self| {
+            let KeyCode::Letter(letter) = &key.code else {
+                return (None, key.has_shift);
+            };
+            let small = letter.to_lowercase();
+            let is_large = small != *letter;
+            (Some(small), key.has_shift || is_large)
+        };
+        let is_same_code = self.code == other.code || matches!(self.code, KeyCode::Letter(_));
+        is_same_code
+            && same(self) == same(other)
+            && (self.has_ctrl, self.has_alt) == (other.has_ctrl, other.has_alt)
+    }
+}
+
+impl Eq for Key {}
 
 #[cfg(test)]
 mod tests {
@@ -1231,9 +1694,7 @@ mod tests {
         session::SessionRequest,
         state::{StateGetParams, StateSetParams, StateValue},
         subscribe::{self, JournalEvent},
-        tool::{
-            ToolBody, ToolBufUpdate, ToolClick, ToolHeader, ToolHeaders, ToolPart, ToolRedrawn,
-        },
+        tool::{ToolBody, ToolBufUpdate, ToolHeader, ToolHeaders, ToolPart, ToolRedrawn},
         ui::{NoticeLevel, UiAction},
     };
     use serde::Serialize;
@@ -1668,7 +2129,7 @@ mod tests {
     #[test_case(SessionEvent::BackgroundDone(finished()), Happening::JobDone { id: CALL.to_owned(), is_error: true, annotation: Some(MESSAGE.to_owned()), run: Some(ToolRun { duration_us: 7 }) } ; "a_job_that_ends")]
     #[test_case(SessionEvent::BackgroundLost { id: CALL.to_owned(), tool: NAME.to_owned(), reason: MESSAGE.to_owned() }, Happening::JobLost { id: CALL.to_owned(), reason: MESSAGE.to_owned() } ; "a_job_that_is_lost")]
     #[test_case(SessionEvent::CompactionStarted { strategy: NAME.to_owned(), context_size: 1, context_window: 2 }, Happening::Compacting ; "a_compaction")]
-    #[test_case(SessionEvent::CompactionDone { status: CompactionStatus::Failed, context_size: None, summary: None, error: Some(MESSAGE.to_owned()), cost: None, reported: true }, Happening::Compacted { status: "failed".to_owned(), error: Some(MESSAGE.to_owned()) } ; "a_compaction_that_ends")]
+    #[test_case(SessionEvent::CompactionDone { status: CompactionStatus::Failed, context_size: None, summary: None, error: Some(MESSAGE.to_owned()), cost: None, reported: true }, Happening::Compacted { status: "failed".to_owned(), error: Some(MESSAGE.to_owned()), context_size: None, cost: None } ; "a_compaction_that_ends")]
     #[test_case(SessionEvent::Retry { attempt: 2, message: MESSAGE.to_owned(), delay_ms: 1 }, Happening::Retry { attempt: 2, message: MESSAGE.to_owned() } ; "a_retry")]
     #[test_case(SessionEvent::ControlError { message: MESSAGE.to_owned() }, Happening::Refused { message: MESSAGE.to_owned() } ; "a_refusal")]
     #[test_case(SessionEvent::QueueSettled, Happening::Unknown ; "nothing_to_show")]
@@ -2022,18 +2483,6 @@ mod tests {
             mode: NODE.to_owned(),
         };
         assert_written(&complete, &expected);
-        let click = ClickOf {
-            id: CALL,
-            target: ToolClickTarget::Body(2),
-            agent: Some(AGENT),
-            clicks: &[ToolClickTarget::Header, ToolClickTarget::Body(2)],
-            detached: true,
-        };
-        let expected = json!({ "id": CALL, "target": { "body": 2 }, "agent": AGENT,
-            "clicks": ["header", { "body": 2 }], "detached": true });
-        assert_written(&click, &expected);
-        let read: ToolClick = serde_json::from_value(expected).unwrap();
-        assert_eq!((read.clicks.len(), read.detached), (2, true));
         let limit = 9;
         assert_written(
             &HistoryOf::InputHistory { limit },
@@ -2205,17 +2654,16 @@ mod tests {
             agent: AGENT.parse().unwrap(),
             config: Some(written),
         };
-        let expected = ConfigNews {
-            agent: AGENT.to_owned(),
-            config: Some(Workplace {
-                cwd: NODE.to_owned(),
-                mode: ModeId {
-                    id: NAME.to_owned(),
-                },
-                model: Sight { has_vision: true },
-            }),
+        let news: ConfigNews = from_str(&to_string(&written).unwrap()).unwrap();
+        assert_eq!(news.agent, AGENT);
+        let expected = Workplace {
+            cwd: NODE.to_owned(),
+            mode: ModeId {
+                id: NAME.to_owned(),
+            },
+            model: Sight { has_vision: true },
         };
-        assert_read(&written, expected);
+        assert_eq!(from_str(news.config.unwrap().text()), Ok(expected));
     }
 
     #[test]
@@ -2262,8 +2710,9 @@ mod tests {
             session_id: String::new(),
             request: command::FrontendRequest::ResetSession,
         };
-        let request = CommandNeeds::NewThread;
-        assert_read(&written, CommandNeed { request });
+        let kind = "reset_session".to_owned();
+        let request = CommandWish { kind };
+        assert_read(&written, CommandWants { request });
     }
 
     #[test]
@@ -2352,7 +2801,7 @@ mod tests {
     )]
     fn requests_for_threads_are_read_as_written(request: SessionRequest, expected: ThreadsAsk) {
         let written = UiAction::Session { request };
-        let expected = ScreenNews::Threads { request: expected };
+        let expected = ScreenAct::Session { request: expected };
         assert_read(&written, expected);
     }
 
@@ -2362,7 +2811,7 @@ mod tests {
             text: NAME.to_owned(),
             level: NoticeLevel::Error,
         };
-        let expected = ScreenNews::Notice {
+        let expected = ScreenAct::Notice {
             text: NAME.to_owned(),
             level: "error".to_owned(),
         };

@@ -8,21 +8,22 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     mem,
+    ops::Not,
 };
 
-use makima_protocol::method::{TOOL_BODY, TOOL_BUF_RESYNC, TOOL_HEADERS};
+use makima_protocol::method::{TOOL_BODY, TOOL_BUF_RESYNC, TOOL_CLICK, TOOL_HEADERS};
 use serde::Serialize;
 use ukai_json::{FromJson, Read, Reader, from_str};
 
 use crate::{
     connection::Call,
-    part::json,
-    thread::journal::{Change, Journal, Outcome, Piece, ToolCall},
+    thread::{
+        buffer::Followed,
+        journal::{Change, Journal, Piece, ToolCall},
+    },
     values::Raw,
     view::{Item, ThreadPart, ToolState},
-    wire::{
-        Body, Buffer, BufferNews, BufferUpdate, Happening, Headers, Line, Maybe, Splice, ToolRun,
-    },
+    wire::{Body, Buffer, BufferNews, Happening, Headers, Maybe, ToolRun},
 };
 
 const SHOWN_LINES: usize = 5;
@@ -37,14 +38,12 @@ struct Seen {
     header: Option<String>,
     annotation: Option<String>,
     /// What it draws while it runs.
-    buffer: Option<Buffer>,
+    buffer: Followed,
     /// What it prints, if it draws nothing.
     output: Option<String>,
     /// Once it is over.
     has_failed: Option<bool>,
     duration_ms: Option<u64>,
-    /// A snapshot is on its way, and no diff fits before it.
-    is_resyncing: bool,
     is_header_asked: bool,
 }
 
@@ -54,6 +53,8 @@ struct Looked {
     agent: String,
     /// As the worker drew it once the call was over.
     body: Option<Buffer>,
+    /// Since the call was over, the oldest first. They change what is drawn.
+    clicks: Vec<Clicked>,
     is_changed: bool,
 }
 
@@ -69,6 +70,8 @@ pub(crate) struct Calls {
 struct BodyParams<'a> {
     id: &'a str,
     agent: &'a str,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    clicks: &'a [Clicked],
 }
 
 #[derive(Serialize)]
@@ -85,11 +88,25 @@ struct ResyncParams<'a> {
     agent: Option<&'a str>,
 }
 
-/// In the shape of `makima_protocol::buffer::BufferSnapshot`.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Clicked {
+    Header,
+    /// Counts from 1.
+    Body(u32),
+}
+
 #[derive(Serialize)]
-struct Styled<'a> {
-    version: u64,
-    lines: Vec<&'a Raw>,
+struct ClickParams<'a> {
+    id: &'a str,
+    target: Clicked,
+    agent: &'a str,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    clicks: &'a [Clicked],
+    #[serde(skip_serializing_if = "Not::not")]
+    detached: bool,
+    /// Bodies come in names of colours, so there is only one.
+    theme: u64,
 }
 
 impl Calls {
@@ -128,7 +145,7 @@ impl Calls {
                 seen.annotation = annotation.or(seen.annotation.take());
             }
             Happening::CallPrinted { id, content } => self.seen(id).output = Some(content),
-            Happening::CallShows { id, buffer } => self.seen(id).draw(buffer),
+            Happening::CallShows { id, buffer } => self.seen(id).buffer.draw(buffer),
             Happening::CallDrawn { id, snapshot } => {
                 let body = Some(snapshot);
                 self.drawn(&id, Body { body });
@@ -138,29 +155,38 @@ impl Calls {
                 is_error,
                 annotation,
                 run,
-            }
-            | Happening::JobDone {
+            } => self.done(id, is_error, annotation, run),
+            Happening::JobDone {
                 id,
                 is_error,
                 annotation,
                 run,
             } => {
-                let seen = self.seen(id);
-                seen.has_failed = Some(is_error);
-                seen.annotation = annotation.or(seen.annotation.take());
-                seen.duration_ms = run.map(|ToolRun { duration_us }| duration_us / US_PER_MS);
+                journal.job_ended(&id);
+                self.done(id, is_error, annotation, run);
             }
             Happening::JobLost { id, reason } => {
                 self.mark(&id);
                 if let Some(looked) = self.looked.get_mut(&id) {
                     looked.body = None;
                 }
-                let content = format!("Background task lost: {reason}");
-                let is_error = true;
-                journal.settle(id, Outcome { content, is_error });
+                journal.job_lost(id, &reason);
             }
             _ => {}
         }
+    }
+
+    fn done(
+        &mut self,
+        id: String,
+        is_error: bool,
+        annotation: Option<String>,
+        run: Option<ToolRun>,
+    ) {
+        let seen = self.seen(id);
+        seen.has_failed = Some(is_error);
+        seen.annotation = annotation.or(seen.annotation.take());
+        seen.duration_ms = run.map(|ToolRun { duration_us }| duration_us / US_PER_MS);
     }
 
     /// `TOOL_BUF`. Gives a notice to the worker if only a snapshot helps.
@@ -174,31 +200,13 @@ impl Calls {
         if part != BODY {
             return None;
         }
-        let seen = self.seen(id.clone());
-        match update {
-            BufferUpdate::Snapshot { version, lines } => seen.draw(Buffer { version, lines }),
-            BufferUpdate::Diff {
-                base,
-                version,
-                splices,
-            } if !seen.is_resyncing => {
-                let buffer = seen.buffer.as_mut().filter(|it| it.version == base);
-                if let Some(buffer) = buffer.filter(|it| do_fit(&splices, it.lines.len())) {
-                    buffer.version = version;
-                    splice(&mut buffer.lines, splices);
-                } else {
-                    seen.is_resyncing = true;
-                    let params = ResyncParams {
-                        session_id: session,
-                        id: &id,
-                        agent: agent.as_deref(),
-                    };
-                    return Some(Call::new(TOOL_BUF_RESYNC, &params));
-                }
-            }
-            BufferUpdate::Diff { .. } | BufferUpdate::Unknown => {}
-        }
-        None
+        let params = ResyncParams {
+            session_id: session,
+            id: &id,
+            agent: agent.as_deref(),
+        };
+        let does_fit = !self.seen(id.clone()).buffer.update(update);
+        (!does_fit).then(|| Call::new(TOOL_BUF_RESYNC, &params))
     }
 
     /// After every record.
@@ -261,8 +269,34 @@ impl Calls {
         let params = BodyParams {
             id: call,
             agent: &looked.agent,
+            clicks: &looked.clicks,
         };
         (!is_drawn).then(|| Call::new(TOOL_BODY, &params))
+    }
+
+    /// On the header of a call whose body is on screen, or on a line of that. What it did comes as a
+    /// change of the buffer while the call runs, and as `TOOL_REDRAWN` after that.
+    pub(crate) fn click(
+        &mut self,
+        journal: &Journal,
+        call: &str,
+        line: Option<u32>,
+    ) -> Option<Call> {
+        let is_over = self.is_over(journal, call);
+        let looked = self.looked.get_mut(call)?;
+        let target = line.map_or(Clicked::Header, Clicked::Body);
+        if is_over {
+            looked.clicks.push(target);
+        }
+        let params = ClickParams {
+            id: call,
+            target,
+            agent: &looked.agent,
+            clicks: &looked.clicks,
+            detached: is_over,
+            theme: 0,
+        };
+        Some(Call::new(TOOL_CLICK, &params))
     }
 
     /// The answer to that, by the call, or `TOOL_REDRAWN`.
@@ -278,7 +312,7 @@ impl Calls {
     /// The link is gone, with everything that was asked.
     pub(crate) fn lost(&mut self) {
         for seen in self.seen.values_mut() {
-            seen.is_resyncing = false;
+            seen.buffer.lost();
             seen.is_header_asked = false;
         }
     }
@@ -301,12 +335,13 @@ impl Calls {
     }
 
     fn buffer(&self, call: &str) -> Option<&Buffer> {
-        self.seen.get(call)?.buffer.as_ref()
+        self.seen.get(call)?.buffer.get()
     }
 
     fn is_over(&self, journal: &Journal, call: &str) -> bool {
         let seen = self.seen.get(call);
-        journal.has_ended(call) || seen.is_some_and(|seen| seen.has_failed.is_some())
+        let has_ended = journal.has_ended(call);
+        has_ended || (!journal.is_job(call) && seen.is_some_and(|seen| seen.has_failed.is_some()))
     }
 
     pub(crate) fn item(&self, journal: &Journal, piece: &Piece) -> Item {
@@ -315,7 +350,20 @@ impl Calls {
                 text: text.clone(),
                 pictures: u32::try_from(pictures.len()).unwrap_or(u32::MAX),
             },
-            Piece::Said(item) => item.clone(),
+            Piece::Answer {
+                text, is_thinking, ..
+            } => {
+                let (text, writer) = (text.clone(), None);
+                if *is_thinking {
+                    Item::Thinking { text, writer }
+                } else {
+                    Item::Agent { text, writer }
+                }
+            }
+            Piece::Note { text, is_error } => Item::Note {
+                text: text.clone(),
+                is_error: *is_error,
+            },
             Piece::Call(call) => self.call(journal, call),
         }
     }
@@ -326,7 +374,6 @@ impl Calls {
         let outcome = journal.outcome(&call.id);
         let has_failed = outcome.map(|outcome| outcome.is_error);
         let has_failed = has_failed.or(seen.has_failed);
-        let is_over = has_failed.is_some() || journal.has_ended(&call.id);
         // A worker that does not have the tool, or not yet, only says its name.
         let header = seen.header.clone().filter(|header| *header != call.name);
         let header = header.unwrap_or_else(|| summary(&call.input));
@@ -338,9 +385,9 @@ impl Calls {
                 None => header,
             },
             state: match has_failed {
+                _ if !self.is_over(journal, &call.id) => ToolState::Running,
                 Some(true) => ToolState::Failed,
-                _ if is_over => ToolState::Done,
-                _ => ToolState::Running,
+                _ => ToolState::Done,
             },
             lines: match outcome {
                 Some(outcome) => outcome.content.lines().take(SHOWN_LINES).map(cut).collect(),
@@ -363,68 +410,29 @@ impl Calls {
 
     fn body(&self, journal: &Journal, call: &str, looked: &Looked) -> ThreadPart {
         let is_over = self.is_over(journal, call);
-        let buffer = looked.body.as_ref().filter(|_| is_over);
+        // Of a job that began before the thread was opened, the worker may have drawn only that.
+        let is_drawn = !is_over && self.buffer(call).is_some();
+        let buffer = looked.body.as_ref().filter(|_| !is_drawn);
         let outcome = journal.outcome(call).filter(|_| buffer.is_none());
         let buffer = buffer.or_else(|| self.buffer(call).filter(|_| outcome.is_none()));
-        let buffer = buffer.filter(|buffer| !is_blank(buffer));
+        let buffer = buffer.filter(|buffer| !buffer.is_blank());
         let printed = || self.seen.get(call).map(Seen::printed);
-        let text = buffer.map(plain);
+        let text = buffer.map(Buffer::plain);
         let text = text.or_else(|| journal.outcome(call).map(|outcome| outcome.content.clone()));
         ThreadPart::Body {
             call: call.to_owned(),
             text: text.or_else(printed).unwrap_or_default(),
-            styled: buffer.filter(|_| self.is_rich).and_then(styled),
+            styled: buffer.filter(|_| self.is_rich).and_then(Buffer::styled),
         }
     }
 }
 
 impl Seen {
-    fn draw(&mut self, buffer: Buffer) {
-        self.buffer = Some(buffer);
-        self.is_resyncing = false;
-    }
-
     fn printed(&self) -> String {
-        let drawn = self.buffer.as_ref().filter(|buffer| !is_blank(buffer));
-        let drawn = drawn.map(plain);
+        let drawn = self.buffer.get().filter(|buffer| !buffer.is_blank());
+        let drawn = drawn.map(Buffer::plain);
         drawn.or_else(|| self.output.clone()).unwrap_or_default()
     }
-}
-
-/// They are in ascending order and do not overlap, all in line numbers of the buffer.
-fn do_fit(splices: &[Splice], lines: usize) -> bool {
-    let mut least = 0;
-    splices.iter().all(|splice| {
-        let start = u64::from(splice.start);
-        let is_behind = start >= least;
-        least = start + u64::from(splice.delete);
-        is_behind && usize::try_from(least).is_ok_and(|end| end <= lines)
-    })
-}
-
-fn splice(lines: &mut Vec<Line>, splices: Vec<Splice>) {
-    // Backwards, so that the line numbers of the splices that are left stay right.
-    for splice in splices.into_iter().rev() {
-        let start = splice.start as usize;
-        lines.splice(start..start + splice.delete as usize, splice.insert);
-    }
-}
-
-fn is_blank(buffer: &Buffer) -> bool {
-    buffer.lines.iter().all(|line| line.text.trim().is_empty())
-}
-
-fn plain(buffer: &Buffer) -> String {
-    let lines: Vec<&str> = buffer.lines.iter().map(|line| line.text.as_str()).collect();
-    lines.join("\n")
-}
-
-fn styled(buffer: &Buffer) -> Option<Raw> {
-    let styled = Styled {
-        version: buffer.version,
-        lines: buffer.lines.iter().map(|line| &line.styled).collect(),
-    };
-    from_str(&json(&styled)).ok()
 }
 
 fn last_lines(text: &str) -> Vec<String> {
@@ -470,7 +478,9 @@ fn summary(input: &Raw) -> String {
 
 #[cfg(test)]
 mod tests {
-    use makima_protocol::tool::{ToolBodyParams, ToolBufResync, ToolHeadersParams};
+    use makima_protocol::tool::{
+        ToolBodyParams, ToolBufResync, ToolClick, ToolClickTarget, ToolHeadersParams,
+    };
     use serde_json::{Value, json};
     use test_case::test_case;
 
@@ -581,6 +591,40 @@ mod tests {
         assert_eq!(shown, ["a", "b"]);
     }
 
+    #[test_case(false ; "while_it_runs")]
+    #[test_case(true ; "once_it_is_over")]
+    fn a_click_goes_to_the_worker(is_over: bool) {
+        let (mut calls, mut journal) = (Calls::new(true), journal(&json!({})));
+        assert_eq!(calls.click(&journal, CALL, None), None);
+        shows(&mut calls, &["a"]);
+        calls.look(&journal, AGENT, CALL, true);
+        if is_over {
+            apply(&mut journal, &result("", false));
+        }
+        calls.click(&journal, CALL, None);
+        let sent = calls.click(&journal, CALL, Some(2)).unwrap();
+        let clicks = vec![ToolClickTarget::Header, ToolClickTarget::Body(2)];
+        let clicks = if is_over { clicks } else { Vec::new() };
+        let expected = ToolClick {
+            id: CALL.to_owned(),
+            target: ToolClickTarget::Body(2),
+            agent: AGENT.parse().ok(),
+            clicks: clicks.clone(),
+            detached: is_over,
+            theme: 0,
+        };
+        assert_eq!(sent, Call::new(TOOL_CLICK, &expected));
+        // After a lost link they are done again.
+        if let Some((_, asked)) = calls.ask_again(&journal).pop() {
+            let params = ToolBodyParams {
+                id: CALL.to_owned(),
+                agent: AGENT.parse().ok(),
+                clicks,
+            };
+            assert_eq!(asked, Call::new(TOOL_BODY, &params));
+        }
+    }
+
     #[test_case(&json!({ "t": "out", "id": CALL, "d": {} }), ToolState::Done ; "its_output")]
     #[test_case(&result("", false), ToolState::Done ; "its_result")]
     #[test_case(&result("", true), ToolState::Failed ; "a_result_that_is_an_error")]
@@ -599,6 +643,86 @@ mod tests {
         let (_, state, shown, _) = only(&calls, &journal);
         assert_eq!(state, ToolState::Failed);
         assert_eq!(shown, ["Background task lost: gone"]);
+    }
+
+    fn job(change: &Value) -> Value {
+        let mut state = json!({ "kind": "background_call", "id": "job" });
+        let fields = change.as_object().unwrap().clone();
+        state.as_object_mut().unwrap().extend(fields);
+        json!({ "t": "state", "d": { "agent": AGENT, "change": state } })
+    }
+
+    #[test_case("finished", "went", ToolState::Done, "went" ; "that_worked")]
+    #[test_case("failed", "exit 1", ToolState::Failed, "exit 1" ; "that_failed")]
+    #[test_case("lost", "panicked", ToolState::Failed, "Background task lost: panicked" ; "that_got_lost")]
+    #[test_case("interrupted", "", ToolState::Failed, "Background task interrupted: makima stopped" ; "that_was_interrupted")]
+    fn a_replay_shows_a_job_as_it_was_shown_live(
+        status: &str,
+        text: &str,
+        expected: ToolState,
+        line: &str,
+    ) {
+        let moved = job(&json!({ "op": "moved", "call": { "tool_use_id": CALL } }));
+        let ended = json!({ "status": status, "text": text });
+        let finished = job(&json!({ "op": "finished", "result": ended }));
+        let receipt = result("Running in the background.", false);
+        // It may end before its receipt is written.
+        for records in [[&moved, &receipt, &finished], [&moved, &finished, &receipt]] {
+            let (mut live, mut journal) = (Calls::new(false), journal(&json!({})));
+            let mut replayed = self::journal(&json!({}));
+            for record in records {
+                let change = apply(&mut journal, record);
+                live.recorded(&change);
+                apply(&mut replayed, record);
+                let shown = only(&live, &journal);
+                assert_eq!(shown, only(&Calls::new(false), &replayed));
+                // Its receipt is not its end.
+                let is_over = journal.outcome(CALL).is_some();
+                assert_eq!(shown.1 == ToolState::Running, !is_over);
+            }
+            let event = if status == "lost" {
+                json!({ "type": "background_lost", "id": CALL, "reason": text })
+            } else {
+                let is_error = expected == ToolState::Failed;
+                json!({ "type": "background_done", "id": CALL, "is_error": is_error })
+            };
+            hear(&mut live, &mut journal, &event);
+            let shown = only(&live, &journal);
+            assert_eq!(shown, only(&Calls::new(false), &replayed));
+            assert_eq!((shown.1, shown.2), (expected, vec![line.to_owned()]));
+        }
+    }
+
+    #[test]
+    fn a_job_runs_until_something_says_that_it_ended() {
+        let moved = job(&json!({ "op": "moved", "call": { "tool_use_id": CALL } }));
+        let receipt = result("Running in the background.", false);
+        let begun = || {
+            let mut journal = journal(&json!({}));
+            apply(&mut journal, &moved);
+            apply(&mut journal, &receipt);
+            let mut calls = Calls::new(false);
+            shows(&mut calls, &["line 1"]);
+            let shown = only(&calls, &journal);
+            assert_eq!(
+                (shown.1, shown.2),
+                (ToolState::Running, vec!["line 1".to_owned()])
+            );
+            (calls, journal)
+        };
+        // Its record could not be saved.
+        let (mut calls, mut journal) = begun();
+        let done = json!({ "type": "background_done", "id": CALL, "is_error": false });
+        hear(&mut calls, &mut journal, &done);
+        let shown = only(&calls, &journal);
+        assert_eq!(
+            (shown.1, shown.2),
+            (ToolState::Done, vec!["line 1".to_owned()])
+        );
+        // Its agent was closed.
+        let (calls, mut journal) = begun();
+        apply(&mut journal, &job(&json!({ "op": "dropped" })));
+        assert_eq!(only(&calls, &journal).1, ToolState::Failed);
     }
 
     #[test_case(json!({ "command": COMMAND, "description": "Build it" }), "Build it" ; "described")]
@@ -688,15 +812,13 @@ mod tests {
         calls.recorded(&change);
         assert_eq!(body(&mut calls, &journal).unwrap().0, "the result");
         let (call, asked) = calls.ask_again(&journal).remove(0);
+        assert_eq!(call, CALL);
         let params = ToolBodyParams {
             id: CALL.to_owned(),
             agent: AGENT.parse().ok(),
             clicks: Vec::new(),
         };
-        assert_eq!(
-            (call.as_str(), asked),
-            (CALL, Call::new(TOOL_BODY, &params))
-        );
+        assert_eq!(asked, Call::new(TOOL_BODY, &params));
         let answer = json!({ "body": { "version": 0, "lines": lines(&["drawn"]) } });
         let answer: Body = from_str(&answer.to_string()).unwrap();
         calls.drawn(CALL, answer);

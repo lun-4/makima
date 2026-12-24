@@ -20,6 +20,7 @@
 //!   nothing else.
 
 mod asks;
+mod buffer;
 mod calls;
 mod commands;
 mod composer;
@@ -30,6 +31,8 @@ mod live;
 mod queue;
 mod setup;
 mod surfaces;
+mod transcript;
+mod writers;
 
 #[cfg(test)]
 #[path = "../../tests/thread/journals.rs"]
@@ -40,16 +43,15 @@ use std::{collections::BTreeMap, mem, time::Duration};
 use makima_protocol::{
     acp::{SESSION_CANCEL, SESSION_PROMPT},
     method::{
-        ANSWERED, APPEARANCE, ASK_WITHDRAWN, COMMANDS_COMPLETE_UPDATE, COMMANDS_FRONTEND,
-        COMMANDS_LIST, COMMANDS_NEWS, COMMANDS_RUN, FILES_COMPLETE, FILES_LIST, JOURNAL,
-        JOURNAL_SAVED, JOURNAL_START, QUEUE_REMOVE, SESSION_ADMITTED, SESSION_BACKGROUND,
-        SESSION_CANCELLED, SESSION_CONFIG, SESSION_EVENT, SESSION_INPUT, SESSION_SYNC, STATE_GET,
-        STATE_SET, SUBSCRIBE, TOOL_BUF, TOOL_CLICK, TOOL_HEADERS, TOOL_REDRAWN, UI_ACTION,
-        UNSUBSCRIBED,
+        ANSWERED, APPEARANCE, ASK_WITHDRAWN, COMMANDS_COMPLETE_UPDATE, COMMANDS_LIST,
+        COMMANDS_NEWS, COMMANDS_RUN, FILES_COMPLETE, FILES_LIST, JOURNAL, JOURNAL_SAVED,
+        JOURNAL_START, MESSAGE_LABEL, MODELS_LIST, MODES_LIST, QUEUE_REMOVE, SESSION_ADMITTED,
+        SESSION_BACKGROUND, SESSION_CANCELLED, SESSION_CONFIG, SESSION_EVENT, SESSION_INPUT,
+        SESSION_STATE, SESSION_SYNC, STATE_GET, STATE_SET, SUBSCRIBE, TOOL_BUF, TOOL_HEADERS,
+        TOOL_REDRAWN, UNSUBSCRIBED,
     },
     queue::{FIELD_IN_USE, RAN_ALREADY},
     subscribe::{SessionParams, SubscribeParams},
-    tool::ToolClickTarget,
 };
 use serde::Serialize;
 use ukai_json::from_str;
@@ -60,11 +62,14 @@ use self::{
     calls::Calls,
     commands::{Commands, Search, Wish},
     composer::{Composer, MOST_RECALLED, Message, Picture, refuse_pictures},
-    errands::{Errand, Reply, Step as ErrandStep},
+    errands::{Errand, Reading, Reply, Step as ErrandStep},
     items::Items,
     journal::{Cursor, Journal},
     live::Lives,
     queue::Queue,
+    setup::Setups,
+    surfaces::{Surfaces, Todo},
+    writers::Writer,
 };
 use crate::{
     action::{ComposeAction, ThreadAction},
@@ -77,12 +82,12 @@ use crate::{
     values::{AskId, QuestionId, Raw, StreamId},
     view::{Agent, Notice, Place, Thread as Listed, ThreadLink, ThreadPart, View},
     wire::{
-        Admission, AskOver, Attachment, Body, BufferNews, CancelMeta, CancelOf, ClickOf,
-        CommandList, CommandNeed, CommandNews, CommandOutcome, CommandReport, Completion,
-        ConfigNews, Content, Entry, Failure, Happened, Headers, History, HistoryOf, OPEN_THREAD,
-        Page, PathCompletion, PromptMeta, PromptOf, READ_THREAD, ReadOf, Redrawn, ReplayStart,
-        RunOf, START, SavedUpTo, ScreenNews, Standing, Started, Stopped, Subscribed, ThreadOf,
-        UnqueueOf, Unqueued, Walked, Workplace,
+        Admission, AskOver, Attachment, Body, BufferNews, CancelMeta, CancelOf, CommandList,
+        CommandNews, CommandOutcome, CommandReport, Completion, ConfigNews, Content, Entry,
+        Failure, Happened, Headers, History, HistoryOf, OPEN_THREAD, Page, PathCompletion,
+        PromptMeta, PromptOf, READ_THREAD, ReadOf, Redrawn, ReplayStart, RunOf, START, SavedUpTo,
+        Standing, Started, Stopped, Subscribed, ThreadOf, ThreadsAsk, UnqueueOf, Unqueued, Walked,
+        Workplace, WriterName,
     },
 };
 
@@ -91,7 +96,6 @@ const LISTED_LIMIT: Duration = Duration::from_secs(2);
 /// As for the connection of the daemon part.
 const ALIVE_LIMIT: Duration = Duration::from_secs(4);
 const IDLE: &str = "idle";
-const ERROR_LEVEL: &str = "error";
 /// A message joins the turn that runs.
 const JOIN: &str = "join";
 const USER: &str = "user";
@@ -101,8 +105,9 @@ const OPENING: &str = "The thread is still being opened";
 const READ_ONLY: &str = "The folder of this thread is gone, so nothing can run there";
 const MAY_HAVE_ARRIVED: &str =
     "The link broke, and this may have arrived. Look before you send it again.";
+const LACKS_PICTURES: &str =
+    "The link broke while a message was taken back, and its pictures did not come back with it";
 const NO_PICTURE: &str = "this picture is not there";
-const NOT_BUILT: &str = "not built yet";
 
 /// What an answer of the worker is about.
 enum About {
@@ -128,6 +133,10 @@ enum About {
     Body(String),
     Search(Search),
     History,
+    /// What plugins call somebody who writes.
+    Name(Writer),
+    /// What the user wrote into a file.
+    Saved,
     /// Only a failure is told.
     Told,
 }
@@ -145,7 +154,7 @@ enum Step {
     /// The daemon reads the journal out, page by page.
     Reading {
         ask: AskId,
-        journal: Journal,
+        journal: Box<Journal>,
     },
     ReadOnly,
     /// Without a time, only the user or another way changes something.
@@ -185,8 +194,10 @@ struct Thread {
     workplaces: BTreeMap<String, Workplace>,
     /// Requests of the worker that wait for the daemon.
     errands: BTreeMap<AskId, (Raw, Errand)>,
-    /// On finished calls. The worker does all of them again on a fresh body.
-    clicks: BTreeMap<String, Vec<ToolClickTarget>>,
+    /// The same, for what a thread has.
+    readings: BTreeMap<AskId, (Raw, Box<Reading>)>,
+    setups: Setups,
+    surfaces: Surfaces,
     /// To be on screen next.
     wanted: Option<Place>,
     told: Told,
@@ -194,6 +205,7 @@ struct Thread {
 
 impl Thread {
     fn new(id: String, screen: &Look) -> Self {
+        let surfaces = Surfaces::new(&id, screen.is_rich);
         Self {
             id,
             appearance: screen.appearance.clone(),
@@ -214,7 +226,9 @@ impl Thread {
             commands: Commands::default(),
             workplaces: BTreeMap::new(),
             errands: BTreeMap::new(),
-            clicks: BTreeMap::new(),
+            readings: BTreeMap::new(),
+            setups: Setups::new(screen.is_rich),
+            surfaces,
             wanted: None,
             told: Told::default(),
         }
@@ -290,6 +304,15 @@ impl Thread {
                 if let Some(call) = items.ask_headers(id, journal, calls) {
                     self.ask(turn, &call, About::Headers);
                 }
+                for (writer, call) in self.items.ask_writers(&self.journal) {
+                    self.ask(turn, &call, About::Name(writer));
+                }
+                let root = self.journal.root().unwrap_or_default();
+                let is_working = self.lives.is_working(root);
+                let views = self.setups.views(&self.id, &self.journal, is_working);
+                if let Some(views) = views {
+                    self.notify(turn, &views);
+                }
             }
             _ => {}
         }
@@ -317,7 +340,7 @@ impl Thread {
             self.away(turn.now, format!("{name} is offline"));
         } else if is_read_only {
             let ask = self.read_on(turn, &machine, None);
-            let journal = Journal::default();
+            let journal = Box::default();
             self.step = Step::Reading { ask, journal };
         } else {
             self.connection = Some(Connection::open(turn, via));
@@ -336,15 +359,21 @@ impl Thread {
         self.alive_by = None;
         self.coming = None;
         self.errands.clear();
+        self.readings.clear();
+        self.setups.lost();
+        self.surfaces.lost();
         self.lives.lost();
         self.calls.lost();
         self.items.lost();
         self.asks.lost();
         self.commands.lost();
-        let (messages, may_have_arrived) = self.queue.lost();
-        composer.take_back(turn.known, messages);
-        if may_have_arrived {
+        let returned = self.queue.lost();
+        composer.take_back(turn.known, returned.messages);
+        if returned.may_have_arrived {
             self.tell(turn, MAY_HAVE_ARRIVED.to_owned(), true);
+        }
+        if returned.lacks_pictures {
+            self.tell(turn, LACKS_PICTURES.to_owned(), true);
         }
     }
 
@@ -401,6 +430,7 @@ impl Thread {
         for (call, asked) in self.calls.ask_again(&self.journal) {
             self.ask(turn, &asked, About::Body(call));
         }
+        self.surfaces.ready();
     }
 
     fn ask_history(&mut self, turn: &mut Turn<'_>) {
@@ -421,11 +451,29 @@ impl Thread {
         turn.out.ask(asker, Call::new(READ_THREAD, &of))
     }
 
+    /// For a plugin, maybe of another thread.
+    fn read_for(
+        &mut self,
+        turn: &mut Turn<'_>,
+        question: Raw,
+        reading: Box<Reading>,
+        after_ord: Option<u64>,
+    ) {
+        let of = ReadOf {
+            machine: &reading.machine,
+            thread: &reading.thread,
+            after_ord,
+        };
+        let asker = Asker::Thread(self.id.clone());
+        let ask = turn.out.ask(asker, Call::new(READ_THREAD, &of));
+        self.readings.insert(ask, (question, reading));
+    }
+
     fn read_page(
         &mut self,
         turn: &mut Turn<'_>,
         composer: &mut Composer,
-        mut journal: Journal,
+        mut journal: Box<Journal>,
         answer: &Result<Raw, Failure>,
     ) {
         let page: Page = match answer {
@@ -446,12 +494,13 @@ impl Thread {
             self.step = Step::Reading { ask, journal };
             return;
         }
-        self.journal = journal;
+        self.journal = *journal;
         self.cursor = Cursor::default();
         self.lives.rests(&self.journal);
         self.items.replaced();
         self.asks.rest();
         self.queue.rests();
+        self.surfaces.rest();
         self.step = Step::ReadOnly;
         self.lost = None;
         self.pauses.worked();
@@ -478,6 +527,20 @@ impl Thread {
             let (reply, place) = errands::end(errand, said);
             self.reply(turn, &question, reply);
             self.wanted = place.or(self.wanted.take());
+        } else if let Some((question, mut reading)) = self.readings.remove(&ask) {
+            let page = match answer {
+                Ok(answer) => read::<Page>(turn.out, READ_THREAD, answer),
+                Err(failure) => {
+                    return self.reply(turn, &question, errands::refusal(&failure.message));
+                }
+            };
+            let Some(page) = page else {
+                return self.reply(turn, &question, errands::refusal(NOT_HERE));
+            };
+            match reading.read(turn.out, &page) {
+                Some(last) => self.read_for(turn, question, reading, Some(last)),
+                None => self.reply(turn, &question, reading.end(turn.known)),
+            }
         }
     }
 
@@ -508,7 +571,7 @@ impl Thread {
             }
             Heard::Question(question) => {
                 if !self.is_left {
-                    self.hear_question(turn, &question);
+                    self.hear_question(turn, composer, &question);
                 }
             }
             Heard::Answer {
@@ -570,11 +633,30 @@ impl Thread {
                 }
             }
             SESSION_CONFIG => {
-                if let Some(ConfigNews { agent, config }) = read(out, method, params) {
-                    match config {
-                        Some(config) => self.workplaces.insert(agent, config),
-                        None => self.workplaces.remove(&agent),
+                if let Some(news) = read::<ConfigNews>(out, method, params) {
+                    let config = news.config.as_ref();
+                    let workplace = config.and_then(|it| read::<Workplace>(out, method, it));
+                    match workplace {
+                        Some(workplace) => self.workplaces.insert(news.agent.clone(), workplace),
+                        None => self.workplaces.remove(&news.agent),
                     };
+                    let journal = self.coming.as_ref().unwrap_or(&self.journal);
+                    self.setups.configured(journal, news);
+                }
+            }
+            SESSION_STATE => {
+                if let Some(news) = read(out, method, params) {
+                    self.setups.stands(&news);
+                }
+            }
+            MODES_LIST => {
+                if let Some(modes) = read(out, method, params) {
+                    self.setups.have_modes(modes);
+                }
+            }
+            MODELS_LIST => {
+                if let Some(models) = read(out, method, params) {
+                    self.setups.have_models(models);
                 }
             }
             SESSION_ADMITTED => {
@@ -635,13 +717,81 @@ impl Thread {
                     self.commands.completed(composer.writing(), completion);
                 }
             }
-            UI_ACTION => {
-                if let Some(ScreenNews::Notice { text, level }) = read(out, method, params) {
-                    out.notice(text, level == ERROR_LEVEL);
+            UNSUBSCRIBED => self.lost(turn, composer, CLOSED_THERE.to_owned()),
+            _ => {
+                if self.surfaces.hear(out, turn.now, method, params) {
+                    self.do_todos(turn, composer);
                 }
             }
-            UNSUBSCRIBED => self.lost(turn, composer, CLOSED_THERE.to_owned()),
-            _ => {}
+        }
+    }
+
+    /// What plugins or the user want, as [`Surfaces`] understood it.
+    fn do_todos(&mut self, turn: &mut Turn<'_>, composer: &mut Composer) {
+        for todo in self.surfaces.take_todos() {
+            match todo {
+                Todo::Tell(call) => self.notify(turn, &call),
+                Todo::Save(call) => {
+                    self.ask(turn, &call, About::Saved);
+                }
+                Todo::Reply(reply) => self.answer(turn, &reply),
+                Todo::Refuse {
+                    request,
+                    code,
+                    message,
+                } => self.reply(turn, &request, Reply::Refusal(code, message)),
+                Todo::Session { request, asked } => self.run(turn, request, asked),
+                Todo::NewThread => self.wanted = Some(Place::NewThread),
+                Todo::Turn { is_next } => self.turn_on(is_next),
+                Todo::DeleteNewest => {
+                    let agent = self.items.agent(&self.journal);
+                    if let Some(id) = self.queue.newest(agent) {
+                        self.unqueue(turn, &id, false);
+                    }
+                }
+                Todo::Mention => {
+                    composer.mention(turn.known);
+                    self.look_for(turn, composer);
+                }
+                Todo::NamesChanged { is_thinking } => self.items.names_changed(is_thinking),
+            }
+        }
+    }
+
+    /// Shows the agent after or before the one on screen.
+    fn turn_on(&mut self, is_next: bool) {
+        let agents = self.journal.agents();
+        let shown = self.items.agent(&self.journal);
+        let place = agents.iter().position(|agent| agent.id == shown);
+        let place = place.and_then(|place| {
+            if is_next {
+                place.checked_add(1)
+            } else {
+                place.checked_sub(1)
+            }
+        });
+        if let Some(agent) = place.and_then(|place| agents.into_iter().nth(place)) {
+            let agent = Some(agent.id).filter(|id| self.journal.root() != Some(id));
+            self.items.turn_to(agent);
+        }
+    }
+
+    /// Does what a plugin asks about threads.
+    fn run(&mut self, turn: &mut Turn<'_>, question: Raw, asked: ThreadsAsk) {
+        let Some(here) = turn.known.thread(&self.id) else {
+            return self.refuse(turn, &question);
+        };
+        match errands::begin(turn.known, here, asked) {
+            ErrandStep::Reply(reply) => self.reply(turn, &question, reply),
+            ErrandStep::Go(place, reply) => {
+                self.wanted = Some(place);
+                self.reply(turn, &question, reply);
+            }
+            ErrandStep::Ask(call, errand) => {
+                let ask = turn.out.ask(Asker::Thread(self.id.clone()), call);
+                self.errands.insert(ask, (question, errand));
+            }
+            ErrandStep::Read(reading) => self.read_for(turn, question, reading, None),
         }
     }
 
@@ -656,6 +806,7 @@ impl Thread {
             journal.name(&agent, &described.name);
         }
         self.lives.happened(turn.out, &agent, &happened);
+        self.setups.happened(journal, &agent, &happened.event);
         self.calls.happened(journal, happened.event);
     }
 
@@ -668,43 +819,20 @@ impl Thread {
         }
     }
 
-    fn hear_question(&mut self, turn: &mut Turn<'_>, question: &Question) {
+    fn hear_question(&mut self, turn: &mut Turn<'_>, composer: &mut Composer, question: &Question) {
         let Question { id, method, params } = question;
+        let (out, now) = (&mut *turn.out, turn.now);
+        if self.surfaces.asked(out, now, id.clone(), method, params) {
+            return self.do_todos(turn, composer);
+        }
         let info = turn.known.thread(&self.id);
-        let step = match method.as_str() {
-            UI_ACTION => match (read(turn.out, method, params), info) {
-                (Some(ScreenNews::Threads { request }), Some(here)) => {
-                    Some(errands::begin(turn.known, here, request))
-                }
-                _ => None,
-            },
-            COMMANDS_FRONTEND => {
-                let need = read::<CommandNeed>(turn.out, method, params);
-                need.map(|need| errands::serve(&need.request))
-            }
-            _ => {
-                let machine = info.map_or("", |info| &info.machine);
-                let machine = turn.known.machine_name(machine).unwrap_or(machine);
-                let Some(ask) = asks::ask(turn.out, method, params, machine) else {
-                    return self.refuse(turn, id);
-                };
-                if let Some(reply) = self.asks.asked(id.clone(), ask) {
-                    self.answer(turn, &reply);
-                }
-                return;
-            }
+        let machine = info.map_or("", |info| &info.machine);
+        let machine = turn.known.machine_name(machine).unwrap_or(machine);
+        let Some(ask) = asks::ask(turn.out, method, params, machine) else {
+            return self.refuse(turn, id);
         };
-        match step {
-            Some(ErrandStep::Reply(reply)) => self.reply(turn, id, reply),
-            Some(ErrandStep::Go(place, reply)) => {
-                self.wanted = Some(place);
-                self.reply(turn, id, reply);
-            }
-            Some(ErrandStep::Ask(call, errand)) => {
-                let ask = turn.out.ask(Asker::Thread(self.id.clone()), call);
-                self.errands.insert(ask, (id.clone(), errand));
-            }
-            None => self.refuse(turn, id),
+        if let Some(reply) = self.asks.asked(id.clone(), ask) {
+            self.answer(turn, &reply);
         }
     }
 
@@ -742,7 +870,10 @@ impl Thread {
             (About::Open, Ok(_)) => self.opened(turn),
             (About::Subscribe, Ok(answer)) => {
                 match read::<Subscribed>(turn.out, SUBSCRIBE, &answer) {
-                    Some(how) => self.subscribed(turn, &how),
+                    Some(how) => {
+                        self.subscribed(turn, &how);
+                        self.do_todos(turn, composer);
+                    }
                     None => self.lost(turn, composer, NOT_HERE.to_owned()),
                 }
             }
@@ -787,9 +918,17 @@ impl Thread {
                     composer.remembers(entries);
                 }
             }
+            (About::Name(writer), Ok(name)) => {
+                let name = read::<WriterName>(turn.out, MESSAGE_LABEL, &name);
+                self.items.named(writer, name.and_then(|name| name.label));
+            }
+            (About::Saved, answer) => {
+                self.surfaces.saved(turn.out, answer.as_ref().map(drop));
+                self.do_todos(turn, composer);
+            }
             (About::Told, Err(failure)) => self.tell(turn, failure.message, true),
             (
-                About::Asked | About::Headers | About::Body(_) | About::History,
+                About::Asked | About::Headers | About::Body(_) | About::History | About::Name(_),
                 Err(Failure { message, .. }),
             ) => turn.out.log(format!("a worker did not answer: {message}")),
             (About::Alive | About::Told, _) => {}
@@ -880,7 +1019,13 @@ impl Thread {
                     self.ask(turn, &asked, About::Body(call));
                 }
             }
-            ThreadAction::Click { call, line } => self.click(turn, call, line),
+            ThreadAction::Click { call, line } => {
+                if self.is_ready()
+                    && let Some(clicked) = self.calls.click(&self.journal, &call, line)
+                {
+                    self.notify(turn, &clicked);
+                }
+            }
             ThreadAction::Picture {
                 question,
                 item,
@@ -924,8 +1069,19 @@ impl Thread {
                 let reply = self.asks.done(&ask);
                 self.answer_all(turn, reply);
             }
-            ThreadAction::Configure(_) | ThreadAction::Surface { .. } => {
-                turn.out.log(NOT_BUILT.to_owned());
+            ThreadAction::Configure(change) => {
+                if let Some(reason) = self.barred() {
+                    return turn.out.notice(reason.to_owned(), true);
+                }
+                let agent = self.agent().unwrap_or_default();
+                let call = Setups::configure(&self.id, &agent, &change);
+                self.ask(turn, &call, About::Told);
+            }
+            ThreadAction::Surface { name, id, event } => {
+                let agent = self.items.agent(&self.journal);
+                let (out, now) = (&mut *turn.out, turn.now);
+                self.surfaces.event(out, now, agent, (&name, id), &event);
+                self.do_todos(turn, composer);
             }
         }
     }
@@ -934,33 +1090,6 @@ impl Thread {
         if let Some(reply) = reply {
             self.answer(turn, &reply);
         }
-    }
-
-    fn click(&mut self, turn: &mut Turn<'_>, call: String, line: Option<u32>) {
-        if !self.is_ready() {
-            return;
-        }
-        let target = line.map_or(ToolClickTarget::Header, |line| {
-            ToolClickTarget::Body(line as usize)
-        });
-        let is_over = self.journal.has_ended(&call);
-        let clicks = if is_over {
-            let clicks = self.clicks.entry(call.clone()).or_default();
-            clicks.push(target);
-            clicks.as_slice()
-        } else {
-            &[]
-        };
-        let agent = self.items.agent(&self.journal);
-        let of = ClickOf {
-            id: &call,
-            target,
-            agent: Some(agent).filter(|agent| !agent.is_empty()),
-            clicks,
-            detached: is_over,
-        };
-        let call = Call::new(TOOL_CLICK, &of);
-        self.notify(turn, &call);
     }
 
     fn compose(&mut self, turn: &mut Turn<'_>, composer: &mut Composer, act: ComposeAction) {
@@ -1112,7 +1241,7 @@ impl Thread {
             return turn.out.notice(reason.to_owned(), true);
         }
         let agent = self.agent().unwrap_or_default();
-        let Some((id, text)) = self.queue.entry(&agent, id) else {
+        let Some((id, waits)) = self.queue.entry(&agent, id) else {
             return turn.out.notice(RAN_ALREADY.to_owned(), false);
         };
         let about = if is_edited {
@@ -1122,7 +1251,7 @@ impl Thread {
         };
         let request = self.remove(turn, &agent, &id, about);
         if let Some(request) = request.filter(|_| is_edited) {
-            self.queue.takes_back(vec![(request, text)]);
+            self.queue.takes_back(vec![(request, waits)]);
         }
     }
 
@@ -1142,9 +1271,9 @@ impl Thread {
             return;
         };
         let mut asked = Vec::new();
-        for (id, text) in self.queue.messages(&agent) {
+        for (id, waits) in self.queue.messages(&agent) {
             let request = self.remove(turn, &agent, &id, About::Stop);
-            asked.extend(request.map(|request| (request, text)));
+            asked.extend(request.map(|request| (request, waits)));
         }
         if !asked.is_empty() {
             self.queue.takes_back(asked);
@@ -1166,7 +1295,8 @@ impl Thread {
             Step::Unlisted { until } | Step::Resting { until } => until,
             _ => None,
         };
-        of_step.into_iter().chain(self.alive_by).min()
+        let of_link = of_step.into_iter().chain(self.alive_by);
+        of_link.chain(self.surfaces.deadline()).min()
     }
 
     fn late(&mut self, turn: &mut Turn<'_>, composer: &mut Composer) {
@@ -1185,6 +1315,8 @@ impl Thread {
             Step::Resting { until } if until.is_some_and(is_over) => self.step = Step::Unreachable,
             _ => {}
         }
+        self.surfaces.late(turn.now);
+        self.do_todos(turn, composer);
     }
 
     fn link(&self) -> ThreadLink {
@@ -1224,7 +1356,11 @@ impl Thread {
             }
             let agent = shown.unwrap_or_default();
             self.items.show(&self.journal, &mut self.calls, parts);
+            let writer = self.items.live_writer(&self.journal);
+            self.lives.written_by(writer);
             self.lives.show(&agent, parts);
+            self.setups.show(&agent, parts);
+            self.surfaces.show(&agent, parts);
             self.calls.show(&self.journal, parts);
             self.queue.show(&agent, parts);
         }
@@ -1361,7 +1497,11 @@ impl Threads {
         } = self;
         leaving.retain_mut(|thread| {
             let is_held = composers.get(&thread.id).is_some_and(Composer::is_held);
-            let is_kept = thread.is_ready() && (is_held || !thread.queue.is_settled());
+            let is_busy = !thread.queue.is_settled() || thread.surfaces.is_saving();
+            let is_kept = thread.is_ready() && (is_held || is_busy);
+            if !is_kept {
+                thread.surfaces.left(turn.out);
+            }
             if !is_kept && let Some(connection) = thread.connection.take() {
                 turn.out.close(connection.stream);
             }
@@ -1531,6 +1671,10 @@ impl Part for Threads {
 
 #[cfg(test)]
 mod tests {
+    use makima_protocol::method::{
+        EDITOR_SAVE, SESSION_CONFIG, SESSION_CONFIGURE, SESSION_INPUT, UI_ACTION, VIEWS, WIN_EVENT,
+        WIN_OPEN,
+    };
     use serde_json::{Value, json};
     use test_case::test_case;
 
@@ -1704,6 +1848,161 @@ mod tests {
             Some(message) => assert_eq!(reply["error"]["message"], message),
             None => assert_eq!(reply["result"], OTHER),
         }
+    }
+
+    /// All that is shown once the screen has drawn what was there before.
+    fn drawn(replay: &mut Replay, mut effects: Vec<Effect>) -> Vec<Effect> {
+        effects.extend(replay.give(Input::Drawn));
+        effects
+    }
+
+    /// The state of a surface that came last.
+    fn surface(effects: &[Effect], wanted: &str) -> Option<Value> {
+        let views = Replay::views(effects).into_iter();
+        let mut states = views.filter_map(|view| match view {
+            View::Thread {
+                part: ThreadPart::Surface(surface),
+                ..
+            } if surface.name == wanted => surface.state,
+            _ => None,
+        });
+        let state = states.next_back()?;
+        serde_json::from_str(state.text()).ok()
+    }
+
+    fn touch(replay: &mut Replay, name: &str, id: u64, event: &Value) -> Vec<Effect> {
+        let event = from_str(&event.to_string()).unwrap();
+        let name = name.to_owned();
+        replay.give(act(ThreadAction::Surface { name, id, event }))
+    }
+
+    #[test]
+    fn a_window_of_a_plugin_goes_both_ways() {
+        let mut replay = ready();
+        let window = json!({ "win": 3, "config": { "title": TITLE }, "focus": true, "sized_by": 1,
+            "buffer": { "version": 0, "lines": [] } });
+        let effects = replay.says(WORKER, &json!({ "method": WIN_OPEN, "params": window }));
+        let effects = drawn(&mut replay, effects);
+        assert_eq!(
+            surface(&effects, "window").unwrap()["config"]["title"],
+            TITLE
+        );
+        let event = json!({ "type": "close" });
+        let sent = &Replay::written(&touch(&mut replay, "window", 3, &event), WORKER)[0];
+        assert_eq!(sent["method"], WIN_EVENT);
+        assert_eq!(sent["params"], json!({ "win": 3, "event": event }));
+        replay.assert_same_again();
+    }
+
+    #[test]
+    fn a_thread_that_was_left_waits_until_a_file_is_saved() {
+        let mut replay = ready();
+        let file = json!({ "type": "open_editor", "edit": "e", "file_name": "a", "content": "" });
+        let asked = json!({ "id": "x", "method": UI_ACTION, "params": file });
+        let effects = replay.says(WORKER, &asked);
+        let shown = surface(&drawn(&mut replay, effects), "editor").unwrap();
+        let revision = &shown["field"]["revision"];
+        let write = json!({ "type": "write", "revision": revision, "text": TEXT, "caret": 0 });
+        touch(&mut replay, "editor", 1, &write);
+        let effects = touch(&mut replay, "editor", 1, &json!({ "type": "save" }));
+        let saved = &Replay::written(&effects, WORKER)[0];
+        assert_eq!(
+            (&saved["method"], &saved["params"]["content"]),
+            (&json!(EDITOR_SAVE), &json!(TEXT))
+        );
+        let thread = THREAD.to_owned();
+        assert!(!closes(&replay.give(Input::Act(Action::Leave { thread }))));
+        let id = saved["id"].as_u64().unwrap();
+        assert!(closes(&replay.says(WORKER, &answer(id, &Value::Null))));
+    }
+
+    #[test]
+    fn plugins_see_the_setup_and_the_user_changes_it() {
+        let mut replay = ready();
+        let model = json!({ "id": { "provider": "mock", "id": "slow" }, "context_window": 1, "vision": true });
+        let config = json!({ "generation": 0, "model": model, "settings": { "thinking": "off", "fast": false },
+            "workflow": false, "mode": { "id": "build" }, "cwd": "/home" });
+        let params = json!({ "agent": ROOT, "config": config });
+        let effects = replay.says(
+            WORKER,
+            &json!({ "method": SESSION_CONFIG, "params": params }),
+        );
+        assert_eq!(methods(&effects, WORKER), [VIEWS]);
+        let params = json!({ "agent": ROOT, "status": "running", "presentation": 1 });
+        let running = json!({ "method": SESSION_INPUT, "params": params });
+        let effects = replay.says(WORKER, &running);
+        let views = &Replay::written(&effects, WORKER)[0]["params"];
+        assert_eq!(views["agents"][0]["status"], "streaming");
+        assert!(methods(&replay.says(WORKER, &running), WORKER).is_empty());
+        let change = json!({ "type": "toggle_fast" });
+        let raw = from_str(&change.to_string()).unwrap();
+        let effects = replay.give(act(ThreadAction::Configure(raw)));
+        let sent = &Replay::written(&effects, WORKER)[0];
+        assert_eq!(
+            (&sent["method"], &sent["params"]["change"]),
+            (&json!(SESSION_CONFIGURE), &change)
+        );
+    }
+
+    #[test_case("messages" ; "its_messages")]
+    #[test_case("read" ; "all_of_it")]
+    fn a_plugin_reads_another_thread(wanted: &str) {
+        const PAGES: [StreamId; 2] = [StreamId(3), StreamId(4)];
+        let mut replay = ready();
+        let message =
+            |id: &str| json!({ "role": "user", "content": [{ "type": "text", "text": id }] });
+        let record =
+            |id: &str| json!({ "t": "msg", "id": id, "agent": ROOT, "d": message(id) }).to_string();
+        let asked = json!({ "type": wanted, "id": OTHER, "last": 1 });
+        let mut effects = asks(&mut replay, &asked);
+        for (number, page) in PAGES.into_iter().enumerate() {
+            assert_eq!(Replay::opened(&effects), [page]);
+            let asked = replay.says(page, &answer(1, &json!({ "node": DESK })));
+            let params = &Replay::written(&asked, page)[0]["params"];
+            assert_eq!(params["thread"], OTHER);
+            assert_eq!(
+                params["after_ord"],
+                if number == 0 { Value::Null } else { json!(0) }
+            );
+            let records = json!([[number, record(&number.to_string())]]);
+            let said = json!({ "records": records, "more": number == 0 });
+            effects = replay.says(page, &answer(2, &said));
+        }
+        let result = &Replay::written(&effects, WORKER)[0]["result"];
+        if wanted == "read" {
+            assert_eq!(
+                (&result["title"], &result["updated_at"]),
+                (&json!(TITLE), &json!(5))
+            );
+            assert_eq!(result["usage"]["total"]["input"], 0);
+        } else {
+            assert_eq!(*result, json!([message("1")]));
+        }
+    }
+
+    #[test_case(1, true ; "with_pictures")]
+    #[test_case(0, false ; "without")]
+    fn a_link_that_breaks_while_a_message_comes_back(images: u32, is_told: bool) {
+        let mut replay = ready();
+        let id = json!({ "submission": 1 });
+        let queue = json!([{ "id": id, "type": "message", "text": TEXT, "images": images }]);
+        let params =
+            json!({ "agent": ROOT, "status": "running", "presentation": 1, "queue": queue });
+        replay.says(
+            WORKER,
+            &json!({ "method": SESSION_INPUT, "params": params }),
+        );
+        replay.give(Input::Drawn);
+        replay.give(act(ThreadAction::EditQueued { id: id.to_string() }));
+        let reason = None;
+        let effects = replay.give(Input::Closed {
+            stream: WORKER,
+            reason,
+        });
+        let effects = drawn(&mut replay, effects);
+        let views = Replay::views(&effects);
+        let is_it = |view: &View| matches!(view, View::Notice(it) if it.text == LACKS_PICTURES);
+        assert_eq!(views.iter().any(is_it), is_told);
     }
 
     #[test_case(&json!({ "type": "delete", "id": "gone" }) ; "about_a_thread_that_is_gone")]

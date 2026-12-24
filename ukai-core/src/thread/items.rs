@@ -12,6 +12,7 @@ use crate::{
     thread::{
         calls::Calls,
         journal::{Change, Journal, Piece},
+        writers::{Writer, Writers},
     },
     view::{Item, ThreadPart},
 };
@@ -32,6 +33,9 @@ pub(crate) struct Items {
     wants_earlier: bool,
     /// Calls came on screen that maybe nobody named.
     has_new_calls: bool,
+    writers: Writers,
+    /// They have another name than the screen shows.
+    renamed: BTreeSet<Writer>,
 }
 
 /// What one step has room for. The first item always fits.
@@ -63,6 +67,8 @@ impl Default for Items {
             is_cut: false,
             wants_earlier: false,
             has_new_calls: false,
+            writers: Writers::default(),
+            renamed: BTreeSet::new(),
         }
     }
 }
@@ -107,6 +113,45 @@ impl Items {
     /// Everything that was asked is void.
     pub(crate) fn lost(&mut self) {
         self.has_new_calls = true;
+        self.writers.lost();
+    }
+
+    /// Asks the worker what plugins call those who wrote what is on screen, each with whom it is
+    /// about. For when [`Self::ask_headers`] is.
+    pub(crate) fn ask_writers(&mut self, journal: &Journal) -> Vec<(Writer, Call)> {
+        self.writers.ask(journal)
+    }
+
+    /// The answer to one of them. Without a name nobody is named.
+    pub(crate) fn named(&mut self, writer: Writer, name: Option<String>) {
+        if self.writers.answered(&writer, name) {
+            self.renamed.insert(writer);
+        }
+    }
+
+    /// Plugins name writers in another way now.
+    pub(crate) fn names_changed(&mut self, is_thinking: bool) {
+        self.writers.changed(is_thinking);
+    }
+
+    /// Who writes now, for [`Lives::written_by`](super::live::Lives::written_by).
+    pub(crate) fn live_writer(&mut self, journal: &Journal) -> Option<String> {
+        let agent = self.agent(journal).to_owned();
+        let generation = journal.generation(&agent)?;
+        self.writers.name(Writer {
+            agent,
+            is_thinking: false,
+            generation,
+        })
+    }
+
+    /// As it is shown now.
+    fn item(&mut self, journal: &Journal, calls: &Calls, agent: &str, piece: &Piece) -> Item {
+        let mut item = calls.item(journal, piece);
+        if let Item::Agent { writer, .. } | Item::Thinking { writer, .. } = &mut item {
+            *writer = writer_of(agent, piece).and_then(|it| self.writers.name(it));
+        }
+        item
     }
 
     /// Asks the worker for headers that it did not give yet. For after every step, and once a link
@@ -124,7 +169,7 @@ impl Items {
         let shown = pieces.take(self.told - self.first);
         let ids = shown.filter_map(|piece| match piece {
             Piece::Call(call) => Some(call.id.clone()),
-            Piece::User { .. } | Piece::Said(_) => None,
+            Piece::User { .. } | Piece::Answer { .. } | Piece::Note { .. } => None,
         });
         calls.ask_headers(session, ids)
     }
@@ -149,6 +194,7 @@ impl Items {
                 parts.push(part(0, 0, Vec::new()));
             }
             self.is_cut = false;
+            self.renamed.clear();
             self.told = total;
             self.first = total;
             self.show_before(journal, calls, &agent, &mut room, parts);
@@ -176,7 +222,7 @@ impl Items {
     ) {
         let after = journal.len(agent) - self.first;
         let before = journal.pieces(agent, 0).rev().skip(after);
-        let before = before.map(|piece| calls.item(journal, piece));
+        let before = before.map(|piece| self.item(journal, calls, agent, piece));
         let mut items: Vec<Item> = before.take_while(|item| room.takes(item)).collect();
         if !items.is_empty() {
             items.reverse();
@@ -194,19 +240,25 @@ impl Items {
         room: &mut Room,
         parts: &mut Vec<ThreadPart>,
     ) {
-        if changed.is_empty() {
+        let renamed = mem::take(&mut self.renamed);
+        if changed.is_empty() && renamed.is_empty() {
             return;
         }
         let mut run: Option<(usize, Vec<Item>)> = None;
         let pieces = journal.pieces(agent, self.first);
         for (at, piece) in (self.first..self.told).zip(pieces) {
-            let Piece::Call(call) = piece else { continue };
-            if !changed.contains(&call.id) {
-                continue;
-            }
-            let item = calls.item(journal, piece);
+            let writer = writer_of(agent, piece).filter(|writer| renamed.contains(writer));
+            let call = match piece {
+                Piece::Call(call) if changed.contains(&call.id) => Some(call),
+                _ if writer.is_some() => None,
+                _ => continue,
+            };
+            let item = self.item(journal, calls, agent, piece);
             if !room.takes(&item) {
-                calls.put_off(&call.id);
+                self.renamed.extend(writer);
+                if let Some(call) = call {
+                    calls.put_off(&call.id);
+                }
                 continue;
             }
             match &mut run {
@@ -229,13 +281,28 @@ impl Items {
         parts: &mut Vec<ThreadPart>,
     ) {
         let new = journal.pieces(agent, self.told);
-        let new = new.map(|piece| calls.item(journal, piece));
+        let new = new.map(|piece| self.item(journal, calls, agent, piece));
         let items: Vec<Item> = new.take_while(|item| room.takes(item)).collect();
         if mem::take(&mut self.is_cut) || !items.is_empty() {
             let at = self.told;
             self.told += items.len();
             parts.push(part(self.told, at, items));
         }
+    }
+}
+
+fn writer_of(agent: &str, piece: &Piece) -> Option<Writer> {
+    match piece {
+        Piece::Answer {
+            is_thinking,
+            generation,
+            ..
+        } => Some(Writer {
+            agent: agent.to_owned(),
+            is_thinking: *is_thinking,
+            generation: (*generation)?,
+        }),
+        Piece::User { .. } | Piece::Note { .. } | Piece::Call(_) => None,
     }
 }
 
@@ -262,6 +329,12 @@ fn size(item: &Item) -> usize {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use makima_domain::{Effort, ModelId, ModelSelection, ModelSettings, ThinkingConfig};
+    use makima_protocol::{
+        frontend::{LabelAgent, LabelParams},
+        method::MESSAGE_LABEL,
+        ui::MessageLabel,
+    };
     use serde_json::{Value, json};
     use test_case::test_case;
 
@@ -269,6 +342,7 @@ pub(crate) mod tests {
     use crate::out::Out;
 
     const ROOT: &str = "root";
+    const AGENT: &str = "CiM7WjYTqWDzhkpJRaNin";
     const CHILD: &str = "child";
     const GAP: &str = "?";
 
@@ -443,6 +517,55 @@ pub(crate) mod tests {
         thread.record([of(CHILD, "d")]);
         thread.step();
         assert_eq!(thread.texts(), ["a", "b"]);
+    }
+
+    #[test]
+    fn whoever_wrote_is_named_once_the_name_is_there() {
+        const NAME: &str = "slow";
+        let config = json!({ "kind": "config", "model": { "provider": "mock", "id": NAME },
+            "thinking": { "kind": "effort", "level": "high" }, "fast": false, "mode": { "id": "build" } });
+        let config =
+            json!({ "t": "state", "d": { "agent": AGENT, "generation": 1, "change": config } });
+        let mut thread = Thread::new([config, of(AGENT, "a"), of(AGENT, "b")]);
+        let writers = |thread: &Thread| {
+            let writers = thread.screen.0.iter().map(|item| match item {
+                Some(Item::Agent { writer, .. }) => writer.clone(),
+                other => panic!("{other:?}"),
+            });
+            writers.collect::<Vec<_>>()
+        };
+        assert!(thread.items.ask_writers(&thread.journal).is_empty());
+        thread.step();
+        assert_eq!(writers(&thread), [None, None]);
+        let (writer, call) = thread.items.ask_writers(&thread.journal).remove(0);
+        let params = LabelParams {
+            label: MessageLabel::Assistant,
+            agent: LabelAgent {
+                id: AGENT.parse().unwrap(),
+                name: None,
+                parent: None,
+            },
+            model: ModelSelection::new(
+                ModelId::new("mock", NAME),
+                ModelSettings {
+                    thinking: ThinkingConfig::Effort(Effort::High),
+                    fast: false,
+                },
+            ),
+            mode: "build".to_owned(),
+            generation: 1,
+        };
+        assert_eq!(call, Call::new(MESSAGE_LABEL, &params));
+        assert!(thread.items.ask_writers(&thread.journal).is_empty());
+        thread.items.named(writer, Some(NAME.to_owned()));
+        assert_eq!(thread.step(), 2);
+        let name = Some(NAME.to_owned());
+        assert_eq!(writers(&thread), [name.clone(), name.clone()]);
+        assert_eq!(thread.items.live_writer(&thread.journal), name);
+        thread.items.names_changed(false);
+        assert_eq!(thread.items.ask_writers(&thread.journal).len(), 1);
+        thread.items.lost();
+        assert_eq!(thread.items.ask_writers(&thread.journal).len(), 1);
     }
 
     #[test]

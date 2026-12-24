@@ -499,4 +499,61 @@ mod tests {
         };
         assert_eq!(from_str(&to_string(&form).unwrap()).ok(), Some(form));
     }
+
+    #[test]
+    fn what_a_thread_shows_comes_out_of_json_as_it_went_in() {
+        let raw = |text: &str| from_str::<Raw>(text).unwrap();
+        let styled = || Some(raw(r#"{"version":1,"lines":[{"spans":[]}]}"#));
+        let text = String::new;
+        let parts = [
+            ThreadPart::Link(ThreadLink::Lost {
+                since: Time(1),
+                reason: text(),
+            }),
+            ThreadPart::Items {
+                total: 2,
+                at: 1,
+                items: vec![Item::Tool {
+                    call: text(),
+                    name: text(),
+                    header: text(),
+                    state: ToolState::Failed,
+                    lines: vec![text()],
+                    duration_ms: None,
+                }],
+            },
+            ThreadPart::Live(Live::default()),
+            ThreadPart::Body {
+                call: text(),
+                text: text(),
+                styled: styled(),
+            },
+            ThreadPart::Asks(vec![Ask::Permission {
+                id: text(),
+                from: None,
+                tool: text(),
+                scope: text(),
+                choices: vec![PermissionChoice::DenyWithGuidance { guidance: text() }],
+            }]),
+            ThreadPart::Status(Status::default()),
+            ThreadPart::Waiting(Waiting::default()),
+            ThreadPart::Draft(Draft::default()),
+            ThreadPart::Setup(Setup {
+                config: styled(),
+                ..Setup::default()
+            }),
+            ThreadPart::Surface(Surface {
+                name: text(),
+                id: 1,
+                state: None,
+            }),
+        ];
+        for part in parts {
+            let view = View::Thread {
+                thread: text(),
+                part,
+            };
+            assert_eq!(from_str(&to_string(&view).unwrap()).ok(), Some(view));
+        }
+    }
 }

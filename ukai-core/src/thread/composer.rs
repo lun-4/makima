@@ -14,6 +14,7 @@ use crate::{
     field::Writing,
     known::Known,
     out::Out,
+    thread::commands::{BLANK, MARK},
     view::{Attached, Draft, ThreadPart},
 };
 
@@ -295,6 +296,19 @@ impl Composer {
         self.writing.change(String::new(), 0);
         self.keep(known);
         Message { text, pictures }
+    }
+
+    /// Begins a mention of a file where the user writes.
+    pub(crate) fn mention(&mut self, known: &mut Known) {
+        let mut text = self.writing.before().to_owned();
+        let rest = self.writing.field().text[text.len()..].to_owned();
+        if text.ends_with(|letter: char| !letter.is_whitespace()) {
+            text.push(BLANK);
+        }
+        text.push(MARK);
+        let caret = text.len();
+        self.writing.change(text + &rest, caret);
+        self.keep(known);
     }
 
     /// They go before what was written since, in their order. Nothing goes out again by itself, so a
