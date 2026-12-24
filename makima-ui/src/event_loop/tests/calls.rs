@@ -504,6 +504,43 @@ fn listed_steps_have_their_headers_after_a_restart() {
     });
 }
 
+/// A tool draws a saved call from the `state` that it returned, also when
+/// another tool made the call.
+#[test]
+fn a_nested_call_is_restored_from_its_state() {
+    const TOOL: &str = "recall";
+    const KEPT: &str = "kept in the state";
+    let source = format!(
+        r#"makima.api.register_tool({{
+            name = "{TOOL}", description = "returns a state",
+            schema = {{ type = "object", properties = {{}} }},
+            handler = function()
+                return {{ llm_output = "done", state = {{ kept = "{KEPT}" }} }}
+            end,
+            restore = function(_, _, _, ctx)
+                local body = makima.ui.buf()
+                body:line(ctx:state().kept)
+                return body
+            end,
+        }})"#
+    );
+    let harness = RuntimeHarness::new();
+    let session = harness.session();
+    let id = session.id;
+    let plugins = Plugins::load(Scripted::new([batches("t1", &[TOOL]), says(ANSWER)], []));
+    plugins.host.load_source(TOOL, &source).unwrap();
+    let harness = plugins.run(harness, session, |event_loop| {
+        plugins.prompt(event_loop);
+        plugins.settle(event_loop);
+    });
+    let session = AppSession::load(id, &harness.ctx().storage).unwrap();
+    plugins.run(harness, session, |event_loop| {
+        plugins.settle(event_loop);
+        let shown = screen(event_loop);
+        assert!(shown.contains(KEPT), "{shown}");
+    });
+}
+
 /// The coloring of a body often begins after the end of its call, and of the
 /// batch around it.
 #[test_case(false ; "of_the_model")]
