@@ -9,6 +9,7 @@ use crate::agent::test_support::{Captured, MockProvider};
 use crate::cancel::ReasonedCancelToken;
 use crate::mcp::{McpCommand, test_support::gated_session};
 use crate::prompt::{PromptId, Slot, SlotEntry};
+use crate::session::SessionEvent;
 use crate::session::coordinator::tests::bind_initializing_actor;
 use crate::session::coordinator::{SessionCoordinatorParams, builtin_option_definitions};
 use crate::test_util::HANG_GUARD;
@@ -564,6 +565,12 @@ async fn bounded<F: Future>(future: F) -> F::Output {
     .await
 }
 
+/// What the session has sent so far and nobody has read.
+fn sent(events: &Arc<SessionEventPump>) -> impl Iterator<Item = Envelope> {
+    let subscription = events.subscribe();
+    std::iter::from_fn(move || subscription.try_next()).map(|SessionEvent::Agent(event)| event)
+}
+
 async fn bounded_terminal<F: Future>(
     future: F,
     phase: &str,
@@ -948,11 +955,10 @@ fn session_mcp_lifecycle(shared: bool) {
         );
         let ticket = bounded(handle.input_tx.admit(first_input())).await.unwrap();
         if shared {
+            let events = handle.events.subscribe();
             loop {
-                if matches!(
-                    bounded(handle.event_rx.recv_async()).await.unwrap().event,
-                    AgentEvent::ModelSwitched { .. }
-                ) {
+                let SessionEvent::Agent(event) = bounded(events.next()).await.unwrap();
+                if matches!(event.event, AgentEvent::ModelSwitched { .. }) {
                     break;
                 }
             }
@@ -2125,10 +2131,7 @@ fn terminal_waits_for_checkpoint_then_forwards() {
         }));
         assert_eq!(journal.histories[&root.id()].messages, saved.messages);
         assert!(
-            !handle
-                .event_rx
-                .try_iter()
-                .any(|event| matches!(event.event, AgentEvent::TurnOutcome(_)))
+            !sent(&handle.events).any(|event| matches!(event.event, AgentEvent::TurnOutcome(_)))
         );
         release.send_async(()).await.unwrap();
         assert!(matches!(
@@ -2136,7 +2139,7 @@ fn terminal_waits_for_checkpoint_then_forwards() {
             TurnOutcome::Completed { .. }
         ));
         let mut terminals = 0;
-        while let Ok(event) = handle.event_rx.try_recv() {
+        for event in sent(&handle.events) {
             if let AgentEvent::TurnOutcome(outcome) = event.event {
                 assert_eq!(outcome.agent_id(), root.id());
                 terminals += 1;
@@ -2277,7 +2280,7 @@ fn terminal_without_provider_completion_is_checkpointed(setup_failure: bool, fai
         if let Some(shutdown) = &mut shutdown {
             assert!(future::poll_once(shutdown).await.is_none());
         }
-        assert!(!handle.event_rx.try_iter().any(|event| {
+        assert!(!sent(&handle.events).any(|event| {
             matches!(event.event, AgentEvent::TurnOutcome(outcome)
                 if outcome.turn_id() == ticket.turn_id())
         }));
@@ -2313,9 +2316,7 @@ fn terminal_without_provider_completion_is_checkpointed(setup_failure: bool, fai
                     .contains(SAVE_ERROR)
             );
         }
-        let terminals: Vec<_> = handle
-            .event_rx
-            .try_iter()
+        let terminals: Vec<_> = sent(&handle.events)
             .filter_map(|event| match event.event {
                 AgentEvent::TurnOutcome(outcome) if outcome.turn_id() == ticket.turn_id() => {
                     Some(outcome)
@@ -2449,9 +2450,7 @@ fn checkpoint_failure_fails_the_turn_with_its_usage(hang: bool, expected: &str) 
                 if failure.user_message.contains(expected) && *num_turns > 0),
             "{settled:?}"
         );
-        let terminals: Vec<_> = handle
-            .event_rx
-            .try_iter()
+        let terminals: Vec<_> = sent(&handle.events)
             .filter(|envelope| {
                 matches!(
                     envelope.event,
@@ -3728,7 +3727,7 @@ fn compaction_spend_is_reported_once(command: bool) {
             );
         }
         bounded(actor.runtime_barrier()).await.unwrap();
-        assert!(handle.event_rx.try_iter().any(|envelope| matches!(
+        assert!(sent(&handle.events).any(|envelope| matches!(
             envelope.event,
             AgentEvent::CompactionDone {
                 cost: Some(COMPACTION_COST),
@@ -3805,7 +3804,7 @@ fn binding_precedes_first_admission(restored: bool) {
         assert!(received.is_empty());
         let InteractiveHandle {
             input_tx,
-            event_rx,
+            events,
             manager,
             task,
             ..
@@ -3821,8 +3820,7 @@ fn binding_precedes_first_admission(restored: bool) {
         assert_eq!(received.len(), 1);
         drop(input_tx);
         bounded(task).await;
-        let inputs = event_rx
-            .try_iter()
+        let inputs = sent(&events)
             .filter_map(|envelope| match envelope.event {
                 AgentEvent::QueueItemConsumed { text, .. } => Some(text),
                 _ => None,
@@ -3862,7 +3860,7 @@ fn headless_offload_cleanup_covers_task_exit(exit: ProviderExit, persistent: boo
     let InteractiveHandle {
         manager,
         input_tx,
-        event_rx,
+        events,
         task,
         offload_cleanup,
         ..
@@ -3918,7 +3916,8 @@ fn headless_offload_cleanup_covers_task_exit(exit: ProviderExit, persistent: boo
         ProviderExit::Success => {
             release.send(()).unwrap();
             let mut input_tx = Some(input_tx);
-            while let Ok(event) = event_rx.recv() {
+            let events = events.subscribe();
+            while let Some(SessionEvent::Agent(event)) = smol::block_on(events.next()) {
                 match event.event {
                     AgentEvent::TurnOutcome(_) => drop(input_tx.take()),
                     AgentEvent::StreamClosed => {
@@ -4033,7 +4032,8 @@ fn headless_initialization_error_drains_cleanup_before_stream_close(persistent: 
     );
     let mut saw_error = false;
     let mut saw_close = false;
-    while let Ok(event) = handle.event_rx.recv() {
+    let events = handle.events.subscribe();
+    while let Some(SessionEvent::Agent(event)) = smol::block_on(events.next()) {
         match event.event {
             AgentEvent::ControlError { message } => {
                 assert!(message.contains(HEADLESS_PROVIDER_ERROR));

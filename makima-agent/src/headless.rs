@@ -500,8 +500,6 @@ pub struct InteractiveHandle {
     pub(crate) template: Receiver<ToolContext>,
     pub(crate) history: SharedMessages,
     pub(crate) offload: Option<Arc<OffloadStore>>,
-    #[cfg(test)]
-    event_rx: Receiver<Envelope>,
     pub tool_names: Vec<String>,
     pub input_tx: InteractiveInputSender,
     pub answers: AnswerRouter,
@@ -1754,10 +1752,7 @@ pub(crate) fn spawn_session_runner(
             drop(guard);
         }
     });
-    let raw_events = events.into_receiver();
-    #[cfg(test)]
-    let event_rx = raw_events.clone();
-    let events = SessionEventPump::new(raw_events);
+    let events = SessionEventPump::new(events.into_receiver());
     InteractiveHandle {
         manager,
         cancellation,
@@ -1768,8 +1763,6 @@ pub(crate) fn spawn_session_runner(
         template,
         history,
         offload,
-        #[cfg(test)]
-        event_rx,
         tool_names,
         input_tx,
         answers,
