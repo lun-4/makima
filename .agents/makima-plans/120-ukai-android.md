@@ -18,38 +18,69 @@ ukai-net, ukai-protocol, makima-protocol, ukai-directory
 
 ## The interface (both sides build against this)
 
+`ukai-phone/src/api.rs`, `core.rs`, `thread.rs` and `ticket.rs` are the interface, with a sentence on each part. The Kotlin package is `net.ln4.ukai.core` (`ukai-phone/uniffi.toml`), the library `libukai_phone.so`. UniFFI 0.33 needs JNA (`net.java.dev.jna:jna:5.x@aar`) and coroutines. In short:
+
 ```
 parse_ticket(text) -> Ticket?                      // also from "<page>#phone1..."
-install_context(...)                               // iroh's DNS needs the application Context, before anything else
+Native.installContext(context)                     // JNI, not UniFFI; see below
 
 Core(store: Store, listener: CoreListener)
   is_enrolled() -> bool
-  enroll(ticket, name)                             // suspends; errors carry a sentence for the user
+  enroll(ticket, name)                             // suspends; the message of an error is a sentence for the user. Starts, too
   start() / stop() / network_changed() / forget()
-  route(text, project?, machine?) -> Route         // mentions, whether a copy is needed and how big
-  models(machine) -> [Model]
-  start_thread(NewThread) -> Started{machine, id} | ConfirmCopy{text, bytes} | ChooseSource{copies}
+  route(text, project?, machine?) -> Route         // mentions, where it goes, what each machine would take
+  copy_plan(project, machine) -> CopyPlan          // how big. Slow, so it is not in route()
+  models(machine, refresh) -> [Model]
+  start_thread(NewThread) -> Thread{machine, id} | ConfirmCopy{next, plan} | ChooseSource{next, reason, copies}
+                                                   // it takes the mentions out itself. `next` is what to start then
   stop_thread(id) / delete_thread(id)
   open_thread(id, ThreadListener) -> ThreadHandle
 
-Store:          load() -> bytes?  /  save(bytes)   // Kotlin encrypts it with a Keystore key
-CoreListener:   contact(Connected{machine, direct} | Connecting | Lost{since_ms, reason} | Refused)
-                world(machines, projects, threads)
-                notice(text, is_error)
-ThreadHandle:   send(text) -> SendId / cancel() / close()
+Store:          load() -> bytes?  /  save(bytes)   // Kotlin encrypts it with a Keystore key; both may throw
+CoreListener:   contact(Connecting | Connected{machine, direct} | Lost{since_ms, reason} | Refused{reason})
+                world(World{machines, projects, threads, warning?})
+                notice(text, is_error, thread?)
+ThreadHandle:   send(text) -> id / cancel() / close()
                 answer_permission(ask, choice) / answer_question(ask, answers?)     // none: dismissed
+                answer_other(ask)                  // "try again", after a login on the machine
                 tool_body(call) -> text
 ThreadListener: items(from, items)                 // replaces everything from index `from`
-                live(text, thinking, retry?)       // about once per frame at most
-                asks([Permission{id, tool, scope, choices} | Question{id, questions} | Other{id, text}])
-                status(working, queued, failure?)
-                link(state)
-                sent(SendId, returned: text?)      // the text comes back when it was not taken
+                live(Live{text, thinking, retry?}) // about once per frame at most
+                asks([Permission{id, from?, tool, scope, choices} | Question{id, from?, questions} | Other{id, from?, text}])
+                status(ThreadStatus{working, queued, failure?})
+                link(Opening | Ready | ReadOnly | Lost{since_ms, reason})
+                sent(id, Taken | Returned{text, reason})     // exactly once for each send()
 Item = User{text, images} | Agent{text} | Thinking{text} | Note{text, is_error}
-     | Tool{call, name, header, state, lines, duration_ms?}
+     | Tool{call, name, header, state, lines, duration_ms?}      // lines: a few of its output; tool_body has all
+```
+
+Calls to the listeners come from one thread of the core and hold no lock, so they may call back. They must not wait for a suspended call of the core.
+
+The Context goes in through JNI, since UniFFI cannot pass a Java object. Kotlin declares, and calls once before it makes a `Core`:
+
+```kotlin
+package net.ln4.ukai.core
+object Native {
+    init { System.loadLibrary("ukai_phone") }
+    @JvmStatic external fun installContext(context: Context)   // the application's
+}
+```
+
+The bindings come from a library of the host, so no NDK is needed for them:
+
+```
+cargo build -p ukai-phone
+cargo run -p ukai-phone --features bindgen --bin uniffi-bindgen -- generate --language kotlin --no-format \
+    --out-dir <dir> $CARGO_TARGET_DIR/debug/libukai_phone.so
 ```
 
 Names may follow Rust and Kotlin habits. A change of meaning is written here first.
+
+## Open between the halves
+
+- `ThreadHandle::close` does not compile in Kotlin: UniFFI makes every object `AutoCloseable` with a `close()` of its own, and the class then has two. Please call it `leave`. The app is written against `leave`.
+- The app uses the generated types as they are, also in its fake core, which implements `CoreInterface` and extends `ThreadHandle(NoHandle)`. So a change of the interface shows as a compile error there.
+- `Item.Tool.state`, `ThreadStatus.queued`, `Started.next`, `CopyPlan`: good as committed, nothing to change.
 
 ## The UI
 
