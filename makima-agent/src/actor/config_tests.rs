@@ -93,10 +93,21 @@ fn admitted_prompt_dependencies_remain_pinned() {
         assert_eq!(prompt.cwd, std::path::PathBuf::from("before"));
         assert_eq!(prompt.instructions.text, "before");
         resolved_tx
-            .send(Err("pinned dependency failure".into()))
+            .send(crate::agent::ResolvedPromptInputs {
+                slots: Arc::default(),
+                slots_error: Some("pinned dependency failure".into()),
+            })
             .unwrap();
-        assert!(
-            matches!(prompt.resolved.as_ref().unwrap().recv().unwrap(), Err(error) if error == "pinned dependency failure")
+        assert_eq!(
+            prompt
+                .resolved
+                .as_ref()
+                .unwrap()
+                .recv()
+                .unwrap()
+                .slots_error
+                .as_deref(),
+            Some("pinned dependency failure")
         );
         actor
             .inner

@@ -111,7 +111,6 @@ fn nondurable_context_commit_is_atomic(action: &str) {
             ready: Some(ResolvedPromptInputs {
                 slots: Arc::default(),
                 slots_error: None,
-                mcp_messages: None,
             }),
             context: Some(PromptContext::default()),
         };
