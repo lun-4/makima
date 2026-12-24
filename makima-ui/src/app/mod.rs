@@ -143,7 +143,6 @@ pub(crate) use notice::Notice;
 pub(crate) use queue::{
     EMPTY_PROMPT_ERR, MessageQueue, REPLACEMENT_IN_PROGRESS, RESTORE_IN_PROGRESS, SubmitOutcome,
 };
-pub(crate) use session::session_has_content;
 use session_state::{ConfigSource, SessionState};
 
 const CANCEL_MSG: &str = "Cancelled.";

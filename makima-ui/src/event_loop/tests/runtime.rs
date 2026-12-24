@@ -712,6 +712,7 @@ fn recovery_preserves_pending_turns_before_activation(replace: bool) {
     let outgoing = replace.then(|| harness.runtime(harness.session()));
     let (mut session, root, child, root_turn, child_turn) = interrupted_session(&harness);
     session.meta.input_draft = Some(DRAFT.into());
+    session.save(&harness.ctx().storage).unwrap();
     let session_id = session.id;
     let prepared = harness.ctx().prepare_runtime(session).unwrap();
     assert!(prepared.prepared.session().runner_start_is_pending());
@@ -1022,14 +1023,7 @@ fn unsaved_runtime_keeps_transient_seed_without_checkpoint_reload() {
             .as_deref(),
         Some(DRAFT)
     );
-    assert_eq!(
-        AppSession::load(id, &harness.ctx().storage)
-            .unwrap()
-            .meta
-            .input_draft
-            .as_deref(),
-        Some(DRAFT)
-    );
+    assert!(AppSession::load(id, &harness.ctx().storage).is_err());
 }
 
 #[test]
@@ -1111,7 +1105,8 @@ fn recovery_publication_failure_does_not_expose_runtime(replace: bool) {
         const NOT_EXPOSED: &str = "not exposed";
         let harness = RuntimeHarness::new();
         let mut current = replace.then(|| harness.runtime(harness.session()));
-        let (session, _, _, _, _) = interrupted_session(&harness);
+        let (mut session, _, _, _, _) = interrupted_session(&harness);
+        session.save(&harness.ctx().storage).unwrap();
         let session_id = session.id;
         let prepared = harness.ctx().prepare_runtime(session).unwrap();
         let target_count = harness.target_count();
@@ -1185,7 +1180,7 @@ fn recovery_failure_stop_rejects_submissions_and_mailbox_runs() {
 fn guard_loss_after_successful_replacement_initialization_fails_closed() {
     const PROMPT: &str = "must not run after guard loss";
     let harness = RuntimeHarness::new();
-    let mut runtime = harness.runtime(harness.session());
+    let mut runtime = harness.runtime(harness.session_with_message());
     let session_id = runtime.id();
     let generation = runtime.generation;
     let old_actor = runtime
@@ -1248,7 +1243,7 @@ fn guard_loss_after_successful_replacement_initialization_fails_closed() {
 fn failed_same_session_initialization_keeps_current_runtime() {
     const FAILURE: &str = "replacement root activation failed";
     let harness = RuntimeHarness::new();
-    let mut runtime = harness.runtime(harness.session());
+    let mut runtime = harness.runtime(harness.session_with_message());
     let before = runtime.handles.identity();
     let session = AppSession::load(runtime.id(), &harness.ctx().storage).unwrap();
     let mut prepared = harness
@@ -1354,6 +1349,10 @@ fn empty_history_replacement_restores_and_checkpoints_draft() {
     let harness = RuntimeHarness::new();
     let mut session = harness.session();
     session.meta.input_draft = Some(DRAFT.into());
+    session.set_parent(Some(ParentLink {
+        session: MakimaId::generate(),
+        message: None,
+    }));
     let prepared = harness.ctx().prepare_runtime(session).unwrap();
     let mut runtime = prepared.activate(&harness.ctx().model_slot, None).unwrap();
 

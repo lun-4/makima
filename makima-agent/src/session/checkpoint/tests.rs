@@ -49,7 +49,8 @@ fn guarded_receipt_persists_only_installed_journal_changes(publish: bool) {
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
         let state = StateDir::from_path(directory.path().to_path_buf());
-        let session = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
+        let mut session = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
+        session.save(&state).unwrap();
         let writer = SessionWriter::open_session(&state, &session).unwrap();
         let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
         writer.bind_journal(Arc::clone(&journal)).await.unwrap();

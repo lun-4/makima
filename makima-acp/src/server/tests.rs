@@ -23,7 +23,9 @@ use makima_agent::{AgentId, AgentMode, DoneReason, EventSender, ModeId, ToolOutp
 use makima_agent::{TurnCancellationReason, TurnOutcome};
 use makima_commands::TargetCapabilities;
 use makima_config::ToolKey;
-use makima_domain::{Effort, ModelId, ModelSelectionPatch, ModelSettingsPatch, StoredThinking};
+use makima_domain::{
+    Effort, ModelId, ModelSelectionPatch, ModelSettingsPatch, Post, PostLevel, StoredThinking,
+};
 use makima_lua::orchestration::{OrchestrationServices, TurnCompletion};
 use makima_lua::session_snapshot::HeadlessObserver;
 use makima_lua::{Bundle, PluginHost};
@@ -844,6 +846,20 @@ async fn within<T>(work: impl std::future::Future<Output = T>, failure: &str) ->
     .await
 }
 
+/// Gives the session its first content, with which a new one is saved.
+async fn save_with_post(session: &SessionState) {
+    const POST: &str = "shown in the session";
+    session.manager().journal().record_post(
+        session.handle.root().id(),
+        Post {
+            text: POST.into(),
+            level: PostLevel::Info,
+            agent: None,
+        },
+    );
+    session.handle.drain().await.unwrap();
+}
+
 fn take_operation(
     pending: &PendingState,
     operation_id: u64,
@@ -1108,6 +1124,7 @@ fn acp_install_binds_permissions_before_first_config_request(resumed: bool) {
         let current = server.session.as_ref().unwrap();
         assert!(current.handle.permissions.is_yolo());
         assert_eq!(current.handle.permissions.persisted_yolo(), Some(true));
+        save_with_post(current).await;
         let saved = StoredSession::load(id, &storage).unwrap();
         assert_eq!(saved.latest_state().unwrap().scopes[&None].yolo, Some(true));
         assert!(received.is_empty());
@@ -2103,7 +2120,9 @@ fn switching_back_to_session_preserves_intervening_append() {
         let (mut srv, _, _, _) = server_awaiting_answer();
         let request = serde_json::json!({ "params": { "cwd": cwd.path(), "mcpServers": [] }});
         new_session(&mut srv, &request, &params).await.unwrap();
-        let id = srv.session.as_ref().unwrap().handle.session_id.id();
+        let session = srv.session.as_ref().unwrap();
+        let id = session.handle.session_id.id();
+        save_with_post(session).await;
         new_session(&mut srv, &request, &params).await.unwrap();
 
         let store = params.storage.store().unwrap();
@@ -2140,6 +2159,87 @@ fn switching_back_to_session_preserves_intervening_append() {
         let loaded = StoredSession::load(id, &params.storage).unwrap();
         assert_eq!(loaded.title, OTHER_TITLE);
         assert_eq!(loaded.meta.input_draft.as_deref(), Some(NEW_DRAFT));
+    });
+}
+
+/// An editor keeps the id of a thread the user never prompted and loads it
+/// later. The store has no such session, so the client gets it back empty.
+#[test_case(false; "still_open")]
+#[test_case(true; "after_a_restart")]
+fn unprompted_session_loads_empty(restarted: bool) {
+    smol::block_on(async {
+        let cwd = TempDir::new().unwrap();
+        let mut params = test_params(
+            spec_providers().model(&model_id(OFFLINE_SPEC)).unwrap(),
+            cwd.path().to_path_buf(),
+        );
+        params.providers = spec_providers();
+        let (mut srv, _, _, _) = server_awaiting_answer();
+        let request = serde_json::json!({ "params": { "cwd": cwd.path(), "mcpServers": [] }});
+        new_session(&mut srv, &request, &params).await.unwrap();
+        let id = srv.session.as_ref().unwrap().handle.session_id.id();
+        let plan = ModeId::Plan.key();
+        let set_mode =
+            serde_json::json!({ "params": { "sessionId": id.to_string(), "modeId": plan }});
+        handle_set_mode(&mut srv, &set_mode, &params).await.unwrap();
+        if restarted {
+            close_session(&mut srv).await;
+        }
+
+        let request = serde_json::json!({ "params": {
+            "sessionId": id.to_string(), "cwd": cwd.path(), "mcpServers": []
+        }});
+        load_session(&mut srv, &request, &params).await.unwrap();
+
+        let session = srv.session.as_ref().unwrap();
+        assert_eq!(session.handle.session_id.id(), id);
+        assert!(session.handle.opening_history().is_empty());
+        let config = session.handle.root().effective_config().unwrap().unwrap();
+        let expected = if restarted {
+            AgentMode::Build.id()
+        } else {
+            ModeId::Plan
+        };
+        assert_eq!(config.mode.id(), expected);
+        assert!(StoredSession::load(id, &params.storage).is_err());
+        save_with_post(session).await;
+        assert!(StoredSession::load(id, &params.storage).is_ok());
+        close_session(&mut srv).await;
+    });
+}
+
+/// An empty answer would hide that the session is gone, or that the client
+/// asks the wrong makima for it.
+#[test_case(false; "never_existed")]
+#[test_case(true; "deleted")]
+fn session_that_is_gone_does_not_load(deleted: bool) {
+    smol::block_on(async {
+        let cwd = TempDir::new().unwrap();
+        let mut params = test_params(
+            spec_providers().model(&model_id(OFFLINE_SPEC)).unwrap(),
+            cwd.path().to_path_buf(),
+        );
+        params.providers = spec_providers();
+        let (mut srv, _, _, _) = server_awaiting_answer();
+        let request = serde_json::json!({ "params": { "cwd": cwd.path(), "mcpServers": [] }});
+        new_session(&mut srv, &request, &params).await.unwrap();
+        let session = srv.session.as_ref().unwrap();
+        let mut id = session.handle.session_id.id();
+        save_with_post(session).await;
+        close_session(&mut srv).await;
+        if deleted {
+            StoredSession::delete(id, &params.storage).unwrap();
+        } else {
+            id = MakimaId::generate();
+        }
+
+        let request = serde_json::json!({ "params": {
+            "sessionId": id.to_string(), "cwd": cwd.path(), "mcpServers": []
+        }});
+        let error = load_session(&mut srv, &request, &params).await.unwrap_err();
+
+        assert_eq!(error.code, AcpError::resource_not_found(None).code);
+        assert!(srv.session.is_none());
     });
 }
 

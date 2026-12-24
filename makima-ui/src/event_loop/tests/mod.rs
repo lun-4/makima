@@ -86,7 +86,7 @@ use makima_providers::{
 };
 use makima_storage::defaults::SavedDefaults;
 use makima_storage::model::read_model;
-use makima_storage::session_state::{StateChange, StoredStateRecord, StoredTurnOrigin};
+use makima_storage::session_state::{ParentLink, StateChange, StoredStateRecord, StoredTurnOrigin};
 use makima_storage::sessions::{HistorySnapshot, read_prefs};
 
 /// Test entry points that leave a runtime running, as the event loop does
@@ -437,6 +437,14 @@ pub(super) fn with_event_loop(test: impl FnOnce(&mut EventLoop<'_>)) {
     with_event_loop_runtime(|harness| harness.runtime(harness.session()), test);
 }
 
+/// Like `with_event_loop`, on a session the store has.
+fn with_saved_event_loop(test: impl FnOnce(&mut EventLoop<'_>)) {
+    with_event_loop_runtime(
+        |harness| harness.runtime(harness.session_with_message()),
+        test,
+    );
+}
+
 /// Like `with_event_loop`, with {providers} as the registry.
 pub(super) fn with_event_loop_providers(
     providers: Arc<ProviderRegistry>,
@@ -691,8 +699,18 @@ impl RuntimeHarness {
         AppSession::new(self.ctx().model_slot.load().model.id.clone(), cwd.as_ref())
     }
 
+    /// A new session that is saved as it opens, having a message.
+    fn session_with_message(&self) -> AppSession {
+        let mut session = self.session();
+        session.push_message(Message::user(STARTUP_PROMPT.into()));
+        session
+    }
+
+    /// A runtime opened on a session the store has.
     fn prepare(&self) -> PreparedSessionRuntime {
-        self.ctx().prepare_runtime(self.session()).unwrap()
+        let mut session = self.session();
+        session.save(&self.ctx().storage).unwrap();
+        self.ctx().prepare_runtime(session).unwrap()
     }
 
     fn set_startup_yolo(&self) {

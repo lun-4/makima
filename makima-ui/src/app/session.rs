@@ -9,16 +9,16 @@ use crate::components::{Action, SessionReplacementKind, SessionReplacementReques
 use crate::repaint::Dirty;
 use makima_agent::actor::HistoryChange;
 use makima_agent::journal::{SessionJournal, SessionJournalSnapshot};
-use makima_agent::{AgentId, AgentRef, HistorySnapshot, ModeId};
+use makima_agent::{AgentId, AgentRef, HistorySnapshot};
 use makima_domain::id::MakimaId;
 use makima_providers::estimate_message_tokens;
 use makima_storage::session_state::StoredAgentLifecycle;
-use makima_storage::sessions::{ContextEntry, StoredMode, StoredPost, context_entries};
+use makima_storage::sessions::{ContextEntry, StoredPost, context_entries};
 
 use crate::AppSession;
 use makima_providers::ModelSettings;
 
-use super::{App, Notice};
+use super::{App, Mode, Notice};
 
 #[cfg(test)]
 mod test_support;
@@ -26,38 +26,6 @@ mod test_support;
 const DORMANT_AGENT_TEXT: &str = "Dormant";
 const CLOSED_AGENT_TEXT: &str = "Closed";
 const RETIRED_AGENT_TEXT: &str = "Retired";
-
-pub(crate) fn session_has_content(session: &SessionJournalSnapshot) -> bool {
-    session
-        .root_history()
-        .is_some_and(|history| !history.messages.is_empty())
-        || !session.posts.is_empty()
-        || session.draft().is_some()
-        || session
-            .histories
-            .values()
-            .any(|history| !history.messages.is_empty())
-        || session.fold().is_ok_and(|view| {
-            view.agents.values().any(|record| record.parent.is_some())
-                || view
-                    .scopes
-                    .values()
-                    .any(|scope| scope.plugins.values().any(|stored| stored.value.is_some()))
-                || session
-                    .root_agent_id()
-                    .and_then(|root| view.scopes.get(&Some(root)))
-                    .and_then(|scope| scope.config.as_ref())
-                    .map_or_else(
-                        || {
-                            matches!(
-                                session.seed_meta().mode,
-                                Some(StoredMode::Plan | StoredMode::Custom(_))
-                            )
-                        },
-                        |config| config.mode.id != ModeId::Build.key(),
-                    )
-        })
-}
 
 impl App {
     pub(crate) fn journal(&self) -> Option<Arc<SessionJournal>> {
@@ -88,8 +56,12 @@ impl App {
         true
     }
 
-    pub(crate) fn has_content(&self) -> bool {
-        session_has_content(&self.state.projection)
+    /// Whether the session is still as a new one starts: no content, no
+    /// draft, and the default mode.
+    pub(crate) fn is_blank(&self) -> bool {
+        !self.state.projection.has_content()
+            && self.state.projection.draft().is_none()
+            && self.root_mode() == Mode::Build
     }
 
     pub(crate) fn sync_writer_warning(&mut self) -> Dirty {
@@ -473,9 +445,7 @@ mod tests {
     };
     use makima_storage::sessions::{StoredEffect, StoredRule};
 
-    use super::{
-        CLOSED_AGENT_TEXT, DORMANT_AGENT_TEXT, DisplayRole, RETIRED_AGENT_TEXT, session_has_content,
-    };
+    use super::{CLOSED_AGENT_TEXT, DORMANT_AGENT_TEXT, DisplayRole, RETIRED_AGENT_TEXT};
 
     const TRANSCRIPT: &str = "configured-child";
     const CONFIG_MODEL: &str = "provider/committed";
@@ -698,60 +668,6 @@ mod tests {
                 fast: true,
             })
         );
-    }
-
-    #[test]
-    fn content_check_ignores_blank_root_but_keeps_folded_mode_and_children() {
-        let mut session = crate::AppSession::new(model_id(CONFIG_MODEL), "/tmp");
-        session.meta.mode = None;
-        assert!(!session_has_content(
-            &SessionJournal::from_session(&session).unwrap().projection()
-        ));
-        let root = AgentId::generate();
-        session.bind_root_id(root).unwrap();
-        let mut config = stored_config();
-        session.push_state(StoredStateRecord {
-            seq: 1,
-            agent: Some(root),
-            generation: 0,
-            change: StateChange::Config(config.clone()),
-        });
-        assert!(!session_has_content(
-            &SessionJournal::from_session(&session).unwrap().projection()
-        ));
-        config.mode.id = "plan".into();
-        session.push_state(StoredStateRecord {
-            seq: 2,
-            agent: Some(root),
-            generation: 0,
-            change: StateChange::Config(config.clone()),
-        });
-        assert!(session_has_content(
-            &SessionJournal::from_session(&session).unwrap().projection()
-        ));
-        config.mode.id = "build".into();
-        session.push_state(StoredStateRecord {
-            seq: 3,
-            agent: Some(root),
-            generation: 0,
-            change: StateChange::Config(config),
-        });
-        session.meta.mode = Some(super::StoredMode::Plan);
-        assert!(!session_has_content(
-            &SessionJournal::from_session(&session).unwrap().projection()
-        ));
-        let seq = session.next_state_seq();
-        let mut child = session.agents()[&root].clone();
-        child.id = AgentId::generate();
-        child.parent = Some(root);
-        child.depth = 1;
-        child.transcript_key = TRANSCRIPT.into();
-        child.created_seq = seq;
-        child.updated_seq = seq;
-        session.push_agent_revision(seq, child);
-        assert!(session_has_content(
-            &SessionJournal::from_session(&session).unwrap().projection()
-        ));
     }
 
     #[test]

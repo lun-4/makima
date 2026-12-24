@@ -26,7 +26,7 @@ use makima_agent::command::{CommandScope, CustomCommand};
 use makima_agent::headless::{
     FrontendProfile, InteractiveHandle, InteractiveParams, spawn_interactive_with_checkpoint,
 };
-use makima_agent::journal::{JournalCommit, SessionJournal};
+use makima_agent::journal::JournalCommit;
 use makima_agent::permissions::{PermissionAnswer, PermissionManager};
 use makima_agent::rewind::{RewindTarget, RewindTargetId};
 use makima_agent::session::recovery::{OpenModel, SessionSource, open_session};

@@ -529,6 +529,9 @@ struct Actor {
 
 impl Actor {
     async fn run(mut self, session: StoredSession) {
+        if !session.checkpoint_required() && !self.wait_for_records().await {
+            return;
+        }
         if !self.initialize(session).await {
             return;
         }
@@ -545,6 +548,26 @@ impl Actor {
                 return;
             }
         }
+    }
+
+    /// Answers requests that write nothing until one does, so a new session
+    /// reaches the store with its first records. False once the writer closed.
+    async fn wait_for_records(&mut self) -> bool {
+        while self.receive().await {
+            if self
+                .pending
+                .iter()
+                .any(|request| request.payload.is_atomic() || request.payload.count() > 0)
+            {
+                return true;
+            }
+            for request in self.pending.drain(..) {
+                let _ = request.reply.send(Ok(AppendAck {
+                    next_seq: self.next_seq,
+                }));
+            }
+        }
+        false
     }
 
     /// Waits for work and takes everything queued. False once the writer
