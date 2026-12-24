@@ -16,11 +16,10 @@ use makima_agent::session::{
     self, Durability, FrontendServices, OpenRequest, PrepareOptions, PreparedSession,
     SessionHandle, SessionPersistence, SessionSource as OpenSource,
 };
+use makima_agent::tools::ToolContext;
 use makima_agent::{
     AgentId, AgentManagerHandle, CancelScope, CancelToken, CancelTrigger, GraphLifecycle,
 };
-#[cfg(debug_assertions)]
-use makima_domain::ModelPolicy;
 use makima_domain::id::MakimaId;
 use makima_protocol::session::SessionEnd;
 use makima_providers::provider::{BoxFuture, Provider};
@@ -78,9 +77,6 @@ pub struct SessionRuntime {
     cwd: Arc<ArcSwap<PathBuf>>,
     /// The directory the orchestration has for the root.
     pub(super) registered: Option<Arc<PathBuf>>,
-    /// Instead of the one that all sessions share.
-    #[cfg(debug_assertions)]
-    pub(super) model_policy: Option<Arc<ModelPolicy>>,
     _coordinator_retirement: CoordinatorRetirement,
 }
 
@@ -358,8 +354,6 @@ impl PreparedSessionRuntime {
             lifetime_trigger: Some(self.lifetime_trigger),
             cwd: self.cwd,
             registered: None,
-            #[cfg(debug_assertions)]
-            model_policy: None,
             session,
         };
         runtime.register(&ctx.orchestration);
@@ -436,16 +430,21 @@ impl SessionRuntime {
         {
             return;
         }
-        let root = self.session.root();
-        if root.validate_live().is_err() {
+        if self.session.root().validate_live().is_err() {
             return;
         }
         let mut template = self.session.template().clone();
-        #[cfg(debug_assertions)]
-        if let Some(policy) = &self.model_policy {
-            template.model_policy = Arc::clone(policy);
-        }
         template.cwd = cwd.as_path().to_path_buf();
+        self.register_as(orchestration, template);
+        self.registered = Some(cwd);
+    }
+
+    pub(super) fn register_as(
+        &self,
+        orchestration: &Arc<AgentOrchestration>,
+        template: ToolContext,
+    ) {
+        let root = self.session.root();
         orchestration.register_root(
             TrustedTarget {
                 target: root.clone(),
@@ -454,7 +453,6 @@ impl SessionRuntime {
             Some(runtime_config_mutations(self, orchestration)),
         );
         orchestration.bind_commands(root, self.commands.runner());
-        self.registered = Some(cwd);
     }
 }
 

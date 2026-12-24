@@ -38,6 +38,7 @@ use crate::plan_approval::{LinkedSession, LinkedSessions};
 use crate::provider_usage::ProviderSlot;
 
 const NOT_OPEN: &str = "the host has the session open";
+const NOT_REGISTERED: &str = "the orchestration knows the root";
 
 impl HostCtx {
     /// Opens sessions for {dir}, where it also keeps its state. New ones start
@@ -288,9 +289,11 @@ impl SessionHost {
     pub fn set_model_policy_for_test(&self, id: MakimaId, policy: Arc<ModelPolicy>) {
         let orchestration = &self.ctx_for_test().orchestration;
         self.with_runtime(id, |runtime| {
-            runtime.model_policy = Some(policy);
-            runtime.registered = None;
-            runtime.register(orchestration);
+            let mut template = runtime.session.template().clone();
+            let cwd = runtime.registered.as_ref().expect(NOT_REGISTERED);
+            template.cwd = cwd.as_path().to_path_buf();
+            template.model_policy = policy;
+            runtime.register_as(orchestration, template);
         })
         .expect(NOT_OPEN);
     }
