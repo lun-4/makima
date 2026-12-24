@@ -27,7 +27,7 @@ import net.ln4.ukai.core.Contact
 import net.ln4.ukai.core.Machine
 import net.ln4.ukai.core.World
 import pm.l4.ukai.Client
-import pm.l4.ukai.age
+import pm.l4.ukai.ago
 import pm.l4.ukai.percent
 import pm.l4.ukai.workMachines
 
@@ -93,7 +93,7 @@ private fun MachineView(machine: Machine, world: World, link: String) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(Modifier.size(12.dp), contentAlignment = Alignment.Center) {
-                if (machine.online) Dot(colors.alive, isFilled = true) else Dot(colors.dim, isFilled = false)
+                if (machine.online) Dot(colors.text, isFilled = true) else Dot(colors.dim, isFilled = false)
             }
             Text(machine.name, Modifier.weight(1f), style = Look.title)
             Text(link, style = Look.small, color = colors.dim)
@@ -105,7 +105,7 @@ private fun MachineView(machine: Machine, world: World, link: String) {
             when {
                 project.machine == machine.id -> Holding(project.name, project.path, null, isGone)
                 coming != null -> Holding(project.name, null, "copying ${percent(coming.bytes, coming.total)}%", false)
-                copy != null -> Holding(project.name, copy.path, "copy, ${age(copy.copiedAtMs, now)} old", isGone)
+                copy != null -> Holding(project.name, copy.path, "copied ${ago(copy.copiedAtMs, now)}", isGone)
             }
         }
     }

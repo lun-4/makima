@@ -128,7 +128,8 @@ private fun Permission(ask: Ask.Permission, tallest: Dp, listens: Boolean, answe
         }
     }
     Pair("Deny", deny, "Allow", Kind.NEEDS, listens) { answer(PermissionChoice.AllowOnce) }
-    if (!isUnfolded) Action("More choices", Kind.QUIET, Modifier.fillMaxWidth()) { isUnfolded = true }
+    // It stays, or a second tap on it would land on one of the two above.
+    Action(if (isUnfolded) "Fewer choices" else "More choices", Kind.QUIET, Modifier.fillMaxWidth()) { isUnfolded = !isUnfolded }
 }
 
 @Composable
@@ -147,7 +148,7 @@ private fun Questions(ask: Ask.Question, tallest: Dp, listens: Boolean, answer: 
         if (questions.isEmpty()) Text("This question cannot be shown here.")
         questions.forEachIndexed { index, question ->
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Markdown(question.text)
+                Markdown(question.text, Modifier.padding(bottom = 4.dp))
                 question.options.forEach { option ->
                     val isOn = option.label in chosen[index]
                     Option(option.label, option.description, isOn, question.many, listens) {
@@ -170,7 +171,7 @@ private fun Questions(ask: Ask.Question, tallest: Dp, listens: Boolean, answer: 
     if (isQuick && !isWhole) {
         Action("Dismiss", Kind.QUIET, Modifier.fillMaxWidth(), listens) { answer(null) }
     } else {
-        Pair("Dismiss", { answer(null) }, "Answer", Kind.NEEDS, listens && isWhole) { answer(answers) }
+        Pair("Dismiss", { answer(null) }, "Answer", Kind.NEEDS, listens, listens && isWhole) { answer(answers) }
     }
 }
 

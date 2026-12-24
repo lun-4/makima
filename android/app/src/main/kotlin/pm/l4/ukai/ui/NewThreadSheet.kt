@@ -39,7 +39,7 @@ import net.ln4.ukai.core.Started
 import net.ln4.ukai.core.World
 import pm.l4.ukai.Mention
 import pm.l4.ukai.NewThreadForm
-import pm.l4.ukai.age
+import pm.l4.ukai.ago
 import pm.l4.ukai.machineName
 import pm.l4.ukai.placementWords
 import pm.l4.ukai.projectName
@@ -206,7 +206,7 @@ private fun ChooseSource(asked: Started.ChooseSource, form: NewThreadForm, world
         Text("${asked.reason}. A copy may be older, or differ.", Modifier.padding(horizontal = SIDE), color = Look.colors.dim)
         Column(Modifier.padding(horizontal = 4.dp)) {
             asked.copies.forEach {
-                Choice(world.machineName(it.machine), "copied ${age(it.copiedAtMs, now)} ago", icon = Icons.machine) {
+                Choice(world.machineName(it.machine), "copied ${ago(it.copiedAtMs, now)}", icon = Icons.machine) {
                     form.start(asked.next.copy(copyFrom = it.machine))
                 }
             }

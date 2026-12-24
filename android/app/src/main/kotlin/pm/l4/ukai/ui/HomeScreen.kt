@@ -193,9 +193,10 @@ private fun ThreadRow(world: World, thread: Thread, now: Long, actions: HomeActi
                 )
                 Text(age(thread.updatedAtMs, now), Modifier.padding(start = 12.dp, top = 3.dp), style = Look.label, color = colors.dim)
             }
-            Text(world.placeOf(thread), style = Look.small, color = colors.dim, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            trouble?.let {
-                Text(it, style = Look.small, color = if (isBad) colors.failed else colors.dim, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            val quiet = listOfNotNull(world.placeOf(thread), trouble.takeUnless { isBad })
+            Text(quiet.joinToString(" · "), style = Look.small, color = colors.dim, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (isBad) {
+                Text(trouble.orEmpty(), style = Look.small, color = colors.failed, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
         }
     }

@@ -6,7 +6,6 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -47,6 +46,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
@@ -87,7 +87,7 @@ fun rememberNow(everyMs: Long = CLOCK_MS): State<Long> {
 @Composable
 fun pulse(): State<Float> = rememberInfiniteTransition(label = "pulse").animateFloat(
     initialValue = 1f,
-    targetValue = 0.3f,
+    targetValue = 0.35f,
     animationSpec = infiniteRepeatable(tween(PULSE_MS, easing = LinearEasing), RepeatMode.Reverse),
     label = "pulse",
 )
@@ -107,6 +107,16 @@ fun Dot(color: Color, isFilled: Boolean, size: Dp = 9.dp) {
     }
 }
 
+/** Not a dot, as red alone would say little beside the pulse of what works. */
+@Composable
+private fun Cross(color: Color) {
+    Canvas(Modifier.size(9.dp)) {
+        val line = 2.dp.toPx()
+        drawLine(color, Offset.Zero, Offset(size.width, size.height), line, StrokeCap.Round)
+        drawLine(color, Offset(size.width, 0f), Offset(0f, size.height), line, StrokeCap.Round)
+    }
+}
+
 /** What a thread does, at a glance. Rows say the same in words to screen readers. */
 @Composable
 fun Mark(thread: Thread) {
@@ -115,7 +125,7 @@ fun Mark(thread: Thread) {
     when {
         !thread.online -> Dot(colors.dim.copy(alpha = FAINT), isFilled = true)
         thread.waits -> Dot(colors.needs, isFilled = true)
-        thread.readOnly || state is ThreadState.Failed -> Dot(colors.failed, isFilled = true)
+        thread.readOnly || state is ThreadState.Failed -> Cross(colors.failed)
         state is ThreadState.Working -> Alive()
         state is ThreadState.Copying -> Progress(percent(state.bytes, state.total) / 100f)
         state is ThreadState.Idle && thread.jobs > 0UL -> Dot(colors.alive, isFilled = false)
@@ -263,7 +273,7 @@ fun Heading(text: String, modifier: Modifier = Modifier, color: Color = Look.col
 @Composable
 fun TopBar(title: @Composable ColumnScope.() -> Unit, back: (() -> Unit)?, actions: @Composable RowScope.() -> Unit = {}) {
     Row(
-        Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(start = if (back == null) SIDE else 4.dp, end = 4.dp),
+        Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(start = if (back == null) SIDE - 4.dp else 4.dp, end = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         back?.let { IconAction(Icons.back, "Back", onClick = it) }
@@ -323,10 +333,18 @@ fun Confirm(title: String, text: List<String>, yes: String, isDanger: Boolean, c
 
 /** Two buttons, the one that is meant under the right thumb. */
 @Composable
-fun Pair(no: String, onNo: () -> Unit, yes: String, kind: Kind, enabled: Boolean = true, onYes: () -> Unit) {
+fun Pair(
+    no: String,
+    onNo: () -> Unit,
+    yes: String,
+    kind: Kind,
+    enabled: Boolean = true,
+    canSayYes: Boolean = enabled,
+    onYes: () -> Unit,
+) {
     Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Action(no, Kind.PLAIN, Modifier.weight(1f), enabled, onNo)
-        Action(yes, kind, Modifier.weight(1f), enabled, onYes)
+        Action(yes, kind, Modifier.weight(1f), canSayYes, onYes)
     }
 }
 
@@ -338,7 +356,7 @@ fun Choice(
     isOn: Boolean = false,
     enabled: Boolean = true,
     icon: ImageVector? = null,
-    detailColor: Color = Look.colors.dim,
+    color: Color = Look.colors.text,
     onClick: () -> Unit,
 ) {
     val colors = Look.colors
@@ -354,8 +372,8 @@ fun Choice(
     ) {
         icon?.let { Icon(it, null, Modifier.size(20.dp), tint = colors.dim) }
         Column(Modifier.weight(1f)) {
-            Text(title, color = if (enabled) colors.text else colors.dim)
-            detail?.let { Text(it, style = Look.small, color = detailColor) }
+            Text(title, color = if (enabled) color else colors.dim)
+            detail?.let { Text(it, style = Look.small, color = colors.dim) }
         }
         if (isOn) Icon(Icons.check, "Chosen", Modifier.size(20.dp), tint = colors.text)
     }
@@ -364,6 +382,3 @@ fun Choice(
 fun Modifier.topLine(color: Color): Modifier = drawBehind {
     drawLine(color, Offset.Zero, Offset(size.width, 0f), 1.dp.toPx())
 }
-
-@Composable
-fun hairline() = BorderStroke(1.dp, Look.colors.line)

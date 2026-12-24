@@ -145,7 +145,6 @@ object Sample {
         id == "release" -> earlier() + listOf(
             Item.User("Cut release 0.7.1", 0u),
             call("c9", "bash", "just ci", 184_000, ToolState.FAILED, "error: test failed, to rerun pass `-p makima-ui`"),
-            Item.Note("The turn ended with an error.", true),
         )
         else -> earlier()
     }

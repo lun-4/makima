@@ -384,7 +384,9 @@ private fun Bottom(client: Client, thread: OpenThread, info: Thread?, tallestAsk
     val inset = Modifier.navigationBarsPadding().imePadding()
     if (ask != null) {
         val shape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp)
-        Column(Modifier.background(colors.raised, shape).border(1.dp, colors.needsLine, shape).then(inset).padding(vertical = 16.dp)) {
+        // A border on the upper side only, along the round corners.
+        val edge = Modifier.background(colors.needsLine, shape).padding(top = 1.5.dp)
+        Column(edge.background(colors.raised, shape).then(inset).padding(top = 18.dp, bottom = 8.dp)) {
             AskPanel(ask, asks.size - 1, thread, tallestAsk)
         }
         return

@@ -25,6 +25,9 @@ fun age(thenMs: ULong, nowMs: Long): String {
     }
 }
 
+fun ago(thenMs: ULong, nowMs: Long): String =
+    if (secondsSince(thenMs, nowMs) < MINUTE) "just now" else "${span(thenMs, nowMs)} ago"
+
 /** For sentences: "for 4 min". */
 fun span(thenMs: ULong, nowMs: Long): String {
     val passed = secondsSince(thenMs, nowMs)
@@ -71,6 +74,9 @@ val World.workMachines: List<Machine> get() = machines.filter { !it.clientOnly }
 
 val Thread.waits: Boolean
     get() = online && (state is ThreadState.WaitsForPermission || state is ThreadState.WaitsForAnswer)
+
+val Thread.hasWorker: Boolean
+    get() = state is ThreadState.Idle || state is ThreadState.Working || waits
 
 val Thread.shownTitle: String get() = title.trim().lineSequence().firstOrNull()?.ifBlank { null } ?: "Nothing said yet"
 

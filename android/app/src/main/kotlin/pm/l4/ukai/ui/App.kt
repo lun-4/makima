@@ -49,6 +49,7 @@ import pm.l4.ukai.Navigation
 import pm.l4.ukai.Notice
 import pm.l4.ukai.OpenThread
 import pm.l4.ukai.Screen
+import pm.l4.ukai.hasWorker
 import pm.l4.ukai.placeOf
 import pm.l4.ukai.shownTitle
 
@@ -208,11 +209,13 @@ private fun Held(navigation: Navigation, thread: Thread, back: () -> Unit) {
             if (!thread.online) {
                 Text("Its machine is offline.", Modifier.padding(horizontal = 12.dp, vertical = 4.dp), color = Look.colors.dim)
             }
-            Choice("Stop it", "Ends what runs, in the background too. The next message goes on from there.", enabled = thread.online) {
-                close()
-                client.attempt("Stopped") { client.core.stopThread(thread.id) }
+            if (thread.online && thread.hasWorker) {
+                Choice("Stop it", "Ends what runs, in the background too. The next message goes on from there.") {
+                    close()
+                    client.attempt("Stopped") { client.core.stopThread(thread.id) }
+                }
             }
-            Choice("Delete it", enabled = thread.online) { isDeleting = true }
+            Choice("Delete it", enabled = thread.online, color = Look.colors.failed) { isDeleting = true }
         }
     }
 }
