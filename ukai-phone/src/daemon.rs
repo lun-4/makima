@@ -131,7 +131,7 @@ impl<'a> Session<'a> {
         self.hub.change(Known::forget_passing);
         let mut wire = Wire::open(self.phone).await?;
         let line = self.phone.line().await?;
-        let node = self.phone.node().await;
+        let node = self.phone.node();
         self.hub.change(|known| known.node = node);
         self.machine.clone_from(&line.machine);
         let directness = line.streams.directness();

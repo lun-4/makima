@@ -9,11 +9,12 @@ android/        Kotlin, Compose. Screens, camera, key storage. No protocol knowl
    | UniFFI
 ukai-phone/     Rust. Enrols, connects, follows threads, turns journals into items. Tested on Linux.
    |
-ukai-net, ukai-protocol, makima-protocol, ukai-directory
+ukai-net, ukai-protocol, makima-protocol
 ```
 
-- `ukai-phone` never depends on `ukai-client`, `makima-storage`, `makima-agent`, `makima-lua` or `ukai-daemon`: SQLite, curl, Luau and `fork` do not belong on a phone. Record types it needs are tolerant ones of its own: an unknown record or field is skipped.
+- `ukai-phone` never depends on `ukai-client`, `makima-storage`, `makima-agent`, `makima-lua` or `ukai-daemon`: SQLite, curl, Luau and `fork` do not belong on a phone. Record types it needs are tolerant ones of its own: an unknown record or field is skipped. That goes for the directory too: the phone only passes signed entries on, and one that is newer than the app must not get lost, so it does not use `ukai-directory`.
 - The logic is that of the web client (`ukai-web/app/src/{phone,daemon,thread,journal}.ts`). It is the reference for order and edge cases.
+- One difference to the web client: a machine that does not answer has a head start of 3 seconds, and then the next one is tried beside it. The web client waits for 15.
 - A phone is `client_only: true`. Through `ukai-net` it connects by relay first and directly when it can.
 
 ## The interface (both sides build against this)
@@ -78,7 +79,7 @@ Names may follow Rust and Kotlin habits. A change of meaning is written here fir
 
 ## Open between the halves
 
-- `ThreadHandle::close` does not compile in Kotlin: UniFFI makes every object `AutoCloseable` with a `close()` of its own, and the class then has two. Please call it `leave`. The app is written against `leave`.
+- `ThreadHandle::close` is `leave` in Kotlin, through `android/uniffi.toml`: UniFFI makes every object `AutoCloseable` with a `close()` of its own. Nothing to do in `ukai-phone`.
 - The app uses the generated types as they are, also in its fake core, which implements `CoreInterface` and extends `ThreadHandle(NoHandle)`. So a change of the interface shows as a compile error there.
 - `Item.Tool.state`, `ThreadStatus.queued`, `Started.next`, `CopyPlan`: good as committed, nothing to change.
 

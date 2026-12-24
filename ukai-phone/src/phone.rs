@@ -3,7 +3,6 @@
 
 use std::{
     future::Future,
-    mem,
     sync::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicU64, Ordering},
@@ -52,7 +51,6 @@ impl Line {
 
 #[derive(Default)]
 struct Slot {
-    net: Option<Arc<Net>>,
     line: Option<Line>,
     /// Why the last try to get a line came to nothing.
     failure: Option<Failure>,
@@ -62,6 +60,7 @@ pub(crate) struct Phone {
     executor: Arc<Executor<'static>>,
     vault: Arc<Vault>,
     kept: Kept,
+    net: StdMutex<Option<Arc<Net>>>,
     slot: Mutex<Slot>,
     /// How many tries came to nothing.
     failures: AtomicU64,
@@ -82,6 +81,7 @@ impl Phone {
             executor,
             vault,
             kept,
+            net: StdMutex::default(),
             slot: Mutex::default(),
             failures: AtomicU64::new(0),
             stop: StdMutex::new(Some(stop)),
@@ -94,9 +94,8 @@ impl Phone {
     }
 
     /// This phone's id as a node, once it is on the network.
-    pub(crate) async fn node(&self) -> Option<String> {
-        let slot = self.slot.lock().await;
-        let node = slot.net.as_ref()?.address().node();
+    pub(crate) fn node(&self) -> Option<String> {
+        let node = self.net.lock_unpoisoned().as_ref()?.address().node();
         Some(node.iter().map(|byte| format!("{byte:02x}")).collect())
     }
 
@@ -104,7 +103,7 @@ impl Phone {
     pub(crate) async fn enroll(self: &Arc<Self>, secret: &str) -> Result<(), Failure> {
         self.unless_stopped(async {
             let mut slot = self.slot.lock().await;
-            let net = self.net(&mut slot).await?;
+            let net = self.net().await?;
             let line = self.dial(&net, &self.kept.first, Some(secret)).await?;
             slot.line = Some(line);
             Ok(())
@@ -127,7 +126,7 @@ impl Phone {
             {
                 return Err(failure.clone());
             }
-            let dialed = async { self.dial_any(&self.net(&mut slot).await?).await };
+            let dialed = async { self.dial_any(&self.net().await?).await };
             match dialed.await {
                 Ok(line) => {
                     slot.line = Some(line.clone());
@@ -253,13 +252,15 @@ impl Phone {
         Ok(line)
     }
 
-    /// One that failed to start is not kept, so the next who needs it starts anew.
-    async fn net(&self, slot: &mut Slot) -> Result<Arc<Net>, Failure> {
-        if let Some(net) = &slot.net {
-            return Ok(Arc::clone(net));
+    /// Only for who has the slot. One that failed to start is not kept, so the next who needs it
+    /// starts anew.
+    async fn net(&self) -> Result<Arc<Net>, Failure> {
+        let known = self.net.lock_unpoisoned().clone();
+        if let Some(net) = known {
+            return Ok(net);
         }
         let net = self.start().await?;
-        slot.net = Some(Arc::clone(&net));
+        *self.net.lock_unpoisoned() = Some(Arc::clone(&net));
         Ok(net)
     }
 
@@ -291,10 +292,7 @@ impl Phone {
     }
 
     pub(crate) fn network_changed(&self) {
-        // While somebody dials, the lock is taken, and the dialing finds out by itself.
-        if let Some(slot) = self.slot.try_lock()
-            && let Some(net) = &slot.net
-        {
+        if let Some(net) = self.net.lock_unpoisoned().as_ref() {
             net.network_changed();
         }
     }
@@ -302,11 +300,15 @@ impl Phone {
     /// Ends every link and try, for good.
     pub(crate) async fn close(&self) {
         self.stop.lock_unpoisoned().take();
-        let Slot { net, line, .. } = mem::take(&mut *self.slot.lock().await);
+        let line = self.slot.lock().await.line.take();
         if let Some(line) = line {
             line.streams.cut();
         }
-        smol::unblock(move || drop(net)).await;
+        let net = self.net.lock_unpoisoned().take();
+        if let Some(net) = net {
+            // A try that was just given up may still have it.
+            smol::unblock(move || net.close()).await;
+        }
     }
 }
 

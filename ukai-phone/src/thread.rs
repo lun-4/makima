@@ -291,7 +291,7 @@ impl Follower {
 
     /// Whatever was asked is void, and comes again. A message on its way may have arrived or not.
     fn hang_up(&mut self) {
-        self.is_open = false;
+        let was_open = mem::take(&mut self.is_open);
         for (_, (id, text)) in mem::take(&mut self.unconfirmed) {
             self.give_back(id, text, MAYBE_LOST.to_owned());
         }
@@ -300,11 +300,14 @@ impl Follower {
                 let _ = reply.send(self.calls.text(&call, &self.journal));
             }
         }
-        if !self.waiting.is_empty() {
-            self.waiting.clear();
-            self.news.asks = true;
+        let had_asks = !mem::take(&mut self.waiting).is_empty();
+        if was_open {
+            self.news.asks |= had_asks;
+            self.tell_news();
+        } else if had_asks && !self.is_closed {
+            // Of a replay that broke off, the app hears nothing: it keeps what it has.
+            self.listener.asks(Vec::new());
         }
-        self.tell_news();
     }
 
     async fn rest(&mut self, pause: Duration) {
