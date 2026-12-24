@@ -491,6 +491,7 @@ impl ActorInner {
             promoted: None,
             preambles: Vec::new(),
             after_message: None,
+            policy_generation: None,
         }))
         .chain(release_input.then_some(StateChange::InputHold {
             held: false,
@@ -533,6 +534,7 @@ impl ActorInner {
                     promoted: None,
                     preambles: state.preambles.iter().map(|(id, _)| *id).collect(),
                     after_message: None,
+                    policy_generation: None,
                 },
             )?;
             state.preambles.clear();
@@ -1951,6 +1953,7 @@ impl AgentActorHandle {
                         promoted: Some(id),
                         preambles: Vec::new(),
                         after_message: None,
+                        policy_generation: None,
                     },
                 )
                 .inspect_err(|error| {

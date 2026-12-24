@@ -1262,6 +1262,7 @@ fn eof_preserves_held_input(frontend: Frontend) {
             promoted: None,
             preambles: Vec::new(),
             after_message: None,
+            policy_generation: None,
         },
         StateChange::InputHold {
             held: true,

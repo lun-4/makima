@@ -2,12 +2,16 @@
 //! the model that produced it after the agent switches models.
 //!
 //! A turn's history `TurnInput` anchors it after the last message before its
-//! input; the turn ran under the latest `Config` recorded before it was
-//! admitted. Walking the context log in order assigns every message to the
-//! turn it followed, through compactions and rewinds.
+//! input and carries the policy generation the turn runs under, which names
+//! the latest `Config` recorded before it at or below that generation. A turn
+//! that continues after a restart is anchored again. Walking the context log
+//! in order assigns every message to the anchor it followed, through
+//! compactions and rewinds.
 //!
-//! A config is identified by its record, never by its generation: some logs
-//! hold two configs under one generation, reused after a restart.
+//! Logs from before anchors carried a generation use the latest `Config`
+//! recorded before the turn was admitted. Some of them hold two configs under
+//! one generation, reused after a restart, so a config is identified by its
+//! record and never by its generation.
 
 use std::collections::HashMap;
 
@@ -87,12 +91,20 @@ impl MessageConfigs {
                     promoted: None,
                     preambles,
                     after_message,
+                    policy_generation,
                 } if preambles.is_empty() => {
-                    // Prompts from an old queue are admitted before their
-                    // agent's first config, which then stands in.
-                    let config = admitted
-                        .get(turn)
-                        .and_then(|config| config.or(recorded.first().map(|config| config.seq)));
+                    let config = match policy_generation {
+                        Some(generation) => recorded
+                            .iter()
+                            .rev()
+                            .find(|config| config.generation <= *generation)
+                            .map(|config| config.seq),
+                        // Prompts from an old queue are admitted before their
+                        // agent's first config, which then stands in.
+                        None => admitted.get(turn).and_then(|config| {
+                            config.or(recorded.first().map(|config| config.seq))
+                        }),
+                    };
                     latest_turn.insert(agent, config);
                     match after_message {
                         Some(_) => {
@@ -273,6 +285,7 @@ mod tests {
             promoted: None,
             preambles: Vec::new(),
             after_message,
+            policy_generation: None,
         }
     }
 
@@ -447,6 +460,7 @@ mod tests {
                 promoted: None,
                 preambles: vec![preamble],
                 after_message: None,
+                policy_generation: None,
             },
             anchor(second, last),
         ] {

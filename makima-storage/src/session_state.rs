@@ -26,6 +26,21 @@ pub struct StoredStateRecord {
     pub change: StateChange,
 }
 
+impl StoredStateRecord {
+    /// The policy generation this record shows in use, which `generation` is
+    /// only for some changes: history records hold the history epoch there.
+    fn policy_generation(&self) -> Option<u64> {
+        match &self.change {
+            StateChange::TurnInput {
+                policy_generation: Some(generation),
+                ..
+            } => Some(*generation),
+            StateChange::Config(_) => Some(self.generation),
+            change => change.admitted_turn().map(|_| self.generation),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StateChange {
@@ -55,6 +70,12 @@ pub enum StateChange {
         /// be traced back to the turn that produced it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after_message: Option<MakimaId>,
+        /// The policy generation the turn runs under from this input on. It
+        /// can be newer than the one it was admitted at, and changes when a
+        /// turn continues after a restart. The record's own `generation` is
+        /// the history epoch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        policy_generation: Option<u64>,
     },
     JoinedInput {
         turn: TurnId,
@@ -549,9 +570,10 @@ pub struct StoredScopeState {
     /// The hold keeps every origin waiting, see `StateChange::InputHold`.
     pub hold_every_origin: bool,
     pub preambles: Vec<(MakimaId, String)>,
-    /// The highest policy generation of any config or admitted turn. An
-    /// unchanged config writes no record, so turns can run past `config`'s
-    /// own generation, and a restored agent must not reuse theirs.
+    /// The highest policy generation any config was recorded at, or any turn
+    /// was admitted at or ran under. An unchanged config writes no record, so
+    /// turns can run past `config`'s own generation, and a restored agent
+    /// must not reuse theirs.
     pub generation: u64,
     pub config: Option<StoredAgentConfig>,
     pub rules: Vec<StoredRule>,
@@ -838,10 +860,8 @@ impl SessionStateReducer {
     fn apply_change(&mut self, record: &StoredStateRecord) -> Result<(), StateFoldError> {
         let seq = record.seq;
         let mut scope = self.scopes.get(&record.agent).cloned().unwrap_or_default();
-        if matches!(record.change, StateChange::Config(_))
-            || record.change.admitted_turn().is_some()
-        {
-            scope.generation = scope.generation.max(record.generation);
+        if let Some(generation) = record.policy_generation() {
+            scope.generation = scope.generation.max(generation);
         }
         match &record.change {
             StateChange::InputHold { held, every_origin } => {
@@ -1190,9 +1210,10 @@ mod tests {
 
     #[test_case(json!({"kind":"admitted", "turn":TurnId::generate(), "origin":"user"}); "admission")]
     #[test_case(json!({"kind":"turn_input", "turn":TurnId::generate(), "input":{}, "preambles":[MakimaId::generate()]}); "admission_with_preambles")]
-    fn scope_generation_covers_admitted_turns_and_never_rolls_back(admission: Value) {
+    fn scope_generation_covers_every_turn_and_never_rolls_back(admission: Value) {
         const CONFIG: u64 = 1;
         const ADMITTED: u64 = 3;
+        const RAN: u64 = 4;
         const HISTORY_EPOCH: u64 = 9;
         let agent = AgentId::generate();
         let at = |seq, generation, change| StoredStateRecord {
@@ -1201,17 +1222,20 @@ mod tests {
         };
         let mut stored_config = config();
         stored_config["kind"] = json!("config");
-        let anchor = json!({"kind":"turn_input", "turn":TurnId::generate(), "input":null});
+        let old_anchor = json!({"kind":"turn_input", "turn":TurnId::generate(), "input":null});
+        let mut anchor = old_anchor.clone();
+        anchor["policy_generation"] = json!(RAN);
         let records = [
             at(1, CONFIG, stored_config.clone()),
             at(2, ADMITTED, admission),
-            at(3, HISTORY_EPOCH, anchor),
-            at(4, CONFIG, stored_config),
+            at(3, HISTORY_EPOCH, old_anchor),
+            at(4, HISTORY_EPOCH, anchor),
+            at(5, CONFIG, stored_config),
         ];
         let generations: Vec<_> = (1..=records.len())
             .map(|len| fold(&records[..len]).scopes[&Some(agent)].generation)
             .collect();
-        assert_eq!(generations, [CONFIG, ADMITTED, ADMITTED, ADMITTED]);
+        assert_eq!(generations, [CONFIG, ADMITTED, ADMITTED, RAN, RAN]);
     }
 
     #[test_case(false; "consumed")]
@@ -1257,18 +1281,20 @@ mod tests {
     fn turn_input_anchor_round_trips_and_stays_off_the_wire_when_absent(
         after_message: Option<MakimaId>,
     ) {
+        const RAN: u64 = 1;
+        let policy_generation = after_message.map(|_| RAN);
         let change = StateChange::TurnInput {
             turn: TurnId::generate(),
             input: None,
             promoted: None,
             preambles: Vec::new(),
             after_message,
+            policy_generation,
         };
         let encoded = serde_json::to_value(&change).unwrap();
-        assert_eq!(
-            encoded.get("after_message").is_some(),
-            after_message.is_some()
-        );
+        for field in ["after_message", "policy_generation"] {
+            assert_eq!(encoded.get(field).is_some(), after_message.is_some());
+        }
         assert_eq!(
             serde_json::from_value::<StateChange>(encoded).unwrap(),
             change

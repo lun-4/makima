@@ -607,6 +607,7 @@ fn disabled_continuation_holds_unstarted_input_on_its_agent(continue_turns: bool
                 promoted: None,
                 preambles: Vec::new(),
                 after_message: None,
+                policy_generation: None,
             },
         ] {
             session.push_state(StoredStateRecord {
