@@ -1240,12 +1240,13 @@ impl App {
         ));
     }
 
-    fn notify_run_error(&mut self, message: String) {
+    fn notify_run_error(&mut self, message: String, turn: Option<makima_agent::TurnId>) {
         let root = self.chats[0].agent_id;
         self.notify(
             Notice::error(message)
                 .key(RUN_ERROR_KEY)
                 .agent(root)
+                .turn(turn)
                 .sticky(),
         );
     }
@@ -3420,6 +3421,7 @@ impl App {
         let standalone = envelope
             .identity
             .is_some_and(|work| matches!(work.kind, ActorWorkKind::Compact { .. }));
+        let turn = envelope.identity.and_then(|work| work.turn_id());
         let result = self.chats[chat_idx].handle_event(envelope.event, plan_path);
 
         if let ChatEventResult::QueueItemConsumed {
@@ -3493,7 +3495,7 @@ impl App {
                 }
                 ChatEventResult::Error(message) => {
                     self.status = Status::error();
-                    self.notify_run_error(message.clone());
+                    self.notify_run_error(message.clone(), turn);
                     self.terminalize_turn(&message);
                     if self.exit_on_done {
                         self.exit_request = ExitRequest::Error;
@@ -3510,7 +3512,7 @@ impl App {
                         CompactionStatus::Failed => {
                             let message =
                                 format!("{COMPACTION_FAILED}: {}", error.unwrap_or_default());
-                            self.notify_run_error(message);
+                            self.notify_run_error(message, turn);
                             Status::error()
                         }
                         CompactionStatus::Completed | CompactionStatus::Cancelled => Status::Idle,
