@@ -451,7 +451,9 @@ mod tests {
     #[test_case(true ; "crashed")]
     fn the_write_ahead_log_is_read(crashed: bool) {
         let dir = TempDir::new().unwrap();
-        let store = SqliteStore::open(dir.path()).unwrap();
+        let mut store = SqliteStore::open(dir.path()).unwrap();
+        // It would move the log into the database while the test compares them.
+        store.checkpointer.stop();
         publish_current(&store);
         let crash = TempDir::new().unwrap();
         let root = if crashed {
