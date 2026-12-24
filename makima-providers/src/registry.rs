@@ -7,7 +7,7 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::future::{FutureExt, Shared, join_all};
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -112,6 +112,14 @@ pub struct ProviderListing<'a> {
 }
 
 type PendingCheck = Shared<Task<AuthStatus>>;
+
+/// What [`ProviderRegistry::fallback_for_tier`] found.
+#[derive(Debug, PartialEq, Eq)]
+pub struct TierFallback {
+    pub model: Option<ModelId>,
+    /// Why each model that comes before it was passed over.
+    pub passed_over: Vec<String>,
+}
 
 /// What the last auth check said, and the one running now.
 #[derive(Default)]
@@ -226,6 +234,23 @@ impl Entry {
             .last
             .as_ref()
             .is_some_and(|last| last.state.is_usable())
+    }
+
+    fn is_logged_out(&self) -> bool {
+        let check = self.auth_check.lock_unpoisoned();
+        check
+            .last
+            .as_ref()
+            .is_some_and(|last| last.state == AuthState::Missing)
+    }
+
+    /// Whether waiting for a check could make the provider usable.
+    fn is_undecided(&self) -> bool {
+        let check = self.auth_check.lock_unpoisoned();
+        match &check.last {
+            Some(last) => !last.state.is_usable() && check.pending.is_some(),
+            None => true,
+        }
     }
 
     /// What {status} says about the provider, when its check failed.
@@ -455,10 +480,72 @@ impl ProviderRegistry {
             })
     }
 
-    /// The model for {tier} on any provider that can serve it now: the user's
-    /// override, then the first usable provider with one {policy} allows.
-    pub fn fallback_for_tier(&self, tier: ModelTier, policy: &ModelPolicy) -> Option<ModelId> {
-        self.tier_id_among(tier, policy, Entry::is_usable)
+    /// The model for {tier} on any provider: the user's override unless its
+    /// provider is logged out, then the first usable provider with one
+    /// {policy} allows. A provider whose check is running is waited for until
+    /// {deadline}, but only when it comes before the model that is found.
+    pub async fn fallback_for_tier(
+        &self,
+        tier: ModelTier,
+        policy: &ModelPolicy,
+        deadline: Instant,
+    ) -> TierFallback {
+        let mut passed_over = Vec::new();
+        if let Some(assigned) = self.tiers.tier_override(tier) {
+            let Some(problem) = self.override_problem(&assigned, policy, deadline).await else {
+                return TierFallback {
+                    model: Some(assigned),
+                    passed_over,
+                };
+            };
+            passed_over.push(format!("{assigned} is assigned to it, but {problem}"));
+        }
+        for (provider, entry) in self.entries() {
+            let Some(model) = self.allowed_id_for_tier(provider, tier, policy) else {
+                continue;
+            };
+            self.settle(provider, entry, deadline).await;
+            if entry.is_usable() {
+                return TierFallback {
+                    model: Some(model),
+                    passed_over,
+                };
+            }
+            passed_over.extend(entry.uncertainty());
+        }
+        TierFallback {
+            model: None,
+            passed_over,
+        }
+    }
+
+    /// Why the user's tier assignment to {model} cannot be followed. A check
+    /// that failed or is still running is no reason: only a request can tell
+    /// then, and it fails with the provider's own error.
+    async fn override_problem(
+        &self,
+        model: &ModelId,
+        policy: &ModelPolicy,
+        deadline: Instant,
+    ) -> Option<String> {
+        let Some((provider, entry)) = self.get_key_value(&model.provider) else {
+            return Some("its provider is not registered".into());
+        };
+        if !policy.allows(model) {
+            return Some("the model policy excludes it".into());
+        }
+        self.settle(provider, entry, deadline).await;
+        (entry.is_logged_out()).then(|| format!("you are not logged in to {}", entry.display_name))
+    }
+
+    /// Waits until {deadline} for the check that could make {provider}
+    /// usable, and starts the first one.
+    async fn settle(&self, provider: &Arc<str>, entry: &Entry, deadline: Instant) {
+        if entry.is_undecided() {
+            let check = self.check(provider, entry);
+            let checked = async { drop(check.await) };
+            smol::future::or(checked, async { _ = Timer::at(deadline).await }).await;
+        }
     }
 
     fn tier_id_among(
@@ -660,6 +747,7 @@ mod tests {
     const NO_WEAK: &str = "no-weak";
     const LOGGED_IN: &str = "logged-in";
     const LAST: &str = "last";
+    const GONE: &str = "gone";
 
     struct FakeBackend {
         discovered: Option<Result<Vec<ModelInfo>, String>>,
@@ -840,10 +928,12 @@ mod tests {
         );
         let ids: Vec<_> = registry.listings().map(|listing| listing.id).collect();
         assert_eq!(ids, [REGISTERED_FIRST, REGISTERED_SECOND]);
-        smol::block_on(registry.check_auth(|| {}));
         assert_eq!(
-            registry.fallback_for_tier(ModelTier::Strong, &ModelPolicy::default()),
-            Some(ModelId::new(REGISTERED_FIRST, STRONG_FIRST))
+            fallback(&registry, ModelTier::Strong, &ModelPolicy::default()),
+            TierFallback {
+                model: Some(ModelId::new(REGISTERED_FIRST, STRONG_FIRST)),
+                passed_over: Vec::new(),
+            }
         );
         assert!(
             registry
@@ -1064,15 +1154,27 @@ mod tests {
         assert_eq!(listed(&registry), [FAKE]);
     }
 
-    #[test_case(&[], &[], LOGGED_IN ; "first_provider_is_logged_out")]
-    #[test_case(&[(ModelTier::Weak, LOGGED_OUT)], &[], LOGGED_IN ; "override_on_a_logged_out_provider")]
-    #[test_case(&[(ModelTier::Weak, LAST)], &[], LAST ; "override_on_a_usable_provider")]
-    #[test_case(&[], &[LAST], LAST ; "policy_rules_out_the_first_usable")]
-    #[test_case(&[(ModelTier::Strong, LOGGED_IN)], &[], LAST ; "only_weak_model_assigned_to_strong")]
+    fn fallback(
+        registry: &ProviderRegistry,
+        tier: ModelTier,
+        policy: &ModelPolicy,
+    ) -> TierFallback {
+        let deadline = Instant::now() + AUTH_CHECK_TIMEOUT;
+        smol::block_on(registry.fallback_for_tier(tier, policy, deadline))
+    }
+
+    #[test_case(&[], &[], LOGGED_IN, &[] ; "first_provider_is_logged_out")]
+    #[test_case(&[(ModelTier::Weak, LOGGED_OUT)], &[], LOGGED_IN, &["you are not logged in to logged-out"] ; "override_on_a_logged_out_provider")]
+    #[test_case(&[(ModelTier::Weak, GONE)], &[], LOGGED_IN, &["its provider is not registered"] ; "override_on_an_unknown_provider")]
+    #[test_case(&[(ModelTier::Weak, LAST)], &[], LAST, &[] ; "override_on_a_usable_provider")]
+    #[test_case(&[], &[LAST], LAST, &[] ; "policy_rules_out_the_first_usable")]
+    #[test_case(&[(ModelTier::Weak, LOGGED_IN)], &[LAST], LAST, &["the model policy excludes it"] ; "policy_rules_out_the_override")]
+    #[test_case(&[(ModelTier::Strong, LOGGED_IN)], &[], LAST, &[] ; "only_weak_model_assigned_to_strong")]
     fn tier_fallback_skips_logged_out_providers(
         assigned: &[(ModelTier, &str)],
         allowed: &[&str],
         expected: &str,
+        problems: &[&str],
     ) {
         let usable = FakeAuth::new(AuthState::Configured);
         let registry = unchecked_registry(
@@ -1093,12 +1195,88 @@ mod tests {
                 .tiers()
                 .assign(ModelId::new(*provider, WEAK), *tier);
         }
-        smol::block_on(registry.check_auth(|| {}));
         let allowed: Vec<_> = allowed.iter().map(|id| format!("{id}/*")).collect();
         let allowed: Vec<_> = allowed.iter().map(String::as_str).collect();
+        let found = fallback(&registry, ModelTier::Weak, &policy(&allowed));
+        assert_eq!(found.model, Some(ModelId::new(expected, WEAK)));
+        assert_eq!(found.passed_over.len(), problems.len());
+        for (reason, problem) in found.passed_over.iter().zip(problems) {
+            assert!(reason.ends_with(problem), "{reason}");
+        }
+    }
+
+    /// {first}'s provider comes before {LAST}, which is logged in and checked.
+    /// Both have a weak model, and {assigned} gives {first}'s the tier.
+    fn two_weak_providers(first: &FakeAuth, assigned: bool) -> ProviderRegistry {
+        let registry = unchecked_registry(
+            vec![
+                (FAKE, first.clone(), one_model()),
+                (LAST, FakeAuth::new(AuthState::Configured), one_model()),
+            ],
+            ModelTiers::default(),
+        );
+        if assigned {
+            let model = ModelId::new(FAKE, WEAK);
+            registry.tiers().assign(model, ModelTier::Weak);
+        }
+        drop(registry.check_auth(|| {}));
+        while !listed(&registry).contains(&LAST.to_owned()) {
+            std::thread::yield_now();
+        }
+        registry
+    }
+
+    #[test_case(true ; "assigned_by_the_user")]
+    #[test_case(false ; "first_in_order")]
+    fn tier_fallback_waits_for_a_running_check(assigned: bool) {
+        let auth = FakeAuth::new(AuthState::Configured);
+        auth.hold();
+        let registry = two_weak_providers(&auth, assigned);
+        let policy = ModelPolicy::default();
+        let deadline = Instant::now() + AUTH_CHECK_TIMEOUT;
+        let mut search = Box::pin(registry.fallback_for_tier(ModelTier::Weak, &policy, deadline));
+        assert!(search.as_mut().now_or_never().is_none());
+        auth.release();
         assert_eq!(
-            registry.fallback_for_tier(ModelTier::Weak, &policy(&allowed)),
-            Some(ModelId::new(expected, WEAK))
+            smol::block_on(search),
+            TierFallback {
+                model: Some(ModelId::new(FAKE, WEAK)),
+                passed_over: Vec::new(),
+            }
+        );
+    }
+
+    #[test_case(Some(CHECK_FAILURE), CHECK_FAILURE ; "failed")]
+    #[test_case(None, AUTH_CHECK_PENDING ; "past_the_deadline")]
+    fn an_undecided_provider_keeps_its_tier_and_is_never_passed_over_silently(
+        failure: Option<&str>,
+        reason: &str,
+    ) {
+        let auth = FakeAuth::new(AuthState::Configured);
+        match failure {
+            Some(failure) => auth.fail(failure),
+            None => auth.hold(),
+        }
+        let policy = ModelPolicy::default();
+        let search = |assigned| {
+            let registry = two_weak_providers(&auth, assigned);
+            let bound = failure.map_or(Duration::ZERO, |_| AUTH_CHECK_TIMEOUT);
+            let deadline = Instant::now() + bound;
+            smol::block_on(registry.fallback_for_tier(ModelTier::Weak, &policy, deadline))
+        };
+        assert_eq!(
+            search(true),
+            TierFallback {
+                model: Some(ModelId::new(FAKE, WEAK)),
+                passed_over: Vec::new(),
+            }
+        );
+        assert_eq!(
+            search(false),
+            TierFallback {
+                model: Some(ModelId::new(LAST, WEAK)),
+                passed_over: vec![format!("{FAKE}: {reason}")],
+            }
         );
     }
 

@@ -478,9 +478,9 @@ fn tiered(id: &str, tier: ModelTier) -> ModelInfo {
     }
 }
 
-/// Runs {assertions} in a trusted command whose agent is on {OWN}'s strong
-/// model. {OWN} comes between a logged-out provider and one with {other}'s
-/// auth, which both have a weak model.
+/// Runs {lua} in a trusted command whose agent is on {OWN}'s strong model.
+/// {OWN} comes between a logged-out provider and one with {other}'s auth,
+/// which both have a weak model. `notices` holds what the user was told.
 fn resolve_on_own_provider(own: Vec<ModelInfo>, other: AuthState, tiers: ModelTiers, lua: &str) {
     let weak = || vec![tiered(WEAK_ID, ModelTier::Weak)];
     let providers = Arc::new(unchecked_registry(
@@ -513,6 +513,8 @@ fn resolve_on_own_provider(own: Vec<ModelInfo>, other: AuthState, tiers: ModelTi
                 "subagent_tier_command",
                 &format!(
                     r#"
+            local notices = {{}}
+            makima.set_notify_handler(function(msg) notices[#notices + 1] = msg end)
             makima.api.register_command({{
                 name = "/subagent_tier", description = "resolve a tier", tui_only = false,
                 handler = function(_, ctx)
@@ -554,6 +556,39 @@ fn subagent_tier_skips_a_logged_out_provider(reassigned: bool) {
     );
 }
 
+/// The user assigned weak to a model of {provider}, whose check says {state}
+/// when it is {LOGGED_IN}. Only a provider known to be logged out loses it.
+#[test_case::test_case(LOGGED_IN, AuthState::Saved, LOGGED_IN, None; "logged_in")]
+#[test_case::test_case(LOGGED_IN, AuthState::Failed, LOGGED_IN, None; "check_failed")]
+#[test_case::test_case(LOGGED_OUT, AuthState::Saved, LOGGED_IN, Some("not logged in to logged-out"); "logged_out")]
+fn subagent_tier_follows_the_users_assignment(
+    provider: &str,
+    state: AuthState,
+    expected: &str,
+    notice: Option<&str>,
+) {
+    let tiers = ModelTiers::default();
+    tiers.assign(ModelId::new(provider, WEAK_ID), ModelTier::Weak);
+    let notices = notice.map_or_else(
+        || "assert(#notices == 0, notices[1])".to_owned(),
+        |text| {
+            format!(r#"assert(#notices == 1 and notices[1]:find("{text}", 1, true), notices[1])"#)
+        },
+    );
+    resolve_on_own_provider(
+        vec![tiered(STRONG_ID, ModelTier::Strong)],
+        state,
+        tiers,
+        &format!(
+            r#"
+            local model = resolved({{ tier = "weak" }})
+            assert(model == "{expected}/{WEAK_ID}", model)
+            {notices}
+            "#
+        ),
+    );
+}
+
 #[test]
 fn subagent_tier_falls_back_to_the_parent_model() {
     resolve_on_own_provider(
@@ -562,7 +597,9 @@ fn subagent_tier_falls_back_to_the_parent_model() {
         ModelTiers::default(),
         &format!(
             r#"
-            assert(resolved({{ tier = "weak" }}) == "{OWN}/{STRONG_ID}", resolved({{ tier = "weak" }}))
+            local own = resolved({{ tier = "weak" }})
+            assert(own == "{OWN}/{STRONG_ID}", own)
+            assert(#notices == 1 and notices[1]:find("Using {OWN}/{STRONG_ID}", 1, true), notices[1])
             local model, err = resolved({{ model = "unregistered/model" }})
             assert(model == nil and err:find("unregistered", 1, true), tostring(err))
             "#

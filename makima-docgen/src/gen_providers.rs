@@ -18,7 +18,7 @@ group = "Reference"
 
 const INTRO: &str = "Makima talks to LLM providers over their HTTP APIs. Every provider is registered by a Lua plugin; the built-in ones come from the bundled `providers` plugin. Models are split into three tiers: **weak** (cheap and fast), **medium** (balanced), and **strong** (highest capability, highest cost). There is also a **compaction** tier. It still caps subagent tiers and shows in the picker, but it no longer picks the compaction model: compaction strategies use the agent's own model.";
 
-const TIER_PICKER_NOTE: &str = r#"Press `!`, `@`, `#`, or `$` on any row of the model list to assign it to strong, medium, weak, or compaction. Press the same key again to remove the assignment. Your overrides are saved in `makima.db` in the state directory (see [Storage](/docs/storage/)) and apply across sessions. A subagent that asks for a tier skips an override on another provider that you are not logged in to."#;
+const TIER_PICKER_NOTE: &str = r#"Press `!`, `@`, `#`, or `$` on any row of the model list to assign it to strong, medium, weak, or compaction. Press the same key again to remove the assignment. Your overrides are saved in `makima.db` in the state directory (see [Storage](/docs/storage/)) and apply across sessions. A subagent that asks for a tier looks at its own provider first, so an override on another provider counts only when its own has no model for the tier. Such an override is skipped, with a notice, only when you are not logged in to its provider. When the login check is slow or fails, the assigned model is still used."#;
 
 const MODEL_PICKER: &str = r#"## Model picker
 
