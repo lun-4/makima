@@ -13,12 +13,13 @@
 //! one generation, reused after a restart, so a config is identified by its
 //! record and never by its generation.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use makima_domain::id::{AgentId, MakimaId};
+use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_storage::session_state::{StateChange, StoredAgentConfig, StoredStateRecord};
-use makima_storage::sessions::{ContextEvents, RetainedMessage};
+use makima_storage::sessions::RetainedMessage;
 use serde::Deserialize;
+use serde_json::Value;
 
 use crate::journal::SessionJournalSnapshot;
 
@@ -37,17 +38,20 @@ enum Owner {
     NoTurn,
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 struct Walk {
     last: Option<MakimaId>,
     owner: Owner,
 }
 
+/// The message a turn starts behind, `None` on an empty history.
+type AnchorPoint = (AgentId, Option<MakimaId>);
+
 /// The journal sequence of a `Config` record, which identifies it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ConfigSeq(u64);
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RecordedConfig {
     pub seq: ConfigSeq,
     pub generation: u64,
@@ -56,148 +60,144 @@ pub struct RecordedConfig {
 
 /// Where each message's labels come from: `message` answers `None` for a
 /// message that belongs to no surviving turn, which takes the default labels.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct MessageConfigs {
-    messages: HashMap<MakimaId, Option<ConfigSeq>>,
-    live: HashMap<AgentId, ConfigSeq>,
     configs: HashMap<AgentId, Vec<RecordedConfig>>,
+    admitted: HashMap<TurnId, Option<ConfigSeq>>,
+    latest_turn: HashMap<AgentId, Option<ConfigSeq>>,
+    started: HashSet<AgentId>,
+    anchors: HashMap<AnchorPoint, Option<ConfigSeq>>,
+    /// The points a message already follows.
+    followed: HashSet<AnchorPoint>,
+    walks: HashMap<AgentId, Walk>,
+    owners: HashMap<MakimaId, Owner>,
 }
 
 impl MessageConfigs {
     pub fn project(snapshot: &SessionJournalSnapshot) -> Self {
-        Self::from_records(snapshot.state.iter(), snapshot.context_events())
+        let mut projected = Self::default();
+        for record in snapshot.state.iter() {
+            projected.read_state(record);
+        }
+        for event in snapshot.context_events() {
+            projected.read_event(event);
+        }
+        projected
     }
 
-    pub fn from_records<'a>(
-        state: impl Iterator<Item = &'a StoredStateRecord>,
-        events: &ContextEvents,
-    ) -> Self {
-        let mut anchors = HashMap::new();
-        let mut starts: HashMap<AgentId, Vec<Option<ConfigSeq>>> = HashMap::new();
-        let mut admitted = HashMap::new();
-        let mut latest_turn = HashMap::new();
-        let mut configs: HashMap<AgentId, Vec<RecordedConfig>> = HashMap::new();
-        for record in state {
-            let Some(agent) = record.agent else { continue };
-            let recorded = configs.get(&agent).map_or(&[][..], Vec::as_slice);
-            if let Some(turn) = record.change.admitted_turn() {
-                admitted.insert(turn, recorded.last().map(|config| config.seq));
-            }
-            match &record.change {
-                StateChange::TurnInput {
-                    turn,
-                    input: None,
-                    promoted: None,
-                    preambles,
-                    after_message,
-                    policy_generation,
-                } if preambles.is_empty() => {
-                    let config = match policy_generation {
-                        Some(generation) => recorded
-                            .iter()
-                            .rev()
-                            .find(|config| config.generation <= *generation)
-                            .map(|config| config.seq),
-                        // Prompts from an old queue are admitted before their
-                        // agent's first config, which then stands in.
-                        None => admitted.get(turn).and_then(|config| {
-                            config.or(recorded.first().map(|config| config.seq))
-                        }),
-                    };
-                    latest_turn.insert(agent, config);
-                    match after_message {
-                        Some(_) => {
-                            anchors.insert((agent, *after_message), config);
-                        }
-                        None => starts.entry(agent).or_default().push(config),
-                    }
-                }
-                StateChange::Config(config) => {
-                    configs.entry(agent).or_default().push(RecordedConfig {
-                        seq: ConfigSeq(record.seq),
-                        generation: record.generation,
-                        config: config.clone(),
-                    })
-                }
-                _ => {}
-            }
+    /// Moves a projection of {seen} on to {next}. Returns the agents whose
+    /// labels may differ, or `None` when that can be any agent.
+    ///
+    /// The logs of one journal only grow, so the records behind {seen} are
+    /// enough. Everything is projected again when {next} is no continuation
+    /// of {seen}, and when a turn is anchored where a message already
+    /// follows, which changes the config of messages read before.
+    pub fn update(
+        &mut self,
+        seen: &SessionJournalSnapshot,
+        next: &SessionJournalSnapshot,
+    ) -> Option<HashSet<AgentId>> {
+        let changed = self.append(seen, next);
+        if changed.is_none() {
+            *self = Self::project(next);
         }
-        // A turn begins on an empty history once per agent; logs written
-        // before anchors existed record every turn that way, so several such
-        // records place nothing.
-        for (agent, configs) in starts {
-            if let [config] = configs[..] {
-                anchors.insert((agent, None), config);
-            }
+        changed
+    }
+
+    /// `None` leaves the projection unusable.
+    fn append(
+        &mut self,
+        seen: &SessionJournalSnapshot,
+        next: &SessionJournalSnapshot,
+    ) -> Option<HashSet<AgentId>> {
+        let events = next.context_events();
+        let known = seen.context_events().len();
+        if seen.epoch != next.epoch || next.seq < seen.seq || events.len() < known {
+            return None;
         }
-        let owners = walk(events, &anchors);
-        let config = |owner: Owner| match owner {
-            Owner::Turn(config) => Some(config),
-            Owner::NoTurn => Some(None),
-            Owner::Unanchored => None,
+        let mut changed = HashSet::new();
+        for record in next.state.after(seen.seq) {
+            if !self.read_state(record) {
+                return None;
+            }
+            changed.extend(record.agent);
+        }
+        for index in known..events.len() {
+            changed.extend(self.read_event(&events[index]));
+        }
+        Some(changed)
+    }
+
+    /// Answers false when {record} changes the config of a message that was
+    /// already read.
+    fn read_state(&mut self, record: &StoredStateRecord) -> bool {
+        let Some(agent) = record.agent else {
+            return true;
         };
-        let live = configs
-            .iter()
-            .filter_map(|(agent, configs)| Some((*agent, configs.last()?.seq)))
-            .chain(
-                latest_turn
-                    .iter()
-                    .filter_map(|(agent, config)| Some((*agent, (*config)?))),
-            )
-            .collect();
-        Self {
-            messages: owners
-                .into_iter()
-                .filter_map(|(id, owner)| Some((id, config(owner)?)))
-                .collect(),
-            live,
-            configs,
+        let recorded = self.configs.get(&agent).map_or(&[][..], Vec::as_slice);
+        if let Some(turn) = record.change.admitted_turn() {
+            self.admitted
+                .insert(turn, recorded.last().map(|config| config.seq));
+        }
+        match &record.change {
+            StateChange::TurnInput {
+                turn,
+                input: None,
+                promoted: None,
+                preambles,
+                after_message,
+                policy_generation,
+            } if preambles.is_empty() => {
+                let config = match policy_generation {
+                    Some(generation) => recorded
+                        .iter()
+                        .rev()
+                        .find(|config| config.generation <= *generation)
+                        .map(|config| config.seq),
+                    // Prompts from an old queue are admitted before their
+                    // agent's first config, which then stands in.
+                    None => self
+                        .admitted
+                        .get(turn)
+                        .and_then(|config| config.or(recorded.first().map(|config| config.seq))),
+                };
+                self.latest_turn.insert(agent, config);
+                let point = (agent, *after_message);
+                // A turn begins on an empty history once per agent; logs
+                // written before anchors existed record every turn that way,
+                // so several such records place nothing.
+                let moved = if after_message.is_some() || self.started.insert(agent) {
+                    self.anchors.insert(point, config) != Some(config)
+                } else {
+                    self.anchors.remove(&point).is_some()
+                };
+                !(moved && self.followed.contains(&point))
+            }
+            StateChange::Config(config) => {
+                self.configs.entry(agent).or_default().push(RecordedConfig {
+                    seq: ConfigSeq(record.seq),
+                    generation: record.generation,
+                    config: config.clone(),
+                });
+                true
+            }
+            _ => true,
         }
     }
 
-    /// The config whose labels {message} shows: its turn's, or the live one
-    /// for a message written before turns recorded anchors.
-    pub fn message(&self, agent: AgentId, message: MakimaId) -> Option<ConfigSeq> {
-        self.messages
-            .get(&message)
-            .copied()
-            .unwrap_or_else(|| self.live(agent))
-    }
-
-    /// The config of the turn the agent ran last, which a reply still
-    /// streaming belongs to; the agent's current one before any turn ran.
-    pub fn live(&self, agent: AgentId) -> Option<ConfigSeq> {
-        self.live.get(&agent).copied()
-    }
-
-    pub fn config(&self, agent: AgentId, seq: ConfigSeq) -> Option<&RecordedConfig> {
-        self.configs
-            .get(&agent)?
-            .iter()
-            .find(|config| config.seq == seq)
-    }
-}
-
-fn walk(
-    events: &ContextEvents,
-    anchors: &HashMap<(AgentId, Option<MakimaId>), Option<ConfigSeq>>,
-) -> HashMap<MakimaId, Owner> {
-    let mut owners = HashMap::new();
-    let mut walks: HashMap<AgentId, Walk> = HashMap::new();
-    for event in events {
-        let Ok(agent) = AgentId::deserialize(&event["agent"]) else {
-            continue;
-        };
-        let walk = walks.entry(agent).or_default();
+    /// Assigns the messages of {event} and returns their agent.
+    fn read_event(&mut self, event: &Value) -> Option<AgentId> {
+        let agent = AgentId::deserialize(&event["agent"]).ok()?;
+        let walk = self.walks.entry(agent).or_default();
         match event["t"].as_str() {
             Some(MSG_EVENT) => {
-                let Ok(id) = MakimaId::deserialize(&event["id"]) else {
-                    continue;
-                };
-                if let Some(config) = anchors.get(&(agent, walk.last)) {
+                let id = MakimaId::deserialize(&event["id"]).ok()?;
+                let point = (agent, walk.last);
+                if let Some(config) = self.anchors.get(&point) {
                     walk.owner = Owner::Turn(*config);
                 }
-                owners.insert(id, walk.owner);
+                self.followed.insert(point);
+                self.owners.insert(id, walk.owner);
                 walk.last = Some(id);
             }
             Some(COMPACTION_EVENT) => {
@@ -210,9 +210,9 @@ fn walk(
                         .collect();
                 for id in &ids {
                     let owner = retained.get(id).map_or(Owner::NoTurn, |origin| {
-                        owners.get(origin).copied().unwrap_or_default()
+                        self.owners.get(origin).copied().unwrap_or_default()
                     });
-                    owners.insert(*id, owner);
+                    self.owners.insert(*id, owner);
                 }
                 if let Some(last) = ids.last() {
                     walk.last = Some(*last);
@@ -220,26 +220,52 @@ fn walk(
             }
             Some(FORK_EVENT) => {
                 if let Ok(note) = MakimaId::deserialize(&event["note_id"]) {
-                    owners.insert(note, Owner::NoTurn);
+                    self.owners.insert(note, Owner::NoTurn);
                     walk.last = Some(note);
                     walk.owner = Owner::NoTurn;
                 }
             }
             _ => {}
         }
+        Some(agent)
     }
-    owners
+
+    /// The config whose labels {message} shows: its turn's, or the live one
+    /// for a message written before turns recorded anchors.
+    pub fn message(&self, agent: AgentId, message: MakimaId) -> Option<ConfigSeq> {
+        match self.owners.get(&message) {
+            Some(Owner::Turn(config)) => *config,
+            Some(Owner::NoTurn) => None,
+            Some(Owner::Unanchored) | None => self.live(agent),
+        }
+    }
+
+    /// The config of the turn the agent ran last, which a reply still
+    /// streaming belongs to; the agent's current one before any turn ran.
+    pub fn live(&self, agent: AgentId) -> Option<ConfigSeq> {
+        self.latest_turn
+            .get(&agent)
+            .copied()
+            .flatten()
+            .or_else(|| Some(self.configs.get(&agent)?.last()?.seq))
+    }
+
+    pub fn config(&self, agent: AgentId, seq: ConfigSeq) -> Option<&RecordedConfig> {
+        self.configs
+            .get(&agent)?
+            .iter()
+            .find(|config| config.seq == seq)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
-    use makima_domain::{ModelId, id::TurnId};
+    use makima_domain::{ModelId, conversation::ConversationState};
     use makima_providers::{ContentBlock, Message, Role, TokenUsage};
     use makima_storage::session_state::{StoredModeSnapshot, StoredTurnOrigin};
-    use makima_storage::sessions::Session;
-    use serde_json::Value;
+    use makima_storage::sessions::{Session, SessionRecord, next_epoch};
 
     use super::*;
     use crate::ToolOutput;
@@ -251,6 +277,7 @@ mod tests {
     const FIRST_MODEL: &str = "first-model";
     const SECOND_MODEL: &str = "second-model";
     const REWIND_NOTE: &str = "rewound";
+    const ANCHORED_AGAIN: &str = "turn behind the messages taken back";
 
     fn config(model: &str) -> StoredAgentConfig {
         StoredAgentConfig {
@@ -407,6 +434,139 @@ mod tests {
             model(&projected, agent, projected.live(agent)),
             Some(SECOND_MODEL)
         );
+    }
+
+    /// Commits a rewind of {history} to its first {kept} messages.
+    fn rewind(journal: &Arc<SessionJournal>, agent: AgentId, history: &mut History, kept: usize) {
+        let mut snapshot = history.snapshot().clone();
+        let target = kept.checked_sub(1).map(|index| snapshot.ids[index]);
+        let note_id = MakimaId::generate();
+        let event = SessionRecord::<Message, TokenUsage, ToolOutput>::Fork {
+            agent,
+            target,
+            note_id,
+            note: REWIND_NOTE.into(),
+            conversation: ConversationState::fresh(None),
+            input_draft: None,
+            cleared_turns: Vec::new(),
+        };
+        snapshot.epoch = next_epoch();
+        let messages = Arc::make_mut(&mut snapshot.messages);
+        messages.truncate(kept);
+        messages.push(Message::observation(REWIND_NOTE.into()));
+        let ids = Arc::make_mut(&mut snapshot.ids);
+        ids.truncate(kept);
+        ids.push(note_id);
+        let commit = JournalCommit {
+            histories: [(agent, snapshot.clone())].into(),
+            ..Default::default()
+        };
+        smol::block_on(journal.prepare(commit))
+            .unwrap()
+            .install_fork(agent, Arc::new(serde_json::to_value(&event).unwrap()))
+            .unwrap();
+        history.adopt_prepared_snapshot(snapshot);
+    }
+
+    /// Whichever two revisions a frontend looks at, moving from one to the
+    /// other gives what projecting the later one gives. Only a turn anchored
+    /// where a message already follows needs the full pass.
+    #[test]
+    fn projection_moved_between_any_revisions_matches_the_full_pass() {
+        let journal = Arc::new(SessionJournal::default());
+        let [agent, other] = [(); 2].map(|_| AgentId::generate());
+        let [mut history, mut sibling] = [agent, other]
+            .map(|agent| History::new(Vec::new()).with_journal(agent, Arc::clone(&journal)));
+        let mut looks = vec![journal.snapshot()];
+        let mut full_passes = Vec::new();
+        let mut look = |step: &'static str, agent: AgentId| {
+            let next = journal.snapshot();
+            let expected = MessageConfigs::project(&next);
+            for seen in &looks {
+                let mut moved = MessageConfigs::project(seen);
+                moved.update(seen, &next);
+                assert_eq!(moved, expected, "{step}");
+            }
+            let seen = looks.last().unwrap();
+            match MessageConfigs::project(seen).append(seen, &next) {
+                Some(changed) => assert_eq!(changed, [agent].into(), "{step}"),
+                None => full_passes.push(step),
+            }
+            looks.push(next);
+        };
+        let turn = |history: &mut History, agent: AgentId, generation: u64| {
+            let turn = TurnId::generate();
+            commit(&journal, agent, generation, admitted(turn));
+            history.set_policy_generation(generation);
+            history.append_turn_input(turn, vec![Message::user("prompt".into())]);
+            history.push(reply("answer"));
+        };
+
+        for (agent, model) in [(agent, FIRST_MODEL), (other, SECOND_MODEL)] {
+            commit(&journal, agent, 1, StateChange::Config(config(model)));
+            look("config", agent);
+        }
+        turn(&mut history, agent, 1);
+        look("first turn", agent);
+        turn(&mut sibling, other, 1);
+        look("turn of another agent", other);
+        commit(
+            &journal,
+            agent,
+            2,
+            StateChange::Config(config(SECOND_MODEL)),
+        );
+        look("switched model", agent);
+        turn(&mut history, agent, 2);
+        look("turn after the switch", agent);
+        history
+            .replace_compacted_with_reason(
+                vec![Message::user("summary".into()), reply("answer")],
+                &[ids(&journal, agent)[3]],
+                None,
+            )
+            .unwrap();
+        look("compaction", agent);
+        turn(&mut history, agent, 2);
+        look("turn after the compaction", agent);
+        rewind(&journal, agent, &mut history, 2);
+        look("rewind", agent);
+        turn(&mut history, agent, 2);
+        look("turn after the rewind", agent);
+        commit(&journal, agent, 3, StateChange::Config(config(FIRST_MODEL)));
+        history.truncate(2);
+        look("messages taken back", agent);
+        turn(&mut history, agent, 3);
+        look(ANCHORED_AGAIN, agent);
+        history.push(reply("more"));
+        look("ordinary save", agent);
+        assert_eq!(full_passes, [ANCHORED_AGAIN]);
+    }
+
+    /// A restart opens another journal over the same records, and a tab can
+    /// fall back to an older projection.
+    #[test]
+    fn projection_of_another_journal_or_an_older_one_starts_over() {
+        let mut session = StoredSession::new(ModelId::new("p", FIRST_MODEL), "/");
+        let root = AgentId::generate();
+        session.bind_root_id(root).unwrap();
+        session.push_message(Message::user("one".into()));
+        let journal = SessionJournal::from_session(&session).unwrap();
+        let older = journal.snapshot();
+        commit(&journal, root, 1, StateChange::Config(config(FIRST_MODEL)));
+        let newer = journal.snapshot();
+        let reopened = SessionJournal::from_session(&session).unwrap();
+        commit(
+            &reopened,
+            root,
+            1,
+            StateChange::Config(config(SECOND_MODEL)),
+        );
+        for next in [older, reopened.snapshot()] {
+            let mut moved = MessageConfigs::project(&newer);
+            assert_eq!(moved.update(&newer, &next), None);
+            assert_eq!(moved, MessageConfigs::project(&next));
+        }
     }
 
     fn resumed(session: &StoredSession) -> MessageConfigs {

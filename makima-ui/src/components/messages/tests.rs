@@ -3175,6 +3175,38 @@ fn line_text(panel: &MessagesPanel, row: u32) -> String {
     panel.extract_selection_text(&make_sel(area, (row, 0), (row, 79)), area)
 }
 
+/// A frame walks a chat again only when its own agent saved something, so a
+/// save does not cost more in a session with many chats.
+#[test]
+fn save_moves_the_labels_of_its_own_agent() {
+    use makima_agent::journal::{JournalCommit, SessionJournal};
+    use makima_agent::{AgentId, HistorySnapshot};
+    use makima_domain::id::MakimaId;
+    use makima_providers::Message;
+
+    let journal = SessionJournal::default();
+    let [saving, idle] = [(); 2].map(|_| AgentId::generate());
+    let mut history = HistorySnapshot::new(vec![Message::user(LABELLED_TEXT.into())]);
+    let save = |history: &HistorySnapshot| {
+        journal
+            .commit(JournalCommit {
+                histories: [(saving, history.clone())].into(),
+                ..Default::default()
+            })
+            .unwrap();
+        journal.projection()
+    };
+    let mut labels = MessageLabels::new(EventHandle::disconnected_for_test());
+    labels.observe(&save(&history));
+    let versions = [saving, idle].map(|agent| labels.version(agent));
+
+    Arc::make_mut(&mut history.messages).push(Message::user(UNLABELLED_TEXT.into()));
+    Arc::make_mut(&mut history.ids).push(MakimaId::generate());
+    labels.observe(&save(&history));
+    assert_ne!(labels.version(saving), versions[0]);
+    assert_eq!(labels.version(idle), versions[1]);
+}
+
 /// Labels a policy returns replace the defaults once the host replies, a
 /// message of no turn keeps the default, and selection columns follow the
 /// label's display width. A new registration drops the cached answer, and a
