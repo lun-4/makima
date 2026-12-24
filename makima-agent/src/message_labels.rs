@@ -2,17 +2,16 @@
 //! the model that produced it after the agent switches models.
 //!
 //! A turn's history `TurnInput` anchors it after the last message before its
-//! input; the record that admitted it carries its policy generation, which
-//! names the latest `Config` recorded before it at or below that generation.
-//! Walking the context log in order assigns every message to the turn it
-//! followed, through compactions and rewinds.
+//! input; the turn ran under the latest `Config` recorded before it was
+//! admitted. Walking the context log in order assigns every message to the
+//! turn it followed, through compactions and rewinds.
 //!
 //! A config is identified by its record, never by its generation: some logs
 //! hold two configs under one generation, reused after a restart.
 
 use std::collections::HashMap;
 
-use makima_domain::id::{AgentId, MakimaId, TurnId};
+use makima_domain::id::{AgentId, MakimaId};
 use makima_storage::session_state::{StateChange, StoredAgentConfig, StoredStateRecord};
 use makima_storage::sessions::RetainedMessage;
 use serde::Deserialize;
@@ -29,7 +28,8 @@ enum Owner {
     /// Written before turns recorded anchors.
     #[default]
     Unanchored,
-    Turn(TurnId),
+    /// The config of the turn; `None` when a rewind cleared its admission.
+    Turn(Option<ConfigSeq>),
     /// A compaction summary or a rewind note.
     NoTurn,
 }
@@ -70,21 +70,15 @@ impl MessageConfigs {
         events: &[Value],
     ) -> Self {
         let mut anchors = HashMap::new();
-        let mut starts: HashMap<AgentId, Vec<TurnId>> = HashMap::new();
+        let mut starts: HashMap<AgentId, Vec<Option<ConfigSeq>>> = HashMap::new();
         let mut admitted = HashMap::new();
         let mut latest_turn = HashMap::new();
         let mut configs: HashMap<AgentId, Vec<RecordedConfig>> = HashMap::new();
         for record in state {
             let Some(agent) = record.agent else { continue };
-            if let Some(turn) = record.change.admitted_turn()
-                && let Some(config) = configs.get(&agent).and_then(|configs| {
-                    configs
-                        .iter()
-                        .rev()
-                        .find(|config| config.generation <= record.generation)
-                })
-            {
-                admitted.insert(turn, config.seq);
+            let recorded = configs.get(&agent).map_or(&[][..], Vec::as_slice);
+            if let Some(turn) = record.change.admitted_turn() {
+                admitted.insert(turn, recorded.last().map(|config| config.seq));
             }
             match &record.change {
                 StateChange::TurnInput {
@@ -94,12 +88,17 @@ impl MessageConfigs {
                     preambles,
                     after_message,
                 } if preambles.is_empty() => {
-                    latest_turn.insert(agent, *turn);
+                    // Prompts from an old queue are admitted before their
+                    // agent's first config, which then stands in.
+                    let config = admitted
+                        .get(turn)
+                        .and_then(|config| config.or(recorded.first().map(|config| config.seq)));
+                    latest_turn.insert(agent, config);
                     match after_message {
                         Some(_) => {
-                            anchors.insert((agent, *after_message), *turn);
+                            anchors.insert((agent, *after_message), config);
                         }
-                        None => starts.entry(agent).or_default().push(*turn),
+                        None => starts.entry(agent).or_default().push(config),
                     }
                 }
                 StateChange::Config(config) => {
@@ -115,14 +114,14 @@ impl MessageConfigs {
         // A turn begins on an empty history once per agent; logs written
         // before anchors existed record every turn that way, so several such
         // records place nothing.
-        for (agent, turns) in starts {
-            if let [turn] = turns[..] {
-                anchors.insert((agent, None), turn);
+        for (agent, configs) in starts {
+            if let [config] = configs[..] {
+                anchors.insert((agent, None), config);
             }
         }
         let owners = walk(events, &anchors);
         let config = |owner: Owner| match owner {
-            Owner::Turn(turn) => Some(admitted.get(&turn).copied()),
+            Owner::Turn(config) => Some(config),
             Owner::NoTurn => Some(None),
             Owner::Unanchored => None,
         };
@@ -132,7 +131,7 @@ impl MessageConfigs {
             .chain(
                 latest_turn
                     .iter()
-                    .filter_map(|(agent, turn)| Some((*agent, admitted.get(turn).copied()?))),
+                    .filter_map(|(agent, config)| Some((*agent, (*config)?))),
             )
             .collect();
         Self {
@@ -170,7 +169,7 @@ impl MessageConfigs {
 
 fn walk(
     events: &[Value],
-    anchors: &HashMap<(AgentId, Option<MakimaId>), TurnId>,
+    anchors: &HashMap<(AgentId, Option<MakimaId>), Option<ConfigSeq>>,
 ) -> HashMap<MakimaId, Owner> {
     let mut owners = HashMap::new();
     let mut walks: HashMap<AgentId, Walk> = HashMap::new();
@@ -184,8 +183,8 @@ fn walk(
                 let Ok(id) = MakimaId::deserialize(&event["id"]) else {
                     continue;
                 };
-                if let Some(turn) = anchors.get(&(agent, walk.last)) {
-                    walk.owner = Owner::Turn(*turn);
+                if let Some(config) = anchors.get(&(agent, walk.last)) {
+                    walk.owner = Owner::Turn(*config);
                 }
                 owners.insert(id, walk.owner);
                 walk.last = Some(id);
@@ -225,7 +224,7 @@ fn walk(
 mod tests {
     use std::sync::Arc;
 
-    use makima_domain::ModelId;
+    use makima_domain::{ModelId, id::TurnId};
     use makima_providers::{ContentBlock, Message, Role, TokenUsage};
     use makima_storage::session_state::{StoredModeSnapshot, StoredTurnOrigin};
     use makima_storage::sessions::Session;
