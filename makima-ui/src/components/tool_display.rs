@@ -248,23 +248,25 @@ fn cut_to_width(line: &mut Line<'static>, width: u16) {
         return;
     }
     let mut left = width.saturating_sub(ELLIPSIS.width());
+    let mut cut = false;
     let mut kept = Vec::with_capacity(line.spans.len() + 1);
     for span in line.spans.drain(..) {
-        let mut end = 0;
+        let mut text = String::with_capacity(span.content.len());
+        // Leaves out control characters, which are not drawn.
         for grapheme in span.styled_graphemes(Style::default()) {
             let Some(rest) = left.checked_sub(grapheme.symbol.width()) else {
+                cut = true;
                 break;
             };
             left = rest;
-            end += grapheme.symbol.len();
+            text.push_str(grapheme.symbol);
         }
-        let whole = end == span.content.len();
-        kept.push(Span::styled(span.content[..end].to_owned(), span.style));
-        if !whole {
+        kept.push(Span::styled(text, span.style));
+        if cut {
+            kept.push(Span::styled(ELLIPSIS, theme::current().tool_dim));
             break;
         }
     }
-    kept.push(Span::styled(ELLIPSIS, theme::current().tool_dim));
     line.spans = kept;
 }
 
@@ -1817,5 +1819,33 @@ mod tests {
         let header_line = tl.lines.first().expect("header line");
         let dot = header_line.spans.last().expect("baked dot span");
         assert_eq!(dot.content.as_ref(), CALL_DONE_GLYPH);
+    }
+
+    /// A cut header is as wide as the row and keeps the spans in front of the
+    /// cut. Characters that are not drawn, such as a tab, take no room.
+    #[test_case(&["\té"], "éé" ; "tab_in_the_cut_span")]
+    #[test_case(&["a\tb", "SECOND", "x"], "abSECONDx" ; "tab_in_an_earlier_span")]
+    #[test_case(&["\u{1b}[31m", "日本"], "[31m日本" ; "escape_before_double_width")]
+    fn cut_header_ends_where_the_row_does(spans: &[&str], start: &str) {
+        const WIDTH: u16 = 20;
+        const REPEATS: usize = 100;
+        let (last, spans) = spans.split_last().unwrap();
+        let mut line: Line<'static> = spans.iter().map(|text| (*text).to_owned()).collect();
+        line.push_span(last.repeat(REPEATS));
+        cut_to_width(&mut line, WIDTH);
+
+        let text = line.to_string();
+        assert!(text.starts_with(start), "{text:?}");
+        assert!(text.ends_with(ELLIPSIS), "{text:?}");
+        let width = line.width();
+        assert!((WIDTH - 1..=WIDTH).contains(&(width as u16)), "{width}");
+    }
+
+    #[test]
+    fn header_that_fits_without_its_control_characters_is_whole() {
+        const WIDTH: u16 = 20;
+        let mut line = Line::from(format!("{}ls", "\t".repeat(WIDTH.into())));
+        cut_to_width(&mut line, WIDTH);
+        assert_eq!(line.to_string(), "ls");
     }
 }
