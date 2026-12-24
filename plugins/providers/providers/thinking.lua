@@ -33,6 +33,7 @@ M.dialects = {
   anthropic_default_on = { supported = { "low", "medium", "high" }, off = "none" },
   anthropic_always_on = { supported = { "low", "medium", "high" }, off = false },
   anthropic_budget = { budget = true, adaptive = "high" },
+  gemini = { supported = { "low", "medium", "high" }, off = false },
   tensorx = { supported = { "low", "medium", "high" }, adaptive = "high", off = "none" },
   tokens = { budget = true },
   tokens_default_on = { budget = true, off = "none" },

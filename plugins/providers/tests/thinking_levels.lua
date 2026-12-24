@@ -58,7 +58,8 @@ end
 local function carried(body)
   local gemini = body.generationConfig and body.generationConfig.thinkingConfig
   if gemini then
-    return gemini.thinkingBudget == 0 and "off" or gemini.thinkingBudget or "adaptive"
+    local level = gemini.thinkingLevel and gemini.thinkingLevel:lower()
+    return level or gemini.thinkingBudget == 0 and "off" or gemini.thinkingBudget or "adaptive"
   end
   local effort = body.reasoning_effort or (body.reasoning or body.output_config or {}).effort
   if effort then
@@ -209,8 +210,8 @@ t.case("gemini_offers_off_only_where_it_works", function()
   for id, names in pairs({
     ["gemini-2.5-flash-lite"] = ALL,
     ["gemini-2.5-flash"] = ALWAYS_ON,
-    ["gemini-3.8-flash"] = ALWAYS_ON,
-    ["gemini-4-hydrogen"] = ALWAYS_ON,
+    ["gemini-3.8-flash"] = "adaptive low medium high",
+    ["gemini-4-hydrogen"] = "adaptive low medium high",
   }) do
     t.eq(offered(checked(id, spec, { id = id }, { env = { GEMINI_API_KEY = KEY } })), names, id)
   end

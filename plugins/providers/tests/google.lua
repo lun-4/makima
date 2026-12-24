@@ -131,7 +131,7 @@ t.case("prepare_describes_curated_prefixes_and_unknown_models", function()
     context_window = 1000000,
     max_output_tokens = 65536,
     supports_thinking = true,
-    thinking_levels = thinking.levels(thinking.dialects.tokens_always_on, 32768),
+    thinking_levels = thinking.levels(thinking.dialects.gemini, 32768),
     supports_vision = true,
     supports_tool_examples = false,
   })
