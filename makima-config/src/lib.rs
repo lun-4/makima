@@ -1035,7 +1035,6 @@ impl ToolOutputLines {
             "index" => self.index,
             "grep" | "glob" => self.grep,
             "read" => self.read,
-            "memory" => self.write,
             name if FILE_WRITE_TOOLS.contains(&name) => self.write,
             "webfetch" | "websearch" => self.web,
             _ => self.other,

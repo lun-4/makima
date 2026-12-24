@@ -997,3 +997,9 @@ fn allowed_private_hosts_merge_and_defaults() {
         vec![PROJECT_ALLOWED_HOST.to_string()]
     );
 }
+
+#[test]
+fn memory_shows_as_many_lines_as_its_plugin_draws() {
+    let lines = ToolOutputLines::DEFAULT;
+    assert_eq!(lines.get("memory"), lines.other);
+}
