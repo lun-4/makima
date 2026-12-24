@@ -3332,8 +3332,7 @@ impl App {
         }
 
         if let AgentEvent::ToolDone(ref e) = envelope.event {
-            if !e.is_error
-                && chat_idx > 0
+            if chat_idx > 0
                 && self
                     .focused_config()
                     .filter(|_| self.active_chat == chat_idx)
@@ -3342,8 +3341,7 @@ impl App {
             {
                 self.plan_form.on_plan_ready();
             }
-            if !e.is_error
-                && chat_idx == 0
+            if chat_idx == 0
                 && self.root_mode() == Mode::Plan
                 && !self.plan_submit_active()
                 && self.state.plan.path().is_some_and(|pp| e.wrote_to(pp))

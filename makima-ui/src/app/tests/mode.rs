@@ -17,12 +17,15 @@ fn shift_tab_toggles_mode_without_mutating_state() {
     assert_eq!(app.root_mode(), Mode::Build);
 }
 
-#[test_case(ToolOutput::Plain("wrote 100 bytes to /tmp/plans/test.md".into()), Some("/tmp/plans/test.md".into()), true  ; "write_matching")]
-#[test_case(ToolOutput::Diff { path: "/tmp/plans/test.md".into(), before: String::new(), after: String::new(), summary: String::new() }, None, true  ; "edit_matching")]
-#[test_case(ToolOutput::Plain("wrote 100 bytes to /tmp/other.rs".into()), Some("/tmp/other.rs".into()), false ; "write_non_matching")]
+#[test_case(ToolOutput::Plain("wrote 100 bytes to /tmp/plans/test.md".into()), Some("/tmp/plans/test.md".into()), false, true  ; "write_matching")]
+#[test_case(ToolOutput::Plain("denied by a hook".into()), Some("/tmp/plans/test.md".into()), true, true ; "write_whose_output_is_denied")]
+#[test_case(ToolOutput::Plain("no space left".into()), None, true, false ; "failed_write")]
+#[test_case(ToolOutput::Diff { path: "/tmp/plans/test.md".into(), before: String::new(), after: String::new(), summary: String::new() }, None, false, true  ; "edit_matching")]
+#[test_case(ToolOutput::Plain("wrote 100 bytes to /tmp/other.rs".into()), Some("/tmp/other.rs".into()), false, false ; "write_non_matching")]
 fn tool_done_transitions_plan_to_ready(
     output: ToolOutput,
     written_path: Option<String>,
+    is_error: bool,
     expect_ready: bool,
 ) {
     let mut app = test_app();
@@ -35,7 +38,7 @@ fn tool_done_transitions_plan_to_ready(
         call: "t1".into(),
         tool: "write".into(),
         output,
-        is_error: false,
+        is_error,
         annotation: None,
         written_path,
         run: None,

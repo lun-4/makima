@@ -350,7 +350,7 @@ impl CallUpdates {
     }
 
     pub fn done(&mut self, event: &ToolDoneEvent, cwd: Option<&Path>) -> SessionUpdate {
-        let written = event.written_path();
+        let written = event.written_path().filter(|_| !event.is_error);
         let fields = self.done_fields(&event.tool, &event.output, event.is_error, written, cwd);
         self.update(&event.call, &event.tool, fields)
     }

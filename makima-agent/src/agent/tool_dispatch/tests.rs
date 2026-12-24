@@ -1166,19 +1166,21 @@ fn a_denied_output_is_only_the_reason(command: &str) {
 }
 
 /// A diff that the hook left out is gone, but not the fact that the call wrote
-/// the file.
-#[test]
-fn a_diff_passes_the_output_stage() {
+/// the file. Both hooks make an error of the output.
+#[test_case(replace_the_output, HOOK_OUTPUT_TEXT ; "replaced")]
+#[test_case(deny_the_output, HOOK_DENY_REASON ; "denied")]
+fn a_diff_passes_the_output_stage(answer: fn(HookStage, &Value) -> Verdict, left: &str) {
     smol::block_on(async {
-        let (ctx, hook) = plain_hooked_ctx(RecordingHook::answering(replace_the_output));
+        let (ctx, hook) = plain_hooked_ctx(RecordingHook::answering(answer));
         let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_DIFF_COMMAND)).await;
 
         let given = hook.at(HookStage::Output).unwrap().value;
         assert_eq!(given[OUTPUT_TEXT], HOOK_DIFF_SUMMARY);
         assert_eq!(given[OUTPUT_FIELDS]["type"], "diff");
         assert_eq!(given[OUTPUT_FIELDS]["path"], HOOK_DIFF_PATH);
-        assert!(matches!(&done.output, ToolOutput::Plain(text) if text.text == HOOK_OUTPUT_TEXT));
-        assert_eq!(done.written_path.as_deref(), Some(HOOK_DIFF_PATH));
+        assert!(matches!(&done.output, ToolOutput::Plain(text) if text.text == left));
+        assert!(done.is_error);
+        assert!(done.wrote_to(Path::new(HOOK_DIFF_PATH)));
     });
 }
 
@@ -3379,11 +3381,17 @@ fn journal_plans(manager: &AgentManagerHandle) -> PlanSlot {
     crate::plan_state::plan_entries(&view).unwrap()
 }
 
-#[test_case(false, false; "root_write")]
-#[test_case(true, false; "child_write")]
-#[test_case(false, true; "failed_root_write")]
-#[test_case(true, true; "failed_child_write")]
-fn managed_plan_writes_persist_without_ui_and_preserve_other_agents(child: bool, fail: bool) {
+#[test_case(false, false, false; "root_write")]
+#[test_case(true, false, false; "child_write")]
+#[test_case(false, true, false; "failed_root_write")]
+#[test_case(true, true, false; "failed_child_write")]
+#[test_case(false, false, true; "root_write_whose_output_is_denied")]
+#[test_case(false, true, true; "failed_root_write_whose_output_is_denied")]
+fn managed_plan_writes_persist_without_ui_and_preserve_other_agents(
+    child: bool,
+    fail: bool,
+    denied: bool,
+) {
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
         let root_path = directory.path().join("root.md");
@@ -3434,6 +3442,9 @@ fn managed_plan_writes_persist_without_ui_and_preserve_other_agents(child: bool,
         ctx.cwd = directory.path().to_path_buf();
         ctx.managed_turn = Some(turn);
         let registry = registered(Arc::new(PlanFileWrite(fail)));
+        if denied {
+            registry.set_hook(RecordingHook::answering(deny_the_output));
+        }
         let done = dispatch_gated(
             registry,
             ctx,
@@ -3442,7 +3453,8 @@ fn managed_plan_writes_persist_without_ui_and_preserve_other_agents(child: bool,
             path.display().to_string(),
         )
         .await;
-        assert_eq!(done.is_error, fail);
+        assert_eq!(done.is_error, fail || denied);
+        assert_eq!(done.wrote_to(&path), !fail);
         if fail {
             assert!(!path.exists());
         } else {

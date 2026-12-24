@@ -509,13 +509,11 @@ impl ToolDoneEvent {
         }
     }
 
+    /// Where the call wrote. That stays a fact when something made an error of
+    /// its output later, like a hook that denied it.
     pub fn written_path(&self) -> Option<&str> {
-        if self.is_error {
-            return None;
-        }
-        self.written_path
-            .as_deref()
-            .or_else(|| self.output.written_path())
+        let drawn = || self.output.written_path().filter(|_| !self.is_error);
+        self.written_path.as_deref().or_else(drawn)
     }
 
     pub fn wrote_to(&self, plan_path: &Path) -> bool {
@@ -2173,7 +2171,7 @@ mod tests {
     }
 
     #[test]
-    fn wrote_to_checks_path_and_error_flag() {
+    fn wrote_to_checks_the_path_and_not_the_later_error() {
         let ok_event = ToolDoneEvent {
             call: "id".into(),
             tool: Arc::from("write"),
@@ -2191,7 +2189,7 @@ mod tests {
             is_error: true,
             ..ok_event
         };
-        assert!(!err_event.wrote_to(Path::new("/plans/slug.md")));
+        assert!(err_event.wrote_to(Path::new("/plans/slug.md")));
     }
 
     #[test_case(100, 10, 2, 89 ; "middle_of_file")]
@@ -2292,8 +2290,13 @@ mod tests {
         ; "falls_back_to_output"
     )]
     #[test_case(
-        ToolOutput::Plain("failed".into()), Some("/some/path".into()), true, None
-        ; "none_when_error"
+        ToolOutput::Plain("failed".into()), Some("/some/path".into()), true, Some("/some/path")
+        ; "an_error_after_the_write"
+    )]
+    #[test_case(
+        ToolOutput::Diff { path: "/diff/path".into(), before: String::new(), after: String::new(), summary: String::new() },
+        None, true, None
+        ; "a_diff_that_failed"
     )]
     fn tool_done_written_path(
         output: ToolOutput,

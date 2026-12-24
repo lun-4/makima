@@ -334,6 +334,10 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
         let result = crate::CancelToken::with_effect(&[&ctx.cancel], || {
             crate::plan_state::set_written_with_access(&access, path, true)
         });
+        if !matches!(result, Some(Ok(_))) {
+            // A frontend offers a plan for approval by this.
+            done.written_path = None;
+        }
         if let Some(Err(error)) = result {
             warn!(agent_id = %turn.agent_id(), %error, "could not record successful plan write");
             done.output = ToolOutput::Plain(
@@ -445,6 +449,8 @@ impl<'a> Hook<'a> {
         if !self.installed.wraps(self.tool, HookStage::Output) {
             return false;
         }
+        // The hook can drop the diff that says so.
+        done.written_path = done.written_path().map(str::to_owned);
         let trailer = limits.as_ref().and_then(|opts| opts.trailer.as_deref());
         let given = hook_output::describe(&done.output, done.is_error, trailer);
         let on_cancel = Verdict::Denied(ERROR_CANCELLED.to_owned());
@@ -472,10 +478,6 @@ impl<'a> Hook<'a> {
         }
         if let Some(is_error) = answer[OUTPUT_IS_ERROR].as_bool() {
             done.is_error = is_error;
-        }
-        // Where the call wrote is a fact, whatever the hook makes of the diff.
-        if done.written_path.is_none() {
-            done.written_path = done.output.written_path().map(str::to_owned);
         }
         // What the tool drew came before the hook.
         if let Some(call) = &self.ctx.call {
