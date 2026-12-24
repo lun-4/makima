@@ -1089,6 +1089,7 @@ fn command_registration_propagates_completion_callback_clone_errors() {
     let commands = HashMap::from([(
         Arc::from("/complete"),
         crate::api::util::command::CommandEntry {
+            wakes_agent: false,
             generation: 0,
             handler: enqueue_dummy(&lua),
             description: Arc::from("complete"),
@@ -1145,6 +1146,7 @@ fn lua_completion_retains_session_across_requests_until_terminal_event() {
                 required_capabilities: TargetCapabilities::default(),
             },
             behavior: Arc::new(LuaCommandBehavior {
+                wakes_agent: false,
                 plugin: Arc::from("test-plugin"),
                 command: Arc::from("/complete"),
                 generation: 0,
@@ -1204,6 +1206,7 @@ fn lua_command_handler_generation_rejects_stale_requests() {
     commands.insert(
         command.clone(),
         crate::api::util::command::CommandEntry {
+            wakes_agent: false,
             generation: 2,
             handler: new,
             description: Arc::from("new"),
@@ -1235,6 +1238,7 @@ fn lua_command_rejects_attachments_before_handler_dispatch() {
                 required_capabilities: TargetCapabilities::default(),
             },
             behavior: Arc::new(LuaCommandBehavior {
+                wakes_agent: false,
                 plugin: Arc::from("test-plugin"),
                 command: Arc::from("/lua-command"),
                 generation: 0,

@@ -42,10 +42,11 @@ makima.api.register_command({
   name = "/resend",
   description = "Send the last request again with the current model and options",
   tui_only = true,
+  wakes_agent = true,
   handler = handler,
 })
 
-makima.keymap.set("n", "<M-r>", handler, { desc = "Send the last request again" })
+makima.keymap.set("n", "<M-r>", handler, { desc = "Send the last request again", wakes_agent = true })
 
 -- Shows the hint for a change of the model once the agent offers its last
 -- request, and only if that one went to another model. An agent that was just

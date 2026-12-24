@@ -2268,6 +2268,7 @@ fn install_override(
             desc: "plugin override".into(),
             plugin: Arc::from("test-plugin"),
             id: OVERRIDE_ID,
+            wakes_agent: false,
         }]);
     let (handle, probe) = makima_lua::test_support::probed_event_handle();
     app.lua_event_handle = handle;

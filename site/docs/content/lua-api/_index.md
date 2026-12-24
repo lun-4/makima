@@ -592,6 +592,11 @@ browsing memory files or toggling settings.
     slash is added when missing).
   - `description` (`string`) Optional. Short description shown in the command palette.
   - `tui_only` (`boolean`) Required. If true, the command is available only in the interactive TUI.
+  - `wakes_agent` (`boolean`) Optional, false by default. If true, the TUI wakes a
+    dormant agent on screen first, so that `ctx`
+    targets it. Without it the handler gets no `ctx`
+    there. Waking can fail, and then the handler
+    does not run.
   - `arguments` (`array`) Optional. A dense typed positional schema. Each
     descriptor has a unique non-empty `name` and a
     `type` of `string`, `integer`, `enum`, `file`,
@@ -4811,7 +4816,7 @@ terminals send Alt+Shift+1 as either `"<M-S-1>"` or `"<M-!>"`.
   `ctx` is a trusted invocation-scoped LuaCtx, or nil if the host has no
 
 
-  agent target. Resolve the callback's agent with `ctx:agent()`.
+  agent target. A dormant agent on screen is none, see `wakes_agent`. Resolve the callback's agent with `ctx:agent()`.
 
 
   Later focus changes do not retarget an already resolved context. Retaining
@@ -4821,6 +4826,7 @@ terminals send Alt+Shift+1 as either `"<M-S-1>"` or `"<M-!>"`.
 
 - `{opts?}` (`table?`) Options:
   - `desc` (`string`) short description shown in the keymap list.
+  - `wakes_agent` (`boolean`) wake a dormant agent on screen before {rhs} runs, so that `ctx` targets it. If waking fails, {rhs} does not run.
 
 **Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error. Returns nil and an error when called from a delegated tool handler.
 

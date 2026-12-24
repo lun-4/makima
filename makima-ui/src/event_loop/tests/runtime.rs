@@ -1436,13 +1436,22 @@ fn replacement_preserves_unsaved_input_history(reset: bool) {
     release_runtime(runtime);
 }
 
-#[test_case(false, false; "lua_send")]
-#[test_case(true, false; "typed_input")]
-#[test_case(true, true; "typed_input_cleared_while_waking")]
-fn reactivation_persists_plan_fallback_before_first_provider_call(
-    typed: bool,
-    cleared_while_waking: bool,
-) {
+/// What brings a dormant subagent back.
+#[derive(Clone, Copy, PartialEq)]
+enum Reactivation {
+    LuaSend,
+    TypedInput,
+    InputClearedWhileWaking,
+    WakingCommand,
+    WakingKey,
+}
+
+#[test_case(Reactivation::LuaSend; "lua_send")]
+#[test_case(Reactivation::TypedInput; "typed_input")]
+#[test_case(Reactivation::InputClearedWhileWaking; "typed_input_cleared_while_waking")]
+#[test_case(Reactivation::WakingCommand; "command_that_wakes_its_agent")]
+#[test_case(Reactivation::WakingKey; "key_that_wakes_its_agent")]
+fn reactivation_persists_plan_fallback_before_first_provider_call(by: Reactivation) {
     use makima_agent::manager::{AgentResidency, GraphLifecycle};
     use makima_agent::tools::ToolAudience;
     use makima_storage::session_state::{
@@ -1456,6 +1465,7 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(
     const READ_ONLY: &str = "recovery_read_only";
     const PLAN: &str = "plan";
     const INPUT: &str = "continue the saved child";
+    const WAKING_COMMAND: &str = "/continue-this-agent";
 
     struct DiskConfigProvider {
         storage: StateDir,
@@ -1615,22 +1625,45 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(
                                 makima.notify("{OBSERVED}")
                             end,
                         }})
+                        local function continue(_, ctx)
+                            local agent = assert(ctx:agent())
+                            assert(agent:id() == "{child}" and agent:is_live())
+                            assert(agent:send(ctx, "{INPUT}", {{ when = "idle" }}))
+                        end
+                        makima.api.register_command({{
+                            name = "{WAKING_COMMAND}", tui_only = true, wakes_agent = true,
+                            handler = continue,
+                        }})
+                        makima.keymap.set("n", "<C-y>", continue, {{ wakes_agent = true }})
                         "#
                 ),
             )
             .unwrap();
             event_loop.sync_orchestration();
             assert!(received.is_empty());
-            if typed {
+            if by != Reactivation::LuaSend {
                 let app = &mut event_loop.sessions[0].app;
                 app.active_chat = app.agent_chat_index[&child];
-                event_loop.handle_input(Event::Paste(INPUT.into()));
-                event_loop.handle_input(Event::Key(KeyEvent::new(
-                    KeyCode::Enter,
-                    KeyModifiers::NONE,
-                )));
-                assert_eq!(event_loop.sessions[0].app.input_box.buffer.value(), INPUT);
-                if cleared_while_waking {
+                app.lua_event_handle = host.event_handle();
+                app.keymap_reader = host.keymap_reader();
+                if by == Reactivation::WakingKey {
+                    event_loop.handle_input(Event::Key(KeyEvent::new(
+                        KeyCode::Char('y'),
+                        KeyModifiers::CONTROL,
+                    )));
+                } else {
+                    let typed = match by {
+                        Reactivation::WakingCommand => WAKING_COMMAND,
+                        _ => INPUT,
+                    };
+                    event_loop.handle_input(Event::Paste(typed.into()));
+                    event_loop.handle_input(Event::Key(KeyEvent::new(
+                        KeyCode::Enter,
+                        KeyModifiers::NONE,
+                    )));
+                    assert_eq!(event_loop.sessions[0].app.input_box.buffer.value(), typed);
+                }
+                if by == Reactivation::InputClearedWhileWaking {
                     event_loop.handle_input(Event::Key(key::QUIT.to_key_event()));
                     assert!(event_loop.sessions[0].app.input_box.is_empty());
                 }
@@ -1704,7 +1737,10 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(
             ));
             assert_eq!(
                 event_loop.sessions[0].app.selected_agent_id(),
-                Some(if typed { child } else { root })
+                Some(match by {
+                    Reactivation::LuaSend => root,
+                    _ => child,
+                })
             );
             manager.close_subtree(child).unwrap();
         },

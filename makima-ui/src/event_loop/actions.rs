@@ -6,12 +6,12 @@ use color_eyre::Result;
 use makima_agent::AgentId;
 use makima_agent::actor::ActorIdentity;
 use makima_agent::rewind::RewindOutcome;
-use makima_agent::{AgentRef, CancelToken, GraphLifecycle, McpCommand};
+use makima_agent::{AgentRef, CancelToken, McpCommand};
 use makima_lua::orchestration::{OrchestrationServices, PinnedCommandTarget, TrustedTarget};
 
 use crate::agent::shared_queue::QueueItem;
 use crate::app::shell::ShellEvent;
-use crate::app::{Notice, RESTORE_IN_PROGRESS};
+use crate::app::{Notice, RESTORE_IN_PROGRESS, is_dormant};
 use crate::command_runtime::CLOSED_TARGET_ERR;
 use crate::components::Action;
 use crate::components::input::Submission;
@@ -29,11 +29,12 @@ const MOVED_BACKGROUND_PREFIX: &str = "Moved to the background: ";
 pub(super) enum WakeOperation {
     Input(Submission),
     Rewind,
+    Keybind(u64),
 }
 
 impl EventLoop<'_> {
-    /// The agent behind a deferred input or rewind is awake: carry on with
-    /// that operation, unless the user has moved to another agent meanwhile.
+    /// The agent behind a deferred operation is awake: carry on with it,
+    /// unless the user has moved to another agent meanwhile.
     pub(super) fn complete_agent_wake(
         &mut self,
         runtime: &ActorIdentity,
@@ -49,6 +50,7 @@ impl EventLoop<'_> {
         match operation {
             WakeOperation::Input(_) => app.input_wake_pending = false,
             WakeOperation::Rewind => app.rewind_pending = false,
+            WakeOperation::Keybind(_) => {}
         }
         if let Err(error) = result {
             app.notify(Notice::error(error));
@@ -61,6 +63,7 @@ impl EventLoop<'_> {
                     self.dispatch(idx, actions);
                 }
                 WakeOperation::Rewind => self.handle_action(idx, Action::BeginRewind),
+                WakeOperation::Keybind(id) => self.run_keybind(idx, id),
             }
         }
     }
@@ -187,11 +190,7 @@ impl EventLoop<'_> {
             }
             Action::BeginRewind => {
                 let target = self.sessions[idx].selected_graph_agent();
-                if let Some(target) = target.as_ref()
-                    && target
-                        .snapshot()
-                        .is_ok_and(|node| node.graph_lifecycle == GraphLifecycle::Dormant)
-                {
+                if let Some(target) = target.as_ref().filter(|target| is_dormant(target)) {
                     self.wake_agent(idx, target.clone(), WakeOperation::Rewind);
                     return;
                 }
@@ -390,8 +389,16 @@ impl EventLoop<'_> {
     }
 
     /// Runs keymap callback {id} pinned to the agent selected when the key was
-    /// pressed, so later focus changes do not retarget it.
+    /// pressed, so later focus changes do not retarget it. A dormant agent is
+    /// woken first when the callback asked for that.
     pub(super) fn run_keybind(&mut self, idx: usize, id: u64) {
+        let runtime = &self.sessions[idx];
+        if let Some(target) = runtime.selected_graph_agent().filter(is_dormant)
+            && runtime.app.keybind_wakes_agent(id)
+        {
+            self.wake_agent(idx, target, WakeOperation::Keybind(id));
+            return;
+        }
         self.sync_orchestration();
         let target = self.sessions[idx].selected_live_agent().and_then(|target| {
             OrchestrationServices::template(&*self.orchestration, &target)

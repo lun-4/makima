@@ -924,6 +924,7 @@ impl EventHandleTestExt for EventHandle {
             plugin: Arc::from(plugin),
             command: Arc::from(command),
             generation: self.command_generation_for_test(plugin, command),
+            wakes_agent: false,
             tx: self.lanes.tx.clone(),
         })
     }

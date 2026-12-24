@@ -563,6 +563,12 @@ impl PreparedApp {
     }
 }
 
+pub(crate) fn is_dormant(target: &AgentRef) -> bool {
+    target
+        .snapshot()
+        .is_ok_and(|node| node.graph_lifecycle == GraphLifecycle::Dormant)
+}
+
 impl App {
     pub(crate) fn handle_actor_event(&mut self, event: makima_agent::actor::ActorEvent) {
         let makima_agent::actor::ActorEvent::Delivery(event) = event else {
@@ -2566,6 +2572,15 @@ impl App {
         self.handle_chat_key(key)
     }
 
+    /// Whether keymap callback {id} asked for a live agent.
+    pub(crate) fn keybind_wakes_agent(&self, id: u64) -> bool {
+        self.keymap_reader
+            .load()
+            .entries
+            .iter()
+            .any(|entry| entry.id == id && entry.wakes_agent)
+    }
+
     fn dispatch_override(&self, key: KeyEvent) -> Option<u64> {
         let (code, modifiers) = normalize_key(key.code, key.modifiers);
         self.keymap_reader
@@ -2631,6 +2646,19 @@ impl App {
                 return vec![];
             }
             CommandAction::Execute(cmd) => {
+                let text = format!("{} {}", cmd.command.invoked_name(), cmd.args);
+                // Like a prompt, it stays in the input until the agent is awake.
+                if cmd.command.behavior().wakes_agent()
+                    && self.focused_input_target().as_ref().is_some_and(is_dormant)
+                {
+                    let text = text.trim_end();
+                    self.input_box.edit_input(text, text.len());
+                    self.file_completion.close();
+                    return self
+                        .input_box
+                        .current_submission()
+                        .map_or_else(Vec::new, |sub| self.handle_submit(sub));
+                }
                 let attachments = self
                     .input_box
                     .take_pending_images()
@@ -2640,11 +2668,7 @@ impl App {
                         data: image.data,
                     })
                     .collect();
-                self.input_box.record_and_discard(format!(
-                    "{} {}",
-                    cmd.command.invoked_name(),
-                    cmd.args
-                ));
+                self.input_box.record_and_discard(text);
                 self.file_completion.close();
                 return self
                     .dispatch_confirmed_command(
@@ -2977,16 +3001,16 @@ impl App {
             return vec![];
         }
         let class = classify_input(&sub.text);
-        if !matches!(class, SlashClass::Command(_)) {
+        if !matches!(class, SlashClass::Command(_))
+            || self
+                .command_runtime
+                .wakes_agent(&self.command_target, &sub.text)
+        {
             if self.active_subagent_closed() {
                 self.notify(Notice::error(queue::NO_SUBAGENT_ERR));
                 return vec![];
             }
-            if let Some(target) = self.focused_input_target()
-                && target
-                    .snapshot()
-                    .is_ok_and(|node| node.graph_lifecycle == GraphLifecycle::Dormant)
-            {
+            if let Some(target) = self.focused_input_target().filter(is_dormant) {
                 self.input_wake_pending = true;
                 return vec![Action::WakeForInput {
                     target,

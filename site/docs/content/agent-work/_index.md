@@ -56,7 +56,7 @@ The new answer takes the place of the old one, in the conversation and in the ch
 
 A turn with tool calls sends a request after each round of calls, and a resend repeats only the last request. Calls that finished stay in the conversation and do not run again. If you cancelled while calls were running, that round is dropped and the request before it goes out again. What those calls already changed stays changed.
 
-The agent must be idle with an empty queue, so [held messages](#messages-and-turns) block a resend until you send or cancel them. After the next turn, a rewind or a compaction, the earlier request cannot be sent again. It survives a restart. When you change the model and there is a request to send again, a short notice points to `/resend`. A conversation that is too long for the new model is compacted first.
+The agent must be idle with an empty queue, so [held messages](#messages-and-turns) block a resend until you send or cancel them. After the next turn, a rewind or a compaction, the earlier request cannot be sent again. It survives a restart, and a dormant subagent wakes up for it. When you change the model and there is a request to send again, a short notice points to `/resend`. A conversation that is too long for the new model is compacted first.
 
 ## Messages and turns
 

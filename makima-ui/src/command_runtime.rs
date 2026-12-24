@@ -198,6 +198,12 @@ impl CommandRuntime {
             .map(|admission| admission.target.clone())
     }
 
+    pub(crate) fn wakes_agent(&self, target: &TargetHandle, input: &str) -> bool {
+        self.registry
+            .resolve_input_for(target, input)
+            .is_ok_and(|resolved| resolved.command.behavior().wakes_agent())
+    }
+
     pub(crate) fn prepare_target(&self) -> PreparedCommandTarget {
         let host = Arc::new(UiCommandHost {
             target: std::sync::OnceLock::new(),
