@@ -139,7 +139,11 @@ Clear-context plan approval creates a separate implementation session with a dur
 
 ### Resend
 
-`SubmitWhen::Resend { turn }` admits a turn that sends the last request of `turn` again under the current configuration. Every `TurnOutcome` names its last request with `request_end`, the ID of the last message that request carried. Message IDs are unique, survive a restart, and leave the active history on a rewind or compaction. The request can therefore be repeated exactly while its last message is in the active history and no later turn has started. A turn that stopped between requests names the request it would have sent next, so a resend never drops input the turn accepted or a tool round it finished.
+`SubmitWhen::Resend { turn }` admits a turn that sends the last request of `turn` again under the current configuration. Every `TurnOutcome` names its last request with `request_end`, the ID of the last message that request carried. Message IDs are unique, survive a restart, and leave the active history on a rewind or compaction. The request can therefore be repeated exactly while its last message is in the active history and no later turn has started. A turn that stopped between requests names the request it would have sent next, so a resend never drops input the turn accepted. The same goes for a tool round that finished before the turn was cancelled. A round that the cancel cut short is dropped, and plugin notes from `makima.session.notify` that arrived during it stay in the mailbox for the next turn with a message.
+
+After a restart the request comes from the last stored turn result. A turn that the restart ended without continuing it has no `request_end`, so there is nothing to resend until the next turn. A dormant agent offers its request too, and the TUI wakes it first.
+
+A resend saves the remaining transcript in one record. The session writer shrinks the images of a record that is over the limit of the store. The run refuses the resend before its request when the text alone is over it.
 
 The run cuts the history, not the admission. It does so once the model is prepared, and at first only in memory (`History::rewind_to`). The journal and the published history keep the old answer until the first message of the new attempt is added. That message, the cut, and the end of the journaled turn input are then saved in one commit, whose `Compaction` record keeps the IDs of the remaining messages. A compaction that runs before the request waits for the same commit.
 

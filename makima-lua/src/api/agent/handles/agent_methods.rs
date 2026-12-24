@@ -1055,6 +1055,8 @@ async fn start_turn(
 /// calls that finished stay in the transcript and do not run again. A round
 /// that a cancellation cut short is dropped, and what its calls already did
 /// is not undone.
+/// If the request fails before it is answered, the old answer comes back and
+/// the turn can be sent again. A cancelled one takes its place.
 /// Only the last request of an idle agent can be sent again. A later turn, a
 /// rewind or a compaction takes that away.
 /// @param ctx LuaCtx Invocation context.

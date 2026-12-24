@@ -852,7 +852,9 @@ impl TurnOutcome {
     }
 
     /// The last message of the turn's last request, which a resend sends
-    /// again. `None` when the turn's input never reached the history.
+    /// again. `None` when the turn's input never reached the history, when a
+    /// restart ended the turn without continuing it, and in the results that
+    /// older builds saved.
     pub fn request_end(&self) -> Option<MakimaId> {
         match self {
             Self::Completed { request_end, .. }
