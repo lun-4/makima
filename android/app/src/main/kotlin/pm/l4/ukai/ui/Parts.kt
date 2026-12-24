@@ -37,7 +37,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -53,7 +55,9 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -238,9 +242,15 @@ fun Field(
     actions: KeyboardActions = KeyboardActions.Default,
 ) {
     val colors = Look.colors
+    var typed by remember { mutableStateOf(TextFieldValue(value, TextRange(value.length))) }
+    // Text that comes from elsewhere is gone on with at its end.
+    if (typed.text != value) typed = TextFieldValue(value, TextRange(value.length))
     BasicTextField(
-        value,
-        onValueChange,
+        typed,
+        {
+            typed = it
+            if (it.text != value) onValueChange(it.text)
+        },
         modifier.semantics { contentDescription = hint },
         textStyle = style.copy(color = colors.text),
         cursorBrush = SolidColor(colors.needs),

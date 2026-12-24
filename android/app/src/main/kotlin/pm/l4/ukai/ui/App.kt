@@ -71,7 +71,8 @@ fun App(navigation: Navigation, readTicket: (String) -> Ticket?) {
             contact is Contact.Refused -> RefusedScreen(contact.reason, navigation::forget)
             else -> Screens(navigation)
         }
-        NoticeView(client.notice, client::hush, Modifier.align(Alignment.TopCenter)) { navigation.open(it) }
+        val open = (navigation.screen as? Screen.InThread)?.thread?.id
+        NoticeView(client.notice, open, client::hush, Modifier.align(Alignment.TopCenter)) { navigation.open(it) }
     }
 }
 
@@ -222,7 +223,7 @@ private fun Held(navigation: Navigation, thread: Thread, back: () -> Unit) {
 
 /** Trouble stays until it is tapped away. */
 @Composable
-private fun NoticeView(notice: Notice?, hush: () -> Unit, modifier: Modifier, open: (String) -> Unit) {
+private fun NoticeView(notice: Notice?, opened: String?, hush: () -> Unit, modifier: Modifier, open: (String) -> Unit) {
     val colors = Look.colors
     var shown by remember { mutableStateOf(notice) }
     LaunchedEffect(notice) {
@@ -247,7 +248,7 @@ private fun NoticeView(notice: Notice?, hush: () -> Unit, modifier: Modifier, op
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(said.text, Modifier.weight(1f).padding(vertical = 13.dp), style = Look.small)
-            said.thread?.let { id ->
+            said.thread?.takeIf { it != opened }?.let { id ->
                 Action("Open", Kind.QUIET) {
                     hush()
                     open(id)

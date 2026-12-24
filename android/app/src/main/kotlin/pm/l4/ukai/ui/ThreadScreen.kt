@@ -155,7 +155,8 @@ private fun FollowEnd(list: LazyListState, follow: Follow, change: (Follow) -> U
         if (seen == key) return@SideEffect
         seen = key
         if (follow.isFollowing) {
-            list.requestScrollToItem(list.layoutInfo.totalItemsCount + 1, PAST_END)
+            // A request would take the list out of the user's hand.
+            if (!list.isScrollInProgress) list.requestScrollToItem(list.layoutInfo.totalItemsCount + 1, PAST_END)
         } else if (!follow.hasNews) {
             change(follow.grew())
         }
@@ -292,15 +293,11 @@ private fun Call(tool: Item.Tool, thread: OpenThread, isOpen: Boolean, toggle: (
             tool.durationMs?.let(::duration)?.let { Text(it, style = Look.label, color = colors.dim) }
         }
         if (isRunning && !isOpen && tool.lines.isNotEmpty()) {
-            Text(
-                tool.lines.takeLast(RUNNING_LINES).joinToString("\n"),
-                Modifier.padding(start = 16.dp, bottom = 4.dp),
-                style = Look.mono,
-                color = colors.dim,
-                maxLines = RUNNING_LINES,
-                softWrap = false,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Column(Modifier.padding(start = 16.dp, bottom = 4.dp)) {
+                tool.lines.takeLast(RUNNING_LINES).forEach {
+                    Text(it, style = Look.mono, color = colors.dim, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
         }
         if (isOpen) CallBody(tool, thread)
     }
