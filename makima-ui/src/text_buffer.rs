@@ -55,12 +55,19 @@ pub enum EditKind {
     Single,
 }
 
+/// A typed draft while a prompt from the history covers it.
+#[derive(Default)]
+pub struct CoveredDraft {
+    pub buffer: TextBuffer,
+    pub images: Vec<ImageSource>,
+}
+
 /// What the chat input holds besides its text. Undoing a clear hands it back.
 #[derive(Default)]
 pub struct ClearedInput {
     pub images: Vec<ImageSource>,
     pub history_index: Option<usize>,
-    pub draft: String,
+    pub draft: CoveredDraft,
 }
 
 /// The text and cursor from before an edit.
@@ -93,6 +100,12 @@ pub struct LineChange {
     version: u64,
     pub first: usize,
     pub below: usize,
+}
+
+impl Default for TextBuffer {
+    fn default() -> Self {
+        Self::new(String::new())
+    }
 }
 
 impl TextBuffer {
