@@ -131,6 +131,7 @@ local function offered(levels)
 end
 
 local ANTHROPIC = { env = { ANTHROPIC_API_KEY = KEY } }
+local BEDROCK = { env = { CLAUDE_CODE_USE_BEDROCK = "1", AWS_REGION = "us-east-1", AWS_BEARER_TOKEN_BEDROCK = KEY } }
 local OPENAI = { env = { OPENAI_API_KEY = KEY } }
 local CHATGPT = { saved = { access = "a", refresh = "r", expires = FAR_FUTURE, account_id = "account" } }
 local ALL = "off adaptive minimal low medium high xhigh max"
@@ -175,6 +176,20 @@ t.case("claude_offers_adaptive_only_where_its_api_has_it", function()
     ["claude-3-7-sonnet-20250219"] = "off minimal low medium high xhigh max",
   }) do
     t.eq(offered(checked(id, spec, { id = id }, ANTHROPIC)), names, id)
+  end
+end)
+
+t.case("bedrock_ids_are_read_as_the_claude_model_they_name", function()
+  local spec = anthropic.provider()
+  for bedrock_id, id in pairs({
+    ["us.anthropic.claude-opus-4-8"] = "claude-opus-4-8",
+    ["global.anthropic.claude-opus-5-5-v1:0"] = "claude-opus-5-5",
+    ["anthropic.claude-opus-4-6-v1"] = "claude-opus-4-6",
+    ["us.anthropic.claude-sonnet-4-5-20250929-v1:0"] = "claude-sonnet-4-5",
+    ["anthropic.claude-opus-4-20250514-v1:0"] = "claude-opus-4-20250514",
+  }) do
+    local names = offered(checked(id, spec, { id = id }, ANTHROPIC))
+    t.eq(offered(checked(bedrock_id, spec, { id = bedrock_id }, BEDROCK)), names, bedrock_id)
   end
 end)
 

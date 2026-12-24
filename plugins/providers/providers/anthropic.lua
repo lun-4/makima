@@ -118,13 +118,16 @@ local function at_least(version, minimum)
 end
 
 -- The version and family of a Claude id, or nil for another model. Legacy ids
--- put the version first, gateway ids keep a vendor prefix, and a longer number
--- where the minor version goes is a release date.
+-- put the version first, gateway and Bedrock ids put a vendor before the name,
+-- and a longer number where the minor version goes is a release date.
 local function claude_version(model_id)
-  local bare = model_id:match("([^/]+)$")
-  local family, major, minor = bare:match("^claude%-(%a+)[%-%.](%d+)[%-%.]?(%d*)")
+  local name = model_id:match("claude%-[^/]*$")
+  if not name then
+    return nil
+  end
+  local family, major, minor = name:match("^claude%-(%a+)[%-%.](%d+)[%-%.]?(%d*)")
   if not family then
-    major, minor = bare:match("^claude%-(%d+)[%-%.]?(%d*)")
+    major, minor = name:match("^claude%-(%d+)[%-%.]?(%d*)")
   end
   if major then
     return { tonumber(major), #minor <= MAX_MINOR_DIGITS and tonumber(minor) or 0 }, family
