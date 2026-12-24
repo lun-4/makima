@@ -7195,3 +7195,16 @@ fn the_writer_ends_once_the_client_stops_reading() {
         WRITER_OUTLIVED_OUTPUT,
     ));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_lost_client_is_noticed_without_a_write() {
+    const UNNOTICED: &str = "a closed output was not noticed";
+    let (client, output) = std::io::pipe().unwrap();
+    smol::block_on(async {
+        let mut gone = Box::pin(reader_gone(output));
+        assert!(smol::future::poll_once(&mut gone).await.is_none());
+        drop(client);
+        within(gone, UNNOTICED).await;
+    });
+}

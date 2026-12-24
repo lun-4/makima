@@ -1,6 +1,8 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{BufWriter, Write};
 use std::iter;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -50,6 +52,10 @@ use makima_providers::{Message, TokenUsage};
 use makima_storage::StateDir;
 use makima_storage::session_lock;
 use makima_storage::session_state::StoredAgentConfig;
+#[cfg(target_os = "linux")]
+use rustix::event::{PollFd, PollFlags, poll};
+#[cfg(target_os = "linux")]
+use rustix::io::retry_on_intr;
 use serde::Serialize;
 use serde_json::Value;
 use smol::io::AsyncBufReadExt;
@@ -409,9 +415,12 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
         // Nobody would read what the work in flight reports.
         smol::future::or(
             finish_in_flight(session, params.config.background_wait_limit()),
-            async {
-                let _ = output_closed.recv_async().await;
-            },
+            smol::future::or(
+                async {
+                    let _ = output_closed.recv_async().await;
+                },
+                reader_gone(std::io::stdout()),
+            ),
         )
         .await;
     }
@@ -436,6 +445,27 @@ async fn write_messages(out_rx: Receiver<Value>, output: impl Write) {
             return;
         }
     }
+}
+
+/// Resolves once nobody can read {output} any more. The writer only learns
+/// that from its next write, and work that waits writes nothing.
+#[cfg(target_os = "linux")]
+async fn reader_gone(output: impl AsFd + Send + 'static) {
+    let polled = smol::unblock(move || {
+        // A lost reader is reported even when no event is asked for.
+        let mut output = [PollFd::new(&output, PollFlags::empty())];
+        retry_on_intr(|| poll(&mut output, None))
+    })
+    .await;
+    if let Err(error) = polled {
+        warn!(%error, "cannot watch the acp output");
+        smol::future::pending().await
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn reader_gone<T>(_output: T) {
+    smol::future::pending().await
 }
 
 async fn read_stdin(tx: Sender<String>) -> std::io::Result<()> {
