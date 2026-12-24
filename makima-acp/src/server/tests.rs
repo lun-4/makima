@@ -1804,7 +1804,7 @@ fn registration_error_preserves_open_elsewhere_message() {
 }
 
 #[test]
-fn sessions_directory_failure_leaves_no_active_session() {
+fn a_new_session_that_fails_keeps_the_active_one() {
     smol::block_on(async {
         let cwd = TempDir::new().unwrap();
         let state_path = cwd.path().join("not-a-directory");
@@ -1814,14 +1814,18 @@ fn sessions_directory_failure_leaves_no_active_session() {
             state_path,
         );
         let (mut srv, _, _, turns) = server_awaiting_answer();
+        let active = srv.session.as_ref().unwrap().handle.root().clone();
         let request = serde_json::json!({
             "params": { "cwd": cwd.path(), "mcpServers": [] }
         });
         let error = new_session(&mut srv, &request, &params).await.unwrap_err();
         assert_eq!(error.code, AcpError::internal_error().code);
         assert!(error.data.is_some());
-        assert!(srv.session.is_none());
+        let kept = srv.session.as_ref().unwrap().handle.root();
+        assert_eq!(kept.id(), active.id());
+        assert!(active.is_live());
         turns.assert_untouched();
+        close_session(&mut srv).await;
     });
 }
 
@@ -2950,10 +2954,11 @@ fn cancelled_prompt_rejects_follow_up_and_processes_new_session() {
         turns.assert_cancelled(&first).await;
 
         let cwd = TempDir::new().unwrap();
-        let params = test_params(
+        let mut params = test_params(
             spec_providers().model(&model_id(OFFLINE_SPEC)).unwrap(),
             cwd.path().to_owned(),
         );
+        params.providers = spec_providers();
         handle_line(
             &mut srv,
             &serde_json::json!({
@@ -2976,12 +2981,10 @@ fn cancelled_prompt_rejects_follow_up_and_processes_new_session() {
         }
         let response = new_session_response.expect("new session must receive a response");
         assert_eq!(response["id"], 43);
-        assert!(
-            srv.session
-                .as_ref()
-                .is_none_or(|session| session.handle.session_id.to_string() != old_session_id),
-            "the cancelled session must be closed even if replacement setup fails: {response}"
-        );
+        let session = srv.session.as_ref().unwrap();
+        let session_id = session.handle.session_id.to_string();
+        assert_eq!(response["result"]["sessionId"], session_id);
+        assert_ne!(session_id, old_session_id);
         close_session(&mut srv).await;
     });
 }

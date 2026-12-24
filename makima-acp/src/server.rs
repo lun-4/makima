@@ -572,7 +572,6 @@ async fn new_session(
     )
     .await;
     let permissions = load_permissions(&project_config)?;
-    close_session(srv).await;
     let model = if params.model_explicit {
         None
     } else {
