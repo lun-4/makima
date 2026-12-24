@@ -18,10 +18,11 @@ use color_eyre::eyre::{Context, bail, eyre};
 use makima_storage::StateDir;
 use makima_storage::lock::{Lock, LockError};
 use makima_storage::sessions::SESSIONS_DIR;
+use makima_storage::spending::{self, Spending};
 use makima_storage::store::import::{ImportSummary, import_legacy, import_report_lines};
 use makima_storage::store::import_state::StateImportOutcome;
 use makima_storage::store::netfs::{UNKNOWN_MOUNT_WARNING, probe};
-use makima_storage::store::{self, SqliteStore, Store, StoreError, StoreStatus};
+use makima_storage::store::{self, SqliteStore, Store, StoreError, StoreStatus, sqlite};
 use makima_store_remote::discovery::{
     self, Discovery, DiscoveryFile, HostId, SERVER_LOCK_FILE, ServerLock, classify,
 };
@@ -39,6 +40,10 @@ pub const INVALID_SELECTION_ERR: &str = "expected auto, off or a ws:// url";
 pub const WRONG_STORE_PATH_ERR: &str = "a storage server only serves";
 pub const PENDING_JSONL_WARNING: &str =
     "sessions are not migrated yet; they will be migrated when makima runs on the host";
+const UNCOUNTED_JSONL_WARNING: &str =
+    "sessions are not migrated yet and are not counted; the next start of makima migrates them";
+const UNAVAILABLE_WARNING: &str =
+    "sessions are being migrated by another makima and are not counted";
 pub const SKIPPED_WARNING: &str = "sessions are still open in another makima and were not migrated yet; the next start retries them";
 pub const STATE_IMPORT_WARNING: &str = "state file was not migrated";
 pub const STATE_ARCHIVE_WARNING: &str =
@@ -145,6 +150,13 @@ enum Found {
     Unreadable(io::Error),
 }
 
+/// What reading the store of another makima may do to its files.
+#[derive(Clone, Copy, PartialEq)]
+enum Access {
+    ReadOnly,
+    ReadWrite,
+}
+
 enum Mode {
     /// With the warning the choice leaves, if any.
     Local(Option<String>),
@@ -167,6 +179,39 @@ pub fn open_store(
         .with_context(|| format!("create {}", state_dir.path().display()))?;
     let host = Host::detect(state_dir)?;
     open_store_on(selection, state_dir, &host, report)
+}
+
+/// What the sessions in the store of {state_dir} spent, and warnings to show.
+/// Unlike [`open_store`] this neither opens the store for the process nor
+/// changes or creates a file.
+pub fn read_spending(
+    selection: &StorageServer,
+    state_dir: &StateDir,
+) -> Result<(Spending, Vec<String>)> {
+    if !state_dir.path().exists() && !matches!(selection, StorageServer::Url(_)) {
+        return Ok(Default::default());
+    }
+    let host = Host::detect(state_dir)?;
+    let found = discover(state_dir, &host, Access::ReadOnly);
+    let mut warnings = Vec::new();
+    let spending = match choose(selection, state_dir, &host, found)? {
+        Mode::Local(warning) => {
+            warnings.extend(warning);
+            let pending = pending_logs(state_dir);
+            if pending > 0 {
+                warnings.push(format!("{pending} {UNCOUNTED_JSONL_WARNING}"));
+            }
+            sqlite::read_spending(state_dir.path())?
+        }
+        Mode::Remote { url, token, from } => {
+            let remote = connect(&url, &token, from.as_deref(), Box::new(|| None))?;
+            spending::read_store(&remote)?
+        }
+    };
+    if spending.unavailable > 0 {
+        warnings.push(format!("{} {UNAVAILABLE_WARNING}", spending.unavailable));
+    }
+    Ok((spending, warnings))
 }
 
 /// [`open_store`] for entry points without a startup warnings view: its
@@ -193,7 +238,7 @@ fn open_store_on(
     host: &Host,
     report: &mut dyn Write,
 ) -> Result<StoreSetup> {
-    let found = discover(state_dir, host);
+    let found = discover(state_dir, host, Access::ReadWrite);
     match choose(selection, state_dir, host, found)? {
         Mode::Local(warning) => {
             let local = store::local(state_dir)?;
@@ -261,8 +306,9 @@ fn import_warnings(summary: &ImportSummary) -> Vec<String> {
 }
 
 /// The server file, classified. The server lock is only probed on a local
-/// filesystem, and a stale file is removed while that probe holds it.
-fn discover(dir: &StateDir, host: &Host) -> Option<Found> {
+/// filesystem, and a stale file is removed while that probe holds it, unless
+/// {access} forbids to change files. A lock file that is not there is free.
+fn discover(dir: &StateDir, host: &Host, access: Access) -> Option<Found> {
     let file = match discovery::read(dir) {
         Ok(None) => return None,
         Ok(Some(file)) => file,
@@ -272,14 +318,17 @@ fn discover(dir: &StateDir, host: &Host) -> Option<Found> {
         let kind = classify(&file, &host.id, ServerLock::Unknown);
         return Some(Found::File(file, kind));
     }
-    let probe = Lock::acquire(&dir.path().join(SERVER_LOCK_FILE));
+    let lock_file = dir.path().join(SERVER_LOCK_FILE);
+    let probe = (access == Access::ReadWrite || lock_file.exists())
+        .then(|| Lock::acquire(&lock_file))
+        .transpose();
     let lock = match &probe {
         Ok(_) => ServerLock::Free,
         Err(LockError::Held { .. }) => ServerLock::Held,
         Err(_) => ServerLock::Unknown,
     };
     let kind = classify(&file, &host.id, lock);
-    if kind == Discovery::Stale && probe.is_ok() {
+    if kind == Discovery::Stale && access == Access::ReadWrite && probe.is_ok() {
         match discovery::remove(dir) {
             Ok(()) => info!(
                 url = file.url,
@@ -387,14 +436,7 @@ fn open_remote(
     from: Option<&Path>,
     rediscover: Rediscover,
 ) -> Result<StoreSetup> {
-    let remote = RemoteStore::connect_with(url, token, rediscover).map_err(|error| match from {
-        Some(path) => eyre!(
-            "{error} (named by {path}); {UNREACHABLE_HINT}; {STALE_DISCOVERY_HINT} {path}",
-            path = path.display()
-        ),
-        None => eyre!(error),
-    })?;
-    let remote: Arc<dyn Store> = Arc::new(remote);
+    let remote: Arc<dyn Store> = Arc::new(connect(url, token, from, rediscover)?);
     log_status_transitions(Arc::clone(&remote), url.to_owned());
     store::install(dir, remote);
     let pending = pending_logs(dir);
@@ -404,6 +446,21 @@ fn open_remote(
             .into_iter()
             .collect(),
         remote: true,
+    })
+}
+
+fn connect(
+    url: &str,
+    token: &str,
+    from: Option<&Path>,
+    rediscover: Rediscover,
+) -> Result<RemoteStore> {
+    RemoteStore::connect_with(url, token, rediscover).map_err(|error| match from {
+        Some(path) => eyre!(
+            "{error} (named by {path}); {UNREACHABLE_HINT}; {STALE_DISCOVERY_HINT} {path}",
+            path = path.display()
+        ),
+        None => eyre!(error),
     })
 }
 
@@ -453,6 +510,7 @@ pub(crate) mod tests {
     use clap::Parser;
     use makima_domain::id::MakimaId;
     use makima_storage::store::sqlite::DB_FILE;
+    use makima_storage::store::{CwdKey, NewSession, RecordIn};
     use makima_store_remote::protocol::{PROTOCOL_VERSION, STORE_PATH, generate_token};
     use makima_store_remote::serve_blocking;
     use smol::channel::{self, Sender};
@@ -480,6 +538,7 @@ pub(crate) mod tests {
     const UNREADABLE_SERVER_FILE: &str = "not json";
     const BARE_URL: &str = "ws://10.0.0.1:7744";
     const SLASH_URL: &str = "ws://10.0.0.1:7744/";
+    const SPENDING_CWD: &str = "/work/spending";
     const OTHER_PATH_URL: &str = "ws://10.0.0.1:7744/v2/store";
 
     pub(crate) fn state_dir(tmp: &tempfile::TempDir) -> StateDir {
@@ -513,7 +572,7 @@ pub(crate) mod tests {
 
     /// A storage server on its own state dir, stopped on drop.
     struct TestServer {
-        _dir: tempfile::TempDir,
+        dir: tempfile::TempDir,
         url: String,
         token: String,
         stop: Sender<()>,
@@ -538,7 +597,7 @@ pub(crate) mod tests {
                 }
             });
             Self {
-                _dir: dir,
+                dir,
                 url,
                 token,
                 stop,
@@ -554,6 +613,97 @@ pub(crate) mod tests {
                 thread.join().unwrap();
             }
         }
+    }
+
+    /// Publishes one session with a `usage` record.
+    fn spend_in(root: &Path) {
+        let store = SqliteStore::open(root).unwrap();
+        let id = MakimaId::generate().to_string();
+        let lease = store.claim(&id, 1, None).unwrap().unwrap();
+        let head = NewSession {
+            id: id.clone(),
+            cwd: CwdKey::new(SPENDING_CWD),
+            parent_id: None,
+            model: "{}".to_owned(),
+            log_version: 4,
+            created_at: 1,
+        };
+        let record = |kind: &str, payload: String| RecordIn {
+            kind: kind.to_owned(),
+            payload,
+        };
+        let records = vec![
+            record("header", format!(r#"{{"t":"header","v":4,"id":"{id}","model":{{"provider":"p","id":"m"}},"cwd":"/w","created_at":1}}"#)),
+            record("usage", r#"{"t":"usage","token_usage":{},"usage_by_model":[{"provider":"p","id":"m","input":5}]}"#.to_owned()),
+        ];
+        store.publish_session(&lease, head, records).unwrap();
+    }
+
+    fn spending_cwds((spending, warnings): (Spending, Vec<String>)) -> Vec<String> {
+        assert_eq!(warnings, Vec::<String>::new());
+        let sessions = spending.sessions.into_iter();
+        sessions
+            .filter(|session| session.spends.len() == 1)
+            .map(|session| session.cwd)
+            .collect()
+    }
+
+    #[test_case(StorageServer::Auto ; "auto")]
+    #[test_case(StorageServer::Off ; "off")]
+    fn spending_of_an_unused_state_dir_creates_nothing(selection: StorageServer) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = StateDir::from_path(tmp.path().join("makima"));
+
+        let (spending, warnings) = read_spending(&selection, &dir).unwrap();
+
+        assert_eq!((spending, warnings), Default::default());
+        assert!(!dir.path().exists());
+    }
+
+    #[test]
+    fn spending_is_read_from_the_selected_server() {
+        let server = TestServer::start();
+        spend_in(server.dir.path());
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = state_dir(&tmp);
+        let file = discovery_file(&server.url, &server.token, OTHER_HOSTNAME, BOOT);
+        discovery::write(&dir, &file).unwrap();
+
+        let spending = read_spending(&StorageServer::Auto, &dir).unwrap();
+
+        assert_eq!(spending_cwds(spending), [SPENDING_CWD]);
+        assert!(!dir.path().join(DB_FILE).exists());
+    }
+
+    /// A start of makima would remove the file a crashed server left, and
+    /// create the lock file to find out.
+    #[test]
+    fn reading_spending_leaves_a_stale_server_file_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = state_dir(&tmp);
+        spend_in(dir.path());
+        let host = HostId::current().unwrap();
+        let file = discovery_file(URL, ENV_TOKEN, &host.hostname, &host.boot_id);
+        discovery::write(&dir, &file).unwrap();
+
+        let spending = read_spending(&StorageServer::Auto, &dir).unwrap();
+
+        assert_eq!(spending_cwds(spending), [SPENDING_CWD]);
+        assert!(discovery::read(&dir).unwrap().is_some());
+        assert!(!dir.path().join(SERVER_LOCK_FILE).exists());
+    }
+
+    #[test]
+    fn logs_that_wait_for_the_migration_are_told_not_migrated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = state_dir(&tmp);
+        let log = plant_log(&dir, &MakimaId::generate().to_string());
+
+        let (spending, warnings) = read_spending(&StorageServer::Auto, &dir).unwrap();
+
+        assert_eq!(spending, Spending::default());
+        assert_eq!(warnings, [format!("1 {UNCOUNTED_JSONL_WARNING}")]);
+        assert!(log.exists() && !dir.path().join(DB_FILE).exists());
     }
 
     fn plant_log(dir: &StateDir, id: &str) -> PathBuf {

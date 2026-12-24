@@ -45,7 +45,7 @@ use tempfile::NamedTempFile;
 use tracing::warn;
 
 pub use offload_cleanup::remove_offload_dir_from;
-use paths::state_dir;
+use paths::{state_dir, state_path};
 pub use resources::RootResource;
 
 #[cfg(unix)]
@@ -60,6 +60,11 @@ pub struct StateDir(PathBuf);
 impl StateDir {
     pub fn resolve() -> Result<Self, StorageError> {
         Ok(Self::from_path(state_dir()?))
+    }
+
+    /// The state dir without creating it, for a command that only reads.
+    pub fn locate() -> Result<Self, StorageError> {
+        Ok(Self::from_path(state_path()?))
     }
 
     /// Anchored stores walk below this root without following symlinks, so the
