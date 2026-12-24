@@ -120,6 +120,7 @@ A call has its own record, `SessionRecord::Call { id, op }`:
 - `register_tool` takes an optional `children = "result" | "steps"`, for a tool that calls other tools. `"result"` means the calls are what the tool has to show. `"steps"` means they are how it got there. A frontend treats the calls of a tool that declares nothing as steps.
 - `makima.agent.refuse_call(ctx, tool, input, reason)` records a nested call that is not run. It ends as an error with no run, like a call whose permission was denied.
 - `call_tool` loses `on_live_buf`, `on_annotation` and `on_usage`. `ToolLive`, `live_sink` and `makima.ui.call_label` go. A nested call publishes its buffer the way a model call does.
+- What only a plugin that draws the calls of others needed goes too, since it assumes painted terminal lines: the `state` that `call_tool` returned, `header` and `restore` on the table of `get_tool`, `buf:on("change")` and `buf:click`.
 - The `task` plugin's activity feed skips events with a `parent_id`, from phase 3 on.
 
 ### Plugins

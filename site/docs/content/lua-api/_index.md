@@ -858,15 +858,13 @@ makima.api.get_tool({name})
 ```
 
 Look up a single tool by name. Returns its metadata table or nil if the
-tool does not exist. For Lua-registered tools the returned table also
-includes `header` and `restore` handle functions (wrapped so they never
-throw).
+tool does not exist.
 
 **Parameters:**
 
 - `{name}` (`string`) Exact tool name.
 
-**Returns:** (`table|nil`) Tool entry with fields { name, schema, audiences, kind?, enabled_by_default, header?, restore? }, or nil if not found.
+**Returns:** (`table|nil`) Tool entry with fields { name, schema, audiences, kind?, enabled_by_default }, or nil if not found.
 
 **Example:**
 
@@ -1924,9 +1922,7 @@ calls are to your tool with `children` in `register_tool`.
     Hooks receive the mode in both cases so presentation filters can skip
     full results. Permissions and redaction still apply in both modes.
 
-**Returns:** (`string?`, `string?`, `any`) Tool output text, or `(nil, err)` on
-  failure. The third value is the tool's `state` (see `register_tool`),
-  for callers that hand it back to the tool's `restore` later.
+**Returns:** (`string?`, `string?`) Tool output text, or `(nil, err)` on failure.
 
 **Example:**
 
@@ -8947,15 +8943,13 @@ Supported events:
   on chrome or outside the content. Transcript buffers deliver clicks
   here; float windows deliver them from `win:recv()` as a `click` event
   that also carries `col`.
-- "change": fires synchronously after every mutation (`line`,
-  `lines`, `set_lines`). Must not yield.
 
 Calling `on()` again for the same event replaces the previous handler.
 
 **Parameters:**
 
-- `{event}` (`string`) Event name: "click" or "change".
-- `{callback}` (`function`) Handler function. For "click", receives a click-event table. For "change", receives no arguments.
+- `{event}` (`string`) Event name: "click".
+- `{callback}` (`function`) Handler function. Receives a click-event table.
 
 **Example:**
 
@@ -8963,28 +8957,6 @@ Calling `on()` again for the same event replaces the previous handler.
 buf:on("click", function(ev)
   makima.notify("Clicked row " .. ev.row)
 end)
-```
-
----
-
-### `Buf:click()` {#Buf-click}
-
-```lua
-Buf:click({ev})
-```
-
-Programmatically fires the buffer's click handler with event {ev}.
-Does nothing if no click handler is registered. Useful for testing
-or simulating user interaction from code.
-
-**Parameters:**
-
-- `{ev}` (`table`) Click event table passed to the handler.
-
-**Example:**
-
-```lua
-buf:click({ row = 1 })
 ```
 
 ---

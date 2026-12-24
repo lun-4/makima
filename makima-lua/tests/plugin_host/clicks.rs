@@ -4,6 +4,7 @@ use makima_agent::agent::tool_dispatch;
 
 /// Flashed by a click test's handler once its click handler is wired.
 const CLICK_ARMED: &str = "click armed";
+const CLICKED_ROW: usize = 3;
 
 /// Runs `tool`, whose handler flashes [`CLICK_ARMED`] once its click handler
 /// is wired and then parks on `jobstart("sleep 30")`, and clicks it once.
@@ -33,7 +34,8 @@ fn click_when_armed(
             _ => {}
         }
     }
-    host.event_handle().request_click(click_id.to_owned(), 0);
+    host.event_handle()
+        .request_click(click_id.to_owned(), CLICKED_ROW);
     let out = worker.join().expect("worker thread").expect("tool output");
     match out {
         makima_agent::ToolOutput::Plain(s) => s.text,
@@ -44,7 +46,6 @@ fn click_when_armed(
 #[test]
 fn live_click_reaches_running_tool() {
     const LIVE_CLICK_ID: &str = "live-click-1";
-    const CLICKED_MSG: &str = "clicked";
     let reg = fresh_registry();
     let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let src = format!(
@@ -55,8 +56,8 @@ fn live_click_reaches_running_tool() {
             audiences = {{ "main" }},
             handler = function(input, ctx)
                 local buf = makima.ui.buf()
-                buf:on("click", function()
-                    ctx:finish("{CLICKED_MSG}")
+                buf:on("click", function(ev)
+                    ctx:finish(tostring(ev.row))
                 end)
                 assert(makima.fn.jobstart("sleep 30", {{}}))
                 makima.notify("{CLICK_ARMED}")
@@ -66,7 +67,7 @@ fn live_click_reaches_running_tool() {
     host.load_source("live_click", &src).unwrap();
     assert_eq!(
         click_when_armed(&host, &reg, "live_click", LIVE_CLICK_ID),
-        CLICKED_MSG
+        CLICKED_ROW.to_string()
     );
 }
 

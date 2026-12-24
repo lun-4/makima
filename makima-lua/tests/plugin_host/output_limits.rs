@@ -1,4 +1,5 @@
 use super::*;
+use makima_agent::test_util::poll_until;
 
 const ZERO_LINES_OPTION: &str = "max_output_lines";
 
@@ -70,13 +71,7 @@ fn cancelled_bash_keeps_streamed_output_as_partial() {
     });
 
     let buf = await_live_buf(&events, &result_rx, BASH_CANCEL_ID);
-    assert!(
-        wait_for_buf(&buf, CANCEL_TEST_TIMEOUT, |_| buf
-            .take()
-            .text()
-            .contains(BASH_PARTIAL_PROBE)),
-        "bash output never reached the live buf"
-    );
+    wait_for_partial_output(&buf);
 
     trigger.cancel();
 
@@ -88,6 +83,13 @@ fn cancelled_bash_keeps_streamed_output_as_partial() {
         .strip_prefix(&format!("{BASH_PARTIAL_PROBE}\n"))
         .expect("streamed output precedes the marker");
     assert_partial_marker(marker);
+}
+
+fn wait_for_partial_output(buf: &makima_agent::SharedBuf) {
+    block_on(poll_until(CANCEL_TEST_TIMEOUT, || {
+        buf.take().text().contains(BASH_PARTIAL_PROBE).then_some(())
+    }))
+    .expect("bash output never reached the live buf");
 }
 
 /// The live buf {id} publishes, failing if its call settles first.
@@ -876,13 +878,7 @@ fn cancelled_bash_large_output_keeps_partial_marker_last() {
     });
 
     let buf = await_live_buf(&events, &result_rx, BASH_CANCEL_ID);
-    assert!(
-        wait_for_buf(&buf, CANCEL_TEST_TIMEOUT, |_| buf
-            .take()
-            .text()
-            .contains(BASH_PARTIAL_PROBE)),
-        "bash output never reached the live buf"
-    );
+    wait_for_partial_output(&buf);
 
     trigger.cancel();
 

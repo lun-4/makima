@@ -21,13 +21,10 @@ use makima_agent::tools::{
     timeout_annotation,
 };
 use makima_agent::{TextOutput, ToolOutput};
-use makima_config::{Effect, Permission, ToolOutputLines};
+use makima_config::{Effect, Permission};
 use makima_domain::id::SessionRef;
 use makima_lua_macro::{lua_fn, lua_table};
-use mlua::{
-    AnyUserData, FromLua, Function, IntoLua, Lua, MultiValue, RegistryKey, Result as LuaResult,
-    Table, Value as LuaValue,
-};
+use mlua::{FromLua, Function, Lua, RegistryKey, Result as LuaResult, Table, Value as LuaValue};
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -36,11 +33,10 @@ use crate::api::completion::add_completion_fns;
 use crate::api::options::{PluginOpts, register_options__doc, register_options__register};
 use crate::api::registry::PluginRegistrations;
 use crate::api::session_option::add_session_option_fn;
-use crate::api::ui::buf::{BufHandle, line_to_lua};
 use crate::api::util::command::PendingCommandMap;
 use crate::api::util::ctx::LuaCtx;
 use crate::api::util::lua_serde::{
-    LuaJson, from_lua_data, from_lua_serde, into_lua_serde, table_expected, to_lua,
+    LuaJson, from_lua_data, from_lua_serde, into_lua_serde, table_expected,
 };
 use crate::runtime::Request;
 
@@ -84,14 +80,12 @@ const LIFECYCLE_KEY: &str = "lifecycle";
 const MUTABLE_PATH_KEY: &str = "mutable_path";
 const PERMISSION_SCOPES_KEY: &str = "permission_scopes";
 const PERMISSION_SCOPE_KEY: &str = "permission_scope";
-const BODY_KEY: &str = "body";
 const MAX_HINT_CONTENT_SIZE: usize = 1024 * 1024;
 const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MUTABLE_PATH_TIMEOUT: Duration = Duration::from_secs(3);
 const MUTABLE_PATH_DISCONNECTED: &str = "mutable_path callback runtime disconnected";
 const MUTABLE_PATH_TIMED_OUT: &str = "mutable_path callback timed out";
 const MUTABLE_PATH_INVALID_FIELD: &str = "mutable_path field must contain a string";
-const PLAIN_HEADER_STYLE: &str = "tool";
 
 type DescribeFn = Box<dyn Fn(&str, &str, &Value) -> Option<String>>;
 
@@ -105,39 +99,23 @@ fn local_describe(plugin: &str, tool: &str, dctx: &Value) -> Option<Option<Strin
     LOCAL_DESCRIBE.with(|c| c.borrow().as_ref().map(|f| f(plugin, tool, dctx)))
 }
 
-type ToolHandles = (Option<Function>, Option<Function>);
-type ToolHandlesFn = Box<dyn Fn(&str) -> Option<ToolHandles>>;
+/// Installs the Lua thread's in-thread describe until dropped. It captures the
+/// VM, so dropping this releases it.
+pub(crate) struct LocalDescribe(());
 
-thread_local! {
-    static LOCAL_TOOL_HANDLES: RefCell<Option<ToolHandlesFn>> = const { RefCell::new(None) };
-
-
-}
-
-/// Installs the Lua thread's in-thread describe and tool-handle lookups until
-/// dropped. The lookups capture the VM, so dropping this releases it.
-pub(crate) struct LocalCallbacks(());
-
-impl LocalCallbacks {
+impl LocalDescribe {
     pub(crate) fn install(
         describe: impl Fn(&str, &str, &Value) -> Option<String> + 'static,
-        handles: impl Fn(&str) -> Option<ToolHandles> + 'static,
     ) -> Self {
         LOCAL_DESCRIBE.with(|c| *c.borrow_mut() = Some(Box::new(describe)));
-        LOCAL_TOOL_HANDLES.with(|c| *c.borrow_mut() = Some(Box::new(handles)));
         Self(())
     }
 }
 
-impl Drop for LocalCallbacks {
+impl Drop for LocalDescribe {
     fn drop(&mut self) {
         LOCAL_DESCRIBE.with(|cell| cell.borrow_mut().take());
-        LOCAL_TOOL_HANDLES.with(|cell| cell.borrow_mut().take());
     }
-}
-
-fn local_tool_handles(tool: &str) -> Option<ToolHandles> {
-    LOCAL_TOOL_HANDLES.with(|c| c.borrow().as_ref().and_then(|f| f(tool)))
 }
 
 fn dctx_json(ctx: &DescriptionContext) -> Value {
@@ -841,34 +819,22 @@ fn get_tools(lua: &Lua, opts: Option<GetToolsOpts>) -> LuaResult<Vec<ToolEntry>>
 }
 
 /// Look up a single tool by name. Returns its metadata table or nil if the
-/// tool does not exist. For Lua-registered tools the returned table also
-/// includes `header` and `restore` handle functions (wrapped so they never
-/// throw).
+/// tool does not exist.
 ///
 /// @param name string Exact tool name.
-/// @return (table|nil) Tool entry with fields { name, schema, audiences, kind?, enabled_by_default, header?, restore? }, or nil if not found.
+/// @return (table|nil) Tool entry with fields { name, schema, audiences, kind?, enabled_by_default }, or nil if not found.
 /// @example
 /// local t = makima.api.get_tool("bash")
 /// if t then
 ///   print("bash audiences:", table.concat(t.audiences, ", "))
 /// end
 #[lua_fn]
-fn get_tool(lua: &Lua, name: String) -> LuaResult<Option<ToolHandleEntry>> {
+fn get_tool(lua: &Lua, name: String) -> LuaResult<Option<ToolEntry>> {
     let registry = lua
         .app_data_ref::<Arc<ToolRegistry>>()
         .map(|r| Arc::clone(&r))
         .ok_or_else(|| mlua::Error::runtime("get_tool: tool registry not available"))?;
-    let Some(entry) = registry.get(&name) else {
-        return Ok(None);
-    };
-    let (header, restore) = local_tool_handles(&name).unwrap_or_default();
-    Ok(Some(ToolHandleEntry {
-        entry: ToolEntry::new(&entry),
-        header: header
-            .map(|f| wrap_header(lua, name.clone(), f))
-            .transpose()?,
-        restore: restore.map(|f| wrap_restore(lua, name, f)).transpose()?,
-    }))
+    Ok(registry.get(&name).map(|entry| ToolEntry::new(&entry)))
 }
 
 lua_table! {
@@ -995,142 +961,6 @@ impl ToolEntry {
             kind: entry.tool.tool_kind().map(str::to_owned),
             enabled: None,
         }
-    }
-}
-
-/// A [`ToolEntry`] plus the never-throwing `header` and `restore` handles of a
-/// Lua-registered tool.
-struct ToolHandleEntry {
-    entry: ToolEntry,
-    header: Option<Function>,
-    restore: Option<Function>,
-}
-
-impl IntoLua for ToolHandleEntry {
-    fn into_lua(self, lua: &Lua) -> LuaResult<LuaValue> {
-        let value = to_lua(lua, &self.entry)?;
-        if let LuaValue::Table(table) = &value {
-            table.set(HEADER_KEY, self.header)?;
-            table.set(RESTORE_KEY, self.restore)?;
-        }
-        Ok(value)
-    }
-}
-
-/// Async so wrapped fns can yield (e.g. bash restore highlights inline).
-fn wrap_nothrow(
-    lua: &Lua,
-    tool: String,
-    handle: &'static str,
-    f: Function,
-    norm: fn(&Lua, LuaValue) -> LuaResult<LuaValue>,
-) -> LuaResult<Function> {
-    lua.create_async_function(move |lua, args: MultiValue| {
-        let (f, tool) = (f.clone(), tool.clone());
-        async move {
-            match f.call_async::<LuaValue>(args).await {
-                Ok(v) => norm(&lua, v),
-                Err(e) => {
-                    tracing::warn!(tool, handle, error = %e, "get_tool handle failed");
-                    Ok(LuaValue::Nil)
-                }
-            }
-        }
-    })
-}
-
-/// Normalizes a header fn to one spans line or nil: a plain string gets
-/// the standalone header style, a buf return contributes its first line.
-fn wrap_header(lua: &Lua, tool: String, f: Function) -> LuaResult<Function> {
-    wrap_nothrow(lua, tool, "header", f, |lua, v| match v {
-        LuaValue::String(s) => to_lua(lua, &[(s, PLAIN_HEADER_STYLE)]),
-        LuaValue::UserData(ud) => {
-            let Ok(h) = ud.borrow::<BufHandle>() else {
-                return Ok(LuaValue::Nil);
-            };
-            match h.buf.read().first() {
-                Some(line) => line_to_lua(lua, line),
-                None => Ok(LuaValue::Nil),
-            }
-        }
-        _ => Ok(LuaValue::Nil),
-    })
-}
-
-/// Normalizes a restore fn to its body buf or nil (whether it returned
-/// the buf directly or a `{ body = buf }` reply), so callers composing
-/// another tool's rendering need no pcall of their own. The ctx arg may be
-/// a real `LuaCtx` or a plain `{ tool_output_lines =, state = }` table. Either
-/// way the fn sees a restore `LuaCtx`.
-fn wrap_restore(lua: &Lua, tool: String, f: Function) -> LuaResult<Function> {
-    let prepped = lua.create_async_function(move |lua, mut args: MultiValue| {
-        let f = f.clone();
-        async move {
-            let ctx = RestoreCtxArg::from_lua(args.get(3).cloned().unwrap_or(LuaValue::Nil), &lua)?
-                .into_ctx(&lua)?;
-            while args.len() < 4 {
-                args.push_back(LuaValue::Nil);
-            }
-            args[3] = LuaValue::UserData(ctx);
-            f.call_async::<MultiValue>(args).await
-        }
-    })?;
-    wrap_nothrow(lua, tool, "restore", prepped, |lua, v| {
-        RestoredBody::from_lua(v, lua)?.0.into_lua(lua)
-    })
-}
-
-/// What a restore fn returned: its body buf, directly or as `{ body = buf }`.
-struct RestoredBody(Option<AnyUserData>);
-
-impl FromLua for RestoredBody {
-    fn from_lua(value: LuaValue, _: &Lua) -> LuaResult<Self> {
-        let body = match value {
-            LuaValue::UserData(ud) => Some(ud),
-            LuaValue::Table(reply) => reply.get::<AnyUserData>(BODY_KEY).ok(),
-            _ => None,
-        };
-        Ok(Self(body.filter(|ud| ud.is::<BufHandle>())))
-    }
-}
-
-/// The ctx a restore fn is called with: a real `LuaCtx`, or a plain
-/// `{ tool_output_lines =, state = }` table from a plugin that has none.
-enum RestoreCtxArg {
-    Ctx(AnyUserData),
-    Fields(RestoreCtxFields),
-}
-
-#[derive(Default, Deserialize)]
-struct RestoreCtxFields {
-    #[serde(default)]
-    tool_output_lines: ToolOutputLines,
-    state: Option<LuaJson>,
-}
-
-impl FromLua for RestoreCtxArg {
-    fn from_lua(value: LuaValue, _: &Lua) -> LuaResult<Self> {
-        Ok(match value {
-            LuaValue::UserData(ud) if ud.is::<LuaCtx>() => Self::Ctx(ud),
-            LuaValue::Table(_) => Self::Fields(from_lua_data(value)?),
-            _ => Self::Fields(RestoreCtxFields::default()),
-        })
-    }
-}
-
-impl RestoreCtxArg {
-    fn into_ctx(self, lua: &Lua) -> LuaResult<AnyUserData> {
-        let fields = match self {
-            Self::Ctx(ud) => return Ok(ud),
-            Self::Fields(fields) => fields,
-        };
-        let state = fields
-            .state
-            .map(|LuaJson(state)| state)
-            .filter(|state| !state.is_null());
-        let mut ctx = LuaCtx::restore(fields.tool_output_lines, state, None);
-        ctx.bind_origin(&crate::runtime::active_task(lua));
-        lua.create_userdata(ctx)
     }
 }
 

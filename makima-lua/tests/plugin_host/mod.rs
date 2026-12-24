@@ -35,7 +35,7 @@ use makima_lua::agent_errors::AgentApiError;
 use makima_lua::test_support::bounded;
 use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 use makima_lua::test_support::{HANG_GUARD, poll_until_within};
-use makima_lua::test_support::{InMemoryFs, InMemoryOffloadBackend, run_command, wait_for_buf};
+use makima_lua::test_support::{InMemoryFs, InMemoryOffloadBackend, run_command};
 use makima_lua::test_support::{
     MAX_INFLIGHT_TOOLS, NO_OFFLOAD_STORE_MSG, OUTPUT_HOOKED_MSG, RESERVED_STRATEGY_ERROR,
 };

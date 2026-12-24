@@ -33,7 +33,7 @@ use crate::agent_errors::AgentApiError;
 use crate::api::autocmd::{AutocmdEntry, AutocmdStore, next_autocmd_id};
 use crate::api::r#fn::{JobCallbacks, JobOwner, JobSpawn};
 use crate::api::tool::ToolCallReply;
-use crate::api::ui::buf::{BufHandle, BufferStore};
+use crate::api::ui::buf::{BufHandle, BufferStore, click_fn};
 use crate::api::util::command::CommandHandlerMap;
 use crate::api::util::ctx::LuaCtx;
 use crate::bundle::Bundle;
@@ -919,25 +919,19 @@ fn task_scope_clears_only_its_jobs_on_drop() {
 }
 
 #[test]
-fn task_scope_drop_clears_buf_handler_slots() {
+fn task_scope_drop_clears_click_handlers() {
     let lua = Lua::new();
     let scope = TaskScope::new(&lua, task_cell(None));
     let handle = with_task_bufs(&lua, |store| store.create());
-    let shared = Arc::clone(&handle.buf);
     lua.globals()
         .set("buf", lua.create_userdata(handle.clone()).unwrap())
         .unwrap();
-    lua.load(r#"buf:on("click", function() end); buf:on("change", function() hit = true end)"#)
+    lua.load(r#"buf:on("click", function() end)"#)
         .exec()
         .unwrap();
-    shared.append(SnapshotLine { spans: vec![] });
-    assert!(lua.globals().get::<bool>("hit").unwrap());
-    assert!(handle.click_fn().is_some());
+    assert!(click_fn(&handle.buf).is_some());
     drop(scope);
-    lua.globals().set("hit", false).unwrap();
-    shared.append(SnapshotLine { spans: vec![] });
-    assert!(!lua.globals().get::<bool>("hit").unwrap());
-    assert!(handle.click_fn().is_none());
+    assert!(click_fn(&handle.buf).is_none());
 }
 
 fn task_cell(live: Option<Arc<CallFeed>>) -> TaskCell {
@@ -1385,28 +1379,21 @@ fn enqueue_async_task_uses_fresh_deadline_regardless_of_parent() {
 }
 
 #[test]
-fn scope_drop_defers_watcher_clear_until_owned_tasks_release() {
-    use crate::api::ui::buf::HandlerSlot;
-
+fn scope_drop_defers_click_clear_until_owned_tasks_release() {
     let lua = enqueue_test_lua();
     let scope = set_active(&lua, TaskCell::new(CancelToken::none(), None, None));
     let handle = Arc::clone(scope.handle());
 
     let buf = Arc::new(SharedBuf::new());
-    let fired = Arc::new(AtomicBool::new(false));
-    let f = Arc::clone(&fired);
-    buf.set_on_change(move || f.store(true, Ordering::Release));
-    lock_cell(&handle)
-        .bufs
-        .track(HandlerSlot::Change(Arc::clone(&buf)));
+    buf.set_click(Arc::new(()));
+    lock_cell(&handle).bufs.track_click(Arc::clone(&buf));
 
     enqueue_async_task(&lua, enqueue_dummy(&lua)).unwrap();
     drop(scope);
 
-    buf.set_lines(Vec::new());
     assert!(
-        fired.load(Ordering::Acquire),
-        "watcher must survive scope drop while an owned async task is pending"
+        buf.click().is_some(),
+        "handler must survive scope drop while an owned async task is pending"
     );
 
     let task = lua
@@ -1416,11 +1403,9 @@ fn scope_drop_defers_watcher_clear_until_owned_tasks_release() {
         .try_recv()
         .unwrap();
     drop(task);
-    fired.store(false, Ordering::Release);
-    buf.set_lines(Vec::new());
     assert!(
-        !fired.load(Ordering::Acquire),
-        "dropping the last owned task must clear the deferred watcher"
+        buf.click().is_none(),
+        "dropping the last owned task must clear the deferred handler"
     );
 }
 

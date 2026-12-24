@@ -64,7 +64,7 @@ use crate::api::tool::ToolAudiences;
 use crate::api::util::convert::{json_to_lua, lua_to_json, lua_tool_result};
 use crate::api::util::ctx::{AgentContext, LuaCtx};
 use crate::api::util::lua_serde::{LuaJson, error_text, from_lua, into_lua_serde, to_lua};
-use crate::api::util::pair::{Pair, err_pair, try_pair};
+use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
 use crate::api::util::selection::ModelAddress;
 use crate::orchestration::{OrchestrationServices, TrustedContext};
 use crate::runtime::{TaskHandle, lock_cell};
@@ -460,9 +460,7 @@ async fn callable_tools(
 ///     "compact" applies model output limits and automatic RTK rewriting.
 ///     Hooks receive the mode in both cases so presentation filters can skip
 ///     full results. Permissions and redaction still apply in both modes.
-/// @return (string?, string?, any) Tool output text, or `(nil, err)` on
-///   failure. The third value is the tool's `state` (see `register_tool`),
-///   for callers that hand it back to the tool's `restore` later.
+/// @return (string?, string?) Tool output text, or `(nil, err)` on failure.
 /// @example
 /// local out, err = makima.agent.call_tool(ctx, "bash", {
 ///   command = "ls -la",
@@ -477,20 +475,12 @@ async fn call_tool(
     name: String,
     input: LuaValue,
     opts: Option<LuaValue>,
-) -> LuaResult<(Option<String>, Option<String>, LuaValue)> {
+) -> LuaResult<Pair<String>> {
     compaction_guard(&ctx, None)?;
-    if let Err(error) = ctx.validate_origin(&lua) {
-        return Ok((None, Some(error), LuaValue::Nil));
-    }
-    let invocation = match InvocationGuard::capture(&lua) {
-        Ok(invocation) => invocation,
-        Err(error) => return Ok((None, Some(error), LuaValue::Nil)),
-    };
+    try_pair!(ctx.validate_origin(&lua));
+    let invocation = try_pair!(InvocationGuard::capture(&lua));
     let input_json = lua_to_json(&lua, &input)?;
-    let agent = match dispatch_ctx(&lua, &ctx, "call_tool") {
-        Ok(a) => a,
-        Err(e) => return Ok((None, Some(e.to_string()), LuaValue::Nil)),
-    };
+    let agent = try_pair!(dispatch_ctx(&lua, &ctx, "call_tool"));
     let CallToolOpts {
         timeout,
         output_mode,
@@ -498,7 +488,7 @@ async fn call_tool(
     let output_mode = match output_mode.as_deref().map(ToolOutputMode::parse) {
         None => ToolOutputMode::Full,
         Some(Some(mode)) => mode,
-        Some(None) => return Ok((None, Some(OUTPUT_MODE_ERR.to_owned()), LuaValue::Nil)),
+        Some(None) => return Ok(err_pair(OUTPUT_MODE_ERR)),
     };
     let deadline = match timeout {
         Some(secs) => {
@@ -511,7 +501,7 @@ async fn call_tool(
         let agent = ToolContext::clone(agent);
         drop(ctx);
         tool_dispatch::refuse_call(&agent, &name, &input_json, &error).await;
-        return Ok((None, Some(error), LuaValue::Nil));
+        return Ok(err_pair(error));
     }
     let call = tool_dispatch::nested_call(agent, &name, &input_json);
     let mut tctx = agent.for_child(Arc::clone(&call));
@@ -520,17 +510,8 @@ async fn call_tool(
     let _guard = CallGuard::new(call);
     drop(ctx);
     let done = tool_dispatch::run(&name, &input_json, &tctx).await;
-    if let Err(error) = invocation.validate(&lua) {
-        return Ok((None, Some(error), LuaValue::Nil));
-    }
-    let state = match done.output.state() {
-        Some(v) => json_to_lua(&lua, v)?,
-        None => LuaValue::Nil,
-    };
-    match interpreter_bridge::flatten(&done) {
-        Ok(text) => Ok((Some(text), None, state)),
-        Err(err) => Ok((None, Some(err), state)),
-    }
+    try_pair!(invocation.validate(&lua));
+    Ok(pair(interpreter_bridge::flatten(&done)))
 }
 
 /// Records a call that your tool decides not to make, so that whoever looks at

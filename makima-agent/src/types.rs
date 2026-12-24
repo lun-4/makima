@@ -235,9 +235,8 @@ fn display_path(path: &str) -> String {
 }
 
 impl ToolOutput {
-    /// Short header suffix summarizing the output, e.g. `12 lines`.
-    /// The UI uses it on tool completion, and `makima.agent.call_tool` falls
-    /// back to it when the tool's reply has no annotation of its own.
+    /// Short header suffix summarizing the output, e.g. `12 lines`, for a reply
+    /// that has no annotation of its own.
     pub fn annotation(&self) -> Option<String> {
         match self {
             Self::ReadCode {
@@ -1063,11 +1062,9 @@ impl AgentEvent {
 pub struct SharedBuf {
     committed: Mutex<Arc<Vec<SnapshotLine>>>,
     dirty: AtomicBool,
-    on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Opaque click handler owned by the Lua layer. It lives on the buffer
     /// itself, not on any one handle, so every handle reaches the same one.
     click: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
-    notifying: AtomicBool,
 }
 
 impl SharedBuf {
@@ -1075,9 +1072,7 @@ impl SharedBuf {
         Self {
             committed: Mutex::new(Arc::new(Vec::new())),
             dirty: AtomicBool::new(false),
-            on_change: Mutex::new(None),
             click: Mutex::new(None),
-            notifying: AtomicBool::new(false),
         }
     }
 
@@ -1093,37 +1088,11 @@ impl SharedBuf {
         *self.click.lock_unpoisoned() = None;
     }
 
-    /// Fires synchronously after every `append`/`set_lines`, on the
-    /// mutating thread. The callback must not mutate this buffer; recursive
-    /// notifications are silently dropped. One slot only: a second call
-    /// replaces the previous watcher.
-    pub fn set_on_change(&self, f: impl Fn() + Send + Sync + 'static) {
-        *self.on_change.lock_unpoisoned() = Some(Arc::new(f));
-    }
-
-    /// A watcher keeps everything it captured alive for as long as it is
-    /// installed, so owners must clear it once the watching task retires.
-    pub fn clear_on_change(&self) {
-        *self.on_change.lock_unpoisoned() = None;
-    }
-
-    fn notify_change(&self) {
-        if self.notifying.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let cb = self.on_change.lock_unpoisoned().clone();
-        if let Some(cb) = cb {
-            cb();
-        }
-        self.notifying.store(false, Ordering::Release);
-    }
-
     pub fn append(&self, line: SnapshotLine) {
         let mut guard = self.committed.lock_unpoisoned();
         Arc::make_mut(&mut guard).push(line);
         drop(guard);
         self.dirty.store(true, Ordering::Release);
-        self.notify_change();
     }
 
     pub fn set_lines(&self, lines: Vec<SnapshotLine>) {
@@ -1131,7 +1100,6 @@ impl SharedBuf {
         *guard = Arc::new(lines);
         drop(guard);
         self.dirty.store(true, Ordering::Release);
-        self.notify_change();
     }
 
     pub fn len(&self) -> usize {
@@ -1880,22 +1848,6 @@ mod tests {
         assert_eq!(failure.diagnostic, expected_diagnostic);
         assert_eq!(failure.user_message, expected_user_message);
         assert_eq!(failure.retryable, expected_retryable);
-    }
-
-    #[test]
-    fn clear_on_change_stops_notifications() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let buf = SharedBuf::new();
-        let fired = Arc::new(AtomicUsize::new(0));
-        let f = Arc::clone(&fired);
-        buf.set_on_change(move || {
-            f.fetch_add(1, Ordering::SeqCst);
-        });
-        buf.append(SnapshotLine { spans: vec![] });
-        assert_eq!(fired.load(Ordering::SeqCst), 1);
-        buf.clear_on_change();
-        buf.append(SnapshotLine { spans: vec![] });
-        assert_eq!(fired.load(Ordering::SeqCst), 1);
     }
 
     /// Search and the UI's error-dedup guard depend on this exact shape:
