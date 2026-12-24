@@ -31,7 +31,7 @@ Instruction changes on disk do not silently replace the session's recorded conte
 
 ### Session storage
 
-A new session is saved with its first message. A draft, a queued prompt or a mode change alone does not save it, so a tab you never used leaves nothing behind. Things you cannot enter again do save it: the output of a `!` command, a post, a subagent, or state that a plugin keeps.
+A new session is saved as soon as you send its first message. A draft or a mode change alone does not save it, so a tab you never used leaves nothing behind. Things you cannot enter again do save it: the output of a `!` command, a post, a subagent, or state that a plugin keeps.
 
 The session log is append-only. It keeps every saved message, including cut-off branches and the original messages from before compaction, until the session is deleted. Saved TUI, SDK, and ACP sessions also retain tool outputs, posts, and usage, including recorded cost.
 

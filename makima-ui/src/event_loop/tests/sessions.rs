@@ -1103,11 +1103,11 @@ enum Holding {
     Message,
 }
 
-/// A session is saved once it has a message, so neither the picker nor
-/// `--last` finds an empty one.
+/// A session is saved once a message was sent, so neither the picker nor
+/// `--last` finds an empty one, and a message that still waits is not lost.
 #[test_case(Holding::Nothing, false; "blank")]
 #[test_case(Holding::Draft, false; "draft")]
-#[test_case(Holding::QueuedPrompt, false; "queued_prompt")]
+#[test_case(Holding::QueuedPrompt, true; "queued_prompt")]
 #[test_case(Holding::Mode, false; "mode")]
 #[test_case(Holding::Message, true; "message")]
 fn new_session_is_listed_once_it_has_a_message(holding: Holding, listed: bool) {
