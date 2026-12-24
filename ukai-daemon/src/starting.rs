@@ -85,7 +85,7 @@ struct Pending {
     since: u64,
     state: Mutex<ThreadState>,
     /// The messages so far. `None` once the thread itself takes them, or is deleted.
-    prompts: Mutex<Option<VecDeque<String>>>,
+    prompts: Mutex<Option<VecDeque<Arc<str>>>>,
     /// An earlier daemon stopped during the copy, so it is tried again without a message.
     resumes: AtomicBool,
 }
@@ -101,35 +101,25 @@ struct Stored {
 }
 
 impl Pending {
-    /// Keeps a message for later. `false` when the thread takes them itself by now.
-    fn queue(&self, text: &str) -> Result<bool, StartError> {
+    /// Keeps a message for later. `None` when the thread takes them itself by now.
+    fn queue(&self, text: &str) -> Result<Option<Arc<str>>, StartError> {
         let mut prompts = self.prompts.lock_unpoisoned();
         let Some(prompts) = &mut *prompts else {
-            return Ok(false);
+            return Ok(None);
         };
         if prompts.len() >= MAX_PROMPTS {
             return Err(StartError::TooManyPrompts);
         }
-        prompts.push_back(text.to_owned());
-        Ok(true)
+        let message: Arc<str> = Arc::from(text);
+        prompts.push_back(Arc::clone(&message));
+        Ok(Some(message))
     }
 
-    /// Takes a message back that [`Self::queue`] kept. Others may have come after it.
-    fn refuse(&self, text: &str) {
-        if let Some(prompts) = &mut *self.prompts.lock_unpoisoned()
-            && let Some(at) = prompts.iter().rposition(|waiting| waiting == text)
-        {
-            prompts.remove(at);
-        }
-    }
-
-    /// Drops the first message, which the thread has now. When it was refused meanwhile, another one
-    /// is first and stays.
-    fn delivered(&self, text: &str) {
-        if let Some(prompts) = &mut *self.prompts.lock_unpoisoned()
-            && prompts.front().is_some_and(|first| first == text)
-        {
-            prompts.pop_front();
+    /// Drops a message that [`Self::queue`] kept, and no other with the same text: the thread has it
+    /// now, or its sender hears that it was refused.
+    fn remove(&self, message: &Arc<str>) {
+        if let Some(prompts) = &mut *self.prompts.lock_unpoisoned() {
+            prompts.retain(|waiting| !Arc::ptr_eq(waiting, message));
         }
     }
 
@@ -168,7 +158,7 @@ fn restored(state: &State) -> Result<BTreeMap<String, Arc<Pending>>, StateError>
             state: Mutex::new(ThreadState::Failed {
                 reason: INTERRUPTED.to_owned(),
             }),
-            prompts: Mutex::new(Some(prompts)),
+            prompts: Mutex::new(Some(prompts.into_iter().map(Arc::from).collect())),
             resumes: AtomicBool::new(true),
         };
         all.insert(id, Arc::new(pending));
@@ -237,7 +227,7 @@ impl Starter {
                     model: pending.model.clone(),
                     from: pending.from.clone(),
                     since: pending.since,
-                    prompts: prompts.clone(),
+                    prompts: prompts.iter().map(|text| text.to_string()).collect(),
                 })
             });
             state.set_waiting_thread(&id, stored.transpose()?.as_deref())
@@ -344,7 +334,7 @@ impl Starter {
             from,
             since: (self.state.now)() / 1000,
             state: Mutex::new(ThreadState::Copying { bytes: 0, total: 0 }),
-            prompts: Mutex::new(Some(prompt.into_iter().collect())),
+            prompts: Mutex::new(Some(prompt.into_iter().map(Arc::from).collect())),
             resumes: AtomicBool::new(false),
         });
         self.keep(&id, &pending).await?;
@@ -505,8 +495,8 @@ impl Starter {
             };
             let is_last = prompt.is_none();
             if let Some(prompt) = prompt {
-                self.threads.prompt(id, prompt.clone()).await?;
-                pending.delivered(&prompt);
+                self.threads.prompt(id, prompt.to_string()).await?;
+                pending.remove(&prompt);
             }
             // A daemon that dies right before this sends the message twice, and never not at all.
             if let Err(error) = self.keep(id, pending).await {
@@ -527,9 +517,9 @@ impl Starter {
         let Some(pending) = pending else {
             return Ok(self.threads.prompt(id, text).await?);
         };
-        if !pending.queue(&text)? {
+        let Some(message) = pending.queue(&text)? else {
             return Ok(self.threads.prompt(id, text).await?);
-        }
+        };
         let mut taken = self.keep(id, &pending).await.map_err(StartError::from);
         if taken.is_ok() && self.tries_again(id, &pending) {
             taken = self.go_on(id, &pending).await;
@@ -539,7 +529,7 @@ impl Starter {
             }
         }
         if taken.is_err() {
-            pending.refuse(&text);
+            pending.remove(&message);
             self.keep(id, &pending).await?;
         }
         taken
@@ -629,7 +619,7 @@ mod tests {
     use ukai_protocol::Place;
 
     use super::{
-        AtomicBool, CopyError, CopyInfo, CopyPlan, Mutex, Pending, RpcError, StartError,
+        Arc, AtomicBool, CopyError, CopyInfo, CopyPlan, Mutex, Pending, RpcError, StartError,
         ThreadState, VecDeque,
     };
 
@@ -667,7 +657,7 @@ mod tests {
         }
     }
 
-    fn pending_with(texts: &[&str]) -> Pending {
+    fn pending_with(texts: &[&str]) -> (Pending, Vec<Arc<str>>) {
         let pending = Pending {
             project: String::new(),
             model: None,
@@ -677,26 +667,35 @@ mod tests {
             prompts: Mutex::new(Some(VecDeque::new())),
             resumes: AtomicBool::new(false),
         };
-        for text in texts {
-            assert!(pending.queue(text).unwrap());
-        }
-        pending
+        let queued = texts
+            .iter()
+            .map(|text| pending.queue(text).unwrap().unwrap());
+        let messages = queued.collect();
+        (pending, messages)
+    }
+
+    fn texts(pending: Pending) -> Vec<String> {
+        let prompts = pending.prompts.into_inner().unwrap().unwrap();
+        prompts.iter().map(|text| text.to_string()).collect()
     }
 
     /// Two clients write at the same time, and the try of the first one fails.
-    #[test]
-    fn a_refused_message_leaves_those_that_came_after_it() {
-        let pending = pending_with(&["refused", "accepted"]);
-        pending.refuse("refused");
-        assert_eq!(pending.prompts.into_inner().unwrap().unwrap(), ["accepted"]);
+    #[test_case(&["refused", "accepted"], &["accepted"] ; "another text")]
+    #[test_case(&["same", "other", "same"], &["other", "same"] ; "the same text again")]
+    fn a_refused_message_leaves_those_that_came_after_it(queued: &[&str], left: &[&str]) {
+        let (pending, messages) = pending_with(queued);
+        pending.remove(&messages[0]);
+        assert_eq!(texts(pending), left);
     }
 
-    #[test]
-    fn a_message_refused_while_it_goes_out_takes_no_other_with_it() {
-        let pending = pending_with(&["refused", "accepted"]);
-        pending.refuse("refused");
-        pending.delivered("refused");
-        assert_eq!(pending.prompts.into_inner().unwrap().unwrap(), ["accepted"]);
+    #[test_case("accepted" ; "another text")]
+    #[test_case("refused" ; "the same text again")]
+    fn a_message_refused_while_it_goes_out_takes_no_other_with_it(next: &str) {
+        let (pending, messages) = pending_with(&["refused", next]);
+        // Once for its sender, and once when the thread has it.
+        pending.remove(&messages[0]);
+        pending.remove(&messages[0]);
+        assert_eq!(texts(pending), [next]);
     }
 
     /// Clients of other versions act on the code and the data. The order of keys is left out: it
