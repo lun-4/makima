@@ -138,6 +138,68 @@ makima sessions --json
 
 Lists saved TUI, SDK, and ACP sessions across all directories, most recently updated first. Makima uses the first user text sent to the main agent to replace the default title. The command requires `--json` and returns an array with `id`, `title`, `updated_at` (epoch seconds), `cwd`, `message_count`, and `open_elsewhere` (true if another makima holds the session open). Run `makima -c <ID>` from the session directory to continue it.
 
+### `makima stats`
+
+```bash
+makima stats                      # per day, the same as `makima stats daily`
+makima stats weekly --last 4      # this week and the three before it
+makima stats monthly --breakdown  # with a row per model
+makima stats session              # per session, the most expensive first
+makima stats --json | jq '.totals.totalCost'
+```
+
+Shows the tokens and the cost of your stored sessions. The columns, the options and the JSON follow [ccusage](https://ccusage.com/), so a script for one of its single-source reports mostly works here too.
+
+```
+╭────────────┬─────────────────────────────┬─────────┬────────┬──────────────┬────────────┬──────────────┬────────────╮
+│ Date       │ Models                      │   Input │ Output │ Cache Create │ Cache Read │ Total Tokens │ Cost (USD) │
+├────────────┼─────────────────────────────┼─────────┼────────┼──────────────┼────────────┼──────────────┼────────────┤
+│ 2026-12-21 │ - gpt-5.5                   │   6,504 │  4,550 │       10,828 │    270,837 │      292,719 │      $0.10 │
+├────────────┼─────────────────────────────┼─────────┼────────┼──────────────┼────────────┼──────────────┼────────────┤
+│ 2026-12-23 │ - claude-haiku-4-5-20251001 │ 114,432 │ 79,983 │      202,988 │  6,157,303 │    6,554,706 │     ~$5.83 │
+│            │ - claude-opus-4-8           │         │        │              │            │              │            │
+│            │ - claude-opus-5-5           │         │        │              │            │              │            │
+│            │ - gpt-5.5                   │         │        │              │            │              │            │
+├────────────┼─────────────────────────────┼─────────┼────────┼──────────────┼────────────┼──────────────┼────────────┤
+│ Total      │                             │ 120,936 │ 84,533 │      213,816 │  6,428,140 │    6,847,425 │     ~$5.93 │
+╰────────────┴─────────────────────────────┴─────────┴────────┴──────────────┴────────────┴──────────────┴────────────╯
+```
+
+The command only reads. It is safe to run while Makima works, and it never migrates or creates anything. Below 100 columns the table drops the cache and total columns, and when that is still too wide it writes `1.2m` for 1,234,567. In a pipe the table has its full width and no colours. `NO_COLOR` turns colours off in a terminal as well.
+
+| Option | What it does |
+|--------|--------------|
+| `-j`, `--json` | Print JSON |
+| `-b`, `--breakdown` | Add a row per model below each row and below the total |
+| `--since DATE`, `--until DATE` | Only these days, both included, as `YYYY-MM-DD` or `YYYYMMDD` |
+| `--last N` | Only the last N days, weeks or months, with the current one. Not for `session` |
+| `--order asc\|desc` | Oldest first is the default, and for `session` the most expensive first |
+| `-z`, `--timezone ZONE` | Where days begin: a name like `Europe/Berlin`, `UTC` or `local` (the default) |
+| `--start-of-week DAY` | The first day of a week, for `weekly`. `monday` is the default |
+| `--project DIR` | Only sessions whose directory contains this text. `.`, `..` and `~` name a directory and all below it |
+| `--instances` | Group by project directory. Not for `session` |
+| `--provider ID` | Only usage of this provider |
+| `--id ID` | Only this session, for `session`. The JSON is then the session itself, without a list |
+| `--compact` | Use the narrow table at any width |
+| `--no-cost` | Leave costs out |
+
+**Cost.** Makima records what a response cost when it arrives, and `stats` uses that. Some usage has no recorded cost, such as Claude Agent, where you pay for a plan and not per token. For that usage `stats` works out what the same tokens would cost over the API at today's prices, without fast mode, and puts a `~` in front, also in every sum it is part of. It is a guess for you to compare with and is never saved. A model without any known price shows `-`, and sums leave it out.
+
+**JSON.** The rows are in `daily`, `weekly`, `monthly` or `sessions`, and with `--instances` in `projects`, by directory. `estimatedPricing: true` marks a cost with an estimate in it, and `missingPricing: true` one that leaves usage out. Without any known price the cost is `null`. `storedCost` is the recorded part. `totals` names the models in `estimatedModels` and `unpricedModels`. Each entry of `modelBreakdowns` also has its `provider`. Warnings go to stderr.
+
+**What it cannot know:**
+
+- Usage goes with its session. When you delete one, past totals shrink.
+- `--print` runs with plain text input are not stored, so they are not counted. Neither are `/btw` questions, nor responses that failed or were cancelled.
+- Claude Agent reports the input of only the last response when Claude answers several times in one step. Its input, cache and cost are a bit low.
+- A session keeps running totals without a time. `stats` dates each step by the message next to it, which is usually exact to a few seconds.
+- A session from before December 2026 that you opened again has one total for its old part. `stats` spreads it over the turns that finished, or puts it on the day the session was last used. The sum is right, the days and models per day are approximate.
+- When you reopen a session whose model had no price and has one now, Makima records one cost for all its old tokens. `stats` shares it between the days by their tokens.
+- Each directory counts by itself, so two worktrees of a repository are two projects.
+- Sessions that wait for a migration are not counted, and a warning says how many.
+
+With a [storage server](/docs/storage/) every session is read in full over the network, which takes a while.
+
 ### `makima storage`
 
 ```bash
@@ -214,6 +276,9 @@ makima -l
 
 # List stored sessions
 makima sessions --json
+
+# See what this month cost, per model
+makima stats monthly --last 1 --breakdown
 
 # Pick a session to resume
 makima -c

@@ -1223,15 +1223,16 @@ t.case("every_model_has_the_price_of_the_api", function()
     end
     return best and best.pricing
   end
-  local api = {}
+  local api, by_tier = {}, {}
   for _, row in ipairs(anthropic_provider.def.models) do
     api[row.id] = row.pricing
+    by_tier[row.tier] = by_tier[row.tier] or row.pricing
   end
   t.same(price("claude-opus-4-6"), api["claude-opus-4-6"])
-  t.same(price("claude-opus-5-5[1m]"), api["claude-opus-5"])
+  t.same(price("claude-opus-5-5[1m]"), api["claude-opus-5-5"] or api["claude-opus-5"])
   t.same(price("claude-opus-4-1-20250805"), api["claude-opus-4-0"])
-  t.same(price("opus"), api["claude-opus-5"])
-  t.same(price("haiku"), api["claude-haiku-4-5"])
+  t.same(price("opus"), by_tier.strong)
+  t.same(price("haiku"), by_tier.weak)
   t.eq(price("gpt-5"), nil)
   for _, model in ipairs(spec.models) do
     t.eq(model.pricing, nil, "a plan is not billed per token: " .. model.id)
