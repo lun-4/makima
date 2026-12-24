@@ -5,6 +5,7 @@ use makima_agent::{SharedBuf, SnapshotLine, SpanStyle};
 use makima_lua::{Anchor, Axis, Border, FloatConfig, Split, TitlePos, WinCommand, WinEvent};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
@@ -553,6 +554,7 @@ impl FloatManager {
 
     fn render_window(&mut self, frame: &mut Frame, idx: usize, popup: Rect) {
         let t = theme::current();
+        let base = Style::new().fg(t.foreground).bg(t.background);
         let win = &mut self.windows[idx];
 
         frame.render_widget(Clear, popup);
@@ -569,7 +571,7 @@ impl FloatManager {
                 .borders(Borders::ALL)
                 .border_type(bt)
                 .border_style(t.panel_border)
-                .style(ratatui::style::Style::new().bg(t.background));
+                .style(base);
 
             if !win.config.title.is_empty() {
                 let alignment = match win.config.title_pos {
@@ -592,7 +594,7 @@ impl FloatManager {
             }
             b
         } else {
-            Block::default().style(ratatui::style::Style::new().bg(t.background))
+            Block::default().style(base)
         };
 
         let inner = block.inner(popup);
@@ -1239,6 +1241,39 @@ mod tests {
         let baked = snapshot_to_line(&line);
         assert_ne!(baked.spans[0].content, placeholder);
         assert_eq!(baked.spans[0].style, theme::style_by_name(expected_style));
+    }
+
+    /// A window has the theme's background, so its text must not keep the
+    /// terminal's own colour, which can be just as dark.
+    #[test_case("", true ; "plain")]
+    #[test_case("error", false ; "style_with_a_colour")]
+    fn text_without_a_colour_takes_the_themes(style: &str, takes_foreground: bool) {
+        const TEXT: &str = "answer";
+        let buf = Arc::new(SharedBuf::new());
+        buf.append(SnapshotLine {
+            spans: vec![SnapshotSpan {
+                text: TEXT.into(),
+                style: SpanStyle::Named(style.into()),
+            }],
+        });
+        let mut mgr = FloatManager::new();
+        let (event_tx, cmd_rx, _events, _commands) = make_channels();
+        mgr.open(buf, FloatConfig::default(), true, event_tx, cmd_rx);
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+        terminal
+            .draw(|frame| {
+                mgr.view(frame, frame.area());
+            })
+            .unwrap();
+        let screen = terminal.backend().buffer();
+        let cell = screen
+            .content
+            .iter()
+            .find(|cell| cell.symbol() == &TEXT[..1])
+            .unwrap();
+        let theme = theme::current();
+        assert_eq!(cell.bg, theme.background);
+        assert_eq!(cell.fg == theme.foreground, takes_foreground);
     }
 
     fn open_with_lines(
