@@ -626,6 +626,17 @@ impl ProviderRegistry {
             .collect()
     }
 
+    /// The models of {provider} that {policy} allows, whatever its auth check
+    /// says. Only for the provider an agent already runs on.
+    pub fn models_of(&self, provider: &str, policy: &ModelPolicy) -> Vec<ModelId> {
+        let Some((provider, entry)) = self.get_key_value(provider) else {
+            return Vec::new();
+        };
+        let mut models = entry.ids(provider);
+        models.retain(|id| policy.allows(id));
+        models
+    }
+
     /// Why providers with models {policy} allows may be missing from
     /// [`Self::listed_models`] although the user is logged in to them.
     pub fn uncertain_providers(&self, policy: &ModelPolicy) -> Vec<String> {

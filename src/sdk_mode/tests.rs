@@ -4665,6 +4665,40 @@ fn bare_model_id_waits_for_a_pending_check() {
     });
 }
 
+/// Both providers have the id, and the one in use is only listed once its
+/// check lands. Nothing waits for that, and the other one never wins.
+#[test_case(None ; "check_running")]
+#[test_case(Some(AuthState::Failed) ; "check_failed")]
+#[test_case(Some(AuthState::Configured) ; "checked")]
+fn bare_model_id_stays_on_the_provider_in_use(checked: Option<AuthState>) {
+    let current = model_id("in-use/unlisted");
+    let auth = FakeAuth::new(checked.unwrap_or(AuthState::Configured));
+    if checked.is_none() {
+        auth.hold();
+    }
+    let models = || vec![ModelInfo::id_only("shared".into())];
+    let configured = FakeAuth::new(AuthState::Configured);
+    let providers = unchecked_registry(
+        vec![
+            ("other", configured, models()),
+            (&*current.provider, auth, models()),
+        ],
+        ModelTiers::default(),
+    );
+    let check = providers.check_auth(|| {});
+    if checked.is_some() {
+        smol::block_on(check);
+    }
+    let catalog = ModelCatalog::new(Arc::new(providers), Arc::default());
+    let requested = |id: &str| {
+        let id = Value::from(id);
+        let mut request = Box::pin(requested_model(Some(&id), Some(current.clone()), &catalog));
+        smol::block_on(futures_lite::future::poll_once(&mut request))
+    };
+    assert_eq!(requested("shared"), Some(Some(model_id("in-use/shared"))));
+    assert_eq!(requested("unlisted"), Some(Some(current.clone())));
+}
+
 #[test]
 fn resolve_set_model_null_keeps_current_model() {
     let current = model_id(TARGET_MODEL);

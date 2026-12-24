@@ -43,6 +43,19 @@ const MODEL_LIST_SITES: &[(&str, &[(&str, &str)])] = &[
         )],
     ),
     (
+        "models_of",
+        &[
+            (
+                "makima-lua/src/orchestration/catalog.rs",
+                "passes it on to the SDK",
+            ),
+            (
+                "src/sdk_mode/mod.rs",
+                "resolves a bare id on the provider the session runs on",
+            ),
+        ],
+    ),
+    (
         "ArcSwapOption<Vec<ModelId>>",
         &[
             (

@@ -8,6 +8,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::{self, BufRead, Write};
+use std::iter;
 use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -1658,9 +1659,11 @@ fn handle_control_request(
     }
 }
 
-/// The model a `set_model` request names. A bare id nobody lists may belong to
-/// a provider whose auth check is still running, so it is looked up again
-/// once that lands. The wait holds the input loop, hence only then.
+/// The model a `set_model` request names. A bare id is looked up on the
+/// provider in use first, whatever its auth check says, then in the list. One
+/// nobody lists may belong to a provider whose auth check is still running,
+/// so it is looked up again once that lands. The wait holds the input loop,
+/// hence only then.
 async fn requested_model(
     model_val: Option<&Value>,
     current: Option<ModelId>,
@@ -1668,7 +1671,14 @@ async fn requested_model(
 ) -> Option<ModelId> {
     // Taken before the first lookup, or a check landing in between is missed.
     let pending = catalog.pending_checks(ACTIVE_DISCOVERY_BOUND);
-    let resolve = || resolve_set_model(model_val, current.clone(), &catalog.listed());
+    let in_use: Vec<_> = current
+        .iter()
+        .flat_map(|model| iter::once(model.clone()).chain(catalog.models_of(&model.provider)))
+        .collect();
+    let resolve = || {
+        let named_in = |known: &[ModelId]| resolve_set_model(model_val, current.clone(), known);
+        named_in(&in_use).or_else(|| named_in(&catalog.listed()))
+    };
     let resolved = resolve();
     match pending {
         Some(landed) if resolved.is_none() && model_val.is_some_and(Value::is_string) => {

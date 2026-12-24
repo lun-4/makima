@@ -107,6 +107,12 @@ impl ModelCatalog {
         self.publisher.listed()
     }
 
+    /// See `ProviderRegistry::models_of`.
+    pub fn models_of(&self, provider: &str) -> Vec<ModelId> {
+        let publisher = &self.publisher;
+        publisher.providers.models_of(provider, &publisher.policy)
+    }
+
     pub fn attach(&self, orchestration: &Arc<AgentOrchestration>) {
         let mut attached = self.publisher.attached.lock_unpoisoned();
         attached.retain(|weak| weak.strong_count() > 0);
