@@ -5,6 +5,7 @@ use test_case::test_case;
 
 const BOTTOM_BAR_HANDLE: u32 = 1;
 const BOTTOM_BAR_TEXT: &str = "BOTTOMBAR";
+const STALE_RUN: u64 = 99;
 
 #[test]
 fn permission_deferred_while_typing() {
@@ -810,4 +811,46 @@ fn selecting_a_background_task_row_renders_its_chat() {
         .expect("the moved call is listed");
     app.task_picker.select(index);
     assert_eq!(app.resolve_render_chat(), 0);
+}
+
+/// Where the prompt of a call is when the call stops waiting for the answer.
+#[derive(Clone, Copy)]
+enum Prompt {
+    Open,
+    /// Until the user stops typing.
+    Queued,
+    /// By the user, until the next submit.
+    PutOff,
+}
+
+/// The run that asked can be gone by then, as after a cancel.
+#[test_case(Prompt::Open, 1 ; "open")]
+#[test_case(Prompt::Queued, 1 ; "queued")]
+#[test_case(Prompt::PutOff, 1 ; "put_off")]
+#[test_case(Prompt::Open, STALE_RUN ; "open_of_an_old_run")]
+#[test_case(Prompt::Queued, STALE_RUN ; "queued_of_an_old_run")]
+fn a_withdrawn_prompt_goes_and_the_next_one_stays(prompt: Prompt, run: u64) {
+    let mut app = streaming_app();
+    if matches!(prompt, Prompt::Queued) {
+        app.last_input = Some(Instant::now());
+    }
+    let (gone, stays) = (bash_perm_demand(), bash_perm_demand());
+    let ask_of = |demand: &InputDemand| demand.perm.as_ref().unwrap().ask.clone();
+    let (gone_ask, stays_ask) = (ask_of(&gone), ask_of(&stays));
+    app.begin_input_demand(gone);
+    if matches!(prompt, Prompt::PutOff) {
+        assert!(app.defer_active_input());
+    }
+    app.begin_input_demand(stays);
+
+    let withdrawn = AgentEvent::PermissionWithdrawn {
+        call: "call".into(),
+        ask: gone_ask,
+    };
+    app.update(agent_msg_with_run_id(withdrawn, run));
+    app.last_input = None;
+    let _ = app.tick();
+    assert!(app.input_queue.is_empty());
+    assert!(app.permission_active());
+    assert_eq!(app.permission_prompt.answer_key(), Some(&stays_ask));
 }

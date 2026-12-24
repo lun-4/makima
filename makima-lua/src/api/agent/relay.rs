@@ -29,11 +29,13 @@ pub(super) async fn relay_session_events_scoped(
             in_background.insert(call.id.clone());
         }
         // Closing an agent cancels its background calls, so their end comes
-        // after the agent is gone, and that of the calls under them.
-        let outlives_agent = envelope
-            .event
-            .call()
-            .is_some_and(|call| in_background.contains(&call.root));
+        // after the agent is gone, and that of the calls under them. It also
+        // leaves its prompts without anyone who waits for the answer.
+        let outlives_agent = matches!(envelope.event, AgentEvent::PermissionWithdrawn { .. })
+            || envelope
+                .event
+                .call()
+                .is_some_and(|call| in_background.contains(&call.root));
         if silent
             || !outlives_agent
                 && state.as_ref().is_some_and(|state| {

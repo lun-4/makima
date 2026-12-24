@@ -964,6 +964,12 @@ pub enum AgentEvent {
         called: Arc<str>,
         input: Arc<serde_json::Value>,
     },
+    /// Nobody waits for the answer to {ask} anymore, so its prompt can go.
+    PermissionWithdrawn {
+        #[serde(flatten)]
+        call: CallRef,
+        ask: AnswerKey,
+    },
     /// The `question` tool needs structured input from the user through the
     /// host (e.g. an ACP elicitation form) instead of the makima TUI.
     Question {
@@ -1042,6 +1048,7 @@ impl AgentEvent {
             | Self::ToolExecutionStart { call }
             | Self::ToolMoved { call, .. }
             | Self::PermissionRequest { call, .. }
+            | Self::PermissionWithdrawn { call, .. }
             | Self::Question { call, .. }
             | Self::ToolBodyCleared { call }
             | Self::ToolSnapshot { call, .. }

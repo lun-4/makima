@@ -3155,6 +3155,11 @@ impl App {
             }
             return vec![];
         }
+        // What was asked is gone, whatever became of the run that asked.
+        if let AgentEvent::PermissionWithdrawn { ask, .. } = &envelope.event {
+            self.drop_permission_prompts(|shown| shown == ask);
+            return vec![];
+        }
         // Posts belong to no run, so the stale-run filter below must not see them.
         if let AgentEvent::Post(post) = envelope.event {
             self.display_post(envelope.subagent.as_ref(), &post);
@@ -4044,16 +4049,19 @@ impl App {
     }
 
     fn cleanup_subagent_input(&mut self, agent_id: AgentId) {
-        self.input_queue.retain(|demand| {
-            demand
-                .perm
-                .as_ref()
-                .is_none_or(|perm| perm.ask.agent_id() != agent_id)
-        });
-        if self.permission_prompt.answer_key().map(AnswerKey::agent_id) == Some(agent_id) {
-            self.permission_prompt.close();
-        }
         self.clear_agent_auth(agent_id);
+        self.drop_permission_prompts(|ask| ask.agent_id() == agent_id);
+    }
+
+    /// Takes away the prompts whose ask is {gone}, whether they are open, wait
+    /// for the user to stop typing or are put off, and shows the next one.
+    fn drop_permission_prompts(&mut self, gone: impl Fn(&AnswerKey) -> bool) {
+        self.input_queue
+            .retain(|demand| !demand.perm.as_ref().is_some_and(|perm| gone(&perm.ask)));
+        if self.permission_prompt.answer_key().is_some_and(&gone) {
+            self.permission_prompt.close();
+            self.pending_dirty |= Dirty::YES;
+        }
         self.reconcile_active();
         let dirty = self.promote_deferred_if_ready();
         self.pending_dirty |= dirty;

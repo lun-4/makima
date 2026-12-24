@@ -317,6 +317,7 @@ impl Chat {
             AgentEvent::SubagentHistory { .. }
             | AgentEvent::SubagentClosed
             | AgentEvent::ToolMoved { .. }
+            | AgentEvent::PermissionWithdrawn { .. }
             | AgentEvent::Post(_)
             | AgentEvent::StreamClosed => {}
             AgentEvent::LiveToolBuf { call, body } => {

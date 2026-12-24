@@ -7167,6 +7167,76 @@ fn permission_request_carries_file_context_and_diff() {
     });
 }
 
+/// A request that nobody needs an answer to is cancelled. The call of a subagent
+/// ends with it, since the client hears nothing else of it.
+#[test_case::test_case(false ; "root")]
+#[test_case::test_case(true ; "subagent")]
+fn a_withdrawn_permission_request_is_cancelled(from_subagent: bool) {
+    const CALL: &str = "call_bash";
+    smol::block_on(async {
+        let (srv, _, out_rx, _turns) = server_awaiting_answer();
+        let (event_tx, event_rx) = flume::unbounded::<Envelope>();
+        let session = srv.session.as_ref().unwrap();
+        let answer = session.answers().register(session.command_root.target.id());
+        start_event_pump(
+            &test_event_source(event_rx),
+            session.handle.session_id.clone(),
+            srv.out_tx.clone(),
+            Arc::clone(&session.pending),
+            false,
+            session.answers().clone(),
+            session.coordinator().read(),
+            CallUpdates::default(),
+            PUMP_TRUSTED,
+            None,
+        )
+        .detach();
+        let withdrawn = || AgentEvent::PermissionWithdrawn {
+            call: CALL.into(),
+            ask: answer.key(),
+        };
+        let asked = AgentEvent::PermissionRequest {
+            call: CALL.into(),
+            ask: answer.key(),
+            tool: ToolKey::native(CALL),
+            scopes: Vec::new(),
+            called: CALL.into(),
+            input: Arc::default(),
+        };
+        let delta = AgentEvent::TextDelta { text: CALL.into() };
+        // The second one is about a request that is gone already.
+        for event in [asked, withdrawn(), withdrawn(), delta] {
+            let envelope = if from_subagent {
+                subagent_activity(event)
+            } else {
+                Envelope {
+                    event,
+                    subagent: None,
+                    identity: None,
+                }
+            };
+            event_tx.send(envelope).unwrap();
+        }
+        let next = || within(out_rx.recv_async(), "missing message");
+        let request = next().await.unwrap();
+        assert_eq!(request["method"], "session/request_permission");
+        let cancel = next().await.unwrap();
+        assert_eq!(cancel["method"], "$/cancel_request");
+        assert_eq!(cancel["params"]["requestId"], request["id"]);
+        if from_subagent {
+            let ended = next().await.unwrap();
+            assert_eq!(ended["params"]["update"]["toolCallId"], CALL);
+            assert_eq!(ended["params"]["update"]["status"], "failed");
+        } else {
+            let text = next().await.unwrap();
+            assert_eq!(text["params"]["update"]["content"]["text"], CALL);
+        }
+        let id = request["id"].as_i64().unwrap();
+        let pending = session.pending.lock_unpoisoned();
+        assert!(!pending.permissions.contains_key(&id));
+    });
+}
+
 /// Refuses every write, as a pipe does once the client stopped reading.
 struct ClosedOutput;
 

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -21,14 +22,15 @@ pub use scope::{
     scope_matches,
 };
 
-use crate::calls::CallScope;
+use crate::calls::{CallRef, CallScope};
 use crate::journal::{
     JournalChange, JournalCommit, JournalError, JournalIncarnation, SessionJournal,
 };
+use crate::session::PendingAnswer;
 use crate::tools::{
     BASH_TOOL_NAME, PermissionScopes, TASK_SPAWN_TOOL_NAME, ToolContext, is_file_write_tool,
 };
-use crate::{AgentEvent, Post, PostLevel};
+use crate::{AgentEvent, EventSender, Post, PostLevel};
 
 pub const DEFAULT_DENY_GUIDANCE: &str =
     "Do not retry. Try a different approach or ask the user for guidance.";
@@ -948,7 +950,11 @@ impl PermissionManager {
             warn!(tool = %tool, scope = %scope_display(), "no permission response route");
             return Err(deny(None));
         };
-        let pending = answers.register(agent_id);
+        let ask = PermissionAsk {
+            pending: answers.register(agent_id),
+            call: ctx.call_ref(),
+            events: event_tx,
+        };
         let prompt_binding = self.session().binding.clone();
         let (called, input) = match &ctx.call {
             Some(call) => {
@@ -959,15 +965,15 @@ impl PermissionManager {
         };
         event_tx
             .send(AgentEvent::PermissionRequest {
-                call: ctx.call_ref(),
-                ask: pending.key(),
+                call: ask.call.clone(),
+                ask: ask.pending.key(),
                 tool: t2.clone(),
                 scopes: s2.clone(),
                 called,
                 input,
             })
             .map_err(|_| deny(None))?;
-        let answered = async { Some(cancel.race(pending.recv()).await) };
+        let answered = async { Some(cancel.race(ask.pending.recv()).await) };
         let withdrawn = async {
             moved.await;
             None
@@ -1032,6 +1038,26 @@ impl PermissionManager {
             Ok(())
         } else {
             Err(deny(answer.guidance()))
+        }
+    }
+}
+
+/// A prompt that waits for its answer. When the wait ends without one, whatever
+/// ended it, the frontends hear of it. They would show a prompt for a call that
+/// has failed otherwise.
+struct PermissionAsk<'a> {
+    pending: PendingAnswer,
+    call: CallRef,
+    events: &'a EventSender,
+}
+
+impl Drop for PermissionAsk<'_> {
+    fn drop(&mut self) {
+        if self.pending.withdraw() {
+            self.events.try_send(AgentEvent::PermissionWithdrawn {
+                call: mem::take(&mut self.call),
+                ask: self.pending.key(),
+            });
         }
     }
 }

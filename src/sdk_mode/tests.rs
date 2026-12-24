@@ -4101,7 +4101,8 @@ fn subagent_info() -> SubagentInfo {
 
 /// A subagent runs a whole response while the root agent's is open: the
 /// partial messages show one unbroken root response, and the subagent's
-/// complete message and permission request still go out.
+/// complete message and permission request still go out, and so does the news
+/// that the request needs no answer anymore.
 #[test]
 fn partial_messages_stream_only_the_root_agent() {
     const TOOL_USE: &str = "child_tool";
@@ -4172,6 +4173,10 @@ fn partial_messages_stream_only_the_root_agent() {
             called: SDK_NESTED_TOOL.into(),
             input: Arc::new(tool_input.clone()),
         },
+        AgentEvent::PermissionWithdrawn {
+            call: TOOL_USE.into(),
+            ask: ask.key(),
+        },
         turn_complete(),
     ] {
         handle(Some(&subagent), event);
@@ -4203,11 +4208,18 @@ fn partial_messages_stream_only_the_root_agent() {
     assert_eq!(partial[3]["delta"]["thinking"], SDK_ROOT_RESPONSE);
     assert_eq!(
         types(&complete),
-        ["tool_call", "control_request", "assistant", "assistant"]
+        [
+            "tool_call",
+            "control_request",
+            "control_cancel_request",
+            "assistant",
+            "assistant"
+        ]
     );
     assert_eq!(complete[1]["request"]["input"], tool_input);
-    assert_eq!(complete[2]["parent_tool_use_id"], SDK_PARENT_TOOL_USE);
-    assert!(complete[3]["parent_tool_use_id"].is_null());
+    assert_eq!(complete[2]["request_id"], complete[1]["request_id"]);
+    assert_eq!(complete[3]["parent_tool_use_id"], SDK_PARENT_TOOL_USE);
+    assert!(complete[4]["parent_tool_use_id"].is_null());
 }
 
 #[test]

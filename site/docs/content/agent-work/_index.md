@@ -94,7 +94,7 @@ A failed continuation keeps reports it has not consumed, without retrying automa
 
 ## Background calls
 
-A running tool call can move to the background. The user moves it with `Ctrl+B`. The `bash` tool moves its own call with `background = true`, or at its timeout when [`background_on_timeout`](/docs/configuration/) is on. The turn continues with a receipt, and the result arrives later as a message to the agent that made the call. The result of a subagent's call does not go to its parent.
+A running tool call can move to the background. The user moves it with `Ctrl+B`. The `bash` tool moves its own call with `background = true`, or at its timeout when [`background_on_timeout`](/docs/configuration/) is on. The turn continues with a receipt, and the result arrives later as a message to the agent that made the call. The result of a subagent's call does not go to its parent. A call that waits for a permission at that moment fails, also one inside a `batch` that moves, and its prompt goes away.
 
 A busy agent receives the result before its next model request. An idle agent receives it in a new turn, in the TUI, SDK mode and ACP. `--print`, SDK mode and ACP wait for background calls before they exit, up to a limit, as [Headless](/docs/headless/#waiting-for-background-calls) describes. Results arrive in the order the calls ended. One model request takes up to 8 waiting results and reports, or fewer when they are long. The rest follow with later requests, and no limit discards a result.
 

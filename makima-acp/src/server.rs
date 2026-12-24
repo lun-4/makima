@@ -188,6 +188,13 @@ impl Pending {
             .with_live_turn(turn_id, deliver)
     }
 
+    /// Forgets the request for {ask}, whose answer nobody needs, and returns its
+    /// id.
+    fn withdraw_permission(&mut self, ask: &AnswerKey) -> Option<i64> {
+        let mut asked = self.permissions.extract_if(|_, pending| pending == ask);
+        asked.next().map(|(request_id, _)| request_id)
+    }
+
     fn settle(&mut self) -> PendingOperation {
         self.permissions.clear();
         self.settled.notify(usize::MAX);

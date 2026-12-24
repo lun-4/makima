@@ -55,6 +55,7 @@ pub(super) enum WireInner {
     StreamEvent(StreamEventPayload),
     ControlResponse(ControlResponsePayload),
     ControlRequest(ControlRequestPayload),
+    ControlCancelRequest(ControlCancelRequestPayload),
 }
 
 #[derive(Serialize)]
@@ -168,6 +169,12 @@ pub(super) struct ControlResponseInner {
 pub(super) struct ControlRequestPayload {
     pub(super) request_id: String,
     pub(super) request: ControlRequestInner,
+}
+
+/// The answer to the request {request_id} is not needed anymore.
+#[derive(Serialize)]
+pub(super) struct ControlCancelRequestPayload {
+    pub(super) request_id: String,
 }
 
 #[derive(Serialize)]

@@ -140,6 +140,15 @@ pub fn permission_request(
     ToolCallUpdate::new(ToolCallId::from(call.id.clone()), fields).meta(parent_meta(call))
 }
 
+/// Ends the {call} of a subagent, of which the client knows only that it asked
+/// for a permission. A client that does not know how to cancel a request takes
+/// the prompt away with it.
+pub fn permission_withdrawn(call: &CallRef) -> SessionUpdate {
+    let fields = ToolCallUpdateFields::new().status(ToolCallStatus::Failed);
+    let update = ToolCallUpdate::new(ToolCallId::from(call.id.clone()), fields);
+    SessionUpdate::ToolCallUpdate(update.meta(parent_meta(call)))
+}
+
 fn write_diff(
     tool: &str,
     raw_input: &Value,

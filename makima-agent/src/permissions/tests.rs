@@ -5,6 +5,8 @@ use flume::Receiver;
 
 use super::scope::{generalize_bash_segment, generalize_scope};
 use super::*;
+use crate::agent::tool_dispatch::nested_call;
+use crate::calls::MovedBy;
 use crate::journal::JournalChange;
 use crate::session::{AnswerKey, AnswerRouter};
 use crate::tools::test_support::{stub_call, stub_ctx};
@@ -1175,6 +1177,63 @@ fn permission_answer_waits_for_prepared_publication_before_committing_grant() {
         assert_eq!(manager.snapshot().rules.len(), 1);
         assert_eq!(manager.persisted_yolo(), Some(false));
         assert_eq!(journal.snapshot().state.iter().len(), 2);
+    });
+}
+
+enum NoAnswer {
+    Moved,
+    Cancelled,
+    /// The task that asks is dropped.
+    Dropped,
+}
+
+/// Each way to stop waiting takes the prompt away, or it would ask for a call
+/// that has failed. One that was answered is gone already.
+#[test_case(Some(NoAnswer::Moved) ; "moved")]
+#[test_case(Some(NoAnswer::Cancelled) ; "cancelled")]
+#[test_case(Some(NoAnswer::Dropped) ; "dropped")]
+#[test_case(None ; "answered")]
+fn an_ask_nobody_waits_for_is_withdrawn(ending: Option<NoAnswer>) {
+    smol::block_on(async {
+        let manager = default_mgr();
+        let answers = AnswerRouter::default();
+        let (mut ctx, events) = asking_ctx(&answers);
+        let outer = ctx.call.clone().unwrap();
+        let (trigger, cancel) = CancelToken::new();
+        ctx.cancel = cancel;
+        let nested = nested_call(&ctx, BASH_TOOL_NAME, &serde_json::Value::Null);
+        ctx.call = Some(Arc::clone(&nested));
+        events.drain().for_each(drop);
+        let tool = ToolKey::native(BASH_TOOL_NAME);
+        let scopes = PermissionScopes::single("cargo test".into());
+        let mut pending = Box::pin(manager.enforce(&tool, &scopes, &ctx));
+        let ask = poll_permission_ask(pending.as_mut(), &events).await;
+        let withdrawn = ending.is_some();
+        match ending {
+            Some(NoAnswer::Moved) => {
+                outer.move_home(MovedBy::User).unwrap();
+                assert!(matches!(pending.await, Err(PermissionError::Moved)));
+            }
+            Some(NoAnswer::Cancelled) => {
+                trigger.cancel();
+                assert!(pending.await.is_err());
+            }
+            Some(NoAnswer::Dropped) => drop(pending),
+            None => {
+                let allow = PermissionAnswer::AllowOnce.encode();
+                answers.answer(ask.clone(), allow).unwrap();
+                pending.await.unwrap();
+            }
+        }
+        let told: Vec<_> = events
+            .drain()
+            .map(|envelope| match envelope.event {
+                AgentEvent::PermissionWithdrawn { call, ask } => (call.id, ask),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        let expected = withdrawn.then(|| (nested.id().to_owned(), ask));
+        assert_eq!(told, Vec::from_iter(expected));
     });
 }
 

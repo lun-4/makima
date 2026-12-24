@@ -1469,11 +1469,13 @@ fn relay_session_events_count_the_usage_of_an_agent_on_its_call() {
 }
 
 /// Closing an agent cancels its background calls, so their end, and that of the
-/// calls under them, comes when the agent has left. Nothing else gets through.
+/// calls under them, comes when the agent has left. So does the news that a
+/// prompt needs no answer. Nothing else gets through.
 #[test]
 fn relay_lets_the_background_calls_of_a_detached_agent_end() {
     const MOVED: &str = "moved";
     const OTHER: &str = "other";
+    const ASKS: &str = "asks";
     let (sub_tx, sub_rx) = flume::unbounded();
     let (parent_raw_tx, parent_rx) = flume::unbounded();
     let moved = CallRef::outermost(MOVED);
@@ -1488,6 +1490,10 @@ fn relay_lets_the_background_calls_of_a_detached_agent_end() {
         done(OTHER.into()),
         done(moved.child("child".into())),
         done(moved),
+        AgentEvent::PermissionWithdrawn {
+            call: ASKS.into(),
+            ask: AnswerRouter::default().register(AgentId::generate()).key(),
+        },
         turn(tokens(1, 1), 0.0),
     ] {
         sub_tx.send(envelope(event)).unwrap();
@@ -1509,11 +1515,12 @@ fn relay_lets_the_background_calls_of_a_detached_agent_end() {
         .drain()
         .filter_map(|envelope| match envelope.event {
             AgentEvent::ToolDone(done) => Some(done.call.id),
+            AgentEvent::PermissionWithdrawn { call, .. } => Some(call.id),
             AgentEvent::ToolMoved { .. } => None,
             other => panic!("unexpected event: {other:?}"),
         })
         .collect();
-    assert_eq!(ended, ["child", MOVED]);
+    assert_eq!(ended, ["child", MOVED, ASKS]);
 }
 
 #[test]

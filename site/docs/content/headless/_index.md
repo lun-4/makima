@@ -125,7 +125,7 @@ Claude Code's messages show the calls that a model makes, and not the ones that 
 | `duration_ms` | how long the tool ran, without the wait for a permission. Missing for a call that never ran |
 | `parent_tool_use_id` | the call that spawned the agent, for a call of a subagent |
 
-A call that fails before it starts, such as one for an unknown tool, sends no `started`. A call moved to the background sends its last message when it ends, which can be after the `result` of its turn. A `can_use_tool` request has the `id` of the call in `tool_use_id`, so you can tell which call asks.
+A call that fails before it starts, such as one for an unknown tool, sends no `started`. A call moved to the background sends its last message when it ends, which can be after the `result` of its turn. A `can_use_tool` request has the `id` of the call in `tool_use_id`, so you can tell which call asks. When a call stops waiting for the answer, a `control_cancel_request` with the `request_id` of that request says so.
 
 ### Waiting for background calls
 

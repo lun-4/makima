@@ -5,7 +5,10 @@ use crate::permissions;
 use crate::translate::{self, CallUpdates};
 use agent_client_protocol_schema::AgentRequest;
 use agent_client_protocol_schema::AgentResponse;
+use agent_client_protocol_schema::CancelRequestNotification;
 use agent_client_protocol_schema::Error as AcpError;
+use agent_client_protocol_schema::Notification;
+use agent_client_protocol_schema::PROTOCOL_LEVEL_METHOD_NAMES;
 use agent_client_protocol_schema::PromptResponse;
 use agent_client_protocol_schema::Request;
 use agent_client_protocol_schema::RequestId;
@@ -98,7 +101,11 @@ pub(super) fn start_event_pump(
                 _ => {}
             }
             let is_root = subagent.is_none();
-            if !is_root && !matches!(&event, AgentEvent::PermissionRequest { .. }) {
+            let about_permission = matches!(
+                &event,
+                AgentEvent::PermissionRequest { .. } | AgentEvent::PermissionWithdrawn { .. }
+            );
+            if !is_root && !about_permission {
                 if let AgentEvent::Question { ask, .. } = event {
                     let _ = answers.answer(ask, elicitation::DISMISSED.into());
                 }
@@ -164,6 +171,23 @@ pub(super) fn start_event_pump(
                         pending.permissions.insert(request_id, ask);
                     }
                     continue;
+                }
+                AgentEvent::PermissionWithdrawn { call, ask } => {
+                    let Some(request_id) = pending.lock_unpoisoned().withdraw_permission(&ask)
+                    else {
+                        continue;
+                    };
+                    let cancel = CancelRequestNotification::new(RequestId::Number(request_id));
+                    let notification = Notification {
+                        method: Arc::from(PROTOCOL_LEVEL_METHOD_NAMES.cancel_request),
+                        params: Some(cancel),
+                    };
+                    send(&out_tx, notification);
+                    // The client hears of the end of a root call anyway.
+                    if is_root {
+                        continue;
+                    }
+                    translate::permission_withdrawn(&call)
                 }
                 AgentEvent::Question {
                     call,

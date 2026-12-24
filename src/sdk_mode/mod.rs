@@ -76,12 +76,13 @@ use crate::headless::{HeadlessParams, start_mcp};
 
 mod wire;
 use wire::{
-    AssistantMessage, AssistantPayload, ControlRequestInner, ControlRequestPayload,
-    ControlResponseInner, ControlResponsePayload, InboundControlCancelRequest,
-    InboundControlRequest, InboundControlRequestType, InboundControlResponse, InboundMessage,
-    InboundMessageType, InboundUser, ResultPayload, StreamEventPayload, StreamSynth, SystemPayload,
-    ToolCallPayload, ToolCallStatus, UserMessage, UserPayload, WireInner, WireMessage,
-    content_images, content_text, makima_to_claude_tool_name, map_tool_names_in_content, wire_uuid,
+    AssistantMessage, AssistantPayload, ControlCancelRequestPayload, ControlRequestInner,
+    ControlRequestPayload, ControlResponseInner, ControlResponsePayload,
+    InboundControlCancelRequest, InboundControlRequest, InboundControlRequestType,
+    InboundControlResponse, InboundMessage, InboundMessageType, InboundUser, ResultPayload,
+    StreamEventPayload, StreamSynth, SystemPayload, ToolCallPayload, ToolCallStatus, UserMessage,
+    UserPayload, WireInner, WireMessage, content_images, content_text, makima_to_claude_tool_name,
+    map_tool_names_in_content, wire_uuid,
 };
 
 const WORK_ACTIVE: &str = "a command is already running";
@@ -2006,6 +2007,16 @@ impl EventPump {
                             tool_use_id: Some(call.id.clone()),
                         },
                     }))?;
+            }
+            AgentEvent::PermissionWithdrawn { ask, .. } => {
+                let mut shared = self.shared.lock_unpoisoned();
+                let asked = shared.pending.extract_if(|_, pending| pending == ask);
+                let withdrawn: Vec<_> = asked.map(|(request_id, _)| request_id).collect();
+                drop(shared);
+                for request_id in withdrawn {
+                    let cancel = ControlCancelRequestPayload { request_id };
+                    self.writer.emit(WireInner::ControlCancelRequest(cancel))?;
+                }
             }
             AgentEvent::TurnOutcome(outcome) => {
                 self.shared
