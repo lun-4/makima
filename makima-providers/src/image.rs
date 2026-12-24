@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use futures::future::join_all;
 use image::imageops::{self, FilterType};
 use image::{DynamicImage, ImageFormat, ImageReader, RgbImage, Rgba, RgbaImage};
 use makima_domain::LockExt;
@@ -42,6 +43,11 @@ const LOSSY_ATTEMPTS: u32 = 4;
 /// How many sets of limits an image remembers a verdict for. A session moves
 /// between a few models, and a verdict can hold another copy of the image.
 const MAX_VERDICTS: usize = 4;
+/// Images prepared at the same time, and the pixels they have together. Scaling
+/// a 4K screenshot takes about 130 MB, so a batch stays below what one image of
+/// [`MAX_PIXELS`] takes on its own.
+const BATCH_IMAGES: usize = 3;
+const BATCH_PIXELS: u64 = 17_000_000;
 
 /// What one model takes in a request. The default is what every model gets
 /// that declares nothing.
@@ -97,7 +103,7 @@ impl From<&ImageLimits> for Bounds {
 /// table.
 #[derive(Default)]
 pub(crate) struct Findings {
-    longest_side: OnceLock<u32>,
+    size: OnceLock<Option<(u32, u32)>>,
     /// Oldest first.
     verdicts: Mutex<Vec<(Bounds, Fix)>>,
 }
@@ -177,12 +183,18 @@ fn probe_prefix(data: &str) -> Option<(ImageFormat, u32, u32)> {
     probe(&decode_base64(&data.as_bytes()[..end]).ok()?).ok()
 }
 
-/// The longest side in pixels, 0 when the header cannot be read. Decodes a
+/// Width and height in pixels, `None` when the header cannot be read. Decodes a
 /// bounded prefix, once per payload.
+fn size(source: &ImageSource) -> Option<(u32, u32)> {
+    *source
+        .findings
+        .size
+        .get_or_init(|| probe_prefix(&source.data).map(|(_, width, height)| (width, height)))
+}
+
+/// The longest side in pixels, 0 when the header cannot be read.
 pub(crate) fn longest_side(source: &ImageSource) -> u32 {
-    *source.findings.longest_side.get_or_init(|| {
-        probe_prefix(&source.data).map_or(0, |(_, width, height)| width.max(height))
-    })
+    size(source).map_or(0, |(width, height)| width.max(height))
 }
 
 /// Re-encode attempts, least destructive first: lossless at full `edge`, then
@@ -346,18 +358,22 @@ pub(crate) async fn fix_for_wire(source: &ImageSource, limits: &ImageLimits) -> 
     if let Some(fix) = source.findings.verdict(&bounds) {
         return fix;
     }
-    let declared = source.media_type;
-    let data = Arc::clone(&source.data);
-    let (decided, bounds) = smol::unblock(move || (decide(data, declared, &bounds), bounds)).await;
-    let fix = decided.unwrap_or_else(|error| {
-        warn!(
-            %error,
-            media_type = declared.mime(),
-            "dropping an unusable image so the request can still go through"
-        );
-        Fix::Drop
-    });
-    source.findings.settle(bounds, fix)
+    let source = source.clone();
+    // Settled on the thread that decides, so the work is not lost when the
+    // request is cancelled meanwhile.
+    smol::unblock(move || {
+        let declared = source.media_type;
+        let fix = decide(Arc::clone(&source.data), declared, &bounds).unwrap_or_else(|error| {
+            warn!(
+                %error,
+                media_type = declared.mime(),
+                "dropping an unusable image so the request can still go through"
+            );
+            Fix::Drop
+        });
+        source.findings.settle(bounds, fix)
+    })
+    .await
 }
 
 /// The base64 length of `source` once `fix` is applied.
@@ -381,27 +397,46 @@ fn evicted(total: usize, fitting: usize) -> usize {
         .unwrap_or(least)
 }
 
+/// How many of `images` to prepare next at the same time, at least one. An
+/// image of unknown size may be the largest there is, so it goes alone.
+fn batch_len(images: &[ImageSource]) -> usize {
+    let mut pixels = 0;
+    images
+        .iter()
+        .take(BATCH_IMAGES)
+        .take_while(|source| {
+            pixels += size(source).map_or(MAX_PIXELS, |(width, height)| {
+                u64::from(width) * u64::from(height)
+            });
+            pixels <= BATCH_PIXELS
+        })
+        .count()
+        .max(1)
+}
+
 /// What each of `images`, newest first, needs before one request to a model
 /// with these `limits` can carry it. The result ends early when the oldest have
-/// to leave the request, and nothing past the first one without room is decoded.
+/// to leave the request, and past the batch of the first one without room
+/// nothing is decoded.
 pub(crate) async fn fit_request(images: &[ImageSource], limits: &ImageLimits) -> Vec<Fix> {
-    let mut fixes = Vec::new();
+    let mut fixes: Vec<Fix> = Vec::new();
     // Counts survivors, not blocks, or an image nobody can read would cost a
     // good one its place.
     let mut kept = 0;
     let mut bytes = 0;
-    for source in images {
-        if kept == limits.max_images {
-            break;
+    while fixes.len() < images.len() && kept < limits.max_images {
+        let next = &images[fixes.len()..];
+        let batch = &next[..batch_len(next).min(limits.max_images - kept)];
+        let decided = join_all(batch.iter().map(|source| fix_for_wire(source, limits))).await;
+        for (source, fix) in batch.iter().zip(decided) {
+            bytes += sent_len(source, &fix);
+            if !limits.request_takes(bytes) {
+                fixes.truncate(images.len() - evicted(images.len(), fixes.len()));
+                return fixes;
+            }
+            kept += usize::from(!matches!(fix, Fix::Drop));
+            fixes.push(fix);
         }
-        let fix = fix_for_wire(source, limits).await;
-        bytes += sent_len(source, &fix);
-        if !limits.request_takes(bytes) {
-            fixes.truncate(images.len() - evicted(images.len(), fixes.len()));
-            break;
-        }
-        kept += usize::from(!matches!(fix, Fix::Drop));
-        fixes.push(fix);
     }
     fixes
 }
@@ -446,8 +481,12 @@ mod tests {
     use crate::model_tiers::ModelTiers;
     use crate::test_util::noise_image;
     use crate::types::{ContentBlock, Message};
+    use futures::FutureExt;
     use image::Rgb;
     use std::ops::Range;
+    use std::pin::pin;
+    use std::thread;
+    use std::time::{Duration, Instant};
     use test_case::test_case;
 
     const NOT_AN_IMAGE: &str = "abc123";
@@ -576,14 +615,10 @@ mod tests {
         assert!(raw_len(light.data.len()) <= LIGHT);
     }
 
-    /// A GIF names its size in two header fields, so a tiny file can claim any.
     #[test]
     fn no_declared_limit_lifts_the_pixel_guard() {
         const SIDE: u16 = 10_000;
-        const SCREEN_SIZE: Range<usize> = 6..10;
-        let mut bomb = file(&gradient(4, 4), ImageFormat::Gif);
-        bomb[SCREEN_SIZE].copy_from_slice(&[SIDE.to_le_bytes(); 2].concat());
-        let source = ImageSource::new(ImageMediaType::Gif, Arc::from(STANDARD.encode(bomb)));
+        let source = claiming(SIDE, SIDE);
         assert_eq!(dimensions(&source), (SIDE.into(), SIDE.into()));
         assert!(matches!(fix(&source, &edge(u32::MAX)), Fix::Drop));
     }
@@ -635,6 +670,56 @@ mod tests {
             sent.iter()
                 .zip(&again)
                 .all(|(first, second)| Arc::ptr_eq(&first.data, &second.data))
+        );
+    }
+
+    /// A GIF names its size in its header, so a tiny file can claim any.
+    fn claiming(width: u16, height: u16) -> ImageSource {
+        const SCREEN_SIZE: Range<usize> = 6..10;
+        let mut gif = file(&gradient(4, 4), ImageFormat::Gif);
+        gif[SCREEN_SIZE].copy_from_slice(&[width.to_le_bytes(), height.to_le_bytes()].concat());
+        ImageSource::new(ImageMediaType::Gif, Arc::from(STANDARD.encode(gif)))
+    }
+
+    #[test_case(claiming(1280, 720) => 3 ; "small_ones_up_to_the_count")]
+    #[test_case(claiming(3840, 2160) => 2 ; "two_4k_screenshots")]
+    #[test_case(claiming(8000, 6000) => 1 ; "a_huge_one_alone")]
+    #[test_case(ImageSource::new(ImageMediaType::Png, NOT_AN_IMAGE.into()) => 1 ; "an_unknown_size_alone")]
+    fn images_prepared_at_once(source: ImageSource) -> usize {
+        batch_len(&vec![source; BATCH_IMAGES + 1])
+    }
+
+    fn settled(source: &ImageSource, limits: &ImageLimits) -> bool {
+        source.findings.verdict(&Bounds::from(limits)).is_some()
+    }
+
+    /// The first poll starts the whole batch, and nothing polls again before
+    /// all of it is done.
+    #[test]
+    fn a_batch_is_prepared_concurrently() {
+        const HANG_GUARD: Duration = Duration::from_secs(30);
+        let limits = edge(LOW_EDGE);
+        let images = [1, 2, 3].map(|extra| png(LOW_EDGE + extra, 4));
+        let mut request = pin!(fit_request(&images, &limits));
+        let _ = request.as_mut().now_or_never();
+        let started = Instant::now();
+        while !images.iter().all(|image| settled(image, &limits)) {
+            assert!(started.elapsed() < HANG_GUARD, "an image is not started");
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn no_image_past_the_last_one_kept_is_prepared() {
+        let limits = ImageLimits {
+            max_images: 1,
+            ..edge(LOW_EDGE)
+        };
+        let images = [1, 2, 3].map(|extra| png(LOW_EDGE + extra, 4));
+        assert_eq!(smol::block_on(fit_request(&images, &limits)).len(), 1);
+        assert_eq!(
+            images.each_ref().map(|image| settled(image, &limits)),
+            [true, false, false]
         );
     }
 
