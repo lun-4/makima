@@ -233,7 +233,7 @@ pub fn generate() -> color_eyre::Result<String> {
     doc_line!(out);
     doc_line!(
         out,
-        "- **`/model <model>`**: a full `provider/id` works even if it is not in the list of discovered models. A fragment selects a model if it has exactly one fuzzy match in that list. Zero or multiple matches show a notice and keep the current model."
+        "- **`/model <model>`**: a full `provider/id` works even if it is not in the list, which holds the models of the providers you are logged in to. A fragment selects a model if it has exactly one fuzzy match in that list. Zero or multiple matches show a notice and keep the current model. When nothing matches, the notice also names the providers whose login check failed or is still running."
     );
     doc_line!(
         out,
@@ -242,6 +242,11 @@ pub fn generate() -> color_eyre::Result<String> {
     doc_line!(
         out,
         "- **`/theme <name>`**: the exact name is applied and persisted. A fragment that matches one theme name (like `toky` for `tokyonight`) is resolved the same way; unknown or ambiguous names show a notice and leave the current theme. With no argument, the picker opens and previews each theme as you navigate."
+    );
+    doc_line!(out);
+    doc_line!(
+        out,
+        "With no model typed yet, `/model` lists the models you used before at the top of the palette, the latest first. They include the ones your saved sessions began with. Enter fills in the highlighted model, and a second Enter switches to it. The model picker shows the latest four under `Recent`. Once you type, the closest match comes first and recent use only breaks ties."
     );
 
     doc_line!(out);

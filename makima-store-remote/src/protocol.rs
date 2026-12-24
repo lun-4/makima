@@ -12,7 +12,6 @@ use makima_storage::store::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// Skips 2, which #468 uses for a different change.
 pub const PROTOCOL_VERSION: u32 = 3;
 pub const MAKIMA_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const STORE_PATH: &str = "/v1/store";
@@ -110,7 +109,7 @@ macro_rules! requests {
 
 requests! {
     "hello" => Hello { token: String, protocol_version: u32, makima_version: String },
-    "session.publish" => PublishSession { lease: LeaseToken, head: NewSession, records: Vec<RecordIn> },
+    "session.publish" => PublishSession { lease: LeaseToken, head: NewSession, staged: u64, records: Vec<RecordIn> },
     "session.publish_stage" => PublishStage {
         lease: LeaseToken,
         session_id: String,

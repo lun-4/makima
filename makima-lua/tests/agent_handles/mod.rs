@@ -51,8 +51,8 @@ use makima_lua::{
 use makima_providers::PreparedProvider;
 use makima_providers::{
     AgentError, ContentBlock, Effort, ImageLimits, Invocation, InvocationPurpose, Message, Model,
-    ModelId, ModelSettings, ModelTiers, ObservationSource, ProviderEvent, RequestDelivery,
-    RetryKind, Role, StopReason, StreamResponse, ThinkingConfig, TokenUsage,
+    ModelId, ModelSettings, ModelTiers, ObservationSource, ProviderEvent, ProviderRegistry,
+    RequestDelivery, RetryKind, Role, StopReason, StreamResponse, ThinkingConfig, TokenUsage,
     estimate_message_tokens, provider::BoxFuture, provider::Provider,
 };
 use makima_storage::checkpoint::{
@@ -82,7 +82,7 @@ const UPDATED_MODEL: &str = "anthropic/claude-opus-4-20250514";
 
 const FAST_MODEL: &str = "anthropic/claude-opus-4-8";
 
-const MODEL_CATALOG_UNAVAILABLE: &str = "host model catalog is unavailable";
+const TEMPLATE_UNAVAILABLE: &str = "host target template is unavailable";
 
 const BUNDLED_TASK_INSTRUCTIONS: &str = "admitted bundled task fixture instructions";
 
@@ -259,7 +259,6 @@ fn gated_config_mutations(
 struct RegisteredOrchestrationTargets {
     targets: Mutex<Vec<TrustedTarget>>,
     selected: AtomicUsize,
-    models: Result<Vec<ModelId>, String>,
     config_mutations: Option<ConfigMutationReserver>,
     completion: Option<TurnCompletion>,
 }
@@ -269,7 +268,6 @@ impl RegisteredOrchestrationTargets {
         Self {
             targets: Mutex::new(targets),
             selected: AtomicUsize::new(0),
-            models: Err(MODEL_CATALOG_UNAVAILABLE.into()),
             config_mutations: None,
             completion: None,
         }
@@ -341,17 +339,6 @@ impl OrchestrationServices for RegisteredOrchestrationTargets {
             Some(completion) => completion(target, history),
             None => Box::pin(async { Ok(()) }),
         }
-    }
-
-    fn available_models(&self, target: &makima_agent::AgentRef) -> Result<Vec<Model>, String> {
-        let template = self.template(target)?;
-        self.models.clone().map(|models| {
-            models
-                .iter()
-                .filter(|id| template.model_policy.allows(id))
-                .filter_map(|id| template.providers.model(id).ok())
-                .collect()
-        })
     }
 
     fn template(&self, target: &makima_agent::AgentRef) -> Result<ToolContext, String> {
@@ -614,6 +601,8 @@ struct FixtureOptions {
     /// Spec of a model of a provider `plugin_source` registers, which the
     /// root and the children inheriting its provider then stream through.
     lua_provider: Option<&'static str>,
+    /// The root's registry, and the model of it the root runs on.
+    root_model: Option<(Arc<ProviderRegistry>, ModelId)>,
     thinking: ThinkingConfig,
     /// The root asks a TUI to log in again on an authentication error, with
     /// an answer router to wait on.
@@ -744,6 +733,7 @@ impl Fixture {
             post_compaction,
             bundled_compaction,
             lua_provider,
+            root_model,
             thinking,
             interactive_reauth,
             prompting_permissions,
@@ -870,6 +860,10 @@ impl Fixture {
             *prepared_provider.lock().unwrap() = Arc::clone(&prepared.provider);
             context.provider = prepared.provider;
             context.model = Arc::new(prepared.model);
+        }
+        if let Some((providers, model)) = root_model {
+            context.model = Arc::new(providers.model(&model).unwrap());
+            context.providers = providers;
         }
         context.opts.thinking = thinking;
         context.interactive_reauth = interactive_reauth;
@@ -1002,7 +996,7 @@ impl Fixture {
             template,
         };
         let services: Arc<dyn OrchestrationServices> = if real_orchestration {
-            let services = AgentOrchestration::new(Arc::default());
+            let services = AgentOrchestration::default();
             services.register_root(target.clone(), config_mutations);
             services.select(Some(root.clone()));
             Arc::new(services)

@@ -12,6 +12,7 @@ mod copy;
 mod mask;
 mod parse;
 pub mod render;
+pub mod table;
 #[cfg(test)]
 mod test_documents;
 mod url;

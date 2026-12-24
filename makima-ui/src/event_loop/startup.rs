@@ -2,11 +2,13 @@ use std::collections::HashSet;
 use std::sync::{Arc, Once};
 
 use color_eyre::Result;
-use color_eyre::eyre::{Report, eyre};
+use color_eyre::eyre::eyre;
 use makima_agent::McpConfigErrors;
+use makima_agent::journal::SessionJournalSnapshot;
 use makima_agent::mcp::{UNKNOWN_TOOL_WARNING, unknown_tools_warning};
 use makima_agent::session::PrepareOptions;
 use makima_providers::{Model, PreparedProvider};
+use makima_storage::StateDir;
 use tracing::warn;
 
 use crate::AppSession;
@@ -61,6 +63,14 @@ pub(super) fn apply_config_theme(theme: Option<&str>, warnings: &mut Vec<String>
     });
 }
 
+/// The session {tab} showed.
+fn reload_tab(tab: &SessionJournalSnapshot, storage: &StateDir) -> Result<AppSession> {
+    match tab.unsaved_session()? {
+        Some(session) => Ok(session),
+        None => Ok(AppSession::load(tab.id, storage)?),
+    }
+}
+
 /// Opens a runtime per startup session and plans the provider prepares they
 /// wait on: sessions on the startup `model` share `startup_pending`, the
 /// rest get one prepare each. A failure releases the runtimes opened so far.
@@ -72,18 +82,18 @@ pub(super) fn open_runtimes(
 ) -> Result<(Vec<SessionRuntime>, Vec<StartupPrepare>)> {
     let (sessions, reloading) = match sessions {
         StartupSessions::Open(session) => (vec![*session], false),
-        StartupSessions::Reload(ids) => {
+        StartupSessions::Reload(tabs) => {
             let storage = ctx.storage.clone();
             let loaded = smol::block_on(smol::unblock(move || {
-                ids.into_iter()
-                    .map(|id| AppSession::load(id, &storage))
-                    .collect::<Result<Vec<_>, _>>()
+                tabs.iter()
+                    .map(|tab| reload_tab(tab, &storage))
+                    .collect::<Result<Vec<_>>>()
             }));
             let sessions = loaded.map_err(|error| {
-                if session_store_disconnected(&error) {
+                if error.downcast_ref().is_some_and(session_store_disconnected) {
                     eyre!(disconnected_flash(RELOAD_ACTION))
                 } else {
-                    Report::new(error)
+                    error
                 }
             })?;
             (sessions, true)

@@ -35,15 +35,17 @@ The `model` value is a `provider/model-id` spec, same format as `makima --model`
 
 ## What works
 
-- Sessions persist. Loading a session sends its saved conversation to the editor. A session that is open in another terminal cannot be loaded.
+- Sessions persist. Loading a session sends its saved conversation to the editor. A thread you opened but never prompted is not saved, so it loads empty. A session that never existed or was deleted does not load. A session that is open in another terminal cannot be loaded.
 - Session options include Model, YOLO, Fast, Workflow, and available plugin options such as Bash auto mode. New and loaded sessions return the complete ordered option list. Option updates also contain the complete list.
 - `session/new` starts on the saved default model (unless `makima acp -m` named one) and the saved thinking level; see [Default model](/docs/quick-start/#default-model-optional). Changing the main agent's model or thinking saves them for the next session.
-- Model switching uses the editor's model selector. All configured providers appear. Providers such as OpenRouter add discovered models in the background. A model change and any required Fast disablement appear as one update.
+- Model switching uses the editor's model selector. It lists the providers you are logged in to; [`makima auth status`](/docs/cli/#makima-auth) shows the rest. Every new session checks your logins again. A check that takes longer than half a second, and models that providers such as OpenRouter discover in the background, arrive as an option update. A model change and any required Fast disablement appear as one update.
 - Modes switch between build mode and plan mode. Build mode has full tool access. Plan mode limits writes to the plan file.
 - Tool permission prompts appear in the editor. The user can allow or reject the operation once or always.
-- The `question` tool becomes an ACP elicitation form. If the client does not support elicitation, Makima removes the tool and the model asks in plain text.
+- The `question` tool becomes an ACP elicitation form. Its last field is optional and takes feedback on the form as a whole. If the client does not support elicitation, Makima removes the tool and the model asks in plain text.
 - Tool progress streams during execution, including sub-agents and batched calls.
 - Prompts can include images and editor-attached files.
+- The first prompt waits for the session's MCP servers, so the model has their tools from the start. `session/cancel` ends the wait. See [MCP startup](/docs/mcp/#startup).
+- `session/load` replays the conversation. A message that still waited when Makima stopped follows once its turn starts. If that turn cannot run, the editor gets the reason as a message.
 - The editor receives the target-scoped command list. The list updates when plugin or MCP registrations change. An available leading slash command runs before model input. Unknown and unavailable slash-prefixed text is rejected with an error. Prefix a literal message that starts with `/` with another slash to send it as text: `//lmao` sends `/lmao`. Agent-turn commands preserve images and text resources. Local commands reject non-text content.
 - A `session/prompt` sent while a turn runs can [join that turn](/docs/agent-work/#messages-and-turns). Joined prompts resolve with the same stop reason. If a prompt cannot join, it resolves with its own turn. While `/compact` runs, ACP rejects new prompts.
 - `/compact` reports a `Compact context` tool call and saves the compacted model history before it reports success.
@@ -63,13 +65,13 @@ Authentication, providers, and permissions come from your normal Makima config. 
 
 ```bash
 makima acp
-makima acp -m anthropic/claude-sonnet-4-6
+makima acp -m anthropic/claude-sonnet-5-6
 makima acp --yolo
 makima --no-jit acp
 ```
 
 `makima acp` only takes `-m` / `--model`, `--yolo` and `--automode` as subcommand flags. Global flags like `--no-jit` must come before the subcommand (`makima --no-jit acp`, not `makima acp --no-jit`). The tool flags apply to every ACP session: `makima --allowed-tools read,grep acp`.
 
-When the client closes stdin, the prompt still running finishes and gets its response, and subagents and [background calls](/docs/agent-work/#background-calls) still working finish too, along with the turns their results start, then the server exits. The server stops waiting for background calls once no agent has run a turn for a while, as [Headless](/docs/headless/#waiting-for-background-calls) describes. It also stops waiting once the client no longer reads its output, which it notices the next time it writes. Permission requests and questions that come after that are refused, since the client can no longer answer them. Send `session/cancel` first to stop the prompt instead.
+When the client closes stdin, the prompt still running finishes and gets its response, and subagents and [background calls](/docs/agent-work/#background-calls) still working finish too, along with the turns their results start, then the server exits. The server stops waiting for background calls once no agent has run a turn for a while, as [Headless](/docs/headless/#waiting-for-background-calls) describes. It also stops waiting once the client no longer reads its output, which it notices at once on Linux and the next time it writes on other systems. Permission requests and questions that come after that are refused, since the client can no longer answer them. Send `session/cancel` first to stop the prompt instead.
 
 A session open in another terminal is locked by it: loading fails until that instance exits, which releases the lock automatically (or a few seconds after it crashes).

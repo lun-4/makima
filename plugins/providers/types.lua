@@ -24,6 +24,8 @@ export type PricingSchedule = {
 -- Absent fields stay unknown.
 export type ModelDescriptor = {
   id: string,
+  -- Other ids for the model, which no list shows but a user may still name.
+  unlisted_ids: { string }?,
   context_window: number?,
   max_output_tokens: number?,
   pricing: Pricing?,
@@ -225,6 +227,9 @@ export type Provider = {
     max_images: number?,
     max_request_image_bytes: number?,
   }?,
+  -- What its models would cost over their vendor's API, by id or the start of
+  -- one, for a provider that is paid in another way. Only estimates use it.
+  api_prices: { { id: string, pricing: Pricing } }?,
   auth: { AuthMethod }?,
   aliases: { { id: string, label: string, method: string } }?,
   config: { ConfigField }?,

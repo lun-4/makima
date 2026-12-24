@@ -6,7 +6,8 @@
 --
 -- Route fields: `def` (curated models and the default `base_url`),
 -- `stream(client, model, ctx, request, emit)` for descriptor {model}, an
--- optional `list_models(ctx, client)`, and `upstream`, its entry in
+-- optional `list_models(ctx, client)`, an optional `refuse(id)`, which returns
+-- the error for an id that no model has, and `upstream`, its entry in
 -- `upstreams.lua`. A provider that builds its own spec and sets `own_route` there
 -- exports its `ROUTE`.
 

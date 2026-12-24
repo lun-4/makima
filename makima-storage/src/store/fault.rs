@@ -75,9 +75,10 @@ impl Store for FaultStore {
         &self,
         lease: &LeaseToken,
         head: NewSession,
+        staged: u64,
         records: Vec<RecordIn>,
     ) -> Result<AppendAck, StoreError> {
-        self.write()?.publish_session(lease, head, records)
+        self.write()?.publish_session(lease, head, staged, records)
     }
 
     fn append(

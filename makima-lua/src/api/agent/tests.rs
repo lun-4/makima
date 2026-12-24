@@ -2,8 +2,10 @@ use makima_agent::SubmitWhen;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures_lite::future::poll_once;
-use makima_agent::actor::ActorLifecycle;
-use makima_agent::cancel::CancelToken;
+use makima_agent::actor::{ActorEvent, ActorLifecycle};
+use makima_agent::cancel::{CancelToken, ReasonedCancelToken};
+use makima_agent::mcp::test_support::gated_session;
+use makima_agent::mcp::{McpSession, wire_tool_name};
 use makima_agent::permissions::{PermissionAnswer, PermissionManager};
 use makima_agent::session::AnswerRouter;
 use makima_agent::tools::test_support::stub_ctx;
@@ -14,10 +16,12 @@ use makima_agent::{
 use makima_config::{PermissionsConfig, ProjectConfig};
 use makima_domain::ModelId;
 use makima_domain::id::SessionRef;
+use makima_providers::login::AuthState;
 use makima_providers::provider::{BoxFuture, Provider};
+use makima_providers::test_util::{FakeAuth, unchecked_registry};
 use makima_providers::{
-    AgentError, ContentBlock, Invocation, Message, Model, ModelSettings, ProviderEvent,
-    RequestDelivery, Role, StopReason, StreamResponse, ThinkingConfig, TokenUsage,
+    AgentError, ContentBlock, Invocation, Message, Model, ModelInfo, ModelSettings, ModelTiers,
+    ProviderEvent, RequestDelivery, Role, StopReason, StreamResponse, ThinkingConfig, TokenUsage,
 };
 use makima_storage::session_state::StoredCall;
 use mlua::UserDataRef;
@@ -33,12 +37,13 @@ use makima_agent::actor::{
     ActorBackend, ActorHistory, AgentContextSnapshot, BackendResult, EffectiveAgentConfig,
     TurnContext, WorkKind,
 };
-use makima_agent::agent::PromptSlotSource;
 use makima_agent::agent::compaction::{CompactionCall, CompactionOutcome};
 use makima_agent::agent::compaction::{
     CompactionError, CompactionReplacement, CompactionStrategy, ContinueMessage,
     DEFAULT_REPLACE_REASON,
 };
+use makima_agent::agent::request_inputs::RequestAssembly;
+use makima_agent::agent::{PromptSlotSource, ResolvedPromptInputs, TurnAdmissionSnapshot};
 use makima_agent::cancel::CancelMap;
 use makima_agent::tools::{
     Deadline, FileReadTracker, LocalTools, RequestTools, ToolAudience, ToolLive,
@@ -290,29 +295,9 @@ fn lua_compaction_uses_common_backend(configured: bool) {
         });
         let (_, cancel_reason) = makima_agent::ReasonedCancelToken::new();
         let context = TurnContext {
-            agent_id: params.agent_id,
-            turn_id: None,
-            output: Default::default(),
-            provenance: Default::default(),
-            cancel: CancelToken::none(),
             cancel_reason,
-            work: makima_agent::ActorWorkIdentity::new(
-                params.agent_id,
-                makima_agent::ActorWorkKind::Turn {
-                    operation_id: 0,
-                    turn_id: makima_agent::TurnId::generate(),
-                },
-                0,
-            ),
-            generation: 0,
             policy,
-            interrupt: None,
-            inbox: None,
-            managed_turn: None,
-            admission: None,
-            compactions: None,
-            measurement: None,
-            request_inputs: None,
+            ..turn_context(params.agent_id)
         };
         let mut history = History::new(vec![
             Message::user("original child prompt".into()),
@@ -404,12 +389,14 @@ fn canned_state() -> (
 /// A provider whose turns answer with one canned reply.
 pub(super) struct StreamOnceProvider {
     replies: Mutex<Vec<StreamResponse>>,
+    tools: Mutex<Vec<Value>>,
 }
 
 impl StreamOnceProvider {
     pub(super) fn new_replies(replies: Vec<StreamResponse>) -> Self {
         Self {
             replies: Mutex::new(replies),
+            tools: Mutex::default(),
         }
     }
 }
@@ -420,7 +407,7 @@ impl Provider for StreamOnceProvider {
         _model: &'a Model,
         _messages: &'a [Message],
         _system: &'a str,
-        _tools: &'a Value,
+        tools: &'a Value,
         _event_tx: &'a flume::Sender<ProviderEvent>,
         _opts: ModelSettings,
         _session_id: Option<&'a SessionRef>,
@@ -428,6 +415,7 @@ impl Provider for StreamOnceProvider {
         _delivery: RequestDelivery,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
+            self.tools.lock().unwrap().push(tools.clone());
             let mut replies = self.replies.lock().unwrap();
             assert!(!replies.is_empty(), "no more canned replies");
             Ok(replies.remove(0))
@@ -458,7 +446,7 @@ pub(super) fn session_with_provider_for_agent(
     BackendFixture,
     flume::Receiver<Envelope>,
 ) {
-    session_fixture(provider, None, None, agent_id)
+    session_fixture(provider, None, None, agent_id, None)
 }
 
 fn session_with_provider_and_parent(
@@ -471,7 +459,13 @@ fn session_with_provider_and_parent(
     BackendFixture,
     flume::Receiver<Envelope>,
 ) {
-    session_fixture(provider, relay_gate, parent_raw_tx, AgentId::generate())
+    session_fixture(
+        provider,
+        relay_gate,
+        parent_raw_tx,
+        AgentId::generate(),
+        None,
+    )
 }
 
 fn session_fixture(
@@ -479,6 +473,7 @@ fn session_fixture(
     relay_gate: Option<flume::Receiver<()>>,
     parent_raw_tx: Option<flume::Sender<Envelope>>,
     agent_id: AgentId,
+    mcp: Option<McpSession>,
 ) -> (
     Arc<AgentActorHandle>,
     Arc<LuaActorState>,
@@ -535,7 +530,7 @@ fn session_fixture(
             thinking: ThinkingConfig::Off,
             fast: false,
         },
-        mcp: None,
+        mcp,
         chip_event_tx: EventSender::new(chip_raw_tx),
         ui_id: ui_id.clone(),
         parent_event_tx: EventSender::with_identity(
@@ -635,6 +630,35 @@ fn admit(actor: &AgentActorHandle, message: &str) -> TurnTicket {
             SubmitWhen::Queue.into(),
         )
         .unwrap()
+}
+
+fn turn_context(agent_id: AgentId) -> TurnContext {
+    let turn_id = TurnId::generate();
+    TurnContext {
+        agent_id,
+        turn_id: None,
+        output: Default::default(),
+        provenance: Default::default(),
+        cancel: CancelToken::none(),
+        cancel_reason: ReasonedCancelToken::none(),
+        work: makima_agent::ActorWorkIdentity::new(
+            agent_id,
+            makima_agent::ActorWorkKind::Turn {
+                operation_id: 0,
+                turn_id,
+            },
+            0,
+        ),
+        generation: 0,
+        policy: None,
+        interrupt: None,
+        inbox: None,
+        managed_turn: None,
+        admission: None,
+        compactions: None,
+        measurement: None,
+        request_inputs: None,
+    }
 }
 
 struct MissingPolicyBackend(LuaActorBackend);
@@ -1151,6 +1175,130 @@ fn status_stays_running_while_turn_is_active_or_queued() {
     drop(sess);
 }
 
+const MCP_TOOL: &str = "stub.tool";
+
+/// A subagent whose one MCP server connects once the closure runs, and the
+/// admission of {input}, made before that.
+fn admitted_before_mcp(
+    provider: Arc<dyn Provider>,
+    input: &AgentInput,
+) -> (
+    BackendFixture,
+    Arc<EffectiveAgentConfig>,
+    TurnAdmissionSnapshot,
+    impl FnOnce() + use<>,
+    flume::Receiver<Envelope>,
+) {
+    let (mcp, publish, _commands) = gated_session(&[(MCP_TOOL, "")]);
+    let (actor, state, session, events) =
+        session_fixture(provider, None, None, AgentId::generate(), Some(mcp));
+    let config = actor.effective_config().unwrap();
+    let prepare = LuaActorBackend::new(state, None, None)
+        .admission_preparation()
+        .unwrap();
+    let mut admission = prepare(input, Some(&config));
+    // The servers are all that is left to wait for.
+    Arc::make_mut(admission.prompt_inputs.as_mut().unwrap()).ready = Some(ResolvedPromptInputs {
+        slots: Arc::default(),
+        slots_error: None,
+    });
+    (session, config, admission, publish, events)
+}
+
+fn has_mcp_tool(tools: &Value) -> bool {
+    let wire_name = wire_tool_name(MCP_TOOL);
+    tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["name"] == wire_name)
+}
+
+#[test]
+fn a_subagent_waits_for_the_mcp_tools() {
+    block_on_bounded(async {
+        let provider = Arc::new(StreamOnceProvider::new_replies(vec![canned_reply("done")]));
+        let input = AgentInput::new("go".into(), Vec::new());
+        let (session, config, admission, publish, _events) =
+            admitted_before_mcp(provider.clone(), &input);
+        let mut context = turn_context(session.actor.agent_id());
+        context.policy = Some(config);
+        context.admission = Some(admission);
+        let mut history = History::new(Vec::new());
+        let mut backend = LuaActorBackend::new(Arc::clone(&session.state), None, None);
+        let mut turn = backend.run_turn(
+            ActorHistory::new(&mut history),
+            context,
+            input,
+            WorkKind::Turn,
+        );
+        assert!(poll_once(&mut turn).await.is_none());
+        assert!(provider.tools.lock().unwrap().is_empty());
+        publish();
+        assert!(matches!(
+            turn.await,
+            BackendResult::EnteredRun(TurnOutcome::Completed { .. })
+        ));
+        let requests = provider.tools.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(has_mcp_tool(&requests[0]), "{requests:?}");
+    });
+}
+
+#[test]
+fn a_fork_of_a_subagent_waits_for_the_mcp_tools() {
+    block_on_bounded(async {
+        let provider = Arc::new(StreamOnceProvider::new_replies(Vec::new()));
+        let input = AgentInput::new(String::new(), Vec::new());
+        let (session, policy, admission, publish, _events) = admitted_before_mcp(provider, &input);
+        let mut assembly = Box::pin(session.state.assemble(RequestAssembly {
+            agent_id: session.actor.agent_id(),
+            policy,
+            admission,
+            managed_turn: None,
+            manager: None,
+        }));
+        assert!(poll_once(&mut assembly).await.is_none());
+        publish();
+        let request = assembly.await.unwrap();
+        assert!(has_mcp_tool(&request.schemas), "{}", request.schemas);
+    });
+}
+
+#[test]
+fn a_subagent_keeps_the_input_of_a_cancelled_wait() {
+    const FIRST: &str = "go";
+    const JOINED: &str = "and this";
+    block_on_bounded(async {
+        let (mcp, _publish, _commands) = gated_session(&[]);
+        let provider = Arc::new(StreamOnceProvider::new_replies(Vec::new()));
+        let (actor, state, session, _events) =
+            session_fixture(provider.clone(), None, None, AgentId::generate(), Some(mcp));
+        let events = actor.subscribe_events();
+        let submit = |message: &str| {
+            actor
+                .submit(
+                    AgentInput::new(message.into(), Vec::new()),
+                    None,
+                    String::new(),
+                    SubmitWhen::Join.into(),
+                )
+                .unwrap()
+        };
+        let ticket = submit(FIRST);
+        while !matches!(events.recv_async().await.unwrap(), ActorEvent::Start { .. }) {}
+        assert_eq!(submit(JOINED).turn_id(), ticket.turn_id());
+        actor.cancel_turn(ticket.turn_id()).unwrap();
+        assert!(matches!(ticket.wait().await, TurnOutcome::Cancelled { .. }));
+        let history = state.relay_snapshot.lock().unwrap().clone();
+        let shown: Vec<_> = history.messages.iter().map(Message::user_text).collect();
+        assert_eq!(shown, [Some(FIRST), Some(JOINED), None]);
+        assert!(provider.tools.lock().unwrap().is_empty());
+        drop(session);
+        actor.shutdown();
+    });
+}
+
 #[test]
 fn lua_backend_prepares_mode_at_admission() {
     let provider: Arc<dyn Provider> = Arc::new(StreamOnceProvider::new_replies(vec![]));
@@ -1522,4 +1670,33 @@ fn relay_session_events_preserves_nested_subagent_identity_and_history() {
         AgentEvent::SubagentHistory { .. }
     ));
     assert_eq!(forwarded.subagent.unwrap().agent_id, grandchild_id);
+}
+
+/// Two providers whose checks failed have a model for every tier the search
+/// climbs through, and the notice names each of them once.
+#[test]
+fn tier_notice_names_a_passed_over_provider_once() {
+    let tiered = |tier: ModelTier| ModelInfo {
+        tier: Some(tier),
+        ..ModelInfo::id_only(tier.to_string())
+    };
+    let both = || vec![tiered(ModelTier::Weak), tiered(ModelTier::Medium)];
+    let failed = || FakeAuth::new(AuthState::Failed);
+    let providers = unchecked_registry(
+        vec![
+            ("own", failed(), vec![tiered(ModelTier::Strong)]),
+            ("first", failed(), both()),
+            ("second", failed(), both()),
+        ],
+        ModelTiers::default(),
+    );
+    let own = providers.model(&ModelId::new("own", "strong")).unwrap();
+    let policy = ModelPolicy::default();
+    let (model, notice) =
+        smol::block_on(model_for_tier(&providers, &policy, &own, ModelTier::Weak));
+    assert_eq!(model.id, own.id);
+    let notice = notice.unwrap();
+    for provider in ["first:", "second:"] {
+        assert_eq!(notice.matches(provider).count(), 1, "{notice}");
+    }
 }

@@ -1,3 +1,4 @@
+use super::lock::reset_request;
 use super::*;
 use crate::BUNDLE;
 use crate::model_id;
@@ -119,7 +120,7 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
                 &[],
                 registry.clone(),
                 Arc::new(ModelArgSource::new(
-                    ctx.catalog.models(),
+                    ctx.catalog.clone(),
                     crate::model_capabilities::test_support::seeded(&[], &[]),
                 )),
                 Arc::new(ThemeArgSource::new(
@@ -457,6 +458,7 @@ const FORK_TAG: &str = r#""t":"fork""#;
 fn rewind_runtime(harness: &mut RuntimeHarness, fail_fork: bool) -> SessionRuntime {
     let mut session = harness.session();
     session.push_message(Message::user(REWIND_TARGET.into()));
+    session.set_title(REWIND_TARGET.into());
     let ctx = harness.ctx();
     let prepared = ctx.prepare_runtime(session).unwrap();
     let mut runtime = prepared.activate(&ctx.model_slot, None).unwrap();
@@ -719,6 +721,153 @@ fn applied_rewind_matches_reopened_session() {
             );
         },
     );
+}
+
+fn rewind_to_the_first_prompt(event_loop: &mut EventLoop<'_>) {
+    event_loop.sessions[0].activate_deferred();
+    event_loop.dispatch(0, vec![Action::BeginRewind]);
+    let completion = select_rewind(event_loop);
+    event_loop.handle_internal(completion);
+}
+
+/// How the user leaves a session.
+#[derive(Clone, Copy, PartialEq)]
+enum Leaving {
+    Quit,
+    QuitFromAnotherTab,
+    New,
+    OpenAnother,
+}
+
+/// The log still holds what a rewind to the first prompt cut off. So however
+/// the user leaves the session, it stays, under the title of that prompt.
+#[test_case(Leaving::Quit; "quit")]
+#[test_case(Leaving::QuitFromAnotherTab; "quit_from_another_tab")]
+#[test_case(Leaving::New; "new")]
+#[test_case(Leaving::OpenAnother; "open_another")]
+fn session_rewound_to_its_first_prompt_stays_once_left(leaving: Leaving) {
+    const OTHER: &str = "another conversation";
+    let mut harness = RuntimeHarness::new();
+    let storage = harness.ctx().storage.clone();
+    let mut other = harness.session();
+    other.push_message(Message::user(OTHER.into()));
+    other.save(&storage).unwrap();
+    let runtime = rewind_runtime(&mut harness, false);
+    let id = runtime.id();
+    let mut terminal = test_tty();
+    let mut event_loop = event_loop_on(&mut harness, runtime, &mut terminal);
+    let cwd = event_loop.ctx.workspace_cwd.clone();
+    rewind_to_the_first_prompt(&mut event_loop);
+    match leaving {
+        Leaving::Quit => {}
+        Leaving::QuitFromAnotherTab => {
+            let spare = event_loop
+                .ctx
+                .spawn_runtime(event_loop.blank_seed(None).0, None)
+                .unwrap();
+            let idx = event_loop.push_runtime(spare);
+            event_loop.set_focused(idx);
+        }
+        Leaving::New => {
+            event_loop.request_replacement(0, reset_request(&event_loop));
+            pump_until(&mut event_loop, |event_loop| {
+                event_loop.sessions[0].id() != id
+            });
+        }
+        Leaving::OpenAnother => {
+            let app = &mut event_loop.sessions[0].app;
+            app.input_box.set_input(String::new());
+            app.persist_input();
+            app.refresh_session_projection();
+            let (reply, result) = flume::bounded(1);
+            let request = SessionRequest::Focus {
+                id: other.id.to_string(),
+            };
+            event_loop.handle_session_request(request, reply);
+            pump_until(&mut event_loop, |_| !result.is_empty());
+            result.try_recv().unwrap().unwrap();
+            assert_eq!(event_loop.sessions[0].id(), id);
+            assert_eq!(event_loop.sessions[event_loop.focused].id(), other.id);
+        }
+    }
+
+    let resumable = event_loop.shutdown().resumable();
+
+    if leaving == Leaving::Quit {
+        assert_eq!(resumable, Some((id, REWIND_TARGET.to_owned())));
+        let latest = AppSession::latest(&cwd, &storage).unwrap().unwrap();
+        assert_eq!(latest.id, id);
+    }
+    let listed = AppSession::list(&cwd, &storage).unwrap();
+    let row = listed.iter().find(|row| row.id == id).unwrap();
+    assert_eq!(row.title, REWIND_TARGET);
+    let saved = AppSession::load(id, &storage).unwrap();
+    let draft = (leaving != Leaving::OpenAnother).then_some(REWIND_TARGET);
+    assert_eq!(saved.meta.input_draft.as_deref(), draft);
+    assert!(session_lock::claim(&storage, &id).unwrap().is_some());
+}
+
+/// The edited prompt is sent, but its turn has not taken it yet.
+#[test]
+fn quit_keeps_a_prompt_that_waits_after_a_rewind_to_the_first_one() {
+    const EDITED: &str = "edited rewind target";
+    let mut harness = RuntimeHarness::new();
+    let storage = harness.ctx().storage.clone();
+    let runtime = rewind_runtime(&mut harness, false);
+    let id = runtime.id();
+    let mut terminal = test_tty();
+    let mut event_loop = event_loop_on(&mut harness, runtime, &mut terminal);
+    rewind_to_the_first_prompt(&mut event_loop);
+    let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
+    let actor = manager.actor(root).unwrap();
+    let _idle = actor.prepare_idle().unwrap();
+    event_loop.submit_text(0, EDITED.into()).unwrap();
+    assert_eq!(actor.snapshot().queued, 1);
+
+    event_loop.shutdown();
+
+    let state = AppSession::load(id, &storage)
+        .unwrap()
+        .latest_state()
+        .unwrap();
+    let waiting: Vec<_> = state.scopes[&Some(root)]
+        .turn_inputs
+        .values()
+        .map(|input| input["message"].as_str().unwrap())
+        .collect();
+    assert_eq!(waiting, [EDITED]);
+}
+
+/// The user goes back from an implementation to its plan, rewinds that to its
+/// first prompt and quits. The implementation still leads to the plan.
+#[test]
+fn quit_keeps_a_rewound_plan_its_implementation_links_to() {
+    let mut harness = RuntimeHarness::new();
+    let storage = harness.ctx().storage.clone();
+    let mut plan = harness.session();
+    plan.push_message(Message::user(REWIND_TARGET.into()));
+    plan.save(&storage).unwrap();
+    let mut implementation = harness.session();
+    implementation.set_parent(Some(ParentLink {
+        session: plan.id,
+        message: None,
+    }));
+    let implementation_id = implementation.id;
+    let runtime = harness.runtime(implementation);
+    let mut terminal = test_tty();
+    let mut event_loop = event_loop_on(&mut harness, runtime, &mut terminal);
+    event_loop.back_to_planning(0, plan.id);
+    pump_until(&mut event_loop, |event_loop| {
+        event_loop.sessions[0].id() == plan.id
+    });
+    rewind_to_the_first_prompt(&mut event_loop);
+
+    event_loop.shutdown();
+
+    let implementation = AppSession::load(implementation_id, &storage).unwrap();
+    let linked = implementation.parent().unwrap().session;
+    assert_eq!(linked, plan.id);
+    assert!(AppSession::load(linked, &storage).is_ok());
 }
 
 #[test_case(false; "submit_releases_held_input")]

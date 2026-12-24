@@ -4,6 +4,7 @@ use crate::components::list_picker::{PickerAction, PickerItem};
 use crate::repaint::Dirty;
 use crossterm::event::KeyEvent;
 use makima_agent::rewind::{RewindGuard, RewindTarget, RewindTargetId};
+use makima_providers::IMAGE_PLACEHOLDER;
 
 pub(super) const REWIND_WARNING: &str =
     "Only conversation context changes. Files and running tasks stay unchanged.";
@@ -52,12 +53,11 @@ pub(super) fn rewind_entries(targets: &[RewindTarget]) -> Vec<RewindEntry> {
             let planning = target.id == RewindTargetId::PlanningSession;
             RewindEntry {
                 index,
-                label: target
-                    .prompt
-                    .as_ref()
-                    .and_then(|prompt| prompt.user_text())
-                    .unwrap_or(PLANNING_LABEL)
-                    .to_owned(),
+                label: match &target.prompt {
+                    Some(prompt) => prompt.user_text().unwrap_or(IMAGE_PLACEHOLDER),
+                    None => PLANNING_LABEL,
+                }
+                .to_owned(),
                 section: if planning {
                     PLANNING_SECTION
                 } else if target.cut_off {

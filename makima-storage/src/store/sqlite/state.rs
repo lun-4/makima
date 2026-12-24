@@ -136,9 +136,15 @@ pub(super) fn push_recent_model(
     recent_models(conn, max)
 }
 
+/// With the models that sessions began with, since older versions kept only
+/// the last four.
 pub(super) fn recent_models(conn: &Connection, limit: usize) -> Result<Vec<String>, StoreError> {
-    let mut statement =
-        conn.prepare("SELECT model FROM recent_models ORDER BY used_at_ms DESC LIMIT ?1")?;
+    let mut statement = conn.prepare(
+        "SELECT model FROM (
+           SELECT model, used_at_ms FROM recent_models
+           UNION ALL SELECT model, created_at * 1000 FROM sessions WHERE phase = 'live')
+         GROUP BY model ORDER BY MAX(used_at_ms) DESC LIMIT ?1",
+    )?;
     let models = statement
         .query_map([limit], |row| row.get(0))?
         .collect::<Result<_, _>>()?;

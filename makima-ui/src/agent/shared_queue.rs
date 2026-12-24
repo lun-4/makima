@@ -96,7 +96,6 @@ impl QueueSender {
                 presentation: SubmissionPresentation {
                     id: displayed,
                     already_displayed: displayed.is_some(),
-                    ..Default::default()
                 },
                 ..Default::default()
             },

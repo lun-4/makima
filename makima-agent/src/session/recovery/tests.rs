@@ -4,9 +4,11 @@ use crate::{
     agent::History,
     journal::{JournalChange, JournalCommit},
     message_labels::MessageConfigs,
+    test_util::stored_records,
 };
 use makima_domain::ModelId;
 use makima_domain::id::{AgentId, TurnId};
+use makima_providers::{ModelInfo, test_util::offline_registry};
 use makima_storage::{
     StateDir, checkpoint::CheckpointClaim, checkpoint::CheckpointPublication,
     plans::PLAN_STATE_KEY, plans::PLAN_STATE_VERSION, plans::PlanEntry, plans::PlanSlot,
@@ -18,6 +20,9 @@ use tempfile::TempDir;
 use test_case::test_case;
 
 const MODEL: &str = "test/model";
+const MODEL_ID: &str = "model";
+const UNLISTED_MODEL_ID: &str = "model-by-its-old-id";
+const UNLISTED_MODEL: &str = "test/model-by-its-old-id";
 const CWD: &str = "/tmp";
 const CHILD_KEY: &str = "child";
 const TOOL: &str = "tool";
@@ -78,6 +83,8 @@ pub(crate) fn for_each_durable_prefix(
 #[test_case(MODEL, false, false, MODEL, None; "recorded")]
 #[test_case(MODEL, true, false, STARTUP_MODEL, None; "explicit")]
 #[test_case(MODEL, false, true, STARTUP_MODEL, Some(POLICY_REJECTION); "policy_fallback")]
+#[test_case(UNLISTED_MODEL, false, false, UNLISTED_MODEL, None; "unlisted_id")]
+#[test_case(UNLISTED_MODEL, false, true, STARTUP_MODEL, Some(POLICY_REJECTION); "policy_excludes_the_listed_id")]
 #[test_case(UNAVAILABLE_MODEL, false, false, STARTUP_MODEL, Some(UNAVAILABLE_MODEL); "unavailable_fallback")]
 fn open_session_selects_authoritative_model(
     recorded: &str,
@@ -89,9 +96,13 @@ fn open_session_selects_authoritative_model(
     let tmp = TempDir::new().unwrap();
     let storage = StateDir::from_path(tmp.path().to_path_buf());
     let startup = Model::from_id(ModelId::parse(STARTUP_MODEL).unwrap());
-    let providers = makima_providers::test_util::offline_ids(&["test", "startup"]);
+    let info = ModelInfo {
+        unlisted_ids: vec![UNLISTED_MODEL_ID.into()],
+        ..ModelInfo::id_only(MODEL_ID.into())
+    };
+    let providers = offline_registry(vec![("test", vec![info]), ("startup", Vec::new())]);
     let excluded = if excluded {
-        vec![recorded.to_owned()]
+        vec![MODEL.to_owned()]
     } else {
         Vec::new()
     };
@@ -826,7 +837,10 @@ fn staged_recovery_acknowledges_and_attaches_only_on_success(owned: bool) {
             lease.release().unwrap();
         }
         assert_eq!(
-            candidate.publish_staged(&writer, guard).await.is_ok(),
+            candidate
+                .publish_staged(&writer, guard, false)
+                .await
+                .is_ok(),
             owned
         );
         assert_eq!(
@@ -837,6 +851,66 @@ fn staged_recovery_acknowledges_and_attaches_only_on_success(owned: bool) {
             writer.journals().as_slice().first().unwrap(),
             if owned { &journal } else { &previous },
         ));
+        writer.close().await.unwrap();
+    });
+}
+
+/// A new session reaches the store with its first message, and brings what was
+/// recorded before, of its drafts only the last. One stored without a message
+/// by an earlier version is written as before.
+#[test_case(false; "new")]
+#[test_case(true; "stored")]
+fn session_without_a_message_is_written_only_when_stored(stored: bool) {
+    smol::block_on(async {
+        let directory = TempDir::new().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
+        let mut session = StoredSession::new(ModelId::parse(MODEL).unwrap(), CWD);
+        let (id, root) = (session.id, AgentId::generate());
+        session.bind_root_id(root).unwrap();
+        if stored {
+            session.save(&storage).unwrap();
+        }
+        let writer = SessionWriter::open_session(&storage, &session).unwrap();
+        let lease = session_lock::claim(&storage, &id).unwrap().unwrap();
+        let candidate = RecoveryCandidate::prepare_with_continuation(session, false).unwrap();
+        let journal = candidate.journal();
+        candidate
+            .publish_staged(&writer, lease.publication_guard(), stored)
+            .await
+            .unwrap();
+        journal
+            .commit(JournalCommit {
+                changes: vec![JournalChange {
+                    agent: Some(root),
+                    generation: 1,
+                    change: StateChange::Config(stored_config(STARTUP_MODEL)),
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        for typed in 1..=DRAFT.len() {
+            journal.set_draft(Some(DRAFT[..typed].into()));
+        }
+        journal.flush().await.unwrap();
+        let load = || StoredSession::load(id, &storage);
+        assert_eq!(load().is_ok(), stored);
+
+        journal
+            .commit(JournalCommit {
+                histories: [(root, HistorySnapshot::new(vec![Message::user(TOOL.into())]))].into(),
+                ..Default::default()
+            })
+            .unwrap();
+        journal.flush().await.unwrap();
+        let saved = load().unwrap();
+        assert_eq!(saved.messages().len(), 1);
+        assert_eq!(saved.meta.input_draft.as_deref(), Some(DRAFT));
+        assert_eq!(saved.model, ModelId::parse(STARTUP_MODEL).unwrap());
+        let drafts = stored_records(&*storage.store().unwrap(), &saved, 0)
+            .iter()
+            .filter(|record| record["t"] == "draft")
+            .count();
+        assert_eq!(drafts, if stored { DRAFT.len() } else { 1 });
         writer.close().await.unwrap();
     });
 }
@@ -896,6 +970,7 @@ fn publish_legacy_queue(storage: &StateDir, version: u32, in_meta: bool) -> Maki
                 log_version: version,
                 created_at: 1,
             },
+            0,
             journal_records(&encode_records(&records).unwrap()).unwrap(),
         )
         .unwrap();

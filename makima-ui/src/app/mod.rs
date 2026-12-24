@@ -74,6 +74,7 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind as CrosstermKeyEventKind, KeyModifiers, MouseEvent,
 };
 use makima_agent::actor::EffectiveAgentConfig;
+use makima_agent::mcp::MCP_SERVERS_NOT_READY;
 use makima_agent::permissions::PermissionManager;
 #[cfg(test)]
 use makima_agent::permissions::PermissionSnapshot;
@@ -98,7 +99,7 @@ use makima_config::{ToolKey, UiConfig};
 use makima_domain::ModelPolicy;
 use makima_domain::add_cost;
 use makima_lua::agent_autocmd::SESSION_CWD_CHANGED_EVENT;
-use makima_lua::orchestration::PinnedCommandTarget;
+use makima_lua::orchestration::{ModelCatalog, PinnedCommandTarget};
 use makima_lua::{
     BarReader, BarSnapshot, BuiltinAction, CompletionCtx, EventHandle, FloatConfig, HintReader,
     HintSnapshot, ItemSpec, KeymapReader, Split, ToastEntry, ToastEvent, ToastReader,
@@ -141,7 +142,6 @@ pub(crate) use notice::Notice;
 pub(crate) use queue::{
     EMPTY_PROMPT_ERR, MessageQueue, REPLACEMENT_IN_PROGRESS, RESTORE_IN_PROGRESS, SubmitOutcome,
 };
-pub(crate) use session::session_has_content;
 use session_state::{ConfigSource, SessionState};
 
 const CANCEL_MSG: &str = "Cancelled.";
@@ -492,7 +492,7 @@ pub struct App {
     pub(crate) storage: StateDir,
     pub(crate) trust_question: Option<TrustQuestion>,
     pub(crate) theme_provider: Arc<dyn ThemesProvider>,
-    pub(crate) available_models: Arc<ArcSwapOption<Vec<ModelId>>>,
+    pub(crate) available_models: ModelCatalog,
     model_picker_models: Arc<ArcSwapOption<Vec<ModelId>>>,
     pub(crate) shared_history: Option<SharedMessages>,
     pub(crate) image_paste_rx: Vec<flume::Receiver<Result<ImageSource, String>>>,
@@ -597,7 +597,7 @@ impl App {
         agent_config: &AgentConfig,
         session: AppSession,
         storage: StateDir,
-        available_models: Arc<ArcSwapOption<Vec<ModelId>>>,
+        available_models: ModelCatalog,
         mcp_reader: McpSnapshotReader,
         mcp_config_errors: McpConfigErrors,
         keymap_reader: KeymapReader,
@@ -769,7 +769,7 @@ impl App {
         model: &Model,
         session: AppSession,
         storage: StateDir,
-        available_models: Arc<ArcSwapOption<Vec<ModelId>>>,
+        available_models: ModelCatalog,
         mcp_reader: McpSnapshotReader,
         mcp_config_errors: McpConfigErrors,
         keymap_reader: KeymapReader,
@@ -1172,11 +1172,13 @@ impl App {
             .take(makima_storage::model::MAX_RECENTS)
             .collect();
         self.model_picker.set_recents(recents);
+        self.command_palette.refresh_model_arguments();
     }
 
     /// Applies the input history and recent models once they load off the
     /// UI thread. Models recorded meanwhile stay first. Neither is on screen
-    /// until the user opens it, and an open model picker repaints itself.
+    /// until the user opens it, and an open model picker or `/model` popup
+    /// repaints itself.
     fn poll_stored_state(&mut self) {
         self.input_box.poll_history();
         if let Some(stored) = self
@@ -1230,14 +1232,25 @@ impl App {
         }
     }
 
+    pub(crate) fn notify_command_error(&mut self, error: CommandError) {
+        let missing_prompt = match &error {
+            CommandError::UnknownCommand(name) => self.mcp_picker.snapshot().missing_command(name),
+            _ => None,
+        };
+        self.notify(Notice::error(
+            missing_prompt.unwrap_or_else(|| error.to_string()),
+        ));
+    }
+
     /// The root agent's run error stays until that agent runs again, so it
     /// is keyed to the agent and never expires on its own.
-    fn notify_run_error(&mut self, message: String) {
+    fn notify_run_error(&mut self, message: String, turn: Option<makima_agent::TurnId>) {
         let root = self.chats[0].agent_id;
         self.notify(
             Notice::error(message)
                 .key(RUN_ERROR_KEY)
                 .agent(root)
+                .turn(turn)
                 .sticky(),
         );
     }
@@ -2818,15 +2831,11 @@ impl App {
     }
 
     /// The context completion sources receive: the current mode id and the
-    /// available-models list, already loaded.
-    fn completion_ctx(&self) -> CompletionCtx {
+    /// models listed now.
+    pub(crate) fn completion_ctx(&self) -> CompletionCtx {
         CompletionCtx {
             mode: self.focused_mode().id_key().to_owned(),
-            models: self
-                .available_models
-                .load_full()
-                .map(|arc| (*arc).clone())
-                .unwrap_or_default(),
+            models: self.available_models.listed(),
         }
     }
 
@@ -3105,8 +3114,7 @@ impl App {
         self.close_all_overlays();
         self.input_queue.clear();
         self.active_input = None;
-        self.main_chat()
-            .push(DisplayMessage::new(DisplayRole::Error, CANCEL_MSG.into()));
+        self.main_chat().show_cancel_notice(CANCEL_MSG);
         self.status = Status::Idle;
         vec![Action::CancelAgent]
     }
@@ -3232,6 +3240,18 @@ impl App {
                     current_run_id = self.run_id,
                     "tool render event dropped: stale presentation"
                 );
+            }
+            // The history keeps the input a cancelled run had taken, so the
+            // chat shows it too.
+            if let AgentEvent::QueueItemConsumed {
+                text,
+                images,
+                already_displayed: false,
+                ..
+            } = envelope.event
+                && presentation.is_some_and(|run_id| self.queue.was_cancelled(run_id))
+            {
+                self.main_chat().show_cancelled_input(text, images);
             }
             return vec![];
         }
@@ -3447,6 +3467,7 @@ impl App {
         let standalone = envelope
             .identity
             .is_some_and(|work| matches!(work.kind, ActorWorkKind::Compact { .. }));
+        let turn = envelope.identity.and_then(|work| work.turn_id());
         let result = self.chats[chat_idx].handle_event(envelope.event, plan_path);
 
         if let ChatEventResult::QueueItemConsumed {
@@ -3456,8 +3477,7 @@ impl App {
             already_displayed,
         } = result
         {
-            let notice = mcp_startup_notice
-                .map(|count| format!("{count} MCP servers are not ready; no MCP tools exposed"));
+            let notice = mcp_startup_notice.map(|count| format!("{count} {MCP_SERVERS_NOT_READY}"));
             if !already_displayed {
                 self.chats[chat_idx].show_user_message_with_notice(text, images, notice);
             } else if let Some(notice) = notice {
@@ -3521,7 +3541,7 @@ impl App {
                 }
                 ChatEventResult::Error(message) => {
                     self.status = Status::error();
-                    self.notify_run_error(message.clone());
+                    self.notify_run_error(message.clone(), turn);
                     self.terminalize_turn(&message);
                     if self.exit_on_done {
                         self.exit_request = ExitRequest::Error;
@@ -3538,7 +3558,7 @@ impl App {
                         CompactionStatus::Failed => {
                             let message =
                                 format!("{COMPACTION_FAILED}: {}", error.unwrap_or_default());
-                            self.notify_run_error(message);
+                            self.notify_run_error(message, turn);
                             Status::error()
                         }
                         CompactionStatus::Completed | CompactionStatus::Cancelled => Status::Idle,
@@ -3737,7 +3757,7 @@ impl App {
                     CommandOutcome::FrontendFeedback(feedback) => {
                         self.present_frontend_feedback(feedback)
                     }
-                    CommandOutcome::Failed(error) => self.notify(Notice::error(error.to_string())),
+                    CommandOutcome::Failed(error) => self.notify_command_error(error),
                     CommandOutcome::ManualCompaction(_) | CommandOutcome::Completed => break,
                 },
             }
@@ -4352,7 +4372,7 @@ impl App {
             | self.toasts.poll(self.toast_reader.load_full())
             | self.tick_file_picker()
             | self.tick_file_completion()
-            | self.command_palette.tick();
+            | self.command_palette.tick(self.model_picker.recents());
         dirty |= self.tick_chats();
         dirty |= self.sync_message_labels();
         while let Some(shown) = self.chats[0].take_splash_event() {
