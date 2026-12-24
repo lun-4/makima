@@ -560,9 +560,10 @@ impl<'t> EventLoop<'t> {
                 Ok(d) => dirty |= d,
                 Err(e) => break Err(e),
             }
+            let now = Instant::now();
             for (index, runtime) in self.sessions.iter_mut().enumerate() {
                 if !runtime.lock_lost {
-                    runtime.app.persist_input();
+                    runtime.app.persist_typing(now);
                 }
                 let changed = runtime.app.refresh_session_projection();
                 runtime.view_dirty |= changed;
@@ -1050,7 +1051,14 @@ impl<'t> EventLoop<'t> {
             .collect()
     }
 
+    fn save_drafts(&mut self) {
+        for runtime in &mut self.sessions {
+            runtime.save_drafts();
+        }
+    }
+
     fn shutdown(mut self) -> ShutdownReport {
+        self.save_drafts();
         self.startup_prepares.clear();
         self.model_discovery = Discovery::idle();
         self.drive_provider_usage(ProviderUsageInput::Shutdown);
@@ -1083,7 +1091,6 @@ impl<'t> EventLoop<'t> {
                 handles,
                 coordinator,
                 session_lock,
-                lock_lost,
                 deleted,
                 checkpoint,
                 ..
@@ -1097,9 +1104,6 @@ impl<'t> EventLoop<'t> {
             let settled_lock = settle_lock_state(session_lock, heartbeat_timeout);
             match settled_lock {
                 LockSettlement::Held(lease) => {
-                    if !lock_lost {
-                        app.persist_input();
-                    }
                     closed.push(ClosedSession {
                         lease: LockHeartbeat::spawn(lease, || {}),
                         journal: Arc::clone(&journal),

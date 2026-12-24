@@ -1,5 +1,6 @@
 use super::*;
 use crate::BUNDLE;
+use crate::app::session::DRAFT_SAVE_PAUSE;
 use makima_lua::InputPrefix;
 use test_case::test_case;
 
@@ -2321,6 +2322,55 @@ fn draft_mutations_reach_disk(delete: bool) {
         (!delete).then_some(TYPED_DRAFT)
     );
     assert!(loaded.messages().is_empty());
+}
+
+#[test]
+fn draft_is_saved_once_typing_pauses() {
+    const TICK: Duration = Duration::from_millis(1);
+    let mut app = test_app();
+    let start = Instant::now();
+    let edited = start + DRAFT_SAVE_PAUSE - TICK;
+    app.update(Msg::Paste(TYPED_DRAFT.into()));
+    app.persist_typing(start);
+    app.update(Msg::Paste(UNSENT_DRAFT.into()));
+    app.persist_typing(edited);
+    app.persist_typing(edited + DRAFT_SAVE_PAUSE - TICK);
+    assert!(!app.refresh_session_projection(), "saved while typing");
+
+    app.persist_typing(edited + DRAFT_SAVE_PAUSE);
+    assert!(app.refresh_session_projection());
+    let typed = format!("{TYPED_DRAFT}{UNSENT_DRAFT}");
+    assert_eq!(app.session_projection().draft(None), Some(typed.as_str()));
+}
+
+/// A crash loses at most what one second of typing adds, and a second of
+/// typing adds at most two records to the log.
+#[test]
+fn typing_without_a_pause_is_saved_about_once_a_second() {
+    const KEYS_PER_SECOND: u32 = 20;
+    const SECONDS: u32 = 10;
+    let mut app = test_app();
+    let start = Instant::now();
+    let (mut saves, mut unsaved_keys) = (0, 0);
+    for typed in 1..=KEYS_PER_SECOND * SECONDS {
+        app.update(Msg::Key(key(KeyCode::Char('x'))));
+        app.persist_typing(start + Duration::from_secs(1) / KEYS_PER_SECOND * typed);
+        saves += u32::from(app.refresh_session_projection());
+        let saved = app.session_projection().draft(None).map_or(0, str::len);
+        unsaved_keys = unsaved_keys.max(typed - saved as u32);
+    }
+    assert!(unsaved_keys <= KEYS_PER_SECOND, "{unsaved_keys} keys");
+    assert!((SECONDS..=2 * SECONDS).contains(&saves), "{saves} saves");
+}
+
+/// The chat left behind is not the one the next pause in typing is about.
+#[test]
+fn switching_chats_saves_the_draft_at_once() {
+    let mut app = app_with_subagent();
+    app.update(Msg::Paste(TYPED_DRAFT.into()));
+    app.run_builtin(BuiltinAction::NextChat);
+    app.refresh_session_projection();
+    assert_eq!(app.session_projection().draft(None), Some(TYPED_DRAFT));
 }
 
 #[test]

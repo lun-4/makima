@@ -1146,6 +1146,29 @@ fn new_session_is_listed_once_it_has_a_message(holding: Holding, listed: bool) {
     });
 }
 
+#[test_case(|event_loop| { event_loop.set_focused(1); None }; "tab_change")]
+#[test_case(|event_loop| Some(event_loop.remove_runtime(0)); "tab_close")]
+#[test_case(|event_loop| { event_loop.store_drafts(); None }; "suspend")]
+fn typing_is_saved_at_once_when_left(leave: fn(&mut EventLoop<'_>) -> Option<SessionRuntime>) {
+    const DRAFT: &str = "typed a moment ago";
+    with_saved_event_loop(|event_loop| {
+        let id = event_loop.sessions[0].id();
+        let (spare, _) = event_loop.blank_seed(None);
+        let spare = event_loop.ctx.spawn_active_runtime(spare).unwrap();
+        event_loop.push_runtime(spare);
+        let (manager, _) = event_loop.sessions[0].handles.manager_and_root();
+        event_loop.sessions[0].app.input_box.set_input(DRAFT.into());
+
+        let closed = leave(event_loop);
+
+        assert_eq!(manager.journal().projection().draft(None), Some(DRAFT));
+        smol::block_on(manager.journal().flush()).unwrap();
+        let saved = AppSession::load(id, &event_loop.ctx.storage).unwrap();
+        assert_eq!(saved.meta.input_draft.as_deref(), Some(DRAFT));
+        closed.into_iter().for_each(release_runtime);
+    });
+}
+
 /// A reload opens a tab that was never saved again as it was.
 #[test]
 fn reload_keeps_an_unsaved_tab() {

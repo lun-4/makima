@@ -438,6 +438,7 @@ pub struct App {
     loaded_chat: Option<AgentId>,
     plan_forms: HashMap<Option<AgentId>, (PlanForm, bool)>,
     parked_inputs: HashMap<Option<AgentId>, ParkedInput>,
+    unsaved_typing: Option<session::UnsavedTyping>,
     pub(crate) git_branch: GitBranch,
     pub(crate) storage_status: StoreStatus,
     pub(crate) storage_refusal: Option<String>,
@@ -689,6 +690,7 @@ impl App {
             loaded_chat: None,
             plan_forms: HashMap::new(),
             parked_inputs: HashMap::new(),
+            unsaved_typing: None,
             git_branch: GitBranch::new(config.context.cwd().to_path_buf()),
             storage_status: StoreStatus::Connected,
             storage_refusal: None,
@@ -1053,6 +1055,7 @@ impl App {
             .insert(self.loaded_chat, (previous, previous_pending));
         self.swap_input(chat);
         self.loaded_chat = chat;
+        self.persist_input();
     }
 
     fn swap_input(&mut self, chat: Option<AgentId>) {
@@ -2680,6 +2683,7 @@ impl App {
                     cmd.command.invoked_name(),
                     cmd.args
                 ));
+                self.persist_input();
                 self.file_completion.close();
                 return self
                     .dispatch_confirmed_command(
@@ -2975,18 +2979,12 @@ impl App {
 
     /// Clears {sub} from the input of {chat}, which need not be in front.
     pub(super) fn accept_submission_in(&mut self, chat: Option<AgentId>, sub: &Submission) {
-        let cleared = if chat == self.loaded_chat {
+        if chat == self.loaded_chat {
             self.input_box.accept_submission(sub);
-            self.input_box.buffer.holds("")
         } else if let Some(parked) = self.parked_inputs.get_mut(&chat) {
             self.input_box.accept_parked(parked, sub);
-            parked.unsaved_draft("").is_none()
-        } else {
-            false
-        };
-        if cleared && let Some(journal) = self.journal() {
-            journal.set_draft(chat, None);
         }
+        self.persist_input();
     }
 
     pub(crate) fn handle_submit(&mut self, sub: Submission) -> Vec<Action> {

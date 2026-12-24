@@ -110,6 +110,7 @@ impl EventLoop<'_> {
     /// non-empty. The lock stays with the runtime, for its teardown to release.
     pub(super) fn remove_runtime(&mut self, idx: usize) -> SessionRuntime {
         let mut rt = self.sessions.remove(idx);
+        rt.save_drafts();
         drain_session_tool_lifecycles(std::iter::once(&rt.handles));
         rt.handles.manager_and_root().0.retire_plugin_session();
         rt.cancel_background_work();
@@ -647,7 +648,7 @@ impl EventLoop<'_> {
     fn finish_replacement(
         &mut self,
         idx: usize,
-        old: SessionRuntime,
+        mut old: SessionRuntime,
         kind: Option<&SessionReplacementKind>,
         implementation: Option<String>,
     ) -> Result<(), String> {
@@ -657,6 +658,7 @@ impl EventLoop<'_> {
             .then(|| old.handles.manager_and_root().0.journal());
         let writer = old.checkpoint.clone();
         if matches!(kind, Some(SessionReplacementKind::Planning)) {
+            old.save_drafts();
             self.retire_in_background(Some(writer), old.park());
         } else {
             let retirement = self.retire_runtime(idx, old, ());
@@ -962,6 +964,7 @@ impl EventLoop<'_> {
     }
 
     pub(super) fn set_focused(&mut self, next: usize) {
+        self.sessions[self.focused].save_drafts();
         assign_session_focus(
             &mut self.sessions[self.focused].app,
             &mut self.focused,

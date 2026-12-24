@@ -1,8 +1,8 @@
 use std::collections::HashMap;
-use std::iter;
 use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 use crate::chat::{Chat, history_to_display_with_notes, history_to_display_with_target};
 use crate::components::DisplayRole;
@@ -24,9 +24,21 @@ use super::{App, Mode, Notice};
 #[cfg(test)]
 mod test_support;
 
+/// How long typing has to stop before the draft is saved.
+pub(super) const DRAFT_SAVE_PAUSE: Duration = Duration::from_millis(300);
+/// How long typing without such a pause can stay unsaved.
+pub(super) const DRAFT_SAVE_LIMIT: Duration = Duration::from_millis(900);
+
 const DORMANT_AGENT_TEXT: &str = "Dormant";
 const CLOSED_AGENT_TEXT: &str = "Closed";
 const RETIRED_AGENT_TEXT: &str = "Retired";
+
+/// Typing that is not saved yet.
+pub(super) struct UnsavedTyping {
+    since: Instant,
+    last_edit: Instant,
+    text_version: (u64, u64),
+}
 
 impl App {
     pub(crate) fn journal(&self) -> Option<Arc<SessionJournal>> {
@@ -76,25 +88,62 @@ impl App {
         Dirty::YES
     }
 
-    /// Saves every chat's draft that changed. A parked one can still be
-    /// unsaved, as its chat may be left right after an edit.
+    /// Saves the drafts once typing pauses, or has gone on for a while. Every
+    /// save writes a whole draft to the log, so not every key gets one.
+    pub(crate) fn persist_typing(&mut self, now: Instant) {
+        let Some(journal) = self.journal() else {
+            return;
+        };
+        if self.unsaved_drafts(&journal.projection()).next().is_none() {
+            self.unsaved_typing = None;
+            return;
+        }
+        let buffer = &self.input_box.buffer;
+        let text_version = (buffer.generation(), buffer.version());
+        let typing = self.unsaved_typing.get_or_insert(UnsavedTyping {
+            since: now,
+            last_edit: now,
+            text_version,
+        });
+        if typing.text_version != text_version {
+            typing.text_version = text_version;
+            typing.last_edit = now;
+        }
+        if now.duration_since(typing.last_edit) >= DRAFT_SAVE_PAUSE
+            || now.duration_since(typing.since) >= DRAFT_SAVE_LIMIT
+        {
+            self.persist_input();
+        }
+    }
+
+    /// Saves every draft that changed, at once.
     pub(crate) fn persist_input(&mut self) {
+        // The rewind saves its prompt as the draft before the input shows it.
         if self.restore_in_progress || self.rewind_pending {
             return;
         }
-        let saved = |chat| self.state.projection.draft(chat).unwrap_or_default();
+        if let Some(journal) = self.journal() {
+            for (chat, draft) in self.unsaved_drafts(&journal.projection()) {
+                journal.set_draft(chat, Some(draft));
+            }
+        }
+        self.unsaved_typing = None;
+    }
+
+    fn unsaved_drafts<'a>(
+        &'a self,
+        saved: &'a SessionJournalSnapshot,
+    ) -> impl Iterator<Item = (Option<AgentId>, String)> + 'a {
+        let saved = |chat| saved.draft(chat).unwrap_or_default();
         let typed = self.input_box.unsaved_draft(saved(self.loaded_chat));
         let parked = self
             .parked_inputs
             .iter()
-            .map(|(chat, input)| (*chat, input.unsaved_draft(saved(*chat))));
-        for (chat, draft) in iter::once((self.loaded_chat, typed)).chain(parked) {
-            if draft.is_some()
-                && let Some(journal) = self.journal()
-            {
-                journal.set_draft(chat, draft);
-            }
-        }
+            .filter_map(move |(chat, input)| Some((*chat, input.unsaved_draft(saved(*chat))?)));
+        typed
+            .map(|draft| (self.loaded_chat, draft))
+            .into_iter()
+            .chain(parked)
     }
 
     pub(super) fn session_cost(&self) -> Option<f64> {

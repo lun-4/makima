@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use color_eyre::Result;
+use tracing::warn;
 
 use makima_agent::AgentId;
 use makima_agent::actor::ActorIdentity;
@@ -19,11 +21,13 @@ use crate::components::input::Submission;
 use crate::terminal;
 use ratatui::DefaultTerminal;
 
+use super::runtime::bounded_session_op;
 use super::{
     ConfigTarget, DefaultsSave, EventLoop, InternalEvent, NOT_LIVE_ERR, SessionStatus,
     dispatch_mode_commit, dispatch_option_change, prepare_terminal_handoff,
 };
 
+const SUSPEND_SAVE_TIMEOUT: Duration = Duration::from_millis(500);
 const MOVED_BACKGROUND_PREFIX: &str = "Moved to the background: ";
 
 pub(super) enum WakeOperation {
@@ -98,6 +102,7 @@ impl EventLoop<'_> {
     /// Lends the terminal to {run} (an editor, a suspend) with input paused;
     /// the terminal's focus is unknown until the next event proves it.
     fn hand_off_terminal<T>(&mut self, run: impl FnOnce(&mut DefaultTerminal) -> T) -> T {
+        self.save_drafts();
         prepare_terminal_handoff(
             self.sessions.iter_mut().map(|rt| &mut rt.app),
             &mut self.terminal_focused,
@@ -108,6 +113,25 @@ impl EventLoop<'_> {
         };
         self.terminal_focused = false;
         result
+    }
+
+    /// Saves the drafts and waits, for a moment at most, until the store has
+    /// them: a suspend stops the writers too.
+    pub(super) fn store_drafts(&mut self) {
+        self.save_drafts();
+        let stored = smol::block_on(bounded_session_op(
+            async {
+                for runtime in &self.sessions {
+                    let drained = runtime.checkpoint.drain().await;
+                    drained.map_err(|error| error.to_string())?;
+                }
+                Ok(())
+            },
+            SUSPEND_SAVE_TIMEOUT,
+        ));
+        if let Err(error) = stored {
+            warn!(%error, "drafts were not stored before the suspend");
+        }
     }
 
     pub(super) fn target_runtime_index(&self, target: &AgentRef) -> Result<usize, String> {
@@ -375,7 +399,10 @@ impl EventLoop<'_> {
             Action::Btw(question, images) => {
                 self.sessions[idx].app.start_btw(question, images);
             }
-            Action::Suspend => self.hand_off_terminal(terminal::suspend),
+            Action::Suspend => {
+                self.store_drafts();
+                self.hand_off_terminal(terminal::suspend);
+            }
             Action::Bell => terminal::ring_bell(),
             Action::RefreshModels => self.refresh_models(),
             Action::ManualExit => self.sessions[idx].notifications.on_manual_exit(),

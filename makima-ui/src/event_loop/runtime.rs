@@ -447,6 +447,14 @@ impl SessionRuntime {
             .filter(|target| target.validate_live().is_ok())
     }
 
+    /// Saves what was typed since the last save. A session that lost its lock
+    /// has nothing to save to.
+    pub(super) fn save_drafts(&mut self) {
+        if !self.lock_lost {
+            self.app.persist_input();
+        }
+    }
+
     pub(super) fn cancel_background_work(&mut self) {
         if let Some(trigger) = self.lifetime_trigger.take() {
             trigger.cancel();
