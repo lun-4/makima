@@ -477,12 +477,11 @@ local function stream(state, model, ctx, request, emit)
   end
   request.fast = false
   if data.route == "messages" then
-    return http.post_stream(
+    return anthropic.post(
       ctx,
       auth.endpoint .. MESSAGES_PATH,
       headers(state, auth, true, anthropic.headers()),
       anthropic.build_request(request, claude_dialect(model, data)),
-      anthropic.stream,
       emit
     )
   elseif data.route == "responses" then

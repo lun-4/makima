@@ -1,4 +1,5 @@
 local anthropic = require("providers.anthropic")
+local stale = require("tests.support.stale_thinking")
 local t = require("makima.test_helpers")
 
 local EPHEMERAL = { type = "ephemeral" }
@@ -6,6 +7,7 @@ local EMPTY_TEXT = "(empty)"
 local UNPARSED_ERROR = "upstream exploded"
 local FALLBACK_MAX_TOKENS = 32000
 local FALLBACK_HIGH_BUDGET = 19660
+local URL = "https://messages.example.invalid"
 
 local function sse(events)
   local frames = {}
@@ -47,6 +49,26 @@ t.case("requires_adaptive", function()
     ["claude-proxy/claude-opus-5"] = true,
   }) do
     t.eq(anthropic.requires_adaptive(id), expected, id)
+  end
+end)
+
+t.case("binds_thinking", function()
+  for id, expected in pairs({
+    ["claude-opus-5-6"] = true,
+    ["claude-sonnet-5-6-1m"] = true,
+    ["claude-haiku-5-5"] = true,
+    ["claude-fable-5-1"] = true,
+    ["global.anthropic.claude-opus-5-5"] = true,
+    ["claude-haiku-6"] = true,
+    ["claude-fable-5"] = false,
+    ["claude-opus-5"] = false,
+    ["claude-opus-5-20260630"] = false,
+    ["claude-opus-4-8"] = false,
+    ["claude-haiku-4-5-20251001"] = false,
+    ["claude-3-7-sonnet-20250219"] = false,
+    ["glm-5.2"] = false,
+  }) do
+    t.eq(anthropic.binds_thinking(id), expected, id)
   end
 end)
 
@@ -126,11 +148,50 @@ t.case("build_request", function()
   t.same(body.thinking, { type = "enabled", budget_tokens = 19200 })
   t.same(body.tools[2], { name = "b", input_schema = {}, cache_control = EPHEMERAL })
   t.eq(body.tools[1].cache_control, nil)
-  t.eq(
-    anthropic.beta_header(request("claude-sonnet-4-5-1m", nil, { fast = true })),
-    "fast-mode-2026-02-01,context-1m-2025-08-07"
-  )
+  t.eq(anthropic.beta_header(request("claude-opus-5-1m", nil, { fast = true })), "fast-mode-2026-02-01")
   t.eq(anthropic.beta_header(request("claude-sonnet-4-5")), nil)
+  t.eq(
+    anthropic.beta_header(request("claude-opus-5", nil, { fast = true }), true),
+    "fast-mode-2026-02-01,thinking-binding-controls-2026-08-01"
+  )
+end)
+
+t.case("the_binding_setting_never_joins_thinking_that_is_off", function()
+  local off = { thinking = { type = "disabled" }, messages = {} }
+  anthropic.drop_stale_thinking(off)
+  t.same(off, { thinking = { type = "disabled" }, messages = {} })
+  local on = { thinking = { type = "adaptive" } }
+  anthropic.drop_stale_thinking(on)
+  t.same(on.thinking, { type = "adaptive", block_binding = { prefix_mismatch_behavior = "drop_block" } })
+end)
+
+local function posted(messages, responses)
+  local ctx = t.provider_ctx(responses)
+  local body = anthropic.build_request(request("claude-opus-5-6", nil, { messages = messages }))
+  local result, err = anthropic.post(ctx, URL, {}, body, t.recorder())
+  return ctx.requests, result, err
+end
+
+t.case("a_refusal_of_stale_thinking_is_answered_once", function()
+  local reply = sse({ { type = "message_stop" } })
+  local sent, result = posted(stale.messages(), { stale.refusal(), reply })
+  assert(result)
+  t.eq(#sent, 2)
+  local _, err
+  sent, _, err = posted(stale.messages(), { stale.refusal(), stale.refusal() })
+  t.eq(#sent, 2)
+  t.eq(err.status, 400)
+  sent, _, err = posted(stale.messages(), { t.response({ "prompt is too long" }, { status = 400 }) })
+  t.eq(#sent, 1)
+  t.eq(err.message, "prompt is too long")
+end)
+
+t.case("a_turn_of_only_thinking_keeps_its_place_without_it", function()
+  local messages = stale.messages()
+  messages[2].content = { messages[2].content[1] }
+  local sent = posted(messages, { stale.refusal(), sse({ { type = "message_stop" } }) })
+  local resent = makima.json.decode(sent[2].body).messages
+  t.same(resent[2], { role = "assistant", content = { { type = "text", text = EMPTY_TEXT } } })
 end)
 
 t.case("unknown_window_falls_back", function()

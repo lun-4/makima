@@ -384,7 +384,7 @@ info, 3 as warn and 4 as error. 5 (OFF) drops the notice.
 
 - `{msg}` (`string`) Notice text.
 - `{level?}` (`string|integer?`) Optional. "info" (the default), "warn" or "error"; "trace" and "debug" show as info. Or a `vim.log.levels` number from 0 to 5. Any other value raises an error.
-- `{opts?}` (`table?`) Optional. `title` (string) labels the notice. `key` (string), `timeout_ms` (integer), `session_id` (string) and `agent_id` (string) are hints for the handler. Other keys reach the handler untouched.
+- `{opts?}` (`table?`) Optional. `title` (string) labels the notice. `key` (string), `timeout_ms` (integer), `session_id` (string), `agent_id` (string) and `turn_id` (string) are hints for the handler. Other keys reach the handler untouched.
 
 **Returns:** (`boolean|nil`, `string|nil`) true, or nil and an error when the calling invocation has expired.
 
@@ -1346,8 +1346,9 @@ an id another plugin already owns fails and names both plugins.
   `id` (string) Required. The provider part of `provider/model` specs,
   made of ASCII letters, digits, `-`, `_` and `.`, not starting with `.`.
   `display_name` (string) Required.
-  `models` (table) Model descriptors: `id` plus optional
-  `context_window`, `max_output_tokens`, `pricing`, `pricing_schedule`
+  `models` (table) Model descriptors: `id` plus optional `unlisted_ids`
+  (other ids for the model, which no list shows but a user may still name
+  or allow; excluding `id` excludes them too), `context_window`, `max_output_tokens`, `pricing`, `pricing_schedule`
   (`{ windows = { { start, end } }, weekdays_only?, multiplier }`, whole
   UTC hours that scale `pricing` by `multiplier`), `supports_thinking`,
   `requires_thinking`, `thinking_levels`, `supports_vision`,
@@ -1378,6 +1379,13 @@ an id another plugin already owns fails and names both plugins.
   `max_request_image_bytes` several images leave at once, so that the next
   ones do not change the start of the request, which is what a provider
   caches.
+  `api_prices` (table) Optional. `{ id, pricing }` rows with what the
+  models would cost over their vendor's API, for a provider that is paid
+  in another way, such as a subscription. A row also prices every longer id
+  its `id` starts, and the longest one wins, so models that the provider no
+  longer lists keep a price. Makima only estimates with these, as `makima
+  stats` does for usage without a recorded cost. They never become the
+  cost of a turn, and a model's own `pricing` goes first.
   `prepare` (function) Required. `prepare(ctx, model, config)` returns an
   instance for one model descriptor, optionally followed by an adjusted
   descriptor with the same id, or nil plus an error. `config` is the
@@ -1400,9 +1408,12 @@ an id another plugin already owns fails and names both plugins.
   in the login picker, after the providers without one.
   `auth_status` (function) Optional. `auth_status(ctx, config)` returns
   `{ state, detail? }`, where `state` is `saved`, `env`, `configured`,
-  `missing` or `failed` (the check could not tell, shown as an error and
-  treated as missing). It must work without credentials. Without it, the
-  provider counts as logged in while its credentials file exists.
+  `missing` (known to be logged out) or `failed` (the check could not
+  tell; `detail` says why, for the log and the user). It must work without
+  credentials. The provider's models are listed only while the state is
+  `saved`, `env` or `configured`, so it must not report `missing` when a
+  request would work. Without it, the provider counts as logged in while its credentials
+  file exists, or always when it has no login method.
   `logout` (function) Optional. `logout(ctx)`. Without it, logout
   deletes the credentials file.
   `docs` (table) Optional. What the providers reference page says
@@ -1770,7 +1781,12 @@ The returned table is the model, as `makima.model.info` describes it.
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Agent context.
 - `{opts?}` (`table?`) Optional fields:
   - `tier` (`string?`) target tier, one of `"weak"`, `"medium"`, `"strong"`.
-    Clamped to the parent tier so you cannot escalate.
+    Clamped to the parent tier so you cannot escalate. The model the user
+    assigned to the tier is tried first, then the agent's own provider,
+    then the other providers you are logged in to. When none has the tier, the
+    next one up is tried, and at last you get the agent's own model. The
+    user gets a notice when an assigned model, or a provider whose login
+    check failed, had to be passed over.
   - `model` (`table|string?`) an exact model: any table carrying `provider`
     and `id`, or its `"provider/model-id"` text. Takes precedence over `tier`.
 
@@ -3847,11 +3863,15 @@ if err then return end
 ### `makima.fs.read()` {#makima-fs-read}
 
 ```lua
-makima.fs.read({path})
+makima.fs.read({path}, {opts?})
 ```
 
-Read the entire file at {path} as a UTF-8 string.
-If the file contains bytes that are not valid UTF-8, this function throws.
+Read the file at {path} as a UTF-8 string. Pass {opts} to read only some
+lines, such as the end of a log.
+Returns nil plus an error message if the text read is over 128 MiB, not
+valid UTF-8, or more than the plugin VM has room for. Skipped lines do not
+count, so tailing a huge log works. They do count in a file that reports no
+size, such as a device, because it may never end.
 Use `read_bytes` for binary files.
 
 Requires the `fs_read` [plugin permission](#plugin-permissions).
@@ -3859,6 +3879,7 @@ Requires the `fs_read` [plugin permission](#plugin-permissions).
 **Parameters:**
 
 - `{path}` (`string`) Absolute or relative file path. `~/` is expanded to the home directory.
+- `{opts?}` (`table?`) `offset` is the 1-based line to start at (default 1, and `0` means 1). A negative value counts back from the end, so `-50` reads the last 50 lines; a trailing newline does not open a new line. An offset past the end returns an empty string. `limit` is the max number of lines, `0` or omitted reads to the end. Lines keep their `\n`.
 
 **Returns:** (`string?`, `string?`) File contents, or nil plus an error message.
 
@@ -3870,6 +3891,7 @@ if err then
   makima.log.warn("could not read config: " .. err)
   return
 end
+local tail = makima.fs.read("server.log", { offset = -50 })
 ```
 
 ---
@@ -3877,17 +3899,21 @@ end
 ### `makima.fs.read_bytes()` {#makima-fs-read_bytes}
 
 ```lua
-makima.fs.read_bytes({path})
+makima.fs.read_bytes({path}, {opts?})
 ```
 
-Read the entire file at {path} as raw bytes, returned as a Luau buffer.
-Useful for binary files or when you need to pass the data to `makima.base64.encode`.
+Read the file at {path} as raw bytes in a Luau buffer. Pass {opts} to read
+a byte range.
+Returns nil plus an error message if the bytes read are over 128 MiB or
+more than the plugin VM has room for.
+Use it for binary files or data headed for `makima.base64.encode`.
 
 Requires the `fs_read` [plugin permission](#plugin-permissions).
 
 **Parameters:**
 
 - `{path}` (`string`) Absolute or relative file path. `~/` is expanded to the home directory.
+- `{opts?}` (`table?`) `offset` is the 0-based byte to start at (default 0). A negative value counts back from the end, so `-1024` reads the last 1024 bytes. `len` is the max number of bytes, omitted reads to the end.
 
 **Returns:** (`buffer?`, `string?`) File bytes as a Luau buffer, or nil plus an error message.
 
@@ -3897,6 +3923,7 @@ Requires the `fs_read` [plugin permission](#plugin-permissions).
 local buf, err = makima.fs.read_bytes("image.png")
 if err then return end
 local encoded = makima.base64.encode(buf)
+local header = makima.fs.read_bytes("image.png", { len = 8 })
 ```
 
 ---
@@ -9627,6 +9654,28 @@ function M.cut(view, out, reason, timeout_secs, started_at, limits)
 --
 -- Ported from polytoken's default plan specification (plan_spec_default.md);
 -- keep in sync with upstream.
+```
+
+### `require("makima.regular_file")`
+
+```lua
+-- Keeps the file tools away from paths that are neither a file nor a
+-- directory. Opening a FIFO blocks until something writes to it, so a tool
+-- that reads one hangs until the user cancels it.
+
+local M = {}
+
+-- Why {path} cannot be read as a file, or nil. {meta} is what
+-- `makima.fs.metadata` returned for it. A missing path and a directory pass:
+-- each tool has its own answer to those.
+function M.check(path, meta)
+  if meta and not meta.is_file and not meta.is_dir then
+    return path .. " is not a regular file"
+  end
+  return nil
+end
+
+return M
 ```
 
 ### `require("makima.scroll")`

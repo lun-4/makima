@@ -364,7 +364,7 @@ impl<'t> EventLoop<'t> {
             let warn_tx = warn_tx.clone();
             move |message| warn_tx.try_send(message.to_owned()).is_ok()
         });
-        let catalog = ModelCatalog::offline(Arc::clone(&providers), &model_policy);
+        let catalog = ModelCatalog::new(Arc::clone(&providers), Arc::clone(&model_policy));
 
         let notifier = terminal::TerminalNotifier::new(ui_config.notifications);
         let model_capabilities = ModelCapabilityCache::provider_adjusted(Arc::clone(&providers), {
@@ -374,11 +374,16 @@ impl<'t> EventLoop<'t> {
             }
         });
         let model_completion = Arc::new(ModelArgSource::new(
-            catalog.models(),
+            catalog.clone(),
             Arc::clone(&model_capabilities),
         ));
         let theme_completion = Arc::new(ThemeArgSource::new(
             crate::theme::default_provider().clone(),
+        ));
+        let (mcp_handle, mcp_config_errors) = smol::block_on(mcp::start(
+            &cwd,
+            project_config.clone(),
+            command_registry.clone(),
         ));
         let (command_runtime, command_rx) = CommandRuntime::new(
             &commands,
@@ -387,8 +392,6 @@ impl<'t> EventLoop<'t> {
             theme_completion,
         );
         let command_runtime = Arc::new(command_runtime);
-        let (mcp_handle, mcp_config_errors) =
-            smol::block_on(mcp::start(&cwd, project_config.clone()));
         let mut ctx = SpawnCtx {
             initial_model_override: explicit_model,
             workspace_cwd: cwd.to_string_lossy().into_owned(),
@@ -444,13 +447,12 @@ impl<'t> EventLoop<'t> {
             startup_warnings,
         );
 
-        let orchestration = Arc::new(AgentOrchestration::new(ctx.catalog.models()));
+        let orchestration = Arc::new(AgentOrchestration::default());
         ctx.catalog.attach(&orchestration);
         ctx.lua_event_handle
             .install_orchestration_services(orchestration.clone());
         let model_discovery = discover_models(
             &ctx.catalog,
-            Arc::clone(&ctx.model_policy),
             model.id.provider.to_string(),
             warn_tx.clone(),
             internal_tx.clone(),

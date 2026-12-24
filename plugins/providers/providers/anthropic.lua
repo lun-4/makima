@@ -2,31 +2,51 @@
 -- Anthropic API and Bedrock.
 
 local codec = require("providers.codec")
+local http = require("providers.http")
 local sse = require("providers.sse")
 local thinking = require("providers.thinking")
 
 local M = {}
 
-M.LONG_CONTEXT_BETA = "context-1m-2025-08-07"
 M.API_VERSION = "2023-06-01"
 M.CONTEXT_WINDOW = 200000
 M.LONG_CONTEXT_WINDOW = 1000000
 M.MAX_OUTPUT_TOKENS = 128000
+-- Lets a request carry `thinking.block_binding`, which is an error without it.
+M.BINDING_BETA = "thinking-binding-controls-2026-08-01"
 
 local FALLBACK_MAX_TOKENS = 32000
 local EMPTY_TEXT = "(empty)"
 local EPHEMERAL = { type = "ephemeral" }
 local CACHED_TAIL_MESSAGES = 2
 local LONG_CONTEXT_SUFFIX = "%-1m$"
+-- https://platform.claude.com/docs/en/models/overview
+local LONG_CONTEXT_SINCE = { 4, 6 }
+-- https://platform.claude.com/docs/en/build-with-claude/vision
+local MAX_IMAGES = 100
+local LONG_CONTEXT_MAX_IMAGES = 600
+-- https://platform.claude.com/docs/en/api/errors allows 128 MB for the whole
+-- request. The rest is for the text: a million tokens of it take about 4 MB,
+-- before JSON escapes and thinking signatures.
+local MAX_REQUEST_IMAGE_BYTES = 110000000
 local FAST_BETA = "fast-mode-2026-02-01"
+-- The one model whose fast mode still asks for `FAST_BETA`.
+local FAST_BETA_MODEL = "claude-opus-5"
+-- https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks
+-- Fable 5.1 is the oldest model that checks what came before a thinking block.
+local BINDS_THINKING_SINCE = { 5, 1 }
+-- The part of the refusal that Anthropic says to match on.
+local STALE_THINKING = "The block is bound to a different conversation"
 local UNPARSED_ERROR_STATUS = 400
 local OPUS = "opus"
 local ADAPTIVE_SINCE = { 5, 0 }
 local ADAPTIVE_SINCE_OPUS = { 4, 7 }
 local ADAPTIVE_OPTIONAL_SINCE = { 4, 6 }
 local MAX_MINOR_DIGITS = 2
+local DISABLED = "disabled"
 -- The Claude 5 models that take `type = "disabled"`. The others answer 400.
 local TAKES_DISABLED = { opus = "5.0", sonnet = "5.0", haiku = "5.5" }
+local THINKING_BLOCKS = { thinking = true, redacted_thinking = true }
 local STOP_REASONS = { end_turn = "end_turn", tool_use = "tool_use", max_tokens = "max_tokens" }
 local DELTA_USAGE_FIELDS = {
   "input_tokens",
@@ -77,6 +97,12 @@ local function is_replayable(block)
   return true
 end
 
+local function fill_empty(content)
+  if #content == 0 then
+    content[1] = { type = "text", text = EMPTY_TEXT }
+  end
+end
+
 -- Unreplayable blocks are dropped, an empty message says so, and the last
 -- non-thinking block of the final two messages is marked for caching.
 function M.convert_messages(messages)
@@ -88,12 +114,10 @@ function M.convert_messages(messages)
         content[#content + 1] = wire_block(block)
       end
     end
-    if #content == 0 then
-      content[1] = { type = "text", text = EMPTY_TEXT }
-    end
+    fill_empty(content)
     if index + CACHED_TAIL_MESSAGES > #messages then
       for i = #content, 1, -1 do
-        if content[i].type ~= "thinking" and content[i].type ~= "redacted_thinking" then
+        if not THINKING_BLOCKS[content[i].type] then
           content[i].cache_control = EPHEMERAL
           break
         end
@@ -126,10 +150,10 @@ function M.claude_name(model_id)
 end
 
 -- The version and family of a Claude id, or nil for another model. Legacy ids
--- put the version first, and a longer number where the minor version goes is a
--- release date.
+-- put the version first, a longer number where the minor version goes is a
+-- release date, and the 1 of a `-1m` suffix is no version.
 local function claude_version(model_id)
-  local name = M.claude_name(model_id)
+  local name = M.claude_name((M.strip_long_context(model_id)))
   if not name then
     return nil
   end
@@ -142,11 +166,53 @@ local function claude_version(model_id)
   end
 end
 
+-- The release a Claude id names, such as `opus 5.6`, and its family. Dated,
+-- prefixed and `-1m` ids name the same release as the plain one. Nil for an id
+-- without a version.
+function M.release(model_id)
+  local version, family = claude_version(model_id)
+  if version then
+    return string.format("%s %d.%d", family or "", version[1], version[2]), family
+  end
+end
+
 -- Claude 5 models, and Opus from 4.7, take adaptive thinking and reject
 -- `type = "enabled"`.
 function M.requires_adaptive(model_id)
   local version, family = claude_version(model_id)
   return family ~= nil and at_least(version, family == OPUS and ADAPTIVE_SINCE_OPUS or ADAPTIVE_SINCE)
+end
+
+-- Whether the model refuses thinking it gets back once the system prompt, the
+-- tools or an earlier message changed. Every Claude since 5.1 may.
+function M.binds_thinking(model_id)
+  local version, family = claude_version(model_id)
+  return family ~= nil and at_least(version, BINDS_THINKING_SINCE)
+end
+
+local function strip_thinking(messages)
+  for _, message in ipairs(messages) do
+    local content = {}
+    for _, block in ipairs(message.content) do
+      if not THINKING_BLOCKS[block.type] then
+        content[#content + 1] = block
+      end
+    end
+    fill_empty(content)
+    message.content = content
+  end
+end
+
+-- Has the API leave out the thinking in {body} that a change before it
+-- outdated, where it would refuse the request. This needs `BINDING_BETA` and a
+-- model that binds thinking. The setting is an error in a body that turns
+-- thinking off, which sends none back instead.
+function M.drop_stale_thinking(body)
+  if body.thinking.type == DISABLED then
+    strip_thinking(body.messages)
+  else
+    body.thinking.block_binding = { prefix_mismatch_behavior = "drop_block" }
+  end
 end
 
 -- How {model} takes thinking: an effort when it only thinks adaptively, else a
@@ -170,7 +236,7 @@ end
 local function apply_thinking(body, request, dialect)
   local sent = thinking.sends(request.thinking, dialect, thinking.max_budget(request.model))
   if sent == "off" then
-    body.thinking = dialect.off and { type = "disabled" } or nil
+    body.thinking = dialect.off and { type = DISABLED } or nil
   elseif not dialect.budget then
     -- These models omit thinking text unless asked for the summary.
     body.thinking = { type = "adaptive", display = "summarized" }
@@ -197,12 +263,34 @@ function M.build_body(request, dialect)
   return body
 end
 
--- A `-1m` model id asks for the long context window: the API takes the id
--- without the suffix plus `LONG_CONTEXT_BETA`. Returns the bare id and whether
--- the suffix was there.
+-- A `-1m` suffix on a model id is makima's own. The API takes the id without it
+-- and needs no beta header for a 1M window. Returns the bare id and whether the
+-- suffix was there.
 function M.strip_long_context(model_id)
   local bare, count = model_id:gsub(LONG_CONTEXT_SUFFIX, "")
   return bare, count > 0
+end
+
+-- The context window an id tells. Every Claude since 4.6 has the long one, so a
+-- new model gets it before a listing reports it. An id without a version has it
+-- only with the `-1m` suffix.
+function M.context_window(model_id)
+  local version = claude_version(model_id)
+  local _, long = M.strip_long_context(model_id)
+  if version then
+    long = at_least(version, LONG_CONTEXT_SINCE)
+  end
+  return long and M.LONG_CONTEXT_WINDOW or M.CONTEXT_WINDOW
+end
+
+-- The context window of descriptor {model}, by its id when it has none, how many
+-- images one request may carry, which depends on the window, and for a Claude
+-- model how large they may be together.
+function M.limits(model)
+  local window = model.context_window or M.context_window(model.id)
+  local claude = M.claude_name(model.id)
+  local images = claude and window > M.CONTEXT_WINDOW and LONG_CONTEXT_MAX_IMAGES or MAX_IMAGES
+  return window, images, claude and MAX_REQUEST_IMAGE_BYTES or nil
 end
 
 -- The Anthropic API body.
@@ -216,13 +304,15 @@ function M.build_request(request, dialect)
   return body
 end
 
-function M.beta_header(request)
+-- The `anthropic-beta` header, or nil. {binding} adds `BINDING_BETA`.
+function M.beta_header(request, binding)
+  local model_id = M.strip_long_context(request.model.id)
   local betas = {}
-  if request.fast then
+  if request.fast and model_id:match("[^/]*$") == FAST_BETA_MODEL then
     betas[#betas + 1] = FAST_BETA
   end
-  if select(2, M.strip_long_context(request.model.id)) then
-    betas[#betas + 1] = M.LONG_CONTEXT_BETA
+  if binding then
+    betas[#betas + 1] = M.BINDING_BETA
   end
   return #betas > 0 and table.concat(betas, ",") or nil
 end
@@ -348,6 +438,25 @@ function M.stream(response, emit)
     end
     return type(value) == "table" and value.type or "", value
   end, emit)
+end
+
+-- Runs {send}`()`, which sends {body}. When the API refuses stale thinking, runs
+-- it once more with no thinking in the messages, which is valid everywhere,
+-- also where nobody knows `block_binding`.
+function M.resend_stale(body, send)
+  local result, err = send()
+  if result == nil and http.message(err):find(STALE_THINKING, 1, true) then
+    strip_thinking(body.messages)
+    return send()
+  end
+  return result, err
+end
+
+-- POSTs {body} to {url} and decodes the reply, see `M.resend_stale`.
+function M.post(ctx, url, headers, body, emit)
+  return M.resend_stale(body, function()
+    return http.post_stream(ctx, url, headers, body, M.stream, emit)
+  end)
 end
 
 return M

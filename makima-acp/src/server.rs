@@ -1,9 +1,11 @@
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io::{BufWriter, Write};
 use std::iter;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use agent_client_protocol_schema::{
@@ -21,7 +23,8 @@ use flume::{Receiver, Sender};
 use makima_agent::cancel::SessionCancellation;
 use makima_agent::config_change::ConfigChangeError;
 use makima_agent::headless::{
-    self, FrontendProfile, InteractiveInputSender, InteractiveParams, WorkCancel, call_names,
+    self, FrontendProfile, InteractiveInputSender, InteractiveParams, ProviderPreparation,
+    WorkCancel, call_names,
 };
 use makima_agent::permissions::PermissionAnswer;
 use makima_agent::session::coordinator::{SessionCoordinatorError, SessionCoordinatorHandle};
@@ -34,22 +37,26 @@ use makima_agent::session::{
 use makima_agent::tools::{QuestionMode, ToolRegistry};
 use makima_agent::{AgentManagerHandle, AgentRef, CancelScope, ModeError, TurnId, TurnTicket};
 use makima_commands::{
-    AgentTurn, CommandFuture, CommandOutcome, CommandRegistry, InputDispatch, PresentedCommand,
-    TargetHandle,
+    AgentTurn, CommandError, CommandFuture, CommandOutcome, CommandRegistry, InputDispatch,
+    PresentedCommand, TargetHandle,
 };
 use makima_config::project::{self, TrustMode};
 use makima_config::{PermissionsConfig, ProjectConfig, TrustConfig};
 use makima_domain::LockExt;
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::orchestration::{
-    AgentOrchestration, BoundHeadless, HeadlessServices, ModelCatalog, PinnedCommandHost,
-    PinnedCommandTarget, TrustedTarget,
+    AUTH_CHECK_BOUND, AgentOrchestration, BoundHeadless, HeadlessServices, ModelCatalog,
+    PinnedCommandHost, PinnedCommandTarget, TrustedTarget,
 };
-use makima_providers::provider::BoxFuture;
-use makima_providers::{Message, TokenUsage};
+use makima_providers::provider::{BoxFuture, failing};
+use makima_providers::{Message, PreparedProvider, ProviderRegistry, TokenUsage};
 use makima_storage::StateDir;
 use makima_storage::session_lock;
 use makima_storage::session_state::StoredAgentConfig;
+#[cfg(target_os = "linux")]
+use rustix::event::{PollFd, PollFlags, poll};
+#[cfg(target_os = "linux")]
+use rustix::io::retry_on_intr;
 use serde::Serialize;
 use serde_json::Value;
 use smol::io::AsyncBufReadExt;
@@ -360,7 +367,10 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
 
     let mut server = Server {
         out_tx,
-        catalog: ModelCatalog::offline(Arc::clone(&params.providers), &params.model_policy),
+        catalog: ModelCatalog::new(
+            Arc::clone(&params.providers),
+            Arc::clone(&params.model_policy),
+        ),
         session: None,
         elicitation: false,
         supports_boolean: false,
@@ -368,11 +378,9 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
         dispatch: None,
     };
 
-    let _discovery = server.catalog.discover(
-        Arc::clone(&params.model_policy),
-        params.model.id.provider.to_string(),
-        |_| {},
-    );
+    let _discovery = server
+        .catalog
+        .discover(params.model.id.provider.to_string(), |_| {});
     let (in_tx, in_rx) = flume::unbounded::<String>();
     let _reader_task = smol::spawn(read_stdin(in_tx));
     let next_line = || async {
@@ -409,9 +417,12 @@ pub async fn serve(params: AcpParams) -> color_eyre::Result<()> {
         // Nobody would read what the work in flight reports.
         smol::future::or(
             finish_in_flight(session, params.config.background_wait_limit()),
-            async {
-                let _ = output_closed.recv_async().await;
-            },
+            smol::future::or(
+                async {
+                    let _ = output_closed.recv_async().await;
+                },
+                reader_gone(std::io::stdout()),
+            ),
         )
         .await;
     }
@@ -436,6 +447,27 @@ async fn write_messages(out_rx: Receiver<Value>, output: impl Write) {
             return;
         }
     }
+}
+
+/// Resolves once nobody can read {output} any more. The writer only learns
+/// that from its next write, and work that waits writes nothing.
+#[cfg(target_os = "linux")]
+async fn reader_gone(output: impl AsFd + Send + 'static) {
+    let polled = smol::unblock(move || {
+        // A lost reader is reported even when no event is asked for.
+        let mut output = [PollFd::new(&output, PollFlags::empty())];
+        retry_on_intr(|| poll(&mut output, None))
+    })
+    .await;
+    if let Err(error) = polled {
+        warn!(%error, "cannot watch the acp output");
+        smol::future::pending().await
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn reader_gone<T>(_output: T) {
+    smol::future::pending().await
 }
 
 async fn read_stdin(tx: Sender<String>) -> std::io::Result<()> {
@@ -789,6 +821,30 @@ fn interactive_params(params: &AcpParams, cwd: PathBuf, elicitation: bool) -> In
     }
 }
 
+/// Prepares the model of a saved session. One its provider refuses still opens
+/// the session, so the client can pick another: {refusal} gets the reason, and
+/// every turn fails with it until then.
+fn saved_preparation(
+    providers: Arc<ProviderRegistry>,
+    refusal: Arc<OnceLock<Arc<str>>>,
+) -> ProviderPreparation {
+    Box::new(|model| {
+        Box::pin(async move {
+            Ok(match providers.prepare(model.clone()).await {
+                Ok(prepared) => prepared,
+                Err(error) => {
+                    let reason: Arc<str> = error.user_message().into();
+                    let _ = refusal.set(format!("cannot use {}: {reason}", model.id).into());
+                    PreparedProvider {
+                        model,
+                        provider: failing(reason),
+                    }
+                }
+            })
+        })
+    })
+}
+
 async fn open_acp_session(
     srv: &mut Server,
     params: &AcpParams,
@@ -798,12 +854,21 @@ async fn open_acp_session(
     servers: &[McpServer],
     validated_project: Option<(ProjectConfig, PermissionsConfig)>,
 ) -> Result<(SessionOptionsSnapshot, String), AcpError> {
+    // The server outlives logins and logouts made elsewhere.
+    srv.catalog.check_auth(AUTH_CHECK_BOUND).await;
     let mut services = AcpServices {
         lua: HeadlessServices::new("ACP", &srv.catalog, srv.lua_event_handle.clone()),
         params,
         servers,
         validated_project,
         permission_error: None,
+    };
+    let providers = Arc::clone(&params.providers);
+    let refusal = Arc::new(OnceLock::new());
+    let preparation = if matches!(source, SessionSource::Existing(_)) {
+        saved_preparation(providers, Arc::clone(&refusal))
+    } else {
+        headless::default_preparation(providers)
     };
     let prepared = prepare(
         OpenRequest {
@@ -816,8 +881,8 @@ async fn open_acp_session(
                 skip_startup_if_children_continue: true,
             },
             options: srv.lua_event_handle.session_option_catalog(),
-            model_options: srv.catalog.snapshot(),
-            prepare: headless::default_preparation(Arc::clone(&params.providers)),
+            model_options: srv.catalog.listed(),
+            prepare: preparation,
             services: &mut services,
         },
         PrepareOptions::default(),
@@ -853,7 +918,23 @@ async fn open_acp_session(
     // Keep the active session until the replacement is ready to publish.
     close_session(srv).await;
     bound.activate();
+    // A check can land after `model_options` was read and before the root was
+    // attached, and then no round publishes it here.
+    if let Err(error) = handle
+        .coordinator
+        .update_model_values(|| srv.catalog.listed())
+        .await
+    {
+        warn!(session = %id, %error, "failed to publish the listed models");
+    }
     let snapshot = install_session(srv, params, handle, bound);
+    if let Some(refusal) = refusal.get() {
+        session_update(
+            &srv.out_tx,
+            &SessionId::from(id.to_string()),
+            translate::text_delta(&format!("{refusal}\n")),
+        );
+    }
     Ok((snapshot, mode))
 }
 
@@ -1312,12 +1393,17 @@ async fn run_dispatch(
             respond_prompt(&srv.out_tx, id.clone(), StopReason::EndTurn);
             Ok(())
         }
-        InputDispatch::Dispatched(CommandOutcome::Failed(error)) => Err(command_error(error)),
+        InputDispatch::Dispatched(CommandOutcome::Failed(error)) => {
+            let missing_prompt = match (&error, session.handle.mcp()) {
+                (CommandError::UnknownCommand(name), Some(mcp)) => {
+                    mcp.reader().load().missing_command(name)
+                }
+                _ => None,
+            };
+            let message = missing_prompt.unwrap_or_else(|| error.to_string());
+            Err(AcpError::new(INVALID_PARAMS_CODE, message))
+        }
     }
-}
-
-fn command_error(error: makima_commands::CommandError) -> AcpError {
-    AcpError::new(INVALID_PARAMS_CODE, error.to_string())
 }
 
 fn config_error(error: ConfigChangeError) -> AcpError {
@@ -1606,12 +1692,16 @@ fn handle_incoming_response(srv: &Server, raw: &Value) {
 /// A response we cannot read still has to answer the tool, or it waits on an
 /// elicitation that will never come.
 fn elicitation_answer(raw: &Value) -> String {
-    match raw
-        .get("result")
-        .map(|result| serde_json::from_value::<CreateElicitationResponse>(result.clone()))
+    let mut result = raw.get("result").cloned().unwrap_or_default();
+    // The schema has no null, but a client may send one for a field left empty.
+    if let Some(content) = result.get_mut("content").and_then(Value::as_object_mut)
+        && content.get(elicitation::FEEDBACK_KEY) == Some(&Value::Null)
     {
-        Some(Ok(resp)) => elicitation::response_payload(resp),
-        _ => elicitation::DISMISSED.into(),
+        content.remove(elicitation::FEEDBACK_KEY);
+    }
+    match serde_json::from_value::<CreateElicitationResponse>(result) {
+        Ok(resp) => elicitation::response_payload(resp),
+        Err(_) => elicitation::DISMISSED.into(),
     }
 }
 

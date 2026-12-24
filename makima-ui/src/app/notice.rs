@@ -1,4 +1,4 @@
-use makima_agent::AgentId;
+use makima_agent::{AgentId, TurnId};
 use makima_lua::{HostNotice, NoticeLevel};
 
 /// A notice the TUI raises. It goes through `makima.notify`, so whichever
@@ -9,6 +9,7 @@ pub(crate) struct Notice {
     pub(crate) level: NoticeLevel,
     pub(crate) key: Option<&'static str>,
     pub(crate) agent: Option<AgentId>,
+    pub(crate) turn: Option<TurnId>,
     /// Stays until dismissed instead of expiring after the flash duration.
     pub(crate) sticky: bool,
 }
@@ -32,6 +33,7 @@ impl Notice {
             level,
             key: None,
             agent: None,
+            turn: None,
             sticky: false,
         }
     }
@@ -46,6 +48,10 @@ impl Notice {
 
     pub(crate) fn agent(self, agent: Option<AgentId>) -> Self {
         Self { agent, ..self }
+    }
+
+    pub(crate) fn turn(self, turn: Option<TurnId>) -> Self {
+        Self { turn, ..self }
     }
 
     pub(crate) fn sticky(self) -> Self {
@@ -63,6 +69,7 @@ impl Notice {
             level: self.level,
             key: self.key.map(str::to_owned),
             agent_id: self.agent.map(|agent| agent.to_string()),
+            turn_id: self.turn.map(|turn| turn.to_string()),
             timeout_ms: (!self.sticky).then_some(timeout_ms),
         }
     }

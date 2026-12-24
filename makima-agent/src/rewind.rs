@@ -95,7 +95,7 @@ impl AgentRef {
                     let Ok(prompt) = serde_json::from_value::<Message>(event["d"].clone()) else {
                         continue;
                     };
-                    if !History::is_user_input_message(&prompt) {
+                    if !History::is_user_input_message(&prompt) || prompt.is_synthetic() {
                         continue;
                     }
                     let id = serde_json::from_value(event["id"].clone())

@@ -5,6 +5,7 @@ use crate::components::scrollbar::SCROLLBAR_THUMB;
 use crate::repaint::expect::{OWED, QUIET};
 use crate::selection::{Selection, SelectionZone};
 use crate::theme::InMemoryThemesProvider;
+use makima_agent::mcp::MCP_SERVERS_NOT_READY;
 use makima_agent::message_labels::ConfigSeq;
 use makima_agent::tools::{
     BASH_TOOL_NAME, BATCH_TOOL_NAME, GREP_TOOL_NAME, TASK_SPAWN_TOOL_NAME, ToolRegistry,
@@ -1336,7 +1337,7 @@ fn user_annotation_renders_below_message() {
     panel.push(DisplayMessage::new(DisplayRole::User, "hello".into()));
     rebuild(&mut panel);
 
-    panel.annotate_last_user_message("2 MCP servers are not ready; no MCP tools exposed".into());
+    panel.annotate_last_user_message(MCP_SERVERS_NOT_READY.into());
     rebuild(&mut panel);
 
     let lines = panel.cache.segments()[0]
@@ -1345,7 +1346,7 @@ fn user_annotation_renders_below_message() {
         .map(|line| line.to_string())
         .collect::<Vec<_>>();
     assert!(lines[0].contains("hello"));
-    assert!(lines[1].contains("2 MCP servers are not ready"));
+    assert!(lines[1].contains(MCP_SERVERS_NOT_READY));
 }
 
 #[test]

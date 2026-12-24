@@ -1,5 +1,6 @@
 local catalog = require("providers.catalog")
 local http = require("providers.http")
+local stale = require("tests.support.stale_thinking")
 local t = require("makima.test_helpers")
 local thinking = require("providers.thinking")
 
@@ -190,6 +191,14 @@ t.case("chat_request_uses_bearer_key_and_prefers_high_effort", function()
   t.eq(decoded.max_tokens, 32000)
   t.eq(decoded.reasoning_effort, "high")
   t.eq(decoded.stream_options.include_usage, true)
+end)
+
+t.case("stale_thinking_is_resent_without_it", function()
+  local ctx = t.provider_ctx({ stale.refusal(), messages_sse() })
+  t.with_env({ CLAUDISH_KEY = "c" }, function()
+    local instance = assert(catalog.provider(seeded(), "claudish").prepare(ctx, { id = "sonnet" }, {}))
+    stale.check_resend(ctx, instance, request("sonnet"))
+  end)
 end)
 
 t.case("messages_request_uses_api_key_header", function()

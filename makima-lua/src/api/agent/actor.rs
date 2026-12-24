@@ -19,7 +19,7 @@ use makima_agent::template::env_vars_for;
 use makima_agent::tools::offload::OffloadStore;
 use makima_agent::tools::{LocalTools, RequestTools, ToolContext};
 use makima_agent::{
-    Agent, AgentActorHandle, AgentEvent, AgentId, AgentInput, AgentMode, AgentParams,
+    Agent, AgentActorHandle, AgentError, AgentEvent, AgentId, AgentInput, AgentMode, AgentParams,
     AgentRunParams, Envelope, EventSender, History, HistorySnapshot, McpSession, ModeDef,
     SubagentCancel, SubagentInfo, TurnCancellationReason, TurnFailure, TurnFailureKind, TurnId,
     TurnOutcome,
@@ -244,26 +244,22 @@ impl LuaActorState {
 
     pub(super) async fn assemble(
         &self,
-        assembly: RequestAssembly,
-    ) -> Result<RequestInputs, makima_agent::AgentError> {
+        mut assembly: RequestAssembly,
+    ) -> Result<RequestInputs, AgentError> {
+        let slots = assembly
+            .admission
+            .resolve(
+                &mut AgentInput::new(String::new(), Vec::new()),
+                self.mcp.as_ref(),
+            )
+            .await?;
         let params = self
             .params
             .get()
-            .ok_or_else(|| makima_agent::AgentError::Config {
+            .ok_or_else(|| AgentError::Config {
                 message: COMPACT_PARAMS_MISSING_ERR.into(),
             })?
             .clone();
-        let slots = match &assembly.admission.prompt_inputs {
-            Some(inputs) => Some(
-                inputs
-                    .resolve(
-                        &mut AgentInput::new(String::new(), Vec::new()),
-                        self.mcp.as_ref(),
-                    )
-                    .await?,
-            ),
-            None => None,
-        };
         let mut history = History::new(Vec::new());
         let (events, _) = flume::unbounded();
         let mut agent = self.agent(
@@ -450,7 +446,7 @@ impl ActorBackend for LuaActorBackend {
     fn run_turn<'a>(
         &'a mut self,
         mut history: ActorHistory<'a>,
-        context: TurnContext,
+        mut context: TurnContext,
         mut input: AgentInput,
         _work: WorkKind,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = BackendResult> + Send + 'a>> {
@@ -492,58 +488,42 @@ impl ActorBackend for LuaActorBackend {
                 .get()
                 .expect("session parameters must be initialized before admission")
                 .clone();
-            let prompt_inputs = context
-                .admission
-                .as_ref()
-                .and_then(|admission| admission.prompt_inputs.as_ref());
-            let mut slots = None;
-            if let Some(inputs) = prompt_inputs {
-                match context
+            let setup = match &mut context.admission {
+                Some(admission) => context
                     .cancel
-                    .race(inputs.resolve(&mut input, state.mcp.as_ref()))
+                    .race(admission.resolve(&mut input, state.mcp.as_ref()))
                     .await
-                {
-                    Ok(Ok(resolved)) => slots = Some(resolved),
-                    Ok(Err(error)) => {
-                        return BackendResult::EnteredRun(TurnOutcome::failed(
-                            context.agent_id,
-                            turn_id,
-                            TokenUsage::default(),
-                            0,
-                            TurnFailure {
-                                kind: TurnFailureKind::Internal,
-                                diagnostic: error.to_string(),
-                                user_message: error.user_message(),
-                                retryable: false,
-                            },
-                        ));
-                    }
-                    Err(_) => {
-                        return BackendResult::EnteredRun(TurnOutcome::cancelled(
-                            context.agent_id,
-                            turn_id,
-                            TokenUsage::default(),
-                            0,
-                            context
-                                .cancel_reason
-                                .reason()
-                                .unwrap_or(TurnCancellationReason::User),
-                        ));
-                    }
+                    .unwrap_or(Err(AgentError::Cancelled)),
+                None => Ok(None),
+            };
+            let (slots, setup_error) = match setup {
+                Ok(slots) => (slots, None),
+                // The journal still holds the input, for the next run.
+                Err(_) if context.is_suspended() => {
+                    return BackendResult::EnteredRun(TurnOutcome::cancelled(
+                        context.agent_id,
+                        turn_id,
+                        TokenUsage::default(),
+                        0,
+                        TurnCancellationReason::Shutdown,
+                    ));
                 }
-            }
-            let mut agent = state.agent(
-                params,
-                slots,
-                context.admission.as_ref(),
-                context
-                    .policy
-                    .as_ref()
-                    .map_or(&AgentMode::Build, |policy| &policy.mode),
-                history.reborrow(),
-                event_tx,
-                |params, run, loaded| Agent::for_actor_turn(params, run, &context, loaded),
-            );
+                Err(error) => (None, Some(error)),
+            };
+            let mut agent = state
+                .agent(
+                    params,
+                    slots,
+                    context.admission.as_ref(),
+                    context
+                        .policy
+                        .as_ref()
+                        .map_or(&AgentMode::Build, |policy| &policy.mode),
+                    history.reborrow(),
+                    event_tx,
+                    |params, run, loaded| Agent::for_actor_turn(params, run, &context, loaded),
+                )
+                .with_setup_error(setup_error);
             let commit = Arc::clone(&state.commit);
             let structured = state.structured.clone();
             agent = agent.with_instruction_consumed_callback(Arc::new(move || {

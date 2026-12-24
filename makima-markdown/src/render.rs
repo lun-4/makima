@@ -13,6 +13,7 @@ use makima_highlight::{CodeHighlighter, StyledSegment, TAB_SPACES};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use crate::table::{Align, Column, TableRow, border_width, constrain_widths, draw, natural_widths};
 use crate::{
     Block, Cell, Emphasis, InlineLine, InlineSpan, Marker, Row, SpanKind, code_lines, parse,
     split_fence,
@@ -840,40 +841,7 @@ fn split_line_with_bar(line: Line, width: usize) -> Vec<Line> {
     result
 }
 
-fn cell_display_width(cell: &Cell, ctx: &RenderCtx<'_>) -> usize {
-    cell.iter()
-        .map(|line| spans_width(&inline_spans(line, ctx, &StyleToken::Text)))
-        .max()
-        .unwrap_or(0)
-}
-
-fn constrain_col_widths(col_widths: &mut [usize], available: usize) {
-    let total: usize = col_widths.iter().sum();
-    if total <= available {
-        return;
-    }
-    for w in col_widths.iter_mut() {
-        *w = (*w * available / total).max(MIN_COL_WIDTH).min(*w);
-    }
-    let mut excess = col_widths.iter().sum::<usize>().saturating_sub(available);
-    while excess > 0 {
-        let max_w = col_widths.iter().copied().max().unwrap_or(0);
-        if max_w <= MIN_COL_WIDTH {
-            break;
-        }
-        for w in col_widths.iter_mut() {
-            if excess == 0 {
-                break;
-            }
-            if *w == max_w && *w > MIN_COL_WIDTH {
-                *w -= 1;
-                excess -= 1;
-            }
-        }
-    }
-}
-
-fn wrap_spans(spans: Vec<Span>, max_width: usize) -> Vec<Vec<Span>> {
+pub(crate) fn wrap_spans(spans: Vec<Span>, max_width: usize) -> Vec<Vec<Span>> {
     let first_row = row_end(&spans, (0, 0), max_width);
     if max_width == 0 || first_row.is_none_or(|(end, _)| end == (spans.len(), 0)) {
         return vec![spans];
@@ -887,7 +855,7 @@ fn wrap_spans(spans: Vec<Span>, max_width: usize) -> Vec<Vec<Span>> {
     rows
 }
 
-fn spans_width(spans: &[Span]) -> usize {
+pub(crate) fn spans_width(spans: &[Span]) -> usize {
     clusters_from(spans, (0, 0))
         .map(|(.., columns)| columns)
         .sum()
@@ -912,105 +880,43 @@ fn render_table(
         return Vec::new();
     }
 
-    let overhead = col_count * 3 + 1;
-    let min_box_width = overhead + col_count * MIN_COL_WIDTH;
-    if (ctx.width as usize) < min_box_width {
+    let column = Column {
+        align: Align::Left,
+        min_width: MIN_COL_WIDTH,
+    };
+    let columns = vec![column; col_count];
+    let width = usize::from(ctx.width);
+    let borders = border_width(col_count);
+    if width < borders + col_count * MIN_COL_WIDTH {
         return render_table_compact(rows, header_end, ctx);
     }
 
-    let mut col_widths = vec![0usize; col_count];
-    for row in rows {
-        for (c, cell) in row.cells.iter().enumerate() {
-            col_widths[c] = col_widths[c].max(cell_display_width(cell, ctx));
-        }
-    }
-
-    let available = (ctx.width as usize) - overhead;
-
-    persistent_widths.resize(persistent_widths.len().max(col_count), 0);
-    for (i, w) in col_widths.iter_mut().enumerate() {
-        persistent_widths[i] = persistent_widths[i].max(*w);
-        *w = persistent_widths[i];
-    }
-
-    constrain_col_widths(&mut col_widths, available);
-
-    let mut lines = Vec::new();
-
-    let border = |left: &str, mid: &str, right: &str, fill: &str| -> Line {
-        let mut spans = vec![Span::new(left, StyleToken::TableBorder)];
-        for (i, &w) in col_widths.iter().enumerate() {
-            spans.push(Span::new(fill.repeat(w + 2), StyleToken::TableBorder));
-            if i < col_count - 1 {
-                spans.push(Span::new(mid, StyleToken::TableBorder));
-            }
-        }
-        spans.push(Span::new(right, StyleToken::TableBorder));
-        Line {
-            kind: LineKind::TableBorder,
-            spans,
-        }
-    };
-
-    lines.push(border("╭", "┬", "╮", "─"));
-
-    for (ri, row) in rows.iter().enumerate() {
-        let header = ri < header_end;
-
-        let wrapped_cells: Vec<Vec<Vec<Span>>> = (0..col_count)
-            .map(|c| {
-                row.cells
-                    .get(c)
-                    .into_iter()
-                    .flatten()
-                    .flat_map(|line| wrap_spans(cell_spans(line, ctx, header), col_widths[c]))
+    let rows: Vec<TableRow> = rows
+        .iter()
+        .enumerate()
+        .map(|(ri, row)| {
+            let header = ri < header_end;
+            let cell = |cell: &Cell| {
+                cell.iter()
+                    .map(|line| cell_spans(line, ctx, header))
                     .collect()
-            })
-            .collect();
-
-        let row_height = wrapped_cells.iter().map(|c| c.len()).max().unwrap_or(1);
-        let row_emphasis = if header {
-            Emphasis::BOLD
-        } else {
-            Emphasis::default()
-        };
-
-        for line_idx in 0..row_height {
-            let mut spans = vec![Span::new("│ ", StyleToken::TableBorder)];
-            for (c, &w) in col_widths.iter().enumerate() {
-                let sub_line = wrapped_cells[c].get(line_idx);
-                let content_width = sub_line.map_or(0, |sl| spans_width(sl));
-
-                let pad = w.saturating_sub(content_width);
-
-                if let Some(sl) = sub_line {
-                    spans.extend(sl.iter().cloned());
-                }
-                spans.push(Span::with_emphasis(
-                    " ".repeat(pad + 1),
-                    StyleToken::Text,
-                    row_emphasis,
-                ));
-                if c < col_count - 1 {
-                    spans.push(Span::new("│ ", StyleToken::TableBorder));
-                } else {
-                    spans.push(Span::new("│", StyleToken::TableBorder));
-                }
+            };
+            TableRow {
+                cells: row.cells.iter().map(cell).collect(),
+                header,
+                joined: false,
             }
-            lines.push(Line {
-                kind: LineKind::TableRow,
-                spans,
-            });
-        }
+        })
+        .collect();
 
-        if ri + 1 < rows.len() {
-            lines.push(border("├", "┼", "┤", "─"));
-        }
+    let mut widths = natural_widths(col_count, &rows);
+    persistent_widths.resize(persistent_widths.len().max(col_count), 0);
+    for (width, persistent) in widths.iter_mut().zip(persistent_widths) {
+        *persistent = (*persistent).max(*width);
+        *width = *persistent;
     }
-
-    lines.push(border("╰", "┴", "╯", "─"));
-
-    lines
+    constrain_widths(&mut widths, &columns, width - borders);
+    draw(&columns, &widths, &rows)
 }
 
 pub fn hr_text(width: u16) -> String {

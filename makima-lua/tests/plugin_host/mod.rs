@@ -728,6 +728,8 @@ mod capabilities;
 mod clicks;
 mod commands;
 mod dispatch;
+#[cfg(unix)]
+mod fs_read;
 mod in_memory_host;
 mod jobs;
 mod output_limits;

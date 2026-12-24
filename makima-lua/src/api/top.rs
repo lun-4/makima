@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use makima_domain::id::MakimaId;
 use makima_lua_macro::{lua_class, lua_fn, lua_table};
 use mlua::{Function, Lua, RegistryKey, Result as LuaResult, Value};
 use serde::de::{self, Unexpected, Visitor};
@@ -169,6 +170,7 @@ struct NotifyOpts {
     timeout_ms: Option<u64>,
     session_id: Option<String>,
     agent_id: Option<String>,
+    turn_id: Option<String>,
     #[serde(flatten)]
     extra: BTreeMap<String, LuaJson>,
 }
@@ -184,6 +186,8 @@ pub struct HostNotice {
     pub level: NoticeLevel,
     pub key: Option<String>,
     pub agent_id: Option<String>,
+    /// The turn the notice is about.
+    pub turn_id: Option<String>,
     pub timeout_ms: Option<u64>,
 }
 
@@ -287,7 +291,7 @@ lua_class! {
 ///
 /// @param msg string Notice text.
 /// @param level string|integer? Optional. "info" (the default), "warn" or "error"; "trace" and "debug" show as info. Or a `vim.log.levels` number from 0 to 5. Any other value raises an error.
-/// @param opts table? Optional. `title` (string) labels the notice. `key` (string), `timeout_ms` (integer), `session_id` (string) and `agent_id` (string) are hints for the handler. Other keys reach the handler untouched.
+/// @param opts table? Optional. `title` (string) labels the notice. `key` (string), `timeout_ms` (integer), `session_id` (string), `agent_id` (string) and `turn_id` (string) are hints for the handler. Other keys reach the handler untouched.
 /// @return (boolean|nil, string|nil) true, or nil and an error when the calling invocation has expired.
 /// @example
 /// makima.notify("saved!")
@@ -315,6 +319,24 @@ pub(crate) fn warn_host(lua: &Lua, msg: String) {
     deliver_host(lua, msg, NoticeLevel::Warn, None);
 }
 
+/// [`warn_host`] about one session. It replaces only an open notice with the
+/// same {key}.
+pub(crate) fn warn_session(lua: &Lua, session_id: Option<MakimaId>, key: &str, text: String) {
+    let Some(session_id) = session_id else {
+        return warn_host(lua, text);
+    };
+    tracing::warn!("{text}");
+    let notice = HostNotice {
+        text,
+        level: NoticeLevel::Warn,
+        key: Some(key.to_owned()),
+        agent_id: None,
+        turn_id: None,
+        timeout_ms: None,
+    };
+    deliver_host_notice(lua, session_id.to_string(), notice);
+}
+
 /// Delivers a frontend's {notice} about session {session_id}.
 pub(crate) fn deliver_host_notice(lua: &Lua, session_id: String, notice: HostNotice) {
     let opts = NotifyOpts {
@@ -323,6 +345,7 @@ pub(crate) fn deliver_host_notice(lua: &Lua, session_id: String, notice: HostNot
         timeout_ms: notice.timeout_ms,
         session_id: Some(session_id),
         agent_id: notice.agent_id,
+        turn_id: notice.turn_id,
         extra: BTreeMap::new(),
     };
     deliver_host(lua, notice.text, notice.level, Some(opts));

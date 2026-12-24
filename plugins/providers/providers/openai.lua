@@ -351,6 +351,7 @@ local function chatgpt_login(ctx, ui)
 end
 
 -- Request auth for one instance: ChatGPT `tokens`, or a `pool` of API keys.
+-- The third result is true when the user has neither.
 local function load_auth(ctx, config, state)
   local saved, err = ctx.credentials:read()
   if err then
@@ -360,7 +361,7 @@ local function load_auth(ctx, config, state)
   if not state.tokens then
     local keys, key_err = http.api_keys(ctx, config, M.def.env)
     if not keys then
-      return nil, key_err
+      return nil, key_err, true
     end
     state.pool = http.key_pool(keys)
   end
@@ -616,8 +617,10 @@ function M.provider()
   end
 
   function spec.discover(ctx, config)
-    local state, state_err = new_state(ctx, config)
-    if not state then
+    local state, state_err, logged_out = new_state(ctx, config)
+    if logged_out then
+      return compat.descriptors(M.def)
+    elseif not state then
       return nil, state_err
     end
     if state.tokens then

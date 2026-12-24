@@ -1,6 +1,6 @@
 use std::cmp::Reverse;
 use std::collections::HashSet;
-use std::fs::FileType;
+use std::fs::{File, FileType};
 use std::io::{Error as IoError, ErrorKind};
 use std::path::{Path, PathBuf};
 
@@ -10,9 +10,10 @@ use makima_agent::tools::grep::{GrepParams, grep_search};
 
 use crate::runtime::MutationGuard;
 
+use super::window::{read_binary, read_text};
 use super::{
-    BoxFuture, DIR_MISSING_PREFIX, DIR_NOT_A_DIR_PREFIX, FsBackend, FsError, FsMeta,
-    TYPE_DIRECTORY, TYPE_FILE, TYPE_LINK, TYPE_UNKNOWN,
+    BoxFuture, ByteWindow, DIR_MISSING_PREFIX, DIR_NOT_A_DIR_PREFIX, FsBackend, FsError, FsMeta,
+    LineWindow, TYPE_DIRECTORY, TYPE_FILE, TYPE_LINK, TYPE_UNKNOWN,
 };
 
 /// Production backend: the exact semantics `makima.fs` always had — symlinks,
@@ -22,6 +23,12 @@ pub struct RealFs;
 /// `makima.fs` resolves relative paths against the directory makima runs in.
 fn process_cwd() -> Result<PathBuf, FsError> {
     std::env::current_dir().map_err(|error| FsError::Message(format!("cwd error: {error}")))
+}
+
+fn open_sized(path: &Path) -> std::io::Result<(File, u64)> {
+    let file = File::open(path)?;
+    let size = file.metadata()?.len();
+    Ok((file, size))
 }
 
 pub(crate) async fn mutate<T: Send + 'static>(
@@ -36,12 +43,28 @@ pub(crate) async fn mutate<T: Send + 'static>(
 }
 
 impl FsBackend for RealFs {
-    fn read(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<String>> {
-        Box::pin(async move { smol::unblock(move || std::fs::read_to_string(&path)).await })
+    fn read(&self, path: PathBuf, window: LineWindow) -> BoxFuture<'_, std::io::Result<String>> {
+        Box::pin(async move {
+            smol::unblock(move || {
+                let (file, size) = open_sized(&path)?;
+                read_text(file, size, &window)
+            })
+            .await
+        })
     }
 
-    fn read_bytes(&self, path: PathBuf) -> BoxFuture<'_, std::io::Result<Vec<u8>>> {
-        Box::pin(async move { smol::unblock(move || std::fs::read(&path)).await })
+    fn read_bytes(
+        &self,
+        path: PathBuf,
+        window: ByteWindow,
+    ) -> BoxFuture<'_, std::io::Result<Vec<u8>>> {
+        Box::pin(async move {
+            smol::unblock(move || {
+                let (file, size) = open_sized(&path)?;
+                read_binary(file, size, &window)
+            })
+            .await
+        })
     }
 
     /// Follows symlinks, like `smol::fs::metadata` did. Directory fields are

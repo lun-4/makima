@@ -31,6 +31,7 @@ local RESPONSES_PROTOCOL = "openai-responses"
 local MAX_TOKENS_FIELD = "max_tokens"
 local BASE_URL_KEY = "base_url"
 local HOST_PROMPT = "%s host URL"
+local NOT_SET = " not set"
 
 local function host(def, config)
   local value = config.base_url or makima.uv.os_getenv(def.host_env)
@@ -48,7 +49,7 @@ function M.client(ctx, def, config)
   elseif keys and def.cloud_url then
     base = def.cloud_url
   else
-    return nil, http.config_error(def.host_env .. " not set")
+    return nil, http.config_error(def.host_env .. NOT_SET)
   end
   local configured, err = http.headers(def.id, {}, config.headers)
   if not configured then
@@ -109,11 +110,16 @@ end
 local function auth_status(def)
   local key_status = compat.auth_status(def)
   return function(ctx, config)
+    if not host(def, config) and not def.cloud_url then
+      return { state = "missing", detail = def.host_env .. NOT_SET }
+    end
     local status = key_status(ctx, config)
-    if status.state == "missing" and config.base_url then
+    if status.state ~= "missing" or not host(def, config) then
+      return status
+    elseif config.base_url then
       return { state = "configured" }
     end
-    return status
+    return { state = "env", detail = "via " .. def.host_env }
   end
 end
 

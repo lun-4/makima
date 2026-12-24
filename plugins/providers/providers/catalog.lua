@@ -328,7 +328,7 @@ function M.stream(client, ctx, request, emit, extra)
   if client.protocol == M.MESSAGES then
     local headers = client.headers(anthropic.headers(extra))
     local body = anthropic.build_request(request)
-    return http.post_stream(ctx, client.base .. MESSAGES_PATH, headers, body, anthropic.stream, emit)
+    return anthropic.post(ctx, client.base .. MESSAGES_PATH, headers, body, emit)
   end
   local body = chat.build_request(request, { max_tokens_field = "max_tokens", include_stream_usage = true })
   body.reasoning_effort = thinking.effort(request.thinking, THINKING[M.CHAT], thinking.max_budget(request.model))

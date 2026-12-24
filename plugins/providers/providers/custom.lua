@@ -80,7 +80,7 @@ pricing_output = 1.5
 
 Model fields: `id` (required), `tier` (`weak`, `medium`, `strong` or `compaction`, default `medium`), `context_window`, `max_output_tokens`, `supports_tool_examples`, `supports_thinking`, `requires_thinking` (for APIs that refuse thinking off; raises it to minimal effort, compaction included), `thinking_fields` (how the model spells each thinking mode, see below), `supports_vision` (false turns off image input and `view_image`), `max_image_edge`, `max_image_bytes`, `max_images` and `max_request_image_bytes` (the images one request may carry, see below), and `pricing_input`, `pricing_output`, `pricing_cache_write`, `pricing_cache_read`, `pricing_fast_input`, `pricing_fast_output` in USD per 1M tokens.
 
-`max_image_edge` is the longest side of an image in pixels (1568 when you leave it out), `max_image_bytes` its size in bytes before base64 (3145728, or 3 MiB) and `max_images` the number of images in one request (100). `max_request_image_bytes` is the size of all images in one request together, counted in base64 as they are sent (no limit). Set it when a server limits the size of the whole request, and leave room for the text. Makima scales a larger image down and leaves out the oldest images when there are too many. Only the request changes: the session keeps every image as it came, so a switch to another model starts from the original again. A local server that takes one small image at a time looks like this:
+`max_image_edge` is the longest side of an image in pixels (1568 when you leave it out), `max_image_bytes` its size in bytes before base64 (3145728, or 3 MiB) and `max_images` the number of images in one request (100). `max_request_image_bytes` is the size of all images in one request together, counted in base64 as they are sent (no limit). Set it when a server limits the size of the whole request, and leave room for the text. With the `anthropic` protocol, a Claude model you do not describe gets the context window, the number of images (600 with a 1M window) and the size of all images (110 MB) that Anthropic's API allows. Makima scales a larger image down and leaves out the oldest images when there are too many. Only the request changes: the session keeps every image as it came, so a switch to another model starts from the original again. A local server that takes one small image at a time looks like this:
 
 ```toml
 [[my-proxy.models]]
@@ -165,15 +165,25 @@ local function routed_protocol(id, defaults)
   }
 end
 
+-- The limits of descriptor {model} on the Anthropic protocol, where they depend
+-- on the model.
+local function claude_defaults(model)
+  local window, images, image_bytes = anthropic.limits(model)
+  local known = compat.describe(routes.ROUTES.anthropic.def, { id = model.id })
+  return {
+    context_window = window,
+    max_images = images,
+    max_request_image_bytes = image_bytes,
+    max_output_tokens = known.max_output_tokens,
+  }
+end
+
 -- Each protocol's default base URL, limits for models nothing describes,
 -- thinking dialect (see `openai_compat.lua`), stream and listing.
 M.PROTOCOLS = {
   openai = openai_protocol(chat_stream, chat_dialect),
   ["openai-responses"] = openai_protocol(responses_stream, RESPONSES_DIALECT),
-  anthropic = routed_protocol(
-    "anthropic",
-    { context_window = anthropic.CONTEXT_WINDOW, max_output_tokens = anthropic.MAX_OUTPUT_TOKENS }
-  ),
+  anthropic = routed_protocol("anthropic", claude_defaults),
   google = routed_protocol("google", { context_window = 1000000, max_output_tokens = 65536 }),
 }
 
@@ -264,9 +274,10 @@ end
 -- it, plus its thinking levels. Thinking counts as supported unless something
 -- says otherwise.
 function M.describe(protocol, section, info)
-  local out = table.clone(protocol.defaults)
+  local given, defaults = over(info, declared_models(section)), protocol.defaults
+  local out = type(defaults) == "function" and defaults(given) or table.clone(defaults)
   out.supports_thinking = true
-  for key, value in pairs(over(info, declared_models(section))) do
+  for key, value in pairs(given) do
     out[key] = value
   end
   out.thinking_levels = compat.thinking_levels(protocol, out)

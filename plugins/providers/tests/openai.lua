@@ -620,6 +620,14 @@ t.case("a_failed_plan_listing_is_an_error", function()
   t.eq(err.message, openai.EMPTY_MODELS_ERROR)
 end)
 
+t.case("discovery_without_a_login_is_no_error", function()
+  t.with_env({}, function()
+    local models, err = spec.discover(t.provider_ctx({}), {})
+    t.eq(err, nil)
+    t.eq(#models, #spec.models)
+  end)
+end)
+
 t.case("state_setup_errors_are_reported", function()
   local config = { headers = { ["X-Gateway"] = "${MISSING_GATEWAY}" } }
   local _, discover_err = spec.discover(t.provider_ctx({}), config)

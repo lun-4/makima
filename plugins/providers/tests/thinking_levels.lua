@@ -171,6 +171,9 @@ end)
 t.case("claude_offers_adaptive_only_where_its_api_has_it", function()
   local spec = anthropic.provider()
   for id, names in pairs({
+    ["claude-opus-5-6"] = "adaptive low medium high xhigh max",
+    ["claude-sonnet-5-6-1m"] = "adaptive low medium high xhigh max",
+    ["claude-haiku-5-5"] = "off adaptive low medium high xhigh max",
     ["claude-opus-5-5"] = "adaptive low medium high xhigh max",
     ["claude-sonnet-5"] = "off adaptive low medium high xhigh max",
     ["claude-opus-4-7"] = "off adaptive low medium high xhigh max",
@@ -188,6 +191,7 @@ t.case("bedrock_ids_are_read_as_the_claude_model_they_name", function()
   for bedrock_id, id in pairs({
     ["us.anthropic.claude-opus-4-8"] = "claude-opus-4-8",
     ["global.anthropic.claude-opus-5-5-v1:0"] = "claude-opus-5-5",
+    ["us.anthropic.claude-haiku-5-5"] = "claude-haiku-5-5",
     ["anthropic.claude-opus-4-6-v1"] = "claude-opus-4-6",
     ["us.anthropic.claude-sonnet-4-5-20250929-v1:0"] = "claude-sonnet-4-5",
     ["anthropic.claude-opus-4-20250514-v1:0"] = "claude-opus-4-20250514",
@@ -195,6 +199,14 @@ t.case("bedrock_ids_are_read_as_the_claude_model_they_name", function()
     local names = offered(checked(id, spec, { id = id }, ANTHROPIC))
     t.eq(offered(checked(bedrock_id, spec, { id = bedrock_id }, BEDROCK)), names, bedrock_id)
   end
+end)
+
+t.case("bedrock_offers_the_levels_of_the_model_it_calls", function()
+  local env = table.clone(BEDROCK.env)
+  env.ANTHROPIC_MODEL = "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+  local levels = checked("override", anthropic.provider(), { id = "claude-opus-5-6" }, { env = env })
+  t.eq(offered(levels), "off minimal low medium high xhigh max")
+  t.eq(levels.max, 32000)
 end)
 
 t.case("a_token_budget_model_says_how_many_tokens_a_level_is", function()

@@ -137,26 +137,16 @@ impl EventLoop<'_> {
                 target
                     .validate()
                     .ok()
-                    .and_then(|()| self.ctx.catalog.models().load_full())
-                    .map(|models| {
-                        models
-                            .iter()
-                            .filter(|model| target.template.model_policy.allows(model))
-                            .cloned()
-                            .collect()
-                    })
-                    .unwrap_or_default()
+                    .map(|()| target.template.listed_models())
             } else {
                 runtime
                     .selected_live_agent()
-                    .and_then(|target| {
-                        OrchestrationServices::available_models(&*self.orchestration, &target)
-                            .ok()
-                            .map(|models| models.into_iter().map(|model| model.id).collect())
-                    })
-                    .unwrap_or_default()
+                    .and_then(|target| self.orchestration.template(&target).ok())
+                    .map(|template| template.listed_models())
             };
-            runtime.app.project_model_discovery(models);
+            runtime
+                .app
+                .project_model_discovery(models.unwrap_or_default());
         }
     }
 
