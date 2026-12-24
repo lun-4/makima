@@ -558,6 +558,19 @@ fn session_open_error(id: MakimaId, error: OpenSessionError) -> AcpError {
     }
 }
 
+/// As [`session_open_error`], and says so when the ukai daemon has the session.
+async fn refused_open(storage: &StateDir, id: MakimaId, error: OpenSessionError) -> AcpError {
+    if matches!(error, OpenSessionError::Busy(_)) {
+        let storage = storage.clone();
+        let held =
+            smol::unblock(move || ukai_client::held_by_daemon(&storage, &id.to_string())).await;
+        if let Some(held) = held {
+            return session_registration_error(held);
+        }
+    }
+    session_open_error(id, error)
+}
+
 async fn new_session(
     srv: &mut Server,
     raw: &Value,
@@ -764,7 +777,7 @@ async fn open_acp_session(
         validated_project,
         permission_error: None,
     };
-    let prepared = prepare(
+    let prepared = match prepare(
         OpenRequest {
             params: interactive_params(params, cwd, srv.elicitation),
             durability: Durability::Persistent {
@@ -782,12 +795,15 @@ async fn open_acp_session(
         PrepareOptions::default(),
     )
     .await
-    .map_err(|error| {
-        services
-            .permission_error
-            .take()
-            .unwrap_or_else(|| session_open_error(id, error))
-    })?;
+    {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            return Err(match services.permission_error.take() {
+                Some(refused) => refused,
+                None => refused_open(&params.storage, id, error).await,
+            });
+        }
+    };
     let handle = prepared
         .publish()
         .await

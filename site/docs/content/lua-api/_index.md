@@ -5616,7 +5616,8 @@ makima.session.focus({id})
 ```
 
 Switches the UI to the session with {id}. The session must belong to
-the current directory and must not be open in another terminal.
+the current directory and must not be open in another terminal. One that
+the ukai daemon of this machine runs opens there.
 
 **Parameters:**
 

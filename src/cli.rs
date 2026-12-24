@@ -315,6 +315,23 @@ impl Cli {
         args
     }
 
+    /// The flags of this run that say how a session works, by name. One that
+    /// runs already does not hear of them.
+    pub fn session_flags(&self) -> Vec<String> {
+        const STORE_FLAG: &str = "--storage-server";
+        let model = self.model.as_ref().map(|_| "--model".to_owned());
+        let others = self.worker_args().into_iter().map(|arg| {
+            let arg = arg.to_string_lossy();
+            let name = arg.split_once('=').map_or(&*arg, |(name, _)| name);
+            name.to_owned()
+        });
+        let mut flags: Vec<String> = model.into_iter().chain(others).collect();
+        flags.retain(|flag| flag != STORE_FLAG);
+        // Those of one tool each come in a row.
+        flags.dedup();
+        flags
+    }
+
     pub fn warn_ignored_flags(&self) {
         let ignored = [
             ("fallback-model", self.fallback_model.is_some()),
@@ -921,6 +938,12 @@ mod tests {
             .err()
             .unwrap_or_else(|| panic!("{args:?} must be rejected"))
             .kind()
+    }
+
+    #[test_case(&["makima", "-c", SESSION_ID, "--prompt=hello", "--exit-on-done", "--storage-server=off"], &[] ; "those_of_the_tui")]
+    #[test_case(&["makima", "-l", "-m", "openai/gpt-5", "--yolo", "--disallowed-tools=bash,write"], &["--model", "--yolo", "--disallowed-tools"] ; "those_of_the_session")]
+    fn flags_that_a_running_session_does_not_hear_of(args: &[&str], expected: &[&str]) {
+        assert_eq!(Cli::parse_from(args).session_flags(), expected);
     }
 
     /// What a worker reads from its arguments is what the user told the TUI.

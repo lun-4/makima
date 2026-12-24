@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use makima_config::UiConfig;
 use makima_domain::id::MakimaId;
 use makima_lua::session_host::Refusal;
 use makima_lua::{
@@ -12,6 +13,7 @@ use tracing::warn;
 use crate::app::{LOCK_LOST_ERR, Notice, Phase};
 use crate::components::SessionReplacementKind;
 use crate::components::input::Submission;
+use crate::ukai::DaemonThread;
 
 use super::runtime::install_runtime;
 use super::spawn::TabCtx;
@@ -102,6 +104,25 @@ impl SessionReplacementKind {
             Self::Restarted => CloseReason::Unused,
         }
     }
+}
+
+/// Opens a tab on a session that the daemon runs, drawn like the other tabs.
+async fn show_thread(
+    thread: DaemonThread,
+    id: MakimaId,
+    ui_config: UiConfig,
+) -> Result<Box<SessionRuntime>, Refusal> {
+    let mut worker = thread.worker;
+    worker.setup.ui_config = ui_config;
+    let (ctx, _) = TabCtx::new(worker);
+    ctx.open(OpenParams {
+        session: OpenSession::Stored { id },
+        reason: OpenReason::Tab,
+        in_place_of: None,
+        beside: None,
+        previous: None,
+    })
+    .await
 }
 
 impl EventLoop<'_> {
@@ -218,33 +239,38 @@ impl EventLoop<'_> {
         self.sessions.len() - 1
     }
 
-    /// Asks the worker for a session and hands its runtime to
-    /// [`Self::complete_open`]; the loop keeps rendering meanwhile.
+    /// Opens a session and hands its runtime to [`Self::complete_open`]; the
+    /// loop keeps rendering meanwhile. A stored session that the daemon has is
+    /// shown there, and {worker} opens any other one.
     fn open_off_loop(&self, worker: OpenIn, params: OpenParams, opening: Opening) {
         let internal_tx = self.internal_tx.clone();
-        let tell = move |result| {
-            let _ = internal_tx.send(InternalEvent::RuntimeOpened { opening, result });
+        let start = Arc::clone(&self.start_worker);
+        let stored = match params.session {
+            OpenSession::Stored { id } => self.daemon.clone().zip(Some(id)),
+            OpenSession::New { .. } | OpenSession::Linked { .. } => None,
         };
-        match worker {
-            OpenIn::Tab(ctx) => {
-                let opened = ctx.open(params);
-                smol::spawn(async move { tell(opened.await) }).detach();
+        let ui_config = self.sessions[self.focused].ctx.ui_config.clone();
+        let opened = async move {
+            if let Some((daemon, id)) = stored
+                && let Some(thread) = smol::unblock(move || daemon.attach(id)).await?
+            {
+                return show_thread(thread, id, ui_config).await;
             }
-            OpenIn::NewWorker(model) => {
-                let start = Arc::clone(&self.start_worker);
-                smol::spawn(async move {
-                    let started = smol::unblock(move || start(Some(model))).await;
-                    tell(match started {
-                        Ok((ctx, greeting)) => ctx.open(params).await.map(|mut runtime| {
-                            runtime.greeting = Some(greeting);
-                            runtime
-                        }),
-                        Err(error) => Err(error.into()),
-                    });
-                })
-                .detach();
+            match worker {
+                OpenIn::Tab(ctx) => ctx.open(params).await,
+                OpenIn::NewWorker(model) => {
+                    let (ctx, greeting) = smol::unblock(move || start(Some(model))).await?;
+                    let mut runtime = ctx.open(params).await?;
+                    runtime.greeting = Some(greeting);
+                    Ok(runtime)
+                }
             }
-        }
+        };
+        smol::spawn(async move {
+            let result = opened.await;
+            let _ = internal_tx.send(InternalEvent::RuntimeOpened { opening, result });
+        })
+        .detach();
     }
 
     fn focused_model(&self) -> ModelId {
@@ -536,11 +562,21 @@ impl EventLoop<'_> {
     }
 
     /// Answers {reply} with the stored sessions, of every directory for {all},
-    /// as the worker of the tab at {idx} finds them.
+    /// as the worker of the tab at {idx} finds them. One that the daemon runs
+    /// can be opened, so it does not count as open elsewhere.
     pub(super) fn list_sessions(&self, idx: usize, all: bool, reply: flume::Sender<UiReply>) {
         let listed = self.sessions[idx].app.lua_event_handle.list_sessions(all);
+        let daemon = self.daemon.clone();
         smol::spawn(async move {
-            let rows: Result<Vec<SessionRow>, _> = listed.await;
+            let mut rows: Result<Vec<SessionRow>, _> = listed.await;
+            if let (Some(daemon), Ok(rows)) = (daemon, &mut rows)
+                && rows.iter().any(|row| row.open_elsewhere)
+            {
+                let running = smol::unblock(move || daemon.running()).await;
+                for row in rows {
+                    row.open_elsewhere &= !running.contains(&row.id.to_string());
+                }
+            }
             let _ = reply.send(
                 rows.map(|rows| json!(rows))
                     .map_err(|refusal| refusal.message),

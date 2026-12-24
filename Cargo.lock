@@ -4090,6 +4090,7 @@ dependencies = [
  "tempfile",
  "test-case",
  "tracing",
+ "ukai-client",
 ]
 
 [[package]]

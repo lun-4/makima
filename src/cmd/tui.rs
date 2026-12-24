@@ -1,15 +1,20 @@
 use std::env;
 use std::io::{self, IsTerminal, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use color_eyre::Result;
-use color_eyre::eyre::{Context, bail};
+use color_eyre::eyre::{Context, bail, eyre};
 use crossterm::style::Stylize;
 use makima_agent::model_tiers;
 use makima_agent::tools::ToolRegistry;
+use makima_config::StorageConfig;
+use makima_domain::id::MakimaId;
 use makima_storage::StateDir;
-use makima_ui::{EventLoopParams, Launcher, RunOutcome, StartupSessions};
+use makima_storage::store::CwdKey;
+use makima_ui::{
+    DaemonThread, EventLoopParams, Launcher, LocalDaemon, RunOutcome, StartupSessions,
+};
 
 use super::launcher::{FirstWorker, ProcessLauncher, own_program};
 use super::stack::{Startup, build_startup_stack, session_picker_requested};
@@ -19,6 +24,7 @@ use crate::logging;
 use crate::storage_setup::open_store;
 
 const PIPED_INPUT_SEPARATOR: &str = "\n\n";
+const FLAGS_TOO_LATE: &str = "the ukai daemon runs this session already, without these flags";
 const PICKER_NEEDS_TUI_ERR: &str = "continuing without a session ID opens the session picker, which needs the TUI; run `makima sessions --json` to list session IDs";
 
 /// Piped stdin follows the `--prompt` text, or stands alone without it.
@@ -108,6 +114,44 @@ fn run_headless(
     }
 }
 
+/// The session that the flags name. `None` also for one that nobody can find:
+/// the worker, which looks for it too, says why.
+fn wanted_session(cli: &Cli, cwd: &Path, storage: &StateDir) -> Option<MakimaId> {
+    let id = match &cli.continue_session {
+        Some(id) => id.clone(),
+        None if cli.last_session => {
+            let cwd = CwdKey::new(&cwd.to_string_lossy());
+            storage.store().ok()?.latest(&cwd).ok()?
+        }
+        None => None,
+    };
+    id?.parse().ok()
+}
+
+/// The session that the flags name, if the daemon of this machine has it. No
+/// worker starts here for it, so nothing of its project runs here either.
+fn attach_first(
+    cli: &Cli,
+    launch_cwd: &Path,
+    storage: &StateDir,
+    daemon: &LocalDaemon,
+) -> Result<Option<FirstWorker>> {
+    let Some(id) = wanted_session(cli, launch_cwd, storage) else {
+        return Ok(None);
+    };
+    let attached = daemon.attach(id).map_err(|error| eyre!(error))?;
+    Ok(attached.map(|DaemonThread { worker, cwd }| FirstWorker {
+        env: worker.setup.env.clone(),
+        worker,
+        resumed: Some(id),
+        // The folder of a project may have moved since.
+        cwd: Some(cwd)
+            .filter(|cwd| cwd.is_dir())
+            .unwrap_or_else(|| launch_cwd.to_owned()),
+        storage: StorageConfig::default(),
+    }))
+}
+
 pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
     if cli.print && session_picker_requested(&cli) {
         bail!(PICKER_NEEDS_TUI_ERR);
@@ -119,14 +163,26 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
     }
 
     let can_ask = io::stdin().is_terminal() && io::stderr().is_terminal();
-    let launcher = Arc::new(ProcessLauncher::new(own_program()?, &cli, launch_cwd));
+    let daemon = LocalDaemon::new(storage.clone());
+    let attached = attach_first(&cli, &launch_cwd, &storage, &daemon)?;
+    let start_in = attached
+        .as_ref()
+        .map_or(launch_cwd, |first| first.cwd.clone());
+    let launcher = Arc::new(ProcessLauncher::new(own_program()?, &cli, start_in));
+    let flags = cli.session_flags();
+    if attached.is_some() && !flags.is_empty() {
+        warnings.push(format!("{FLAGS_TOO_LATE}: {}", flags.join(", ")));
+    }
     let FirstWorker {
         worker,
         resumed,
         cwd,
         storage: log_limits,
         env,
-    } = launcher.launch_first(&cli, can_ask.then_some(makima_ui::ask_trust))?;
+    } = match attached {
+        Some(first) => first,
+        None => launcher.launch_first(&cli, can_ask.then_some(makima_ui::ask_trust))?,
+    };
     logging::init(&log_limits, &env);
     env::set_current_dir(&cwd).with_context(|| format!("enter {}", cwd.display()))?;
     let mut initial_prompt =
@@ -142,6 +198,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
             EventLoopParams {
                 sessions,
                 launcher: Arc::clone(&launcher) as Arc<dyn Launcher>,
+                daemon: daemon.clone(),
                 startup_warnings: std::mem::take(&mut warnings),
                 exit_on_done: cli.exit_on_done,
                 session_picker,

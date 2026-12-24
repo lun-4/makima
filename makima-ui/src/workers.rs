@@ -55,6 +55,8 @@ pub struct WorkerSetup {
     pub needs_login: bool,
     pub notice: Option<String>,
     pub warnings: Vec<String>,
+    /// `Done` for a worker that a daemon had before this client came.
+    pub handover: Handover,
 }
 
 /// A tab's end of its worker. Clones share it.

@@ -369,9 +369,7 @@ impl Drop for Home {
     fn drop(&mut self) {
         end_processes_in(&self.place.0);
         if thread::panicking() {
-            let log = self.place.0.join(".local/logs").join(APP_DIR);
-            let log = fs::read_to_string(log.join(LOG_FILE)).unwrap_or_default();
-            eprintln!("the log has:\n{log}");
+            eprintln!("the log has:\n{}", self.log());
         } else {
             programs::assert_no_provider_cli(&self.place.0);
         }
@@ -403,6 +401,11 @@ impl Home {
             provider: Provider::start(),
             _root: root,
         }
+    }
+
+    fn log(&self) -> String {
+        let logs = self.place.0.join(".local/logs").join(APP_DIR);
+        fs::read_to_string(logs.join(LOG_FILE)).unwrap_or_default()
     }
 
     /// The model takes pictures from now on.

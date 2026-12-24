@@ -10,6 +10,7 @@
 mod compose;
 mod daemon;
 mod home;
+mod local;
 mod look;
 mod parts;
 mod qr;
@@ -35,6 +36,7 @@ use crate::terminal::{self, TerminalGuard};
 
 use daemon::Daemon;
 use home::{Departure, Go, Home, Wake};
+pub use local::{DaemonThread, LocalDaemon};
 pub use look::web_look;
 pub use parts::format_size;
 pub use qr::{invitation_help, qr_lines};

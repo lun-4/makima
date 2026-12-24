@@ -33,7 +33,8 @@ mod trust_card;
 mod ukai;
 pub use trust_card::ask_trust;
 pub use ukai::{
-    Said, UkaiParams, format_size, invitation_help, qr_lines, run_ukai, transcript, web_look,
+    DaemonThread, LocalDaemon, Said, UkaiParams, format_size, invitation_help, qr_lines, run_ukai,
+    transcript, web_look,
 };
 mod update;
 mod workers;

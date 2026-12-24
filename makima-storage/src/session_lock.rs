@@ -12,8 +12,8 @@ use std::fmt::{self, Debug, Formatter};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::thread::JoinHandle;
-use std::time::Duration;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use makima_domain::LockExt;
 use makima_domain::id::MakimaId;
@@ -25,6 +25,7 @@ use crate::store::{LeaseToken, Store, StoreError, root_key};
 
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 pub const STALE_AFTER: Duration = Duration::from_secs(5);
+const STALE_POLL: Duration = Duration::from_millis(100);
 pub const OPEN_ELSEWHERE_MSG: &str = "session is open in another terminal; close it there first";
 
 /// A plugin state slot no plugin can name: reading it is the store's fenced,
@@ -296,6 +297,24 @@ pub fn claim_after(
         released: false,
         release_hooks: Vec::new(),
     }))
+}
+
+/// Blocks while a process that died still has {id} on paper, unless that is
+/// {previous}, which can be taken over. One that lives renews its lease
+/// meanwhile, so the session is still open elsewhere after this.
+pub fn await_stale(
+    dir: &StateDir,
+    id: &MakimaId,
+    previous: Option<&LeaseToken>,
+) -> Result<(), StoreError> {
+    let deadline = Instant::now() + STALE_AFTER + STALE_POLL;
+    let held = held(dir, id);
+    let own = previous.or(held.as_ref());
+    let (store, id) = (dir.store()?, id.to_string());
+    while store.open_elsewhere(&id, own)? && Instant::now() < deadline {
+        thread::sleep(STALE_POLL);
+    }
+    Ok(())
 }
 
 /// True when another owner holds a fresh lease on the session. Blocks on the

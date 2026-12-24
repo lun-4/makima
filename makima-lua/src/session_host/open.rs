@@ -1,8 +1,6 @@
 use std::iter;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Arc;
-use std::thread;
-use std::time::{Duration, Instant};
 
 use futures::future::BoxFuture;
 use makima_agent::AgentId;
@@ -22,7 +20,7 @@ use makima_providers::PreparedProvider;
 use makima_providers::provider::Provider;
 use makima_storage::StateDir;
 use makima_storage::defaults::DefaultsStore;
-use makima_storage::session_lock::{self, ResumeBlock, STALE_AFTER};
+use makima_storage::session_lock::{self, ResumeBlock};
 use makima_storage::sessions::SessionSummary;
 use makima_storage::store::{LeaseToken, StoreError, StoreStatus};
 
@@ -44,7 +42,6 @@ const NEW_SESSION_ACTION: &str = "start a new session";
 const NEW_TAB_ACTION: &str = "open a new tab";
 const OPEN_SESSION_ACTION: &str = "open the session";
 const SET_TITLE_ACTION: &str = "rename the session";
-const LEASE_POLL: Duration = Duration::from_millis(100);
 
 pub(super) fn disconnected_message(action: &str) -> String {
     format!("storage disconnected: could not {action}")
@@ -158,28 +155,6 @@ pub(super) fn load_failure(
         busy: busy && !refusal.disconnected,
         ..refusal
     }
-}
-
-/// Blocks while a worker that died still has {id} on paper, unless that is
-/// {previous}, which can be taken over. One that lives renews its lease
-/// meanwhile, so opening the session is refused after this.
-fn await_stale_lease(
-    storage: &StateDir,
-    id: MakimaId,
-    previous: Option<&LeaseToken>,
-) -> Result<(), Refusal> {
-    let deadline = Instant::now() + STALE_AFTER + LEASE_POLL;
-    let held = session_lock::held(storage, &id);
-    let store = storage.store().map_err(|error| error.to_string())?;
-    let (id, own) = (id.to_string(), previous.or(held.as_ref()));
-    while store
-        .open_elsewhere(&id, own)
-        .map_err(|error| error.to_string())?
-        && Instant::now() < deadline
-    {
-        thread::sleep(LEASE_POLL);
-    }
-    Ok(())
 }
 
 /// Keeps a session from being opened twice at once.
@@ -424,7 +399,8 @@ impl SessionHost {
         }
         let source = SessionSource::Existing(id);
         if reason == OpenReason::Restart {
-            await_stale_lease(&ctx.storage, id, previous.as_ref())?;
+            session_lock::await_stale(&ctx.storage, &id, previous.as_ref())
+                .map_err(|error| error.to_string())?;
         }
         if matches!(
             reason,

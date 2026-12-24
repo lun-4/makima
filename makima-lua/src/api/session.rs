@@ -143,7 +143,8 @@ async fn live(lua: Lua, #[ctx] tx: Option<flume::Sender<UiAction>>) -> LuaResult
 }
 
 /// Switches the UI to the session with {id}. The session must belong to
-/// the current directory and must not be open in another terminal.
+/// the current directory and must not be open in another terminal. One that
+/// the ukai daemon of this machine runs opens there.
 ///
 /// @param id string Session id, as returned by `list()` or `live()`.
 /// @return (boolean|nil, string|nil) true on success, or nil and an error.

@@ -241,6 +241,19 @@ impl Frontend {
         Self::through_within(passage, WireLimits::default())
     }
 
+    /// Like [`Self::through`], but gives the worker up once {gone} closes while
+    /// there is no connection to it.
+    pub fn through_until(
+        passage: Arc<dyn Passage>,
+        gone: flume::Receiver<Infallible>,
+    ) -> io::Result<Self> {
+        Self::reach(Dialer {
+            way: Way::Passage(passage),
+            limits: WireLimits::default(),
+            gone: Some(gone),
+        })
+    }
+
     pub(crate) fn through_within(
         passage: Arc<dyn Passage>,
         limits: WireLimits,

@@ -19,6 +19,7 @@ use makima_protocol::method::{
     SHUTDOWN, SUBSCRIBE, WORKER_NOTICE,
 };
 use makima_storage::halt::HALT_ENV;
+use makima_storage::session_lock::OPEN_ELSEWHERE_MSG;
 use makima_storage::store::{SqliteStore, Store};
 use makima_store_remote::discovery::HostId;
 use makima_ui::KEPT_BY_DAEMON;
@@ -45,6 +46,8 @@ const ON_DAEMON: &str = "[daemon]";
 const TO_DAEMON: &str = "[to daemon, after";
 const SUBTASK: &str = "look into it";
 const FOUND: &str = "nothing was found";
+/// In the notice of turns that go on after a restart.
+const INTERRUPTED: &str = "interrupted turns";
 const DAEMON_LOST: &str = "The ukai daemon stopped";
 const LIVE: &str = "still-counting";
 
@@ -653,6 +656,25 @@ fn open_tui(home: &Home, args: &[&str]) -> Tui {
     Tui::open(command)
 }
 
+/// Shows {session} in a makima that got it from the daemon.
+fn open_attached(home: &Home, args: &[&str]) -> Tui {
+    let tui = open_tui(home, args);
+    tui.wait_for_text(ON_DAEMON);
+    assert!(tui.workers().is_empty(), "nothing of the project runs here");
+    tui
+}
+
+fn leave_to_daemon(mut tui: Tui) {
+    tui.type_keys(INTERRUPT);
+    tui.wait_for_word(KEPT_BY_DAEMON);
+    assert!(tui.wait().success());
+}
+
+fn assert_refused(tui: Tui) {
+    tui.wait_for_word(OPEN_ELSEWHERE_MSG);
+    assert!(!tui.wait().success());
+}
+
 fn command_line(tui: &mut Tui, command: &str) {
     tui.type_keys(command.as_bytes());
     tui.type_keys(ENTER);
@@ -760,6 +782,208 @@ fn daemon_death_shows_in_the_makima_that_handed_over() {
     turn.assert_cancelled();
     poll_until("the worker to leave", || !is_running(worker));
     tui.wait_for_text(DAEMON_LOST);
+}
+
+#[test]
+fn a_makima_shows_a_session_that_the_daemon_works_on() {
+    let home = Home::new();
+    let host = Host::start(&home.place);
+    let (session, turn) = host.asking(&home);
+    let worker = host.pid(&session);
+    let phone = host.attach(&session);
+
+    let mut tui = open_attached(&home, &["-c", &session]);
+    // The notice is gone from the screen after a moment.
+    poll_until("the notice of the flags", || {
+        home.log().contains("without these flags: --model")
+    });
+    turn.finish(ANSWER);
+    tui.wait_for_text(ANSWER);
+    phone.wait_for_record(ANSWER);
+
+    command_line(&mut tui, "and now?");
+    let turn = home.provider.next_turn();
+    assert!(turn.request.contains("and now?"));
+    turn.finish("said to both");
+    tui.wait_for_text("said to both");
+    phone.wait_for_record("said to both");
+
+    host.wait_idle(&session);
+    leave_to_daemon(tui);
+    assert!(!home.log().contains(INTERRUPTED), "the turn was running");
+    assert_eq!(host.pid(&session), worker);
+    host.prompt(&session, "still there?");
+    home.provider.next_turn().finish("still here");
+    phone.wait_for_record("still here");
+    host.stop();
+}
+
+/// A tab beside it is one of this makima, in the folder of the session.
+#[test]
+fn a_new_session_in_an_attached_tab_leaves_the_thread_alone() {
+    let home = Home::new();
+    let host = Host::start(&home.place);
+    let (session, turn) = host.asking(&home);
+    turn.finish(ANSWER);
+    host.wait_idle(&session);
+    let worker = host.pid(&session);
+    let mut tui = open_attached(&home, &["-c", &session]);
+
+    command_line(&mut tui, "/new");
+
+    tui.wait_for_frame(ON_DAEMON, false);
+    let own = tui.worker();
+    let folder = fs::read_link(format!("/proc/{own}/cwd")).unwrap();
+    assert_eq!(folder, home.place.project());
+    assert_eq!(host.pid(&session), worker);
+    drop(tui);
+    host.stop();
+}
+
+#[test]
+fn the_last_session_goes_on_in_a_new_worker_of_the_daemon() {
+    let home = Home::new();
+    let host = Host::start(&home.place);
+    let (session, turn) = host.asking(&home);
+    turn.finish(ANSWER);
+    host.wait_idle(&session);
+    host.pass(IDLE_LIMIT);
+    host.wait_resting(&session);
+
+    let tui = open_attached(&home, &["-l"]);
+    tui.wait_for_text(ANSWER);
+    host.wait_idle(&session);
+    leave_to_daemon(tui);
+    host.stop();
+}
+
+#[test]
+fn a_session_of_the_daemon_is_picked_like_any_other() {
+    let home = Home::new();
+    let host = Host::start(&home.place);
+    let (session, turn) = host.asking(&home);
+    turn.finish(ANSWER);
+    host.wait_idle(&session);
+
+    let mut tui = open_tui(&home, &["-c"]);
+    tui.wait_for_text(PROMPT);
+    // The first row is the empty session that makima starts with.
+    tui.type_keys(b"\x1b[B");
+    tui.type_keys(ENTER);
+    tui.wait_for_text(ON_DAEMON);
+    tui.wait_for_text(ANSWER);
+    leave_to_daemon(tui);
+    host.stop();
+}
+
+/// Without the daemon its session opens here, and the next daemon does not get in the way.
+#[test]
+fn a_session_opens_here_once_the_daemon_stopped() {
+    let home = Home::new();
+    let host = Host::start(&home.place);
+    let (session, turn) = host.asking(&home);
+    host.stop();
+    turn.assert_cancelled();
+
+    let mut tui = open_tui(&home, &["-c", &session]);
+    let turn = home.provider.next_turn();
+    tui.wait_for_frame(ON_DAEMON, false);
+    let host = Host::start(&home.place);
+    poll_until("the daemon to give it up", || {
+        home.place.lease(&session).is_none()
+    });
+    turn.finish(ANSWER);
+    tui.wait_for_text(ANSWER);
+
+    assert_refused(open_tui(&home, &["-c", &session]));
+    command_line(&mut tui, "are you there?");
+    home.provider.next_turn().finish("undisturbed");
+    tui.wait_for_text("undisturbed");
+    drop(tui);
+    host.stop();
+}
+
+/// Nobody released the lease of its session.
+#[test]
+fn a_session_opens_here_after_the_daemon_crashed() {
+    let home = Home::new();
+    let doomed = super::Doomed::start(&home.place);
+    let session = doomed.session.clone();
+    let turn = home.provider.next_turn();
+    doomed.kill();
+    turn.assert_cancelled();
+
+    let tui = open_tui(&home, &["-c", &session]);
+    home.provider.next_turn().finish(ANSWER);
+    tui.wait_for_text(ANSWER);
+}
+
+#[test]
+fn an_attached_tab_goes_on_here_when_its_daemon_died() {
+    let home = Home::new();
+    let doomed = super::Doomed::start(&home.place);
+    let turn = home.provider.next_turn();
+    let mut tui = open_attached(&home, &["-c", &doomed.session.clone()]);
+    doomed.kill();
+    turn.assert_cancelled();
+    tui.wait_for_text(DAEMON_LOST);
+
+    tui.type_keys(ENTER);
+    home.provider.next_turn().finish(ANSWER);
+    tui.wait_for_text(ANSWER);
+    tui.wait_for_frame(ON_DAEMON, false);
+}
+
+#[test]
+fn a_session_of_another_makima_is_refused_beside_a_daemon() {
+    let home = Home::new();
+    let host = Host::start(&home.place);
+    let (tab, turn) = Tab::asking(&home, None);
+    wait_stored(&home, &tab.session, PROMPT);
+    assert_refused(open_tui(&home, &["-c", &tab.session]));
+    turn.finish(ANSWER);
+    tab.client.wait_for_record(ANSWER);
+    tab.leave();
+    host.stop();
+}
+
+/// There is nobody to show the thread to, so it says how to write to it.
+#[test_case(&["--print", "--input-format=stream-json", "--output-format=stream-json"], true ; "sdk")]
+#[test_case(&["acp"], false ; "acp")]
+fn a_mode_without_a_tui_names_the_daemon(args: &[&str], by_flag: bool) {
+    let home = Home::new();
+    let host = Host::start(&home.place);
+    let (session, turn) = host.asking(&home);
+    let mut command = home.command();
+    command.arg(MODEL_ARG).args(args);
+    if by_flag {
+        command.args(["-c", &session]);
+    }
+    let mut process = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    if !by_flag {
+        let mut stdin = process.stdin.take().unwrap();
+        let load = json!({ "sessionId": session, "cwd": home.place.project(), "mcpServers": [] });
+        for (id, method, params) in [
+            (1, "initialize", json!({ "protocolVersion": 1 })),
+            (2, "session/load", load),
+        ] {
+            let request = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+            writeln!(stdin, "{request}").unwrap();
+        }
+    }
+    let output = process.wait_with_output().unwrap();
+    let told = [output.stdout, output.stderr].concat();
+    let told = String::from_utf8(told).unwrap();
+    let hint = format!("makima ukai thread send {session} <MESSAGE>");
+    assert!(told.contains(&hint), "{told}");
+    turn.finish(ANSWER);
+    host.wait_idle(&session);
+    host.stop();
 }
 
 /// The terminal reader once left keys unread that came with a resize, until the next key.

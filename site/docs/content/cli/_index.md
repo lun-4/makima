@@ -50,7 +50,7 @@ ACP applies the global flags too, so `makima --allowed-tools read,grep --yolo ac
 | `--image <PATH>` | Attach an image in `--print` mode (repeatable). Paths must be png, jpeg, gif, or webp |
 | `-m`, `--model <SPEC>` | Model as `provider/model-id`. Fallback: last used → `provider.default_model` in config → the strong default (else medium) of the first provider in `makima auth status` order that has credentials |
 | `--verbose` | Full turn-by-turn messages in `--print` output |
-| `-c`, `--continue [ID]` | Continue a specific session by ID (TUI / SDK). With no ID (TUI only), opens the session picker with this directory's sessions. A following positional is taken as the ID, so run `--continue` alone to open the picker. Resuming a session stored under another directory, or one open in another terminal, is an error. In `--print` mode an ID is ignored (print mode always starts a new session) and a bare flag is an error |
+| `-c`, `--continue [ID]` | Continue a specific session by ID (TUI / SDK). With no ID (TUI only), opens the session picker with this directory's sessions. A following positional is taken as the ID, so run `--continue` alone to open the picker. Resuming a session stored under another directory, or one open in another terminal, is an error. A session that the [ukai daemon](#hand-a-session-to-the-daemon-with-rc) of this machine has opens there. In `--print` mode an ID is ignored (print mode always starts a new session) and a bare flag is an error |
 | `-l`, `--last` | Continue the most recent session in this directory (TUI / SDK only). Errors the same way if it is open in another terminal |
 | `--output-format <text\|json\|stream-json>` | Output shape for `--print` (default `text`) |
 | `--input-format <text\|stream-json>` | With `--print`, `stream-json` enters SDK mode |
@@ -192,8 +192,10 @@ A call that waits for your approval counts, so answer it. A call in the backgrou
 What to know once the daemon has the session:
 
 - Its questions and approvals wait until somebody answers. Run [`makima ukai`](/docs/ukai/) on any of your machines to look at it and answer.
-- To get it back into a makima of its own, open it with `makima -c <ID>`. That works once the daemon let go of it, which is after 15 minutes without a turn, without a call in the background and without anybody watching, or when you stop the daemon.
-- While the daemon has it, no other makima can open or delete it, and `/reload` asks you to close its tab first. `/new` in its tab leaves it to the daemon and starts a fresh session.
+- `makima -c <ID>`, `makima -l` and the session picker show it again, in the state it is in, and leaving makima leaves it running. The daemon starts it if it rests. Flags such as `--model` or `--yolo` do not change a session that runs already, and a notice names those you gave.
+- To get it back into a makima of its own, stop the daemon and open it with `makima -c <ID>`. A daemon that starts later leaves it to that makima.
+- `--print` with stream-json input and ACP cannot open it while the daemon runs it. Write to it with `makima ukai thread send <ID> <MESSAGE>`.
+- While the daemon has it, no makima can delete it, and `/reload` asks you to close its tab first. `/new` in its tab leaves it to the daemon and starts a fresh session.
 - If the daemon stops, the session stops with it, and goes on when the daemon starts again. A tool call that was cut off is reported to the model as interrupted.
 - When the daemon starts a session again, it does so with its own environment. API keys that only your shell has are missing there, so save them with `makima auth login`, or start the daemon with them.
 

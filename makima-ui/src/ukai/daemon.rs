@@ -13,7 +13,7 @@ use makima_config::{AgentConfig, StorageConfig, UiConfig};
 use makima_domain::id::MakimaId;
 use makima_domain::{LockExt, ModelPolicy};
 use makima_lua::session_snapshot::{SessionSnapshot, messages_json, session_usage};
-use makima_lua::{Frontend, Passage, SessionRequest};
+use makima_lua::{Frontend, Handover, Passage, SessionRequest};
 use makima_storage::StateDir;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -399,7 +399,7 @@ impl Daemon {
 
 /// How a thread is drawn. Its worker has read the configuration of its own
 /// machine, and this client none, as that takes a Lua VM.
-fn setup() -> WorkerSetup {
+pub(super) fn setup() -> WorkerSetup {
     WorkerSetup {
         config: AgentConfig::default(),
         ui_config: UiConfig {
@@ -414,6 +414,7 @@ fn setup() -> WorkerSetup {
         needs_login: false,
         notice: None,
         warnings: Vec::new(),
+        handover: Handover::Done,
     }
 }
 
@@ -439,7 +440,7 @@ impl Passage for Door {
 }
 
 /// The daemon's worker, which is not this client's to end.
-struct Elsewhere;
+pub(super) struct Elsewhere;
 
 impl WorkerProcess for Elsewhere {
     fn ended(&self) -> Option<String> {

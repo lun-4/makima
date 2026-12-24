@@ -221,15 +221,19 @@ impl SessionRuntime {
         }
         if restores {
             // The worker counts before it lets them run, also when it is busy.
+            // A daemon let them run before this client came.
+            let runs_already = self.ctx.worker.state().is_daemons();
             let interrupted = self.handles.events.interrupted();
-            self.app.once_answered(interrupted, |app, interrupted| {
-                let Interrupted { turns, calls } = interrupted
-                    .inspect_err(|error| warn!(%error, "interrupted work could not be counted"))
-                    .unwrap_or_default();
-                if let Some(message) = continuation_notice(turns, calls) {
-                    app.notify(Notice::warn(message));
-                }
-            });
+            self.app
+                .once_answered(interrupted, move |app, interrupted| {
+                    let Interrupted { turns, calls } = interrupted
+                        .inspect_err(|error| warn!(%error, "interrupted work could not be counted"))
+                        .unwrap_or_default();
+                    let turns = if runs_already { 0 } else { turns };
+                    if let Some(message) = continuation_notice(turns, calls) {
+                        app.notify(Notice::warn(message));
+                    }
+                });
             self.app
                 .lua_event_handle
                 .session_restored(self.id.to_string());

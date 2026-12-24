@@ -192,5 +192,5 @@ A few things to know about it:
 
 - `ui` settings in `init.lua` do not count here, because this TUI runs no plugins of its own. The theme is the one you picked last with `/theme` in `makima`.
 - "no provider configured on desk" means that nobody logged in there yet: run `makima auth login` on that machine.
-- Hand a running `makima` session to the daemon with [`/rc`](/docs/cli/#hand-a-session-to-the-daemon-with-rc), and it shows up as a thread.
+- Hand a running `makima` session to the daemon with [`/rc`](/docs/cli/#hand-a-session-to-the-daemon-with-rc), and it shows up as a thread. On the machine that runs a thread, `makima -c <ID>`, `makima -l` and the session picker open it in the makima TUI too.
 - Everything here also works from [scripts](/docs/cli/#threads-on-any-machine).

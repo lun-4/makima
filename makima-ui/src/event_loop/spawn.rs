@@ -86,6 +86,7 @@ impl TabCtx {
             needs_login,
             notice,
             warnings,
+            handover,
         } = setup;
         let surfaces = frontend.surfaces();
         let port = frontend.port();
@@ -93,6 +94,8 @@ impl TabCtx {
         let themes = Arc::new(ThemeCompletion::new(
             crate::theme::default_provider().clone(),
         ));
+        let worker = WorkerLink::new(frontend, process);
+        worker.state().handover = handover;
         let ctx = Self {
             config,
             ui_config,
@@ -107,7 +110,7 @@ impl TabCtx {
             model_policy: Arc::new(model_policy),
             command_runtime: Arc::new(CommandRuntime::new(surfaces.commands, themes)),
             trust_question,
-            worker: WorkerLink::new(frontend, process),
+            worker,
             #[cfg(test)]
             fixture: None,
         };

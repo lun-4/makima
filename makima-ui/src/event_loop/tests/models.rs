@@ -82,6 +82,7 @@ fn startup_draws_and_quits_while_saved_model_is_preparing() {
             &mut terminal,
             Start {
                 start_worker: start_same_worker(&ctx),
+                daemon: None,
                 tabs: vec![(Some(session.id), ctx, no_greeting())],
                 focused: 0,
                 reloads: false,

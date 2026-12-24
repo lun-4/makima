@@ -532,6 +532,14 @@ impl SdkRuntime {
             Err(OpenSessionError::Exists(_)) if !fresh && cli.fork_session => {
                 return Err(eyre!(FORK_DESTINATION_EXISTS));
             }
+            Err(OpenSessionError::Busy(id)) => {
+                let storage = storage.clone();
+                let held =
+                    smol::unblock(move || ukai_client::held_by_daemon(&storage, &id.to_string()));
+                return Err(held
+                    .await
+                    .map_or_else(|| OpenSessionError::Busy(id).into(), |held| eyre!(held)));
+            }
             result => result?,
         };
         let handle = prepared.publish().await?;

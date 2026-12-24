@@ -20,7 +20,7 @@ use makima_config::project::{TrustAnswer, TrustQuestion};
 use makima_domain::id::MakimaId;
 use makima_domain::{LockExt, ModelPolicy};
 use makima_lua::session_host::SHUTDOWN_LIMIT;
-use makima_lua::{Frontend, WorkerAddress};
+use makima_lua::{Frontend, Handover, WorkerAddress};
 use makima_protocol::launch::Listening;
 use makima_providers::ModelId;
 use makima_ui::{Launcher, TabWorker, WorkerProcess, WorkerSetup};
@@ -298,6 +298,7 @@ fn attach(ready: Ready, process: Arc<Process>) -> Result<TabWorker> {
             needs_login,
             notice,
             warnings,
+            handover: Handover::None,
         },
         process,
     })

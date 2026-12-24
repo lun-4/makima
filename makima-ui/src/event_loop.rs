@@ -23,6 +23,7 @@ use crate::components::input::Submission;
 use crate::components::{Action, ExitRequest};
 use crate::input::InputReader;
 use crate::repaint::{Dirty, IDLE_POLL};
+use crate::ukai::LocalDaemon;
 use crate::workers::{Launcher, TabWorker};
 
 use crate::terminal;
@@ -140,6 +141,8 @@ pub struct Reloaded {
 pub struct EventLoopParams {
     pub sessions: StartupSessions,
     pub launcher: Arc<dyn Launcher>,
+    /// May have the sessions that the user opens.
+    pub daemon: LocalDaemon,
     /// What the user is told on the first frame, next to what the workers say.
     pub startup_warnings: Vec<String>,
     pub exit_on_done: bool,
@@ -154,6 +157,7 @@ struct Start {
     focused: usize,
     reloads: bool,
     start_worker: StartWorker,
+    daemon: Option<LocalDaemon>,
     warnings: Vec<String>,
     exit_on_done: bool,
     session_picker: bool,
@@ -164,6 +168,7 @@ impl From<EventLoopParams> for Start {
         let EventLoopParams {
             sessions,
             launcher,
+            daemon,
             startup_warnings: warnings,
             exit_on_done,
             session_picker,
@@ -187,6 +192,7 @@ impl From<EventLoopParams> for Start {
             focused,
             reloads,
             start_worker: Arc::new(move |fallback| launcher.launch(fallback).map(TabCtx::new)),
+            daemon: Some(daemon),
             warnings,
             exit_on_done,
             session_picker,
@@ -203,6 +209,8 @@ pub(crate) struct EventLoop<'t> {
     terminal_focused: bool,
     notifier: Option<terminal::TerminalNotifier>,
     start_worker: StartWorker,
+    /// See [`EventLoopParams::daemon`]. A visit asks its daemon itself.
+    daemon: Option<LocalDaemon>,
     /// Of the one worker that a test gives all its tabs.
     #[cfg(test)]
     ctx: TabCtx,
@@ -273,6 +281,7 @@ impl<'t> EventLoop<'t> {
             focused,
             reloads,
             start_worker,
+            daemon,
             mut warnings,
             exit_on_done,
             session_picker,
@@ -299,6 +308,7 @@ impl<'t> EventLoop<'t> {
         let mut event_loop = Self {
             focused,
             session_picker,
+            daemon,
             ..Self::with_tabs(
                 terminal,
                 runtimes,
@@ -329,6 +339,7 @@ impl<'t> EventLoop<'t> {
             terminal_focused: false,
             notifier,
             start_worker,
+            daemon: None,
             #[cfg(test)]
             ctx: sessions[0].ctx.clone(),
             sessions,
