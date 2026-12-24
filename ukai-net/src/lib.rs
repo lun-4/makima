@@ -4,6 +4,7 @@
 mod streams;
 #[cfg(feature = "test-support")]
 pub mod test_support;
+mod ticket;
 
 use std::{
     io,
@@ -24,7 +25,10 @@ use tokio::{
     time::timeout,
 };
 
-pub use self::streams::{ByteReader, ByteStream, ByteWriter, Streams};
+pub use self::{
+    streams::{ByteReader, ByteStream, ByteWriter, Streams},
+    ticket::{TICKET_SECRET_CHARS, Ticket},
+};
 
 /// See [`iroh::dns::install_android_jni_context`].
 #[cfg(target_os = "android")]
@@ -87,26 +91,28 @@ pub enum NetError {
 pub struct Address(EndpointAddr);
 
 impl Address {
-    /// Of a node that is behind the relay with this url.
-    pub fn behind(node: [u8; 32], relay: &str) -> Result<Self, NetError> {
-        let node = EndpointId::from_bytes(&node).map_err(|_| NetError::BadNode)?;
-        let relay: RelayUrl = relay
-            .parse()
-            .map_err(|_| NetError::BadRelay(relay.to_owned()))?;
-        Ok(Self(EndpointAddr::new(node).with_relay_url(relay)))
-    }
-
     #[must_use]
     pub fn node(&self) -> [u8; 32] {
         *self.0.id.as_bytes()
     }
 
-    /// Where the node is: the url of its relay if it has one, then the direct addresses that are
-    /// most likely to help. Those are an ip, a colon and a port. An IPv6 address has no brackets,
-    /// which a shell would take for a pattern.
+    /// Where the node is: its [relay](Self::relay) if it has one, then its [direct](Self::direct)
+    /// addresses.
     #[must_use]
     pub fn places(&self) -> Vec<String> {
-        let relay = self.0.relay_urls().take(1).map(ToString::to_string);
+        self.relay().into_iter().chain(self.direct()).collect()
+    }
+
+    /// The url of its relay.
+    #[must_use]
+    pub fn relay(&self) -> Option<String> {
+        self.0.relay_urls().next().map(ToString::to_string)
+    }
+
+    /// The direct addresses that are most likely to help. Each is an ip, a colon and a port. An IPv6
+    /// address has no brackets, which a shell would take for a pattern.
+    #[must_use]
+    pub fn direct(&self) -> Vec<String> {
         let mut direct: Vec<&SocketAddr> = self
             .0
             .ip_addrs()
@@ -115,7 +121,7 @@ impl Address {
         direct.sort_by_key(|address| (address.is_ipv6(), is_of_containers(address.ip())));
         let direct = direct.into_iter().take(MAX_DIRECT);
         let direct = direct.map(|address| format!("{}:{}", address.ip(), address.port()));
-        relay.chain(direct).collect()
+        direct.collect()
     }
 
     /// The reverse of [`Self::places`]. `None` when something in it is no node or no place.

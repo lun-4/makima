@@ -12,11 +12,11 @@ mod mesh;
 mod plugins;
 mod process;
 mod projects;
+mod qr;
 mod server;
 mod starting;
 mod state;
 mod threads;
-mod ticket;
 mod web;
 mod worker;
 

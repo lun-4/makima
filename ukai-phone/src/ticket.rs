@@ -1,31 +1,30 @@
-//! What a machine shows for a phone to scan.
+use crate::{
+    api::{Ticket, TicketError},
+    phone::id_of,
+};
 
-use crate::api::Ticket;
+/// Older machines made tickets of their own for phones.
+const OLD_PREFIX: &str = "phone1";
 
-const PREFIX: &str = "phone1";
-const NODE_CHARS: usize = 64;
-const SECRET_CHARS: usize = 32;
-const RELAY_SCHEMES: [&str; 2] = ["https://", "http://"];
-
-/// Also from the address of the web client that has the ticket in it.
+/// Finds it anywhere in a text, such as the address of the web client or a whole command.
 #[uniffi::export]
-#[must_use]
-pub fn parse_ticket(text: String) -> Option<Ticket> {
-    let (_, rest) = text.split_once(PREFIX)?;
-    let (node, rest) = rest.trim().split_at_checked(NODE_CHARS)?;
-    let (secret, relay) = rest.split_at_checked(SECRET_CHARS)?;
-    let is_hex = |text: &str| {
-        text.bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+pub fn parse_ticket(text: String) -> Result<Ticket, TicketError> {
+    let Some(ukai_net::Ticket { address, secret }) = ukai_net::Ticket::find(&text) else {
+        return Err(if text.contains(OLD_PREFIX) {
+            TicketError::Outdated
+        } else {
+            TicketError::NoTicket
+        });
     };
-    let host = RELAY_SCHEMES
-        .iter()
-        .find_map(|scheme| relay.strip_prefix(scheme))?;
-    let is_relay = !host.is_empty() && !host.contains(char::is_whitespace);
-    (is_hex(node) && is_hex(secret) && is_relay).then(|| Ticket {
-        node: node.to_owned(),
-        secret: secret.to_owned(),
-        relay: relay.to_owned(),
+    let (relay, direct) = (address.relay(), address.direct());
+    if relay.is_none() && direct.is_empty() {
+        return Err(TicketError::Nowhere);
+    }
+    Ok(Ticket {
+        node: id_of(address.node()),
+        secret,
+        relay,
+        direct,
     })
 }
 
@@ -35,29 +34,36 @@ mod tests {
 
     use super::*;
 
-    const RELAY: &str = "https://relay.example./";
+    /// A key that is on the curve, as iroh wants it.
+    const NODE: &str = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c";
+    const SECRET: &str = "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f";
+    const RELAY: &str = "https://relay.example/";
+    const DIRECT: [&str; 2] = ["192.168.1.2:4000", "2001:db8::1:4001"];
 
-    fn ticket() -> String {
-        let (node, secret) = ("ab".repeat(32), "0f".repeat(16));
-        format!("{PREFIX}{node}{secret}{RELAY}")
+    fn code(places: &str) -> String {
+        format!("ukai1{NODE}{SECRET}{places}")
     }
 
-    #[test_case("", "" ; "alone")]
-    #[test_case("https://example.org/ukai/#", "" ; "in_an_address")]
-    #[test_case("  ", "\n" ; "with_blanks_around_it")]
-    fn a_ticket_is_read(before: &str, after: &str) {
-        let read = parse_ticket(format!("{before}{}{after}", ticket())).unwrap();
-        assert_eq!(read.node, "ab".repeat(32));
-        assert_eq!(read.secret, "0f".repeat(16));
-        assert_eq!(read.relay, RELAY);
+    #[test_case(Some(RELAY), &DIRECT ; "with_everything")]
+    #[test_case(Some(RELAY), &[] ; "with_a_relay_only")]
+    #[test_case(None, &DIRECT ; "without_a_relay")]
+    fn a_ticket_keeps_every_place(relay: Option<&str>, direct: &[&str]) {
+        let places: Vec<&str> = relay.iter().chain(direct).copied().collect();
+        let text = format!("makima daemon enroll {}\n", code(&places.join(",")));
+        let expected = Ticket {
+            node: NODE.to_owned(),
+            secret: SECRET.to_owned(),
+            relay: relay.map(str::to_owned),
+            direct: direct.iter().map(ToString::to_string).collect(),
+        };
+        assert_eq!(parse_ticket(text), Ok(expected));
     }
 
-    #[test_case(String::new() ; "nothing")]
-    #[test_case(ticket().replace("ab", "zz") ; "no_hex")]
-    #[test_case(ticket().replace(RELAY, "") ; "no_relay")]
-    #[test_case(ticket().replace("https", "ftp") ; "no_web_address")]
-    #[test_case(format!("{PREFIX}{}", "é".repeat(64)) ; "cut_inside_a_letter")]
-    fn anything_else_is_no_ticket(text: String) {
-        assert_eq!(parse_ticket(text), None);
+    #[test_case(String::new(), TicketError::NoTicket ; "nothing")]
+    #[test_case(code(RELAY)[..80].to_owned(), TicketError::NoTicket ; "a_part_of_one")]
+    #[test_case(code(""), TicketError::Nowhere ; "one_without_a_place")]
+    #[test_case(code(RELAY).replace("ukai1", "https://example.org/#phone1"), TicketError::Outdated ; "one_of_an_older_machine")]
+    fn it_says_what_is_wrong_with_anything_else(text: String, expected: TicketError) {
+        assert_eq!(parse_ticket(text), Err(expected));
     }
 }

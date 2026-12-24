@@ -63,7 +63,7 @@ private const val ASK_SHARE = 0.34f
 private const val LINGER_MS = 700L
 
 @Composable
-fun App(navigation: Navigation, readTicket: (String) -> Ticket?) {
+fun App(navigation: Navigation, readTicket: (String) -> Ticket) {
     val client = navigation.client
     val contact = client.contact
     Box(Modifier.fillMaxSize().background(Look.colors.background)) {

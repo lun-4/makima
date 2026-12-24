@@ -15,6 +15,22 @@ pub enum CoreError {
     Failed(String),
 }
 
+/// Why a text lets nobody in.
+#[derive(Clone, Debug, Error, Eq, PartialEq, uniffi::Error)]
+#[uniffi(flat_error)]
+pub enum TicketError {
+    #[error("This is not a code for a new device, or only a part of one.")]
+    NoTicket,
+    #[error(
+        "This code comes from an older version of makima. Update makima on that machine, and make a new code there."
+    )]
+    Outdated,
+    #[error(
+        "This code does not say where the machine is. Check that the machine is online, and make a new code there."
+    )]
+    Nowhere,
+}
+
 #[derive(Clone, Debug, Error, Eq, PartialEq, uniffi::Error)]
 pub enum StoreError {
     #[error("{reason}")]
@@ -68,7 +84,10 @@ pub trait ThreadListener: Send + Sync {
 pub struct Ticket {
     pub node: String,
     pub secret: String,
-    pub relay: String,
+    /// Without one, the machine can be reached only on the network it was on.
+    pub relay: Option<String>,
+    /// Where the machine is without a relay: an ip, a colon and a port each.
+    pub direct: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, uniffi::Enum)]

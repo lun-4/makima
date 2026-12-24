@@ -13,7 +13,7 @@ private const val DARK: Byte = 30
 private const val LIGHT: Byte = -40
 
 class CodesTest {
-    private val code = "phone1" + "0123456789abcdef".repeat(6) + "https://relay.example./"
+    private val code = "ukai1" + "0123456789abcdef".repeat(6) + "https://relay.example./,192.168.1.2:4000,2001:db8::1:4001"
 
     /** As a camera gives it: wider rows than the picture, and a last one that is cut. */
     private fun picture(ink: Byte, paper: Byte): ByteArray {

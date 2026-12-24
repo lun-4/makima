@@ -191,14 +191,14 @@ object Sample {
     val REPLY = """
         That works now. In short:
 
-        1. The page begins with the one command that matters, `makima ukai phone`
+        1. The page begins with the one command that matters, `makima ukai invite`
         2. What happens on the network comes after it
         3. Everything about relays moved to its own page
 
         > A machine that is asleep stays in the list, and its threads can be read again once it wakes.
 
         ```sh
-        makima daemon enroll ${'$'}(ssh laptop makima ukai ticket)
+        makima daemon enroll ${'$'}(ssh laptop makima daemon enroll --print-ticket)
         makima ukai threads --machine laptop
         ```
 

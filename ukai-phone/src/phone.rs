@@ -99,7 +99,7 @@ impl Phone {
     /// This phone's id as a node, once it is on the network.
     pub(crate) fn node(&self) -> Option<String> {
         let node = self.net.lock_unpoisoned().as_ref()?.address().node();
-        Some(node.iter().map(|byte| format!("{byte:02x}")).collect())
+        Some(id_of(node))
     }
 
     /// Shows the ticket's secret to the machine that made it.
@@ -236,9 +236,10 @@ impl Phone {
         secret: Option<&str>,
     ) -> Result<Line, Failure> {
         let node = node_bytes(machine).ok_or_else(|| Failure::Other(BAD_NODE.to_owned()))?;
-        // Whoever runs a relay has all machines on it.
-        if !is_public(&self.kept.relay) || machine == self.kept.first {
-            net.learn(Address::behind(node, &self.kept.relay).map_err(Failure::other)?);
+        let places = self.places_of(machine);
+        if !places.is_empty() {
+            let address = Address::at(node, places);
+            net.learn(address.ok_or_else(|| Failure::Other(BAD_NODE.to_owned()))?);
         }
         let dialed = net.dial(node).recv_async().await;
         let link = dialed
@@ -271,6 +272,21 @@ impl Phone {
         Ok(line)
     }
 
+    /// What the phone knows by itself of where a machine is.
+    fn places_of(&self, machine: &str) -> Vec<&str> {
+        let Kept {
+            relay,
+            direct,
+            first,
+            ..
+        } = &self.kept;
+        let is_first = machine == first;
+        // Whoever runs a relay has all machines on it.
+        let relay = relay.iter().filter(|relay| is_first || !is_public(relay));
+        let direct = direct.iter().filter(|_| is_first);
+        relay.chain(direct).map(String::as_str).collect()
+    }
+
     /// Only for who has the slot. One that failed to start is not kept, so the next who needs it
     /// starts anew.
     async fn net(&self) -> Result<Arc<Net>, Failure> {
@@ -284,15 +300,15 @@ impl Phone {
     }
 
     async fn start(&self) -> Result<Arc<Net>, Failure> {
-        let is_public = is_public(&self.kept.relay);
+        let relay = match &self.kept.relay {
+            Some(relay) if is_public(relay) => Relay::Public,
+            Some(relay) => Relay::Custom(relay.clone()),
+            None => Relay::Off,
+        };
         let options = Options {
             secret: self.kept.key.0,
-            relay: if is_public {
-                Relay::Public
-            } else {
-                Relay::Custom(self.kept.relay.clone())
-            },
-            discovery: is_public,
+            discovery: relay == Relay::Public,
+            relay,
             local_discovery: false,
             bind: None,
         };
@@ -350,6 +366,10 @@ fn is_public(relay: &str) -> bool {
     let host = relay.split("://").nth(1).unwrap_or_default();
     let host = host.split(['/', ':']).next().unwrap_or_default();
     host.trim_end_matches('.').ends_with(PUBLIC_RELAYS)
+}
+
+pub(crate) fn id_of(node: [u8; NODE_BYTES]) -> String {
+    node.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn node_bytes(id: &str) -> Option<[u8; NODE_BYTES]> {

@@ -1,4 +1,4 @@
-//! The core of the phone app against real daemons behind a relay, as the app uses it.
+//! The core of the phone app against real daemons, as the app uses it.
 
 use std::sync::{Mutex, PoisonError};
 
@@ -696,6 +696,33 @@ fn an_enrollment_can_be_tried_again() {
     let refused = other.enroll(&invitation).unwrap_err();
     assert_eq!(refused.to_string(), ukai_daemon::BAD_SECRET);
     assert!(!other.core.is_enrolled());
+    desk.stop();
+}
+
+/// On the same network a phone needs nothing but the machine, also after the app was started anew.
+#[test]
+fn a_phone_works_without_a_relay() {
+    let mut desk = Machine::new();
+    let invitation: Invitation = desk.ask(&Request::Invite {});
+    let read = parse_ticket(invitation.ticket.clone()).unwrap();
+    assert_eq!(read.relay, None);
+    let store = Arc::default();
+    let mut app = App::new(&store);
+    app.enroll(&invitation.command()).unwrap();
+    app.wait_connected(&desk.node);
+    let id = id_of(app.start(Wanted {
+        text: PROMPT.to_owned(),
+        ..Wanted::default()
+    }));
+    let turn = desk.home.provider.next_turn();
+    drop(app);
+
+    let mut app = App::new(&store);
+    app.core.start();
+    app.wait_connected(&desk.node);
+    let mut open = app.open(&id);
+    turn.finish(ANSWER);
+    open.wait_said(ANSWER);
     desk.stop();
 }
 

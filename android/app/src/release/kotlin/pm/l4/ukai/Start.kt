@@ -12,4 +12,4 @@ fun fakeFor(intent: Intent): ((Context) -> Client)? = null
 fun begin(intent: Intent, navigation: Navigation) = Unit
 
 @Suppress("UNUSED_PARAMETER")
-fun ticketReader(client: Client): (String) -> Ticket? = ::parseTicket
+fun ticketReader(client: Client): (String) -> Ticket = ::parseTicket

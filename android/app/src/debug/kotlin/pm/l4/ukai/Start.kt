@@ -28,7 +28,7 @@ fun begin(intent: Intent, navigation: Navigation) {
     }
 }
 
-fun ticketReader(client: Client): (String) -> Ticket? = when (client.core) {
-    is FakeCore -> { text -> if ("phone1" in text) Ticket("", "", "") else null }
+fun ticketReader(client: Client): (String) -> Ticket = when (client.core) {
+    is FakeCore -> { _ -> Ticket("", "", "https://relay.example/", emptyList()) }
     else -> ::parseTicket
 }

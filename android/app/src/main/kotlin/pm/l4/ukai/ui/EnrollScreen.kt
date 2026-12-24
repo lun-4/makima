@@ -46,13 +46,14 @@ import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import net.ln4.ukai.core.Ticket
+import net.ln4.ukai.core.TicketException
 import pm.l4.ukai.Client
 import pm.l4.ukai.textOf
 
 private enum class Step { START, SCAN, PASTE }
 
 @Composable
-fun EnrollScreen(client: Client, readTicket: (String) -> Ticket?) {
+fun EnrollScreen(client: Client, readTicket: (String) -> Ticket) {
     val colors = Look.colors
     val scope = rememberCoroutineScope()
     var step by rememberSaveable { mutableStateOf(Step.START) }
@@ -89,6 +90,9 @@ fun EnrollScreen(client: Client, readTicket: (String) -> Ticket?) {
         Text("ukai", Modifier.semantics { heading() }, style = Look.screenTitle)
         if (ticket != null) {
             Text("This is a code of one of your machines.")
+            if (ticket?.relay == null) {
+                Text("It names no relay. This phone will reach the machine only on the same network, and only until the daemon there starts anew.")
+            }
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Heading("What your machines call this phone")
                 Field(name, { name = it }, "Name", singleLine = true)
@@ -110,18 +114,25 @@ fun EnrollScreen(client: Client, readTicket: (String) -> Ticket?) {
         }
         Text(
             buildAnnotatedString {
-                append("Use the threads of all your machines from here. Run ")
-                withStyle(SpanStyle(fontFamily = FontFamily.Monospace, fontSize = 0.88.em)) { append("makima ukai phone") }
-                append(" on one of them, and scan the code it shows.")
+                val code = SpanStyle(fontFamily = FontFamily.Monospace, fontSize = 0.88.em)
+                append("Use the threads of all your machines from here. Make a code on one of them, and scan it: “Add a device” in the web client, ")
+                withStyle(code) { append("a") }
+                append(" under Machines in the TUI, or ")
+                withStyle(code) { append("makima ukai invite") }
+                append(".")
             },
         )
         val take = { said: String ->
-            ticket = readTicket(said)
-            problem = if (ticket == null) "This is no code from makima ukai phone." else null
+            try {
+                ticket = readTicket(said)
+                problem = null
+            } catch (error: TicketException) {
+                problem = textOf(error)
+            }
         }
         when (step) {
             Step.PASTE -> {
-                Field(text, { text = it; problem = null }, "Paste the code, or the whole address", style = Look.mono)
+                Field(text, { text = it; problem = null }, "Paste the code, the address or the command", style = Look.mono)
                 Problem(problem)
                 // Not by itself: the beginning of a code that is being typed looks whole already.
                 Action("Use this code", Kind.STRONG, Modifier.fillMaxWidth(), enabled = text.isNotBlank()) { take(text) }

@@ -40,8 +40,11 @@ pub(crate) struct Kept {
     pub(crate) key: Secret,
     /// What the machines call this phone.
     pub(crate) name: String,
-    /// The relay of the machine that let the phone in.
-    pub(crate) relay: String,
+    /// The relay of the machine that let the phone in, if it had one.
+    pub(crate) relay: Option<String>,
+    /// Where that machine was without a relay. Older apps did not keep it.
+    #[serde(default)]
+    pub(crate) direct: Vec<String>,
     /// The machine that let the phone in.
     pub(crate) first: String,
     /// The machines to try, the one that worked last first.
@@ -56,6 +59,7 @@ impl Kept {
             key,
             name,
             relay: ticket.relay.clone(),
+            direct: ticket.direct.clone(),
             first: ticket.node.clone(),
             machines: vec![ticket.node.clone()],
             directory: BTreeMap::new(),
@@ -173,6 +177,8 @@ pub(crate) fn machines_to_try(known: &[String], nodes: &[NodeInfo]) -> Vec<Strin
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     const TICKET: &str = "a ticket";
@@ -203,8 +209,33 @@ mod tests {
         Ticket {
             node: "desk".to_owned(),
             secret: TICKET.to_owned(),
-            relay: String::new(),
+            relay: None,
+            direct: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_phone_that_an_older_app_enrolled_stays_enrolled() {
+        let stored = json!({
+            "phone": {
+                "key": vec![1; 32],
+                "name": "phone",
+                "relay": "https://relay.example/",
+                "first": "desk",
+                "machines": ["laptop", "desk"],
+                "directory": { "about": { "payload": "{}", "signature": "00" } },
+            },
+            "enrolling": null,
+        });
+        let store = Arc::new(Memory::default());
+        store.save(stored.to_string().into_bytes()).unwrap();
+        let (vault, problem) = Vault::open(store);
+        assert!(problem.is_none());
+        let kept = vault.kept().unwrap();
+        assert!(kept.key == Secret([1; 32]));
+        assert_eq!(kept.relay.as_deref(), Some("https://relay.example/"));
+        assert_eq!(kept.machines, ["laptop", "desk"]);
+        assert_eq!(kept.directory.len(), 1);
     }
 
     #[test]

@@ -19,3 +19,6 @@ iroh-relay = { workspace = true, optional = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+test-case = { workspace = true }

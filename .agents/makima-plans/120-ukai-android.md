@@ -15,14 +15,14 @@ ukai-net, ukai-protocol, makima-protocol
 - `ukai-phone` never depends on `ukai-client`, `makima-storage`, `makima-agent`, `makima-lua` or `ukai-daemon`: SQLite, curl, Luau and `fork` do not belong on a phone. Record types it needs are tolerant ones of its own: an unknown record or field is skipped. That goes for the directory too: the phone only passes signed entries on, and one that is newer than the app must not get lost, so it does not use `ukai-directory`.
 - The logic is that of the web client (`ukai-web/app/src/{phone,daemon,thread,journal}.ts`). It is the reference for order and edge cases.
 - One difference to the web client: a machine that does not answer has a head start of 3 seconds, and then the next one is tried beside it. The web client waits for 15.
-- A phone is `client_only: true`. Through `ukai-net` it connects by relay first and directly when it can.
+- A phone is `client_only: true`. Its ticket is that of a machine (`ukai-net/src/ticket.rs`), and it hands all places in it to iroh, the relay and the direct addresses. So a phone on the same network needs no relay. One that got no relay looks nowhere else, and needs a new code once the daemon has another port.
 
 ## The interface (both sides build against this)
 
 `ukai-phone/src/api.rs`, `core.rs`, `thread.rs` and `ticket.rs` are the interface, with a sentence on each part. The Kotlin package is `net.ln4.ukai.core` (`ukai-phone/uniffi.toml`), the library `libukai_phone.so`. UniFFI 0.33 needs JNA (`net.java.dev.jna:jna:5.x@aar`) and coroutines. In short:
 
 ```
-parse_ticket(text) -> Ticket?                      // also from "<page>#phone1..."
+parse_ticket(text) -> Ticket                       // anywhere in a text; the message of an error is a sentence for the user
 Native.installContext(context)                     // JNI, not UniFFI; see below
 
 Core(store: Store, listener: CoreListener)
