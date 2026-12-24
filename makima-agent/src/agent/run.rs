@@ -1123,12 +1123,12 @@ impl<'h> Agent<'h> {
             let history_len_before = self.history.len();
             self.process_tool_calls(response, attachments).await?;
             self.check_tool_abort()?;
-            // A plugin's note can land between tool rounds; the model gets it
-            // with the results instead of waiting for the next turn.
-            self.land_mailbox().await;
             // No request carries a round that a cancel cut short, so a
             // resend drops it with the rest of what the cancel left.
             if !self.cancel.is_cancelled() {
+                // A plugin's note can land between tool rounds; the model gets
+                // it with the results instead of waiting for the next turn.
+                self.land_mailbox().await;
                 self.mark_request();
             }
             self.context_size += estimate_message_tokens(

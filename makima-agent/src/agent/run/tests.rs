@@ -3672,6 +3672,15 @@ enum LastTurn {
 /// Runs a turn that ends like {last} on {history}, and returns the end of
 /// its last request.
 async fn run_last_turn(history: &mut History, last: LastTurn) -> MakimaId {
+    run_last_turn_with(history, last, None).await
+}
+
+/// [`run_last_turn`], whose tool leaves a note in {mailbox} as it runs.
+async fn run_last_turn_with(
+    history: &mut History,
+    last: LastTurn,
+    mailbox: Option<SessionMailbox>,
+) -> MakimaId {
     let (trigger, cancel) = CancelToken::new();
     let trigger = Mutex::new(Some(trigger));
     let reply = || text_response(StopReason::EndTurn);
@@ -3690,8 +3699,12 @@ async fn run_last_turn(history: &mut History, last: LastTurn) -> MakimaId {
             MockProvider::replying(vec![tool_call_response(CANCELLING_TOOL, "t1")])
         }
     };
-    let (agent, _events) = make_agent(provider, history);
+    let (mut agent, _events) = make_agent(provider, history);
+    agent.mailbox = mailbox.clone();
     let stopped_by_user = crate::tools::local_tool(ToolAudience::MODEL, move |_, _| {
+        if let Some(mailbox) = &mailbox {
+            mailbox.push(PLUGIN_NOTE.into(), false);
+        }
         trigger.lock().unwrap().take().unwrap().cancel();
         Box::pin(async { Ok("ran".into()) })
     });
@@ -4033,6 +4046,39 @@ fn a_cancelled_resend_takes_the_place_of_the_old_answer(
                 .zip(follows)
                 .all(|(text, expected)| text.starts_with(expected)),
             "{after:?}"
+        );
+    });
+}
+
+/// A note a plugin leaves during a tool round that a cancel cuts short waits
+/// for the next turn with a message, also when a resend drops that round.
+#[test_case(false ; "message_next")]
+#[test_case(true ; "resend_next")]
+fn a_note_in_a_cancelled_round_reaches_the_model(resent: bool) {
+    smol::block_on(async {
+        let mut history = History::new(Vec::new());
+        let mailbox = SessionMailbox::new(MakimaId::generate());
+        let end = run_last_turn_with(
+            &mut history,
+            LastTurn::CancelledMidTools,
+            Some(mailbox.clone()),
+        )
+        .await;
+
+        let provider = MockProvider::repeating(|| text_response(StopReason::EndTurn));
+        let requests = provider.requests.clone();
+        let (mut agent, _events) = make_agent(provider, &mut history);
+        agent.mailbox = Some(mailbox);
+        if resent {
+            run_admitted(&mut agent, TurnId::generate(), resend(end)).await;
+        }
+        run_admitted(&mut agent, TurnId::generate(), default_input()).await;
+        let request = sent_messages(&requests).pop().unwrap();
+        let sent = texts(&request);
+        assert_eq!(
+            sent.iter().filter(|text| **text == PLUGIN_NOTE).count(),
+            1,
+            "{sent:?}"
         );
     });
 }
