@@ -264,22 +264,27 @@ t.case("the_api_drops_stale_thinking_where_bedrock_takes_the_beta", function()
     end)
     return body
   end
-  local drop = { type = "adaptive", block_binding = { prefix_mismatch_behavior = "drop_block" } }
-  for _, id in ipairs({ "global.anthropic.claude-opus-5-6", INFERENCE_PROFILE .. "/us.anthropic.claude-haiku-5-5" }) do
+  local adaptive = { type = "adaptive", display = "summarized" }
+  local dropping = table.clone(adaptive)
+  dropping.block_binding = { prefix_mismatch_behavior = "drop_block" }
+  for id, thinking in pairs({
+    ["global.anthropic.claude-opus-5-6"] = dropping,
+    [INFERENCE_PROFILE .. "/us.anthropic.claude-haiku-5-5"] = { type = "disabled" },
+  }) do
     local body = sent(id)
     t.same(body.anthropic_beta, { "tool-examples-2025-10-29", "thinking-binding-controls-2026-08-01" }, id)
-    t.same(body.thinking, drop, id)
+    t.same(body.thinking, thinking, id)
   end
   -- An older model refuses the setting, and the second id names no model.
   for _, case in ipairs({
-    { "us.anthropic.claude-opus-4-6-v1" },
-    { INFERENCE_PROFILE .. "/abc123" },
-    { "us.anthropic.claude-opus-5-6", "us-gov-west-1" },
-    { "us.anthropic.claude-opus-5-6", REGION, "http://localhost:8080" },
+    { "us.anthropic.claude-opus-4-6-v1", thinking = false },
+    { INFERENCE_PROFILE .. "/abc123", thinking = adaptive },
+    { "us.anthropic.claude-opus-5-6", "us-gov-west-1", thinking = adaptive },
+    { "us.anthropic.claude-opus-5-6", REGION, "http://localhost:8080", thinking = adaptive },
   }) do
     local body = sent(table.unpack(case))
     t.same(body.anthropic_beta, { "tool-examples-2025-10-29" }, case[1])
-    t.eq(body.thinking, nil, case[1])
+    t.same(body.thinking or false, case.thinking, case[1])
   end
 end)
 

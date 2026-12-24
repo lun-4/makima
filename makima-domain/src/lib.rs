@@ -32,7 +32,8 @@ pub use selection::{
 
 pub use makima_thinking::{
     Effort, FALLBACK_MAX_THINKING_BUDGET, MIN_THINKING_BUDGET, StoredThinking, THINKING_METADATA,
-    THINKING_OPTIONS, ThinkingConfig, ThinkingMetadata, ThinkingParseError,
+    THINKING_OPTIONS, ThinkingConfig, ThinkingLevels, ThinkingMetadata, ThinkingParseError,
+    ThinkingRow,
 };
 
 pub trait LockExt<T: ?Sized> {

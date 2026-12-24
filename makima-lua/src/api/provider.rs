@@ -257,16 +257,24 @@ fn spec_error(message: impl fmt::Display) -> mlua::Error {
 ///   or allow; excluding `id` excludes them too), `context_window`, `max_output_tokens`, `pricing`, `pricing_schedule`
 ///   (`{ windows = { { start, end } }, weekdays_only?, multiplier }`, whole
 ///   UTC hours that scale `pricing` by `multiplier`), `supports_thinking`,
-///   `requires_thinking`, `supports_vision`, `max_image_edge` (the longest
-///   side of an image, in pixels), `max_image_bytes` (its size before
-///   base64), `max_images` (images in one request),
-///   `max_request_image_bytes` (all images of one request together, in base64
-///   as they are sent), `supports_fast`, `supports_tool_examples`, `tier`,
-///   `free` (offered at no charge, marked in the model picker) and
-///   `provider_data`. The first descriptor with a
-///   tier is that tier's default. `supports_fast` may be `"pending"` while
-///   the provider cannot tell before its discovery answers: a saved or typed
-///   `/fast` then waits for the model prepared after discovery.
+///   `requires_thinking`, `thinking_levels`, `supports_vision`,
+///   `max_image_edge` (the longest side of an image, in pixels),
+///   `max_image_bytes` (its size before base64), `max_images` (images in one
+///   request), `max_request_image_bytes` (all images of one request together,
+///   in base64 as they are sent), `supports_fast`, `supports_tool_examples`,
+///   `tier`, `free` (offered at no charge, marked in the model picker) and
+///   `provider_data`. The first descriptor with a tier is that tier's default.
+///   `supports_fast` may be `"pending"` while the provider cannot tell before
+///   its discovery answers: a saved or typed `/fast` then waits for the model
+///   prepared after discovery.
+///   `thinking_levels` says what `stream` sends for each thinking setting:
+///   `off`, `adaptive`, `minimal`, `low`, `medium`, `high`, `xhigh` and
+///   `max`, every one required, each `"off"`, `"adaptive"` (the request
+///   leaves the level to the model), a level or a token count. Its
+///   `max_budget` caps a token budget the user types, or is what the budget
+///   is ranked against where levels go out by name; without it a budget goes
+///   out as typed. Frontends offer the settings that go out as themselves or
+///   as a token count, and every setting without `thinking_levels`.
 ///   `defaults` (table) Optional. `max_image_edge`, `max_image_bytes`,
 ///   `max_images` and `max_request_image_bytes` for every model whose
 ///   descriptor leaves them out. What neither declares is 1568 pixels, 3 MiB,
@@ -334,7 +342,8 @@ fn spec_error(message: impl fmt::Display) -> mlua::Error {
 /// number, or a function read at prepare and after each `reload_auth` or
 /// `refresh_auth`, for a pool those can change) and
 /// `request_delivery_marker`. `request` has `model`
-/// (`id`, `max_output_tokens`, `context_window`), `system`, `messages`,
+/// (`id`, `max_output_tokens`, `context_window` and the descriptor's
+/// `provider_data` as discovery last gave it), `system`, `messages`,
 /// `tools`, `thinking`, `fast`, `session_id` and `invocation`
 /// (`conversation_id`, `operation_id`, `attempt`, `purpose`, `agent_id`,
 /// `previous`, `cwd`). `cwd` is the agent's working directory, absent for an

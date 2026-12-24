@@ -175,6 +175,7 @@ M.def = {
       pricing = pricing(15.00, 75.00, 18.75, 1.50),
     },
   },
+  thinking = codec.dialect,
   row_id = row_id,
   adjust = function(model)
     model.tier = model.tier or FAMILY_TIERS[select(2, codec.release(model.id))]

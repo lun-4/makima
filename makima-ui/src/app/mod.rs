@@ -97,6 +97,7 @@ use makima_commands::{
 use makima_config::project::{self, GatedFile, TrustQuestion};
 use makima_config::{ToolKey, UiConfig};
 use makima_domain::ModelPolicy;
+use makima_domain::ThinkingRow;
 use makima_domain::add_cost;
 use makima_lua::agent_autocmd::SESSION_CWD_CHANGED_EVENT;
 use makima_lua::orchestration::{ModelCatalog, PinnedCommandTarget};
@@ -109,7 +110,7 @@ use makima_lua::{
 use makima_providers::Model;
 use makima_providers::{
     ContentBlock, Message, ModelCapabilities, ModelId, ModelSelectionPatch, ModelSettingsPatch,
-    ProviderRegistry, ThinkingConfig, format_tokens,
+    ProviderRegistry, format_tokens,
 };
 use makima_storage::StateDir;
 use makima_storage::input_history::InputHistory;
@@ -1852,19 +1853,14 @@ impl App {
             self.menu.close();
             return;
         }
-        let current = self.displayed_config(self.active_chat).options().thinking;
-        let items = ThinkingConfig::options()
-            .iter()
-            .filter_map(|option| {
-                option
-                    .parse::<ThinkingConfig>()
-                    .ok()
-                    .map(|thinking| (*option, thinking))
-            })
-            .map(|(label, thinking)| MenuItem {
-                current: thinking == current,
-                label: label.to_string(),
-                action: MenuAction::Thinking(thinking),
+        let config = self.displayed_config(self.active_chat);
+        let held = config.options().thinking;
+        let items = ThinkingRow::choices(config.thinking_levels(), held)
+            .into_iter()
+            .map(|(setting, label)| MenuItem {
+                label,
+                current: setting == held,
+                action: MenuAction::Thinking(setting),
             })
             .collect();
         self.menu.open(MenuKind::Thinking, anchor, items);

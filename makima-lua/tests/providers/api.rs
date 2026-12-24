@@ -16,10 +16,10 @@ use makima_lua::test_support::HANG_GUARD;
 use makima_lua::test_support::bounded;
 use makima_lua::test_support::poll_until;
 use makima_providers::{
-    AgentError, ContentBlock, ConversationEnd, ConversationLink, ConversationRelation, ImageLimits,
-    Invocation, InvocationPurpose, Message, ModelId, ModelSettings, ModelTiers, PreparedProvider,
-    ProviderEvent, ProviderRegistry, RequestDelivery, RequestDeliveryTracker, RetryKind, Role,
-    StopReason, TokenUsage, UsageLimit, UsageWindow,
+    AgentError, ContentBlock, ConversationEnd, ConversationLink, ConversationRelation, Effort,
+    ImageLimits, Invocation, InvocationPurpose, Message, ModelId, ModelSettings, ModelTiers,
+    PreparedProvider, ProviderEvent, ProviderRegistry, RequestDelivery, RequestDeliveryTracker,
+    RetryKind, Role, StopReason, ThinkingConfig, TokenUsage, UsageLimit, UsageWindow,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -32,6 +32,7 @@ const OTHER_PLUGIN: &str = "other_plugin";
 const MODEL: &str = "fake-1";
 const DISPLAY_NAME: &str = "Fake Provider";
 const CONTEXT_WINDOW: u32 = 4242;
+const LEVEL_TOKENS: u32 = 19_200;
 const CONVERSATION: &str = "conv-1";
 const OPERATION: &str = "op-1";
 const AGENT: &str = "agent-1";
@@ -555,6 +556,45 @@ fn prepare_may_adjust_the_model_but_not_its_id() {
         .err()
         .unwrap();
     assert!(matches!(error, AgentError::Config { .. }), "{error}");
+}
+
+#[test]
+fn a_descriptor_says_what_each_thinking_setting_is_sent_as() {
+    let (_host, prepared) = prepare_fake(&format!(
+        r#"return {{ stream = function() end }}, {{ id = "{MODEL}", thinking_levels = {{
+            off = "off", adaptive = "adaptive", minimal = "low", low = "low", medium = "low",
+            high = {LEVEL_TOKENS}, xhigh = {LEVEL_TOKENS}, max = {LEVEL_TOKENS},
+        }} }}"#
+    ));
+    let levels = prepared.model.thinking_levels.unwrap();
+    for (setting, sent) in [
+        (ThinkingConfig::Adaptive, ThinkingConfig::Adaptive),
+        (
+            ThinkingConfig::Effort(Effort::Medium),
+            ThinkingConfig::Effort(Effort::Low),
+        ),
+        (
+            ThinkingConfig::Effort(Effort::High),
+            ThinkingConfig::Budget(LEVEL_TOKENS),
+        ),
+    ] {
+        assert_eq!(levels.sends(setting), sent);
+    }
+}
+
+/// Discovery refreshes the descriptor of a model already prepared, and leaves
+/// its instance alone.
+#[test]
+fn a_request_carries_the_provider_data_its_model_has_now() {
+    let (_host, mut prepared) = prepare_fake(&marker_instance(
+        "",
+        r#"return { message = { role = "assistant",
+            content = { { type = "text", text = request.model.provider_data.knob } } } }"#,
+    ));
+    prepared.model.provider_data = Some(Arc::new(json!({ "knob": DELTA })));
+    let (events, _rx) = flume::unbounded();
+    let response = stream(&prepared, &events).unwrap();
+    assert_eq!(text(&response.message), DELTA);
 }
 
 #[test_case(

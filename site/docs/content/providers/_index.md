@@ -521,7 +521,7 @@ low = { reasoning_effort = "low" }
 high = { reasoning_effort = "xhigh" }
 ```
 
-`off` is used when thinking is off and `adaptive` when it is on without a chosen level. The other keys are effort levels: `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. A level you did not declare becomes the closest declared one below it, or the lowest one, and a token budget picks the level it corresponds to. Without any levels, effort and budgets use `adaptive`. A mode with no table to use sends no thinking fields at all, so declare `off` if the model thinks by default. An unknown key, or a value that is not a table, is an error when the model is used. The other protocols ignore `thinking_fields` and log a warning.
+`off` is used when thinking is off and `adaptive` when it is on without a chosen level. The other keys are effort levels: `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. A level you did not declare becomes the closest declared one below it, or the lowest one, and a token budget picks the level it corresponds to. Without any levels, effort and budgets use `adaptive`. `/thinking` offers `off`, `adaptive` and the levels you declared. A mode with no table to use sends no thinking fields at all, so declare `off` if the model thinks by default. An unknown key, or a value that is not a table, is an error when the model is used. The other protocols ignore `thinking_fields` and log a warning.
 
 A section never takes over a built-in provider's id. A section that fails to register is logged and left out, and a file that does not parse stops Makima at startup with exit code 2.
 
