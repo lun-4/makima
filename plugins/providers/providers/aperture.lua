@@ -120,7 +120,14 @@ function M.describe(info, config)
   if route then
     local native = compat.describe(route.def, { id = model_id })
     out.context_window, out.max_output_tokens = native.context_window, native.max_output_tokens
-    for _, key in ipairs({ "supports_thinking", "supports_vision", "supports_fast", "supports_tool_examples" }) do
+    for _, key in ipairs({
+      "supports_thinking",
+      "supports_vision",
+      "supports_fast",
+      "supports_tool_examples",
+      "max_images",
+      "max_request_image_bytes",
+    }) do
       if out[key] == nil then
         out[key] = native[key]
       end
@@ -222,6 +229,10 @@ function M.instance(info, config, api_for)
   local model, route, model_id, overrides = M.describe(info, config)
   if overrides.base and not M.ROUTES[overrides.base] then
     makima.log.warn(string.format("aperture: base %q is not a provider it routes to, ignoring", overrides.base))
+  end
+  local refused = route and route.refuse and route.refuse(model_id)
+  if refused then
+    return nil, refused
   end
   local api, err = api_for(M.prefix(route, overrides))
   if not api then

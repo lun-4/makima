@@ -585,7 +585,7 @@ fn new_session<M, U, T>(session: &Session<M, U, T>) -> Result<NewSession, Sessio
 }
 
 /// The `t` tag of an encoded record, which `append_record` writes first.
-fn record_kind(line: &str) -> &str {
+pub(crate) fn record_kind(line: &str) -> &str {
     line.strip_prefix(RECORD_TAG_PREFIX)
         .and_then(|rest| rest.split_once('"'))
         .map_or("", |(kind, _)| kind)
@@ -2859,6 +2859,6 @@ mod usage_entries {
     }
 }
 
-mod legacy_models;
+pub(crate) mod legacy_models;
 #[cfg(test)]
 mod tests;

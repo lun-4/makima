@@ -52,7 +52,6 @@ use makima_lua::{
     AgentStatus, AgentView, BarReader, BuiltinAction, CommandArgumentItem, HintReader,
     KeymapReader, NoticeLevel, SessionView, ToastReader,
 };
-use makima_providers::PreparedProvider;
 use makima_providers::model::FastSupport;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::test_util::offline_ids;
@@ -61,6 +60,7 @@ use makima_providers::{
     ModelIdPatch, ModelSelectionPatch, ModelSettings, ModelSettingsPatch, ProviderEvent,
     RequestDelivery, Role, StopReason, StreamResponse, ThinkingConfig, ThinkingSupport, TokenUsage,
 };
+use makima_providers::{IMAGE_PLACEHOLDER, PreparedProvider};
 use makima_storage::session_state::{
     StateChange, StoredAgentLifecycle, StoredDoneReason, StoredPayload, StoredStateRecord,
     StoredTurnOrigin, StoredTurnOutcome, StoredTurnProvenance, StoredTurnResult, StoredTurnStatus,
@@ -414,7 +414,7 @@ fn build_app_in(
         &[],
         registry,
         Arc::new(crate::components::arg_completion::ModelArgSource::new(
-            Arc::new(ArcSwapOption::empty()),
+            ModelCatalog::default(),
             seeded(&[], &[]),
         )),
         Arc::new(crate::components::arg_completion::ThemeArgSource::new(
@@ -425,7 +425,7 @@ fn build_app_in(
         &model,
         AppSession::new(model.id.clone(), &cwd.to_string_lossy()),
         dir,
-        Arc::new(ArcSwapOption::empty()),
+        ModelCatalog::default(),
         McpSnapshotReader::empty(),
         McpConfigErrors::new(PathBuf::new()),
         KeymapReader::empty(),
@@ -459,7 +459,7 @@ fn app_with_custom_commands(commands: &[CustomCommand]) -> App {
         commands,
         makima_commands::CommandRegistry::new(),
         Arc::new(crate::components::arg_completion::ModelArgSource::new(
-            Arc::new(ArcSwapOption::empty()),
+            ModelCatalog::default(),
             seeded(&[], &[]),
         )),
         Arc::new(crate::components::arg_completion::ThemeArgSource::new(
@@ -470,7 +470,7 @@ fn app_with_custom_commands(commands: &[CustomCommand]) -> App {
         &model,
         AppSession::new(model.id.clone(), "/tmp/test"),
         dir,
-        Arc::new(ArcSwapOption::empty()),
+        ModelCatalog::default(),
         McpSnapshotReader::empty(),
         McpConfigErrors::new(PathBuf::new()),
         KeymapReader::empty(),
@@ -759,7 +759,6 @@ fn install_model_slot(app: &mut App) -> Arc<ArcSwapOption<Vec<ModelId>>> {
         ])),
         seeded(&resolved, &[]),
     );
-    app.available_models = Arc::clone(&models);
     models
 }
 

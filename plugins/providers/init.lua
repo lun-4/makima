@@ -38,7 +38,12 @@ for _, upstream in ipairs(upstreams) do
   register(kind and kind.provider(module.def) or module.provider())
 end
 local claude_agent = require("providers.claude_agent")
-register(claude_agent.provider(claude_agent.cache_path()))
+register(
+  claude_agent.provider(
+    claude_agent.cache_path(claude_agent.CACHE_FILE),
+    claude_agent.cache_path(claude_agent.WINDOWS_FILE)
+  )
+)
 
 -- Seeded from the cache only, so startup never waits on the network.
 local cache = catalog.new(catalog.cache_dir())

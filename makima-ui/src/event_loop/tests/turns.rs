@@ -120,7 +120,7 @@ fn goal_guarded_continuation_respects_competing_work(work: GoalCompetingWork) {
                 &[],
                 registry.clone(),
                 Arc::new(ModelArgSource::new(
-                    ctx.catalog.models(),
+                    ctx.catalog.clone(),
                     crate::model_capabilities::test_support::seeded(&[], &[]),
                 )),
                 Arc::new(ThemeArgSource::new(

@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use color_eyre::Result;
 
+use makima_agent::command::models_response;
 use makima_agent::session::options::{FAST_OPTION_ID, WORKFLOW_OPTION_ID};
 use makima_agent::session::{OpenSessionError, set_title};
 use makima_commands::{
@@ -210,7 +211,7 @@ impl EventLoop<'_> {
                 }))
             }
             HostRequest::Context(HostContextRequest::Models) => {
-                Some(pinned.and_then(|pinned| self.target_models(pinned)))
+                Some(pinned.and_then(target_models))
             }
             HostRequest::Builtin(BuiltinOperation::OpenModelPicker) => {
                 let result = admission
@@ -423,30 +424,15 @@ impl EventLoop<'_> {
         };
         serde_json::to_value(snapshot).unwrap_or_default()
     }
+}
 
-    /// The model catalog filtered by {target}'s model policy, so `/model`
-    /// fragments resolve only to models the pinned agent may use.
-    pub(super) fn target_models(
-        &self,
-        target: &PinnedCommandTarget,
-    ) -> Result<HostResponse, CommandError> {
-        target.validate().map_err(|_| CommandError::StaleTarget)?;
-        let models = self
-            .ctx
-            .catalog
-            .models()
-            .load_full()
-            .ok_or(CommandError::StaleTarget)?;
-        Ok(HostResponse::Context(
-            makima_commands::HostContextResponse::Models(
-                models
-                    .iter()
-                    .filter(|model| target.template.model_policy.allows(model))
-                    .cloned()
-                    .collect(),
-            ),
-        ))
-    }
+/// The models {target} may use, which `/model` fragments resolve among.
+pub(super) fn target_models(target: &PinnedCommandTarget) -> Result<HostResponse, CommandError> {
+    target.validate().map_err(|_| CommandError::StaleTarget)?;
+    Ok(HostResponse::Context(models_response(
+        &target.template.providers,
+        &target.template.model_policy,
+    )))
 }
 
 fn parse_session_id(id: &str) -> Result<MakimaId, String> {

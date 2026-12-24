@@ -2115,6 +2115,25 @@ fn turn_counting(
     });
 }
 
+/// Claude 4.6 and later refuse a request that ends with the assistant.
+#[test]
+fn truncated_reply_is_continued_by_a_user_message() {
+    smol::block_on(async {
+        let provider = MockProvider::replying(vec![
+            text_response(StopReason::MaxTokens),
+            text_response(StopReason::EndTurn),
+        ]);
+        let captured = provider.requests.clone();
+        run_agent(provider, None).await;
+        let captured = sent_messages(&captured);
+        assert_eq!(captured.len(), 2);
+        let last = captured[1].last().unwrap();
+        assert!(matches!(last.role, Role::User));
+        assert!(last.is_synthetic());
+        assert!(matches!(&last.content[0], ContentBlock::Text { text } if text == CONTINUE_PROMPT));
+    });
+}
+
 #[test_case(Some(true),  true,  true  ; "after_tool_use_turn")]
 #[test_case(Some(false), true,  true  ; "after_text_only_turn")]
 #[test_case(None,        false, false ; "channel_empty")]

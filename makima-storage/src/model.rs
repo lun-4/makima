@@ -13,7 +13,7 @@ use crate::{StateDir, StorageError};
 
 pub(crate) const MODEL_FILE: &str = "model";
 pub(crate) const RECENT_FILE: &str = "recent-models";
-pub const MAX_RECENTS: usize = 4;
+pub const MAX_RECENTS: usize = 100;
 
 /// A stored model: the structured form, or the text earlier versions wrote.
 #[derive(Deserialize)]
@@ -81,10 +81,10 @@ pub fn read_model(dir: &StateDir) -> Option<ModelId> {
 }
 
 /// The recent-model rows the store keeps, decoded; a row that no longer
-/// decodes is skipped.
+/// decodes is skipped. The model of an old session can be plain text.
 fn decode_recents(rows: Vec<String>) -> Vec<ModelId> {
     rows.iter()
-        .filter_map(|row| serde_json::from_str(row).ok())
+        .filter_map(|row| serde_json::from_str::<StoredModel>(row).ok()?.into_id())
         .collect()
 }
 
@@ -201,6 +201,16 @@ mod tests {
             recents[0],
             ModelId::new("p", format!("model-{}", MAX_RECENTS + 2))
         );
+    }
+
+    #[test]
+    fn recents_decode_from_both_forms() {
+        let rows = [
+            serde_json::to_string(&sonnet()).unwrap(),
+            serde_json::to_string(&nano().to_string()).unwrap(),
+            "{}".to_owned(),
+        ];
+        assert_eq!(decode_recents(rows.to_vec()), [sonnet(), nano()]);
     }
 
     #[test]

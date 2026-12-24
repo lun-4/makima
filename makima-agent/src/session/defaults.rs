@@ -70,10 +70,10 @@ pub fn usable_model(
     policy: &ModelPolicy,
 ) -> Option<Model> {
     let saved = saved?;
-    let model = policy
-        .allows(&saved)
-        .then(|| providers.model(&saved).ok())
-        .flatten();
+    let model = providers
+        .model(&saved)
+        .ok()
+        .filter(|model| model.allowed_by(policy));
     if model.is_none() {
         warn!(model = %saved, "saved model unavailable or disallowed, falling back");
     }

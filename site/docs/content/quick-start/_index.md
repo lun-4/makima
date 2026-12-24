@@ -111,7 +111,7 @@ Main and subagent views use the same input and controls. Messages sent during wo
 -- ~/.config/makima/init.lua
 makima.setup({
     provider = {
-        default_model = "anthropic/claude-sonnet-4-6",
+        default_model = "anthropic/claude-sonnet-5-6",
     },
 })
 ```

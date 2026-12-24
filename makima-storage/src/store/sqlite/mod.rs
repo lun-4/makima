@@ -8,6 +8,7 @@ mod checkpointer;
 mod connection;
 mod journal;
 mod migrations;
+mod spending;
 mod state;
 
 use std::fs;
@@ -28,6 +29,7 @@ use self::connection::{Role, incremental_vacuum_step};
 use self::journal::{
     ChunkLimits, DELETING, IMPORTING, LIVE, REWRITING, RewriteExpectation, RewriteStep,
 };
+pub use self::spending::read_spending;
 pub(crate) use self::state::StateTx;
 use crate::lock::Lock;
 use crate::offload_cleanup::Root;

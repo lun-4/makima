@@ -67,7 +67,13 @@ impl ModelPolicy {
 
     /// Patterns are written against the `provider/model-id` text.
     pub fn allows(&self, model: &ModelId) -> bool {
-        let text = model.to_string();
-        (!self.has_allowed_models || self.allowed.is_match(&text)) && !self.excluded.is_match(&text)
+        (!self.has_allowed_models || self.allowed.is_match(model.to_string()))
+            && !self.excludes(model)
+    }
+
+    /// Whether `excluded_models` names {model}, as opposed to `allowed_models`
+    /// leaving it out.
+    pub fn excludes(&self, model: &ModelId) -> bool {
+        self.excluded.is_match(model.to_string())
     }
 }
