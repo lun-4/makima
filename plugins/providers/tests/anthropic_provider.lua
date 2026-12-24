@@ -204,9 +204,51 @@ t.case("prepare_describes_snapshots_long_context_and_unknown_models", function()
   })
 end)
 
+local BEDROCK_ENV = { CLAUDE_CODE_USE_BEDROCK = "1", AWS_REGION = "us-east-1", AWS_BEARER_TOKEN_BEDROCK = "token" }
+
+t.case("a_bedrock_id_is_described_as_the_model_it_names", function()
+  for id, name in pairs({
+    ["us.anthropic.claude-sonnet-4-5-20250929-v1:0"] = "claude-sonnet-4-5",
+    ["anthropic.claude-haiku-4-5-20251001-v1:0-1m"] = "claude-haiku-4-5-1m",
+    ["global.anthropic.claude-opus-4-8"] = "claude-opus-4-8",
+    ["anthropic.claude-opus-4-6-v1-1m"] = "claude-opus-4-6-1m",
+  }) do
+    local _, _, model = prepared(BEDROCK_ENV, id)
+    local _, _, named = prepared(BEDROCK_ENV, name)
+    t.eq(model.id, id)
+    named.id = id
+    t.same(model, named, id)
+  end
+  local _, _, sonnet = prepared(BEDROCK_ENV, "us.anthropic.claude-sonnet-4-5-20250929-v1:0")
+  t.eq(sonnet.max_output_tokens, 64000)
+  t.eq(sonnet.pricing.input, 3.00)
+  t.eq(sonnet.max_image_edge, 1568)
+  local _, _, long = prepared(BEDROCK_ENV, "anthropic.claude-opus-4-6-v1-1m")
+  t.eq(long.context_window, codec.LONG_CONTEXT_WINDOW)
+  t.eq(long.max_images, 600)
+end)
+
+t.case("a_bedrock_request_names_the_full_id", function()
+  local id = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+  local ctx, instance, model = prepared(BEDROCK_ENV, id)
+  t.with_env(BEDROCK_ENV, function()
+    instance.stream(ctx, request(id, { model = model }), t.recorder())
+  end)
+  t.has(ctx.requests[1].url, "/model/us.anthropic.claude-sonnet-4-5-20250929-v1%3A0/")
+  t.eq(makima.json.decode(ctx.requests[1].body).max_tokens, 64000)
+end)
+
+t.case("bedrock_has_no_fast_mode", function()
+  local _, _, direct = prepared({ [KEY_ENV] = "k" }, "claude-opus-5")
+  t.eq(direct.supports_fast, true)
+  for _, id in ipairs({ "claude-opus-5", "us.anthropic.claude-opus-5" }) do
+    local _, _, model = prepared(BEDROCK_ENV, id)
+    t.eq(model.supports_fast, false, id)
+  end
+end)
+
 t.case("image_limits_follow_the_model_and_the_endpoint", function()
   local api = { [KEY_ENV] = "k" }
-  local bedrock = { CLAUDE_CODE_USE_BEDROCK = "1", AWS_REGION = "us-east-1", AWS_BEARER_TOKEN_BEDROCK = "token" }
   local function limits(env, id)
     local _, _, model = prepared(env, id)
     return { model.max_image_edge, model.max_image_bytes, model.max_images, model.max_request_image_bytes }
@@ -227,7 +269,9 @@ t.case("image_limits_follow_the_model_and_the_endpoint", function()
   }) do
     t.eq(limits(api, id)[3], images, id)
   end
-  t.same(limits(bedrock, "claude-opus-4-8"), { 2576, 3750000, 100, 15000000 })
+  t.same(limits(BEDROCK_ENV, "claude-opus-4-8"), { 2576, 3750000, 100, 15000000 })
+  t.same(limits(BEDROCK_ENV, "us.anthropic.claude-opus-4-8-1m"), { 2576, 3750000, 600, 15000000 })
+  t.same(limits(BEDROCK_ENV, "anthropic.claude-opus-4-6-v1"), { 1568, 3750000, 100, 15000000 })
 end)
 
 t.case("curated_models_cover_every_tier", function()

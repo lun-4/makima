@@ -53,8 +53,9 @@ local OPUS = pricing(5.00, 25.00, 6.25, 0.50)
 local FAST_OPUS = pricing(5.00, 25.00, 6.25, 0.50, { input = 10.00, output = 50.00 })
 
 local function has_long_context(id)
+  local name = codec.claude_name(id) or id
   for _, prefix in ipairs(LONG_CONTEXT_MODELS) do
-    if id:sub(1, #prefix) == prefix then
+    if name:sub(1, #prefix) == prefix then
       return true
     end
   end
@@ -66,7 +67,7 @@ Add `-1m` to any Claude model, like `claude-sonnet-4-6-1m`, to use the 1M token 
 
 #### Amazon Bedrock
 
-If you already use Claude through AWS Bedrock, set `CLAUDE_CODE_USE_BEDROCK=1` and every Anthropic request goes through Bedrock instead, with the same models and features.
+If you already use Claude through AWS Bedrock, set `CLAUDE_CODE_USE_BEDROCK=1` and every Anthropic request goes through Bedrock instead, with the same models and features except fast mode. A Bedrock id such as `us.anthropic.claude-opus-4-8` works as a model too.
 
 You need `AWS_REGION` and one of these for auth:
 
@@ -132,6 +133,7 @@ M.def = {
     },
   },
   thinking = codec.dialect,
+  row_id = codec.claude_name,
   -- A `-1m` id is its base row with the long context window, which makes room
   -- for more images on the models known to have it.
   adjust = function(model)
@@ -142,6 +144,7 @@ M.def = {
       end
     end
     if bedrock.enabled() then
+      model.supports_fast = false
       model.max_image_bytes = BEDROCK_MAX_IMAGE_BYTES
       model.max_request_image_bytes = BEDROCK_MAX_REQUEST_IMAGE_BYTES
     end

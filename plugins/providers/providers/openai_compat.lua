@@ -17,6 +17,8 @@
 --   `thinking`: the dialect from `thinking.lua` the API takes, or a function
 --   of the descriptor that returns it, plus the largest budget when that is not
 --   half the output window. Declares `thinking_levels`; nil declares nothing.
+--   `row_id(id)`: the id a model is looked up by in `models`, when it is not
+--   {id} itself; nil means it is.
 --   `adjust(descriptor)`: returns the descriptor with model quirks applied.
 --   `encode(body, request, model)`: edits the request body; may return
 --   extra headers.
@@ -129,7 +131,8 @@ end
 -- `def.adjust`, with the levels `def.thinking` declares.
 function M.describe(def, info)
   local out = table.clone(def.defaults or {})
-  for key, value in pairs(lookup(def.models, info.id) or {}) do
+  local row_id = def.row_id and def.row_id(info.id) or info.id
+  for key, value in pairs(lookup(def.models, row_id) or {}) do
     if key ~= "aliases" then
       out[key] = value
     end

@@ -119,11 +119,17 @@ local function at_least(version, minimum)
   return version[1] > minimum[1] or (version[1] == minimum[1] and version[2] >= minimum[2])
 end
 
+-- The Claude name in {model_id}, or nil for another model. Gateway and Bedrock
+-- ids put a vendor before it.
+function M.claude_name(model_id)
+  return model_id:match("claude%-[^/]*$")
+end
+
 -- The version and family of a Claude id, or nil for another model. Legacy ids
--- put the version first, gateway and Bedrock ids put a vendor before the name,
--- and a longer number where the minor version goes is a release date.
+-- put the version first, and a longer number where the minor version goes is a
+-- release date.
 local function claude_version(model_id)
-  local name = model_id:match("claude%-[^/]*$")
+  local name = M.claude_name(model_id)
   if not name then
     return nil
   end
