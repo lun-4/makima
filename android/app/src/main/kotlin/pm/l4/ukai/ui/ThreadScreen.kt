@@ -3,6 +3,7 @@ package pm.l4.ukai.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -137,7 +138,7 @@ private fun Transcript(thread: OpenThread, modifier: Modifier) {
             }
             item(key = "end") { End(thread) }
         }
-        if (!follow.isFollowing) {
+        if (!follow.isFollowing && list.canScrollForward) {
             NewBelow(follow.hasNews, Modifier.align(Alignment.BottomCenter)) {
                 follow = Follow()
                 list.requestScrollToItem(lines.size, PAST_END)
@@ -162,6 +163,12 @@ private fun FollowEnd(list: LazyListState, follow: Follow, change: (Follow) -> U
         }
     }
     val now = rememberUpdatedState(follow)
+    LaunchedEffect(list) {
+        // On its own, as a short drag can be over before the state below is looked at.
+        list.interactionSource.interactions.collect {
+            if (it is DragInteraction.Start) change(now.value.scrolled(byUser = true, atEnd = false))
+        }
+    }
     LaunchedEffect(list) {
         var wasScrolling = false
         snapshotFlow { list.isScrollInProgress to !list.canScrollForward }.collect { (isScrolling, isAtEnd) ->
