@@ -479,6 +479,13 @@ impl Host {
         phone_page: Option<String>,
     ) -> Self {
         let state = place.state();
+        // Another daemon of this process may start a worker right now, and until that runs its program
+        // it holds what the one before this had open.
+        for port in [place.1, place.2] {
+            poll_until("the port to be free", || {
+                TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
+            });
+        }
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, place.1)).unwrap();
         let token = STORE_TOKEN.to_owned();
         let address = listener.local_addr().unwrap();

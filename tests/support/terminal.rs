@@ -1,5 +1,6 @@
 //! The TUI on a pseudo terminal, for tests that look at its real processes.
 
+use std::cell::Cell;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -58,6 +59,7 @@ pub struct Tui {
     /// Closing it hangs the terminal up.
     pub terminal: Option<File>,
     screen: Arc<Mutex<Vec<u8>>>,
+    columns: Cell<u16>,
 }
 
 impl Tui {
@@ -88,6 +90,7 @@ impl Tui {
             child,
             terminal: Some(terminal),
             screen,
+            columns: Cell::new(COLUMNS),
         }
     }
 
@@ -127,6 +130,7 @@ impl Tui {
     /// Forgets what was drawn before. The TUI draws everything anew.
     pub fn resize(&self, columns: u16) {
         self.screen.lock().unwrap().clear();
+        self.columns.set(columns);
         let size = size(columns);
         // SAFETY: the descriptor is open, and the size outlives the call.
         let resized = unsafe {
@@ -147,15 +151,13 @@ impl Tui {
 
     /// Waits for a whole frame with the text, or for one without it.
     pub fn wait_for_frame(&self, text: &str, with: bool) {
-        let mut columns = COLUMNS;
         let what = format!("a frame {} {text}", if with { "with" } else { "without" });
         wait_for(&what, || {
-            columns = if columns == COLUMNS {
-                COLUMNS - 1
-            } else {
-                COLUMNS
-            };
-            self.resize(columns);
+            // The same size again would draw nothing.
+            self.resize(match self.columns.get() {
+                COLUMNS => COLUMNS - 1,
+                _ => COLUMNS,
+            });
             let asked = Instant::now();
             while asked.elapsed() < REDRAW {
                 if let Some(frame) = whole_frame(&self.screen.lock().unwrap()) {
