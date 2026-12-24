@@ -259,6 +259,8 @@ fn fake_entry(name: &str, transport: Arc<dyn McpTransport>) -> ServerEntry {
             input_schema: json!({}),
         }],
         prompts: Vec::new(),
+        attempt: 0,
+        connect: None,
     }
 }
 
@@ -729,6 +731,53 @@ fn shutdown_preempts_an_in_flight_connect() {
     });
 }
 
+/// The second connect replaces the first inside the command loop, so awaiting it
+/// there would keep the shutdown queued behind it.
+#[cfg(unix)]
+#[test]
+fn shutdown_preempts_an_in_flight_reconnect() {
+    const BLOCKED: &str = "shutdown must not wait for an in-flight reconnect";
+    const NEVER_ANSWERED_TIMEOUT_MS: u64 = 3_600_000;
+    smol::block_on(async {
+        let mut server = stdio_raw(&["sleep", "60"]);
+        server.timeout = NEVER_ANSWERED_TIMEOUT_MS;
+        let handle = start_with_config(make_config(vec![("slow-srv", server)])).unwrap();
+        handle.send(McpCommand::Reconnect {
+            server: "slow-srv".into(),
+        });
+        let (ack, acked) = flume::bounded(1);
+        handle.send(McpCommand::Shutdown { ack });
+        futures_lite::future::or(async { acked.recv_async().await.unwrap() }, async {
+            smol::Timer::after(HANG_GUARD).await;
+            panic!("{BLOCKED}");
+        })
+        .await;
+    });
+}
+
+/// The first result is already queued when the reconnect replaces it, so
+/// cancelling its task is not enough to keep it out.
+#[test]
+fn superseded_connect_result_is_ignored() {
+    smol::block_on(async {
+        let (mut inner, handle) = setup(vec![fake_entry("srv", FakeTransport::new())]);
+        inner.entries[0].config = Some(bad_stdio_config("srv"));
+        let (tx, rx) = flume::unbounded();
+        begin_connect(&mut inner.entries[0], 0, &tx);
+        let stale = rx.recv_async().await.unwrap();
+
+        handle_reconnect(&mut inner, &handle.published, &tx, "srv").await;
+        apply_connected(&mut inner, stale);
+        assert_eq!(inner.entries[0].status, McpServerStatus::Connecting);
+
+        apply_connected(&mut inner, rx.recv_async().await.unwrap());
+        assert!(matches!(
+            inner.entries[0].status,
+            McpServerStatus::Failed(_)
+        ));
+    });
+}
+
 /// If a refresh fails, the entry must end up empty. A zombie tool left behind would be
 /// handed to the model on the next turn and then try to call into a dead transport.
 #[test]
@@ -738,11 +787,13 @@ fn failed_refresh_clears_entry() {
         let (mut inner, handle) = setup(vec![fake_entry("srv", Arc::clone(&t) as _)]);
         inner.entries[0].config = Some(bad_stdio_config("srv"));
 
-        assert!(
-            refresh_server(&mut inner, &handle.published, "srv")
-                .await
-                .is_err()
-        );
+        let (tx, rx) = flume::unbounded();
+
+        handle_reconnect(&mut inner, &handle.published, &tx, "srv").await;
+        assert!(!handle.has_tool(TOOL_NAME));
+        let connected = rx.recv_async().await.unwrap();
+        assert!(connected.2.is_err());
+        apply_connected(&mut inner, connected);
 
         let entry = &inner.entries[0];
         assert_eq!(t.shutdowns(), 1);
@@ -764,7 +815,8 @@ fn disable_purges_entry_and_published_view() {
         handle.extend_tools(&mut tools);
         assert_eq!(tools[0]["name"], TOOL_SEARCH_TOOL_NAME);
 
-        handle_toggle(&mut inner, &handle.published, "srv", false).await;
+        let (tx, _rx) = flume::unbounded();
+        handle_toggle(&mut inner, &handle.published, &tx, "srv", false).await;
 
         let entry = &inner.entries[0];
         assert_eq!(t.shutdowns(), 1);
