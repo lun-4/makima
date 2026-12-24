@@ -1445,9 +1445,9 @@ fn alt_o_opens_editor_for_input() {
     assert!(matches!(&actions[..], [Action::EditInputInEditor]));
 }
 
-#[test_case(true, crate::app::RESTORE_IN_PROGRESS; "restore")]
-#[test_case(false, crate::app::REPLACEMENT_IN_PROGRESS; "replacement")]
-fn a_confirmed_command_waits_like_a_typed_one(restoring: bool, reason: &str) {
+#[test_case(Phase::Ended, crate::app::LOCK_LOST_ERR; "ended")]
+#[test_case(Phase::Replacing { rewinds: false }, crate::app::REPLACEMENT_IN_PROGRESS; "replacement")]
+fn a_confirmed_command_waits_like_a_typed_one(phase: Phase, reason: &str) {
     const COMMAND: &str = "/help";
     let mut app = test_app();
     for character in COMMAND.chars() {
@@ -1455,8 +1455,7 @@ fn a_confirmed_command_waits_like_a_typed_one(restoring: bool, reason: &str) {
     }
     settle_command_palette(&mut app);
     assert!(app.command_palette.is_active());
-    app.restore_in_progress = restoring;
-    app.replacement_pending = !restoring;
+    app.phase = phase;
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));
     assert!(actions.is_empty());
     assert_eq!(app.last_notice(), Some(reason));

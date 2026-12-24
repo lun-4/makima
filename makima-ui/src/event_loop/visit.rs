@@ -164,8 +164,7 @@ impl<'t> EventLoop<'t> {
         let result = self.run_until_exit();
         let runtime = &mut self.sessions[self.focused];
         let is_linked = |visit: &Visit| visit.link.0.lock_unpoisoned().is_none();
-        let can_keep =
-            !runtime.lock_lost && !runtime.worker_lost && self.visit.as_ref().is_none_or(is_linked);
+        let can_keep = !runtime.app.phase.is_over() && self.visit.as_ref().is_none_or(is_linked);
         let mut unsent = runtime.app.leave_input(can_keep);
         let deadline = Instant::now() + SAVE_TIMEOUT;
         runtime.app.lua_event_handle.settle_saves(deadline);

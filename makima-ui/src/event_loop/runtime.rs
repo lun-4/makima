@@ -14,14 +14,13 @@ use tracing::warn;
 
 use crate::agent::RuntimeChannels;
 use crate::app::late::Sent;
-use crate::app::{App, Msg, Notice, SubmitOutcome};
-use crate::app::{EMPTY_PROMPT_ERR, REPLACEMENT_IN_PROGRESS};
+use crate::app::{App, EMPTY_PROMPT_ERR, Msg, Notice, Phase, SubmitOutcome};
 use crate::components::{Action, SessionReplacementKind};
 use crate::repaint::Dirty;
 
 use super::{
-    Greeting, LOCK_LOST_ERR, NOT_LIVE_ERR, PendingPlanApproval, RunNotificationState,
-    SessionStatus, TabCtx, ToastTimers,
+    Greeting, NOT_LIVE_ERR, PendingPlanApproval, RunNotificationState, SessionStatus, TabCtx,
+    ToastTimers,
 };
 
 static NEXT_RUNTIME_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -42,11 +41,8 @@ pub(super) struct SessionRuntime {
     pub(super) warnings: Vec<String>,
     pub(super) last_status: SessionStatus,
     pub(super) notifications: RunNotificationState,
-    /// The worker stopped the session, which another process took or deleted.
-    pub(super) lock_lost: bool,
     /// No agent of the session tells anything any more.
     pub(super) stream_closed: bool,
-    pub(super) restore_pending: bool,
     pub(super) pending_approval: Option<PendingPlanApproval>,
     /// An update or tick may have changed what this session shows, so its
     /// views are compared again before the next publish.
@@ -56,8 +52,6 @@ pub(super) struct SessionRuntime {
     pub(super) restoring: bool,
     /// What the worker was told last; see [`Self::sync_hold`].
     pub(super) held: bool,
-    /// The worker is gone for good, so nothing here is answered any more.
-    pub(super) worker_lost: bool,
     pub(super) toast_timers: ToastTimers,
     /// What plugins of this tab named the terminal window.
     pub(super) window_title: Option<String>,
@@ -67,17 +61,23 @@ pub(super) struct SessionRuntime {
     pub(super) test_storage: Option<tempfile::TempDir>,
 }
 
-/// Where a session goes once it is open.
+/// Where a session goes once it is open, and who is told.
 #[derive(Clone)]
-pub(super) enum RuntimeTarget {
-    /// A new focused tab, answering the `makima.session.focus` that asked.
-    Open { reply: flume::Sender<UiReply> },
-    /// In place of the runtime of generation `runtime`.
-    Replace {
-        runtime: u64,
-        kind: Option<SessionReplacementKind>,
-        reply: Option<flume::Sender<UiReply>>,
-    },
+pub(super) struct RuntimeTarget {
+    pub(super) place: Place,
+    /// Whoever asked. Without one the tab hears why it failed.
+    pub(super) reply: Option<flume::Sender<UiReply>>,
+}
+
+/// A runtime is named by its generation.
+#[derive(Clone)]
+pub(super) enum Place {
+    NewTab,
+    /// In place of a runtime with nothing worth keeping, or a new tab when it
+    /// has something by then or is gone.
+    Blank(u64),
+    /// In place of this one, which waits for it.
+    Of(u64, SessionReplacementKind),
 }
 
 /// Puts the opened {runtime} in place of {current}, carrying over what
@@ -88,12 +88,6 @@ pub(super) fn install_runtime(
 ) -> SessionRuntime {
     runtime.app.exit_on_done = current.app.exit_on_done;
     if runtime.ctx.worker.is_same(&current.ctx.worker) {
-        runtime.app.storage_status = current.app.storage_status;
-        runtime
-            .app
-            .storage_refusal
-            .clone_from(&current.app.storage_refusal);
-        runtime.app.handover.clone_from(&current.app.handover);
         runtime.window_title.clone_from(&current.window_title);
     }
     runtime
@@ -115,6 +109,9 @@ impl SessionRuntime {
         warnings: Vec<String>,
     ) -> Self {
         app.login_picker.use_browser_of(&ctx.env);
+        if resumed {
+            app.phase = Phase::Unshown;
+        }
         Self {
             id,
             generation: NEXT_RUNTIME_GENERATION.fetch_add(1, Ordering::Relaxed),
@@ -125,14 +122,11 @@ impl SessionRuntime {
             warnings,
             last_status: SessionStatus::Idle,
             notifications: RunNotificationState::default(),
-            lock_lost: false,
             stream_closed: false,
-            restore_pending: resumed,
             pending_approval: None,
             view_dirty: true,
             restoring: false,
             held: false,
-            worker_lost: false,
             toast_timers: ToastTimers::default(),
             window_title: None,
             greeting: None,
@@ -181,14 +175,8 @@ impl SessionRuntime {
     }
 
     pub(super) fn submit_text(&mut self, text: String) -> Result<SubmitOutcome, String> {
-        if self.app.restore_in_progress {
-            return Err(crate::app::RESTORE_IN_PROGRESS.into());
-        }
-        if self.lock_lost {
-            return Err(LOCK_LOST_ERR.into());
-        }
-        if self.app.replacement_pending {
-            return Err(REPLACEMENT_IN_PROGRESS.into());
+        if let Some(reason) = self.app.phase.refusal() {
+            return Err(reason.into());
         }
         if text.trim().is_empty() {
             return Err(EMPTY_PROMPT_ERR.to_owned());
@@ -223,8 +211,9 @@ impl SessionRuntime {
     /// from here on comes after what was restored, and nothing they went on
     /// with is counted as interrupted.
     pub(super) fn activate_deferred(&mut self) {
-        let restores = mem::take(&mut self.restore_pending);
+        let restores = self.app.phase == Phase::Unshown;
         if restores {
+            self.app.phase = Phase::Live;
             self.app.restore_resumed_session();
         }
         self.app.join_run();
@@ -269,6 +258,12 @@ impl SessionRuntime {
         }
     }
 
+    /// Whether a ukai daemon goes on with the worker when this client ends.
+    pub(super) fn is_kept_by_daemon(&self) -> bool {
+        let worker = self.ctx.worker.state();
+        worker.is_daemons() && !worker.is_lost
+    }
+
     /// The root as the worker described it last.
     fn root_input(&self) -> Option<Arc<InputState>> {
         let handles = &self.handles;
@@ -290,8 +285,7 @@ impl SessionRuntime {
     }
 
     pub(super) fn quiescent(&self) -> bool {
-        !self.lock_lost
-            && !self.app.restore_in_progress
+        self.app.phase == Phase::Live
             && SessionStatus::of(&self.app) == SessionStatus::Idle
             && self.root_is_free()
     }

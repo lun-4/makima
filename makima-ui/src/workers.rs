@@ -2,7 +2,7 @@
 //! ends with the last thing that holds it.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -12,8 +12,9 @@ use makima_config::env::ClientEnv;
 use makima_config::project::TrustQuestion;
 use makima_domain::{LockExt, ModelPolicy};
 use makima_lua::session_host::SHUTDOWN_LIMIT;
-use makima_lua::{Frontend, LuaPort, UiAction};
+use makima_lua::{Frontend, Handover, LuaPort, UiAction};
 use makima_providers::ModelId;
+use makima_storage::store::StoreStatus;
 use tracing::warn;
 
 /// How long a worker that was let go gets to save, release and exit.
@@ -65,7 +66,38 @@ pub(crate) struct WorkerLink {
     pub(crate) actions: flume::Receiver<UiAction>,
     /// The theme generation the worker has.
     appearance: Arc<Mutex<Option<u64>>>,
+    pub(crate) state: Arc<Mutex<WorkerState>>,
     attached: Option<Arc<Attached>>,
+}
+
+/// How a worker is, as far as its client heard. The tabs that share it share
+/// this.
+#[derive(Debug)]
+pub(crate) struct WorkerState {
+    pub(crate) storage: StoreStatus,
+    /// Why the store turns the worker away.
+    pub(crate) refusal: Option<String>,
+    pub(crate) handover: Handover,
+    /// It is gone for good, and the client noticed.
+    pub(crate) is_lost: bool,
+}
+
+impl Default for WorkerState {
+    fn default() -> Self {
+        Self {
+            storage: StoreStatus::Connected,
+            refusal: None,
+            handover: Handover::None,
+            is_lost: false,
+        }
+    }
+}
+
+impl WorkerState {
+    /// The daemon runs it for the one session that it has.
+    pub(crate) fn is_daemons(&self) -> bool {
+        self.handover == Handover::Done
+    }
 }
 
 struct Attached {
@@ -94,12 +126,17 @@ impl WorkerLink {
             id: NEXT_LINK.fetch_add(1, Ordering::Relaxed),
             actions,
             appearance: Arc::default(),
+            state: Arc::default(),
             attached: None,
         }
     }
 
     pub(crate) fn is_same(&self, other: &Self) -> bool {
         self.id == other.id
+    }
+
+    pub(crate) fn state(&self) -> MutexGuard<'_, WorkerState> {
+        self.state.lock_unpoisoned()
     }
 
     /// Why nobody answers on {port} any more, once that is so for good.

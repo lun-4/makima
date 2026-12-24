@@ -181,14 +181,16 @@ fn a_command_goes_on_once_its_client_answered(wire: bool) {
             );
 
             // The client refuses, and the command says so.
-            event_loop.sessions[0].app.restore_in_progress = true;
             let events = event_loop.sessions[0].handles.events.clone();
             events.run_command(None, "/help".into(), Vec::new(), None);
+            let CommandEvent::Frontend(request, _) = next_command_event(event_loop, 0) else {
+                panic!("the client was not asked");
+            };
+            events.answer_frontend(request, Err(CommandError::StaleTarget));
             assert_eq!(
                 command_outcome(event_loop, 0),
                 Err(CommandError::StaleTarget.to_string())
             );
-            event_loop.sessions[0].app.restore_in_progress = false;
         });
     });
 }

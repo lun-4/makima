@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use makima_providers::ModelSettings;
 
 use super::late::Sent;
-use super::{App, Notice};
+use super::{App, Notice, Phase};
 
 #[cfg(test)]
 mod test_support;
@@ -137,7 +137,7 @@ impl App {
     /// {with_images} is for when they are not here much longer. They are large,
     /// so they are not kept with every key.
     pub(super) fn keep_draft(&mut self, with_images: bool) {
-        if self.restore_in_progress || self.rewind_pending {
+        if !self.phase.has_draft() {
             return;
         }
         let images: Vec<ImageSource> = self
@@ -241,7 +241,13 @@ impl App {
     /// the draft, with its images, which are too large to be kept with every
     /// key. Hands out what the user has to know: a message that may have
     /// arrived or not is no draft, or it would be sent twice.
-    pub(crate) fn leave_input(&mut self, can_keep: bool) -> Vec<String> {
+    ///
+    /// {is_connected} is false for a session that goes on without this client,
+    /// and that it does not reach now.
+    pub(crate) fn leave_input(&mut self, is_connected: bool) -> Vec<String> {
+        if self.phase == Phase::Unshown {
+            return Vec::new();
+        }
         self.take_late_answers();
         let _ = self.poll_image_paste();
         let unsent = self.late.unsent().map(|sent| sent.text.as_str());
@@ -252,7 +258,7 @@ impl App {
                 format!("{MAYBE_SENT}{}:\n{text}", with_images(images.len()))
             })
             .collect();
-        if !can_keep {
+        if self.phase.is_over() || !is_connected {
             told.extend(self.not_kept());
             return told;
         }

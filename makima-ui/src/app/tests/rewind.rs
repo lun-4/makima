@@ -34,7 +34,7 @@ fn double_esc_idle_without_runtime_reports_unavailable() {
     let actions = app.update(Msg::Key(key(KeyCode::Esc)));
     assert!(actions.is_empty());
     assert!(!app.rewind_picker.is_open());
-    assert!(!app.rewind_pending);
+    assert!(!app.phase.is_rewinding());
 }
 
 #[test]
@@ -110,7 +110,7 @@ fn rewind_picker_groups_targets_warns_and_routes_selection() {
         Position::default(),
     );
     assert!(matches!(actions.as_slice(), [Action::CommitRewind(2)]));
-    assert!(app.rewind_pending);
+    assert!(app.phase.is_rewinding());
     assert_eq!(app.input_box.buffer.value(), "keep draft");
 }
 

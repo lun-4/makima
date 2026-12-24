@@ -46,7 +46,7 @@ fn tab_opened_during_an_outage_shows_it(replace: bool) {
         }));
         fault.set_refusal(Some(REFUSAL.into()));
         pump_until(event_loop, |event_loop| {
-            event_loop.sessions[0].app.storage_refusal.is_some()
+            event_loop.sessions[0].ctx.worker.state().refusal.is_some()
         });
         let model = event_loop.ctx.model_slot.load().model.id.clone();
         let session = AppSession::new(model, &event_loop.ctx.workspace_cwd);
@@ -58,12 +58,9 @@ fn tab_opened_during_an_outage_shows_it(replace: bool) {
             event_loop.push_runtime(runtime)
         };
 
-        let app = &event_loop.sessions[idx].app;
-        assert!(matches!(
-            app.storage_status,
-            StoreStatus::Disconnected { .. }
-        ));
-        assert_eq!(app.storage_refusal.as_deref(), Some(REFUSAL));
+        let worker = event_loop.sessions[idx].app.worker.lock().unwrap();
+        assert!(matches!(worker.storage, StoreStatus::Disconnected { .. }));
+        assert_eq!(worker.refusal.as_deref(), Some(REFUSAL));
     });
 }
 
@@ -80,7 +77,7 @@ fn storage_refusal_shows_why_storage_is_disconnected() {
         }));
         fault.set_refusal(Some(REFUSAL.into()));
         pump_until(event_loop, |event_loop| {
-            event_loop.sessions[0].app.storage_refusal.is_some()
+            event_loop.sessions[0].ctx.worker.state().refusal.is_some()
         });
 
         assert!(top_line(event_loop, host).contains(REFUSAL));
@@ -88,8 +85,8 @@ fn storage_refusal_shows_why_storage_is_disconnected() {
         fault.set_refusal(None);
         fault.set_status(None);
         pump_until(event_loop, |event_loop| {
-            event_loop.sessions[0].app.storage_status == StoreStatus::Connected
-                && event_loop.sessions[0].app.storage_refusal.is_none()
+            let worker = event_loop.sessions[0].ctx.worker.state();
+            worker.storage == StoreStatus::Connected && worker.refusal.is_none()
         });
 
         assert!(!top_line(event_loop, host).contains(REFUSAL));
@@ -108,14 +105,14 @@ fn storage_status_transition_marks_dirty() {
             since_ms: OUTAGE_SINCE_MS,
         }));
         pump_until(event_loop, |event_loop| {
-            event_loop.sessions[0].app.storage_status != StoreStatus::Connected
+            event_loop.sessions[0].ctx.worker.state().storage != StoreStatus::Connected
         });
 
         assert!(shows_outage(event_loop, host));
 
         fault.set_status(None);
         pump_until(event_loop, |event_loop| {
-            event_loop.sessions[0].app.storage_status == StoreStatus::Connected
+            event_loop.sessions[0].ctx.worker.state().storage == StoreStatus::Connected
         });
 
         assert!(!shows_outage(event_loop, host));
@@ -135,7 +132,7 @@ fn new_session_during_an_outage_says_why_and_leaves_the_tab() {
 
         event_loop.request_replacement(0, SessionReplacementKind::Reset);
         pump_until(event_loop, |event_loop| {
-            !event_loop.sessions[0].app.replacement_pending
+            event_loop.sessions[0].app.phase == Phase::Live
         });
 
         let expected = NEW_SESSION_DISCONNECTED;

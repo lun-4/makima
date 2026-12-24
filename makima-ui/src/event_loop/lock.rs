@@ -1,7 +1,7 @@
 use makima_lua::SessionEnd;
 use tracing::{error, warn};
 
-use crate::app::Notice;
+use crate::app::{Notice, Phase};
 use crate::components::ExitRequest;
 
 use super::SessionRuntime;
@@ -10,13 +10,12 @@ pub(super) const LOCK_LOST_MSG: &str =
     "Session lock lost to another process; stopping without saving";
 pub(super) const SESSION_DELETED_MSG: &str =
     "Session was deleted in another makima; stopping without saving";
-pub(super) const LOCK_LOST_ERR: &str = "session lock was lost; replacement is disabled";
 
 impl SessionRuntime {
     /// Leaves once the worker stopped the session: nothing of it is saved any
     /// more. True when that is news.
     pub(super) fn follow_end(&mut self) -> bool {
-        if self.lock_lost {
+        if self.app.phase == Phase::Ended {
             return false;
         }
         let state = self.handles.events.state();
@@ -27,7 +26,7 @@ impl SessionRuntime {
             SessionEnd::LockLost => LOCK_LOST_MSG,
             SessionEnd::Deleted => SESSION_DELETED_MSG,
         };
-        self.lock_lost = true;
+        self.app.phase = Phase::Ended;
         self.end_plan_approval();
         self.app.notify(Notice::error(notice));
         self.app.exit_request = ExitRequest::Error;
@@ -38,16 +37,20 @@ impl SessionRuntime {
     /// Tells the user once the tab's worker is gone. The worker draws notices,
     /// so this goes to the transcript. True when it is news.
     pub(super) fn follow_worker(&mut self) -> bool {
-        if self.worker_lost {
+        if matches!(self.app.phase, Phase::WorkerLost { .. }) {
             return false;
         }
         let Some(reason) = self.ctx.worker.lost(&self.app.lua_event_handle) else {
             return false;
         };
-        error!(id = %self.id(), reason, "the session worker is gone");
-        self.worker_lost = true;
+        self.ctx.worker.state().is_lost = true;
         self.pending_approval = None;
         self.notifications.reset();
+        // The client is on its way out, and the user knows why.
+        if self.app.phase == Phase::Ended {
+            return false;
+        }
+        error!(id = %self.id(), reason, "the session worker is gone");
         self.app.worker_lost(&reason);
         if self.app.exit_on_done {
             self.app.exit_request = ExitRequest::Error;

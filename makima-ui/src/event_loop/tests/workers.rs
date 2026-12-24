@@ -127,7 +127,7 @@ fn a_replaced_session_stays_in_its_worker() {
 fn a_daemon_keeps_the_worker_of_a_replaced_session() {
     with_event_loop(|event_loop| {
         let workers = count_workers(event_loop);
-        event_loop.sessions[0].app.handover = Handover::Done;
+        event_loop.sessions[0].ctx.worker.state().handover = Handover::Done;
         let before = event_loop.sessions[0].id();
 
         event_loop.request_replacement(0, SessionReplacementKind::Reset);
@@ -143,7 +143,7 @@ fn a_daemon_keeps_the_worker_of_a_replaced_session() {
 fn a_session_of_a_daemon_is_neither_reloaded_nor_deleted() {
     with_event_loop(|event_loop| {
         let workers = count_workers(event_loop);
-        event_loop.sessions[0].app.handover = Handover::Done;
+        event_loop.sessions[0].ctx.worker.state().handover = Handover::Done;
         event_loop.sessions[0].app.exit_request = ExitRequest::Reload;
         let id = event_loop.sessions[0].id().to_string();
 
@@ -317,12 +317,12 @@ fn with_lost_worker(exit_on_done: bool, test: impl FnOnce(&mut EventLoop<'_>)) {
     });
     assert!(smol::block_on(stored).is_some());
     let _ = event_loop.tick();
-    assert!(!event_loop.sessions[0].worker_lost);
+    assert_eq!(event_loop.sessions[0].app.phase, Phase::Live);
 
     drop((running, alive));
     let lost = poll_until(HANG_GUARD, || {
         let _ = event_loop.tick();
-        event_loop.sessions[0].worker_lost.then_some(())
+        event_loop.sessions[0].app.phase.is_over().then_some(())
     });
     assert!(smol::block_on(lost).is_some(), "nobody noticed");
     test(&mut event_loop);

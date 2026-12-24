@@ -48,7 +48,7 @@ impl UiSink for Tab<'_, '_> {
             | UiAction::ProviderUsageAck(_) => tracing::error!("{WORKER_ACTION}"),
             UiAction::Notice { text, level } => self.notify(text, level),
             UiAction::Storage(state) => event_loop.follow_storage(idx, state),
-            UiAction::Handover(state) => event_loop.follow_handover(idx, &state),
+            UiAction::Handover(state) => event_loop.follow_handover(idx, state),
             UiAction::WorkerNotice(WorkerNotice {
                 session_id,
                 level,
@@ -152,34 +152,25 @@ impl EventLoop<'_> {
         .render(action);
     }
 
-    fn follow_handover(&mut self, idx: usize, state: &Handover) {
-        let worker = self.sessions[idx].ctx.worker.clone();
-        if *state == Handover::Done {
+    fn follow_handover(&self, idx: usize, state: Handover) {
+        let worker = &self.sessions[idx].ctx.worker;
+        if state == Handover::Done {
             worker.release();
         }
-        for runtime in &mut self.sessions {
-            if runtime.ctx.worker.is_same(&worker) {
-                runtime.app.handover.clone_from(state);
-            }
-        }
+        worker.state().handover = state;
     }
 
     /// The store of a tab's worker went away or came back, or turns the worker
     /// away.
-    fn follow_storage(&mut self, idx: usize, state: StorageState) {
+    fn follow_storage(&self, idx: usize, state: StorageState) {
         let StorageState {
             disconnected_since_ms,
             refusal,
         } = state;
-        let status = disconnected_since_ms.map_or(StoreStatus::Connected, |since_ms| {
+        let mut worker = self.sessions[idx].ctx.worker.state();
+        worker.storage = disconnected_since_ms.map_or(StoreStatus::Connected, |since_ms| {
             StoreStatus::Disconnected { since_ms }
         });
-        let worker = self.sessions[idx].ctx.worker.clone();
-        for runtime in &mut self.sessions {
-            if runtime.ctx.worker.is_same(&worker) {
-                runtime.app.storage_status = status;
-                runtime.app.storage_refusal.clone_from(&refusal);
-            }
-        }
+        worker.refusal = refusal;
     }
 }

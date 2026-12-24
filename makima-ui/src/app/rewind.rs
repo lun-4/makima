@@ -83,14 +83,14 @@ impl App {
             self.notify(Notice::warn(NO_REWIND_SESSION));
             return vec![];
         }
-        self.rewind_pending = true;
+        self.phase.rewind();
         vec![Action::BeginRewind]
     }
 
     pub(super) fn handle_rewind_key(&mut self, key: KeyEvent) -> Vec<Action> {
         match self.rewind_picker.handle_key(key) {
             PickerAction::Select(entry) => {
-                self.rewind_pending = true;
+                self.phase.rewind();
                 vec![Action::CommitRewind(entry.index)]
             }
             PickerAction::Close => {

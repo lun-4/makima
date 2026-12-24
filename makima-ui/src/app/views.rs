@@ -7,6 +7,7 @@ use std::fmt::{Display, Write};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use makima_domain::LockExt;
 use makima_lua::{
     AgentLifecycle, AgentStatus, AgentView, DaemonStatus, DaemonView, Handover, InputPrefix,
     ModeView, RetryView, SessionClient, SessionView, ShownConfig, StorageView, TurnStatus,
@@ -112,12 +113,13 @@ impl App {
             since_ms,
             refusal,
         } = &mut view.storage;
-        (*connected, *since_ms) = match self.storage_status {
+        let worker = self.worker.lock_unpoisoned();
+        (*connected, *since_ms) = match worker.storage {
             StoreStatus::Connected => (true, None),
             StoreStatus::Disconnected { since_ms } => (false, Some(since_ms)),
         };
-        set_opt_text(refusal, self.storage_refusal.as_deref());
-        view.daemon = match &self.handover {
+        set_opt_text(refusal, worker.refusal.as_deref());
+        view.daemon = match &worker.handover {
             Handover::None => None,
             Handover::Pending { waiting_for } => Some(DaemonView {
                 status: DaemonStatus::Pending,

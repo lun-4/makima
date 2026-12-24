@@ -651,6 +651,7 @@ fn rewind_runtime(harness: &mut RuntimeHarness, fail_fork: bool) -> SessionRunti
             .replace_writer_for_test(writer);
     }
     runtime.app.restore_display();
+    runtime.app.phase = Phase::Live;
     runtime
 }
 
@@ -797,7 +798,7 @@ fn rewind_persistence_failure_preserves_chat_draft_and_queue() {
             let completion = select_rewind(event_loop);
             event_loop.handle_internal(completion);
             let rt = &mut event_loop.sessions[0];
-            assert!(!rt.app.rewind_pending);
+            assert!(!rt.app.phase.is_rewinding());
             assert!(
                 rt.app
                     .last_notice()

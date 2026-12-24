@@ -43,7 +43,7 @@ use std::sync::Mutex;
 use crate::AppSession;
 use crate::agent::live::LiveSession;
 use crate::agent::shared_queue::QueueItem;
-use crate::app::{EMPTY_PROMPT_ERR, Notification, SubmitOutcome};
+use crate::app::{EMPTY_PROMPT_ERR, Notification, Phase, SubmitOutcome};
 use crate::components::{SessionReplacementKind, Status};
 use makima_agent::AgentConfig;
 use makima_agent::context::root_context;
@@ -412,8 +412,11 @@ pub(super) fn follow_store(event_loop: &mut EventLoop<'_>) {
     let status = disconnected_since_ms.map_or(StoreStatus::Connected, |since_ms| {
         StoreStatus::Disconnected { since_ms }
     });
-    let app = &event_loop.sessions[event_loop.focused].app;
-    if (status, refusal) != (app.storage_status, &app.storage_refusal) {
+    let is_news = {
+        let worker = event_loop.sessions[event_loop.focused].ctx.worker.state();
+        (status, refusal) != (worker.storage, &worker.refusal)
+    };
+    if is_news {
         event_loop.render_in(
             event_loop.focused,
             UiAction::Storage(StorageState::clone(&state)),

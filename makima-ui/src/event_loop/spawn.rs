@@ -229,6 +229,7 @@ impl TabCtx {
             Arc::clone(&self.command_runtime),
         )?;
         app.trust_question.clone_from(&self.trust_question);
+        app.worker = Arc::clone(&self.worker.state);
         app.know_tool_headers(headers);
         let handles = RuntimeChannels {
             events: client,

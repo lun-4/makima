@@ -3,22 +3,19 @@ use std::sync::Arc;
 use makima_domain::id::MakimaId;
 use makima_lua::session_host::Refusal;
 use makima_lua::{
-    CloseReason, Closed, Handover, OpenParams, OpenReason, OpenSession, SessionRequest, SessionRow,
-    UiReply,
+    CloseReason, Closed, OpenParams, OpenReason, OpenSession, SessionRequest, SessionRow, UiReply,
 };
 use makima_providers::ModelId;
 use serde_json::json;
 use tracing::warn;
 
-use crate::app::{Notice, REPLACEMENT_IN_PROGRESS};
+use crate::app::{LOCK_LOST_ERR, Notice, Phase};
 use crate::components::SessionReplacementKind;
 
 use super::runtime::install_runtime;
 use super::spawn::TabCtx;
 use super::ui_actions::name_window;
-use super::{
-    EventLoop, InternalEvent, LOCK_LOST_ERR, RuntimeTarget, SessionRuntime, assign_session_focus,
-};
+use super::{EventLoop, InternalEvent, Place, RuntimeTarget, SessionRuntime, assign_session_focus};
 
 pub(super) const RUNTIME_GONE_ERR: &str = "session closed while its model was preparing";
 pub(super) const DRAFT_CARRIED: &str = "Kept your unsent prompt in the new session";
@@ -26,12 +23,10 @@ pub(super) const DRAFT_CARRIED: &str = "Kept your unsent prompt in the new sessi
 /// What a session is being opened for.
 pub(super) enum Opening {
     NewTab(NewTab),
-    /// At {target}: in place of its runtime when {replace}, else in a tab of
-    /// its own. {session} is known unless it is a new one.
+    /// {session} is known unless it is a new one.
     Placed {
         session: Option<MakimaId>,
         target: RuntimeTarget,
-        replace: bool,
     },
 }
 
@@ -130,14 +125,10 @@ impl EventLoop<'_> {
     /// Lets go of {runtime}'s session, which goes on to be saved and released
     /// off the loop.
     pub(super) fn close(&mut self, mut runtime: SessionRuntime, reason: CloseReason) {
-        // One still to be restored shows an empty box, not the saved draft.
-        if !runtime.restore_pending {
-            let can_keep = !runtime.lock_lost && !runtime.worker_lost;
-            for told in runtime.app.leave_input(can_keep) {
-                self.focused_app().notify(Notice::warn(told));
-            }
+        for told in runtime.app.leave_input(true) {
+            self.focused_app().notify(Notice::warn(told));
         }
-        if runtime.worker_lost {
+        if runtime.ctx.worker.state().is_lost {
             return;
         }
         // The worker ends once it has answered.
@@ -224,15 +215,6 @@ impl EventLoop<'_> {
     }
 
     pub(super) fn push_runtime(&mut self, mut rt: SessionRuntime) -> usize {
-        // A worker tells once how its store is.
-        let mut tabs = self.sessions.iter();
-        if let Some(beside) = tabs.find(|tab| tab.ctx.worker.is_same(&rt.ctx.worker)) {
-            rt.app.storage_status = beside.app.storage_status;
-            rt.app
-                .storage_refusal
-                .clone_from(&beside.app.storage_refusal);
-            rt.app.handover.clone_from(&beside.app.handover);
-        }
         rt.activate_deferred();
         self.sessions.push(rt);
         self.sessions.len() - 1
@@ -280,11 +262,8 @@ impl EventLoop<'_> {
             OpenSession::Stored { id } | OpenSession::Linked { id } => Some(*id),
         };
         let restarts = matches!(
-            &target,
-            RuntimeTarget::Replace {
-                kind: Some(SessionReplacementKind::Restarted),
-                ..
-            }
+            target.place,
+            Place::Of(_, SessionReplacementKind::Restarted)
         );
         if let Some(id) = session {
             // The tab that restarts shows its session already.
@@ -297,21 +276,15 @@ impl EventLoop<'_> {
             }
             self.opening_sessions.insert(id, Vec::new());
         }
-        let opening = Opening::Placed {
-            session,
-            replace: matches!(target, RuntimeTarget::Replace { .. }),
-            target,
-        };
-        let in_place = match &opening {
-            Opening::Placed {
-                target: RuntimeTarget::Replace { runtime, .. },
-                ..
-            } if !restarts => self.runtime_position(*runtime),
+        let in_place = match target.place {
+            Place::Blank(runtime) | Place::Of(runtime, _) if !restarts => {
+                self.runtime_position(runtime)
+            }
             _ => None,
         };
         // A daemon runs its worker for one session alone. Another one starts
         // from nothing that is only there.
-        let in_place = in_place.filter(|idx| self.sessions[*idx].app.handover != Handover::Done);
+        let in_place = in_place.filter(|idx| !self.sessions[*idx].ctx.worker.state().is_daemons());
         if in_place.is_none() && !restarts && params.in_place_of.take().is_some() {
             params.reason = OpenReason::Tab;
         }
@@ -319,7 +292,7 @@ impl EventLoop<'_> {
             Some(idx) => OpenIn::Tab(Box::new(self.sessions[idx].ctx.clone())),
             None => OpenIn::NewWorker(self.focused_model()),
         };
-        self.open_off_loop(worker, params, opening);
+        self.open_off_loop(worker, params, Opening::Placed { session, target });
     }
 
     pub(super) fn complete_open(
@@ -339,13 +312,8 @@ impl EventLoop<'_> {
                     let _ = tab.reply().send(Err(refusal.message));
                 }
             },
-            Opening::Placed {
-                session,
-                target,
-                replace,
-            } => {
-                let result =
-                    result.and_then(|runtime| self.place_opened(&target, *runtime, replace));
+            Opening::Placed { session, target } => {
+                let result = result.and_then(|runtime| self.place_opened(&target.place, *runtime));
                 let waiters = session.and_then(|id| self.opening_sessions.remove(&id));
                 for waiter in waiters.unwrap_or_default() {
                     self.report_placement(waiter, result.clone());
@@ -355,45 +323,53 @@ impl EventLoop<'_> {
         }
     }
 
-    /// Puts an opened runtime at {target}. When the tab it was meant for is no
-    /// longer blank, or gone while only a blank tab was to be taken, it opens
-    /// as a tab of its own; when that tab is gone or its session stopped
-    /// otherwise, it is closed again.
-    fn place_opened(
-        &mut self,
-        target: &RuntimeTarget,
-        runtime: SessionRuntime,
-        replace: bool,
-    ) -> Result<(), Refusal> {
-        let replaced = match target {
-            RuntimeTarget::Replace {
-                runtime: old, kind, ..
-            } if replace => match self.runtime_position(*old) {
-                Some(idx) => Some((idx, kind.as_ref())),
-                None if kind.is_some() => {
-                    self.close(runtime, CloseReason::Unused);
-                    return Err(RUNTIME_GONE_ERR.into());
-                }
-                None => None,
-            },
-            _ => None,
+    /// Puts an opened runtime at {place}. One that has nowhere to go any more
+    /// is closed again.
+    fn place_opened(&mut self, place: &Place, runtime: SessionRuntime) -> Result<(), Refusal> {
+        let blank = match place {
+            Place::NewTab => None,
+            Place::Blank(blank) => self
+                .runtime_position(*blank)
+                .filter(|idx| self.blank_and_idle(*idx)),
+            Place::Of(replaced, kind) => return self.replace_by(*replaced, kind, runtime),
         };
-        let Some((idx, kind)) = replaced else {
+        // Another tab may show the session by now.
+        let Some(idx) = blank.filter(|_| self.position(runtime.id()).is_none()) else {
             self.place_as_tab(runtime);
             return Ok(());
         };
-        if self.sessions[idx].lock_lost {
+        self.install(idx, runtime, None)?;
+        self.set_focused(idx);
+        Ok(())
+    }
+
+    fn replace_by(
+        &mut self,
+        replaced: u64,
+        kind: &SessionReplacementKind,
+        runtime: SessionRuntime,
+    ) -> Result<(), Refusal> {
+        let Some(idx) = self.runtime_position(replaced) else {
+            self.close(runtime, CloseReason::Unused);
+            return Err(RUNTIME_GONE_ERR.into());
+        };
+        if self.sessions[idx].app.phase == Phase::Ended {
             self.close(runtime, CloseReason::Unused);
             return Err(LOCK_LOST_ERR.into());
-        }
-        if kind.is_none() && !self.blank_and_idle(idx) {
-            self.place_as_tab(runtime);
-            return Ok(());
         }
         if let Some(open) = self.position(runtime.id()).filter(|open| *open != idx) {
             self.set_focused(open);
             return Ok(());
         }
+        self.install(idx, runtime, Some(kind))
+    }
+
+    fn install(
+        &mut self,
+        idx: usize,
+        runtime: SessionRuntime,
+        kind: Option<&SessionReplacementKind>,
+    ) -> Result<(), Refusal> {
         let draft = self.sessions[idx].app.input_box.buffer.value().to_owned();
         let old = install_runtime(&mut self.sessions[idx], runtime);
         self.finish_replacement(idx, old, kind)?;
@@ -401,9 +377,6 @@ impl EventLoop<'_> {
         if !draft.is_empty() && app.input_box.buffer.value().is_empty() {
             app.input_box.set_input(draft);
             app.notify(Notice::info(DRAFT_CARRIED));
-        }
-        if kind.is_none() {
-            self.set_focused(idx);
         }
         Ok(())
     }
@@ -416,21 +389,6 @@ impl EventLoop<'_> {
             None => self.push_runtime(runtime),
         };
         self.set_focused(idx);
-    }
-
-    /// Lets the tab {target} names take input again once its replacement
-    /// failed or the session went elsewhere; a tab it replaced is gone
-    /// already.
-    fn end_replacement_hold(&mut self, target: &RuntimeTarget) {
-        if let RuntimeTarget::Replace {
-            runtime,
-            kind: Some(_),
-            ..
-        } = target
-            && let Some(idx) = self.runtime_position(*runtime)
-        {
-            self.sessions[idx].app.replacement_pending = false;
-        }
     }
 
     /// Everything after the runtime at {idx} replaced {old}: the old session
@@ -475,7 +433,6 @@ impl EventLoop<'_> {
     pub(super) fn blank_and_idle(&self, idx: usize) -> bool {
         let session = &self.sessions[idx];
         session.quiescent()
-            && !session.app.replacement_pending
             && !session.app.has_content()
             && session.app.state.projection.posts.is_empty()
             && session.app.input_box.buffer.value().is_empty()
@@ -483,36 +440,27 @@ impl EventLoop<'_> {
             && !session.app.is_sending()
     }
 
+    /// The tab that waited for the session, if it is still there, takes input
+    /// again.
     fn report_placement(&mut self, target: RuntimeTarget, result: Result<(), Refusal>) {
-        self.end_replacement_hold(&target);
-        match target {
-            RuntimeTarget::Open { reply }
-            | RuntimeTarget::Replace {
-                reply: Some(reply), ..
-            } => {
-                if let Err(refusal) = &result
-                    && refusal.disconnected
-                {
-                    let notice = Notice::error(refusal.message.clone());
-                    self.focused_app().notify(notice);
-                }
-                let _ = reply.send(
-                    result
-                        .map(|()| json!(true))
-                        .map_err(|refusal| refusal.message),
-                );
-            }
-            RuntimeTarget::Replace {
-                runtime,
-                reply: None,
-                ..
-            } => {
-                if let Err(refusal) = result {
-                    let idx = self.runtime_position(runtime).unwrap_or(self.focused);
-                    let notice = Notice::error(refusal.message);
-                    self.sessions[idx].app.notify(notice);
-                }
-            }
+        let RuntimeTarget { place, reply } = target;
+        let waited = match place {
+            Place::Of(runtime, _) => self.runtime_position(runtime),
+            Place::NewTab | Place::Blank(_) => None,
+        };
+        if let Some(idx) = waited {
+            self.sessions[idx].app.phase.end_replacement();
+        }
+        if let Err(refusal) = &result
+            && (reply.is_none() || refusal.disconnected)
+        {
+            let told = waited.filter(|_| reply.is_none()).unwrap_or(self.focused);
+            let notice = Notice::error(refusal.message.clone());
+            self.sessions[told].app.notify(notice);
+        }
+        if let Some(reply) = reply {
+            let result = result.map(|()| json!(true));
+            let _ = reply.send(result.map_err(|refusal| refusal.message));
         }
     }
 
@@ -541,17 +489,13 @@ impl EventLoop<'_> {
             return;
         }
         let runtime = &mut self.sessions[idx];
-        if runtime.app.replacement_pending {
-            return runtime.app.notify(Notice::warn(REPLACEMENT_IN_PROGRESS));
+        if let Some(reason) = runtime.app.phase.refusal() {
+            return runtime.app.notify(Notice::warn(reason));
         }
-        if runtime.lock_lost {
-            return runtime.app.notify(Notice::error(LOCK_LOST_ERR));
-        }
-        runtime.app.replacement_pending = true;
+        runtime.app.phase.replace();
         let params = kind.open(runtime);
-        let target = RuntimeTarget::Replace {
-            runtime: runtime.generation,
-            kind: Some(kind),
+        let target = RuntimeTarget {
+            place: Place::Of(runtime.generation, kind),
             reply: None,
         };
         self.open_at(target, params);
@@ -579,14 +523,12 @@ impl EventLoop<'_> {
         let focused = &self.sessions[self.focused];
         let taken = (self.position(id).is_none() && self.blank_and_idle(self.focused))
             .then(|| focused.id());
-        let target = if taken.is_some() {
-            RuntimeTarget::Replace {
-                runtime: focused.generation,
-                kind: None,
-                reply: Some(reply),
-            }
-        } else {
-            RuntimeTarget::Open { reply }
+        let target = RuntimeTarget {
+            place: match taken {
+                Some(_) => Place::Blank(focused.generation),
+                None => Place::NewTab,
+            },
+            reply: Some(reply),
         };
         let params = OpenParams {
             session: OpenSession::Stored { id },

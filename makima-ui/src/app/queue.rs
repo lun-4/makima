@@ -20,7 +20,6 @@ use crate::theme;
 #[cfg(test)]
 mod test_support;
 
-pub(crate) const RESTORE_IN_PROGRESS: &str = "Session restore is in progress";
 pub(crate) const REPLACEMENT_IN_PROGRESS: &str =
     "This tab is opening another session; your prompt is kept";
 pub(crate) const EMPTY_PROMPT_ERR: &str = "prompt is empty";
@@ -212,11 +211,8 @@ impl App {
     /// Submits raw keyboard input to the focused actor after reference expansion.
     /// The caller handles slash commands, `exit`, and shell prefixes.
     pub(crate) fn submit_prompt(&mut self, msg: QueuedMessage) -> SubmitOutcome {
-        if self.restore_in_progress {
-            return SubmitOutcome::Rejected(RESTORE_IN_PROGRESS.into());
-        }
-        if self.replacement_pending {
-            return SubmitOutcome::Rejected(REPLACEMENT_IN_PROGRESS.into());
+        if let Some(reason) = self.phase.refusal() {
+            return SubmitOutcome::Rejected(reason.into());
         }
         if msg.text.trim().is_empty() && msg.images.is_empty() {
             return SubmitOutcome::Rejected(EMPTY_PROMPT_ERR.into());
@@ -294,11 +290,8 @@ impl App {
         input: AgentInput,
         display: String,
     ) -> Result<bool, String> {
-        if self.restore_in_progress {
-            return Err(RESTORE_IN_PROGRESS.into());
-        }
-        if self.replacement_pending {
-            return Err(REPLACEMENT_IN_PROGRESS.into());
+        if let Some(reason) = self.phase.refusal() {
+            return Err(reason.into());
         }
         let session = self.queue.session().ok_or(NO_SUBAGENT_ERR)?;
         let images = input.images.clone();

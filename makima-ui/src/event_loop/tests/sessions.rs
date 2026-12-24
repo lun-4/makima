@@ -1012,9 +1012,8 @@ fn deferred_blank_tab_replacement_keeps_a_tab_that_gained_a_draft() {
         let (prepare, started, release) = gated_preparer(Arc::new(StubProvider));
         set_preparer(&event_loop.ctx, prepare);
         let (reply_tx, reply_rx) = flume::bounded(1);
-        let target = RuntimeTarget::Replace {
-            runtime: event_loop.sessions[0].generation,
-            kind: None,
+        let target = RuntimeTarget {
+            place: Place::Blank(event_loop.sessions[0].generation),
             reply: Some(reply_tx),
         };
         let params = OpenParams {

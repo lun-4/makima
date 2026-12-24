@@ -170,7 +170,13 @@ fn replacement_with_unavailable_saved_model_uses_startup() {
         session.push_message(Message::user(STARTUP_PROMPT.into()));
         session.save(&event_loop.ctx.storage).unwrap();
         let (reply_tx, reply_rx) = flume::bounded(1);
-        event_loop.open_at(RuntimeTarget::Open { reply: reply_tx }, stored(session.id));
+        event_loop.open_at(
+            RuntimeTarget {
+                place: Place::NewTab,
+                reply: Some(reply_tx),
+            },
+            stored(session.id),
+        );
         pump_until(event_loop, |_| !reply_rx.is_empty());
 
         assert!(reply_rx.try_recv().unwrap().is_ok());
@@ -203,7 +209,13 @@ fn saved_provider_preparation_failure_uses_startup_without_retrying() {
         session.push_message(Message::user(STARTUP_PROMPT.into()));
         session.save(&event_loop.ctx.storage).unwrap();
         let (reply_tx, reply_rx) = flume::bounded(1);
-        event_loop.open_at(RuntimeTarget::Open { reply: reply_tx }, stored(session.id));
+        event_loop.open_at(
+            RuntimeTarget {
+                place: Place::NewTab,
+                reply: Some(reply_tx),
+            },
+            stored(session.id),
+        );
         pump_until(event_loop, |_| !reply_rx.is_empty());
 
         assert!(reply_rx.try_recv().unwrap().is_ok());

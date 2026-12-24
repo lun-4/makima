@@ -5,8 +5,8 @@ use makima_lua::{
     AgentLifecycle, ConfigureChange, KeymapTarget, RewindResult, SaveDefaults, Unanswered,
 };
 
+use crate::app::Notice;
 use crate::app::shell::ShellEvent;
-use crate::app::{Notice, RESTORE_IN_PROGRESS};
 use crate::command_runtime::CLOSED_TARGET_ERR;
 use crate::components::input::Submission;
 use crate::components::{Action, SessionReplacementKind};
@@ -43,7 +43,7 @@ impl EventLoop<'_> {
         let app = &mut self.sessions[idx].app;
         match operation {
             WakeOperation::Input(_) => app.input_wake_pending = false,
-            WakeOperation::Rewind => app.rewind_pending = false,
+            WakeOperation::Rewind => app.phase.end_rewind(),
         }
         if let Err(error) = result {
             app.notify(Notice::error(error));
@@ -70,7 +70,7 @@ impl EventLoop<'_> {
             return;
         };
         let rt = &mut self.sessions[idx];
-        rt.app.rewind_pending = false;
+        rt.app.phase.end_rewind();
         let root = rt.handles.root;
         match result {
             Ok(RewindResult::Forked { draft }) => {
@@ -124,14 +124,6 @@ impl EventLoop<'_> {
     }
 
     pub(super) fn handle_action(&mut self, idx: usize, action: Action) {
-        if self.sessions[idx].app.restore_in_progress
-            && !matches!(action, Action::ManualExit | Action::CancelAgent)
-        {
-            self.sessions[idx]
-                .app
-                .notify(Notice::warn(RESTORE_IN_PROGRESS));
-            return;
-        }
         self.sync_plan_forms();
         match action {
             Action::CancelAgent => {
@@ -164,7 +156,7 @@ impl EventLoop<'_> {
                     .ok_or_else(|| Unanswered::Refused(CLOSED_TARGET_ERR.to_owned()))
                     .and_then(|input| rt.handles.events.begin_rewind(input.agent));
                 rt.app.once_answered(result, |app, result| {
-                    app.rewind_pending = false;
+                    app.phase.end_rewind();
                     match result {
                         Ok(offer) => app.show_rewind(offer),
                         Err(error) => app.notify(Notice::error(error)),
@@ -175,7 +167,7 @@ impl EventLoop<'_> {
                 let rt = &mut self.sessions[idx];
                 let offer = rt.app.rewind_offer.take();
                 let Some(offer) = offer.filter(|offer| index < offer.targets().len()) else {
-                    rt.app.rewind_pending = false;
+                    rt.app.phase.end_rewind();
                     return;
                 };
                 let runtime = rt.generation;

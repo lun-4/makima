@@ -9,6 +9,7 @@ pub(crate) mod late;
 pub(crate) mod mode;
 mod mouse;
 mod notice;
+mod phase;
 mod queue;
 mod rewind;
 mod session;
@@ -24,8 +25,8 @@ use std::convert::Infallible;
 use std::iter;
 use std::mem;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(test)]
@@ -91,16 +92,16 @@ use makima_agent::{AgentActorHandle, AgentRef};
 use makima_commands::{CommandError, SlashClass, classify_input};
 use makima_config::project::{GatedFile, TrustQuestion};
 use makima_config::{ToolKey, UiConfig};
-use makima_domain::ModelPolicy;
 use makima_domain::add_cost;
+use makima_domain::{LockExt, ModelPolicy};
 use makima_lua::agent_autocmd::SESSION_CWD_CHANGED_EVENT;
 use makima_lua::{
     AgentLifecycle, AnswerKey, AskAnswer, AskNews, Asked, AskedFor, BarReader, BarSnapshot,
     BuiltinAction, CommandNews, CommandOutcome, CompletionCtx, FloatConfig, FrontendAnswer,
-    FrontendRequest, Handover, HintReader, HintSnapshot, InputState, ItemSpec, KeymapReader,
-    LuaPort, PlanChange, PlanContent, RewindOffer, SessionClient, ShownConfig, Split,
-    StateSetParams, ToastEntry, ToastEvent, ToastReader, ToastSnapshot, TurnStatus, Unanswered,
-    WinCommand, WinEvent, WinView, activation, normalize_key,
+    FrontendRequest, HintReader, HintSnapshot, InputState, ItemSpec, KeymapReader, LuaPort,
+    PlanChange, PlanContent, RewindOffer, SessionClient, ShownConfig, Split, StateSetParams,
+    ToastEntry, ToastEvent, ToastReader, ToastSnapshot, TurnStatus, Unanswered, WinCommand,
+    WinEvent, WinView, activation, normalize_key,
 };
 use makima_lua::{BodySink, McpReader};
 #[cfg(test)]
@@ -114,9 +115,9 @@ use makima_storage::StateDir;
 use makima_storage::input_history::InputHistory;
 use makima_storage::plans::PlanEntry;
 use makima_storage::session_state::StoredAgentLifecycle;
-use makima_storage::store::StoreStatus;
 
 use crate::theme::ThemesProvider;
+use crate::workers::WorkerState;
 #[cfg(test)]
 use makima_agent::journal::SessionJournal;
 #[cfg(test)]
@@ -140,9 +141,10 @@ pub(crate) use mode::{Mode, PlanState, PlanTrigger};
 use mouse::EDGE_SCROLL_LINES;
 use mouse::{MIDDLE_SCROLL_INTERVAL, MiddleScroll};
 pub(crate) use notice::Notice;
-pub(crate) use queue::{
-    EMPTY_PROMPT_ERR, MessageQueue, REPLACEMENT_IN_PROGRESS, RESTORE_IN_PROGRESS, SubmitOutcome,
-};
+pub(crate) use phase::{LOCK_LOST_ERR, Phase};
+#[cfg(test)]
+pub(crate) use queue::REPLACEMENT_IN_PROGRESS;
+pub(crate) use queue::{EMPTY_PROMPT_ERR, MessageQueue, SubmitOutcome};
 use session_state::{ConfigSource, SessionState};
 
 const CANCEL_MSG: &str = "Cancelled.";
@@ -418,7 +420,6 @@ pub struct App {
     pub(crate) command_runtime: Arc<CommandRuntime>,
     pub(super) rewind_picker: ListPicker<rewind::RewindEntry>,
     pub(crate) rewind_offer: Option<RewindOffer>,
-    pub(crate) rewind_pending: bool,
     pub(crate) input_wake_pending: bool,
     pub(super) task_picker: ListPicker<TaskEntry>,
     pub(super) task_picker_original: Option<usize>,
@@ -446,9 +447,7 @@ pub struct App {
     plan_form_target: Option<AgentId>,
     plan_forms: HashMap<Option<AgentId>, (PlanForm, bool)>,
     saved_plan: Option<SavedPlan>,
-    pub(crate) storage_status: StoreStatus,
-    pub(crate) storage_refusal: Option<String>,
-    pub(crate) handover: Handover,
+    pub(crate) worker: Arc<Mutex<WorkerState>>,
     pub(super) menu: Menu,
     pub status: Status,
     pub(crate) state: session_state::SessionState,
@@ -546,12 +545,7 @@ pub struct App {
     #[cfg(test)]
     notices: Vec<Notice>,
     pub(crate) message_labels: MessageLabels,
-    pub(crate) restore_in_progress: bool,
-    /// The tab is opening another session in its place; prompts wait in the
-    /// input box and move to the new session.
-    pub(crate) replacement_pending: bool,
-    /// Enter starts a new worker then; the typed text stays in the input box.
-    worker_lost: bool,
+    pub(crate) phase: Phase,
     pub(crate) shell: shell::ShellState,
     pub(crate) ui_config: UiConfig,
     pub(crate) model_policy: Arc<ModelPolicy>,
@@ -669,7 +663,6 @@ impl App {
             command_palette: command_runtime.palette(),
             rewind_picker: ListPicker::new().with_picker(PickerId::Rewind),
             rewind_offer: None,
-            rewind_pending: false,
             input_wake_pending: false,
             task_picker: ListPicker::new().with_picker(PickerId::Task),
             task_picker_original: None,
@@ -695,9 +688,7 @@ impl App {
             plan_form_target: None,
             plan_forms: HashMap::new(),
             saved_plan: None,
-            storage_status: StoreStatus::Connected,
-            storage_refusal: None,
-            handover: Handover::None,
+            worker: Arc::default(),
             menu: Menu::default(),
             status: Status::Idle,
             session_key: state.projection.id.to_string(),
@@ -764,9 +755,7 @@ impl App {
             #[cfg(test)]
             notices: Vec::new(),
             message_labels: MessageLabels::new(lua_event_handle.clone()),
-            restore_in_progress: false,
-            replacement_pending: false,
-            worker_lost: false,
+            phase: Phase::default(),
             shell: shell::ShellState::default(),
             ui_config,
             model_policy: Arc::clone(&model_policy),
@@ -2216,7 +2205,7 @@ impl App {
             return Some(vec![]);
         }
 
-        if self.rewind_pending {
+        if self.phase.is_rewinding() {
             return Some(vec![]);
         }
         if self.rewind_picker.is_open() {
@@ -2664,7 +2653,7 @@ impl App {
 
     fn handle_chat_key(&mut self, key: KeyEvent) -> Vec<Action> {
         // Also with nothing typed, which is never submitted.
-        if self.worker_lost
+        if matches!(self.phase, Phase::WorkerLost { .. })
             && key.code == KeyCode::Enter
             && self.input_box.buffer.value().trim() != EXIT_COMMAND
         {
@@ -3043,17 +3032,12 @@ impl App {
     /// Tells the user in the transcript that the session goes on only in a new
     /// worker: nothing that a worker draws, such as a toast, shows any more.
     pub(crate) fn worker_lost(&mut self, reason: &str) {
-        self.worker_lost = true;
-        self.replacement_pending = false;
-        self.rewind_pending = false;
+        self.phase = Phase::WorkerLost { restarts: false };
         self.plan_approval_pending = false;
-        self.restore_in_progress = false;
         self.status = Status::Idle;
-        let text = match self.handover {
-            Handover::Done => format!("{DAEMON_LOST_MSG} {RESTART_HINT}"),
-            Handover::None | Handover::Pending { .. } => {
-                format!("{WORKER_LOST_MSG}: {reason}. {RESTART_HINT}")
-            }
+        let text = match self.worker.lock_unpoisoned().is_daemons() {
+            true => format!("{DAEMON_LOST_MSG} {RESTART_HINT}"),
+            false => format!("{WORKER_LOST_MSG}: {reason}. {RESTART_HINT}"),
         };
         for chat in &mut self.chats {
             chat.flush();
@@ -3062,17 +3046,13 @@ impl App {
         self.pending_dirty |= Dirty::YES;
     }
 
-    /// Says why a session that is on its way in or out takes nothing.
+    /// Says why the session takes nothing, if so.
     fn refuses_input(&mut self) -> bool {
-        let reason = if self.restore_in_progress {
-            RESTORE_IN_PROGRESS
-        } else if self.replacement_pending {
-            REPLACEMENT_IN_PROGRESS
-        } else {
-            return false;
-        };
-        self.notify(Notice::warn(reason));
-        true
+        let refusal = self.phase.refusal();
+        if let Some(reason) = refusal {
+            self.notify(Notice::warn(reason));
+        }
+        refusal.is_some()
     }
 
     pub(crate) fn handle_submit(&mut self, sub: Submission) -> Vec<Action> {
@@ -4403,7 +4383,7 @@ impl App {
     }
 
     fn route_paste(&mut self, text: &str) {
-        if self.rewind_pending {
+        if self.phase.is_rewinding() {
             return;
         }
         if self.rewind_picker.handle_paste(text) {

@@ -13,7 +13,7 @@ use makima_config::env::ClientEnv;
 use makima_domain::ModelId;
 use makima_domain::id::MakimaId;
 use makima_lua::session_host::{SHUTDOWN_LIMIT, session_has_content};
-use makima_lua::{AskNews, Handover, ToastEvent};
+use makima_lua::{AskNews, ToastEvent};
 use makima_storage::ordered_saves::OrderedSaves;
 use tracing::{info, warn};
 
@@ -55,9 +55,8 @@ use approval::PendingPlanApproval;
 use config::{SessionOpKind, dispatch_configure, dispatch_yolo};
 use input::{assign_session_focus, prepare_terminal_handoff};
 use lifecycle::{NewTab, Opening};
-use lock::LOCK_LOST_ERR;
 use notify::{RunNotificationState, SessionStatus, is_current_top_level};
-use runtime::{RuntimeTarget, SessionRuntime, tick_session};
+use runtime::{Place, RuntimeTarget, SessionRuntime, tick_session};
 use spawn::{Greeting, StartWorker, TabCtx};
 use startup::ShownNotices;
 use toast_timers::ToastTimers;
@@ -406,9 +405,7 @@ impl<'t> EventLoop<'t> {
                 Err(e) => break Err(e),
             }
             for (index, runtime) in self.sessions.iter_mut().enumerate() {
-                if !runtime.lock_lost {
-                    runtime.app.persist_input();
-                }
+                runtime.app.persist_input();
                 let changed = runtime.app.refresh_session_projection();
                 runtime.view_dirty |= changed;
                 dirty |= Dirty::from(changed && index == self.focused);
@@ -512,8 +509,7 @@ impl<'t> EventLoop<'t> {
     /// tab, off the loop, and tells once they are there. A config or plugin that
     /// does not load leaves the running ones alone, and the user hears why.
     fn follow_reload(&mut self, asked: usize) -> Reload {
-        let mut tabs = self.sessions.iter();
-        if tabs.any(|tab| tab.app.handover == Handover::Done && !tab.worker_lost) {
+        if self.sessions.iter().any(SessionRuntime::is_kept_by_daemon) {
             return self.refuse_reload(asked, DAEMON_KEEPS_WORKER.to_owned());
         }
         let ids: Vec<_> = self.sessions.iter().map(SessionRuntime::id).collect();
@@ -773,7 +769,7 @@ impl<'t> EventLoop<'t> {
     fn is_still_sending(&mut self) -> bool {
         let mut runtimes = self.sessions.iter();
         let waits = |app: &App| app.is_sending() || app.reads_images();
-        if !runtimes.any(|runtime| !runtime.worker_lost && waits(&runtime.app)) {
+        if !runtimes.any(|runtime| !runtime.ctx.worker.state().is_lost && waits(&runtime.app)) {
             return false;
         }
         let now = Instant::now();
@@ -791,11 +787,12 @@ impl<'t> EventLoop<'t> {
     /// Every worker that still answers, once, with the title of a session it has.
     fn live_workers(&self) -> Vec<(String, TabCtx)> {
         let mut workers: Vec<(String, TabCtx)> = Vec::with_capacity(self.sessions.len());
-        for runtime in self.sessions.iter().filter(|runtime| !runtime.worker_lost) {
+        for runtime in &self.sessions {
             let ctx = &runtime.ctx;
-            if !workers
-                .iter()
-                .any(|(_, known)| known.worker.is_same(&ctx.worker))
+            if !ctx.worker.state().is_lost
+                && !workers
+                    .iter()
+                    .any(|(_, known)| known.worker.is_same(&ctx.worker))
             {
                 workers.push((runtime.app.title(), ctx.clone()));
             }
@@ -808,7 +805,7 @@ impl<'t> EventLoop<'t> {
         let exit = self.sessions[self.focused].app.exit_request;
         let mut unsaved = Vec::new();
         for rt in &mut self.sessions {
-            unsaved.extend(rt.app.leave_input(!rt.lock_lost && !rt.worker_lost));
+            unsaved.extend(rt.app.leave_input(true));
         }
         let workers = self.live_workers();
         let ended = smol::block_on(join_all(workers.iter().map(|(title, ctx)| async move {
@@ -835,8 +832,8 @@ impl<'t> EventLoop<'t> {
                 Err(error) => {
                     unsaved.push(error);
                     let theirs = self.sessions.iter();
-                    let theirs =
-                        theirs.filter(|rt| !rt.lock_lost && rt.ctx.worker.is_same(&ctx.worker));
+                    let theirs = theirs
+                        .filter(|rt| !rt.app.phase.is_over() && rt.ctx.worker.is_same(&ctx.worker));
                     unsaved.extend(theirs.filter_map(|rt| rt.app.not_kept()));
                     continue;
                 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::app::{Msg, REPLACEMENT_IN_PROGRESS};
+use crate::app::{Msg, Phase, REPLACEMENT_IN_PROGRESS};
 use crate::event_loop::lifecycle::{DRAFT_CARRIED, RUNTIME_GONE_ERR};
 use crate::event_loop::lock::{LOCK_LOST_MSG, SESSION_DELETED_MSG};
 use crate::model_id;
@@ -189,12 +189,19 @@ fn in_place(
     kind: Option<SessionReplacementKind>,
 ) -> (RuntimeTarget, flume::Receiver<UiReply>) {
     let (reply, replies) = flume::bounded(1);
-    let target = RuntimeTarget::Replace {
-        runtime: event_loop.sessions[idx].generation,
-        kind,
+    let runtime = event_loop.sessions[idx].generation;
+    let target = RuntimeTarget {
+        place: kind.map_or(Place::Blank(runtime), |kind| Place::Of(runtime, kind)),
         reply: Some(reply),
     };
     (target, replies)
+}
+
+fn new_tab(reply: flume::Sender<UiReply>) -> RuntimeTarget {
+    RuntimeTarget {
+        place: Place::NewTab,
+        reply: Some(reply),
+    }
 }
 
 fn saved_blank(event_loop: &EventLoop<'_>) -> MakimaId {
@@ -277,7 +284,7 @@ fn session_opened_after_its_blank_tab_closed_gets_a_tab() {
 fn tab_with_a_replacement_pending_is_not_blank() {
     with_event_loop(|event_loop| {
         assert!(event_loop.blank_and_idle(0));
-        event_loop.sessions[0].app.replacement_pending = true;
+        event_loop.sessions[0].app.phase.replace();
         assert!(!event_loop.blank_and_idle(0));
     });
 }
@@ -290,15 +297,15 @@ fn replacement_joining_an_open_ends_its_hold_when_it_lands() {
         let id = saved_blank(event_loop);
         let (entered, release) = hold_next_claim(&event_loop.ctx.storage);
         let (reply, opened) = flume::bounded(1);
-        event_loop.open_at(RuntimeTarget::Open { reply }, stored(id));
+        event_loop.open_at(new_tab(reply), stored(id));
         pump_until(event_loop, |_| !entered.is_empty());
         event_loop.request_replacement(0, SessionReplacementKind::Planning { id });
-        assert!(event_loop.sessions[0].app.replacement_pending);
+        assert_ne!(event_loop.sessions[0].app.phase, Phase::Live);
         release.send(()).unwrap();
 
         pump_until(event_loop, |_| !opened.is_empty());
         assert_eq!(opened.try_recv().unwrap(), Ok(json!(true)));
-        assert!(!event_loop.sessions[0].app.replacement_pending);
+        assert_eq!(event_loop.sessions[0].app.phase, Phase::Live);
     });
 }
 
@@ -315,7 +322,7 @@ fn replacement_by_a_session_open_in_another_tab_focuses_it() {
 
         assert_eq!(event_loop.focused, 0);
         assert!(event_loop.opening_sessions.is_empty());
-        assert!(!event_loop.sessions[idx].app.replacement_pending);
+        assert_eq!(event_loop.sessions[idx].app.phase, Phase::Live);
         assert_eq!(event_loop.sessions.len(), 2);
     });
 }
@@ -349,7 +356,7 @@ fn second_open_of_a_session_in_flight_focuses_it() {
         let (entered, release) = hold_next_claim(&event_loop.ctx.storage);
         let [first, second] = [(); 2].map(|()| {
             let (reply, opened) = flume::bounded(1);
-            event_loop.open_at(RuntimeTarget::Open { reply }, stored(id));
+            event_loop.open_at(new_tab(reply), stored(id));
             pump_until(event_loop, |event_loop| {
                 event_loop.opening_sessions.contains_key(&id)
             });
@@ -379,7 +386,7 @@ fn refused_open_releases_its_session_and_tab() {
         pump_until(event_loop, |event_loop| {
             event_loop.sessions[0].app.last_notice().is_some()
         });
-        assert!(!event_loop.sessions[0].app.replacement_pending);
+        assert_eq!(event_loop.sessions[0].app.phase, Phase::Live);
         assert!(event_loop.opening_sessions.is_empty());
     });
 }

@@ -1,14 +1,13 @@
-use makima_commands::CommandError;
 use makima_domain::id::{MakimaId, MakimaIdParseError};
 use makima_lua::session_snapshot::{SessionSnapshot, messages_json, session_usage};
-use makima_lua::{CommandEvent, Handover, SessionRequest, UiReply};
+use makima_lua::{CommandEvent, SessionRequest, UiReply};
 use makima_providers::ImageSource;
 use serde_json::json;
 
-use crate::app::App;
+use crate::app::{App, LOCK_LOST_ERR, Phase};
 use crate::components::Status;
 
-use super::{EventLoop, InternalEvent, LOCK_LOST_ERR, NOT_LIVE_ERR, NewTab, SessionStatus};
+use super::{EventLoop, InternalEvent, NOT_LIVE_ERR, NewTab, SessionRuntime, SessionStatus};
 
 const DAEMONS_SESSION: &str = "the ukai daemon runs this session, so it is not deleted";
 
@@ -47,11 +46,7 @@ impl EventLoop<'_> {
             }
             CommandEvent::Frontend(request, asked) => {
                 let events = runtime.handles.events.clone();
-                let answer = if runtime.app.restore_in_progress {
-                    Err(CommandError::StaleTarget)
-                } else {
-                    runtime.app.execute_frontend_request(asked)
-                };
+                let answer = runtime.app.execute_frontend_request(asked);
                 let answer = answer.map(|(answer, actions)| {
                     self.dispatch(idx, actions);
                     answer
@@ -100,8 +95,7 @@ impl EventLoop<'_> {
                     Err(error) => return Some(Err(error)),
                 };
                 let open = self.position(id).map(|open| &self.sessions[open]);
-                if open.is_some_and(|open| open.app.handover == Handover::Done && !open.worker_lost)
-                {
+                if open.is_some_and(SessionRuntime::is_kept_by_daemon) {
                     return Some(Err(DAEMONS_SESSION.into()));
                 }
                 if self
@@ -116,7 +110,7 @@ impl EventLoop<'_> {
                 }
                 let open = self.position(id);
                 // The worker that has it open holds its lease.
-                let by = open.filter(|open| !self.sessions[*open].worker_lost);
+                let by = open.filter(|open| !self.sessions[*open].ctx.worker.state().is_lost);
                 let by = &self.sessions[by.unwrap_or(idx)];
                 let (port, worker) = (by.app.lua_event_handle.clone(), by.ctx.worker.clone());
                 if let Some(open) = open {
@@ -184,7 +178,7 @@ impl EventLoop<'_> {
                     return None;
                 };
                 let runtime = &mut self.sessions[i];
-                if runtime.lock_lost {
+                if runtime.app.phase == Phase::Ended {
                     return Some(Err(LOCK_LOST_ERR.into()));
                 }
                 runtime.app.set_title(title);

@@ -3,11 +3,11 @@ use std::path::PathBuf;
 use makima_agent::AgentId;
 use makima_agent::actor::HistoryChange;
 use makima_lua::plan_approval::APPROVAL_CHANGED;
-use makima_lua::{ApprovalNews, Approved, Handover, Implementation, PlanContent};
+use makima_lua::{ApprovalNews, Approved, Implementation, PlanContent};
 use makima_providers::{Message, ModelSelectionPatch};
 
 use super::{EventLoop, InternalEvent, SessionRuntime};
-use crate::app::Notice;
+use crate::app::{Notice, Phase};
 use crate::components::{DisplayMessage, SessionReplacementKind};
 
 #[cfg(test)]
@@ -53,7 +53,7 @@ impl SessionRuntime {
             Some(target) => self.app.clear_plan_approval_pending(target),
             None => self.app.plan_approval_pending = false,
         }
-        if !self.lock_lost {
+        if self.app.phase != Phase::Ended {
             self.app.notify(Notice::error(error));
         }
     }
@@ -83,7 +83,7 @@ impl SessionRuntime {
         }
         // That one would start in this worker, which the daemon runs for this
         // session alone.
-        if clear_context && target == self.handles.root && self.app.handover == Handover::Done {
+        if clear_context && target == self.handles.root && self.ctx.worker.state().is_daemons() {
             return self.refuse_plan_approval(Some(target), DAEMON_IMPLEMENTS_HERE.into());
         }
         self.app.plan_approval_pending = true;
