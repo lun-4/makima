@@ -31,7 +31,7 @@ use makima_agent::session::{
     AnswerKey, AnswerRouter, Durability, FrontendServices, OpenRequest, OpenSessionError,
     PrepareOptions, SessionHandle, SessionSource, prepare,
 };
-use makima_agent::tools::QuestionMode;
+use makima_agent::tools::{QuestionMode, ToolRegistry};
 use makima_agent::{AgentManagerHandle, AgentRef, CancelScope, ModeError, TurnId, TurnTicket};
 use makima_commands::{
     AgentTurn, CommandFuture, CommandOutcome, CommandRegistry, InputDispatch, PresentedCommand,
@@ -511,7 +511,7 @@ async fn handle_request(
         "session/set_config_option" => handle_set_config(srv, raw).await,
         _ => Err(AcpError::method_not_found()),
     };
-    respond_request(srv, method, id, result);
+    respond_request(srv, method, id, result, &params.config.disabled_tools);
 }
 
 fn respond_request(
@@ -519,12 +519,40 @@ fn respond_request(
     method: &str,
     id: RequestId,
     result: Result<AgentResponse, AcpError>,
+    blocked: &[String],
 ) {
     let session_started = matches!(method, "session/new" | "session/load") && result.is_ok();
     srv.respond(id, result);
     if session_started {
         emit_current_commands(srv);
+        notify_unknown_blocked_tools(srv, blocked);
     }
+}
+
+/// Tells the client, once the session's MCP servers have connected, which
+/// names in `blocked` none of them publishes. Ends with the servers, which
+/// closing the session shuts down.
+fn notify_unknown_blocked_tools(srv: &Server, blocked: &[String]) {
+    let Some(session) = &srv.session else { return };
+    let Some(mcp) = session.handle.mcp().cloned() else {
+        return;
+    };
+    let blocked = blocked.to_vec();
+    let out_tx = srv.out_tx.clone();
+    let session_id = SessionId::from(session.handle.session_id.to_string());
+    smol::spawn(async move {
+        if let Some(warning) = mcp
+            .blocked_tools_warning(&blocked, ToolRegistry::global())
+            .await
+        {
+            session_update(
+                &out_tx,
+                &session_id,
+                translate::text_delta(&format!("{warning}\n")),
+            );
+        }
+    })
+    .detach();
 }
 
 fn load_permissions(project_config: &ProjectConfig) -> Result<PermissionsConfig, AcpError> {
@@ -719,8 +747,9 @@ impl FrontendServices for AcpServices<'_> {
                 self.servers,
                 project.clone(),
                 self.params,
+                &params.config.disabled_tools,
             )
-            .await;
+            .await?;
             params.project_config = project;
             params.permissions_config = permissions;
             Ok(())

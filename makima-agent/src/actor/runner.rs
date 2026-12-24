@@ -460,6 +460,7 @@ impl Runner {
                 }),
             });
         }
+        self.history.set_policy_generation(admission.generation);
         let settlements = self.history.compact_settlements();
         let backend = self.backend.run_turn(
             ActorHistory::new(&mut self.history),

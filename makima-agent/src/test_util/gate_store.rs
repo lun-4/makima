@@ -62,6 +62,7 @@ pub struct GateStore {
     inner: Arc<dyn Store>,
     gate: Mutex<Gate>,
     after_append: Mutex<Option<AfterGate>>,
+    max_write_bytes: usize,
 }
 
 impl GateStore {
@@ -70,10 +71,18 @@ impl GateStore {
         gate: impl FnMut(GateCall<'_>) -> Result<(), StoreError> + Send + 'static,
     ) -> Self {
         Self {
+            max_write_bytes: inner.max_write_bytes(),
             inner,
             gate: Mutex::new(Box::new(gate)),
             after_append: Mutex::new(None),
         }
+    }
+
+    /// Reports `limit` in place of the wrapped store's. The gate still has to
+    /// refuse what is over it.
+    pub fn with_max_write_bytes(mut self, limit: usize) -> Self {
+        self.max_write_bytes = limit;
+        self
     }
 
     /// Runs `after` once an append committed in the wrapped store; an error
@@ -116,6 +125,10 @@ impl Store for GateStore {
             after()?;
         }
         Ok(ack)
+    }
+
+    fn max_write_bytes(&self) -> usize {
+        self.max_write_bytes
     }
 
     fn publish_stage(

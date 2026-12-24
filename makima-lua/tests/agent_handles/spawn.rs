@@ -248,6 +248,41 @@ fn history_from_running_turn_ctx_is_live_and_other_ctx_is_committed() {
 }
 
 #[test]
+fn history_leaves_out_image_data_on_request() {
+    const TOOL: &str = "pr_history_image_data";
+    const DATA: &str = "abc123";
+    const UNKNOWN_OPTION: &str = "images";
+    smol::block_on(async {
+        let fixture = Fixture::start(
+            TOOL,
+            &format!(
+                r#"
+            local child = assert(makima.agent.spawn(ctx, {{
+                inherit_provider = true, silent = true, tools = {{}},
+                messages = {{ {{ role = "user", content = {{
+                    {{ type = "image", source = {{ media_type = "image/png", data = "{DATA}" }} }},
+                    {{ type = "text", text = "{SEED}" }},
+                }} }} }},
+            }}))
+            local function image(opts)
+                local content = assert(child:history(ctx, opts))[1].content
+                assert(content[2].text == "{SEED}")
+                assert(content[1].type == "image" and content[1].source.media_type == "image/png")
+                return content[1].source.data
+            end
+            assert(image({{ image_data = false }}) == "")
+            assert(image() == "{DATA}" and image({{ image_data = true }}) == "{DATA}")
+            local ok, err = pcall(child.history, child, ctx, {{ {UNKNOWN_OPTION} = false }})
+            assert(not ok and tostring(err):find("{UNKNOWN_OPTION}", 1, true), tostring(err))
+            assert(child:close(ctx))
+        "#
+            ),
+        );
+        fixture.finish().await;
+    });
+}
+
+#[test]
 fn replace_history_rejects_busy_and_empty_then_replaces_idle_with_reason() {
     const TOOL: &str = "pr_replace_history";
     const SUMMARY: &str = "summary of the first turn";

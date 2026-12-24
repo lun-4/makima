@@ -1162,10 +1162,10 @@ imports = <span class="fn">set</span>()
   handler = <span class="kw">function</span>()
     <span class="kw">local</span> buf = <span class="fn">makima.ui.buf</span>()
     <span class="kw">local</span> win = <span class="fn">makima.ui.open_win</span>(buf, { title = <span class="st">"standup"</span> })
-    <span class="fn">makima.fn.jobstart</span>(
+    <span class="fn">assert</span>(<span class="fn">makima.fn.jobstart</span>(
       <span class="st">"git log --since=yesterday --oneline"</span>, {
         on_stdout = <span class="kw">function</span>(_, line) <span class="fn">buf:line</span>(line) <span class="kw">end</span>,
-      })
+      }))
     <span class="kw">repeat</span>
       <span class="kw">local</span> ev = <span class="fn">win:recv</span>()
     <span class="kw">until</span> <span class="kw">not</span> ev <span class="kw">or</span> ev.key == <span class="st">"esc"</span>

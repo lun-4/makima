@@ -5,6 +5,7 @@ pub(crate) mod dispatch;
 pub(crate) mod image;
 pub(crate) mod lua_serde;
 pub(crate) mod memory;
+pub(crate) mod offload_log;
 pub(crate) mod pair;
 pub(crate) mod picker;
 pub(crate) mod selection;
