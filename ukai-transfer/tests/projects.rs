@@ -210,6 +210,25 @@ fn transfer_rules() {
     assert!(plan.warnings.is_empty());
 }
 
+/// Other systems have no such names.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_long_path_that_starts_with_no_text_is_copied() {
+    use std::os::unix::ffi::OsStrExt;
+    let desk = Desk::new();
+    let long = Path::new(OsStr::from_bytes(b"\xDCbung")).join("x".repeat(100));
+    let folder = desk.app().join(&long);
+    fs::create_dir_all(folder.join("inner")).unwrap();
+    fs::write(folder.join("file"), "contents").unwrap();
+    // Too large to be read as a whole first.
+    fs::write(folder.join("large"), vec![b'x'; (16 << 20) + 1]).unwrap();
+    symlink("file", folder.join("short")).unwrap();
+    symlink("x/".repeat(90), folder.join("long")).unwrap();
+    let copy = desk.copy();
+    assert!(tree(&copy.join(&long)) == tree(&folder));
+    assert_eq!(fs::read_dir(&copy).unwrap().count(), 1);
+}
+
 #[test]
 fn the_plan_counts_only_what_is_sent() {
     let desk = Desk::new();

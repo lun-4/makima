@@ -27,8 +27,13 @@ const LINK_MODE: u32 = 0o777;
 /// Files up to this size are read as a whole before they are sent.
 const MOST_HELD_BYTES: u64 = 16 << 20;
 const STEADY_TRIES: usize = 5;
-/// Longer targets do not fit the header and get an entry of their own.
-const SHORT_TARGET_BYTES: usize = 100;
+/// Longer names and targets do not fit the header and get an entry of their own.
+const SHORT_NAME_BYTES: usize = 100;
+/// How GNU tar names the entry that holds a long name.
+const LONG_NAME_ENTRY: &str = "././@LongLink";
+const LONG_NAME_MODE: u32 = 0o644;
+/// In the header of an entry whose name came before it.
+const NAMED_BEFORE: &str = "named-before";
 
 pub const KEPT_CHANGING: &str = "the repository kept changing during the copy";
 
@@ -198,6 +203,25 @@ macro_rules! read_or_gone {
     };
 }
 
+/// What to call the next entry. Tar puts the readable start of a long name into the header and
+/// refuses a name without one, so such a name is sent ahead here.
+fn header_name<'a>(
+    archive: &mut Builder<impl Write>,
+    path: &'a Path,
+) -> Result<&'a Path, SendError> {
+    let name = path.as_os_str().as_encoded_bytes();
+    let has_start = str::from_utf8(name).map_or_else(|error| error.valid_up_to() > 0, |_| true);
+    if has_start || name.len() <= SHORT_NAME_BYTES {
+        return Ok(path);
+    }
+    let ended = [name, b"\0"].concat();
+    let mut header = header(EntryType::GNULongName, LONG_NAME_MODE, ended.len() as u64);
+    archive
+        .append_data(&mut header, LONG_NAME_ENTRY, ended.as_slice())
+        .map_err(SendError::Peer)?;
+    Ok(Path::new(NAMED_BEFORE))
+}
+
 fn append_dir(
     archive: &mut Builder<impl Write>,
     full: &Path,
@@ -207,7 +231,7 @@ fn append_dir(
     let name = if path.as_os_str().is_empty() {
         Path::new(ROOT_ENTRY)
     } else {
-        path
+        header_name(archive, path)?
     };
     let mut header = header(EntryType::Directory, mode(&metadata), 0);
     archive
@@ -225,12 +249,13 @@ fn append_symlink(
     let mut header = header(EntryType::Symlink, LINK_MODE, 0);
     // `append_link` tidies up short targets, and git would see a changed link.
     let raw = target.as_os_str().as_encoded_bytes();
-    if raw.len() <= SHORT_TARGET_BYTES {
+    let name = header_name(archive, path)?;
+    if raw.len() <= SHORT_NAME_BYTES {
         header
             .set_link_name_literal(raw)
-            .and_then(|()| archive.append_data(&mut header, path, io::empty()))
+            .and_then(|()| archive.append_data(&mut header, name, io::empty()))
     } else {
-        archive.append_link(&mut header, path, &target)
+        archive.append_link(&mut header, name, &target)
     }
     .map_err(SendError::Peer)?;
     Ok(Appended::Sent(0))
@@ -247,19 +272,21 @@ fn append_file(
     if size <= MOST_HELD_BYTES {
         let look = |file: &File| Ok((file.metadata()?.len(), file.metadata()?.modified()?));
         let bytes = read_or_gone!(full, read_steady(&mut file, look));
+        let name = header_name(archive, path)?;
         let mut header = header(EntryType::Regular, mode(&metadata), bytes.len() as u64);
         archive
-            .append_data(&mut header, path, bytes.as_slice())
+            .append_data(&mut header, name, bytes.as_slice())
             .map_err(SendError::Peer)?;
         return Ok(Appended::Sent(bytes.len() as u64));
     }
+    let name = header_name(archive, path)?;
     let mut header = header(EntryType::Regular, mode(&metadata), size);
     let mut contents = Contents {
         file,
         left: size,
         failure: None,
     };
-    match archive.append_data(&mut header, path, &mut contents) {
+    match archive.append_data(&mut header, name, &mut contents) {
         Ok(()) => Ok(Appended::Sent(size)),
         Err(error) => match contents.failure {
             None => Err(SendError::Peer(error)),
