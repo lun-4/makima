@@ -120,6 +120,125 @@ fn completed_bash_reports_plain_output() {
     assert_eq!(output, BASH_PARTIAL_PROBE);
 }
 
+#[cfg(unix)]
+const FLOOD_LINES: usize = 1_000_000;
+
+/// A million lines, about 7 MB: the reply keeps the head and the tail within
+/// the limits and names the offload log, which holds every line.
+#[cfg(unix)]
+#[test]
+fn bash_flood_replies_with_head_and_tail_and_logs_every_line() {
+    let (reg, host) = builtins_host();
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _session) = offload_ctx(&host, &disk_store(dir.path()));
+    let command = format!("seq 1 {FLOOD_LINES}");
+
+    let output = exec_with_ctx(&reg, "bash", json!({ "command": command }), &ctx).unwrap();
+
+    assert!(output.starts_with("1\n2\n3\n"), "{}", &output[..64]);
+    assert!(output.ends_with(&format!("\n{FLOOD_LINES}")));
+    assert!(output.len() <= ctx.config.max_output_bytes);
+    assert!(output.lines().count() <= ctx.config.max_output_lines);
+    let expected: String = (1..=FLOOD_LINES).map(|n| format!("{n}\n")).collect();
+    assert!(only_offloaded(dir.path()) == expected, "the log lost lines");
+    let log = std::fs::read_dir(dir.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(
+        output.contains(&log.display().to_string()),
+        "the reply names the log"
+    );
+}
+
+/// 1000-byte lines, one MiB of them past the 8 MiB one log may hold.
+#[cfg(unix)]
+const LOG_CAP_LINE_BYTES: usize = 1000;
+#[cfg(unix)]
+const LOG_CAP_LINES: usize = (MAX_OFFLOAD_FILE_BYTES + (1 << 20)) / LOG_CAP_LINE_BYTES;
+
+/// The longest line bash hands to the log whole, and one that is longer.
+#[cfg(unix)]
+const LOGGED_LINE_BYTES: usize = 1 << 20;
+#[cfg(unix)]
+const LONG_LINE_BYTES: usize = 2 * LOGGED_LINE_BYTES;
+
+/// The model decides from the reply whether the log can answer its question,
+/// so a log with a gap must not pass for the full output.
+#[cfg(unix)]
+#[test_case::test_case(
+    format!("seq -f %0{}g 1 {LOG_CAP_LINES}", LOG_CAP_LINE_BYTES - 1),
+    MAX_OFFLOAD_FILE_BYTES,
+    LOG_CAP_LINES * LOG_CAP_LINE_BYTES - MAX_OFFLOAD_FILE_BYTES;
+    "log_past_its_file_limit"
+)]
+#[test_case::test_case(
+    format!("head -c {LONG_LINE_BYTES} /dev/zero | tr '\\0' x; echo"),
+    LOGGED_LINE_BYTES + "...\n".len(),
+    LONG_LINE_BYTES - LOGGED_LINE_BYTES;
+    "line_past_the_reader_limit"
+)]
+fn bash_reply_counts_what_the_log_misses(command: String, saved: usize, missing: usize) {
+    let (reg, host) = builtins_host();
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _session) = offload_ctx(&host, &disk_store(dir.path()));
+
+    let output = exec_with_ctx(&reg, "bash", json!({ "command": command }), &ctx).unwrap();
+
+    let marker = output
+        .lines()
+        .find(|line| line.starts_with("[truncated "))
+        .unwrap();
+    assert!(!marker.contains("full output"), "{marker}");
+    assert!(
+        marker.contains(&format!("; {saved} bytes of the output saved to ")),
+        "{marker}"
+    );
+    assert!(
+        marker.ends_with(&format!(
+            ", {missing} bytes not saved; {INSPECTION_ADVICE}]"
+        )),
+        "{marker}"
+    );
+}
+
+/// Blank lines alone would reach the model as an empty reply.
+#[test_case::test_case("code_execution", json!({ "code": "print()\nprint('  ')" }), Ok("(no output)") ; "script")]
+#[test_case::test_case("bash", json!({ "command": "echo; echo" }), Ok("Exit code: 0") ; "command")]
+#[test_case::test_case("bash", json!({ "command": "echo; echo; exit 3" }), Err("Exit code: 3") ; "failed_command")]
+fn blank_output_counts_as_none(tool: &str, input: Value, expected: Result<&str, &str>) {
+    let (reg, host) = builtins_host();
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _session) = offload_ctx(&host, &disk_store(dir.path()));
+    let reply = exec_with_ctx(&reg, tool, input, &ctx);
+    assert_eq!(reply.as_deref().map_err(String::as_str), expected);
+}
+
+/// The value a script returns arrives as one long line after its prints, and
+/// is what the model asked for.
+#[test]
+fn code_execution_shows_the_end_of_a_long_return_value() {
+    const RETURN_END: &str = "end of the value";
+    let (reg, host) = builtins_host();
+    let dir = tempfile::tempdir().unwrap();
+    let (ctx, _session) = offload_ctx(&host, &disk_store(dir.path()));
+    let code = format!("print('ok')\n'z' * 60000 + '{RETURN_END}'");
+
+    let output = exec_with_ctx(&reg, "code_execution", json!({ "code": code }), &ctx).unwrap();
+
+    assert!(
+        output.starts_with("ok\n"),
+        "{}",
+        output.lines().next().unwrap()
+    );
+    let last = output.lines().last().unwrap();
+    assert!(last.contains(&format!("z{RETURN_END}\"{LINE_CUT_PREFIX}last ")));
+    assert!(output.len() <= ctx.config.max_output_bytes);
+    assert!(output.len() > ctx.config.max_output_bytes / 3);
+}
+
 const MISSING_WORKDIR: &str = "/makima/no/such/dir";
 
 /// The command never ran, so its error has to say that bash is what failed:

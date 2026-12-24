@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 use std::env;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, ErrorKind, Result as IoResult};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use event_listener::{Event, Listener};
 use makima_agent::shell::{ResolvedShell, command};
 #[cfg(test)]
 use makima_config::Shell;
@@ -25,11 +26,34 @@ use crate::api::util::lua_serde::{
     LuaStringish, from_lua, from_lua_data, from_lua_serde, into_lua_serde, optional_stringish_map,
     table_expected,
 };
-use crate::api::util::pair::{Pair, pair, try_pair};
+use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
 use crate::plugin_permissions::PluginPermissions;
-use crate::runtime::{active_task_id, job_task_id, loading_plugin_generation, with_jobs};
+use crate::runtime::{
+    LUA_MEMORY_LIMIT, active_task_id, job_task_id, loading_plugin_generation, with_jobs,
+};
 
 const READER_BUF_SIZE: usize = 8 * 1024;
+/// Longest line a job reader hands on when `max_line_bytes` sets no cap of
+/// its own. A line that never ends still stays out of the shared heap.
+const DEFAULT_MAX_LINE_BYTES: usize = LUA_MEMORY_LIMIT / 8;
+const LINE_CUT_MARKER: &str = "...";
+/// Unread output a job may queue while Lua is busy. Past this its readers
+/// wait, so the pipe fills and the child blocks on write until callbacks
+/// catch up. Far above what a job normally has unread, so only a runaway
+/// command ever meets it.
+const JOB_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+/// How far a full queue drains before its readers go on. Waking them for
+/// every freed line costs a cross-thread wake per line.
+const JOB_QUEUE_RESUME: usize = JOB_QUEUE_BYTES / 2;
+const STDOUT_STREAM: &str = "stdout";
+const STDERR_STREAM: &str = "stderr";
+const UTF8_CONTINUATION_MASK: u8 = 0xC0;
+const UTF8_CONTINUATION_BITS: u8 = 0x80;
+/// How long a job that never runs dry may keep the Lua thread.
+const DELIVERY_SLICE: Duration = Duration::from_millis(10);
+/// The pause after it. The executor polls the loop that takes new requests
+/// only when it runs out of ready tasks, so a bare yield would not do.
+const DELIVERY_PAUSE: Duration = Duration::from_millis(1);
 const DEFAULT_JOBWAIT_MS: u64 = 30_000;
 const DEFAULT_TOPLINE: i64 = 1;
 const JOBSTART_OPTS_TYPE: &str = "jobstart options";
@@ -39,12 +63,31 @@ const ON_EXIT_KEY: &str = "on_exit";
 const EMPTY_ARGV_ERR: &str = "jobstart: empty argv";
 const COMMAND_TYPE_ERR: &str = "jobstart: command must be string or table of strings";
 const UNKNOWN_JOB_ERR: &str = "unknown job id or already waited";
+const LOST_EXIT_ERR: &str = "the job ended without reporting its exit";
 
 #[derive(Clone)]
 pub(crate) enum JobEvent {
-    Stdout(String),
-    Stderr(String),
+    Stdout(Line),
+    Stderr(Line),
     Exit(i32),
+}
+
+#[derive(Clone)]
+pub(crate) struct Line {
+    pub text: String,
+    /// Its length before `max_line_bytes` cut it, so a caller can say how
+    /// much was dropped.
+    pub bytes: u64,
+}
+
+#[cfg(test)]
+impl From<&str> for Line {
+    fn from(text: &str) -> Self {
+        Self {
+            text: text.to_owned(),
+            bytes: text.len() as u64,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -58,7 +101,8 @@ struct JobMeta {
     owner: JobOwner,
     pid: u32,
     callbacks: JobCallbacks,
-    event_rx: Option<flume::Receiver<JobEvent>>,
+    event_rx: Option<JobEvents>,
+    _queue: QueueOwner,
     /// Stdout and stderr lines a timed-out `jobwait` read, for the next one.
     waited_lines: (Vec<String>, Vec<String>),
 }
@@ -86,6 +130,9 @@ pub(crate) struct JobSpawn {
     /// Start from an empty environment instead of inheriting makima's.
     pub clear_env: bool,
     pub pipe_stdin: bool,
+    /// Longest line a reader hands on; the rest of a longer line is skipped
+    /// unread. `None` is [`DEFAULT_MAX_LINE_BYTES`].
+    pub max_line_bytes: Option<usize>,
 }
 
 #[derive(Default)]
@@ -114,11 +161,11 @@ pub(crate) struct JobStore {
 /// Receivers whose `jobwait` future died. A `Drop` can run inside a Luau GC
 /// sweep, where any call into the VM aborts, so the receiver parks here and
 /// the next safe point gives it back to the store.
-type ReleasedReceivers = Arc<Mutex<Vec<(u32, flume::Receiver<JobEvent>)>>>;
+type ReleasedReceivers = Arc<Mutex<Vec<(u32, JobEvents)>>>;
 
 pub(crate) struct CheckedOutReceiver {
     job_id: u32,
-    receiver: Option<flume::Receiver<JobEvent>>,
+    receiver: Option<JobEvents>,
     released: ReleasedReceivers,
 }
 
@@ -194,9 +241,16 @@ pub(crate) struct JobStartFields {
     pub owner: JobLifetime,
 }
 
+#[derive(Default, Deserialize)]
+struct JobStartData {
+    #[serde(flatten)]
+    fields: JobStartFields,
+    max_line_bytes: Option<usize>,
+}
+
 #[derive(Default)]
 struct JobStartOpts {
-    fields: JobStartFields,
+    data: JobStartData,
     on_stdout: Option<Function>,
     on_stderr: Option<Function>,
     on_exit: Option<Function>,
@@ -211,7 +265,7 @@ impl FromLua for JobStartOpts {
             on_stdout: opts.get(ON_STDOUT_KEY)?,
             on_stderr: opts.get(ON_STDERR_KEY)?,
             on_exit: opts.get(ON_EXIT_KEY)?,
-            fields: from_lua_data(value)?,
+            data: from_lua_data(value)?,
         })
     }
 }
@@ -341,21 +395,22 @@ impl JobStore {
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let mut starting = StartingChild(Some(child));
-        let (event_tx, event_rx) = flume::unbounded();
+        // The owner exists before any thread does, so a failed spawn below
+        // still closes the queue on a reader that is already waiting on it.
+        let (sender, events, queue) = job_queue();
+        let max_line_bytes = spawn.max_line_bytes.unwrap_or(DEFAULT_MAX_LINE_BYTES);
 
         macro_rules! spawn_reader {
             ($stream:expr, $name:expr, $variant:ident) => {
                 if let Some(stream) = $stream {
-                    let tx = event_tx.clone();
+                    let sender = sender.clone();
                     Some(
                         thread::Builder::new()
                             .name($name.into())
                             .spawn(move || {
-                                for line in BufReader::with_capacity(READER_BUF_SIZE, stream)
-                                    .lines()
-                                    .map_while(Result::ok)
-                                {
-                                    if tx.send(JobEvent::$variant(line)).is_err() {
+                                let mut reader = BufReader::with_capacity(READER_BUF_SIZE, stream);
+                                while let Ok(Some(line)) = next_line(&mut reader, max_line_bytes) {
+                                    if !sender.send(JobEvent::$variant(line)) {
                                         break;
                                     }
                                 }
@@ -383,7 +438,7 @@ impl JobStore {
                         tracing::warn!("plugin job output reader panicked");
                     }
                 }
-                let _ = event_tx.send(JobEvent::Exit(code));
+                sender.send(JobEvent::Exit(code));
             })
             .map_err(|e| e.to_string())?;
 
@@ -393,7 +448,8 @@ impl JobStore {
                 owner,
                 pid,
                 callbacks,
-                event_rx: Some(event_rx),
+                event_rx: Some(events),
+                _queue: queue,
                 waited_lines: Default::default(),
             },
         );
@@ -444,7 +500,7 @@ impl JobStore {
         }
     }
 
-    pub fn restore_receiver(&mut self, job_id: u32, receiver: flume::Receiver<JobEvent>) {
+    pub fn restore_receiver(&mut self, job_id: u32, receiver: JobEvents) {
         if let Some(job) = self.jobs.get_mut(&job_id)
             && job.event_rx.is_none()
         {
@@ -453,28 +509,43 @@ impl JobStore {
     }
 
     pub fn drain_events(&self, owner: &JobOwner, buf: &mut Vec<(u32, JobEvent)>) {
-        buf.clear();
-        for (&id, job) in self.jobs.iter().filter(|(_, job)| job.owner == *owner) {
-            if let Some(ref rx) = job.event_rx {
-                while let Ok(event) = rx.try_recv() {
-                    buf.push((id, event));
-                }
-            }
-        }
+        self.drain_batch(owner, usize::MAX, buf);
+    }
+
+    /// Takes up to {max_per_job} events of each job and leaves the rest
+    /// queued in order.
+    pub fn drain_batch(
+        &self,
+        owner: &JobOwner,
+        max_per_job: usize,
+        buf: &mut Vec<(u32, JobEvent)>,
+    ) {
+        self.drain_matching(max_per_job, buf, |job| job.owner == *owner);
     }
 
     pub fn drain_plugin_events(&self, buf: &mut Vec<(u32, JobEvent)>) {
-        buf.clear();
-        for (&id, job) in self.jobs.iter().filter(|(_, job)| {
+        self.drain_matching(usize::MAX, buf, |job| {
             matches!(
                 job.owner,
                 JobOwner::Plugin(_) | JobOwner::PluginCandidate { .. }
             )
-        }) {
-            if let Some(ref rx) = job.event_rx {
-                while let Ok(event) = rx.try_recv() {
-                    buf.push((id, event));
-                }
+        });
+    }
+
+    /// Takes only the events queued when the drain starts: a reader the
+    /// drain wakes refills the queue, and taking those too would grow {buf}
+    /// past the queue's bound.
+    fn drain_matching(
+        &self,
+        max_per_job: usize,
+        buf: &mut Vec<(u32, JobEvent)>,
+        wanted: impl Fn(&JobMeta) -> bool,
+    ) {
+        buf.clear();
+        for (&id, job) in self.jobs.iter().filter(|(_, job)| wanted(job)) {
+            if let Some(ref events) = job.event_rx {
+                let take = events.len().min(max_per_job);
+                buf.extend((0..take).map_while(|_| events.try_recv().map(|e| (id, e))));
             }
         }
     }
@@ -551,7 +622,7 @@ impl Drop for JobStore {
 }
 
 impl CheckedOutReceiver {
-    pub(crate) fn get(&self) -> &flume::Receiver<JobEvent> {
+    pub(crate) fn get(&self) -> &JobEvents {
         self.receiver.as_ref().expect("receiver is checked out")
     }
 }
@@ -577,6 +648,181 @@ impl JobMeta {
             } => owner_plugin.as_ref() == plugin,
         }
     }
+}
+
+/// Counts the bytes a job has queued. Readers wait here once the count hits
+/// [`JOB_QUEUE_BYTES`] and go on when consumers drain it to
+/// [`JOB_QUEUE_RESUME`]. Removing the job closes it for good, which frees
+/// them even while a checked-out receiver is not draining.
+#[derive(Default)]
+struct JobQueue {
+    bytes: AtomicUsize,
+    drained: Event,
+    closed: AtomicBool,
+}
+
+impl JobQueue {
+    fn is_full(&self) -> bool {
+        self.bytes.load(Ordering::Acquire) >= JOB_QUEUE_BYTES
+    }
+
+    fn popped(&self, event: &JobEvent) {
+        let cost = queued_bytes(event);
+        let before = self
+            .bytes
+            .update(Ordering::AcqRel, Ordering::Acquire, |bytes| {
+                bytes.saturating_sub(cost)
+            });
+        // Only the pop that crosses into the resume zone can free a reader.
+        if before > JOB_QUEUE_RESUME && before.saturating_sub(cost) <= JOB_QUEUE_RESUME {
+            self.drained.notify(usize::MAX);
+        }
+    }
+}
+
+/// What an event holds in the queue. The fixed part keeps a flood of empty
+/// lines from queueing without bound.
+fn queued_bytes(event: &JobEvent) -> usize {
+    size_of::<JobEvent>()
+        + match event {
+            JobEvent::Stdout(line) | JobEvent::Stderr(line) => line.text.len(),
+            JobEvent::Exit(_) => 0,
+        }
+}
+
+/// A job's receiving end. Taking an event through it settles that event's
+/// bytes with the [`JobQueue`], so no consumer can forget to and leave the
+/// readers waiting on a queue that is long drained.
+pub(crate) struct JobEvents {
+    rx: flume::Receiver<JobEvent>,
+    queue: Arc<JobQueue>,
+}
+
+impl JobEvents {
+    pub(crate) fn try_recv(&self) -> Option<JobEvent> {
+        let event = self.rx.try_recv().ok()?;
+        self.queue.popped(&event);
+        Some(event)
+    }
+
+    /// `None` once the job's threads are gone and every event was taken.
+    pub(crate) async fn recv_async(&self) -> Option<JobEvent> {
+        let event = self.rx.recv_async().await.ok()?;
+        self.queue.popped(&event);
+        Some(event)
+    }
+
+    fn len(&self) -> usize {
+        self.rx.len()
+    }
+}
+
+struct QueueOwner(Arc<JobQueue>);
+
+impl Drop for QueueOwner {
+    fn drop(&mut self) {
+        self.0.closed.store(true, Ordering::Release);
+        self.0.drained.notify(usize::MAX);
+    }
+}
+
+/// The sending, receiving and owning ends of one job's queue.
+fn job_queue() -> (JobEventSender, JobEvents, QueueOwner) {
+    let (tx, rx) = flume::unbounded();
+    let queue = Arc::new(JobQueue::default());
+    let sender = JobEventSender {
+        tx,
+        queue: Arc::clone(&queue),
+    };
+    let events = JobEvents {
+        rx,
+        queue: Arc::clone(&queue),
+    };
+    (sender, events, QueueOwner(queue))
+}
+
+#[derive(Clone)]
+struct JobEventSender {
+    tx: flume::Sender<JobEvent>,
+    queue: Arc<JobQueue>,
+}
+
+impl JobEventSender {
+    /// Returns false once the job is gone, so the reader can stop. The exit
+    /// never waits on the bound, so a full queue cannot lose it.
+    fn send(&self, event: JobEvent) -> bool {
+        while !matches!(event, JobEvent::Exit(_)) && self.queue.is_full() {
+            // Listen before looking, so a drain in between still wakes us.
+            let drained = self.queue.drained.listen();
+            if self.queue.closed.load(Ordering::Acquire) {
+                return false;
+            }
+            if self.queue.bytes.load(Ordering::Acquire) > JOB_QUEUE_RESUME {
+                drained.wait();
+            }
+        }
+        self.queue
+            .bytes
+            .fetch_add(queued_bytes(&event), Ordering::AcqRel);
+        self.tx.send(event).is_ok()
+    }
+}
+
+/// The next line without its `\n` or `\r\n`, or `None` at the end of the
+/// stream. A line over {max_bytes} is cut at a UTF-8 boundary and ends in
+/// [`LINE_CUT_MARKER`]; the rest of it is skipped without landing in memory.
+/// Bytes that are not UTF-8 are replaced, so one bad byte cannot end the
+/// stream.
+fn next_line(reader: &mut impl BufRead, max_bytes: usize) -> IoResult<Option<Line>> {
+    // One byte past the cap tells a line of exactly `max_bytes` and its
+    // `\r` apart from a longer one.
+    let keep = max_bytes.saturating_add(1);
+    let mut kept = Vec::new();
+    let (mut raw, mut last, mut read_any) = (0usize, None, false);
+    loop {
+        let buf = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if buf.is_empty() {
+            if !read_any {
+                return Ok(None);
+            }
+            break;
+        }
+        read_any = true;
+        let newline = buf.iter().position(|b| *b == b'\n');
+        let chunk = &buf[..newline.unwrap_or(buf.len())];
+        let room = keep.saturating_sub(kept.len()).min(chunk.len());
+        kept.extend_from_slice(&chunk[..room]);
+        raw += chunk.len();
+        last = chunk.last().copied().or(last);
+        let consumed = chunk.len() + usize::from(newline.is_some());
+        reader.consume(consumed);
+        if newline.is_some() {
+            break;
+        }
+    }
+    let bytes = raw - usize::from(last == Some(b'\r'));
+    if bytes <= max_bytes {
+        kept.truncate(bytes);
+    } else {
+        let mut cut = max_bytes;
+        while cut > 0 && kept[cut] & UTF8_CONTINUATION_MASK == UTF8_CONTINUATION_BITS {
+            cut -= 1;
+        }
+        kept.truncate(cut);
+        kept.extend_from_slice(LINE_CUT_MARKER.as_bytes());
+    }
+    let text = match String::from_utf8(kept) {
+        Ok(text) => text,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    };
+    Ok(Some(Line {
+        text,
+        bytes: bytes as u64,
+    }))
 }
 
 fn kill_job(meta: &mut JobMeta) {
@@ -620,6 +866,10 @@ pub(crate) fn kill_process_group(pid: u32) {
 /// (Git Bash by default). You get back a job id that you can pass to
 /// `jobstop` or `jobwait` to control the process.
 ///
+/// Output nobody has read yet waits in a queue of up to 16 MiB per job.
+/// Past that the child blocks on write until `on_stdout` / `on_stderr` or
+/// `jobwait` drain it.
+///
 /// When the process cannot start, for example because `cwd` or the program
 /// of an argument array does not exist, you get nil plus an error. A shell
 /// command that names a missing program does start: the shell reports it on
@@ -632,12 +882,20 @@ pub(crate) fn kill_process_group(pid: u32) {
 /// @param opts table? Optional settings:
 ///   `cwd` (string?) working directory (tilde is expanded).
 ///   `env` (table?) extra environment variables, `{ VAR = "value" }`.
-///   `on_stdout` (function?) called with `(job_id, line)` for each stdout line.
-///   `on_stderr` (function?) called with `(job_id, line)` for each stderr line.
+///   `on_stdout` (function?) called with `(job_id, line, "stdout", bytes)`
+///     for each stdout line, the stream name third as in Neovim (which
+///     passes a list of lines where makima passes one). `bytes` is the
+///     line's length before `max_line_bytes` cut it, so it equals `#line`
+///     unless the line was cut.
+///   `on_stderr` (function?) called with `(job_id, line, "stderr", bytes)`
+///     for each stderr line.
 ///   `on_exit` (function?) called with `(job_id, code)` when the process finishes.
 ///   `owner` (string?) job lifetime. `"task"` (default) ends the job with
 ///     the current call. `"plugin"` keeps it alive until the plugin unloads
 ///     or reloads.
+///   `max_line_bytes` (integer?) longest line delivered, in bytes. A longer
+///     line is cut at a UTF-8 boundary and ends in `...`, and its rest is
+///     skipped without being read into memory (default and `0`: 64 MiB).
 /// @return (integer?, string?) Job id, or nil plus an error.
 /// @example
 /// local id, err = makima.fn.jobstart("ls -la", {
@@ -654,7 +912,11 @@ fn jobstart(
     opts: Option<JobStartOpts>,
 ) -> LuaResult<Pair<u32>> {
     let JobStartOpts {
-        fields: JobStartFields { cwd, env, owner },
+        data:
+            JobStartData {
+                fields: JobStartFields { cwd, env, owner },
+                max_line_bytes,
+            },
         on_stdout,
         on_stderr,
         on_exit,
@@ -663,6 +925,7 @@ fn jobstart(
     let spawn = JobSpawn {
         cwd,
         env: env.unwrap_or_default(),
+        max_line_bytes: max_line_bytes.filter(|max| *max > 0),
         ..JobSpawn::default()
     };
     let register = |callback: Option<Function>| {
@@ -701,14 +964,20 @@ fn jobstop(lua: &Lua, #[ctx] plugin: Arc<str>, job_id: u32) -> LuaResult<()> {
 /// table with `stdout`, `stderr`, and `exit_code`.
 ///
 /// Nil without an error means the timeout passed first and the job is still
-/// running. The next `jobwait` returns the output read so far too. Nil plus
-/// an error means this call cannot wait for the job: the id is unknown, the
+/// running. The next `jobwait` returns the output read so far too. Output
+/// that is already waiting when the timeout passes is still read, so an exit
+/// that is already there is returned even with a timeout of 0. Nil plus an
+/// error means this call cannot wait for the job: the id is unknown, the
 /// job has ended and its exit was already delivered to `on_exit` or an
 /// earlier `jobwait`, or another `jobwait` is already waiting for it.
 ///
 /// While waiting, the job's `on_stdout`, `on_stderr`, and `on_exit`
 /// callbacks fire as events arrive (like Neovim), so you can stream
 /// output into a buffer while parked here.
+///
+/// The output is collected in memory without a limit, until the job exits.
+/// For a command that may print a lot, use the callbacks without `jobwait`
+/// and keep only what you need.
 ///
 /// @param job_id integer Job id returned by `jobstart`.
 /// @param timeout_ms integer? Maximum wait in milliseconds (default 30000).
@@ -736,6 +1005,7 @@ async fn jobwait(
             .ok_or(UNKNOWN_JOB_ERR)
     );
 
+    let started = Instant::now();
     let timeout = Duration::from_millis(timeout_ms.unwrap_or(DEFAULT_JOBWAIT_MS));
     let deadline = smol::Timer::after(timeout);
     futures_lite::pin!(deadline);
@@ -746,13 +1016,20 @@ async fn jobwait(
     })
     .unwrap_or_default();
 
+    let mut slice = DeliverySlice::start();
+    // Events still to take once the timeout has passed: those that waited in
+    // the queue then, an exit included. A flood would never let the timer run.
+    let mut overtime = None;
     let exit_code = loop {
-        let event =
+        let event = if overtime == Some(0) {
+            None
+        } else {
             futures_lite::future::or(async { Some(receiver.get().recv_async().await) }, async {
                 (&mut deadline).await;
                 None
             })
-            .await;
+            .await
+        };
 
         let Some(event) = event else {
             with_jobs(&lua, |store| {
@@ -762,13 +1039,20 @@ async fn jobwait(
             });
             return Ok((None, None));
         };
-        let event = try_pair!(event);
+        let Some(event) = event else {
+            return Ok(err_pair(LOST_EXIT_ERR));
+        };
         deliver_job_event(&lua, job_id, &event)?;
         match event {
-            JobEvent::Stdout(line) => stdout_lines.push(line),
-            JobEvent::Stderr(line) => stderr_lines.push(line),
+            JobEvent::Stdout(line) => stdout_lines.push(line.text),
+            JobEvent::Stderr(line) => stderr_lines.push(line.text),
             JobEvent::Exit(code) => break code,
         }
+        overtime = match overtime {
+            Some(left) => Some(left - 1),
+            None => (started.elapsed() >= timeout).then(|| receiver.get().len()),
+        };
+        slice.pause_if_spent().await;
     };
 
     Ok((
@@ -779,6 +1063,23 @@ async fn jobwait(
         }),
         None,
     ))
+}
+
+/// Paces a loop that delivers job events, so that a job which prints faster
+/// than its callbacks run leaves the Lua thread to others now and then.
+pub(crate) struct DeliverySlice(Instant);
+
+impl DeliverySlice {
+    pub(crate) fn start() -> Self {
+        Self(Instant::now())
+    }
+
+    pub(crate) async fn pause_if_spent(&mut self) {
+        if self.0.elapsed() >= DELIVERY_SLICE {
+            smol::Timer::after(DELIVERY_PAUSE).await;
+            *self = Self::start();
+        }
+    }
 }
 
 /// Fire the job's Lua callback for {event} (if any) and mark the job
@@ -793,16 +1094,16 @@ pub(crate) fn deliver_job_event(lua: &Lua, job_id: u32, event: &JobEvent) -> Lua
     if let JobEvent::Exit(_) = event {
         with_jobs(lua, |store| store.finish(lua, job_id));
     }
-    if let Some(callback) = callback {
-        let arg = match event {
-            JobEvent::Stdout(line) | JobEvent::Stderr(line) => {
-                Value::String(lua.create_string(line)?)
-            }
-            JobEvent::Exit(code) => Value::Integer(*code as i64),
-        };
-        callback.call::<()>((job_id, arg))?;
-    }
-    Ok(())
+    let Some(callback) = callback else {
+        return Ok(());
+    };
+    let (line, stream) = match event {
+        JobEvent::Stdout(line) => (line, STDOUT_STREAM),
+        JobEvent::Stderr(line) => (line, STDERR_STREAM),
+        JobEvent::Exit(code) => return callback.call::<()>((job_id, *code)),
+    };
+    let text = lua.create_string(&line.text)?;
+    callback.call::<()>((job_id, text, stream, line.bytes))
 }
 
 /// Check whether {name} can be found on `$PATH` or is a path to a file,
@@ -934,6 +1235,7 @@ mod tests {
         let opts: Value = lua.load(format!("return {NUMERIC_ENV}")).eval().unwrap();
         let env = JobStartOpts::from_lua(opts, &lua)
             .unwrap()
+            .data
             .fields
             .env
             .unwrap();
@@ -997,10 +1299,30 @@ mod tests {
     }
 
     #[test]
+    fn jobwait_without_a_timeout_left_still_returns_a_queued_exit() {
+        const EVENTS: usize = 3;
+        let lua = Lua::new();
+        let (id, _) = start_plugin_job(&lua, "echo one; echo two; exit 3").unwrap();
+        let id = id.expect("job started");
+        poll_until("the exit is queued", || {
+            with_jobs(&lua, |store| {
+                (store.jobs[&id].event_rx.as_ref()?.len() == EVENTS).then_some(())
+            })
+        });
+
+        let (result, err) = wait_for_job(&lua, id, Some(0));
+
+        let result = result.expect("the job had already exited");
+        assert_eq!(result.get::<String>("stdout").unwrap(), "one\ntwo");
+        assert_eq!(result.get::<i32>("exit_code").unwrap(), 3);
+        assert_eq!(err, None);
+    }
+
+    #[test]
     fn jobwait_without_an_exit_event_is_an_error_not_a_timeout() {
         let lua = Lua::new();
-        let (event_tx, event_rx) = flume::unbounded();
-        drop(event_tx);
+        let (sender, events, queue) = job_queue();
+        drop(sender);
         with_jobs(&lua, |store| {
             store.jobs.insert(
                 LOST_JOB_ID,
@@ -1008,7 +1330,8 @@ mod tests {
                     owner: plugin_owner(),
                     pid: 0,
                     callbacks: JobCallbacks::default(),
-                    event_rx: Some(event_rx),
+                    event_rx: Some(events),
+                    _queue: queue,
                     waited_lines: Default::default(),
                 },
             );
@@ -1017,7 +1340,7 @@ mod tests {
         let (result, err) = wait_for_job(&lua, LOST_JOB_ID, None);
 
         assert_eq!(result, None);
-        assert!(err.is_some());
+        assert_eq!(err.as_deref(), Some(LOST_EXIT_ERR));
     }
 
     /// `cat` runs until its stdin closes, and the test holds that open.
@@ -1148,7 +1471,7 @@ mod tests {
         assert!(!store.is_empty(&owner));
         let receiver = store.take_receiver(id, Some(1), TEST_PLUGIN).unwrap();
         while !matches!(
-            receiver.get().recv_timeout(HANG_GUARD).unwrap(),
+            receiver.get().rx.recv_timeout(HANG_GUARD).unwrap(),
             JobEvent::Exit(_)
         ) {}
 
@@ -1289,7 +1612,7 @@ mod tests {
         let id = start_echo(&mut store);
         let rx = store.take_receiver(id, Some(1), TEST_PLUGIN).unwrap();
 
-        let got_exit = std::iter::from_fn(|| rx.get().recv_timeout(HANG_GUARD).ok())
+        let got_exit = std::iter::from_fn(|| rx.get().rx.recv_timeout(HANG_GUARD).ok())
             .any(|event| matches!(event, JobEvent::Exit(_)));
         assert!(got_exit, "should receive exit event for completed job");
     }
@@ -1325,6 +1648,32 @@ mod tests {
                 .then_some(())
         });
         assert!(buf.iter().all(|(job_id, _)| *job_id != id));
+    }
+
+    #[test]
+    fn drain_batch_leaves_the_rest_queued_in_order() {
+        const BATCH: usize = 2;
+        let mut store = make_store();
+        let id = start_echo(&mut store);
+        let (sender, events, queue) = job_queue();
+        for line in ["1", "2", "3"] {
+            assert!(sender.send(JobEvent::Stdout(line.into())));
+        }
+        let job = store.jobs.get_mut(&id).unwrap();
+        (job.event_rx, job._queue) = (Some(events), queue);
+
+        let mut buf = Vec::new();
+        let mut batch = || {
+            store.drain_batch(&task_owner(1), BATCH, &mut buf);
+            buf.iter()
+                .map(|(_, event)| match event {
+                    JobEvent::Stdout(line) => line.text.clone(),
+                    _ => panic!("expected a line"),
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(batch(), ["1", "2"]);
+        assert_eq!(batch(), ["3"]);
     }
 
     #[test]
@@ -1428,6 +1777,7 @@ mod tests {
                         ..JobCallbacks::default()
                     },
                     event_rx: None,
+                    _queue: QueueOwner(Arc::default()),
                     waited_lines: Default::default(),
                 },
             );
@@ -1460,6 +1810,7 @@ mod tests {
                     ..JobCallbacks::default()
                 },
                 event_rx: None,
+                _queue: QueueOwner(Arc::default()),
                 waited_lines: Default::default(),
             },
         );
@@ -1469,5 +1820,230 @@ mod tests {
         lua.gc_collect().unwrap();
 
         assert_eq!(Arc::strong_count(&capture), 1);
+    }
+
+    /// A reader buffer smaller than the lines, so they span several fills.
+    const SMALL_READER: usize = 4;
+    const LINE_CAP: usize = 4;
+
+    fn first_line(content: &[u8], max_bytes: usize) -> Line {
+        let mut reader = BufReader::with_capacity(SMALL_READER, content);
+        next_line(&mut reader, max_bytes).unwrap().unwrap()
+    }
+
+    #[test_case::test_case(b"abc\n", "abc", 3 ; "short_line")]
+    #[test_case::test_case(b"abcd\r\n", "abcd", 4 ; "crlf_at_the_cap")]
+    #[test_case::test_case(b"abcdefgh\n", "abcd...", 8 ; "cut_line")]
+    #[test_case::test_case(b"abcdefgh\r\n", "abcd...", 8 ; "cut_crlf_line")]
+    #[test_case::test_case(b"abcdefgh", "abcd...", 8 ; "cut_line_at_eof")]
+    #[test_case::test_case("abc\u{e9}fg\n".as_bytes(), "abc...", 7 ; "cut_backs_off_to_a_char_boundary")]
+    #[test_case::test_case(b"a\xffb\n", "a\u{fffd}b", 3 ; "invalid_utf8_is_replaced")]
+    fn next_line_cuts_and_reports_the_uncut_length(content: &[u8], text: &str, bytes: u64) {
+        let line = first_line(content, LINE_CAP);
+        assert_eq!((line.text.as_str(), line.bytes), (text, bytes));
+    }
+
+    #[test]
+    fn next_line_resumes_after_a_cut_line() {
+        let mut reader = BufReader::with_capacity(SMALL_READER, &b"abcdefgh\nnext\n"[..]);
+        next_line(&mut reader, LINE_CAP).unwrap();
+        let next = next_line(&mut reader, LINE_CAP).unwrap().unwrap();
+        assert_eq!(next.text, "next");
+        assert!(next_line(&mut reader, LINE_CAP).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    fn collect_until_exit(store: &JobStore, owner: &JobOwner) -> Vec<JobEvent> {
+        let (mut events, mut buf) = (Vec::new(), Vec::new());
+        poll_until("job exit", || {
+            store.drain_events(owner, &mut buf);
+            events.extend(buf.drain(..).map(|(_, event)| event));
+            matches!(events.last(), Some(JobEvent::Exit(_))).then_some(())
+        });
+        events
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reader_cuts_lines_at_max_line_bytes() {
+        const LONG_LINE: &str = "abcdefgh";
+        let mut store = make_store();
+        store
+            .start(
+                task_owner(1),
+                format!("echo {LONG_LINE}"),
+                JobSpawn {
+                    max_line_bytes: Some(LINE_CAP),
+                    ..JobSpawn::default()
+                },
+                JobCallbacks::default(),
+                Shell::default(),
+            )
+            .unwrap();
+
+        let events = collect_until_exit(&store, &task_owner(1));
+
+        let [JobEvent::Stdout(line), JobEvent::Exit(0)] = events.as_slice() else {
+            panic!("expected one line and the exit");
+        };
+        let expected = format!("{}{LINE_CUT_MARKER}", &LONG_LINE[..LINE_CAP]);
+        assert_eq!(line.text, expected);
+        assert_eq!(line.bytes, LONG_LINE.len() as u64);
+    }
+
+    #[test]
+    fn exit_passes_a_full_queue() {
+        let (sender, events, _queue) = job_queue();
+        sender.queue.bytes.store(JOB_QUEUE_BYTES, Ordering::Release);
+        assert!(sender.send(JobEvent::Exit(0)));
+        assert!(matches!(events.try_recv(), Some(JobEvent::Exit(0))));
+    }
+
+    #[cfg(unix)]
+    mod backpressure {
+        use super::*;
+
+        /// Prints 4 KiB lines forever: a few thousand of them fill the queue.
+        const FLOOD_CMD: &str = "yes \"$(printf '%04096d' 0)\"";
+        const PADDED_LINE_BYTES: usize = 4096;
+        const NEVER_FILLED: &str = "the job's queue never filled";
+        const NEVER_RELEASED: &str = "a reader blocked on a full queue was never released";
+
+        fn queue_of(store: &JobStore, id: u32) -> Arc<JobQueue> {
+            let events = store.jobs[&id]
+                .event_rx
+                .as_ref()
+                .expect("receiver in store");
+            Arc::clone(&events.queue)
+        }
+
+        /// Starts {cmd} and waits for its queue to fill, so its readers are
+        /// parked on a send.
+        fn start_blocked(store: &mut JobStore, owner: JobOwner, cmd: &str) -> (u32, StartedJob) {
+            let job = store
+                .start(
+                    owner,
+                    cmd,
+                    JobSpawn::default(),
+                    JobCallbacks::default(),
+                    Shell::default(),
+                )
+                .unwrap();
+            let queue = queue_of(store, job.id);
+            poll_until(NEVER_FILLED, || queue.is_full().then_some(()));
+            (job.id, job)
+        }
+
+        #[test]
+        fn blocked_reader_delivers_every_line_in_order() {
+            let lines = 2 * JOB_QUEUE_BYTES / PADDED_LINE_BYTES;
+            let mut store = make_store();
+            let cmd = format!("seq -f %0{PADDED_LINE_BYTES}g 1 {lines}");
+            let (_, job) = start_blocked(&mut store, task_owner(1), &cmd);
+            assert!(
+                !job.reaped.load(Ordering::Acquire),
+                "a parked reader must hold off the exit"
+            );
+
+            let events = collect_until_exit(&store, &task_owner(1));
+
+            let stdout: Vec<String> = events
+                .iter()
+                .filter_map(|event| match event {
+                    JobEvent::Stdout(line) => Some(line.text.clone()),
+                    _ => None,
+                })
+                .collect();
+            let expected: Vec<String> = (1..=lines)
+                .map(|n| format!("{n:0PADDED_LINE_BYTES$}"))
+                .collect();
+            assert!(stdout == expected, "lines were lost or reordered");
+            assert!(matches!(events.last(), Some(JobEvent::Exit(0))));
+        }
+
+        /// The flood is four queues long and starts with a full one, so no
+        /// machine is fast enough to reach its exit before the timeout.
+        #[test]
+        fn jobwait_times_out_during_a_flood_and_loses_no_output() {
+            /// Short, so the reader refills the queue faster than it drains.
+            const LINE_BYTES: usize = 256;
+            let lines = 4 * JOB_QUEUE_BYTES / LINE_BYTES;
+            let cmd = format!("seq -f %0{LINE_BYTES}g 1 {lines}");
+            let lua = Lua::new();
+            let (id, queued) = with_jobs(&lua, |store| {
+                let (id, _) = start_blocked(store, plugin_owner(), &cmd);
+                (id, store.jobs[&id].event_rx.as_ref().unwrap().len())
+            });
+
+            assert_eq!(wait_for_job(&lua, id, Some(0)), (None, None));
+            let kept = with_jobs(&lua, |store| store.jobs[&id].waited_lines.0.len());
+            // The queue counts a line just before it holds it.
+            assert!(
+                (queued..=queued + 1).contains(&kept),
+                "{kept} lines read of the {queued} that were waiting"
+            );
+
+            let (result, _) = wait_for_job(&lua, id, Some(u32::MAX.into()));
+            let stdout: String = result.unwrap().get("stdout").unwrap();
+            assert_eq!(stdout.len(), lines * (LINE_BYTES + 1) - 1);
+        }
+
+        #[test]
+        fn one_drain_takes_no_more_than_the_queue_held() {
+            let mut store = make_store();
+            let (id, _) = start_blocked(&mut store, task_owner(1), FLOOD_CMD);
+            let mut buf = Vec::new();
+
+            store.drain_events(&task_owner(1), &mut buf);
+            store.kill(id, Some(1), TEST_PLUGIN);
+
+            let drained: usize = buf.iter().map(|(_, event)| queued_bytes(event)).sum();
+            assert!(drained <= JOB_QUEUE_BYTES + queued_bytes(&buf[0].1));
+        }
+
+        enum Teardown {
+            KillOwner,
+            DropStore,
+            KillOwnerWhileCheckedOut,
+        }
+
+        /// The checked-out case is a receiver nobody drains: only closing
+        /// the job's queue can release the readers and the wait thread.
+        #[test_case::test_case(Teardown::KillOwner ; "kill_owner")]
+        #[test_case::test_case(Teardown::DropStore ; "drop_store")]
+        #[test_case::test_case(Teardown::KillOwnerWhileCheckedOut ; "kill_owner_while_checked_out")]
+        fn teardown_releases_blocked_readers(teardown: Teardown) {
+            let lua = Lua::new();
+            let mut store = make_store();
+            let (id, _) = start_blocked(&mut store, task_owner(1), FLOOD_CMD);
+            let queue = queue_of(&store, id);
+            let held = matches!(teardown, Teardown::KillOwnerWhileCheckedOut)
+                .then(|| store.take_receiver(id, Some(1), TEST_PLUGIN).unwrap());
+
+            match teardown {
+                Teardown::DropStore => drop(store),
+                Teardown::KillOwner | Teardown::KillOwnerWhileCheckedOut => {
+                    store.kill_owner(&lua, &task_owner(1));
+                }
+            }
+
+            // Every reader and the wait thread hold the queue until they end.
+            let left = 1 + usize::from(held.is_some());
+            poll_until(NEVER_RELEASED, || {
+                (Arc::strong_count(&queue) == left).then_some(())
+            });
+        }
+
+        #[test]
+        fn jobstop_on_a_blocked_job_drains_to_exit() {
+            let mut store = make_store();
+            let (id, _) = start_blocked(&mut store, task_owner(1), FLOOD_CMD);
+
+            store.kill(id, Some(1), TEST_PLUGIN);
+            let events = collect_until_exit(&store, &task_owner(1));
+
+            let delivered: usize = events.iter().map(queued_bytes).sum();
+            assert!(delivered > JOB_QUEUE_BYTES, "queued lines were lost");
+        }
     }
 }

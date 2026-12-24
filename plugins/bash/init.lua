@@ -161,13 +161,6 @@ local function rtk_rewrite(command, ctx, rtk)
   return rewritten
 end
 
-local function append_line(output, line)
-  if #output > 0 then
-    output[#output + 1] = "\n"
-  end
-  output[#output + 1] = line
-end
-
 local function create_bash_view(command, ctx, annotation)
   local buf = makima.ui.buf()
   local view = ToolView.new(
@@ -545,6 +538,7 @@ makima.api.register_tool({
     end
 
     local buf, view = create_bash_view(command, ctx, auto_annotation)
+    view:stream()
 
     if input.background then
       local ok, err = ctx:background()
@@ -553,7 +547,7 @@ makima.api.register_tool({
       end
     end
 
-    local output_parts = {}
+    local collected = output_limits.collector(max_lines, max_bytes, ctx)
     local has_output = false
     local finished = false
 
@@ -562,29 +556,42 @@ makima.api.register_tool({
         return
       end
       finished = true
-      local output = table.concat(output_parts)
-      local is_error = exit_code ~= 0
-      local llm_output = output ~= "" and output or "Exit code: " .. exit_code
-      local limits = output ~= ""
-          and {
-            preview = "head_tail",
-            trailer = is_error and "Exit code: " .. exit_code or nil,
-            max_lines = max_lines,
-            max_bytes = max_bytes,
-          }
-        or nil
+      -- Full mode promises the whole output, so a cut there is an error.
+      local over_full_limit = not max_bytes and collected:truncated()
+      local is_error = exit_code ~= 0 or over_full_limit
+      local trailer = {}
+      if exit_code ~= 0 then
+        trailer[#trailer + 1] = "Exit code: " .. exit_code
+      end
+      if over_full_limit then
+        trailer[#trailer + 1] = output_limits.FULL_LIMIT_NOTE
+      end
+      local llm_output, limits = collected:reply(#trailer > 0 and table.concat(trailer, "\n") or nil)
 
-      if output == "" then
+      if collected:empty() then
+        llm_output, limits = "Exit code: " .. exit_code, nil
         view:clear()
         view:append({ { "No output", "dim" } })
       end
 
-      if is_error then
+      if exit_code ~= 0 then
         view:append({ { "Exit code: " .. exit_code, "dim" } })
+      end
+      if over_full_limit then
+        view:append({ { output_limits.FULL_LIMIT_NOTE, "dim" } })
       end
       view:finish()
 
       ctx:finish({ llm_output = llm_output, output_limits = limits, is_error = is_error, body = buf })
+    end
+
+    local function capture(line, bytes)
+      if not has_output then
+        has_output = true
+        view:clear()
+      end
+      collected:append(line, bytes)
+      view:append(line)
     end
 
     view:append({ { "Waiting for output...", "dim" } })
@@ -597,21 +604,12 @@ makima.api.register_tool({
     local id, err = makima.fn.jobstart(script, {
       cwd = workdir,
       env = { GIT_TERMINAL_PROMPT = "0" },
-      on_stdout = function(_, line)
-        if not has_output then
-          has_output = true
-          view:clear()
-        end
-        append_line(output_parts, line)
-        view:append(line)
+      max_line_bytes = collected.max_line_bytes,
+      on_stdout = function(_, line, _, bytes)
+        capture(line, bytes)
       end,
-      on_stderr = function(_, line)
-        if not has_output then
-          has_output = true
-          view:clear()
-        end
-        append_line(output_parts, line)
-        view:append(line)
+      on_stderr = function(_, line, _, bytes)
+        capture(line, bytes)
       end,
       on_exit = function(_, code)
         finish(code)
@@ -628,11 +626,7 @@ makima.api.register_tool({
         return
       end
       finished = true
-      ctx:finish(partial.cut(view, table.concat(output_parts), reason, timeout_secs, started_at, {
-        preview = "head_tail",
-        max_lines = max_lines,
-        max_bytes = max_bytes,
-      }))
+      ctx:finish(partial.cut(view, collected, reason, timeout_secs, started_at))
     end)
 
     return nil

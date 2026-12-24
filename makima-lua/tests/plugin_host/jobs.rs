@@ -532,3 +532,177 @@ fn job_callbacks_fire_while_command_handler_parked() {
         .expect("job callbacks starved while command handler was parked");
     assert!(matches!(action, makima_lua::UiAction::Notice { text: msg, .. } if msg == "job:hi"));
 }
+
+#[cfg(unix)]
+const LINE_CAP_REPLY: &str = "abcd...|stdout|8 xy|stderr|2";
+
+#[cfg(unix)]
+#[test]
+fn line_callbacks_get_the_stream_and_the_uncut_length() {
+    let reg = fresh_registry();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"makima.api.register_tool({{
+            name = "job_line_cap",
+            description = "cuts long lines",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function(input, ctx)
+                local seen = {{}}
+                local function note(_, line, stream, bytes)
+                    seen[#seen + 1] = line .. "|" .. stream .. "|" .. bytes
+                end
+                local id = assert(makima.fn.jobstart("echo abcdefgh; echo xy >&2", {{
+                    max_line_bytes = 4, on_stdout = note, on_stderr = note,
+                }}))
+                makima.fn.jobwait(id)
+                table.sort(seen)
+                return table.concat(seen, " ")
+            end
+        }})"#,
+    );
+    host.load_source("job_line_cap", &src).unwrap();
+    let out = exec_tool(&reg, "job_line_cap", serde_json::json!({})).unwrap();
+    assert_eq!(out, LINE_CAP_REPLY);
+}
+
+/// 4 KiB lines, so filling a job's 16 MiB queue takes few of them.
+#[cfg(unix)]
+const PADDED_LINE_BYTES: usize = 4096;
+
+/// Twice what a job may queue, so `jobwait` only sees the end if the lines it
+/// takes free the job's readers again.
+#[cfg(unix)]
+const PAST_BOUND_LINES: usize = 2 * 16 * 1024 * 1024 / PADDED_LINE_BYTES;
+
+/// Never reached: a queue that never frees its readers hangs instead, for
+/// nextest's slow-timeout to report. The largest integer a Luau number holds
+/// exactly.
+#[cfg(unix)]
+const PAST_BOUND_WAIT_MS: u64 = 1 << 53;
+
+#[cfg(unix)]
+#[test]
+fn jobwait_drains_a_job_past_its_queue_bound() {
+    let reg = fresh_registry();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"makima.api.register_tool({{
+            name = "wait_past_bound",
+            description = "t",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function()
+                local id = assert(makima.fn.jobstart("seq -f %0{PADDED_LINE_BYTES}g 1 {PAST_BOUND_LINES}"))
+                local result = makima.fn.jobwait(id, {PAST_BOUND_WAIT_MS})
+                return tostring(#result.stdout)
+            end,
+        }})"#
+    );
+    host.load_source("past_bound_plugin", &src).unwrap();
+    let out = exec_tool(&reg, "wait_past_bound", serde_json::json!({})).unwrap();
+    let expected = PAST_BOUND_LINES * (PADDED_LINE_BYTES + 1) - 1;
+    assert_eq!(out, expected.to_string());
+}
+
+#[cfg(unix)]
+const FLOOD_STARTED: &str = "flooding";
+#[cfg(unix)]
+const PONG: &str = "pong";
+#[cfg(unix)]
+const CANCELLED: &str = "cancelled";
+
+#[cfg(unix)]
+const FLOOD_STOPPED: &str = "the flood was stopped";
+
+/// Starts a tool whose job prints forever, in the background, and returns once
+/// its lines arrive. After starting the job the tool runs {wait}, and
+/// {on_answer} runs for a line that arrives after the `ping` tool answered.
+/// The callback is slow on purpose: lines are always waiting for it.
+#[cfg(unix)]
+fn start_flood(
+    wait: &str,
+    on_answer: &str,
+) -> (
+    Arc<ToolRegistry>,
+    PluginHost,
+    makima_agent::CancelTrigger,
+    std::thread::JoinHandle<Result<String, String>>,
+) {
+    let reg = fresh_registry();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
+    let src = format!(
+        r#"
+        local started, answered = false, false
+        makima.api.register_tool({{
+            name = "flood",
+            description = "prints forever",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function(_, ctx)
+                local id = assert(makima.fn.jobstart("yes", {{
+                    on_exit = function() ctx:finish("the flood ended") end,
+                    on_stdout = function()
+                        if not started then
+                            started = true
+                            makima.notify("{FLOOD_STARTED}")
+                        end
+                        if answered then {on_answer} end
+                        for _ = 1, 1000 do end
+                    end,
+                }}))
+                {wait}
+            end,
+        }})
+        makima.api.register_tool({{
+            name = "ping",
+            description = "answers at once",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function()
+                answered = true
+                return "{PONG}"
+            end,
+        }})"#
+    );
+    host.load_source("flood_plugin", &src).unwrap();
+    let rx = host.ui_action_rx();
+    let (trigger, cancel) = CancelToken::new();
+    let flood = std::thread::spawn({
+        let reg = Arc::clone(&reg);
+        let mut ctx = makima_agent::tools::test_support::stub_ctx(&AgentMode::Build);
+        ctx.cancel = cancel;
+        move || exec_with_ctx(&reg, "flood", json!({}), &ctx)
+    });
+    let started = rx.recv().unwrap();
+    assert!(matches!(started, makima_lua::UiAction::Notice { text, .. } if text == FLOOD_STARTED));
+    (reg, host, trigger, flood)
+}
+
+/// The flood ends only after the other tool has answered, so a loop that
+/// never pauses hangs here, for nextest's slow-timeout to report.
+#[cfg(unix)]
+#[test]
+fn a_flooding_job_lets_other_tools_run_and_can_be_cancelled() {
+    let (reg, _host, trigger, flood) = start_flood("", "");
+
+    assert_eq!(exec_tool(&reg, "ping", json!({})).as_deref(), Ok(PONG));
+
+    trigger.cancel();
+    assert_eq!(flood.join().unwrap(), Err(CANCELLED.to_owned()));
+}
+
+/// Hangs like the test above when `jobwait` never pauses.
+#[cfg(unix)]
+#[test]
+fn jobwait_on_a_flooding_job_lets_other_tools_run() {
+    let (reg, _host, _trigger, flood) = start_flood(
+        &format!("makima.fn.jobwait(id, {PAST_BOUND_WAIT_MS})"),
+        &format!("error('{FLOOD_STOPPED}')"),
+    );
+
+    assert_eq!(exec_tool(&reg, "ping", json!({})).as_deref(), Ok(PONG));
+
+    let err = flood.join().unwrap().unwrap_err();
+    assert!(err.contains(FLOOD_STOPPED), "{err}");
+}
