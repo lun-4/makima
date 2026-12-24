@@ -7,7 +7,7 @@ use std::sync::{
     Arc, Mutex, MutexGuard,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_lock::{RwLock, RwLockReadGuardArc, RwLockWriteGuardArc};
 use event_listener::{Event, EventListener};
@@ -52,6 +52,8 @@ use crate::{HistorySnapshot, Post, ToolOutput, TurnOutcome};
 mod records;
 pub use records::{JournalRecord, JournalRecords};
 
+/// Longest that a crash can take the record of a call inside another with it.
+const NESTED_CALL_DELAY: Duration = Duration::from_millis(100);
 const CONVERSION_RETRY_DELAYS: [Duration; 2] =
     [Duration::from_millis(100), Duration::from_millis(200)];
 const CONVERSION_FAILED: &str = "turn result could not be saved: ";
@@ -1275,7 +1277,15 @@ impl SessionJournal {
     }
 
     pub(crate) fn record_call(&self, id: &str, op: CallOp<ToolOutput>) {
-        self.record_calls(id, |_| [op]);
+        self.record_calls(id, None, |_| [op]);
+    }
+
+    /// Like [`Self::record_call`] for a call that another call made. A script
+    /// can make thousands, and each write of its own rewrites several pages of
+    /// the database, so the record waits a moment for others.
+    pub(crate) fn record_nested_call(&self, id: &str, op: CallOp<ToolOutput>) {
+        let due = Instant::now() + NESTED_CALL_DELAY;
+        self.record_calls(id, Some(due), |_| [op]);
     }
 
     /// Records that the model was told {text} in place of a result of the call
@@ -1287,7 +1297,7 @@ impl SessionJournal {
             summary: tool.to_owned(),
             ..CallStart::default()
         };
-        self.record_calls(id, |calls| {
+        self.record_calls(id, None, |calls| {
             calls.cut_short(id, start, output).collect::<Vec<_>>()
         });
     }
@@ -1295,6 +1305,7 @@ impl SessionJournal {
     fn record_calls<Ops: IntoIterator<Item = CallOp<ToolOutput>>>(
         &self,
         id: &str,
+        due: Option<Instant>,
         ops: impl FnOnce(&SavedCalls<ToolOutput>) -> Ops,
     ) {
         let mut state = self.lock();
@@ -1312,7 +1323,7 @@ impl SessionJournal {
         }
         if self.persistent {
             state.unwritten.extend(records);
-            Self::emit_unwritten(&mut state);
+            Self::emit_unwritten_by(&mut state, due);
         }
     }
 
@@ -2855,11 +2866,19 @@ impl SessionJournal {
     }
 
     fn emit_unwritten(state: &mut JournalState) {
+        Self::emit_unwritten_by(state, None);
+    }
+
+    fn emit_unwritten_by(state: &mut JournalState, due: Option<Instant>) {
         Self::capture_unwritten(state);
         if let Some(writer) = &state.writer
             && !state.unwritten.is_empty()
         {
-            drop(writer.append(take(&mut state.unwritten)));
+            let records = take(&mut state.unwritten);
+            drop(match due {
+                Some(due) => writer.append_by(records, due),
+                None => writer.append(records),
+            });
             state.captured_unwritten = 0;
         }
     }

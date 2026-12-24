@@ -10,7 +10,7 @@ use serde::Serialize;
 
 use super::{CallRef, CallSpec};
 use crate::journal::SessionJournal;
-use crate::types::{AgentId, ToolDoneEvent};
+use crate::types::{AgentId, ToolDoneEvent, ToolOutput};
 
 /// Every call has its record. The inputs and outputs of nested ones share an
 /// allowance, since a script can make any number of calls.
@@ -43,7 +43,7 @@ impl CallSaver {
             input: (call.is_nested() && self.affords(&spec.input))
                 .then(|| spec.input.as_ref().clone()),
         };
-        self.journal.record_call(&call.id, CallOp::Opened(start));
+        self.record(call, CallOp::Opened(start));
     }
 
     pub(crate) fn ended(&self, done: &ToolDoneEvent, usage: Option<String>) {
@@ -60,7 +60,15 @@ impl CallSaver {
                 .map(|run| u64::try_from(run.duration.as_millis()).unwrap_or(u64::MAX)),
             written_path: done.written_path.clone(),
         };
-        self.journal.record_call(&done.call.id, CallOp::Ended(end));
+        self.record(&done.call, CallOp::Ended(end));
+    }
+
+    fn record(&self, call: &CallRef, op: CallOp<ToolOutput>) {
+        if call.is_nested() {
+            self.journal.record_nested_call(&call.id, op);
+        } else {
+            self.journal.record_call(&call.id, op);
+        }
     }
 
     /// Takes {value} out of the allowance, if it still fits.
@@ -95,7 +103,6 @@ mod tests {
     use crate::calls::ModelCall;
     use crate::cancel::CancelToken;
     use crate::tools::offload::OutputLimits;
-    use crate::types::ToolOutput;
     use crate::{CallScope, EventSender};
 
     const SCRIPT: &str = "script";
