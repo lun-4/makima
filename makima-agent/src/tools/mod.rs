@@ -68,7 +68,7 @@ use makima_domain::id::{MakimaId, SessionRef};
 use makima_providers::ModelSettings;
 use makima_providers::provider::Provider;
 use makima_providers::{
-    Invocation, Model, ModelInfo, ModelTiers, ProviderRegistry, RequestDelivery,
+    Invocation, Model, ModelId, ModelInfo, ModelTiers, ProviderRegistry, RequestDelivery,
 };
 
 pub struct DescriptionContext<'a> {
@@ -514,6 +514,15 @@ impl TurnToolBindings {
         self.mcp_published = Some(published);
     }
 
+    /// How many MCP servers were still connecting when their tools were taken.
+    /// A request with these bindings goes out without the tools of those.
+    pub(crate) fn connecting_mcp_servers(&self) -> Option<usize> {
+        self.mcp_published
+            .as_ref()
+            .map(McpPublishedBinding::connecting_count)
+            .filter(|count| *count > 0)
+    }
+
     pub fn extend_mcp_tools(&self, mcp: &McpSession, filter: &ToolFilter, tools: &mut Value) {
         if let Some(binding) = &self.mcp_published {
             mcp.extend_bound_tools(binding, filter, tools);
@@ -666,6 +675,11 @@ pub struct ToolContext {
 }
 
 impl ToolContext {
+    /// The models this agent may switch to now.
+    pub fn listed_models(&self) -> Vec<ModelId> {
+        self.providers.listed_models(&self.model_policy)
+    }
+
     /// Removes handler-only provenance while preserving the answering request's
     /// dispatch allowlist for nested calls within that request.
     pub fn clear_tool_claim(&mut self) {

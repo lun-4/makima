@@ -1,8 +1,10 @@
 use super::*;
 use crate::BUNDLE;
 use crate::model_id;
+use arc_swap::ArcSwapOption;
 use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 use makima_providers::PreparedProvider;
+use makima_providers::test_util::offline_models;
 use test_case::test_case;
 
 fn spawn_root_workflow_toggle(
@@ -1661,16 +1663,10 @@ fn session_model_picker_commits_provider_and_options_together(thinking: &str, fa
         let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
         let actor = manager.actor(root).unwrap();
         let before = actor.config_snapshot().unwrap();
-        event_loop
-            .ctx
-            .catalog
-            .models()
-            .store(Some(Arc::new(vec![model_id(MODEL)])));
         event_loop.sync_orchestration();
-        event_loop.sync_model_discovery();
         let app = &mut event_loop.sessions[0].app;
         app.model_picker = ModelPicker::new(
-            Arc::clone(&app.available_models),
+            Arc::new(ArcSwapOption::from(Some(Arc::new(vec![model_id(MODEL)])))),
             Arc::new(makima_providers::test_util::offline_ids(&["anthropic"])),
             seeded(
                 &[(
@@ -1746,7 +1742,9 @@ fn confirming_the_running_model_in_the_picker_saves_it_over_another_default() {
 
     const SAVED_MODEL: &str = "openai/saved-default-model";
 
-    with_event_loop(|event_loop| {
+    let running = crate::components::test_model().id.to_string();
+    let providers = Arc::new(offline_models(&[&running, SAVED_MODEL]));
+    with_event_loop_providers(providers, |event_loop| {
         let preparations = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&preparations);
         event_loop.ctx.prepare_provider = sync_preparer(move |model| {
@@ -1760,11 +1758,6 @@ fn confirming_the_running_model_in_the_picker_saves_it_over_another_default() {
         DefaultsStore::shared(&storage).record(Some(&model_id(SAVED_MODEL)), None);
         let running = event_loop.sessions[0].app.root_config().model.id.clone();
         assert_ne!(running, model_id(SAVED_MODEL));
-        event_loop
-            .ctx
-            .catalog
-            .models()
-            .store(Some(Arc::new(vec![running.clone(), model_id(SAVED_MODEL)])));
         event_loop.sync_orchestration();
         event_loop.sync_model_discovery();
         let app = &mut event_loop.sessions[0].app;

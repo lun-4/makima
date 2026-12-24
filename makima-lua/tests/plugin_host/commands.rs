@@ -1662,13 +1662,10 @@ fn install_command_root(host: &PluginHost, runner: CommandRunner) -> AgentManage
         |_| Ok::<_, String>(Box::new(idle_root()) as Box<dyn ActorBackend>),
     ))
     .unwrap();
-    let services = AgentOrchestration::bind_root(
-        Arc::default(),
-        TrustedTarget {
-            target: root.clone(),
-            template,
-        },
-    );
+    let services = AgentOrchestration::bind_root(TrustedTarget {
+        target: root.clone(),
+        template,
+    });
     services.bind_commands(&root, runner);
     host.event_handle()
         .install_orchestration_services(Arc::new(services));

@@ -4,7 +4,7 @@
 use makima_providers::PreparedProvider;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod activation;
 mod actor;
@@ -48,10 +48,12 @@ use makima_agent::tools::{
 };
 use makima_agent::{AgentActorHandle, AgentEvent, AgentId, AgentRef, Envelope, Post, SubagentInfo};
 use makima_config::ToolKey;
+use makima_domain::ModelPolicy;
+use makima_domain::id::SessionRef;
 use makima_lua_macro::{lua_fn, lua_table};
 use makima_providers::model::ModelTier;
 use makima_providers::provider;
-use makima_providers::{Model, ModelError, ModelId};
+use makima_providers::{Model, ModelError, ModelId, ProviderRegistry};
 use mlua::{FromLua, Function, Lua, Result as LuaResult, Value as LuaValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
@@ -59,6 +61,7 @@ use tracing::info;
 
 use crate::agent_errors::AgentApiError;
 use crate::api::tool::ToolAudiences;
+use crate::api::top::warn_session;
 use crate::api::util::convert::{json_to_lua, lua_to_json, lua_tool_result};
 use crate::api::util::ctx::{AgentContext, LuaCtx};
 use crate::api::util::lua_serde::{
@@ -69,6 +72,9 @@ use crate::api::util::selection::ModelAddress;
 use crate::orchestration::{OrchestrationServices, TrustedContext};
 use crate::runtime::{TaskHandle, lock_cell};
 
+/// How long a subagent's tier waits for the auth checks that decide it.
+const TIER_CHECK_BOUND: Duration = Duration::from_secs(5);
+const TIER_NOTICE_KEY: &str = "model_tier";
 const RECORDED_INSTRUCTIONS_UNAVAILABLE: &str =
     "recorded instructions are unavailable for this invocation";
 const MANAGED_POLICY_MISSING_ERR: &str = "managed agent turn is missing its admitted configuration";
@@ -213,33 +219,50 @@ fn session_model_preparer(
     }
 }
 
-fn resolve_model_from_ctx(ctx: &AgentContext, tier: Option<ModelTier>) -> Result<Model, String> {
-    let Some(requested) = tier else {
-        return Ok(Model::clone(&ctx.model));
-    };
-    let effective = requested.capped_at(ctx.model.tier);
-    if effective == ctx.model.tier {
-        return Ok(Model::clone(&ctx.model));
+/// The model for {tier}, or for the next tier that has one, but never above
+/// {own}, the agent's model, which is the last resort. The second value tells
+/// the user why the model is not the one that comes first.
+async fn model_for_tier(
+    providers: &ProviderRegistry,
+    policy: &ModelPolicy,
+    own: &Model,
+    tier: ModelTier,
+) -> (Model, Option<String>) {
+    let deadline = Instant::now() + TIER_CHECK_BOUND;
+    let mut passed_over = Vec::new();
+    let mut found = None;
+    for step in tier.up_to(own.tier) {
+        let search = providers
+            .search_tier(&own.id.provider, step, policy, deadline)
+            .await;
+        found = search.model;
+        for reason in search.passed_over {
+            if !passed_over.contains(&reason) {
+                passed_over.push(reason);
+            }
+        }
+        if found.is_some() {
+            break;
+        }
     }
-    let slug = &ctx.model.id.provider;
-    ctx.providers
-        .id_for_tier(slug, effective)
-        .or_else(|| ctx.providers.id_for_tier_any(effective))
-        .filter(|id| ctx.model_policy.allows(id))
-        .and_then(|id| ctx.providers.model(&id).ok())
-        .map(Ok)
-        .unwrap_or_else(|| {
-            ctx.providers
-                .model_for_tier(slug, effective, &ctx.model_policy)
-                .map_err(|e| e.to_string())
-        })
+    let model = found
+        .and_then(|id| providers.model(&id).ok())
+        .unwrap_or_else(|| own.clone());
+    let passed_over = passed_over.join("; ");
+    if tier < own.tier && model.tier != tier {
+        info!(%tier, model = %model.id, used = %model.tier, passed_over, "no model for the tier");
+    }
+    let notice = (!passed_over.is_empty())
+        .then(|| format!("Using {} for the {tier} tier: {passed_over}", model.id));
+    (model, notice)
 }
 
 fn allowed_model(ctx: &AgentContext, model: &ModelId) -> Result<Model, ModelError> {
-    if !ctx.model_policy.allows(model) {
+    let resolved = ctx.providers.model(model)?;
+    if !resolved.allowed_by(&ctx.model_policy) {
         return Err(ModelError::NotAllowed(model.clone()));
     }
-    ctx.providers.model(model)
+    Ok(resolved)
 }
 
 /// `makima.agent.resolve_model` options.
@@ -274,7 +297,12 @@ fn resolve_ctx<'a>(lua: &Lua, ctx: &'a LuaCtx) -> Result<&'a AgentContext, Strin
 /// @param ctx LuaCtx Agent context.
 /// @param opts table? Optional fields:
 ///   `tier` (string?) - target tier, one of `"weak"`, `"medium"`, `"strong"`.
-///     Clamped to the parent tier so you cannot escalate.
+///     Clamped to the parent tier so you cannot escalate. The model the user
+///     assigned to the tier is tried first, then the agent's own provider,
+///     then the other providers you are logged in to. When none has the tier, the
+///     next one up is tried, and at last you get the agent's own model. The
+///     user gets a notice when an assigned model, or a provider whose login
+///     check failed, had to be passed over.
 ///   `model` (table|string?) - an exact model: any table carrying `provider`
 ///     and `id`, or its `"provider/model-id"` text. Takes precedence over `tier`.
 /// @return (table?, string?) The model on success, or `(nil, err)` on failure.
@@ -294,10 +322,24 @@ async fn resolve_model(
         Some(opts) => try_pair!(from_lua(opts).map_err(|error| error_text(&error))),
         None => ResolveModelOptions::default(),
     };
-    let model = match opts.model {
-        Some(model) => try_pair!(allowed_model(agent, &model.0)),
-        None => try_pair!(resolve_model_from_ctx(agent, opts.tier)),
+    if let Some(model) = opts.model {
+        let model = try_pair!(allowed_model(agent, &model.0));
+        return Ok((Some(to_lua(&lua, &model)?), None));
+    }
+    let own = Arc::clone(&agent.model);
+    let Some(tier) = opts.tier else {
+        return Ok((Some(to_lua(&lua, &*own)?), None));
     };
+    let (providers, policy) = (
+        Arc::clone(&agent.providers),
+        Arc::clone(&agent.model_policy),
+    );
+    let session = agent.session_id.as_ref().map(SessionRef::id);
+    drop(ctx);
+    let (model, notice) = model_for_tier(&providers, &policy, &own, tier).await;
+    if let Some(notice) = notice {
+        warn_session(&lua, session, TIER_NOTICE_KEY, notice);
+    }
     Ok((Some(to_lua(&lua, &model)?), None))
 }
 

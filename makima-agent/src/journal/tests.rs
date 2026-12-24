@@ -184,7 +184,7 @@ enum Holding {
 
 #[test_case(Holding::Nothing, false; "nothing")]
 #[test_case(Holding::Draft, false; "draft")]
-#[test_case(Holding::QueuedPrompt, false; "queued_prompt")]
+#[test_case(Holding::QueuedPrompt, true; "queued_prompt")]
 #[test_case(Holding::PlanSlot, false; "plan_slot")]
 #[test_case(Holding::ClearedPluginState, false; "cleared_plugin_state")]
 #[test_case(Holding::PluginState, true; "plugin_state")]

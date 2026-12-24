@@ -4,6 +4,8 @@
 -- Claude Agent SDK speaks, without the SDK; the Python SDK
 -- (anthropics/claude-agent-sdk-python) is the reference for it.
 
+local levels = require("providers.thinking")
+
 local M = {}
 
 M.SERVER_NAME = "makima"
@@ -11,6 +13,7 @@ M.TOOL_PREFIX = "mcp__" .. M.SERVER_NAME .. "__"
 M.MINIMUM_VERSION = { 2, 1, 345 }
 M.clock = os.clock
 M.PROBE_TIMEOUT = "Claude Code probe timed out"
+M.START_FAILED = "could not start Claude Code: "
 M.READY_TIMEOUT_SECS = 30
 M.CONTROL_TIMEOUT_SECS = 60
 M.STOP_TIMEOUT_SECS = 5
@@ -77,7 +80,7 @@ local function empty_list()
 end
 local NULL = makima.state.null
 
-local function hex(bytes)
+function M.hex(bytes)
   return (bytes:gsub(".", function(byte)
     return string.format("%02x", byte:byte())
   end))
@@ -90,7 +93,7 @@ function M.short_name(name)
   if #name <= limit and name:match("^[%w_%-]+$") then
     return name
   end
-  local hash = hex(makima.crypto.sha256(name)):sub(1, HASH_LENGTH)
+  local hash = M.hex(makima.crypto.sha256(name)):sub(1, HASH_LENGTH)
   return name:gsub("[^%w_%-]", "_"):sub(1, limit - HASH_LENGTH - 1) .. "_" .. hash
 end
 
@@ -138,7 +141,7 @@ local function thinking_args(thinking, args)
     return
   end
   if kind == "budget" then
-    args[#args + 1] = "--max-thinking-tokens=" .. math.floor(thinking.tokens)
+    args[#args + 1] = "--max-thinking-tokens=" .. levels.budget(thinking)
   else
     args[#args + 1] = "--thinking=adaptive"
   end
@@ -253,7 +256,7 @@ function M.start(launch, environ)
     owner = "plugin",
   })
   if not process then
-    return nil, "could not start Claude Code: " .. tostring(err)
+    return nil, M.START_FAILED .. tostring(err)
   end
   return setmetatable({
     process = process,

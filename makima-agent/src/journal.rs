@@ -320,10 +320,11 @@ impl SessionJournalSnapshot {
     }
 
     /// Whether the session holds something its user could not simply enter
-    /// again, which is what makes it worth saving. A draft, a queued prompt,
-    /// the mode and other settings do not count. The note of a rewind does, as
-    /// the log still holds the messages it cut off. State that does not fold
-    /// counts too, as it could be anything.
+    /// again, which is what makes it worth saving. A draft, the mode and other
+    /// settings do not count. A prompt that was sent does, also while it waits
+    /// for its turn, and so does the note of a rewind, as the log still holds
+    /// the messages it cut off. State that does not fold counts too, as it
+    /// could be anything.
     pub fn has_content(&self) -> bool {
         self.parent.is_some()
             || !self.posts.is_empty()
@@ -335,7 +336,8 @@ impl SessionJournalSnapshot {
             || self.fold().map_or(true, |view| {
                 view.agents.values().any(|agent| agent.parent.is_some())
                     || view.scopes.values().any(|scope| {
-                        !scope.preambles.is_empty()
+                        !scope.admitted.is_empty()
+                            || !scope.preambles.is_empty()
                             || scope.plugins.iter().any(|(key, stored)| {
                                 key != PLAN_STATE_KEY && stored.value.is_some()
                             })

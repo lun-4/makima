@@ -426,9 +426,8 @@ fn with_event_loop_runtime_providers(
     runtime: impl FnOnce(&mut RuntimeHarness) -> SessionRuntime,
     test: impl FnOnce(&mut EventLoop<'_>),
 ) {
-    let catalog = ModelCatalog::offline(Arc::clone(providers), &ModelPolicy::default());
     run_event_loop(
-        RuntimeHarness::with(PermissionsConfig::default(), Arc::clone(providers), catalog),
+        RuntimeHarness::with(PermissionsConfig::default(), Arc::clone(providers)),
         runtime,
         test,
     );
@@ -451,9 +450,8 @@ pub(super) fn with_event_loop_providers(
     providers: Arc<ProviderRegistry>,
     test: impl FnOnce(&mut EventLoop<'_>),
 ) {
-    let catalog = ModelCatalog::offline(Arc::clone(&providers), &ModelPolicy::default());
     run_event_loop(
-        RuntimeHarness::with(PermissionsConfig::default(), providers, catalog),
+        RuntimeHarness::with(PermissionsConfig::default(), providers),
         |harness| harness.runtime(harness.session()),
         test,
     );
@@ -527,7 +525,7 @@ fn event_loop_on<'t>(
         terminal_focused: true,
         notifier: None,
         orchestration: {
-            let orchestration = Arc::new(AgentOrchestration::new(ctx.catalog.models()));
+            let orchestration = Arc::new(AgentOrchestration::default());
             ctx.catalog.attach(&orchestration);
             orchestration
         },
@@ -609,40 +607,27 @@ impl RuntimeHarness {
             "openai",
             "ollama",
         ]));
-        Self::with_dir(
-            temp_dir,
-            permissions_config,
-            providers,
-            ModelCatalog::default(),
-        )
+        Self::with_dir(temp_dir, permissions_config, providers)
     }
 
-    fn with(
-        permissions_config: PermissionsConfig,
-        providers: Arc<ProviderRegistry>,
-        catalog: ModelCatalog,
-    ) -> Self {
-        Self::with_dir(
-            tempfile::tempdir().unwrap(),
-            permissions_config,
-            providers,
-            catalog,
-        )
+    fn with(permissions_config: PermissionsConfig, providers: Arc<ProviderRegistry>) -> Self {
+        Self::with_dir(tempfile::tempdir().unwrap(), permissions_config, providers)
     }
 
     fn with_dir(
         temp_dir: TempDir,
         permissions_config: PermissionsConfig,
         providers: Arc<ProviderRegistry>,
-        catalog: ModelCatalog,
     ) -> Self {
+        let model_policy = Arc::new(ModelPolicy::default());
+        let catalog = ModelCatalog::new(Arc::clone(&providers), Arc::clone(&model_policy));
         let storage = StateDir::from_path(temp_dir.path().to_path_buf());
         let command_registry = makima_commands::CommandRegistry::new();
         let command_runtime = Arc::new(CommandRuntime::new_for_test(
             &[],
             command_registry,
             Arc::new(ModelArgSource::new(
-                catalog.models(),
+                catalog.clone(),
                 crate::model_capabilities::test_support::seeded(&[], &[]),
             )),
             Arc::new(ThemeArgSource::new(
@@ -686,7 +671,7 @@ impl RuntimeHarness {
             mcp_config_errors: McpConfigErrors::new(temp_dir.path().to_path_buf()),
             model_slot,
             catalog,
-            model_policy: Arc::new(ModelPolicy::default()),
+            model_policy,
             session_defaults: SessionDefaults::default(),
             project_config: ProjectConfig::for_project(temp_dir.path()),
             system_prompt: SystemPromptOverride::default(),

@@ -1,4 +1,5 @@
 use crate::{Model, ThinkingSupport};
+use makima_domain::{ThinkingLevels, ThinkingRow};
 
 pub use makima_domain::{
     FAST_VALUES, MODEL_FAST_KEY, MODEL_THINKING_KEY, ModelId, ModelIdError, ModelIdPatch,
@@ -9,27 +10,40 @@ pub use makima_domain::{
 const THINKING_REQUIRED_NOTE: &str = "off uses minimal effort";
 
 /// The [`ModelOption`]s a provider-adjusted model accepts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelCapabilities {
     pub thinking: ThinkingSupport,
+    pub thinking_levels: Option<ThinkingLevels>,
     pub fast: bool,
 }
 
 impl ModelCapabilities {
     pub const NONE: Self = Self {
         thinking: ThinkingSupport::No,
+        thinking_levels: None,
         fast: false,
     };
 
-    pub fn supports(self, option: ModelOption) -> bool {
+    pub fn supports(&self, option: ModelOption) -> bool {
         match option {
             ModelOption::Thinking => self.thinking != ThinkingSupport::No,
             ModelOption::Fast => self.fast,
         }
     }
 
+    /// The [`ModelOption::presets`] this model has.
+    pub fn presets(&self, option: ModelOption) -> Vec<&'static str> {
+        match option {
+            ModelOption::Thinking => ThinkingRow::offered(self.thinking_levels.as_ref())
+                .into_iter()
+                .map(|row| row.name)
+                .collect(),
+            ModelOption::Fast => option.presets().to_vec(),
+        }
+    }
+
     /// A caveat worth showing beside a supported option.
-    pub fn note(self, option: ModelOption) -> Option<&'static str> {
+    pub fn note(&self, option: ModelOption) -> Option<&'static str> {
         match option {
             ModelOption::Thinking => {
                 (self.thinking == ThinkingSupport::Required).then_some(THINKING_REQUIRED_NOTE)
@@ -49,6 +63,7 @@ impl From<&Model> for ModelCapabilities {
             } else {
                 ThinkingSupport::No
             },
+            thinking_levels: model.thinking_levels.clone(),
             fast: model.supports_fast(),
         }
     }
@@ -57,7 +72,8 @@ impl From<&Model> for ModelCapabilities {
 #[cfg(test)]
 mod tests {
     use super::{
-        ModelCapabilities, ModelId, ModelOption, ModelSelection, ModelSelectionPatch, ModelSettings,
+        FAST_VALUES, ModelCapabilities, ModelId, ModelOption, ModelSelection, ModelSelectionPatch,
+        ModelSettings, ThinkingLevels,
     };
     use crate::model::FastSupport;
     use crate::{Effort, Model, ModelReport, ModelResolved, ThinkingConfig, ThinkingSupport};
@@ -74,8 +90,10 @@ mod tests {
             thinking: ThinkingConfig::Effort(Effort::High),
             fast: true,
         };
-        let resolved =
-            serde_json::to_value(ModelReport::Resolved(model.clone().resolve(settings))).unwrap();
+        let resolved = serde_json::to_value(ModelReport::Resolved(Box::new(
+            model.clone().resolve(settings),
+        )))
+        .unwrap();
         let plain = serde_json::to_value(ModelReport::Unresolved(model.select(settings))).unwrap();
         assert_eq!(
             plain,
@@ -123,5 +141,25 @@ mod tests {
         );
         assert_eq!(capabilities.supports(ModelOption::Fast), supports_fast);
         assert_eq!(capabilities.note(ModelOption::Thinking), thinking_note);
+    }
+
+    #[test]
+    fn capabilities_offer_only_the_levels_of_the_model() {
+        let high = ThinkingConfig::Effort(Effort::High);
+        let mut model = Model::from_id(ModelId::new(PROVIDER, MODEL));
+        let undeclared = ModelCapabilities::from(&model);
+        assert_eq!(
+            undeclared.presets(ModelOption::Thinking),
+            ModelOption::Thinking.presets()
+        );
+        model.thinking_levels = Some(ThinkingLevels {
+            adaptive: high,
+            high,
+            max: high,
+            ..ThinkingLevels::default()
+        });
+        let declared = ModelCapabilities::from(&model);
+        assert_eq!(declared.presets(ModelOption::Thinking), ["off", "high"]);
+        assert_eq!(declared.presets(ModelOption::Fast), FAST_VALUES);
     }
 }

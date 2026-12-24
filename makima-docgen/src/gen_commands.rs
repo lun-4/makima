@@ -233,7 +233,7 @@ pub fn generate() -> color_eyre::Result<String> {
     doc_line!(out);
     doc_line!(
         out,
-        "- **`/model <model>`**: a full `provider/id` works even if it is not in the list of discovered models. A fragment selects a model if it has exactly one fuzzy match in that list. Zero or multiple matches show a notice and keep the current model."
+        "- **`/model <model>`**: a full `provider/id` works even if it is not in the list, which holds the models of the providers you are logged in to. A fragment selects a model if it has exactly one fuzzy match in that list. Zero or multiple matches show a notice and keep the current model. When nothing matches, the notice also names the providers whose login check failed or is still running."
     );
     doc_line!(
         out,
@@ -242,6 +242,11 @@ pub fn generate() -> color_eyre::Result<String> {
     doc_line!(
         out,
         "- **`/theme <name>`**: the exact name is applied and persisted. A fragment that matches one theme name (like `toky` for `tokyonight`) is resolved the same way; unknown or ambiguous names show a notice and leave the current theme. With no argument, the picker opens and previews each theme as you navigate."
+    );
+    doc_line!(out);
+    doc_line!(
+        out,
+        "With no model typed yet, `/model` lists the models you used before at the top of the palette, the latest first. They include the ones your saved sessions began with. Enter fills in the highlighted model, and a second Enter switches to it. The model picker shows the latest four under `Recent`. Once you type, the closest match comes first and recent use only breaks ties."
     );
 
     doc_line!(out);
@@ -261,7 +266,7 @@ pub fn generate() -> color_eyre::Result<String> {
     );
     doc_line!(
         out,
-        "- **`/thinking`**: bare opens the selector; an optional setting applies it. On the main agent it also becomes the default for new sessions, even when that level was already set, and a notice says when that save is under way, done, pending (another process holds the save, so it is retried) or failed; on a subagent it applies only there. Completion lists the finite options supplied by the host. Positive numeric token budgets are accepted as arguments but are not suggested. A level shown with a `?` in the status bar, like `[thinking: high?]`, is kept but not sent yet: makima does not know yet whether the model can think. Config: `always_thinking`."
+        "- **`/thinking`**: bare opens the selector; an optional setting applies it. On the main agent it also becomes the default for new sessions, even when that level was already set, and a notice says when that save is under way, done, pending (another process holds the save, so it is retried) or failed; on a subagent it applies only there. The selector offers the levels the model has and says what each one is sent as; completion, also of `thinking=` in `/model`, offers the same levels. A level the model lacks, like one kept from another model, goes out as the closest one it has. Higher levels cost more, because thinking is billed as output: `xhigh` and `max`, which Claude 4.7 and later also take, use noticeably more tokens than `high`. Positive numeric token budgets are accepted as arguments but are not suggested. A level shown with a `?` in the status bar, like `[thinking: high?]`, is kept but not sent yet: makima does not know yet whether the model can think. Config: `always_thinking`."
     );
     doc_line!(
         out,

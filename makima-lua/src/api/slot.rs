@@ -199,25 +199,25 @@ fn identity_default(lua: &Lua) -> LuaResult<Function> {
 
 /// Everything a chain needs except its position in it. Bundled because
 /// `create_async_function` wants an owned copy per call, and the alternative is
-/// cloning four captures by hand at every hop.
+/// cloning three captures by hand at every hop. It holds no `Lua`: `prev` is a
+/// closure in the VM, which would then keep the VM it lives in alive.
 #[derive(Clone)]
 struct Chain {
-    lua: Lua,
     name: Arc<str>,
     default: Function,
     layers: Arc<[SlotLayer]>,
 }
 
-fn make_prev(chain: &Chain, rest: usize, state: &PrevCell) -> LuaResult<Function> {
+fn make_prev(lua: &Lua, chain: &Chain, rest: usize, state: &PrevCell) -> LuaResult<Function> {
     let owned = chain.clone();
     let state = Arc::clone(state);
-    chain.lua.create_async_function(move |_, args: MultiValue| {
+    lua.create_async_function(move |lua, args: MultiValue| {
         let chain = owned.clone();
         let state = Arc::clone(&state);
         async move {
             match take_state(&state, PrevState::Running) {
                 PrevState::Armed => {
-                    let r = invoke_chain(chain, rest, args).await;
+                    let r = invoke_chain(lua, chain, rest, args).await;
                     set_state(&state, PrevState::Done(r.clone()));
                     r
                 }
@@ -257,6 +257,7 @@ fn make_prev(chain: &Chain, rest: usize, state: &PrevCell) -> LuaResult<Function
 /// Errors from the default propagate unwrapped: the default is the owner's
 /// own function, same as any local call.
 fn invoke_chain(
+    lua: Lua,
     chain: Chain,
     idx: usize,
     args: MultiValue,
@@ -266,7 +267,7 @@ fn invoke_chain(
             return chain.default.call_async(args).await;
         };
         let state: PrevCell = Arc::new(Mutex::new(PrevState::Armed));
-        let prev = make_prev(&chain, idx - 1, &state)?;
+        let prev = make_prev(&lua, &chain, idx - 1, &state)?;
         let mut layer_args = args.clone();
         layer_args.push_front(Value::Function(prev));
         let result =
@@ -275,7 +276,7 @@ fn invoke_chain(
         match (result, take_state(&state, PrevState::Expired)) {
             (Some(r), _) => Ok(r),
             (None, PrevState::Done(r)) => r,
-            (None, PrevState::Armed) => invoke_chain(chain, idx - 1, args).await,
+            (None, PrevState::Armed) => invoke_chain(lua, chain, idx - 1, args).await,
             (None, PrevState::Running | PrevState::Expired) => Err(mlua::Error::runtime(format!(
                 "prev for slot '{}' left in inconsistent state",
                 chain.name
@@ -300,12 +301,11 @@ async fn run_chain(
     })?;
     let depth = layers.len();
     let chain = Chain {
-        lua: lua.clone(),
         name,
         default,
         layers,
     };
-    invoke_chain(chain, depth, args).await
+    invoke_chain(lua.clone(), chain, depth, args).await
 }
 
 /// The slot a stage of a tool call fires: `("bash", Input)` -> `tool.bash.input`.

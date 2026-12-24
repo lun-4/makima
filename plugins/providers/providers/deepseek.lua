@@ -1,3 +1,4 @@
+local compat = require("providers.openai_compat")
 local thinking = require("providers.thinking")
 local usage = require("providers.usage")
 
@@ -93,14 +94,14 @@ M.def = {
       pricing = pricing(0.66, 1.98, 0.022),
     },
   },
+  thinking = thinking.dialects.deepseek,
   encode = function(body, request, model)
     if request.thinking.kind == "off" then
       body.thinking = { type = "disabled" }
       return
     end
     body.thinking = { type = "enabled" }
-    body.reasoning_effort =
-      thinking.effort(request.thinking, thinking.dialects.deepseek, thinking.max_budget(request.model))
+    body.reasoning_effort = compat.effort(M.def, request, model)
     if request.thinking.kind == "budget" then
       makima.log.warn(BUDGET_UNSUPPORTED)
     end

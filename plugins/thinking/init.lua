@@ -7,6 +7,8 @@
 -- interactive UI the selector has nowhere to open, so only the argument form
 -- works there. A level that cannot be set fails the command; the M-t keymap
 -- flashes the reason instead.
+-- The selector offers the levels the model has. A held setting it lacks shows
+-- as the level requests go out at, and Enter keeps it for the next model.
 
 local NO_SELECTOR = "the selector needs the TUI; pass a level, e.g. /thinking high"
 -- makima.session.confirm_default_thinking's refusal in print, which saves nothing.
@@ -15,17 +17,22 @@ local PRINT_SAVES_NOTHING = "print saves no preferences"
 local SAVE_PENDING = "another process is saving; the default stays pending and is retried"
 -- The save landed, but another process kept it from being read back.
 local UNVERIFIED = "default saved, could not verify: another process is using it"
+local KEY_DELTA = { left = -1, h = -1, right = 1, l = 1 }
 
-local function index_of(list, value)
-  for i, v in ipairs(list) do
-    if v == value then
+local function index_of(levels, name)
+  for i, level in ipairs(levels) do
+    if level.name == name then
       return i
     end
   end
   return nil
 end
 
+-- A {cursor} of nil is on no level: right enters at the first, left at the last.
 local function wrap_index(cursor, delta, levels)
+  if not cursor then
+    return delta > 0 and 1 or #levels
+  end
   return (cursor - 1 + delta) % #levels + 1
 end
 
@@ -37,12 +44,22 @@ local function render_ladder(active, levels)
       spans[#spans + 1] = { "  ", "dim" }
       col = col + 2
     end
-    local cells = makima.ui.display_width(level)
+    local cells = makima.ui.display_width(level.name)
     ranges[#ranges + 1] = { first = col, last = col + cells - 1, index = i }
     col = col + cells
-    spans[#spans + 1] = { level, (i == active) and "selected" or "item" }
+    spans[#spans + 1] = { level.name, (i == active) and "selected" or "item" }
   end
   return spans, ranges
+end
+
+-- What requests carry for {choice}, named when they change it and it is not the
+-- {active} level.
+local function render_sent(choice, sends, active)
+  local sent = "sent as " .. (type(sends) == "number" and sends .. " tokens" or sends)
+  if sends ~= choice and (not active or active.name ~= choice) then
+    sent = choice .. " is " .. sent
+  end
+  return { { sent, "dim" } }
 end
 
 local function fail(err)
@@ -108,13 +125,18 @@ local function open_selector(ctx)
     fail("requires a model that supports it")
   end
 
-  local levels = makima.model.thinking_levels()
-  local cursor = index_of(levels, selection.thinking) or 1
+  local thinking, resolve_err = makima.model.resolve_thinking(selection)
+  if not thinking then
+    fail(resolve_err)
+  end
+  local levels = thinking.levels
+  local choice, sends = selection.thinking, thinking.sends
+  local cursor = index_of(levels, thinking.level)
   local buf = makima.ui.buf()
 
   local win = makima.ui.open_win(buf, {
     title = "Thinking",
-    height = 3,
+    height = sends and 4 or 3,
     footer = {
       { "left", "less" },
       { "right", "more" },
@@ -126,7 +148,7 @@ local function open_selector(ctx)
   local opened = false
   while true do
     local ladder, ranges = render_ladder(cursor, levels)
-    buf:set_lines({ ladder })
+    buf:set_lines({ ladder, sends and render_sent(choice, sends, levels[cursor]) })
     local ev = win:recv()
     if not ev and not opened then
       error(NO_SELECTOR)
@@ -139,19 +161,19 @@ local function open_selector(ctx)
       for _, range in ipairs(ranges) do
         if ev.col >= range.first and ev.col <= range.last then
           win:close()
-          set_thinking(ctx, agent, levels[range.index])
+          set_thinking(ctx, agent, levels[range.index].name)
           return
         end
       end
     end
     if ev.type == "key" then
-      if ev.key == "left" or ev.key == "h" then
-        cursor = wrap_index(cursor, -1, levels)
-      elseif ev.key == "right" or ev.key == "l" then
-        cursor = wrap_index(cursor, 1, levels)
+      local delta = KEY_DELTA[ev.key]
+      if delta then
+        cursor = wrap_index(cursor, delta, levels)
+        choice, sends = levels[cursor].name, levels[cursor].sends
       elseif ev.key == "enter" then
         win:close()
-        set_thinking(ctx, agent, levels[cursor])
+        set_thinking(ctx, agent, choice)
         return
       elseif ev.key == "esc" or ev.key == "ctrl+c" then
         win:close()
@@ -159,6 +181,14 @@ local function open_selector(ctx)
       end
     end
   end
+end
+
+-- The levels of the focused agent's model, or every level without one.
+local function focused_levels()
+  local ref = makima.ui.focused_agent()
+  local entry = ref and makima.ui.agent_view(ref)
+  local model = entry and makima.model.info(entry.view.model.id)
+  return assert(makima.model.resolve_thinking(model or {})).levels
 end
 
 makima.api.register_command({
@@ -173,8 +203,8 @@ makima.api.register_command({
       completion = {
         get_items = function()
           local items = {}
-          for _, level in ipairs(makima.model.thinking_levels()) do
-            items[#items + 1] = { label = level, insertion = level }
+          for _, level in ipairs(focused_levels()) do
+            items[#items + 1] = { label = level.name, insertion = level.name }
           end
           return items
         end,

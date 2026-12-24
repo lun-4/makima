@@ -6,7 +6,6 @@ use std::sync::Arc;
 use flume::Sender;
 use serde_json::Value;
 
-use makima_domain::ModelId;
 use makima_domain::id::SessionRef;
 
 use crate::model::Model;
@@ -76,14 +75,19 @@ pub trait Provider: Any + Send + Sync {
 
 /// A provider whose every request asks the user to log in.
 pub fn unconfigured() -> Arc<dyn Provider> {
-    Arc::new(UnconfiguredProvider)
+    failing(NOT_CONFIGURED.into())
 }
 
-struct UnconfiguredProvider;
+/// A provider whose every request fails with {message}.
+pub fn failing(message: Arc<str>) -> Arc<dyn Provider> {
+    Arc::new(FailingProvider(message))
+}
+
+struct FailingProvider(Arc<str>);
 
 const NOT_CONFIGURED: &str = "no provider configured — run /login or `makima auth login`";
 
-impl Provider for UnconfiguredProvider {
+impl Provider for FailingProvider {
     fn stream_message<'a>(
         &'a self,
         _model: &'a Model,
@@ -98,15 +102,27 @@ impl Provider for UnconfiguredProvider {
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async {
             Err(AgentError::Config {
-                message: NOT_CONFIGURED.to_string(),
+                message: self.0.to_string(),
             })
         })
     }
 }
 
+/// One landing of `ProviderRegistry::fetch_all`. The models are read from
+/// `ProviderRegistry::listed_models`.
 pub struct ModelBatch {
-    /// The one provider this batch lists, if it lists one.
-    pub provider: Option<Arc<str>>,
-    pub models: Vec<ModelId>,
+    pub provider: Arc<str>,
+    /// The provider's discovery landed, or its auth check did and it has no
+    /// discovery.
+    pub answered: bool,
     pub warnings: Vec<String>,
+    /// Set when the auth check landed and failed.
+    pub failed_check: Option<FailedCheck>,
+}
+
+pub struct FailedCheck {
+    /// Names the provider and says why.
+    pub reason: String,
+    /// The provider's models were listed until now.
+    pub was_usable: bool,
 }

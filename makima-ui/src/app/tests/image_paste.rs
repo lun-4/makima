@@ -165,8 +165,8 @@ fn folded_tui_inputs_render_once_with_images(displayed: bool) {
     assert_eq!(message.images.len(), 1);
     assert_eq!(message.images[0].data.as_ref(), IMAGE);
     assert_eq!(
-        message.annotation.as_deref(),
-        Some("2 MCP servers are not ready; no MCP tools exposed")
+        message.annotation,
+        Some(format!("2 {MCP_SERVERS_NOT_READY}"))
     );
 }
 
