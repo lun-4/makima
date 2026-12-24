@@ -614,7 +614,7 @@ pub(super) fn register_command(
 ///
 /// @param ctx LuaCtx? Trusted context naming the agent to run the command for. Required outside a command handler; a nested call shares its handler's invocation.
 /// @param cmdline string Command line, e.g. `"/new"` or `"/cd ~/src"`.
-/// @return (boolean|nil, string|nil) `true` once the command ran, or nil and an error message if it is unknown, failed or cannot run here.
+/// @return (boolean|nil, string|nil, string|nil) `true` once the command ran, or nil and an error message if it is unknown, failed or cannot run here. Inside another command's handler the third value is the text the command replied with, if any: show it or return it, since nothing else does.
 /// @example
 /// -- /resume as an alias for the built-in session picker:
 /// makima.api.register_command({
@@ -633,7 +633,17 @@ pub(super) async fn run_command(
     lua: Lua,
     ctx: Option<UserDataRef<LuaCtx>>,
     cmdline: String,
-) -> LuaResult<Pair<bool>> {
+) -> LuaResult<(Option<bool>, Option<String>, Option<String>)> {
+    let (reply, error) = dispatch_command(lua, ctx, cmdline).await?;
+    Ok((error.is_none().then_some(true), error, reply))
+}
+
+/// The command's reply, which many have none of, or an error.
+async fn dispatch_command(
+    lua: Lua,
+    ctx: Option<UserDataRef<LuaCtx>>,
+    cmdline: String,
+) -> LuaResult<Pair<String>> {
     if crate::runtime::in_delegated_tool(&lua) {
         return Ok(err_pair(AgentApiError::TrustedRunCommandRequired));
     }
@@ -651,8 +661,7 @@ pub(super) async fn run_command(
             .invocation
             .dispatch(CommandContent::from(cmdline.as_str()))
             .await;
-        try_pair!(detached_outcome(&cmdline, result));
-        return Ok((Some(true), None));
+        return Ok((try_pair!(detached_outcome(&cmdline, result)), None));
     }
     let Some(ctx) = ctx else {
         return Ok(err_pair(AgentApiError::TrustedRunCommandRequired));
@@ -672,7 +681,7 @@ pub(super) async fn run_command(
     let services = try_pair!(services(&lua).ok_or(AgentApiError::NoOrchestrationServices));
     let run = try_pair!(services.command_runner(&target.target));
     try_pair!(run(cmdline, depth, target).await);
-    Ok((Some(true), None))
+    Ok((None, None))
 }
 
 fn register_arguments(

@@ -1168,6 +1168,41 @@ fn nested_run_command_rejects_unknown_command() {
     );
 }
 
+#[test_case::test_case(r#"return "done""#, "true|nil|done"; "a reply")]
+#[test_case::test_case("", "true|nil|nil"; "no reply")]
+#[test_case::test_case(r#"error("broken", 0)"#, "nil|command failed: broken|nil"; "an error")]
+fn nested_run_command_returns_the_reply_of_the_command(inner: &str, expected: &str) {
+    let host = PluginHost::new(BUNDLE, fresh_registry()).unwrap();
+    host.load_source(
+        "p",
+        &format!(
+            r#"
+            makima.api.register_command({{
+                name = "/inner", tui_only = false,
+                handler = function() {inner} end,
+            }})
+            makima.api.register_command({{
+                name = "/outer", tui_only = false,
+                handler = function(_, ctx)
+                    local ok, err, reply = makima.api.run_command(ctx, "/inner")
+                    makima.notify(tostring(ok) .. "|" .. tostring(err) .. "|" .. tostring(reply))
+                end,
+            }})
+            "#
+        ),
+    )
+    .unwrap();
+    let notices = host.ui_action_rx();
+    run_command(&host.command_registry(), "/outer", 0, None)
+        .recv_timeout(HANG_GUARD)
+        .unwrap()
+        .unwrap();
+    let Ok(makima_lua::UiAction::Notice { text, .. }) = notices.recv_timeout(HANG_GUARD) else {
+        panic!("/outer sent no notice of the result");
+    };
+    assert_eq!(text, expected);
+}
+
 #[test_case::test_case(
     r#"makima.api.register_command({ name = "", handler = function() end })"#,
     "non-empty" ; "empty_name"

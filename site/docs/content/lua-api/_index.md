@@ -932,7 +932,7 @@ delegated tool handlers cannot.
 - `{ctx?}` ([`LuaCtx?`](#LuaCtx)) Trusted context naming the agent to run the command for. Required outside a command handler; a nested call shares its handler's invocation.
 - `{cmdline}` (`string`) Command line, e.g. `"/new"` or `"/cd ~/src"`.
 
-**Returns:** (`boolean|nil`, `string|nil`) `true` once the command ran, or nil and an error message if it is unknown, failed or cannot run here.
+**Returns:** (`boolean|nil`, `string|nil`, `string|nil`) `true` once the command ran, or nil and an error message if it is unknown, failed or cannot run here. Inside another command's handler the third value is the text the command replied with, if any: show it or return it, since nothing else does.
 
 **Example:**
 

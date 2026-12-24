@@ -275,7 +275,8 @@ pub fn command_runner(
                 CommandOutcome::Failed(error) => detached_outcome(
                     &cmdline,
                     InputDispatch::Dispatched(CommandOutcome::Failed(error)),
-                ),
+                )
+                .map(drop),
                 outcome => execute(cmdline, outcome, admission).await,
             }
         })
@@ -328,7 +329,6 @@ where
             let child =
                 (target.id() != root.id() || !target.same_manager(&root)).then_some(actor.clone());
             match (outcome, child) {
-                (CommandOutcome::FrontendFeedback(_), _) => Ok(()),
                 (CommandOutcome::AgentTurn(turn), None) => admitter
                     .for_actor(actor)
                     .submit(command_input(turn)?)
@@ -368,26 +368,33 @@ where
                         .map(drop)
                         .map_err(|error| error.to_string())
                 }
-                (outcome, _) => detached_outcome(&cmdline, InputDispatch::Dispatched(outcome)),
+                (outcome, _) => {
+                    detached_outcome(&cmdline, InputDispatch::Dispatched(outcome)).map(drop)
+                }
             }
         })
     })
 }
 
-/// Only `Completed` is finished by the time a detached dispatch returns, so
-/// every outcome that still needs a frontend loop to run it is an error
-/// rather than a `true` the caller would read as "it ran".
-pub(crate) fn detached_outcome(cmdline: &str, result: InputDispatch) -> Result<(), String> {
+/// The reply of a command that finished with its dispatch, if it has one. An
+/// outcome that still needs a frontend loop to run it is an error rather than
+/// a `true` the caller would read as "it ran".
+pub(crate) fn detached_outcome(
+    cmdline: &str,
+    result: InputDispatch,
+) -> Result<Option<String>, String> {
     match result {
         InputDispatch::Dispatched(CommandOutcome::Failed(CommandError::UnknownCommand(_)))
         | InputDispatch::LiteralInput(_) => Err("unknown command".to_owned()),
         InputDispatch::Dispatched(CommandOutcome::Failed(error)) => Err(error.to_string()),
-        InputDispatch::Dispatched(CommandOutcome::Completed) => Ok(()),
+        InputDispatch::Dispatched(CommandOutcome::Completed) => Ok(None),
+        InputDispatch::Dispatched(CommandOutcome::FrontendFeedback(feedback)) => {
+            Ok(Some(feedback.to_string()))
+        }
         InputDispatch::Dispatched(
             CommandOutcome::AgentTurn(_)
             | CommandOutcome::Background(_)
-            | CommandOutcome::ManualCompaction(_)
-            | CommandOutcome::FrontendFeedback(_),
+            | CommandOutcome::ManualCompaction(_),
         ) => Err(format!("{cmdline} {NEEDS_FRONTEND}")),
     }
 }
@@ -1055,7 +1062,7 @@ mod tests {
     )]
     #[test_case::test_case(
         InputDispatch::Dispatched(CommandOutcome::Completed),
-        Ok(()) ;
+        Ok(None) ;
         "dispatched command succeeds"
     )]
     #[test_case::test_case(
@@ -1089,10 +1096,13 @@ mod tests {
         InputDispatch::Dispatched(CommandOutcome::FrontendFeedback(
             makima_commands::FrontendFeedback::Text(Arc::from("use session/new")),
         )),
-        Err(format!("/nested {NEEDS_FRONTEND}")) ;
-        "frontend feedback has no frontend to show it"
+        Ok(Some("use session/new".to_owned())) ;
+        "feedback is the reply of a command that finished"
     )]
-    fn detached_outcome_maps_outcomes(result: InputDispatch, expected: Result<(), String>) {
+    fn detached_outcome_maps_outcomes(
+        result: InputDispatch,
+        expected: Result<Option<String>, String>,
+    ) {
         assert_eq!(detached_outcome("/nested", result), expected);
     }
 }
