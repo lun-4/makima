@@ -10,11 +10,11 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, from_str, from_value, json, to_string};
 use ukai_core::{
     Action, ComposeAction, Effect, Input, Key, LinkId, NewThreadAction, PermissionChoice, Raw,
-    SourceAnswer, Start, StreamId, ThreadAction, Ticket, Time, Via, Written, replay::Replay,
+    SourceAnswer, Start, StreamId, ThreadAction, Time, Via, Written, replay::Replay,
 };
 
 use crate::{
-    Played,
+    Played, Tested,
     seen::{Seen, SeenThread},
     text,
     world::{Dial, Link, World},
@@ -37,7 +37,7 @@ struct Image {
 pub struct Client {
     pub world: World,
     pub seen: Seen,
-    replay: Replay,
+    replay: Replay<Tested>,
     start: Start,
     inputs: VecDeque<Input>,
     wake_at: Option<Time>,
@@ -62,7 +62,7 @@ impl Client {
                 ..World::default()
             },
             seen: Seen::default(),
-            replay: Replay::new(start.clone()),
+            replay: Replay::of(start.clone()),
             start,
             inputs: VecDeque::from([Input::Awake]),
             wake_at: None,
@@ -339,10 +339,10 @@ impl Client {
             }
             "forget" => self.give(Action::Forget),
             "read_code" => {
-                let found = Ticket::find(text(&step["text"]), self.start.screen.needs_relay);
-                self.code = Some(match found {
-                    Ok(_) => json!({ "ok": true }),
-                    Err(problem) => json!({ "ok": false, "problem": problem.to_string() }),
+                let problem = self.replay.ticket_problem(text(&step["text"]));
+                self.code = Some(match problem {
+                    None => json!({ "ok": true }),
+                    Some(problem) => json!({ "ok": false, "problem": problem }),
                 });
                 Ok(())
             }
@@ -462,7 +462,7 @@ impl Client {
         self.assert_same_again();
         let now = self.replay.now();
         self.world.end_all();
-        self.replay = Replay::new(self.start.clone());
+        self.replay = Replay::of(self.start.clone());
         self.replay.wait(now.0 - self.replay.now().0);
         self.seen = Seen::default();
         self.images.clear();

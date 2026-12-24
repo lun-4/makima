@@ -1,6 +1,6 @@
-//! Plays `scenarios/` against the core. `.agents/makima-plans/120-ukai-core-behaviour.md` says what
-//! each step means. `not_yet.txt` has the scenarios that the core fails, and one that passes has to
-//! leave it.
+//! Plays `scenarios/` against the core, and in ukai-core-host against its `.wasm`.
+//! `.agents/makima-plans/120-ukai-core-behaviour.md` says what each step means. `not_yet.txt` has
+//! the scenarios that the core fails, and one that passes has to leave it.
 //!
 //! `SCENARIO=send cargo nextest run -p ukai-core --test scenarios --no-capture` plays those with
 //! `send` in their name, listed or not, and prints what happens.
@@ -18,13 +18,18 @@ use serde_json::{Value, json};
 
 use self::client::Client;
 
-const FOLDER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/scenarios");
+const FOLDER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../ukai-core/scenarios");
 const NOT_YET: &str = include_str!("scenarios/not_yet.txt");
 const ONLY: &str = "SCENARIO";
 const WELCOME: &str = "parts/welcome.json";
 const HAS: &str = "has";
 
 type Played<T = ()> = Result<T, String>;
+// What they are played to. Each of the two crates has its own.
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/scenarios/tested.rs"
+));
 
 fn read(name: &str) -> Value {
     let text = fs::read_to_string(Path::new(FOLDER).join(name));

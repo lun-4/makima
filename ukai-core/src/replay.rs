@@ -5,12 +5,35 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::{Core, Effect, Input, Raw, SaveId, Screen, Start, StreamId, Time, Via, View};
+use crate::{Core, Effect, Input, Raw, SaveId, Screen, Start, StreamId, Ticket, Time, Via, View};
 
 const BEGIN: Time = Time(1_000_000);
 
-pub struct Replay {
-    core: Core,
+/// What a script is played to: the core, or a host around its `.wasm`.
+pub trait Play {
+    fn begin(start: &Start) -> Self;
+    fn handle(&mut self, now: Time, input: Input) -> Vec<Effect>;
+    /// What [`Ticket::find`] says to the user.
+    fn ticket_problem(&mut self, text: &str, needs_relay: bool) -> Option<String>;
+}
+
+impl Play for Core {
+    fn begin(start: &Start) -> Self {
+        Self::new(start)
+    }
+
+    fn handle(&mut self, now: Time, input: Input) -> Vec<Effect> {
+        Self::handle(self, now, input)
+    }
+
+    fn ticket_problem(&mut self, text: &str, needs_relay: bool) -> Option<String> {
+        let found = Ticket::find(text, needs_relay);
+        found.err().map(|problem| problem.to_string())
+    }
+}
+
+pub struct Replay<C = Core> {
+    core: C,
     now: Time,
     start: Start,
     log: Vec<(Time, Input, Vec<Effect>)>,
@@ -35,8 +58,16 @@ impl Replay {
 
     #[must_use]
     pub fn new(start: Start) -> Self {
+        Self::of(start)
+    }
+}
+
+impl<C: Play> Replay<C> {
+    /// [`Replay::new`] for whatever plays.
+    #[must_use]
+    pub fn of(start: Start) -> Self {
         Self {
-            core: Core::new(&start),
+            core: C::begin(&start),
             now: BEGIN,
             start,
             log: Vec::new(),
@@ -56,6 +87,11 @@ impl Replay {
         let effects = self.core.handle(self.now, input.clone());
         self.log.push((self.now, input, effects.clone()));
         effects
+    }
+
+    pub fn ticket_problem(&mut self, text: &str) -> Option<String> {
+        let needs_relay = self.start.screen.needs_relay;
+        self.core.ticket_problem(text, needs_relay)
     }
 
     /// The other end writes `message` as one line.
@@ -81,7 +117,7 @@ impl Replay {
     ///
     /// If anything comes out differently.
     pub fn assert_same_again(&self) {
-        let mut core = Core::new(&self.start);
+        let mut core = C::begin(&self.start);
         for (now, input, effects) in &self.log {
             assert_eq!(
                 &core.handle(*now, input.clone()),
@@ -90,7 +126,9 @@ impl Replay {
             );
         }
     }
+}
 
+impl Replay {
     /// The whole lines that were written to `stream`.
     #[must_use]
     pub fn written(effects: &[Effect], stream: StreamId) -> Vec<Value> {

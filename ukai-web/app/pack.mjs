@@ -9,6 +9,17 @@ import { gzipSync } from "node:zlib";
 
 const crate = dirname(dirname(fileURLToPath(import.meta.url)));
 const PARTS = {
+  core: {
+    built: ["ukai-core.wasm"],
+    // The manifest of the workspace has the features of what they depend on.
+    sources: [
+      "../Cargo.toml",
+      ...["Cargo.toml", "Cargo.lock", "build.sh", "src"].map((file) => `../ukai-core-wasm/${file}`),
+      ...["makima-domain", "makima-protocol", "ukai-core", "ukai-json", "ukai-protocol"].flatMap(
+        (name) => [`../${name}/Cargo.toml`, `../${name}/src`],
+      ),
+    ],
+  },
   net: {
     built: ["net.js", "net.wasm"],
     sources: ["net/Cargo.toml", "net/Cargo.lock", "net/build.sh", "net/src"],
@@ -59,5 +70,8 @@ function isCurrent(part) {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const [first, ...rest] = process.argv.slice(2);
   if (first === "--current") process.exitCode = isCurrent(rest[0]) ? 0 : 1;
-  else pack("net", [first, ...rest]);
+  else {
+    const part = Object.keys(PARTS).find((name) => PARTS[name].built.includes(basename(first)));
+    pack(part, [first, ...rest]);
+  }
 }

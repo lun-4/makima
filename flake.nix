@@ -62,6 +62,7 @@
             || (builtins.match ".*/themes/.*" path != null)
             || (builtins.match ".*/words/.*" path != null)
             || (builtins.match ".*/luau-check/.*" path != null)
+            || (builtins.match ".*/ukai-core-wasm/.*" path != null)
             || (builtins.match ".*/ukai-web/.*" path != null)
             || (lib.hasSuffix ".lua" path)
             || (lib.hasSuffix ".luau" path);
@@ -124,6 +125,43 @@
             buildPhase = "bash net/build.sh";
             installPhase = "cp -r dist $out";
           };
+          core = pkgs.stdenv.mkDerivation {
+            pname = "ukai-core-wasm";
+            inherit version;
+            src = fileset.toSource {
+              root = ./.;
+              # What `core` in pack.mjs lists.
+              fileset = fileset.unions (
+                [
+                  ./Cargo.toml
+                  ./ukai-core-wasm
+                  ./ukai-web/app/pack.mjs
+                ]
+                ++
+                  lib.concatMap
+                    (crate: [
+                      (crate + "/Cargo.toml")
+                      (crate + "/src")
+                    ])
+                    [
+                      ./makima-domain
+                      ./makima-protocol
+                      ./ukai-core
+                      ./ukai-json
+                      ./ukai-protocol
+                    ]
+              );
+            };
+            cargoVendorDir = craneLib.vendorCargoDeps { cargoLock = ./ukai-core-wasm/Cargo.lock; };
+            nativeBuildInputs = [
+              craneLib.cargo
+              craneLib.configureCargoCommonVarsHook
+              craneLib.configureCargoVendoredDepsHook
+            ]
+            ++ mkWebTools pkgs;
+            buildPhase = "bash ukai-core-wasm/build.sh";
+            installPhase = "cp -r ukai-web/dist $out";
+          };
         in
         pkgs.buildNpmPackage {
           pname = "ukai-web";
@@ -140,7 +178,7 @@
           # Scripts expect dist/ next to app/.
           installPhase = ''
             cp -r ../dist $out
-            cp ${net}/* $out/
+            cp ${core}/* ${net}/* $out/
           '';
         };
 

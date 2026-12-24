@@ -49,7 +49,7 @@ gen-contracts:
     cargo run -p ukai-plugins --example gen-contracts
 
 # ukai's web client, which the next cargo build embeds. Builds only what changed.
-web-all: web-net web
+web-all: web-net web-core web
 
 # The page alone, enough for browsers of this machine. Needs node and the network.
 web:
@@ -58,6 +58,10 @@ web:
 # iroh in wasm, for phones. build.sh says what it needs.
 web-net:
     node ukai-web/app/pack.mjs --current net || ukai-web/net/build.sh
+
+# ukai-core in wasm, which every client runs. ukai-core-wasm/build.sh says what it needs.
+web-core:
+    node ukai-web/app/pack.mjs --current core || ukai-core-wasm/build.sh
 
 # The Android app. android/README.md says what it needs.
 android *ARGS:

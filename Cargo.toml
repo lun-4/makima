@@ -48,7 +48,7 @@ tempfile = { workspace = true }
 isahc = { workspace = true }
 thiserror = { workspace = true }
 libc = { workspace = true }
-uuid = { workspace = true }
+uuid = { workspace = true, features = ["v7"] }
 flume = { workspace = true }
 jiff = { workspace = true }
 event-listener = { workspace = true }
@@ -93,6 +93,7 @@ members = [
   "makima-ui",
   "ukai-client",
   "ukai-core",
+  "ukai-core-host",
   "ukai-daemon",
   "ukai-directory",
   "ukai-json",
@@ -104,7 +105,7 @@ members = [
   "ukai-transfer",
   "ukai-web",
 ]
-exclude = ["ukai-web/net"]
+exclude = ["ukai-core-wasm", "ukai-web/net"]
 resolver = "3"
 
 [workspace.package]
@@ -142,6 +143,7 @@ makima-markdown = { path = "makima-markdown" }
 makima-match = { path = "makima-match" }
 makima-plugins = { path = "makima-plugins" }
 ukai-client = { path = "ukai-client" }
+ukai-core = { path = "ukai-core" }
 ukai-daemon = { path = "ukai-daemon" }
 ukai-directory = { path = "ukai-directory" }
 ukai-json = { path = "ukai-json" }
@@ -155,7 +157,7 @@ ukai-web = { path = "ukai-web" }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 bs58 = "0.5"
-uuid = { version = "1", default-features = false, features = ["std", "v7"] }
+uuid = { version = "1", default-features = false, features = ["std"] }
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 # `use-dev-tty` polls the terminal by level. The default reader drops keys or a resize when both come
 # at once, and the keys stay unread until the next one is pressed.
@@ -288,6 +290,7 @@ shell-words = "1"
 agent-client-protocol-schema = { version = "0.13", features = ["unstable_boolean_config", "unstable_elicitation"] }
 
 wait-timeout = "0.2"
+wasmtime = { version = "52", default-features = false, features = ["cranelift", "parallel-compilation", "runtime", "std"] }
 
 # Thin LTO keeps most of the runtime win of fat LTO at a fraction of its link
 # time, which `cargo install` and `cargo build --release` pay on every machine.
@@ -295,10 +298,6 @@ wait-timeout = "0.2"
 [profile.release]
 lto = "thin"
 strip = "symbols"
-
-# The core of the page is built for size, and only its JSON reader for speed.
-[profile.release.package.ukai-json]
-opt-level = 3
 
 # What the release workflow and `nix build` ship. Packagers building from source
 # should pass `--profile release-lto` to match the released binaries.

@@ -35,9 +35,18 @@ pub enum MakimaIdParseError {
 pub struct MakimaId([u8; UUID_BYTES]);
 
 impl MakimaId {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     #[allow(clippy::disallowed_methods)]
     pub fn generate() -> Self {
         Self(Uuid::now_v7().into_bytes())
+    }
+
+    /// # Panics
+    ///
+    /// Always: there are no random bytes and no clock in there.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub fn generate() -> Self {
+        panic!("ids are not made in wasm")
     }
 
     pub fn as_bytes(&self) -> &[u8; UUID_BYTES] {
