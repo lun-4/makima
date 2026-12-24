@@ -107,9 +107,14 @@ M.def = {
       max_image_edge = 1568,
       pricing = pricing(1.00, 5.00, 1.25, 0.10),
     },
-    -- Introductory rates until 2026-09-01, then 3.00 / 15.00 / 3.75 / 0.30.
     { id = "claude-sonnet-5", tier = "medium", pricing = pricing(2.00, 10.00, 2.50, 0.20) },
-    { id = "claude-sonnet-4-6", tier = "medium", max_output_tokens = 64000, max_image_edge = 1568, pricing = SONNET },
+    {
+      id = "claude-sonnet-5-5",
+      aliases = { "claude-sonnet-5-6" },
+      tier = "medium",
+      pricing = pricing(2.00, 10.00, 2.50, 0.10),
+    },
+    { id = "claude-sonnet-4-6", tier = "medium", max_image_edge = 1568, pricing = SONNET },
     { id = "claude-sonnet-4-5", tier = "medium", max_output_tokens = 64000, max_image_edge = 1568, pricing = SONNET },
     { id = "claude-sonnet-4", tier = "medium", max_output_tokens = 64000, max_image_edge = 1568, pricing = SONNET },
     { id = "claude-opus-5", tier = "strong", supports_fast = true, pricing = FAST_OPUS },
@@ -128,7 +133,18 @@ M.def = {
     -- Fast mode withdrawn on 2026-06-29.
     { id = "claude-opus-4-6", tier = "strong", max_image_edge = 1568, pricing = OPUS },
     { id = "claude-opus-4-5", tier = "strong", max_output_tokens = 64000, max_image_edge = 1568, pricing = OPUS },
-    { id = "claude-fable-5", tier = "strong", pricing = pricing(10.00, 50.00, 12.50, 1.00) },
+    {
+      id = "claude-fable-5",
+      aliases = { "claude-mythos-5" },
+      tier = "strong",
+      pricing = pricing(10.00, 50.00, 12.50, 1.00),
+    },
+    {
+      id = "claude-fable-5-1",
+      aliases = { "claude-mythos-5-1" },
+      tier = "strong",
+      pricing = pricing(10.00, 50.00, 12.50, 0.25),
+    },
     {
       id = "claude-fable-5-2",
       aliases = { "claude-mythos-5-2" },
@@ -138,7 +154,7 @@ M.def = {
     },
     {
       id = "claude-opus-4-0",
-      aliases = { "claude-opus-4-1" },
+      aliases = { "claude-opus-4-1", "claude-opus-4-20250514" },
       tier = "strong",
       max_output_tokens = 32000,
       max_image_edge = 1568,

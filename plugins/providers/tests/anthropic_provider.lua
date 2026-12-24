@@ -205,6 +205,26 @@ t.case("models_around_fast_mode_have_their_own_price", function()
   end
 end)
 
+t.case("rows_have_the_output_limit_and_price_of_their_model", function()
+  for id, expected in pairs({
+    ["claude-haiku-4-5"] = { 64000, 1.00, 5.00, 1.25, 0.10 },
+    ["claude-sonnet-5"] = { 128000, 2.00, 10.00, 2.50, 0.20 },
+    ["claude-sonnet-5-5"] = { 128000, 2.00, 10.00, 2.50, 0.10 },
+    ["claude-sonnet-5-6"] = { 128000, 2.00, 10.00, 2.50, 0.10 },
+    ["claude-sonnet-4-6"] = { 128000, 3.00, 15.00, 3.75, 0.30 },
+    ["claude-fable-5"] = { 128000, 10.00, 50.00, 12.50, 1.00 },
+    ["claude-mythos-5"] = { 128000, 10.00, 50.00, 12.50, 1.00 },
+    ["claude-fable-5-1"] = { 128000, 10.00, 50.00, 12.50, 0.25 },
+    ["claude-mythos-5-1"] = { 128000, 10.00, 50.00, 12.50, 0.25 },
+    ["claude-opus-4-20250514"] = { 32000, 15.00, 75.00, 18.75, 1.50 },
+    ["claude-opus-4-1-20250805"] = { 32000, 15.00, 75.00, 18.75, 1.50 },
+  }) do
+    local _, _, model = prepared({ [KEY_ENV] = "k" }, id)
+    local price = model.pricing or {}
+    t.same({ model.max_output_tokens, price.input, price.output, price.cache_write, price.cache_read }, expected, id)
+  end
+end)
+
 t.case("long_context_strips_the_suffix_and_adds_the_beta", function()
   local sent = stream({ [KEY_ENV] = "k" }, "claude-opus-5-1m", { fast = true })
   t.eq(makima.json.decode(sent.body).model, "claude-opus-5")
@@ -346,12 +366,12 @@ t.case("bedrock_refuses_long_context_by_the_model_called", function()
   end)
 end)
 
-t.case("curated_models_cover_every_tier", function()
-  local tiers = {}
+t.case("the_first_model_of_a_tier_is_its_default", function()
+  local defaults = {}
   for _, model in ipairs(spec.models) do
-    tiers[model.tier] = true
+    defaults[model.tier] = defaults[model.tier] or model.id
   end
-  t.same(tiers, { weak = true, medium = true, strong = true })
+  t.same(defaults, { weak = "claude-haiku-4-5", medium = "claude-sonnet-5", strong = "claude-opus-5" })
 end)
 
 t.case("discover_pages_adds_long_context_rows_and_keeps_curated", function()
@@ -374,7 +394,7 @@ t.case("discover_pages_adds_long_context_rows_and_keeps_curated", function()
   for index, model in ipairs(models) do
     ids[model.id] = index
   end
-  t.eq(ids["claude-haiku-4-5"], 1)
+  t.eq(ids[spec.models[1].id], 1)
   assert(ids["claude-opus-4-8-1m"] > #spec.models)
   t.eq(models[ids["claude-opus-4-8-1m"]].context_window, codec.LONG_CONTEXT_WINDOW)
   t.eq(models[ids["claude-opus-4-5-20251101"]].max_output_tokens, 64000)
