@@ -1,6 +1,6 @@
 # Scenarios that the core does not pass yet, by the step that they belong to.
 
-# Step 1a: the link. They wait for the lists of step 1b.
+# Step 1a: the link. They pass once step 1b has all three lists.
 daemon-refuses.json
 directory-is-carried.json
 enrol.json
@@ -9,8 +9,6 @@ next-machine-at-once.json
 next-machine.json
 nobody-answers.json
 pauses.json
-unknown-messages.json
-unreadable-line.json
 wake-dead-link.json
 wake.json
 
@@ -121,3 +119,5 @@ subagent-asks.json
 subagent-ended.json
 subagents.json
 unsubscribed.json
+unknown-messages.json
+unreadable-line.json
