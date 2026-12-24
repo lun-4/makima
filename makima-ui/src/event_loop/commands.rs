@@ -108,8 +108,7 @@ impl EventLoop<'_> {
                     }
                     CommandOutcome::Background(command) => self.sessions[index]
                         .app
-                        .command_runtime
-                        .run_background(target, admission, command),
+                        .run_background_command(target, admission, command),
                     CommandOutcome::FrontendFeedback(feedback) => {
                         self.sessions[index].app.present_frontend_feedback(feedback);
                     }

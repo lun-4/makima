@@ -240,23 +240,24 @@ impl CommandRuntime {
             self.registry
                 .dispatch_command_with_depth(target, command, arguments, content, depth)
         };
-        self.send_outcome(target.id(), admission.map(Box::new), future);
+        self.send_outcome(target.id(), admission.map(Box::new), future)
+            .detach();
     }
 
     /// Runs {command} off the event loop, which hears its reply as the
-    /// outcome.
+    /// outcome. Dropping the task stops the command.
     pub(crate) fn run_background(
         &self,
         target: makima_commands::InvocationTargetId,
         admission: Option<Box<PinnedCommandTarget>>,
         command: BackgroundCommand,
-    ) {
+    ) -> smol::Task<()> {
         self.send_outcome(target, admission, async {
             command
                 .reply
                 .await
                 .map_or_else(CommandOutcome::Failed, CommandOutcome::from)
-        });
+        })
     }
 
     /// The plugin command runner for {target}: the shared runner, whose
@@ -322,7 +323,7 @@ impl CommandRuntime {
         target: makima_commands::InvocationTargetId,
         admission: Option<Box<PinnedCommandTarget>>,
         future: impl Future<Output = CommandOutcome> + Send + 'static,
-    ) {
+    ) -> smol::Task<()> {
         let tx = self.event_tx.clone();
         smol::spawn(async move {
             let outcome = future.await;
@@ -334,7 +335,6 @@ impl CommandRuntime {
                 })
                 .await;
         })
-        .detach();
     }
 
     #[cfg(test)]

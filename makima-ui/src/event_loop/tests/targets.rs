@@ -1477,3 +1477,39 @@ fn command_routing_rejects_retired_target_after_session_replacement() {
     assert_eq!(command_target_index([live], retired), None);
     assert_eq!(command_target_index([live], live), Some(0));
 }
+
+/// Nobody can see or stop what a closed session left running.
+#[test]
+fn background_commands_end_with_their_session() {
+    const COMMANDS: usize = 2;
+    let (started, starts) = flume::unbounded();
+    let (running, ends) = flume::unbounded::<()>();
+    with_event_loop(|event_loop| {
+        for _ in 0..COMMANDS {
+            let (started, running) = (started.clone(), running.clone());
+            event_loop.handle_command(CommandEvent::Outcome {
+                target: event_loop.sessions[0].app.command_target.id(),
+                outcome: makima_commands::CommandOutcome::Background(
+                    makima_commands::BackgroundCommand {
+                        name: "/watch".into(),
+                        arguments: "".into(),
+                        reply: Box::pin(async move {
+                            let _running = running;
+                            started.send(()).unwrap();
+                            pending().await
+                        }),
+                    },
+                ),
+                admission: None,
+            });
+        }
+        for _ in 0..COMMANDS {
+            starts.recv_timeout(SESSION_OP_TIMEOUT).unwrap();
+        }
+    });
+    drop(running);
+    assert_eq!(
+        ends.recv_timeout(SESSION_OP_TIMEOUT),
+        Err(flume::RecvTimeoutError::Disconnected)
+    );
+}

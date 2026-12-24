@@ -87,9 +87,9 @@ use makima_agent::{
 #[cfg(test)]
 use makima_commands::CommandOutcome;
 use makima_commands::{
-    AgentTurn, BuiltinOperation, CommandAttachment, CommandContent, CommandError,
-    HostContextRequest, HostContextResponse, HostRequest, HostResponse, SlashClass, TargetHandle,
-    classify_input,
+    AgentTurn, BackgroundCommand, BuiltinOperation, CommandAttachment, CommandContent,
+    CommandError, HostContextRequest, HostContextResponse, HostRequest, HostResponse,
+    InvocationTargetId, SlashClass, TargetHandle, classify_input,
 };
 use makima_config::project::{self, GatedFile, TrustQuestion};
 use makima_config::{ToolKey, UiConfig};
@@ -404,6 +404,8 @@ pub struct App {
     pub(crate) input_box: InputBox,
     pub(super) command_palette: CommandPalette,
     pub(crate) command_runtime: Arc<CommandRuntime>,
+    /// Dropped with the session, which stops them.
+    background_commands: Vec<smol::Task<()>>,
     pub(crate) command_target: TargetHandle,
     pub(super) rewind_picker: ListPicker<rewind::RewindEntry>,
     pub(crate) rewind_guard: Option<RewindGuard>,
@@ -670,6 +672,7 @@ impl App {
             mcp_picker: McpPicker::new(mcp_reader, mcp_config_errors),
             help_modal: HelpModal::new(),
             float_mgr: FloatManager::new(),
+            background_commands: Vec::new(),
             search_modal: SearchModal::new(),
             file_picker: FilePickerModal::new(),
             file_completion: FileCompletionMenu::new(),
@@ -3676,11 +3679,9 @@ impl App {
                     CommandOutcome::AgentTurn(turn) => {
                         actions.extend(self.submit_command_turn(turn, admission.as_deref()))
                     }
-                    CommandOutcome::Background(command) => self.command_runtime.run_background(
-                        self.command_target.id(),
-                        admission,
-                        command,
-                    ),
+                    CommandOutcome::Background(command) => {
+                        self.run_background_command(self.command_target.id(), admission, command)
+                    }
                     CommandOutcome::FrontendFeedback(feedback) => {
                         self.present_frontend_feedback(feedback)
                     }
@@ -3822,6 +3823,21 @@ impl App {
             BuiltinOperation::Trust => self.trust_folder(),
         };
         Ok((HostResponse::Completed, actions))
+    }
+
+    /// Runs {command} beside the session's other work, and at most as long as
+    /// the session.
+    pub(crate) fn run_background_command(
+        &mut self,
+        target: InvocationTargetId,
+        admission: Option<Box<PinnedCommandTarget>>,
+        command: BackgroundCommand,
+    ) {
+        self.background_commands.retain(|task| !task.is_finished());
+        self.background_commands.push(
+            self.command_runtime
+                .run_background(target, admission, command),
+        );
     }
 
     pub(crate) fn present_frontend_feedback(

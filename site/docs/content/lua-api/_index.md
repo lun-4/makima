@@ -597,10 +597,12 @@ browsing memory files or toggling settings.
     list of `{ media_type, data }` that `Agent:send`
     takes as is. Otherwise a command with an image fails.
   - `background` (`boolean`) Optional, default false. Run the handler beside the
-    session's other work, one such command at a time.
-    The next prompts do not wait for it, and cancelling
-    the prompt stops it. The TUI waits for no handler
-    either way.
+    session's other work, so that the next prompts do
+    not wait for it. Closing the session stops it, and
+    in SDK mode and ACP so does cancelling the prompt.
+    Those two run one such command at a time and refuse
+    another. The TUI has no such limit, and waits for
+    no handler either way. Print waits for every one.
   - `arguments` (`array`) Optional. A dense typed positional schema. Each
     descriptor has a unique non-empty `name` and a
     `type` of `string`, `integer`, `enum`, `file`,
