@@ -3,6 +3,7 @@ local ToolView = require("makima.tool_view")
 local fuzzy_replace = require("makima.fuzzy_replace")
 local output_limits = require("makima.output_limits")
 local long_lines = require("makima.long_lines")
+local regular_file = require("makima.regular_file")
 local text_lines = require("makima.lines")
 local replace_lines = require("edit_helpers").replace_lines
 local insert_after = require("edit_helpers").insert_after
@@ -184,6 +185,10 @@ local function apply_edit(path, ctx, transform)
   end
   path = resolved
 
+  local kind_err = regular_file.check(path, (makima.fs.metadata(path)))
+  if kind_err then
+    return nil, "read error: " .. kind_err
+  end
   local before, read_err = makima.fs.read(path)
   if read_err then
     return nil, "read error: " .. tostring(read_err)

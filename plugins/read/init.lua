@@ -2,6 +2,7 @@ local ToolView = require("makima.tool_view")
 local shorten_path = require("makima.shorten_path")
 local output_limits = require("makima.output_limits")
 local text_lines = require("makima.lines")
+local regular_file = require("makima.regular_file")
 
 local DESCRIPTION = [[Read a file. Returns contents with line numbers (1-indexed).
 
@@ -222,6 +223,10 @@ makima.api.register_tool({
     end
     if meta.is_dir then
       return { llm_output = "error: path is a directory, use the list tool instead", is_error = true }
+    end
+    local kind_err = regular_file.check(path, meta)
+    if kind_err then
+      return { llm_output = "error: " .. kind_err, is_error = true }
     end
     return read_file(path, input.offset, input.limit, ctx)
   end,
