@@ -41,6 +41,8 @@ local OVERFLOW_WORDS = { "exceeds", "exceeded", "too long", "too many", "maximum
 local COMPLETION_HALF = "(%d+)%s* in the completion"
 -- `input length and max_tokens exceed context limit: 199773 + 8192 > 200000`.
 local SUM_OVER_LIMIT = "%d%s* %+ %s*%d.- > %s*%d"
+-- Bedrock on a body over its size limit.
+local BODY_TOO_LONG = "'body' failed to satisfy constraint: member must have length less than"
 local BAD_REQUEST = 400
 local TOO_LARGE = 413
 
@@ -99,7 +101,7 @@ function M.overflows(status, message)
     return false
   end
   local lower = message:lower()
-  if over_budget(lower) or status == TOO_LARGE then
+  if over_budget(lower) or status == TOO_LARGE or lower:find(BODY_TOO_LONG, 1, true) then
     return true
   end
   if contains_any(lower, OUTPUT_CAP_FIELDS) then
