@@ -293,6 +293,22 @@ fn input_history_time_of_an_old_import_is_unknown() {
     assert_eq!(times, [None, None, Some(epoch_ms(clock.clock()()))]);
 }
 
+#[test_case(|store, first| { store.remove_input_history(first).unwrap(); } ; "after_a_delete")]
+#[test_case(|store, _| { store.push_input_history("sent", 2).unwrap(); } ; "after_a_trim")]
+fn input_history_last_entry_of_an_old_import_has_no_time(lose_first: fn(&SqliteStore, u64)) {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::default();
+    let store = open(dir.path(), &clock);
+    let first = store.push_input_history("first", HISTORY_CAP).unwrap();
+    store.push_input_history("second", HISTORY_CAP).unwrap();
+    clock.advance(HISTORY_GAP);
+
+    lose_first(&store, first);
+
+    let oldest = store.input_history(HISTORY_CAP).unwrap().remove(0);
+    assert_eq!((oldest.text.as_str(), oldest.sent_at_ms), ("second", None));
+}
+
 #[test]
 fn heartbeat_busy_reports_held() {
     let dir = tempfile::tempdir().unwrap();

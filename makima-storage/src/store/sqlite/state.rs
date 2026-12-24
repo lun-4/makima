@@ -170,6 +170,7 @@ pub(super) fn push_input_history(
         "INSERT INTO input_history (id, entry, created_at_ms) VALUES (?1, ?2, ?3)",
         params![id, entry, sent_at],
     )?;
+    forget_shared_times(conn)?;
     conn.execute(
         "DELETE FROM input_history WHERE id NOT IN
            (SELECT id FROM input_history ORDER BY id DESC LIMIT ?1)",
@@ -204,7 +205,20 @@ pub(super) fn input_history(
     Ok(entries)
 }
 
+/// Runs before entries go: the last one left of an import by makima 0.7.0
+/// shares its time with no other, and would pass it off as its own.
+fn forget_shared_times(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute(
+        "UPDATE input_history SET created_at_ms = 0 WHERE created_at_ms IN
+           (SELECT created_at_ms FROM input_history WHERE created_at_ms > 0
+            GROUP BY created_at_ms HAVING COUNT(*) > 1)",
+        [],
+    )?;
+    Ok(())
+}
+
 pub(super) fn remove_input_history(conn: &Connection, id: u64) -> Result<bool, StoreError> {
+    forget_shared_times(conn)?;
     Ok(conn.execute("DELETE FROM input_history WHERE id = ?1", [id])? > 0)
 }
 
