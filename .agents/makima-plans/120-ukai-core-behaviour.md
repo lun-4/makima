@@ -65,6 +65,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **items-4** An error that a plugin posts looks like one. *W drops the level.*
 - **items-5** The first agent without a parent is the main one.
 - **items-6** A call is over with `tool_done`, its result or its `out` record, whichever comes first. *W waits for the result, so of several calls all seem to run until the last is done. A does not read `out`, so one that ended while the link was gone seems to run. New for A.*
+- **items-6b** A call that went to the background runs until the job ends (`background_done`, `background_lost`, or its `background_call` record), live and after a replay alike. Its receipt is not its end. *W and A show it as done once the receipt is there.*
 - **items-7** The header is the first of these: from the worker, unless it is only the tool's name; what the agent says in `description`; the first text of the input. *W reads "bash bash": once a finished call is on screen it asks for headers and takes them over the better ones. In the recording the worker answered with the bare name for each of its `bash` calls, so this does not need a worker that lacks the tool, as the study thought.*
 - **items-8** A running call shows its last lines. A diff that does not fit asks for a snapshot. *W shows the first 12 lines if there is no buffer.*
 - **items-9** A record that cannot be read costs only itself. *W loses the rest of the chunk.*
