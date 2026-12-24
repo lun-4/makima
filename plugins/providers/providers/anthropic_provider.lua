@@ -53,7 +53,7 @@ end
 local NOTES = [[
 Claude models from 4.6 on have a 1M token context window, and Makima uses all of it. You no longer need the `-1m` suffix: `claude-opus-4-8-1m` still works and means `claude-opus-4-8`. Models before 4.6 have a 200K window and refuse the suffix.
 
-`claude-opus-5-6` needs an organization that lets Anthropic keep prompts and replies for 30 days, or one that may use the model with zero data retention. Without either, Anthropic answers with an error and you have to pick another model. `claude-sonnet-5-6` has no such rule.
+`claude-opus-5-6` and the Fable and Mythos models need an organization that lets Anthropic keep prompts and replies for 30 days, or one that may use the model with zero data retention. Without either, Anthropic answers with an error and you have to pick another model. `claude-sonnet-5-6` has no such rule.
 
 Anthropic's API has no fast mode for `claude-opus-5-6`. To use `/fast`, pick `claude-opus-5-5`.
 
