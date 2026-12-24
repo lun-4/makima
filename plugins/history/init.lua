@@ -5,6 +5,9 @@ local ListPicker = require("makima.list_picker")
 
 local COMMAND = "/history"
 local EMPTY_MSG = "No prompts yet"
+local LOADING_MSG = "Loading prompts…"
+-- The store can be on another machine, and Ctrl+R looks dead until it answers.
+local LOADING_AFTER_MS = 500
 local FOOTER = {
   { "Enter", "use" },
   { "Ctrl+R", "older" },
@@ -25,7 +28,13 @@ local function to_item(prompt)
 end
 
 local function browse(ctx)
+  local slow = makima.defer_fn(function()
+    makima.notify(LOADING_MSG)
+  end, LOADING_AFTER_MS)
   local prompts, err = makima.input_history.list()
+  if slow then
+    slow:stop()
+  end
   if not prompts then
     makima.notify(err)
     return

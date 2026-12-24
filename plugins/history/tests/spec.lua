@@ -42,8 +42,25 @@ local function browse(prompts, events, stubs)
       keymaps["<C-r>"](nil, CTX)
     end
   end
+  local waiting
+  local function moment_passes()
+    if waiting then
+      waiting()
+    end
+  end
+  makima.defer_fn = function(callback)
+    waiting = callback
+    return {
+      stop = function()
+        waiting = nil
+      end,
+    }
+  end
   makima.input_history.list = function()
     press_again("list")
+    if stubs.slow then
+      moment_passes()
+    end
     return prompts, stubs.list_err
   end
   makima.input_history.recall = function(ctx, id)
@@ -91,6 +108,7 @@ local function browse(prompts, events, stubs)
     seen.notices[#seen.notices + 1] = msg
   end);
   (stubs.open or command.handler)(nil, CTX)
+  moment_passes()
   makima.set_notify_handler(nil)
   return seen
 end
@@ -158,6 +176,15 @@ case("an_empty_history_opens_no_window", function()
     eq(seen.windows, 0)
     eq(table.concat(seen.notices, "\n"), "No prompts yet")
   end
+end)
+
+case("a_slow_list_is_announced", function()
+  local slow = browse({ prompt(1, "a") }, {}, { slow = true })
+  eq(table.concat(slow.notices, "\n"), "Loading prompts…")
+  eq(slow.windows, 1, "the list still opens")
+  eq(#browse({ prompt(1, "a") }, {}).notices, 0, "a quick list needs no notice")
+  local failed = browse(nil, {}, { slow = true, list_err = STORE_ERR })
+  eq(table.concat(failed.notices, "\n"), "Loading prompts…\n" .. STORE_ERR)
 end)
 
 case("a_press_before_the_window_is_up_opens_no_second_one", function()
