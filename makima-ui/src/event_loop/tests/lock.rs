@@ -1260,7 +1260,7 @@ fn second_open_of_a_session_in_flight_focuses_it() {
     });
 }
 
-pub(super) fn reset_request(event_loop: &EventLoop<'_>) -> SessionReplacementRequest {
+fn reset_request(event_loop: &EventLoop<'_>) -> SessionReplacementRequest {
     SessionReplacementRequest {
         session: AppSession::new(
             event_loop.ctx.model_slot.load().model.id.clone(),

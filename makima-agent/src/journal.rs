@@ -637,8 +637,6 @@ pub(crate) struct JournalState {
     /// The store does not have this session, and gets it, with everything in
     /// `unwritten`, once it has content.
     held: bool,
-    /// A rewind cut a conversation short since the session was opened.
-    rewound: bool,
 }
 
 /// An owned publication lane, acquired before reading runtime state that the
@@ -818,7 +816,6 @@ impl JournalPrepared {
             state.plugin_state.reservations.remove(&address);
         }
         if let Some((agent, event)) = &self.fork {
-            state.rewound = true;
             let history = &self.commit.histories[agent];
             let snapshot = Arc::make_mut(&mut state.ready);
             Arc::make_mut(&mut snapshot.context_events).push(event.clone());
@@ -929,7 +926,6 @@ impl Default for SessionJournal {
                 emitted_histories: BTreeMap::new(),
                 captured_unwritten: 0,
                 held: false,
-                rewound: false,
             }),
             writer_error: Mutex::default(),
             conversion_changed: Event::new(),
@@ -1159,13 +1155,6 @@ impl SessionJournal {
         records.append(&mut state.unwritten);
         state.unwritten = records;
         state.held = true;
-    }
-
-    /// Whether a rewind since the session was opened left it without
-    /// content, so there is no reason to keep it once it is left.
-    pub fn emptied(&self) -> bool {
-        let state = self.lock();
-        state.rewound && !state.ready.has_content()
     }
 
     pub fn bind_writer(&self, writer: SessionWriter) -> Result<(), JournalError> {
