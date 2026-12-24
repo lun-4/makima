@@ -442,7 +442,7 @@ local function stream(state, ctx, request, emit)
     return authorized(ctx, state, function()
       local out = headers(state, anthropic.headers(extra))
       out["x-api-key"] = state.tokens.access
-      return http.post_stream(ctx, state.base .. MESSAGES_PATH, out, body, anthropic.stream, emit)
+      return anthropic.post(ctx, state.base .. MESSAGES_PATH, out, body, emit)
     end)
   end
   if id:sub(1, #OPENAI_PREFIX) == OPENAI_PREFIX then

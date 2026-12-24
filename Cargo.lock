@@ -3051,6 +3051,7 @@ dependencies = [
  "makima-plugins",
  "makima-providers",
  "makima-storage",
+ "rustix 1.1.4",
  "serde",
  "serde_json",
  "smol",
@@ -3319,6 +3320,7 @@ dependencies = [
  "makima-highlight",
  "pulldown-cmark",
  "test-case",
+ "unicode-segmentation",
  "unicode-width",
 ]
 
@@ -3391,7 +3393,9 @@ dependencies = [
  "futures-lite",
  "getrandom 0.3.4",
  "libc",
+ "makima-agent",
  "makima-domain",
+ "makima-providers",
  "makima-storage",
  "rusqlite",
  "rustix 1.1.4",

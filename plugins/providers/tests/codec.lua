@@ -32,6 +32,16 @@ local OVERFLOW_CASES = {
   -- Bedrock validation exceptions
   { 400, "Input is too long for requested model.", true },
   { 400, "Input is too long for the model", true },
+  {
+    400,
+    "1 validation error detected: Value at 'body' failed to satisfy constraint: Member must have length less than or equal to 25000000",
+    true,
+  },
+  {
+    400,
+    "1 validation error detected: Value at 'modelId' failed to satisfy constraint: Member must have length less than or equal to 2048",
+    false,
+  },
   -- The prompt plus the output budget, named even when max_tokens is quoted
   { 400, "input length and `max_tokens` exceed context limit: 199773 + 8192 > 200000", true },
   { 400, "you requested 10000 tokens (6000 in the messages, 4000 in the completion)", true },

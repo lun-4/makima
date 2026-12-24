@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use makima_domain::conversation::{ConversationLink, ConversationRelation};
 use makima_providers::provider::{BoxFuture, Provider};
-use makima_providers::{Message, Model, ModelId, ModelSettings, estimate_overhead_tokens};
+use makima_providers::{
+    ImageLimits, Message, Model, ModelId, ModelSettings, estimate_overhead_tokens,
+};
 use makima_storage::session_state::{
     StoredForkTool, StoredToolDescriptor, StoredToolRoute, stable_digest,
 };
@@ -18,7 +20,9 @@ use super::streaming::provider_messages;
 use super::{TurnAdmissionSnapshot, UNAVAILABLE_RESULT};
 use crate::actor::EffectiveAgentConfig;
 use crate::mcp::McpSession;
-use crate::tools::{LocalTools, TOOL_NAME_FIELD, ToolActivation, TurnToolBindings, TurnToolRoute};
+use crate::tools::{
+    LocalTools, TOOL_NAME_FIELD, ToolActivation, ToolFilter, TurnToolBindings, TurnToolRoute,
+};
 use crate::{AgentError, AgentId, AgentManagerHandle, CurrentManagedTurn};
 
 /// The live binding dispatch checks a call against: the route a name had
@@ -102,13 +106,15 @@ pub struct RequestInputs {
 }
 
 /// The model and options as they reach the provider: images become notes
-/// without vision, and options are clamped to what the model supports.
+/// without vision and are held to the model's limits with it, and options are
+/// clamped to what the model supports.
 #[derive(PartialEq, Serialize)]
 struct ProviderView {
     model: ModelId,
     context_window: u32,
     max_output_tokens: Option<u32>,
     vision: bool,
+    image_limits: ImageLimits,
     options: ModelSettings,
 }
 
@@ -211,10 +217,15 @@ impl RequestInputs {
     /// against the current {bindings}, and a schema that no longer resolves
     /// is dropped, as is the schema of a tool that is now off. Attachments never
     /// resolve outside the live agent that owned them.
+    ///
+    /// The saved `tool_search` lists the deferred tools by name, so when {filter}
+    /// excludes anything of MCP, the deferred tools are offered anew, as they
+    /// are to a new agent: in a fresh catalog, or as schemas.
     #[expect(clippy::too_many_arguments)]
     pub fn restored(
         system: String,
         saved: &[StoredForkTool],
+        filter: &ToolFilter,
         bindings: Arc<TurnToolBindings>,
         local_tools: LocalTools,
         mcp: Option<McpSession>,
@@ -222,13 +233,19 @@ impl RequestInputs {
         model: Arc<Model>,
         options: ModelSettings,
     ) -> Self {
+        let renew_deferred = filter.excludes_mcp()
+            && saved
+                .iter()
+                .any(|tool| tool.descriptor.route == StoredToolRoute::ToolSearch);
         let schemas = saved
             .iter()
             .filter(|tool| {
                 let route = bindings.get(&tool.descriptor.name);
                 match (tool.descriptor.route, route) {
-                    (StoredToolRoute::Local, Some(TurnToolRoute::Local(_)))
-                    | (StoredToolRoute::ToolSearch, Some(TurnToolRoute::ToolSearch)) => true,
+                    (StoredToolRoute::Local, Some(TurnToolRoute::Local(_))) => true,
+                    (StoredToolRoute::ToolSearch, Some(TurnToolRoute::ToolSearch)) => {
+                        !renew_deferred
+                    }
                     (StoredToolRoute::Native, Some(TurnToolRoute::Native(entry))) => {
                         entry.tool.enabled_by_default()
                     }
@@ -240,9 +257,13 @@ impl RequestInputs {
             })
             .map(|tool| tool.schema.clone())
             .collect();
+        let mut schemas = Value::Array(schemas);
+        if renew_deferred && let Some(mcp) = &mcp {
+            bindings.extend_mcp_tools(mcp, filter, &mut schemas);
+        }
         Self::new(
             system,
-            Value::Array(schemas),
+            schemas,
             bindings,
             None,
             local_tools,
@@ -274,6 +295,7 @@ impl RequestInputs {
             context_window: self.model.context_window,
             max_output_tokens: self.model.max_output_tokens,
             vision: self.model.supports_vision(),
+            image_limits: self.model.image_limits.clone(),
             options: self.model.clamp(self.options),
         }
     }
@@ -435,6 +457,7 @@ mod tests {
         RequestInputs::restored(
             "system".into(),
             &[],
+            &ToolFilter::All,
             Arc::default(),
             Arc::default(),
             None,
@@ -461,6 +484,10 @@ mod tests {
         model.vision = Some(false);
     }
 
+    fn lower_image_limits(model: &mut Model) {
+        model.image_limits.max_images = 1;
+    }
+
     fn drop_thinking(model: &mut Model) {
         model.thinking_support = Some(ThinkingSupport::No);
     }
@@ -478,6 +505,7 @@ mod tests {
     #[test_case(widen_window, false ; "refreshed_context_window_uses_current")]
     #[test_case(raise_output_limit, false ; "refreshed_output_limit_uses_current")]
     #[test_case(drop_vision, false ; "refreshed_vision_uses_current")]
+    #[test_case(lower_image_limits, false ; "refreshed_image_limits_use_current")]
     #[test_case(drop_thinking, false ; "refreshed_thinking_support_uses_current")]
     fn fork_reuses_baseline_only_for_same_model(refresh: fn(&mut Model), exact: bool) {
         smol::block_on(async {

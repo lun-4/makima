@@ -16,6 +16,7 @@
 //! snapshot, so the "only `run` publishes" invariant is enforced by the type system.
 
 pub mod config;
+mod disallowed;
 pub mod error;
 pub mod http;
 pub mod oauth;
@@ -48,6 +49,11 @@ use self::config::{
     McpConfig, McpConfigErrors, McpServerInfo, McpServerStatus, OauthClientConfig, RawServerConfig,
     RawTransport, ServerConfig, Transport, load_config, parse_server, transport_kind,
 };
+pub(crate) use self::disallowed::is_blocked;
+pub use self::disallowed::{
+    AMBIGUOUS_NAME_ERR, MCP_CONFIG_ERR, UNKNOWN_SERVER_ERR, UNKNOWN_TOOL_WARNING, blocked_mcp_key,
+    check_configured_servers, unknown_tools_warning,
+};
 use self::error::McpError;
 use self::http::HttpTransport;
 use self::stdio::StdioTransport;
@@ -56,12 +62,16 @@ pub(crate) use self::tool_search::SEARCH_EMPTY_QUERY;
 pub use self::tool_search::TOOL_SEARCH_TOOL_NAME;
 use self::tool_search::{SearchQuery, render_results, split_loads, tool_search_definition};
 use self::transport::McpTransport;
-use crate::tools::CallOrigin;
 use crate::tools::schema::sanitize_tool_input_schema;
+use crate::tools::{CallOrigin, ToolFilter, ToolRegistry};
 
 const SEPARATOR: &str = ".";
 const WIRE_SEPARATOR: &str = "__";
+/// Follows the number of servers whose tools a turn goes without.
+pub const MCP_SERVERS_NOT_READY: &str =
+    "MCP servers are not ready; their tools are unavailable for this turn";
 pub const UNKNOWN_MCP: &str = "unknown_mcp";
+const PROMPT_SEPARATOR: &str = ":";
 /// Below this many deferrable tools, a search round-trip plus its
 /// prompt-cache miss cost more than a handful of upfront definitions.
 /// Overridden by `defer_tools` in mcp.toml.
@@ -112,7 +122,7 @@ impl McpPromptDef {
 
     fn to_info(&self, server_name: &str) -> McpPromptInfo {
         McpPromptInfo {
-            display_name: format!("{server_name}:{}", self.raw_name),
+            display_name: format!("{server_name}{PROMPT_SEPARATOR}{}", self.raw_name),
             qualified_name: self.qualified_name.clone(),
             description: self.description.clone(),
             arguments: self
@@ -232,6 +242,17 @@ struct ToolRef {
 pub struct McpPublishedBinding {
     published: Arc<ArcSwap<McpPublishedState>>,
     state: Arc<McpPublishedState>,
+}
+
+impl McpPublishedBinding {
+    pub(crate) fn connecting_count(&self) -> usize {
+        self.state
+            .snapshot
+            .infos
+            .iter()
+            .filter(|info| info.status == McpServerStatus::Connecting)
+            .count()
+    }
 }
 
 #[derive(Clone)]
@@ -387,6 +408,50 @@ pub struct McpSnapshot {
     pub generation: u64,
 }
 
+/// The command of the prompt {qualified_name}, as the user types it.
+pub(crate) fn prompt_command(qualified_name: &str) -> String {
+    format!(
+        "/{}",
+        qualified_name.replacen(SEPARATOR, PROMPT_SEPARATOR, 1)
+    )
+}
+
+impl McpSnapshot {
+    /// Tells the user why {command}, which nobody has registered, is not
+    /// there; `None` when it does not name a prompt of a known server.
+    pub fn missing_command(&self, command: &str) -> Option<String> {
+        let (server, prompt) = command.strip_prefix('/')?.split_once(PROMPT_SEPARATOR)?;
+        self.infos
+            .iter()
+            .any(|info| info.name == server)
+            .then(|| self.missing_prompt(&format!("{server}{SEPARATOR}{prompt}")))
+    }
+
+    /// Tells the user why the prompt {qualified_name} is not there.
+    pub fn missing_prompt(&self, qualified_name: &str) -> String {
+        let server = qualified_name
+            .split_once(SEPARATOR)
+            .map_or(qualified_name, |(server, _)| server);
+        let status = self
+            .infos
+            .iter()
+            .find(|info| info.name == server)
+            .map(|info| &info.status);
+        let reason = match status {
+            None => "is not configured".into(),
+            Some(McpServerStatus::Connecting) => "is still connecting".into(),
+            Some(McpServerStatus::Running) => "has no such prompt".into(),
+            Some(McpServerStatus::Disabled) => "is turned off".into(),
+            Some(McpServerStatus::NeedsAuth { .. }) => "needs a login".into(),
+            Some(McpServerStatus::Failed(error)) => format!("did not start: {error}"),
+        };
+        format!(
+            "{} is not available: the MCP server '{server}' {reason}",
+            prompt_command(qualified_name)
+        )
+    }
+}
+
 /// Read-only view of the latest published `McpSnapshot`. Handing this out instead of the
 /// raw `ArcSwap` keeps outside code from publishing snapshots of its own.
 #[derive(Clone)]
@@ -489,16 +554,17 @@ impl McpSession {
 
     /// Append this request's MCP definitions: loaded and `always_load`
     /// tools in full, the rest as names inside one `tool_search` catalog.
-    /// Names already in the array are skipped.
+    /// Names already in the array are skipped, and so are tools `filter`
+    /// blocks. With `tool_search` blocked, nothing is deferred.
     ///
-    /// The `defer_tools` threshold is measured against the full index, not
-    /// what's left deferred, so loading tools mid-session can never flip
-    /// the remainder into the context.
-    pub fn extend_tools(&self, tools: &mut Value) {
-        self.extend_tools_from(&self.handle.published.load(), tools);
+    /// The `defer_tools` threshold is measured against every tool `filter`
+    /// lets through, not what's left deferred, so loading tools mid-session
+    /// can never flip the remainder into the context.
+    pub fn extend_tools(&self, filter: &ToolFilter, tools: &mut Value) {
+        self.extend_tools_from(&self.handle.published.load(), filter, tools);
     }
 
-    fn extend_tools_from(&self, state: &McpPublishedState, tools: &mut Value) {
+    fn extend_tools_from(&self, state: &McpPublishedState, filter: &ToolFilter, tools: &mut Value) {
         let Some(arr) = tools.as_array_mut() else {
             debug_assert!(false, "tools must be a JSON array");
             return;
@@ -507,12 +573,17 @@ impl McpSession {
             .iter()
             .filter_map(|t| t["name"].as_str().map(String::from))
             .collect();
-        let idx = &state.index;
-        let defer =
-            idx.descriptors.iter().filter(|d| !d.always_load).count() > self.handle.defer_tools;
+        let offered: Vec<&ToolDescriptor> = state
+            .index
+            .descriptors
+            .iter()
+            .filter(|d| filter.matches_mcp(&d.qualified_name))
+            .collect();
+        let defer = filter.matches_mcp(TOOL_SEARCH_TOOL_NAME)
+            && offered.iter().filter(|d| !d.always_load).count() > self.handle.defer_tools;
         let loaded = self.lock_loaded();
         let mut deferred: Vec<&ToolDescriptor> = Vec::new();
-        for d in idx.descriptors.iter() {
+        for d in offered {
             if existing.contains(d.wire_name()) {
                 continue;
             }
@@ -540,14 +611,20 @@ impl McpSession {
     /// top `MAX_SEARCH_LOADS` loaded so their definitions join the next
     /// request; a nested one only reports the names, which the sandbox can
     /// already call.
-    pub fn search_tools(&self, query: &str, origin: CallOrigin) -> Result<String, String> {
-        self.search_tools_from(&self.handle.published.load(), None, query, origin)
+    pub fn search_tools(
+        &self,
+        filter: &ToolFilter,
+        query: &str,
+        origin: CallOrigin,
+    ) -> Result<String, String> {
+        self.search_tools_from(&self.handle.published.load(), None, filter, query, origin)
     }
 
     fn search_tools_from(
         &self,
         state: &McpPublishedState,
         current: Option<&McpPublishedState>,
+        filter: &ToolFilter,
         query: &str,
         origin: CallOrigin,
     ) -> Result<String, String> {
@@ -557,7 +634,7 @@ impl McpSession {
             .index
             .descriptors
             .iter()
-            .filter(|d| !d.always_load)
+            .filter(|d| !d.always_load && filter.matches_mcp(&d.qualified_name))
             .filter(|d| {
                 current_tools.is_none_or(|tools| {
                     tools.get(&d.qualified_name).is_some_and(|tool| {
@@ -604,19 +681,26 @@ impl McpSession {
         Arc::ptr_eq(&self.handle.published, &binding.published)
     }
 
-    pub fn extend_bound_tools(&self, binding: &McpPublishedBinding, tools: &mut Value) {
-        self.extend_tools_from(&binding.state, tools);
+    pub fn extend_bound_tools(
+        &self,
+        binding: &McpPublishedBinding,
+        filter: &ToolFilter,
+        tools: &mut Value,
+    ) {
+        self.extend_tools_from(&binding.state, filter, tools);
     }
 
     pub fn search_bound_tools(
         &self,
         binding: &McpPublishedBinding,
+        filter: &ToolFilter,
         query: &str,
         origin: CallOrigin,
     ) -> Result<String, String> {
         self.search_tools_from(
             &binding.state,
             Some(&self.handle.published.load()),
+            filter,
             query,
             origin,
         )
@@ -747,16 +831,6 @@ impl McpHandle {
         }
     }
 
-    pub fn connecting_count(&self) -> usize {
-        self.published
-            .load()
-            .snapshot
-            .infos
-            .iter()
-            .filter(|info| info.status == McpServerStatus::Connecting)
-            .count()
-    }
-
     pub fn reader(&self) -> McpSnapshotReader {
         McpSnapshotReader(Arc::clone(&self.published))
     }
@@ -866,41 +940,37 @@ impl McpHandle {
 
 /// Returns as soon as the config is read, so nothing with a screen waits on a
 /// slow `initialize`. Await `McpHandle::ready` before touching the tool index.
+/// The prompts of a server become commands in {registry} while it runs.
 pub async fn start(
-    cwd: &Path,
-    project_config: ProjectConfig,
-) -> (Option<McpHandle>, McpConfigErrors) {
-    start_inner(cwd, project_config, None).await
-}
-
-pub async fn start_with_commands(
     cwd: &Path,
     project_config: ProjectConfig,
     registry: CommandRegistry,
 ) -> (Option<McpHandle>, McpConfigErrors) {
-    start_inner(cwd, project_config, Some(registry)).await
-}
-
-async fn start_inner(
-    cwd: &Path,
-    project_config: ProjectConfig,
-    commands: Option<CommandRegistry>,
-) -> (Option<McpHandle>, McpConfigErrors) {
     tracing::info!(cwd = %cwd.display(), "starting MCP");
     let cwd = cwd.to_owned();
     let (config, config_errors) = smol::unblock(move || load_config(&cwd, project_config)).await;
-    (start_with_config_inner(config, commands), config_errors)
+    (
+        start_with_config_inner(config, Some(registry)),
+        config_errors,
+    )
 }
 
 /// `start` plus servers declared at runtime. `mcp.toml` wins on name, so a
 /// runtime server can never swap out the credentials the user configured or
 /// revive one they disabled.
+///
+/// Fails before starting anything when `blocked` (the config's
+/// `disabled_tools`) names a server that is neither configured nor declared,
+/// or has a name that a server named `mcp` makes ambiguous. A name that is a
+/// tool in `tools` passes.
 pub async fn start_with_extra_and_commands(
     cwd: &Path,
     project_config: ProjectConfig,
     extra: Vec<(String, RawTransport)>,
     registry: CommandRegistry,
-) -> (Option<McpHandle>, McpConfigErrors) {
+    blocked: &[String],
+    tools: &ToolRegistry,
+) -> Result<(Option<McpHandle>, McpConfigErrors), String> {
     let owned_cwd = cwd.to_owned();
     let (mut config, config_errors) =
         smol::unblock(move || load_config(&owned_cwd, project_config)).await;
@@ -914,10 +984,11 @@ pub async fn start_with_extra_and_commands(
             }
         }
     }
-    (
+    check_configured_servers(blocked, tools, &config, &config_errors)?;
+    Ok((
         start_with_config_inner(config, Some(registry)),
         config_errors,
-    )
+    ))
 }
 
 pub fn start_with_config(config: McpConfig) -> Option<McpHandle> {
@@ -1496,20 +1567,24 @@ pub mod test_support {
     use super::error::McpError;
     use super::transport::{self, McpTransport};
     use super::{
-        McpHandle, McpManagerInner, McpPromptDef, McpPublishedState, McpSession, McpToolDef,
-        SEPARATOR, ServerEntry, publish,
+        McpCommand, McpHandle, McpManagerInner, McpPromptDef, McpPublishedState, McpSession,
+        McpSnapshot, McpToolDef, SEPARATOR, ServerEntry, publish,
     };
-
-    #[cfg(test)]
-    use super::{McpCommand, McpSnapshot};
-    #[cfg(test)]
     use flume::Receiver;
 
-    #[cfg(test)]
-    pub(crate) fn gated_session(
+    /// A session whose one server connects, and publishes `tools`, once the
+    /// returned closure runs. The receiver gets the commands sent to it.
+    pub fn gated_session(
         tools: &[(&str, &str)],
     ) -> (McpSession, impl FnOnce(), Receiver<McpCommand>) {
-        let published = stub_session(tools).handle.published.load_full();
+        gated(&stub_session(tools))
+    }
+
+    /// [`gated_session`] that publishes what `connected` has.
+    pub(crate) fn gated(
+        connected: &McpSession,
+    ) -> (McpSession, impl FnOnce() + use<>, Receiver<McpCommand>) {
+        let published = connected.handle.published.load_full();
         let mut session = stub_session(&[]);
         let mut infos = session.reader().load().infos.clone();
         infos[0].status = McpServerStatus::Connecting;
@@ -1548,6 +1623,14 @@ pub mod test_support {
     /// its only content block.
     pub fn stub_session_with_result(tools: &[(&str, &str)], text: &str) -> McpSession {
         stub_session_answering(tools, Some(Arc::from(text)))
+    }
+
+    /// Like `stub_session_with_result`, but its tools are sent upfront instead
+    /// of deferred behind `tool_search`.
+    pub fn stub_upfront_session_with_result(tools: &[(&str, &str)], text: &str) -> McpSession {
+        let mut session = stub_session_with_result(tools, text);
+        session.handle.defer_tools = usize::MAX;
+        session
     }
 
     /// Serves one prompt, `server.prompt`, whose `prompts/get` answers one

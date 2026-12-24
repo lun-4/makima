@@ -50,10 +50,10 @@ use makima_lua::{
 };
 use makima_providers::PreparedProvider;
 use makima_providers::{
-    AgentError, ContentBlock, Effort, Invocation, InvocationPurpose, Message, Model, ModelId,
-    ModelSettings, ModelTiers, ObservationSource, ProviderEvent, RequestDelivery, RetryKind, Role,
-    StopReason, StreamResponse, ThinkingConfig, TokenUsage, provider::BoxFuture,
-    provider::Provider,
+    AgentError, ContentBlock, Effort, ImageLimits, Invocation, InvocationPurpose, Message, Model,
+    ModelId, ModelSettings, ModelTiers, ObservationSource, ProviderEvent, RequestDelivery,
+    RetryKind, Role, StopReason, StreamResponse, ThinkingConfig, TokenUsage,
+    estimate_message_tokens, provider::BoxFuture, provider::Provider,
 };
 use makima_storage::checkpoint::{
     CheckpointAck, CheckpointClaim, CheckpointError, CheckpointFuture, CheckpointPublication,

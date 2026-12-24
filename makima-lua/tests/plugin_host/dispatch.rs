@@ -1,3 +1,15 @@
+use std::fs;
+use std::num::NonZeroU32;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use image::{DynamicImage, load_from_memory};
+use makima_providers::{
+    ContentBlock, ImageMediaType, ImageSource, Message, ModelInfo, ModelTiers,
+    adapt_images_for_model,
+};
+use test_case::test_case;
+
 use super::*;
 use crate::support::BUNDLE;
 
@@ -443,107 +455,56 @@ fn view_image_tool_rejects_non_image() {
     assert!(err.contains("not an image"), "got: {err}");
 }
 
-fn probe_output(data: &str) -> (image::ImageFormat, u32, u32) {
-    use base64::Engine as _;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(data)
-        .unwrap();
-    let reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
-        .with_guessed_format()
-        .unwrap();
-    let format = reader.format().unwrap();
-    let (w, h) = reader.into_dimensions().unwrap();
-    (format, w, h)
-}
-
-#[test]
-fn view_image_downscales_oversized_png_with_honest_caption() {
+/// What `view_image` returns for a black {file} of {width} by {height}, and the
+/// bytes of that file.
+fn view_image(file: &str, width: u32, height: u32) -> (ImageSource, String, Vec<u8>) {
     let (reg, _host) = builtins_host();
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("wide.png");
-    image::DynamicImage::new_rgb8(2000, 100)
-        .save_with_format(&path, image::ImageFormat::Png)
-        .unwrap();
-
-    let out = exec_tool_output(
-        &reg,
-        "view_image",
-        serde_json::json!({"path": path.to_str().unwrap()}),
-    )
-    .unwrap();
-    let makima_agent::ToolOutput::Image { source, text } = out else {
+    let path = dir.path().join(file);
+    DynamicImage::new_rgb8(width, height).save(&path).unwrap();
+    let out =
+        exec_tool_output(&reg, "view_image", json!({"path": path.to_str().unwrap()})).unwrap();
+    let ToolOutput::Image { source, text } = out else {
         panic!("expected Image output, got {out:?}");
     };
-    assert_eq!(source.media_type, makima_agent::ImageMediaType::Png);
-    assert!(text.contains("downscaled from 2000x100"), "caption: {text}");
-
-    let (format, w, h) = probe_output(&source.data);
-    assert_eq!(format, image::ImageFormat::Png);
-    assert_eq!(w, 1568, "long edge must land exactly on the API limit");
-    assert!(h <= 79, "aspect ratio broken: {w}x{h}");
-    // Caption must report the dimensions actually shipped, not the original.
-    assert!(text.contains(&format!("{w}x{h}")), "caption: {text}");
+    (source, text, fs::read(&path).unwrap())
 }
 
-#[test]
-fn view_image_oversized_gif_reencodes_to_png_first_frame() {
-    let (reg, _host) = builtins_host();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("banner.gif");
-    image::DynamicImage::new_rgb8(2000, 8)
-        .save_with_format(&path, image::ImageFormat::Gif)
-        .unwrap();
-
-    let out = exec_tool_output(
-        &reg,
-        "view_image",
-        serde_json::json!({"path": path.to_str().unwrap()}),
-    )
-    .unwrap();
-    let makima_agent::ToolOutput::Image { source, text } = out else {
-        panic!("expected Image output, got {out:?}");
-    };
-    // gif encoding is unsupported, so downscaling forces png; the caption
-    // must confess the downscale and the lost animation.
-    assert_eq!(source.media_type, makima_agent::ImageMediaType::Png);
-    assert!(text.contains("downscaled from 2000x8"), "caption: {text}");
-    assert!(text.contains("first frame only"), "caption: {text}");
-    assert_eq!(probe_output(&source.data).0, image::ImageFormat::Png);
+#[test_case("small.gif", ImageMediaType::Gif, 4, 2 ; "small_gif")]
+#[test_case("wide.gif", ImageMediaType::Gif, 2000, 8 ; "wide_gif")]
+#[test_case("wide.png", ImageMediaType::Png, 2000, 100 ; "wide_png")]
+fn view_image_returns_the_file_as_it_is(
+    file: &str,
+    media_type: ImageMediaType,
+    width: u32,
+    height: u32,
+) {
+    let (source, text, bytes) = view_image(file, width, height);
+    assert_eq!(source.media_type, media_type);
+    assert_eq!(STANDARD.decode(&*source.data).unwrap(), bytes);
+    assert!(text.contains(&format!("{width}x{height}")), "{text}");
 }
 
-#[test]
-fn view_image_small_gif_passes_through_unchanged() {
-    use base64::Engine as _;
-
-    let (reg, _host) = builtins_host();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("tiny.gif");
-    image::DynamicImage::new_rgb8(4, 2)
-        .save_with_format(&path, image::ImageFormat::Gif)
-        .unwrap();
-
-    let out = exec_tool_output(
-        &reg,
-        "view_image",
-        serde_json::json!({"path": path.to_str().unwrap()}),
-    )
-    .unwrap();
-    let makima_agent::ToolOutput::Image { source, text } = out else {
-        panic!("expected Image output, got {out:?}");
+#[test_case(None, 1568 ; "undeclared")]
+#[test_case(Some(2576), 2576 ; "higher_than_undeclared")]
+fn a_model_sees_a_viewed_image_at_the_side_it_declares(declared: Option<u32>, seen: u32) {
+    let (source, ..) = view_image("wide.png", 3000, 100);
+    let info = ModelInfo {
+        supports_vision: Some(true),
+        max_image_edge: declared.and_then(NonZeroU32::new),
+        ..ModelInfo::id_only("sees".into())
     };
-    assert_eq!(source.media_type, makima_agent::ImageMediaType::Gif);
-    assert!(
-        !text.contains("first frame only"),
-        "pass-through keeps animation, caption must not claim otherwise: {text}"
-    );
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(&*source.data)
-        .unwrap();
-    assert_eq!(
-        decoded,
-        std::fs::read(&path).unwrap(),
-        "under-limit gif must ship byte-identical, not re-encoded"
-    );
+    let model = Model::from_info("fake", &info, &ModelTiers::default());
+    let messages = [Message {
+        content: vec![ContentBlock::Image { source }],
+        ..Message::default()
+    }];
+    let sent = block_on(adapt_images_for_model(&model, &messages));
+    let ContentBlock::Image { source } = &sent[0].content[0] else {
+        panic!("the image must be sent");
+    };
+    let bytes = STANDARD.decode(&*source.data).unwrap();
+    assert_eq!(load_from_memory(&bytes).unwrap().width(), seen);
 }
 
 #[test]

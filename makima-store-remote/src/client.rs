@@ -566,11 +566,13 @@ impl Store for RemoteStore {
         &self,
         lease: &LeaseToken,
         head: NewSession,
+        staged: u64,
         records: Vec<RecordIn>,
     ) -> Result<AppendAck, StoreError> {
         self.request(Request::PublishSession {
             lease: lease.clone(),
             head,
+            staged,
             records,
         })
     }

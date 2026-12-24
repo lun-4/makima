@@ -6,6 +6,7 @@ use makima_agent::command::CustomCommand;
 use makima_agent::mcp::McpHandle;
 use makima_agent::permissions::PluginRuleStore;
 use makima_agent::session::coordinator::SessionOptionCatalog;
+use makima_agent::tools::ToolRegistry;
 use makima_agent::{AgentConfig, PermissionsConfig};
 use makima_commands::CommandRegistry;
 use makima_config::{ProjectConfig, SessionDefaults};
@@ -41,15 +42,21 @@ pub struct HeadlessParams {
 }
 
 /// Starts the project's MCP servers and waits until their tools are listed.
+/// Warns on stderr about the names in `blocked` (the config's
+/// `disabled_tools`) that a server turned out not to publish.
 pub(crate) async fn start_mcp(
     cwd: &Path,
     project_config: ProjectConfig,
     commands: CommandRegistry,
+    blocked: &[String],
 ) -> Option<McpHandle> {
-    let (handle, errors) =
-        makima_agent::mcp::start_with_commands(cwd, project_config, commands).await;
-    if let Some(handle) = &handle {
-        handle.ready().await;
+    let (handle, errors) = makima_agent::mcp::start(cwd, project_config, commands).await;
+    if let Some(handle) = &handle
+        && let Some(warning) = handle
+            .blocked_tools_warning(blocked, ToolRegistry::global())
+            .await
+    {
+        eprintln!("warning: {warning}");
     }
     if !errors.is_empty() {
         eprintln!("MCP config error: {errors}");

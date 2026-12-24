@@ -1,5 +1,6 @@
 local http = require("providers.http")
 local stencil = require("providers.stencil")
+local stale = require("tests.support.stale_thinking")
 local t = require("makima.test_helpers")
 
 local CLOUD = "https://cloud.stencil.so"
@@ -171,6 +172,12 @@ t.case("stream_routes_each_vendor_to_its_wire", function()
     t.eq(sent.headers[stencil.SESSION_HEADER], SESSION)
     t.eq(makima.json.decode(sent.body).model, case[1])
   end
+end)
+
+t.case("stale_thinking_is_resent_without_it", function()
+  local id = "anthropic/claude-opus-5-6"
+  local ctx = t.provider_ctx({ stale.refusal(), messages_sse() }, tokens())
+  stale.check_resend(ctx, assert(spec.prepare(ctx, { id = id }, {})), request(id))
 end)
 
 t.case("client_identity_uses_omps_platform_names", function()

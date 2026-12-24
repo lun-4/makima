@@ -74,7 +74,7 @@ const TOOL_LIFECYCLE_BUDGET: Duration = Duration::from_secs(2);
 const SPLASH_CODEGEN_BUDGET: Duration = Duration::from_millis(2);
 const SPLASH_CODEGEN_MAX_STEPS: usize = 8;
 /// Turns a runaway plugin's process OOM-kill into a catchable Lua error.
-const LUA_MEMORY_LIMIT: usize = 512 * 1024 * 1024;
+pub(crate) const LUA_MEMORY_LIMIT: usize = 512 * 1024 * 1024;
 static NEXT_HOST_ID: AtomicU64 = AtomicU64::new(1);
 
 pub(super) struct ToolKeys {

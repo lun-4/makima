@@ -176,6 +176,14 @@ pub struct TurnContext {
     pub request_inputs: Option<RequestInputs>,
 }
 
+impl TurnContext {
+    /// Whether a suspension stopped the turn. It runs again after the restart,
+    /// from the input the journal still holds unless the history took it.
+    pub fn is_suspended(&self) -> bool {
+        self.cancel_reason.is_suspended()
+    }
+}
+
 /// The terminal result of one backend execution. `EnteredRun` is the only
 /// variant that represents an admitted turn's real outcome; it is delivered
 /// exactly once to the admission's sink and never again. `SetupFailed`

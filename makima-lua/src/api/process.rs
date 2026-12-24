@@ -152,6 +152,7 @@ fn spawn(
         env: fields.env.unwrap_or_default(),
         clear_env,
         pipe_stdin: true,
+        ..JobSpawn::default()
     };
     let shell = resolved_shell(lua);
     let task_id = active_task_id(lua);
@@ -255,7 +256,7 @@ async fn read_line(
             return Ok((None, None));
         }
         let event = future::or(
-            async { Some(this.events.get().recv_async().await.ok()) },
+            async { Some(this.events.get().recv_async().await) },
             async {
                 (&mut deadline).await;
                 None
@@ -265,9 +266,9 @@ async fn read_line(
         match event {
             None => return Ok(err_pair(READ_TIMEOUT_ERR)),
             Some(Some(JobEvent::Stdout(line))) => {
-                return Ok((Some(lua.create_string(line)?), None));
+                return Ok((Some(lua.create_string(line.text)?), None));
             }
-            Some(Some(JobEvent::Stderr(line))) => this.note_stderr(line),
+            Some(Some(JobEvent::Stderr(line))) => this.note_stderr(line.text),
             Some(Some(JobEvent::Exit(code))) => this.note_exit(&lua, code),
             Some(None) => this.note_exit(&lua, LOST_EXIT_CODE),
         }

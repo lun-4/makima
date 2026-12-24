@@ -143,7 +143,6 @@ pub struct SubmissionPresentation {
     /// the app has already drawn (or will draw) the bubble under that id.
     pub id: Option<u64>,
     pub already_displayed: bool,
-    pub mcp_startup_notice: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -211,8 +210,8 @@ use crate::types::{
     TurnOutcome,
 };
 use crate::{
-    AgentInput, AgentMode, CancelTrigger, CurrentManagedTurn, History, HistorySnapshot, ModeDef,
-    SharedMessages,
+    AgentEvent, AgentInput, AgentMode, CancelTrigger, CurrentManagedTurn, History, HistorySnapshot,
+    ModeDef, SharedMessages,
 };
 use makima_domain::id::MakimaId;
 use makima_storage::session_state::{
@@ -491,6 +490,7 @@ impl ActorInner {
             promoted: None,
             preambles: Vec::new(),
             after_message: None,
+            policy_generation: None,
         }))
         .chain(release_input.then_some(StateChange::InputHold {
             held: false,
@@ -533,6 +533,7 @@ impl ActorInner {
                     promoted: None,
                     preambles: state.preambles.iter().map(|(id, _)| *id).collect(),
                     after_message: None,
+                    policy_generation: None,
                 },
             )?;
             state.preambles.clear();
@@ -1016,6 +1017,28 @@ fn fail_admission(
     } = work
     {
         let turn_id = ticket.turn_id();
+        // A restored turn has no sender of its own.
+        let event_sender = event_sender.or_else(|| inner.context_event_sender.clone());
+        // The history never gets this input, so it is shown with the failure.
+        if let Some(sender) = event_sender
+            .as_ref()
+            .map(|sender| sender.for_work(identity))
+        {
+            let inbox = inbox::ActorTurnInbox::source(inner, turn_id, None);
+            let joined = inbox.seal_presented_instructions();
+            let submissions = inbox
+                .take_initial_submission()
+                .into_iter()
+                .chain(joined.into_iter().map(|(submission, _)| submission));
+            for submission in submissions {
+                sender.try_send(AgentEvent::QueueItemConsumed {
+                    text: submission.text,
+                    images: submission.images,
+                    mcp_startup_notice: None,
+                    already_displayed: submission.already_displayed,
+                });
+            }
+        }
         let admission = TurnAdmission {
             turn_id,
             input: Some(*input),
@@ -1101,11 +1124,6 @@ fn materialize(
             }
             if let Some(inbox) = state.instructions.get_mut(&ticket.turn_id()) {
                 inbox.policy = state.policy.clone();
-                if let Some(initial) = &mut inbox.initial {
-                    initial.mcp_startup_notice = initial.mcp_startup_notice.or(snapshot
-                        .as_ref()
-                        .and_then(|snapshot| snapshot.mcp_startup_notice));
-                }
             }
             inner.queue.push(ActorWork::Turn(Box::new(TurnAdmission {
                 turn_id: ticket.turn_id(),
@@ -1217,7 +1235,7 @@ pub struct RestoredTurnAdmission {
     pub input: Option<AgentInput>,
     pub provenance: TurnProvenance,
     pub(crate) work: Vec<WorkReservation>,
-    pub(crate) joined: Vec<(MakimaId, AgentInput, Option<usize>)>,
+    pub(crate) joined: Vec<(MakimaId, AgentInput)>,
 }
 
 pub struct ActorRestoration {
@@ -1480,15 +1498,9 @@ impl AgentActorHandle {
                     inbox.initial =
                         Some(state.pending_submission(turn_id, &input, Default::default()));
                 }
-                for (id, input, notice) in admission.joined {
-                    let presentation = state.pending_submission(
-                        turn_id,
-                        &input,
-                        SubmissionPresentation {
-                            mcp_startup_notice: notice,
-                            ..Default::default()
-                        },
-                    );
+                for (id, input) in admission.joined {
+                    let presentation =
+                        state.pending_submission(turn_id, &input, Default::default());
                     let bytes = submission_bytes(&input).unwrap_or(MAX_PENDING_INSTRUCTION_BYTES);
                     inbox.pending.push_back(inbox::InstructionEntry {
                         journal_id: Some(id),
@@ -1951,6 +1963,7 @@ impl AgentActorHandle {
                         promoted: Some(id),
                         preambles: Vec::new(),
                         after_message: None,
+                        policy_generation: None,
                     },
                 )
                 .inspect_err(|error| {
@@ -2228,10 +2241,7 @@ impl AgentActorHandle {
                         StateChange::JoinedInput {
                             turn: target,
                             id,
-                            input: Some(StoredJoinedInput {
-                                input: payload,
-                                mcp_startup_notice: options.presentation.mcp_startup_notice,
-                            }),
+                            input: Some(StoredJoinedInput { input: payload }),
                         },
                     )?;
                     Some(id)

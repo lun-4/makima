@@ -39,6 +39,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossterm::event::{KeyEvent, KeyModifiers};
+use makima_agent::message_labels::ConfigSeq;
 use makima_agent::{
     AgentId, AgentInput, AgentRef, BufferSnapshot, PostLevel, ToolInput, ToolOutput,
 };
@@ -274,17 +275,17 @@ pub enum ToolStatus {
     Error,
 }
 
-/// Where an assistant or thinking message finds the generation its label
-/// comes from.
+/// Where an assistant or thinking message finds the config its label comes
+/// from.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LabelOrigin {
-    /// Not looked at yet: a reply that streamed in takes the live generation.
+    /// Not looked at yet: a reply that streamed in takes the live config.
     #[default]
     Unset,
     /// The history message it renders.
     Message(MakimaId),
     /// Fixed when it streamed in; `None` keeps the default label.
-    Generation(Option<u64>),
+    Config(Option<ConfigSeq>),
 }
 
 #[derive(Debug, Clone)]
@@ -439,10 +440,12 @@ pub(crate) fn test_pricing() -> ModelPricing {
 pub(crate) fn test_model() -> makima_providers::Model {
     makima_providers::Model {
         id: makima_providers::ModelId::new(TEST_MODEL_PROVIDER, "test-model"),
+        listed_id: None,
         tier: makima_providers::ModelTier::Medium,
         tool_examples: None,
         thinking_support: Some(makima_providers::ThinkingSupport::Yes),
         vision: Some(true),
+        image_limits: makima_providers::ImageLimits::default(),
         fast_support: None,
         pricing: test_pricing(),
         pricing_schedule: None,
