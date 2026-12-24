@@ -60,6 +60,7 @@ const SAVED_STRATEGY: &str = "auto";
 const SAVE_ERROR: &str = "save failed";
 const FLUSH_FAULT: &str = "injected flush fault";
 const NEXT_PROMPT: &str = "next prompt after a failed compaction";
+const TYPED_DURING_RESEND: &str = "message typed while a resend waits for its model";
 const FIRST: &str = "first provider";
 const SECOND: &str = "second provider";
 const TEST_MODEL: &str = "anthropic/claude-sonnet-4-20250514";
@@ -3320,6 +3321,83 @@ fn a_crash_during_a_resend_keeps_the_answer_until_there_is_a_new_one() {
         assert_eq!(resident_root(&handle).await.resendable_turn(), Some(resent));
         bounded(journal.flush()).await.unwrap();
         assert_eq!(load().messages(), answered);
+        bounded(handle.task.cancel()).await;
+    });
+}
+
+/// Never gets its model ready.
+struct StuckPreparation(flume::Sender<()>);
+
+impl Provider for StuckPreparation {
+    fn model_preparation(
+        &self,
+    ) -> Option<BoxFuture<'_, Result<&PreparedProvider, crate::AgentError>>> {
+        Some(Box::pin(async {
+            let _ = self.0.send(());
+            future::pending().await
+        }))
+    }
+
+    fn stream_message<'a>(
+        &'a self,
+        _: &'a Model,
+        _: &'a [Message],
+        _: &'a str,
+        _: &'a Value,
+        _: &'a flume::Sender<ProviderEvent>,
+        _: ModelSettings,
+        _: Option<&'a SessionRef>,
+        _: &'a Invocation,
+        _: RequestDelivery,
+    ) -> BoxFuture<'a, Result<StreamResponse, crate::AgentError>> {
+        Box::pin(future::pending())
+    }
+}
+
+/// Quitting stops a resend whose model is not ready yet. It repeats the same
+/// request when the session opens again, without the answer it replaces, and
+/// a message that joined it follows with the next request.
+#[test]
+fn a_resend_that_a_quit_stops_early_sends_the_same_request() {
+    smol::block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
+        let (session_id, turn) = resendable_session(&storage).await;
+        let load =
+            || Session::<Message, TokenUsage, ToolOutput>::load(session_id, &storage).unwrap();
+        let answered = load().messages().to_vec();
+
+        let (entered, preparing) = flume::unbounded();
+        let stuck = Arc::new(StuckPreparation(entered));
+        let (handle, journal) =
+            reopen_on(&storage, load(), scripted_registry(), stuck, false).await;
+        let resent = resend_request(&resident_root(&handle).await, turn).unwrap();
+        bounded(preparing.recv_async()).await.unwrap();
+        let typed = AgentInput::new(TYPED_DURING_RESEND.into(), Vec::new());
+        let joined = bounded(handle.input_tx.admit(typed)).await.unwrap();
+        assert_eq!(joined.turn_id(), resent.turn_id());
+        bounded(handle.manager.suspend(HANG_GUARD)).await;
+        bounded(journal.flush()).await.unwrap();
+        drop(handle);
+
+        let recorder = MockProvider::repeating(|| response(SAVED_OUTPUT));
+        let requests = recorder.requests.clone();
+        let (handle, _) = reopen_on(&storage, load(), scripted_registry(), recorder, true).await;
+        let root = bounded(handle.initialized_root()).await.unwrap();
+        let continued = root.turn_ticket(resent.turn_id()).unwrap();
+        assert!(matches!(
+            bounded(continued.wait()).await,
+            TurnOutcome::Completed { .. }
+        ));
+        assert_eq!(
+            requests.try_recv().unwrap().messages,
+            answered[..answered.len() - 1]
+        );
+        assert_eq!(
+            prompts(&requests.try_recv().unwrap().messages, TYPED_DURING_RESEND),
+            1
+        );
+        assert!(requests.is_empty());
         bounded(handle.task.cancel()).await;
     });
 }

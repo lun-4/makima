@@ -428,34 +428,32 @@ impl<'h> Agent<'h> {
         // A call still waiting for its result is answered first, before
         // anything that can fail and before the new input, so whatever
         // happens next no user message ever separates a call from its result.
-        let prepared = match self.resume_pending_calls().await {
+        let mut ready = match self.resume_pending_calls().await {
             Ok(()) => self.prepare_turn().await,
             Err(error) => Err(error),
         };
-        if prepared.is_ok()
-            && let Some(end) = resend
-        {
-            self.rewind_to_request(end).await;
+        if ready.is_ok() {
+            if let Some(end) = resend {
+                self.rewind_to_request(end).await;
+            }
+            ready = self.compact_before_turn().await;
         }
         let mut keep_accepted = false;
-        let loop_result = match prepared {
-            Ok(()) => match self.compact_before_turn().await {
-                Ok(()) => {
-                    // The message a resend repeats counts as its input.
-                    let repeated = usize::from(resend.is_some());
-                    self.rollback_len = self.history.len().saturating_sub(repeated);
-                    self.take_input(turn_id, input).await;
-                    self.run_loop().await
-                }
-                // Input a turn accepted is never lost: when its compaction
-                // fails or is cancelled, or anything before it, the input
-                // goes to its history first.
-                Err(error) => {
-                    self.take_input(turn_id, input).await;
-                    keep_accepted = true;
-                    Err(error)
-                }
-            },
+        let loop_result = match ready {
+            Ok(()) => {
+                // The message a resend repeats counts as its input.
+                let repeated = usize::from(resend.is_some());
+                self.rollback_len = self.history.len().saturating_sub(repeated);
+                self.take_input(turn_id, input).await;
+                self.run_loop().await
+            }
+            // The journal keeps the input of a resend that a suspension
+            // stops here, and what joined it, so it runs whole after the
+            // restart.
+            Err(error) if resend.is_some() && self.is_suspended() => Err(error),
+            // Input a turn accepted is never lost: when its compaction
+            // fails or is cancelled, or anything before it, the input
+            // goes to its history first.
             Err(error) => {
                 self.take_input(turn_id, input).await;
                 keep_accepted = true;
