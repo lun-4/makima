@@ -1965,6 +1965,87 @@ fn switching_back_to_session_preserves_intervening_append() {
     });
 }
 
+/// An editor keeps the id of a thread the user never prompted and loads it
+/// later. The store has no such session, so the client gets it back empty.
+#[test_case(false; "still_open")]
+#[test_case(true; "after_a_restart")]
+fn unprompted_session_loads_empty(restarted: bool) {
+    smol::block_on(async {
+        let cwd = TempDir::new().unwrap();
+        let mut params = test_params(
+            spec_providers().model(&model_id(OFFLINE_SPEC)).unwrap(),
+            cwd.path().to_path_buf(),
+        );
+        params.providers = spec_providers();
+        let (mut srv, _, _, _) = server_awaiting_answer();
+        let request = serde_json::json!({ "params": { "cwd": cwd.path(), "mcpServers": [] }});
+        new_session(&mut srv, &request, &params).await.unwrap();
+        let id = srv.session.as_ref().unwrap().handle.session_id.id();
+        let plan = ModeId::Plan.key();
+        let set_mode =
+            serde_json::json!({ "params": { "sessionId": id.to_string(), "modeId": plan }});
+        handle_set_mode(&mut srv, &set_mode, &params).await.unwrap();
+        if restarted {
+            close_session(&mut srv).await;
+        }
+
+        let request = serde_json::json!({ "params": {
+            "sessionId": id.to_string(), "cwd": cwd.path(), "mcpServers": []
+        }});
+        load_session(&mut srv, &request, &params).await.unwrap();
+
+        let session = srv.session.as_ref().unwrap();
+        assert_eq!(session.handle.session_id.id(), id);
+        assert!(session.handle.opening_history().is_empty());
+        let config = session.handle.root().effective_config().unwrap().unwrap();
+        let expected = if restarted {
+            AgentMode::Build.id()
+        } else {
+            ModeId::Plan
+        };
+        assert_eq!(config.mode.id(), expected);
+        assert!(StoredSession::load(id, &params.storage).is_err());
+        save_with_post(session).await;
+        assert!(StoredSession::load(id, &params.storage).is_ok());
+        close_session(&mut srv).await;
+    });
+}
+
+/// An empty answer would hide that the session is gone, or that the client
+/// asks the wrong makima for it.
+#[test_case(false; "never_existed")]
+#[test_case(true; "deleted")]
+fn session_that_is_gone_does_not_load(deleted: bool) {
+    smol::block_on(async {
+        let cwd = TempDir::new().unwrap();
+        let mut params = test_params(
+            spec_providers().model(&model_id(OFFLINE_SPEC)).unwrap(),
+            cwd.path().to_path_buf(),
+        );
+        params.providers = spec_providers();
+        let (mut srv, _, _, _) = server_awaiting_answer();
+        let request = serde_json::json!({ "params": { "cwd": cwd.path(), "mcpServers": [] }});
+        new_session(&mut srv, &request, &params).await.unwrap();
+        let session = srv.session.as_ref().unwrap();
+        let mut id = session.handle.session_id.id();
+        save_with_post(session).await;
+        close_session(&mut srv).await;
+        if deleted {
+            StoredSession::delete(id, &params.storage).unwrap();
+        } else {
+            id = MakimaId::generate();
+        }
+
+        let request = serde_json::json!({ "params": {
+            "sessionId": id.to_string(), "cwd": cwd.path(), "mcpServers": []
+        }});
+        let error = load_session(&mut srv, &request, &params).await.unwrap_err();
+
+        assert_eq!(error.code, AcpError::resource_not_found(None).code);
+        assert!(srv.session.is_none());
+    });
+}
+
 #[test]
 fn busy_session_load_keeps_active_session_and_same_id_can_retry() {
     smol::block_on(async {

@@ -63,17 +63,12 @@ pub(super) fn apply_config_theme(theme: Option<&str>, warnings: &mut Vec<String>
     });
 }
 
-/// The session {tab} showed. One without content need not be in the store, so
-/// the tab seeds it again in case it is not.
+/// The session {tab} showed.
 fn reload_tab(tab: &SessionJournalSnapshot, storage: &StateDir) -> Result<AppSession> {
-    let Some(model) = tab.model().filter(|_| !tab.has_content()) else {
-        return Ok(AppSession::load(tab.id, storage)?);
-    };
-    let mut session = AppSession::new(model.clone(), tab.cwd());
-    session.id = tab.id;
-    session.meta = tab.seed_meta().clone();
-    tab.apply_to(&mut session)?;
-    Ok(session)
+    match tab.unsaved_session()? {
+        Some(session) => Ok(session),
+        None => Ok(AppSession::load(tab.id, storage)?),
+    }
 }
 
 /// Opens a runtime per startup session and plans the provider prepares they

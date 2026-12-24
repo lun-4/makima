@@ -332,6 +332,19 @@ impl SessionJournalSnapshot {
             })
     }
 
+    /// The session as one to open again, unless it has content. One without
+    /// need not be in the store to load from there.
+    pub fn unsaved_session(&self) -> Result<Option<StoredSession>, JournalError> {
+        let Some(model) = self.model().filter(|_| !self.has_content()) else {
+            return Ok(None);
+        };
+        let mut session = StoredSession::new(model.clone(), self.cwd());
+        session.id = self.id;
+        session.meta = self.seed_meta().clone();
+        self.apply_to(&mut session)?;
+        Ok(Some(session))
+    }
+
     fn seed_session_fields(&mut self, session: &StoredSession) {
         self.id = session.id;
         self.updated_at = session.updated_at;
