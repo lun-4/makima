@@ -495,8 +495,13 @@ impl Chat {
         self.messages_panel.extract_selection_text(sel, msg_area)
     }
 
+    #[cfg(test)]
     pub fn message_at_row(&self, row: u16, area: Rect) -> Option<&DisplayMessage> {
         self.messages_panel.message_at_row(row, area)
+    }
+
+    pub fn is_text_at(&self, row: u16, col: u16, area: Rect) -> bool {
+        self.messages_panel.is_text_at(row, col, area)
     }
 
     pub fn result_navigation_at(&self, row: u16, area: Rect) -> Option<AgentId> {

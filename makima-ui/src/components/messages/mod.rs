@@ -882,10 +882,21 @@ impl MessagesPanel {
             .segment_at_row(self.doc_row(row, area), self.viewport_width)
     }
 
+    #[cfg(test)]
     pub fn message_at_row(&self, row: u16, area: Rect) -> Option<&DisplayMessage> {
         let (_, segment, _) = self.segment_at(row, area)?;
         self.row_message(segment.name.as_ref()?)
             .filter(|msg| !matches!(msg.role, DisplayRole::Tool(_)))
+    }
+
+    /// Whether a character of the transcript is drawn on the cell.
+    pub fn is_text_at(&self, row: u16, col: u16, area: Rect) -> bool {
+        let grapheme = || {
+            let col = col.checked_sub(content_area(area).x)?;
+            let (_, segment, start) = self.segment_at(row, area)?;
+            segment.grapheme_at(self.doc_row(row, area) - start, col, self.viewport_width)
+        };
+        grapheme().is_some_and(|(_, bytes)| !bytes.is_empty())
     }
 
     pub fn result_navigation_at(&self, row: u16, area: Rect) -> Option<AgentId> {
