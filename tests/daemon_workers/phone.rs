@@ -508,9 +508,37 @@ fn a_phone_catches_up_after_a_lost_link() {
         text: PROMPT.to_owned(),
         ..Wanted::default()
     }));
-    let mut turn = desk.home.provider.next_turn();
+    let turn = desk.home.provider.next_turn();
     let mut open = app.open(&id);
     open.wait_link(&ThreadLink::Ready);
+    // In the middle of an answer, what was missed is marked until the whole of it comes.
+    turn.say("before, ");
+    open.wait_for("the stream", |open| {
+        (open.live.text == "before, ").then_some(())
+    });
+    desk.host.daemon.set_reachable(false);
+    open.wait_lost();
+    assert_eq!(open.live.text, "before, ");
+    turn.say("meanwhile, ");
+    desk.host.daemon.set_reachable(true);
+    open.wait_link(&ThreadLink::Ready);
+    turn.say("after, ");
+    open.wait_for("the stream to go on", |open| {
+        open.live.text.ends_with("after, ").then_some(())
+    });
+    assert!(
+        open.live.text.starts_with("before, \n…\n"),
+        "{:?}",
+        open.live
+    );
+    turn.finish("done");
+    open.wait_said("before, meanwhile, after, done");
+    open.wait_for("the live text to go", |open| {
+        (open.live == Live::default()).then_some(())
+    });
+    desk.host.wait_idle(&id);
+    desk.host.prompt(&id, "go on");
+    let mut turn = desk.home.provider.next_turn();
     for round in ["one", "two"] {
         desk.host.daemon.set_reachable(false);
         app.wait_lost();

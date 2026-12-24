@@ -82,6 +82,8 @@ const TOOL_KINDS: [&str; 9] = [
     "web",
     "other",
 ];
+/// Stands for what the agent wrote while the link was gone. A worker does not say it again.
+const GAP: &str = "\n…\n";
 const ALL_LINES: usize = 100_000;
 
 pub(crate) enum Command {
@@ -218,6 +220,8 @@ pub(crate) struct Follower {
     cursor: Cursor,
     calls: Calls,
     live: Live,
+    /// The link was gone, and the agent may be in the middle of something.
+    has_missed: bool,
     input: Option<InputState>,
     failure: Option<String>,
     waiting: Vec<Waiting>,
@@ -257,6 +261,7 @@ impl Follower {
             cursor: Cursor::default(),
             calls: Calls::default(),
             live: Live::default(),
+            has_missed: false,
             input: None,
             failure: None,
             waiting: Vec::new(),
@@ -766,13 +771,17 @@ impl Follower {
                 if start.after_ord.is_none() {
                     self.journal = Journal::default();
                     self.news.items = Some(0);
+                    self.clear_live();
                 }
-                self.clear_live();
+                // The beginning of an answer is still good, unless its record comes now.
+                self.has_missed = start.after_ord.is_some();
             }
             JOURNAL => {
                 if let Some(event) = known::<JOURNAL>(params) {
                     self.cursor.received(event.ord, event.live);
                     let change = self.journal.apply(event.record);
+                    // Whatever the agent says after a record that comes live begins here.
+                    self.has_missed &= !self.is_open || change.from.is_none();
                     self.changed(change);
                 }
             }
@@ -896,11 +905,15 @@ impl Follower {
         }
         match params.event {
             SessionEvent::TextDelta { text } => {
+                let gap = mem::take(&mut self.has_missed);
+                self.live.text.push_str(if gap { GAP } else { "" });
                 self.live.text.push_str(&text);
                 self.live.retry = None;
                 self.goes_on();
             }
             SessionEvent::ThinkingDelta { text } => {
+                let gap = mem::take(&mut self.has_missed);
+                self.live.thinking.push_str(if gap { GAP } else { "" });
                 self.live.thinking.push_str(&text);
                 self.live.retry = None;
                 self.goes_on();
