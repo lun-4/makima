@@ -4,7 +4,7 @@ use makima_agent::test_util::TINY_PNG;
 use makima_agent::{AgentEvent, Envelope, TurnTicket, UNAVAILABLE_RESULT};
 use makima_commands::{CommandAttachment, CommandError, CommandFuture};
 use makima_lua::test_support::{PluginHostTestExt, background_reply};
-use makima_providers::{ImageMediaType, ImageSource};
+use makima_providers::{ConversationEnd, ImageMediaType, ImageSource};
 use test_case::test_case;
 
 const PROMPT: &str = "fix the build";
@@ -47,6 +47,37 @@ const GATE_LUA: &str = r#"
 
 type Reply = CommandFuture<Result<Option<Arc<str>>, CommandError>>;
 
+/// Marks each request as delivered, and records the conversations that end.
+struct RecordedEnds {
+    scripted: ScriptedProvider,
+    ended: flume::Sender<(Arc<str>, ConversationEnd)>,
+}
+
+impl Provider for RecordedEnds {
+    fn stream_message<'a>(
+        &'a self,
+        model: &'a Model,
+        messages: &'a [Message],
+        system: &'a str,
+        tools: &'a Value,
+        events: &'a flume::Sender<ProviderEvent>,
+        options: ModelSettings,
+        session: Option<&'a SessionRef>,
+        invocation: &'a Invocation,
+        delivery: RequestDelivery,
+    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+        delivery.mark();
+        self.scripted.stream_message(
+            model, messages, system, tools, events, options, session, invocation, delivery,
+        )
+    }
+
+    fn end_conversation(&self, id: &str, reason: ConversationEnd) -> BoxFuture<'_, ()> {
+        let _ = self.ended.send((id.into(), reason));
+        Box::pin(async {})
+    }
+}
+
 /// A root on the real agent loop with a scripted provider, the bundled `/btw`
 /// and a shut gate. One temporary agent may live at a time, and a running turn
 /// takes the only permit.
@@ -57,6 +88,7 @@ struct Session {
     target: TrustedTarget,
     requests: flume::Receiver<CapturedRequest>,
     events: flume::Receiver<Envelope>,
+    ended: flume::Receiver<(Arc<str>, ConversationEnd)>,
     _cancel: makima_agent::CancelTrigger,
 }
 
@@ -67,10 +99,13 @@ impl Session {
         host.load_builtin("btw");
         host.load_source("gate", GATE_LUA).unwrap();
         let (requests_tx, requests) = flume::unbounded();
-        let (mut context, events, cancel) =
-            support::ctx_with_provider(Arc::new(ScriptedProvider {
+        let (ended_tx, ended) = flume::unbounded();
+        let (mut context, events, cancel) = support::ctx_with_provider(Arc::new(RecordedEnds {
+            scripted: ScriptedProvider {
                 requests: requests_tx,
-            }));
+            },
+            ended: ended_tx,
+        }));
         context.registry = registry;
         let config = support::effective_config(&context)
             .with_context(AgentContextSnapshot::new(context.cwd.clone()));
@@ -96,6 +131,7 @@ impl Session {
             target,
             requests,
             events,
+            ended,
             _cancel: cancel,
         };
         session.gate("shut").await;
@@ -376,6 +412,41 @@ fn dropped_btw_ends_its_request(started: bool) {
         assert!(session.requests.is_empty());
         request.reply.send(support::canned_reply(ANSWER)).unwrap();
         assert_eq!(answer(reply).await, Ok(ANSWER.into()));
+        shutdown_manager(&session.manager).await;
+    });
+}
+
+/// Nobody carries a question on, so the provider can drop its conversation
+/// however it ends. The one it was forked from goes on.
+#[test_case(false; "answered")]
+#[test_case(true; "dropped while the provider answers")]
+fn a_question_ends_only_its_own_conversation(dropped: bool) {
+    smol::block_on(async {
+        let session = Session::open().await;
+        let turn = session.send(PROMPT);
+        let first = session.request("turn request").await;
+        first
+            .reply
+            .send(support::canned_reply(FINAL_REPLY))
+            .unwrap();
+        bounded_at("turn", turn.wait()).await;
+
+        let reply = smol::spawn(session.ask(&[]).await);
+        let btw = session.request("btw request").await;
+        assert_eq!(btw.previous.unwrap().id, first.conversation_id);
+        if dropped {
+            drop(reply);
+        } else {
+            btw.reply.send(support::canned_reply(ANSWER)).unwrap();
+            assert_eq!(answer(reply).await, Ok(ANSWER.into()));
+        }
+        loop {
+            let (id, reason) = bounded_at("end", session.ended.recv_async()).await.unwrap();
+            assert_eq!(id, btw.conversation_id);
+            if reason == ConversationEnd::Closed {
+                break;
+            }
+        }
         shutdown_manager(&session.manager).await;
     });
 }

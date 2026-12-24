@@ -128,13 +128,12 @@ impl Runner {
     }
 
     fn end_conversation(&self) {
-        let conversation = self.history.conversation();
-        if conversation.sent.is_some()
+        if let Some(id) = self.history.kept_conversation()
             && let Some(policy) = &self.inner.state.lock_unpoisoned().policy
         {
             end_conversation_detached(
                 &policy.settings.provider,
-                Arc::clone(&conversation.id),
+                Arc::clone(id),
                 ConversationEnd::Closed,
             );
         }

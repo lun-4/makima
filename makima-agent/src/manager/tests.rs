@@ -28,8 +28,8 @@ use futures_lite::future::{or, poll_once, zip};
 use makima_domain::id::SessionRef;
 use makima_providers::provider::{BoxFuture, Provider};
 use makima_providers::{
-    ConversationEnd, Invocation, Message, Model, ModelSettings, ProviderEvent, RequestDelivery,
-    StreamResponse, TokenUsage,
+    ConversationEnd, ConversationLink, ConversationRelation, Invocation, Message, Model,
+    ModelSettings, ProviderEvent, RequestDelivery, StreamResponse, TokenUsage,
 };
 use makima_storage::StateDir;
 use makima_storage::checkpoint::CheckpointPublication;
@@ -52,6 +52,7 @@ use crate::actor::{
     DeliveryRejection, MAX_PENDING_DELIVERIES, MAX_PENDING_PREVIEW_BYTES, PreparedTransaction,
     PreparedTurn, TurnOrigin, TurnProvenance, TurnResult, graph_quiescence_barrier,
 };
+use crate::agent::branched_mirror;
 use crate::agent::compaction::{CompactionReport, SETTLEMENT_UNSAVED_ERROR};
 use crate::agent::test_support::{MockProvider, dyn_provider};
 use crate::{
@@ -1872,10 +1873,15 @@ fn temporary_child_writes_no_journal_records() {
 }
 
 /// No turn follows on a closed temporary agent, so the provider can drop what
-/// it keeps for the conversation, if a request ever carried it.
-#[test_case(true; "sent")]
-#[test_case(false; "never sent")]
-fn closed_temporary_agent_ends_its_conversation(sent: bool) {
+/// it keeps for the conversation, if a request ever carried it. That includes
+/// one it left for a successor when its last turn was cancelled, but not the
+/// conversation it was forked from.
+#[test_case(true, false; "answered")]
+#[test_case(true, true; "cancelled")]
+#[test_case(false, false; "never sent")]
+#[test_case(false, true; "cancelled before it was sent")]
+fn closed_temporary_agent_ends_its_conversation(sent: bool, cancelled: bool) {
+    const SOURCE: &str = "the source's conversation";
     smol::block_on(async {
         let provider = MockProvider::new(Vec::new());
         let ended = provider.ended.1.clone();
@@ -1889,6 +1895,9 @@ fn closed_temporary_agent_ends_its_conversation(sent: bool) {
             }
             let id = Arc::clone(history.conversation_id());
             conversations.send(id).unwrap();
+            if cancelled {
+                history.continue_cancelled_conversation();
+            }
             Box::pin(async move {
                 BackendResult::EnteredRun(TurnOutcome::completed(
                     context.agent_id,
@@ -1907,7 +1916,12 @@ fn closed_temporary_agent_ends_its_conversation(sent: bool) {
                 config,
                 AgentMetadata::default(),
                 Vec::new(),
-                None,
+                Some(branched_mirror(ConversationLink {
+                    id: Arc::from(SOURCE),
+                    relation: ConversationRelation::Branches,
+                    shared: 0,
+                    cancelled: false,
+                })),
                 SpawnPublication::Temporary(UsageLedger::Agent(root.id())),
                 |_| Ok::<_, String>(Box::new(backend) as Box<dyn ActorBackend>),
             )
