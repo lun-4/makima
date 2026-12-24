@@ -2278,7 +2278,7 @@ replaced since then fails the call as unavailable. The source's
 `structured_output` stays in the sent tools but the fork cannot call it,
 so a fork never reports into its source's turn. A durable fork saves its system prompt and tools; on
 reactivation each tool is bound to its current registration and tools
-that no longer exist are dropped.
+that no longer exist, or that the configuration now blocks, are dropped.
 
 **Parameters:**
 
@@ -2335,7 +2335,8 @@ without interrupting a provider request or tool, or starts a turn when
 there is none; `"queue"` queues a distinct turn behind admitted work.
 Wait for the result with `AgentTurn:wait`.
 A dormant agent is reactivated from its saved configuration and capabilities
-before admission. Reactivation can fail with `not_restorable`,
+before admission, without the tools that the configuration now blocks.
+Reactivation can fail with `not_restorable`,
 `provider_unavailable`, `model_unavailable`, `tool_unavailable`,
 `mcp_unavailable`, or `tool_completion_pending` while earlier writes settle.
 A failed reactivation admits no turn.
