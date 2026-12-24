@@ -161,7 +161,7 @@ Shows the tokens and the cost of your stored sessions, with a row per model and 
 │            │ gpt-5.5          │   8,210 │  5,858 │            0 │    270,837 │      284,905 │            $0.35 │
 │            │ claude-haiku-4-5 │  24,118 │ 12,905 │       41,860 │    996,366 │    1,075,249 │           ~$0.24 │
 │            │ qwen4-35b        │ 120,120 │  9,991 │            0 │          0 │      130,111 │                - │
-│            │ Total            │ 234,552 │ 89,974 │      192,160 │  6,157,303 │    6,673,989 │           ~$3.87 │
+│            │ total            │ 234,552 │ 89,974 │      192,160 │  6,157,303 │    6,673,989 │           ~$3.87 │
 ├────────────┼──────────────────┼─────────┼────────┼──────────────┼────────────┼──────────────┼──────────────────┤
 │ Total      │                  │ 241,056 │ 94,524 │      192,160 │  6,428,140 │    6,955,880 │           ~$4.17 │
 ╰────────────┴──────────────────┴─────────┴────────┴──────────────┴────────────┴──────────────┴──────────────────╯
@@ -169,7 +169,7 @@ Shows the tokens and the cost of your stored sessions, with a row per model and 
 
 The command never changes your sessions or settings and never migrates anything, so it is safe to run while Makima works. To estimate a cost it loads your global `init.lua`, as a normal start of Makima does, so whatever that file does happens too. `makima --no-plugins stats` and `makima stats --no-cost` avoid it.
 
-Below 100 columns the table drops the cache and total columns, and when that is still too wide it writes `1.2m` for 1,234,567. In a terminal, each of the five models that cost most keeps one colour through the whole table. Recorded costs are green and estimates are amber. In a pipe the table has its full width and no colours. `NO_COLOR` turns colours off in a terminal as well.
+Below 100 columns the table drops the cache and total columns, and when that is still too wide it writes `1.2m` for 1,234,567. In a terminal, the total below the models has a colour of its own. In a pipe the table has its full width and no colours. `NO_COLOR` turns colours off in a terminal as well.
 
 | Option | What it does |
 |--------|--------------|

@@ -7,6 +7,7 @@ use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use makima_domain::id::MakimaId;
 use makima_domain::{ModelId, TokenTotals};
+use makima_markdown::render::StyleToken;
 use makima_providers::test_util::offline_registry;
 use makima_providers::{ModelInfo, ModelPricing, ProviderRegistry};
 use makima_storage::sessions::{encode_records, journal_records};
@@ -260,7 +261,7 @@ fn a_generated_session_gives_the_numbers_worked_out_by_hand() {
             "├─────────┼───────┼───────────┼────────┼──────────────────┤",
             "│ 2026-10 │ small │ 1,000,000 │      0 │           ~$2.00 │",
             "│         │ large │       300 │     30 │            $0.80 │",
-            "│         │ Total │ 1,000,300 │     30 │           ~$2.80 │",
+            "│         │ total │ 1,000,300 │     30 │           ~$2.80 │",
             "├─────────┼───────┼───────────┼────────┼──────────────────┤",
             "│ Total   │       │ 1,000,300 │     30 │           ~$2.80 │",
             "╰─────────┴───────┴───────────┴────────┴──────────────────╯",
@@ -746,7 +747,7 @@ fn a_table_fits_its_terminal(width: usize) {
 }
 
 fn terminal_columns(line: &str) -> usize {
-    use makima_markdown::render::{Line, LineKind, Span, StyleToken};
+    use makima_markdown::render::{Line, LineKind, Span};
     let spans = vec![Span::new(line, StyleToken::Text)];
     Line {
         kind: LineKind::TableRow,
@@ -801,10 +802,9 @@ fn only_a_styled_line_has_escape_codes() {
     assert!(!text(false).contains(ESCAPE));
 }
 
-/// A model keeps its color, and an estimate does not look like a recorded cost.
 #[test]
-fn colors_tell_models_and_kinds_of_cost_apart() {
-    let (report, query) = report(&december(), &[]);
+fn only_the_total_below_the_models_has_a_style_of_its_own() {
+    let (report, query) = report(&december(), &["monthly"]);
     let options = TableOptions {
         width: None,
         compact: false,
@@ -812,22 +812,16 @@ fn colors_tell_models_and_kinds_of_cost_apart() {
         home: None,
     };
     let lines = table::render(&report, &query, &options);
-    let styles = |text: &str| {
-        let spans = lines.iter().flat_map(|line| &line.spans);
-        let mut styles: Vec<_> = spans
-            .filter(|span| span.text == text)
-            .map(|span| span.style.clone())
-            .collect();
-        styles.dedup();
-        styles
-    };
-    let models = ["acme/large", "zenith/large", "small"].map(styles);
-    let costs = ["$2.00", "~$4.00"].map(styles);
-    for style in models.iter().chain(&costs) {
-        assert_eq!(style.len(), 1, "{style:?}");
-    }
-    assert!(models[0] != models[1] && models[1] != models[2] && models[0] != models[2]);
-    assert_ne!(costs[0], costs[1]);
+    let marked: Vec<String> = lines
+        .iter()
+        .filter(|line| {
+            let mut spans = line.spans.iter();
+            spans.any(|span| matches!(span.style, StyleToken::Highlight { .. }))
+        })
+        .map(|line| table::to_terminal(line, false))
+        .collect();
+    assert_eq!(marked.len(), 1, "{marked:?}");
+    assert!(marked[0].contains("total"));
 }
 
 #[test]

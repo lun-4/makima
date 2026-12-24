@@ -1,6 +1,6 @@
 //! A report as a table on the terminal, without taking the terminal over.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crossterm::style::{Color, Stylize};
@@ -24,6 +24,8 @@ const WIDE_MODELS_MIN_WIDTH: usize = 16;
 const FIXED_BLANK: &str = "\u{a0}";
 const MONTH: &str = "%Y-%m";
 const TOTAL: &str = "Total";
+/// Below the models of one row of the report.
+const GROUP_TOTAL: &str = "total";
 const BULLET: &str = "-\u{a0}";
 const COST: &str = "Cost (USD)";
 /// Below it, in a report with estimates.
@@ -32,19 +34,13 @@ const NO_COST: &str = "-";
 const NO_TOKENS: &str = "0";
 const UNBOXED_SEPARATOR: &str = " | ";
 const DIGITS_PER_GROUP: usize = 3;
-/// Readable on a dark and on a light background, like the ones below.
-const RECORDED_COLOR: Rgb = (46, 160, 67);
-const ESTIMATED_COLOR: Rgb = (196, 138, 26);
-/// The models that cost most have one each through the whole table.
-const MODEL_COLORS: [Rgb; 5] = [
-    (76, 139, 216),
-    (168, 107, 214),
-    (31, 158, 158),
-    (208, 92, 147),
-    (154, 134, 46),
-];
-
-type Rgb = (u8, u8, u8);
+/// A muted blue that reads on a dark and on a light background.
+const GROUP_TOTAL_STYLE: StyleToken = StyleToken::Highlight {
+    fg: (112, 138, 168),
+    bold: false,
+    italic: false,
+    underline: false,
+};
 
 pub struct TableOptions {
     /// The columns of the terminal, `None` without one.
@@ -120,10 +116,7 @@ fn unboxed(rows: Vec<TableRow>) -> Vec<Line> {
 
 /// What each model is called in the table: its id, with the provider in front
 /// where the report has the id from more than one.
-struct ModelNames<'a> {
-    names: BTreeMap<&'a ModelId, String>,
-    colors: HashMap<&'a ModelId, Rgb>,
-}
+struct ModelNames<'a>(BTreeMap<&'a ModelId, String>);
 
 impl<'a> ModelNames<'a> {
     fn new(report: &'a Report) -> Self {
@@ -136,23 +129,11 @@ impl<'a> ModelNames<'a> {
             1 => model.id.to_string(),
             _ => model.to_string(),
         };
-        let by_cost = report.breakdown(&report.total).into_iter();
-        Self {
-            names: models.map(|model| (model, name(model))).collect(),
-            colors: by_cost.map(|(model, _)| model).zip(MODEL_COLORS).collect(),
-        }
+        Self(models.map(|model| (model, name(model))).collect())
     }
 
     fn get(&self, model: &ModelId) -> &str {
-        &self.names[model]
-    }
-
-    fn span(&self, model: &ModelId) -> Span {
-        let name = self.get(model);
-        match self.colors.get(model) {
-            Some(color) => colored(name, *color),
-            None => text(name),
-        }
+        &self.0[model]
     }
 }
 
@@ -175,13 +156,12 @@ impl Table<'_> {
                 rows.extend(self.group(row));
             }
         }
-        let mut total = self.row(
+        let total = self.row(
             vec![vec![text(TOTAL)]],
             Vec::new(),
             self.report.total.usage,
             None,
         );
-        embolden(&mut total.cells);
         rows.push(total);
         (self.columns(&rows), rows)
     }
@@ -227,7 +207,7 @@ impl Table<'_> {
         if self.report.total.usage.cost.estimated.is_some()
             && let Some(cost) = names.iter().position(|name| *name == COST)
         {
-            cells[cost].push(vec![colored(ESTIMATED, ESTIMATED_COLOR)]);
+            cells[cost].push(vec![dim(ESTIMATED)]);
         }
         TableRow {
             cells,
@@ -324,8 +304,8 @@ impl Table<'_> {
         let models = self.report.breakdown(tally);
         let mut rows: Vec<TableRow> = models
             .iter()
-            .map(|(model, usage)| (self.names.span(model), **usage))
-            .chain((models.len() > 1).then(|| (text(TOTAL), tally.usage)))
+            .map(|(model, usage)| (text(self.names.get(model)), **usage))
+            .chain((models.len() > 1).then(|| (text(GROUP_TOTAL), tally.usage)))
             .enumerate()
             .map(|(i, (name, usage))| TableRow {
                 joined: i > 0,
@@ -341,7 +321,9 @@ impl Table<'_> {
         if let Some(last) = rows.last_mut() {
             last.cells[0].append(&mut label);
             if models.len() > 1 {
-                embolden(&mut last.cells[1..]);
+                for span in last.cells[1..].iter_mut().flatten().flatten() {
+                    span.style = GROUP_TOTAL_STYLE;
+                }
             }
         }
         rows
@@ -411,24 +393,6 @@ fn text(value: &str) -> Span {
     Span::new(printable, StyleToken::Text)
 }
 
-fn embolden(cells: &mut [TableCell]) {
-    for span in cells.iter_mut().flatten().flatten() {
-        span.emphasis = Emphasis::BOLD;
-    }
-}
-
-fn colored(value: &str, fg: Rgb) -> Span {
-    Span {
-        style: StyleToken::Highlight {
-            fg,
-            bold: false,
-            italic: false,
-            underline: false,
-        },
-        ..text(value)
-    }
-}
-
 fn dim(value: &str) -> Span {
     Span {
         style: StyleToken::TableBorder,
@@ -453,13 +417,13 @@ fn money(cost: &Cost) -> Span {
     let Some(total) = cost.total() else {
         return dim(NO_COST);
     };
-    let (mark, color) = match cost.estimated {
-        Some(_) => ("~", ESTIMATED_COLOR),
-        None => ("", RECORDED_COLOR),
-    };
+    let mark = if cost.estimated.is_some() { "~" } else { "" };
     let cents = (total * CENTS).round() as u64;
-    let amount = format!("{mark}${}.{:02}", grouped(cents / 100), cents % 100);
-    colored(&amount, color)
+    text(&format!(
+        "{mark}${}.{:02}",
+        grouped(cents / 100),
+        cents % 100
+    ))
 }
 
 /// {line} as text for the terminal, with colours when {styled}.
