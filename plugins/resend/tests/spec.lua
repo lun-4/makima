@@ -44,10 +44,23 @@ local function with_plugin(status, views, body)
       handler(nil, ctx)
     end
   end
-  api.create_autocmd = function(_, opts)
-    plugin.show = function(view)
-      opts.callback({ data = view, agent = agent }, ctx)
+  local on = {}
+  api.create_autocmd = function(event, opts)
+    on[event] = opts.callback
+  end
+  local function fire(event, data)
+    if on[event] then
+      on[event]({ data = data, agent = agent }, ctx)
     end
+  end
+  function plugin.show(view)
+    fire("AgentViewChanged", view)
+  end
+  function plugin.start(model)
+    fire("TurnStart", { agent_id = AGENT, selection = { model = model } })
+  end
+  function plugin.idle()
+    fire("AgentIdle", { agent_id = AGENT })
   end
   ui.agent_views = function()
     return views
@@ -133,6 +146,40 @@ case("a_queued_switch_points_to_the_command_when_it_lands", function()
     plugin.show(view(NEW))
   end)
   eq(#notices, 1)
+end)
+
+case("a_change_during_a_cancelled_turn_points_to_the_command_once_it_settled", function()
+  local status = { status = "idle", queued = 0 }
+  local _, notices = with_plugin(status, { { view = view(OLD) } }, function(plugin)
+    plugin.start(OLD)
+    plugin.show(view(OLD, { model = { id = OLD, switch_queued = true } }))
+    plugin.show(view(NEW))
+    status.resend_turn = TURN
+    plugin.idle()
+    plugin.show(view(NEW))
+    plugin.idle()
+  end)
+  eq(#notices, 1)
+  has(notices[1], NEW)
+end)
+
+-- The view of a new model can come before or after the turn it starts.
+case("no_hint_after_a_turn_that_ran_on_the_new_model", function()
+  for _, view_first in ipairs({ true, false }) do
+    local status = idle(nil)
+    local _, notices = with_plugin(status, { { view = view(OLD) } }, function(plugin)
+      if view_first then
+        plugin.show(view(NEW))
+      end
+      plugin.start(NEW)
+      if not view_first then
+        plugin.show(view(NEW))
+      end
+      status.resend_turn = TURN
+      plugin.idle()
+    end)
+    eq(#notices, 0)
+  end
 end)
 
 case("no_hint_without_a_request_to_send_or_for_another_chat", function()
