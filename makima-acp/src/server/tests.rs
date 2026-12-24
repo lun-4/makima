@@ -6712,7 +6712,7 @@ fn load_restores_saved_mode_and_thinking_over_config(legacy: bool) {
                     payload: record.to_string(),
                 })
                 .collect();
-            store.publish_session(&lease, head, records).unwrap();
+            store.publish_session(&lease, head, 0, records).unwrap();
             store.release(&lease).unwrap();
         }
         let model = providers.model(&thinking_model).unwrap();
