@@ -18,7 +18,8 @@ use tracing::warn;
 
 use crate::ToolOutput;
 
-/// A shorter string can be an id or a path, which has to stay as it is.
+/// A shorter value can be an id or a path, which has to stay as it is, or
+/// already a note.
 const MIN_CUT_BYTES: usize = 4 << 10;
 /// The most image data one call carries. A call to a storage server has to
 /// arrive within its timeout of 30 seconds, or it is sent again forever, so
@@ -102,6 +103,22 @@ fn note(bytes: usize) -> String {
     format!("[system: {bytes} bytes cut here, too large to save with the session]")
 }
 
+/// Offers `place`, which holds `bytes`, for what `with` makes of the note.
+fn offer<'a>(
+    cuts: &mut Vec<Cut<'a>>,
+    place: &'a mut Value,
+    bytes: usize,
+    with: impl FnOnce(String) -> Value,
+) {
+    if bytes >= MIN_CUT_BYTES {
+        cuts.push(Cut::new(place, with(note(bytes))));
+    }
+}
+
+fn plain(text: String) -> Value {
+    json!(ToolOutput::Plain(text.into()))
+}
+
 /// Cuts the largest texts until `excess` bytes are gone, and returns how many
 /// are. `whole` gives up tool outputs and inputs that hold many small ones.
 fn cut_texts(records: &mut [Value], whole: bool, excess: usize) -> usize {
@@ -133,16 +150,17 @@ fn collect_cuts<'a>(record: &'a mut Value, whole: bool, cuts: &mut Vec<Cut<'a>>)
         }
         Some("out") if whole => {
             let output = &mut record["d"];
-            let left = note(output.to_string().len());
-            cuts.push(Cut::new(output, json!(ToolOutput::Plain(left.into()))));
+            let bytes = output.to_string().len();
+            offer(cuts, output, bytes, plain);
         }
         Some("out") if record["d"]["Diff"].is_object() => {
             let diff = &record["d"]["Diff"];
             let text = |field: &str| diff[field].as_str().unwrap_or_default();
-            let files = note(text("before").len() + text("after").len());
-            let left = format!("{}\n{files}", text("summary"));
-            let plain = json!(ToolOutput::Plain(left.into()));
-            cuts.push(Cut::new(&mut record["d"], plain));
+            let files = text("before").len() + text("after").len();
+            let summary = text("summary").to_owned();
+            offer(cuts, &mut record["d"], files, |note| {
+                plain(format!("{summary}\n{note}"))
+            });
         }
         _ if whole => collect_inputs(record, cuts),
         _ => collect_texts(record, cuts),
@@ -152,8 +170,8 @@ fn collect_cuts<'a>(record: &'a mut Value, whole: bool, cuts: &mut Vec<Cut<'a>>)
 fn collect_inputs<'a>(value: &'a mut Value, cuts: &mut Vec<Cut<'a>>) {
     if value["type"] == "tool_use" && value["input"].is_object() {
         let input = &mut value["input"];
-        let left = json!({ "cut": note(input.to_string().len()) });
-        cuts.push(Cut::new(input, left));
+        let bytes = input.to_string().len();
+        offer(cuts, input, bytes, |note| json!({ "cut": note }));
         return;
     }
     match value {
@@ -167,9 +185,7 @@ fn collect_inputs<'a>(value: &'a mut Value, cuts: &mut Vec<Cut<'a>>) {
 
 fn collect_texts<'a>(value: &'a mut Value, cuts: &mut Vec<Cut<'a>>) {
     if let Some(bytes) = value.as_str().map(str::len) {
-        if bytes >= MIN_CUT_BYTES {
-            cuts.push(Cut::new(value, note(bytes).into()));
-        }
+        offer(cuts, value, bytes, Value::from);
         return;
     }
     let kind = value["type"].as_str();
@@ -379,6 +395,37 @@ mod tests {
         let mut with_text = original.clone();
         fit(&mut with_text, MAX_RECORD_BYTES);
         assert!(with_text == original, "a text within the limit was changed");
+    }
+
+    /// A record can be cut more than once: here when its small texts alone are
+    /// over the limit, and by a store that refuses it.
+    #[test]
+    fn a_note_is_not_cut_again() {
+        let lines = |line: &str| vec![json!({ "type": "text", "text": line }); SMALL_LIMIT];
+        let group = |output: ToolOutput, input: Value| {
+            let call = json!({ "type": "tool_use", "id": CALL, "name": CALL, "input": input });
+            let mut content = lines(TEXT);
+            content.push(call);
+            let out = json!({ "t": "out", "id": CALL, "d": output });
+            json!({ "t": "group", "records": [out, message(&content)] })
+        };
+        let long = "x".repeat(4 * SMALL_LIMIT);
+        let diff = ToolOutput::Diff {
+            path: CALL.into(),
+            before: long.clone(),
+            after: long.clone(),
+            summary: TEXT.into(),
+        };
+        let mut fitted = records(&[group(diff, json!({ "path": TEXT, "content": long }))]);
+
+        let values = fit(&mut fitted, SMALL_LIMIT);
+
+        let left = format!("{TEXT}\n{}", note(2 * long.len()));
+        let input = json!({ "path": TEXT, "content": note(long.len()) });
+        assert!(
+            values == [group(ToolOutput::Plain(left.into()), input)],
+            "a note was cut"
+        );
     }
 
     /// The limit counts what a server gets: a quote is one byte of text, two in
