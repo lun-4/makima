@@ -437,6 +437,18 @@ impl InputBox {
         unsaved_draft(&self.buffer, self.recalled.as_ref(), saved)
     }
 
+    /// Takes the draft for the input of another session: the text that
+    /// [`Self::unsaved_draft`] saves, which stays here too, and the images.
+    pub(crate) fn take_draft(&mut self) -> Submission {
+        if self.untouched_recall().is_some() {
+            self.uncover_draft();
+        }
+        Submission {
+            text: self.buffer.value(),
+            images: self.take_pending_images(),
+        }
+    }
+
     /// Puts `draft` in place of what was typed or recalled. Images stay.
     pub(crate) fn set_draft(&mut self, draft: String) {
         self.uncover_draft();
