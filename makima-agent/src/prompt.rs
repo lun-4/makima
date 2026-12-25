@@ -257,7 +257,9 @@ pub fn assemble(id: PromptId, slots: &ResolvedSlots, instructions: &str, vars: &
     for slot in Slot::iter() {
         out = fill_marker(&out, slot.marker(), &render_slot(slots, id, slot, vars));
     }
-    out.replace(INSTRUCTIONS_MARKER, instructions)
+    out.replace(INSTRUCTIONS_MARKER, instructions.trim_end())
+        .trim_end()
+        .to_owned()
 }
 
 pub(crate) fn append_model_identity(system: &mut String, model: &Model) {
