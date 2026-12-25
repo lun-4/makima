@@ -199,7 +199,7 @@ fn shell_prompt(row: &DisplayMessage) -> Option<ShellPrefix> {
         .flatten()
 }
 
-fn is_shell_row(row: &DisplayMessage) -> bool {
+pub(super) fn is_shell_row(row: &DisplayMessage) -> bool {
     match &row.role {
         DisplayRole::Tool(tool) => tool.id.starts_with(SHELL_ID_PREFIX),
         _ => shell_prompt(row).is_some(),

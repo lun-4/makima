@@ -295,6 +295,48 @@ fn a_resend_keeps_the_rows_of_a_running_shell_command() {
     assert_eq!(app.chats[0].in_progress_count(), 0);
 }
 
+/// The history does not have them, and nobody went back.
+#[test]
+fn a_redraw_keeps_the_rows_of_a_running_shell_command() {
+    const COMMAND: &str = "! make";
+    const OUTPUT: &str = "built";
+    let mut app = test_app();
+    app.redraw_session();
+    let agent = app.chats[0].agent_id.unwrap();
+    app.main_chat().push_user_message(COMMAND);
+    let id = app.shell.reserve_for(agent);
+    app.handle_shell_event(ShellEvent::Start {
+        id: id.clone(),
+        command: "make".into(),
+    });
+    app.redraw_session();
+    assert_eq!(app.chats[0].in_progress_count(), 1);
+    app.handle_shell_event(ShellEvent::Done {
+        id,
+        output: OUTPUT.into(),
+        is_error: false,
+    });
+    assert_eq!(app.chats[0].message_at(0).unwrap().text, COMMAND);
+    assert!(app.chats[0].last_message_text().contains(OUTPUT));
+}
+
+/// Its next event may be minutes away, in a long call.
+#[test]
+fn a_redraw_leaves_a_running_subagent_at_work() {
+    let (mut app, input_rx) = app_with_subagent_actor(TASK_ID);
+    app.submit_prompt(queued_msg("go on"));
+    received_input(&input_rx);
+    let child = app.selected_agent_id().unwrap();
+    let root = bind_test_session_root(&mut app);
+    register_restored_child(&mut app, child, root, TASK_ID, "research");
+
+    app.redraw_session();
+
+    let index = app.agent_chat_index[&child];
+    assert_ne!(index, 0);
+    assert!(!app.chats[index].is_finished());
+}
+
 /// Esc can overtake the redraw a resend asks for. The cut is saved, so the
 /// chat still shows it, above the line that says the turn was cancelled. A
 /// message that had joined the resend is saved too, and goes between them.

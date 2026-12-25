@@ -5,8 +5,8 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use crate::chat::{Chat, ToolHeadings, history_to_display_with_notes};
-use crate::components::DisplayRole;
 use crate::components::{Action, SessionReplacementKind};
+use crate::components::{DisplayMessage, DisplayRole};
 use crate::repaint::Dirty;
 use makima_agent::actor::HistoryChange;
 #[cfg(test)]
@@ -15,14 +15,14 @@ use makima_agent::journal::SessionJournalSnapshot;
 use makima_agent::{AgentId, HistorySnapshot};
 use makima_domain::id::MakimaId;
 use makima_lua::RestoreBatch;
-use makima_lua::ToolHeader;
+use makima_lua::{ToolHeader, TurnStatus};
 use makima_providers::{Message, estimate_message_tokens};
 use makima_storage::session_state::StoredAgentLifecycle;
 use makima_storage::sessions::{ContextEntry, StoredPost, context_entries};
 
 use makima_providers::ModelSettings;
 
-use super::shell::keep_shell_rows;
+use super::shell::{is_shell_row, keep_shell_rows};
 use super::{App, Mode, Notice};
 
 #[cfg(test)]
@@ -217,6 +217,12 @@ impl App {
     }
 
     pub(crate) fn restore_display(&mut self) {
+        self.draw_chats(&HashMap::new());
+    }
+
+    /// Draws every chat from the projection. {shown} is what the chats of the
+    /// agents showed until now.
+    fn draw_chats(&mut self, shown: &HashMap<AgentId, Vec<DisplayMessage>>) {
         self.refresh_session_projection();
         self.restoring = Arc::new(AtomicBool::new(true));
         let batch = RestoreBatch::new(Arc::clone(&self.restoring));
@@ -315,7 +321,9 @@ impl App {
             &posts_for(posts, None),
             (ids, &notes),
         );
-        self.chats[0].load_messages(display);
+        let rows_of = |chat: &Chat| chat.agent_id.and_then(|agent| shown.get(&agent));
+        let rows = rows_of(&self.chats[0]).map_or(&[][..], Vec::as_slice);
+        self.chats[0].load_messages(keep_shell_rows(rows, display));
         self.request_bodies(0, bodies, Some(&batch));
 
         for index in 1..self.chats.len() {
@@ -333,8 +341,16 @@ impl App {
                 &posts_for(posts, self.chats[index].agent_id),
                 (ids, &notes),
             );
-            self.chats[index].load_messages(display);
+            let rows = rows_of(&self.chats[index]).map_or(&[][..], Vec::as_slice);
+            self.chats[index].load_messages(keep_shell_rows(rows, display));
             self.request_bodies(index, bodies, Some(&batch));
+            let agent = self.chats[index].agent_id;
+            let runs = agent
+                .and_then(|agent| self.queue.input(agent))
+                .is_some_and(|input| input.status != TurnStatus::Idle);
+            if runs {
+                continue;
+            }
             let status = self.chats[index]
                 .agent_id
                 .and_then(|id| view.agents.get(&id))
@@ -391,15 +407,26 @@ impl App {
     /// Draws every chat again from the projection, after events were missed.
     /// What the user types and looks at stays.
     pub(crate) fn redraw_session(&mut self) {
-        let shown = self.chats[self.active_chat].agent_id;
+        let in_front = self.chats[self.active_chat].agent_id;
+        let shown = self
+            .chats
+            .iter_mut()
+            .filter_map(|chat| {
+                // What streamed in so far would come once more after what is drawn.
+                chat.flush();
+                let has_shell_rows = chat.messages().iter().any(is_shell_row);
+                Some((
+                    chat.agent_id.filter(|_| has_shell_rows)?,
+                    chat.messages().to_vec(),
+                ))
+            })
+            .collect();
         self.chats.truncate(1);
-        // What streamed in so far would come once more after what is drawn.
-        self.chats[0].flush();
         self.chat_index.clear();
         self.agent_chat_index.clear();
         self.active_chat = 0;
-        self.restore_display();
-        self.active_chat = shown
+        self.draw_chats(&shown);
+        self.active_chat = in_front
             .and_then(|agent| self.agent_chat_index.get(&agent).copied())
             .unwrap_or_default();
         self.pending_dirty |= Dirty::YES;
