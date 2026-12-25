@@ -3,7 +3,7 @@ use crate::app::{Msg, REPLACEMENT_IN_PROGRESS};
 use crate::components::input::Submission;
 use crate::event_loop::lifecycle::{DRAFT_CARRIED, OPEN_PANICKED, Opening, RUNTIME_GONE_ERR};
 use crate::event_loop::lock::{SESSION_DELETED_MSG, mark_runtime_lock_lost};
-use crate::event_loop::unsaved_notice;
+use crate::event_loop::{drain_writers, unsaved_notice};
 use crate::model_id;
 use makima_agent::{ImageMediaType, ImageSource};
 use makima_storage::plugin_session::PluginSession;
@@ -395,6 +395,37 @@ fn shutdown_beats_leases_through_the_storage_drain() {
     event_loop.shutdown();
 
     assert!(saved.load(Ordering::SeqCst));
+}
+
+/// A quit neither waits for the executor to save, nor for longer than its
+/// limit when the store hangs too.
+#[test_case(false; "saves_the_records")]
+#[test_case(true; "ends_at_the_limit_when_the_store_hangs")]
+fn a_blocked_executor_does_not_hold_up_the_storage_drain(store_hangs: bool) {
+    const LIMIT: Duration = Duration::from_millis(50);
+    let (unstick, stuck) = flume::bounded::<()>(0);
+    let harness = RuntimeHarness::new();
+    let runtime = runtime_with_stuck_drain(&harness, stuck);
+    let writer = runtime.checkpoint.clone();
+    let _unstick = store_hangs.then_some(unstick);
+    let (entered, blocked) = flume::bounded(1);
+    let (_unblock, end) = flume::bounded::<()>(0);
+    smol::spawn(async move {
+        entered.send(()).unwrap();
+        let _ = end.recv();
+    })
+    .detach();
+    blocked.recv().unwrap();
+    let limit = if store_hangs { LIMIT } else { HANG_GUARD * 2 };
+    let (drained, done) = flume::bounded(1);
+    let writers = vec![writer.clone()];
+    std::thread::spawn(move || {
+        drain_writers(&writers, limit);
+        let _ = drained.send(());
+    });
+
+    assert_eq!(done.recv_timeout(HANG_GUARD), Ok(()));
+    assert_eq!(unsaved_notice(&writer).is_some(), store_hangs);
 }
 
 /// Shutdown hands back a line for each session whose records were not
