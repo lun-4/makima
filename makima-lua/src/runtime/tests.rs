@@ -1556,6 +1556,7 @@ fn pending_task(lua: &Lua, cancel: CancelToken, deadline: Option<Instant>) -> Pe
         command_depth: 0,
         command_invocation: None,
         pinned_target: None,
+        caller: None,
         call: TaskCall::Plain,
     }
 }
@@ -2142,6 +2143,7 @@ fn cancel_hook_in_a_spawned_task_fires_on_the_inherited_cancel() {
         command_depth: 0,
         command_invocation: None,
         pinned_target: None,
+        caller: None,
         call: TaskCall::Plain,
     };
     let ex = Rc::new(smol::LocalExecutor::new());

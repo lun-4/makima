@@ -486,6 +486,7 @@ fn call_of<'a>(
         tool,
         tool_id: TOOL_ID,
         session_id: None,
+        agent: None,
         origin,
         output_mode: ToolOutputMode::Compact,
         authority,

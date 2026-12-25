@@ -2,7 +2,14 @@ local th = require("makima.test_helpers")
 local case, eq = th.case, th.eq
 
 local NOW = os.time()
-local CTX = {}
+local function in_session(id)
+  return {
+    session_id = function()
+      return id
+    end,
+  }
+end
+local CTX = in_session("one")
 local STORE_ERR = "the store is away"
 local ENTER = { type = "key", key = "enter" }
 local ESC = { type = "key", key = "esc" }
@@ -39,7 +46,7 @@ local function browse(prompts, events, stubs)
   local function press_again(moment)
     if stubs.press_again == moment then
       stubs.press_again = nil
-      keymaps["<C-r>"](nil, CTX)
+      keymaps["<C-r>"](nil, stubs.press_again_in or CTX)
     end
   end
   local waiting
@@ -191,6 +198,11 @@ case("a_press_before_the_window_is_up_opens_no_second_one", function()
   for _, moment in ipairs({ "list", "open_win" }) do
     eq(browse({ prompt(1, "a") }, {}, { press_again = moment }).windows, 1, moment)
   end
+end)
+
+case("a_list_that_waits_in_another_session_blocks_none", function()
+  local stubs = { press_again = "open_win", press_again_in = in_session("two") }
+  eq(browse({ prompt(1, "a") }, {}, stubs).windows, 2)
 end)
 
 case("an_error_does_not_block_the_next_press", function()

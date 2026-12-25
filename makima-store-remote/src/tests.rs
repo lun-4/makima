@@ -8,17 +8,21 @@ use async_tungstenite::tungstenite::Message;
 use async_tungstenite::{WebSocketStream, accept_async, client_async_with_config};
 use event_listener::Listener;
 use futures_lite::{AsyncReadExt, FutureExt, StreamExt};
+use makima_agent::ToolOutput;
 use makima_agent::session::writer::{Record, SessionWriter, StoredSession};
+use makima_domain::id::MakimaId;
 use makima_domain::{LockExt, ModelId};
 use makima_providers::test_util::noise_image;
 use makima_providers::{ContentBlock, ImageSource, Message as ChatMessage, compress_image};
+use makima_storage::StateDir;
+use makima_storage::calls::{CallEnd, CallOp, CallStart};
 use makima_storage::session_lock::STALE_AFTER;
 use makima_storage::sessions::publish_new_session;
 use makima_storage::store::contract::ManualClock;
 use makima_storage::store::sqlite::DB_FILE;
 use makima_storage::store::{
     AppendAck, CwdKey, LeaseToken, ListFilter, LockBeat, MAX_RECORD_BYTES, NewSession, RecordIn,
-    RecordPage, SqliteStore, Store, StoreError, StoreStatus, StoredRecord,
+    RecordPage, SqliteStore, Store, StoreError, StoreStatus, StoredRecord, install, uninstall,
 };
 use rusqlite::TransactionBehavior;
 use serde_json::Value;
@@ -36,6 +40,7 @@ use crate::protocol::{
 use crate::server::{Limits, NOT_READING, Server};
 
 const LOOPBACK: &str = "127.0.0.1:0";
+const LATER: &str = "a small message after the large one";
 const PID: u32 = 11;
 const THIEF_PID: u32 = 12;
 const SESSION: &str = "CNK1hV6GWoysH3KQMm5wu";
@@ -856,10 +861,10 @@ fn new_session_larger_than_a_message_is_published_whole() {
 /// A record at the limit fits in one message both ways, with what JSON escaping
 /// adds to it. Only the sizes are checked: a debug build on a loaded machine can
 /// take longer to send this much than a call may.
-#[test]
-fn record_at_the_write_limit_fits_in_a_message() {
-    const QUOTED: &str = "a\"";
-    let payload = QUOTED.repeat(MAX_RECORD_BYTES / QUOTED.len());
+#[test_case("x", 1 ; "plain_text")]
+#[test_case("\"", 2 ; "quotes")]
+fn record_at_the_write_limit_fits_in_a_message(unit: &str, escaped: usize) {
+    let payload = unit.repeat(MAX_RECORD_BYTES / escaped);
     let append = Request::Append {
         lease: stranger_lease(),
         session_id: SESSION.to_owned(),
@@ -929,6 +934,109 @@ fn image_saved_on_the_host_can_be_read_remotely() {
     };
     assert!(compress_image(image, usize::MAX).is_some(), "unreadable");
     drop(client);
+    running.stop();
+}
+
+fn text_message(session: &StoredSession, text: String) -> Record {
+    Record::Msg {
+        id: MakimaId::generate(),
+        agent: session.id.to_string().parse().unwrap(),
+        d: ChatMessage::user(text),
+    }
+}
+
+/// One text the server cannot take must not cost the records after it. A text
+/// is cut by what it takes in a message, not by its own length.
+#[test_case("x", 65 << 20 ; "plain_text")]
+#[test_case("\"", 17 << 20 ; "quotes")]
+#[test_case("\u{1b}", 10 << 20 ; "control_characters")]
+fn a_text_over_the_limit_does_not_end_the_saving(unit: &str, bytes: usize) {
+    let harness = Harness::new();
+    let running = harness.start();
+    let client = Arc::new(harness.client());
+    let session = StoredSession::new(ModelId::new("p", "m"), CWD);
+    let writer = SessionWriter::with_store(Arc::clone(&client) as Arc<dyn Store>, &session);
+
+    for text in [unit.repeat(bytes), LATER.to_owned()] {
+        smol::block_on(writer.append(vec![text_message(&session, text)])).unwrap();
+    }
+
+    assert_eq!(writer.status().unsaved_records, 0);
+    let saved: Vec<String> = client
+        .load_all(&session.id.to_string())
+        .unwrap()
+        .iter()
+        .filter_map(
+            |record| match serde_json::from_str(&record.payload).unwrap() {
+                Record::Msg { d, .. } => d.first_text_content().map(str::to_owned),
+                _ => None,
+            },
+        )
+        .collect();
+    let [first, later] = saved.as_slice() else {
+        panic!("expected two messages, got {}", saved.len());
+    };
+    assert_eq!(later, LATER);
+    assert!(first.contains(&bytes.to_string()) && first.len() < LATER.len() * 10);
+    drop(client);
+    running.stop();
+}
+
+/// The output of an `edit` holds the whole file twice. The session opens in a
+/// VM without it, and says so.
+#[test]
+fn an_edit_of_a_large_file_on_the_host_opens_through_the_server() {
+    const FILE_BYTES: usize = 22 << 20;
+    const ROW: &str = "  {\"id\": \"0123456789\", \"tags\": [\"a\", \"b\"]},\n";
+    const EDIT: &str = "edit-1";
+    const SUMMARY: &str = "edited data.json";
+    let harness = Harness::new();
+    let running = harness.start();
+    let session = StoredSession::new(ModelId::new("p", "m"), CWD);
+    let store = Arc::clone(&harness.store) as Arc<dyn Store>;
+    let writer = SessionWriter::with_store(store, &session);
+    let before = ROW.repeat(FILE_BYTES / ROW.len());
+    let after = format!("{before}{ROW}");
+    let files = before.len() + after.len();
+    let edit = [
+        CallOp::Opened(CallStart {
+            tool: EDIT.to_owned(),
+            ..CallStart::default()
+        }),
+        CallOp::Ended(CallEnd::of(ToolOutput::Diff {
+            path: CWD.to_owned(),
+            before,
+            after,
+            summary: SUMMARY.to_owned(),
+        })),
+    ];
+    let mut records: Vec<_> = edit
+        .into_iter()
+        .map(|d| Record::Call {
+            id: EDIT.to_owned(),
+            d,
+        })
+        .collect();
+    records.push(text_message(&session, LATER.to_owned()));
+    smol::block_on(writer.append(records)).unwrap();
+
+    let vm = tempfile::tempdir().unwrap();
+    let state = StateDir::from_path(vm.path().to_path_buf());
+    install(&state, Arc::new(harness.client()));
+    let opened = StoredSession::load(session.id, &state).unwrap();
+
+    let shown = opened.calls().output(EDIT).unwrap().as_display_text();
+    assert!(
+        shown.starts_with(SUMMARY) && shown.contains(&files.to_string()),
+        "{shown:?}"
+    );
+    let texts: Vec<_> = opened
+        .messages()
+        .iter()
+        .map(ChatMessage::first_text_content)
+        .collect();
+    assert_eq!(texts, [Some(LATER)]);
+    uninstall(&state);
     running.stop();
 }
 

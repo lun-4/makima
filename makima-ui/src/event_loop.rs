@@ -220,6 +220,8 @@ impl ShutdownReport {
 
 pub enum StartupSessions {
     Open(Box<AppSession>),
+    /// The last session, or a new one when its log cannot be read.
+    Latest(Box<AppSession>),
     Reload(Vec<Arc<SessionJournalSnapshot>>),
 }
 
@@ -531,8 +533,10 @@ impl<'t> EventLoop<'t> {
         let result = loop {
             self.sync_orchestration();
             dirty |= self.tick();
-            if self.sessions[self.focused].app.take_pending_bell() {
-                terminal::ring_bell();
+            for runtime in &mut self.sessions {
+                if runtime.app.take_pending_bell() {
+                    terminal::ring_bell();
+                }
             }
             match self.drain_channels() {
                 Ok(d) => dirty |= d,
@@ -820,6 +824,7 @@ impl<'t> EventLoop<'t> {
             runtime_dirty |= session_dirty;
             rt.view_dirty |= runtime_dirty == Dirty::YES;
             rt.poll_view_flags();
+            rt.poll_restore_end();
             dirty |= runtime_dirty;
             if !actions.is_empty() {
                 login_actions.push((i, actions));

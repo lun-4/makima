@@ -23,7 +23,7 @@ use crate::api::util::lua_serde::{
 };
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::orchestration::{self, TrustedTarget};
-use crate::runtime::{enqueue_callback, event_depth};
+use crate::runtime::{enqueue_callback, event_depth, tool_call_agent};
 
 static NEXT_AUTOCMD_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -418,6 +418,10 @@ fn dispatch_snapshot(
         return Ok(());
     }
     let target = agent.and_then(|agent| event_target(lua, agent));
+    let caller = match (agent, &data) {
+        (None, EventData::Plugin(_)) => tool_call_agent(lua),
+        _ => agent.cloned(),
+    };
     let handle = match agent {
         Some(agent) => lookup_agent(agent.manager(), agent.id(), lua)
             .ok()
@@ -443,7 +447,15 @@ fn dispatch_snapshot(
             .load(CALLBACK_WRAPPER)
             .set_name("=autocmd_callback")
             .call::<Function>((entry.callback, ev, keep))?;
-        enqueue_callback(lua, work, entry.plugin, event, entry.cancel, target.clone())?;
+        enqueue_callback(
+            lua,
+            work,
+            entry.plugin,
+            event,
+            entry.cancel,
+            target.clone(),
+            caller.clone(),
+        )?;
     }
     Ok(())
 }

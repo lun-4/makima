@@ -290,6 +290,10 @@ impl RuntimeChannels {
         self.session.activate();
     }
 
+    pub(crate) fn release_load_memory(&self) -> bool {
+        self.session.release_load_memory()
+    }
+
     pub(crate) fn cwd_slot(&self) -> Arc<ArcSwap<PathBuf>> {
         Arc::clone(&self.cwd)
     }
