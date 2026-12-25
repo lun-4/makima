@@ -125,7 +125,7 @@ makima.api.set_slot("tool.bash.output", function(prev, out, ctx)
 end)
 ```
 
-A replacement table has to carry `text`. One without it counts as no answer, and is logged. Set `is_error` to turn a success into a failure, or a failure into a success.
+A replacement table has to carry `text`. One without it [holds the output back](#broken-output-layers). Set `is_error` to turn a success into a failure, or a failure into a success.
 
 ### Redacting output
 
@@ -168,8 +168,8 @@ makima.api.set_slot("tool.edit.output", function(prev, out, ctx)
 end)
 ```
 
-An `output` that is no longer a valid diff fails the call, with an error that
-names the slot. Two things are not a layer's to change: the instruction files
+An `output` that is no longer a valid diff
+[holds the result back](#broken-output-layers). Two things are not a layer's to change: the instruction files
 that a `read` loads, which are not part of `text`, and the pixels of an image.
 
 To hold back the whole result, pixels included, return `nil` and a reason, as an
@@ -203,6 +203,49 @@ MCP output slots receive the complete text before output limiting or saving. A s
 
 Limits apply to `text`, after the layers ran. A diff is not limited.
 
+### Broken output layers
+
+The layer that broke may be the one that takes a key out, and makima cannot tell
+it from one that counts lines. So when an output layer throws, returns something
+that is no answer, or lacks the permission to run, the call fails and nobody gets
+its output, whatever the other layers say. You and the model read which plugin it
+was, and where:
+
+```
+output held back: the layer of plugin 'makima_init.global' on tool.bash.output (~/.config/makima/init.lua:3) raised an error on line 5: attempt to index nil. This can happen to every output of the tool until the layer is fixed or removed and makima is reloaded with /reload. The call may have run all the same.
+```
+
+The first place is where the layer begins, and the line is where it broke. If that
+is in a file you `require`, the message names the file too. The text of the error
+is missing, also in the log, since it can quote the output. What a layer leaves to
+[`makima.defer_fn`](/docs/lua-api/#makima-defer_fn) or an async task is not part of
+its answer, so an error there goes to the log as it is.
+
+Two cases read differently:
+
+- A layer can run out of memory although nothing is wrong with it. All plugins share
+  512 MiB, and a layer that copies an output of some 60 MB can need more. The message
+  names the limit, and a shorter output may pass.
+- A call that was refused did not run, so its refusal stands: "Permission denied for
+  `bash`", with what you typed for the model, but without the command. An input layer
+  can have put a value into the command that only your output layer takes out.
+
+A layer that stops an output with `nil, reason` is not broken, and its reason stands
+also when a layer around it breaks. The reason goes to the model as you wrote it. So
+do not hand on the error of a `pcall` there, because that is the text that can quote
+the output.
+
+If a layer only looks on, its mistakes need not cost you the output. Let it catch
+them:
+
+```lua
+makima.api.set_slot("tool.bash.output", function(prev, out, ctx)
+  pcall(count_lines, out.text)
+end)
+```
+
+Do not do this around a layer that takes something out.
+
 ## Rules
 
 **Permissions judge what runs.** An input layer runs before the schema check and
@@ -211,9 +254,11 @@ something else. The prompt you see names the rewritten call.
 
 **A layer borrows the tool's capability.** Wrapping `tool.bash.input` decides
 what bash runs, so the plugin holding that layer needs `run`, the capability the
-bash tool declares. A layer from a plugin without it is skipped and the rest of
-the chain still runs. The check happens per call, so a missing grant shows up in
-debug logs rather than as a warning at load.
+bash tool declares. An input layer from a plugin without it is skipped and the
+rest of the chain still runs. The check happens per call, so a missing grant shows
+up in debug logs rather than as a warning at load. An output layer without it
+cannot do its work, so it [holds the output back](#broken-output-layers), and the
+message says which permission is missing.
 
 | Tool | A layer needs |
 | --- | --- |
@@ -229,8 +274,10 @@ A layer may wait within a window. Chains are async, so a layer can read a file o
 
 Cancellation stops an input layer's call before the tool runs. Cancellation during an output layer replaces the output with a cancellation error. The tool's work is already done, but its unfiltered output is not returned or saved.
 
-**A broken layer is skipped.** If a layer throws, the chain continues as if it
-had passed the value along, and the error is logged with the plugin name.
+**A broken input layer is skipped.** If it throws, or returns something that is no
+answer, the chain continues as if it had passed the value along, and the mistake
+is logged with the plugin name. A broken output layer
+[holds the output back](#broken-output-layers).
 
 **Order is registration order.** The last layer registered is the outermost one
 and sees the value first. Package load order decides this, so avoid writing two
@@ -248,7 +295,7 @@ can leave it.
 **No output gets past its layers.** If the chain itself gives no answer, the call
 fails and the output is held back, since a layer could have taken a key out of
 it. The same goes for a call that began under a layer whose plugin was unloaded
-before the call ended. An input goes on as it was.
+before the call ended, and the message names the plugin. An input goes on as it was.
 
 **History keeps the call the model wrote.** The tool header, the permission
 prompt, and the tool result show what ran. If a rewrite changes what the call
@@ -282,9 +329,9 @@ for _, tool in ipairs(makima.api.get_tools()) do
 end
 ```
 
-Most builtins declare no capability, so this loop only does anything for a plugin
-granted every permission. Run it from a plugin without them and each layer is
-skipped when its tool is called.
+Most builtins declare no capability, so this loop only works for a plugin
+granted every permission. Run it from a plugin without them and the output of each
+of these tools is held back.
 
 This sees the tools registered so far, so run it from `init.lua`, which loads
 after the builtin plugins. It also misses MCP tools, which arrive when their
@@ -333,12 +380,14 @@ The two differ in what happens when something breaks:
 | --- | --- | --- |
 | Scope | every agent | one agent |
 | How many | a chain of layers | one; setting again replaces it, `nil` removes it |
-| A layer or hook throws | skipped, the call goes on (fail open) | the call is rejected (fail closed) |
-| Bad answer, timeout, plugin host gone | the value is left alone | the call is rejected |
+| A layer or hook throws | input: skipped, the call goes on (fail open). Output: held back (fail closed) | the call is rejected (fail closed) |
+| Bad answer, plugin host gone | input: left alone. Output: held back | the call is rejected |
+| Timeout | the call ends with a deadline error, and no output is shown | the call is rejected |
 
-Slots are opinions about a call, so a broken one should not stop your work. An
-agent hook is a guard you put on purpose, so a broken one must not let calls
-through. A rejection the host makes for a broken hook reads
+An input layer is an opinion about a call, so a broken one should not stop your
+work. An output layer can be what keeps a key from the model, and an agent hook is
+a guard you put on purpose, so a broken one must not let anything through. A
+rejection the host makes for a broken agent hook reads
 `tool call rejected: the agent's pre-tool-call hook failed`.
 
 The hook lives in memory only. It is cleared when the plugin that set it

@@ -100,13 +100,17 @@ pub struct HookCall<'a> {
 /// The plugins with a layer on one stage of one tool.
 pub type Layers = Arc<[Arc<str>]>;
 
-/// How a hook answered. Broken layers can return `Unchanged`; dispatch denies
-/// output when its hook is cancelled or exceeds the deadline.
+/// How a hook answered. Dispatch denies an output itself when the hook is
+/// cancelled or exceeds the deadline.
 #[derive(Debug)]
 pub enum Verdict {
     Unchanged,
     Replaced(Value),
     Denied(String),
+    /// Nobody filtered the output, because the hook broke in the way this says,
+    /// without a word of the output. A hook that breaks on an input leaves it
+    /// [`Unchanged`](Self::Unchanged).
+    Broken(String),
 }
 
 /// Set by a [`PreToolVerdict::Abort`] and shared by every call of one turn,

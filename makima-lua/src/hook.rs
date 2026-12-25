@@ -23,7 +23,7 @@ use crate::api::util::ctx::LuaCtx;
 use crate::orchestration::PluginAuthority;
 use crate::runtime::{HookRun, PreToolHookRun, Request};
 
-pub const OUTPUT_HELD_BACK: &str = "output held back: the layers on";
+const OUTPUT_HELD_BACK: &str = "output held back: the layers on";
 const NO_VERDICT: &str = "gave no answer";
 
 pub(crate) struct SlotHook {
@@ -82,7 +82,7 @@ impl ToolHook for SlotHook {
 pub(crate) fn no_verdict(stage: HookStage, slot: &str) -> Verdict {
     match stage {
         HookStage::Input => Verdict::Unchanged,
-        HookStage::Output => Verdict::Denied(format!("{OUTPUT_HELD_BACK} {slot} {NO_VERDICT}")),
+        HookStage::Output => Verdict::Broken(format!("{OUTPUT_HELD_BACK} {slot} {NO_VERDICT}")),
     }
 }
 
