@@ -1461,6 +1461,27 @@ impl SessionJournal {
             }))
     }
 
+    /// The last message before {turn} took its input, or `None` while it has
+    /// not. A turn that goes on after a restart records its input again, so
+    /// the oldest record counts.
+    pub(crate) fn message_before_turn(&self, turn: TurnId) -> Option<Option<MakimaId>> {
+        self.projection()
+            .state
+            .iter()
+            .rev()
+            .take_while(|record| record.change.admitted_turn() != Some(turn))
+            .filter_map(|record| match &record.change {
+                StateChange::TurnInput {
+                    turn: started,
+                    input: None,
+                    after_message,
+                    ..
+                } if *started == turn => Some(*after_message),
+                _ => None,
+            })
+            .last()
+    }
+
     pub fn checkpoint_snapshot(&self) -> Result<SessionJournalSnapshot, String> {
         let state = self.lock();
         if let Some(error) = state.conversion_errors.values().next() {

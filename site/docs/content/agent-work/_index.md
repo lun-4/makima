@@ -17,7 +17,7 @@ An open agent without a running instance is dormant. Loading a session restores 
 
 ### Restart
 
-When a saved session is reopened after a quit or crash, unfinished turns continue by default, including the root turn and any subagent turns. A queued `/compact` keeps its place in the queue. Messages held after an error stay in the queue until the user sends another message or cancels them. Makima requests a reply again if it was cut off while streaming. A resumable tool call runs or waits again. For example, `question` asks again and `task_wait` resumes waiting. For other in-flight calls, Makima sends the model this result instead of retrying the call:
+When a saved session is reopened after a quit or crash, unfinished turns continue by default, including the root turn and any subagent turns. A queued `/compact` keeps its place in the queue. Messages held after an error stay in the queue until the user sends another message or cancels them. Makima requests a reply again if it was cut off while streaming. A reply that was complete is kept and not requested again: a subagent that had answered and was waiting for its own subagents goes on waiting, and its parent gets the answer. A resumable tool call runs or waits again. For example, `question` asks again and `task_wait` resumes waiting. For other in-flight calls, Makima sends the model this result instead of retrying the call:
 
 > This tool call was interrupted when makima stopped. It may have partly run. Check the current state before retrying, then continue your task.
 

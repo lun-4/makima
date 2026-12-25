@@ -113,7 +113,7 @@ A session the store does not have is not saved before `SessionJournalSnapshot::h
 
 `PreparedSession::publish` installs the prepared state and returns a `SessionHandle`. `SessionHandle::activate` releases recovered runners after the frontend installs its routing and presentation. The TUI uses the phases separately for tab replacement. `reuse` transfers saved session resources for same-session replacement, and `close` shuts down the runtime.
 
-Recovery rebuilds runtime providers, tools, permissions, and authority from current registrations and saved state. It continues unfinished turns with their recorded turn IDs, including child turns and parents waiting on them. It requests a cut-off streaming reply again. It reissues only in-flight tool calls marked resumable and inserts an interruption result for the rest. `MAKIMA_CONTINUE_ALL_AGENTS=0` records unfinished turns as `Interrupted` instead. Messages that had joined such a turn of the main agent and that it had not taken are admitted again in the same commit, as input held for the user. Those of a subagent are not: its parent hears that the turn failed and can send its message again. See [Restart](../site/docs/content/agent-work/_index.md#restart) for the user-visible notice and tool result.
+Recovery rebuilds runtime providers, tools, permissions, and authority from current registrations and saved state. It continues unfinished turns with their recorded turn IDs, including child turns and parents waiting on them. It requests a cut-off streaming reply again, but not a reply that was saved (see [Answers saved before a restart](#answers-saved-before-a-restart)). It reissues only in-flight tool calls marked resumable and inserts an interruption result for the rest. `MAKIMA_CONTINUE_ALL_AGENTS=0` records unfinished turns as `Interrupted` instead. Messages that had joined such a turn of the main agent and that it had not taken are admitted again in the same commit, as input held for the user. Those of a subagent are not: its parent hears that the turn failed and can send its message again. See [Restart](../site/docs/content/agent-work/_index.md#restart) for the user-visible notice and tool result.
 
 Child result and delivery records key by `(AgentId, TurnId)`. Recovery reconstructs pending deliveries but does not deliver a consumed or withdrawn result again. This is independent of best-effort presentation events.
 
@@ -122,6 +122,22 @@ Background calls use `StateChange::BackgroundCall` records, keyed by `CallScope:
 A restored call result never starts a turn or reactivates an agent, so that opening a session runs nothing because of it. `ActorState::delivery_wakes` skips it, while child reports wake their parent as before. The first turn of the root after a restart adds a note that lists the open descendants that hold a restored result. It is built from the journal at that moment, and a process-wide set of session ids keeps it from repeating when the same process opens the session again. It leaves out agents with an unfinished turn, which see their results in that turn.
 
 `/reload-context` can run from any agent. It reloads the session's recorded context and journals it on the root. Children retain the system prompt resolved at spawn.
+
+### Answers saved before a restart
+
+A final reply is saved at once. The result of its turn follows only after the steps that can still extend the turn: joined messages, the check for required output, and the wait for reporting children, which can take many minutes. A turn that a restart stops in between goes on with these steps. `History::saved_answer` finds the reply, the result takes its text from there, and no request goes out unless one of the steps needs one. The compaction that a long reply calls for waits for that request too, and so do the errors of the setup and the preparation of the provider. A subagent that cannot be reactivated fails its turn, and the failure carries the saved answer.
+
+Nothing in a saved reply says why it ended or which turn it belongs to. A message at the end of a history counts as the answer of the turn that continues under three rules:
+
+- A reply that the turn goes on from, because the token limit cut it off or because it was empty after tool calls, is saved in one record with the prompt for the next request (`History::push_unfinished_reply`).
+- The reply must be newer than the turn. The oldest `TurnInput` record of the turn names the message before its input. A turn that a child report started has added nothing until it takes the report, and the reply at the end is then from an earlier turn.
+- The last request must have held every message but the reply (`ConversationState::sent`). An MCP prompt can end with an assistant message, which looks like a reply but was never asked for.
+
+One case passes all three rules without being an answer: an MCP prompt that is a single assistant message, sent right after a turn that failed once its request was out, when makima stops before the request of the prompt goes out. The history looks the same as after a resend. The prompt then ends its turn as its own answer. Text that a user typed cannot get there, because it is a user message.
+
+Makima versions before these rules wrote the cut-off reply and its prompt as two records, one right after the other. If such a version died between the two, its reply counts as the answer. This is the cheap mistake: the user sees a reply that breaks off and can send a message or `/resend`, while the other choice would repeat every finished answer in older files.
+
+Recovery reactivates parents before their children. A dormant child has no ticket, so `join_children` first waits until recovery has reactivated each reporting child with an unfinished turn or has failed that turn. A turn that only holds input for the user does not count. Recovery never fails it, so a parent would wait forever for a child that cannot come back.
 
 ### Legacy import identity
 

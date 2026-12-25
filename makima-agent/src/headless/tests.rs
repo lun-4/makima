@@ -36,7 +36,7 @@ use makima_storage::session_state::{
     MAX_INLINE_TURN_RESULT_BYTES, StoredDelivery, StoredDeliveryOp, StoredPayload,
     StoredStateRecord, StoredTurnOrigin,
 };
-use makima_storage::sessions::{SESSIONS_DIR, Session, offload_dir};
+use makima_storage::sessions::{SESSIONS_DIR, Session, load_jsonl, offload_dir};
 use makima_storage::store::{MAX_RECORD_BYTES, install};
 use makima_storage::test_util::test_record;
 use std::collections::BTreeMap;
@@ -5149,4 +5149,128 @@ fn blocked_mcp_names_are_not_advertised(blocked: &str, expected: &[&str]) {
         crate::mcp::test_support::stub_session(&[("srv.fetch_issue", "Fetch a GitHub issue")]);
     let filter = ToolFilter::All.excluding(&[blocked]);
     assert_eq!(advertised_tool_names(&base, &filter, Some(&mcp)), expected);
+}
+
+const CUT_OFF: &str = "a reply the token limit cut off";
+const REQUEST_TOKENS: u32 = 7;
+
+fn billed_response(text: &str, stop_reason: StopReason) -> StreamResponse {
+    StreamResponse {
+        usage: TokenUsage {
+            input: REQUEST_TOKENS,
+            ..Default::default()
+        },
+        stop_reason: Some(stop_reason),
+        ..response(text)
+    }
+}
+
+/// The saved session at each point where a crash can stop {turn} between its
+/// input and its result.
+fn crash_points(
+    storage: &StateDir,
+    session_id: MakimaId,
+    turn: TurnId,
+) -> Vec<Session<Message, TokenUsage, ToolOutput>> {
+    let records = storage
+        .store()
+        .unwrap()
+        .load_all(&session_id.to_string())
+        .unwrap();
+    let mut saved = String::new();
+    records
+        .iter()
+        .filter_map(|record| {
+            saved.push_str(&record.payload);
+            saved.push('\n');
+            let session: Session<Message, TokenUsage, ToolOutput> =
+                load_jsonl(saved.as_bytes(), &storage.path().to_string_lossy()).unwrap();
+            let state = session.latest_state().unwrap();
+            let scope = state.scopes.get(&session.root_agent_id())?;
+            (scope.admitted.contains_key(&turn) && !scope.turn_inputs.contains_key(&turn))
+                .then_some(session)
+        })
+        .collect()
+}
+
+/// A turn that a crash stops after any of its records ends with one whole
+/// answer. An answer that was saved is not asked for again, a reply that the
+/// token limit cut off goes on, and no request ends with a reply, which some
+/// models refuse. The last request can be sent again as before.
+#[test_case(false, false ; "answer")]
+#[test_case(true, false ; "cut_off_reply")]
+#[test_case(false, true ; "answer_to_a_resend")]
+#[test_case(true, true ; "cut_off_reply_to_a_resend")]
+fn a_crash_at_any_point_of_a_turn_keeps_its_answer(cut_off: bool, resent: bool) {
+    smol::block_on(async {
+        let answer = || billed_response(SAVED_OUTPUT, StopReason::EndTurn);
+        let directory = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
+        let (session_id, resendable) = resendable_session(&storage).await;
+        let load = |storage: &StateDir| {
+            Session::<Message, TokenUsage, ToolOutput>::load(session_id, storage).unwrap()
+        };
+        let cut = cut_off.then(|| billed_response(CUT_OFF, StopReason::MaxTokens));
+        let provider = MockProvider::replying(cut.into_iter().chain([answer()]).collect());
+        let (handle, journal) = reopen_on(
+            &storage,
+            load(&storage),
+            scripted_registry(),
+            provider,
+            false,
+        )
+        .await;
+        let turn = if resent {
+            resend_request(&resident_root(&handle).await, resendable).unwrap()
+        } else {
+            bounded(handle.input_tx.admit(first_input())).await.unwrap()
+        };
+        bounded(turn.wait()).await;
+        bounded(journal.flush()).await.unwrap();
+        bounded(handle.task.cancel()).await;
+        let turn = turn.turn_id();
+
+        let mut kept = 0;
+        for crashed in crash_points(&storage, session_id, turn) {
+            let directory = tempfile::tempdir().unwrap();
+            let storage = StateDir::from_path(directory.path().to_path_buf());
+            let mut expected = crashed.messages().to_vec();
+            let answered = expected.last() == Some(&answer().message);
+            if !answered {
+                expected.push(answer().message);
+            }
+            let spent = crashed.token_usage.input;
+            let recorder =
+                MockProvider::repeating(|| billed_response(SAVED_OUTPUT, StopReason::EndTurn));
+            let requests = recorder.requests.clone();
+            let (handle, journal) =
+                reopen_on(&storage, crashed, scripted_registry(), recorder, true).await;
+            let actor = resident_root(&handle).await;
+            let result = bounded(actor.turn_ticket(turn).unwrap().wait_result()).await;
+
+            assert!(matches!(result.outcome, TurnOutcome::Completed { .. }));
+            assert_eq!(result.text, SAVED_OUTPUT);
+            bounded(journal.flush()).await.unwrap();
+            assert_eq!(load(&storage).messages(), expected);
+            let sent: Vec<_> = requests.drain().map(|request| request.messages).collect();
+            assert_eq!(sent.len(), usize::from(!answered));
+            assert!(
+                sent.iter()
+                    .all(|request| request.last().unwrap().role == Role::User)
+            );
+            let asked = REQUEST_TOKENS * u32::try_from(sent.len()).unwrap();
+            assert_eq!(result.outcome.usage().input, asked);
+            assert_eq!(load(&storage).token_usage.input, spent + asked);
+
+            let resent = resend_request(&actor, turn).unwrap();
+            bounded(resent.wait()).await;
+            assert_eq!(
+                requests.try_recv().unwrap().messages,
+                expected[..expected.len() - 1]
+            );
+            bounded(handle.task.cancel()).await;
+            kept += usize::from(answered);
+        }
+        assert_ne!(kept, 0);
+    });
 }

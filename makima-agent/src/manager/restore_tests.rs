@@ -28,9 +28,9 @@ use makima_providers::{TokenUsage, provider::BoxFuture};
 use makima_storage::StateDir;
 use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::session_state::{
-    StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredAgentRecord, StoredAgentSpec,
-    StoredDelivery, StoredDeliveryOp, StoredJoinedInput, StoredModeCeiling, StoredOffloadRef,
-    StoredPayload, StoredTurnOrigin,
+    MAX_INLINE_TURN_RESULT_BYTES, StateChange, StoredAgentConfig, StoredAgentLifecycle,
+    StoredAgentRecord, StoredAgentSpec, StoredDelivery, StoredDeliveryOp, StoredJoinedInput,
+    StoredModeCeiling, StoredOffloadRef, StoredPayload, StoredTurnOrigin, StoredTurnStatus,
 };
 use makima_storage::sessions::Session;
 use makima_storage::test_util::test_record;
@@ -59,7 +59,7 @@ use crate::{
     message_labels::MessageConfigs,
     session::writer::SessionWriter,
     test_util::{HANG_GUARD, MockBackend, poll_until},
-    tools::ToolRegistry,
+    tools::{ToolRegistry, offload::OffloadStore},
 };
 use crate::{CompactionOutcome, ConfigChange, ConfigPatch};
 
@@ -1105,6 +1105,28 @@ fn records() -> [StoredAgentRecord; RETAINED_AGENTS] {
     .unwrap()
 }
 
+fn reporting_spec() -> StoredAgentSpec {
+    StoredAgentSpec {
+        model: Default::default(),
+        system: String::new(),
+        replace_system: false,
+        tools: Vec::new(),
+        audience: String::new(),
+        mcp: false,
+        output_schema: None,
+        name: None,
+        silent: false,
+        auto_deliver: true,
+        inherit_provider: true,
+        plugin: None,
+        fork: None,
+        mode_ceiling: StoredModeCeiling {
+            restrict_write_to: None,
+            tools: None,
+        },
+    }
+}
+
 fn journal(records: &[StoredAgentRecord]) -> Arc<SessionJournal> {
     let journal = Arc::new(SessionJournal::default());
     let saved_config = StoredAgentConfig {
@@ -1980,23 +2002,13 @@ fn widened_restored_ceiling_fails_before_actor_or_journal_mutation(write: bool) 
         let mut records = records();
         let id = records[1].id;
         records[1].spec = Some(StoredAgentSpec {
-            model: Default::default(),
-            system: String::new(),
-            replace_system: false,
-            tools: Vec::new(),
-            audience: String::new(),
-            mcp: false,
-            output_schema: None,
-            name: None,
             silent: true,
             auto_deliver: false,
-            inherit_provider: true,
-            plugin: None,
-            fork: None,
             mode_ceiling: StoredModeCeiling {
                 restrict_write_to: write.then(|| "allowed".into()),
                 tools: (!write).then(|| vec!["read".into()]),
             },
+            ..reporting_spec()
         });
         let journal = journal(&records);
         let before = journal.checkpoint_snapshot().unwrap();
@@ -3590,6 +3602,259 @@ fn restored_exact_and_latest_waits_pin_the_admission_before_activation(fail: boo
             assert!(matches!(exact, crate::TurnOutcome::Completed { .. }));
         }
         assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+    });
+}
+
+fn admit(journal: &SessionJournal, agent: AgentId, origin: StoredTurnOrigin) -> TurnId {
+    let turn = TurnId::generate();
+    commit_changes(journal, agent, [StateChange::Admitted { turn, origin }]);
+    turn
+}
+
+fn child_of(parent: &StoredAgentRecord, spec: StoredAgentSpec) -> StoredAgentRecord {
+    StoredAgentRecord {
+        depth: parent.depth + 1,
+        spec: Some(spec),
+        ..test_record(AgentId::generate(), Some(parent.id))
+    }
+}
+
+fn reporting(backend: MockBackend) -> ResidentAgent {
+    ResidentAgent {
+        backend: Box::new(backend),
+        initialize: Some(Box::new(|initialization: ResidentInitialization| {
+            Box::pin(async move {
+                initialization
+                    .configure_parent_delivery(true)
+                    .map_err(|error| ReactivationError::Initialization(error.to_string()))
+            })
+        })),
+        ..resident()
+    }
+}
+
+/// A restored parent whose turn has only the wait for its children left.
+struct JoiningParent {
+    /// Whether the turn had to wait at all.
+    waits: flume::Receiver<bool>,
+    /// How many reports it got.
+    reports: flume::Receiver<usize>,
+}
+
+impl JoiningParent {
+    async fn start(manager: &AgentManagerHandle, id: AgentId) -> Self {
+        let (waiting, waits) = flume::bounded(1);
+        let (joined, reports) = flume::bounded(1);
+        let backend = MockBackend::STRICT.with_turn(move |_, context, _, _| {
+            let (waiting, joined) = (waiting.clone(), joined.clone());
+            Box::pin(async move {
+                let inbox = context.inbox.unwrap();
+                inbox.instructions_submitted();
+                {
+                    let mut join = inbox.join_children();
+                    let waits = poll_once(join.as_mut()).await.is_none();
+                    waiting.send(waits).unwrap();
+                    if waits {
+                        join.await;
+                    }
+                }
+                joined.send(inbox.drain_completions().len()).unwrap();
+                BackendResult::EnteredRun(TurnOutcome::completed(
+                    context.agent_id,
+                    context.turn_id.unwrap(),
+                    TokenUsage::default(),
+                    0,
+                    DoneReason::EndTurn,
+                ))
+            })
+        });
+        manager
+            .ensure_resident_with(id, |_| async { Ok(reporting(backend)) })
+            .await
+            .unwrap();
+        Self { waits, reports }
+    }
+
+    async fn reports(&self) -> usize {
+        or(async { self.reports.recv_async().await.unwrap() }, async {
+            smol::Timer::after(HANG_GUARD).await;
+            panic!("the parent still waits for its children");
+        })
+        .await
+    }
+}
+
+/// After a restart an agent can go on with its turn before its child is back.
+/// It waits for that child all the same, and gets the report in that turn,
+/// also when the child cannot come back. The child runs in the only turn slot
+/// there is, which its parent lends to it.
+#[test_case(false, false; "activated")]
+#[test_case(true, false; "activation_failed")]
+#[test_case(true, true; "activation_failed_with_held_input_behind_the_turn")]
+fn a_restored_parent_waits_for_a_child_that_is_not_back_yet(fail: bool, held: bool) {
+    smol::block_on(async {
+        let [root, mut parent, ..] = records();
+        parent.spec = Some(reporting_spec());
+        let child = child_of(&parent, reporting_spec());
+        let journal = journal(&[root, parent.clone(), child.clone()]);
+        admit(&journal, parent.id, StoredTurnOrigin::Plugin);
+        admit(&journal, child.id, StoredTurnOrigin::Plugin);
+        if held {
+            admit(&journal, child.id, StoredTurnOrigin::User);
+            let hold = StateChange::InputHold {
+                held: true,
+                every_origin: false,
+            };
+            commit_changes(&journal, child.id, [hold]);
+        }
+        let limits = AgentLimits {
+            max_concurrent_agent_turns: 1,
+            ..Default::default()
+        };
+        let manager = restore(&journal, limits).unwrap();
+        let waiting = JoiningParent::start(&manager, parent.id).await;
+        assert!(waiting.waits.recv_async().await.unwrap());
+
+        let activated = manager
+            .ensure_resident_with(child.id, |_| async {
+                if fail {
+                    return Err(ReactivationError::Initialization(
+                        INITIALIZATION_ERROR.into(),
+                    ));
+                }
+                Ok(reporting(completing_backend()))
+            })
+            .await;
+        assert_eq!(activated.is_err(), fail);
+        if fail {
+            manager
+                .fail_restored_turns(child.id, INITIALIZATION_ERROR.into())
+                .await
+                .unwrap();
+        }
+        assert_eq!(waiting.reports().await, 1);
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+    });
+}
+
+/// Held input waits for the user, so nothing brings a report for it. A parent
+/// that waited for it would hang when the child cannot come back.
+#[test_case(StoredTurnOrigin::User, false; "from_the_user")]
+#[test_case(StoredTurnOrigin::Plugin, true; "from_every_origin")]
+fn a_restored_parent_does_not_wait_for_held_input(origin: StoredTurnOrigin, every_origin: bool) {
+    smol::block_on(async {
+        let [root, mut parent, ..] = records();
+        parent.spec = Some(reporting_spec());
+        let child = child_of(&parent, reporting_spec());
+        let journal = journal(&[root, parent.clone(), child.clone()]);
+        admit(&journal, parent.id, StoredTurnOrigin::Plugin);
+        admit(&journal, child.id, origin);
+        let hold = StateChange::InputHold {
+            held: true,
+            every_origin,
+        };
+        commit_changes(&journal, child.id, [hold]);
+        let manager = restore(&journal, AgentLimits::default()).unwrap();
+        let waiting = JoiningParent::start(&manager, parent.id).await;
+        assert_eq!(waiting.reports().await, 0);
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+    });
+}
+
+/// A restored parent waits for each child that reports to it, one after the
+/// other, and for no child that never will.
+#[test]
+fn a_restored_parent_waits_for_all_its_reporting_children() {
+    smol::block_on(async {
+        let [root, mut parent, ..] = records();
+        parent.spec = Some(reporting_spec());
+        let silent = StoredAgentSpec {
+            silent: true,
+            ..reporting_spec()
+        };
+        let undelivered = StoredAgentSpec {
+            auto_deliver: false,
+            ..reporting_spec()
+        };
+        let children = [silent, undelivered, reporting_spec(), reporting_spec()]
+            .map(|spec| child_of(&parent, spec));
+        let journal = journal(&[&[root, parent.clone()], &children[..]].concat());
+        admit(&journal, parent.id, StoredTurnOrigin::Plugin);
+        let turns = children
+            .each_ref()
+            .map(|child| admit(&journal, child.id, StoredTurnOrigin::Plugin));
+        let manager = restore(&journal, AgentLimits::default()).unwrap();
+        let waiting = JoiningParent::start(&manager, parent.id).await;
+        assert!(waiting.waits.recv_async().await.unwrap());
+
+        for (child, turn) in children.iter().zip(turns).skip(2) {
+            assert!(waiting.reports.is_empty());
+            let restored = manager
+                .ensure_resident_with(child.id, |_| async { Ok(reporting(completing_backend())) })
+                .await
+                .unwrap();
+            restored.turn_ticket(turn).unwrap().wait().await;
+        }
+        assert_eq!(waiting.reports().await, 2);
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+    });
+}
+
+/// A child that cannot come back fails its turn. When its answer was saved
+/// before the restart, its parent gets the answer together with the reason.
+#[test_case(1; "answered")]
+#[test_case(MAX_INLINE_TURN_RESULT_BYTES + 1; "answered_at_length")]
+#[test_case(0; "not_answered")]
+fn a_child_that_cannot_come_back_reports_its_saved_answer(answer_bytes: usize) {
+    smol::block_on(async {
+        let [root, mut child, ..] = records();
+        child.spec = Some(reporting_spec());
+        let journal = journal(&[root.clone(), child.clone()]);
+        let turn = admit(&journal, child.id, StoredTurnOrigin::Plugin);
+        let saved = journal.snapshot().histories[&child.id].clone();
+        let mut history =
+            History::restored_exact(saved).with_journal(child.id, Arc::clone(&journal));
+        history.append_turn_input(turn, vec![Message::user(HISTORY_TEXT.into())]);
+        history.mark_sent();
+        let answer = "a".repeat(answer_bytes);
+        if !answer.is_empty() {
+            history.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: answer.clone(),
+                }],
+                ..Default::default()
+            });
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let session = MakimaId::generate();
+        journal.bind_session(session).unwrap();
+        let store = OffloadStore::for_session(directory.path(), &session.into());
+        let manager = restore(&journal, AgentLimits::default()).unwrap();
+        manager.bind_result_store(Arc::new(store)).unwrap();
+        manager
+            .fail_restored_turns(child.id, INITIALIZATION_ERROR.into())
+            .await
+            .unwrap();
+
+        let report = poll_until(HANG_GUARD, || {
+            let view = journal.snapshot().fold().unwrap();
+            let scope = view.scopes.get(&Some(root.id))?;
+            match scope.deliveries.get(&(child.id, turn))? {
+                StoredDeliveryOp::Queued(report) => Some(report.result.clone()),
+                other => panic!("unexpected delivery {other:?}"),
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            report.outcome.status,
+            StoredTurnStatus::Failed { failure } if failure.diagnostic == INITIALIZATION_ERROR
+        ));
+        match report.text {
+            StoredPayload::Inline(text) => assert_eq!(text, answer),
+            StoredPayload::Offloaded(saved) => assert_eq!(saved.bytes, answer.len() as u64),
+        }
     });
 }
 
