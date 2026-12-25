@@ -352,7 +352,7 @@ local function picker(events, query, opts)
   local clock = { secs = NOW, nanosecs = 0 }
   local async_queue = {}
   local snapshots, snapshot_counts, timeouts = {}, {}, {}
-  local autocmds = opts.autocmds or {}
+  local autocmds, keymaps, fired = opts.autocmds or {}, opts.keymaps or {}, opts.fired or {}
   local live_calls, list_calls, match_calls = 0, 0, 0
   local function advance_clock(ms)
     clock.nanosecs = clock.nanosecs + ms * NANOS_PER_MS
@@ -373,13 +373,18 @@ local function picker(events, query, opts)
       command = spec.handler
     end
   end
-  makima.api.create_autocmd = function(name, spec)
-    autocmds[name] = spec.callback
+  makima.api.create_autocmd = function(names, spec)
+    for _, name in ipairs(type(names) == "table" and names or { names }) do
+      autocmds[name] = spec.callback
+    end
   end
   makima.api.exec_autocmds = function(name, event)
+    fired[#fired + 1] = name
     autocmds[name](event)
   end
-  makima.keymap.set = function() end
+  makima.keymap.set = function(_, lhs, rhs)
+    keymaps[lhs] = rhs
+  end
   makima.async.run = function(fn)
     if opts.defer_async then
       async_queue[#async_queue + 1] = fn
@@ -755,6 +760,21 @@ case("status_changes_refresh_after_non_timeout_events", function()
     { type = "close" },
   }, nil, { autocmds = autocmds })
   eq(#probe.snapshots, 3, "a status change arriving with input still refreshes the list")
+end)
+
+-- Another plugin can serve that event with a picker of its own.
+case("the_command_and_the_key_do_not_fire_the_startup_event", function()
+  local fired, keymaps = {}, {}
+  picker({
+    function()
+      keymaps["<C-p>"]()
+      return { type = "close" }
+    end,
+  }, nil, { fired = fired, keymaps = keymaps })
+  eq(#fired, 2)
+  for _, name in ipairs(fired) do
+    assert(name ~= "SessionPickerRequested", name)
+  end
 end)
 
 case("age_only_render_does_not_scan_or_filter_sessions", function()
