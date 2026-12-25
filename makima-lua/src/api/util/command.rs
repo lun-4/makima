@@ -482,6 +482,9 @@ pub enum WinCommand {
     SetConfig(FloatConfigPatch),
     SetCursor(usize),
     SetVisible(bool),
+    /// The plugin heard of a [`WinEvent::Scroll`]. What it sent before was
+    /// meant for the place that the view had then.
+    ScrollHeard(Option<ClientId>),
     Close,
 }
 

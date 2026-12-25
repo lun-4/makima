@@ -93,6 +93,7 @@ impl From<WinCommand> for window::WindowCommand {
             },
             WinCommand::SetCursor(line) => Self::SetCursor { line },
             WinCommand::SetVisible(visible) => Self::SetVisible { visible },
+            WinCommand::ScrollHeard(_) => Self::ScrollHeard,
             WinCommand::Close => Self::Close,
         }
     }
@@ -105,6 +106,7 @@ pub(in crate::wire) fn win_command(command: window::WindowCommand) -> Option<Win
         window::WindowCommand::SetConfig { config } => WinCommand::SetConfig(config.into()),
         window::WindowCommand::SetCursor { line } => WinCommand::SetCursor(line),
         window::WindowCommand::SetVisible { visible } => WinCommand::SetVisible(visible),
+        window::WindowCommand::ScrollHeard => WinCommand::ScrollHeard(None),
         window::WindowCommand::SetSize {
             sized_by: _,
             size: _,

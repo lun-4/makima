@@ -195,6 +195,10 @@ pub enum WindowCommand {
     SetVisible {
         visible: bool,
     },
+    /// The plugin heard of a [`WindowEvent::Scroll`] of this client. Until each
+    /// was heard, a cursor that moves does not move the view: that was meant
+    /// for the place the view had before.
+    ScrollHeard,
     /// The sizing client changed, or it reported another size.
     SetSize {
         sized_by: ClientId,

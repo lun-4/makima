@@ -1222,6 +1222,7 @@ export type WindowCommand =
   | { type: "set_config"; config: WindowConfigPatch }
   | { type: "set_cursor"; line: number }
   | { type: "set_visible"; visible: boolean }
+  | { type: "scroll_heard" }
   | { type: "set_size"; sized_by: ClientId; size: Size }
   | { type: "close" };
 

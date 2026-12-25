@@ -60,7 +60,8 @@ struct Window {
     events: flume::Receiver<WinEvent>,
     /// As the core told it last, without its lines.
     config: Value,
-    cursors: [Option<usize>; 2],
+    /// Of its cursor.
+    moves: u64,
 }
 
 pub(super) struct PluginPicker {
@@ -222,6 +223,7 @@ impl Surfaces {
             has_focus,
             lines,
             cursors,
+            moves,
         } = passed_on::window(state)?;
         let mut told: Value = serde_json::from_str(state)?;
         let told = told["config"].take();
@@ -244,14 +246,14 @@ impl Surfaces {
                 commands,
                 events,
                 config: told,
-                cursors: [None; 2],
+                moves: 0,
             };
             self.windows.insert(id, window);
         }
         if let Some(window) = self.windows.get_mut(&id)
-            && window.cursors != cursors
+            && window.moves != moves
         {
-            window.cursors = cursors;
+            window.moves = moves;
             for line in cursors.into_iter().flatten() {
                 let _ = window.commands.send(WinCommand::SetCursor(line));
             }
@@ -265,7 +267,13 @@ impl Surfaces {
         let windows = self.windows.iter();
         let events = windows.flat_map(|(id, window)| {
             let events = window.events.try_iter();
-            events.filter_map(|event| Some((*id, passed_on::window_event(event)?)))
+            events.filter_map(|event| {
+                // From here on the core knows what the plugin did not hear of.
+                if matches!(event, WinEvent::Scroll { .. }) {
+                    let _ = window.commands.send(WinCommand::ScrollHeard(None));
+                }
+                Some((*id, passed_on::window_event(event)?))
+            })
         });
         let acts = events.map(|(id, event)| ThreadAction::Surface {
             name: WINDOW.to_owned(),
@@ -348,6 +356,7 @@ mod tests {
             "size": null,
             "cursor": null,
             "cursor_before": null,
+            "moves": 0,
         })
     }
 
@@ -394,9 +403,12 @@ mod tests {
         long["buffer"]["lines"] = json!(vec![row; ROWS]);
         let mut surfaces = Surfaces::new();
         let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        let mut moves = 0;
         let mut show = |surfaces: &mut Surfaces, [before, now]: [usize; 2]| {
             long["cursor_before"] = json!(before);
             long["cursor"] = json!(now);
+            moves += 1;
+            long["moves"] = json!(moves);
             surfaces.show(&surface(WINDOW, Some(long.clone())));
             terminal
                 .draw(|frame| {
@@ -417,7 +429,7 @@ mod tests {
             acts,
             [touch(WINDOW, ID, &json!({ "type": "scroll", "top": 11 }))]
         );
-        assert_eq!(show(&mut surfaces, [15, 18]), Some(10));
+        assert_eq!(show(&mut surfaces, [12, 15]), Some(12));
     }
 
     #[test_case(true ; "that_wants_it")]

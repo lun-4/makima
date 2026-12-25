@@ -83,7 +83,7 @@ function named(label: string): KeyEvent | undefined {
 function PluginWindow(props: { here: Here; win: number; window: WindowState; top: boolean }) {
   const { win, top } = props;
   const { tell } = props.here;
-  const { config, buffer, size, cursor, cursor_before } = props.window;
+  const { config, buffer, size, cursor, cursor_before, moves } = props.window;
   const room = useRef<HTMLDivElement>(null);
   const grid = useRef<HTMLDivElement>(null);
   const cell = useRef<HTMLSpanElement>(null);
@@ -127,7 +127,7 @@ function PluginWindow(props: { here: Here; win: number; window: WindowState; top
       if (row !== null) view.children[row]?.scrollIntoView({ block: "nearest" });
     }
     if (view.scrollTop !== before) placed.current = view.scrollTop;
-  }, [cursor_before, cursor, cells?.height]);
+  }, [moves, cells?.height]);
   const scrolled = () => {
     const view = grid.current;
     const row = view?.children[0]?.getBoundingClientRect().height;

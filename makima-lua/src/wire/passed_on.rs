@@ -29,6 +29,8 @@ pub struct Window {
     pub lines: Vec<SnapshotLine>,
     /// Where the cursor was, and where it is.
     pub cursors: [Option<usize>; 2],
+    /// Another number when both have to be brought into sight.
+    pub moves: u64,
 }
 
 #[derive(Deserialize)]
@@ -38,6 +40,7 @@ struct WindowState {
     buffer: Option<buffer::BufferSnapshot>,
     cursor: Option<usize>,
     cursor_before: Option<usize>,
+    moves: u64,
 }
 
 #[derive(Deserialize)]
@@ -53,6 +56,7 @@ pub fn window(state: &str) -> Result<Window, Error> {
         buffer,
         cursor,
         cursor_before,
+        moves,
     } = from_str(state)?;
     for name in CLEARABLE {
         config.entry(name.to_owned()).or_default();
@@ -67,6 +71,7 @@ pub fn window(state: &str) -> Result<Window, Error> {
         has_focus: focus,
         lines: lines.map(|line| snapshot_line(line)).collect(),
         cursors: [cursor_before, cursor],
+        moves,
     })
 }
 

@@ -2010,6 +2010,10 @@ impl WindowFeed {
                         WinCommand::SetConfig(patch) => self.config.apply_patch(patch.clone()),
                         WinCommand::SetVisible(visible) => self.config.visible = *visible,
                         WinCommand::SetCursor(line) => self.cursor = Some(*line),
+                        WinCommand::ScrollHeard(client) => {
+                            self.tell_scroll_heard(*client)?;
+                            continue;
+                        }
                         WinCommand::Close => {}
                     }
                     let command = WindowCommand::from(command);
@@ -2025,6 +2029,17 @@ impl WindowFeed {
                     self.next_update = Instant::now() + UPDATE_INTERVAL;
                 }
             }
+        }
+    }
+
+    /// The others did not scroll.
+    fn tell_scroll_heard(&self, client: Option<ClientId>) -> Result<(), CodecError> {
+        let (win, command) = (self.win, WindowCommand::ScrollHeard);
+        let params = WindowCommandParams { win, command };
+        let mut viewers = self.viewers.iter();
+        match viewers.find(|viewer| Some(viewer.id) == client) {
+            Some(viewer) => viewer.out.notify::<WIN_COMMAND>(&params),
+            None => Ok(()),
         }
     }
 

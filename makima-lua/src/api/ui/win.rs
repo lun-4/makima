@@ -168,14 +168,18 @@ fn win_extra<M: mlua::UserDataMethods<WinHandle>>(methods: &mut M) {
             };
             match event {
                 Ok(event) => {
-                    let event = match event {
+                    let (client, event) = match event {
                         WinEvent::By { client, event } => {
                             act_for(&lua, client);
-                            *event
+                            (Some(client), *event)
                         }
-                        event => event,
+                        event => (None, event),
                     };
                     match event {
+                        WinEvent::Scroll { .. } => {
+                            let this = ud.borrow::<WinHandle>()?;
+                            this.send(WinCommand::ScrollHeard(client));
+                        }
                         WinEvent::Close => ud.borrow::<WinHandle>()?.closed.set(true),
                         WinEvent::Resize { width, height } => {
                             let this = ud.borrow::<WinHandle>()?;

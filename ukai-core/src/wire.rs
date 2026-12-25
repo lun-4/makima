@@ -1798,6 +1798,7 @@ tagged! {
         "set_cursor" => Cursor { line: u64 },
         "set_visible" => Visible { visible: Raw },
         "set_size" => Size { size: Raw },
+        "scroll_heard" => ScrollHeard,
         "close" => Close,
     }
 }

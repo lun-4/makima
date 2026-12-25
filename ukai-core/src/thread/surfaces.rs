@@ -8,7 +8,7 @@
 //!
 //! | Name | `id` | State | Events, by `type` |
 //! |---|---|---|---|
-//! | `window` | its own | `config`, `focus`, `buffer`, `size`, the first four as in `WindowOpen`, `cursor`, and where that was before, `cursor_before`: a screen brings both into sight, that one first | a `WindowEvent` |
+//! | `window` | its own | `config`, `focus`, `buffer`, `size`, the first four as in `WindowOpen`, `cursor`, and where that was before, `cursor_before`: a screen brings both into sight, that one first, whenever `moves` is another one | a `WindowEvent` |
 //! | `picker` | its own | a `ListPicker` | `change`, `choice`, `delete` with an `index`, and `close` |
 //! | `menu` | 0 | `action`, a `BuiltinAction` or one of [`Screen::own_menus`](crate::Screen::own_menus), its `anchor`, and the `name` of a theme | `close` |
 //! | `splash` | 0 | a `BufferSnapshot`, while there is one | `show` with `width`, `height` and `elapsed_secs`, and `hide` |
@@ -186,6 +186,11 @@ struct Window {
     cursor: Option<u64>,
     /// Where it was before. A plugin moves it to both ends of what it wants in sight.
     cursor_before: Option<u64>,
+    /// How often the cursor went somewhere that has to be in sight.
+    moves: u64,
+    /// How often the user scrolled that the plugin did not hear of yet. Until then the cursor is
+    /// where it wants it for another place of the view.
+    unheard_scrolls: u32,
 }
 
 struct Picker {
@@ -297,6 +302,7 @@ struct WindowState<'a> {
     size: Option<&'a Raw>,
     cursor: Option<u64>,
     cursor_before: Option<u64>,
+    moves: u64,
 }
 
 #[derive(Serialize)]
@@ -439,6 +445,7 @@ tagged! {
     /// In a window.
     enum Handled by "type" {
         "close" => Close,
+        "scroll" => Scroll,
     }
 }
 
@@ -670,6 +677,8 @@ impl Surfaces {
             size: opened.size,
             cursor: None,
             cursor_before: None,
+            moves: 0,
+            unheard_scrolls: 0,
         };
         self.windows.insert(opened.win, window);
     }
@@ -688,7 +697,17 @@ impl Surfaces {
                     }
                 }
             }
-            WindowCommand::Cursor { line } => window.cursor_before = window.cursor.replace(line),
+            WindowCommand::Cursor { line } => {
+                let before = window.cursor.replace(line);
+                let has_moved = before != Some(line) && window.unheard_scrolls == 0;
+                if has_moved {
+                    window.cursor_before = before;
+                    window.moves += 1;
+                }
+            }
+            WindowCommand::ScrollHeard => {
+                window.unheard_scrolls = window.unheard_scrolls.saturating_sub(1);
+            }
             WindowCommand::Visible { visible } => {
                 window.config.insert(VISIBLE.to_owned(), visible);
             }
@@ -971,9 +990,17 @@ impl Surfaces {
             WINDOW if self.windows.contains_key(&id) => {
                 self.tell(WIN_EVENT, &WindowEvent { win: id, event });
                 // The worker tells only the others that it is closed.
-                if let Some(Handled::Close) = read(out, name, event) {
-                    self.windows.remove(&id);
-                    self.is_changed = true;
+                match read(out, name, event) {
+                    Some(Handled::Close) => {
+                        self.windows.remove(&id);
+                        self.is_changed = true;
+                    }
+                    Some(Handled::Scroll) => {
+                        if let Some(window) = self.windows.get_mut(&id) {
+                            window.unheard_scrolls += 1;
+                        }
+                    }
+                    Some(Handled::Unknown) | None => {}
                 }
             }
             PICKER => {
@@ -1345,6 +1372,7 @@ impl Surfaces {
                 size: window.size.as_ref(),
                 cursor: window.cursor,
                 cursor_before: window.cursor_before,
+                moves: window.moves,
             };
             ((WINDOW, *win), json(&state))
         });
@@ -1798,6 +1826,27 @@ mod tests {
         assert!(worker.names().is_empty());
         let expected = tell(WIN_EVENT, &WindowEventParams { win, event });
         assert_eq!(worker.todos(), [expected]);
+    }
+
+    /// Over a network the plugin moves its cursor for a while before it knows.
+    #[test]
+    fn a_scroll_counts_before_the_plugin_heard_of_it() {
+        let mut worker = Worker::new(true);
+        worker.says(WIN_OPEN, &window());
+        let cursor = |worker: &mut Worker, line| {
+            worker.says(WIN_COMMAND, &command(Command::SetCursor { line }));
+            let shown = worker.sees(WINDOW, WIN);
+            (shown["cursor"].clone(), shown["moves"].clone())
+        };
+        assert_eq!(cursor(&mut worker, 1), (json!(1), json!(1)));
+        for _ in 0..2 {
+            worker.user(WINDOW, WIN, &UserEvent::Scroll { top: 1 });
+        }
+        assert_eq!(cursor(&mut worker, 0), (json!(0), json!(1)));
+        worker.says(WIN_COMMAND, &command(Command::ScrollHeard));
+        assert_eq!(cursor(&mut worker, 1), (json!(1), json!(1)));
+        worker.says(WIN_COMMAND, &command(Command::ScrollHeard));
+        assert_eq!(cursor(&mut worker, 0), (json!(0), json!(2)));
     }
 
     #[test_case(PickerResult::Choice { index: 1 } ; "a_choice")]

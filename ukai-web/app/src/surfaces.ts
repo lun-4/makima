@@ -30,6 +30,7 @@ export type WindowState = {
   size: Size | null;
   cursor: number | null;
   cursor_before: number | null;
+  moves: number;
 };
 export type EditorState = {
   path: string | null;

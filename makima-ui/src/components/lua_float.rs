@@ -90,6 +90,8 @@ struct FloatWindow {
     pinned_bot: Rect,
     scrollbar_hit: Option<ScrollbarHit>,
     cursor: usize,
+    /// How often the user scrolled that the plugin did not hear of yet.
+    unheard_scrolls: usize,
     visible: bool,
     /// An agent opened it to get an answer from the user.
     awaited: bool,
@@ -154,6 +156,9 @@ impl FloatWindow {
                 Ok(WinCommand::SetConfig(patch)) => self.config.apply_patch(patch),
                 Ok(WinCommand::SetCursor(row)) => self.set_cursor(row),
                 Ok(WinCommand::SetVisible(visible)) => self.visible = visible,
+                Ok(WinCommand::ScrollHeard(_)) => {
+                    self.unheard_scrolls = self.unheard_scrolls.saturating_sub(1);
+                }
                 Ok(WinCommand::Close) | Err(flume::TryRecvError::Disconnected) => return false,
                 Err(flume::TryRecvError::Empty) => return true,
             }
@@ -161,8 +166,10 @@ impl FloatWindow {
         }
     }
 
+    /// A plugin moves the cursor to show a row. One that does not know yet
+    /// where the user scrolled to would take the view away from there.
     fn set_cursor(&mut self, row: usize) {
-        let cursor_moved = row != self.cursor;
+        let cursor_moved = row != self.cursor && self.unheard_scrolls == 0;
         self.cursor = row;
         self.bring_cursor_into_view(cursor_moved);
     }
@@ -289,6 +296,7 @@ impl FloatManager {
             pinned_bot: Rect::default(),
             scrollbar_hit: None,
             cursor: 0,
+            unheard_scrolls: 0,
             visible,
             awaited: false,
             event_tx,
@@ -502,8 +510,7 @@ impl FloatManager {
     }
 
     /// Runs {scroll} for the user, and tells the plugin the new place. What the
-    /// plugin sent before counts first: it was meant for the old place, and
-    /// would undo the scroll.
+    /// plugin sent before counts first: it was meant for the old place.
     fn user_scroll(&mut self, id: u32, scroll: impl FnOnce(&mut FloatWindow)) {
         let Some(win) = self.windows.iter_mut().find(|win| win.id == id) else {
             return;
@@ -517,7 +524,9 @@ impl FloatManager {
         scroll(win);
         if win.scroll_offset != before {
             let top = saturating_u32(1 + win.layout().reserved_top + win.scroll_offset);
-            let _ = win.event_tx.try_send(WinEvent::Scroll { top });
+            if win.event_tx.try_send(WinEvent::Scroll { top }).is_ok() {
+                win.unheard_scrolls += 1;
+            }
         }
     }
 
@@ -1405,6 +1414,31 @@ mod tests {
 
         assert_eq!(scrolls(&events), [14]);
         assert_eq!(mgr.scroll_line(0), Some(13));
+    }
+
+    /// The plugin is behind a socket, so it can move the cursor for a while
+    /// before it knows where the user is.
+    #[test]
+    fn a_cursor_move_from_before_the_plugin_heard_of_a_scroll_does_not_undo_it() {
+        const ROWS: usize = 20;
+        let mut mgr = FloatManager::new();
+        let (_events, commands) = open_with_lines(&mut mgr, &["row"; ROWS]);
+        mgr.windows[0].refresh_layout(5);
+        for _ in 0..2 {
+            mgr.scroll_window(0, -3);
+        }
+        for heard in 0..2 {
+            for row in [ROWS - 5, ROWS - 1] {
+                commands.send(WinCommand::SetCursor(row)).unwrap();
+            }
+            let _ = mgr.tick();
+            assert_eq!(mgr.scroll_line(0), Some(6), "{heard} heard");
+            commands.send(WinCommand::ScrollHeard(None)).unwrap();
+        }
+        commands.send(WinCommand::SetCursor(ROWS - 5)).unwrap();
+        commands.send(WinCommand::SetCursor(ROWS - 1)).unwrap();
+        let _ = mgr.tick();
+        assert_eq!(mgr.scroll_line(0), Some(15));
     }
 
     #[test]
@@ -2419,6 +2453,7 @@ mod tests {
             pinned_bot: Rect::default(),
             scrollbar_hit: None,
             cursor: 0,
+            unheard_scrolls: 0,
             visible: true,
             awaited: false,
             event_tx,
