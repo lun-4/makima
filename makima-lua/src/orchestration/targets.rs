@@ -180,8 +180,8 @@ impl AgentOrchestration {
             .collect()
     }
 
-    /// Lets go of the sessions that have stopped, which none does for a while:
-    /// an agent that is only not live may be about to wake.
+    /// Lets go of the sessions that have stopped for good. An agent that is only
+    /// not live at the moment may be about to wake, so it stays.
     pub fn forget_stopped(&self) {
         let stopped = |target: &TrustedTarget| {
             matches!(
