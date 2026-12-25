@@ -1,29 +1,47 @@
-//! Records over the limit of every store. A session keeps its images as they
-//! arrived, and one record over the limit would block every record queued after
-//! it in a remote store, or could not be read back through one, so the images
-//! in it give way first.
+//! Records over the limit of every store. A session keeps its images and texts
+//! as they arrived, and one record over the limit would block every record
+//! queued after it in a remote store, or could not be read back through one. So
+//! the saved record gives way: its longest texts are cut and its images shrink.
+//! The running session keeps the originals.
 
+use std::cmp::Reverse;
 use std::sync::Arc;
 
 use makima_domain::id::MakimaId;
-use makima_providers::{ImageSource, compress_image};
+use makima_providers::{ImageSource, compress_image, json_len};
 use makima_storage::StorageError;
 use makima_storage::sessions::{SessionError, encode_records, journal_records};
 use makima_storage::store::RecordIn;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::warn;
 
-/// Brings `records` down to `limit` payload bytes together by compressing
-/// their largest images. One that cannot be compressed loses its data, and a
-/// request carries a note in its place. Records that fit stay as they are, and
-/// so do records whose text alone is over the limit.
-pub(super) fn fit_images(
+use crate::ToolOutput;
+
+/// A shorter string can be an id or a path, which has to stay as it is.
+const MIN_CUT_BYTES: usize = 4 << 10;
+/// Providers refuse these when they come back changed.
+const SEALED_BLOCKS: [&str; 2] = ["thinking", "redacted_thinking"];
+const SEALED_FIELD: &str = "thought_signature";
+
+/// The bytes the JSON of `value` takes as the payload of a record in a message
+/// to a storage server, which escapes it once more.
+pub(crate) fn payload_len<T: Serialize>(value: &T) -> usize {
+    serde_json::to_string(value).map_or(0, |payload| json_len(&payload))
+}
+
+/// Brings `records` down to `limit` bytes together, counted as
+/// `MAX_RECORD_BYTES` is. Texts give way only when they are over the limit
+/// without the images, the longest first, and leave a note with their size.
+/// Whole tool outputs and inputs follow when that is not enough. Then the
+/// largest images are compressed. One that cannot be loses its data, and a
+/// request carries a note in its place. Records that fit stay as they are.
+pub(super) fn fit_records(
     session_id: MakimaId,
     records: &mut [RecordIn],
     limit: usize,
 ) -> Result<(), SessionError> {
-    let total: usize = records.iter().map(|record| record.payload.len()).sum();
+    let total = json_len(&records);
     if total <= limit {
         return Ok(());
     }
@@ -32,14 +50,137 @@ pub(super) fn fit_images(
         .map(|record| serde_json::from_str(&record.payload))
         .collect::<Result<_, _>>()
         .map_err(StorageError::from)?;
-    let mut images = Vec::new();
-    for value in &mut values {
-        collect_images(value, &mut images);
+    let images: usize = values.iter_mut().map(image_bytes).sum();
+    let mut text = total - images;
+    if text > limit {
+        let room = limit - images.min(limit / 2);
+        text -= cut_texts(&mut values, false, text - room);
     }
-    let sizes: Vec<usize> = images.iter().map(|(_, source)| source.data.len()).collect();
-    let Some(room) = limit.checked_sub(total - sizes.iter().sum::<usize>()) else {
-        return Ok(());
-    };
+    if text > limit {
+        text -= cut_texts(&mut values, true, text - limit);
+    }
+    let compressed = compress_images(&mut values, limit.saturating_sub(text));
+    warn!(%session_id, total, limit, cut = total - images - text, compressed, "saved less of a record than the session holds");
+    let fitted = journal_records(&encode_records(&values)?)?;
+    for (record, fitted) in records.iter_mut().zip(fitted) {
+        *record = fitted;
+    }
+    Ok(())
+}
+
+/// A value that can give way to a smaller one.
+struct Cut<'a> {
+    place: &'a mut Value,
+    with: Value,
+    frees: usize,
+}
+
+impl<'a> Cut<'a> {
+    fn new(place: &'a mut Value, with: Value) -> Self {
+        let text = payload_len(place) - image_bytes(place);
+        Self {
+            frees: text.saturating_sub(payload_len(&with)),
+            place,
+            with,
+        }
+    }
+}
+
+fn note(bytes: usize) -> String {
+    format!("[system: {bytes} bytes cut here, too large to save with the session]")
+}
+
+/// Cuts the largest texts until `excess` bytes are gone, and returns how many
+/// are. `whole` gives up tool outputs and inputs that hold many small ones.
+fn cut_texts(records: &mut [Value], whole: bool, excess: usize) -> usize {
+    let mut cuts = Vec::new();
+    for record in records {
+        collect_cuts(record, whole, &mut cuts);
+    }
+    cuts.sort_unstable_by_key(|cut| Reverse(cut.frees));
+    let mut freed = 0;
+    for cut in cuts {
+        if freed >= excess || cut.frees == 0 {
+            break;
+        }
+        freed += cut.frees;
+        *cut.place = cut.with;
+    }
+    freed
+}
+
+/// Both files of a diff go together, as one against a note would show a change
+/// nobody made. No record is ever dropped, as a later one can name the ids in
+/// it.
+fn collect_cuts<'a>(record: &'a mut Value, whole: bool, cuts: &mut Vec<Cut<'a>>) {
+    match record["t"].as_str() {
+        Some("group") => {
+            for record in record["records"].as_array_mut().into_iter().flatten() {
+                collect_cuts(record, whole, cuts);
+            }
+        }
+        Some("out") if whole => {
+            let output = &mut record["d"];
+            let left = note(output.to_string().len());
+            cuts.push(Cut::new(output, json!(ToolOutput::Plain(left.into()))));
+        }
+        Some("out") if record["d"]["Diff"].is_object() => {
+            let diff = &record["d"]["Diff"];
+            let text = |field: &str| diff[field].as_str().unwrap_or_default();
+            let files = note(text("before").len() + text("after").len());
+            let left = format!("{}\n{files}", text("summary"));
+            let plain = json!(ToolOutput::Plain(left.into()));
+            cuts.push(Cut::new(&mut record["d"], plain));
+        }
+        _ if whole => collect_inputs(record, cuts),
+        _ => collect_texts(record, cuts),
+    }
+}
+
+fn collect_inputs<'a>(value: &'a mut Value, cuts: &mut Vec<Cut<'a>>) {
+    if value["type"] == "tool_use" && value["input"].is_object() {
+        let input = &mut value["input"];
+        let left = json!({ "cut": note(input.to_string().len()) });
+        cuts.push(Cut::new(input, left));
+        return;
+    }
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(|item| collect_inputs(item, cuts)),
+        Value::Object(fields) => fields
+            .values_mut()
+            .for_each(|field| collect_inputs(field, cuts)),
+        _ => {}
+    }
+}
+
+fn collect_texts<'a>(value: &'a mut Value, cuts: &mut Vec<Cut<'a>>) {
+    if let Some(bytes) = value.as_str().map(str::len) {
+        if bytes >= MIN_CUT_BYTES {
+            cuts.push(Cut::new(value, note(bytes).into()));
+        }
+        return;
+    }
+    let kind = value["type"].as_str();
+    if kind.is_some_and(|kind| SEALED_BLOCKS.contains(&kind)) || as_image(value).is_some() {
+        return;
+    }
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(|item| collect_texts(item, cuts)),
+        Value::Object(fields) => fields
+            .iter_mut()
+            .filter(|(name, _)| *name != SEALED_FIELD)
+            .for_each(|(_, field)| collect_texts(field, cuts)),
+        _ => {}
+    }
+}
+
+/// Compresses the largest images until all have `room`, and returns how many.
+fn compress_images(records: &mut [Value], room: usize) -> usize {
+    let mut images = Vec::new();
+    for record in records {
+        collect_images(record, &mut images);
+    }
+    let sizes = images.iter().map(|(_, source)| source.data.len()).collect();
     let share = fair_share(sizes, room);
     let mut compressed = 0;
     for (image, source) in images {
@@ -51,18 +192,24 @@ pub(super) fn fit_images(
             compressed += 1;
         }
     }
-    warn!(%session_id, total, limit, share, compressed, "compressed images the store cannot save as they are");
-    let fitted = journal_records(&encode_records(&values)?)?;
-    for (record, fitted) in records.iter_mut().zip(fitted) {
-        *record = fitted;
-    }
-    Ok(())
+    compressed
+}
+
+fn image_bytes(value: &mut Value) -> usize {
+    let mut images = Vec::new();
+    collect_images(value, &mut images);
+    images.iter().map(|(_, source)| source.data.len()).sum()
+}
+
+fn as_image(value: &Value) -> Option<ImageSource> {
+    value
+        .is_object()
+        .then(|| ImageSource::deserialize(value).ok())
+        .flatten()
 }
 
 fn collect_images<'a>(value: &'a mut Value, images: &mut Vec<(&'a mut Value, ImageSource)>) {
-    if value.is_object()
-        && let Ok(source) = ImageSource::deserialize(&*value)
-    {
+    if let Some(source) = as_image(value) {
         images.push((value, source));
         return;
     }
@@ -98,10 +245,14 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::session::writer::Record;
 
     const BIG_SIDE: u32 = 128;
     const SMALL_SIDE: u32 = 16;
     const TEXT: &str = "a \"quoted\" caption";
+    const CALL: &str = "call-1";
+    const SEQ: u64 = 7;
+    const SMALL_LIMIT: usize = 2 * MIN_CUT_BYTES;
 
     fn image(source: &ImageSource) -> Value {
         json!({ "type": "image", "source": source })
@@ -116,11 +267,11 @@ mod tests {
     }
 
     fn size(records: &[RecordIn]) -> usize {
-        records.iter().map(|record| record.payload.len()).sum()
+        json_len(&records)
     }
 
     fn fit(records: &mut [RecordIn], limit: usize) -> Vec<Value> {
-        fit_images(MakimaId::generate(), records, limit).unwrap();
+        fit_records(MakimaId::generate(), records, limit).unwrap();
         records
             .iter()
             .map(|record| serde_json::from_str(&record.payload).unwrap())
@@ -182,14 +333,104 @@ mod tests {
         assert_eq!(values, [message(&[image(&small), image(&unreadable(0))])]);
     }
 
-    #[test_case(vec![] ; "without_images")]
-    #[test_case(vec![image(&noise_image(SMALL_SIDE, SMALL_SIDE))] ; "with_an_image")]
-    fn text_over_the_limit_is_left_to_the_store(mut content: Vec<Value>) {
-        content.push(json!({ "type": "text", "text": TEXT.repeat(BIG_SIDE as usize) }));
-        let original = records(&[message(&content)]);
+    /// The limit counts what a server gets: a quote is one byte of text, two in
+    /// the payload and four in the message.
+    #[test_case("x", 1 ; "plain_text")]
+    #[test_case("\"", 4 ; "quotes")]
+    #[test_case("\n", 3 ; "line_breaks")]
+    #[test_case("\u{1b}", 7 ; "control_characters")]
+    fn a_text_is_cut_once_the_message_is_over_the_limit(unit: &str, grows: usize) {
+        let text = unit.repeat(SMALL_LIMIT);
+        let original = records(&[message(&[json!({ "type": "text", "text": text })])]);
+        assert!(
+            (SMALL_LIMIT * grows..SMALL_LIMIT * grows + MIN_CUT_BYTES).contains(&size(&original))
+        );
+
         let mut fitted = original.clone();
-        fit(&mut fitted, TEXT.len());
+        fit(&mut fitted, size(&original));
         assert_eq!(fitted, original);
+        let values = fit(&mut fitted, size(&original) - 1);
+
+        let cut = json!({ "type": "text", "text": note(text.len()) });
+        assert_eq!(values, [message(&[cut])]);
+    }
+
+    /// The longest text goes first, and the rest stays when that is enough: a
+    /// message keeps its shape, its ids and what a provider signed.
+    #[test]
+    fn a_cut_message_is_still_valid() {
+        let long = "x".repeat(4 * SMALL_LIMIT);
+        let kept = "y".repeat(MIN_CUT_BYTES);
+        let signed = "z".repeat(8 * SMALL_LIMIT);
+        let id = MakimaId::generate();
+        let call = |content: &str| {
+            json!({ "t": "msg", "id": id, "agent": id, "seq": SEQ, "d": {
+                "role": "assistant",
+                "content": [
+                    { "type": "thinking", "thinking": signed, "signature": signed },
+                    { "type": "redacted_thinking", "data": signed },
+                    { "type": "text", "text": kept },
+                    { "type": "tool_use", "id": CALL, "name": "write", "thought_signature": signed,
+                      "input": { "path": TEXT, "content": content } },
+                ],
+            }})
+        };
+        let mut fitted = records(&[call(&long)]);
+        let limit = size(&fitted) - long.len() / 2;
+
+        let values = fit(&mut fitted, limit);
+
+        assert_eq!(values, [call(&note(long.len()))]);
+        assert!(serde_json::from_value::<Record>(values[0].clone()).is_ok());
+    }
+
+    /// A text over the limit is no reason to take the images beside it.
+    #[test]
+    fn a_cut_text_leaves_the_images_alone() {
+        let small = image(&noise_image(SMALL_SIDE, SMALL_SIDE));
+        let text = |text: String| json!({ "type": "text", "text": text });
+        let long = "x".repeat(4 * SMALL_LIMIT);
+        let mut fitted = records(&[message(&[small.clone(), text(long.clone())])]);
+        let values = fit(&mut fitted, 2 * SMALL_LIMIT);
+        assert_eq!(values, [message(&[small, text(note(long.len()))])]);
+    }
+
+    #[test]
+    fn a_diff_loses_both_files_and_keeps_its_summary() {
+        let (before, after) = ("x".repeat(SMALL_LIMIT), "y".repeat(SMALL_LIMIT));
+        let out = |output: ToolOutput| json!({ "t": "group", "records": [{ "t": "out", "id": CALL, "d": output }] });
+        let left = format!("{TEXT}\n{}", note(before.len() + after.len()));
+        let diff = ToolOutput::Diff {
+            path: CALL.into(),
+            before,
+            after,
+            summary: TEXT.into(),
+        };
+        let values = fit(&mut records(&[out(diff)]), SMALL_LIMIT * 3 / 2);
+        assert_eq!(values, [out(ToolOutput::Plain(left.into()))]);
+    }
+
+    /// No single text is worth a cut here, so the whole output or input goes.
+    #[test_case(json!({ "t": "out", "id": CALL, "d": { "ReadCode": {
+        "path": TEXT, "start_line": 1, "lines": vec![TEXT; SMALL_LIMIT], "total_lines": 1,
+    } } }), "/d", "/Plain/text" ; "tool_output")]
+    #[test_case(json!({ "t": "msg", "d": { "role": "assistant", "content": [
+        { "type": "text", "text": TEXT },
+        { "type": "tool_use", "id": CALL, "name": CALL, "input": { "items": vec![TEXT; SMALL_LIMIT] } },
+    ] } }), "/d/content/1/input", "/cut" ; "tool_input")]
+    fn many_small_texts_give_way_together(record: Value, cut_at: &str, note_at: &str) {
+        let mut fitted = records(&[record.clone(), message(&[])]);
+
+        let values = fit(&mut fitted, SMALL_LIMIT);
+
+        assert!(size(&fitted) <= SMALL_LIMIT);
+        let cut = values[0].pointer(cut_at).unwrap();
+        let bytes = record.pointer(cut_at).unwrap().to_string().len();
+        assert_eq!(cut.pointer(note_at), Some(&json!(note(bytes))));
+        let mut expected = record;
+        *expected.pointer_mut(cut_at).unwrap() = cut.clone();
+        assert_eq!(values, [expected, message(&[])]);
+        assert!(serde_json::from_value::<Record>(values[0].clone()).is_ok());
     }
 
     #[test_case(&[10, 10], 20 => usize::MAX ; "all_fit")]

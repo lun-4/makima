@@ -36,9 +36,10 @@ use makima_storage::session_state::{
     MAX_INLINE_TURN_RESULT_BYTES, StoredDelivery, StoredDeliveryOp, StoredPayload,
     StoredStateRecord, StoredTurnOrigin,
 };
-use makima_storage::sessions::{SESSIONS_DIR, Session, offload_dir};
+use makima_storage::sessions::{SESSIONS_DIR, Session, SessionRecord, offload_dir};
 use makima_storage::store::{MAX_RECORD_BYTES, install};
 use makima_storage::test_util::test_record;
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
@@ -3648,6 +3649,100 @@ fn a_resend_with_more_images_than_a_record_holds_is_saved() {
         for image in images {
             assert!(compress_image(image, limit).is_some(), "unreadable image");
         }
+    });
+}
+
+/// A restart finds notes in place of what was too large to save, and goes on
+/// from there: the calls keep their results, a resend repeats the request, and a
+/// rewind over the cut records survives the next restart.
+#[test]
+fn a_session_with_cut_records_goes_on_after_a_restart() {
+    smol::block_on(async {
+        const LIMIT: usize = 64 << 10;
+        const CALL: &str = "large-call";
+        const PATH: &str = "data.json";
+        let directory = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
+        let store = GateStore::new(storage.store().unwrap(), |_| Ok(()));
+        install(&storage, Arc::new(store.with_max_write_bytes(LIMIT)));
+        let session = answered_session(&storage);
+        let (session_id, root) = (session.id, session.root_agent_id().unwrap());
+        let load =
+            || Session::<Message, TokenUsage, ToolOutput>::load(session_id, &storage).unwrap();
+        let large = "\"x\"\n".repeat(LIMIT);
+        let call = Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(
+                CALL,
+                "write",
+                json!({ "path": PATH, "content": large }),
+            )],
+            ..Default::default()
+        };
+        let result = Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: CALL.into(),
+                content: large.clone(),
+                is_error: false,
+            }],
+            ..Default::default()
+        };
+        let writer = SessionWriter::open_session(&storage, &session).unwrap();
+        let messages = [
+            Message::user(large.clone()),
+            call,
+            result,
+            response(SECOND).message,
+        ];
+        let records = messages.map(|d| SessionRecord::Msg {
+            id: MakimaId::generate(),
+            agent: root,
+            d,
+        });
+        writer.append(records.into()).await.unwrap();
+
+        let opened = load();
+        let cut = opened.messages()[2..].to_vec();
+        let note = cut[0].first_text_content().unwrap().to_owned();
+        assert!(note.contains(&large.len().to_string()), "{note:?}");
+        let uses: Vec<_> = cut[1].tool_uses().collect();
+        assert_eq!(
+            uses,
+            [(CALL, "write", &json!({ "path": PATH, "content": note }))]
+        );
+        assert!(matches!(
+            &cut[2].content[..],
+            [ContentBlock::ToolResult { tool_use_id, content, .. }]
+                if tool_use_id == CALL && *content == note
+        ));
+
+        let (handle, journal, requests) = reopen(&storage, opened, scripted_registry()).await;
+        let actor = resident_root(&handle).await;
+        let turn = bounded(handle.input_tx.admit(first_input())).await.unwrap();
+        bounded(turn.wait()).await;
+        let sent = requests.try_recv().unwrap().messages;
+        assert_eq!(sent[2..6], cut);
+        let resent = resend_request(&actor, turn.turn_id()).unwrap();
+        assert!(matches!(
+            bounded(resent.wait()).await,
+            TurnOutcome::Completed { .. }
+        ));
+        assert_eq!(requests.try_recv().unwrap().messages, sent);
+
+        let guard = handle.manager.root().unwrap().begin_rewind().unwrap();
+        let prompts: Vec<_> = guard
+            .targets()
+            .iter()
+            .filter_map(|target| target.prompt.as_ref()?.user_text())
+            .collect();
+        assert_eq!(prompts, [FIRST, &note, FIRST_MESSAGE]);
+        let last = guard.targets()[2].id.clone();
+        bounded(guard.commit(last)).await.unwrap();
+        bounded(journal.flush()).await.unwrap();
+        assert_eq!(journal.persistence_error(), None);
+        bounded(handle.task.cancel()).await;
+        assert_eq!(load().messages()[2..6], cut);
     });
 }
 

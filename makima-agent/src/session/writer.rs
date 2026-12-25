@@ -40,7 +40,8 @@ use std::{
 };
 use tracing::warn;
 
-use self::oversize::fit_images;
+use self::oversize::fit_records;
+pub(crate) use self::oversize::payload_len;
 
 #[cfg(not(test))]
 const INITIAL_BACKOFF: Duration = Duration::from_millis(100);
@@ -641,7 +642,7 @@ impl Actor {
                 .stalled(smol::unblock(move || {
                     with_lease(&*store, state.as_ref(), id, lease.as_ref(), |lease| {
                         initialize_session(&*store, lease, &session, |record| {
-                            fit_images(id, slice::from_mut(record), store.max_write_bytes())
+                            fit_records(id, slice::from_mut(record), store.max_write_bytes())
                         })
                     })
                 }))
@@ -776,7 +777,7 @@ impl Actor {
         let mut records = journal_records(bytes)?;
         let per_call = if atomic { records.len().max(1) } else { 1 };
         for call in records.chunks_mut(per_call) {
-            fit_images(self.session_id, call, self.store.max_write_bytes())?;
+            fit_records(self.session_id, call, self.store.max_write_bytes())?;
         }
         Ok(records)
     }

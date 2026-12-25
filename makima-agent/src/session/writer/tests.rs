@@ -10,7 +10,7 @@ use makima_domain::conversation::ConversationState;
 use makima_domain::id::{AgentId, MakimaId};
 use makima_domain::{ModelId, Post, PostLevel, StoredTokenUsage};
 use makima_providers::test_util::noise_image;
-use makima_providers::{ContentBlock, ImageSource, Message, TokenUsage, compress_image};
+use makima_providers::{ContentBlock, ImageSource, Message, Role, TokenUsage, compress_image};
 use makima_storage::StateDir;
 use makima_storage::checkpoint::CheckpointError;
 use makima_storage::session_lock::{self, LockBeat, STALE_AFTER};
@@ -1052,6 +1052,54 @@ fn image_over_the_store_limit_is_saved_smaller() {
             assert!(image.data.len() < limit);
             assert!(compress_image(&image, limit).is_some(), "unreadable image");
         }
+    });
+}
+
+/// A rewind names the message it goes back to. One that was too large to save
+/// has to be there under its id, or the session could not be opened again.
+#[test]
+fn rewind_to_a_message_too_large_to_save_can_be_opened() {
+    smol::block_on(async {
+        const LIMIT: usize = 64 << 10;
+        const CALL: &str = "large-call";
+        let (tmp, dir) = state();
+        let session = stored_session(tmp.path());
+        let store = GateStore::new(dir.store().unwrap(), |_| Ok(()));
+        install(&dir, Arc::new(store.with_max_write_bytes(LIMIT)));
+        let writer = SessionWriter::open_session(&dir, &session).unwrap();
+        let agent = session.id.to_string().parse().unwrap();
+        let target = MakimaId::generate();
+        let input = json!({ "items": vec![CALL; LIMIT] });
+        let call = Record::Msg {
+            id: target,
+            agent,
+            d: Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(CALL, CALL, input)],
+                ..Default::default()
+            },
+        };
+
+        writer.append(vec![call]).await.unwrap();
+        writer
+            .append_fork(Record::Fork {
+                agent,
+                target: Some(target),
+                note_id: MakimaId::generate(),
+                note: "rewind".into(),
+                conversation: ConversationState::fresh(None),
+                input_draft: None,
+                cleared_turns: Vec::new(),
+            })
+            .await
+            .unwrap();
+
+        let opened = StoredSession::load(session.id, &dir).unwrap();
+        let calls: Vec<_> = opened.messages()[0].tool_uses().collect();
+        let [(CALL, CALL, input)] = calls.as_slice() else {
+            panic!("expected the call, got {calls:?}");
+        };
+        assert!(input.is_object(), "{input:?}");
     });
 }
 
