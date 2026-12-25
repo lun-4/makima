@@ -1,7 +1,7 @@
 use std::mem;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use makima_lua::normalize_key;
+use makima_lua::{WindowKind, WindowSize, normalize_key};
 use makima_match::{
     CompletionMatch, CompletionMatchOptions, CompletionRanking, compare_completion_matches,
     completion_match,
@@ -14,7 +14,7 @@ use crate::components::Overlay;
 use crate::components::coherent_completion::Published;
 use crate::components::keybindings::key;
 use crate::components::list_view::{SearchLine, highlighted_spans, no_matches_line};
-use crate::components::modal::{CHROME_LINES, Modal, ModalSize};
+use crate::components::modal::Modal;
 use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u16};
 use crate::components::truncate::{self, ELLIPSIS};
 use crate::components::{is_alt, is_ctrl};
@@ -109,7 +109,6 @@ pub struct ListPicker<T> {
     scrollbar_hit: Option<ScrollbarHit>,
     row_hits: Vec<(Rect, usize)>,
     title: String,
-    max_visible: Option<u16>,
     footer: Option<Line<'static>>,
     error_text: Option<String>,
     submit_keys: Vec<KeyEvent>,
@@ -134,6 +133,7 @@ struct State<T> {
     search: TextBuffer,
     scroll_offset: usize,
     viewport_height: usize,
+    size: WindowSize,
     inner_area: Rect,
     input_area: Rect,
     enabled: Option<Vec<bool>>,
@@ -158,6 +158,7 @@ impl<T: PickerItem> State<T> {
             search: TextBuffer::new(String::new()),
             scroll_offset: 0,
             viewport_height: 20,
+            size: WindowSize::new(WindowKind::List),
             inner_area: Rect::default(),
             input_area: Rect::default(),
             enabled: None,
@@ -454,7 +455,6 @@ impl<T: PickerItem> ListPicker<T> {
             scrollbar_hit: None,
             row_hits: Vec::new(),
             title: String::new(),
-            max_visible: None,
             footer: None,
             error_text: None,
             submit_keys: Vec::new(),
@@ -462,11 +462,6 @@ impl<T: PickerItem> ListPicker<T> {
             confirming_delete: None,
             last_delete_press: None,
         }
-    }
-
-    pub fn with_max_visible(mut self, max: u16) -> Self {
-        self.max_visible = Some(max);
-        self
     }
 
     pub fn with_footer_line(mut self, line: Line<'static>) -> Self {
@@ -872,7 +867,6 @@ impl<T: PickerItem> ListPicker<T> {
                 area,
                 s,
                 &self.title,
-                self.max_visible,
                 footer,
                 self.error_text.as_deref(),
                 now,
@@ -982,7 +976,6 @@ fn render_ready<T: PickerItem>(
     area: Rect,
     s: &mut State<T>,
     title: &str,
-    max_visible: Option<u16>,
     footer: Vec<Line<'static>>,
     error_text: Option<&str>,
     now: &ClockSample,
@@ -991,21 +984,17 @@ fn render_ready<T: PickerItem>(
     let content_rows = if s.filtered().is_empty() {
         1
     } else {
-        let rows = saturating_u16(visual_rows_in_range(
+        saturating_u16(visual_rows_in_range(
             s.filtered(),
             &s.items,
             0,
             s.filtered().len(),
-        ));
-        match max_visible {
-            Some(max) => rows.min(max),
-            None => rows,
-        }
+        ))
     };
     let error_rows = error_text.is_some() as u16;
     let modal = Modal {
         title,
-        size: ModalSize::PICKER,
+        size: &mut s.size,
     };
     let (popup, inner) = modal.render(
         frame,
@@ -1013,8 +1002,7 @@ fn render_ready<T: PickerItem>(
         content_rows
             .saturating_add(SEARCH_ROW)
             .saturating_add(footer_rows)
-            .saturating_add(error_rows)
-            .min(area.height.saturating_sub(CHROME_LINES)),
+            .saturating_add(error_rows),
     );
     let footer_rows = footer_rows.min(inner.height.saturating_sub(SEARCH_ROW + error_rows));
     let viewport_h = inner
@@ -1464,6 +1452,33 @@ mod tests {
         assert_eq!(picker.content_len(), Some(u16::MAX));
         assert!(picker.scrollbar_hit.is_some());
         assert_eq!(ready_state(&picker).items.len(), count);
+    }
+
+    #[test]
+    fn a_list_grows_but_never_shrinks_until_it_opens_again() {
+        const TITLE: &str = " Test ";
+        let entries = |count: usize| vec!["entry".to_owned(); count];
+        let mut terminal = Terminal::new(TestBackend::new(140, 50)).unwrap();
+        let mut height = |picker: &mut ListPicker<String>| {
+            let mut popup = Rect::default();
+            terminal
+                .draw(|frame| popup = picker.view(frame, frame.area()))
+                .unwrap();
+            popup.height
+        };
+        let mut picker = ListPicker::new();
+        picker.open(entries(2), TITLE);
+        assert_eq!(height(&mut picker), 20);
+        picker.replace_items(entries(25));
+        assert_eq!(height(&mut picker), 28);
+        picker.handle_paste("no such entry");
+        assert_eq!(height(&mut picker), 28);
+        picker.replace_items(entries(1));
+        assert_eq!(height(&mut picker), 28);
+        picker.open(entries(200), TITLE);
+        assert_eq!(height(&mut picker), 35);
+        picker.open(entries(2), TITLE);
+        assert_eq!(height(&mut picker), 20);
     }
 
     #[test_case(false; "wheel")]

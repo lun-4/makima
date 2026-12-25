@@ -15,6 +15,7 @@ use strum::{EnumString, VariantNames};
 use crate::api::top::NoticeLevel;
 use crate::api::util::convert::json_to_lua;
 use crate::api::util::pair::{Pair, try_pair};
+use crate::api::util::window::WindowKind;
 
 pub(crate) use crate::ui_sink::NO_UI_ERR;
 
@@ -219,6 +220,14 @@ impl Border {
             _ => Self::Rounded,
         }
     }
+
+    /// Cells both sides take together.
+    pub fn thickness(self) -> u16 {
+        match self {
+            Self::None => 0,
+            Self::Single | Self::Double | Self::Rounded => 2,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -311,6 +320,11 @@ impl TitlePos {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FloatConfig {
+    /// Lets [`WindowSize`](crate::WindowSize) decide the size and centers the
+    /// window. Open time only, so no patch field.
+    pub kind: Option<WindowKind>,
+    /// Rows a window with a `kind` makes room for when its buffer has fewer.
+    pub content_rows: usize,
     pub width: Dimension,
     pub height: Dimension,
     pub row: Option<i16>,
@@ -336,6 +350,8 @@ pub struct FloatConfig {
 impl Default for FloatConfig {
     fn default() -> Self {
         Self {
+            kind: None,
+            content_rows: 0,
             width: Dimension::Percent(60),
             height: Dimension::Percent(70),
             row: None,
@@ -365,10 +381,19 @@ macro_rules! apply_opt {
 }
 
 impl FloatConfig {
+    /// The height a window with a `kind` needs for a buffer of {lines}, border
+    /// included.
+    pub fn content_height(&self, lines: usize) -> u16 {
+        u16::try_from(self.content_rows.max(lines))
+            .unwrap_or(u16::MAX)
+            .saturating_add(self.border.thickness())
+    }
+
     pub fn apply_patch(&mut self, patch: FloatConfigPatch) {
         apply_opt!(
             self,
             patch,
+            content_rows,
             width,
             height,
             row,
@@ -392,6 +417,7 @@ impl FloatConfig {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FloatConfigPatch {
+    pub content_rows: Option<usize>,
     pub width: Option<Dimension>,
     pub height: Option<Dimension>,
     pub row: Option<Option<i16>>,

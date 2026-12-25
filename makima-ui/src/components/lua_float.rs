@@ -2,7 +2,9 @@ use std::{mem, sync::Arc};
 
 use crossterm::event::KeyEvent;
 use makima_agent::{SharedBuf, SnapshotLine, SpanStyle};
-use makima_lua::{Anchor, Axis, Border, FloatConfig, Split, TitlePos, WinCommand, WinEvent};
+use makima_lua::{
+    Anchor, Axis, Border, FloatConfig, Split, TitlePos, WinCommand, WinEvent, WindowSize,
+};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::text::{Line, Span};
@@ -11,6 +13,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use crate::animation::{animation_elapsed_ms, spinner_str};
 use crate::click::{ClickTarget, HitTarget, ScrollOwner, Surface};
 use crate::components::Overlay;
+use crate::components::modal::centered;
 use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u16};
 use crate::components::split_layout::SplitReq;
 use crate::components::tool_display::{
@@ -70,6 +73,8 @@ struct FloatWindow {
     id: u32,
     buf: Arc<SharedBuf>,
     config: FloatConfig,
+    /// Set for a window with a `kind`.
+    size: Option<WindowSize>,
     scroll_offset: usize,
     cached_lines: Arc<Vec<SnapshotLine>>,
     /// Locked at the last render. Only [`refresh_layout`] writes here, so
@@ -93,6 +98,15 @@ impl FloatWindow {
             self.config.reserved_bottom,
             self.cached_lines.len(),
         )
+    }
+
+    fn rect(&mut self, area: Rect, stack_offset: u16) -> Rect {
+        let Some(size) = &mut self.size else {
+            return resolve_rect(&self.config, area, stack_offset);
+        };
+        let height = self.config.content_height(self.cached_lines.len());
+        let (width, height) = size.fit(area.width, area.height, height);
+        centered(area, width, height)
     }
 
     /// Positive `delta` scrolls up (closer to the top of the buffer, smaller
@@ -223,6 +237,7 @@ impl FloatManager {
         let win = FloatWindow {
             id,
             buf,
+            size: config.kind.map(WindowSize::new),
             config,
             scroll_offset: 0,
             cached_lines,
@@ -387,11 +402,8 @@ impl FloatManager {
             if self.windows[idx].config.split != Split::None {
                 continue;
             }
-            let popup = resolve_rect(
-                &self.windows[idx].config,
-                area,
-                self.stack_offset(idx, area),
-            );
+            let stack_offset = self.stack_offset(idx, area);
+            let popup = self.windows[idx].rect(area, stack_offset);
             if popup.width == 0 || popup.height == 0 {
                 continue;
             }
@@ -831,9 +843,8 @@ fn resolve_rect(config: &FloatConfig, area: Rect, stack_offset: u16) -> Rect {
 
     let (x, y) = match (config.col, config.row) {
         (None, None) => {
-            let cx = area.x + (area.width.saturating_sub(w)) / 2;
-            let cy = area.y + (area.height.saturating_sub(h)) / 2;
-            (cx, cy)
+            let Rect { x, y, .. } = centered(area, w, h);
+            (x, y)
         }
         (col, row) => {
             let c = col.unwrap_or(0);
@@ -957,7 +968,7 @@ mod tests {
         repaint::expect::{OWED, QUIET},
     };
     use makima_agent::SnapshotSpan;
-    use makima_lua::{Dimension, FloatConfigPatch};
+    use makima_lua::{Dimension, FloatConfigPatch, WindowKind};
     use ratatui::{Terminal, backend::TestBackend, buffer::Buffer};
     use test_case::test_case;
 
@@ -1247,6 +1258,64 @@ mod tests {
         let buf = make_buf(lines);
         mgr.open(buf, make_config(), true, event_tx, cmd_rx);
         (event_rx, cmd_tx)
+    }
+
+    /// Opens a window of {kind} on {lines}, the first and the last pinned.
+    fn open_kind(
+        mgr: &mut FloatManager,
+        kind: WindowKind,
+        lines: usize,
+    ) -> (
+        Arc<SharedBuf>,
+        flume::Receiver<WinEvent>,
+        flume::Sender<WinCommand>,
+    ) {
+        let (event_tx, cmd_rx, event_rx, cmd_tx) = make_channels();
+        let buf = make_buf(&vec!["row"; lines]);
+        let config = FloatConfig {
+            kind: Some(kind),
+            reserved_top: 1,
+            reserved_bottom: 1,
+            ..FloatConfig::default()
+        };
+        mgr.open(Arc::clone(&buf), config, true, event_tx, cmd_rx);
+        (buf, event_rx, cmd_tx)
+    }
+
+    /// The window in front on a terminal of {width} by {height}.
+    fn drawn_rect(mgr: &mut FloatManager, width: u16, height: u16) -> Rect {
+        let _ = mgr.tick();
+        mgr.begin_frame();
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                mgr.view(frame, frame.area());
+            })
+            .unwrap();
+        mgr.focused_rect().unwrap()
+    }
+
+    #[test_case(WindowKind::List, 27 ; "a_list_keeps_its_height")]
+    #[test_case(WindowKind::Dialog, 5 ; "a_dialog_follows_its_content")]
+    fn a_window_with_a_kind_follows_its_buffer(kind: WindowKind, when_filtered: u16) {
+        let mut mgr = FloatManager::new();
+        let (buf, _events, commands) = open_kind(&mut mgr, kind, 25);
+        assert_eq!(drawn_rect(&mut mgr, 140, 50), Rect::new(24, 11, 91, 27));
+
+        buf.set_lines(vec![make_line("row"); 3]);
+        assert_eq!(drawn_rect(&mut mgr, 140, 50).height, when_filtered);
+        let patch = FloatConfigPatch {
+            content_rows: Some(28),
+            ..FloatConfigPatch::default()
+        };
+        commands.send(WinCommand::SetConfig(patch)).unwrap();
+        assert_eq!(drawn_rect(&mut mgr, 140, 50).height, 30, "asks for more");
+        assert_eq!(drawn_rect(&mut mgr, 100, 30), Rect::new(17, 4, 65, 21));
+
+        commands.send(WinCommand::Close).unwrap();
+        let _ = mgr.tick();
+        let _next = open_kind(&mut mgr, WindowKind::List, 3);
+        assert_eq!(drawn_rect(&mut mgr, 140, 50).height, 20, "starts fresh");
     }
 
     /// Four lines in 18 rows, the first pinned at the top and the last at the
@@ -2133,6 +2202,7 @@ mod tests {
             id: 0,
             buf,
             config: make_config(),
+            size: None,
             scroll_offset: 0,
             cached_lines,
             viewport_h: 1,

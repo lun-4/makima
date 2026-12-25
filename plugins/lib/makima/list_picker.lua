@@ -303,7 +303,6 @@ function ListPicker.open(items, opts)
   submit_keys.enter = true
   local next_keys = key_set(opts.next_keys)
   local action_keys = key_set(opts.action_keys)
-  local width
   local input = TextInput.new()
   local filtered, original_indices = filter_items(items, "")
   local age_secs, age_visible
@@ -342,10 +341,10 @@ function ListPicker.open(items, opts)
       content = { { { NO_MATCHES_LABEL, "dim" } } }
       item_lines = {}
     else
-      content, item_lines = render_lines(filtered, cursor, width, input:value(), reference)
+      content, item_lines = render_lines(filtered, cursor, win.width, input:value(), reference)
     end
     input_start = #content
-    input_render = input:render("\xe2\x9d\xaf ", nil, width)
+    input_render = input:render("\xe2\x9d\xaf ", nil, win.width)
     for _, ln in ipairs(input_render.lines) do
       content[#content + 1] = ln
     end
@@ -355,19 +354,14 @@ function ListPicker.open(items, opts)
 
   local buf = makima.ui.buf()
 
-  local border_chrome = 2
-  local content_h = #items + section_rows(items) + 1
-  local total_h = content_h + border_chrome
-
   win = makima.ui.open_win(buf, {
+    kind = "list",
+    content_rows = #items + section_rows(items) + 1,
     title = opts.title,
     footer = opts.footer,
-    height = total_h,
     reserved_bottom = 1,
   })
 
-  width = win.width
-  local height = win.height
   local confirming = nil
   local delete_key = HeldKey.new()
 
@@ -383,7 +377,7 @@ function ListPicker.open(items, opts)
   end
 
   local function page_size()
-    return math.max(height - 2, 1)
+    return math.max(win.height - 2, 1)
   end
 
   buf:set_lines(build_lines())
@@ -407,8 +401,6 @@ function ListPicker.open(items, opts)
         buf:set_lines(build_lines())
       end
     elseif ev.type == "resize" then
-      width = ev.width
-      height = ev.height
       move_cursor(cursor)
     elseif ev.type == "click" then
       if ev.row > input_start and ev.row <= input_start + #input_render.lines then

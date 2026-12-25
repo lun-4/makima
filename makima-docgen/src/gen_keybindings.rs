@@ -43,6 +43,9 @@ const MOUSE_BINDS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Follows the Pickers section, the last of [`MAIN_CONTEXTS`].
+const PICKER_SIZE: &str = "\nA list is as tall as its entries need, from 40% to 70% of the terminal. While it is open it can grow but never shrinks, so typing a filter does not move it.\n";
+
 const MAIN_CONTEXTS: &[KeybindContext] = &[
     KeybindContext::General,
     KeybindContext::Editing,
@@ -184,6 +187,7 @@ pub fn generate() -> String {
     for &ctx in MAIN_CONTEXTS {
         write_section(&mut out, ctx);
     }
+    out.push_str(PICKER_SIZE);
 
     write_context_specific(&mut out);
     write_mouse_binds(&mut out);

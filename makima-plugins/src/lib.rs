@@ -22,6 +22,9 @@ mod tests {
     const TESTS_DIR: &str = "tests";
     const README_PREFIX: &str = "README";
     const REMOVED_FLASH_CALL: &str = "ui.flash";
+    const OPEN_WIN_CALL: &str = "ui.open_win(";
+    const CALL_END: &str = "})";
+    const WINDOW_PLACES: [&str; 2] = ["kind = ", "split = "];
 
     fn is_runtime(rel: &Path) -> bool {
         let in_tests = rel
@@ -92,5 +95,25 @@ mod tests {
             callers.is_empty(),
             "{REMOVED_FLASH_CALL} is gone: {callers:?}"
         );
+    }
+
+    /// A floating window without a `kind` would have a size of its own.
+    #[test]
+    fn bundled_windows_have_a_kind_or_are_docked() {
+        let mut bundled = BTreeMap::new();
+        bundled_files(&PLUGINS, &mut bundled);
+        let mut windows = 0;
+        for (path, contents) in &bundled {
+            let source = String::from_utf8_lossy(contents);
+            for (start, _) in source.match_indices(OPEN_WIN_CALL) {
+                let call = source[start..].split(CALL_END).next().unwrap_or_default();
+                assert!(
+                    WINDOW_PLACES.iter().any(|place| call.contains(place)),
+                    "{path} opens a floating window without a kind: {call}"
+                );
+                windows += 1;
+            }
+        }
+        assert!(windows > 0, "no {OPEN_WIN_CALL} in the bundle");
     }
 }

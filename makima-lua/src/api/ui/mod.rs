@@ -34,6 +34,7 @@ use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::api::util::picker::{
     PickerCallbackEntry, PickerCallbacks, PickerItems, PickerOpts, PickerResult,
 };
+use crate::api::util::window::{WindowKind, WindowSize};
 use crate::docs::{FnDoc, ParamDoc};
 pub(crate) mod bar;
 pub(crate) mod blit;
@@ -119,6 +120,8 @@ pub(crate) fn publish_hint_snapshot(lua: &Lua) {
 /// default.
 #[derive(Default, Deserialize)]
 pub(crate) struct WinOpts {
+    kind: Option<WindowKind>,
+    content_rows: Option<usize>,
     width: Option<DimensionArg>,
     height: Option<DimensionArg>,
     row: Option<i16>,
@@ -154,6 +157,8 @@ impl WinOpts {
     fn into_config(self) -> FloatConfig {
         let defaults = FloatConfig::default();
         FloatConfig {
+            kind: self.kind,
+            content_rows: self.content_rows.unwrap_or(defaults.content_rows),
             width: self
                 .width
                 .and_then(|DimensionArg(d)| d)
@@ -195,6 +200,7 @@ impl WinOpts {
 
     pub(crate) fn into_patch(self) -> FloatConfigPatch {
         FloatConfigPatch {
+            content_rows: self.content_rows,
             width: self.width.and_then(|DimensionArg(d)| d),
             height: self.height.and_then(|DimensionArg(d)| d),
             anchor: self.anchor.as_deref().map(Anchor::parse),
@@ -784,8 +790,15 @@ async fn open_list_picker(
 /// Returns a Win handle you can use to receive events, update layout,
 /// and close the window when you are done.
 ///
+/// A window to browse, pick or read something should name its `kind`. The
+/// host then sizes it to its buffer and centers it by the same rule as the
+/// built-in windows, also when the buffer or the terminal changes. `width`,
+/// `height`, `row`, `col` and `anchor` have no effect on it.
+///
 /// @param buf Buf Buffer to display.
 /// @param opts table Float configuration. Fields:
+///   - kind (string?): what the floating window is. "list": rows to browse or pick from, at least 40% and at most 70% of the terminal height, and never shorter than it was since it opened, so typing a filter does not move it. "dialog": anything else, as tall as its content and at most 70%. Both are 65% of the terminal width. Any other name is an error.
+///   - content_rows (integer): with `kind`, rows to make room for while the buffer has fewer, for example because it is filled after the window opens. Default 0.
 ///   - width (integer|string): window width. Integer for absolute columns; "N%" for percent of terminal width. Default "60%".
 ///   - height (integer|string): window height. Integer for absolute rows; "N%" for percent of terminal height. Default "70%".
 ///   - row (integer?): row offset from the anchor corner. Negative values move up.
@@ -810,8 +823,7 @@ async fn open_list_picker(
 /// buf:line("Pick an option:")
 /// local win = makima.ui.open_win(buf, {
 ///   title = "Menu",
-///   width = "50%",
-///   height = 10,
+///   kind = "list",
 ///   cursor_line = true,
 ///   footer = { { "q", "quit" }, { "Enter", "select" } },
 /// })
@@ -828,18 +840,18 @@ fn open_win(
     let visible = config.visible;
 
     let (term_cols, term_rows) = crossterm::terminal::size().unwrap_or(DEFAULT_TERMINAL_SIZE);
-    let border_chrome = match config.border {
-        Border::None => 0,
-        _ => 2,
+    let (width, height) = match config.kind {
+        Some(kind) => WindowSize::new(kind).fit(
+            term_cols,
+            term_rows,
+            config.content_height(buf_handle.buf.len()),
+        ),
+        None => (
+            config.width.resolve(term_cols),
+            config.height.resolve(term_rows),
+        ),
     };
-    let est_w = config
-        .width
-        .resolve(term_cols)
-        .saturating_sub(border_chrome);
-    let est_h = config
-        .height
-        .resolve(term_rows)
-        .saturating_sub(border_chrome);
+    let border = config.border.thickness();
 
     // Unbounded on both sides: a full channel would silently drop keys or,
     // worse, a Close command, leaving a zombie modal. Producers are human- or
@@ -856,7 +868,13 @@ fn open_win(
         cmd_rx,
     });
 
-    Ok(WinHandle::new(event_rx, cmd_tx, est_w, est_h, visible))
+    Ok(WinHandle::new(
+        event_rx,
+        cmd_tx,
+        width.saturating_sub(border),
+        height.saturating_sub(border),
+        visible,
+    ))
 }
 
 #[allow(non_upper_case_globals)]

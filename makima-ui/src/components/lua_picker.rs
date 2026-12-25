@@ -352,6 +352,24 @@ mod tests {
         KeyEvent::new(DELETE_KEY, KeyModifiers::CONTROL)
     }
 
+    /// As when `/options` goes on to the values of one option.
+    #[test]
+    fn a_list_that_replaces_another_starts_with_its_own_height() {
+        let (handle, _probe) = test_support::probed_event_handle();
+        let mut lp = LuaPicker::new(handle);
+        let mut terminal = Terminal::new(TestBackend::new(140, 50)).unwrap();
+        for (entries, height) in [(100, 35), (2, 20)] {
+            let (tx, _rx) = flume::bounded(1);
+            let items = vec![spec("entry"); entries];
+            lp.open(1, items, PickerConfig::default(), tx);
+            let mut popup = Rect::default();
+            terminal
+                .draw(|frame| popup = lp.view(frame, frame.area()))
+                .unwrap();
+            assert_eq!(popup.height, height);
+        }
+    }
+
     #[test]
     fn choice_reports_result_then_done() {
         let (handle, probe) = test_support::probed_event_handle();

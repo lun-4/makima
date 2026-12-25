@@ -150,7 +150,7 @@ end
 local function render()
   local lines = {}
   board.confirm_columns = {}
-  local inner = board.width - 4
+  local inner = board.win.width - 4
   local reference = makima.time.now()
   record_age_bucket(reference)
   board.age_visible = false
@@ -317,7 +317,7 @@ local function move_sel(delta, wrap)
 end
 
 local function page_size()
-  return math.max(board.height - board.reserved - 1, 1)
+  return math.max(board.win.height - board.reserved - 1, 1)
 end
 
 local function open_selected()
@@ -499,10 +499,8 @@ local function open_picker(filter)
   end
   local buf = makima.ui.buf()
   local win = makima.ui.open_win(buf, {
+    kind = "list",
     title = " Sessions ",
-    width = "70%",
-    height = "70%",
-    border = "rounded",
     reserved_top = 2,
     focus = true,
     footer = FILTER_KEYS,
@@ -510,8 +508,6 @@ local function open_picker(filter)
   board = {
     win = win,
     buf = buf,
-    width = win.width,
-    height = win.height,
     reserved = 2,
     input = TextInput.new(),
     all = {},
@@ -585,8 +581,6 @@ local function open_picker(filter)
       end
       render()
     elseif ev.type == "resize" then
-      board.width = ev.width
-      board.height = ev.height
       render()
     end
     if board and board.dirty then

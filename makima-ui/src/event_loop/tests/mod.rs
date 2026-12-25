@@ -70,6 +70,7 @@ mod targets;
 mod turns;
 mod usage;
 mod views;
+mod windows;
 use futures_lite::future::poll_once;
 use makima_agent::actor::{
     ActorError, ActorHistory, ConfigPatch, TurnContext, TurnOrigin, TurnProvenance,

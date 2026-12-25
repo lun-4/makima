@@ -40,7 +40,7 @@ fn with_tabs(prompts: &[&str], test: impl FnOnce(&mut EventLoop<'_>)) {
 }
 
 /// What another makima on the same store leaves there.
-fn send_elsewhere(storage: &StateDir, prompt: &str) {
+pub(super) fn send_elsewhere(storage: &StateDir, prompt: &str) {
     let store = storage.store().unwrap();
     store.push_input_history(prompt, CAP).unwrap();
 }
@@ -231,7 +231,7 @@ fn deleting_a_prompt_drops_both_times_it_was_sent_around_an_unsaved_one() {
 }
 
 /// Runs the loop, and what the plugin asks of it, until {done} holds.
-fn run_until(
+pub(super) fn run_until(
     event_loop: &mut EventLoop<'_>,
     plugin_actions: &flume::Receiver<UiAction>,
     done: impl Fn(&mut App) -> bool,

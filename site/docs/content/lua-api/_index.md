@@ -8562,10 +8562,17 @@ Opens a floating or split window that displays the contents of {buf}.
 Returns a Win handle you can use to receive events, update layout,
 and close the window when you are done.
 
+A window to browse, pick or read something should name its `kind`. The
+host then sizes it to its buffer and centers it by the same rule as the
+built-in windows, also when the buffer or the terminal changes. `width`,
+`height`, `row`, `col` and `anchor` have no effect on it.
+
 **Parameters:**
 
 - `{buf}` ([`Buf`](#makima-ui-Buf)) Buffer to display.
 - `{opts}` (`table`) Float configuration. Fields:
+  - `kind` (`string?`) what the floating window is. "list": rows to browse or pick from, at least 40% and at most 70% of the terminal height, and never shorter than it was since it opened, so typing a filter does not move it. "dialog": anything else, as tall as its content and at most 70%. Both are 65% of the terminal width. Any other name is an error.
+  - `content_rows` (`integer`) with `kind`, rows to make room for while the buffer has fewer, for example because it is filled after the window opens. Default 0.
   - `width` (`integer|string`) window width. Integer for absolute columns; "N%" for percent of terminal width. Default "60%".
   - `height` (`integer|string`) window height. Integer for absolute rows; "N%" for percent of terminal height. Default "70%".
   - `row` (`integer?`) row offset from the anchor corner. Negative values move up.
@@ -8594,8 +8601,7 @@ local buf = makima.ui.buf()
 buf:line("Pick an option:")
 local win = makima.ui.open_win(buf, {
   title = "Menu",
-  width = "50%",
-  height = 10,
+  kind = "list",
   cursor_line = true,
   footer = { { "q", "quit" }, { "Enter", "select" } },
 })
@@ -8702,8 +8708,8 @@ Handle to a floating or split window. You get one from
 `makima.ui.open_win()`. Use `recv()` in a loop to handle keyboard
 input, and call `close()` when done.
 
-Fields: `width`, `height` (initial content dimensions in columns/rows),
-`visible` (current visibility).
+Fields: `width`, `height` (content dimensions in columns/rows, as of the
+last event you received), `visible` (current visibility).
 
 ```lua
 local win = makima.ui.open_win(buf, { title = "Demo" })
@@ -8726,7 +8732,7 @@ Waits for the next event from this window. Call this in a loop to build an inter
 
 Event tables by type:
 - `{type="key", key}` -- keypress. Key is a string like "q", "j", or "esc".
-- `{type="resize", width, height}` -- terminal was resized.
+- `{type="resize", width, height}` -- the content area has a new size, because the terminal was resized or the window grew or shrank.
 - `{type="paste", text}` -- bracketed paste.
 - `{type="click", row, col}` -- mouse click in the content; row is 1-based, 0 means the border/title/footer or an empty row below the content.
 - `{type="close"}` -- window was closed externally.
@@ -8770,6 +8776,7 @@ Updates the window layout on the fly. Only the fields you include in
   - `footer` (`table`) key-hint pairs `{{key, label}, ...}` shown in the bottom border.
   - `border` (`string`) "rounded", "single", "double", or "none".
   - `anchor` (`string`) corner origin, "NW", "NE", "SW", or "SE".
+  - `content_rows` (`integer`) with a `kind`, rows to make room for while the buffer has fewer.
   - `width` (`integer|string`) new width; integer or "N%".
   - `height` (`integer|string`) new height; integer or "N%".
   - `zindex` (`integer`) stacking order.

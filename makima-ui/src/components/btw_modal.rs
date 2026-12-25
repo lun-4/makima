@@ -1,11 +1,12 @@
 use crate::components::ModalScroll;
 use crate::components::Overlay;
-use crate::components::modal::{CHROME_LINES, Modal, ModalSize};
+use crate::components::modal::Modal;
 use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u16};
 use crate::components::streaming_content::StreamingContent;
 use crate::theme;
 
 use crossterm::event::{KeyCode, KeyEvent};
+use makima_lua::{WindowKind, WindowSize};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
@@ -15,7 +16,6 @@ use crate::repaint::{Cadence, Dirty};
 
 const TITLE: &str = " /btw ";
 const H_PAD: u16 = 2;
-const SIZE: ModalSize = ModalSize::PICKER;
 
 pub enum BtwEvent {
     TextDelta(String),
@@ -140,8 +140,7 @@ impl BtwModal {
         }
 
         let theme = theme::current();
-        let padded_width = (area.width as u32 * SIZE.width_percent as u32 / 100)
-            .saturating_sub((CHROME_LINES + H_PAD * 2) as u32) as u16;
+        let padded_width = Modal::inner_width(area).saturating_sub(H_PAD * 2);
 
         let mut lines: Vec<Line> = Vec::new();
         lines.push(Line::from(Span::styled(
@@ -160,13 +159,9 @@ impl BtwModal {
         );
         let modal = Modal {
             title: TITLE,
-            size: SIZE,
+            size: &mut WindowSize::new(WindowKind::Dialog),
         };
-        let (popup, inner) = modal.render(
-            frame,
-            area,
-            total.min(area.height.saturating_sub(CHROME_LINES)),
-        );
+        let (popup, inner) = modal.render(frame, area, total);
         let padded = Rect {
             x: inner.x + H_PAD,
             width: inner.width.saturating_sub(H_PAD * 2),

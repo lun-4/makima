@@ -63,6 +63,8 @@ Rust workspace, key crates in root dir:
 - makima-match: shared fuzzy matching (nucleo): `fuzzy_match`/`fuzzy_resolve` used by command-argument resolution and the `makima.match` Lua API
 - makima-acp: ACP ndjson stdio server
 
+Centered windows: `WindowSize` (`makima-lua/src/api/util/window.rs`) is the only place that decides their size. A new window names what it is, a list or a dialog, through `Modal` in Rust or `kind` on `makima.ui.open_win` in Lua, and does no arithmetic of its own. A new list window also goes into `ListWindow` in `makima-ui/src/event_loop/tests/windows.rs`.
+
 Invariant: no `Drop` reachable from Lua touches the VM. Luau can free a coroutine, userdata, or closure capture inside a GC sweep, where any `Lua` call aborts the process: a silent SIGSEGV on macOS. Such types hold no `Lua`; they park work in a Lua-free queue (`JobStore`'s released receivers, `DepthGuard`'s `Arc<Mutex>`) and the next safe point applies it. Run Lua callbacks through `Function::call_async`, never `Thread::into_async` (clippy enforces it): an abandoned coroutine future would otherwise be dropped by the collector.
 
 Invariant: only makima-storage touches `rusqlite` (architecture test), and `makima.db` is never opened on a shared mount; remote access goes through `Store`. Every `Store` call may block on disk or network: never call it on an async executor or the UI thread (use `smol::unblock` or a dedicated thread).

@@ -83,6 +83,8 @@ On macOS, some bindings use Option or Fn keys instead (run `/help` for exact key
 | `PageUp` / `PageDown` | Scroll page up / down |
 | `Ctrl+U` / `Ctrl+D` | Scroll page up / down |
 
+A list is as tall as its entries need, from 40% to 70% of the terminal. While it is open it can grow but never shrinks, so typing a filter does not move it.
+
 ## Context-Specific
 
 Some pickers add extra bindings on top of the defaults:

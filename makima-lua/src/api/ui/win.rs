@@ -19,16 +19,16 @@ pub(crate) struct WinHandle {
     cmd_tx: flume::Sender<WinCommand>,
     closed: Cell<bool>,
     visible: Cell<bool>,
-    init_width: u16,
-    init_height: u16,
+    width: Cell<u16>,
+    height: Cell<u16>,
 }
 
 impl WinHandle {
     pub fn new(
         event_rx: flume::Receiver<WinEvent>,
         cmd_tx: flume::Sender<WinCommand>,
-        init_width: u16,
-        init_height: u16,
+        width: u16,
+        height: u16,
         visible: bool,
     ) -> Self {
         Self {
@@ -36,8 +36,8 @@ impl WinHandle {
             cmd_tx,
             closed: Cell::new(false),
             visible: Cell::new(visible),
-            init_width,
-            init_height,
+            width: Cell::new(width),
+            height: Cell::new(height),
         }
     }
 
@@ -110,7 +110,7 @@ const recv__doc: FnDoc = FnDoc {
         events so your plugin can animate while idle.\n\n\
         Event tables by type:\n\
         - `{type=\"key\", key}` -- keypress. Key is a string like \"q\", \"j\", or \"esc\".\n\
-        - `{type=\"resize\", width, height}` -- terminal was resized.\n\
+        - `{type=\"resize\", width, height}` -- the content area has a new size, because the terminal was resized or the window grew or shrank.\n\
         - `{type=\"paste\", text}` -- bracketed paste.\n\
         - `{type=\"click\", row, col}` -- mouse click in the content; row is 1-based, 0 means the border/title/footer or an empty row below the content.\n\
         - `{type=\"close\"}` -- window was closed externally.\n\
@@ -161,8 +161,14 @@ fn win_extra<M: mlua::UserDataMethods<WinHandle>>(methods: &mut M) {
             };
             match event {
                 Ok(event) => {
-                    if matches!(event, WinEvent::Close) {
-                        ud.borrow::<WinHandle>()?.closed.set(true);
+                    match event {
+                        WinEvent::Close => ud.borrow::<WinHandle>()?.closed.set(true),
+                        WinEvent::Resize { width, height } => {
+                            let this = ud.borrow::<WinHandle>()?;
+                            this.width.set(width);
+                            this.height.set(height);
+                        }
+                        _ => {}
                     }
                     RecvEvent::from(event).into_lua(&lua)
                 }
@@ -184,6 +190,7 @@ fn win_extra<M: mlua::UserDataMethods<WinHandle>>(methods: &mut M) {
 ///   - footer (table): key-hint pairs `{{key, label}, ...}` shown in the bottom border.
 ///   - border (string): "rounded", "single", "double", or "none".
 ///   - anchor (string): corner origin, "NW", "NE", "SW", or "SE".
+///   - content_rows (integer): with a `kind`, rows to make room for while the buffer has fewer.
 ///   - width (integer|string): new width; integer or "N%".
 ///   - height (integer|string): new height; integer or "N%".
 ///   - zindex (integer): stacking order.
@@ -295,8 +302,8 @@ fn is_visible(_lua: &Lua, this: &WinHandle) -> LuaResult<bool> {
 }
 
 fn win_fields<F: mlua::UserDataFields<WinHandle>>(fields: &mut F) {
-    fields.add_field_method_get("width", |_, this| Ok(this.init_width));
-    fields.add_field_method_get("height", |_, this| Ok(this.init_height));
+    fields.add_field_method_get("width", |_, this| Ok(this.width.get()));
+    fields.add_field_method_get("height", |_, this| Ok(this.height.get()));
     fields.add_field_method_get("visible", |_, this| Ok(this.visible.get()));
 }
 
@@ -305,8 +312,8 @@ lua_class! {
     /// `makima.ui.open_win()`. Use `recv()` in a loop to handle keyboard
     /// input, and call `close()` when done.
     ///
-    /// Fields: `width`, `height` (initial content dimensions in columns/rows),
-    /// `visible` (current visibility).
+    /// Fields: `width`, `height` (content dimensions in columns/rows, as of the
+    /// last event you received), `visible` (current visibility).
     ///
     /// ```lua
     /// local win = makima.ui.open_win(buf, { title = "Demo" })
