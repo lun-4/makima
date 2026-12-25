@@ -673,7 +673,7 @@ pub(crate) fn hostless_handle(
 
 /// Runs {hook} on the Lua worker and waits for its result, so a reply
 /// proves the worker got that far.
-fn on_worker<T: Send + 'static>(
+pub(crate) fn on_worker<T: Send + 'static>(
     tx: &flume::Sender<Request>,
     hook: impl for<'a> FnOnce(&'a Lua, LocalBoxFuture<'a, ()>) -> LocalBoxFuture<'a, T> + Send + 'static,
 ) -> Result<T, PluginError> {

@@ -1146,6 +1146,11 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
             // pending call that is dropped may leave some that holds the VM.
             drop(ex);
             drop(rt);
+            drop((gate, callbacks, mutable_gate, tool_calls));
+            // The VM is closed. What was sent since the last drain would stay
+            // queued as long as a handle lives, and an event holds its agent.
+            for _ in rx.drain() {}
+            for _ in prio_rx.drain() {}
         })
         .map_err(|e| PluginError::Io {
             path: PathBuf::from("lua-thread"),
