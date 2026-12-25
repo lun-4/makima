@@ -7,7 +7,7 @@ use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 use super::*;
 use makima_agent::MovedBy;
 use makima_agent::TurnOutcome;
-use makima_agent::actor::{ActorCheckpoint, ActorLifecycle, ActorStatus};
+use makima_agent::actor::{ActorCheckpoint, ActorLifecycle, ActorStatus, AgentActorHandle};
 use makima_agent::actor::{ConfigChange, ConfigPatch};
 use makima_agent::manager::{AgentResidency, GraphLifecycle};
 use makima_agent::memory::LONG_SESSION_BYTES;
@@ -1478,13 +1478,28 @@ fn idle_sdk_session(
     }
 }
 
-/// The turn that handles the report of a subagent has no user message of its
-/// own. A message that joins it gets the one result of that turn, and the next
-/// message gets its own.
-#[test_case(false ; "completed")]
-#[test_case(true ; "interrupted")]
-fn a_message_that_joins_the_turn_of_a_report_gets_its_result(interrupt: bool) {
-    const REPORT: &str = "report of the subagent";
+/// What starts a turn that no message asked for.
+#[derive(Clone, Copy, PartialEq)]
+enum Unprompted {
+    Report,
+    /// A turn that a plugin starts after the latest one.
+    FollowUp,
+}
+
+impl Unprompted {
+    const TEXT: &str = "text of the turn that nobody asked for";
+
+    fn start(self, actor: &AgentActorHandle) {
+        match self {
+            Self::Report => actor.receive_report(Self::TEXT).unwrap(),
+            Self::FollowUp => drop(actor.follow_up(Self::TEXT).unwrap()),
+        }
+    }
+}
+
+/// A session whose first message has its result, so that a follow-up can
+/// start.
+fn sdk_session_after_a_message() -> (PendingSdkSession, AgentActorHandle) {
     let (entered, entering) = flume::bounded(1);
     let (release, released) = flume::unbounded();
     let provider = Arc::new(GatedProvider {
@@ -1494,7 +1509,25 @@ fn a_message_that_joins_the_turn_of_a_report_gets_its_result(interrupt: bool) {
     let session = idle_sdk_session(idle_params(), provider, entering, release);
     let root = smol::block_on(session.handle.initialized_root()).unwrap();
     let actor = root.actor().unwrap();
-    actor.receive_report(REPORT).unwrap();
+    session.admit();
+    session.release.send(()).unwrap();
+    session.next_result();
+    smol::block_on(actor.runtime_barrier()).unwrap();
+    (session, actor)
+}
+
+/// A message can join a turn that no message asked for. It gets the one result
+/// of that turn, and the next message gets its own.
+#[test_case(Unprompted::Report, false ; "turn_of_a_report_completed")]
+#[test_case(Unprompted::Report, true ; "turn_of_a_report_interrupted")]
+#[test_case(Unprompted::FollowUp, false ; "follow_up_completed")]
+#[test_case(Unprompted::FollowUp, true ; "follow_up_interrupted")]
+fn a_message_that_joins_an_unprompted_turn_gets_its_result(
+    unprompted: Unprompted,
+    interrupt: bool,
+) {
+    let (session, actor) = sdk_session_after_a_message();
+    unprompted.start(&actor);
     session.entering.recv_timeout(HANG_GUARD).unwrap();
     let turn = actor.latest_ticket().unwrap().turn_id();
 
@@ -1523,24 +1556,17 @@ fn a_message_that_joins_the_turn_of_a_report_gets_its_result(interrupt: bool) {
     assert_eq!(next["num_turns"], 1);
 }
 
-/// Two messages join the turn of a report and wait when the provider answers
-/// or fails. Together they get the one result of the turn, and a failure
-/// leaves them in the history.
-#[test_case(false ; "answered")]
-#[test_case(true ; "provider_fails")]
-fn messages_that_join_the_turn_of_a_report_share_one_result(fails: bool) {
-    const REPORT: &str = "report of the subagent";
+/// Two messages join a turn that no message asked for and wait when the
+/// provider answers or fails. Together they get the one result of the turn,
+/// and a failure leaves them in the history.
+#[test_case(Unprompted::Report, false ; "turn_of_a_report_answered")]
+#[test_case(Unprompted::Report, true ; "turn_of_a_report_provider_fails")]
+#[test_case(Unprompted::FollowUp, false ; "follow_up_answered")]
+#[test_case(Unprompted::FollowUp, true ; "follow_up_provider_fails")]
+fn messages_that_join_an_unprompted_turn_share_one_result(unprompted: Unprompted, fails: bool) {
     const MESSAGES: [&str; 2] = ["first message", "second message"];
-    let (entered, entering) = flume::bounded(1);
-    let (release, released) = flume::unbounded();
-    let provider = Arc::new(GatedProvider {
-        entered,
-        release: released,
-    });
-    let mut session = idle_sdk_session(idle_params(), provider, entering, release);
-    let root = smol::block_on(session.handle.initialized_root()).unwrap();
-    let actor = root.actor().unwrap();
-    actor.receive_report(REPORT).unwrap();
+    let (mut session, actor) = sdk_session_after_a_message();
+    unprompted.start(&actor);
     session.entering.recv_timeout(HANG_GUARD).unwrap();
     let turn = actor.latest_ticket().unwrap();
     for message in MESSAGES {
@@ -1574,24 +1600,20 @@ fn messages_that_join_the_turn_of_a_report_share_one_result(fails: bool) {
     assert_eq!(next["num_turns"], u32::from(!fails));
 }
 
-/// A turn that handles a report has nothing to say before it starts. Cancelled
-/// by then, it gives one result to a message that joined it, and is not
-/// mentioned to a client that sent none.
-#[test_case(true ; "message_joined")]
-#[test_case(false ; "no_message")]
-fn a_report_turn_cancelled_before_it_starts_has_a_result_only_for_a_message(joined: bool) {
-    const REPORT: &str = "report of the subagent";
-    let (entered, entering) = flume::bounded(1);
-    let (release, released) = flume::unbounded();
-    let provider = Arc::new(GatedProvider {
-        entered,
-        release: released,
-    });
-    let session = idle_sdk_session(idle_params(), provider, entering, release);
-    let root = smol::block_on(session.handle.initialized_root()).unwrap();
-    let actor = root.actor().unwrap();
+/// A turn that no message asked for has nothing to say before it starts.
+/// Cancelled by then, it gives one result to a message that joined it, and is
+/// not mentioned to a client that sent none.
+#[test_case(Unprompted::Report, true ; "turn_of_a_report_message_joined")]
+#[test_case(Unprompted::Report, false ; "turn_of_a_report_no_message")]
+#[test_case(Unprompted::FollowUp, true ; "follow_up_message_joined")]
+#[test_case(Unprompted::FollowUp, false ; "follow_up_no_message")]
+fn an_unprompted_turn_cancelled_before_it_starts_has_a_result_only_for_a_message(
+    unprompted: Unprompted,
+    joined: bool,
+) {
+    let (session, actor) = sdk_session_after_a_message();
     let (popped, start) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
-    actor.receive_report(REPORT).unwrap();
+    unprompted.start(&actor);
     popped.recv_timeout(HANG_GUARD).unwrap();
     let turn = actor.latest_ticket().unwrap();
     if joined {
@@ -1607,8 +1629,11 @@ fn a_report_turn_cancelled_before_it_starts_has_a_result_only_for_a_message(join
     let outcome = smol::block_on(turn.wait());
     assert!(matches!(outcome, TurnOutcome::Cancelled { .. }));
 
-    // The report was not taken, so it starts another turn.
-    session.entering.recv_timeout(HANG_GUARD).unwrap();
+    match unprompted {
+        // The report was not taken, so it starts another turn.
+        Unprompted::Report => session.entering.recv_timeout(HANG_GUARD).unwrap(),
+        Unprompted::FollowUp => session.admit(),
+    }
     session.release.send(()).unwrap();
     if joined {
         let result = session.next_result();
