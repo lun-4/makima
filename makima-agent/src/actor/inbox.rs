@@ -238,6 +238,10 @@ impl TurnInbox for ActorTurnInbox {
         let inner = self.inner.upgrade()?;
         let mut state = inner.state.lock_unpoisoned();
         let submission = state.instructions.get_mut(&self.turn_id)?.initial.take()?;
+        // No message started a continuation, so there is none to show.
+        if state.delivery_runs.contains_key(&self.turn_id) {
+            return None;
+        }
         state.emit(super::ActorEvent::SubmissionConsumed(submission.clone()));
         Some(submission)
     }

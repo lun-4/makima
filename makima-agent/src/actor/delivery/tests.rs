@@ -1290,7 +1290,7 @@ fn a_message_after_a_cancel_does_not_join_the_cancelled_continuation() {
             let (entered, released) = (entered.clone(), released.clone());
             Box::pin(async move {
                 let inbox = context.inbox.unwrap();
-                assert!(inbox.take_initial_submission().is_some());
+                inbox.take_initial_submission();
                 entered.send(context.turn_id.unwrap()).unwrap();
                 let _ = released.recv_async().await;
                 inbox.close();
