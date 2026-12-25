@@ -126,9 +126,20 @@ impl Outbound {
                 limit,
                 "a peer reads too slowly, dropping it"
             );
-            return self.gauge.set(&self.gauge.cut);
+            return self.give_up();
         }
         let _ = self.lines.send(line);
+    }
+
+    /// The peer took nothing for too long.
+    pub(super) fn give_up(&self) {
+        self.gauge.set(&self.gauge.cut);
+    }
+
+    /// Whether the connection ended because the peer did not read, and not
+    /// because it is gone.
+    pub(super) fn was_cut(&self) -> bool {
+        self.gauge.cut.load(Ordering::Acquire)
     }
 
     /// Sends nothing more. The connection ends once what waits is out.

@@ -1618,6 +1618,48 @@ impl Sessions {
     }
 }
 
+/// Suspended with Ctrl+Z, a TUI reads nothing, and its process lives.
+#[test]
+fn a_worker_waits_for_a_client_that_only_stopped_reading() {
+    /// More than the sockets of a connection keep by themselves.
+    const NOTICES: usize = 32;
+    let (alive, now) = flume::bounded(0);
+    let (tx, _) = flume::unbounded();
+    let (host, actions) = flume::unbounded();
+    let end = HostEnd {
+        events: hostless_handle(tx.clone(), tx),
+        ..HostEnd::from(actions)
+    };
+    let limits = WireLimits {
+        stall_timeout: SHORT,
+        linger: SHORT,
+        ..WireLimits::default()
+    };
+    let leaving = Leaving {
+        alone_for: SHORT,
+        now,
+        custody: Arc::default(),
+    };
+    let worker = ServedWorker::start_leaving(end, limits, Some(leaving)).unwrap();
+    let served = Served { host, worker };
+    let mut suspended = Raw::welcomed(&served.address());
+    for _ in 0..NOTICES {
+        served.notice("x".repeat(BIG_NOTICE));
+    }
+    let ping = json!({ "jsonrpc": "2.0", "method": "ping" }).to_string() + "\n";
+    poll_until("the worker to hang up", || {
+        suspended.stream.write_all(ping.as_bytes()).err()
+    });
+
+    let left = served.worker.finished.recv_timeout(SHORT * 10);
+    assert_eq!(left.err(), Some(flume::RecvTimeoutError::Timeout));
+    settle(&served.connect(LAPTOP));
+
+    drop(alive);
+    let left = served.worker.finished.recv_timeout(HANG_GUARD);
+    assert_eq!(left.err(), Some(flume::RecvTimeoutError::Disconnected));
+}
+
 /// A line that tells the lines of a worker on, with {news} after the first.
 fn with_news(worker: u16, news: Vec<Value>) -> u16 {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();

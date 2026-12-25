@@ -427,7 +427,7 @@ where
 {
     let (read, lines) = inbound(READ_AHEAD);
     let (out, waiting) = outbound(limits.queue_bytes);
-    let refusing = out.clone();
+    let (refusing, stalled) = (out.clone(), out.clone());
     let carrying = async move {
         let reading = async {
             let ended = read_lines(&mut reader, &read, limits.frame_bytes, &received).await;
@@ -448,6 +448,9 @@ where
         let writing = async {
             if let Err(error) = write_lines(&mut writer, &waiting, limits).await {
                 tracing::debug!(%error, "a peer is gone");
+                if error.kind() == io::ErrorKind::TimedOut {
+                    stalled.give_up();
+                }
             }
         };
         or(reading, or(writing, waiting.cut())).await;

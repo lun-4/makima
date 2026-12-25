@@ -125,7 +125,8 @@ pub(super) struct Worker {
     /// `None` for a worker that whoever holds it ends.
     leaving: Option<Leaving>,
     /// Since when no client is there.
-    alone_since: Instant,
+    /// `None` once the last client was cut off while it did not read.
+    alone_since: Option<Instant>,
 }
 
 /// One client, and what the worker does for it alone. Dropping it ends that.
@@ -392,7 +393,7 @@ impl Worker {
             toasts,
             renderer: None,
             leaving: None,
-            alone_since: Instant::now(),
+            alone_since: Some(Instant::now()),
         }
     }
 
@@ -523,13 +524,13 @@ impl Worker {
             alone_since,
             ..
         } = self;
-        let alone = clients.is_empty().then_some(*alone_since);
+        let is_alone = clients.is_empty();
         let leave = or(
             async {
-                match (&*leaving, alone) {
-                    (Some(_), Some(_)) if sessions.has_shut_down() => {}
-                    (Some(Leaving { alone_for, .. }), Some(since)) => {
-                        Timer::at(since + *alone_for).await;
+                match (&*leaving, alone_since) {
+                    (Some(_), _) if is_alone && sessions.has_shut_down() => {}
+                    (Some(Leaving { alone_for, .. }), Some(since)) if is_alone => {
+                        Timer::at(*since + *alone_for).await;
                     }
                     _ => pending().await,
                 }
@@ -655,7 +656,9 @@ impl Worker {
         if self.frontends().next().is_none() {
             self.renderer = None;
         }
-        self.alone_since = Instant::now();
+        // One that is suspended comes back, and the end of its process is told
+        // by the launcher.
+        self.alone_since = (gone.owner || !gone.out.was_cut()).then(Instant::now);
         if self.active == Some(id) {
             let next = self.frontends().max_by_key(|client| client.activity);
             self.active = next.map(|client| client.id);

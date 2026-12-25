@@ -169,7 +169,8 @@ impl HostEnd {
 /// When a worker lets go of its sessions by itself.
 pub struct Leaving {
     /// How long it goes on without a client. Once a client had it end its
-    /// sessions, it goes with that client.
+    /// sessions, it goes with that client. One that was cut off because it did
+    /// not read may be suspended, and is waited for until {now} closes.
     pub alone_for: Duration,
     /// Closes when it is to go at once.
     pub now: flume::Receiver<Infallible>,
