@@ -621,12 +621,14 @@ fn own_route<'a>(ctx: &'a ToolContext, name: &str) -> Option<Route<'a>> {
     }
 }
 
-/// Whether {names}, as the user wrote them, have the tool with the canonical
-/// {name}. An MCP tool can be there as `server.tool` too.
-pub(super) fn lists_tool(names: &[String], name: &str) -> bool {
-    names
-        .iter()
-        .any(|listed| listed == name || wire_tool_name(listed) == name)
+/// Whether {names}, as the user wrote them, have the tool {resolved}. Only an MCP
+/// tool can be there as `server.tool` too: a plugin tool that took the name
+/// `server__tool` is not the tool the user meant.
+fn lists_tool(names: &[String], resolved: &Resolved<'_>) -> bool {
+    names.iter().any(|listed| {
+        *listed == *resolved.name
+            || matches!(&resolved.route, Route::Mcp(_, qualified) if **listed == **qualified)
+    })
 }
 
 fn finished_run(input: &Value, started: Instant) -> Option<ToolRun> {
@@ -675,7 +677,7 @@ pub(crate) fn authorize_advertised(ctx: &ToolContext, name: &str) -> bool {
     if mode
         .tools
         .as_ref()
-        .is_some_and(|names| !lists_tool(names, &resolved.name))
+        .is_some_and(|names| !lists_tool(names, &resolved))
     {
         return false;
     }

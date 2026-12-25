@@ -17,10 +17,9 @@ use serde_json::Value;
 
 use super::history::{HistorySnapshot, close_dangling_tool_calls};
 use super::streaming::provider_messages;
-use super::tool_dispatch::lists_tool;
 use super::{TurnAdmissionSnapshot, UNAVAILABLE_RESULT};
 use crate::actor::EffectiveAgentConfig;
-use crate::mcp::McpSession;
+use crate::mcp::{McpSession, wire_tool_name};
 use crate::tools::{
     LocalTools, TOOL_NAME_FIELD, ToolActivation, ToolFilter, TurnToolBindings, TurnToolRoute,
 };
@@ -145,15 +144,19 @@ impl RequestInputs {
     }
 }
 
-/// Keep only the tool definitions in `all` whose `name` is in `allowed`.
-/// Used for mode-scoped toolsets (`ModeDef.tools`).
+/// Keep only the tool definitions in `all` whose `name` is in `allowed`, where an
+/// MCP tool can be written as `server.tool` too. Used for mode-scoped toolsets
+/// (`ModeDef.tools`). Whose tool a name is decides `authorize_advertised`.
 pub(super) fn filter_tools(all: &Value, allowed: &[String]) -> Value {
     let Some(arr) = all.as_array() else {
         return all.clone();
     };
     Value::Array(
         arr.iter()
-            .filter(|def| lists_tool(allowed, schema_name(def)))
+            .filter(|def| {
+                let name = schema_name(def);
+                allowed.iter().any(|listed| wire_tool_name(listed) == name)
+            })
             .cloned()
             .collect(),
     )

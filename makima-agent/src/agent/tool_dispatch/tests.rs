@@ -2525,6 +2525,28 @@ fn a_shadowed_mcp_tool_is_shadowed_in_every_spelling(audience: ToolAudience, is_
     });
 }
 
+/// The dotted name in the list of a mode means the tool of the server. A plugin
+/// tool that took its name is another tool, which the user did not list.
+#[test_case(PROBE_QUALIFIED, true ; "mcp_tool_listed")]
+#[test_case(PROBE_WIRE, false     ; "plugin_tool_listed")]
+fn a_mode_that_lists_an_mcp_tool_does_not_allow_a_plugin_tool(listed: &str, is_error: bool) {
+    smol::block_on(async {
+        let mcp = stub_session_with_result(&[(PROBE_QUALIFIED, "")], MCP_ANSWER);
+        let mut ctx = mcp_ctx(&mcp);
+        ctx.registry = registered(mock_tool(PROBE_WIRE, ToolAudience::all()));
+        let mut mode = (*ctx.mode_def.as_ref().unwrap()).as_ref().clone();
+        mode.tools = Some(vec![listed.into()]);
+        ctx.mode_def = Some(Arc::new(mode));
+        pin(&mut ctx);
+
+        assert_eq!(callable_names(&ctx).is_empty(), is_error);
+        for spelling in [PROBE_WIRE, PROBE_QUALIFIED] {
+            let done = dispatch(&ctx, spelling, &json!({})).await;
+            assert_eq!(done.is_error, is_error, "{}", done.output.as_text());
+        }
+    });
+}
+
 /// `functions.` is what GPT models put before a name, and a server can be
 /// called that.
 #[test]
