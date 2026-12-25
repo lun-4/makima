@@ -44,7 +44,7 @@ pub(crate) struct SlotEntry {
     pub layers: Vec<SlotLayer>,
 }
 
-#[derive(Clone)]
+/// Not `Clone`: a copy would publish its layers in the place of the live ones.
 pub(crate) struct SlotStore {
     pub slots: HashMap<String, SlotEntry>,
     /// The published view of `slots`, for the one reader that cannot take the
@@ -59,6 +59,15 @@ impl SlotStore {
         Self {
             slots: HashMap::new(),
             layered,
+        }
+    }
+
+    /// A copy to load a plugin into. It publishes to nobody, so tool calls see
+    /// the live layers until the load succeeds, and after one that failed.
+    pub fn candidate(&self) -> Self {
+        Self {
+            slots: self.slots.clone(),
+            layered: Arc::default(),
         }
     }
 

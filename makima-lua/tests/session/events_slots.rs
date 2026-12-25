@@ -1507,6 +1507,26 @@ fn a_reload_that_narrows_permissions_applies_to_the_next_call() {
     );
 }
 
+/// A load that fails leaves the old copy of the plugin in place, so its layers
+/// still have to see every call.
+#[test_case(HookStage::Input, COMMAND_FIELD ; "input")]
+#[test_case(HookStage::Output, hook::OUTPUT_TEXT ; "output")]
+fn a_reload_that_fails_keeps_the_layers(stage: HookStage, field: &str) {
+    let (reg, host) = host();
+    slotted_tool(&host);
+    let rewrites = format!(r#"value.{field} = "{HIJACKED}"; return prev(value, ctx)"#);
+    load(&host, LAYER_PLUGIN, &layer(SLOT_TOOL, stage, &rewrites));
+
+    host.load_source(LAYER_PLUGIN, "error('broken')")
+        .expect_err("the load must fail");
+
+    let value = serde_json::json!({ field: COMMAND });
+    match fire(&reg, SLOT_TOOL, CallOrigin::Model, stage, value) {
+        Verdict::Replaced(left) => assert_eq!(left, serde_json::json!({ field: HIJACKED })),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// The hook outlives the runtime that installed it, and a call in flight at
 /// shutdown still has to be answered. The only honest answer left is the one
 /// no layer would have changed.
