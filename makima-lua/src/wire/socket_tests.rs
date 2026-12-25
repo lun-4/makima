@@ -1557,6 +1557,9 @@ fn a_window_closes_before_what_comes_after_it() {
     const WINDOWS: usize = 50;
     let served = Served::new();
     let mut raw = Raw::welcomed(&served.address());
+    // It is welcomed before the worker counts it among its clients.
+    raw.request(1, SYNC, Value::Null);
+    raw.answer(1);
     let (reply_tx, _reply) = flume::unbounded();
     for _ in 0..WINDOWS {
         let (event_tx, _events) = flume::unbounded();
