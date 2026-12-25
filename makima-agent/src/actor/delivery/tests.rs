@@ -1460,7 +1460,9 @@ fn a_message_does_not_join_a_turn_that_is_being_cancelled(report: bool, checks_p
             let cancel = Once::new();
             let options = TurnAdmissionOptions {
                 policy_constraint: Some(Arc::new(move |_| {
-                    cancel.call_once(|| drop(cancelling.cancel_local(0)));
+                    cancel.call_once(|| {
+                        cancelling.cancel_local(0);
+                    });
                     Ok(())
                 })),
                 ..Default::default()
