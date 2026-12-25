@@ -131,6 +131,8 @@ return plugin.compose {
 
 `makima ukai project list` shows the ids. If `infra/sandbox` does not run, new threads of that project fail and say why. They never fall back to the spawner outside, because isolation means isolation.
 
+Two groups can name the same project only if one is inside the other, and then the inner one counts. Anywhere else it is an error that names both, whatever they isolate, because one of them could be the sandbox. The same goes for a group that an include brings.
+
 ## Writing a plugin
 
 A module returns `plugin.provider`, which serves a contract, or `plugin.consumer`, which only uses some. `requires` lists what it needs, and ukai starts it once all of that is there.

@@ -449,6 +449,39 @@ fn a_nested_group_wins_over_the_group_around_it() {
     assert_eq!(host.serving("spawner", Some("prj_1")), Some("inner"));
 }
 
+/// One of them may be the sandbox of the project, and nobody can say which one was meant.
+#[test_case(&["sandbox"], &["tools"] ; "beside_each_other")]
+#[test_case(&["sandbox"], &["tools", "inner"] ; "at_different_depths")]
+#[test_case(&["infra", "sandbox"], &["tools", "inner"] ; "in_different_groups")]
+#[test_case(&["infra"], &["infra-tools"] ; "with_names_that_begin_the_same")]
+fn groups_in_different_places_cannot_select_the_same_project(first: &[&str], second: &[&str]) {
+    let mut host = Host::new();
+    host.package("sandbox", &[], &["spawner"]);
+    let group = |path: &[&str], contract, entries| {
+        let (id, around) = path.split_last().unwrap();
+        let group = isolated(selecting(id, "prj_1", entries), contract, None);
+        around
+            .iter()
+            .rfold(group, |inner, id| Entry::group(*id, vec![inner]))
+    };
+    let sandbox = group(first, "spawner", vec![plugin("sandbox")]);
+    let other = group(second, "notify", vec![]);
+    let duplicate = |first: &[&str], second: &[&str]| CompositionError::DuplicateSelector {
+        selector: "prj_1".to_owned(),
+        first: first.join("/"),
+        second: second.join("/"),
+    };
+    assert_eq!(
+        host.preflight(&[sandbox.clone(), other.clone()])
+            .unwrap_err(),
+        duplicate(first, second)
+    );
+    assert_eq!(
+        host.preflight(&[other, sandbox]).unwrap_err(),
+        duplicate(second, first)
+    );
+}
+
 #[test]
 fn preflight_refuses_a_broken_composition() {
     let mut host = Host::new();

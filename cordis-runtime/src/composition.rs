@@ -247,8 +247,9 @@ pub(crate) fn slots(realms: &Realms, contracts: Vec<ContractKey>) -> Vec<Slot> {
 
 #[derive(Clone, Debug, Default)]
 struct Selection {
+    /// Of the group that has the selector.
+    path: String,
     realms: Realms,
-    depth: usize,
 }
 
 /// A composition that passed preflight.
@@ -393,7 +394,6 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Composition<P, C> {
 struct Place {
     realms: Realms,
     narrowing: BTreeMap<String, Narrowing>,
-    depth: usize,
 }
 
 struct Flattening<'a, P, C> {
@@ -411,7 +411,6 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Flattening<'_, P, C> {
         outer: &Place,
     ) -> Result<(), CompositionError> {
         let mut ids = BTreeSet::new();
-        let mut selected: BTreeMap<&str, String> = BTreeMap::new();
         for entry in entries {
             if entry.id.is_empty() || entry.id.contains(PATH_SEPARATOR) {
                 return Err(CompositionError::InvalidId(entry.id.clone()));
@@ -437,14 +436,7 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Flattening<'_, P, C> {
                 } => self.plugin(path, package, config, fallback.clone(), &place)?,
                 Body::Group { selectors, entries } => {
                     for selector in selectors {
-                        if let Some(first) = selected.insert(selector, path.clone()) {
-                            return Err(CompositionError::DuplicateSelector {
-                                selector: selector.clone(),
-                                first,
-                                second: path,
-                            });
-                        }
-                        self.select(selector, &place);
+                        self.select(selector, &path, &place)?;
                     }
                     self.walk(entries, &path, &place)?;
                 }
@@ -476,7 +468,6 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Flattening<'_, P, C> {
 
     fn enter(&mut self, entry: &Entry<P, C>, path: &str, outer: &Place) -> Place {
         let mut place = outer.clone();
-        place.depth += 1;
         for (contract, shared) in &entry.isolate {
             let realm = match shared {
                 Some(name) => Realm::Named(name.clone()),
@@ -508,18 +499,31 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Flattening<'_, P, C> {
         Realm::Local(id)
     }
 
-    /// The innermost group with a selector wins.
-    fn select(&mut self, selector: &str, place: &Place) {
+    /// A group with a selector wins over one around it. Of two in different places, nobody can say
+    /// which one was meant.
+    fn select(
+        &mut self,
+        selector: &str,
+        path: &str,
+        place: &Place,
+    ) -> Result<(), CompositionError> {
         let selection = Selection {
+            path: path.to_owned(),
             realms: place.realms.clone(),
-            depth: place.depth,
         };
-        let current = self.composition.selections.get(selector);
-        if current.is_none_or(|current| current.depth < selection.depth) {
-            self.composition
-                .selections
-                .insert(selector.to_owned(), selection);
+        let selections = &mut self.composition.selections;
+        let Some(outer) = selections.insert(selector.to_owned(), selection) else {
+            return Ok(());
+        };
+        let inside = path.strip_prefix(&outer.path);
+        if inside.is_some_and(|inside| inside.starts_with(PATH_SEPARATOR)) {
+            return Ok(());
         }
+        Err(CompositionError::DuplicateSelector {
+            selector: selector.to_owned(),
+            first: outer.path,
+            second: path.to_owned(),
+        })
     }
 
     fn plugin(
