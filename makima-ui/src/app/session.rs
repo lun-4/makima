@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -33,6 +33,8 @@ pub(super) const DRAFT_SAVE_PAUSE: Duration = Duration::from_millis(300);
 /// How long typing without such a pause can stay unsaved.
 pub(super) const DRAFT_SAVE_LIMIT: Duration = Duration::from_millis(900);
 
+/// The `t` of the record that a rewind leaves.
+const FORK_RECORD: &str = "fork";
 const DORMANT_AGENT_TEXT: &str = "Dormant";
 const CLOSED_AGENT_TEXT: &str = "Closed";
 const RETIRED_AGENT_TEXT: &str = "Retired";
@@ -61,6 +63,7 @@ impl App {
     }
 
     pub(crate) fn refresh_session_projection(&mut self) -> bool {
+        let known = self.state.projection.context_events().len();
         let changed = match &self.session_client {
             Some(client) => {
                 self.message_labels.release();
@@ -72,8 +75,30 @@ impl App {
         };
         if changed {
             self.follow_draft();
+            self.show_forks(known);
         }
         changed
+    }
+
+    /// No event tells of a rewind, and another client may have made it.
+    fn show_forks(&mut self, known: usize) {
+        let projection = self.session_projection();
+        let events = projection.context_events();
+        let new = events.iter().rev().take(events.len().saturating_sub(known));
+        let forks = new.filter(|event| event["t"] == FORK_RECORD);
+        let agents: HashSet<AgentId> = forks
+            .filter_map(|fork| fork["agent"].as_str()?.parse().ok())
+            .collect();
+        for agent in agents {
+            if self.root_id() == Some(agent) {
+                let history = projection.root_history().cloned().unwrap_or_default();
+                self.show_history(0, &history);
+            } else if let Some(index) = self.agent_chat_index.get(&agent)
+                && let Some(history) = projection.histories.get(&agent)
+            {
+                self.show_history(*index, history);
+            }
+        }
     }
 
     #[cfg(not(test))]
@@ -138,12 +163,13 @@ impl App {
     }
 
     fn root_fork_notes(&self) -> HashMap<MakimaId, String> {
-        self.fork_notes(
-            self.state
-                .projection
-                .root_agent_id()
-                .or_else(|| self.state.projection.id.to_string().parse().ok()),
-        )
+        self.fork_notes(self.root_id())
+    }
+
+    fn root_id(&self) -> Option<AgentId> {
+        let projection = &self.state.projection;
+        let by_session = || projection.id.to_string().parse().ok();
+        projection.root_agent_id().or_else(by_session)
     }
 
     pub(crate) fn finish_child_rewind(&mut self, id: AgentId, draft: String) {

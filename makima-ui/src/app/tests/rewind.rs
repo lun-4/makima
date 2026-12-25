@@ -158,6 +158,31 @@ fn committed_rewind_rebuilds_only_root_context_and_restores_input() {
     assert_eq!(app.chats[0].last_message_text(), NOTE);
 }
 
+/// Nobody but the client that went back is told of it, and the journal says it.
+#[test]
+fn a_rewind_of_another_client_redraws_the_chat() {
+    const FIRST: &str = "first prompt";
+    const CUT: &str = "cut prompt";
+    const NOTE: &str = "Files stay changed; tasks keep running.";
+    let mut app = test_app();
+    let mut session = app.session_fixture();
+    session.push_message(Message::user(FIRST.into()));
+    session.push_message(Message::user(CUT.into()));
+    app.set_session_fixture(&session);
+    app.redraw_session();
+    assert_eq!(app.chats[0].last_message_text(), CUT);
+    app.input_box.set_input("a draft".into());
+    let target = session.chat_message_ids(None)[0];
+    session.fork(Some(target), NOTE.into()).unwrap();
+    app.fixture.journal = Some(Arc::new(SessionJournal::from_session(&session).unwrap()));
+
+    app.refresh_session_projection();
+
+    assert_eq!(app.chats[0].message_at(0).unwrap().text, FIRST);
+    assert_eq!(app.chats[0].last_message_text(), NOTE);
+    assert_eq!(app.input_box.buffer.value(), "a draft");
+}
+
 /// A resend redraws the chat of its agent from the history it kept, streams
 /// the new answer below, and leaves the other chats alone. Whichever chat is
 /// in {front}, both keep their drafts.
