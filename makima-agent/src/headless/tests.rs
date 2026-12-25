@@ -3375,8 +3375,8 @@ fn a_resend_replaces_the_saved_answer_across_restarts(cancelled: bool) {
 }
 
 /// A turn that never ran sent no request and is not the agent's last work,
-/// whether it waited with a message or with a resend. The session file does
-/// not lose that.
+/// whether it waited with a message or with a resend. Only a resend, which a
+/// plugin asks for, stays the latest ticket. The session file keeps all three.
 #[test_case(false, true ; "message_removed")]
 #[test_case(false, false ; "message_cancelled")]
 #[test_case(true, true ; "resend_removed")]
@@ -3400,13 +3400,14 @@ fn a_turn_that_never_ran_keeps_the_last_request(resend: bool, removed: bool) {
         bounded(drained.recv_async()).await.unwrap();
         let last = |actor: &AgentActorHandle| {
             let latest = actor.snapshot().latest.map(|outcome| outcome.turn_id());
-            (latest, actor.resendable_turn())
+            let ticket = actor.latest_ticket().map(|ticket| ticket.turn_id());
+            [latest, ticket, actor.resendable_turn()]
         };
-        let expected = (Some(ran.turn_id()), Some(ran.turn_id()));
-        assert_eq!(last(&actor), expected);
+        let ran = ran.turn_id();
+        assert_eq!(last(&actor), [Some(ran); 3]);
 
         let waiting = if resend {
-            resend_request(&actor, ran.turn_id()).unwrap()
+            resend_request(&actor, ran).unwrap()
         } else {
             bounded(handle.input_tx.admit(first_input())).await.unwrap()
         };
@@ -3423,6 +3424,8 @@ fn a_turn_that_never_ran_keeps_the_last_request(resend: bool, removed: bool) {
             bounded(waiting.wait()).await,
             TurnOutcome::Cancelled { .. }
         ));
+        let ticket = if resend { waiting.turn_id() } else { ran };
+        let expected = [ran, ticket, ran].map(Some);
         assert_eq!(last(&actor), expected);
         assert_eq!(requests.drain().count(), 1);
         bounded(journal.flush()).await.unwrap();
