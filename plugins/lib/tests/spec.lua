@@ -2034,18 +2034,31 @@ case("collector_tail_drops_lines_over_its_byte_budget", function()
   eq(collector:result(), "a\n\n[truncated 3 lines, 105 bytes]\n\nc")
 end)
 
+local function held_bytes(collector)
+  local held = 0
+  for _, lines in ipairs({ collector.lines or {}, collector.head or {}, collector.tail or {} }) do
+    for _, line in pairs(lines) do
+      held = held + #line
+    end
+  end
+  return held
+end
+
 case("collector_retention_stays_within_limits", function()
   local max_bytes = 500
   local collector = require("makima.output_limits").collector(20, max_bytes)
   for i = 1, 5000 do
     collector:append(string.rep(string.char(97 + i % 26), i % 9 == 1 and 900 or (i * 7) % 40))
-    local held = 0
-    for _, lines in ipairs({ collector.lines or {}, collector.head or {}, collector.tail or {} }) do
-      for _, line in pairs(lines) do
-        held = held + #line
-      end
-    end
-    assert(held <= max_bytes, held .. " bytes held after line " .. i)
+    assert(held_bytes(collector) <= max_bytes, held_bytes(collector) .. " bytes held after line " .. i)
+  end
+end)
+
+case("collector_lets_go_of_lines_that_leave_the_tail", function()
+  local max_bytes = 500
+  local collector = require("makima.output_limits").collector(1000, max_bytes)
+  for i = 1, 100 do
+    collector:append(string.rep("x", 100))
+    assert(held_bytes(collector) <= max_bytes, held_bytes(collector) .. " bytes held after line " .. i)
   end
 end)
 
