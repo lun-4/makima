@@ -1,14 +1,17 @@
 use makima_domain::LockExt;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
+use std::iter;
 use std::mem;
+use std::path::Path;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use arc_swap::ArcSwap;
-use makima_agent::tools::HookStage;
-use makima_agent::tools::hook::{OUTPUT_TEXT, stale_fields};
+use makima_agent::tools::hook::{Layers, OUTPUT_TEXT, stale_fields};
+use makima_agent::tools::{HookStage, fields_are_whole};
 use makima_lua_macro::{lua_fn, lua_table};
+use makima_storage::paths::expand_tilde;
 use mlua::{Function, Lua, MultiValue, Result as LuaResult, Value};
 use serde::Serialize;
 use serde_json::Value as JsonValue;
@@ -19,15 +22,39 @@ use crate::api::util::convert::{json_to_lua, lua_to_json_within};
 use crate::api::util::dispatch::{DepthGuard, call_swallowing};
 use crate::api::util::lua_serde::to_lua;
 use crate::api::util::pair::{Pair, err_pair, try_pair};
+use crate::runtime::{LUA_MEMORY_LIMIT, LUA_TRACEBACK_MARKER, RUNTIME_ERROR_PREFIX};
 
 /// Slot names the host fires itself. A plugin declaring one would shadow a
 /// point whose firing order dispatch guarantees, so the namespace is closed.
 pub(crate) const HOST_PREFIX: &str = "tool.";
 
 const SEAM: &str = "slot";
-const BAD_ANSWER: &str =
-    "it must return a table, nil, or nil plus a reason, and the table of an output needs a text";
-const BAD_PREV: &str = "gave prev a value that no layer can read: it must be a table, and that of an output needs a text";
+const LAYER_GONE: &str = "went away while the call ran";
+const BAD_ANSWER: &str = "it must return a table, nil, or nil plus a reason";
+const BAD_OUTPUT: &str = "but an output layer returns nothing, nil and a reason, or a table with a text in valid UTF-8 and, if it keeps `output`, a whole diff";
+const NOT_GRANTED: &str = "cannot run without";
+const PREV_STILL_RUNS: &str = "returned before its prev did";
+pub const OUTPUT_HELD_BACK: &str = "output held back: the layer of plugin";
+const UNTIL_FIXED: &str = "This can happen to every output of the tool until the layer is fixed or removed and makima is reloaded with /reload";
+const SHORTER_MAY_PASS: &str = "A shorter output may pass";
+const MIB: usize = 1024 * 1024;
+/// How Lua names a chunk in an error and in a traceback.
+const CHUNK_START: &str = "[string \"";
+const CHUNK_END: &str = "\"]";
+/// How the errors of Lua itself begin, up to where they can quote a value.
+const LUA_ERRORS: [&str; 10] = [
+    "attempt to index nil",
+    "attempt to call a nil value",
+    "attempt to perform arithmetic",
+    "attempt to concatenate",
+    "attempt to compare",
+    "attempt to get length",
+    "attempt to iterate over",
+    "invalid argument",
+    "missing argument",
+    "bad argument",
+];
+const BAD_PREV: &str = "gave prev a value that no layer can read: it must be a table, and that of an output needs a text in valid UTF-8 and, if it keeps `output`, a whole diff";
 
 #[derive(Clone)]
 pub(crate) struct SlotLayer {
@@ -44,7 +71,7 @@ pub(crate) struct SlotEntry {
     pub layers: Vec<SlotLayer>,
 }
 
-#[derive(Clone)]
+/// Not `Clone`: a copy would publish its layers in the place of the live ones.
 pub(crate) struct SlotStore {
     pub slots: HashMap<String, SlotEntry>,
     /// The published view of `slots`, for the one reader that cannot take the
@@ -59,6 +86,15 @@ impl SlotStore {
         Self {
             slots: HashMap::new(),
             layered,
+        }
+    }
+
+    /// A copy to load a plugin into. It publishes to nobody, so tool calls see
+    /// the live layers until the load succeeds, and after one that failed.
+    pub fn candidate(&self) -> Self {
+        Self {
+            slots: self.slots.clone(),
+            layered: Arc::default(),
         }
     }
 
@@ -89,13 +125,14 @@ impl SlotStore {
     /// anyone writes. Every mutation ends here, so a tool call never reads a
     /// layer a reload took away, or misses one it just added.
     pub fn publish(&self) {
-        let mut stages = StageSets::default();
+        let mut stages = StageLayers::default();
         for (name, entry) in &self.slots {
             if entry.layers.is_empty() {
                 continue;
             }
             if let Some((tool, stage)) = host_slot_target(name) {
-                stages[stage as usize].insert(Arc::from(tool));
+                let plugins = entry.layers.iter().map(|layer| Arc::clone(&layer.plugin));
+                stages[stage as usize].insert(Arc::from(tool), plugins.collect());
             }
         }
         self.layered.0.store(Arc::new(stages));
@@ -125,20 +162,24 @@ impl Default for SlotStore {
     }
 }
 
-type StageSets = [HashSet<Arc<str>>; HookStage::ALL.len()];
+type StageLayers = [HashMap<Arc<str>, Layers>; HookStage::ALL.len()];
 
-/// Which tools have a layer on which stage, keyed by tool rather than by slot
+/// Who has a layer on which stage of a tool, keyed by tool rather than by slot
 /// name so the check every tool call makes costs one atomic load and one
 /// lookup, with nothing formatted and nothing allocated.
 ///
 /// Owned by the runtime that created the [`SlotStore`], so two plugin hosts in
 /// one process each answer for their own layers.
 #[derive(Default)]
-pub struct LayeredTools(ArcSwap<StageSets>);
+pub struct LayeredTools(ArcSwap<StageLayers>);
 
 impl LayeredTools {
-    pub fn wraps(&self, tool: &str, stage: HookStage) -> bool {
-        self.0.load()[stage as usize].contains(tool)
+    pub fn layers(&self, tool: &str, stage: HookStage) -> Layers {
+        let stages = self.0.load();
+        stages[stage as usize]
+            .get(tool)
+            .cloned()
+            .unwrap_or_default()
     }
 }
 
@@ -211,6 +252,9 @@ struct HostSlot {
     stage: HookStage,
     /// What the chain started from. It has the nulls that Lua cannot hold.
     original: JsonValue,
+    /// Why nobody gets the output: the first layer that broke. It outlives what
+    /// the layers around that one answer.
+    held_back: OnceLock<String>,
 }
 
 impl HostSlot {
@@ -230,8 +274,52 @@ impl HostSlot {
         }
     }
 
+    /// What {layer} did wrong, if {result} is no way to answer for an output, and
+    /// what to do about it.
+    fn breakage(
+        &self,
+        lua: &Lua,
+        layer: &SlotLayer,
+        result: &LuaResult<MultiValue>,
+    ) -> Option<(String, &'static str)> {
+        match result {
+            Err(error) => Some(raised(layer, error)),
+            Ok(values) if is_silent(values) || self.is_answer(lua, values) => None,
+            Ok(values) => {
+                let kind = values.front()?.type_name();
+                let what = format!("returned a value of type {kind}, {BAD_OUTPUT}");
+                Some((what, UNTIL_FIXED))
+            }
+        }
+    }
+
+    /// Holds the output back because {plugin} could not filter it, and returns
+    /// why. {what} must quote nothing a layer said, since that can repeat the
+    /// output.
+    fn hold_back(&self, slot: &str, plugin: &str, what: &str) -> &str {
+        self.held_back.get_or_init(|| {
+            tracing::warn!(slot, plugin, what, "output held back");
+            format!("{OUTPUT_HELD_BACK} '{plugin}' on {slot} {what}")
+        })
+    }
+
+    /// [`Self::hold_back`] for a {layer} that is there and broke, with where to
+    /// find it and the {advice} on what to do.
+    fn hold_back_broken(&self, slot: &str, layer: &SlotLayer, what: &str, advice: &str) -> &str {
+        let info = layer.func.info();
+        let at = info.source.zip(info.line_defined);
+        let at = at.map(|(source, line)| {
+            let source = source.trim_start_matches(['=', '@']);
+            format!("({source}:{line}) ")
+        });
+        let what = format!("{}{what}. {advice}", at.unwrap_or_default());
+        self.hold_back(slot, &layer.plugin, &what)
+    }
+
     fn is_value(&self, value: &JsonValue) -> bool {
-        is_table(value) && (self.stage != HookStage::Output || value[OUTPUT_TEXT].is_string())
+        is_table(value)
+            && (self.stage != HookStage::Output
+                || value[OUTPUT_TEXT].is_string() && fields_are_whole(&self.original, value))
     }
 
     /// Whether the layers below can do their work on {args}, from a layer that
@@ -274,6 +362,11 @@ fn restored(lua: &Lua, mut values: MultiValue, read: Option<&JsonValue>) -> LuaR
     Ok(values)
 }
 
+/// Whether a layer only looked on.
+fn is_silent(values: &MultiValue) -> bool {
+    values.iter().all(Value::is_nil)
+}
+
 fn is_table(value: &JsonValue) -> bool {
     value.is_object() || value.is_array()
 }
@@ -288,6 +381,15 @@ struct Chain {
     default: Function,
     layers: Arc<[SlotLayer]>,
     host: Option<Arc<HostSlot>>,
+}
+
+impl Chain {
+    /// Set for the output of a tool, where a layer that breaks may be the one
+    /// that takes a key out.
+    fn output(&self) -> Option<&HostSlot> {
+        let host = self.host.as_deref()?;
+        (host.stage == HookStage::Output).then_some(host)
+    }
 }
 
 /// {given} is the value that the layer itself got.
@@ -348,13 +450,96 @@ fn make_prev(
     })
 }
 
+fn denial(lua: &Lua, reason: &str) -> LuaResult<MultiValue> {
+    let reason = Value::String(lua.create_string(reason)?);
+    Ok(MultiValue::from_vec(vec![Value::Nil, reason]))
+}
+
+/// Whether {values} hold an output back, or stop a call, with a reason.
+fn is_denial(values: &MultiValue) -> bool {
+    matches!(
+        (values.front(), values.get(1)),
+        (Some(Value::Nil), Some(Value::String(_)))
+    )
+}
+
+/// That {layer} raised {error}, and what to do about it, without the text of the
+/// error: it can quote the output, whole or in part. Left are the place and the
+/// errors of Lua itself.
+fn raised(layer: &SlotLayer, error: &mlua::Error) -> (String, &'static str) {
+    let causes = iter::successors(Some(error), |error| match error {
+        mlua::Error::CallbackError { cause, .. } => Some(&**cause),
+        _ => None,
+    });
+    let (mut tracebacks, mut text) = (Vec::new(), String::new());
+    for cause in causes {
+        match cause {
+            mlua::Error::CallbackError { traceback, .. } => tracebacks.push(traceback.clone()),
+            mlua::Error::MemoryError(_) => {
+                let what = format!(
+                    "ran into the memory limit of {} MiB that all plugins share",
+                    LUA_MEMORY_LIMIT / MIB
+                );
+                return (what, SHORTER_MAY_PASS);
+            }
+            cause => text = cause.to_string(),
+        }
+    }
+    // Lua puts its traceback last, whatever the text before it holds.
+    if let Some((_, traceback)) = text.rsplit_once(LUA_TRACEBACK_MARKER) {
+        tracebacks.push(traceback.to_owned());
+    }
+    let own = layer.func.info().short_src.unwrap_or_default();
+    let own = own
+        .strip_prefix(CHUNK_START)
+        .map_or(&*own, |own| own.trim_end_matches(CHUNK_END));
+    let place = tracebacks
+        .iter()
+        .rev()
+        .flat_map(|traceback| traceback.lines())
+        .filter_map(|frame| placed(frame.trim_start()))
+        .find(|(chunk, ..)| *chunk == own || is_file(chunk));
+    let place = match place {
+        Some((chunk, line, _)) if chunk == own => format!(" on line {line}"),
+        Some((chunk, line, _)) => format!(" on line {line} of {chunk}"),
+        None => String::new(),
+    };
+    let text = text.strip_prefix(RUNTIME_ERROR_PREFIX).unwrap_or(&text);
+    let text = placed(text).map_or(text, |(.., text)| text.trim_start());
+    let known = LUA_ERRORS.iter().find(|known| text.starts_with(**known));
+    let known = known.map(|known| format!(": {known}")).unwrap_or_default();
+    (format!("raised an error{place}{known}"), UNTIL_FIXED)
+}
+
+/// The chunk and the line that {text} begins with, and the rest of it.
+fn placed(text: &str) -> Option<(&str, usize, &str)> {
+    let (chunk, text) = match text.strip_prefix(CHUNK_START) {
+        Some(text) => text.split_once(CHUNK_END)?,
+        None => text.split_at(text.find(':')?),
+    };
+    let (line, text) = text.strip_prefix(':')?.split_once(':')?;
+    Some((chunk, line.parse().ok()?, text))
+}
+
+/// Whether {chunk} is a file of the user, and not a module of makima or
+/// something that an error quoted.
+fn is_file(chunk: &str) -> bool {
+    let path = expand_tilde(Path::new(chunk));
+    path.is_absolute() && path.is_file()
+}
+
 /// What {layer} gets from a `prev` that it gave a bad value.
 fn refusal(lua: &Lua, chain: &Chain, layer: &SlotLayer) -> LuaResult<MultiValue> {
     let (slot, plugin) = (&chain.name, &layer.plugin);
+    if let Some(host) = chain.output() {
+        let reason = host.hold_back_broken(slot, layer, BAD_PREV, UNTIL_FIXED);
+        return denial(lua, reason);
+    }
     tracing::warn!(slot = &**slot, plugin = &**plugin, "slot layer {BAD_PREV}");
-    let reason = format!("{slot}: the layer of plugin '{plugin}' {BAD_PREV}");
-    let reason = Value::String(lua.create_string(reason)?);
-    Ok(MultiValue::from_vec(vec![Value::Nil, reason]))
+    denial(
+        lua,
+        &format!("{slot}: the layer of plugin '{plugin}' {BAD_PREV}"),
+    )
 }
 
 /// Runs the chain so everything below a layer executes exactly once.
@@ -368,15 +553,17 @@ fn refusal(lua: &Lua, chain: &Chain, layer: &SlotLayer) -> LuaResult<MultiValue>
 /// decides. They run in the caller's task ([`call_swallowing`]), so the
 /// caller's cancellation and deadline reach the layers producing its answer.
 ///
-/// When a layer errors, its `prev` state tells us how far it got:
+/// On the output of a tool, a layer that breaks holds the output back
+/// ([`HostSlot::hold_back_broken`]), unless a layer below already did and said
+/// why. When a layer errors anywhere else, its `prev` state tells us how far it
+/// got:
 /// - never called `prev`: skip the broken layer, run the rest with the
 ///   layer's own input
 /// - called `prev`: the rest already ran, so return the stored outcome
 ///   rather than re-running it
 ///
-/// A layer of a host slot that returns nothing leaves the value as it stands,
-/// like one that failed. A layer that just looks on can therefore not undo what
-/// the others did.
+/// A layer of a host slot that returns nothing leaves the value as it stands. A
+/// layer that just looks on can therefore not undo what the others did.
 ///
 /// Errors from the default propagate unwrapped: the default is the owner's
 /// own function, same as any local call.
@@ -397,22 +584,42 @@ fn invoke_chain(
         let prev = make_prev(&lua, &chain, idx - 1, &state, given.clone())?;
         let mut layer_args = args;
         layer_args.push_front(Value::Function(prev));
-        let result =
-            call_swallowing::<MultiValue>(&layer.func, layer_args, &chain.name, &layer.plugin)
-                .await;
-        let answer = result.filter(|values| {
-            let answers = host
-                .as_ref()
-                .is_none_or(|host| host.is_answer(&lua, values));
-            if !answers && !values.iter().all(Value::is_nil) {
-                tracing::warn!(
-                    slot = &*chain.name,
-                    plugin = &*layer.plugin,
-                    "slot layer ignored: {BAD_ANSWER}"
-                );
+        let answer = match chain.output() {
+            None => call_swallowing(&layer.func, layer_args, &chain.name, &layer.plugin)
+                .await
+                .filter(|values: &MultiValue| {
+                    let answers = host
+                        .as_ref()
+                        .is_none_or(|host| host.is_answer(&lua, values));
+                    if !answers && !is_silent(values) {
+                        tracing::warn!(
+                            slot = &*chain.name,
+                            plugin = &*layer.plugin,
+                            "slot layer ignored: {BAD_ANSWER}"
+                        );
+                    }
+                    answers
+                }),
+            Some(host) => {
+                let result = layer.func.call_async(layer_args).await;
+                if let Some((what, advice)) = host.breakage(&lua, &layer, &result) {
+                    if let PrevState::Done(Ok(values), _) = take_state(&state, PrevState::Expired)
+                        && is_denial(&values)
+                    {
+                        tracing::warn!(
+                            slot = &*chain.name,
+                            plugin = &*layer.plugin,
+                            what,
+                            "layer broke on an output that was held back already"
+                        );
+                        return Ok(values);
+                    }
+                    let reason = host.hold_back_broken(&chain.name, &layer, &what, advice);
+                    return denial(&lua, reason);
+                }
+                result.ok().filter(|values| !is_silent(values))
             }
-            answers
-        });
+        };
         match (answer, take_state(&state, PrevState::Expired)) {
             (Some(mut values), state) => {
                 let left = match &state {
@@ -431,10 +638,17 @@ fn invoke_chain(
                 let args = restored(&lua, args, given.as_deref())?;
                 invoke_chain(lua, chain, idx - 1, args).await
             }
-            (None, PrevState::Running | PrevState::Expired) => Err(mlua::Error::runtime(format!(
-                "prev for slot '{}' left in inconsistent state",
-                chain.name
-            ))),
+            (None, PrevState::Running | PrevState::Expired) => match chain.output() {
+                Some(host) => {
+                    let what = PREV_STILL_RUNS;
+                    let reason = host.hold_back_broken(&chain.name, &layer, what, UNTIL_FIXED);
+                    denial(&lua, reason)
+                }
+                None => Err(mlua::Error::runtime(format!(
+                    "prev for slot '{}' left in inconsistent state",
+                    chain.name
+                ))),
+            },
         }
     })
 }
@@ -446,7 +660,7 @@ async fn run_chain(
     name: Arc<str>,
     default: Function,
     layers: Arc<[SlotLayer]>,
-    host: Option<HostSlot>,
+    host: Option<Arc<HostSlot>>,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
     let _guard = DepthGuard::enter(lua, SEAM, &name).map_err(|_| {
@@ -459,7 +673,7 @@ async fn run_chain(
         name,
         default,
         layers,
-        host: host.map(Arc::new),
+        host,
     };
     invoke_chain(lua.clone(), chain, depth, args).await
 }
@@ -477,47 +691,76 @@ pub(crate) fn host_slot_target(slot: &str) -> Option<(&str, HookStage)> {
     Some((tool, stage))
 }
 
+/// What a chain that the host fired came to.
+pub(crate) enum HostAnswer {
+    /// No layer ran, which the identity default handing back the arguments would
+    /// not say: the caller has to leave the value alone rather than report a
+    /// rewrite.
+    Untouched,
+    Values(MultiValue),
+    /// Nobody gets the output, because a layer broke in the way this says.
+    Broken(String),
+}
+
 /// Fires a host-owned slot: same layer contract as a declared one, with an
 /// identity default nobody can replace, and the rules of [`HostSlot`] for the
 /// {value} that {args} start with. `allow_layer` says which plugins'
-/// layers may see it, and living in the caller keeps slots ignorant of tools
-/// and permissions.
-///
-/// `None` means nothing ran, which the identity default handing back `args`
-/// would not say: the caller has to leave the value alone rather than report a
-/// rewrite.
+/// layers may see it, or what they lack, and living in the caller keeps slots
+/// ignorant of tools and permissions. A layer that may not see an output cannot
+/// take anything out of it, so nobody gets that output. A plugin in {promised}
+/// that has no layer by now holds the output back too, since nobody else knows
+/// what it would have taken out.
 pub(crate) async fn run_host_chain(
     lua: &Lua,
     name: &str,
     value: &JsonValue,
     args: MultiValue,
-    allow_layer: &dyn Fn(&str) -> bool,
-) -> LuaResult<Option<MultiValue>> {
-    let Some((_, layers)) = slot_snapshot(lua, None, name) else {
-        return Ok(None);
-    };
-    let layers: Arc<[SlotLayer]> = layers
-        .iter()
-        .filter(|layer| allow_layer(&layer.plugin))
-        .cloned()
-        .collect();
-    if layers.is_empty() {
-        return Ok(None);
-    }
-    let host = host_slot_target(name).map(|(_, stage)| HostSlot {
-        stage,
-        original: value.clone(),
+    promised: &[Arc<str>],
+    allow_layer: &dyn Fn(&str) -> Result<(), String>,
+) -> LuaResult<HostAnswer> {
+    let layers = slot_snapshot(lua, None, name).map_or_else(Arc::default, |(_, layers)| layers);
+    let host = host_slot_target(name).map(|(_, stage)| {
+        Arc::new(HostSlot {
+            stage,
+            original: value.clone(),
+            held_back: OnceLock::new(),
+        })
     });
-    run_chain(
+    let has_layer = |plugin: &&Arc<str>| layers.iter().any(|layer| layer.plugin == **plugin);
+    if let Some(host) = &host
+        && let Some(plugin) = promised.iter().find(|plugin| !has_layer(plugin))
+    {
+        let reason = host.hold_back(name, plugin, LAYER_GONE);
+        return Ok(HostAnswer::Broken(reason.to_owned()));
+    }
+    let mut allowed = Vec::with_capacity(layers.len());
+    for layer in layers.iter() {
+        match (allow_layer(&layer.plugin), &host) {
+            (Ok(()), _) => allowed.push(layer.clone()),
+            (Err(lacks), Some(host)) if host.stage == HookStage::Output => {
+                let what = format!("{NOT_GRANTED} {lacks}");
+                let reason = host.hold_back_broken(name, layer, &what, UNTIL_FIXED);
+                return Ok(HostAnswer::Broken(reason.to_owned()));
+            }
+            (Err(_), _) => {}
+        }
+    }
+    if allowed.is_empty() {
+        return Ok(HostAnswer::Untouched);
+    }
+    let left = run_chain(
         lua,
         Arc::from(name),
         identity_default(lua)?,
-        layers,
-        host,
+        allowed.into(),
+        host.clone(),
         args,
     )
-    .await
-    .map(Some)
+    .await;
+    match host.as_ref().and_then(|host| host.held_back.get()) {
+        Some(reason) => Ok(HostAnswer::Broken(reason.clone())),
+        None => left.map(HostAnswer::Values),
+    }
 }
 
 /// The callable closes over `name` only and reads the store on every call,
@@ -606,7 +849,8 @@ fn declare_slot(
 ///
 /// A layer may park, and one that throws is skipped: the chain continues
 /// as if it had returned `prev(...)` untouched, so a broken layer never
-/// takes the seam down with it.
+/// takes the seam down with it. Only on the output of a tool a broken layer
+/// [holds the output back](/docs/hooks/#broken-output-layers).
 ///
 /// Layers wrap in registration order, so the last one registered runs
 /// first and sees the value before the others do.
@@ -698,7 +942,11 @@ lua_table! {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{self, Write};
+
+    use serde_json::json;
     use test_case::test_case;
+    use tracing_subscriber::filter::LevelFilter;
 
     use super::*;
 
@@ -767,6 +1015,123 @@ mod tests {
         );
     }
 
+    /// The kinds are matched by how Lua words them, and a wrong one would just
+    /// never show up.
+    #[test_case("local none; return none.text", "attempt to index nil" ; "index_nil")]
+    #[test_case("local none; return none()", "attempt to call a nil value" ; "call_nil")]
+    #[test_case("return {} + 1", "attempt to perform arithmetic" ; "arithmetic")]
+    #[test_case("return {} .. 'a'", "attempt to concatenate" ; "concatenate")]
+    #[test_case("return {} < 1", "attempt to compare" ; "compare")]
+    #[test_case("local none; return #none", "attempt to get length" ; "length")]
+    #[test_case("for _ in 5 do end", "attempt to iterate over" ; "iterate")]
+    #[test_case("return ('a'):rep({})", "invalid argument" ; "invalid_argument")]
+    #[test_case("return ('a'):rep()", "missing argument" ; "missing_argument")]
+    #[test_case("error('hunter2')", "on line 1" ; "an_error_of_its_own")]
+    fn an_error_of_a_layer_keeps_its_line_and_kind(body: &str, left: &str) {
+        let lua = Lua::new();
+        let source = format!("return function() {body} end");
+        let layer = SlotLayer {
+            plugin: Arc::from("a"),
+            func: lua.load(source).set_name("a").eval().unwrap(),
+        };
+        let error = layer.func.call::<()>(()).unwrap_err();
+        let (text, advice) = raised(&layer, &error);
+        assert!(text.starts_with("raised an error on line 1"), "{text}");
+        assert!(text.ends_with(left), "{text} of {error}");
+        assert_eq!(advice, UNTIL_FIXED);
+    }
+
+    /// The error of a function of makima has no line, and an error can hold the
+    /// traceback of another. The line comes from the traceback of the error.
+    #[test_case("\n host({})", "raised an error on line 2: bad argument" ; "a_bad_argument")]
+    #[test_case("\n host('hunter2')", "raised an error on line 2" ; "an_error_of_the_host")]
+    #[test_case("\n\n error([[no\nstack traceback:\n\t[string \"a\"]:1: in hunter2]])", "raised an error on line 3" ; "an_error_with_a_traceback_in_it")]
+    #[test_case("\n error([[[string \"a\"]:7: attempt to index nil with 'hunter2']], 0)", "raised an error on line 2: attempt to index nil" ; "an_error_that_looks_like_one_of_lua")]
+    fn the_line_of_an_error_comes_from_its_traceback(body: &str, expected: &str) {
+        let lua = Lua::new();
+        let host = lua
+            .create_function(|_, text: String| Err::<(), _>(mlua::Error::runtime(text)))
+            .unwrap();
+        lua.globals().set("host", host).unwrap();
+        for name in ["a", "=(loadstring)", &"long/".repeat(100)] {
+            let layer = SlotLayer {
+                plugin: Arc::from("a"),
+                func: lua
+                    .load(format!("return function() {body} end"))
+                    .set_name(name)
+                    .eval()
+                    .unwrap(),
+            };
+            let error = layer.func.call::<()>(()).unwrap_err();
+            assert_eq!(raised(&layer, &error).0, expected, "{error:?}");
+        }
+    }
+
+    /// The layer can be right and the output too large for it.
+    #[test]
+    fn a_layer_out_of_memory_is_not_told_to_be_broken() {
+        const TOO_LARGE: usize = 8 * MIB;
+        let lua = Lua::new();
+        let layer = SlotLayer {
+            plugin: Arc::from("a"),
+            func: lua
+                .load("return function(size) return ('x'):rep(size) end")
+                .eval()
+                .unwrap(),
+        };
+        lua.set_memory_limit(lua.used_memory() + MIB).unwrap();
+        let error = layer.func.call::<()>(TOO_LARGE).unwrap_err();
+        let (text, advice) = raised(&layer, &error);
+        assert_eq!(
+            text,
+            "ran into the memory limit of 512 MiB that all plugins share"
+        );
+        assert_eq!(advice, SHORTER_MAY_PASS);
+    }
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock_unpoisoned().write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The log is a file too.
+    #[test]
+    fn the_log_names_a_broken_output_layer_and_not_the_output() {
+        const SECRET: &str = "hunter2";
+        let lua = Lua::new();
+        let slot = host_slot_name("bash", HookStage::Output);
+        let raises = "function(prev, out) error('cannot read ' .. out.text) end";
+        let mut entry = entry(&lua, "owner", &["redactor"]);
+        entry.layers[0].func = lua.load(raises).eval().unwrap();
+        let mut store = SlotStore::default();
+        store.slots.insert(slot.clone(), entry);
+        lua.set_app_data(store);
+        let value = json!({ OUTPUT_TEXT: SECRET });
+        let args = MultiValue::from_vec(vec![json_to_lua(&lua, &value).unwrap()]);
+        let log = Log::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(LevelFilter::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            smol::block_on(run_host_chain(&lua, &slot, &value, args, &[], &|_| Ok(()))).unwrap()
+        });
+
+        let log = String::from_utf8(log.0.lock_unpoisoned().clone()).unwrap();
+        assert!(log.contains("redactor"), "{log}");
+        assert!(!log.contains(SECRET), "{log}");
+    }
+
     /// The published index is derived, never written to directly, so an unload
     /// can only narrow it.
     #[test]
@@ -782,13 +1147,17 @@ mod tests {
             .slots
             .insert("myplugin.render".into(), entry(&lua, "owner", &["a"]));
         store.publish();
-        assert!(layered.wraps("bash", HookStage::Input));
-        assert!(!layered.wraps("bash", HookStage::Output));
-        assert!(!layered.wraps("myplugin.render", HookStage::Input));
+        assert_eq!(*layered.layers("bash", HookStage::Input), [Arc::from("a")]);
+        assert!(layered.layers("bash", HookStage::Output).is_empty());
+        assert!(
+            layered
+                .layers("myplugin.render", HookStage::Input)
+                .is_empty()
+        );
 
         store.clear_plugin("a");
         assert!(
-            !layered.wraps("bash", HookStage::Input),
+            layered.layers("bash", HookStage::Input).is_empty(),
             "the index drops with the plugin that registered the layer"
         );
     }

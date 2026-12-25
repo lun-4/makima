@@ -3,7 +3,7 @@ use crate::app::{Msg, REPLACEMENT_IN_PROGRESS};
 use crate::components::input::Submission;
 use crate::event_loop::lifecycle::{DRAFT_CARRIED, OPEN_PANICKED, Opening, RUNTIME_GONE_ERR};
 use crate::event_loop::lock::{SESSION_DELETED_MSG, mark_runtime_lock_lost};
-use crate::event_loop::unsaved_notice;
+use crate::event_loop::{drain_writers, unsaved_notice};
 use crate::model_id;
 use makima_agent::{ImageMediaType, ImageSource};
 use makima_storage::plugin_session::PluginSession;
@@ -362,6 +362,41 @@ fn shutdown_releases_the_lease_of_a_runtime_still_retiring() {
     }
 }
 
+/// The plugin host keeps the orchestration beyond the shutdown. So the session
+/// only ends here if the task that stops it ran to its end. The coordinator can
+/// hold it for a moment after it has answered.
+#[test]
+fn shutdown_waits_until_a_replaced_session_has_ended() {
+    let (unstick, stuck) = flume::bounded::<()>(0);
+    let mut harness = RuntimeHarness::new();
+    let old = runtime_with_stuck_drain(&harness, stuck);
+    let prepared = harness.prepare();
+    let storage = harness.ctx().storage.clone();
+    let id = old.id();
+    let journal = Arc::downgrade(&old.handles.manager_and_root().0.journal());
+    let mut terminal = test_tty();
+    let mut event_loop = event_loop_on(&mut harness, old, &mut terminal);
+    let _host_keeps = Arc::clone(&event_loop.orchestration);
+    event_loop.sync_orchestration();
+    event_loop.replace_prepared_runtime(0, prepared).unwrap();
+    let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
+    let on_screen = manager.reference(root);
+    drop(manager);
+    let unsticks = std::thread::spawn(move || {
+        let shutting_down = || on_screen.validate_live().is_err().then_some(());
+        let seen = smol::block_on(poll_until(HANG_GUARD, shutting_down));
+        drop(unstick);
+        seen
+    });
+
+    event_loop.shutdown();
+
+    assert!(session_lock::held(&storage, &id).is_none());
+    assert!(unsticks.join().unwrap().is_some());
+    let ended = || (journal.strong_count() == 0).then_some(());
+    assert!(smol::block_on(poll_until(HANG_GUARD, ended)).is_some());
+}
+
 /// Shutdown keeps each held lease beating until the writers drained and the
 /// saves flushed, and a writer that never drains takes no time from the
 /// saves: this one lands only after the lease beat twice.
@@ -397,6 +432,37 @@ fn shutdown_beats_leases_through_the_storage_drain() {
     assert!(saved.load(Ordering::SeqCst));
 }
 
+/// A quit neither waits for the executor to save, nor for longer than its
+/// limit when the store hangs too.
+#[test_case(false; "saves_the_records")]
+#[test_case(true; "ends_at_the_limit_when_the_store_hangs")]
+fn a_blocked_executor_does_not_hold_up_the_storage_drain(store_hangs: bool) {
+    const LIMIT: Duration = Duration::from_millis(50);
+    let (unstick, stuck) = flume::bounded::<()>(0);
+    let harness = RuntimeHarness::new();
+    let runtime = runtime_with_stuck_drain(&harness, stuck);
+    let writer = runtime.checkpoint.clone();
+    let _unstick = store_hangs.then_some(unstick);
+    let (entered, blocked) = flume::bounded(1);
+    let (_unblock, end) = flume::bounded::<()>(0);
+    smol::spawn(async move {
+        entered.send(()).unwrap();
+        let _ = end.recv();
+    })
+    .detach();
+    blocked.recv().unwrap();
+    let limit = if store_hangs { LIMIT } else { HANG_GUARD * 2 };
+    let (drained, done) = flume::bounded(1);
+    let writers = vec![writer.clone()];
+    std::thread::spawn(move || {
+        drain_writers(&writers, limit);
+        let _ = drained.send(());
+    });
+
+    assert_eq!(done.recv_timeout(HANG_GUARD), Ok(()));
+    assert_eq!(unsaved_notice(&writer).is_some(), store_hangs);
+}
+
 /// Shutdown hands back a line for each session whose records were not
 /// saved, open or still retiring, to print once the terminal is restored.
 #[test_case(false; "open_tab")]
@@ -417,6 +483,28 @@ fn shutdown_reports_unsaved_records_for_after_the_tui(retiring: bool) {
 
     assert_eq!(report.unsaved.len(), 1, "{:?}", report.unsaved);
     assert!(report.unsaved[0].contains(&notice), "{:?}", report.unsaved);
+}
+
+/// After a `/reload` nothing else holds a stop request back while a writer
+/// still retries what the shutdown could not save.
+#[test]
+fn a_stop_waits_for_a_writer_that_outlives_the_shutdown() {
+    let (unstick, stuck) = flume::bounded::<()>(0);
+    let mut harness = RuntimeHarness::new();
+    let runtime = runtime_with_stuck_drain(&harness, stuck);
+    let mut terminal = test_tty();
+    let event_loop = event_loop_on(&mut harness, runtime, &mut terminal);
+    let stop = event_loop.stop.clone();
+
+    event_loop.shutdown();
+
+    assert!(stop.is_deferred());
+    drop(unstick);
+    let deadline = Instant::now() + HANG_GUARD;
+    while stop.is_deferred() && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert!(!stop.is_deferred());
 }
 
 #[test]

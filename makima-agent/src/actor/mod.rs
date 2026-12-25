@@ -1765,24 +1765,42 @@ impl AgentActorHandle {
         self.inner.agent_id
     }
 
-    /// Any admitted turn whose ticket has not resolved, including one retired
-    /// but still publishing its delivery.
-    pub(crate) fn unsettled_ticket(&self) -> Option<TurnTicket> {
-        let active = self
-            .inner
-            .tickets
-            .lock_unpoisoned()
-            .values()
-            .find(|ticket| ticket.peek().is_none())
-            .cloned();
-        active.or_else(|| {
-            self.inner
-                .retained_tickets
-                .lock_unpoisoned()
-                .values()
-                .find(|ticket| ticket.peek().is_none())
-                .cloned()
-        })
+    /// Any admitted turn that settles without the user: its ticket has not
+    /// resolved, and no input hold keeps it waiting. This includes a turn
+    /// retired but still publishing its delivery.
+    pub(crate) fn unheld_ticket(&self) -> Option<TurnTicket> {
+        let unsettled = |tickets: &Mutex<HashMap<TurnId, TurnTicket>>| {
+            let tickets = tickets.lock_unpoisoned();
+            let unsettled = tickets.values().filter(|ticket| ticket.peek().is_none());
+            unsettled.cloned().collect::<Vec<_>>()
+        };
+        // A turn that ends moves from the first map to the second.
+        let mut tickets = unsettled(&self.inner.tickets);
+        tickets.extend(unsettled(&self.inner.retained_tickets));
+        let state = self.inner.state.lock_unpoisoned();
+        tickets
+            .into_iter()
+            .find(|ticket| !state.holds_turn(&self.inner.queue, ticket))
+    }
+
+    /// Resolves once {ticket} has settled or an input hold keeps its turn
+    /// waiting for the user.
+    pub(crate) async fn settled_or_held(&self, ticket: &TurnTicket) {
+        let held = async {
+            loop {
+                let changed = self.inner.policy_changed.listen();
+                if self
+                    .inner
+                    .state
+                    .lock_unpoisoned()
+                    .holds_turn(&self.inner.queue, ticket)
+                {
+                    return;
+                }
+                changed.await;
+            }
+        };
+        futures_lite::future::or(async { drop(ticket.wait().await) }, held).await;
     }
 
     /// Whether settled turns are published to the recorded parent's inbox.

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use makima_agent::cancel::CancelToken;
 use makima_agent::prompt::{PromptId, Slot};
-use makima_agent::tools::hook::{Authority, HookStage};
+use makima_agent::tools::hook::{Authority, HookStage, Layers};
 use makima_agent::{AgentId, AgentRef};
 use mlua::RegistryKey;
 
@@ -27,6 +27,7 @@ mod tool_call;
 mod watchdog;
 mod worker;
 pub(crate) use self::async_task::{DeferQueue, DeferredCallback, PendingAsyncTask, TaskCall};
+pub(crate) use self::hooks::{LUA_TRACEBACK_MARKER, RUNTIME_ERROR_PREFIX};
 pub(crate) use self::plugins::{
     LUA_MEMORY_LIMIT, LoadingPlugin, committed_plugin_generation, loading_plugin,
     loading_plugin_generation, loading_plugin_is, require_plugin_load,
@@ -74,6 +75,11 @@ pub(crate) fn next_command_generation() -> u64 {
 /// kills it. Cleanup runs with the interrupt already armed; every yield
 /// renews the budget, while a loop that never yields dies within one grace.
 pub(crate) const KILL_GRACE: Duration = Duration::from_millis(500);
+/// Once the watchdog has left this much waiting out of one [`KILL_GRACE`], it
+/// counts all time again. It cannot tell a native call that waits from one that
+/// works, so without an end a loop of slow ones would hold the Lua thread for
+/// minutes. The host waits as long for a cancelled handler that parks.
+const MAX_FORGIVEN_WAIT: Duration = async_task::CANCEL_ABANDON_AFTER;
 pub(crate) const ASYNC_RUN_DEFAULT_DEADLINE: Duration = Duration::from_secs(60);
 /// Upper bound for `makima.timer.set` seconds values: `f64::MAX` seconds
 /// would panic in `Duration::from_secs_f64`.
@@ -117,6 +123,8 @@ pub(crate) struct HookRun {
     /// does not outlive the call it filters.
     pub cancel: CancelToken,
     pub deadline: Instant,
+    /// Plugins that must still have a layer on {slot}.
+    pub promised: Layers,
     pub caller: Option<AgentRef>,
     pub value: Value,
     pub call: Value,

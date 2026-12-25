@@ -56,7 +56,9 @@ use makima_lua_macro::{lua_fn, lua_table};
 use makima_providers::model::ModelTier;
 use makima_providers::provider;
 use makima_providers::{Model, ModelError, ModelId, ProviderRegistry};
-use mlua::{Function, Lua, Result as LuaResult, Value as LuaValue};
+use mlua::{
+    Function, Lua, MultiValue, RegistryKey, Result as LuaResult, Value as LuaValue, WeakLua,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use tracing::info;
@@ -69,7 +71,7 @@ use crate::api::util::ctx::{AgentContext, LuaCtx};
 use crate::api::util::lua_serde::{LuaJson, error_text, from_lua, into_lua_serde, to_lua};
 use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
 use crate::api::util::selection::ModelAddress;
-use crate::orchestration::{OrchestrationServices, TrustedContext};
+use crate::orchestration::{OrchestrationServices, PluginAuthority, TrustedContext};
 use crate::runtime::{TaskHandle, lock_cell};
 
 /// How long a subagent's tier waits for the auth checks that decide it.
@@ -493,6 +495,9 @@ async fn callable_tools(
 /// The call shows up under yours, with its own status and output. Say what such
 /// calls are to your tool with `children` in `register_tool`.
 ///
+/// Cancelling your tool cancels the call too. You still get its result, with the
+/// output so far, but you cannot start another call.
+///
 /// @param ctx LuaCtx Agent context.
 /// @param name string Tool name, e.g. `"bash"`, `"read"`.
 /// @param input table|any Tool input (JSON-serializable). Must match the tool's `input_schema`.
@@ -552,7 +557,7 @@ async fn call_tool(
     let _guard = CallGuard::new(call);
     drop(ctx);
     let done = tool_dispatch::run(&name, &input_json, &tctx).await;
-    try_pair!(invocation.validate(&lua));
+    try_pair!(invocation.validate_result(&lua));
     Ok(pair(interpreter_bridge::flatten(&done)))
 }
 
@@ -698,7 +703,6 @@ pub(crate) fn send_post(lua: &Lua, target: &TrustedContext, post: Post) -> Resul
                 prompt: None,
                 model: None,
                 opts: None,
-                cancel: None,
             });
         (target.template.event_tx.clone(), subagent)
     };
@@ -791,25 +795,44 @@ impl Drop for LuaSession {
     }
 }
 
-/// Weak Lua ref avoids a reference cycle when the session is stored in userdata.
-fn call_local_tool(
-    weak: &mlua::WeakLua,
-    f: &Function,
-    input: &JsonValue,
-    commit: Option<&Arc<Mutex<Option<JsonValue>>>>,
+/// A tool of a session that runs a Lua function. A session ends on any thread,
+/// also while Lua runs, so it holds the function by key: dropping a [`Function`]
+/// waits for the VM. The weak VM avoids a cycle when the session is stored in
+/// userdata.
+struct LuaLocalTool {
+    lua: WeakLua,
+    handler: RegistryKey,
+    owner: Option<Arc<PluginAuthority>>,
     capture_input: bool,
-) -> Result<String, String> {
-    let lua = weak.try_upgrade().ok_or("Lua runtime shut down")?;
-    let arg = json_to_lua(&lua, input).map_err(|e| e.to_string())?;
-    let values = f.call::<mlua::MultiValue>(arg);
-    let result = lua_tool_result(values.map_err(|e| e.to_string())?);
-    if result.is_ok()
-        && capture_input
-        && let Some(commit) = commit
-    {
-        *commit.lock().unwrap() = Some(input.clone());
+}
+
+impl LuaLocalTool {
+    fn call(
+        &self,
+        input: &JsonValue,
+        commit: Option<&Arc<Mutex<Option<JsonValue>>>>,
+    ) -> Result<String, String> {
+        let lua = self.lua.try_upgrade().ok_or("Lua runtime shut down")?;
+        // Holds the VM throughout, so that the plugin is not revoked before the
+        // call, and the values of the call do not wait for the VM once more.
+        let result = lua.exec_raw_lua(|_| {
+            if self.owner.as_ref().is_some_and(|owner| !owner.is_alive()) {
+                return Err(AgentApiError::InvocationExpired.message().to_owned());
+            }
+            let values = json_to_lua(&lua, input).and_then(|arg| {
+                lua.registry_value::<Function>(&self.handler)?
+                    .call::<MultiValue>(arg)
+            });
+            lua_tool_result(values.map_err(|e| e.to_string())?)
+        });
+        if result.is_ok()
+            && self.capture_input
+            && let Some(commit) = commit
+        {
+            *commit.lock().unwrap() = Some(input.clone());
+        }
+        result
     }
-    result
 }
 
 #[cfg(test)]

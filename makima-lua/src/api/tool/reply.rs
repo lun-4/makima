@@ -2,6 +2,7 @@ use super::TOOL_HANDLER_RETURN_ERR;
 use crate::api::ui::buf::BufHandle;
 use crate::api::util::image::LuaImage;
 use crate::api::util::lua_serde::{LuaJson, from_lua, from_lua_data};
+use makima_agent::cancel::CancelToken;
 use makima_agent::tools::offload::{OutputLimitOptions, OutputLimits, PreviewShape};
 use makima_agent::tools::{Deadline, OutputFinalization, ToolContext, ToolOutputMode};
 use makima_agent::{BufferSnapshot, ImageSource, InstructionBlock, SharedBuf};
@@ -138,7 +139,12 @@ impl ToolCallReply {
         self.output_limits.is_some()
     }
 
-    pub(super) async fn finalize(mut self, ctx: &ToolContext) -> Self {
+    /// `cancel` ends the saving of a long output early.
+    pub(super) async fn finalize(
+        mut self,
+        ctx: &ToolContext,
+        cancel: Option<&CancelToken>,
+    ) -> Self {
         let mut ctx = ctx.clone();
         ctx.deadline = Deadline::from(self.deadline);
         if let Some(pending) = &ctx.pending_output_limits {
@@ -171,7 +177,7 @@ impl ToolCallReply {
             let body = if full {
                 opts.apply_trailer(body)
             } else {
-                opts.apply(body, ctx.offload.clone()).await
+                opts.apply(body, ctx.offload.clone(), cancel).await
             };
             self.result = if is_error { Err(body) } else { Ok(body) };
         }

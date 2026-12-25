@@ -11,6 +11,7 @@ mod file_tracker;
 pub mod grep;
 pub mod hook;
 pub(crate) mod hook_output;
+pub use hook_output::fields_are_whole;
 pub mod interpreter_bridge;
 mod names;
 pub mod offload;
@@ -377,7 +378,7 @@ impl ToolClaim {
 pub const PLAN_WRITE_RESTRICTED: &str = "write restricted to plan file in plan mode";
 /// How long a timed-out tool's output hook and offload write may still run.
 /// Both cross threads, so a loaded machine needs seconds here; a shorter window
-/// throws away partial output a slow scheduler was about to deliver.
+/// holds back output whose hook was about to finish.
 pub const TIMEOUT_CLEANUP_FINALIZATION_TIMEOUT: Duration = Duration::from_secs(5);
 /// Provider and model id of the placeholder model a context without a model
 /// carries.

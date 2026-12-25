@@ -1,9 +1,10 @@
 use super::async_task::{BufsClaim, PendingAsyncTask, SpawnQueue, TaskCall, until_abandoned};
 use super::gate::{ActiveMutationTask, GateGuard, InflightGate, MUTATION_TASK, covered};
 use super::tool_call::strip_traceback;
+use super::watchdog::WATCHDOG_POLL_INTERVAL;
 use super::{
     ASYNC_RUN_DEFAULT_DEADLINE, CANCELLED_MSG, DISPATCH_POLL_INTERVAL, HANDLER_TIMEOUT_MSG,
-    KILL_GRACE,
+    KILL_GRACE, MAX_FORGIVEN_WAIT,
 };
 use crate::api::autocmd::{self, EventData};
 use crate::api::r#fn::{JobOwner, JobStore, deliver_job_event};
@@ -69,6 +70,10 @@ pub(crate) struct TaskCell {
     /// sees a doomed task and cleared at every yield.
     pub(super) kill_at: Cell<Option<Instant>>,
     kill_grace: Duration,
+    /// When the watchdog last found the task doomed.
+    poked_at: Cell<Option<Instant>>,
+    /// How far waiting moved `kill_at` back so far.
+    forgiven: Cell<Duration>,
     /// Shared with the call's context, so a permission prompt pauses the
     /// budget the watchdog and [`until_abandoned`] enforce here too.
     pub(crate) deadline: RefCell<Deadline>,
@@ -96,6 +101,7 @@ pub(crate) struct TaskCell {
     /// and dropped, so a handler parked in an await still gets to paint the
     /// cancelled state before the host stops waiting for it.
     pub(super) cancel_hooks: Vec<RegistryKey>,
+    pub(crate) cancel_hooks_fired: bool,
     /// Set by [`TaskScope::new`]; `enqueue_async_task` upgrades it so queued
     /// tasks share ownership of `bufs`. See [`BufsClaim`].
     pub(super) bufs_claim: Weak<BufsClaim>,
@@ -216,6 +222,8 @@ impl TaskCell {
             defer_close: Vec::new(),
             kill_at: Cell::new(None),
             kill_grace: KILL_GRACE,
+            poked_at: Cell::new(None),
+            forgiven: Cell::default(),
             deadline: RefCell::new(Deadline::from(deadline)),
             deadline_secs: Cell::new(None),
             call: None,
@@ -226,6 +234,7 @@ impl TaskCell {
             root_buf: None,
             inline_spawn: None,
             cancel_hooks: Vec::new(),
+            cancel_hooks_fired: false,
             bufs_claim: Weak::new(),
             owns_jobs: true,
             command_depth: 0,
@@ -259,17 +268,30 @@ impl TaskCell {
     }
 
     /// [`Self::doomed`] gated by [`KILL_GRACE`]: the task is only shot
-    /// once it has burned a whole grace inside one execution slice.
+    /// once it has run for a whole grace inside one execution slice.
     pub(super) fn kill_due(&self, now: Instant) -> Option<KillReason> {
         let Some(reason) = self.doomed(now) else {
             self.renew_kill_grace();
             return None;
         };
-        match self.kill_at.get() {
-            Some(kill_at) if now <= kill_at => None,
+        // A running task is poked once per tick. A longer gap means it waited,
+        // for a disk or for a CPU, so the kill moves back by as much. One wait
+        // may take what it takes; what is limited is how often that goes on.
+        let gap = self.poked_at.replace(Some(now)).map(|last| now - last);
+        let waited = gap
+            .filter(|_| self.forgiven.get() < MAX_FORGIVEN_WAIT)
+            .unwrap_or_default()
+            .saturating_sub(WATCHDOG_POLL_INTERVAL);
+        self.forgiven.set(self.forgiven.get() + waited);
+        match self.kill_at.get().map(|kill_at| kill_at + waited) {
+            Some(kill_at) if now <= kill_at => {
+                self.kill_at.set(Some(kill_at));
+                None
+            }
             // A new slice starts: a raise is usually caught, and what runs
             // next is the cleanup the grace exists for.
             stamp => {
+                self.forgiven.take();
                 self.kill_at.set(Some(now + self.kill_grace));
                 stamp.is_some().then_some(reason)
             }
@@ -280,6 +302,22 @@ impl TaskCell {
     /// would otherwise burn the whole budget before it gets to clean up.
     pub(super) fn renew_kill_grace(&self) {
         self.kill_at.set(None);
+        self.poked_at.set(None);
+        self.forgiven.take();
+    }
+
+    /// Takes what leads from the task to its agent, and so to the history of
+    /// the whole session. The cell can outlive the task by far: the last tool
+    /// calls keep theirs to answer clicks, and an overlapping task can put it
+    /// back as the running one.
+    fn take_agent(&mut self) -> impl Sized + use<> {
+        (
+            self.managed_turn.take(),
+            self.command_invocation.take(),
+            self.pinned_target.take(),
+            self.caller.take(),
+            self.call.take(),
+        )
     }
 
     /// Hooks of a task that ended without a cancel never fire, so this is
@@ -338,7 +376,11 @@ pub(super) fn fire_cancel_hooks(lua: &Lua, handle: &TaskHandle, reason: KillReas
         KillReason::Cancelled => CANCELLED_MSG,
         KillReason::Deadline => HANDLER_TIMEOUT_MSG,
     };
-    let hooks = std::mem::take(&mut lock_cell(handle).cancel_hooks);
+    let hooks = {
+        let mut cell = lock_cell(handle);
+        cell.cancel_hooks_fired = true;
+        std::mem::take(&mut cell.cancel_hooks)
+    };
     for key in hooks {
         if let Err(e) = lua
             .registry_value::<Function>(&key)
@@ -605,12 +647,16 @@ pub(crate) async fn run_scoped<F: Future>(lua: &Lua, scope: TaskScope, fut: F) -
 
 impl Drop for TaskScope {
     fn drop(&mut self) {
-        let (task_id, cleanup) = {
+        let (task_id, cleanup, _agent) = {
             let mut cell = lock_cell(&self.handle);
             cell.scope_alive = false;
             cell.publication_trigger.take();
             cell.clear_cancel_hooks(&self.lua);
-            (cell.id, std::mem::take(&mut cell.defer_close))
+            (
+                cell.id,
+                std::mem::take(&mut cell.defer_close),
+                cell.take_agent(),
+            )
         };
         for cleanup in cleanup.into_iter().rev() {
             if catch_unwind(std::panic::AssertUnwindSafe(cleanup.close)).is_err() {

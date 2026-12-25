@@ -5,6 +5,7 @@ use std::time::Duration;
 use std::{
     any::Any,
     collections::HashMap,
+    mem,
     sync::{Arc, Mutex},
 };
 
@@ -176,7 +177,7 @@ impl CommandRuntime {
         &self,
         targets: HashMap<makima_commands::InvocationTargetId, TrustedTarget>,
     ) {
-        *self.admissions.lock_unpoisoned() = targets
+        let admissions = targets
             .into_iter()
             .filter_map(|(id, target)| {
                 PinnedCommandTarget::pin(target)
@@ -184,6 +185,8 @@ impl CommandRuntime {
                     .map(|target| (id, target))
             })
             .collect();
+        // Dropped after the lock, as one may be the last to hold its session.
+        let _replaced = mem::replace(&mut *self.admissions.lock_unpoisoned(), admissions);
     }
 
     pub(crate) fn target_admission(&self, target: &TargetHandle) -> Option<PinnedCommandTarget> {

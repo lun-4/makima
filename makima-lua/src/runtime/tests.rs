@@ -25,7 +25,8 @@ use super::task::{
 use super::test_util::reply_from_lua;
 use super::tool_call::{compute_mutable_path, dispatch_async, run_tool_call};
 use super::watchdog::{
-    INTERRUPT_CANCELLED_MSG, INTERRUPT_SHUTDOWN_MSG, Watchdog, store_interrupt, watchdog_interrupt,
+    INTERRUPT_CANCELLED_MSG, INTERRUPT_SHUTDOWN_MSG, WATCHDOG_POLL_INTERVAL, Watchdog,
+    store_interrupt, watchdog_interrupt,
 };
 use super::worker::{LuaThread, SpawnConfig, spawn, splash_frame};
 use super::*;
@@ -40,6 +41,7 @@ use crate::api::util::command::CommandHandlerMap;
 use crate::api::util::ctx::LuaCtx;
 use crate::bundle::Bundle;
 use crate::coalesced_latest::CoalescedLatest;
+use crate::orchestration::TrustedTarget;
 use crate::plugin_permissions::PluginPermissions;
 use crate::splash::SplashPull;
 #[cfg(unix)]
@@ -51,10 +53,11 @@ use futures_lite::future::{pending, poll_once};
 use include_dir::Dir;
 use makima_agent::cancel::{CancelToken, CancelTrigger};
 use makima_agent::tools::hook::{HOOK_FAILED_REJECTION, PreToolVerdict};
+use makima_agent::tools::test_support::stub_ctx;
 use makima_agent::tools::{Deadline, ToolRegistry};
 use makima_agent::{
-    AgentId, CallFeed, CallOrigin, CallScope, EventSender, SharedBuf, SnapshotLine, SnapshotSpan,
-    SpanStyle, ToolDoneEvent,
+    AgentId, AgentManagerHandle, AgentMode, CallFeed, CallOrigin, CallScope, EventSender,
+    SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle, ToolDoneEvent,
 };
 use makima_commands::{
     CommandArguments, CommandBehavior, CommandCompletion, CommandDocs, CommandError, CommandFuture,
@@ -1003,6 +1006,30 @@ fn task_scope_clears_bufs_on_drop() {
     assert!(lock_cell(&handle).bufs.live_buf().is_none());
 }
 
+/// Tasks overlap, so one that ended can be put back as the running task, and
+/// stay that between all later ones.
+#[test]
+fn an_ended_task_does_not_keep_its_agent() {
+    let lua = Lua::new();
+    let manager = AgentManagerHandle::new(Default::default()).unwrap();
+    let agent = manager.reference(AgentId::generate());
+    let mut cell = task_cell(None);
+    cell.pinned_target = Some(TrustedTarget {
+        target: agent.clone(),
+        template: stub_ctx(&AgentMode::Build),
+    });
+    cell.caller = Some(agent);
+    let ended = TaskScope::new(&lua, cell);
+    let later = TaskScope::new(&lua, task_cell(None));
+    drop(ended);
+    drop(later);
+    assert!(lua.app_data_ref::<TaskHandle>().is_some());
+
+    let session = manager.downgrade();
+    drop(manager);
+    assert!(session.upgrade().is_none());
+}
+
 #[test]
 fn task_scope_clears_only_its_jobs_on_drop() {
     let lua = Lua::new();
@@ -1050,9 +1077,9 @@ fn task_scope_drop_clears_click_handlers() {
     lua.load(r#"buf:on("click", function() end)"#)
         .exec()
         .unwrap();
-    assert!(click_fn(&handle.buf).is_some());
+    assert!(click_fn(&lua, &handle.buf).is_some());
     drop(scope);
-    assert!(click_fn(&handle.buf).is_none());
+    assert!(click_fn(&lua, &handle.buf).is_none());
 }
 
 fn task_cell(live: Option<Arc<CallFeed>>) -> TaskCell {
@@ -1657,6 +1684,49 @@ fn stale_cancelled_handle_aborts_callback_after_the_grace() {
     );
 }
 
+/// What the watchdog decides about Lua that runs from {from} to {to} without
+/// a break.
+fn poke_running(cell: &TaskCell, from: Instant, to: Instant) -> Option<KillReason> {
+    let pokes = std::iter::successors(Some(from), |at| Some(*at + WATCHDOG_POLL_INTERVAL));
+    pokes
+        .take_while(|at| *at <= to)
+        .find_map(|at| cell.kill_due(at))
+}
+
+/// The grace is for Lua that runs on and on. A cleanup that waits, for a slow
+/// disk or for a CPU on a busy machine, must live to hand back the output.
+#[test]
+fn waiting_does_not_use_up_the_kill_grace() {
+    let cell = TaskCell::new(cancelled_token(), None, None);
+    let start = Instant::now();
+    assert_eq!(cell.kill_due(start), None);
+
+    let resumed = start + KILL_GRACE * 10;
+    assert_eq!(poke_running(&cell, resumed, resumed + KILL_GRACE / 2), None);
+    assert_eq!(
+        poke_running(&cell, resumed + KILL_GRACE / 2, resumed + KILL_GRACE * 2),
+        Some(KillReason::Cancelled),
+        "a loop must still be killed"
+    );
+}
+
+/// A native call looks like a wait, so a loop of them is forgiven every round.
+/// The Lua thread still has to come back, however long one round takes.
+#[test]
+fn a_loop_of_long_native_calls_is_still_killed() {
+    const ROUND: Duration = Duration::from_secs(2);
+    let cell = TaskCell::new(cancelled_token(), None, None);
+    let start = Instant::now();
+    let killed_at = std::iter::successors(Some(start), |at| Some(*at + ROUND))
+        .find(|at| cell.kill_due(*at).is_some())
+        .unwrap();
+    assert!(
+        killed_at - start <= MAX_FORGIVEN_WAIT + KILL_GRACE + ROUND * 2,
+        "killed after {:?}",
+        killed_at - start
+    );
+}
+
 /// A healthy poke must leave nothing armed, or the first poke after esc
 /// kills instantly instead of granting the grace.
 #[test]
@@ -1670,12 +1740,12 @@ fn kill_grace_is_armed_once_then_renewed_per_execution_slice() {
     trigger.cancel();
     assert_eq!(cell.kill_due(start), None, "first doomed poke only arms");
     assert_eq!(
-        cell.kill_due(start + KILL_GRACE),
+        poke_running(&cell, start, start + KILL_GRACE),
         None,
         "cleanup must get a full grace counted from the cancel"
     );
     assert_eq!(
-        cell.kill_due(start + KILL_GRACE * 2),
+        poke_running(&cell, start + KILL_GRACE, start + KILL_GRACE * 2),
         Some(KillReason::Cancelled)
     );
     assert_eq!(

@@ -3369,6 +3369,18 @@ impl App {
             self.drop_permission_prompts(|shown| shown == ask);
             return vec![];
         }
+        // The body shows what a hook held back, so it goes from the screen even
+        // when the run is over or its agent is closed.
+        if let AgentEvent::ToolBodyCleared { .. } = &envelope.event {
+            let index = match &envelope.subagent {
+                Some(subagent) => self.agent_chat_index.get(&subagent.agent_id).copied(),
+                None => Some(0),
+            };
+            if let Some(index) = index {
+                self.chats[index].handle_event(envelope.event, None);
+            }
+            return vec![];
+        }
         // Posts belong to no run, so the stale-run filter below must not see them.
         if let AgentEvent::Post(post) = envelope.event {
             self.display_post(envelope.subagent.as_ref(), &post);

@@ -117,6 +117,13 @@ impl Deref for AgentContext {
     }
 }
 
+/// Holds the one reply `ctx:finish` leaves for the host.
+#[derive(Clone)]
+pub(crate) struct FinishSlot {
+    pub(crate) tx: flume::Sender<ToolCallReply>,
+    pub(crate) queued: flume::Receiver<ToolCallReply>,
+}
+
 /// One ctx type for handler, `start`, and restore invocations. Each kind's
 /// capabilities live in its `Caps` variant, so a capability exists exactly
 /// when its data does. Methods a kind lacks return `(nil, err)` instead of
@@ -128,7 +135,7 @@ pub(crate) struct LuaCtx {
     origin: Option<crate::runtime::TaskHandle>,
     pub(crate) cancel: CancelToken,
     tool_output_lines: ToolOutputLines,
-    pub(crate) finish_tx: Option<flume::Sender<ToolCallReply>>,
+    pub(crate) finish: Option<FinishSlot>,
     /// Set on the ctx a compaction strategy runs with.
     compaction: Option<Arc<CompactionInvocation>>,
 }
@@ -173,7 +180,7 @@ impl LuaCtx {
             origin: None,
             cancel: ctx.cancel.clone(),
             tool_output_lines: ctx.tool_output_lines,
-            finish_tx: None,
+            finish: None,
             compaction: None,
         }
     }
@@ -257,7 +264,7 @@ impl LuaCtx {
             origin: None,
             cancel: CancelToken::none(),
             tool_output_lines,
-            finish_tx: None,
+            finish: None,
             compaction: None,
         }
     }
@@ -307,7 +314,7 @@ impl LuaCtx {
             origin: None,
             cancel,
             tool_output_lines: ToolOutputLines::default(),
-            finish_tx: None,
+            finish: None,
             compaction: None,
         }
     }
@@ -940,15 +947,26 @@ impl UserData for LuaCtx {
             // Cancellation hooks may finish, but only in their original live scope.
             try_pair!(validate_task_origin(lua, this.origin.as_ref(), true));
             let reply = ToolCallReply::from_lua_value_with_config(lua, &val, &agent.config);
-            let tx = this
-                .finish_tx
+            let slot = this
+                .finish
                 .take()
                 .ok_or_else(|| mlua::Error::runtime("ctx:finish() already called"))?;
+            // The host waits a while for a cancelled handler. What its calls
+            // bring until then makes a better reply than that of a cancel hook.
+            // One from before the hooks says how the work ended, and is final.
+            let hooks_fired = this
+                .origin
+                .as_ref()
+                .is_some_and(|origin| lock_cell(origin).cancel_hooks_fired);
+            if this.cancel.is_cancelled() && hooks_fired {
+                slot.queued.drain();
+                this.finish = Some(slot.clone());
+            }
 
             if let Some(buf) = crate::api::ui::buf::buf_from_reply(lua, &val) {
                 lock_cell(&active_task(lua)).root_buf = Some(buf);
             }
-            let _ = tx.send(reply);
+            let _ = slot.tx.send(reply);
             Ok((Some(true), None))
         });
     }
@@ -1186,7 +1204,10 @@ mod tests {
         let mut ctx = LuaCtx::handler(&populated_ctx());
         ctx.bind_origin(scope.handle());
         let (tx, rx) = flume::bounded(1);
-        ctx.finish_tx = Some(tx);
+        ctx.finish = Some(FinishSlot {
+            tx,
+            queued: rx.clone(),
+        });
         lua.globals().set("ctx", ctx).unwrap();
         let sibling = crate::runtime::TaskScope::detached(&lua);
         let (_, err): Pair<bool> = lua.load("return ctx:finish('done')").eval().unwrap();

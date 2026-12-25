@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use flume::Sender;
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::tools::hook::{
-    HOOK_FAILED_REJECTION, HookCall, HookStage, PreToolCall, PreToolCallHook, PreToolVerdict,
-    ToolHook, Verdict,
+    HOOK_FAILED_REJECTION, HookCall, HookStage, Layers, PreToolCall, PreToolCallHook,
+    PreToolVerdict, ToolHook, Verdict,
 };
 use makima_agent::tools::registry::BoxFuture;
 use makima_agent::{AgentId, WeakAgentManagerHandle};
@@ -32,8 +32,8 @@ pub(crate) struct SlotHook {
 }
 
 impl ToolHook for SlotHook {
-    fn wraps(&self, tool: &str, stage: HookStage) -> bool {
-        self.layered.wraps(tool, stage)
+    fn layers(&self, tool: &str, stage: HookStage) -> Layers {
+        self.layered.layers(tool, stage)
     }
 
     fn run<'a>(
@@ -51,6 +51,7 @@ impl ToolHook for SlotHook {
                 authority: call.authority,
                 cancel: call.cancel.clone(),
                 deadline: call.deadline,
+                promised: call.promised.into(),
                 caller: call.agent.clone(),
                 value,
                 // The `ctx` table a layer receives.
@@ -81,7 +82,7 @@ impl ToolHook for SlotHook {
 pub(crate) fn no_verdict(stage: HookStage, slot: &str) -> Verdict {
     match stage {
         HookStage::Input => Verdict::Unchanged,
-        HookStage::Output => Verdict::Denied(format!("{OUTPUT_HELD_BACK} {slot} {NO_VERDICT}")),
+        HookStage::Output => Verdict::Broken(format!("{OUTPUT_HELD_BACK} {slot} {NO_VERDICT}")),
     }
 }
 
