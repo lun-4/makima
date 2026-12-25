@@ -30,7 +30,7 @@ struct PumpState {
 }
 
 /// A running call, with the last event of each kind that shows something of it.
-/// Whoever subscribes later needs those: the journal tells only that it began.
+/// Whoever joins later needs those: the journal tells only that it began.
 struct RunningCall {
     call: CallRef,
     shown: Vec<Envelope>,
@@ -189,21 +189,26 @@ impl SessionEventPump {
         self.state.lock_unpoisoned().observer = Some(Box::new(observe));
     }
 
-    /// Begins with what there is to see of the calls that run already.
     pub fn subscribe(self: &Arc<Self>) -> SessionSubscription {
-        self.add_subscriber(false)
+        self.add_subscriber(false, false)
+    }
+
+    /// Begins with what there is to see of the calls that run already, for a
+    /// client that draws them.
+    pub fn join(self: &Arc<Self>) -> SessionSubscription {
+        self.add_subscriber(false, true)
     }
 
     /// A subscriber for nothing but the asks.
     pub fn asks(self: &Arc<Self>) -> SessionSubscription {
-        self.add_subscriber(true)
+        self.add_subscriber(true, false)
     }
 
-    fn add_subscriber(self: &Arc<Self>, asks_only: bool) -> SessionSubscription {
+    fn add_subscriber(self: &Arc<Self>, asks_only: bool, joins: bool) -> SessionSubscription {
         let (tx, rx) = flume::unbounded();
         let state = &mut *self.state.lock_unpoisoned();
         if let Some(subscribers) = &mut state.subscribers {
-            let running = state.running.iter().filter(|_| !asks_only);
+            let running = state.running.iter().filter(|_| joins);
             for shown in running.flat_map(|running| &running.shown) {
                 let _ = tx.send(SessionEvent::Agent(shown.clone()));
             }
@@ -327,10 +332,9 @@ mod tests {
             .collect()
     }
 
-    /// Whoever subscribes late learns of the calls that run, also of those that
-    /// another call made, and nothing of what ended.
+    /// Also those that another call made, and nothing of what ended.
     #[test]
-    fn a_late_subscriber_gets_the_calls_that_run() {
+    fn whoever_joins_gets_the_calls_that_run() {
         const SCRIPT: &str = "script";
         const READ: &str = "read";
         const BASH: &str = "bash";
@@ -377,7 +381,7 @@ mod tests {
         let script_shown = shown(SCRIPT, &["pending", "execution", "moved"]);
         let bash_shown = shown(BASH, &["pending", "execution"]);
         assert_eq!(
-            shown_ids(&pump.subscribe()),
+            shown_ids(&pump.join()),
             [
                 script_shown.clone(),
                 shown(PLAIN, &["pending", "execution"]),
@@ -386,6 +390,7 @@ mod tests {
             .concat()
         );
 
+        assert!(pump.subscribe().try_next().is_none());
         send(AgentEvent::TurnOutcome(TurnOutcome::Cancelled {
             agent_id: AgentId::generate(),
             turn_id: TurnId::generate(),
@@ -399,10 +404,7 @@ mod tests {
             request_end: None,
         }));
         while first.try_next().is_some() {}
-        assert_eq!(
-            shown_ids(&pump.subscribe()),
-            [script_shown, bash_shown].concat()
-        );
+        assert_eq!(shown_ids(&pump.join()), [script_shown, bash_shown].concat());
     }
 
     #[test]

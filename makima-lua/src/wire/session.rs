@@ -255,7 +255,7 @@ impl SessionStream {
             input,
             subagents: HashMap::new(),
             journal,
-            events: Some(events.subscribe()),
+            events: Some(events.join()),
             held: None,
             actor,
             asks,
