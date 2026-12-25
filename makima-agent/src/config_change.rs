@@ -68,6 +68,9 @@ impl ConfigChangeError {
         )
     }
 
+    /// Waits for the holder to let go, but returns at once for a session that
+    /// closed. So the next try must fail then: one that stays Busy would spin,
+    /// on the thread the holder may need to let go.
     pub(crate) async fn wait_released(&self, actor: &AgentActorHandle) {
         match self {
             Self::Actor(ActorError::Busy) => actor.wait_unguarded().await,
