@@ -4247,6 +4247,174 @@ fn a_resend_compacts_what_its_model_cannot_take(last: LastTurn, kept: usize) {
         );
     });
 }
+/// Runs {turn} up to its answer. The next run of the same turn is the one
+/// that goes on after a restart came before the result was saved.
+async fn answer_before_restart(
+    history: &mut History,
+    turn: TurnId,
+    reply: StreamResponse,
+) -> TurnOutcome {
+    let (mut agent, _events) = make_agent(MockProvider::replying(vec![reply]), history);
+    run_admitted(&mut agent, turn, default_input()).await
+}
+
+fn continued_input() -> AgentInput {
+    AgentInput::new(String::new(), Vec::new())
+}
+
+fn journaled_history() -> History {
+    History::new(Vec::new()).with_journal(AgentId::generate(), Arc::default())
+}
+
+/// A turn whose answer is saved has nothing left to ask, however often it is
+/// interrupted. The compaction that a long answer calls for and a note a
+/// plugin left wait for the next request, as they do without a restart.
+#[test_case(long_reply_to_small_request ; "over_the_compaction_threshold")]
+#[test_case(empty_response ; "without_text")]
+fn a_continued_turn_ends_with_its_saved_answer(reply: fn() -> StreamResponse) {
+    const RESTARTS: usize = 2;
+    smol::block_on(async {
+        let mut history = journaled_history();
+        let turn = TurnId::generate();
+        let interrupted = answer_before_restart(&mut history, turn, reply()).await;
+        let answered = history.snapshot().ids.to_vec();
+        for _ in 0..RESTARTS {
+            let provider = MockProvider::replying(Vec::new());
+            let requests = provider.requests.clone();
+            let ticket = crate::TurnTicket::new(turn, crate::actor::ActorIdentity::default());
+            let mailbox = SessionMailbox::new(MakimaId::generate());
+            mailbox.push(PLUGIN_NOTE.into(), false);
+            let (mut agent, _events) = make_agent(provider, &mut history);
+            agent.event_tx = agent.event_tx.with_output(ticket.output());
+            agent.model = Arc::new(compacting_model());
+            agent.mailbox = Some(mailbox.clone());
+            let strategy = ScriptedStrategy::install(&agent.registry);
+            let outcome = run_admitted(&mut agent, turn, continued_input()).await;
+            drop(agent);
+
+            assert!(matches!(
+                outcome,
+                TurnOutcome::Completed {
+                    reason: DoneReason::EndTurn,
+                    ..
+                }
+            ));
+            assert!(requests.is_empty());
+            assert!(strategy.calls.lock().unwrap().is_empty());
+            assert_eq!(history.snapshot().ids[..], answered);
+            assert_eq!(outcome.request_end(), interrupted.request_end());
+            assert_eq!(mailbox.drain().len(), 1);
+            ticket.resolve(outcome);
+            assert_eq!(
+                ticket.peek_result().unwrap().text,
+                reply().message.first_text_content().unwrap_or_default()
+            );
+        }
+    });
+}
+
+/// An MCP prompt can end with an assistant message. That one is a part of the
+/// request and not its answer, so a restart before the answer still asks, and
+/// a resend repeats it too.
+#[test]
+fn a_prompt_that_ends_with_a_reply_is_not_an_answer() {
+    smol::block_on(async {
+        let mut history = journaled_history();
+        answer_before_restart(
+            &mut history,
+            TurnId::generate(),
+            text_response(StopReason::EndTurn),
+        )
+        .await;
+        let turn = TurnId::generate();
+        let prompt = AgentInput {
+            preamble: vec![
+                Message::user(NEXT_INPUT.into()),
+                reply_text(PARTIAL_REPLY.into()),
+            ],
+            ..continued_input()
+        };
+        let refusing = MockProvider::new(vec![Err(api_error(400, None))]);
+        let (mut agent, _events) = make_agent(refusing, &mut history);
+        let interrupted = run_admitted(&mut agent, turn, prompt).await;
+        drop(agent);
+        let asked = history.snapshot().ids.last().copied();
+        assert_eq!(interrupted.request_end(), asked);
+
+        let provider = MockProvider::replying(vec![text_response(StopReason::EndTurn)]);
+        let requests = provider.requests.clone();
+        let (mut agent, _events) = make_agent(provider, &mut history);
+        let outcome = run_admitted(&mut agent, turn, continued_input()).await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        assert_eq!(requests.len(), 1);
+        assert_eq!(outcome.request_end(), asked);
+    });
+}
+
+#[derive(Clone, Copy)]
+enum AfterAnswer {
+    LateReport,
+    RequiredOutput,
+    JoinedInput,
+}
+
+/// What can follow an answer still does after a restart. The request that it
+/// leads to ends with a message for the model to answer, and compacts first
+/// when the saved answer is over the threshold.
+#[test_case(AfterAnswer::LateReport, LATE_REPORT ; "late_report")]
+#[test_case(AfterAnswer::RequiredOutput, RESTATE ; "required_output")]
+#[test_case(AfterAnswer::JoinedInput, STEERING_MESSAGE ; "joined_input")]
+fn a_continued_turn_goes_on_from_its_saved_answer(after: AfterAnswer, expected: &str) {
+    smol::block_on(async {
+        for compacts in [false, true] {
+            let mut history = journaled_history();
+            let turn = TurnId::generate();
+            answer_before_restart(&mut history, turn, long_reply_to_small_request()).await;
+            let answered = history.as_slice().to_vec();
+
+            let provider = MockProvider::replying(vec![text_response(StopReason::EndTurn)]);
+            let requests = provider.requests.clone();
+            let (agent, _events) = make_agent(provider, &mut history);
+            let mut agent = match after {
+                AfterAnswer::LateReport => {
+                    agent.with_turn_inbox(Some(Arc::new(LateReportInbox::new(true))))
+                }
+                AfterAnswer::RequiredOutput => {
+                    let asked = AtomicBool::new(false);
+                    agent.with_completion_check(Arc::new(move || {
+                        Ok((!asked.swap(true, Ordering::SeqCst)).then(|| RESTATE.to_owned()))
+                    }))
+                }
+                AfterAnswer::JoinedInput => {
+                    let mut joined = default_input();
+                    joined.message = STEERING_MESSAGE.into();
+                    agent.with_turn_inbox(Some(Arc::new(FinishRaceInbox {
+                        pending: Mutex::new(vec![joined]),
+                        inject_on_finish: Mutex::default(),
+                        submitted: Mutex::default(),
+                    })))
+                }
+            };
+            let strategy = ScriptedStrategy::install(&agent.registry);
+            if compacts {
+                agent.model = Arc::new(compacting_model());
+            }
+            let outcome = run_admitted(&mut agent, turn, continued_input()).await;
+            drop(agent);
+
+            assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+            assert_eq!(strategy.calls.lock().unwrap().len(), usize::from(compacts));
+            let requests = sent_messages(&requests);
+            let [request] = &requests[..] else {
+                panic!("expected one request, got {}", requests.len());
+            };
+            let last = request.last().unwrap();
+            assert_eq!(last.role, Role::User);
+            assert!(last.first_text_content().unwrap().contains(expected));
+            assert_eq!(request.starts_with(&answered), !compacts);
+        }
+    });
+}
 
 /// A crash must not leave a reply that the turn goes on from at the end of
 /// the saved history, where it would pass for the answer. So the reply and

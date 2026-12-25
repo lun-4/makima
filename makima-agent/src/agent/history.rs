@@ -18,6 +18,7 @@ use makima_storage::sessions::{RetainedMessage, SessionRecord, next_epoch};
 use serde_json::Value;
 use tracing::warn;
 
+use super::streaming::reply_text;
 use crate::actor::HistoryMutationError;
 use crate::journal::{
     JournalChange, JournalCommit, JournalError, JournalIncarnation, SessionJournal,
@@ -447,6 +448,26 @@ impl History {
         self.push(prompt);
     }
 
+    /// The text of the answer {turn} already has, when a restart came between
+    /// the answer and the result of the turn. An answer at the end can also
+    /// belong to an earlier turn, if {turn} has added nothing yet. An
+    /// assistant message that no request came before is part of an MCP prompt.
+    pub(crate) fn saved_answer(&self, turn: TurnId) -> Option<String> {
+        let (_, journal) = self.journal.as_ref()?;
+        let answer = self.as_slice().last().filter(|last| is_reply(last))?;
+        if self.conversation.sent != Some(self.len() - 1) {
+            return None;
+        }
+        let before_turn = journal.message_before_turn(turn)?;
+        (before_turn != self.snapshot.ids.last().copied()).then(|| {
+            if is_empty_marker(answer) {
+                String::new()
+            } else {
+                reply_text(answer)
+            }
+        })
+    }
+
     pub fn len(&self) -> usize {
         self.snapshot.messages.len()
     }
@@ -844,6 +865,11 @@ pub fn remove_orphaned_tool_results(messages: &mut Vec<Message>) -> bool {
     }
 
     changed
+}
+
+/// An assistant message no tool result has to follow.
+fn is_reply(message: &Message) -> bool {
+    message.role == Role::Assistant && !message.has_tool_calls()
 }
 
 /// Empty markers and synthetic prompts (empty `display_text`) are

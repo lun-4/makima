@@ -166,6 +166,9 @@ pub struct Agent<'h> {
     /// The next request repeats an earlier one that is not answered yet, so
     /// what waits for this turn comes with the one after it.
     repeat_request: bool,
+    /// A restart came after the answer of this turn was saved, so the turn
+    /// goes on with what follows an answer instead of asking again.
+    answered: bool,
 }
 
 impl<'h> Agent<'h> {
@@ -319,6 +322,7 @@ impl<'h> Agent<'h> {
             compaction_pending: false,
             request_end: None,
             repeat_request: false,
+            answered: false,
         }
     }
 
@@ -442,7 +446,14 @@ impl<'h> Agent<'h> {
         self.ledger = Arc::new(RunLedger::default());
         self.tool_abort = ToolAbort::default();
         self.measured = None;
-        self.compaction_pending = false;
+        let saved_answer = self.history.saved_answer(turn_id);
+        self.answered = saved_answer.is_some();
+        self.compaction_pending = self.answered;
+        if let Some(answer) = saved_answer
+            && let Some(output) = self.event_tx.output()
+        {
+            output.reconcile_text_attempt(&answer);
+        }
         let resend = input.resend;
         self.request_end = resend;
         self.repeat_request = resend.is_some();
@@ -579,9 +590,11 @@ impl<'h> Agent<'h> {
         outcome
     }
 
-    /// The history holds all the next request sends.
+    /// The history holds all the next request sends, or has the answer to the
+    /// last one after it.
     fn mark_request(&mut self) {
-        self.request_end = self.history.snapshot().ids.last().copied();
+        let ids = &self.history.snapshot().ids;
+        self.request_end = ids.iter().nth_back(usize::from(self.answered)).copied();
     }
 
     /// Drops what followed the request a resend repeats: its answer, and
@@ -643,6 +656,7 @@ impl<'h> Agent<'h> {
         let mut initial = self.history.input_batch().await;
         let mut messages = preamble;
         if resend.is_none()
+            && !self.answered
             && let Some(mailbox) = &self.mailbox
         {
             messages.extend(mailbox.drain());
@@ -710,7 +724,7 @@ impl<'h> Agent<'h> {
         }
         self.reconcile_request_tools().await;
         self.context_size = self.current_context(self.measurement)?;
-        if !self.over_threshold() {
+        if self.answered || !self.over_threshold() {
             return Ok(());
         }
         info!(
@@ -894,7 +908,15 @@ impl<'h> Agent<'h> {
                 }
                 return Ok(DoneReason::MaxTurns);
             }
-            match self.turn().await? {
+            let progress = if std::mem::take(&mut self.answered) {
+                if let Some(inbox) = &self.turn_inbox {
+                    inbox.instructions_submitted();
+                }
+                TurnProgress::Done(DoneReason::EndTurn)
+            } else {
+                self.turn().await?
+            };
+            match progress {
                 TurnProgress::Continue => {}
                 TurnProgress::Done(reason) => {
                     if self.cancel.is_cancelled() {
