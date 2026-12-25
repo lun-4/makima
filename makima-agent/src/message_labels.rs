@@ -543,6 +543,29 @@ mod tests {
         assert_eq!(full_passes, [ANCHORED_AGAIN]);
     }
 
+    /// A message can follow the note of a rewind before any turn does, and be
+    /// taken back again. The next turn is then anchored behind the note, where
+    /// a message without a turn was already read.
+    #[test]
+    fn turn_anchored_behind_a_followed_rewind_note_needs_the_full_pass() {
+        let journal = Arc::new(SessionJournal::default());
+        let agent = AgentId::generate();
+        let mut history = History::new(vec![Message::user("one".into())])
+            .with_journal(agent, Arc::clone(&journal));
+        commit(&journal, agent, 1, StateChange::Config(config(FIRST_MODEL)));
+        rewind(&journal, agent, &mut history, 0);
+        history.push(reply("belongs to no turn"));
+        let seen = journal.snapshot();
+        let mut moved = MessageConfigs::project(&seen);
+
+        history.truncate(1);
+        history.set_policy_generation(1);
+        history.append_turn_input(TurnId::generate(), vec![Message::user("two".into())]);
+        let next = journal.snapshot();
+        assert_eq!(moved.update(&seen, &next), None);
+        assert_eq!(moved, MessageConfigs::project(&next));
+    }
+
     /// A restart opens another journal over the same records, and a tab can
     /// fall back to an older projection.
     #[test]
@@ -554,7 +577,18 @@ mod tests {
         let journal = SessionJournal::from_session(&session).unwrap();
         let older = journal.snapshot();
         commit(&journal, root, 1, StateChange::Config(config(FIRST_MODEL)));
+        let one_message_older = journal.snapshot();
+        let mut history = one_message_older.histories[&root].clone();
+        Arc::make_mut(&mut history.messages).push(reply("one"));
+        Arc::make_mut(&mut history.ids).push(MakimaId::generate());
+        journal
+            .commit(JournalCommit {
+                histories: [(root, history)].into(),
+                ..Default::default()
+            })
+            .unwrap();
         let newer = journal.snapshot();
+        assert_eq!(one_message_older.seq, newer.seq);
         let reopened = SessionJournal::from_session(&session).unwrap();
         commit(
             &reopened,
@@ -562,7 +596,7 @@ mod tests {
             1,
             StateChange::Config(config(SECOND_MODEL)),
         );
-        for next in [older, reopened.snapshot()] {
+        for next in [older, one_message_older, reopened.snapshot()] {
             let mut moved = MessageConfigs::project(&newer);
             assert_eq!(moved.update(&newer, &next), None);
             assert_eq!(moved, MessageConfigs::project(&next));

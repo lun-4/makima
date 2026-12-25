@@ -3207,7 +3207,9 @@ fn labels_render_nothing_in_a_chat_that_was_never_shown(thinking_lines: i64) {
 }
 
 /// A frame walks a chat again only when its own agent saved something, so a
-/// save does not cost more in a session with many chats.
+/// save does not cost more in a session with many chats. After a resume or a
+/// reload it walks every chat, also when the new journal is at the revision
+/// of the last one.
 #[test]
 fn save_moves_the_labels_of_its_own_agent() {
     use makima_agent::journal::{JournalCommit, SessionJournal};
@@ -3215,10 +3217,10 @@ fn save_moves_the_labels_of_its_own_agent() {
     use makima_domain::id::MakimaId;
     use makima_providers::Message;
 
-    let journal = SessionJournal::default();
+    let [journal, reopened] = [(); 2].map(|_| SessionJournal::default());
     let [saving, idle] = [(); 2].map(|_| AgentId::generate());
     let mut history = HistorySnapshot::new(vec![Message::user(LABELLED_TEXT.into())]);
-    let save = |history: &HistorySnapshot| {
+    let save = |journal: &SessionJournal, history: &HistorySnapshot| {
         journal
             .commit(JournalCommit {
                 histories: [(saving, history.clone())].into(),
@@ -3228,14 +3230,24 @@ fn save_moves_the_labels_of_its_own_agent() {
         journal.projection()
     };
     let mut labels = MessageLabels::new(EventHandle::disconnected_for_test());
-    labels.observe(&save(&history));
+    save(&reopened, &history);
+    labels.observe(&save(&journal, &history));
     let versions = [saving, idle].map(|agent| labels.version(agent));
 
     Arc::make_mut(&mut history.messages).push(Message::user(UNLABELLED_TEXT.into()));
     Arc::make_mut(&mut history.ids).push(MakimaId::generate());
-    labels.observe(&save(&history));
+    let last = save(&journal, &history);
+    labels.observe(&last);
     assert_ne!(labels.version(saving), versions[0]);
     assert_eq!(labels.version(idle), versions[1]);
+
+    let versions = [saving, idle].map(|agent| labels.version(agent));
+    let projection = save(&reopened, &history);
+    assert_eq!(projection.revision, last.revision);
+    labels.observe(&projection);
+    for (agent, version) in [saving, idle].into_iter().zip(versions) {
+        assert_ne!(labels.version(agent), version);
+    }
 }
 
 /// Labels a policy returns replace the defaults once the host replies, a
