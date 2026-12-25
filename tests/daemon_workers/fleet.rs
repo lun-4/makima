@@ -23,6 +23,7 @@ use super::follower::{LocalDoor, News, Thread};
 use super::rc::{DaemonProcess, Halt};
 use super::*;
 
+const OF_USER: &str = r#""role":"user""#;
 /// Messages with words that no prompt and no tool has.
 const FIRST: &str = "what the desk said at dawn";
 const SECOND: &str = "what the desk said at noon";
@@ -891,12 +892,21 @@ fn a_push_waits_for_a_client() {
     host.prompt(&session, PROMPT);
     let turn = home.provider.next_turn();
     turn.call("bash", &json!({ "command": "true" }));
-    host.wait_for(&session, "the permission", |state| {
-        matches!(state, ThreadState::Running { working: true, .. })
-    });
-    command
-        .request::<Vec<Info>>(&Request::ListThreads {})
-        .unwrap();
+    let asks = |thread: &Info| {
+        thread.state
+            == State::Waiting {
+                on: Ask::Permission,
+            }
+    };
+    let list = Request::ListThreads {};
+    while !command
+        .request::<Vec<Info>>(&list)
+        .unwrap()
+        .iter()
+        .any(asks)
+    {
+        command.next_event().unwrap();
+    }
     drop(connect(&home.place, "test"));
     let mut client = screen(&home.place);
     // The one about the end of the first turn may still be there.
@@ -1473,6 +1483,7 @@ fn a_thread_that_waits_for_its_copy_outlives_the_daemon() {
 }
 
 /// How often the thread was told `text`.
+/// How often the user says it in the conversation. The record of the turn has it too.
 fn times_told(machine: &mut Machine, started: &StartedThread, text: &str) -> usize {
     let read: Records = machine.ask(&Request::ReadThread {
         machine: started.machine.clone(),
@@ -1480,7 +1491,8 @@ fn times_told(machine: &mut Machine, started: &StartedThread, text: &str) -> usi
         after_ord: None,
     });
     let records = read.records.iter();
-    records.filter(|(_, record)| record.contains(text)).count()
+    let is_told = |record: &str| record.contains(text) && record.contains(OF_USER);
+    records.filter(|(_, record)| is_told(record)).count()
 }
 
 /// A client that lost its connection cannot know whether the thread is there. It asks again while

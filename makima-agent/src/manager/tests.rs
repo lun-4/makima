@@ -5237,7 +5237,10 @@ fn joined_input_outlives_a_close_before_its_turn_takes_input(
             .await
             .unwrap();
         let actor = root.actor().unwrap();
-        let turn = queue(&actor, "first").turn_id();
+        let turn = actor
+            .submit(input(), None, "first".into(), SubmitWhen::Join.into())
+            .unwrap()
+            .turn_id();
         yield_until(|| gate.entered.load(Ordering::Acquire) == 1).await;
         let message = AgentInput {
             message: JOINED.into(),

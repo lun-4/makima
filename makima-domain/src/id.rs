@@ -282,7 +282,9 @@ mod tests {
 
     #[test]
     fn an_id_from_parts_is_a_v7_one() {
-        let id = MakimaId::from_parts(SAMPLE_MILLIS, &[0; RANDOM_BYTES]);
+        let mut random = [0; RANDOM_BYTES];
+        random[0] = 0x0f;
+        let id = MakimaId::from_parts(SAMPLE_MILLIS, &random);
         assert_eq!(id.to_string(), SAMPLE_BASE58);
     }
 

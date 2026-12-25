@@ -1,6 +1,8 @@
 //! What the screens show and what their keys do, without a daemon.
 
 use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use makima_storage::now_millis;
@@ -31,6 +33,7 @@ use super::shell::Shell;
 use super::surfaces::{EDITOR, touch};
 use super::world::World;
 
+const PATIENCE: Duration = Duration::from_secs(20);
 const DESK: &str = "desk-id";
 const LAPTOP: &str = "laptop-id";
 const SHOP: &str = "prj_shop";
@@ -469,7 +472,12 @@ fn nothing_stays_on_screen_of_a_core_that_ended() {
         text: LIVE.to_owned(),
         ..view::Live::default()
     }));
-    assert!(screen.text().contains(LIVE));
+    // It comes letter by letter.
+    let begun = Instant::now();
+    while !screen.text().contains(LIVE) {
+        assert!(begun.elapsed() < PATIENCE, "the answer never came");
+        thread::yield_now();
+    }
     screen.part(ThreadPart::Asks(vec![Ask::Permission {
         id: "ask".to_owned(),
         from: None,
@@ -482,7 +490,7 @@ fn nothing_stays_on_screen_of_a_core_that_ended() {
     screen.home.catch_up();
     let shown = screen.text();
     assert!(
-        !shown.contains(LIVE) && !shown.contains(SCOPE) && shown.contains("Alt+Q"),
+        !shown.contains(LIVE) && !shown.contains(SCOPE) && shown.contains("opening"),
         "{shown}"
     );
 }

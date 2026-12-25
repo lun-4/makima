@@ -233,7 +233,8 @@ fn two_tabs_keep_the_drafts_of_both() {
 /// The arrows go through the rows on screen first, and then to earlier messages.
 #[test]
 fn a_long_message_is_gone_through_row_by_row() {
-    const EARLIER: &str = "alpha";
+    const TITLE: &str = "alpha";
+    const EARLIER: &str = "look around";
     const MOST_ROWS: usize = 20;
     let long = "word ".repeat(120);
     let is = |text: &str, and: &str| {
@@ -243,12 +244,15 @@ fn a_long_message_is_gone_through_row_by_row() {
         )
     };
     let mut desk = Machine::new();
-    start_threads(&mut desk, &[EARLIER]);
+    start_threads(&mut desk, &[TITLE]);
     let browser = Browser::start();
     let page = desk.browse(&browser, Screen::Desktop);
-    page.click(EARLIER);
+    page.click(TITLE);
     page.wait_until("document.querySelector('.composer') !== null");
     page.wait_for_text(ANSWER);
+    send(&page, EARLIER);
+    desk.home.provider.next_turn().finish(ANSWER);
+    page.wait_until("document.querySelector('.composer textarea').value === ''");
     page.click("Message");
     page.write(&long);
     page.press("ArrowUp");
