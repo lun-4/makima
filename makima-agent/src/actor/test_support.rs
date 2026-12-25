@@ -118,6 +118,7 @@ impl AgentActorHandle {
         captured
     }
 
+    #[cfg(test)]
     pub(crate) fn stop_turn(&self) {
         self.capture_stop(&mut self.inner.state.lock_unpoisoned());
     }
