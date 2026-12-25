@@ -1,7 +1,6 @@
 {
   "about": "the link breaks during a stop: the waiting messages are in the field",
   "behaviour": ["stop-2", "queue-4"],
-  "fails_today": {"web": "the messages are gone", "app": "may turn their order around"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

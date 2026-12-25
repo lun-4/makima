@@ -1,7 +1,6 @@
 {
   "about": "what was written while a message came back stays, and nothing is lost",
   "behaviour": ["queue-3", "send-5"],
-  "fails_today": {"web": "the text is only in the notice"},
   "taste": "or it stays in the notice, as in the terminal",
   "steps": [
     {"include": "parts/lists.json"},

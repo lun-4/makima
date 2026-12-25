@@ -1,7 +1,6 @@
 {
   "about": "a stop takes the waiting messages back first, as the worker would throw them away",
   "behaviour": ["stop-1", "stop-2"],
-  "fails_today": {"web": "the messages are gone"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

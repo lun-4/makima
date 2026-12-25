@@ -1,7 +1,6 @@
 {
   "about": "a model that takes no images gets none",
   "behaviour": ["image-3"],
-  "fails_today": {"app": "cannot add images"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

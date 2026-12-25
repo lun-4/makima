@@ -1,7 +1,6 @@
 {
   "about": "another client closed the session: the thread is opened again",
   "behaviour": ["follow-7"],
-  "fails_today": {"web": "looks connected and hears nothing more"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

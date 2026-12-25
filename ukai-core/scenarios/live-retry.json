@@ -1,7 +1,6 @@
 {
   "about": "a retry voids what was streamed: the answer begins again",
   "behaviour": ["live-2", "live-3"],
-  "fails_today": {"web": "keeps the text and the calls of the first try, and the line about the retry", "app": "keeps the text of the first try"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

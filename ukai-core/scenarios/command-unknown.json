@@ -1,7 +1,6 @@
 {
   "about": "a command that does not exist does not go to the model, and is back in the field",
   "behaviour": ["slash-1", "slash-2"],
-  "fails_today": {"web": "goes to the model as a message", "app": "goes to the model as a message"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

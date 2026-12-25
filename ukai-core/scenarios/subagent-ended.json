@@ -1,7 +1,6 @@
 {
   "about": "a message for an agent that has ended comes back",
   "behaviour": ["agents-3", "send-2"],
-  "fails_today": {"web": "the text is only in the notice", "app": "knows only the main agent"},
   "steps": [
     {"include": "parts/open-agents.json"},
     {"on": "thread", "say": [

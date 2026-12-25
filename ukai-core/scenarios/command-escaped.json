@@ -1,7 +1,6 @@
 {
   "about": "two slashes make a message that begins with one",
   "behaviour": ["slash-3"],
-  "fails_today": {"web": "the model gets both slashes", "app": "the model gets both slashes"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

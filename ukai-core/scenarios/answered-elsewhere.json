@@ -1,7 +1,6 @@
 {
   "about": "an ask that another client answered goes, and a notice says who it was",
   "behaviour": ["asks-4"],
-  "fails_today": {"web": "writes it under the thread, where it stays until the next ask"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

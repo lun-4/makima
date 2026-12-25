@@ -1,7 +1,6 @@
 {
   "about": "a thread that just started opens as soon as the list has it",
   "behaviour": ["start-5"],
-  "fails_today": {"web": "says that the thread is not there"},
   "steps": [
     {"on": "main", "expect": {"method": "_ukai/nodes/list", "params": {}}, "as": "nodes"},
     {"on": "main", "answer": "nodes", "result": [{"id": "c1fd498ceeef99e2024e9a8680517cb62361ac8aad38630b16375e2d5d538832", "name": "desk", "online": true, "this": true, "client_only": false}]},

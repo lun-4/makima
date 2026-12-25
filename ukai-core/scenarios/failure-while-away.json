@@ -1,7 +1,6 @@
 {
   "about": "a turn failed while nobody looked: the journal says why",
   "behaviour": ["fail-5"],
-  "fails_today": {"web": "says nothing", "app": "says nothing"},
   "steps": [
     {"include": "parts/lists.json"},
     {"user": "open", "thread": "CiM7Wiw1Z99zn1uHHFCRj"},

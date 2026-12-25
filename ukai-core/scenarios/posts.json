@@ -1,7 +1,6 @@
 {
   "about": "an error that a plugin posts looks like one",
   "behaviour": ["items-4"],
-  "fails_today": {"web": "shows both alike"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

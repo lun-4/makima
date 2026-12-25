@@ -1,7 +1,6 @@
 {
   "about": "an answer given while the link was broken is given when the worker asks again",
   "behaviour": ["asks-6"],
-  "fails_today": {"web": "takes the ask away with the link, and asks again", "app": "takes the ask away with the link, and asks again"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

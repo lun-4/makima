@@ -1,7 +1,6 @@
 {
   "about": "a turn that failed says why in the thread, once, until something new begins",
   "behaviour": ["fail-1", "fail-3", "send-6"],
-  "fails_today": {"web": "tells it in a notice as well"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

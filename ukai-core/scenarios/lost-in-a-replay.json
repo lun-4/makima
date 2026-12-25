@@ -1,7 +1,6 @@
 {
   "about": "a replay from the start breaks off: the user keeps seeing what was there",
   "behaviour": ["follow-3", "follow-5"],
-  "fails_today": {"web": "shows an empty thread while the replay runs, and keeps half of it when that breaks off"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

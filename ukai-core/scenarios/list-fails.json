@@ -1,7 +1,6 @@
 {
   "about": "an error instead of a list changes nothing that is shown",
   "behaviour": ["lists-5"],
-  "fails_today": {"app": "gives the whole link up"},
   "steps": [
     {"include": "parts/lists.json"},
     {"on": "main", "say": {"jsonrpc": "2.0", "method": "_ukai/event", "params": {"type": "threads_changed"}}},

@@ -1,7 +1,6 @@
 {
   "about": "every agent has its own conversation, live text and state",
   "behaviour": ["agents-1"],
-  "fails_today": {"app": "knows only the main agent"},
   "steps": [
     {"include": "parts/open-agents.json"},
     {"on": "thread", "say": [

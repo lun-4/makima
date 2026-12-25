@@ -1,7 +1,6 @@
 {
   "about": "a message that did not arrive after its thread was left is the draft of that thread",
   "behaviour": ["send-8", "draft-1"],
-  "fails_today": {"web": "the text is only in the notice"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

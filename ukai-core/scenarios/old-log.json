@@ -1,7 +1,6 @@
 {
   "about": "messages of an old log that name no agent are of the main one",
   "behaviour": ["items-10"],
-  "fails_today": {"web": "shows only the newer part"},
   "steps": [
     {"include": "parts/lists.json"},
     {"user": "open", "thread": "CiM7Wiw1Z99zn1uHHFCRj"},

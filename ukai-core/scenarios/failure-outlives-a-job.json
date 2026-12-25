@@ -1,7 +1,6 @@
 {
   "about": "the reason of a failed turn stays when a job in the background ends",
   "behaviour": ["fail-2"],
-  "fails_today": {"web": "takes it away"},
   "steps": [
     {"include": "parts/open-agents.json"},
     {"on": "thread", "say": [

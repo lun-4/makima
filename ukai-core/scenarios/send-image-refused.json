@@ -1,7 +1,6 @@
 {
   "about": "a message that comes back has its images",
   "behaviour": ["send-2", "image-2"],
-  "fails_today": {"web": "the text and the images are gone", "app": "cannot add images"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

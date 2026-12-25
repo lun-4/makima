@@ -1,7 +1,6 @@
 {
   "about": "a message is for the agent that the user looks at",
   "behaviour": ["agents-2"],
-  "fails_today": {"app": "knows only the main agent"},
   "steps": [
     {"include": "parts/open-agents.json"},
     {"on": "thread", "say": [

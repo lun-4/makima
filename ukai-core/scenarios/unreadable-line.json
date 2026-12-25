@@ -1,7 +1,6 @@
 {
   "about": "a line that is no message costs only itself",
   "behaviour": ["link-9"],
-  "fails_today": {"web": "loses whatever came together with it"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

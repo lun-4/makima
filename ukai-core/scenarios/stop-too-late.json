@@ -1,7 +1,6 @@
 {
   "about": "a waiting message that went in before the stop is stopped with its turn",
   "behaviour": ["stop-2"],
-  "fails_today": {"web": "takes nothing out of the queue"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

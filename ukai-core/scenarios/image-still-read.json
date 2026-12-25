@@ -1,7 +1,6 @@
 {
   "about": "a message waits for the image that is still being read",
   "behaviour": ["image-4"],
-  "fails_today": {"app": "cannot add images"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

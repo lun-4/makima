@@ -1,7 +1,6 @@
 {
   "about": "what the agent writes shows as it comes, and its record takes the place of it",
   "behaviour": ["live-1", "items-1"],
-  "fails_today": {"app": "does not show a call that the model still writes"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

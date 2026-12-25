@@ -1,7 +1,6 @@
 {
   "about": "a machine that is slow gets three seconds, and then the next one is tried beside it",
   "behaviour": ["link-1"],
-  "fails_today": {"web": "waits 15 seconds for each machine in turn"},
   "over": "net",
   "stored": {"key": "0707070707070707070707070707070707070707070707070707070707070707", "first": "1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3", "relay": "https://relay.example/", "machines": ["1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3", "0053c945073362625b4d531f6cd32042918ec553a257f1720479b210402c2420"]},
   "steps": [

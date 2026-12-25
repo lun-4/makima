@@ -1,7 +1,6 @@
 {
   "about": "an answer that went into a breaking link is given again",
   "behaviour": ["asks-6"],
-  "fails_today": {"web": "the user has to answer again", "app": "the user has to answer again"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

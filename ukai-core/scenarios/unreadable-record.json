@@ -1,7 +1,6 @@
 {
   "about": "a record that is no known one, or a broken one, costs only itself",
   "behaviour": ["items-9"],
-  "fails_today": {"web": "a broken record throws away the rest of what came with it"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

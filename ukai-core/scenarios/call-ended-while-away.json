@@ -1,7 +1,6 @@
 {
   "about": "a call that ended while the link was gone is over, although the others still run",
   "behaviour": ["items-6", "follow-2"],
-  "fails_today": {"web": "it looks as if it runs", "app": "it looks as if it runs"},
   "steps": [
     {"include": "parts/open-agents.json"},
     {"on": "thread", "say": [

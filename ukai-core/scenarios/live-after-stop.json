@@ -1,7 +1,6 @@
 {
   "about": "what still arrives of a turn that was stopped shows nowhere",
   "behaviour": ["live-6", "stop-3"],
-  "fails_today": {"web": "shows it as if the agent wrote", "app": "shows it as if the agent wrote"},
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},
