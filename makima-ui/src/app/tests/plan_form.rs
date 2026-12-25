@@ -15,13 +15,15 @@ fn tool_done_write_opens_plan_form(mode: Mode, expect_form: bool) {
     set_root_mode(&mut app, mode);
     app.state.plan = PlanState::Drafting(PathBuf::from("/tmp/plans/test.md"));
     app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "write".into(),
         output: ToolOutput::Plain("wrote 42 bytes to /tmp/plans/test.md".into()),
         is_error: false,
         annotation: None,
         written_path: Some("/tmp/plans/test.md".into()),
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     }))));
     assert_eq!(app.plan_form.is_visible(), expect_form);
     if expect_form {
@@ -46,13 +48,15 @@ fn re_edit_keeps_plan_form_visible() {
 
     // Agent edits the plan again (second write to same path) — idempotent, stays Ready
     app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        id: "t2".into(),
+        call: "t2".into(),
         tool: "write".into(),
         output: ToolOutput::Plain("wrote 50 bytes to test-plan.md".into()),
         is_error: false,
         annotation: None,
         written_path: Some("test-plan.md".into()),
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     }))));
     assert!(matches!(app.state.plan, PlanState::Ready(_)));
     assert!(app.plan_form.is_visible());
@@ -151,13 +155,15 @@ fn plan_submit_availability_gates_auto_open(
     app.state.plan = PlanState::Drafting(PathBuf::from("/tmp/plans/test.md"));
 
     app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "write".into(),
         output: ToolOutput::Plain("wrote 42 bytes to /tmp/plans/test.md".into()),
         is_error: false,
         annotation: None,
         written_path: Some("/tmp/plans/test.md".into()),
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     }))));
     assert_eq!(app.plan_form.is_visible(), expect_form);
     assert_eq!(app.state.plan.is_ready(), expect_form);
@@ -1389,7 +1395,7 @@ fn stamped_child_tool_done_does_not_finish_the_child_turn() {
     let info = subagent_info(TASK_ID, "worker");
     app.update(Msg::Agent(Box::new(Envelope {
         event: AgentEvent::ToolStart(Box::new(ToolStartEvent {
-            id: "child-tool".into(),
+            call: "child-tool".into(),
             tool: "read".into(),
             summary: "reading".into(),
             annotation: None,
@@ -1397,19 +1403,22 @@ fn stamped_child_tool_done_does_not_finish_the_child_turn() {
             raw_input: None,
             output: None,
             render_header: None,
+            children: None,
         })),
         subagent: Some(info.clone()),
         identity: Some(work_identity(1)),
     })));
     app.update(Msg::Agent(Box::new(Envelope {
         event: AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-            id: "child-tool".into(),
+            call: "child-tool".into(),
             tool: "read".into(),
             output: ToolOutput::Plain("read complete".into()),
             is_error: false,
             annotation: None,
             written_path: None,
             run: None,
+            cut_short: false,
+            answers: Default::default(),
         })),
         subagent: Some(info.clone()),
         identity: Some(work_identity(1)),
@@ -1457,13 +1466,15 @@ fn outer_task_done_does_not_duplicate_stamped_child_completion() {
     })));
     let count_after_outcome = app.chats[1].message_count();
     app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        id: TASK_ID.into(),
+        call: TASK_ID.into(),
         tool: TASK_SPAWN_TOOL_NAME.into(),
         output: ToolOutput::Plain("answer".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     }))));
 
     assert_eq!(app.chats[1].message_count(), count_after_outcome);
@@ -1630,7 +1641,7 @@ fn agent_error_creates_synthetic_tool_done_with_message() {
     let mut app = streaming_app();
 
     app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "bash".into(),
         summary: "echo hello".into(),
         annotation: None,
@@ -1638,6 +1649,7 @@ fn agent_error_creates_synthetic_tool_done_with_message() {
         raw_input: None,
         output: None,
         render_header: None,
+        children: None,
     }))));
     assert_eq!(app.main_chat().in_progress_count(), 1);
 

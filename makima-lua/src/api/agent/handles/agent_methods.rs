@@ -542,8 +542,8 @@ async fn agent_set_option(
 /// is cleared when the plugin that set it unloads or reloads, or when the
 /// agent closes or is reactivated. Forks do not copy it.
 /// The hook is called as `hook(call, ctx)` with `call = { tool, tool_id,
-/// input, origin }` (`origin` is `"model"` or `"nested"`) and a tool handler
-/// ctx. It answers `nil` to run the call, `{ reject = text }` to return
+/// input, origin }` (`origin` is `"model"`, `"nested"` or `"plugin"`, see
+/// [Hooks](/docs/hooks/#tool-slots)) and a tool handler ctx. It answers `nil` to run the call, `{ reject = text }` to return
 /// `text` as the tool's error, `{ input = table }` to run it with that input,
 /// or `{ abort = reason }` to reject it, reject every call of the turn that
 /// has not started yet, and fail the turn with `error.kind = "aborted"`.
@@ -1197,7 +1197,7 @@ async fn agent_set_model(
                 .as_ref()
                 .and_then(SessionCoordinatorHandle::order_default_choice);
             let claim = ctx.agent_publication_claim(&lua, &target, &publication)?;
-            let mut captured = template.to_tool_context();
+            let mut captured = template.for_template();
             captured.apply_effective_config(&predecessor);
             let template = AgentContext::from(&captured);
             let prepare = lua

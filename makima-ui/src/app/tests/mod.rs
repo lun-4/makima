@@ -9,6 +9,7 @@ use crate::components::command::ParsedCommand;
 use crate::components::file_completion::DIRECTORY_SUFFIX;
 use crate::components::file_picker::EMPTY_DIR_MSG;
 use crate::components::keybindings::{KeybindContext, key as kb};
+use crate::components::messages::RowName;
 use crate::components::{Action, ExitRequest, TEST_MODEL_PROVIDER, buffer_text, key, test_model};
 use crate::model_capabilities::test_support::{ALL_OPTIONS, seeded};
 use crate::repaint::expect::{OWED, QUIET};
@@ -930,7 +931,7 @@ fn subagent_msg_with_model(event: AgentEvent, parent_id: &str, name: &str, model
 
 fn tool_start(id: &str, tool: &str) -> AgentEvent {
     AgentEvent::ToolStart(Box::new(ToolStartEvent {
-        id: id.into(),
+        call: id.into(),
         tool: tool.into(),
         summary: id.into(),
         annotation: None,
@@ -938,6 +939,7 @@ fn tool_start(id: &str, tool: &str) -> AgentEvent {
         raw_input: None,
         output: None,
         render_header: None,
+        children: None,
     }))
 }
 
@@ -1270,13 +1272,15 @@ fn sub_usage_text() -> String {
 
 fn finish_subagent(app: &mut App, id: &str, is_error: bool) {
     app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        id: id.into(),
+        call: id.into(),
         tool: TASK_SPAWN_TOOL_NAME.into(),
         output: ToolOutput::Plain("result".into()),
         is_error,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     }))));
 }
 
@@ -1490,10 +1494,10 @@ fn scrollbar_mouse_frame(app: &mut App, kind: MouseEventKind, x: u16, y: u16) {
     assert!(app.pending_click.is_none());
 }
 
-fn scrollbar_selection(app: &App) -> (Option<usize>, Option<usize>, usize, usize) {
+fn scrollbar_selection(app: &App) -> (Option<usize>, Option<RowName>, usize, usize) {
     (
         app.task_picker.selected_index(),
-        app.search_modal.current_segment_index(),
+        app.search_modal.current_row().cloned(),
         app.input_box.buffer.cursor_byte_offset(),
         app.active_chat,
     )
@@ -1603,7 +1607,7 @@ fn open_help(app: &mut App) {
 }
 
 fn open_search(app: &mut App) {
-    app.search_modal.open(0, true);
+    app.search_modal.open(app.chats[0].scroll_place());
 }
 
 fn focus_queue(app: &mut App) {
@@ -2213,13 +2217,15 @@ fn plan_app() -> App {
     makima_agent::plan_state::set_written(&root, Path::new("test-plan.md"), true).unwrap();
     app.state.plan = PlanState::Drafting(PathBuf::from("test-plan.md"));
     app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "write".into(),
         output: ToolOutput::Plain("wrote 42 bytes to test-plan.md".into()),
         is_error: false,
         annotation: None,
         written_path: Some("test-plan.md".into()),
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     }))));
     app.update(done_event());
     app
@@ -2244,13 +2250,15 @@ fn rendered_plan_rows(app: &mut App) -> Vec<String> {
 
 fn rewrite_plan(app: &mut App) {
     app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        id: "t2".into(),
+        call: "t2".into(),
         tool: "write".into(),
         output: ToolOutput::Plain("wrote 99 bytes to test-plan.md".into()),
         is_error: false,
         annotation: None,
         written_path: Some("test-plan.md".into()),
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     }))));
 }
 
@@ -2686,8 +2694,10 @@ const BELL_TOOL_NAME: &str = "bash";
 
 fn permission_request_event(ask: AnswerKey) -> AgentEvent {
     AgentEvent::PermissionRequest {
-        id: "perm-1".into(),
+        call: "perm-1".into(),
         ask,
+        called: BELL_TOOL_NAME.into(),
+        input: Default::default(),
         tool: makima_config::ToolKey::native(BELL_TOOL_NAME),
         scopes: vec!["execute".into()],
     }

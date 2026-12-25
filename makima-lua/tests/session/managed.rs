@@ -1,4 +1,5 @@
 use crate::support::BUNDLE;
+use makima_agent::Answers;
 use makima_agent::SubmitWhen;
 use makima_agent::test_util::poll_until;
 use makima_providers::PreparedProvider;
@@ -1763,7 +1764,7 @@ fn backgrounding_task_wait_resumes_parent_with_queued_prompt(wait_tool: &'static
         handles.child_release.send(()).unwrap();
         while !matches!(
             run.events.recv_async().await.unwrap().event,
-            AgentEvent::BackgroundDone(_)
+            AgentEvent::ToolDone(done) if done.answers == Answers::Background
         ) {}
         handles.parent_release.send(()).unwrap();
         let late = next_request().await.unwrap();
@@ -2193,9 +2194,7 @@ fn managed_scope_rejects_foreign_unmanaged_ctx_before_side_effects() {
         let host = PluginHost::new(BUNDLE, Arc::clone(&registry)).unwrap();
         host.load_source("managed-session", &session_plugin_source())
             .unwrap();
-        let (mut context, events, _cancel) = support::ctx_with_canned_provider();
-        let (live_tx, live_rx) = flume::unbounded();
-        context.live_sink = Some(live_tx);
+        let (context, events, _cancel) = support::ctx_with_canned_provider();
         let origin_manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let (captured_tx, captured_rx) = flume::bounded(1);
         let origin = origin_manager
@@ -2258,7 +2257,6 @@ fn managed_scope_rejects_foreign_unmanaged_ctx_before_side_effects() {
         assert_eq!(after.graph_lifecycle, before.graph_lifecycle);
         assert_eq!(after.metadata, before.metadata);
         assert!(events.is_empty());
-        assert!(live_rx.is_empty());
         let origin_after = origin.snapshot().unwrap();
         assert!(origin_after.children.is_empty());
         assert_eq!(origin_manager.snapshot().len(), 1);

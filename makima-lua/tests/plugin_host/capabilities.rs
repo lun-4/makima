@@ -164,13 +164,16 @@ makima.api.register_tool({{
     .unwrap();
     let mut ctx = makima_agent::tools::test_support::stub_ctx(&AgentMode::Build);
     ctx.registry = Arc::clone(&reg);
-    ctx.tool_use_id = Some(TOOL.into());
+    ctx.call = Some(makima_agent::tools::test_support::stub_call(
+        TOOL,
+        &ctx.event_tx,
+    ));
     ctx.turn_bindings = Arc::new(TurnToolBindings::capture(
         &reg,
         &ctx.local_tools,
         ctx.mcp.as_ref(),
     ));
-    let done = smol::block_on(tool_dispatch::run(
+    let done = smol::block_on(run_as(
         TOOL.into(),
         TOOL,
         &json!({ "path": PATH }),
@@ -304,7 +307,7 @@ makima.api.register_tool({{
         ctx.mcp.as_ref(),
     ));
     let name = if nested { WRAPPER } else { TOOL };
-    let result = smol::block_on(bounded(tool_dispatch::run(
+    let result = smol::block_on(bounded(run_as(
         name.into(),
         name,
         &json!({ "path": PATH }),
@@ -380,7 +383,7 @@ makima.api.register_tool({{
         &ctx.local_tools,
         ctx.mcp.as_ref(),
     ));
-    let done = smol::block_on(bounded(tool_dispatch::run(
+    let done = smol::block_on(bounded(run_as(
         TOOL.into(),
         TOOL,
         &json!({}),

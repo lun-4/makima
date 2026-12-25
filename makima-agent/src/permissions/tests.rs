@@ -5,9 +5,12 @@ use flume::Receiver;
 
 use super::scope::{generalize_bash_segment, generalize_scope};
 use super::*;
-use crate::Envelope;
+use crate::agent::tool_dispatch::nested_call;
+use crate::calls::MovedBy;
 use crate::journal::JournalChange;
-use crate::session::AnswerKey;
+use crate::session::{AnswerKey, AnswerRouter};
+use crate::tools::test_support::{stub_call, stub_ctx};
+use crate::{AgentMode, CancelToken, Envelope, EventSender};
 use makima_config::locations::{PERMISSIONS_FILE, PROJECT_DIR};
 use makima_domain::id::AgentId;
 use makima_providers::{Message, TokenUsage};
@@ -30,6 +33,7 @@ const READ_SCOPE: &str = "/home/user/project/src/main.rs";
 const ALLOWED: &str = "allowed";
 const DENIED: &str = "denied";
 const PROMPTS: &str = "prompts";
+const ASKING_CALL: &str = "asking";
 
 fn outcome(check: PermissionCheck) -> &'static str {
     match check {
@@ -1038,6 +1042,17 @@ fn prepared_rules_publish_before_runtime_and_reject_direct_mutations() {
     });
 }
 
+/// A call that asks {answers}, and what it sends.
+fn asking_ctx(answers: &AnswerRouter) -> (ToolContext, Receiver<Envelope>) {
+    let (tx, events) = flume::unbounded();
+    let mut ctx = stub_ctx(&AgentMode::Build);
+    ctx.event_tx = EventSender::new(tx);
+    ctx.answers = Some(answers.clone());
+    ctx.execution_agent_id = Some(AgentId::generate());
+    ctx.call = Some(stub_call(ASKING_CALL, &ctx.event_tx));
+    (ctx, events)
+}
+
 async fn poll_permission_ask(pending: impl Future, events: &Receiver<Envelope>) -> AnswerKey {
     assert!(futures_lite::future::poll_once(pending).await.is_none());
     let AgentEvent::PermissionRequest { ask, .. } = events.try_recv().unwrap().event else {
@@ -1048,23 +1063,17 @@ async fn poll_permission_ask(pending: impl Future, events: &Receiver<Envelope>) 
 
 #[test]
 fn permission_asks_with_the_same_tool_id_keep_their_own_scope() {
-    const TOOL_ID: &str = "shared-tool-id";
     const DENIED_SCOPE: &str = "git status";
     const ALLOWED_SCOPE: &str = "cargo test";
     smol::block_on(async {
         let manager = default_mgr();
         let answers = AnswerRouter::default();
-        let scope = Some((&answers, AgentId::generate()));
+        let (ctx, events) = asking_ctx(&answers);
         let tool = ToolKey::native(BASH_TOOL_NAME);
-        let denied = crate::tools::PermissionScopes::single(DENIED_SCOPE.into());
-        let allowed = crate::tools::PermissionScopes::single(ALLOWED_SCOPE.into());
-        let cancel = CancelToken::none();
-        let (tx, events) = flume::unbounded();
-        let tx = EventSender::new(tx);
-        let mut first =
-            Box::pin(manager.enforce(&tool, &denied, &tx, scope, TOOL_ID, &cancel, None));
-        let mut second =
-            Box::pin(manager.enforce(&tool, &allowed, &tx, scope, TOOL_ID, &cancel, None));
+        let denied = PermissionScopes::single(DENIED_SCOPE.into());
+        let allowed = PermissionScopes::single(ALLOWED_SCOPE.into());
+        let mut first = Box::pin(manager.enforce(&tool, &denied, &ctx));
+        let mut second = Box::pin(manager.enforce(&tool, &allowed, &ctx));
         let first_ask = poll_permission_ask(first.as_mut(), &events).await;
         let second_ask = poll_permission_ask(second.as_mut(), &events).await;
 
@@ -1089,7 +1098,6 @@ fn permission_asks_with_the_same_tool_id_keep_their_own_scope() {
 
 #[test]
 fn always_allow_config_failure_warns_and_keeps_session_grant() {
-    const REQUEST: &str = "permission-test";
     const SCOPE: &str = "cargo test";
     smol::block_on(async {
         let project = tempfile::tempdir().unwrap();
@@ -1098,21 +1106,11 @@ fn always_allow_config_failure_warns_and_keeps_session_grant() {
         std::fs::create_dir_all(&path).unwrap();
         let journal = Arc::new(SessionJournal::default());
         manager.bind_journal(Arc::clone(&journal), None).unwrap();
-        let (event_tx, events) = flume::unbounded();
         let answers = AnswerRouter::default();
-        let event_tx = EventSender::new(event_tx);
+        let (ctx, events) = asking_ctx(&answers);
         let tool = ToolKey::native(BASH_TOOL_NAME);
-        let scopes = crate::tools::PermissionScopes::single(SCOPE.into());
-        let cancel = CancelToken::none();
-        let mut pending = Box::pin(manager.enforce(
-            &tool,
-            &scopes,
-            &event_tx,
-            Some((&answers, AgentId::generate())),
-            REQUEST,
-            &cancel,
-            None,
-        ));
+        let scopes = PermissionScopes::single(SCOPE.into());
+        let mut pending = Box::pin(manager.enforce(&tool, &scopes, &ctx));
         let ask = poll_permission_ask(pending.as_mut(), &events).await;
         answers
             .answer(ask, PermissionAnswer::AllowAlwaysProject.encode())
@@ -1143,21 +1141,11 @@ fn permission_answer_waits_for_prepared_publication_before_committing_grant() {
         let manager = default_mgr();
         let journal = Arc::new(SessionJournal::default());
         manager.bind_journal(Arc::clone(&journal), None).unwrap();
-        let (event_tx, events) = flume::unbounded();
-        let event_tx = EventSender::new(event_tx);
         let answers = AnswerRouter::default();
+        let (ctx, events) = asking_ctx(&answers);
         let tool = ToolKey::native(BASH_TOOL_NAME);
-        let scopes = crate::tools::PermissionScopes::single("cargo test".into());
-        let cancel = CancelToken::none();
-        let mut pending = Box::pin(manager.enforce(
-            &tool,
-            &scopes,
-            &event_tx,
-            Some((&answers, AgentId::generate())),
-            "permission-test",
-            &cancel,
-            None,
-        ));
+        let scopes = PermissionScopes::single("cargo test".into());
+        let mut pending = Box::pin(manager.enforce(&tool, &scopes, &ctx));
         let ask = poll_permission_ask(pending.as_mut(), &events).await;
         let mut prepared = journal
             .prepare(JournalCommit {
@@ -1192,6 +1180,64 @@ fn permission_answer_waits_for_prepared_publication_before_committing_grant() {
     });
 }
 
+enum NoAnswer {
+    Moved,
+    Cancelled,
+    /// The task that asks is dropped.
+    Dropped,
+}
+
+/// Each way to stop waiting takes the prompt away, or it would ask for a call
+/// that has failed. One that was answered is gone already.
+#[test_case(Some(NoAnswer::Moved) ; "moved")]
+#[test_case(Some(NoAnswer::Cancelled) ; "cancelled")]
+#[test_case(Some(NoAnswer::Dropped) ; "dropped")]
+#[test_case(None ; "answered")]
+fn an_ask_nobody_waits_for_is_withdrawn(ending: Option<NoAnswer>) {
+    smol::block_on(async {
+        let manager = default_mgr();
+        let answers = AnswerRouter::default();
+        let (mut ctx, events) = asking_ctx(&answers);
+        let outer = ctx.call.clone().unwrap();
+        let (trigger, cancel) = CancelToken::new();
+        ctx.cancel = cancel;
+        let nested = nested_call(&ctx, BASH_TOOL_NAME, &serde_json::Value::Null);
+        ctx.call = Some(Arc::clone(&nested));
+        events.drain().for_each(drop);
+        let tool = ToolKey::native(BASH_TOOL_NAME);
+        let scopes = PermissionScopes::single("cargo test".into());
+        let mut pending = Box::pin(manager.enforce(&tool, &scopes, &ctx));
+        let ask = poll_permission_ask(pending.as_mut(), &events).await;
+        let withdrawn = ending.is_some();
+        match ending {
+            Some(NoAnswer::Moved) => {
+                outer.move_home(MovedBy::User).unwrap();
+                assert!(matches!(pending.await, Err(PermissionError::Moved)));
+            }
+            Some(NoAnswer::Cancelled) => {
+                trigger.cancel();
+                assert!(pending.await.is_err());
+            }
+            Some(NoAnswer::Dropped) => drop(pending),
+            None => {
+                let allow = PermissionAnswer::AllowOnce.encode();
+                answers.answer(ask.clone(), allow).unwrap();
+                pending.await.unwrap();
+            }
+        }
+        let told: Vec<_> = events
+            .drain()
+            .filter_map(|envelope| match envelope.event {
+                AgentEvent::PermissionWithdrawn { call, ask } => Some((call.id, ask)),
+                AgentEvent::ToolMoved { .. } => None,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        let expected = withdrawn.then(|| (nested.id().to_owned(), ask));
+        assert_eq!(told, Vec::from_iter(expected));
+    });
+}
+
 #[test_case(0; "cancelled")]
 #[test_case(1; "replaced_incarnation")]
 #[test_case(2; "rebound_manager")]
@@ -1206,20 +1252,13 @@ fn interrupted_permission_prompt_discards_once_and_session_answers(interruption:
                 .bind_journal(Arc::clone(&journal), Some(journal.incarnation(agent)))
                 .unwrap();
             let (trigger, cancel) = CancelToken::new();
-            let (event_tx, events) = flume::unbounded();
-            let event_tx = EventSender::new(event_tx);
             let answers = AnswerRouter::default();
+            let (mut ctx, events) = asking_ctx(&answers);
+            ctx.cancel = cancel;
+            ctx.execution_agent_id = Some(agent);
             let tool = ToolKey::native(BASH_TOOL_NAME);
-            let scopes = crate::tools::PermissionScopes::single("cargo test".into());
-            let mut pending = Box::pin(manager.enforce(
-                &tool,
-                &scopes,
-                &event_tx,
-                Some((&answers, agent)),
-                "permission-test",
-                &cancel,
-                None,
-            ));
+            let scopes = PermissionScopes::single("cargo test".into());
+            let mut pending = Box::pin(manager.enforce(&tool, &scopes, &ctx));
             let ask = poll_permission_ask(pending.as_mut(), &events).await;
             match interruption {
                 0 => trigger.cancel(),

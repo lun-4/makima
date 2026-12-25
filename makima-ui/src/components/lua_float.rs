@@ -18,9 +18,7 @@ use crate::components::scrollbar::{
     ScrollbarHit, render_vertical_scrollbar, saturating_u16, saturating_u32,
 };
 use crate::components::split_layout::SplitReq;
-use crate::components::tool_display::{
-    SPINNER_STYLE_NAME, SPINNER_STYLE_PREFIX, resolve_span_style,
-};
+use crate::components::tool_display::{SPINNER_STYLE, SPINNER_STYLE_PREFIX, resolve_span_style};
 use crate::keybindings::key::DEFER_INPUT;
 use crate::keybindings::key_event_to_string;
 use crate::repaint::{Cadence, Dirty};
@@ -899,7 +897,7 @@ fn snapshot_to_line(sline: &SnapshotLine) -> Line<'_> {
             .iter()
             .map(|span| match &span.style {
                 SpanStyle::Named(n)
-                    if n == SPINNER_STYLE_NAME || n.starts_with(SPINNER_STYLE_PREFIX) =>
+                    if n == SPINNER_STYLE || n.starts_with(SPINNER_STYLE_PREFIX) =>
                 {
                     Span::styled(
                         spinner_str(animation_elapsed_ms()),

@@ -374,6 +374,7 @@ makima.api.register_tool({
   schema = schema,
   examples = examples,
   kind = "execute",
+  children = "steps",
   audiences = { "main", "research_sub", "general_sub" },
   start_annotation = { field = "timeout", kind = "timeout" },
   start = start,
