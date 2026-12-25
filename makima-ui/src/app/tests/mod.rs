@@ -1379,6 +1379,7 @@ enum ScrollbarFixture {
     Split,
     Float,
     Transcript,
+    LongTranscript,
 }
 
 const SCROLLBAR_ROWS: usize = 80;
@@ -1445,6 +1446,15 @@ fn scrollbar_fixture(fixture: ScrollbarFixture) -> (App, ScrollOwner) {
         }
         ScrollbarFixture::Transcript => {
             app = middle_scroll_transcript();
+            ScrollOwner::Messages
+        }
+        ScrollbarFixture::LongTranscript => {
+            for _ in 0..3 {
+                app.active_chat().push(DisplayMessage::new(
+                    DisplayRole::User,
+                    "row\n".repeat(usize::from(u16::MAX) / 2),
+                ));
+            }
             ScrollOwner::Messages
         }
     };

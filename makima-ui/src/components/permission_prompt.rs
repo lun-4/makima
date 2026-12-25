@@ -23,7 +23,7 @@ use crate::components::truncate::{self, drawn_width};
 use crate::highlight::TAB_SPACES;
 use crate::text_buffer::TextBuffer;
 use crate::theme;
-use crate::wrap::{Measure, index_at};
+use crate::wrap::{Measure, index_at, total_rows, window};
 
 const GUIDANCE_PREFIX: &str = "  guide ";
 const INDENT: &str = "  ";
@@ -39,9 +39,7 @@ const BLANKS: [char; 3] = ['\u{115f}', '\u{2800}', '\u{1d159}'];
 /// One row of the request and the mark that says how much is missing.
 const MIN_BODY_ROWS: u16 = 2;
 /// The body starts and ends with a blank row.
-const BLANK_ROWS: usize = 2;
-/// The rows a paragraph can skip, less the blank row the body starts with.
-const MAX_SCROLL: u16 = u16::MAX - 1;
+const BLANK_ROWS: u32 = 2;
 
 const HINT_ALLOW_ROW: &[(&str, &str)] = &[
     ("y", "Allow"),
@@ -147,7 +145,7 @@ pub enum PermissionPrompt {
         state: PromptState,
         buffer: TextBuffer,
         /// Rows of a request that does not fit above the ones on screen.
-        scroll: u16,
+        scroll: u32,
         /// Rows of the request the last frame showed.
         page: u16,
     },
@@ -243,8 +241,7 @@ impl PermissionPrompt {
     /// Scrolls the request {delta} rows up; the next frame stops at its ends.
     pub(crate) fn scroll(&mut self, delta: i32) {
         if let Self::Open { scroll, .. } = self {
-            let target = i32::from(*scroll).saturating_sub(delta);
-            *scroll = saturating_u16(usize::try_from(target).unwrap_or(0));
+            *scroll = scroll.saturating_add_signed(delta.saturating_neg());
         }
     }
 
@@ -501,7 +498,7 @@ impl PermissionPrompt {
         let body = self.body_lines(asker.map(|asker| asker.row(inner.width)));
         let guidance_start = {
             let mut measure = Measure::new(inner.width);
-            let mut row = 0u16;
+            let mut row = 0u32;
             let mut start = None;
             for (index, line) in body.iter().enumerate() {
                 if index + 2 == body.len() {
@@ -511,9 +508,6 @@ impl PermissionPrompt {
             }
             start
         };
-        let body_rows = Paragraph::new(body.clone())
-            .wrap(Wrap { trim: false })
-            .line_count(inner.width);
         let rows = self.hint_rows();
         let hints = place_hints(&rows, inner.width);
         let room = inner
@@ -521,16 +515,17 @@ impl PermissionPrompt {
             .saturating_sub(hints_height(&hints))
             .max(MIN_BODY_ROWS)
             .min(inner.height);
-        let fitted = self.fit_body(body_rows, room);
+        let fitted = self.fit_body(total_rows(&body, inner.width), room);
         let body_area = Rect {
             height: fitted.shown,
             ..inner
         };
+        let (visible, skip) = window(&body, inner.width, fitted.above, fitted.shown);
         frame.render_widget(
-            Paragraph::new(body)
+            Paragraph::new(visible.to_vec())
                 .style(Style::new().fg(t.foreground))
                 .wrap(Wrap { trim: false })
-                .scroll((fitted.above, 0)),
+                .scroll((skip, 0)),
             body_area,
         );
         let mut hints_top = body_area.bottom();
@@ -578,7 +573,7 @@ impl PermissionPrompt {
             // Without its first row on screen a click cannot be placed in it.
             let start = guidance_start
                 .and_then(|start| start.checked_sub(fitted.above))
-                .unwrap_or(fitted.shown);
+                .map_or(fitted.shown, saturating_u16);
             let rect = Rect::new(
                 inner.x,
                 inner.y.saturating_add(start),
@@ -634,7 +629,7 @@ impl PermissionPrompt {
         }
         let row = pos.y.saturating_sub(guidance.rect.y);
         let col = pos.x.saturating_sub(guidance.rect.x);
-        let index = index_at(&line, guidance.rect.width, row, col)
+        let index = index_at(&line, guidance.rect.width, row.into(), col)
             .saturating_sub(GUIDANCE_PREFIX.len())
             .min(buffer.value().len());
         buffer.set_cursor_byte_offset(index);
@@ -643,9 +638,7 @@ impl PermissionPrompt {
     pub(crate) fn height(&self, width: u16, asker: Option<&Asker>) -> u16 {
         let inner_width = width.saturating_sub(2);
         let asker = asker.map(|asker| asker.row(inner_width));
-        let body_rows = Paragraph::new(self.body_lines(asker))
-            .wrap(Wrap { trim: false })
-            .line_count(inner_width);
+        let body_rows = total_rows(&self.body_lines(asker), inner_width);
         let hints = place_hints(&self.hint_rows(), inner_width);
         saturating_u16(body_rows).saturating_add(hints_height(&hints) + 3)
     }
@@ -654,19 +647,18 @@ impl PermissionPrompt {
     /// that is not enough, a mark takes the last row: it counts the rows that
     /// are missing, and those above once the end is on screen. The guidance is
     /// the last row, so the end shows while it is edited.
-    fn fit_body(&mut self, rows: usize, room: u16) -> FittedBody {
+    fn fit_body(&mut self, rows: u32, room: u16) -> FittedBody {
         let content = rows.saturating_sub(BLANK_ROWS);
-        if content <= usize::from(room) {
-            let blank = rows > usize::from(room);
+        if content <= u32::from(room) {
+            let blank = rows > u32::from(room);
             return FittedBody {
-                above: u16::from(blank),
+                above: u32::from(blank),
                 shown: saturating_u16(if blank { content } else { rows }),
                 mark: None,
             };
         }
         let shown = room.saturating_sub(1);
-        let missing = content - usize::from(shown);
-        let last = saturating_u16(missing).min(MAX_SCROLL);
+        let missing = content - u32::from(shown);
         let Self::Open {
             state,
             scroll,
@@ -677,13 +669,14 @@ impl PermissionPrompt {
             unreachable!("only an open prompt is drawn");
         };
         *page = shown;
-        *scroll = (*scroll).min(last);
-        let editing = *state == PromptState::DenyEditing;
-        let above = if editing { last } else { *scroll };
-        let mark = match missing - usize::from(above) {
-            0 if editing => format!("… {missing} rows above"),
-            0 => format!("… {missing} rows above (PageUp)"),
-            below => format!("… {below} more rows (PageDown)"),
+        *scroll = (*scroll).min(missing);
+        let (above, mark) = if *state == PromptState::DenyEditing {
+            (missing, format!("… {missing} rows above"))
+        } else if *scroll == missing {
+            (missing, format!("… {missing} rows above (PageUp)"))
+        } else {
+            let below = missing - *scroll;
+            (*scroll, format!("… {below} more rows (PageDown)"))
         };
         FittedBody {
             above: above + 1,
@@ -695,7 +688,7 @@ impl PermissionPrompt {
 
 struct FittedBody {
     /// Rows of the body above the first one shown.
-    above: u16,
+    above: u32,
     shown: u16,
     mark: Option<String>,
 }
@@ -809,7 +802,7 @@ mod tests {
     use crate::click::ClickTarget;
     use crate::text_buffer::TextBuffer;
 
-    use super::{MAX_SCROLL, PermissionPrompt, PromptState};
+    use super::{PermissionPrompt, PromptState};
 
     fn open_prompt() -> PermissionPrompt {
         let mut prompt = PermissionPrompt::new();
@@ -1111,21 +1104,20 @@ mod tests {
         assert!(rows.concat().contains("tool  webfetch"), "{rows:#?}");
     }
 
-    /// More rows than a paragraph can scroll past. The end cannot come on screen
-    /// then, so the mark keeps saying that there is more.
+    /// ratatui scrolls a paragraph by `u16`, and a script can be longer.
     #[test]
-    fn end_out_of_reach_stays_marked() {
-        const LINES: usize = 70_000;
-        const MARK: &str = "more rows (PageDown)";
-        let mut prompt = asking("webfetch", vec!["\n".repeat(LINES)]);
-        let mut rows_below = || -> usize {
-            let rows = panel(&mut prompt, 80, 20);
-            let mark = rows.iter().find(|row| row.contains(MARK)).unwrap();
-            prompt.scroll(-i32::MAX);
-            mark.split(' ').find_map(|word| word.parse().ok()).unwrap()
-        };
-        let from_the_top = rows_below();
-        assert_eq!(rows_below(), from_the_top - usize::from(MAX_SCROLL));
+    fn end_past_u16_rows_comes_on_screen() {
+        const END: &str = "the-end";
+        const ROWS: usize = u16::MAX as usize + 1_000;
+        let mut prompt = asking("webfetch", vec![format!("{}{END}", "\n".repeat(ROWS))]);
+        let rows = panel(&mut prompt, 80, 20).concat();
+        assert!(!rows.contains(END) && rows.contains("more rows (PageDown)"));
+        prompt.scroll(-i32::MAX);
+        let rows = panel(&mut prompt, 80, 20).concat();
+        assert!(
+            rows.contains(END) && rows.contains("rows above (PageUp)"),
+            "{rows}"
+        );
     }
 
     const SCRIPT: &str = "if true; then # keep\n\trm -r build\n\nfi";
