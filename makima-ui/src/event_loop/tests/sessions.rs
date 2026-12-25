@@ -1172,7 +1172,8 @@ fn typing_is_saved_at_once_when_left(leave: fn(&mut EventLoop<'_>) -> Option<Ses
 
 /// A reload hands its tabs over as snapshots and drops the old plugin host.
 /// The views published last lead back to the old session, whose agents hold
-/// handles of that host, and nothing of the two may keep the other.
+/// handles of that host, and nothing of the two may keep the other. Its tasks
+/// end on the executor, some after the host is gone.
 #[test]
 fn reload_ends_the_old_session() {
     let mut harness = RuntimeHarness::new();
@@ -1189,8 +1190,10 @@ fn reload_ends_the_old_session() {
     assert_eq!(report.tabs.len(), 1);
     drop((report, harness));
 
-    assert_eq!(journal.strong_count(), 0);
-    assert!(!writer_lives());
+    let ended = smol::block_on(poll_until(HANG_GUARD, || {
+        (journal.strong_count() == 0 && !writer_lives()).then_some(())
+    }));
+    assert!(ended.is_some(), "{} still hold it", journal.strong_count());
 }
 
 /// The last keys before a reload are in no log yet.
