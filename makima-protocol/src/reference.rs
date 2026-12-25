@@ -5,7 +5,7 @@ use makima_domain::ModelId;
 use serde::{Deserialize, Serialize};
 
 /// A plugin refused the text; the error message is for the user.
-pub const EXPANSION_REFUSED_CODE: i64 = -32012;
+pub const EXPANSION_REFUSED_CODE: i64 = -32017;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReferenceListParams {

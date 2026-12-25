@@ -828,7 +828,7 @@ export type QueueRemoveParams = { session_id: string; agent: AgentId; id: QueueE
 
 export type QueueRemoveResult = { removed?: QueueEntry; images?: Array<ContentBlock> };
 
-export const EXPANSION_REFUSED_CODE = -32012;
+export const EXPANSION_REFUSED_CODE = -32017;
 
 export type ReferenceListParams = { mode: string; models: Array<ModelId> };
 

@@ -634,8 +634,6 @@ pub enum UiAction {
         path: PathBuf,
         reply_tx: flume::Sender<i32>,
     },
-    /// What a frontend gets for an [`Self::OpenEditor`]: a local copy of the
-    /// file, for the session that asked.
     /// From the worker's session host to its client.
     Storage(StorageState),
     /// From the worker's session host to its client.
@@ -647,6 +645,8 @@ pub enum UiAction {
     },
     /// From the worker's session host to its client.
     WorkerNotice(WorkerNotice),
+    /// What a frontend gets for an [`Self::OpenEditor`]: a local copy of the
+    /// file, for the session that asked.
     EditCopy {
         session_id: Option<MakimaId>,
         path: PathBuf,
