@@ -16,11 +16,14 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -60,6 +63,8 @@ private const val SLIDE_MS = 220
 private const val PEEK = 0.25f
 private const val NOTICE_MS = 5000L
 private const val TROUBLE_MS = 12_000L
+/** The answer of a command can be long. */
+private val NOTICE_HEIGHT = 360.dp
 private const val ASK_SHARE = 0.34f
 private const val HOME = "home"
 /** An ask that comes right after the one just answered is shown in the same sheet. */
@@ -270,7 +275,10 @@ private fun NoticeView(notice: Notice?, opened: String?, hush: () -> Unit, modif
                 .semantics { liveRegion = LiveRegionMode.Polite },
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(said.text, Modifier.weight(1f).padding(vertical = 13.dp), style = Look.small)
+            key(said) {
+                val whole = Modifier.weight(1f).heightIn(max = NOTICE_HEIGHT).verticalScroll(rememberScrollState())
+                Text(said.text, whole.padding(vertical = 13.dp), style = Look.small)
+            }
             said.thread?.takeIf { it != opened }?.let { id ->
                 Action("Open", Kind.QUIET) {
                     hush()
