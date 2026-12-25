@@ -1826,3 +1826,32 @@ fn table_scan_rejects_mlua_globs(source: &str, expected: usize) {
     let scan = scan_table_sites(Path::new("scan.rs"), source).unwrap();
     assert_eq!(scan.globs.len(), expected);
 }
+
+const CI_WORKFLOW: &str = ".github/workflows/rust.yml";
+const CI_CODE_FILTER: &str = "            code:\n";
+const CI_NEXT_FILTER: &str = "            android:\n";
+
+/// A change that the filter does not name skips every job, and CI is green.
+#[test]
+fn ci_looks_at_every_crate() {
+    let quoted = |text: &str| -> Vec<String> {
+        let parts = text.split('"').skip(1).step_by(2);
+        parts.map(str::to_owned).collect()
+    };
+    let manifest = fs::read_to_string("Cargo.toml").unwrap();
+    let (_, members) = manifest.split_once("members = [").unwrap();
+    let members = quoted(members.split_once(']').unwrap().0);
+    let workflow = fs::read_to_string(CI_WORKFLOW).unwrap();
+    let (_, filters) = workflow.split_once(CI_CODE_FILTER).unwrap();
+    let patterns = quoted(filters.split_once(CI_NEXT_FILTER).unwrap().0);
+    let is_named = |member: &String| {
+        let source = format!("{member}/src/");
+        patterns.iter().any(|pattern| {
+            pattern
+                .split_once('*')
+                .is_some_and(|(start, _)| source.starts_with(start))
+        })
+    };
+    let missed: Vec<&String> = members.iter().filter(|member| !is_named(member)).collect();
+    assert!(!members.is_empty() && missed.is_empty(), "{missed:?}");
+}
