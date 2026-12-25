@@ -218,7 +218,7 @@ A continuation has no event sender of its own before it runs, and neither has a 
 
 If the profile enables input hold and user input is pending after a failed turn or compaction, the actor records `StateChange::InputHold`. Held input does not continue on wake or recovery. The next accepted user submission releases the hold and queues a separate turn behind the held work. Cancellation can discard held input. `AgentRef::run_shell` runs in the selected agent's working directory. The `!` form records a `StateChange::Preamble` for that agent's next accepted user submission. Previously held turns and mailbox wakes do not consume it. `!!` records no preamble.
 
-`CompletionPolicy::Independent` lets the main agent finish while children run. `CompletionPolicy::JoinReportingChildren` makes non-main agents wait for reporting children before completing. Both policies use the same submission mechanism. See [Agent work](../site/docs/content/agent-work/_index.md) for user-visible queue, cancellation, and late-report behavior.
+`CompletionPolicy::Independent` lets the main agent finish while children run. `CompletionPolicy::JoinReportingChildren` makes non-main agents wait for reporting children before completing. A turn that an input hold keeps back does not count, since it does not start by itself. If a message releases it after the parent has ended its turn, its report arrives as a late one. Both policies use the same submission mechanism. See [Agent work](../site/docs/content/agent-work/_index.md) for user-visible queue, cancellation, and late-report behavior.
 
 ### Backend contract
 
@@ -374,7 +374,7 @@ A parent that blocks on its own descendant must not consume the last permit and 
 5. When the last suspension ends, require the parent execution poll gate to reacquire capacity.
 6. Resume the waiting Lua continuation only after logical ownership is restored.
 
-Production waits use `TurnPermitLease::observe_descendant`: Lua `AgentTurn:wait` and the reporting-children completion join. A timeout or dropped wait ends the watcher, never the child. Parent cancellation signals its watchers and still reacquires capacity before polling backend cleanup, so cleanup cannot run outside the global limit. Ticket ownership is checked against the actor identity the ticket was issued by, so a child that finishes before the watcher registers is still observed.
+Production waits use `TurnPermitLease`: Lua `AgentTurn:wait` calls `observe_descendant`, and the reporting-children completion join calls `observe_unheld_descendant`, which also ends when an input hold catches the turn before it starts. A timeout or dropped wait ends the watcher, never the child. Parent cancellation signals its watchers and still reacquires capacity before polling backend cleanup, so cleanup cannot run outside the global limit. Ticket ownership is checked against the actor identity the ticket was issued by, so a child that finishes before the watcher registers is still observed.
 
 A wait without a current managed invocation (a trusted plugin handler) uses an ordinary exact-ticket wait. The child remains subject to manager capacity, but there is no parent permit to yield.
 

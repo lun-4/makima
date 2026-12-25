@@ -98,7 +98,7 @@ Cancelling a managed turn through `ticket:cancel` also closes the child subtrees
 
 ## Child reports and completion
 
-The main agent may finish while its children run. A subagent waits for children that report to it before completing, subject to execution limits. This completion rule does not change how it accepts messages.
+The main agent may finish while its children run. A subagent waits for children that report to it before completing, subject to execution limits. It does not wait for messages that a child [holds](#messages-and-turns), since they start only when another message releases them. If that happens after it has completed, their report arrives as a late one. This completion rule does not change how it accepts messages.
 
 A subagent spawned with an `output_schema` must end each turn with a valid structured report. Consuming new instructions invalidates earlier reports and captured results, so only a fresh report satisfies completion. Child observations do not invalidate reports.
 
