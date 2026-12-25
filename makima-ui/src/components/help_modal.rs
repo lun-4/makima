@@ -234,7 +234,8 @@ impl HelpModal {
         frame.render_widget(paragraph, inner);
 
         if total > viewport_h {
-            self.scrollbar_hit = render_vertical_scrollbar(frame, inner, total, scroll);
+            self.scrollbar_hit =
+                render_vertical_scrollbar(frame, inner, total.into(), scroll.into());
         }
 
         popup

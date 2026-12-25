@@ -1366,7 +1366,7 @@ impl App {
         self.chats[self.active_chat].win_view()
     }
 
-    pub(crate) fn set_scroll_top(&mut self, top: u16) {
+    pub(crate) fn set_scroll_top(&mut self, top: u32) {
         self.active_chat().set_scroll_top(top);
     }
 
@@ -1501,9 +1501,11 @@ impl App {
             .or_else(|| self.root_agent.as_ref()?.manager().lookup(id).ok())
     }
 
-    pub(super) fn scroll_content_len(&self, owner: ScrollOwner) -> Option<u16> {
-        match owner {
-            ScrollOwner::Messages => Some(self.chats[self.resolve_render_chat()].content_len()),
+    pub(super) fn scroll_content_len(&self, owner: ScrollOwner) -> Option<u32> {
+        let content_len = match owner {
+            ScrollOwner::Messages => {
+                return Some(self.chats[self.resolve_render_chat()].content_len());
+            }
             ScrollOwner::Input => Some(self.input_box.content_len()),
             ScrollOwner::Picker(picker) => match picker {
                 PickerId::Model => self.model_picker.content_len(),
@@ -1532,12 +1534,13 @@ impl App {
                 .is_open()
                 .then(|| self.btw_modal.content_len()),
             ScrollOwner::Float(id) => self.float_mgr.content_len(id),
-        }
+        };
+        content_len.map(u32::from)
     }
 
-    pub(super) fn scroll_line(&self, owner: ScrollOwner) -> u16 {
-        match owner {
-            ScrollOwner::Messages => self.chats[self.resolve_render_chat()].scroll_top(),
+    pub(super) fn scroll_line(&self, owner: ScrollOwner) -> u32 {
+        let line = match owner {
+            ScrollOwner::Messages => return self.chats[self.resolve_render_chat()].scroll_top(),
             ScrollOwner::Input => self.input_box.scroll_y(),
             ScrollOwner::Picker(picker) => match picker {
                 PickerId::Model => self.model_picker.scroll_line().unwrap_or(0),
@@ -1553,28 +1556,30 @@ impl App {
             ScrollOwner::Help => self.help_modal.scroll_line(),
             ScrollOwner::Btw => self.btw_modal.scroll_line(),
             ScrollOwner::Float(id) => self.float_mgr.scroll_line(id).unwrap_or(0),
-        }
+        };
+        u32::from(line)
     }
 
-    pub(super) fn scroll_owner_to(&mut self, owner: ScrollOwner, line: u16) {
+    pub(super) fn scroll_owner_to(&mut self, owner: ScrollOwner, line: u32) {
         let chat = self.resolve_render_chat();
+        let widget_line = u16::try_from(line).unwrap_or(u16::MAX);
         match owner {
             ScrollOwner::Messages => self.chats[chat].scroll_to_line(line),
-            ScrollOwner::Input => self.input_box.scroll_to_line(line),
+            ScrollOwner::Input => self.input_box.scroll_to_line(widget_line),
             ScrollOwner::Picker(picker) => match picker {
-                PickerId::Model => self.model_picker.scroll_to_line(line),
-                PickerId::Rewind => self.rewind_picker.scroll_to_line(line),
-                PickerId::Task => self.task_picker.scroll_to_line(line),
-                PickerId::Theme => self.theme_picker.scroll_to_line(line),
-                PickerId::Login => self.login_picker.scroll_to_line(line),
-                PickerId::Mcp => self.mcp_picker.scroll_to_line(line),
-                PickerId::Lua => self.lua_picker.scroll_to_line(line),
-                PickerId::Search => self.search_modal.scroll_to_line(line),
-                PickerId::File => self.file_picker.scroll_to_line(line),
+                PickerId::Model => self.model_picker.scroll_to_line(widget_line),
+                PickerId::Rewind => self.rewind_picker.scroll_to_line(widget_line),
+                PickerId::Task => self.task_picker.scroll_to_line(widget_line),
+                PickerId::Theme => self.theme_picker.scroll_to_line(widget_line),
+                PickerId::Login => self.login_picker.scroll_to_line(widget_line),
+                PickerId::Mcp => self.mcp_picker.scroll_to_line(widget_line),
+                PickerId::Lua => self.lua_picker.scroll_to_line(widget_line),
+                PickerId::Search => self.search_modal.scroll_to_line(widget_line),
+                PickerId::File => self.file_picker.scroll_to_line(widget_line),
             },
-            ScrollOwner::Help => self.help_modal.scroll_to_line(line),
-            ScrollOwner::Btw => self.btw_modal.scroll_to_line(line),
-            ScrollOwner::Float(id) => self.float_mgr.scroll_to_line(id, line),
+            ScrollOwner::Help => self.help_modal.scroll_to_line(widget_line),
+            ScrollOwner::Btw => self.btw_modal.scroll_to_line(widget_line),
+            ScrollOwner::Float(id) => self.float_mgr.scroll_to_line(id, widget_line),
         }
     }
 

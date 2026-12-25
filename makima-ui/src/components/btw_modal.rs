@@ -177,7 +177,8 @@ impl BtwModal {
         frame.render_widget(paragraph, padded);
 
         if total > viewport_h {
-            self.scrollbar_hit = render_vertical_scrollbar(frame, inner, total, scroll);
+            self.scrollbar_hit =
+                render_vertical_scrollbar(frame, inner, total.into(), scroll.into());
         }
 
         popup

@@ -316,7 +316,7 @@ fn agent_link_target_follows_wrapping_and_scroll(linked: bool) {
     const POST_TEXT: &str = "reviewer started checking the pending changes";
     const WIDTH: u16 = 16;
     const HEIGHT: u16 = 2;
-    const SCROLL_ROW: u16 = 1;
+    const SCROLL_ROW: u32 = 1;
     let mut panel = panel_with_tools(&[]);
     let mut post = DisplayMessage::new(
         DisplayRole::Post(makima_agent::PostLevel::Info),
@@ -1046,7 +1046,7 @@ fn set_tool_turn_usage_updates_exact_tool_and_keeps_annotation() {
 
 #[test]
 fn win_view_clamps_a_restored_offset_past_the_end() {
-    const LINES: u16 = 15;
+    const LINES: u32 = 15;
     const HEIGHT: u16 = 10;
 
     let mut panel = MessagesPanel::new(
@@ -1059,13 +1059,79 @@ fn win_view_clamps_a_restored_offset_past_the_end() {
         .set_buffer(&"a\n".repeat(LINES as usize));
     render(&mut panel, 80, HEIGHT);
 
-    panel.restore_scroll(u16::MAX, true);
+    panel.restore_scroll(u32::MAX, true);
 
     let view = panel.win_view();
     assert_eq!(view.scroll_top, panel.max_scroll());
     assert_eq!(view.line_count, LINES);
     assert_eq!(view.height, HEIGHT);
     assert!(view.auto_scroll);
+}
+
+const LONG_CHAT_END: &str = "the last message";
+
+fn panel_over_u16_rows(width: u16, height: u16) -> MessagesPanel {
+    let rows = "row\n".repeat(usize::from(u16::MAX) / 2);
+    let mut panel = panel_with_tools(&[]);
+    for _ in 0..3 {
+        panel.push(DisplayMessage::new(DisplayRole::User, rows.clone()));
+    }
+    panel.push(DisplayMessage::new(
+        DisplayRole::Assistant,
+        LONG_CHAT_END.into(),
+    ));
+    render(&mut panel, width, height);
+    assert!(panel.content_len() > u32::from(u16::MAX));
+    panel
+}
+
+#[test]
+fn a_chat_over_u16_rows_follows_its_end() {
+    let mut panel = panel_over_u16_rows(80, 10);
+    assert!(buffer_text(&render(&mut panel, 80, 10)).contains(LONG_CHAT_END));
+
+    panel.scroll(20);
+    assert!(!buffer_text(&render(&mut panel, 80, 10)).contains(LONG_CHAT_END));
+    assert!(!panel.auto_scroll());
+
+    panel.scroll(-20);
+    assert!(buffer_text(&render(&mut panel, 80, 10)).contains(LONG_CHAT_END));
+    assert!(panel.auto_scroll());
+}
+
+#[test]
+fn a_resize_keeps_the_position_past_u16_rows() {
+    let mut panel = panel_over_u16_rows(80, 10);
+    panel.scroll(20);
+    render(&mut panel, 80, 10);
+    let top = panel.scroll_top();
+    assert!(top > u32::from(u16::MAX));
+
+    render(&mut panel, 40, 10);
+    assert_eq!(panel.scroll_top(), top);
+}
+
+#[test]
+fn rows_past_u16_can_be_clicked_and_copied() {
+    let mut panel = panel_over_u16_rows(80, 10);
+    let area = Rect::new(0, 0, 80, 10);
+    let screen = buffer_text(&render(&mut panel, 80, 10));
+    let row = screen
+        .lines()
+        .position(|line| line.contains(LONG_CHAT_END))
+        .unwrap() as u16;
+
+    let message = panel.message_at_row(row, area).unwrap();
+    assert_eq!(message.text, LONG_CHAT_END);
+
+    let scroll = panel.win_view().scroll_top;
+    let mut sel = Selection::start(row, 0, area, SelectionZone::Messages, scroll);
+    sel.update(row, area.right(), scroll);
+    assert!(
+        panel
+            .extract_selection_text(&sel, area)
+            .contains(LONG_CHAT_END)
+    );
 }
 
 #[test]
@@ -2970,7 +3036,7 @@ fn big_widen_keeps_no_stale_segment_in_the_viewport() {
     // 3x widen: content shrinks and the bottom pin pulls up, so a single
     // pre-reflow pass would leave stale segments in the viewport.
     let vh = 30u32;
-    let top = panel.scroll_top() as u32;
+    let top = panel.scroll_top();
     let mut offset: u32 = 0;
     for seg in panel.cache.segments() {
         let h = seg.height(240) as u32;
@@ -3016,7 +3082,7 @@ fn resize_low_in_a_tall_segment_leaves_no_stale_segment_in_the_viewport() {
 
     // Five rows from the bottom of the tall first segment: the rest of the
     // viewport is filled by the segments after it.
-    panel.set_scroll_top(TALL_LINES as u16 - 5);
+    panel.set_scroll_top(TALL_LINES as u32 - 5);
     render(&mut panel, 80, VIEWPORT_HEIGHT);
     assert!(
         !panel.auto_scroll(),
@@ -3025,7 +3091,7 @@ fn resize_low_in_a_tall_segment_leaves_no_stale_segment_in_the_viewport() {
 
     render(&mut panel, 40, VIEWPORT_HEIGHT);
 
-    let top = panel.scroll_top() as u32;
+    let top = panel.scroll_top();
     let mut offset: u32 = 0;
     for seg in panel.cache.segments() {
         let h = seg.height(39) as u32;
@@ -3060,14 +3126,14 @@ fn anchored_resize_keeps_the_topmost_visible_segment() {
     );
     let before = panel
         .cache
-        .anchor_at(panel.scroll_top() as u32, 79)
+        .anchor_at(panel.scroll_top(), 79)
         .expect("scroll_top lands inside a segment");
 
     render(&mut panel, 40, 10);
 
     let after = panel
         .cache
-        .anchor_at(panel.scroll_top() as u32, 39)
+        .anchor_at(panel.scroll_top(), 39)
         .expect("scroll_top still lands inside a segment after the resize");
     assert_eq!(
         after.0, before.0,

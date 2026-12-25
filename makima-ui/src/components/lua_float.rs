@@ -678,8 +678,8 @@ impl FloatManager {
             render_vertical_scrollbar(
                 frame,
                 scroll_area,
-                saturating_u16(scrollable),
-                saturating_u16(win.scroll_offset),
+                saturating_u16(scrollable).into(),
+                saturating_u16(win.scroll_offset).into(),
             )
         } else {
             None

@@ -350,7 +350,7 @@ impl<'a> RowWalk<'a> {
         while let Some(line) = self.lines.get(self.next_line) {
             self.next_line += 1;
             self.row = self.row.saturating_add(self.measure.rows(line));
-            // Rows are u16 everywhere above this, so nothing past the
+            // Rows inside a segment are u16 everywhere, so nothing past the
             // saturation point can be addressed, selected or copied anyway.
             if self.row == u16::MAX || self.row - top >= max_rows {
                 break;

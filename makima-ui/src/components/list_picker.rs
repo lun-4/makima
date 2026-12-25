@@ -1082,8 +1082,8 @@ fn render_ready<T: PickerItem>(
         render_vertical_scrollbar(
             frame,
             list_area,
-            saturating_u16(total_visual),
-            saturating_u16(visual_offset),
+            saturating_u16(total_visual).into(),
+            saturating_u16(visual_offset).into(),
         )
     } else {
         None

@@ -370,8 +370,8 @@ impl FilePickerModal {
             render_vertical_scrollbar(
                 frame,
                 list_area,
-                saturating_u16(content_len),
-                saturating_u16(s.viewport.offset),
+                saturating_u16(content_len).into(),
+                saturating_u16(s.viewport.offset).into(),
             )
         } else {
             None

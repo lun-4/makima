@@ -9,9 +9,9 @@ const MIDDLE_SCROLL_STEP: Duration = Duration::from_millis(100);
 
 const MIDDLE_SCROLL_CADENCE: Duration = Duration::from_millis(25);
 
-const MIDDLE_SCROLL_START: u16 = 60;
+const MIDDLE_SCROLL_START: u32 = 60;
 
-const MIDDLE_SCROLL_LINES: u16 = 12;
+const MIDDLE_SCROLL_LINES: u32 = 12;
 
 const MIDDLE_SCROLL_WIDTH: u16 = 80;
 
