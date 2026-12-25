@@ -14,8 +14,8 @@ import { Markdown, Styled } from "./text.tsx";
 import { useNames, usePicture, useShell, useView } from "./use.ts";
 import { Bar, Toasts, Windows, keyOf, nameOf } from "./windows.tsx";
 
-/** With Ctrl: the browser's own ways to copy, paste and undo. */
-const OF_THE_BROWSER = "acvxz";
+/** With Ctrl: the browser's own ways to copy, paste, undo and reload. */
+const OF_THE_BROWSER = "acrvxz";
 const NEAR_END = 80;
 const SHOWN_LINES = 12;
 const SHOWN_CHARS = 4000;

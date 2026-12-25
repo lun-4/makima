@@ -119,6 +119,8 @@ const CLOSED_THERE: &str = "Another client closed this thread";
 const OPENING: &str = "The thread is still being opened";
 const READ_ONLY: &str = "The folder of this thread is gone, so nothing can run there";
 const DROPPED: &str = "The agent was stopped or went back, and did not get your message";
+const UNKNOWN_PROMPT: &str = "This prompt is not in the history, or the field is not free";
+const NOTHING: &str = "null";
 const MAY_GO_ON: &str = "The machine did not confirm the stop, so the agent may not have stopped. Look at the thread again.";
 const MAY_HAVE_ARRIVED: &str =
     "The link broke, and this may have arrived. Look before you send it again.";
@@ -866,6 +868,26 @@ impl Thread {
                         self.unqueue(turn, &id, false);
                     }
                 }
+                Todo::Recall { is_older } => {
+                    self.attention.wrote(turn.now);
+                    composer.recall(is_older);
+                }
+                Todo::RecallOne {
+                    request,
+                    id,
+                    listed,
+                } => {
+                    self.attention.wrote(turn.now);
+                    let at = listed.iter().position(|entry| entry.id == id);
+                    let listed = listed.into_iter().map(|entry| entry.text).collect();
+                    let is_there = at.is_some_and(|at| composer.recall_one(listed, at));
+                    let reply = match is_there {
+                        true => Reply::Answer(NOTHING.to_owned()),
+                        false => errands::refusal(UNKNOWN_PROMPT),
+                    };
+                    self.reply(turn, &request, reply);
+                }
+                Todo::HistoryChanged => self.ask_history(turn),
                 Todo::Mention => {
                     composer.mention(turn.known);
                     self.look_for(turn, composer);

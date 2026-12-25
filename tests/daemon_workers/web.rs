@@ -593,6 +593,9 @@ fn ui_bridge() {
     page.click("Message");
     page.eval("document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'y', ctrlKey: true, bubbles: true, cancelable: true }))");
     page.wait_for_text("the key was pressed");
+    // A plugin has this key too, and the page has to be reloaded with something.
+    let reload = "document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'r', ctrlKey: true, bubbles: true, cancelable: true }))";
+    assert_eq!(page.eval(reload), true);
     // The bundled plugin names the model.
     page.wait_until("document.querySelector('.writer')?.textContent === 'slow'");
 

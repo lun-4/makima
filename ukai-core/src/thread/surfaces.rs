@@ -68,8 +68,8 @@ use crate::{
     values::Raw,
     view::{Field, Surface, ThreadPart},
     wire::{
-        Bars, CommandWants, CommandWish, Entries, Failure, Key, Keymap, Maybe, Scope, Scoped,
-        ScreenAct, SplashFrame, ThreadsAsk, Toast, Toasts, WindowChanged, WindowCommand,
+        Bars, CommandWants, CommandWish, Entries, Failure, HistoryEntry, Key, Keymap, Maybe, Scope,
+        Scoped, ScreenAct, SplashFrame, ThreadsAsk, Toast, Toasts, WindowChanged, WindowCommand,
         WindowOpened, WindowTold,
     },
 };
@@ -135,6 +135,18 @@ pub(crate) enum Todo {
     },
     /// Delete what waits last.
     DeleteNewest,
+    /// Go through earlier messages.
+    Recall {
+        is_older: bool,
+    },
+    /// Put that one of `listed` in the field.
+    RecallOne {
+        request: Raw,
+        id: u64,
+        listed: Vec<HistoryEntry>,
+    },
+    /// The user deleted an earlier message.
+    HistoryChanged,
     /// Let the user choose a file for the message.
     Mention,
     /// Something that the core shows by itself.
@@ -751,6 +763,15 @@ impl Surfaces {
             (ScreenAct::Session { request: asked }, Some(request)) => {
                 self.todos.push(Todo::Session { request, asked });
             }
+            (ScreenAct::Recall { id, listed }, Some(request)) => {
+                let recall = Todo::RecallOne {
+                    request,
+                    id,
+                    listed,
+                };
+                self.todos.push(recall);
+            }
+            (ScreenAct::PromptRemoved, None) => self.todos.push(Todo::HistoryChanged),
             (_, Some(request)) if !self.is_rich => {
                 self.refuse(request, NO_CLIENT_ATTACHED_CODE, NOT_HERE.to_owned());
             }
@@ -828,6 +849,8 @@ impl Surfaces {
             "resume_auto_scroll" => self.want(&WishState::Follow, None),
             "file_picker" => self.todos.push(Todo::Mention),
             "pop_queue" => self.todos.push(Todo::DeleteNewest),
+            "history_prev" => self.todos.push(Todo::Recall { is_older: true }),
+            "history_next" => self.todos.push(Todo::Recall { is_older: false }),
             "prev_chat" => self.todos.push(turn(false)),
             "next_chat" => self.todos.push(turn(true)),
             _ => out.notice(cannot(action), true),

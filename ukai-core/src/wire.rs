@@ -1194,6 +1194,7 @@ record! {
     /// Of `makima_protocol::state::HistoryEntry`.
     #[derive(Debug, Eq, PartialEq)]
     pub(crate) struct HistoryEntry {
+        pub(crate) id: u64,
         pub(crate) text: String,
     }
 }
@@ -1765,6 +1766,8 @@ tagged! {
             content: String,
         },
         "session" => Session { request: ThreadsAsk },
+        "recall_prompt" => Recall { id: u64, listed: Vec<HistoryEntry> },
+        "prompt_removed" => PromptRemoved,
     }
 }
 
@@ -3268,7 +3271,7 @@ mod tests {
             sent_at_ms: None,
         }];
         let written = StateValue::InputHistory { entries };
-        let entries = vec![HistoryEntry { text }];
+        let entries = vec![HistoryEntry { id: 1, text }];
         assert_read(&written, History { entries });
     }
 

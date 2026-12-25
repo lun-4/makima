@@ -150,6 +150,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **draft-2** The text outlives the client, on this device. **ASK LUNA (2).** *W keeps it until the page goes, as the docs say. T shares it with all clients through the session.*
 - **draft-3** Two tabs of a browser have the same drafts. Of each thread the text that was written last counts, in both, also when it was sent. The form for a new thread keeps what is on screen, as two tabs may start two threads.
 - **history-1** What was sent is pushed into the history of the worker's machine and can be recalled. *A does neither.*
+- **history-2** What the user chooses from the list of a plugin (`recall_prompt`) is in the field as if they had gone back to it, and `history_prev` and `history_next` go on from there. What was written before is behind the newest one.
 
 ## Slash commands
 

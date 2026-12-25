@@ -211,6 +211,22 @@ impl Composer {
         self.writing.change(text, caret);
     }
 
+    /// The one at `at` of `listed`, as going back to it does. Whether there is one.
+    pub(crate) fn recall_one(&mut self, listed: Vec<String>, at: usize) -> bool {
+        let does_take = at < listed.len() && !self.is_held();
+        if does_take {
+            let recalled = self.recalled.take().map(|recalled| recalled.written);
+            let written = recalled.unwrap_or_else(|| self.writing.field().text.clone());
+            self.history = listed;
+            self.recalled = Some(Recalled {
+                at: at + 1,
+                written,
+            });
+            self.recall(true);
+        }
+        does_take
+    }
+
     // Pictures
 
     /// The shell reads it now. `picture` has no data yet.
