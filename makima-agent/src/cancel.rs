@@ -8,7 +8,8 @@ use std::collections::HashMap;
 use std::fmt::{self, Debug, Formatter};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Instant;
 
 use event_listener::Event;
 use makima_storage::checkpoint::CheckpointPublication;
@@ -88,7 +89,7 @@ struct CancellationState {
 }
 
 struct Shared {
-    cancelled: AtomicBool,
+    cancelled: OnceLock<Instant>,
     state: Mutex<CancellationState>,
     publication_gate: Arc<Mutex<()>>,
     event: Event,
@@ -100,23 +101,23 @@ struct Shared {
 }
 
 impl Shared {
-    fn cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
-            || (self.parent_linked.load(Ordering::Acquire)
-                && self
-                    ._parent_registration
-                    .as_ref()
-                    .is_some_and(|registration| registration.source.cancelled()))
+    fn cancelled_at(&self) -> Option<Instant> {
+        self.cancelled.get().copied().or_else(|| {
+            self._parent_registration
+                .as_ref()
+                .filter(|_| self.parent_linked.load(Ordering::Acquire))
+                .and_then(|registration| registration.source.cancelled_at())
+        })
     }
 
-    fn fire(&self) {
+    fn fire(&self, at: Instant) {
         let _gate = self.publication_gate.lock_unpoisoned();
-        self.fire_locked();
+        self.fire_locked(at);
     }
 
-    fn fire_locked(&self) {
+    fn fire_locked(&self, at: Instant) {
         let state = self.state.lock_unpoisoned();
-        if self.cancelled.swap(true, Ordering::AcqRel) {
+        if self.cancelled.set(at).is_err() {
             return;
         }
         for publication in state.publications.iter().filter_map(Weak::upgrade) {
@@ -126,7 +127,7 @@ impl Shared {
         drop(state);
         for child in children {
             if child.parent_linked.load(Ordering::Acquire) {
-                child.fire_locked();
+                child.fire_locked(at);
             }
         }
         self.event.notify(usize::MAX);
@@ -344,7 +345,7 @@ impl Drop for ReasonedCancelTrigger {
 impl CancelToken {
     pub fn new() -> (CancelTrigger, Self) {
         let shared = Arc::new(Shared {
-            cancelled: AtomicBool::new(false),
+            cancelled: OnceLock::new(),
             state: Mutex::default(),
             publication_gate: Arc::default(),
             event: Event::new(),
@@ -356,7 +357,7 @@ impl CancelToken {
 
     pub fn none() -> Self {
         Self(Arc::new(Shared {
-            cancelled: AtomicBool::new(false),
+            cancelled: OnceLock::new(),
             state: Mutex::default(),
             publication_gate: Arc::default(),
             event: Event::new(),
@@ -366,7 +367,12 @@ impl CancelToken {
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.0.cancelled()
+        self.cancelled_at().is_some()
+    }
+
+    /// When the token fired. It is one instant for all that a trigger reaches.
+    pub fn cancelled_at(&self) -> Option<Instant> {
+        self.0.cancelled_at()
     }
 
     #[cfg(test)]
@@ -458,7 +464,7 @@ impl CancelToken {
         let mut state = parent.0.state.lock_unpoisoned();
         if parent.is_cancelled() {
             drop(state);
-            self.0.fire();
+            self.0.fire(Instant::now());
             return;
         }
         self.0.parent_linked.store(false, Ordering::Release);
@@ -472,7 +478,7 @@ impl CancelToken {
         let _gate = self.0.publication_gate.lock_unpoisoned();
         let mut state = self.0.state.lock_unpoisoned();
         let shared = Arc::new_cyclic(|child| Shared {
-            cancelled: AtomicBool::new(false),
+            cancelled: OnceLock::new(),
             state: Mutex::default(),
             publication_gate: Arc::clone(&self.0.publication_gate),
             event: Event::new(),
@@ -482,10 +488,9 @@ impl CancelToken {
             }),
             parent_linked: AtomicBool::new(true),
         });
-        if self.is_cancelled() {
-            shared.fire_locked();
-        } else {
-            state.children.push(Arc::downgrade(&shared));
+        match self.cancelled_at() {
+            Some(at) => shared.fire_locked(at),
+            None => state.children.push(Arc::downgrade(&shared)),
         }
         (CancelTrigger(Arc::clone(&shared)), Self(shared))
     }
@@ -493,13 +498,19 @@ impl CancelToken {
 
 impl CancelTrigger {
     pub fn cancel(self) {
-        self.0.fire();
+        self.cancel_at(Instant::now());
+    }
+
+    /// [`Self::cancel`], as if it had come {at} that instant. It lets a test end
+    /// or stretch the time that a cancel leaves to others.
+    pub fn cancel_at(self, at: Instant) {
+        self.0.fire(at);
     }
 }
 
 impl Drop for CancelTrigger {
     fn drop(&mut self) {
-        self.0.fire();
+        self.0.fire(Instant::now());
     }
 }
 
@@ -622,6 +633,23 @@ mod tests {
             token.cancelled().await;
             assert!(token.is_cancelled());
         });
+    }
+
+    /// What a cancel leaves some time to shares that time, whenever it asks.
+    #[test]
+    fn all_that_a_trigger_reaches_have_its_instant() {
+        let (trigger, token) = CancelToken::new();
+        let (_child_trigger, child) = token.child();
+        let (_grandchild_trigger, grandchild) = child.child();
+        assert_eq!(child.cancelled_at(), None);
+        let at = Instant::now();
+
+        trigger.cancel_at(at);
+
+        let (_late_trigger, late) = child.child();
+        for token in [token, child, grandchild, late] {
+            assert_eq!(token.cancelled_at(), Some(at));
+        }
     }
 
     #[test_case(CancelAt::Never, Ok(RACE_VALUE); "not_cancelled_returns_value")]
