@@ -41,6 +41,8 @@ An older version of Makima refuses to open a session that has such records.
 
 If a write fails, the terminal UI shows an unsaved warning. Makima keeps the records in memory and retries while agents keep working. If any records remain unsaved at quit, Makima warns before exiting. Unsaved records may be lost on exit or crash.
 
+One saved record holds at most 63 MiB, of which 32 MiB can be images. Makima saves larger images in a smaller size. Editing a file of more than about 20 MiB can pass that, because the record of an edit holds the file before and after the change. Makima then saves a note with the size in place of the longest text, or of both versions of the file. The running session keeps everything, so you see the note only after you open the session again.
+
 ## Rewind
 
 In the terminal UI, `Esc Esc` opens the rewind picker in any idle agent's chat, including a subagent chat. If the viewed agent is running, `Esc Esc` [cancels its active work](#cancellation) instead. Prompts are listed newest first, with Back to planning session at the end.
