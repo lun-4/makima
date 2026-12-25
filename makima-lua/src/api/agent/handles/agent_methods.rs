@@ -1029,7 +1029,7 @@ impl SendOptions {
 /// A failed reactivation admits no turn.
 /// @param ctx LuaCtx Invocation context.
 /// @param message string User message text.
-/// @param opts table Required `when` ("idle", "join" or "queue"). `existing_only` (join only) joins compatible work or returns busy without starting a turn. `after_turn` (idle only) must match the latest terminal turn, including failure or cancellation. `images` is a list of `{ media_type, data }` images to send with the text, `data` in base64, each at most 20 MB before encoding.
+/// @param opts table Required `when` ("idle", "join" or "queue"). `existing_only` (join only) joins compatible work or returns busy without starting a turn. `after_turn` (idle only) must match the latest turn that ran, including failure or cancellation. `images` is a list of `{ media_type, data }` images to send with the text, `data` in base64, each at most 20 MB before encoding.
 /// @return (AgentTurn?, string?) Exact-turn ticket, or an admission error. Bounded inbox rejection does not cancel accepted work.
 #[lua_fn(name = "send")]
 async fn agent_send(
@@ -1156,7 +1156,8 @@ fn turn_handle(lua: &Lua, agent: &LuaAgent, turn: RetainedTurn) -> mlua::Result<
 }
 
 /// Read the most recently admitted turn, including turns the runtime admitted
-/// to deliver a child's result.
+/// to deliver a child's result. It passes over a message of the user that was
+/// deleted or cancelled before it ran.
 /// @param ctx LuaCtx Invocation context.
 /// @return (AgentTurn?, string?) Exact-turn ticket, or nil without an error when no turn was admitted or it is no longer retained.
 #[lua_fn(name = "latest_turn")]
