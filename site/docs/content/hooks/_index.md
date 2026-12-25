@@ -44,7 +44,9 @@ tool fires neither slot.
 An MCP tool has the name that the model sees: `tool.github__search.output` for the
 tool `search` of the server `github`. The slot fires for every call of the tool,
 also for one that says `github.search`. Your layer reads `github__search` in
-`ctx.tool` either way.
+`ctx.tool` either way, so a comparison with `github.search` never matches.
+`tool.github.search.output` is another spelling of the same slot. Set only one of
+the two, or both layers run for each call.
 
 Layers take `function(prev, value, ctx)` and answer in one of three ways:
 
