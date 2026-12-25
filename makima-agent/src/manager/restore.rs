@@ -3,6 +3,7 @@ use super::types::{AgentLimits, AgentMetadata, AgentResidency, GraphLifecycle};
 use super::{AgentManagerHandle, Node};
 use crate::actor::delivery::{ChildDelivery, DeliveryRejection};
 use crate::actor::{TurnProvenance, TurnResult};
+use crate::agent::saved_answer;
 use crate::journal::{JournalChange, JournalCommit, SessionJournal};
 use crate::{
     AgentId, HistorySnapshot, TurnCancellationReason, TurnFailure, TurnFailureKind, TurnId,
@@ -313,6 +314,7 @@ impl AgentManagerHandle {
                 .then_some((parent, record.label.as_ref()))
         });
         let child = view.is_child(agent_id);
+        let history = snapshot.histories.get(&agent_id);
         let mut held = false;
         let mut count = 0;
         for (&turn, origin) in &scope.admitted {
@@ -328,7 +330,9 @@ impl AgentManagerHandle {
             }
             let result = TurnResult {
                 outcome: outcome(turn),
-                text: String::new(),
+                text: history
+                    .and_then(|history| saved_answer(history, &self.0.journal, turn))
+                    .unwrap_or_default(),
                 output: Vec::new(),
                 provenance: TurnProvenance {
                     origin: origin.clone().into(),

@@ -30,7 +30,7 @@ use makima_storage::checkpoint::CheckpointPublication;
 use makima_storage::session_state::{
     StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredAgentRecord, StoredAgentSpec,
     StoredDelivery, StoredDeliveryOp, StoredModeCeiling, StoredOffloadRef, StoredPayload,
-    StoredTurnOrigin,
+    StoredTurnOrigin, StoredTurnStatus,
 };
 use makima_storage::sessions::Session;
 use makima_storage::test_util::test_record;
@@ -65,6 +65,7 @@ const MODEL: &str = "anthropic/claude-sonnet-4-20250514";
 const SWITCHED_MODEL: &str = "anthropic/claude-opus-4-8";
 const HISTORY_TEXT: &str = "restored history";
 const INITIALIZATION_ERROR: &str = "initialization rejected";
+const ANSWER: &str = "answer saved before the restart";
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
 const RETAINED_AGENTS: usize = 4;
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
@@ -3449,6 +3450,54 @@ fn a_restored_parent_waits_for_all_its_reporting_children() {
         }
         assert_eq!(waiting.reports().await, 2);
         assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+    });
+}
+
+/// A child that cannot come back fails its turn. When its answer was saved
+/// before the restart, its parent gets the answer together with the reason.
+#[test_case(true, ANSWER; "answered")]
+#[test_case(false, ""; "not_answered")]
+fn a_child_that_cannot_come_back_reports_its_saved_answer(answered: bool, expected: &str) {
+    smol::block_on(async {
+        let [root, mut child, ..] = records();
+        child.spec = Some(reporting_spec());
+        let journal = journal(&[root.clone(), child.clone()]);
+        let turn = admit(&journal, child.id, StoredTurnOrigin::Plugin);
+        let saved = journal.snapshot().histories[&child.id].clone();
+        let mut history =
+            History::restored_exact(saved).with_journal(child.id, Arc::clone(&journal));
+        history.append_turn_input(turn, vec![Message::user(HISTORY_TEXT.into())]);
+        history.mark_sent();
+        if answered {
+            history.push(Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::Text {
+                    text: ANSWER.into(),
+                }],
+                ..Default::default()
+            });
+        }
+        let manager = restore(&journal, AgentLimits::default()).unwrap();
+        manager
+            .fail_restored_turns(child.id, INITIALIZATION_ERROR.into())
+            .await
+            .unwrap();
+
+        let report = poll_until(HANG_GUARD, || {
+            let view = journal.snapshot().fold().unwrap();
+            let scope = view.scopes.get(&Some(root.id))?;
+            match scope.deliveries.get(&(child.id, turn))? {
+                StoredDeliveryOp::Queued(report) => Some(report.result.clone()),
+                other => panic!("unexpected delivery {other:?}"),
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            report.outcome.status,
+            StoredTurnStatus::Failed { failure } if failure.diagnostic == INITIALIZATION_ERROR
+        ));
+        assert_eq!(report.text, StoredPayload::Inline(expected.into()));
     });
 }
 
