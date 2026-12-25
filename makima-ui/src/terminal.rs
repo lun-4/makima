@@ -1,8 +1,14 @@
 use shell_words::split;
+#[cfg(unix)]
+use std::fs::{File, OpenOptions};
 use std::io::{Write, stdout};
+#[cfg(unix)]
+use std::os::fd::RawFd;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Command as ProcessCommand, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use color_eyre::Result;
@@ -33,6 +39,12 @@ const BELL_SEQUENCE: &str = "\u{7}";
 /// title outlives the session. Terminals without a title stack ignore both.
 const PUSH_WINDOW_TITLE_SEQUENCE: &str = "\u{1b}[22;2t";
 const POP_WINDOW_TITLE_SEQUENCE: &str = "\u{1b}[23;2t";
+#[cfg(unix)]
+const CONTROLLING_TERMINAL: &str = "/dev/tty";
+/// Ends a title or an image that a forced exit cuts short. Without one it does
+/// nothing.
+#[cfg(unix)]
+const STRING_TERMINATOR: &str = "\u{1b}\\";
 /// Raw mode is already on when the tmux query runs, so a wedged tmux server
 /// must not be able to hang startup with Ctrl-C disabled.
 const TMUX_QUERY_TIMEOUT: Duration = Duration::from_millis(500);
@@ -42,8 +54,24 @@ const EDITOR_STOP_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(unix)]
 const CONTINUED_SIGNAL_WAIT: Duration = Duration::from_secs(1);
 
-/// Whether the UI has the terminal, not the shell or an editor.
-static HELD: AtomicBool = AtomicBool::new(false);
+/// What the UI has changed in the terminal, so that a forced exit can tell
+/// without a lock.
+static HELD: AtomicU8 = AtomicU8::new(Held::Nothing as u8);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum Held {
+    /// The shell or an editor has it.
+    Nothing,
+    /// Only raw mode and the cursor, for the folder trust question.
+    RawMode,
+    Screen,
+}
+
+/// Answers whether the UI had the screen until now.
+pub(crate) fn hold(held: Held) -> bool {
+    HELD.swap(held as u8, Ordering::AcqRel) == Held::Screen as u8
+}
 
 pub(crate) struct TerminalGuard;
 
@@ -325,7 +353,7 @@ impl TerminalMux {
 
 impl TerminalGuard {
     pub(crate) fn init() -> Result<(Self, ratatui::DefaultTerminal)> {
-        HELD.store(true, Ordering::Release);
+        hold(Held::Screen);
         let guard = Self;
         let terminal = ratatui::try_init()?;
         write_mux_sequence(PUSH_WINDOW_TITLE_SEQUENCE);
@@ -350,7 +378,7 @@ impl Drop for TerminalGuard {
 }
 
 fn restore() {
-    if !HELD.swap(false, Ordering::AcqRel) {
+    if !hold(Held::Nothing) {
         return;
     }
     pop_terminal_modes();
@@ -359,18 +387,76 @@ fn restore() {
     }
 }
 
-/// Restores the terminal for an exit that leaves the UI where it stands, also
-/// from the folder trust question, which is raw but holds no screen. Input
-/// comes first, since output may block. No frame follows: the lock stays taken.
+/// Lets this thread change the terminal although the shell keeps the process in
+/// the background, as after `kill -STOP` and `kill %1`. SIGTTOU would stop it.
+/// Child processes start with an empty mask again.
 #[cfg(unix)]
-pub(crate) fn abandon() {
-    let raw = terminal::is_raw_mode_enabled().unwrap_or(false);
-    terminal::disable_raw_mode().ok();
-    std::mem::forget(stdout().lock());
-    if raw {
-        stdout().execute(crossterm::cursor::Show).ok();
+pub(crate) fn allow_from_background() {
+    // SAFETY: a zeroed set is valid, and only this thread's mask changes.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTTOU);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
     }
-    restore();
+}
+
+/// Restores the terminal for a forced exit, whatever the other threads do.
+/// Everything is prepared, so it takes no lock, not even that of the standard
+/// output, and it does not wait: a terminal that takes no output keeps the
+/// screen of the UI, but gets its own input mode back.
+#[cfg(unix)]
+pub(crate) struct Release {
+    terminal: RawFd,
+    mode: libc::termios,
+    /// The terminal again, opened so that a write does not wait.
+    output: Option<File>,
+    raw_mode_off: String,
+    screen_off: String,
+}
+
+#[cfg(unix)]
+impl Release {
+    /// Call it before the UI changes anything in {terminal}.
+    pub(crate) fn new(terminal: RawFd) -> Option<Self> {
+        // SAFETY: a zeroed termios is valid, and the call fills it.
+        let mode = unsafe {
+            let mut mode = std::mem::zeroed();
+            (libc::tcgetattr(terminal, &mut mode) == 0).then_some(mode)?
+        };
+        let output = OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(CONTROLLING_TERMINAL)
+            .ok();
+        let mut raw_mode_off = String::new();
+        crossterm::cursor::Show.write_ansi(&mut raw_mode_off).ok()?;
+        let mut screen_off = format!("{STRING_TERMINATOR}{}", modes_off());
+        LeaveAlternateScreen.write_ansi(&mut screen_off).ok()?;
+        Some(Self {
+            terminal,
+            mode,
+            output,
+            raw_mode_off,
+            screen_off,
+        })
+    }
+
+    pub(crate) fn run(&self) {
+        let held = HELD.swap(Held::Nothing as u8, Ordering::AcqRel);
+        let sequence = if held == Held::Screen as u8 {
+            &self.screen_off
+        } else if held == Held::RawMode as u8 {
+            &self.raw_mode_off
+        } else {
+            return;
+        };
+        // SAFETY: only changes the terminal, from a valid termios.
+        unsafe { libc::tcsetattr(self.terminal, libc::TCSANOW, &self.mode) };
+        if let Some(mut output) = self.output.as_ref() {
+            let _ = output.write(sequence.as_bytes());
+        }
+    }
 }
 
 pub(crate) fn suspend(terminal: &mut ratatui::DefaultTerminal, stop: &StopRequest) {
@@ -389,20 +475,36 @@ pub(crate) fn suspend(terminal: &mut ratatui::DefaultTerminal, stop: &StopReques
 }
 
 fn teardown() {
-    HELD.store(false, Ordering::Release);
+    hold(Held::Nothing);
     pop_terminal_modes();
     terminal::disable_raw_mode().ok();
     stdout().execute(LeaveAlternateScreen).ok();
     stdout().flush().ok();
 }
 
+#[cfg(windows)]
 fn pop_terminal_modes() {
     write_mux_sequence(POP_WINDOW_TITLE_SEQUENCE);
     stdout().execute(crossterm::cursor::Show).ok();
     pop_keyboard_enhancement();
-    disable_focus_change();
     stdout().execute(DisableMouseCapture).ok();
     stdout().execute(DisableBracketedPaste).ok();
+}
+
+#[cfg(not(windows))]
+fn pop_terminal_modes() {
+    let _ = write_sequence(&modes_off());
+}
+
+#[cfg(not(windows))]
+fn modes_off() -> String {
+    let mut sequence = TerminalMux::detect().wrap_for_mux(POP_WINDOW_TITLE_SEQUENCE.into());
+    let _ = crossterm::cursor::Show.write_ansi(&mut sequence);
+    let _ = PopKeyboardEnhancementFlags.write_ansi(&mut sequence);
+    let _ = DisableFocusChange.write_ansi(&mut sequence);
+    let _ = DisableMouseCapture.write_ansi(&mut sequence);
+    let _ = DisableBracketedPaste.write_ansi(&mut sequence);
+    sequence
 }
 
 /// Takes the terminal back, unless the UI is to stop and needs it no more.
@@ -410,7 +512,7 @@ fn resume(terminal: &mut ratatui::DefaultTerminal, stop: &StopRequest) {
     if stop.is_requested() {
         return;
     }
-    HELD.store(true, Ordering::Release);
+    hold(Held::Screen);
     write_mux_sequence(PUSH_WINDOW_TITLE_SEQUENCE);
     crate::terminal_image::invalidate();
     stdout().execute(EnterAlternateScreen).ok();
@@ -429,14 +531,6 @@ fn enable_focus_change() {
 
 #[cfg(windows)]
 fn enable_focus_change() {}
-
-#[cfg(not(windows))]
-fn disable_focus_change() {
-    stdout().execute(DisableFocusChange).ok();
-}
-
-#[cfg(windows)]
-fn disable_focus_change() {}
 
 /// crossterm refuses the kitty command on Windows, but conhost under ConPTY
 /// implements it and Windows Terminal forwards it. Without it ConPTY encodes
@@ -468,11 +562,6 @@ fn pop_keyboard_enhancement() {
     if let Err(e) = write!(out, "{POP_KEYBOARD_ENHANCEMENT_SEQUENCE}").and_then(|()| out.flush()) {
         tracing::warn!(error = %e, "failed to disable keyboard enhancement (Kitty protocol)");
     }
-}
-
-#[cfg(not(windows))]
-fn pop_keyboard_enhancement() {
-    stdout().execute(PopKeyboardEnhancementFlags).ok();
 }
 
 pub(crate) fn edit_temp_content(

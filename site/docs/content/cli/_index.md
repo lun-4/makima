@@ -103,7 +103,7 @@ Several other Claude Code flags are accepted and ignored so existing scripts kee
 
 ## Stopping the TUI from outside
 
-Closing the terminal window, or ending Makima with `kill`, is a normal exit: running commands and MCP servers stop, your draft is saved, and the session can be opened again at once. This holds for `SIGHUP`, `SIGINT` and `SIGTERM`, and for a terminal that goes away while `SIGHUP` is ignored. The exit code is 128 plus the number of the signal, so 143 after `SIGTERM`. An editor that Makima opened gets `SIGTERM` and three seconds to save.
+Closing the terminal window, or ending Makima with `kill`, is a normal exit: running commands and MCP servers stop, your draft is saved (in a session that has a message), and the session can be opened again at once. This holds for `SIGHUP`, `SIGINT` and `SIGTERM`, and for a terminal that goes away while `SIGHUP` is ignored. The exit code is 128 plus the number of the signal, so 143 after `SIGTERM`. An editor that Makima opened gets `SIGTERM` and three seconds to save.
 
 The shutdown takes 60 seconds at most, and usually far less than one. If you cannot wait, send `SIGINT` or `SIGTERM` again after a second. Makima then ends at once, and commands that still run are left behind.
 

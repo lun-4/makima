@@ -1,12 +1,13 @@
 //! Ending the TUI from outside: a signal, or a terminal that is gone.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
 use async_lock::OnceCell;
-use async_signal::Signal;
 
 /// Added to the number of a signal, as shells report a process it ended.
 const SIGNAL_EXIT_BASE: i32 = 128;
+const NO_SIGNAL: i32 = 0;
 
 /// SIGHUP, SIGINT, SIGTERM, or a terminal that is gone, which counts as SIGHUP.
 /// Clones share one request. Windows never makes one: it has none of the
@@ -16,28 +17,45 @@ pub struct StopRequest(Arc<Shared>);
 
 #[derive(Default)]
 struct Shared {
-    signal: OnceCell<Signal>,
+    /// The number of the signal that asked first.
+    signal: AtomicI32,
+    /// Set after `signal`, for those who wait for it.
+    requested: OnceCell<()>,
+    deferrals: AtomicUsize,
     #[cfg(unix)]
-    watched: unix::Watched,
+    watched: Option<unix::Watched>,
 }
 
 impl StopRequest {
     /// The exit code a request asks for, once there is one.
     pub fn exit_code(&self) -> Option<i32> {
-        self.0.signal.get().copied().map(exit_code)
+        let signal = self.0.signal.load(Ordering::Acquire);
+        (signal != NO_SIGNAL).then_some(SIGNAL_EXIT_BASE + signal)
     }
 
     pub(crate) fn is_requested(&self) -> bool {
-        self.0.signal.is_initialized()
+        self.exit_code().is_some()
     }
 
     pub(crate) async fn requested(&self) {
-        self.0.signal.wait().await;
+        self.0.requested.wait().await;
     }
-}
 
-fn exit_code(signal: Signal) -> i32 {
-    SIGNAL_EXIT_BASE + signal as i32
+    /// Makes a request wait until the caller has shut down, or calls
+    /// [`Self::end_deferral`]. While nobody defers, no session needs saving, so
+    /// a request ends the process at once, also from a plugin load that hangs.
+    pub fn defer(&self) {
+        self.0.deferrals.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn end_deferral(&self) {
+        self.0.deferrals.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    #[cfg(any(unix, test))]
+    pub(crate) fn is_deferred(&self) -> bool {
+        self.0.deferrals.load(Ordering::Acquire) > 0
+    }
 }
 
 #[cfg(not(unix))]
@@ -46,33 +64,31 @@ impl StopRequest {
         Ok(Self::default())
     }
 
-    pub fn defer(&self) {}
-
     pub(crate) fn check_terminal(&self) {}
 }
 
 #[cfg(unix)]
 mod unix {
-    use std::fs::OpenOptions;
-    use std::io;
+    use std::env;
+    use std::fs::{File, OpenOptions};
+    use std::io::{self, Read, Write};
     use std::mem;
     use std::os::fd::{AsRawFd, RawFd};
     use std::os::unix::net::UnixStream;
     use std::ptr;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::Ordering;
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use async_signal::{Signal, Signals};
-    use futures_lite::StreamExt;
-    use futures_lite::future::{block_on, or, poll_once};
+    use futures_lite::future::or;
+    use signal_hook_registry::register;
     use tracing::{info, warn};
 
-    use super::{Shared, StopRequest, exit_code};
-    use crate::terminal;
+    use super::{NO_SIGNAL, Shared, StopRequest};
+    use crate::terminal::{self, Release};
 
-    const STOP_SIGNALS: [Signal; 3] = [Signal::Hup, Signal::Int, Signal::Term];
+    const STOP_SIGNALS: [i32; 3] = [libc::SIGHUP, libc::SIGINT, libc::SIGTERM];
     const STANDARD_FDS: [RawFd; 3] = [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO];
     const NULL_DEVICE: &str = "/dev/null";
     /// `poll` skips a negative descriptor.
@@ -83,35 +99,43 @@ mod unix {
     /// Above the sum of the limits of a normal shutdown, about 45 s, so it only
     /// ends one that hangs where no limit holds.
     const SHUTDOWN_LIMIT: Duration = Duration::from_secs(60);
-    /// For a hangup that does not wake `poll`.
-    const TERMINAL_CHECK_INTERVAL: Duration = Duration::from_secs(1);
-    /// A terminal that takes no output must not hold up a forced exit.
-    const RELEASE_TIMEOUT: Duration = Duration::from_millis(500);
+    /// Another limit in seconds, for tests.
+    const SHUTDOWN_LIMIT_ENV: &str = "MAKIMA_SHUTDOWN_LIMIT_SECS";
+    /// For a hangup that does not wake `poll`, and a deferral that ends.
+    const CHECK_INTERVAL: Duration = Duration::from_secs(1);
+    /// A log that takes no writes must not hold up a forced exit.
+    const LOG_TIMEOUT: Duration = Duration::from_millis(500);
 
-    #[derive(Default)]
     pub(super) struct Watched {
         /// The standard descriptors that were a terminal at startup.
         terminal: Vec<RawFd>,
-        /// Whether a request waits for the UI to shut down.
-        deferred: AtomicBool,
+        nowhere: Nowhere,
+        release: Option<Release>,
+        news: UnixStream,
+        limit: Duration,
     }
 
-    #[derive(Debug, PartialEq, Eq)]
-    enum Reaction {
-        Request,
-        Ignore,
-        ExitNow,
+    /// Where the descriptors of a closed terminal lead: input that is never
+    /// ready, and output that is dropped.
+    struct Nowhere {
+        input: UnixStream,
+        _writer: UnixStream,
+        output: File,
     }
 
-    /// A closing window can send SIGHUP several times, from the kernel, the
-    /// shell and the terminal, so a repeated one never cuts the shutdown short.
-    fn react(signal: Signal, since_request: Option<Duration>, deferred: bool) -> Reaction {
-        match since_request {
-            _ if !deferred => Reaction::ExitNow,
-            None => Reaction::Request,
-            Some(since) if signal != Signal::Hup && since >= REPEAT_AFTER => Reaction::ExitNow,
-            Some(_) => Reaction::Ignore,
-        }
+    /// What the watching thread did, one byte each.
+    mod news {
+        pub(super) const SIGNAL: u8 = 0;
+        pub(super) const TERMINAL_GONE: u8 = 1;
+        pub(super) const TOO_LATE: u8 = 2;
+        pub(super) const EXITING: u8 = 3;
+    }
+
+    /// Whether a signal insists on a request made {since} ago. A closing window
+    /// can send SIGHUP several times, from the kernel, the shell and the
+    /// terminal, so a repeated one never cuts the shutdown short.
+    fn insists(signal: i32, since: Duration) -> bool {
+        signal != libc::SIGHUP && since >= REPEAT_AFTER
     }
 
     impl StopRequest {
@@ -119,35 +143,55 @@ mod unix {
         /// editor, a plugin load or a shutdown that hangs. A signal that is
         /// ignored, as `nohup` does, stays ignored, here and in child processes.
         pub fn watch() -> io::Result<Self> {
-            let signals = Signals::new(STOP_SIGNALS.into_iter().filter(|&s| !is_ignored(s)))?;
-            let terminal = STANDARD_FDS.into_iter().filter(|&fd| is_terminal(fd));
-            let request = Self(Arc::new(Shared {
-                watched: Watched {
-                    terminal: terminal.collect(),
-                    ..Watched::default()
+            let terminal: Vec<_> = STANDARD_FDS
+                .into_iter()
+                .filter(|&fd| is_terminal(fd))
+                .collect();
+            let (input, writer) = UnixStream::pair()?;
+            input.set_nonblocking(true)?;
+            let (news, told) = UnixStream::pair()?;
+            news.set_nonblocking(true)?;
+            let limit = env::var(SHUTDOWN_LIMIT_ENV).ok();
+            let watched = Watched {
+                release: terminal.first().and_then(|&fd| Release::new(fd)),
+                terminal,
+                nowhere: Nowhere {
+                    input,
+                    _writer: writer,
+                    output: OpenOptions::new().write(true).open(NULL_DEVICE)?,
                 },
+                news,
+                limit: limit
+                    .and_then(|secs| secs.parse().ok())
+                    .map_or(SHUTDOWN_LIMIT, Duration::from_secs),
+            };
+            let request = Self(Arc::new(Shared {
+                watched: Some(watched),
                 ..Shared::default()
             }));
+
+            let (sender, signals) = UnixStream::pair()?;
+            sender.set_nonblocking(true)?;
+            signals.set_nonblocking(true)?;
+            let sender = Arc::new(sender);
+            for signal in STOP_SIGNALS.into_iter().filter(|&s| !is_ignored(s)) {
+                let sender = Arc::clone(&sender);
+                // SAFETY: writes to a socket, which a signal handler may do.
+                unsafe {
+                    register(signal, move || {
+                        let _ = (&*sender).write(&[signal as u8]);
+                    })?;
+                }
+            }
+            let telling = request.clone();
+            thread::Builder::new()
+                .name("stop-tell".into())
+                .spawn(move || telling.tell_on(told))?;
             let watching = request.clone();
             thread::Builder::new()
                 .name("stop-watch".into())
                 .spawn(move || watching.run(signals))?;
             Ok(request)
-        }
-
-        /// From here on the caller shuts down when asked. Before, no session is
-        /// open that would need it, so a request ends the process at once, also
-        /// while startup waits for a plugin, the store or an answer.
-        pub fn defer(&self) {
-            self.0.watched.deferred.store(true, Ordering::Release);
-        }
-
-        fn is_deferred(&self) -> bool {
-            self.0.watched.deferred.load(Ordering::Acquire)
-        }
-
-        fn terminal(&self) -> Option<RawFd> {
-            self.0.watched.terminal.first().copied()
         }
 
         /// Turns a terminal that is gone into a request now. Output can fail
@@ -181,69 +225,128 @@ mod unix {
             ))
         }
 
-        fn request(&self, signal: Signal) {
-            let _ = self.0.signal.set_blocking(signal);
+        fn terminal(&self) -> Option<RawFd> {
+            self.0.watched.as_ref()?.terminal.first().copied()
         }
 
-        fn run(&self, mut signals: Signals) {
+        /// The watching thread. It must be able to end the process whatever the
+        /// others do, so it only makes system calls that do not wait and uses
+        /// atomics: no log, no standard output, no lock, no memory allocation.
+        /// [`Self::tell_on`] does the rest for it.
+        fn run(&self, mut signals: UnixStream) {
+            let Some(watched) = &self.0.watched else {
+                return;
+            };
+            terminal::allow_from_background();
             let mut terminal = self.terminal();
-            let mut requested: Option<(Signal, Instant)> = None;
+            let mut requested_at: Option<Instant> = None;
             loop {
-                let mut limit = TERMINAL_CHECK_INTERVAL;
-                if let Some((signal, at)) = requested {
-                    let left = SHUTDOWN_LIMIT.saturating_sub(at.elapsed());
+                let mut limit = CHECK_INTERVAL;
+                if let Some(at) = requested_at {
+                    if !self.is_deferred() {
+                        self.exit_now(watched);
+                    }
+                    let left = watched.limit.saturating_sub(at.elapsed());
                     if left.is_zero() {
-                        warn!(limit = ?SHUTDOWN_LIMIT, "shutdown did not end in time");
-                        exit_now(signal);
+                        self.tell(news::TOO_LATE);
+                        self.exit_now(watched);
                     }
                     limit = limit.min(left);
                 }
-                let hung_up = wait(&signals, terminal, limit);
+                let hung_up = wait(signals.as_raw_fd(), terminal, limit);
                 // Before the signals, since what they wake may print.
                 if terminal.is_some_and(|fd| hung_up || !is_terminal(fd)) {
                     terminal = None;
                     self.lose_terminal();
-                    if !self.is_deferred() {
-                        exit_now(Signal::Hup);
-                    }
-                    requested.get_or_insert_with(|| (Signal::Hup, Instant::now()));
+                    requested_at.get_or_insert_with(Instant::now);
                 }
-                while let Some(Some(Ok(signal))) = block_on(poll_once(signals.next())) {
-                    let since_request = requested.map(|(_, at)| at.elapsed());
-                    match react(signal, since_request, self.is_deferred()) {
-                        Reaction::Request => {
-                            info!(?signal, "signal received, shutting down");
-                            requested = Some((signal, Instant::now()));
-                            self.request(signal);
+                let mut signal = [0];
+                while let Ok(1) = signals.read(&mut signal) {
+                    let signal = i32::from(signal[0]);
+                    match requested_at {
+                        None => {
+                            requested_at = Some(Instant::now());
+                            self.request(signal, news::SIGNAL);
                         }
-                        Reaction::Ignore => {}
-                        Reaction::ExitNow => exit_now(signal),
+                        Some(at) if insists(signal, at.elapsed()) => self.exit_now(watched),
+                        Some(_) => {}
                     }
                 }
             }
         }
 
+        /// Leads the descriptors of the closed terminal nowhere. Otherwise
+        /// output fails, on which `eprintln!` panics, and input is at its end,
+        /// which crossterm reads again and again without a pause.
         fn lose_terminal(&self) {
-            if let Err(error) = detach(&self.0.watched.terminal) {
-                warn!(%error, "the closed terminal stays open");
+            let Some(Watched {
+                terminal, nowhere, ..
+            }) = &self.0.watched
+            else {
+                return;
+            };
+            for &fd in terminal {
+                let to = if fd == libc::STDIN_FILENO {
+                    nowhere.input.as_raw_fd()
+                } else {
+                    nowhere.output.as_raw_fd()
+                };
+                // SAFETY: replaces a standard descriptor, which nothing owns.
+                unsafe { libc::dup2(to, fd) };
             }
-            info!("terminal is gone, shutting down");
-            self.request(Signal::Hup);
+            self.request(libc::SIGHUP, news::TERMINAL_GONE);
         }
-    }
 
-    /// Ends the process from the watching thread, wherever the others are.
-    /// Skips the exit handlers, which could wait for one of them.
-    fn exit_now(signal: Signal) -> ! {
-        warn!(?signal, "exiting without a shutdown");
-        let (releasing, released) = flume::bounded::<()>(0);
-        let _ = thread::Builder::new().spawn(move || {
-            terminal::abandon();
-            drop(releasing);
-        });
-        let _ = released.recv_timeout(RELEASE_TIMEOUT);
-        // SAFETY: ends the process and touches no memory of it.
-        unsafe { libc::_exit(exit_code(signal)) }
+        fn request(&self, signal: i32, news: u8) {
+            let first = &self.0.signal;
+            let _ = first.compare_exchange(NO_SIGNAL, signal, Ordering::AcqRel, Ordering::Acquire);
+            self.tell(news);
+        }
+
+        fn tell(&self, news: u8) {
+            if let Some(watched) = &self.0.watched {
+                let _ = (&watched.news).write(&[news]);
+            }
+        }
+
+        /// Wakes those who wait for a request, and logs why it was made. Both
+        /// take locks, and the log may take no writes, so this has a thread of
+        /// its own. The end of `told` tells that the last news is in the log.
+        fn tell_on(&self, mut told: UnixStream) {
+            let mut news = [0];
+            while told.read_exact(&mut news).is_ok() {
+                let _ = self.0.requested.set_blocking(());
+                let signal = self.0.signal.load(Ordering::Acquire);
+                match news[0] {
+                    news::SIGNAL => info!(signal, "signal received, shutting down"),
+                    news::TERMINAL_GONE => info!("terminal is gone, shutting down"),
+                    news::TOO_LATE => warn!("shutdown did not end in time"),
+                    _ => {
+                        warn!(signal, "exiting without a shutdown");
+                        return;
+                    }
+                }
+            }
+        }
+
+        /// Ends the process from the watching thread, wherever the others are.
+        /// The terminal comes last, since a frame may still follow until then.
+        /// Skips the exit handlers, which could wait for another thread.
+        fn exit_now(&self, watched: &Watched) -> ! {
+            self.tell(news::EXITING);
+            let until = Instant::now() + LOG_TIMEOUT;
+            loop {
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() || wait(NO_FD, Some(watched.news.as_raw_fd()), left) {
+                    break;
+                }
+            }
+            if let Some(release) = &watched.release {
+                release.run();
+            }
+            // SAFETY: ends the process and touches no memory of it.
+            unsafe { libc::_exit(self.exit_code().unwrap_or_default()) }
+        }
     }
 
     fn is_terminal(fd: RawFd) -> bool {
@@ -251,54 +354,32 @@ mod unix {
         unsafe { libc::isatty(fd) == 1 }
     }
 
-    fn is_ignored(signal: Signal) -> bool {
+    fn is_ignored(signal: i32) -> bool {
         // SAFETY: a zeroed sigaction is valid, and without a new action the
         // call only reads the current one into it.
         unsafe {
             let mut current: libc::sigaction = mem::zeroed();
-            libc::sigaction(signal as i32, ptr::null(), &mut current) == 0
+            libc::sigaction(signal, ptr::null(), &mut current) == 0
                 && current.sa_sigaction == libc::SIG_IGN
         }
     }
 
-    /// Waits for a signal or for `terminal` to hang up, and answers whether it
-    /// did. What is typed there does not wake it.
-    fn wait(signals: &Signals, terminal: Option<RawFd>, limit: Duration) -> bool {
+    /// Waits until `input` is ready or `peer` hangs up, and answers whether it
+    /// did. What `peer` has to read does not wake it.
+    fn wait(input: RawFd, peer: Option<RawFd>, limit: Duration) -> bool {
         let watch = |fd, events| libc::pollfd {
             fd,
             events,
             revents: 0,
         };
         let mut fds = [
-            watch(signals.as_raw_fd(), libc::POLLIN),
-            watch(terminal.unwrap_or(NO_FD), libc::POLLHUP),
+            watch(input, libc::POLLIN),
+            watch(peer.unwrap_or(NO_FD), libc::POLLHUP),
         ];
         let limit = i32::try_from(limit.as_millis()).unwrap_or(i32::MAX);
         // SAFETY: the pointer and the length describe `fds`.
         let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, limit) };
         ready > 0 && fds[1].revents & libc::POLLHUP != 0
-    }
-
-    /// Leads the descriptors of a closed terminal nowhere. Output is dropped
-    /// then instead of failing, on which `eprintln!` panics, and input is never
-    /// ready instead of at its end, which crossterm reads again without a pause.
-    fn detach(terminal: &[RawFd]) -> io::Result<()> {
-        let output = OpenOptions::new().write(true).open(NULL_DEVICE)?;
-        let (input, writer) = UnixStream::pair()?;
-        input.set_nonblocking(true)?;
-        mem::forget(writer);
-        for &fd in terminal {
-            let nowhere = if fd == libc::STDIN_FILENO {
-                input.as_raw_fd()
-            } else {
-                output.as_raw_fd()
-            };
-            // SAFETY: replaces a standard descriptor, which nothing owns.
-            if unsafe { libc::dup2(nowhere, fd) } < 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok(())
     }
 
     #[cfg(test)]
@@ -307,23 +388,12 @@ mod unix {
 
         use super::*;
 
-        const AT_ONCE: Option<Duration> = Some(Duration::ZERO);
-        const LATER: Option<Duration> = Some(REPEAT_AFTER);
-
-        #[test_case(Signal::Term, None, true, Reaction::Request ; "first_signal_asks")]
-        #[test_case(Signal::Hup, None, true, Reaction::Request ; "first_hangup_asks")]
-        #[test_case(Signal::Term, AT_ONCE, true, Reaction::Ignore ; "same_request_sent_twice")]
-        #[test_case(Signal::Hup, LATER, true, Reaction::Ignore ; "late_hangup_of_a_closing_window")]
-        #[test_case(Signal::Int, LATER, true, Reaction::ExitNow ; "second_request_forces")]
-        #[test_case(Signal::Term, None, false, Reaction::ExitNow ; "startup_has_nothing_to_save")]
-        #[test_case(Signal::Hup, None, false, Reaction::ExitNow ; "hangup_during_startup")]
-        fn signals_are_told_apart(
-            signal: Signal,
-            since_request: Option<Duration>,
-            deferred: bool,
-            expected: Reaction,
-        ) {
-            assert_eq!(react(signal, since_request, deferred), expected);
+        #[test_case(libc::SIGTERM, Duration::ZERO, false ; "same_request_sent_twice")]
+        #[test_case(libc::SIGTERM, REPEAT_AFTER, true ; "second_request")]
+        #[test_case(libc::SIGINT, REPEAT_AFTER, true ; "second_request_with_ctrl_c")]
+        #[test_case(libc::SIGHUP, REPEAT_AFTER, false ; "late_hangup_of_a_closing_window")]
+        fn only_a_later_signal_insists(signal: i32, since: Duration, expected: bool) {
+            assert_eq!(insists(signal, since), expected);
         }
     }
 }

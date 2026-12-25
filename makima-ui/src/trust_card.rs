@@ -21,6 +21,7 @@ use ratatui::{Frame, Terminal, TerminalOptions, Viewport};
 
 use crate::components::modal::{framed_height, panel_block};
 use crate::components::{hint_line, is_ctrl};
+use crate::terminal::{Held, hold};
 use crate::theme;
 
 const TITLE: &str = " Folder Trust ";
@@ -166,9 +167,10 @@ impl TrustCard {
 fn draw_and_read(card: &mut TrustCard) -> io::Result<TrustAnswer> {
     let width = terminal::size().map_or(FALLBACK_WIDTH, |(width, _)| width);
     let height = card.height(width);
-    terminal::enable_raw_mode()?;
-    let result = run(card, height);
+    hold(Held::RawMode);
+    let result = terminal::enable_raw_mode().and_then(|()| run(card, height));
     terminal::disable_raw_mode().ok();
+    hold(Held::Nothing);
     result
 }
 
