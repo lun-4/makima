@@ -528,17 +528,15 @@ private fun Composer(client: Client, thread: OpenThread) {
             readOnly = thread.isHeld,
         )
         if (isWorking) IconAction(Icons.stop, "Stop", Modifier.padding(start = 4.dp), fill = colors.high, onClick = thread::cancel)
-        // While the agent works and nothing is written, stopping is all one can do.
-        if (!isWorking || canSend) {
-            IconAction(
-                Icons.up,
-                "Send",
-                Modifier.padding(start = 4.dp),
-                tint = if (canSend) colors.background else colors.dim,
-                fill = if (canSend) colors.text else colors.high,
-                enabled = canSend,
-                onClick = thread::send,
-            )
-        }
+        // It keeps its place, or a second tap on it would stop the turn that the first one began.
+        IconAction(
+            Icons.up,
+            "Send",
+            Modifier.padding(start = 4.dp),
+            tint = if (canSend) colors.background else colors.dim,
+            fill = if (canSend) colors.text else colors.high,
+            enabled = canSend,
+            onClick = thread::send,
+        )
     }
 }
