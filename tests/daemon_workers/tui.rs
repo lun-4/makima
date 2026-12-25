@@ -664,6 +664,22 @@ const FOCUSED: &str = "e to edit";
 /// What is drawn before the text of the field: the prompt, and the colors of the text.
 const IN_FIELD: &str = "\u{276f} \x1b[38;5;254;48;5;233m";
 
+/// Leaves out what sets colors and the like.
+fn without_colors(frame: &str) -> String {
+    let mut pieces = frame.split("\x1b[");
+    let first = pieces.next().unwrap_or_default().to_owned();
+    pieces.fold(first, |plain, piece| {
+        let is_color = |(codes, _): &(&str, &str)| {
+            let mut codes = codes.chars();
+            codes.all(|code| code.is_ascii_digit() || code == ';')
+        };
+        match piece.split_once('m').filter(is_color) {
+            Some((_, rest)) => plain + rest,
+            None => plain + "\x1b[" + piece,
+        }
+    })
+}
+
 struct Panel {
     tui: Tui,
     waiting: Vec<String>,
@@ -694,8 +710,11 @@ impl Screen for Panel {
     }
 
     fn wait_listed(&mut self, text: &str, words: &str) {
-        self.tui.wait_for_text(text);
-        self.tui.wait_for_text(words);
+        // The text alone may still be in the field.
+        let row = format!("{text} - {words}");
+        let is_there =
+            |frame: &[u8]| without_colors(&String::from_utf8_lossy(frame)).contains(&row);
+        self.tui.wait_until(&row, is_there);
     }
 
     fn wait_gone(&mut self, text: &str) {

@@ -152,7 +152,14 @@ impl Tui {
     /// Waits for a whole frame with the text, or for one without it.
     pub fn wait_for_frame(&self, text: &str, with: bool) {
         let what = format!("a frame {} {text}", if with { "with" } else { "without" });
-        wait_for(&what, || {
+        self.wait_until(&what, |frame| {
+            find(frame, text.as_bytes()).is_some() == with
+        });
+    }
+
+    /// Waits for a whole frame that `check` likes.
+    pub fn wait_until(&self, what: &str, check: impl Fn(&[u8]) -> bool) {
+        wait_for(what, || {
             // The same size again would draw nothing.
             self.resize(match self.columns.get() {
                 COLUMNS => COLUMNS - 1,
@@ -161,8 +168,7 @@ impl Tui {
             let asked = Instant::now();
             while asked.elapsed() < REDRAW {
                 if let Some(frame) = whole_frame(&self.screen.lock().unwrap()) {
-                    let found = find(frame, text.as_bytes()).is_some();
-                    return (found == with).then_some(());
+                    return check(frame).then_some(());
                 }
                 thread::sleep(POLL);
             }
