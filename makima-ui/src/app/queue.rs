@@ -7,7 +7,7 @@ use crossterm::event::{KeyCode, KeyEvent};
 use makima_agent::{AgentId, AgentInput, ImageSource};
 use makima_lua::{
     Admission, FIELD_IN_USE, InputState, Prompt, PromptWhen, QueueEntry as PendingEntry,
-    QueueEntryId, QueueEntryKind, RAN_ALREADY, Removed, SessionClient, Unanswered,
+    QueueEntryId, QueueEntryKind, RAN_ALREADY, Removed, SessionClient, Unanswered, WORKER_GONE,
 };
 
 use super::late::Sent;
@@ -137,6 +137,11 @@ impl MessageQueue {
         visible(&*self.target()?).nth(index).map(|entry| entry.id)
     }
 
+    fn text_at(&self, index: usize) -> Option<String> {
+        let state = self.target()?;
+        Some(visible(&state).nth(index)?.label().into_owned())
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.target().map_or(0, |state| visible(&state).count())
     }
@@ -228,25 +233,50 @@ impl App {
     }
 
     fn remove_queued(&mut self, index: usize, removal: Removal) {
+        let text = self.queue.text_at(index).unwrap_or_default();
         let Some(answer) = self.queue.remove(index) else {
             return;
         };
-        self.once_answered(answer, move |app, removed| match (removed, removal) {
-            (Ok(Some(Removed { text, images })), Removal::Edit) => {
-                app.take_back(text, images);
-            }
-            (Ok(Some(_)), Removal::Delete) => {}
-            (Ok(None), _) => app.notify(Notice::info(RAN_ALREADY)),
-            (Err(error), _) => app.notify(Notice::error(error)),
-        });
+        match removal {
+            Removal::Edit => self.take_back_once(answer, text),
+            Removal::Delete => self.once_answered(answer, |app, removed| match removed {
+                Ok(Some(_)) => {}
+                Ok(None) => app.notify(Notice::info(RAN_ALREADY)),
+                Err(error) => app.notify(Notice::error(error)),
+            }),
+        }
     }
 
-    fn take_back(&mut self, text: String, images: Vec<ImageSource>) {
-        if self.input_box.is_empty() {
-            self.show_typed(Submission { text, images });
-        } else {
-            self.give_back(text, images, TAKEN_BACK);
-        }
+    /// Puts the queued message {text} into the input of the chat in front once
+    /// {answer} says that it is out of the queue. Until then it counts as one
+    /// that is on its way: it may be in neither place when the tab goes.
+    pub(super) fn take_back_once(
+        &mut self,
+        answer: Result<Option<Removed>, Unanswered<Option<Removed>>>,
+        text: String,
+    ) {
+        let chat = self.loaded_chat;
+        let sent = Sent {
+            text: text.clone(),
+            images: Vec::new(),
+            is_delivered: true,
+            chat,
+        };
+        self.once_taken(answer, sent, move |app, removed| match removed {
+            Ok(Some(Removed { text, images }))
+                if chat == app.loaded_chat && app.input_box.is_empty() =>
+            {
+                app.show_typed(Submission { text, images });
+            }
+            Ok(Some(Removed { text, images })) => {
+                app.give_back_to(chat, text, images, TAKEN_BACK);
+            }
+            Ok(None) => app.notify(Notice::info(RAN_ALREADY)),
+            Err(error) if error == WORKER_GONE => {
+                app.give_back_to(chat, text, Vec::new(), &error);
+            }
+            Err(error) => app.notify(Notice::error(error)),
+        });
     }
 
     #[cfg(test)]
@@ -269,7 +299,11 @@ impl App {
         // re-expanding.
         let QueuedMessage { text, images } = msg;
         match self.lua_event_handle.expand_references(&text) {
-            Ok(text) => self.submit_to_actor(agent, QueuedMessage { text, images }),
+            Ok(text) => {
+                // One that was sent before this waited for the same worker, and goes first.
+                self.take_late_answers();
+                self.submit_to_actor(agent, QueuedMessage { text, images })
+            }
             Err(Unanswered::Refused(error)) => SubmitOutcome::Rejected(error),
             late => {
                 let chat = agent.and_then(|agent| self.chat_key(agent));

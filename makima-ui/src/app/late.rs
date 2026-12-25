@@ -157,8 +157,11 @@ impl App {
         let waiting = mem::take(&mut self.late.0);
         let before = waiting.len();
         let mut still = Vec::with_capacity(before);
+        let mut settled = Vec::new();
         for mut one in waiting {
-            if !(one.go_on)(self) {
+            if (one.go_on)(self) {
+                settled.extend(one.sent.map(|sent| sent.chat));
+            } else {
                 still.push(one);
             }
         }
@@ -166,11 +169,14 @@ impl App {
         // One that went on may wait for another answer now.
         still.append(&mut self.late.0);
         self.late.0 = still;
+        // The one in front is kept with every frame.
+        settled.retain(|chat| *chat != self.loaded_chat);
+        for chat in settled {
+            self.keep_parked(chat);
+        }
         is_news
     }
 
-    /// Puts what was sent and then refused back into the input, or shows it
-    /// when the user writes something else by now.
     /// As [`Self::give_back`], for a message that was typed in {chat}, which
     /// need not be in front any more.
     pub(super) fn give_back_to(
@@ -187,25 +193,37 @@ impl App {
             let typed = input.typed();
             input.replace(before(text, images, typed));
         });
+        if error == WORKER_GONE {
+            return self.tell_in_chat(chat, format!("{error}. {MAYBE_SENT}"));
+        }
         match chat.or_else(|| self.chats[0].agent_id) {
             Some(agent) => self.notify_not_sent(agent, error),
             None => self.notify(Notice::error(error.to_owned())),
         }
     }
 
+    /// Puts what was sent and then refused back into the input, or shows it
+    /// when the user writes something else by now.
     pub(crate) fn give_back(&mut self, text: String, images: Vec<ImageSource>, error: &str) {
-        let is_gone = error == WORKER_GONE;
+        if error == WORKER_GONE {
+            let mut told = format!("{error}. {MAYBE_SENT}");
+            if self.input_box.is_empty() {
+                self.show_typed(Submission { text, images });
+            } else {
+                told += &format!("{}:\n{text}", with_images(images.len()));
+            }
+            return self.tell_in_chat(self.loaded_chat, told);
+        }
         if !self.input_box.is_empty() {
-            let fate = if is_gone { MAYBE_SENT } else { NOT_SENT };
             let images = with_images(images.len());
-            return self.notify(Notice::error(format!("{error}. {fate}{images}:\n{text}")));
+            return self.notify(Notice::error(format!(
+                "{error}. {NOT_SENT}{images}:\n{text}"
+            )));
         }
         self.show_typed(Submission { text, images });
-        self.notify(Notice::error(match is_gone {
-            true => format!("{error}. {MAYBE_SENT}"),
-            false => error.to_owned(),
-        }));
+        self.notify(Notice::error(error.to_owned()));
     }
+
     /// Puts what {agent} dropped before it took it behind what is typed in its
     /// chat.
     pub(crate) fn take_back_dropped(&mut self, dropped: DroppedPrompt) {
@@ -227,12 +245,14 @@ impl App {
             });
         }
         self.notify(Notice::info(DROPPED).key(DROPPED_KEY));
-    }}
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use makima_agent::journal::Draft;
     use makima_domain::id::MakimaId;
+    use makima_lua::Removed;
     use makima_providers::ImageMediaType;
 
     use super::super::tests::test_app;
@@ -318,6 +338,60 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_message_goes_back_to_the_chat_it_was_taken_in() {
+        let mut app = test_app();
+        let child = Some(AgentId::generate());
+        app.swap_input(child);
+        let (reply, late) = Unanswered::late_for_test();
+        app.take_back_once(Err(late), TEXT.to_owned());
+        assert!(app.is_sending(), "leaving waits for it");
+        app.swap_input(None);
+        let removed = Removed {
+            text: TEXT.to_owned(),
+            images: Vec::new(),
+        };
+        reply.send(Ok(Some(removed))).unwrap();
+        assert!(app.take_late_answers());
+        assert!(app.input_box.is_empty());
+        app.swap_input(child);
+        assert_eq!(app.input_box.buffer.value(), TEXT);
+    }
+
+    /// Or it would be sent twice.
+    #[test]
+    fn a_message_that_went_out_behind_another_chat_is_no_draft() {
+        let mut app = test_app();
+        app.persist_input();
+        let (reply, late) = Unanswered::late_for_test();
+        let sent = Sent {
+            text: TEXT.to_owned(),
+            images: Vec::new(),
+            is_delivered: false,
+            chat: None,
+        };
+        app.once_taken(Err(late), sent, |_, _: Result<(), String>| {});
+        app.swap_input(Some(AgentId::generate()));
+        let draft = |app: &App| {
+            let kept = app.journal().unwrap().projection();
+            kept.draft(None).map(|draft| draft.text().to_owned())
+        };
+        assert_eq!(draft(&app).as_deref(), Some(TEXT));
+        reply.send(Ok(())).unwrap();
+        assert!(app.take_late_answers());
+        assert_eq!(draft(&app), None);
+    }
+
+    #[test]
+    fn who_leaves_hears_of_a_queued_message_that_was_taken_back() {
+        let mut app = test_app();
+        let (_reply, late) = Unanswered::late_for_test();
+        app.take_back_once(Err(late), TEXT.to_owned());
+        app.persist_input();
+        let told = app.leave_input().join("\n");
+        assert!(told.contains(MAYBE_SENT) && told.contains(TEXT), "{told}");
+    }
+
+    #[test]
     fn what_was_refused_late_is_not_lost() {
         let mut app = test_app();
         app.give_back(TEXT.to_owned(), Vec::new(), REFUSED);
@@ -339,6 +413,10 @@ mod tests {
         for typed in ["", "something new"] {
             app.input_box.set_input(typed.into());
             app.give_back(TEXT.to_owned(), Vec::new(), WORKER_GONE);
+            // Nobody draws a notice any more.
+            let told = app.chats[0].last_message_text();
+            assert!(told.contains(MAYBE_SENT), "{told}");
+            assert_eq!(told.contains(TEXT), !typed.is_empty(), "{told}");
             let notice = app.last_notice().unwrap();
             assert!(
                 notice.contains(MAYBE_SENT) && !notice.contains(NOT_SENT),

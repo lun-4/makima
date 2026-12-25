@@ -199,7 +199,11 @@ impl SessionRuntime {
             .ok_or(NOT_LIVE_ERR)?;
         let (events, agent) = (self.handles.events.clone(), root.agent);
         match self.app.lua_event_handle.expand_references(&text) {
-            Ok(text) => submit(&mut self.app, &events, agent, text)?,
+            Ok(text) => {
+                // One that was sent before this waited for the same worker, and goes first.
+                self.app.take_late_answers();
+                submit(&mut self.app, &events, agent, text)?;
+            }
             Err(Unanswered::Refused(error)) => return Err(error),
             late => {
                 let sent = sent(text.clone(), false);

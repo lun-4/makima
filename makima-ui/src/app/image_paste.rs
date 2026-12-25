@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::thread;
 
 use crate::image;
+use flume::TryRecvError;
 use makima_agent::{ImageMediaType, ImageSource};
 
 use crate::repaint::Dirty;
@@ -35,6 +36,22 @@ impl App {
         });
         self.image_paste_rx.push(rx);
         self.notify(Notice::info(flash));
+    }
+
+    /// For when the tab goes. Until then an image waits for the chat it was
+    /// pasted in to come to the front.
+    pub(super) fn attach_parked_images(&mut self) {
+        let mut read = Vec::new();
+        for (chat, parked) in &mut self.parked_inputs {
+            parked.image_pastes.retain(|paste| {
+                let result = paste.try_recv();
+                read.extend(result.iter().flatten().map(|image| (*chat, image.clone())));
+                result.is_err_and(|error| error == TryRecvError::Empty)
+            });
+        }
+        for (chat, image) in read {
+            self.change_parked(chat, |input| input.attach_image(image));
+        }
     }
 
     pub fn poll_image_paste(&mut self) -> Dirty {

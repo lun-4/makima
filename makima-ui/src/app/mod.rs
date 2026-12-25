@@ -2885,10 +2885,28 @@ impl App {
     /// In the transcript, which nobody else has to draw.
     fn say_without_worker(&mut self, text: &str) {
         for chat in &mut self.chats {
-            chat.flush();
-            chat.push(DisplayMessage::new(DisplayRole::Error, text.to_owned()));
+            say_in(chat, text);
         }
         self.pending_dirty |= Dirty::YES;
+    }
+
+    /// Tells what concerns {chat} alone when its worker may be gone, before the
+    /// tab knows of it.
+    pub(super) fn tell_in_chat(&mut self, chat: Option<AgentId>, text: String) {
+        tracing::warn!(text, "told in the transcript");
+        #[cfg(test)]
+        self.fixture.notices.push(Notice::error(text.clone()));
+        let index = chat
+            .and_then(|agent| self.agent_chat_index.get(&agent).copied())
+            .unwrap_or_default();
+        say_in(&mut self.chats[index], &text);
+        self.pending_dirty |= Dirty::YES;
+    }
+
+    /// {chat} as the user knows it. `None` for the main chat.
+    pub(super) fn name_of(&self, chat: Option<AgentId>) -> &str {
+        let index = chat.and_then(|agent| self.agent_chat_index.get(&agent));
+        &self.chats[index.copied().unwrap_or_default()].name
     }
 
     /// Says why the session takes nothing, if so.
@@ -4494,6 +4512,11 @@ impl App {
         self.main_chat().show_user_message(prompt, vec![]);
         self.record_run_start(run_id);
     }
+}
+
+fn say_in(chat: &mut Chat, text: &str) {
+    chat.flush();
+    chat.push(DisplayMessage::new(DisplayRole::Error, text.to_owned()));
 }
 
 fn is_streaming_stop_key(key: KeyEvent) -> bool {

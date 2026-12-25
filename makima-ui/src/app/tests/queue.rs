@@ -1,6 +1,7 @@
 use super::*;
+use crate::app::late::Sent;
 use crate::app::queue::Removal;
-use makima_lua::{FIELD_IN_USE, RAN_ALREADY};
+use makima_lua::{FIELD_IN_USE, RAN_ALREADY, Unanswered};
 use test_case::test_case;
 
 /// A host turn can start before the app hears of it. Typed input that folds
@@ -193,6 +194,32 @@ fn a_message_that_a_cancel_dropped_is_in_the_input_again() {
         app.input_box.buffer.value().contains("queued")
     });
     assert_eq!(app.input_box.buffer.value(), "typed since\nqueued");
+}
+
+/// The worker answered for the first one while the second was asked about.
+#[test]
+fn a_message_does_not_overtake_the_one_before() {
+    const TEXTS: [&str; 2] = ["first", "second"];
+    let mut app = streaming_app();
+    bind_root(&mut app, parked_root());
+    let (reply, late) = Unanswered::late_for_test();
+    let sent = Sent {
+        text: TEXTS[0].into(),
+        images: Vec::new(),
+        is_delivered: false,
+        chat: None,
+    };
+    app.once_taken(Err(late), sent, |app, _: Result<(), String>| {
+        app.submit_prompt(queued_msg(TEXTS[0]));
+    });
+    reply.send(Ok(())).unwrap();
+    app.submit_prompt(queued_msg(TEXTS[1]));
+    let waiting = app
+        .queue
+        .panel_entries()
+        .into_iter()
+        .map(|entry| entry.text);
+    assert_eq!(waiting.collect::<Vec<_>>(), TEXTS);
 }
 
 #[test]

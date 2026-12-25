@@ -40,6 +40,9 @@ pub(super) struct KeptDraft {
     /// The session had it since. Whatever is there later is newer.
     has_arrived: bool,
     may_be_lost: bool,
+    /// The worker has the images under {own}, so a change of the text need not
+    /// bring them. Another worker does not know them.
+    has_given_images: bool,
 }
 
 impl KeptDraft {
@@ -78,6 +81,15 @@ impl From<&Submission> for KeptDraft {
     }
 }
 
+/// Whether the session was not seen to have {typed}.
+fn is_unsaved(kept: Option<&KeptDraft>, typed: &Submission) -> bool {
+    kept.map_or(!typed.is_empty(), |kept| {
+        (kept.own.is_some() && !kept.has_arrived)
+            || typed.text != kept.text
+            || typed.images != kept.images
+    })
+}
+
 pub(super) fn with_images(count: usize) -> String {
     match count {
         0 => String::new(),
@@ -93,6 +105,11 @@ impl App {
     /// Whether an image that the user pasted is not here yet.
     pub(crate) fn reads_images(&self) -> bool {
         !self.image_paste_rx.is_empty()
+            || self
+                .parked_inputs
+                .values()
+                .flat_map(|parked| &parked.image_pastes)
+                .any(|paste| paste.is_empty() && !paste.is_disconnected())
     }
 
     pub(crate) fn has_images(&self) -> bool {
@@ -167,14 +184,26 @@ impl App {
         changed
     }
 
-    fn keep_parked(&mut self, chat: Option<AgentId>) {
+    /// See [`Self::keep_draft`]. Only the images are always written here.
+    pub(super) fn keep_parked(&mut self, chat: Option<AgentId>) {
         if !self.phase.has_draft() || !self.is_shown() {
             return;
         }
         let Some(parked) = self.parked_inputs.get(&chat) else {
             return;
         };
-        let Submission { text, images } = parked.typed();
+        let typed = parked.typed();
+        let mut texts = Vec::new();
+        let mut images = Vec::new();
+        for sent in self.late.unsent(chat) {
+            texts.push(sent.text.as_str());
+            images.extend(sent.images.iter().cloned());
+        }
+        if texts.is_empty() || !typed.text.is_empty() {
+            texts.push(&typed.text);
+        }
+        let text = texts.join("\n");
+        images.extend(typed.images);
         let kept = self.parked_drafts.remove(&chat).unwrap_or_default();
         let is_changed = kept.text != text || kept.images != images;
         let kept = match is_changed || kept.may_be_lost {
@@ -206,6 +235,7 @@ impl App {
             own: Some(id),
             has_arrived: false,
             may_be_lost: false,
+            has_given_images: writes_images || kept.has_given_images,
         }
     }
 
@@ -288,7 +318,7 @@ impl App {
             return;
         }
         // Another client may have put its draft there since this one looked.
-        let writes_images = changes_images || kept.may_be_lost || kept.own.is_none();
+        let writes_images = changes_images || kept.may_be_lost || !kept.has_given_images;
         let text = self.draft_lines().collect::<Vec<_>>().join("\n");
         let kept = self.kept_draft.take().unwrap_or_default();
         let kept = self.write_draft(self.loaded_chat, kept, text, images, writes_images);
@@ -366,23 +396,29 @@ impl App {
         };
         if chat != self.loaded_chat {
             self.parked_drafts.insert(chat, own);
-            return self.change_parked(chat, |input| {
-                let images = input.typed().images;
+            let text = self.change_parked(chat, |input| {
+                let Submission { text, images } = input.typed();
                 input.replace(Submission {
-                    text: prompt,
+                    text: prompt.clone(),
                     images,
                 });
+                text
             });
+            return self.tell_made_way(&text, &prompt);
         }
         let Submission { text, images } = self.input_box.typed();
-        if !text.trim().is_empty() && text != prompt {
-            self.notify(Notice::info(format!("{MADE_WAY}:\n{text}")));
-        }
+        self.tell_made_way(&text, &prompt);
         self.kept_draft = Some(own);
         self.show_typed(Submission {
             text: prompt,
             images,
         });
+    }
+
+    fn tell_made_way(&mut self, text: &str, prompt: &str) {
+        if !text.trim().is_empty() && text != prompt {
+            self.notify(Notice::info(format!("{MADE_WAY}:\n{text}")));
+        }
     }
 
     /// For when the tab goes. Everything that did not reach the worker becomes
@@ -395,6 +431,7 @@ impl App {
         }
         self.take_late_answers();
         let _ = self.poll_image_paste();
+        self.attach_parked_images();
         let unsent = self.late.every_unsent().map(|sent| sent.text.as_str());
         let unsent = unsent.collect::<Vec<_>>().join("\n");
         let mut told: Vec<String> = self.take_back_sent().into_iter().map(maybe_sent).collect();
@@ -403,6 +440,11 @@ impl App {
         }
         if !self.phase.has_draft() {
             told.extend(self.typed_after(NOT_KEPT));
+            // What a rewind puts there takes the place of a draft that was kept.
+            let goes = |_, kept: Option<&KeptDraft>, typed: &Submission| {
+                self.phase.is_rewinding() || is_unsaved(kept, typed)
+            };
+            told.extend(self.parked_after(NOT_KEPT, goes));
             return told;
         }
         self.keep_draft(true);
@@ -416,12 +458,13 @@ impl App {
             self.keep_parked(chat);
         }
         self.refresh_session_projection();
-        let is_replaced = |kept: &KeptDraft| {
-            kept.own.is_some()
-                && kept.has_arrived
-                && !kept.is_in(&self.state.projection, self.loaded_chat)
+        let is_replaced = |chat, kept: Option<&KeptDraft>| {
+            kept.is_some_and(|kept| {
+                kept.own.is_some() && kept.has_arrived && !kept.is_in(&self.state.projection, chat)
+            })
         };
-        if self.kept_draft.as_ref().is_some_and(is_replaced) {
+        told.extend(self.parked_after(REPLACED, |chat, kept, _| is_replaced(chat, kept)));
+        if is_replaced(self.loaded_chat, self.kept_draft.as_ref()) {
             told.extend(self.typed_after(REPLACED));
         } else if !unsent.is_empty() {
             told.push(format!("{KEPT_AS_DRAFT}:\n{unsent}"));
@@ -431,11 +474,14 @@ impl App {
 
     /// What [`Self::leave_input`] left to the worker as the draft, once the worker turns out not to
     /// have saved it.
-    pub(crate) fn draft_not_kept(&self) -> Option<String> {
-        self.phase
-            .has_draft()
-            .then(|| self.typed_after(NOT_KEPT))
-            .flatten()
+    pub(crate) fn draft_not_kept(&self) -> Vec<String> {
+        if !self.phase.has_draft() {
+            return Vec::new();
+        }
+        let is_own = |kept: Option<&KeptDraft>| kept.is_some_and(|kept| kept.own.is_some());
+        let mut told = self.parked_after(NOT_KEPT, |_, kept, _| is_own(kept));
+        told.extend(self.typed_after(NOT_KEPT));
+        told
     }
 
     fn typed_after(&self, fate: &str) -> Option<String> {
@@ -444,15 +490,30 @@ impl App {
         (!self.input_box.is_empty()).then(|| format!("{fate}{images}:\n{text}"))
     }
 
+    /// As [`Self::typed_after`], for {which} of the chats that are not in front.
+    fn parked_after(
+        &self,
+        fate: &str,
+        which: impl Fn(Option<AgentId>, Option<&KeptDraft>, &Submission) -> bool,
+    ) -> Vec<String> {
+        let told = self.parked_inputs.iter().filter_map(|(chat, parked)| {
+            let typed = parked.typed();
+            if typed.is_empty() || !which(*chat, self.parked_drafts.get(chat), &typed) {
+                return None;
+            }
+            let (name, images) = (self.name_of(*chat), with_images(typed.images.len()));
+            Some(format!(
+                "{fate}, in the chat {name}{images}:\n{}",
+                typed.text
+            ))
+        });
+        told.collect()
+    }
+
     /// Whether the user changed the input, by clearing it too, and the session
     /// was not seen to have that.
     fn has_unsaved_input(&self) -> bool {
-        let typed = self.input_box.typed();
-        self.kept_draft.as_ref().map_or(!typed.is_empty(), |kept| {
-            (kept.own.is_some() && !kept.has_arrived)
-                || typed.text != kept.text
-                || typed.images != kept.images
-        })
+        is_unsaved(self.kept_draft.as_ref(), &self.input_box.typed())
     }
 
     /// Goes on with what was typed in {old}, whose tab this session has now,
@@ -512,7 +573,11 @@ impl App {
         }
         old.doubt_draft();
         self.parked_inputs.extend(old.parked_inputs.drain());
-        self.parked_drafts.extend(old.parked_drafts.drain());
+        let drafts = old.parked_drafts.drain().map(|(chat, mut kept)| {
+            kept.has_given_images = false;
+            (chat, kept)
+        });
+        self.parked_drafts.extend(drafts);
         for chat in self.parked_inputs.keys().copied().collect::<Vec<_>>() {
             self.keep_parked(chat);
         }
@@ -526,7 +591,7 @@ mod tests {
 
     use makima_agent::journal::Draft;
     use makima_domain::LockExt;
-    use makima_lua::{Unanswered, WORKER_GONE};
+    use makima_lua::{DroppedPrompt, Removed, Unanswered, WORKER_GONE};
     use makima_providers::ImageMediaType;
     use test_case::test_case;
 
@@ -672,13 +737,13 @@ mod tests {
         match stage {
             Rewind::Looks => {
                 assert_eq!(told, "");
-                assert!(told_if_unsaved.unwrap().contains("mine"));
+                assert!(told_if_unsaved.join("\n").contains("mine"));
                 let kept = kept.draft(None).unwrap();
                 assert_eq!((kept.text(), kept.images().len()), ("mine", 1));
             }
             Rewind::Commits => {
                 assert!(told.contains("mine") && told.contains("images: 1"));
-                assert_eq!(told_if_unsaved, None, "it was told already");
+                assert!(told_if_unsaved.is_empty(), "it was told already");
                 assert!(kept.draft(None).is_none());
             }
         }
@@ -817,6 +882,79 @@ mod tests {
         assert_eq!(kept.draft(None).map(Draft::text), Some("mine"));
     }
 
+    /// The worker is lost, or the tab goes while it is stuck.
+    #[test_case(Phase::WorkerLost { restarts: false }; "the worker is lost")]
+    #[test_case(Phase::Live; "the worker is stuck")]
+    fn who_leaves_hears_of_every_chat(phase: Phase) {
+        let mut app = test_app();
+        let child = Some(AgentId::generate());
+        app.persist_input();
+        app.phase = phase;
+        app.input_box.set_input("for the main chat".into());
+        app.swap_input(child);
+        app.input_box.set_input("for the child".into());
+        let mut told = app.leave_input();
+        told.extend(app.draft_not_kept());
+        let told = told.join("\n");
+        assert!(told.contains("for the main chat"), "{told}");
+        assert!(told.contains("for the child"), "{told}");
+        assert!(told.contains("in the chat Main"), "{told}");
+    }
+
+    #[test]
+    fn an_image_that_was_read_behind_another_chat_is_kept() {
+        let mut app = test_app();
+        app.persist_input();
+        let (read, reading) = flume::bounded(1);
+        let (unread, never) = flume::bounded(1);
+        app.image_paste_rx.extend([reading, never]);
+        app.swap_input(Some(AgentId::generate()));
+        read.send(Ok(screenshot("bWluZQ=="))).unwrap();
+        assert!(app.reads_images(), "leaving waits for the other one");
+        assert!(app.leave_input().contains(&IMAGE_NOT_KEPT.to_owned()));
+        drop(unread);
+        let kept = app.journal().unwrap().projection();
+        let images = kept.draft(None).map(|draft| draft.images().to_vec());
+        assert_eq!(images, Some(vec![json!(screenshot("bWluZQ=="))]));
+    }
+
+    #[test]
+    fn a_rewind_behind_another_chat_tells_what_made_way() {
+        const PROMPT: &str = "went back to this";
+        let mut app = test_app();
+        app.input_box.set_input("mine".into());
+        app.persist_input();
+        app.swap_input(Some(AgentId::generate()));
+        app.finish_root_rewind(PROMPT.into());
+        assert!(app.input_box.is_empty());
+        assert!(app.last_notice().unwrap().contains("mine"));
+        app.swap_input(None);
+        assert_eq!(app.input_box.buffer.value(), PROMPT);
+    }
+
+    #[test]
+    fn a_draft_of_another_chat_keeps_its_image_in_the_next_worker() {
+        let (mut old, mut next) = (test_app(), test_app());
+        let child = Some(AgentId::generate());
+        old.persist_input();
+        old.swap_input(child);
+        old.input_box.attach_image(screenshot("bWluZQ=="));
+        old.swap_input(None);
+        old.refresh_session_projection();
+        next.persist_input();
+        Arc::make_mut(&mut next.state.projection).id = old.state.projection.id;
+        old.phase = Phase::WorkerLost { restarts: true };
+        next.take_over_input(&mut old);
+
+        next.swap_input(child);
+        next.input_box.set_input("a caption".into());
+        next.persist_input();
+
+        let kept = next.journal().unwrap().projection();
+        let kept = kept.draft(child).unwrap();
+        assert_eq!((kept.text(), kept.images().len()), ("a caption", 1));
+    }
+
     const REFUSED: &str = "refused";
 
     type Step = (&'static str, fn(&mut User));
@@ -839,7 +977,14 @@ mod tests {
         ("clears the input", User::clear),
         ("the worker is replaced", User::replace_worker),
         ("the worker is replaced", User::replace_worker),
+        ("looks at another chat", User::switch_chat),
+        ("looks at another chat", User::switch_chat),
+        ("edits a queued message", User::edit_queued),
+        ("the queue answers", User::answer_queued),
+        ("an agent drops a message", User::drop_message),
     ];
+
+    type QueueReply = flume::Sender<Result<Option<Removed>, String>>;
 
     struct Waiting {
         reply: flume::Sender<Result<(), String>>,
@@ -860,6 +1005,11 @@ mod tests {
         given: usize,
         sent: Arc<Mutex<Vec<Submission>>>,
         waiting: Vec<Waiting>,
+        /// Queued messages on their way back into the input.
+        taken: Vec<(QueueReply, Submission)>,
+        child: Option<AgentId>,
+        /// The chat that is taken back.
+        rewound: Option<AgentId>,
         reading: Vec<(flume::Sender<Result<ImageSource, String>>, String)>,
         /// On earlier visits, and on leaving.
         shown: String,
@@ -867,6 +1017,13 @@ mod tests {
         other: MakimaId,
         network: MakimaId,
         did: Vec<&'static str>,
+    }
+
+    fn both([main, child]: [Submission; 2]) -> Submission {
+        Submission {
+            text: format!("{} {}", main.text, child.text),
+            images: [main.images, child.images].concat(),
+        }
     }
 
     fn words(text: &str) -> impl Iterator<Item = String> {
@@ -891,6 +1048,9 @@ mod tests {
                 given: 0,
                 sent: Arc::default(),
                 waiting: Vec::new(),
+                taken: Vec::new(),
+                child: Some(AgentId::generate()),
+                rewound: None,
                 reading: Vec::new(),
                 shown: String::new(),
                 is_cut: false,
@@ -905,28 +1065,107 @@ mod tests {
             format!("{kind}{}", self.given)
         }
 
-        fn draft(&self) -> Submission {
-            let kept = self.app.journal().unwrap().projection();
-            let read = |image: &Value| ImageSource::deserialize(image).unwrap();
-            kept.draft(None)
-                .map_or_else(Submission::empty, |draft| Submission {
-                    text: draft.text().to_owned(),
-                    images: draft.images().iter().map(read).collect(),
-                })
+        fn draft(&self, chat: Option<AgentId>) -> Submission {
+            found_draft(&self.app.journal().unwrap().projection(), chat)
         }
 
-        fn write_as(&self, client: MakimaId, draft: &Submission) {
+        /// Of the main chat and the child.
+        fn drafts(&self) -> [Submission; 2] {
+            [None, self.child].map(|chat| self.draft(chat))
+        }
+
+        /// Everything in an input box, also of a chat that was not opened yet.
+        fn held(&self) -> Submission {
+            let typed = [None, self.child].map(|chat| {
+                if chat == self.app.loaded_chat {
+                    return self.app.input_box.typed();
+                }
+                self.app.parked_inputs.get(&chat).map_or_else(
+                    || found_draft(&self.app.state.projection, chat),
+                    ParkedInput::typed,
+                )
+            });
+            both(typed)
+        }
+
+        fn write_as(&self, client: MakimaId, chat: Option<AgentId>, draft: &Submission) {
             let images = draft.images.iter().map(|image| json!(image)).collect();
             let journal = self.app.journal().unwrap();
-            journal.set_draft(client, None, Some(draft.text.clone()), Some(images));
+            journal.set_draft(client, chat, Some(draft.text.clone()), Some(images));
+        }
+
+        fn write_both(&self, client: impl Fn() -> MakimaId, drafts: &[Submission; 2]) {
+            for (chat, draft) in [None, self.child].into_iter().zip(drafts) {
+                self.write_as(client(), chat, draft);
+            }
+        }
+
+        fn switch_chat(&mut self) {
+            let chat = match self.app.loaded_chat {
+                None => self.child,
+                Some(_) => None,
+            };
+            self.with_app(|app| app.swap_input(chat));
+        }
+
+        fn some_sent(&mut self) -> Option<Submission> {
+            let mut sent = self.sent.lock_unpoisoned();
+            let index = self.random.usize(..sent.len().max(1));
+            (index < sent.len()).then(|| sent.remove(index))
+        }
+
+        fn edit_queued(&mut self) {
+            if self.is_cut || self.app.phase.is_rewinding() || !self.app.input_box.is_empty() {
+                return;
+            }
+            let Some(sent) = self.some_sent() else {
+                return;
+            };
+            // Only the worker knows its images.
+            if !sent.images.is_empty() {
+                return self.sent.lock_unpoisoned().push(sent);
+            }
+            let (reply, late) = Unanswered::late_for_test();
+            let text = sent.text.clone();
+            self.taken.push((reply, sent));
+            self.with_app(|app| app.take_back_once(Err(late), text));
+        }
+
+        fn answer_queued(&mut self) {
+            if self.is_cut || self.app.phase == Phase::Rewinding(Rewind::Commits) {
+                return;
+            }
+            if let Some((reply, Submission { text, images })) = self.random.choice(&self.taken) {
+                let _ = reply.try_send(Ok(Some(Removed {
+                    text: text.clone(),
+                    images: images.clone(),
+                })));
+            }
+        }
+
+        fn drop_message(&mut self) {
+            if self.is_cut || self.app.phase == Phase::Rewinding(Rewind::Commits) {
+                return;
+            }
+            let main = self.app.chats[0].agent_id;
+            let agent = if self.random.bool() { main } else { self.child };
+            if let (Some(agent), Some(Submission { text, images })) = (agent, self.some_sent()) {
+                self.with_app(|app| {
+                    app.take_back_dropped(DroppedPrompt {
+                        agent,
+                        text,
+                        images,
+                    });
+                });
+            }
         }
 
         /// Without a connection, what the app writes gets lost.
         fn with_app(&mut self, act: impl FnOnce(&mut App)) {
-            let before = self.draft();
+            let before = self.drafts();
             act(&mut self.app);
             if self.is_cut {
-                self.write_as(self.network, &before);
+                self.write_both(|| self.network, &before);
             }
         }
 
@@ -939,6 +1178,7 @@ mod tests {
             self.waiting
                 .retain(|waiting| !waiting.reply.is_disconnected());
             self.reading.retain(|(read, _)| !read.is_disconnected());
+            self.taken.retain(|(reply, _)| !reply.is_disconnected());
             if !self.is_cut {
                 self.app.refresh_session_projection();
             }
@@ -974,9 +1214,11 @@ mod tests {
                 text: text.trim().to_owned(),
                 images,
             };
-            if self.app.phase.is_rewinding() || self.app.reads_images() || sent.is_empty() {
+            let reads_images = !self.app.image_paste_rx.is_empty();
+            if self.app.phase.is_rewinding() || reads_images || sent.is_empty() {
                 return;
             }
+            let chat = self.app.loaded_chat;
             let is_delivered = self.random.bool();
             let (reply, late) = Unanswered::late_for_test();
             self.waiting.push(Waiting {
@@ -990,12 +1232,12 @@ mod tests {
                     text: sent.text.clone(),
                     images: sent.images.clone(),
                     is_delivered,
-                    chat: None,
+                    chat,
                 };
                 let taken = sent.clone();
                 app.once_taken(Err(late), on_its_way, move |app, answer| match answer {
                     Ok(()) => all.lock_unpoisoned().push(taken),
-                    Err(error) => app.give_back(taken.text, taken.images, &error),
+                    Err(error) => app.give_back_to(chat, taken.text, taken.images, &error),
                 });
                 app.accept_submission(&sent);
             });
@@ -1020,7 +1262,7 @@ mod tests {
             self.frame();
             let text = self.name("other");
             let images = vec![screenshot(&self.name("their-image"))];
-            self.write_as(self.other, &Submission { text, images });
+            self.write_as(self.other, None, &Submission { text, images });
         }
 
         /// Not between an answer and the draft that follows from it: nobody can
@@ -1041,14 +1283,20 @@ mod tests {
                 Phase::Rewinding(Rewind::Commits) => {
                     self.app.phase.end_rewind();
                     if let Some(prompt) = self.fork() {
-                        self.app.finish_root_rewind(prompt);
+                        match self.rewound {
+                            None => self.app.finish_root_rewind(prompt),
+                            Some(child) => self.app.finish_child_rewind(child, prompt),
+                        }
                     }
                 }
                 Phase::Rewinding(Rewind::Looks) if self.random.bool() => {
                     self.app.phase.end_rewind();
                 }
                 Phase::Rewinding(Rewind::Looks) => self.app.phase.rewind(Rewind::Commits),
-                _ => self.app.phase.rewind(Rewind::Looks),
+                _ => {
+                    self.rewound = self.app.loaded_chat;
+                    self.app.phase.rewind(Rewind::Looks);
+                }
             }
         }
 
@@ -1060,7 +1308,7 @@ mod tests {
                 text: prompt.clone(),
                 images: Vec::new(),
             };
-            self.write_as(MakimaId::generate(), &draft);
+            self.write_as(MakimaId::generate(), self.rewound, &draft);
             Some(prompt)
         }
 
@@ -1078,19 +1326,20 @@ mod tests {
             if !self.is_cut || self.app.phase.is_rewinding() {
                 return;
             }
-            let found = self.draft();
+            let found = self.drafts();
             let mut next = test_app();
             next.hold_draft();
             let mut old = mem::replace(&mut self.app, next);
-            self.write_as(MakimaId::generate(), &found);
+            self.write_both(MakimaId::generate, &found);
             self.app.restore_resumed_session();
             Arc::make_mut(&mut self.app.state.projection).id = old.state.projection.id;
             old.phase = Phase::WorkerLost { restarts: true };
             self.app.take_over_input(&mut old);
             self.waiting.clear();
+            self.taken.clear();
             self.remember_notices(&old);
             self.is_cut = false;
-            self.go_on_with(&self.app.input_box.typed());
+            self.go_on_with(&self.held());
         }
 
         fn remember_notices(&mut self, app: &App) {
@@ -1119,10 +1368,10 @@ mod tests {
         /// Whoever comes back finds the draft, whose ever it is, and goes on
         /// with it.
         fn leave_and_come_back(&mut self) {
-            let before = self.draft();
+            let before = self.drafts();
             let mut told = self.app.leave_input();
             if self.is_cut {
-                self.write_as(self.network, &before);
+                self.write_both(|| self.network, &before);
                 told.extend(self.app.draft_not_kept());
             }
             let told = told.join("\n");
@@ -1134,10 +1383,12 @@ mod tests {
             self.shown += &told;
             self.shown += "\n";
             self.waiting.clear();
+            self.taken.clear();
             if self.app.phase == Phase::Rewinding(Rewind::Commits) {
                 self.fork();
             }
-            let found = self.draft();
+            let drafts = self.drafts();
+            let found = both(drafts.clone());
             // Who leaves without a connection cannot clear the draft.
             let is_found = |cleared: &String| {
                 words(&found.text)
@@ -1150,9 +1401,9 @@ mod tests {
             let old = mem::replace(&mut self.app, test_app());
             self.remember_notices(&old);
             self.app.hold_draft();
-            self.write_as(MakimaId::generate(), &found);
+            self.write_both(MakimaId::generate, &drafts);
             self.app.restore_resumed_session();
-            assert!(self.app.input_box.typed() == found, "{}", self.story());
+            assert!(self.app.input_box.typed() == drafts[0], "{}", self.story());
             self.is_cut = false;
             self.other = MakimaId::generate();
             self.go_on_with(&found);
@@ -1169,6 +1420,7 @@ mod tests {
             let shown = notices.fold(self.shown.clone(), |shown, notice| shown + notice + "\n");
             let sent = self.sent.lock_unpoisoned();
             let waiting = self.waiting.iter().map(|waiting| &waiting.sent);
+            let waiting = waiting.chain(self.taken.iter().map(|(_, sent)| sent));
             let kept: Vec<&Submission> = sent.iter().chain(waiting).chain([held]).collect();
             for name in words(&held.text).chain(names(&held.images)) {
                 let is_back = self.cleared.contains(&name);
@@ -1197,7 +1449,7 @@ mod tests {
             let counts = counts.filter_map(|rest| rest.split(')').next()?.parse::<usize>().ok());
             assert!(gone <= counts.sum(), "{gone} images are lost. {story}");
 
-            let draft = self.draft();
+            let draft = self.draft(None);
             let texts = words(&draft.text).map(|text| self.texts.contains(&text));
             let images = names(&draft.images).map(|image| self.images.contains(&image));
             let mine: Vec<bool> = texts.chain(images).collect();
@@ -1212,7 +1464,7 @@ mod tests {
             // Some things happen before the next frame.
             if self.random.u8(..4) > 0 {
                 self.frame();
-                self.check(&self.app.input_box.typed());
+                self.check(&self.held());
             }
         }
     }

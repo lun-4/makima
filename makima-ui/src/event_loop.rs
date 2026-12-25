@@ -871,7 +871,7 @@ impl<'t> EventLoop<'t> {
                     unsaved.push(error);
                     let theirs = self.sessions.iter();
                     let theirs = theirs.filter(|rt| rt.ctx.worker.is_same(&ctx.worker));
-                    unsaved.extend(theirs.filter_map(|rt| rt.app.draft_not_kept()));
+                    unsaved.extend(theirs.flat_map(|rt| rt.app.draft_not_kept()));
                     continue;
                 }
             };
