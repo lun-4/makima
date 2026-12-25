@@ -24,8 +24,9 @@ mod glibc {
 
     use tracing::info;
 
-    /// Blocks for some 10 to 100 ms, and locks one heap after the other
-    /// meanwhile, so a thread that allocates can wait for a part of that.
+    /// Blocks for 40 to 450 ms after a session of 300 MB, the longer the
+    /// busier the machine, and locks one heap after the other meanwhile. A
+    /// thread that allocates can wait for a part of that.
     pub(super) fn trim(loaded_bytes: usize) {
         let started = Instant::now();
         // SAFETY: the call takes no pointer and locks what it changes.
