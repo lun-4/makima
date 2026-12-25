@@ -234,7 +234,8 @@ local function start_cut(self)
     self.head[1] = utf8_prefix(lines[1], #lines == 1 and self.max_bytes or head_bytes)
     head_end = 1
   end
-  self.head_bytes, self.tail_lines, self.tail_bytes = head_bytes, tail_lines, tail_bytes
+  -- A limit below zero keeps no line, and the ring needs a slot.
+  self.head_bytes, self.tail_lines, self.tail_bytes = head_bytes, math.max(tail_lines, 0), tail_bytes
   self.tail, self.tail_first, self.tail_last, self.tail_used = {}, 0, -1, 0
   self.lines = nil
   for i = head_end + 1, #lines do

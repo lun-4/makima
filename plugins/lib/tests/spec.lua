@@ -2062,6 +2062,16 @@ case("collector_lets_go_of_lines_that_leave_the_tail", function()
   end
 end)
 
+case("collector_takes_a_line_limit_below_zero", function()
+  for _, max_lines in ipairs({ 0, -1, -2 }) do
+    local collector = require("makima.output_limits").collector(max_lines, 500)
+    for i = 1, 5 do
+      collector:append(tostring(i))
+    end
+    eq(collector:result(), "[truncated 5 lines, 9 bytes]", max_lines .. " lines")
+  end
+end)
+
 case("collector_gives_a_single_long_line_the_whole_budget", function()
   local max_bytes = 200
   local result = collect(1000, max_bytes, { string.rep("q", 500) }):result()
