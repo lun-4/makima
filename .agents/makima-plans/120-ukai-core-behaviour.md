@@ -47,6 +47,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **start-3** `-32002` offers the other copies. Without any, it is only a reason. *A offers a choice of nothing. New.*
 - **start-4** Whatever fails, the text stays, with the reason.
 - **start-5** A thread that is not in the list yet is opening for 2 seconds, then it is not there. *W says at once that it is not there.*
+- **start-6** What the user writes while the thread starts is not in it. It stays in the form for the next one, and a notice says so.
 
 ## Follow
 
@@ -73,8 +74,8 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **items-8** A running call shows its last lines. A diff that does not fit asks for a snapshot. *W shows the first 12 lines if there is no buffer.*
 - **items-9** A record that cannot be read costs only itself. *W loses the rest of the chunk.*
 - **items-10** Messages of old logs without an agent are of the main one. *W loses them.*
-- **items-11** A lost background job failed.
 - **items-11** A resend writes a `compaction` that begins with ids that are known. What follows the last of them takes the place of what was there, without a note, and a rewind finds the ids where they were.
+- **items-11** A lost background job failed.
 
 ## Live text
 
@@ -109,9 +110,9 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **send-7** Blanks at the ends go. Nothing is no message, but pictures alone are one.
 - **send-8** To leave a thread closes its stream once the worker has what was sent. If the link breaks before, it is the draft of that thread, and a notice says so. *W: notice only.*
 - **send-9** An app that goes to the background keeps the network until what was sent has arrived, for 30 seconds at most. After that it is as with a link that breaks. *A let go at once.*
-
 - **send-10** A message that the worker has and the agent does not is kept here until its request is answered. If somebody else stops the agent or goes back meanwhile, the answer says `dropped`: the text is in the field again, and a notice says why.
 - **send-11** A subagent that is dormant is woken before a message or a change of its setup goes to it. If that fails, the message is back in the field.
+
 ## Pictures
 
 - **image-1** They go before the text.
@@ -129,8 +130,8 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **stop-2** They come back in the order they waited. One that went in already is stopped with its turn, without a word. *A may turn the order around when the link breaks: it goes through a `HashMap`. New.*
 - **stop-3** Nothing is stopped without a link, and a notice says so.
 - **stop-4** A message whose references are still being replaced was not sent yet. A stop takes it back, behind those that waited. *New.*
-
 - **stop-5** A message that a stop caught in the queue before anybody listed it comes back with the answer to its request, which says `dropped`. What came back out of the queue does not come a second time.
+
 ## Drafts, history
 
 - **draft-1** Each thread has its own, with pictures, while the client runs.
@@ -158,6 +159,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **dialog-5** A plan is offered when it is written and the agent rests. Closed, it stays away until the next such turn, or until the user wants it.
 - **shell-1** `!make` runs in a shell of the machine, and the agent reads the output with the next message. It does not with `!!make`. Stop ends both.
 - **shell-2** They are in no journal, so they are on screen only while the thread is open. One that the link was lost for has failed.
+- **shell-3** One that runs when the user leaves the thread goes on, and its link stays until it is over.
 
 ## Failures
 
@@ -167,9 +169,9 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **fail-4** A failed compaction counts. A cancelled one does not.
 - **fail-5** It is known to who was not there: the journal has it, in the `state` record with `change.kind` `turn`. *Nobody reads that. The study says it is known only to who was there, which is wrong, so no new field of `InputState` is needed.*
 - **fail-6** A `control_error` is a notice.
+- **fail-7** While the machine cannot save the thread (`save_error` of `session/state`), its status says so before anything else, and the bars get it too.
 
 ## Folder gone
-- **fail-7** While the machine cannot save the thread (`save_error` of `session/state`), its status says so before anything else, and the bars get it too.
 
 - **folder-1** It is read page by page through the daemon.
 - **folder-2** Live text, "Working" and the queue go. *W keeps them.*

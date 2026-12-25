@@ -47,6 +47,8 @@ const MARK: char = '@';
 const QUOTE: char = '"';
 /// After these, a name in quotes may have blanks in it.
 const QUOTED: [&str; 2] = ["project:\"", "node:\""];
+const WRITTEN_SINCE: &str =
+    "What you wrote while the thread started is not in it. It is there for the next one.";
 const NOT_UNDERSTOOD: &str = "the daemon answered something that this version does not know";
 
 #[derive(Default)]
@@ -85,6 +87,8 @@ pub(crate) struct Form {
     listing: Option<AskId>,
     problem: Option<String>,
     step: Step,
+    /// What was in the field when the user pressed the button.
+    started_text: String,
     /// To be on screen next.
     started: Option<String>,
     shown: Option<NewThread>,
@@ -122,8 +126,10 @@ impl Form {
             NewThreadAction::Start => {
                 let text = self.writing.field().text.trim();
                 if !text.is_empty() {
+                    let text = text.to_owned();
+                    self.started_text.clone_from(&self.writing.field().text);
                     self.step = Step::Routing;
-                    self.ask_way(turn, text.to_owned());
+                    self.ask_way(turn, text);
                 }
             }
         }
@@ -160,7 +166,8 @@ impl Form {
 
     fn keep_draft(&self, known: &mut Known) {
         let text = &self.writing.field().text;
-        if known.drafts.get(Drafts::NEW_THREAD) != text {
+        let is_starting = matches!(self.step, Step::Routing | Step::Starting { .. });
+        if !is_starting && known.drafts.get(Drafts::NEW_THREAD) != text {
             known.stored.starting = None;
         }
         known.drafts.set(Drafts::NEW_THREAD, text);
@@ -317,7 +324,15 @@ impl Form {
             Ok(answer) => match read::<Started>(turn.out, START, answer) {
                 Some(Started { thread }) => {
                     turn.known.stored.starting = None;
-                    self.writing.change(String::new(), 0);
+                    // What was written since is not in the thread.
+                    let text = &self.writing.field().text;
+                    let since = text.strip_prefix(&self.started_text).unwrap_or(text);
+                    let since = since.trim_start().to_owned();
+                    if !since.is_empty() {
+                        turn.out.notice(WRITTEN_SINCE.to_owned(), false);
+                    }
+                    let caret = since.len();
+                    self.writing.change(since, caret);
                     self.keep_draft(turn.known);
                     self.started = self.is_open.then_some(thread);
                     self.close();
@@ -851,6 +866,20 @@ mod tests {
         meanwhile(&mut desk);
         let second = started_id(&mut desk, "fix it", machine);
         assert_eq!(second == first, is_same);
+    }
+
+    #[test_case(" fix it  and test it", "and test it" ; "behind_it")]
+    #[test_case("something else", "something else" ; "in_its_place")]
+    fn what_is_written_while_a_thread_starts_is_kept(text: &str, expected: &str) {
+        let mut desk = starting();
+        write(&mut desk, OPENED, text);
+        desk.answer(START, &json!({ "machine": "desk", "thread": THREAD }));
+        desk.wait(1);
+        let told = shown(&mut desk).notices;
+        act(&mut desk, NewThreadAction::Open { project: None });
+        desk.wait(1);
+        assert_eq!(form(&mut desk).field.text, expected);
+        assert_eq!(told, [WRITTEN_SINCE]);
     }
 
     #[test]
