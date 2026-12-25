@@ -882,6 +882,28 @@ fn records() -> [StoredAgentRecord; RETAINED_AGENTS] {
     .unwrap()
 }
 
+fn reporting_spec() -> StoredAgentSpec {
+    StoredAgentSpec {
+        model: Default::default(),
+        system: String::new(),
+        replace_system: false,
+        tools: Vec::new(),
+        audience: String::new(),
+        mcp: false,
+        output_schema: None,
+        name: None,
+        silent: false,
+        auto_deliver: true,
+        inherit_provider: true,
+        plugin: None,
+        fork: None,
+        mode_ceiling: StoredModeCeiling {
+            restrict_write_to: None,
+            tools: None,
+        },
+    }
+}
+
 fn journal(records: &[StoredAgentRecord]) -> Arc<SessionJournal> {
     let journal = Arc::new(SessionJournal::default());
     let saved_config = StoredAgentConfig {
@@ -1757,23 +1779,13 @@ fn widened_restored_ceiling_fails_before_actor_or_journal_mutation(write: bool) 
         let mut records = records();
         let id = records[1].id;
         records[1].spec = Some(StoredAgentSpec {
-            model: Default::default(),
-            system: String::new(),
-            replace_system: false,
-            tools: Vec::new(),
-            audience: String::new(),
-            mcp: false,
-            output_schema: None,
-            name: None,
             silent: true,
             auto_deliver: false,
-            inherit_provider: true,
-            plugin: None,
-            fork: None,
             mode_ceiling: StoredModeCeiling {
                 restrict_write_to: write.then(|| "allowed".into()),
                 tools: (!write).then(|| vec!["read".into()]),
             },
+            ..reporting_spec()
         });
         let journal = journal(&records);
         let before = journal.checkpoint_snapshot().unwrap();
@@ -3227,6 +3239,103 @@ fn restored_exact_and_latest_waits_pin_the_admission_before_activation(fail: boo
         } else {
             assert!(matches!(exact, crate::TurnOutcome::Completed { .. }));
         }
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+    });
+}
+
+/// After a restart an agent can go on with its turn before its child is back.
+/// It waits for that child all the same, and gets the report in that turn,
+/// also when the child cannot come back.
+#[test_case(false; "activated")]
+#[test_case(true; "activation_failed")]
+fn a_restored_parent_waits_for_a_child_that_is_not_back_yet(fail: bool) {
+    smol::block_on(async {
+        let [root, mut parent, ..] = records();
+        parent.spec = Some(reporting_spec());
+        let child = StoredAgentRecord {
+            depth: parent.depth + 1,
+            spec: Some(reporting_spec()),
+            ..test_record(AgentId::generate(), Some(parent.id))
+        };
+        let records = [root, parent.clone(), child.clone()];
+        let journal = journal(&records);
+        let turns = [parent.id, child.id].map(|agent| (agent, TurnId::generate()));
+        journal
+            .commit(JournalCommit {
+                changes: turns
+                    .map(|(agent, turn)| JournalChange {
+                        agent: Some(agent),
+                        generation: 0,
+                        change: StateChange::Admitted {
+                            turn,
+                            origin: StoredTurnOrigin::Plugin,
+                        },
+                    })
+                    .into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let manager = restore(&journal, AgentLimits::default()).unwrap();
+
+        let (waiting, waits) = flume::bounded(1);
+        let (joined, reports) = flume::bounded(1);
+        let backend = MockBackend::STRICT.with_turn(move |_, context, _, _| {
+            let (waiting, joined) = (waiting.clone(), joined.clone());
+            Box::pin(async move {
+                let inbox = context.inbox.unwrap();
+                inbox.instructions_submitted();
+                {
+                    let mut join = inbox.join_children();
+                    waiting
+                        .send(poll_once(join.as_mut()).await.is_none())
+                        .unwrap();
+                    join.await;
+                }
+                joined.send(inbox.drain_completions().len()).unwrap();
+                BackendResult::EnteredRun(TurnOutcome::completed(
+                    context.agent_id,
+                    context.turn_id.unwrap(),
+                    TokenUsage::default(),
+                    0,
+                    DoneReason::EndTurn,
+                ))
+            })
+        });
+        let reporting = |backend: MockBackend| ResidentAgent {
+            backend: Box::new(backend),
+            initialize: Some(Box::new(|initialization: ResidentInitialization| {
+                Box::pin(async move {
+                    initialization
+                        .configure_parent_delivery(true)
+                        .map_err(|error| ReactivationError::Initialization(error.to_string()))
+                })
+            })),
+            ..resident()
+        };
+        manager
+            .ensure_resident_with(parent.id, |_| async { Ok(reporting(backend)) })
+            .await
+            .unwrap();
+        assert!(waits.recv_async().await.unwrap());
+
+        let activated = manager
+            .ensure_resident_with(child.id, |_| async {
+                if fail {
+                    return Err(ReactivationError::Initialization(
+                        INITIALIZATION_ERROR.into(),
+                    ));
+                }
+                Ok(reporting(completing_backend()))
+            })
+            .await;
+        assert_eq!(activated.is_err(), fail);
+        if fail {
+            manager
+                .fail_restored_turns(child.id, INITIALIZATION_ERROR.into())
+                .await
+                .unwrap();
+        }
+        assert_eq!(reports.recv_async().await.unwrap(), 1);
         assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }

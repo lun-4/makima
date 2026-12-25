@@ -225,6 +225,59 @@ impl AgentManagerHandle {
         })
     }
 
+    /// Waits until recovery has reactivated those of {children} that report
+    /// to their parent and have an unfinished turn, or has failed that turn.
+    /// Until then such a child has no ticket that its parent could wait for.
+    pub(crate) async fn wait_for_restored_children(&self, children: &[AgentId]) {
+        for (child, turn) in self.restoring_children(children) {
+            let target = self.reference(child);
+            let restored = self.wait_for_restored_turn(&target, turn, |reference| {
+                self.resolve_result_payload(reference)
+            });
+            if let Err(error) = restored.await {
+                warn!(agent_id = %child, %turn, %error, "restored child could not be waited for");
+            }
+        }
+    }
+
+    fn restoring_children(&self, children: &[AgentId]) -> Vec<(AgentId, TurnId)> {
+        let dormant: Vec<_> = {
+            let graph = self.lock_graph();
+            children
+                .iter()
+                .filter(|child| {
+                    graph
+                        .nodes
+                        .get(child)
+                        .is_some_and(|node| node.lifecycle == GraphLifecycle::Dormant)
+                })
+                .collect()
+        };
+        if dormant.is_empty() {
+            return Vec::new();
+        }
+        let view = match self.0.journal.snapshot().fold() {
+            Ok(view) => view,
+            Err(error) => {
+                warn!(%error, "restored children could not be read");
+                return Vec::new();
+            }
+        };
+        dormant
+            .into_iter()
+            .filter(|child| {
+                view.agents
+                    .get(child)
+                    .and_then(|record| record.spec.as_ref())
+                    .is_some_and(|spec| spec.auto_deliver && !spec.silent)
+            })
+            .filter_map(|child| {
+                let (turn, _) = view.scopes.get(&Some(*child))?.admitted.last_key_value()?;
+                Some((*child, *turn))
+            })
+            .collect()
+    }
+
     pub(super) fn settle_pending_continuations(
         &self,
         agent_id: AgentId,

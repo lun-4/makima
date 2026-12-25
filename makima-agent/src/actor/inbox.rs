@@ -279,6 +279,10 @@ impl TurnInbox for ActorTurnInbox {
             if !self.is_managed_child() {
                 return;
             }
+            if let Ok(node) = current.node_snapshot() {
+                let manager = current.manager();
+                manager.wait_for_restored_children(&node.children).await;
+            }
             let mut skipped = Vec::new();
             while let Some((child_id, ticket)) = Self::unsettled_reporting_child(current, &skipped)
             {
