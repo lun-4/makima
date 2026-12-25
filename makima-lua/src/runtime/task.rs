@@ -72,6 +72,8 @@ pub(crate) struct TaskCell {
     kill_grace: Duration,
     /// When the watchdog last found the task doomed.
     poked_at: Cell<Option<Instant>>,
+    /// When the watchdog first poked the task since it was last polled.
+    held_since: Cell<Option<Instant>>,
     /// How far waiting moved `kill_at` back so far.
     forgiven: Cell<Duration>,
     /// Shared with the call's context, so a permission prompt pauses the
@@ -223,6 +225,7 @@ impl TaskCell {
             kill_at: Cell::new(None),
             kill_grace: KILL_GRACE,
             poked_at: Cell::new(None),
+            held_since: Cell::new(None),
             forgiven: Cell::default(),
             deadline: RefCell::new(Deadline::from(deadline)),
             deadline_secs: Cell::new(None),
@@ -296,6 +299,14 @@ impl TaskCell {
                 stamp.is_some().then_some(reason)
             }
         }
+    }
+
+    /// Whether the task has run for a whole grace without a pause, cancelled or
+    /// not. All other tasks wait for it.
+    pub(super) fn holds_thread(&self, now: Instant) -> bool {
+        let since = self.held_since.get().unwrap_or(now);
+        self.held_since.set(Some(since));
+        now - since >= self.kill_grace
     }
 
     /// The task yielded, so its grace starts over: a task parked in an await
@@ -710,7 +721,11 @@ impl<F: Future> Future for ScopedFuture<F> {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
         let this = self.project();
-        lock_cell(this.handle).renew_kill_grace();
+        {
+            let cell = lock_cell(this.handle);
+            cell.renew_kill_grace();
+            cell.held_since.take();
+        }
         let prev = this.lua.set_app_data::<TaskHandle>(Arc::clone(this.handle));
         let _mutation_task =
             ActiveMutationTask(MUTATION_TASK.replace(Some(Arc::clone(this.handle))));

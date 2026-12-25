@@ -706,3 +706,64 @@ fn jobwait_on_a_flooding_job_lets_other_tools_run() {
     let err = flood.join().unwrap().unwrap_err();
     assert!(err.contains(FLOOD_STOPPED), "{err}");
 }
+
+/// One call runs a command, and another one loops and holds the Lua thread. The
+/// command of a cancelled call ends all the same.
+#[cfg(unix)]
+#[test]
+fn a_cancelled_job_ends_while_something_holds_the_lua_thread() {
+    use rustix::process::{Pid, test_kill_process_group};
+
+    let reg = fresh_registry();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (pid, looping) = (dir.path().join("pid"), dir.path().join("looping"));
+    let tool = |name: &str, handler: String| {
+        format!(
+            r#"makima.api.register_tool({{
+                name = "{name}", description = "{name}", schema = {MINIMAL_SCHEMA},
+                audiences = {{ "main" }}, handler = function() {handler} end,
+            }})"#
+        )
+    };
+    let runs = format!(
+        r#"makima.fn.jobwait(assert(makima.fn.jobstart("echo $$ > '{}'; kill -STOP $$")))"#,
+        pid.display()
+    );
+    let loops = format!(
+        r#"makima.fn.jobwait(assert(makima.fn.jobstart("echo > '{}'"))) while true do end"#,
+        looping.display()
+    );
+    let source = tool("runs", runs) + "\n" + &tool("loops", loops);
+    host.load_source("holds_the_thread", &source).unwrap();
+    let start = |name: &'static str| {
+        let (trigger, token) = CancelToken::new();
+        let mut ctx = makima_agent::tools::test_support::stub_ctx(&AgentMode::Build);
+        ctx.registry = Arc::clone(&reg);
+        ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
+        ctx.cancel = token;
+        let call = smol::spawn(async move {
+            run_as(name.to_owned(), name, &json!({}), &ctx, CallOrigin::Model).await
+        });
+        (trigger, call)
+    };
+    let (cancel_runs, runs) = start("runs");
+    let group = poll_until_within(CANCEL_TEST_TIMEOUT, "the command must run", || {
+        let pid = std::fs::read_to_string(&pid).ok()?;
+        Pid::from_raw(pid.trim().parse().ok()?)
+    });
+    let (cancel_loops, loops) = start("loops");
+    poll_until_within(CANCEL_TEST_TIMEOUT, "the other call must run", || {
+        looping.exists().then_some(())
+    });
+
+    cancel_runs.cancel();
+
+    poll_until_within(HANG_GUARD, "the command must end", || {
+        test_kill_process_group(group).is_err().then_some(())
+    });
+    assert!(!loops.is_finished(), "the thread is still held");
+    cancel_loops.cancel();
+    block_on(loops);
+    block_on(runs);
+}

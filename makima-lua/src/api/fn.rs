@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use event_listener::{Event, Listener};
+use makima_agent::cancel::CancelToken;
 use makima_agent::shell::{ResolvedShell, command};
 #[cfg(test)]
 use makima_config::Shell;
@@ -29,7 +30,8 @@ use crate::api::util::lua_serde::{
 use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
 use crate::plugin_permissions::PluginPermissions;
 use crate::runtime::{
-    LUA_MEMORY_LIMIT, active_task_id, job_task_id, loading_plugin_generation, with_jobs,
+    LUA_MEMORY_LIMIT, active_task, active_task_id, job_task_id, loading_plugin_generation,
+    lock_cell, with_jobs,
 };
 
 const READER_BUF_SIZE: usize = 8 * 1024;
@@ -105,6 +107,8 @@ struct JobMeta {
     _queue: QueueOwner,
     /// Stdout and stderr lines a timed-out `jobwait` read, for the next one.
     waited_lines: (Vec<String>, Vec<String>),
+    /// Of the task that started the job, until the job is killed for it.
+    cancel: Option<CancelToken>,
 }
 
 /// A child no thread waits for yet. Dropping it kills and reaps the child, so
@@ -133,6 +137,7 @@ pub(crate) struct JobSpawn {
     /// Longest line a reader hands on; the rest of a longer line is skipped
     /// unread. `None` is [`DEFAULT_MAX_LINE_BYTES`].
     pub max_line_bytes: Option<usize>,
+    pub cancel: Option<CancelToken>,
 }
 
 #[derive(Default)]
@@ -451,6 +456,7 @@ impl JobStore {
                 event_rx: Some(events),
                 _queue: queue,
                 waited_lines: Default::default(),
+                cancel: spawn.cancel,
             },
         );
 
@@ -605,6 +611,16 @@ impl JobStore {
                 on_exit,
             } = job.callbacks;
             release_keys(lua, [on_stdout, on_stderr, on_exit].into_iter().flatten());
+        }
+    }
+
+    /// Kills the jobs of cancelled tasks, which cannot do it themselves while
+    /// something else holds the Lua thread.
+    pub(crate) fn kill_cancelled(&mut self) {
+        for job in self.jobs.values_mut() {
+            if job.cancel.take_if(|cancel| cancel.is_cancelled()).is_some() {
+                kill_job(job);
+            }
         }
     }
 
@@ -891,8 +907,9 @@ pub(crate) fn kill_process_group(pid: u32) {
 ///     for each stderr line.
 ///   `on_exit` (function?) called with `(job_id, code)` when the process finishes.
 ///   `owner` (string?) job lifetime. `"task"` (default) ends the job with
-///     the current call. `"plugin"` keeps it alive until the plugin unloads
-///     or reloads.
+///     the current call. When that is cancelled and other Lua code runs on
+///     for half a second without a pause, the job is killed right away.
+///     `"plugin"` keeps it alive until the plugin unloads or reloads.
 ///   `max_line_bytes` (integer?) longest line delivered, in bytes. A longer
 ///     line is cut at a UTF-8 boundary and ends in `...`, and its rest is
 ///     skipped without being read into memory (default and `0`: 64 MiB).
@@ -926,6 +943,8 @@ fn jobstart(
         cwd,
         env: env.unwrap_or_default(),
         max_line_bytes: max_line_bytes.filter(|max| *max > 0),
+        cancel: matches!(owner, JobOwner::Task(_))
+            .then(|| lock_cell(&active_task(lua)).cancel.clone()),
         ..JobSpawn::default()
     };
     let register = |callback: Option<Function>| {
@@ -1333,6 +1352,7 @@ mod tests {
                     event_rx: Some(events),
                     _queue: queue,
                     waited_lines: Default::default(),
+                    cancel: None,
                 },
             );
         });
@@ -1780,6 +1800,7 @@ mod tests {
                     event_rx: None,
                     _queue: QueueOwner(Arc::default()),
                     waited_lines: Default::default(),
+                    cancel: None,
                 },
             );
         });
@@ -1813,6 +1834,7 @@ mod tests {
                 event_rx: None,
                 _queue: QueueOwner(Arc::default()),
                 waited_lines: Default::default(),
+                cancel: None,
             },
         );
         assert_eq!(Arc::strong_count(&capture), 2);

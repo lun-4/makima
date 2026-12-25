@@ -1,5 +1,6 @@
 use super::INTERRUPT_DEADLINE_MSG;
 use super::task::{KillReason, TaskHandle, lock_cell};
+use crate::api::r#fn::JobStore;
 use mlua::{Lua, ffi};
 use std::ffi::c_int;
 use std::panic::catch_unwind;
@@ -121,7 +122,13 @@ pub(super) fn interrupt_reason(state: *mut ffi::lua_State) -> Option<&'static st
         return Some(INTERRUPT_SHUTDOWN_MSG);
     }
     let handle = lua.app_data_ref::<TaskHandle>()?;
-    let reason = lock_cell(&handle).kill_due(Instant::now())?;
+    let now = Instant::now();
+    if lock_cell(&handle).holds_thread(now)
+        && let Ok(Some(mut jobs)) = lua.try_app_data_mut::<JobStore>()
+    {
+        jobs.kill_cancelled();
+    }
+    let reason = lock_cell(&handle).kill_due(now)?;
     Some(match reason {
         KillReason::Cancelled => INTERRUPT_CANCELLED_MSG,
         KillReason::Deadline => INTERRUPT_DEADLINE_MSG,
