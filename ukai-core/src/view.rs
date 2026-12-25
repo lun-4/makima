@@ -449,6 +449,7 @@ pub struct Draft {
 pub struct Attached {
     /// From [`ComposeAction::Attach`](crate::ComposeAction::Attach), or a new one above all of
     /// those for a picture that came back with its message.
+    /// [`ThreadAction::Attachment`](crate::ThreadAction::Attachment) gets it.
     pub id: u32,
     pub name: String,
     pub is_read: bool,

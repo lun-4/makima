@@ -19,7 +19,7 @@ use crate::{
     view::Agent,
     wire::{
         AgentRecord, Block, Change as StateChange, JobCall, JobResult, Maybe, Message, ModeName,
-        ModelName, Picture, Record, Thinking,
+        ModelName, Picture, Record, Thinking, TurnOutcome,
     },
 };
 
@@ -130,8 +130,8 @@ pub(crate) struct Change {
     pub(crate) calls: Vec<String>,
     /// Agents that went back, with how many items are as they were.
     pub(crate) kept: Vec<(String, usize)>,
-    /// Agents whose turn ended, with the reason if it failed.
-    pub(crate) turns: Vec<(String, Option<String>)>,
+    /// Agents whose turn ended.
+    pub(crate) turns: Vec<(String, TurnOutcome)>,
 }
 
 /// Something that a later record can go back to.
@@ -150,6 +150,9 @@ struct Conversation {
     last: Option<usize>,
     /// The places of what is shown in `pieces`.
     shown: Vec<usize>,
+    /// Of the last turn that ended.
+    outcome: Option<TurnOutcome>,
+    /// Why it failed, until something new begins.
     failure: Option<String>,
 }
 
@@ -331,6 +334,12 @@ impl Journal {
         failed.filter_map(|it| Some((it.agent.as_str(), it.failure.as_deref()?)))
     }
 
+    /// How the last turn of each agent ended.
+    pub(crate) fn outcomes(&self) -> impl Iterator<Item = (&str, &TurnOutcome)> {
+        let ended = self.conversations.iter();
+        ended.filter_map(|it| Some((it.agent.as_str(), it.outcome.as_ref()?)))
+    }
+
     fn settle(&mut self, call: String, outcome: Outcome) {
         self.ended.insert(call.clone());
         self.outcomes.insert(call, outcome);
@@ -415,9 +424,11 @@ impl Journal {
     fn stand(&mut self, agent: String, generation: u64, now: StateChange, change: &mut Change) {
         match now {
             StateChange::Turn { result } => {
-                let failure = result.outcome.reason().map(str::to_owned);
-                self.of(&agent).failure.clone_from(&failure);
-                change.turns.push((agent, failure));
+                let outcome = result.outcome;
+                let conversation = self.of(&agent);
+                conversation.failure = outcome.reason().map(str::to_owned);
+                conversation.outcome = Some(outcome.clone());
+                change.turns.push((agent, outcome));
             }
             StateChange::Job { id, call, result } => self.work_on(id, call, result, change),
             StateChange::Admitted { turn } => {
@@ -686,7 +697,7 @@ mod tests {
     fn turn(failure: Option<&str>) -> Value {
         let failure = failure.map(|reason| json!({ "user_message": reason }));
         json!({ "t": "state", "d": { "agent": ROOT,
-            "change": { "kind": "turn", "result": { "outcome": { "failure": failure } } } } })
+            "change": { "kind": "turn", "result": { "outcome": { "turn_id": "t", "failure": failure } } } } })
     }
 
     fn apply(journal: &mut Journal, record: &Value) -> Change {

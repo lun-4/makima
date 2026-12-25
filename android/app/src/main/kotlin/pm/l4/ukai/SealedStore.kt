@@ -25,14 +25,25 @@ private const val KEY_BITS = 256
 private const val TAG_BITS = 128
 private const val NONCE_BYTES = 12
 
-/**
- * The key of this phone and what it knows of the machines, encrypted by a key that does not leave the
- * phone's key store. The file is in no backup, and would be of no use in one.
- */
-class SealedStore(context: Context) : Store {
-    private val file = AtomicFile(File(context.noBackupFilesDir, "phone"))
+/** Where each slot of the core is. The first one was all there was once, and still has its name. */
+private val FILES = mapOf("ukai.core" to "phone", "ukai.drafts" to "drafts")
 
-    override fun load(): ByteArray? {
+/**
+ * The key of this phone, what it knows of the machines and what was not sent, encrypted by a key that
+ * does not leave the phone's key store. The files are in no backup, and would be of no use in one.
+ */
+class SealedStore(private val context: Context) : Store {
+    override fun load(): Map<String, String> =
+        FILES.keys.mapNotNull { slot -> read(file(slot))?.let { slot to it.decodeToString() } }.toMap()
+
+    override fun save(slot: String, text: String?) {
+        val file = file(slot)
+        if (text == null) file.delete() else write(file, text.encodeToByteArray())
+    }
+
+    private fun file(slot: String) = AtomicFile(File(context.noBackupFilesDir, FILES.getValue(slot)))
+
+    private fun read(file: AtomicFile): ByteArray? {
         val sealed = try {
             file.readFully()
         } catch (_: FileNotFoundException) {
@@ -52,8 +63,7 @@ class SealedStore(context: Context) : Store {
         }
     }
 
-    override fun save(bytes: ByteArray) {
-        if (bytes.isEmpty()) return file.delete()
+    private fun write(file: AtomicFile, bytes: ByteArray) {
         failing {
             val cipher = Cipher.getInstance(CIPHER)
             cipher.init(Cipher.ENCRYPT_MODE, known() ?: made())
@@ -90,6 +100,6 @@ class SealedStore(context: Context) : Store {
     } catch (error: GeneralSecurityException) {
         throw StoreException.Failed("The key store of this phone failed: ${textOf(error)}")
     } catch (error: IOException) {
-        throw StoreException.Failed("The key of this phone cannot be stored: ${textOf(error)}")
+        throw StoreException.Failed("This phone cannot store it: ${textOf(error)}")
     }
 }

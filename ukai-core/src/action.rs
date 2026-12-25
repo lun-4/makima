@@ -133,6 +133,12 @@ pub enum ThreadAction {
         item: u32,
         picture: u32,
     },
+    /// Get one of [`Draft::pictures`](crate::view::Draft::pictures) that is read, in the same way.
+    /// Those that came back with their message are only here.
+    Attachment {
+        question: QuestionId,
+        id: u32,
+    },
     Compose(ComposeAction),
     /// End the turn. What waits comes back into the field.
     Stop,
@@ -204,10 +210,15 @@ pub enum ComposeAction {
         media_type: String,
         bytes: u64,
     },
-    /// The picture in base64, or why it cannot be read.
+    /// The picture was read. `data` is in base64.
     Attached {
         id: u32,
-        data: Result<String, String>,
+        data: String,
+    },
+    /// It cannot be read.
+    Unreadable {
+        id: u32,
+        reason: String,
     },
     Detach {
         id: u32,

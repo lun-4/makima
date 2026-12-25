@@ -11,7 +11,7 @@ use crate::{
     part::{Part, Turn},
     questions::{Answered, Asker, Questions},
     revocation::Revoking,
-    stored::{Drafts, SLOT, Stored},
+    stored::{DRAFTS_SLOT, Drafts, SLOT, Stored},
     thread::Threads,
     time::Time,
     values::SaveId,
@@ -76,6 +76,7 @@ impl Core {
 
     /// What there is to do after `input`, in this order.
     pub fn handle(&mut self, now: Time, input: Input) -> Vec<Effect> {
+        self.known.drafts.now = now;
         self.take(now, input);
         if self.network.deadline().is_some_and(|at| at <= now) {
             let mut turn = turn_of(now, &mut self.known, &mut self.out);
@@ -96,7 +97,7 @@ impl Core {
         self.threads.look_around(&mut turn);
         self.pass_on(now);
         self.save();
-        self.known.drafts.save(now, &mut self.out);
+        self.known.drafts.save(&mut self.out);
         self.show();
         self.tell_deadline(now);
         self.out.take()
@@ -179,6 +180,15 @@ impl Core {
             }
             Input::Joined { node } => self.known.node = Some(node),
             Input::Saved { save, problem } => self.was_saved(now, save, problem),
+            Input::Stored { slot, text } if slot == DRAFTS_SLOT => {
+                if let Err(problem) = self.known.drafts.merge(text.as_deref()) {
+                    self.out.log(format!(
+                        "another tab saved drafts that cannot be read: {problem}"
+                    ));
+                }
+                self.threads.drafts_changed(&self.known);
+            }
+            Input::Stored { .. } => {}
             Input::Drawn => self.is_drawing = false,
             // Its timer is gone, also when it came too early.
             Input::Tick => self.wake_at = None,

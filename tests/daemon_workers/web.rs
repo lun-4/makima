@@ -44,6 +44,19 @@ fn assert_quiet(page: &Page) {
     assert_eq!(page.complaints(), Vec::<String>::new());
 }
 
+/// Threads that rest, by their titles.
+fn start_threads(desk: &mut Machine, titles: &[&str]) {
+    for title in titles {
+        let new = New {
+            prompt: Some((*title).to_owned()),
+            ..on(&desk.node)
+        };
+        let thread = desk.start(new).unwrap().thread;
+        desk.home.provider.next_turn().finish(ANSWER);
+        desk.host.wait_idle(&thread);
+    }
+}
+
 fn send(page: &Page, text: &str) {
     page.click("Message");
     page.write(text);
@@ -139,15 +152,7 @@ fn a_message_waits_for_its_picture(leaves: bool) {
     let providers = desk.home.place.config().join("providers.toml");
     let config = fs::read_to_string(&providers).unwrap();
     fs::write(providers, format!("{config}supports_vision = true\n")).unwrap();
-    for title in ["alpha", "beta"] {
-        let new = New {
-            prompt: Some(title.to_owned()),
-            ..on(&desk.node)
-        };
-        let thread = desk.start(new).unwrap().thread;
-        desk.home.provider.next_turn().finish(ANSWER);
-        desk.host.wait_idle(&thread);
-    }
+    start_threads(&mut desk, &["alpha", "beta"]);
     let browser = Browser::start();
     let page = desk.browse(&browser, Screen::Desktop);
     page.eval(SLOW_FILES);
@@ -175,6 +180,90 @@ fn a_message_waits_for_its_picture(leaves: bool) {
         page.wait_until("document.querySelector('.composer .pictures') === null");
     }
     turn.finish("seen");
+    assert_quiet(&page);
+    drop(browser);
+    desk.stop();
+}
+
+/// Each tab saves all drafts of the browser at once, and hears what the other one saved.
+#[test]
+fn two_tabs_keep_the_drafts_of_both() {
+    const FIRST: &str = "half a thought";
+    const SECOND: &str = "another one";
+    let has = |text: &str| {
+        let text = json!(text);
+        format!("document.querySelector('.composer textarea')?.value === {text}")
+    };
+    let mut desk = Machine::new();
+    start_threads(&mut desk, &["alpha", "beta"]);
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Desktop);
+    let other = browser.open(&format!("http://{}/", desk.web()), Screen::Desktop);
+    for (tab, title, text) in [(&page, "alpha", FIRST), (&other, "beta", SECOND)] {
+        tab.wait_for_text(title);
+        tab.click(title);
+        tab.wait_until("document.querySelector('.composer') !== null");
+        tab.click("Message");
+        tab.write(text);
+    }
+    let both = json!([FIRST, SECOND]);
+    let are_saved =
+        format!("{both}.every((it) => localStorage['ukai.drafts']?.includes(it) ?? false)");
+    page.wait_until(&are_saved);
+    page.reload();
+    page.wait_until(&has(FIRST));
+    page.click("beta");
+    page.wait_until(&has(SECOND));
+
+    // Both have the same thread on screen now, and what is sent in one is no draft in the other.
+    page.click("Send");
+    let turn = desk.home.provider.next_turn();
+    assert!(turn.request.contains(SECOND));
+    other.wait_until(&has(""));
+    turn.finish(ANSWER);
+    other.click("alpha");
+    other.wait_until(&has(FIRST));
+    for tab in [&page, &other] {
+        assert_quiet(tab);
+    }
+    drop(browser);
+    desk.stop();
+}
+
+/// The page has no file for a picture that came out of the queue.
+#[test]
+fn a_picture_that_comes_back_is_shown() {
+    const LOOK: &str = "look at it";
+    const SHOWN: &str = "document.querySelector('.composer .pictures img')?.naturalWidth === 1";
+    let mut desk = Machine::new();
+    desk.home.let_it_see();
+    let new = New {
+        prompt: Some(PROMPT.to_owned()),
+        ..New::default()
+    };
+    desk.start(new).unwrap();
+    let turn = desk.home.provider.next_turn();
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Desktop);
+    page.click(PROMPT);
+    page.wait_until("document.querySelector('.composer') !== null");
+    page.wait_for_text(WORKING);
+    let picture = desk.home.place.0.join("pixel.png");
+    fs::write(&picture, PICTURE).unwrap();
+    page.attach(&picture);
+    page.wait_until(SHOWN);
+    send(&page, LOOK);
+    page.wait_until("document.querySelector('.queue li') !== null");
+    page.wait_until("document.querySelector('.composer .pictures') === null");
+    page.click(&format!("Edit: {LOOK}"));
+    page.wait_until(SHOWN);
+    page.click("Send");
+    page.wait_until("document.querySelector('.queue li') !== null");
+    turn.finish(ANSWER);
+    let turn = desk.home.provider.next_turn();
+    assert!(turn.request.contains(LOOK));
+    assert!(turn.request.contains("data:image/png;base64,iVBOR"));
+    turn.finish(ANSWER);
     assert_quiet(&page);
     drop(browser);
     desk.stop();

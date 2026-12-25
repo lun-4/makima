@@ -108,7 +108,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 ## Pictures
 
 - **image-1** They go before the text.
-- **image-2** They come back with their message, from a refusal and from the queue. *W loses them in a refusal. A has none.*
+- **image-2** They come back with their message, from a refusal and from the queue. *W loses them in a refusal. A has none.* The screen asks the core for those, since it has no file for them. If the link breaks while one is taken out of the queue, its pictures are lost, and a notice says so.
 - **image-3** PNG, JPEG, GIF and WebP up to 20 MB, 120 MB of base64 in one message, and only for a model with `vision`.
 - **image-4** A message waits for pictures that are still read. If one cannot be read, it does not go out.
 
@@ -126,6 +126,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 
 - **draft-1** Each thread has its own, with pictures, while the client runs.
 - **draft-2** The text outlives the client, on this device. **ASK LUNA (2).** *W keeps it until the page goes, as the docs say. T shares it with all clients through the session.*
+- **draft-3** Two tabs of a browser have the same drafts. Of each thread the text that was written last counts, in both, also when it was sent. The form for a new thread keeps what is on screen, as two tabs may start two threads.
 - **history-1** What was sent is pushed into the history of the worker's machine and can be recalled. *A does neither.*
 
 ## Slash commands
@@ -178,7 +179,7 @@ Found bugs worth a fix in today's clients, if the core takes long: stop-1 and se
 
 ## The scenarios
 
-123 files. A client passes one if every step holds. The core passes all of them, natively and as `ukai-core.wasm`, and every client runs that.
+125 files. A client passes one if every step holds. The core passes all of them, natively and as `ukai-core.wasm`, and every client runs that.
 
 The messages are recordings of real daemons and workers (`tests/daemon_workers`), some with one field changed. Records, ids and order are as they came. The Rust types read all of them and write them back the same, but for the four that are unknown on purpose (`from_the_future`). That check was a throwaway test.
 
@@ -209,6 +210,7 @@ Every step is one of these. Time passes only with `wait`.
 | `{"hello": ..}` | the answer to each `_ukai/hello` from now on. At first that is `parts/welcome.json` |
 | `{"dial": node, "relay": r}`, `{"only_dial": node}`, `{"no_dial": true}` | what is being dialed |
 | `{"link": node, "up": s}` or `"fails": reason` | the dial is answered. `s` is the stream on which nodes greet each other |
+| `{"stored": slot, "is": ..}` | another tab saved this |
 | `{"image": name, "is": "read"}` or `"failed"` | a picture that was still being read |
 | `{"keys": n}` | the client has used so many keys |
 

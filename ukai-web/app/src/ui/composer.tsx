@@ -1,20 +1,15 @@
-import { type ClipboardEvent, type DragEvent, type KeyboardEvent, useEffect, useRef, useState } from "react";
+import { type ClipboardEvent, type DragEvent, type KeyboardEvent, useEffect, useRef } from "react";
 import type { Attached, ComposeAction } from "../generated/core.ts";
 import { PICTURES } from "../pictures.ts";
 import type { Here } from "./thread.tsx";
 import { TextField, isTouch } from "./field.tsx";
 import { Completions, useChoices } from "./parts.tsx";
-import { useShell } from "./use.ts";
+import { usePicture, useShell } from "./use.ts";
 
-function Preview({ picture: { id, name }, remove }: { picture: Attached; remove: () => void }) {
-  const file = useShell().pictures.file(id);
-  const [url, setUrl] = useState<string>();
-  useEffect(() => {
-    if (!file) return;
-    const made = URL.createObjectURL(file);
-    setUrl(made);
-    return () => URL.revokeObjectURL(made);
-  }, [file]);
+function Preview({ thread, picture, remove }: { thread: string; picture: Attached; remove: () => void }) {
+  const { id, name } = picture;
+  const { pictures } = useShell();
+  const url = usePicture(() => pictures.blob(thread, id), [pictures, thread, id]);
   return (
     <button type="button" aria-label={`Remove ${name}`} onClick={remove}>
       {url ? <img src={url} alt={name} /> : name}
@@ -82,7 +77,12 @@ export function Composer({ here }: { here: Here }) {
       {pictures.length > 0 && (
         <div className="pictures">
           {pictures.map((picture) => (
-            <Preview key={picture.id} picture={picture} remove={() => compose({ detach: { id: picture.id } })} />
+            <Preview
+              key={picture.id}
+              thread={id}
+              picture={picture}
+              remove={() => compose({ detach: { id: picture.id } })}
+            />
           ))}
         </div>
       )}

@@ -1,34 +1,50 @@
-//! What crosses to the app. Times are in milliseconds since 1970.
+//! What crosses to the app: the views and actions of the core, where their documentation is, and
+//! [`Core`]. The compiler checks that the types here are those of the core.
 
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+    thread,
+};
+
+use flume::Sender;
+use serde_json::{from_str, json};
 use thiserror::Error;
+pub use ukai_core_host::{
+    Action, ComposeAction, Key, NewThreadAction, PermissionChoice, QuestionId, Raw, RevokeAction,
+    SourceAnswer, ThreadAction, Time, View, Written,
+    view::{
+        Agent, Ask, Attached, Choice, Contact, Copying, Draft, Fate, Field, Item, Live, Machine,
+        MachineChoice, Model, NewThread, Notice, Place, Placement, Project, ProjectCopy, Question,
+        QuestionOption, Queued, Revocation, Setup, StartQuestion, Status, Surface, Thread,
+        ThreadLink, ThreadPart, ThreadState, ToolState, Waiting,
+    },
+};
+use ukai_core_host::{Input, Screen, Start};
+
+use crate::shell::{self, Asking, NO_CORE, Order};
+
+const THREAD_NAME: &str = "ukai-phone";
+/// What a worker folds of a call's output, by kind of tool. A phone opens a call to see all of it.
+const TOOL_KINDS: [&str; 9] = [
+    "bash",
+    "code_execution",
+    "task_spawn",
+    "index",
+    "grep",
+    "read",
+    "write",
+    "web",
+    "other",
+];
+const ALL_LINES: usize = 100_000;
 
 /// The text is for the user.
 #[derive(Clone, Debug, Error, Eq, PartialEq, uniffi::Error)]
 #[uniffi(flat_error)]
 pub enum CoreError {
-    /// The user shut this phone out, for good.
-    #[error("{0}")]
-    Refused(String),
-    #[error("not connected")]
-    NotConnected,
     #[error("{0}")]
     Failed(String),
-}
-
-/// Why a text lets nobody in.
-#[derive(Clone, Debug, Error, Eq, PartialEq, uniffi::Error)]
-#[uniffi(flat_error)]
-pub enum TicketError {
-    #[error("This is not a code for a new device, or only a part of one.")]
-    NoTicket,
-    #[error(
-        "This code comes from an older version of makima. Update makima on that machine, and make a new code there."
-    )]
-    Outdated,
-    #[error(
-        "This code does not say where the machine is. Check that the machine is online, and make a new code there."
-    )]
-    Nowhere,
 }
 
 #[derive(Clone, Debug, Error, Eq, PartialEq, uniffi::Error)]
@@ -45,334 +61,592 @@ impl From<uniffi::UnexpectedUniFFICallbackError> for StoreError {
     }
 }
 
-/// Keeps the key of this phone and what it knows. The app encrypts it.
+/// Keeps texts by the names of their slots, which hold the key of this phone and what it knows. The
+/// app encrypts them.
 #[uniffi::export(with_foreign)]
 pub trait Store: Send + Sync {
-    fn load(&self) -> Result<Option<Vec<u8>>, StoreError>;
-    /// In place of what was there. Empty once the machines are forgotten.
-    fn save(&self, bytes: Vec<u8>) -> Result<(), StoreError>;
+    fn load(&self) -> Result<HashMap<String, String>, StoreError>;
+    /// In place of what was in the slot. Without a text it is emptied. Called on any thread, one
+    /// call after the other.
+    fn save(&self, slot: String, text: Option<String>) -> Result<(), StoreError>;
 }
 
-/// Called on a thread of the core, one call after the other. A call that takes long holds up all
-/// others.
+/// Called on the thread of the core, which waits for it.
 #[uniffi::export(with_foreign)]
-pub trait CoreListener: Send + Sync {
-    fn contact(&self, contact: Contact);
-    /// Everything there is, whenever something of it changed.
-    fn world(&self, world: World);
-    /// Something to tell once. `thread` is what it is about.
-    fn notice(&self, text: String, is_error: bool, thread: Option<String>);
+pub trait Listener: Send + Sync {
+    fn show(&self, views: Vec<View>);
 }
 
-#[uniffi::export(with_foreign)]
-pub trait ThreadListener: Send + Sync {
-    /// Replaces everything from the index `from` on.
-    fn items(&self, from: u32, items: Vec<Item>);
-    /// What the agent writes now, whole. About once per frame at most.
-    fn live(&self, live: Live);
-    /// Everything that waits for an answer, the oldest first.
-    fn asks(&self, asks: Vec<Ask>);
-    fn status(&self, status: ThreadStatus);
-    fn link(&self, link: ThreadLink);
-    /// Once for each [`send`](crate::ThreadHandle::send).
-    fn sent(&self, id: u64, outcome: Sent);
-    /// A message that waited, and was taken back or its turn stopped. It is the user's again.
-    fn unqueued(&self, text: String);
+/// One for the whole app.
+#[derive(uniffi::Object)]
+pub struct Core {
+    orders: Sender<Order>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
-pub struct Ticket {
-    pub node: String,
-    pub secret: String,
-    /// Without one, the machine can be reached only on the network it was on.
-    pub relay: Option<String>,
-    /// Where the machine is without a relay: an ip, a colon and a port each.
-    pub direct: Vec<String>,
+#[uniffi::export]
+impl Core {
+    /// `name` is what other devices call this phone until the user says something else.
+    #[uniffi::constructor]
+    #[must_use]
+    pub fn new(name: String, store: Arc<dyn Store>, listener: Arc<dyn Listener>) -> Arc<Self> {
+        let start = Start {
+            stored: BTreeMap::new(),
+            text: String::new(),
+            is_served: false,
+            screen: Screen {
+                name,
+                needs_relay: false,
+                is_rich: false,
+                appearance: appearance(),
+            },
+        };
+        let (orders, received) = flume::unbounded();
+        let spawned = thread::Builder::new()
+            .name(THREAD_NAME.to_owned())
+            .spawn(move || shell::run(start, store, listener, &received));
+        if let Err(error) = spawned {
+            tracing::error!(%error, "the core has no thread");
+        }
+        Arc::new(Self { orders })
+    }
+
+    /// The user did something. Questions are asked with [`Self::ask`], and one in an action is
+    /// answered to nobody.
+    pub fn act(&self, action: Action) {
+        self.give(Input::Act(action));
+    }
+
+    /// The app is on screen, or still there and on another network.
+    pub fn awake(&self) {
+        self.give(Input::Awake);
+    }
+
+    /// The app went to the background.
+    pub fn asleep(&self) {
+        self.give(Input::Asleep);
+    }
+
+    /// Asks the daemon, in the shape of `ukai_protocol::Request`.
+    pub async fn ask(&self, method: String, params: Raw) -> Result<Raw, CoreError> {
+        let ask = |question| Action::Ask {
+            question: Some(question),
+            method,
+            params,
+        };
+        self.answer_to(Box::new(ask)).await
+    }
+
+    /// One of [`Draft::pictures`] of a thread, as its `type` and its `data` in base64.
+    pub async fn attachment(&self, thread: String, id: u32) -> Result<Raw, CoreError> {
+        let ask = move |question| Action::Thread {
+            thread,
+            act: ThreadAction::Attachment { question, id },
+        };
+        self.answer_to(Box::new(ask)).await
+    }
+
+    /// Why a text lets this phone in nowhere, or nothing if it has a code in it.
+    pub async fn ticket_problem(&self, text: String, needs_relay: bool) -> Option<String> {
+        let (reply, problem) = flume::bounded(1);
+        let _ = self.orders.send(Order::Check {
+            text,
+            needs_relay,
+            reply,
+        });
+        let problem = problem.into_recv_async().await;
+        problem.unwrap_or_else(|_| Some(NO_CORE.to_owned()))
+    }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, uniffi::Enum)]
+impl Core {
+    fn give(&self, input: Input) {
+        let _ = self.orders.send(Order::Input(input));
+    }
+
+    async fn answer_to(&self, ask: Asking) -> Result<Raw, CoreError> {
+        let (reply, answer) = flume::bounded(1);
+        let _ = self.orders.send(Order::Ask { ask, reply });
+        let answer = answer.into_recv_async().await;
+        let answer = answer.unwrap_or_else(|_| Err(NO_CORE.to_owned()));
+        answer.map_err(CoreError::Failed)
+    }
+}
+
+/// In the shape of `makima_protocol::tool::Appearance`. Bodies come as plain text, so no colour
+/// matters.
+fn appearance() -> Raw {
+    let output_lines: BTreeMap<&str, usize> = TOOL_KINDS.map(|kind| (kind, ALL_LINES)).into();
+    let appearance = json!({
+        "syntax": { "name": null, "author": null, "settings": {}, "scopes": [] },
+        "colors": {},
+        "output_lines": output_lines,
+    });
+    from_str(&appearance.to_string()).unwrap_or_default()
+}
+
+uniffi::custom_type!(Time, u64, {
+    remote,
+    lower: |time| time.0,
+    try_lift: |ms| Ok(Time(ms)),
+});
+uniffi::custom_type!(QuestionId, u32, {
+    remote,
+    lower: |question| question.0,
+    try_lift: |number| Ok(QuestionId(number)),
+});
+uniffi::custom_type!(Key, Vec<u8>, {
+    remote,
+    lower: |key| key.0.to_vec(),
+    try_lift: |bytes| Ok(Key(bytes.as_slice().try_into()?)),
+});
+// JSON.
+uniffi::custom_type!(Raw, String, {
+    remote,
+    lower: |raw| raw.text().to_owned(),
+    try_lift: |text| Ok(from_str(&text)?),
+});
+
+#[uniffi::remote(Enum)]
+pub enum Action {
+    Enroll {
+        ticket: String,
+        name: String,
+        key: Key,
+    },
+    Rename {
+        name: String,
+    },
+    Forget,
+    Ask {
+        question: Option<QuestionId>,
+        method: String,
+        params: Raw,
+    },
+    Revoke(RevokeAction),
+    NewThread(NewThreadAction),
+    Open {
+        thread: String,
+    },
+    Leave {
+        thread: String,
+    },
+    Thread {
+        thread: String,
+        act: ThreadAction,
+    },
+}
+
+#[uniffi::remote(Enum)]
+pub enum RevokeAction {
+    Open { machine: String },
+    Choose { key: String, is_kept: bool },
+    Confirm,
+    Close,
+}
+
+#[uniffi::remote(Record)]
+pub struct Written {
+    pub revision: u32,
+    pub text: String,
+    pub caret: u32,
+}
+
+#[uniffi::remote(Enum)]
+pub enum NewThreadAction {
+    Open { project: Option<String> },
+    Close,
+    Write(Written),
+    Take { choice: u32 },
+    Project { project: Option<String> },
+    Machine { machine: Option<String> },
+    Model { model: Option<String> },
+    Models { refresh: bool },
+    Start,
+    Answer(SourceAnswer),
+}
+
+#[uniffi::remote(Enum)]
+pub enum SourceAnswer {
+    No,
+    Copy,
+    From { machine: String },
+}
+
+#[uniffi::remote(Enum)]
+pub enum ThreadAction {
+    Earlier,
+    Agent {
+        agent: Option<String>,
+    },
+    Look {
+        call: String,
+        is_seen: bool,
+    },
+    Click {
+        call: String,
+        line: Option<u32>,
+    },
+    Picture {
+        question: QuestionId,
+        item: u32,
+        picture: u32,
+    },
+    Attachment {
+        question: QuestionId,
+        id: u32,
+    },
+    Compose(ComposeAction),
+    Stop,
+    Background,
+    DeleteQueued {
+        id: String,
+    },
+    EditQueued {
+        id: String,
+    },
+    Permit {
+        ask: String,
+        choice: PermissionChoice,
+    },
+    Answer {
+        ask: String,
+        answers: Option<Vec<Vec<String>>>,
+    },
+    Done {
+        ask: String,
+    },
+    Configure(Raw),
+    Surface {
+        name: String,
+        id: u64,
+        event: Raw,
+    },
+}
+
+#[uniffi::remote(Enum)]
+pub enum ComposeAction {
+    Write(Written),
+    Take {
+        choice: u32,
+    },
+    Recall {
+        is_older: bool,
+    },
+    Attach {
+        id: u32,
+        name: String,
+        media_type: String,
+        bytes: u64,
+    },
+    Attached {
+        id: u32,
+        data: String,
+    },
+    Unreadable {
+        id: u32,
+        reason: String,
+    },
+    Detach {
+        id: u32,
+    },
+    Send,
+    Unhold,
+}
+
+#[uniffi::remote(Enum)]
+pub enum PermissionChoice {
+    AllowOnce,
+    AllowThread,
+    AllowProject,
+    AllowAlways,
+    Deny,
+    DenyWithGuidance { guidance: String },
+}
+
+#[uniffi::remote(Enum)]
+pub enum View {
+    Contact(Contact),
+    Name(String),
+    Machines(Vec<Machine>),
+    Projects(Vec<Project>),
+    Threads(Vec<Thread>),
+    Warning(Option<String>),
+    Revocation(Option<Revocation>),
+    NewThread(Option<NewThread>),
+    Thread { thread: String, part: ThreadPart },
+    Notice(Notice),
+    Go(Place),
+}
+
+#[uniffi::remote(Enum)]
 pub enum Contact {
+    Out {
+        has_ticket: bool,
+        problem: Option<String>,
+    },
+    Enrolling,
     Connecting,
     Connected {
         machine: String,
-        /// Not through a relay.
-        direct: bool,
+        is_direct: bool,
     },
-    /// It is tried again by itself.
     Lost {
-        since_ms: u64,
+        since: Time,
         reason: String,
     },
-    /// Nothing is tried any more.
     Refused {
         reason: String,
     },
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, uniffi::Record)]
-pub struct World {
-    pub machines: Vec<Machine>,
-    pub projects: Vec<Project>,
-    /// The newest first.
-    pub threads: Vec<Thread>,
-    /// What the user has to do about the machine that answers.
-    pub warning: Option<String>,
+#[uniffi::remote(Record)]
+pub struct Notice {
+    pub text: String,
+    pub is_error: bool,
+    pub thread: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+#[uniffi::remote(Enum)]
+pub enum Place {
+    Thread { thread: String },
+    NewThread,
+}
+
+#[uniffi::remote(Record)]
 pub struct Machine {
     pub id: String,
     pub name: String,
-    pub online: bool,
-    /// A phone or a browser, on which nothing runs.
-    pub client_only: bool,
-    pub is_this_phone: bool,
+    pub is_online: bool,
+    pub is_client: bool,
+    pub answers: bool,
+    pub is_this_device: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+#[uniffi::remote(Record)]
+pub struct Revocation {
+    pub machine: String,
+    pub name: String,
+    pub fates: Vec<Fate>,
+    pub is_asking: bool,
+}
+
+#[uniffi::remote(Record)]
+pub struct Fate {
+    pub key: String,
+    pub label: String,
+    pub is_kept: bool,
+}
+
+#[uniffi::remote(Record)]
 pub struct Project {
     pub id: String,
     pub name: String,
     pub machine: String,
     pub path: String,
     pub copies: Vec<ProjectCopy>,
-    /// Copies on their way.
     pub copying: Vec<Copying>,
-    /// Machines on which its folder is gone.
     pub missing: Vec<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+#[uniffi::remote(Record)]
 pub struct ProjectCopy {
     pub machine: String,
     pub path: String,
     pub from: String,
-    pub copied_at_ms: u64,
+    pub copied_at: Time,
+    pub is_made_by_ukai: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+#[uniffi::remote(Record)]
 pub struct Copying {
     pub machine: String,
     pub bytes: u64,
     pub total: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+#[uniffi::remote(Record)]
 pub struct Thread {
     pub id: String,
     pub machine: String,
     pub project: Option<String>,
     pub title: String,
     pub cwd: String,
-    pub updated_at_ms: u64,
+    pub updated_at: Time,
     pub state: ThreadState,
-    /// Whether its machine is. The rest is as last heard otherwise.
-    pub online: bool,
-    /// Its folder is gone.
-    pub read_only: bool,
-    /// Tool calls that go on in the background.
+    pub is_online: bool,
+    pub is_read_only: bool,
     pub jobs: u64,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, uniffi::Enum)]
+#[uniffi::remote(Enum)]
 pub enum ThreadState {
-    Copying {
-        bytes: u64,
-        total: u64,
-    },
-    /// Without a worker. The next message starts one.
+    Copying { bytes: u64, total: u64 },
     Resting,
     Idle,
     Working,
     WaitsForPermission,
     WaitsForAnswer,
-    Failed {
-        reason: String,
-    },
+    Failed { reason: String },
 }
 
-/// Where a message goes.
-#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
-pub struct Route {
-    /// Without the mentions.
+#[uniffi::remote(Record)]
+pub struct Field {
+    pub revision: u32,
     pub text: String,
-    pub project: Option<String>,
-    pub machine: String,
-    /// The user named the machine, here or in the text.
-    pub machine_chosen: bool,
-    pub place: Placement,
-    pub warning: Option<String>,
-    pub machines: Vec<MachineChoice>,
+    pub caret: u32,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+#[uniffi::remote(Record)]
+pub struct Choice {
+    pub label: String,
+    pub detail: String,
+}
+
+#[uniffi::remote(Record)]
+pub struct NewThread {
+    pub field: Field,
+    pub choices: Vec<Choice>,
+    pub project: Option<String>,
+    pub machine: Option<String>,
+    pub is_machine_chosen: bool,
+    pub machines: Vec<MachineChoice>,
+    pub model: Option<String>,
+    pub models: Option<Vec<Model>>,
+    pub warnings: Vec<String>,
+    pub problem: Option<String>,
+    pub is_starting: bool,
+    pub question: Option<StartQuestion>,
+}
+
+#[uniffi::remote(Record)]
 pub struct MachineChoice {
     pub machine: String,
     pub name: String,
-    pub place: Placement,
+    pub placement: Placement,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Enum)]
+#[uniffi::remote(Enum)]
 pub enum Placement {
     Primary,
     HasCopy,
-    /// [`Core::copy_plan`](crate::Core::copy_plan) says how big.
-    WillCopy,
-    /// There is no project to place.
+    WillCopy { bytes: Option<u64> },
     Scratch,
     Offline,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
-pub struct CopyPlan {
-    /// The machine that would send it.
-    pub from: String,
-    pub files: u64,
-    pub bytes: u64,
-    pub warnings: Vec<String>,
-    /// The question to the user, if there is more to ask than the size.
-    pub question: Option<String>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+#[uniffi::remote(Record)]
 pub struct Model {
-    /// As in `provider/model`.
     pub id: String,
     pub provider: String,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, uniffi::Record)]
-pub struct NewThread {
-    /// It may still have mentions.
-    pub text: String,
-    pub project: Option<String>,
-    /// Only one that the user chose.
-    pub machine: Option<String>,
-    /// The machine's default when absent.
-    pub model: Option<String>,
-    /// The machine to copy the project from, as [`Started::ChooseSource`] offers them.
-    #[uniffi(default = None)]
-    pub copy_from: Option<String>,
-    /// The user agreed to the copy.
-    #[uniffi(default = false)]
-    pub confirmed: bool,
-}
-
-/// What came of starting a thread. Two of them ask first, and nothing was started then.
-#[derive(Clone, Debug, Eq, PartialEq, uniffi::Enum)]
-pub enum Started {
-    Thread {
-        machine: String,
-        id: String,
+#[uniffi::remote(Enum)]
+pub enum StartQuestion {
+    Copy {
+        from: String,
+        files: u64,
+        bytes: u64,
+        warnings: Vec<String>,
+        question: Option<String>,
     },
-    /// Start `next` once the user agreed.
-    ConfirmCopy {
-        next: NewThread,
-        plan: CopyPlan,
-    },
-    /// Start `next` with one of these in `copy_from`. They may be older or differ.
     ChooseSource {
-        next: NewThread,
         reason: String,
         copies: Vec<ProjectCopy>,
     },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, uniffi::Enum)]
+#[uniffi::remote(Enum)]
+pub enum ThreadPart {
+    Link(ThreadLink),
+    Title(String),
+    Agents {
+        agents: Vec<Agent>,
+        shown: Option<String>,
+    },
+    Items {
+        total: u32,
+        at: u32,
+        items: Vec<Item>,
+    },
+    Live(Live),
+    Body {
+        call: String,
+        text: String,
+        styled: Option<Raw>,
+    },
+    Asks(Vec<Ask>),
+    Status(Status),
+    Waiting(Waiting),
+    Draft(Draft),
+    Setup(Setup),
+    Surface(Surface),
+}
+
+#[uniffi::remote(Enum)]
+pub enum ThreadLink {
+    Opening,
+    Ready,
+    ReadOnly,
+    Lost { since: Time, reason: String },
+}
+
+#[uniffi::remote(Record)]
+pub struct Agent {
+    pub id: String,
+    pub name: String,
+}
+
+#[uniffi::remote(Enum)]
 pub enum Item {
     User {
         text: String,
-        images: u32,
+        pictures: u32,
     },
     Agent {
         text: String,
+        writer: Option<String>,
     },
     Thinking {
         text: String,
+        writer: Option<String>,
     },
     Note {
         text: String,
         is_error: bool,
     },
     Tool {
-        /// For [`tool_body`](crate::ThreadHandle::tool_body).
         call: String,
         name: String,
         header: String,
         state: ToolState,
-        /// The last lines of what it printed so far, and the first ones once it is done.
         lines: Vec<String>,
-        /// Only of calls that ended while the thread was open.
         duration_ms: Option<u64>,
     },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Enum)]
+#[uniffi::remote(Enum)]
 pub enum ToolState {
     Running,
     Done,
     Failed,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, uniffi::Record)]
+#[uniffi::remote(Record)]
 pub struct Live {
+    pub is_anew: bool,
     pub text: String,
     pub thinking: String,
-    /// The provider failed, and is asked again.
+    pub writer: Option<String>,
+    pub coming: Vec<String>,
     pub retry: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, uniffi::Record)]
-pub struct ThreadStatus {
-    pub working: bool,
-    /// What waits, in the order it goes in.
-    pub queued: Vec<Queued>,
-    /// Why the last turn came to nothing.
-    pub failure: Option<String>,
-}
-
-/// A message, or a compaction, that the agent does not have yet.
-#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
-pub struct Queued {
-    /// For [`delete_queued`](crate::ThreadHandle::delete_queued) and
-    /// [`edit_queued`](crate::ThreadHandle::edit_queued).
-    pub id: String,
-    pub text: String,
-    /// The app has no place for them, so such a message can only be deleted.
-    pub images: u32,
-    /// Tells the user when it goes in, if the machine says so.
-    pub waits: Option<String>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, uniffi::Enum)]
-pub enum ThreadLink {
-    Opening,
-    Ready,
-    /// The folder of the thread is gone, so nothing can be sent.
-    ReadOnly,
-    /// It is tried again by itself.
-    Lost {
-        since_ms: u64,
-        reason: String,
-    },
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, uniffi::Enum)]
-pub enum Sent {
-    /// The agent has it, or it waits in its queue.
-    Taken,
-    /// It is the user's again.
-    Returned { text: String, reason: String },
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, uniffi::Enum)]
+#[uniffi::remote(Enum)]
 pub enum Ask {
     Permission {
         id: String,
-        /// The agent that asks, unless it is the main one.
         from: Option<String>,
         tool: String,
-        /// What it wants to run.
         scope: String,
         choices: Vec<PermissionChoice>,
     },
@@ -381,8 +655,6 @@ pub enum Ask {
         from: Option<String>,
         questions: Vec<Question>,
     },
-    /// The user has to do something elsewhere, and then says so with
-    /// [`answer_other`](crate::ThreadHandle::answer_other).
     Other {
         id: String,
         from: Option<String>,
@@ -390,29 +662,78 @@ pub enum Ask {
     },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, uniffi::Enum)]
-pub enum PermissionChoice {
-    AllowOnce,
-    AllowThread,
-    AllowProject,
-    AllowAlways,
-    Deny,
-    /// Tells the agent what to do instead. Always possible, and never among the choices.
-    DenyWithGuidance {
-        guidance: String,
-    },
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+#[uniffi::remote(Record)]
 pub struct Question {
-    /// In Markdown.
     pub text: String,
-    pub many: bool,
+    pub takes_many: bool,
     pub options: Vec<QuestionOption>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+#[uniffi::remote(Record)]
 pub struct QuestionOption {
     pub label: String,
     pub description: Option<String>,
+}
+
+#[uniffi::remote(Record)]
+pub struct Status {
+    pub is_working: bool,
+    pub failure: Option<String>,
+}
+
+#[uniffi::remote(Record)]
+pub struct Waiting {
+    pub sending: Vec<String>,
+    pub queued: Vec<Queued>,
+}
+
+#[uniffi::remote(Record)]
+pub struct Queued {
+    pub id: String,
+    pub text: String,
+    pub pictures: u32,
+    pub goes_in: Option<String>,
+}
+
+#[uniffi::remote(Record)]
+pub struct Draft {
+    pub field: Field,
+    pub choices: Vec<Choice>,
+    pub pictures: Vec<Attached>,
+    pub is_held: bool,
+}
+
+#[uniffi::remote(Record)]
+pub struct Attached {
+    pub id: u32,
+    pub name: String,
+    pub is_read: bool,
+}
+
+#[uniffi::remote(Record)]
+pub struct Setup {
+    pub config: Option<Raw>,
+    pub allows_everything: bool,
+    pub modes: Raw,
+    pub models: Raw,
+}
+
+#[uniffi::remote(Record)]
+pub struct Surface {
+    pub name: String,
+    pub id: u64,
+    pub state: Option<Raw>,
+}
+
+#[cfg(test)]
+mod tests {
+    use makima_protocol::tool::Appearance;
+
+    use super::*;
+
+    #[test]
+    fn a_worker_reads_how_much_to_show() {
+        let appearance: Appearance = from_str(appearance().text()).unwrap();
+        assert_eq!(appearance.output_lines.len(), TOOL_KINDS.len());
+    }
 }

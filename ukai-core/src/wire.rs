@@ -667,15 +667,16 @@ record! {
 
 record! {
     /// The same in the journal and in a `SessionEvent`.
-    #[derive(Debug, Eq, PartialEq)]
+    #[derive(Clone, Debug, Eq, PartialEq)]
     pub(crate) struct TurnOutcome {
+        pub(crate) turn_id: String,
         /// Only of a turn that failed.
         pub(crate) failure: Option<TurnFailure>,
     }
 }
 
 record! {
-    #[derive(Debug, Eq, PartialEq)]
+    #[derive(Clone, Debug, Eq, PartialEq)]
     pub(crate) struct TurnFailure {
         pub(crate) user_message: String,
     }

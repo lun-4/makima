@@ -44,8 +44,8 @@ import kotlinx.coroutines.delay
 import net.ln4.ukai.core.Contact
 import net.ln4.ukai.core.Thread
 import net.ln4.ukai.core.ThreadState
-import net.ln4.ukai.core.World
 import pm.l4.ukai.Client
+import pm.l4.ukai.World
 import pm.l4.ukai.age
 import pm.l4.ukai.lostWords
 import pm.l4.ukai.machineName
@@ -93,7 +93,7 @@ fun HomeScreen(client: Client, list: LazyListState, actions: HomeActions) {
                         Heading("Waiting for you", Modifier.padding(start = SIDE, top = 6.dp, bottom = 8.dp), Look.colors.needs)
                     }
                     items(waiting, key = { it.id }) { thread ->
-                        WaitingCard(world, thread, client.waitingSince[thread.id] ?: thread.updatedAtMs, now, Modifier.animateItem()) { actions.answer(thread.id) }
+                        WaitingCard(world, thread, client.waitingSince[thread.id] ?: thread.updatedAt, now, Modifier.animateItem()) { actions.answer(thread.id) }
                     }
                 }
                 item(key = "filters") { Filters(world, project, machine, { project = it }, { machine = it }) }
@@ -129,9 +129,9 @@ fun ContactLine(client: Client) {
         }
         is Contact.Lost -> {
             val now by rememberNow(everyMs = 1000)
-            Banner(lostWords(contact.reason, contact.sinceMs, now), isLive = true)
+            Banner(lostWords(contact.reason, contact.since, now), isLive = true)
         }
-        is Contact.Connected, is Contact.Refused -> Unit
+        null, is Contact.Out, is Contact.Enrolling, is Contact.Connected, is Contact.Refused -> Unit
     }
 }
 
@@ -165,7 +165,7 @@ private fun WaitingCard(world: World, thread: Thread, sinceMs: ULong, now: Long,
 private fun ThreadRow(world: World, thread: Thread, now: Long, actions: HomeActions, modifier: Modifier) {
     val colors = Look.colors
     val trouble = trouble(thread)
-    val isBad = thread.online && (thread.readOnly || thread.state is ThreadState.Failed)
+    val isBad = thread.isOnline && (thread.isReadOnly || thread.state is ThreadState.Failed)
     Row(
         modifier
             .fillMaxWidth()
@@ -184,12 +184,12 @@ private fun ThreadRow(world: World, thread: Thread, now: Long, actions: HomeActi
                 Text(
                     thread.shownTitle,
                     Modifier.weight(1f),
-                    color = if (thread.online) colors.text else colors.dim,
+                    color = if (thread.isOnline) colors.text else colors.dim,
                     fontWeight = FontWeight.Medium,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Text(age(thread.updatedAtMs, now), Modifier.padding(start = 12.dp, top = 3.dp), style = Look.label, color = colors.dim)
+                Text(age(thread.updatedAt, now), Modifier.padding(start = 12.dp, top = 3.dp), style = Look.label, color = colors.dim)
             }
             val quiet = listOfNotNull(world.placeOf(thread), trouble.takeUnless { isBad })
             Text(quiet.joinToString(" · "), style = Look.small, color = colors.dim, maxLines = 2, overflow = TextOverflow.Ellipsis)

@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
+import android.os.Build
 import kotlinx.coroutines.MainScope
 import net.ln4.ukai.core.Core
 import net.ln4.ukai.core.Native
@@ -20,7 +21,7 @@ class UkaiApp : Application() {
 
     private fun real(): Client {
         Native.installContext(this)
-        return Client(scope) { Core(SealedStore(this), it) }
+        return Client(scope) { Core(Build.MODEL, SealedStore(this), it) }
     }
 
     private fun watchNetwork(client: Client) {

@@ -1041,6 +1041,13 @@ impl Thread {
                 });
                 answer_picture(turn, question, picture);
             }
+            ThreadAction::Attachment { question, id } => {
+                let picture = composer.picture(id).map(|it| ShownPicture {
+                    media_type: &it.media_type,
+                    data: &it.data,
+                });
+                answer_picture(turn, question, picture);
+            }
             ThreadAction::Compose(act) => self.compose(turn, composer, act),
             ThreadAction::Stop => self.stop(turn),
             ThreadAction::Background => {
@@ -1125,6 +1132,7 @@ impl Thread {
                 composer.attach(turn.out, id, picture, bytes);
             }
             ComposeAction::Attached { id, data } => composer.attached(turn.out, id, data),
+            ComposeAction::Unreadable { id, reason } => composer.unreadable(turn.out, id, &reason),
             ComposeAction::Detach { id } => composer.detach(id),
             ComposeAction::Send => {
                 let agent = self.agent().unwrap_or_default();
@@ -1461,11 +1469,26 @@ impl Threads {
                 self.deliver(turn, id);
                 self.sweep(turn);
             }
-            (_, _, ThreadAction::Picture { question, .. }) => answer_picture(turn, question, None),
-            (_, Some(composer), ThreadAction::Compose(ComposeAction::Attached { id, data })) => {
-                composer.attached(turn.out, id, data);
-            }
+            (
+                _,
+                _,
+                ThreadAction::Picture { question, .. } | ThreadAction::Attachment { question, .. },
+            ) => answer_picture(turn, question, None),
+            (_, Some(composer), ThreadAction::Compose(act)) => match act {
+                ComposeAction::Attached { id, data } => composer.attached(turn.out, id, data),
+                ComposeAction::Unreadable { id, reason } => {
+                    composer.unreadable(turn.out, id, &reason);
+                }
+                _ => {}
+            },
             _ => {}
+        }
+    }
+
+    /// Another core of this device wrote some of them.
+    pub(crate) fn drafts_changed(&mut self, known: &Known) {
+        for composer in self.composers.values_mut() {
+            composer.follow(known);
         }
     }
 
@@ -1695,6 +1718,7 @@ mod tests {
     const TEXT: &str = "hello";
     const IMAGE: u32 = 1;
     const PNG: &str = "image/png";
+    const DATA: &str = "aW1n";
     const REASON: &str = "the disk is full";
     const QUESTION: QuestionId = QuestionId(3);
     const TITLE: &str = "a title";
@@ -1737,6 +1761,24 @@ mod tests {
             bytes: 1,
         };
         compose(replay, attach);
+    }
+
+    fn read() -> ComposeAction {
+        ComposeAction::Attached {
+            id: IMAGE,
+            data: DATA.to_owned(),
+        }
+    }
+
+    fn unreadable() -> ComposeAction {
+        ComposeAction::Unreadable {
+            id: IMAGE,
+            reason: REASON.to_owned(),
+        }
+    }
+
+    fn from_raw(raw: &Raw) -> Value {
+        serde_json::from_str(raw.text()).unwrap()
     }
 
     /// A thread that is ready, on a page.
@@ -2032,10 +2074,48 @@ mod tests {
         );
     }
 
-    #[test_case(Ok(String::new()), &[SESSION_PROMPT, STATE_SET, STATE_GET] ; "goes_out_once_it_is_read")]
-    #[test_case(Err(REASON.to_owned()), &[] ; "stays_if_it_cannot_be_read")]
+    #[test]
+    fn a_picture_that_came_back_can_be_shown() {
+        let mut replay = ready();
+        attach(&mut replay);
+        compose(&mut replay, read());
+        let sent = compose(&mut replay, ComposeAction::Send);
+        let prompt = &Replay::written(&sent, WORKER)[0];
+        assert_eq!(prompt["method"], SESSION_PROMPT);
+        replay.give(Input::Drawn);
+        let error = json!({ "code": 1, "message": REASON });
+        let refused = json!({ "id": prompt["id"], "error": error });
+        let effects = replay.says(WORKER, &refused);
+        let effects = drawn(&mut replay, effects);
+        let views = Replay::views(&effects);
+        let id = views.iter().find_map(|view| match view {
+            View::Thread {
+                part: ThreadPart::Draft(draft),
+                ..
+            } => draft.pictures.first().map(|picture| picture.id),
+            _ => None,
+        });
+        let (question, id) = (QUESTION, id.unwrap());
+        assert_ne!(id, IMAGE);
+        let effects = replay.give(act(ThreadAction::Attachment { question, id }));
+        let picture = json!({ "type": PNG, "data": DATA }).to_string();
+        let shown = effects.iter().find_map(|effect| match effect {
+            Effect::Answer { answer, .. } => answer.as_ref().ok(),
+            _ => None,
+        });
+        let shown: Value = from_raw(shown.unwrap());
+        assert_eq!(shown.to_string(), picture);
+        // It is not there any more, and is answered for.
+        compose(&mut replay, ComposeAction::Detach { id });
+        let effects = replay.give(act(ThreadAction::Attachment { question, id }));
+        let answer = Err(NO_PICTURE.to_owned());
+        assert!(effects.contains(&Effect::Answer { question, answer }));
+    }
+
+    #[test_case(read(), &[SESSION_PROMPT, STATE_SET, STATE_GET] ; "goes_out_once_it_is_read")]
+    #[test_case(unreadable(), &[] ; "stays_if_it_cannot_be_read")]
     fn a_message_that_waits_for_a_picture_outlives_its_screen(
-        data: Result<String, String>,
+        picture: ComposeAction,
         expected: &[&str],
     ) {
         let mut replay = ready();
@@ -2044,7 +2124,7 @@ mod tests {
         compose(&mut replay, ComposeAction::Send);
         let thread = THREAD.to_owned();
         assert!(!closes(&replay.give(Input::Act(Action::Leave { thread }))));
-        let effects = compose(&mut replay, ComposeAction::Attached { id: IMAGE, data });
+        let effects = compose(&mut replay, picture);
         assert_eq!(methods(&effects, WORKER), expected);
         assert_eq!(closes(&effects), expected.is_empty());
     }

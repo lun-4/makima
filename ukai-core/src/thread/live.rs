@@ -8,6 +8,8 @@
 //! - After a stop, events up to the fence of `SESSION_CANCELLED` count for nothing.
 //! - Why a turn failed is also in the journal, in the `state` record with the change `turn`, for
 //!   whoever was away.
+//! - The end of a turn is told up to three times: by that record, an event, and the answer to each
+//!   message that was in it. The user may send something in between, so only the first one counts.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -18,7 +20,7 @@ use crate::{
     out::Out,
     thread::journal::{Change, Journal},
     view::{Live, Status, ThreadPart},
-    wire::{Happened, Happening},
+    wire::{Happened, Happening, TurnOutcome},
 };
 
 /// Stands for what was written while the link was gone. No worker says it again.
@@ -58,6 +60,8 @@ pub(crate) struct Lives {
     /// They may have written something while the link was gone.
     missed: BTreeSet<String>,
     failures: BTreeMap<String, String>,
+    /// How the last turn of each agent ended.
+    outcomes: BTreeMap<String, TurnOutcome>,
     /// The last presentation that counts for nothing, of agents that were stopped.
     fences: BTreeMap<String, u64>,
     was_ready: bool,
@@ -91,10 +95,11 @@ impl Lives {
             }
             Happening::CallStarted { .. } | Happening::Compacting => self.sent(agent),
             Happening::AnswerDone { .. } => self.over(agent),
-            Happening::TurnDone { outcome } => self.ended(agent, outcome.reason()),
+            Happening::TurnDone { outcome } => self.ended(agent, outcome),
             Happening::Compacted { status, error, .. } if status == FAILED => {
                 let error = error.as_deref().unwrap_or(NOBODY_KNOWS);
-                self.ended(agent, Some(&format!("The compaction failed: {error}")));
+                let failure = format!("The compaction failed: {error}");
+                self.failures.insert(agent.to_owned(), failure);
             }
             Happening::Refused { message } => out.notice(message.clone(), true),
             _ => {}
@@ -124,8 +129,12 @@ impl Lives {
         }
     }
 
-    fn ended(&mut self, agent: &str, failure: Option<&str>) {
-        match failure {
+    fn ended(&mut self, agent: &str, outcome: &TurnOutcome) {
+        if self.outcomes.get(agent) == Some(outcome) {
+            return;
+        }
+        self.outcomes.insert(agent.to_owned(), outcome.clone());
+        match outcome.reason() {
             Some(reason) => self.failures.insert(agent.to_owned(), reason.to_owned()),
             None => self.failures.remove(agent),
         };
@@ -140,8 +149,8 @@ impl Lives {
         for agent in &change.heard {
             self.missed.remove(agent);
         }
-        for (agent, failure) in &change.turns {
-            self.ended(agent, failure.as_deref());
+        for (agent, outcome) in &change.turns {
+            self.ended(agent, outcome);
         }
     }
 
@@ -168,8 +177,11 @@ impl Lives {
 
     /// A request failed. What is known of the turn itself says more.
     pub(crate) fn failed(&mut self, agent: &str, reason: &str) {
-        let failure = self.failures.entry(agent.to_owned());
-        failure.or_insert_with(|| reason.to_owned());
+        let outcome = self.outcomes.get(agent);
+        if outcome.and_then(TurnOutcome::reason) != Some(reason) {
+            let failure = self.failures.entry(agent.to_owned());
+            failure.or_insert_with(|| reason.to_owned());
+        }
     }
 
     /// A replay from the start is complete, and `journal` takes the place of the one before.
@@ -179,6 +191,9 @@ impl Lives {
         let failures = journal.failures();
         let failures = failures.map(|(agent, reason)| (agent.to_owned(), reason.to_owned()));
         self.failures = failures.collect();
+        let outcomes = journal.outcomes();
+        let outcomes = outcomes.map(|(agent, outcome)| (agent.to_owned(), outcome.clone()));
+        self.outcomes.extend(outcomes);
     }
 
     /// The subscription is answered. What agents write without a record in the replay may lack
@@ -274,6 +289,8 @@ mod tests {
     const ROOT: &str = "root";
     const CHILD: &str = "child";
     const REASON: &str = "on holiday";
+    const TURN: &str = "a turn";
+    const NEXT_TURN: &str = "the next turn";
     const RETRY: &str = "Busy. Trying again (1).";
 
     fn happened(event: &Value, presentation: u64) -> Happened {
@@ -290,8 +307,17 @@ mod tests {
     }
 
     fn outcome(failure: Option<&str>) -> Value {
+        json!({ "type": "turn_outcome", "outcome": ended(TURN, failure) })
+    }
+
+    fn ended(turn: &str, failure: Option<&str>) -> Value {
         let failure = failure.map(|reason| json!({ "user_message": reason }));
-        json!({ "type": "turn_outcome", "outcome": { "failure": failure } })
+        json!({ "turn_id": turn, "failure": failure })
+    }
+
+    fn record(turn: &str) -> Value {
+        json!({ "t": "state", "d": { "agent": ROOT,
+            "change": { "kind": "turn", "result": { "outcome": ended(turn, Some(REASON)) } } } })
     }
 
     fn compacted(status: &str, error: Option<&str>) -> Value {
@@ -450,6 +476,28 @@ mod tests {
         assert_eq!(failure(&mut lives).as_deref(), Some(REASON));
         lives.sent(ROOT);
         assert_eq!(failure(&mut lives), None);
+    }
+
+    #[test_case(false ; "in_a_record")]
+    #[test_case(true ; "in_a_replay")]
+    fn a_failure_that_is_told_again_does_not_come_back(is_replayed: bool) {
+        let (mut lives, mut journal) = (lives(&[]), Journal::default());
+        let mut read = |lives: &mut Lives, turn: &str| {
+            let change = journal.read(&mut Out::default(), &record(turn).to_string());
+            if is_replayed {
+                lives.replaced(&journal);
+            } else {
+                lives.recorded(&change);
+            }
+        };
+        read(&mut lives, TURN);
+        assert_eq!(failure(&mut lives).as_deref(), Some(REASON));
+        lives.sent(ROOT);
+        hear(&mut lives, &[outcome(Some(REASON))]);
+        lives.failed(ROOT, REASON);
+        assert_eq!(failure(&mut lives), None);
+        read(&mut lives, NEXT_TURN);
+        assert_eq!(failure(&mut lives).as_deref(), Some(REASON));
     }
 
     #[test]

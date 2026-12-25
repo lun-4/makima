@@ -422,6 +422,11 @@ impl Shell {
 
     /// Whatever was typed is on the disk after this.
     pub(super) fn close(mut self) {
+        // Another makima may have written since the last save, and nothing is told after this one.
+        for (slot, text) in stored(&self.state.path().join(SLOTS_DIR)) {
+            let text = Some(text);
+            self.give(Input::Stored { slot, text });
+        }
         self.give(Input::Asleep);
         drop(self.core);
         drop(self.saves);
@@ -549,8 +554,10 @@ async fn tell(news: &Sender<News>, input: Input) {
     let _ = news.send_async(News::Input(input)).await;
 }
 
-/// One after the other, so that the newest text stays.
+/// One after the other, so that the newest text stays. The core hears first of what another makima
+/// wrote there, and saves again if both have something.
 async fn save(slots: PathBuf, saves: Receiver<Save>) {
+    let mut written = BTreeMap::new();
     while let Ok(Save {
         id,
         slot,
@@ -558,20 +565,37 @@ async fn save(slots: PathBuf, saves: Receiver<Save>) {
         news,
     }) = saves.recv_async().await
     {
-        let slots = slots.clone();
-        let saved = smol::unblock(move || write_slot(&slots, &slot, text)).await;
+        let (path, new) = (slots.join(&slot), text.clone());
+        let (before, saved) = smol::unblock(move || {
+            let before = fs::read_to_string(&path).ok();
+            (before, write_slot(&path, new))
+        })
+        .await;
         let problem = saved.err().map(|error| error.to_string());
+        let known = written.insert(slot.clone(), text);
+        let is_known = known.is_none_or(|known| known == before);
+        let stored = before.filter(|_| !is_known).map(|text| Input::Stored {
+            slot,
+            text: Some(text),
+        });
         // A shell that closes does not listen any more, and the next save must not wait for it.
-        smol::spawn(async move { tell(&news, Input::Saved { save: id, problem }).await }).detach();
+        let told = async move {
+            for input in stored
+                .into_iter()
+                .chain([Input::Saved { save: id, problem }])
+            {
+                tell(&news, input).await;
+            }
+        };
+        smol::spawn(told).detach();
     }
 }
 
-fn write_slot(slots: &Path, slot: &str, text: Option<String>) -> Result<(), StorageError> {
-    let path = slots.join(slot);
+fn write_slot(path: &Path, text: Option<String>) -> Result<(), StorageError> {
     match text {
         Some(text) => {
-            fs::create_dir_all(slots)?;
-            atomic_write_owner_only(&path, text.as_bytes())
+            path.parent().map_or(Ok(()), fs::create_dir_all)?;
+            atomic_write_owner_only(path, text.as_bytes())
         }
         None => match fs::remove_file(path) {
             Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
@@ -604,7 +628,7 @@ mod tests {
     use makima_agent::test_util::{HANG_GUARD, poll_until};
     use serde_json::{Value, json};
     use ukai_core_host::view::Contact;
-    use ukai_core_host::{NewThreadAction, Written};
+    use ukai_core_host::{ComposeAction, NewThreadAction, ThreadAction, Written};
 
     use super::*;
 
@@ -660,6 +684,34 @@ mod tests {
         let mut shell = running(&state);
         shell.act(Action::NewThread(NewThreadAction::Open { project: None }));
         assert_eq!(shell.world.form.as_ref().unwrap().field.text, TYPED);
+    }
+
+    #[test]
+    fn two_that_close_keep_the_drafts_of_both() {
+        const THREAD: &str = "a thread";
+        let dir = tempfile::tempdir().unwrap();
+        let state = StateDir::from_path(dir.path().into());
+        let (mut one, mut other) = (running(&state), running(&state));
+        write(&mut one, TYPED);
+        let thread = THREAD.to_owned();
+        other.act(Action::Open {
+            thread: thread.clone(),
+        });
+        let write = ComposeAction::Write(Written {
+            revision: REVISION,
+            text: THREAD.to_owned(),
+            caret: 0,
+        });
+        let act = ThreadAction::Compose(write);
+        other.act(Action::Thread { thread, act });
+        one.close();
+        other.close();
+        let slots = stored(&state.path().join(SLOTS_DIR));
+        let drafts = slots.values().next().unwrap();
+        assert!(
+            drafts.contains(TYPED) && drafts.contains(THREAD),
+            "{drafts}"
+        );
     }
 
     #[test]

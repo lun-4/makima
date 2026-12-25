@@ -106,6 +106,20 @@ impl Composer {
         self.writing.change(text, caret);
     }
 
+    /// Another core of this device may have written the draft. What waits for its pictures stays as
+    /// it is.
+    pub(crate) fn follow(&mut self, known: &Known) {
+        let text = known.drafts.get(&self.thread);
+        if self.is_held() {
+            return;
+        }
+        if let Some(recalled) = &mut self.recalled {
+            text.clone_into(&mut recalled.written);
+        } else if self.writing.field().text != text {
+            self.writing.change(text.to_owned(), text.len());
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.attachments.is_empty() && self.writing.field().text.is_empty()
     }
@@ -217,26 +231,36 @@ impl Composer {
         out.notice(problem, true);
     }
 
-    pub(crate) fn attached(&mut self, out: &mut Out, id: u32, data: Result<String, String>) {
+    pub(crate) fn attached(&mut self, out: &mut Out, id: u32, data: String) {
         let read = self.attachments.iter().map(|it| it.picture.data.len());
         let room = MOST_TOGETHER.saturating_sub(read.sum());
+        if data.len() > room {
+            return self.drops(out, id, &format!("does not fit: {TOO_LARGE}"));
+        }
         let mut attachments = self.attachments.iter_mut();
-        let Some(place) = attachments.position(|it| it.id == id && !it.is_read) else {
-            return;
-        };
-        let name = &self.attachments[place].picture.name;
-        let problem = match data {
-            Ok(data) if data.len() <= room => {
-                let attachment = &mut self.attachments[place];
-                attachment.picture.data = data;
-                attachment.is_read = true;
-                return;
-            }
-            Ok(_) => format!("{name} does not fit: {TOO_LARGE}"),
-            Err(reason) => format!("{name} cannot be read: {reason}"),
-        };
-        self.attachments.remove(place);
-        self.stays(out, &problem);
+        if let Some(attachment) = attachments.find(|it| it.id == id && !it.is_read) {
+            attachment.picture.data = data;
+            attachment.is_read = true;
+        }
+    }
+
+    pub(crate) fn unreadable(&mut self, out: &mut Out, id: u32, reason: &str) {
+        self.drops(out, id, &format!("cannot be read: {reason}"));
+    }
+
+    fn drops(&mut self, out: &mut Out, id: u32, problem: &str) {
+        let mut attachments = self.attachments.iter();
+        if let Some(place) = attachments.position(|it| it.id == id && !it.is_read) {
+            let Attachment { picture, .. } = self.attachments.remove(place);
+            self.stays(out, &format!("{} {problem}", picture.name));
+        }
+    }
+
+    /// Once it is read.
+    pub(crate) fn picture(&self, id: u32) -> Option<&Picture> {
+        let mut attachments = self.attachments.iter();
+        let attachment = attachments.find(|it| it.id == id && it.is_read);
+        attachment.map(|it| &it.picture)
     }
 
     pub(crate) fn detach(&mut self, id: u32) {
@@ -451,7 +475,7 @@ mod tests {
         }
         let sent = composer.send(&mut known, &mut out, AGENT, None);
         assert!(sent.is_none() && composer.is_held());
-        composer.attached(&mut out, 1, Ok(DATA.to_owned()));
+        composer.attached(&mut out, 1, DATA.to_owned());
         assert_eq!(composer.due(), None);
         composer.detach(2);
         assert_eq!(composer.due().as_deref(), Some(AGENT));
@@ -491,6 +515,28 @@ mod tests {
         assert_eq!(known.drafts.get(THREAD), TYPED);
         composer.take_back(&mut known, vec![message(BACK)]);
         assert_eq!(text(&composer), format!("{BACK}{BETWEEN}{TYPED}"));
+    }
+
+    #[test]
+    fn a_draft_from_another_tab_takes_its_place_but_not_that_of_a_held_message() {
+        let mut known = known();
+        let mut composer = typing(&mut known, TYPED);
+        composer.remembers(vec![BACK.to_owned()]);
+        composer.recall(true);
+        known.drafts.set(THREAD, "a");
+        composer.follow(&known);
+        assert_eq!(text(&composer), BACK);
+        composer.recall(false);
+        assert_eq!(text(&composer), "a");
+        let before = composer.writing.field().clone();
+        composer.follow(&known);
+        assert_eq!(*composer.writing.field(), before);
+        let mut out = Out::default();
+        composer.attach(&mut out, 1, picture(PNG), 1);
+        composer.send(&mut known, &mut out, AGENT, None);
+        known.drafts.set(THREAD, "b");
+        composer.follow(&known);
+        assert_eq!(text(&composer), "a");
     }
 
     #[test]

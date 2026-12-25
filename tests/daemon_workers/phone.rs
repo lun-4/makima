@@ -1,25 +1,29 @@
 //! The core of the phone app against real daemons, as the app uses it.
 
-use std::sync::{Mutex, PoisonError};
+use std::collections::HashMap;
+use std::sync::PoisonError;
 
+use base64::{Engine as _, prelude::BASE64_STANDARD};
 use makima_protocol::queue::{FIELD_IN_USE, RAN_ALREADY};
 use smol::block_on;
 use ukai_daemon::REVOKED;
-use ukai_phone::{
-    Core, ThreadHandle,
-    api::{
-        Ask as Asked, Contact, CoreError, CoreListener, Item, Live, NewThread as Wanted,
-        PermissionChoice, Placement as Place, Sent, Started, Store as KeyStore, StoreError,
-        ThreadLink, ThreadListener, ThreadState as Shown, ThreadStatus, ToolState, World,
-    },
-    parse_ticket,
+use ukai_phone::api::{
+    Action, Ask as Asked, ComposeAction, Contact, Core, Draft, Item, Key, Listener as Shows, Live,
+    Machine as Listed, NewThread as Form, NewThreadAction, Notice, PermissionChoice, Place,
+    Placement, Project, SourceAnswer, StartQuestion, Status, Store as KeyStore,
+    StoreError as Unsaved, Thread as InList, ThreadAction, ThreadLink, ThreadPart,
+    ThreadState as Shown, ToolState, View, Waiting, Written,
 };
 
 use super::waiting::{self, Screen};
+use super::web::PICTURE;
 use super::*;
 
 /// More than an agent takes while it works.
 const TOO_LONG: usize = 300 << 10;
+const RANDOM: &str = "/dev/urandom";
+const VOID: &str = "into the void";
+const NOT_CONNECTED: &str = "not connected";
 
 fn behind(relay: &TestRelay) -> Machine {
     with_relay(Home::new(), relay)
@@ -37,65 +41,148 @@ fn ticket(machine: &mut Machine) -> String {
 }
 
 #[derive(Default)]
-struct Memory(Mutex<Option<Vec<u8>>>);
+struct Memory(Mutex<HashMap<String, String>>);
 
 impl KeyStore for Memory {
-    fn load(&self) -> Result<Option<Vec<u8>>, StoreError> {
-        Ok(self
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone())
+    fn load(&self) -> Result<HashMap<String, String>, Unsaved> {
+        let slots = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(slots.clone())
     }
 
-    fn save(&self, bytes: Vec<u8>) -> Result<(), StoreError> {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(bytes);
+    fn save(&self, slot: String, text: Option<String>) -> Result<(), Unsaved> {
+        let mut slots = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        match text {
+            Some(text) => slots.insert(slot, text),
+            None => slots.remove(&slot),
+        };
         Ok(())
     }
 }
 
-/// What the app was told, one after the other.
-#[derive(Debug)]
-enum Told {
-    Contact(Contact),
-    World(World),
-    Notice(String),
-}
+struct Teller(flume::Sender<Vec<View>>);
 
-struct Teller(flume::Sender<Told>);
-
-impl CoreListener for Teller {
-    fn contact(&self, contact: Contact) {
-        let _ = self.0.send(Told::Contact(contact));
-    }
-
-    fn world(&self, world: World) {
-        let _ = self.0.send(Told::World(world));
-    }
-
-    fn notice(&self, text: String, _is_error: bool, _thread: Option<String>) {
-        let _ = self.0.send(Told::Notice(text));
+impl Shows for Teller {
+    fn show(&self, views: Vec<View>) {
+        let _ = self.0.send(views);
     }
 }
 
+/// A thread on the screen of the app.
+#[derive(Debug, Default)]
+struct Open {
+    id: String,
+    link: Option<ThreadLink>,
+    /// How many items are before the first one here.
+    first: usize,
+    items: Vec<Item>,
+    live: Live,
+    bodies: BTreeMap<String, String>,
+    asks: Vec<Asked>,
+    status: Status,
+    waiting: Waiting,
+    draft: Option<Draft>,
+}
+
+impl Open {
+    fn draw(&mut self, part: ThreadPart) {
+        match part {
+            ThreadPart::Link(link) => self.link = Some(link),
+            ThreadPart::Items { total, at, items } => {
+                let (total, at) = (total as usize, at as usize);
+                if self.items.is_empty() {
+                    self.first = at;
+                }
+                let from = at.saturating_sub(self.first);
+                assert!(from <= self.items.len(), "a gap before {at}");
+                if at < self.first {
+                    assert_eq!(at + items.len(), self.first, "a gap behind {at}");
+                    self.items.splice(..0, items);
+                    self.first = at;
+                } else {
+                    let to = self.items.len().min(from + items.len());
+                    self.items.splice(from..to, items);
+                }
+                self.items.truncate(total.saturating_sub(self.first));
+            }
+            ThreadPart::Live(news) => {
+                let before = mem::take(&mut self.live);
+                let kept = if news.is_anew {
+                    Live::default()
+                } else {
+                    before
+                };
+                self.live = Live {
+                    is_anew: false,
+                    text: kept.text + &news.text,
+                    thinking: kept.thinking + &news.thinking,
+                    ..news
+                };
+            }
+            ThreadPart::Body { call, text, .. } => {
+                self.bodies.insert(call, text);
+            }
+            ThreadPart::Asks(asks) => self.asks = asks,
+            ThreadPart::Status(status) => self.status = status,
+            ThreadPart::Waiting(waiting) => self.waiting = waiting,
+            ThreadPart::Draft(draft) => self.draft = Some(draft),
+            ThreadPart::Title(_)
+            | ThreadPart::Agents { .. }
+            | ThreadPart::Setup(_)
+            | ThreadPart::Surface(_) => {}
+        }
+    }
+
+    /// How many items of the user and the agent have this text.
+    fn count(&self, wanted: &str) -> usize {
+        let is_it = |item: &&Item| match item {
+            Item::User { text, .. } | Item::Agent { text, .. } => text == wanted,
+            _ => false,
+        };
+        self.items.iter().filter(is_it).count()
+    }
+
+    fn written(&self) -> &str {
+        self.draft.as_ref().map_or("", |draft| &draft.field.text)
+    }
+
+    fn revision(&self) -> u32 {
+        self.draft.as_ref().map_or(0, |draft| draft.field.revision)
+    }
+}
+
+/// The app, which has one thread on screen at a time.
 struct App {
     core: Arc<Core>,
-    told: flume::Receiver<Told>,
+    told: flume::Receiver<Vec<View>>,
     contact: Option<Contact>,
-    world: World,
-    notices: Vec<String>,
+    machines: Vec<Listed>,
+    projects: Vec<Project>,
+    threads: Vec<InList>,
+    notices: Vec<Notice>,
+    form: Option<Form>,
+    /// The thread that the core wants on screen.
+    goes_to: Option<String>,
+    open: Open,
 }
 
 impl App {
+    /// It is on screen from here on.
     fn new(store: &Arc<Memory>) -> Self {
         let (teller, told) = flume::unbounded();
         let store = Arc::clone(store) as Arc<dyn KeyStore>;
+        let core = Core::new(PHONE.to_owned(), store, Arc::new(Teller(teller)));
+        core.awake();
         Self {
-            core: Core::new(store, Arc::new(Teller(teller))),
+            core,
             told,
             contact: None,
-            world: World::default(),
+            machines: Vec::new(),
+            projects: Vec::new(),
+            threads: Vec::new(),
             notices: Vec::new(),
+            form: None,
+            goes_to: None,
+            open: Open::default(),
         }
     }
 
@@ -106,9 +193,41 @@ impl App {
         app
     }
 
-    fn enroll(&self, ticket: &str) -> Result<(), CoreError> {
-        let ticket = parse_ticket(ticket.to_owned()).unwrap();
-        block_on(self.core.enroll(ticket, PHONE.to_owned()))
+    /// For an app that did not try it yet.
+    fn enroll(&mut self, ticket: &str) -> Result<(), String> {
+        let mut key = [0; 32];
+        let mut random = fs::File::open(RANDOM).unwrap();
+        random.read_exact(&mut key).unwrap();
+        self.wait_out();
+        self.core.act(Action::Enroll {
+            ticket: ticket.to_owned(),
+            name: PHONE.to_owned(),
+            key: Key(key),
+        });
+        self.wait_for("the enrollment", |app| match app.contact.as_ref()? {
+            Contact::Out { problem, .. } => problem.clone().map(Err),
+            Contact::Enrolling => None,
+            _ => Some(Ok(())),
+        })
+    }
+
+    fn draw(&mut self, view: View) {
+        match view {
+            View::Contact(contact) => self.contact = Some(contact),
+            View::Machines(machines) => self.machines = machines,
+            View::Projects(projects) => self.projects = projects,
+            View::Threads(threads) => self.threads = threads,
+            View::NewThread(form) => self.form = form,
+            View::Thread { thread, part } => {
+                if thread == self.open.id {
+                    self.open.draw(part);
+                }
+            }
+            View::Notice(notice) => self.notices.push(notice),
+            View::Go(Place::Thread { thread }) => self.goes_to = Some(thread),
+            View::Go(Place::NewThread) | View::Name(_) | View::Warning(_) | View::Revocation(_) => {
+            }
+        }
     }
 
     fn wait_for<T>(&mut self, what: &str, mut check: impl FnMut(&Self) -> Option<T>) -> T {
@@ -117,15 +236,19 @@ impl App {
                 return found;
             }
             match self.told.recv_timeout(HANG_GUARD) {
-                Ok(Told::Contact(contact)) => self.contact = Some(contact),
-                Ok(Told::World(world)) => self.world = world,
-                Ok(Told::Notice(text)) => self.notices.push(text),
+                Ok(views) => views.into_iter().for_each(|view| self.draw(view)),
                 Err(error) => panic!(
-                    "waiting for {what}: {error}, {:?}, {:#?}, {:?}",
-                    self.contact, self.world, self.notices
+                    "waiting for {what}: {error}, {:?}, {:#?}, {:?}, {:?}, {:#?}",
+                    self.contact, self.threads, self.notices, self.form, self.open
                 ),
             }
         }
+    }
+
+    fn wait_out(&mut self) {
+        self.wait_for("a phone that is nobody's", |app| {
+            matches!(app.contact, Some(Contact::Out { .. })).then_some(())
+        });
     }
 
     fn wait_connected(&mut self, to: &str) {
@@ -151,169 +274,162 @@ impl App {
 
     fn wait_state(&mut self, id: &str, state: &Shown) {
         self.wait_for("the state of the thread", |app| {
-            let mut threads = app.world.threads.iter();
+            let mut threads = app.threads.iter();
             threads
                 .any(|thread| thread.id == id && thread.state == *state)
                 .then_some(())
         });
     }
 
-    fn start(&self, thread: Wanted) -> Started {
-        block_on(self.core.start_thread(thread)).unwrap()
+    /// It is forgotten then.
+    fn wait_notice(&mut self, wanted: &str) {
+        self.wait_for(wanted, |app| {
+            let mut notices = app.notices.iter();
+            notices
+                .any(|notice| notice.text.contains(wanted))
+                .then_some(())
+        });
+        self.notices.clear();
     }
 
-    fn open(&self, id: &str) -> Open {
-        let (sender, told) = flume::unbounded();
-        let listener = Arc::new(Reader(sender));
-        Open {
-            handle: self.core.open_thread(id.to_owned(), listener),
-            told,
-            items: Vec::new(),
-            live: Live::default(),
-            asks: Vec::new(),
-            status: ThreadStatus::default(),
-            link: None,
-            sent: Vec::new(),
-            unqueued: Vec::new(),
-        }
-    }
-}
-
-enum Seen {
-    Items(u32, Vec<Item>),
-    Live(Live),
-    Asks(Vec<Asked>),
-    Status(ThreadStatus),
-    Link(ThreadLink),
-    Sent(u64, Sent),
-    Unqueued(String),
-}
-
-struct Reader(flume::Sender<Seen>);
-
-impl ThreadListener for Reader {
-    fn items(&self, from: u32, items: Vec<Item>) {
-        let _ = self.0.send(Seen::Items(from, items));
+    fn ask(&self, request: &Request) {
+        let request = serde_json::to_value(request).unwrap();
+        let method = request["method"].as_str().unwrap().to_owned();
+        let params = serde_json::from_str(&request["params"].to_string()).unwrap();
+        block_on(self.core.ask(method, params)).unwrap();
     }
 
-    fn live(&self, live: Live) {
-        let _ = self.0.send(Seen::Live(live));
+    // The form for a new thread
+
+    fn fill(&self, action: NewThreadAction) {
+        self.core.act(Action::NewThread(action));
     }
 
-    fn asks(&self, asks: Vec<Asked>) {
-        let _ = self.0.send(Seen::Asks(asks));
+    fn open_form(&mut self) {
+        self.fill(NewThreadAction::Open { project: None });
+        self.wait_form("the form", |form| form.machine.as_ref().map(|_| ()));
     }
 
-    fn status(&self, status: ThreadStatus) {
-        let _ = self.0.send(Seen::Status(status));
+    fn wait_form<T>(&mut self, what: &str, mut check: impl FnMut(&Form) -> Option<T>) -> T {
+        self.wait_for(what, |app| app.form.as_ref().and_then(&mut check))
     }
 
-    fn link(&self, link: ThreadLink) {
-        let _ = self.0.send(Seen::Link(link));
+    fn write_form(&self, text: &str) {
+        let revision = self.form.as_ref().unwrap().field.revision;
+        self.fill(NewThreadAction::Write(written(revision, text)));
     }
 
-    fn sent(&self, id: u64, outcome: Sent) {
-        let _ = self.0.send(Seen::Sent(id, outcome));
+    fn wait_started(&mut self) -> String {
+        self.wait_for("the thread to be on screen", |app| app.goes_to.clone());
+        self.goes_to.take().unwrap()
     }
 
-    fn unqueued(&self, text: String) {
-        let _ = self.0.send(Seen::Unqueued(text));
-    }
-}
-
-/// A thread on the screen of the app.
-struct Open {
-    handle: Arc<ThreadHandle>,
-    told: flume::Receiver<Seen>,
-    items: Vec<Item>,
-    live: Live,
-    asks: Vec<Asked>,
-    status: ThreadStatus,
-    link: Option<ThreadLink>,
-    sent: Vec<(u64, Sent)>,
-    unqueued: Vec<String>,
-}
-
-impl Open {
-    fn wait_for<T>(&mut self, what: &str, mut check: impl FnMut(&Self) -> Option<T>) -> T {
-        loop {
-            if let Some(found) = check(self) {
-                return found;
-            }
-            let seen = self.told.recv_timeout(HANG_GUARD);
-            let seen = seen.unwrap_or_else(|error| {
-                panic!(
-                    "waiting for {what}: {error}, {:?}, {:#?}, {:?}, {:?}, {:?}",
-                    self.link, self.items, self.live, self.status, self.sent
-                )
-            });
-            match seen {
-                Seen::Items(from, items) => {
-                    assert!(from as usize <= self.items.len(), "a gap before {from}");
-                    self.items.truncate(from as usize);
-                    self.items.extend(items);
-                }
-                Seen::Live(live) => self.live = live,
-                Seen::Asks(asks) => self.asks = asks,
-                Seen::Status(status) => self.status = status,
-                Seen::Link(link) => self.link = Some(link),
-                Seen::Sent(id, outcome) => self.sent.push((id, outcome)),
-                Seen::Unqueued(text) => self.unqueued.push(text),
-            }
-        }
+    fn start(&mut self, text: &str) -> String {
+        self.open_form();
+        self.write_form(text);
+        self.fill(NewThreadAction::Start);
+        self.wait_started()
     }
 
-    fn wait_link(&mut self, link: &ThreadLink) {
-        self.wait_for("the thread to open", |open| {
-            (open.link.as_ref() == Some(link)).then_some(())
+    // The thread on screen
+
+    fn open(&mut self, id: &str) {
+        self.open = Open {
+            id: id.to_owned(),
+            ..Open::default()
+        };
+        let thread = id.to_owned();
+        self.core.act(Action::Open { thread });
+        self.wait_for("the field", |app| app.open.draft.as_ref().map(|_| ()));
+    }
+
+    fn leave(&self) {
+        let thread = self.open.id.clone();
+        self.core.act(Action::Leave { thread });
+    }
+
+    fn act(&self, act: ThreadAction) {
+        let thread = self.open.id.clone();
+        self.core.act(Action::Thread { thread, act });
+    }
+
+    /// In place of what is in the field.
+    fn write(&self, text: &str) {
+        let written = written(self.open.revision(), text);
+        self.act(ThreadAction::Compose(ComposeAction::Write(written)));
+    }
+
+    fn try_to_send(&self, text: &str) {
+        self.write(text);
+        self.act(ThreadAction::Compose(ComposeAction::Send));
+    }
+
+    /// Waits until the agent has it, or it waits there.
+    fn send(&mut self, text: &str) {
+        let revision = self.open.revision();
+        self.try_to_send(text);
+        self.wait_for("the message to be taken", |app| {
+            let is_out = app.open.revision() != revision && app.open.waiting.sending.is_empty();
+            is_out.then_some(())
+        });
+        assert_eq!(self.open.written(), "", "{:?}", self.notices);
+    }
+
+    fn wait_written(&mut self, text: &str) {
+        self.wait_for("the text in the field", |app| {
+            (app.open.written() == text).then_some(())
         });
     }
 
-    fn wait_lost(&mut self) {
-        self.wait_for("the thread to lose its link", |open| {
-            matches!(open.link, Some(ThreadLink::Lost { .. })).then_some(())
+    fn wait_link(&mut self, link: &ThreadLink) {
+        self.wait_for("the thread to open", |app| {
+            (app.open.link.as_ref() == Some(link)).then_some(())
+        });
+    }
+
+    fn wait_thread_lost(&mut self) {
+        self.wait_for("the thread to lose its link", |app| {
+            matches!(app.open.link, Some(ThreadLink::Lost { .. })).then_some(())
         });
     }
 
     fn wait_said(&mut self, text: &str) {
-        self.wait_for(text, |open| (open.count(text) > 0).then_some(()));
+        self.wait_for(text, |app| (app.open.count(text) > 0).then_some(()));
     }
 
-    /// How many items of the user and the agent have this text.
-    fn count(&self, wanted: &str) -> usize {
-        let is_it = |item: &&Item| match item {
-            Item::User { text, .. } | Item::Agent { text } => text == wanted,
-            _ => false,
-        };
-        self.items.iter().filter(is_it).count()
-    }
-
-    fn wait_ask(&mut self) -> Asked {
-        self.wait_for("an ask", |open| open.asks.first().cloned())
-    }
-
-    fn wait_no_ask(&mut self) {
-        self.wait_for("the ask to go", |open| open.asks.is_empty().then_some(()));
-    }
-
-    fn wait_working(&mut self, works: bool) {
-        self.wait_for("the state of the turn", |open| {
-            (open.status.working == works).then_some(())
+    fn wait_live(&mut self, text: &str) {
+        self.wait_for("the stream", |app| {
+            app.open.live.text.ends_with(text).then_some(())
         });
     }
 
-    fn wait_sent(&mut self, id: u64) -> Sent {
-        self.wait_for("what came of a message", |open| {
-            let mut sent = open.sent.iter();
-            sent.find(|(of, _)| *of == id)
-                .map(|(_, outcome)| outcome.clone())
-        })
+    fn wait_ask(&mut self) -> Asked {
+        self.wait_for("an ask", |app| app.open.asks.first().cloned())
+    }
+
+    fn wait_no_ask(&mut self) {
+        self.wait_for("the ask to go", |app| {
+            app.open.asks.is_empty().then_some(())
+        });
+    }
+
+    fn wait_working(&mut self, works: bool) {
+        self.wait_for("the state of the turn", |app| {
+            (app.open.status.is_working == works).then_some(())
+        });
+    }
+
+    fn wait_queued(&mut self, text: &str) {
+        self.wait_for("the message to queue", |app| {
+            let mut queued = app.open.waiting.queued.iter();
+            queued.any(|entry| entry.text == text).then_some(())
+        });
     }
 
     /// The only call with this text in its header.
     fn wait_call(&mut self, wanted: &str, state: ToolState) -> (String, Vec<String>) {
-        self.wait_for(wanted, |open| {
-            open.items.iter().find_map(|item| match item {
+        self.wait_for(wanted, |app| {
+            app.open.items.iter().find_map(|item| match item {
                 Item::Tool {
                     call,
                     header,
@@ -327,60 +443,55 @@ impl Open {
             })
         })
     }
-
-    /// Everything that was told so far counts, without waiting for more.
-    fn drain(&mut self) {
-        while !self.told.is_empty() {
-            let left = self.told.len();
-            self.wait_for("what is there", |open| {
-                (open.told.len() < left).then_some(())
-            });
-        }
-    }
 }
 
-fn id_of(started: Started) -> String {
-    match started {
-        Started::Thread { id, .. } => id,
-        other => panic!("{other:?}"),
+fn written(revision: u32, text: &str) -> Written {
+    Written {
+        revision,
+        text: text.to_owned(),
+        caret: u32::try_from(text.chars().count()).unwrap(),
     }
 }
 
 /// Lets a phone in, starts a thread on another machine, follows it and answers what it asks.
 #[test]
 fn a_phone_works_with_a_thread() {
-    assert_eq!(ukai_phone::REVOKED, REVOKED);
     let relay = TestRelay::start();
     let (mut desk, mut laptop) = (behind(&relay), behind(&relay));
     join(&mut desk, &mut laptop);
     let mut app = App::enrolled(&Arc::default(), &mut desk);
-    assert!(app.core.is_enrolled());
     app.wait_for("the machines", |app| {
-        let machines = &app.world.machines;
-        let is_there = |id: &str| machines.iter().any(|it| it.id == id && it.online);
-        let me = machines.iter().find(|it| it.is_this_phone)?;
-        assert!(me.client_only && me.name == PHONE);
+        let is_there = |id: &str| app.machines.iter().any(|it| it.id == id && it.is_online);
+        let me = app.machines.iter().find(|it| it.is_this_device)?;
+        assert!(me.is_client && me.name == PHONE);
         (is_there(&desk.node) && is_there(&laptop.node)).then_some(())
     });
-    let models = block_on(app.core.models(laptop.node.clone(), false)).unwrap();
-    assert!(models.iter().any(|model| model.id == "mock/slow"));
-
-    let started = app.start(Wanted {
-        text: format!("@node:{} {PROMPT}", laptop.node),
-        ..Wanted::default()
+    app.open_form();
+    let machine = Some(laptop.node.clone());
+    app.fill(NewThreadAction::Machine {
+        machine: machine.clone(),
     });
+    app.wait_form("the machine", |form| {
+        (form.machine == machine).then_some(())
+    });
+    app.fill(NewThreadAction::Models { refresh: false });
+    app.wait_form("the models", |form| {
+        let mut models = form.models.as_ref()?.iter();
+        models.any(|model| model.id == "mock/slow").then_some(())
+    });
+    app.fill(NewThreadAction::Close);
+    app.wait_for("the form to close", |app| app.form.is_none().then_some(()));
+
+    let id = app.start(&format!("@node:{} {PROMPT}", laptop.node));
     let turn = laptop.home.provider.next_turn();
     assert!(!turn.request.contains("@node"));
-    let id = id_of(started);
-    let mut open = app.open(&id);
-    open.wait_said(PROMPT);
-    open.wait_link(&ThreadLink::Ready);
-    open.wait_working(true);
+    app.open(&id);
+    app.wait_said(PROMPT);
+    app.wait_link(&ThreadLink::Ready);
+    app.wait_working(true);
     app.wait_state(&id, &Shown::Working);
     turn.say("the first half, ");
-    open.wait_for("the stream", |open| {
-        (open.live.text == "the first half, ").then_some(())
-    });
+    app.wait_live("the first half, ");
     turn.call("bash", &json!({ "command": "echo printed there" }));
 
     let Asked::Permission {
@@ -389,9 +500,9 @@ fn a_phone_works_with_a_thread() {
         scope,
         choices,
         ..
-    } = open.wait_ask()
+    } = app.wait_ask()
     else {
-        panic!("{:?}", open.asks);
+        panic!("{:?}", app.open.asks);
     };
     assert_eq!(
         (tool.as_str(), scope.contains("echo printed there")),
@@ -399,18 +510,18 @@ fn a_phone_works_with_a_thread() {
     );
     assert!(choices.contains(&PermissionChoice::AllowOnce));
     app.wait_state(&id, &Shown::WaitsForPermission);
-    open.wait_call("printed there", ToolState::Running);
-    open.handle
-        .answer_permission(ask, PermissionChoice::AllowOnce);
-    open.wait_no_ask();
+    app.wait_call("printed there", ToolState::Running);
+    let choice = PermissionChoice::AllowOnce;
+    app.act(ThreadAction::Permit { ask, choice });
+    app.wait_no_ask();
     let turn = laptop.home.provider.next_turn();
-    let (call, lines) = open.wait_call("printed there", ToolState::Done);
+    let (call, lines) = app.wait_call("printed there", ToolState::Done);
     assert!(
         lines.iter().any(|line| line.contains("printed there")),
         "{lines:?}"
     );
-    open.wait_for("how long it took", |open| {
-        let mut items = open.items.iter();
+    app.wait_for("how long it took", |app| {
+        let mut items = app.open.items.iter();
         let is_timed = |item: &Item| {
             matches!(
                 item,
@@ -422,84 +533,80 @@ fn a_phone_works_with_a_thread() {
         };
         items.any(is_timed).then_some(())
     });
-    let body = block_on(open.handle.tool_body(call)).unwrap();
-    assert!(body.contains("printed there"), "{body}");
-    assert_eq!(open.count("the first half, "), 1);
-    assert_eq!(open.live, Live::default());
+    app.act(ThreadAction::Look {
+        call: call.clone(),
+        is_seen: true,
+    });
+    app.wait_for("the whole output", |app| {
+        let body = app.open.bodies.get(&call)?;
+        body.contains("printed there").then_some(())
+    });
+    assert_eq!(app.open.count("the first half, "), 1);
+    assert_eq!(app.open.live, Live::default());
 
     turn.call("question", &a_question());
     let Asked::Question {
         id: ask, questions, ..
-    } = open.wait_ask()
+    } = app.wait_ask()
     else {
-        panic!("{:?}", open.asks);
+        panic!("{:?}", app.open.asks);
     };
     assert_eq!(questions[0].text, QUESTION_TEXT);
-    let labels: Vec<&str> = questions[0]
-        .options
-        .iter()
-        .map(|it| it.label.as_str())
-        .collect();
+    let options = questions[0].options.iter();
+    let labels: Vec<&str> = options.map(|it| it.label.as_str()).collect();
     assert_eq!(labels, ["left", "right"]);
-    let answers = vec![vec!["right".to_owned()]];
-    open.handle.answer_question(ask, Some(answers));
+    let answers = Some(vec![vec!["right".to_owned()]]);
+    app.act(ThreadAction::Answer { ask, answers });
     let turn = laptop.home.provider.next_turn();
     assert!(turn.request.contains("right"));
+    app.wait_no_ask();
 
     // Somebody else is faster.
     turn.call("bash", &json!({ "command": "true" }));
-    open.wait_ask();
+    app.wait_ask();
     let mut near = laptop.follow(&laptop.node, &id, "laptop");
     let (asked, params) = near.wait_method(PERMISSION);
     near.thread.answer(asked.unwrap(), &allow(&params)).unwrap();
-    open.wait_no_ask();
-    app.wait_for("who answered", |app| {
-        let mut notices = app.notices.iter();
-        notices
-            .any(|text| text == "answered on laptop")
-            .then_some(())
-    });
+    app.wait_no_ask();
+    app.wait_notice("answered on laptop");
 
     let turn = laptop.home.provider.next_turn();
-    let joined = open.handle.send("one more thing".to_owned());
-    assert_eq!(open.wait_sent(joined), Sent::Taken);
+    app.send("one more thing");
     turn.finish(ANSWER);
-    open.wait_said(ANSWER);
+    app.wait_said(ANSWER);
     let turn = laptop.home.provider.next_turn();
     assert!(turn.request.contains("one more thing"));
-    open.wait_working(true);
-    let waits = open.handle.send("said too early".to_owned());
-    assert_eq!(open.wait_sent(waits), Sent::Taken);
-    open.wait_for("the message to queue", |open| {
-        let mut queued = open.status.queued.iter();
-        queued
-            .any(|entry| entry.text == "said too early")
-            .then_some(())
-    });
-    open.handle.cancel();
-    open.wait_for("the message to come back", |open| {
-        (open.unqueued == ["said too early"]).then_some(())
-    });
-    open.wait_working(false);
+    app.wait_working(true);
+    app.send("said too early");
+    app.wait_queued("said too early");
+    app.act(ThreadAction::Stop);
+    app.wait_written("said too early");
+    app.wait_working(false);
     laptop.host.wait_idle(&id);
     // Too late, and nobody hears it.
     turn.finish("said after the end");
-    let next = open.handle.send("go on".to_owned());
-    assert_eq!(open.wait_sent(next), Sent::Taken);
+    app.send("go on");
     let turn = laptop.home.provider.next_turn();
     assert!(turn.request.contains("go on") && !turn.request.contains("said after the end"));
     assert!(!turn.request.contains("said too early"));
     turn.finish("the end");
-    open.wait_said("the end");
-    assert_eq!(open.count("said after the end"), 0);
+    app.wait_said("the end");
+    assert_eq!(app.open.count("said after the end"), 0);
 
-    drop(open);
+    app.leave();
+    let machine = laptop.node.clone();
     laptop.wait_state(&id, "both clients to leave", |thread| thread.attached == 1);
-    block_on(app.core.stop_thread(id.clone())).unwrap();
+    app.ask(&Request::StopThread {
+        machine: machine.clone(),
+        thread: id.clone(),
+    });
     app.wait_state(&id, &Shown::Resting);
-    block_on(app.core.delete_thread(id)).unwrap();
+    app.ask(&Request::DeleteThread {
+        machine,
+        thread: id,
+    });
     app.wait_for("the thread to go", |app| {
-        app.world.threads.is_empty().then_some(())
+        app.threads.is_empty().then_some(())
     });
     desk.stop();
     laptop.stop();
@@ -512,38 +619,31 @@ fn a_phone_catches_up_after_a_lost_link() {
     let mut desk = behind(&relay);
     let store = Arc::default();
     let mut app = App::enrolled(&store, &mut desk);
-    let id = id_of(app.start(Wanted {
-        text: PROMPT.to_owned(),
-        ..Wanted::default()
-    }));
+    let id = app.start(PROMPT);
     let turn = desk.home.provider.next_turn();
-    let mut open = app.open(&id);
-    open.wait_link(&ThreadLink::Ready);
+    app.open(&id);
+    app.wait_link(&ThreadLink::Ready);
     // In the middle of an answer, what was missed is marked until the whole of it comes. What came
     // before it goes when the link broke before the machine had saved the last record.
     turn.say("before, ");
-    open.wait_for("the stream", |open| {
-        (open.live.text == "before, ").then_some(())
-    });
+    app.wait_live("before, ");
     desk.host.daemon.set_reachable(false);
-    open.wait_lost();
-    assert_eq!(open.live.text, "before, ");
+    app.wait_thread_lost();
+    assert_eq!(app.open.live.text, "before, ");
     turn.say("meanwhile, ");
     desk.host.daemon.set_reachable(true);
-    open.wait_link(&ThreadLink::Ready);
+    app.wait_link(&ThreadLink::Ready);
     turn.say("after, ");
-    open.wait_for("the stream to go on", |open| {
-        open.live.text.ends_with("after, ").then_some(())
-    });
+    app.wait_live("after, ");
+    let live = app.open.live.text.as_str();
     assert!(
-        ["before, \n…\nafter, ", "\n…\nafter, "].contains(&open.live.text.as_str()),
-        "{:?}",
-        open.live
+        ["before, \n…\nafter, ", "…\nafter, "].contains(&live),
+        "{live:?}"
     );
     turn.finish("done");
-    open.wait_said("before, meanwhile, after, done");
-    open.wait_for("the live text to go", |open| {
-        (open.live == Live::default()).then_some(())
+    app.wait_said("before, meanwhile, after, done");
+    app.wait_for("the live text to go", |app| {
+        (app.open.live == Live::default()).then_some(())
     });
     desk.host.wait_idle(&id);
     desk.host.prompt(&id, "go on");
@@ -551,12 +651,10 @@ fn a_phone_catches_up_after_a_lost_link() {
     for round in ["one", "two"] {
         desk.host.daemon.set_reachable(false);
         app.wait_lost();
-        open.wait_lost();
-        let lost = open.handle.send("into the void".to_owned());
-        let Sent::Returned { text, .. } = open.wait_sent(lost) else {
-            panic!("nobody took it");
-        };
-        assert_eq!(text, "into the void");
+        app.wait_thread_lost();
+        app.notices.clear();
+        app.try_to_send(VOID);
+        app.wait_notice(NOT_CONNECTED);
         turn.finish(&format!("said in {round}"));
         desk.host.wait_idle(&id);
         desk.host.prompt(&id, &format!("asked in {round}"));
@@ -564,33 +662,33 @@ fn a_phone_catches_up_after_a_lost_link() {
 
         desk.host.daemon.set_reachable(true);
         app.wait_connected(&desk.node);
-        open.wait_link(&ThreadLink::Ready);
-        open.wait_said(&format!("asked in {round}"));
+        app.wait_link(&ThreadLink::Ready);
+        app.wait_said(&format!("asked in {round}"));
         for text in [PROMPT, "said in one", &format!("said in {round}")] {
-            assert_eq!(open.count(text), 1, "{text}");
+            assert_eq!(app.open.count(text), 1, "{text}");
         }
     }
 
     // The app goes to the background and comes back.
-    app.core.stop();
-    open.wait_lost();
-    app.core.start();
-    app.core.network_changed();
-    open.wait_link(&ThreadLink::Ready);
+    app.core.asleep();
+    app.wait_for("the thread to rest", |app| {
+        (app.open.link != Some(ThreadLink::Ready)).then_some(())
+    });
+    app.core.awake();
+    app.wait_link(&ThreadLink::Ready);
     turn.finish(ANSWER);
-    open.wait_said(ANSWER);
-    assert_eq!(open.count(PROMPT), 1);
+    app.wait_said(ANSWER);
+    assert_eq!(app.open.count(PROMPT), 1);
     assert!(!desk.home.provider.has_turn(), "nothing was sent after all");
 
-    // It is another process now, with the same key.
-    drop((open, app));
+    // It is another process now, with the same key and what was not sent.
+    drop(app);
     let mut app = App::new(&store);
-    assert!(app.core.is_enrolled());
-    app.core.start();
     app.wait_connected(&desk.node);
-    let mut open = app.open(&id);
-    open.wait_said(ANSWER);
-    assert_eq!(open.count(PROMPT), 1);
+    app.open(&id);
+    assert_eq!(app.open.written(), VOID);
+    app.wait_said(ANSWER);
+    assert_eq!(app.open.count(PROMPT), 1);
     desk.stop();
 }
 
@@ -599,48 +697,85 @@ fn a_phone_catches_up_after_a_lost_link() {
 fn a_refused_message_comes_back() {
     let relay = TestRelay::start();
     let mut desk = behind(&relay);
-    let app = App::enrolled(&Arc::default(), &mut desk);
-    let id = id_of(app.start(Wanted {
-        text: PROMPT.to_owned(),
-        ..Wanted::default()
-    }));
+    let mut app = App::enrolled(&Arc::default(), &mut desk);
+    let id = app.start(PROMPT);
     let turn = desk.home.provider.next_turn();
-    let mut open = app.open(&id);
-    open.wait_link(&ThreadLink::Ready);
+    app.open(&id);
+    app.wait_link(&ThreadLink::Ready);
     let long = "x".repeat(TOO_LONG);
-    let refused = open.handle.send(long.clone());
-    let taken = open.handle.send("short".to_owned());
-    let Sent::Returned { text, reason } = open.wait_sent(refused) else {
-        panic!("it was taken");
-    };
-    assert!(text == long && !reason.is_empty());
-    assert_eq!(open.wait_sent(taken), Sent::Taken);
+    app.try_to_send(&long);
+    app.wait_written(&long);
+    app.wait_for("the reason", |app| {
+        let mut notices = app.notices.iter();
+        notices.any(|notice| notice.is_error).then_some(())
+    });
+    app.send("short");
     turn.finish(ANSWER);
     let turn = desk.home.provider.next_turn();
     assert!(turn.request.contains("short") && !turn.request.contains(&long));
     turn.finish("the end");
-    open.wait_said("the end");
-    open.drain();
-    assert_eq!(open.sent.len(), 2, "each is told of once");
+    app.wait_said("the end");
 
     // One that fails after it was taken is not given back, and the thread says why.
     desk.home.provider.refuse_next(400);
-    let failing = open.handle.send("and now?".to_owned());
-    assert_eq!(open.wait_sent(failing), Sent::Taken);
-    open.wait_for("the failure", |open| {
-        let failure = open.status.failure.as_ref()?;
+    app.send("and now?");
+    app.wait_for("the failure", |app| {
+        let failure = app.open.status.failure.as_ref()?;
         assert!(failure.contains(REFUSED), "{failure}");
         Some(())
     });
-    open.drain();
-    assert_eq!(open.sent.len(), 3);
+    assert_eq!(app.open.written(), "");
 
     // What was sent goes out although nobody looks any more.
-    let last = open.handle.send("the last one".to_owned());
-    open.handle.close();
+    app.try_to_send("the last one");
+    app.leave();
     let turn = desk.home.provider.next_turn();
     assert!(turn.request.contains("the last one"));
-    assert_eq!(open.wait_sent(last), Sent::Taken);
+    turn.finish(ANSWER);
+    desk.stop();
+}
+
+/// A picture waits with its message, and comes back with it for the app to show.
+#[test]
+fn a_picture_comes_back_with_its_message() {
+    const LOOK: &str = "look at it";
+    const PNG: &str = "image/png";
+    const ATTACHED: u32 = 1;
+    let relay = TestRelay::start();
+    let mut desk = behind(&relay);
+    desk.home.let_it_see();
+    let mut app = App::enrolled(&Arc::default(), &mut desk);
+    let thread = app.start(PROMPT);
+    let turn = desk.home.provider.next_turn();
+    app.open(&thread);
+    app.wait_link(&ThreadLink::Ready);
+    let data = BASE64_STANDARD.encode(PICTURE);
+    app.act(ThreadAction::Compose(ComposeAction::Attach {
+        id: ATTACHED,
+        name: "pixel.png".to_owned(),
+        media_type: PNG.to_owned(),
+        bytes: PICTURE.len() as u64,
+    }));
+    app.act(ThreadAction::Compose(ComposeAction::Attached {
+        id: ATTACHED,
+        data: data.clone(),
+    }));
+    app.try_to_send(LOOK);
+    app.wait_queued(LOOK);
+    let id = app.queued(LOOK);
+    app.act(ThreadAction::EditQueued { id });
+    app.wait_written(LOOK);
+    let returned = app.open.draft.as_ref().unwrap().pictures[0].id;
+    assert_ne!(returned, ATTACHED);
+    let shown = block_on(app.core.attachment(thread.clone(), returned)).unwrap();
+    let shown: Value = serde_json::from_str(shown.text()).unwrap();
+    assert_eq!(shown, json!({ "type": PNG, "data": data }));
+    block_on(app.core.attachment(thread, ATTACHED)).unwrap_err();
+    app.act(ThreadAction::Compose(ComposeAction::Send));
+    app.wait_queued(LOOK);
+    turn.finish(ANSWER);
+    let turn = desk.home.provider.next_turn();
+    assert!(turn.request.contains(LOOK) && turn.request.contains(&data));
     turn.finish(ANSWER);
     desk.stop();
 }
@@ -654,8 +789,8 @@ fn a_phone_finds_another_machine_and_is_shut_out() {
     let store = Arc::default();
     let mut app = App::enrolled(&store, &mut desk);
     app.wait_for("both machines", |app| {
-        let runs = |machine: &&ukai_phone::api::Machine| !machine.client_only;
-        (app.world.machines.iter().filter(runs).count() == 2).then_some(())
+        let runs = |machine: &&Listed| !machine.is_client;
+        (app.machines.iter().filter(runs).count() == 2).then_some(())
     });
     let laptop_node = laptop.node.clone();
     let phone = laptop.wait_for("the phone in the directory", |laptop| {
@@ -673,14 +808,13 @@ fn a_phone_finds_another_machine_and_is_shut_out() {
     assert_eq!(app.wait_refused(), REVOKED);
     drop(app);
     let mut app = App::new(&store);
-    app.core.start();
     assert_eq!(app.wait_refused(), REVOKED);
-    app.core.forget();
-    app.wait_for("the empty world", |app| {
-        (app.world == World::default()).then_some(())
-    });
-    poll_until("the key to go", || !app.core.is_enrolled());
-    assert!(!App::new(&store).core.is_enrolled());
+    app.core.act(Action::Forget);
+    app.wait_out();
+    assert!(app.machines.is_empty());
+    drop(app);
+    poll_until("the key to go", || store.load().unwrap().is_empty());
+    App::new(&store).wait_out();
     laptop.stop();
 }
 
@@ -690,21 +824,19 @@ fn an_enrollment_can_be_tried_again() {
     let relay = TestRelay::start();
     let mut desk = behind(&relay);
     let store = Arc::default();
-    let app = App::new(&store);
+    let mut app = App::new(&store);
     let invitation = ticket(&mut desk);
     desk.host.daemon.set_reachable(false);
     assert!(app.enroll(&invitation).is_err());
-    assert!(!app.core.is_enrolled());
     desk.host.daemon.set_reachable(true);
     drop(app);
     let mut app = App::new(&store);
     app.enroll(&invitation).unwrap();
     app.wait_connected(&desk.node);
 
-    let other = App::new(&Arc::default());
-    let refused = other.enroll(&invitation).unwrap_err();
-    assert_eq!(refused.to_string(), ukai_daemon::BAD_SECRET);
-    assert!(!other.core.is_enrolled());
+    let mut other = App::new(&Arc::default());
+    let refused = other.enroll(&invitation);
+    assert_eq!(refused, Err(ukai_daemon::BAD_SECRET.to_owned()));
     desk.stop();
 }
 
@@ -713,25 +845,24 @@ fn an_enrollment_can_be_tried_again() {
 fn a_phone_works_without_a_relay() {
     let mut desk = Machine::new();
     let invitation: Invitation = desk.ask(&Request::Invite {});
-    let read = parse_ticket(invitation.ticket.clone()).unwrap();
-    assert_eq!(read.relay, None);
     let store = Arc::default();
     let mut app = App::new(&store);
+    let problem = |needs_relay| {
+        let text = invitation.ticket.clone();
+        block_on(app.core.ticket_problem(text, needs_relay))
+    };
+    assert!(problem(true).is_some() && problem(false).is_none());
     app.enroll(&invitation.command()).unwrap();
     app.wait_connected(&desk.node);
-    let id = id_of(app.start(Wanted {
-        text: PROMPT.to_owned(),
-        ..Wanted::default()
-    }));
+    let id = app.start(PROMPT);
     let turn = desk.home.provider.next_turn();
     drop(app);
 
     let mut app = App::new(&store);
-    app.core.start();
     app.wait_connected(&desk.node);
-    let mut open = app.open(&id);
+    app.open(&id);
     turn.finish(ANSWER);
-    open.wait_said(ANSWER);
+    app.wait_said(ANSWER);
     desk.stop();
 }
 
@@ -746,44 +877,52 @@ fn a_phone_starts_a_thread_that_needs_a_copy() {
     let project = desk.add_project("app");
     let mut app = App::enrolled(&Arc::default(), &mut desk);
     app.wait_for("the project", |app| {
-        let [shown] = app.world.projects.as_slice() else {
+        let [shown] = app.projects.as_slice() else {
             return None;
         };
         assert_eq!((&shown.id, &shown.machine), (&project.id, &desk.node));
         Some(())
     });
-    let route = block_on(app.core.route(
-        "@project:app fix it".to_owned(),
-        None,
-        Some(laptop.node.clone()),
-    ));
-    let route = route.unwrap();
-    assert_eq!(
-        (route.text.as_str(), route.place),
-        ("fix it", Place::WillCopy)
-    );
-    assert_eq!(route.project.as_ref(), Some(&project.id));
-    let plan = block_on(app.core.copy_plan(project.id.clone(), laptop.node.clone()));
-    assert!(plan.unwrap().bytes > 0);
-
-    let started = app.start(Wanted {
-        text: format!("@project:app {PROMPT}"),
+    app.open_form();
+    app.fill(NewThreadAction::Machine {
         machine: Some(laptop.node.clone()),
-        ..Wanted::default()
     });
-    let Started::ConfirmCopy { next, plan } = started else {
-        panic!("{started:?}");
+    app.wait_form("the machine", |form| {
+        (form.machine.as_ref() == Some(&laptop.node)).then_some(())
+    });
+    app.write_form(&format!("@project:app {PROMPT}"));
+    app.wait_form("the size of the copy", |form| {
+        let mut machines = form.machines.iter();
+        let placed = machines.find(|choice| choice.machine == laptop.node)?;
+        let is_measured =
+            matches!(placed.placement, Placement::WillCopy { bytes: Some(bytes) } if bytes > 0);
+        (is_measured && form.project.as_ref() == Some(&project.id)).then_some(())
+    });
+    app.wait_form("the text without the mention", |form| {
+        (form.field.text == PROMPT).then_some(())
+    });
+    app.fill(NewThreadAction::Start);
+    let asked = app.wait_form("the question", |form| form.question.clone());
+    let StartQuestion::Copy {
+        from,
+        files,
+        question,
+        ..
+    } = asked
+    else {
+        panic!("{asked:?}");
     };
-    assert_eq!((plan.files, &plan.from), (1, &desk.node));
-    assert!(plan.question.is_some());
-    let id = id_of(app.start(next));
+    assert_eq!((files, &from), (1, &desk.node));
+    assert!(question.is_some());
+    app.fill(NewThreadAction::Answer(SourceAnswer::Copy));
+    let id = app.wait_started();
     let turn = laptop.home.provider.next_turn();
     assert!(turn.request.contains(PROMPT));
     turn.finish(ANSWER);
-    let mut open = app.open(&id);
-    open.wait_said(ANSWER);
+    app.open(&id);
+    app.wait_said(ANSWER);
     app.wait_for("the copy", |app| {
-        let copy = app.world.projects.first()?.copies.first()?;
+        let copy = app.projects.first()?.copies.first()?;
         assert_eq!((&copy.machine, &copy.from), (&laptop.node, &desk.node));
         Some(())
     });
@@ -791,87 +930,78 @@ fn a_phone_starts_a_thread_that_needs_a_copy() {
     // Its folder goes and comes back under the open thread.
     laptop.host.wait_idle(&id);
     let folder = PathBuf::from(laptop.thread(&id).unwrap().cwd);
-    drop(open);
-    block_on(app.core.stop_thread(id.clone())).unwrap();
+    app.leave();
+    app.ask(&Request::StopThread {
+        machine: laptop.node.clone(),
+        thread: id.clone(),
+    });
     let moved = folder.with_extension("moved");
     fs::rename(&folder, &moved).unwrap();
     app.wait_for("the thread without its folder", |app| {
-        let mut threads = app.world.threads.iter();
+        let mut threads = app.threads.iter();
         threads
-            .any(|thread| thread.id == id && thread.read_only)
+            .any(|thread| thread.id == id && thread.is_read_only)
             .then_some(())
     });
-    let mut open = app.open(&id);
-    open.wait_link(&ThreadLink::ReadOnly);
-    open.wait_said(ANSWER);
-    let sent = open.handle.send("anybody there?".to_owned());
-    assert!(matches!(open.wait_sent(sent), Sent::Returned { .. }));
+    app.open(&id);
+    app.wait_link(&ThreadLink::ReadOnly);
+    app.wait_said(ANSWER);
+    app.try_to_send("anybody there?");
+    app.wait_notice("folder of this thread is gone");
     fs::rename(&moved, &folder).unwrap();
-    open.wait_link(&ThreadLink::Ready);
-    assert_eq!(open.count(ANSWER), 1);
+    app.wait_link(&ThreadLink::Ready);
+    assert_eq!(app.open.count(ANSWER), 1);
     desk.stop();
     laptop.stop();
 }
 
-struct InApp {
-    app: App,
-    open: Open,
-}
-
-impl InApp {
-    fn id(&self, text: &str) -> String {
-        let mut queued = self.open.status.queued.iter();
+impl App {
+    fn queued(&self, text: &str) -> String {
+        let mut queued = self.open.waiting.queued.iter();
         let entry = queued.find(|entry| entry.text == text).unwrap();
         entry.id.clone()
     }
 }
 
-impl Screen for InApp {
+impl Screen for App {
     fn send(&mut self, text: &str) {
-        let sent = self.open.handle.send(text.to_owned());
-        assert_eq!(self.open.wait_sent(sent), Sent::Taken);
+        Self::send(self, text);
     }
 
     fn wait_listed(&mut self, text: &str, words: &str) {
-        self.open.wait_for(words, |open| {
-            let mut queued = open.status.queued.iter();
+        self.wait_for(words, |app| {
+            let mut queued = app.open.waiting.queued.iter();
             queued
-                .any(|entry| entry.text == text && entry.waits.as_deref() == Some(words))
+                .any(|entry| entry.text == text && entry.goes_in.as_deref() == Some(words))
                 .then_some(())
         });
     }
 
     fn wait_gone(&mut self, text: &str) {
-        self.open.wait_for("the message to go", |open| {
-            let mut queued = open.status.queued.iter();
+        self.wait_for("the message to go", |app| {
+            let mut queued = app.open.waiting.queued.iter();
             queued.all(|entry| entry.text != text).then_some(())
         });
     }
 
     fn delete(&mut self, text: &str) {
-        let id = self.id(text);
-        self.open.handle.delete_queued(id.clone());
+        let id = self.queued(text);
+        self.act(ThreadAction::DeleteQueued { id: id.clone() });
         self.wait_gone(text);
-        assert!(self.open.unqueued.is_empty());
         // A second tap is too late.
-        self.open.handle.delete_queued(id);
-        self.app.wait_for("the reason", |app| {
-            let mut notices = app.notices.iter();
-            notices.any(|text| text == RAN_ALREADY).then_some(())
-        });
+        self.act(ThreadAction::DeleteQueued { id });
+        self.wait_notice(RAN_ALREADY);
+        assert_eq!(self.open.written(), "");
     }
 
     fn edit(&mut self, text: &str) {
-        let id = self.id(text);
-        self.open.handle.edit_queued(id.clone(), true);
-        self.app.wait_for("the refusal", |app| {
-            let mut notices = app.notices.iter();
-            notices.any(|text| text == FIELD_IN_USE).then_some(())
-        });
-        self.open.handle.edit_queued(id, false);
-        self.open.wait_for("the message to come back", |open| {
-            (open.unqueued == [text]).then_some(())
-        });
+        let id = self.queued(text);
+        self.write("something else");
+        self.act(ThreadAction::EditQueued { id: id.clone() });
+        self.wait_notice(FIELD_IN_USE);
+        self.write("");
+        self.act(ThreadAction::EditQueued { id });
+        self.wait_written(text);
     }
 }
 
@@ -880,9 +1010,9 @@ fn waiting_messages() {
     let relay = TestRelay::start();
     let (home, discovery) = waiting::home();
     waiting::scenario(with_relay(home, &relay), &discovery, |desk, id| {
-        let app = App::enrolled(&Arc::default(), desk);
-        let mut open = app.open(id);
-        open.wait_link(&ThreadLink::Ready);
-        InApp { app, open }
+        let mut app = App::enrolled(&Arc::default(), desk);
+        app.open(id);
+        app.wait_link(&ThreadLink::Ready);
+        app
     });
 }

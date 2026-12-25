@@ -1,8 +1,14 @@
 package pm.l4.ukai.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts.PickMultipleVisualMedia
+import androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -22,6 +28,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -29,11 +36,14 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -41,6 +51,10 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -52,7 +66,7 @@ import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.CancellationException
+import net.ln4.ukai.core.Attached
 import net.ln4.ukai.core.Contact
 import net.ln4.ukai.core.Item
 import net.ln4.ukai.core.Live
@@ -69,13 +83,14 @@ import pm.l4.ukai.lostWords
 import pm.l4.ukai.placeOf
 import pm.l4.ukai.rows
 import pm.l4.ukai.shownTitle
-import pm.l4.ukai.textOf
 
 private const val ASK_SHARE = 0.32f
 private const val WAITING_SHARE = 0.26f
 private const val WAITING_LINES = 2
 private const val RUNNING_LINES = 3
 private const val THOUGHT_LINES = 3
+/** The items before these are fetched while the reader is so near. */
+private const val NEAR_LINES = 8
 /** Beyond the end of any item. The list stops at its own end, but only if the item itself is there. */
 private const val PAST_END = 1_000_000
 
@@ -88,13 +103,14 @@ fun ThreadScreen(client: Client, thread: OpenThread, back: () -> Unit, hold: (Th
         Column {
             TopBar(
                 title = {
-                    Text(info?.shownTitle.orEmpty(), style = Look.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(thread.title.ifBlank { info?.shownTitle.orEmpty() }, style = Look.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     val place = info?.let { client.world?.placeOf(it) }.orEmpty()
                     Text(place, style = Look.small, color = Look.colors.dim, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 },
                 back = back,
             ) { info?.let { IconAction(Icons.more, "Stop or delete") { hold(it) } } }
             LinkLine(client, thread)
+            Agents(thread)
             Transcript(thread, Modifier.weight(1f))
             Waiting(thread, maxHeight = tallestWaiting)
             Bottom(client, thread, info, tallestAsk)
@@ -109,9 +125,24 @@ private fun LinkLine(client: Client, thread: OpenThread) {
     when (val link = thread.link) {
         is ThreadLink.Lost -> {
             val now by rememberNow(everyMs = 1000)
-            Banner(lostWords(link.reason, link.sinceMs, now), isLive = true)
+            Banner(lostWords(link.reason, link.since, now), isLive = true)
         }
         ThreadLink.Opening, ThreadLink.Ready, ThreadLink.ReadOnly -> Unit
+    }
+}
+
+/** Whose conversation is on screen, once more than one agent said something. */
+@Composable
+private fun Agents(thread: OpenThread) {
+    if (thread.agents.size < 2) return
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = SIDE, vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        thread.agents.forEachIndexed { index, agent ->
+            val name = agent.name.ifBlank { if (index == 0) "Main" else "Agent $index" }
+            Chip(name, isOn = agent.id == thread.agent) { thread.turnTo(agent) }
+        }
     }
 }
 
@@ -119,17 +150,18 @@ private fun LinkLine(client: Client, thread: OpenThread) {
 private fun Transcript(thread: OpenThread, modifier: Modifier) {
     val list = rememberLazyListState()
     var follow by remember { mutableStateOf(Follow()) }
-    val isWorking = thread.status.working
+    val isWorking = thread.status.isWorking
     // To fold while the user reads would pull the text away.
-    val lines = remember(thread.items, isWorking, follow.isFollowing) {
-        rows(thread.items, foldNewest = !isWorking && follow.isFollowing)
+    val lines = remember(thread.conversation, isWorking, follow.isFollowing) {
+        rows(thread.conversation, foldNewest = !isWorking && follow.isFollowing)
     }
     val unfolded = remember { mutableStateMapOf<String, Boolean>() }
     // Everything but the lines is in one item after them.
     val end = lines.size
-    FollowEnd(list, end, follow, { follow = it }, lines, thread.live, thread.outgoing, thread.status)
+    FollowEnd(list, end, follow, { follow = it }, lines, thread.live, thread.waiting.sending, thread.status)
+    FetchEarlier(list, thread)
     Box(modifier.fillMaxWidth()) {
-        if (thread.items.isEmpty() && thread.link is ThreadLink.Opening) {
+        if (thread.conversation.items.isEmpty() && thread.link is ThreadLink.Opening) {
             Text("Opening…", Modifier.align(Alignment.Center), color = Look.colors.dim)
         }
         LazyColumn(
@@ -153,6 +185,13 @@ private fun Transcript(thread: OpenThread, modifier: Modifier) {
             }
         }
     }
+}
+
+@Composable
+private fun FetchEarlier(list: LazyListState, thread: OpenThread) {
+    val isNear by remember(list) { derivedStateOf { list.firstVisibleItemIndex < NEAR_LINES } }
+    val first = thread.conversation.first
+    LaunchedEffect(thread, isNear, first) { if (isNear && first > 0) thread.earlier() }
 }
 
 /** Keeps the end in sight while the transcript, or the keyboard, grows. */
@@ -218,7 +257,7 @@ private fun ItemView(item: Item, thread: OpenThread, key: String, unfolded: Muta
     val isOpen = unfolded[key] == true
     val toggle = { unfolded[key] = !isOpen }
     when (item) {
-        is Item.User -> UserBlock(item.text, item.images.toInt())
+        is Item.User -> UserBlock(item.text, item.pictures.toInt())
         is Item.Agent -> SelectionContainer { Markdown(item.text, Modifier.padding(vertical = 4.dp)) }
         is Item.Thinking -> Thought(item.text, isOpen, toggle)
         is Item.Note -> Text(
@@ -330,24 +369,12 @@ private fun Call(tool: Item.Tool, thread: OpenThread, isOpen: Boolean, toggle: (
 @Composable
 private fun CallBody(tool: Item.Tool, thread: OpenThread) {
     val colors = Look.colors
-    var body by remember(tool.call) { mutableStateOf<String?>(null) }
-    var problem by remember(tool.call) { mutableStateOf<String?>(null) }
-    LaunchedEffect(tool.call, tool.state) {
-        problem = null
-        try {
-            body = thread.body(tool.call)
-        } catch (gone: CancellationException) {
-            throw gone
-        } catch (error: Exception) {
-            problem = textOf(error)
-        }
+    DisposableEffect(thread, tool.call) {
+        thread.look(tool.call, isSeen = true)
+        onDispose { thread.look(tool.call, isSeen = false) }
     }
-    val shown = if (tool.state == ToolState.RUNNING) tool.lines.joinToString("\n") else body ?: tool.lines.joinToString("\n")
-    Column(
-        Modifier.fillMaxWidth().background(colors.raised, BLOCK).border(1.dp, colors.line, BLOCK).padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        problem?.let { Text("The whole output is not here: $it", style = Look.small, color = colors.dim) }
+    val shown = thread.bodies[tool.call] ?: tool.lines.joinToString("\n")
+    Box(Modifier.fillMaxWidth().background(colors.raised, BLOCK).border(1.dp, colors.line, BLOCK).padding(12.dp)) {
         if (shown.isBlank()) Text("No output", style = Look.small, color = colors.dim) else SelectionContainer { Output(shown) }
     }
 }
@@ -360,10 +387,16 @@ private fun End(thread: OpenThread) {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (live.thinking.isNotBlank() && live.text.isBlank()) LiveThought(live)
         if (live.text.isNotBlank()) Markdown(live.text, Modifier.padding(vertical = 4.dp))
+        live.coming.forEach {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Alive(8.dp)
+                Text(it, style = Look.mono, color = colors.dim, fontWeight = FontWeight.Bold)
+            }
+        }
         live.retry?.let { Text(it, style = Look.small, color = colors.failed) }
-        val isQuiet = live.text.isBlank() && live.thinking.isBlank() && live.retry == null
-        val isCalling = (thread.items.lastOrNull() as? Item.Tool)?.state == ToolState.RUNNING
-        if (status.working && isQuiet && !isCalling && thread.openAsks.isEmpty()) {
+        val isQuiet = live.text.isBlank() && live.thinking.isBlank() && live.retry == null && live.coming.isEmpty()
+        val isCalling = (thread.conversation.items.lastOrNull() as? Item.Tool)?.state == ToolState.RUNNING
+        if (status.isWorking && isQuiet && !isCalling && thread.asks.isEmpty()) {
             Row(
                 Modifier.padding(vertical = 5.dp).semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -380,7 +413,7 @@ private fun End(thread: OpenThread) {
                 color = colors.failed,
             )
         }
-        thread.outgoing.forEach { UserBlock(it.text, note = "Sending…") }
+        thread.waiting.sending.forEach { UserBlock(it, note = "Sending…") }
     }
 }
 
@@ -390,7 +423,7 @@ private fun End(thread: OpenThread) {
  */
 @Composable
 private fun Waiting(thread: OpenThread, maxHeight: Dp) {
-    val waiting = thread.status.queued
+    val waiting = thread.waiting.queued
     if (waiting.isEmpty()) return
     val colors = Look.colors
     LazyColumn(
@@ -403,11 +436,10 @@ private fun Waiting(thread: OpenThread, maxHeight: Dp) {
             Row(Modifier.padding(start = SIDE, end = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f).padding(vertical = 6.dp).semantics(mergeDescendants = true) {}) {
                     if (entry.text.isNotBlank()) Text(entry.text, maxLines = WAITING_LINES, overflow = TextOverflow.Ellipsis)
-                    val notes = listOfNotNull(entry.waits, imageCount(entry.images.toInt()))
+                    val notes = listOfNotNull(entry.goesIn, imageCount(entry.pictures.toInt()))
                     if (notes.isNotEmpty()) Text(notes.joinToString(", "), style = Look.label, color = colors.dim)
                 }
-                // The field takes no images, and they would be lost.
-                if (entry.images == 0u) IconAction(Icons.edit, "Edit: $spoken") { thread.edit(entry) }
+                IconAction(Icons.edit, "Edit: $spoken") { thread.edit(entry) }
                 IconAction(Icons.delete, "Delete: $spoken") { thread.delete(entry) }
             }
         }
@@ -429,7 +461,7 @@ private fun LiveThought(live: Live) {
 @Composable
 private fun Bottom(client: Client, thread: OpenThread, info: Thread?, tallestAsk: Dp) {
     val colors = Look.colors
-    val asks = thread.openAsks
+    val asks = thread.asks
     val ask = asks.firstOrNull()
     val inset = Modifier.navigationBarsPadding().imePadding()
     if (ask != null) {
@@ -453,22 +485,50 @@ private fun Bottom(client: Client, thread: OpenThread, info: Thread?, tallestAsk
 }
 
 @Composable
+private fun AttachedPicture(picture: Attached, thread: OpenThread) {
+    val shown by produceState<ImageBitmap?>(null, thread, picture.id, picture.isRead) {
+        if (picture.isRead) value = thread.preview(picture)?.asImageBitmap()
+    }
+    val name = picture.name.ifBlank { "Image" }
+    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        shown?.let { Image(it, null, Modifier.size(48.dp).clip(BLOCK), contentScale = ContentScale.Crop) }
+        Chip(if (picture.isRead) name else "Reading $name…", Icons.delete) { thread.detach(picture) }
+    }
+}
+
+@Composable
 private fun Composer(client: Client, thread: OpenThread) {
     val colors = Look.colors
-    val text = client.drafts[thread.id]
-    val isWorking = thread.status.working
-    Row(Modifier.padding(start = SIDE, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.Bottom) {
+    val files = LocalContext.current.contentResolver
+    val picker = rememberLauncherForActivityResult(PickMultipleVisualMedia()) { client.attach(thread, files, it) }
+    val canSend = !thread.isHeld && (thread.writing.value.text.isNotBlank() || thread.pictures.isNotEmpty())
+    val isWorking = thread.status.isWorking
+    if (thread.choices.isNotEmpty()) Choices(thread.choices, take = thread::choose)
+    if (thread.pictures.isNotEmpty()) {
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(start = SIDE, end = SIDE, top = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (thread.isHeld) Chip("Go on writing", Icons.edit, onClick = thread::unhold)
+            thread.pictures.forEach { AttachedPicture(it, thread) }
+        }
+    }
+    Row(Modifier.padding(start = 4.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.Bottom) {
+        IconAction(Icons.plus, "Attach images", enabled = !thread.isHeld) {
+            picker.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly))
+        }
         Field(
-            text,
-            { client.drafts[thread.id] = it },
+            thread.writing.value,
+            thread.writing::type,
             if (isWorking) "Say more" else "Message",
             Modifier.weight(1f),
             options = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
+            readOnly = thread.isHeld,
         )
         if (isWorking) IconAction(Icons.stop, "Stop", Modifier.padding(start = 4.dp), fill = colors.high, onClick = thread::cancel)
         // While the agent works and nothing is written, stopping is all one can do.
-        if (!isWorking || text.isNotBlank()) {
-            val canSend = text.isNotBlank()
+        if (!isWorking || canSend) {
             IconAction(
                 Icons.up,
                 "Send",
