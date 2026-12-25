@@ -856,6 +856,27 @@ fn has_database_open(pid: u32) -> bool {
     })
 }
 
+/// So its workers save what they have, as after Ctrl-C.
+#[test]
+fn a_daemon_whose_terminal_closes_ends_in_order() {
+    let home = Home::new();
+    let mut daemon = Command::new(PROGRAM)
+        .args(["daemon", "--listen", "127.0.0.1:0", "--web", "off"])
+        .args(["--relay", "off", "--no-discovery", "--no-local-discovery"])
+        .env_clear()
+        .envs(home.place.env())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut said = BufReader::new(daemon.stderr.take().unwrap()).lines();
+    let ready = said.find(|line| line.as_ref().unwrap().contains("ukai daemon ready"));
+    assert!(ready.is_some());
+    // As with a terminal, nobody reads what it says from here on.
+    drop(said);
+    signal(daemon.id(), libc::SIGHUP);
+    assert!(daemon.wait().unwrap().success());
+}
+
 /// A daemon that can be killed, with one thread that has a prompt.
 struct Doomed {
     process: Child,

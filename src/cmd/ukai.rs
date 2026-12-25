@@ -5,11 +5,12 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::process;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use async_signal::Signals;
+use async_signal::{Signal, Signals};
 use color_eyre::eyre::{Context, bail};
 use color_eyre::{Report, Result};
 use flate2::read::GzDecoder;
@@ -38,6 +39,9 @@ use super::subcmd::print_lines;
 use crate::cli::{DaemonAction, ProjectAction, ThreadAction, UkaiAction};
 
 pub const DAEMON_READY_MSG: &str = "ukai daemon ready, node";
+const STOPPING_MSG: &str =
+    "stopping, and saving what the threads do; press Ctrl-C again to stop at once";
+const EXIT_CUT_SHORT: i32 = 130;
 pub const DAEMON_STOPPED_MSG: &str = "ukai daemon stopped";
 pub const NO_PROJECTS_MSG: &str = "no projects yet; add one with `makima ukai project add`";
 pub const FORGOT_MSG: &str = "forgot the project; its folders are untouched";
@@ -46,7 +50,9 @@ pub const REVOKED_MSG: &str = "revoked; it is shut out of every machine that hea
 pub const REVOKE_PROMPT: &str = "revoke it for good? [y/N] ";
 pub const NOT_REVOKED_ERR: &str = "nothing was revoked";
 pub const COPY_PROMPT: &str = "copy it? [y/N] ";
-pub const NOT_COPIED_ERR: &str = "nothing was copied";
+pub const NOT_COPIED_ERR: &str = "nothing was copied; `--yes` copies without asking";
+const OTHER_PROJECT_ERR: &str = "the message names another project than --project";
+const OTHER_MACHINE_ERR: &str = "the message names another machine than --on";
 pub const PICK_SOURCE_MSG: &str = "pick a copy with --from:";
 pub const DELETE_PROMPT: &str = "delete this folder and everything in it? [y/N] ";
 pub const FORGET_PROMPT: &str =
@@ -123,14 +129,41 @@ pub fn daemon(
             .context("resolve data directory")?
             .join(PROJECTS_DIR),
     };
-    let mut signals = Signals::new(SHUTDOWN_SIGNALS).context("listen for shutdown signals")?;
+    let mut signals = Signals::new(shutdown_signals()).context("listen for shutdown signals")?;
     let config = paths::config_dir().context("resolve the config directory")?;
     let folders = Folders { projects, config };
     run_daemon(state, listen, advertise, reach, folders, async move {
         signals.next().await;
+        say(STOPPING_MSG);
+        smol::spawn(async move {
+            signals.next().await;
+            process::exit(EXIT_CUT_SHORT);
+        })
+        .detach();
     })?;
-    eprintln!("{DAEMON_STOPPED_MSG}");
+    say(DAEMON_STOPPED_MSG);
     Ok(())
+}
+
+/// The terminal may be gone already.
+fn say(text: &str) {
+    let _ = writeln!(io::stderr(), "{text}");
+}
+
+/// Closing its terminal ends it in order too, unless `nohup` had it ignore that.
+#[cfg(unix)]
+fn shutdown_signals() -> Vec<Signal> {
+    // SAFETY: nothing else in this process has set how SIGHUP is taken
+    let before = unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+    if before == libc::SIG_IGN {
+        return SHUTDOWN_SIGNALS.to_vec();
+    }
+    [&SHUTDOWN_SIGNALS[..], &[Signal::Hup]].concat()
+}
+
+#[cfg(not(unix))]
+fn shutdown_signals() -> Vec<Signal> {
+    SHUTDOWN_SIGNALS.to_vec()
 }
 
 struct Folders {
@@ -348,11 +381,17 @@ fn threads(
         } => {
             let message = Box::new(Message {
                 text: message,
-                project,
+                project: project.clone(),
                 machine_chosen: on.is_some(),
-                machine: on,
+                machine: on.clone(),
             });
             let route = client.request(ask::RouteMessage { message })?;
+            if project.is_some() && project != route.project {
+                bail!(OTHER_PROJECT_ERR);
+            }
+            if on.is_some_and(|on| on != route.machine) {
+                bail!(OTHER_MACHINE_ERR);
+            }
             if let Some(warning) = route.warning {
                 writeln!(out, "warning: {warning}")?;
             }
@@ -1260,6 +1299,16 @@ mod tests {
                 let folder = desk.path().join("app");
                 let project = first_word(&add(&folder, at_desk));
                 fs::write(folder.join("a"), "a").unwrap();
+                let start = ThreadAction::Start {
+                    message: "@project:app go".to_owned(),
+                    project: Some("another".to_owned()),
+                    on: None,
+                    model: None,
+                    from: None,
+                    yes: false,
+                };
+                let refused = output(UkaiAction::Thread { action: start }, at_desk);
+                assert_eq!(refused.unwrap_err().to_string(), OTHER_PROJECT_ERR);
                 member(enroll_with(print_ticket(at_desk)), state, "").unwrap();
                 let list = || output(on_project(ProjectAction::List), state).unwrap();
                 eventually(|| list().contains(&project).then_some(()));

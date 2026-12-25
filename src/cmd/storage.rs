@@ -28,7 +28,8 @@ use crate::storage_setup::{import, write_warnings};
 
 pub const UNSPECIFIED_LISTEN_ERR: &str =
     "listening on every interface needs --advertise with the ws:// url clients connect to";
-pub const ALREADY_SERVING_ERR: &str = "a storage server already runs on this state dir";
+pub const ALREADY_SERVING_ERR: &str =
+    "a `makima daemon` or a storage server already runs on this state dir";
 pub const REMOTE_PRUNE_ERR: &str =
     "this makima uses a storage server; run `makima storage prune-archive` on the host";
 pub const SERVING_MSG: &str = "serving makima.db at";

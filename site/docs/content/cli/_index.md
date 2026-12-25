@@ -249,7 +249,7 @@ makima ukai reload-plugins [--watch | --use-defaults]
 makima ukai force-release <ENTRY>
 ```
 
-`daemon` runs ukai's daemon in the foreground until Ctrl-C, so keep it alive with your own supervisor. It also serves `makima.db` as `makima storage serve` does, with the same flags, and the two cannot run together. A plain makima never needs it.
+`daemon` runs ukai's daemon in the foreground until Ctrl-C or until its terminal closes, so keep it alive with your own supervisor. It also serves `makima.db` as `makima storage serve` does, with the same flags, and the two cannot run together. A plain makima never needs it.
 
 #### Hand a session to the daemon with `/rc`
 
