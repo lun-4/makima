@@ -14,7 +14,7 @@ use makima_agent::journal::{SessionJournal, SessionJournalSnapshot};
 use makima_agent::{AgentId, AgentRef, HistorySnapshot};
 use makima_domain::id::MakimaId;
 use makima_providers::estimate_message_tokens;
-use makima_storage::session_state::StoredAgentLifecycle;
+use makima_storage::session_state::{StoredAgentLifecycle, StoredScopeState};
 use makima_storage::sessions::{ContextEntry, StoredPost, context_entries};
 
 use crate::AppSession;
@@ -281,7 +281,7 @@ impl App {
         let root_id = self.state.projection.root_agent_id();
         let context_size = root_id
             .and_then(|root| view.scopes.get(&Some(root)))
-            .and_then(|scope| scope.results.back())
+            .and_then(StoredScopeState::last_run)
             .map_or(
                 self.state.projection.seed_meta().context_size,
                 |(_, result)| result.outcome.context_size,
@@ -335,7 +335,7 @@ impl App {
                 .or_else(|| record.id.created_at());
             chat.restore_turn(last_turn, started_at);
             chat.context_size = scope
-                .and_then(|scope| scope.results.back())
+                .and_then(StoredScopeState::last_run)
                 .map_or(0, |(_, result)| result.outcome.context_size);
             if let Some(config) = scope.and_then(|scope| scope.config.as_ref()) {
                 chat.model_id = Some(config.model.clone());

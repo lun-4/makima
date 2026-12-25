@@ -2340,14 +2340,10 @@ impl App {
             match key.code {
                 KeyCode::Up => self.queue.move_focus_up(),
                 KeyCode::Down => self.queue.move_focus_down(),
-                KeyCode::Enter => {
-                    self.queue.remove_focused();
-                }
+                KeyCode::Enter => self.remove_focused_queue_entry(),
                 KeyCode::Esc => self.queue.unfocus(),
                 _ if key::QUIT.matches(key) => self.queue.unfocus(),
-                _ if key::POP_QUEUE.matches(key) => {
-                    self.queue.pop_newest();
-                }
+                _ if key::POP_QUEUE.matches(key) => self.pop_queue(),
                 _ => {}
             }
             return Some(vec![]);
@@ -2595,9 +2591,7 @@ impl App {
             }
             BuiltinAction::PlanSubmit => return self.submit_plan(None),
             BuiltinAction::EditInput => return vec![Action::EditInputInEditor],
-            BuiltinAction::PopQueue => {
-                self.queue.pop_newest();
-            }
+            BuiltinAction::PopQueue => self.pop_queue(),
             BuiltinAction::PrevChat => self.active_chat = self.active_chat.saturating_sub(1),
             BuiltinAction::NextChat => {
                 self.active_chat = (self.active_chat + 1).min(self.chats.len() - 1);

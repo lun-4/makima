@@ -15,6 +15,10 @@ These invariants cover the actor, manager and agent frontends as they are curren
 ## Turn terminalization
 
 8. Every explicit turn successfully admitted to an actor reaches exactly one retained `TurnOutcome`: completed, failed, or cancelled.
+    - The turn's ticket is the one record of whether the turn ran. It is marked in the critical section that emits `ActorEvent::Start`, and `ActorEvent::End` carries the answer.
+    - A turn that never ran is not the agent's `latest` turn, and it does not replace work that ran and still waits for its idle report. If only the user sent input to it, the parent gets no report and `latest_ticket` passes over it. While the session stays open, the parent hears of every turn that it or a plugin sent input to.
+    - A stored result keeps that fact in its duration: a turn that ran has at least 1 ms, a cancelled wait has 0. A restored or dormant agent therefore names the same `latest` turn and last request as before the restart. Two cases may have run and count as a run there: a failure, since a restart also fails turns that did run, and a restored turn without waiting input.
+    - The log says who sent the first message of a turn, not who joined it. After a restart, a joined message counts as one of the parent, so the parent can get a report about a message of the user. A message of the parent that moved up into the user's turn counts as the user's, so the parent gets no report when the user deletes it. A turn of the user that the parent had joined, and that ended before it ran, is passed over as the latest turn. A second `Admitted` record with the new origin would change which turns an input hold keeps waiting.
 9. Cancellation is a top-level terminal state, never a successful `DoneReason` or a `TurnFailure`.
 10. `Agent::run` determines one authoritative outcome, attempts one terminal event delivery, and returns the same value even if the sink rejects it.
 11. The actor must not re-emit `BackendResult::EnteredRun`; `Agent::run` already attempted delivery. The actor only synthesizes terminal delivery for work that never entered the run.
@@ -31,10 +35,13 @@ These invariants cover the actor, manager and agent frontends as they are curren
 19. Removing, clearing, closing, or shutting down must terminalize every affected queued explicit admission and resolve its waiter. Never drop accepted turn work silently.
 20. TUI input, child input, Lua `when = "join"` sends, and print, SDK, and ACP prompts use shared submit semantics. Compatible submissions share a turn ticket. A closed admission or intervening operation requires a new turn.
 21. A pending ordinary message has a stable `SubmissionId` distinct from its `TurnId`. Consumption or removal addresses that submission without changing another message or creating an extra terminal result for a shared turn.
+    - The first message of a turn can be removed as long as the turn waits, prepared or not. The runner takes a turn from the queue under the actor state lock and removal checks the queue under the same lock, so either the backend never sees the turn or the removal is refused.
+    - The next joined message moves up and keeps the turn's ticket, configuration and preparation. A preparation depends on the MCP prompt of its input at most, and a message with an MCP prompt never shares a turn, so nothing is prepared again. Without a joined message the turn ends as cancelled by the user.
+    - A removal is one journal commit. It returns the preambles the message had taken together with the promotion of the next message or the terminal record of the turn. When the journal refuses it, nothing changes.
 22. Controls and compaction are not turns. They have no `TurnId`, no managed turn admission, and no retained `TurnOutcome`.
 23. `AgentInput` has one ownership transfer from queue to backend. Do not clone input payloads to avoid fixing ownership or lifetime design.
 24. Each actor orders configuration and admission through one operation FIFO and executes materialized work through its execution queue. UI queue projections and interrupt extraction must use actor-owned work, not a shadow deque.
-25. Settlement publication must linearize with concurrent push so `QueueSettled` cannot race ahead of newly accepted work. The actor checks queue and ticket emptiness under its own lock before emitting the settled identity.
+25. Settlement publication must linearize with concurrent push so `QueueSettled` cannot race ahead of newly accepted work. The actor checks queue and ticket emptiness under its own lock before emitting the settled identity. It emits each identity once, so an idle event without one means that nothing settled since the last.
 
 ## Cancellation and closure
 

@@ -753,7 +753,7 @@ mod tests {
                     let mut ended = false;
                     loop {
                         match events.recv_async().await.unwrap() {
-                            ActorEvent::End(result) => {
+                            ActorEvent::End { result, .. } => {
                                 assert_eq!(result.outcome.usage(), usage);
                                 assert_eq!(actor.snapshot().cumulative_usage, usage);
                                 ended = true;

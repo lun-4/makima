@@ -1033,7 +1033,9 @@ return end` keeps a listener on roots). `"TurnStart"` adds `turn_id`,
 `text` (the message that started the turn, empty when child results or the
 mailbox started it), `origin` and `selection`; `"TurnEnd"` carries the same fields as
 `AgentTurn:result` plus `reason`, `cost`, `list_cost`, `context_size`,
-`context_window` and `num_turns`; `"AgentIdle"` fires once work (a turn,
+`context_window`, `num_turns` and `started`, which is false for a turn that
+ended before it ran, like a queued message the user deleted. Such a turn
+had no `"TurnStart"`; `"AgentIdle"` fires once work (a turn,
 a compaction) settled, not after a config change alone, and adds `settled`;
 `"ConfigChanged"` adds `generation`, `selection` and `mode` (a `selection`
 is the model as `Agent:config` reports it);
@@ -1464,10 +1466,13 @@ and the other provider events, and returns false once the call is over.
 `stream` returns `{ message, usage, stop_reason }`. A failure returns nil
 plus an error: `{ kind = "config", message }` is a configuration error,
 such as a missing key or setting, and is not retried; a table with
-`status`, `message` and optional `retry_after` seconds is an API error,
-and `overflow = true` on it says the request does not fit the model's
-context, which the host answers by compacting instead of retrying;
-anything else is a transport error. An error is retried only when it
+`status`, `message` and optional `retry_after` seconds is an API error;
+anything else is a transport error. `overflow = true` on an API error says
+the request does not fit the model's context. The host never retries such
+an error, whatever `retry` says, and does not compact because of it: the
+turn fails with the error kind `context_overflow`. A compaction strategy
+gets that kind from `AgentTurn:wait` when a request of its helper does not
+fit, and can try again with less. Any other error is retried only when it
 names `retry`: `rate_limit`, `transient`, `connect`, `timeout` or `none`.
 The bundled `http.classify` names it from the status or the
 `makima.net.send` failure. A bare string and a raised error are not
@@ -2203,7 +2208,8 @@ Agent:latest_turn({ctx})
 ```
 
 Read the most recently admitted turn, including turns the runtime admitted
-to deliver a child's result.
+to deliver a child's result. It passes over a message of the user that was
+deleted or cancelled before it ran.
 
 **Parameters:**
 
@@ -2415,7 +2421,7 @@ A failed reactivation admits no turn.
 
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
 - `{message}` (`string`) User message (text only).
-- `{opts}` (`table`) Required `when` ("idle", "join" or "queue"). `existing_only` (join only) joins compatible work or returns busy without starting a turn. `after_turn` (idle only) must match the latest terminal turn, including failure or cancellation.
+- `{opts}` (`table`) Required `when` ("idle", "join" or "queue"). `existing_only` (join only) joins compatible work or returns busy without starting a turn. `after_turn` (idle only) must match the latest turn that ran, including failure or cancellation.
 
 **Returns:** ([`AgentTurn?`](#makima-agent-AgentTurn), `string?`) Exact-turn ticket, or an admission error. Bounded inbox rejection does not cancel accepted work.
 
@@ -2778,7 +2784,7 @@ Alias for `create_autocmd("AgentClosed", { agent = self, callback = handler })`.
 Agent:tool_transition({ctx}, {name}, {reduce})
 ```
 
-Reduce actor-ordered facts for your opt-in tool on a pinned TUI root with a live session lease. The synchronous reducer must not yield. It receives {facts, latest, plan, faulted, closing, record}; facts are exposed {turn, scope}, settled {turn, outcome}, or stopped {reason}. latest is the latest settled turn ID. record:read(key) and record:write(key, table) are bounded, lease-checked sidecar operations valid only inside the reducer. A missing record returns nil without an error. Return {revision, scope} to publish an active revision, or nil to disarm and detach. This does not attach a detached tool. A failed reducer disarms the attachment.
+Reduce actor-ordered facts for your opt-in tool on a pinned TUI root with a live session lease. The synchronous reducer must not yield. It receives {facts, latest, plan, faulted, closing, record}; facts are exposed {turn, scope}, settled {turn, outcome}, or stopped {reason}. latest is the ID of the latest settled turn that ran. record:read(key) and record:write(key, table) are bounded, lease-checked sidecar operations valid only inside the reducer. A missing record returns nil without an error. Return {revision, scope} to publish an active revision, or nil to disarm and detach. This does not attach a detached tool. A failed reducer disarms the attachment.
 
 **Parameters:**
 
