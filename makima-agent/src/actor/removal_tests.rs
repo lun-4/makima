@@ -177,6 +177,12 @@ async fn next_idle(events: &flume::Receiver<ActorEvent>) -> Option<TurnId> {
     }
 }
 
+fn waiting_outputs(actor: &AgentActorHandle) -> Vec<String> {
+    let state = actor.inner.state.lock().unwrap();
+    let texts = state.preambles.iter().map(|(_, text)| text.clone());
+    texts.collect()
+}
+
 fn cancelled_by_user(outcome: &TurnOutcome) -> bool {
     matches!(
         outcome,
@@ -317,6 +323,7 @@ fn removing_every_joined_message_frees_the_prepared_turn() {
         let running = submit(&actor, RUNNING);
         until(|| state.entered.load(Ordering::SeqCst) == 1).await;
         actor.push_compact(COMPACT_RUN, None).unwrap();
+        actor.record_preamble(SHELL_OUTPUT.into()).unwrap();
         let removed = submit_prepared(&actor, REMOVED).await;
         assert_eq!(submit(&actor, NEXT).turn_id(), removed.turn_id());
 
@@ -324,6 +331,7 @@ fn removing_every_joined_message_frees_the_prepared_turn() {
         assert!(removed.peek().is_none());
         assert!(remove(&actor, NEXT).is_some());
         assert!(cancelled_by_user(&removed.wait().await));
+        assert_eq!(waiting_outputs(&actor), [SHELL_OUTPUT]);
         gate.open();
         running.wait().await;
         assert!(actor.runtime_barrier().await.unwrap().is_quiescent());
@@ -609,6 +617,33 @@ fn esc_reports_the_running_task_and_not_what_the_user_had_queued() {
         assert_eq!(child.latest_ticket().unwrap().turn_id(), task.turn_id());
         child.shutdown();
         parent.shutdown();
+    });
+}
+
+#[test_case([REMOVED, NEXT]; "older_message_first")]
+#[test_case([NEXT, REMOVED]; "newer_message_first")]
+fn returned_shell_output_keeps_its_order(removals: [&str; 2]) {
+    const OUTPUTS: [&str; 3] = ["first output", "second output", "third output"];
+    smol::block_on(async {
+        let gate = Gate::new();
+        let (backend, _) = preparing(ScriptedBackend::gated(Arc::clone(&gate)));
+        let state = Arc::clone(&backend.state);
+        let (_manager, actor, journal) = journaled_root(backend).await;
+        submit(&actor, RUNNING);
+        until(|| state.entered.load(Ordering::SeqCst) == 1).await;
+        for (output, message) in OUTPUTS.into_iter().zip([REMOVED, NEXT]) {
+            actor.record_preamble(output.into()).unwrap();
+            try_submit(&actor, input(message), TurnOrigin::User, SubmitWhen::Queue).unwrap();
+        }
+        actor.record_preamble(OUTPUTS[2].into()).unwrap();
+        for message in removals {
+            assert!(remove(&actor, message).is_some());
+        }
+        assert_eq!(waiting_outputs(&actor), OUTPUTS);
+        let saved = compact_scope(&journal, actor.agent_id()).preambles;
+        let saved: Vec<_> = saved.into_iter().map(|(_, text)| text).collect();
+        assert_eq!(saved, OUTPUTS);
+        actor.shutdown();
     });
 }
 

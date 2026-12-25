@@ -1991,7 +1991,7 @@ impl AgentActorHandle {
             inbox.drained = vec![(entry.provenance, entry.bytes)];
             entry.input
         });
-        state.preambles.splice(..0, preambles);
+        state.return_preambles(preambles);
         let Some(next) = next else {
             let cut = self
                 .capture_turn_cancel(&mut state, turn_id, TurnCancellationReason::User)

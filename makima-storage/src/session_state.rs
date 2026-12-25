@@ -868,7 +868,11 @@ impl SessionStateReducer {
                 scope.hold_every_origin = *held && *every_origin;
             }
             StateChange::Preamble { id, message } => {
-                Arc::make_mut(&mut scope.preambles).push((*id, message.clone()));
+                // A removed message returns the preambles it took, which are
+                // older than those recorded in the meantime.
+                let preambles = Arc::make_mut(&mut scope.preambles);
+                let at = preambles.partition_point(|(other, _)| other < id);
+                preambles.insert(at, (*id, message.clone()));
             }
             StateChange::Admitted { turn, origin } => {
                 if !scope.results.iter().any(|(id, _)| id == turn) {

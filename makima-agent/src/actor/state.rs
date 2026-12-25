@@ -422,6 +422,13 @@ impl ActorState {
         self.cut_inboxes(|id| id == turn_id);
     }
 
+    /// Lets {preambles} wait for the next user input again, in the order the
+    /// user made them.
+    pub(super) fn return_preambles(&mut self, preambles: Vec<(MakimaId, String)>) {
+        self.preambles.extend(preambles);
+        self.preambles.sort_unstable_by_key(|(id, _)| *id);
+    }
+
     /// Whether {turn} still waits to run, prepared or not. The runner takes a
     /// turn from {queue} under the state lock, so the answer holds as long as
     /// the caller keeps that lock.
