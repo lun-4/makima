@@ -33,6 +33,7 @@ pub(crate) struct MockProvider {
     capture: flume::Sender<Captured>,
     pub(crate) requests: flume::Receiver<Captured>,
     pub(crate) ended: (flume::Sender<Ended>, flume::Receiver<Ended>),
+    pub(crate) renewed: Mutex<Vec<&'static str>>,
 }
 
 impl MockProvider {
@@ -66,6 +67,7 @@ impl MockProvider {
             capture,
             requests,
             ended: flume::unbounded(),
+            renewed: Mutex::default(),
         })
     }
 }
@@ -100,6 +102,16 @@ impl Provider for MockProvider {
             next.or_else(|| self.fallback.map(|reply| Ok(reply())))
                 .expect("MockProvider: no more responses")
         })
+    }
+
+    fn refresh_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
+        self.renewed.lock().unwrap().push("refresh");
+        Box::pin(async { Ok(()) })
+    }
+
+    fn reload_auth(&self) -> BoxFuture<'_, Result<(), AgentError>> {
+        self.renewed.lock().unwrap().push("reload");
+        Box::pin(async { Ok(()) })
     }
 
     fn end_conversation(

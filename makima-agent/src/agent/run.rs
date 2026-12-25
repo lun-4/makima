@@ -1255,6 +1255,8 @@ impl<'h> Agent<'h> {
             .send(AgentEvent::AuthRequired { ask: pending.key() })?;
         match self.cancel.race(pending.recv()).await {
             Ok(Ok(answer)) if answer.is_empty() => {
+                // The user logged in somewhere else, so what is known here is old.
+                self.provider.reload_auth().await?;
                 self.provider.refresh_auth().await?;
                 Ok(TurnProgress::Continue)
             }

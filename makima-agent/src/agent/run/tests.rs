@@ -612,7 +612,7 @@ fn interactive_reauth_waits_for_its_own_answer() {
             Ok(text_response(StopReason::EndTurn)),
         ]);
         let mut history = History::new(Vec::new());
-        let (agent, events) = make_agent(provider, &mut history);
+        let (agent, events) = make_agent(dyn_provider(&provider), &mut history);
         let answers = AnswerRouter::default();
         let unrelated = answers.register(agent.agent_id);
         let mut agent = agent.with_answers(Some(answers.clone()));
@@ -642,6 +642,8 @@ fn interactive_reauth_waits_for_its_own_answer() {
         answers.answer(ask, String::new()).unwrap();
         let outcome = run.await;
         assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        // The new login is on disk, and only the refresh of what is known there would miss it.
+        assert_eq!(*provider.renewed.lock().unwrap(), ["reload", "refresh"]);
     });
 }
 
