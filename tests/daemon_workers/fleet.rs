@@ -367,8 +367,24 @@ fn pm_tui_remote() {
         laptop.thread(&id).is_none().then_some(())
     });
     assert!(desk.threads().is_empty());
+    assert!(!Path::new(&seen.cwd).exists());
     desk.stop();
     laptop.stop();
+}
+
+/// It opens every session of the machine, and what a command prints goes to the provider.
+#[test]
+fn a_command_does_not_get_the_token_of_the_store() {
+    let mut desk = Machine::new();
+    desk.home.set_init(YOLO);
+    let mut new = on(&desk.node);
+    new.prompt = Some(PROMPT.to_owned());
+    desk.start(new).unwrap();
+    let look = json!({ "command": "echo token:${MAKIMA_STORAGE_TOKEN:-none}" });
+    desk.home.provider.next_turn().call("bash", &look);
+    let request = desk.home.provider.next_turn().request;
+    assert!(request.contains("token:none"), "{request}");
+    desk.stop();
 }
 
 #[test]
@@ -603,7 +619,16 @@ fn project_lifecycle() {
         ..New::default()
     };
     let started = desk.start(new.clone()).unwrap();
-    laptop.home.provider.next_turn().finish(ANSWER);
+    let turn = laptop.home.provider.next_turn();
+    let copy = laptop.projects()[0].copies[0].place.path.clone();
+    let remove = Request::RemoveCopy {
+        project: id.clone(),
+        machine: laptop.node.clone(),
+        path: copy.clone(),
+    };
+    let refused = laptop.try_ask::<Value>(&remove).unwrap_err().to_string();
+    assert!(refused.contains("is at work in"), "{refused}");
+    turn.finish(ANSWER);
     laptop.wait_state(&started.thread, "the turn to end", |thread| {
         thread.state == State::Idle
     });
@@ -611,7 +636,6 @@ fn project_lifecycle() {
         machine: laptop.node.clone(),
         thread: started.thread.clone(),
     });
-    let copy = laptop.projects()[0].copies[0].place.path.clone();
     fs::remove_dir_all(&copy).unwrap();
 
     let laptop_node = laptop.node.clone();
@@ -1578,6 +1602,12 @@ fn a_thread_that_waits_for_its_copy_outlives_the_daemon(is_from_a_copy: bool) {
         ..on(&laptop.node)
     };
     let started = laptop.start(new).unwrap();
+    let read: Records = laptop.ask(&Request::ReadThread {
+        machine: laptop.node.clone(),
+        thread: started.thread.clone(),
+        after_ord: None,
+    });
+    assert!(read.records.is_empty(), "it waits for its copy");
     laptop.ask::<Value>(&Request::PromptThread {
         machine: laptop.node.clone(),
         thread: started.thread.clone(),

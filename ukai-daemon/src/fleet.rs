@@ -41,6 +41,7 @@ use crate::{
 };
 
 /// Before a node that is there and does not tell of its threads is asked again.
+const UNKNOWN_ASK: &str = "the ukai on that machine does not know this yet; update makima there";
 const RETRY: Duration = Duration::from_secs(1);
 /// How long the answer to a start waits for news of the thread.
 const KNOWN_LIMIT: Duration = Duration::from_secs(5);
@@ -472,6 +473,10 @@ impl Fleet {
                 written(smol::unblock(move || copies.plan(&project, from)).await?)
             }
             Errand::Remove { project, path } => {
+                let copy = projects::copy_on(&self.state, &project, self.state.node);
+                if copy.is_some_and(|copy| copy.created_by_ukai) {
+                    self.check_unused(&path)?;
+                }
                 written(smol::unblock(move || copies.remove(&project, &path)).await?)
             }
             Errand::Measure { project } => {
@@ -544,8 +549,34 @@ impl Fleet {
         deleted.map_err(failed)
     }
 
+    /// What an agent did in a copy may be nowhere else yet.
+    fn check_unused(&self, folder: &str) -> Answer<()> {
+        let here = self.state.node.to_string();
+        let is_at_work = |thread: &ThreadInfo| {
+            let works = matches!(
+                thread.state,
+                ThreadState::Working | ThreadState::Waiting { .. }
+            );
+            (works || thread.jobs > 0)
+                && thread.machine == here
+                && Path::new(&thread.cwd).starts_with(folder)
+        };
+        match self.known().iter().find(|thread| is_at_work(thread)) {
+            Some(thread) => Err(failed(format!(
+                "thread '{}' is at work in {folder}; stop it first",
+                thread.title.trim()
+            ))),
+            None => Ok(()),
+        }
+    }
+
     async fn read(&self, thread: String, after_ord: Option<u64>) -> Answer<Records> {
-        self.threads.check_known(&thread).map_err(failed)?;
+        if let Err(error) = self.threads.check_known(&thread) {
+            return match self.starter.is_waiting(&thread) {
+                true => Ok(Records::default()),
+                false => Err(failed(error)),
+            };
+        }
         let store = Arc::clone(&self.store);
         let page = smol::unblock(move || store.records(&thread, after_ord, PAGE_BYTES)).await;
         let page = page.map_err(|error: StoreError| failed(error))?;
@@ -643,10 +674,14 @@ impl Fleet {
         });
         let mentioned = mentioned.transpose()?;
         let machine_chosen = machine_chosen || mentioned.is_some();
-        let defaults = self.plugins.defaults(project.clone()).await;
-        let defaults = defaults.map_err(failed)?;
-        let chosen = mentioned.or(machine).filter(|_| machine_chosen);
-        let warning = chosen.is_none().then_some(defaults.warning).flatten();
+        let (machine, warning) = match mentioned.or(machine).filter(|_| machine_chosen) {
+            Some(chosen) => (chosen, None),
+            None => {
+                let defaults = self.plugins.defaults(project.clone()).await;
+                let defaults = defaults.map_err(failed)?;
+                (defaults.machine, defaults.warning)
+            }
+        };
         let wanted = project
             .as_ref()
             .and_then(|id| known.iter().find(|project| project.id == *id));
@@ -665,7 +700,7 @@ impl Fleet {
         };
         Ok(Route {
             text: taken.text,
-            machine: chosen.unwrap_or(defaults.machine),
+            machine,
             machine_chosen,
             warning,
             machines: nodes
@@ -689,6 +724,7 @@ impl Fleet {
             Ok(ask) => ask?,
             Err(error) => {
                 tracing::info!(%error, "another node asked for something unknown");
+                let _ = reply(writer, Err(failed(UNKNOWN_ASK))).await;
                 return None;
             }
         };

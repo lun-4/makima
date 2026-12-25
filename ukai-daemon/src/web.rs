@@ -63,9 +63,18 @@ impl Logins {
         code
     }
 
-    pub(crate) fn redeem(&self, code: &str, now: u64) -> bool {
+    /// Lets somebody in who has a good code. Whoever logs everybody out waits for that.
+    pub(crate) fn redeem<T>(&self, code: &str, now: u64, let_in: impl FnOnce() -> T) -> Option<T> {
         let mut codes = self.0.lock_unpoisoned();
-        codes.remove(code).is_some_and(|expires| expires > now)
+        let expires = codes.remove(code)?;
+        (expires > now).then(let_in)
+    }
+
+    /// No code that is out now lets anybody in after this.
+    pub(crate) fn log_out<T>(&self, forget: impl FnOnce() -> T) -> T {
+        let mut codes = self.0.lock_unpoisoned();
+        codes.clear();
+        forget()
     }
 }
 
@@ -347,8 +356,9 @@ mod tests {
     fn a_login_code_works_once_and_not_for_long() {
         let logins = Logins::default();
         let (used, late) = (logins.issue(0), logins.issue(0));
-        assert!(logins.redeem(&used, 1));
-        assert!(!logins.redeem(&used, 1));
-        assert!(!logins.redeem(&late, LOGIN_LIFETIME.as_millis() as u64));
+        let is_in = |code: &str, now| logins.redeem(code, now, || ()).is_some();
+        assert!(is_in(&used, 1));
+        assert!(!is_in(&used, 1));
+        assert!(!is_in(&late, LOGIN_LIFETIME.as_millis() as u64));
     }
 }

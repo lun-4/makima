@@ -377,6 +377,11 @@ impl Starter {
         Err(error.into())
     }
 
+    /// Whether nothing was said in this thread yet, and only its first messages are known.
+    pub(crate) fn is_waiting(&self, id: &str) -> bool {
+        self.pending.lock_unpoisoned().contains_key(id)
+    }
+
     fn scratch_folder(&self, id: &MakimaId) -> Result<PathBuf, StartError> {
         let folder = self.scratch.join(id.to_string());
         fs::create_dir_all(&folder).map_err(StartError::Scratch)?;
@@ -745,6 +750,10 @@ impl Starter {
             *prompts = None;
         }
         self.pending.lock_unpoisoned().remove(id);
+        if let Ok(id) = id.parse::<MakimaId>() {
+            // One with files in it stays, as they may be what the thread was for.
+            let _ = fs::remove_dir(self.scratch.join(id.to_string()));
+        }
         self.changed.notify(usize::MAX);
         Ok(())
     }

@@ -12,7 +12,7 @@ use std::fmt;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail, eyre};
@@ -33,6 +33,7 @@ use makima_store_remote::{Endpoint, Rediscover, RemoteStore};
 use tracing::{info, warn};
 
 pub const STORAGE_SERVER_ENV: &str = "MAKIMA_STORAGE_SERVER";
+static OWNED_TOKEN: OnceLock<String> = OnceLock::new();
 const AUTO: &str = "auto";
 const OFF: &str = "off";
 const WS_SCHEME: &str = "ws://";
@@ -194,6 +195,20 @@ pub fn open_store(
     open_store_on(selection, state_dir, &host, report)
 }
 
+/// Takes the token of the daemon's store out of the environment, which every command of an agent and
+/// every MCP server gets.
+///
+/// # Safety
+///
+/// No other thread may run yet.
+pub unsafe fn take_owned_token() {
+    if let Ok(token) = env::var(STORAGE_TOKEN_ENV) {
+        OWNED_TOKEN.get_or_init(|| token);
+    }
+    // SAFETY: the caller has no other thread
+    unsafe { env::remove_var(STORAGE_TOKEN_ENV) };
+}
+
 /// The store that the daemon of a worker serves. It is not looked for again once
 /// the connection is lost: a worker that got back to it would write to sessions
 /// that other workers continue by then.
@@ -201,8 +216,8 @@ pub fn open_owned_store(selection: &StorageServer, state_dir: &StateDir) -> Resu
     let StorageServer::Url(url) = selection else {
         bail!(OWNED_WITHOUT_URL_ERR);
     };
-    let token = env::var(STORAGE_TOKEN_ENV).map_err(|_| eyre!(NO_TOKEN_ERR))?;
-    let store: Arc<dyn Store> = Arc::new(RemoteStore::connect_once(url, &token)?);
+    let token = OWNED_TOKEN.get().ok_or_else(|| eyre!(NO_TOKEN_ERR))?;
+    let store: Arc<dyn Store> = Arc::new(RemoteStore::connect_once(url, token)?);
     store::install(state_dir, Arc::clone(&store));
     Ok(store)
 }

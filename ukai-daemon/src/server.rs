@@ -799,12 +799,14 @@ struct Guest {
 
 /// Exchanges a login code for a token that lasts.
 fn log_in(code: &str, shared: &Shared) -> Result<Option<String>, StateError> {
-    if !shared.logins.redeem(code, (shared.state.now)()) {
-        return Ok(None);
-    }
-    let token = generate_token();
-    let added = shared.state.add_device_token(&token, shared.state.node)?;
-    Ok(added.then_some(token))
+    let state = &shared.state;
+    let let_in = || {
+        let token = generate_token();
+        let added = state.add_device_token(&token, state.node)?;
+        Ok(added.then_some(token))
+    };
+    let answer = shared.logins.redeem(code, (state.now)(), let_in);
+    answer.unwrap_or(Ok(None))
 }
 
 /// Lets a device in that shows its token, until that is taken away.
@@ -1051,7 +1053,7 @@ async fn perform(
             ask::LogInBrowser::written(format!("http://{address}/#login={code}"))
         }
         Request::LogOutBrowsers {} => {
-            state.forget_browsers()?;
+            shared.logins.log_out(|| state.forget_browsers())?;
             clients.cut_device(state.node);
             ask::LogOutBrowsers::written(())
         }

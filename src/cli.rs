@@ -221,6 +221,10 @@ impl Cli {
 
     /// The flags that every worker of this TUI runs with. Names every flag, so
     /// that a new one has to say whether it is the worker's.
+    pub fn is_owned_worker(&self) -> bool {
+        matches!(self.command, Some(Command::Worker { owned: true, .. }))
+    }
+
     pub fn worker_args(&self) -> Vec<OsString> {
         let Self {
             no_commands,
