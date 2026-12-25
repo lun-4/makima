@@ -4238,9 +4238,7 @@ impl App {
 
     /// Clears a stale `active_input` once the active surface closed on its own
     /// (permission answered, question float dismissed). Called before any
-    /// promotion check so the queue head can become promotable. A question that
-    /// still waits its turn is hidden, so it gives back the keys that a window
-    /// above it left it when it closed.
+    /// promotion check so the queue head can become promotable.
     pub(crate) fn reconcile_active(&mut self) {
         match self.active_input {
             Some(InputKind::Permission) if !self.permission_prompt.is_open() => {
@@ -4250,9 +4248,6 @@ impl App {
                 self.active_input = None;
             }
             _ => {}
-        }
-        if self.active_input != Some(InputKind::Question) && self.float_mgr.is_input_focused() {
-            self.float_mgr.release_focus();
         }
     }
 
