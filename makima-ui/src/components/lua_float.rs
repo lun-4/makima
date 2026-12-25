@@ -323,11 +323,9 @@ impl FloatManager {
         self.windows.iter().any(|w| w.visible && w.is_form())
     }
 
-    /// Whether a question form has the keys.
-    pub fn is_input_focused(&self) -> bool {
-        self.windows
-            .iter()
-            .any(|w| self.focused_id == Some(w.id) && w.is_form())
+    pub fn focused_form(&self) -> Option<u32> {
+        self.focused_id
+            .filter(|id| self.windows.iter().any(|w| w.id == *id && w.is_form()))
     }
 
     /// Promotes the below-split input window to focused (used on deferral
