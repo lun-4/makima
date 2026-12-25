@@ -255,6 +255,17 @@ impl Screen {
     }
 }
 
+fn stored_payloads(storage: &StateDir, id: &MakimaId) -> Vec<String> {
+    storage
+        .store()
+        .unwrap()
+        .load_all(&id.to_string())
+        .unwrap()
+        .into_iter()
+        .map(|record| record.payload)
+        .collect()
+}
+
 fn resident_kb(field: &str) -> u64 {
     fs::read_to_string(PROCESS_STATUS)
         .unwrap()

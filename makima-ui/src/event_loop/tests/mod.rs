@@ -1264,17 +1264,6 @@ fn hand_lease_to_another_process(storage: &StateDir, id: &MakimaId) {
         .unwrap();
 }
 
-fn stored_payloads(storage: &StateDir, id: &MakimaId) -> Vec<String> {
-    storage
-        .store()
-        .unwrap()
-        .load_all(&id.to_string())
-        .unwrap()
-        .into_iter()
-        .map(|record| record.payload)
-        .collect()
-}
-
 pub(super) fn shutdown_manager(manager: &makima_agent::AgentManagerHandle) {
     let report = smol::block_on(manager.shutdown(RUNTIME_SHUTDOWN_TIMEOUT));
     assert!(report.timed_out.is_empty());
