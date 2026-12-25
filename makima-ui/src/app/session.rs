@@ -418,6 +418,14 @@ impl App {
         self.doubt_draft();
         self.redraw_session();
         self.join_run();
+        let saved = &self.state.projection.calls;
+        for call in &mut self.background_calls {
+            if call.finished.is_none() && self.running.get(&call.id).is_none() {
+                let end = saved.get(&call.id).and_then(|call| call.end.as_ref());
+                call.finished = Some(end.is_none_or(|end| end.is_error));
+            }
+        }
+        self.sync_task_picker();
     }
 
     /// Draws every chat again from the projection, after events were missed.
