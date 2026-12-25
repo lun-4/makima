@@ -31,7 +31,7 @@ use crate::app::{Notice, REPLACEMENT_IN_PROGRESS, SubmitOutcome};
 use crate::components::{SessionReplacementKind, SessionReplacementRequest};
 
 use super::runtime::install_runtime;
-use super::runtime::{StoreFailure, disconnected_flash, session_store_disconnected};
+use super::runtime::{StoreFailure, disconnected_flash, is_unreadable, session_store_disconnected};
 use super::{
     AGENT_SHUTDOWN_TIMEOUT, EventLoop, InternalEvent, LOCK_LOST_REPLACEMENT_ERR, RuntimeTarget,
     SessionRuntime, SpawnCtx, assign_session_focus, bounded_session_op, close_coordinator,
@@ -46,6 +46,7 @@ const FOCUS_CHECK_FAILED: &str = "could not check whether the session is open el
 pub(super) const LOAD_PLANNING_ACTION: &str = "load the planning session";
 pub(super) const LOAD_FOCUS_ACTION: &str = "load the session";
 pub(super) const NEW_SESSION_ACTION: &str = "start a new session";
+pub(super) const LOAD_SESSION_FAILED: &str = "Failed to load session";
 const NEW_TAB_ACTION: &str = "open a new tab";
 const OPEN_SESSION_ACTION: &str = "open the session";
 
@@ -830,7 +831,7 @@ impl EventLoop<'_> {
         let storage = self.ctx.storage.clone();
         let internal_tx = self.internal_tx.clone();
         smol::unblock(move || {
-            let result = AppSession::load(id, &storage).map(Box::new);
+            let result = AppSession::load_header(id, &storage).map(Box::new);
             let _ = internal_tx.send(InternalEvent::PlanningLoaded {
                 runtime,
                 id,
@@ -1039,7 +1040,11 @@ fn open_failure(storage: &StateDir, opening: &Opening, error: &Report) -> String
         .store()
         .is_ok_and(|store| matches!(store.status(), StoreStatus::Disconnected { .. }));
     if !disconnected {
-        return error.to_string();
+        return if is_unreadable(error) {
+            format!("{LOAD_SESSION_FAILED}: {error}")
+        } else {
+            error.to_string()
+        };
     }
     let action = match opening {
         Opening::NewTab { .. } => NEW_TAB_ACTION,
@@ -1061,11 +1066,11 @@ fn load_for_focus(
     storage: &StateDir,
     id: MakimaId,
 ) -> Result<(Box<AppSession>, bool), StoreFailure> {
-    let session = AppSession::load(id, storage).map_err(|error| {
+    let session = AppSession::load_header(id, storage).map_err(|error| {
         StoreFailure::new(
             session_store_disconnected(&error),
             LOAD_FOCUS_ACTION,
-            || format!("Failed to load session: {error}"),
+            || format!("{LOAD_SESSION_FAILED}: {error}"),
         )
     })?;
     let open_elsewhere = session_lock::open_elsewhere(storage, &id).map_err(|error| {

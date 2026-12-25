@@ -10,6 +10,7 @@ use makima_agent::TurnOutcome;
 use makima_agent::actor::{ActorCheckpoint, ActorLifecycle, ActorStatus};
 use makima_agent::actor::{ConfigChange, ConfigPatch};
 use makima_agent::manager::{AgentResidency, GraphLifecycle};
+use makima_agent::memory::LONG_SESSION_BYTES;
 use makima_agent::session::coordinator::{SessionCheckpoint, SessionCheckpointKind};
 use makima_agent::session::options::{
     MODEL_OPTION_ID, SessionOptionCategory, SessionOptionDefinition, SessionOptionOwner,
@@ -453,6 +454,39 @@ fn sdk_held_legacy_queue_is_not_continuing() {
     assert!(actor.input_held());
     assert_eq!(actor.snapshot().queued, QUEUED.len());
     smol::block_on(resumed.close()).unwrap();
+}
+
+#[test_case(false; "resume")]
+#[test_case(true; "fork")]
+fn opening_a_long_session_releases_its_load_memory(fork: bool) {
+    use clap::Parser;
+    let directory = tempfile::tempdir().unwrap();
+    let storage = StateDir::from_path(directory.path().to_path_buf());
+    let mut saved = StoredSession::new(
+        model_id(RESET_RESTORED_MODEL),
+        &directory.path().to_string_lossy(),
+    );
+    saved.push_message(Message::user("x".repeat(LONG_SESSION_BYTES)));
+    saved.save(&storage).unwrap();
+    let mut params = reset_sdk_params(directory.path().to_path_buf());
+    let mut args = vec!["makima", "-l"];
+    args.extend(fork.then_some("--fork-session"));
+    params.cli = Cli::parse_from(args);
+    if fork {
+        let cwd = directory.path().to_string_lossy();
+        let source = sdk_session_source(&params.cli, &cwd, &storage, saved.model.clone());
+        assert!(matches!(
+            source.unwrap(),
+            SessionSource::New(seed) if seed.loaded_bytes >= LONG_SESSION_BYTES
+        ));
+    }
+    let (out_tx, _out_rx) = flume::unbounded();
+    let session = SdkSession::new(params, storage, out_tx).unwrap();
+    let opened = session.current();
+    assert_eq!(opened.handle.was_existing(), !fork);
+    assert_eq!(opened.handle.opening_history().len(), 1);
+    assert!(!opened.handle.release_load_memory());
+    smol::block_on(opened.close()).unwrap();
 }
 
 #[test]
