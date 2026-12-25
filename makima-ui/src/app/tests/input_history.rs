@@ -77,7 +77,8 @@ fn a_prompt_waiting_for_its_agent_stays_in_the_input() {
     assert_eq!(app.input_box.buffer.value(), DRAFT);
 }
 
-/// The subagent asked, and the main chat is in front.
+/// The subagent asked, and the main chat is in front. The chat of the subagent
+/// was not, so its draft is only in the session yet.
 #[test_case(|_, _| () => Ok(OLDER.to_owned()) ; "running")]
 #[test_case(|app, _| {
     let main = app.chats[0].agent_id.unwrap();
@@ -101,6 +102,9 @@ fn recall_behind_the_front_chat_depends_on_the_agent_that_asked(
     let (mut app, _input_rx) = app_with_subagent_actor(TASK_ID);
     let child = app.selected_agent_id().unwrap();
     app.chats[0].agent_id.get_or_insert_with(AgentId::generate);
+    let journal = app.journal().unwrap();
+    journal.set_draft(Some(child), Some(DRAFT.into()));
+    app.refresh_session_projection();
     app.active_chat = 0;
     app.sync_focused_queue();
     for c in "/he".chars() {
@@ -115,7 +119,12 @@ fn recall_behind_the_front_chat_depends_on_the_agent_that_asked(
     assert!(app.command_palette.is_active());
     let _ = recalled?;
     app.run_builtin(BuiltinAction::NextChat);
-    Ok(app.input_box.buffer.value())
+    let shown = app.input_box.buffer.value();
+    app.persist_input();
+    app.refresh_session_projection();
+    let saved = app.session_projection();
+    assert_eq!(saved.draft(Some(child)), Some(DRAFT));
+    Ok(shown)
 }
 
 #[test]
