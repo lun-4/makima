@@ -90,7 +90,7 @@ Reset and new-session operations remain session-wide. The Lua `makima.session.*`
 
 ## Cancellation
 
-UI cancellation stops the viewed agent's current work and removes its ordinary messages already pending when cancellation is accepted. Descendants, siblings, pending child reports, queued configuration and control operations, and later messages survive. If no work is active, cancellation clears only pending ordinary messages. A subagent reports its cancelled turn to its parent, but not your messages that never ran.
+UI cancellation stops the viewed agent's current work and removes its ordinary messages already pending when cancellation is accepted. Descendants, siblings, pending child reports, queued configuration and control operations, and later messages survive. If no work is active, cancellation clears only pending ordinary messages. A continuation that has not started yet also survives, with the messages that other agents sent to it. A subagent reports its cancelled turn to its parent, but not your messages that never ran.
 
 Cancelling a managed turn through `ticket:cancel` also closes the child subtrees that turn delegated. UI cancellation does not close those children. Explicit close through `task_despawn` or `agent:close` permanently closes the selected agent and its descendants without retiring their durable identities. Children created by trusted plugin handlers have independent ownership; unrelated turn cancellation does not close them, but explicit close or revoking the plugin does.
 

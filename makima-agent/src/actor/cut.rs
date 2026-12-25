@@ -119,7 +119,7 @@ impl AgentActorHandle {
             .collect();
         state.cut_inboxes(|id| !deliveries.contains(&id));
         for id in &deliveries {
-            self.inner.drop_joined_input(state, *id);
+            self.inner.drop_user_input(state, *id);
         }
         state.cancellation_generation = state.cancellation_generation.wrapping_add(1);
         let deferred = state.drain_work_except(|work| match work {

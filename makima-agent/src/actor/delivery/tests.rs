@@ -1281,6 +1281,50 @@ fn a_cancel_drops_the_message_but_not_the_waiting_continuation() {
     });
 }
 
+/// `Esc` is about what the user typed. Another agent has a ticket for its
+/// message, and the turn that carries it goes on.
+#[test]
+fn a_cancel_keeps_the_message_of_another_agent_in_the_waiting_continuation() {
+    smol::block_on(async {
+        const FROM_PARENT: &str = "sent by the parent agent";
+        let manager = crate::AgentManagerHandle::new(Default::default()).unwrap();
+        let (actor, task, _start) = deferred_actor(&manager, None);
+        admit_delivery(&actor.inner, delivery(AgentId::generate())).unwrap();
+        let continuation = schedule_ticket(&actor);
+        say(&actor, MESSAGE);
+        let provenance = TurnProvenance {
+            origin: TurnOrigin::Plugin,
+            source_agent: Some(AgentId::generate()),
+            ..Default::default()
+        };
+        let sent = actor
+            .submit(
+                AgentInput::new(FROM_PARENT.into(), Vec::new()),
+                None,
+                FROM_PARENT.into(),
+                TurnAdmissionOptions {
+                    provenance,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        say(&actor, NEXT_MESSAGE);
+        assert_eq!(sent.turn_id(), continuation.turn_id());
+
+        actor.cancel_local(0);
+
+        assert!(sent.peek().is_none());
+        assert_eq!(waiting_messages(&actor), [FROM_PARENT]);
+        assert_eq!(saved_messages(&manager, &actor), 1);
+        let inbox = ActorTurnInbox::source(&actor.inner, continuation.turn_id(), None);
+        let taken = inbox.drain_instructions();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].message, FROM_PARENT);
+        actor.close();
+        task.await;
+    });
+}
+
 #[test]
 fn a_message_after_a_cancel_does_not_join_the_cancelled_continuation() {
     smol::block_on(async {

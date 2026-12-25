@@ -579,17 +579,24 @@ impl ActorInner {
         Ok(())
     }
 
-    /// Drops the messages that joined a turn which a cancel leaves waiting.
-    /// The log has to say so, or a restart would bring them back.
-    fn drop_joined_input(&self, state: &mut ActorState, turn: TurnId) {
+    /// Drops the user's messages from a turn which a cancel leaves waiting. The
+    /// log has to say so, or a restart would bring them back. Other agents
+    /// have a ticket for theirs, which the turn goes on to answer.
+    fn drop_user_input(&self, state: &mut ActorState, turn: TurnId) {
         let generation = state.policy_generation;
         let Some(inbox) = state.instructions.get_mut(&turn) else {
             return;
         };
-        inbox.correlations.clear();
-        let dropped = inbox
+        let (dropped, kept): (VecDeque<_>, _) = inbox
             .pending
             .drain(..)
+            .partition(|entry| entry.provenance.origin == TurnOrigin::User);
+        inbox.pending = kept;
+        if inbox.pending.is_empty() {
+            inbox.correlations.clear();
+        }
+        let dropped = dropped
+            .into_iter()
             .filter_map(|entry| entry.journal_id)
             .map(|id| JournalChange {
                 agent: Some(self.agent_id),
