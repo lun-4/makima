@@ -497,9 +497,10 @@ impl<'h> Agent<'h> {
             self.restore_replaced().await;
             self.request_end = resend;
         }
-        if keep_accepted || matches!(loop_result, Err(AgentError::Compaction { .. })) {
-            // What joined it and was not sent yet goes there too, and
-            // admission closes in the same step so nothing joins after.
+        let failed = matches!(&loop_result, Err(error) if !matches!(error, AgentError::Cancelled));
+        if keep_accepted || failed {
+            // What joined it and was not sent yet goes to the history too,
+            // and admission closes in the same step so nothing joins after.
             self.compaction_pending = false;
             if let Err(error) = self.consume_instructions(true).await {
                 warn!(%error, agent_id = %self.agent_id, "accepted input could not be kept");

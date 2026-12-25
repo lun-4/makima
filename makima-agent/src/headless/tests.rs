@@ -4461,6 +4461,116 @@ fn a_joined_report_turn_of_the_main_agent_does_not_wait_for_running_subagents() 
     });
 }
 
+/// Refuses the first request once released, then answers plainly.
+struct RefusingProvider {
+    streaming: flume::Sender<()>,
+    release: Receiver<()>,
+    sent: flume::Sender<Vec<Message>>,
+    calls: AtomicUsize,
+}
+
+impl Provider for RefusingProvider {
+    fn stream_message<'a>(
+        &'a self,
+        _: &'a Model,
+        messages: &'a [Message],
+        _: &'a str,
+        _: &'a Value,
+        _: &'a flume::Sender<ProviderEvent>,
+        _: ModelSettings,
+        _: Option<&'a SessionRef>,
+        _: &'a Invocation,
+        _: RequestDelivery,
+    ) -> BoxFuture<'a, Result<StreamResponse, crate::AgentError>> {
+        Box::pin(async move {
+            if self.calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                self.sent.send(messages.to_vec()).unwrap();
+                return Ok(response(SAVED_OUTPUT));
+            }
+            self.streaming.send_async(()).await.unwrap();
+            self.release.recv_async().await.unwrap();
+            Err(crate::AgentError::Config {
+                message: HEADLESS_PROVIDER_ERROR.into(),
+            })
+        })
+    }
+}
+
+/// The provider fails while a message waits for the next request. There is no
+/// such request, so the message goes to the history and the transcript, and
+/// the next turn sends it.
+#[test_case(true; "turn_of_a_report")]
+#[test_case(false; "turn_of_a_user")]
+fn a_message_that_waits_when_the_provider_fails_reaches_the_next_request(report: bool) {
+    const REPORT: &str = "report of the subagent";
+    const MESSAGE: &str = "typed while the request streams";
+    smol::block_on(async {
+        let (streaming_tx, streaming) = flume::unbounded();
+        let (release_stream, stream_released) = flume::unbounded();
+        let (sent_tx, sent) = flume::unbounded();
+        let provider: Arc<dyn Provider> = Arc::new(RefusingProvider {
+            streaming: streaming_tx,
+            release: stream_released,
+            sent: sent_tx,
+            calls: AtomicUsize::new(0),
+        });
+        let mut params = interactive_params(MakimaId::generate(), Vec::new());
+        params.session_id = None;
+        let handle = spawn_nonpersistent_with_binding(
+            params,
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
+            None,
+        );
+        let root = bounded(handle.initialized_root()).await.unwrap();
+        let actor = root.actor().unwrap();
+        if report {
+            actor.receive_report(REPORT).unwrap();
+        } else {
+            bounded(handle.input_tx.admit(first_input())).await.unwrap();
+        }
+        bounded(streaming.recv_async()).await.unwrap();
+        let input = AgentInput::new(MESSAGE.into(), Vec::new());
+        let turn = actor
+            .submit(input, None, MESSAGE.into(), Default::default())
+            .unwrap();
+        assert_eq!(turn.turn_id(), actor.latest_ticket().unwrap().turn_id());
+        release_stream.send(()).unwrap();
+        assert!(matches!(
+            bounded(turn.wait()).await,
+            TurnOutcome::Failed { .. }
+        ));
+
+        assert_eq!(kept(&actor.committed_history(), &[MESSAGE]), [MESSAGE]);
+        assert!(actor.pending_submissions().is_empty());
+        let shown: Vec<_> = handle
+            .event_rx
+            .try_iter()
+            .filter_map(|envelope| match envelope.event {
+                AgentEvent::QueueItemConsumed {
+                    text,
+                    already_displayed: false,
+                    ..
+                } => Some(text == MESSAGE),
+                AgentEvent::TurnOutcome(_) => Some(false),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shown, [true, false], "shown once, before the turn ends");
+
+        let next = AgentInput::new(NEXT_PROMPT.into(), Vec::new());
+        let next = bounded(handle.input_tx.admit(next)).await.unwrap();
+        let request = bounded(sent.recv_async()).await.unwrap();
+        assert_eq!(
+            kept(&request, &[MESSAGE, NEXT_PROMPT]),
+            [MESSAGE, NEXT_PROMPT]
+        );
+        bounded(next.wait()).await;
+        bounded(handle.task.cancel()).await;
+    });
+}
+
 /// A turn is cancelled while it starts, so either side can come first. A
 /// message that joined it sees one end in every case.
 #[test]

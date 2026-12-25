@@ -5345,6 +5345,79 @@ fn a_prompt_that_joins_the_turn_of_a_report_is_answered_when_it_ends(cancel: boo
     });
 }
 
+/// The provider fails while a prompt waits for the next request of the turn.
+/// The prompt gets that error as its one answer, and its text is saved, so
+/// the next prompt sends it along.
+#[test_case(true; "turn_of_a_report")]
+#[test_case(false; "turn_of_a_prompt")]
+fn a_prompt_that_waits_when_the_provider_fails_is_answered_once_and_kept(report: bool) {
+    const REPORT: &str = "report of the subagent";
+    const FIRST_ID: i64 = 60;
+    const WAITING_ID: i64 = 61;
+    const NEXT_ID: i64 = 62;
+    const FIRST: &str = "prompt that starts a turn";
+    const WAITING: &str = "prompt that waits for the next request";
+    const NEXT: &str = "prompt after the failure";
+    const NO_ANSWER: &str = "a prompt got no answer";
+    smol::block_on(async {
+        let (mut srv, _, out, turns) = server_awaiting_answer();
+        attach_parked_event_pump(&mut srv);
+        let session = srv.session.as_ref().unwrap();
+        let stored_id = session.handle.session_id.id();
+        let journal = session.manager().journal();
+        if report {
+            turns.actor.receive_report(REPORT).unwrap();
+        } else {
+            dispatch_prompt(&mut srv, FIRST, false, &RequestId::Number(FIRST_ID))
+                .await
+                .unwrap();
+        }
+        turns.next().await;
+        let turn = turns.latest();
+        dispatch_prompt(&mut srv, WAITING, false, &RequestId::Number(WAITING_ID))
+            .await
+            .unwrap();
+        assert_eq!(turns.latest().turn_id(), turn.turn_id());
+        turns.reject_auth();
+        assert_auth_failure(&turn).await;
+
+        dispatch_prompt(&mut srv, NEXT, false, &RequestId::Number(NEXT_ID))
+            .await
+            .unwrap();
+        assert!(turns.next_text().await.contains(NEXT));
+        turns.release();
+        let mut answers = Vec::new();
+        while answers.last().is_none_or(|(id, _)| *id != NEXT_ID) {
+            let frame = within(out.recv_async(), NO_ANSWER).await.unwrap();
+            if let Some(id) = frame["id"].as_i64() {
+                answers.push((id, frame["error"].is_null()));
+            }
+        }
+        let mut expected = vec![(WAITING_ID, false), (NEXT_ID, true)];
+        if !report {
+            expected.insert(0, (FIRST_ID, false));
+        }
+        assert_eq!(answers, expected);
+
+        within(journal.flush(), NO_ANSWER).await.unwrap();
+        let directory = srv.session.as_mut().unwrap().test._storage.take().unwrap();
+        close_session(&mut srv).await;
+        let storage = StateDir::from_path(directory.path().to_path_buf());
+        let saved = open_stored_session_for_test(&storage, stored_id).unwrap();
+        let texts = saved.history_snapshot();
+        let at = |text: &str| {
+            let found = texts.messages.iter().enumerate();
+            let found: Vec<_> = found
+                .filter(|(_, message)| text_of(message).contains(text))
+                .map(|(at, _)| at)
+                .collect();
+            assert_eq!(found.len(), 1, "{text}");
+            found[0]
+        };
+        assert!(at(WAITING) < at(NEXT));
+    });
+}
+
 /// A turn that handles a report has nothing to say before it starts. A prompt
 /// that joined it by then is answered all the same when it is cancelled, and
 /// the session takes the next prompt.
