@@ -289,7 +289,7 @@ mod tests {
 
     const DEFAULT_IDENTITY_OPENING: &str = "You are makima,";
     const CUSTOM_IDENTITY: &str = "Custom identity naming {identity_name}";
-    const NATIVE_EFFICIENT_LINE: &str = "Most efficient tools: batch, code_execution, task_spawn";
+    const NATIVE_EFFICIENT_LINE: &str = "Most efficient tools: batch, task_spawn";
 
     fn slots(prompt: PromptId, entries: &[(Slot, &str)]) -> ResolvedSlots {
         let mut slots = ResolvedSlots::default();
