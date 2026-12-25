@@ -3,10 +3,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use makima_agent::AgentId;
 use makima_agent::cancel::CancelToken;
 use makima_agent::prompt::{PromptId, Slot};
-use makima_agent::tools::hook::Authority;
+use makima_agent::tools::hook::{Authority, HookStage, Layers};
+use makima_agent::{AgentId, AgentRef};
 use mlua::RegistryKey;
 
 use serde_json::Value;
@@ -34,11 +34,11 @@ pub(crate) use self::plugins::{
 pub(crate) use self::request::{Lane, Request, RequestLanes, RequestTx, SplashFrameRequest};
 pub(crate) use self::task::{
     DelegatedTool, TaskCell, TaskHandle, TaskScope, active_task, active_task_id, bind_plugin_owner,
-    command_depth, command_invocation, current_managed_turn, current_plugin, delegated_tool,
-    deny_delegated_registration, enqueue_async_task, enqueue_callback, enqueue_close_callback,
-    event_depth, in_delegated_tool, job_task_id, lock_cell, pinned_target, register_cancel_hook,
-    register_defer_close, register_defer_close_while, same_invocation, validate_plugin_effect,
-    with_jobs, with_task_bufs,
+    calling_agent, command_depth, command_invocation, current_managed_turn, current_plugin,
+    delegated_tool, deny_delegated_registration, enqueue_async_task, enqueue_callback,
+    enqueue_close_callback, event_depth, in_delegated_tool, job_task_id, lock_cell, pinned_target,
+    register_cancel_hook, register_defer_close, register_defer_close_while, same_invocation,
+    tool_call_agent, validate_plugin_effect, with_jobs, with_task_bufs,
 };
 pub(crate) use self::tool_call::strip_traceback;
 pub(crate) use self::worker::{LuaThread, SpawnConfig, spawn};
@@ -53,7 +53,7 @@ pub(crate) use self::commands::{
 pub(crate) mod test_util;
 pub(crate) use self::gate::{MutationGuard, under_inflight_slot, validate_fs_mutation};
 pub use self::restore::RestoreItem;
-pub(crate) use self::restore::{ClickFallback, RestoreReply, send_live_body, send_render_event};
+pub(crate) use self::restore::{ClickFallback, RestoreReply};
 
 pub const COMMAND_HANDLER_UNAVAILABLE: &str = "command handler is unavailable";
 const INTERRUPT_DEADLINE_MSG: &str = "plugin interrupted: deadline exceeded";
@@ -74,6 +74,11 @@ pub(crate) fn next_command_generation() -> u64 {
 /// kills it. Cleanup runs with the interrupt already armed; every yield
 /// renews the budget, while a loop that never yields dies within one grace.
 pub(crate) const KILL_GRACE: Duration = Duration::from_millis(500);
+/// Once the watchdog has left this much waiting out of one [`KILL_GRACE`], it
+/// counts all time again. It cannot tell a native call that waits from one that
+/// works, so without an end a loop of slow ones would hold the Lua thread for
+/// minutes. The host waits as long for a cancelled handler that parks.
+const MAX_FORGIVEN_WAIT: Duration = async_task::CANCEL_ABANDON_AFTER;
 pub(crate) const ASYNC_RUN_DEFAULT_DEADLINE: Duration = Duration::from_secs(60);
 /// Upper bound for `makima.timer.set` seconds values: `f64::MAX` seconds
 /// would panic in `Duration::from_secs_f64`.
@@ -110,12 +115,16 @@ pub(crate) type PromptHintCallbacks = BTreeMap<Arc<str>, Vec<PromptHintRegistrat
 pub(crate) type PendingPromptHintCallbacks = Arc<Mutex<PromptHintCallbacks>>;
 
 pub(crate) struct HookRun {
+    pub stage: HookStage,
     pub slot: String,
     pub authority: Authority,
     /// The filtered call's own cancellation and window, so a layer that parks
     /// does not outlive the call it filters.
     pub cancel: CancelToken,
     pub deadline: Instant,
+    /// Plugins that must still have a layer on {slot}.
+    pub promised: Layers,
+    pub caller: Option<AgentRef>,
     pub value: Value,
     pub call: Value,
 }
@@ -130,12 +139,6 @@ pub(crate) struct PreToolHookRun {
 
 /// Names this host to the graphs it observes, so each graph feeds it once.
 pub(crate) struct HostId(pub(crate) u64);
-
-#[derive(Clone)]
-pub struct LiveCtx {
-    pub event_tx: makima_agent::EventSender,
-    pub tool_use_id: String,
-}
 
 #[cfg(test)]
 mod tests;

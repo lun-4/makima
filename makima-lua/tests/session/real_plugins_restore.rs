@@ -58,7 +58,6 @@ use crate::support;
 const BASH_SRC: &str = include_str!("../../../plugins/bash/init.lua");
 const GLOB_SRC: &str = include_str!("../../../plugins/glob/init.lua");
 const GREP_SRC: &str = include_str!("../../../plugins/grep/init.lua");
-const BATCH_SRC: &str = include_str!("../../../plugins/batch/init.lua");
 const TASK_SRC: &str = include_str!("../../../plugins/task/init.lua");
 const TASK_RETIRE_COMMAND: &str = "/task-retire";
 const TASK_RETIRE_FIXTURE: &str = "task_retire_fixture";
@@ -807,27 +806,14 @@ fn view_lines() -> ToolOutputLines {
 const GREP_OUT: &str =
     "src/a.rs:\n  1: fn main() {}\n  2: fn helper() {}\n\nsrc/b.rs:\n  10: fn other() {}";
 
-const BATCH_INPUT_GREP_BASH: &str = r#"{ "tool_calls": [
-    { "tool": "grep", "parameters": { "pattern": "fn" } },
-    { "tool": "bash", "parameters": { "command": "echo hello-from-bash" } }
-]}"#;
-
 fn load_host() -> PluginHost {
     let reg = Arc::new(ToolRegistry::new());
     let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     host.load_source("bash", BASH_SRC).unwrap();
     host.load_source("glob", GLOB_SRC).unwrap();
     host.load_source("grep", GREP_SRC).unwrap();
-    host.load_source("batch", BATCH_SRC).unwrap();
     host.load_source("task", TASK_SRC).unwrap();
     host
-}
-
-fn batch_state() -> Value {
-    json!({ "children": [
-        { "tool": "grep", "status": "success", "output": GREP_OUT },
-        { "tool": "bash", "status": "success", "output": "hello-from-bash" },
-    ]})
 }
 
 struct Restored {
@@ -860,6 +846,7 @@ fn restore_as(
         host,
         makima_lua::RestoreItem {
             state_target: None,
+            header_only: false,
             tool: Arc::from(tool),
             tool_use_id: "restore_id".to_owned(),
             output: output.to_owned(),
@@ -912,6 +899,7 @@ fn restore_with_capped_grep(host: &PluginHost, tool: &str, output: &str) -> Rest
         host,
         makima_lua::RestoreItem {
             state_target: None,
+            header_only: false,
             tool: Arc::from(tool),
             tool_use_id: "restore_id".to_owned(),
             output: output.to_owned(),
@@ -1150,9 +1138,8 @@ fn task_wait_restore_empty_report_and_expanded_details(captured: bool, message: 
     assert_eq!(recollapsed.body, collapsed.body);
 }
 
-#[test_case::test_case(false; "standalone")]
-#[test_case::test_case(true; "batch_child")]
-fn task_send_restore_message_truncation_click_roundtrip(in_batch: bool) {
+#[test]
+fn task_send_restore_message_truncation_click_roundtrip() {
     let host = load_host();
     let message = (1..=VIEW_CAP + TASK_REPORT_EXTRA_LINES)
         .map(|line| format!("{TASK_SEND_LINE_PREFIX} {line}"))
@@ -1161,17 +1148,7 @@ fn task_send_restore_message_truncation_click_roundtrip(in_batch: bool) {
     let output = json!({ "queued": true, "turn_id": TASK_TURN_ID }).to_string();
     let input = json!({ "task_id": TASK_ID, "message": message });
     let state = json!({ "description": TASK_DESCRIPTION });
-    let (tool, input, state) = if in_batch {
-        (
-            "batch",
-            json!({ "tool_calls": [{ "tool": TASK_SEND_TOOL, "parameters": input }] }),
-            json!({ "children": [{
-                "tool": TASK_SEND_TOOL, "status": "success", "output": output, "state": state,
-            }] }),
-        )
-    } else {
-        (TASK_SEND_TOOL, input, state)
-    };
+    let tool = TASK_SEND_TOOL;
     let collapsed = restore(
         &host,
         tool,
@@ -1184,12 +1161,10 @@ fn task_send_restore_message_truncation_click_roundtrip(in_batch: bool) {
         "{TASK_SEND_LINE_PREFIX} {}",
         VIEW_CAP + TASK_REPORT_EXTRA_LINES
     );
-    if !in_batch {
-        assert_eq!(
-            collapsed.header.trim(),
-            format!("To \"{TASK_DESCRIPTION}\"")
-        );
-    }
+    assert_eq!(
+        collapsed.header.trim(),
+        format!("To \"{TASK_DESCRIPTION}\"")
+    );
     assert!(
         collapsed
             .body
@@ -1232,9 +1207,8 @@ fn task_send_restore_message_truncation_click_roundtrip(in_batch: bool) {
     assert_eq!(recollapsed.body, collapsed.body);
 }
 
-#[test_case::test_case(false; "standalone")]
-#[test_case::test_case(true; "batch_child")]
-fn task_wait_restore_report_truncation_click_roundtrip(in_batch: bool) {
+#[test]
+fn task_wait_restore_report_truncation_click_roundtrip() {
     let host = load_host();
     let report = (1..=VIEW_CAP + TASK_REPORT_EXTRA_LINES)
         .map(|line| format!("{TASK_REPORT_PREFIX} {line}"))
@@ -1246,17 +1220,7 @@ fn task_wait_restore_report_truncation_click_roundtrip(in_batch: bool) {
     .to_string();
     let input = json!({ "task_id": TASK_ID });
     let state = json!({ "description": TASK_DESCRIPTION });
-    let (tool, input, state) = if in_batch {
-        (
-            "batch",
-            json!({ "tool_calls": [{ "tool": TASK_WAIT_TOOL, "parameters": input }] }),
-            json!({ "children": [{
-                "tool": TASK_WAIT_TOOL, "status": "success", "output": output, "state": state,
-            }] }),
-        )
-    } else {
-        (TASK_WAIT_TOOL, input, state)
-    };
+    let tool = TASK_WAIT_TOOL;
     let collapsed = restore(
         &host,
         tool,
@@ -1337,70 +1301,28 @@ fn bash_restore_renders_real_view() {
     assert!(r.header.contains("print hi"), "header: {}", r.header);
 }
 
-/// Phase 1: children render through their own real views (grep gutter,
-/// bash command header), not the raw-llm fallback. Phase 2: a replayed
-/// click inside grep's range reaches its real toggle and expands only it.
 #[test]
-fn batch_restore_renders_real_children_and_click_expands_grep() {
+fn click_expands_a_restored_grep_view() {
     let host = load_host();
-    let input: Value = serde_json::from_str(BATCH_INPUT_GREP_BASH).unwrap();
-    let collapsed = restore(
-        &host,
-        "batch",
-        input.clone(),
-        "whatever",
-        Some(batch_state()),
-        Vec::new(),
-    );
-    let text = &collapsed.body;
-    assert!(text.contains("grep> "), "grep child header: {text}");
-    assert!(text.contains("bash> "), "bash child header: {text}");
-    // grep's real view reformats `nr:` into gutter lines.
-    assert!(text.contains(" 1 fn main() {}"), "grep gutter: {text}");
+    let input = json!({ "pattern": "fn" });
+    let collapsed = restore(&host, GREP_TOOL, input.clone(), GREP_OUT, None, Vec::new());
     assert!(
-        !text.contains("\n1: fn main"),
-        "raw llm text means the child restore degraded to fallback: {text}"
+        collapsed.body.contains(" 1 fn main() {}"),
+        "grep's own view turns `nr:` into a gutter: {}",
+        collapsed.body
     );
-    assert!(
-        text.contains(EXPAND_HINT),
-        "grep view collapsed past its cap: {text}"
-    );
-    assert!(
-        text.contains("echo hello-from-bash"),
-        "bash child rendered its real view (command header): {text}"
-    );
-    assert!(
-        text.lines().any(|l| l.trim() == "hello-from-bash"),
-        "bash output line: {text}"
-    );
-
-    // Rows are 1-based (row 0 = header), so snapshot line i = row i+1.
     let notice_row = 1 + collapsed
         .body
         .lines()
-        .position(|l| l.contains(EXPAND_HINT))
-        .expect("grep truncation notice in collapsed render");
-    let clicked = restore(
-        &host,
-        "batch",
-        input,
-        "whatever",
-        Some(batch_state()),
-        vec![notice_row],
-    );
-    let text = &clicked.body;
+        .position(|line| line.contains(EXPAND_HINT))
+        .unwrap();
+    let clicked = restore(&host, GREP_TOOL, input, GREP_OUT, None, vec![notice_row]);
     assert!(
-        text.contains("10 fn other() {}"),
-        "expanded grep tail visible: {text}"
+        clicked.body.contains("10 fn other() {}"),
+        "{}",
+        clicked.body
     );
-    assert!(
-        !text.contains(EXPAND_HINT),
-        "grep no longer collapsed: {text}"
-    );
-    assert!(
-        text.contains("hello-from-bash"),
-        "bash child untouched: {text}"
-    );
+    assert!(!clicked.body.contains(EXPAND_HINT), "{}", clicked.body);
 }
 
 /// Header fn that yields (e.g. highlight) must work, not fall back.
@@ -1437,28 +1359,30 @@ fn restore_header_fn_may_await_async_apis() {
     );
 }
 
-/// Standalone edit diffs never truncate (Rust hardcodes it), so batch
-/// children must match: whole diff, `-` lines numbered by finding the new
-/// text in the edited file, `+` lines with a blank gutter.
+/// The native diff view never truncates, so the text view must match it: the
+/// whole diff, `-` lines numbered by finding the new text in the edited file,
+/// `+` lines with a blank gutter.
 #[test]
-fn multiedit_batch_child_shows_full_numbered_diff() {
+fn multiedit_restore_shows_full_numbered_diff() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("f.rs");
     std::fs::write(&path, "top\nzzz\nn1\nn2\nn3\nn4\nn5\nbottom\n").unwrap();
 
     let host = PluginHost::with_all_builtins(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
-    let input = json!({ "tool_calls": [{ "tool": "multiedit", "parameters": {
+    let input = json!({
         "path": path.to_str().unwrap(),
         "edits": [{ "old_string": "old1\nold2\nold3\nold4\nold5", "new_string": "n1\nn2\nn3\nn4\nn5" }],
-    }}]});
-    let state = json!({ "children": [
-        { "tool": "multiedit", "status": "success", "output": "applied 1 edit" },
-    ]});
-    let r = restore(&host, "batch", input, "whatever", Some(state), Vec::new());
+    });
+    let restored = restore(
+        &host,
+        "multiedit",
+        input,
+        "applied 1 edit",
+        None,
+        Vec::new(),
+    );
 
-    let text = &r.body;
-    // keep = "head" truncation would cut the tail, so the last added line
-    // present plus no collapse notice proves the 10-line diff is whole.
+    let text = &restored.body;
     assert!(
         text.contains("+ n5") && !text.contains(EXPAND_HINT),
         "edit diffs must never truncate: {text}"
@@ -1471,6 +1395,37 @@ fn multiedit_batch_child_shows_full_numbered_diff() {
         !text.contains("3 + n1"),
         "added lines get a blank gutter: {text}"
     );
+}
+
+/// Rust draws the diff, and a batch has only its calls to show, but both say in
+/// their header what they were asked to do.
+#[test_case::test_case("edit", json!({ "path": "src/a.rs", "old_string": "a", "new_string": "b" }), true, "src/a.rs"; "structured_output")]
+#[test_case::test_case("batch", json!({ "tool_calls": [{ "tool": "read", "path": "a" }] }), false, "1 tools"; "no_restore_function")]
+fn restore_without_a_body_keeps_the_header(
+    tool: &str,
+    input: Value,
+    header_only: bool,
+    header: &str,
+) {
+    let host = PluginHost::with_all_builtins(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
+    let restored = restore_item(
+        &host,
+        makima_lua::RestoreItem {
+            state_target: None,
+            header_only,
+            tool: Arc::from(tool),
+            tool_use_id: "restore_id".to_owned(),
+            output: "done".to_owned(),
+            input,
+            is_error: false,
+            tool_output_lines: view_lines(),
+            theme_gen: None,
+            clicks: Vec::new(),
+            state: None,
+        },
+    );
+    assert_eq!(restored.body, "");
+    assert_eq!(restored.header, header);
 }
 
 const INDEX_TOOL: &str = "index";
@@ -1533,24 +1488,32 @@ fn exec_live_as(
         .tool
         .parse(&input)
         .expect("parse failed");
+    let mut held_back = Vec::new();
     let result = smol::block_on(async {
         let mut call = inv.execute(&ctx);
         if caller == Caller::Starved {
             // The first poll only sends the request.
             assert!(poll_once(&mut call).await.is_none());
-            let highlighted = |event: AgentEvent| {
+            let highlighted = |event: &AgentEvent| {
                 matches!(event, AgentEvent::ToolSnapshot { snapshot, .. }
                     if has_syntax_colors(&snapshot.lines))
             };
-            while !highlighted(bounded(rx.recv_async()).await.unwrap().event) {}
+            loop {
+                let event = bounded(rx.recv_async()).await.unwrap().event;
+                let done = highlighted(&event);
+                held_back.push(event);
+                if done {
+                    break;
+                }
+            }
         }
         call.await
     });
     host.load_source("live_barrier", "").unwrap();
     let mut body = String::new();
     let mut spans = Vec::new();
-    for env in rx.drain() {
-        if let AgentEvent::ToolSnapshot { snapshot, .. } = env.event {
+    for event in held_back.into_iter().chain(rx.drain().map(|env| env.event)) {
+        if let AgentEvent::ToolSnapshot { snapshot, .. } = event {
             body = snapshot.text();
             spans = snapshot.lines.to_vec();
         }
@@ -1755,6 +1718,21 @@ fn read_window_has_the_colors_of_the_whole_file(far: &str, near: &str, window: &
     assert_eq!(restored_spans(), live.spans, "after the file was deleted");
 }
 
+/// The diff of a restored edit comes from its input. A record that was too
+/// large to save says so below the summary, and the user has to see that.
+#[test_case::test_case("edited data.json", None ; "saved_whole")]
+#[test_case::test_case("edited data.json\n[system: 7 bytes cut here]", Some("[system: 7 bytes cut here]") ; "saved_with_a_cut")]
+fn restored_edit_shows_what_was_cut(output: &str, cut: Option<&str>) {
+    let reg = Arc::new(ToolRegistry::new());
+    let host = PluginHost::with_all_builtins(BUNDLE, Arc::clone(&reg)).unwrap();
+    let input = json!({ "path": "/gone/data.json", "old_string": "old", "new_string": "new" });
+
+    let body = restore(&host, "edit", input, output, None, Vec::new()).body;
+
+    let expected: Vec<&str> = ["- old", "+ new"].into_iter().chain(cut).collect();
+    assert_eq!(body.lines().collect::<Vec<_>>(), expected);
+}
+
 const GREP_TOOL: &str = "grep";
 
 /// Same contract as read: grep's restore used to rebuild a plain view from
@@ -1877,12 +1855,8 @@ fn grep_no_matches_restore_unchanged(output: &str, is_error: bool) {
     );
 }
 
-/// A batch rebuilds each child through the child's own restore, both when
-/// the child settles live and on batch restore. The child's tool state has
-/// to travel with it, or a read child comes back plain and its expand click
-/// finds no truncated view to open.
 #[test]
-fn batch_read_child_restores_highlighted_and_click_expands_it() {
+fn click_expands_a_restored_read_and_keeps_its_colors() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("long.rs");
     let src: String = (0..READ_VIEW_CAP + 3)
@@ -1891,65 +1865,31 @@ fn batch_read_child_restores_highlighted_and_click_expands_it() {
     std::fs::write(&path, &src).unwrap();
     let reg = Arc::new(ToolRegistry::new());
     let host = PluginHost::with_all_builtins(BUNDLE, Arc::clone(&reg)).unwrap();
-    let read_input = json!({ "path": path.to_str().unwrap(), "offset": 1, "limit": 0 });
-
-    let read = exec_live(&host, &reg, READ_TOOL, read_input.clone());
-    assert!(read.state.is_some(), "read reply carries state for restore");
-    let batch_input = json!({ "tool_calls": [
-        { "tool": READ_TOOL, "parameters": read_input },
-    ]});
-    let state = json!({ "children": [
-        { "tool": READ_TOOL, "status": "success", "output": read.output, "state": read.state },
-    ]});
-
-    let collapsed = restore(
-        &host,
-        "batch",
-        batch_input.clone(),
-        "whatever",
-        Some(state.clone()),
-        Vec::new(),
-    );
-    assert!(
-        has_syntax_colors(&collapsed.spans),
-        "read child keeps its highlighting inside a batch: {}",
-        collapsed.body
-    );
-    assert!(
-        collapsed.body.contains(EXPAND_HINT),
-        "read child collapsed past its cap: {}",
-        collapsed.body
-    );
+    let input = json!({ "path": path.to_str().unwrap(), "offset": 1, "limit": 0 });
     let last_fn = format!("f{}()", READ_VIEW_CAP + 2);
-    assert!(
-        !collapsed.body.contains(&last_fn),
-        "tail hidden while collapsed: {}",
-        collapsed.body
-    );
 
+    let live = exec_live(&host, &reg, READ_TOOL, input.clone());
+    let restored = |clicks| {
+        restore(
+            &host,
+            READ_TOOL,
+            input.clone(),
+            &live.output,
+            live.state.clone(),
+            clicks,
+        )
+    };
+    let collapsed = restored(Vec::new());
+    assert!(!collapsed.body.contains(&last_fn), "{}", collapsed.body);
     let notice_row = 1 + collapsed
         .body
         .lines()
-        .position(|l| l.contains(EXPAND_HINT))
-        .expect("read truncation notice in collapsed render");
-    let clicked = restore(
-        &host,
-        "batch",
-        batch_input,
-        "whatever",
-        Some(state),
-        vec![notice_row],
-    );
-    assert!(
-        clicked.body.contains(&last_fn),
-        "click on the read child expands it: {}",
-        clicked.body
-    );
-    assert!(
-        has_syntax_colors(&clicked.spans),
-        "expanded read child is still highlighted: {}",
-        clicked.body
-    );
+        .position(|line| line.contains(EXPAND_HINT))
+        .unwrap();
+
+    let clicked = restored(vec![notice_row]);
+    assert!(clicked.body.contains(&last_fn), "{}", clicked.body);
+    assert!(has_syntax_colors(&clicked.spans), "{}", clicked.body);
 }
 
 // Phase 4: bash auto-mode gate integration. We drive the real bash handler
@@ -2072,15 +2012,15 @@ fn exec_verdict_prompt(
                 async {
                     loop {
                         let event = rx.recv_async().await.unwrap().event;
-                        let answered = if let AgentEvent::PermissionRequest { id, ask, .. } = &event
-                        {
-                            assert_eq!(id, CLASSIFIER_TOOL_USE_ID);
-                            assert_eq!(ask.agent_id(), agent_id);
-                            answers.answer(ask.clone(), answer.encode()).unwrap();
-                            true
-                        } else {
-                            false
-                        };
+                        let answered =
+                            if let AgentEvent::PermissionRequest { call, ask, .. } = &event {
+                                assert_eq!(call.id, CLASSIFIER_TOOL_USE_ID);
+                                assert_eq!(ask.agent_id(), agent_id);
+                                answers.answer(ask.clone(), answer.encode()).unwrap();
+                                true
+                            } else {
+                                false
+                            };
                         events.push(event);
                         if answered {
                             break;

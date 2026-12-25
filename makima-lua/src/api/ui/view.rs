@@ -1,7 +1,7 @@
 //! Frontend views: what the interactive frontend shows for each agent and
 //! session, published for plugins to read and to react to as it changes.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use arc_swap::ArcSwapOption;
 use makima_agent::AgentRef;
@@ -151,13 +151,28 @@ pub struct ViewSnapshot {
 }
 
 /// The frontend writes the views, Lua reads them synchronously. Empty until
-/// a frontend publishes, so a host without one answers the no-UI error.
+/// a frontend publishes, so a host without one answers the no-UI error. Only
+/// the host and its Lua thread own the store, so the views end with them.
 #[derive(Clone, Default)]
-pub struct FrontendViewStore(Arc<ArcSwapOption<ViewSnapshot>>);
+pub(crate) struct FrontendViewStore(Arc<ArcSwapOption<ViewSnapshot>>);
+
+/// Writes the views of a host without keeping them. The views hold agents
+/// and agents hold event handles, so a handle that owned the views would
+/// keep a session alive after its host is gone.
+#[derive(Clone, Default)]
+pub(crate) struct ViewPublisher(Weak<ArcSwapOption<ViewSnapshot>>);
+
+impl ViewPublisher {
+    pub(crate) fn publish(&self, snapshot: ViewSnapshot) {
+        if let Some(views) = self.0.upgrade() {
+            views.store(Some(Arc::new(snapshot)));
+        }
+    }
+}
 
 impl FrontendViewStore {
-    pub fn publish(&self, snapshot: ViewSnapshot) {
-        self.0.store(Some(Arc::new(snapshot)));
+    pub(crate) fn publisher(&self) -> ViewPublisher {
+        ViewPublisher(Arc::downgrade(&self.0))
     }
 
     fn load(lua: &Lua) -> Option<Arc<ViewSnapshot>> {

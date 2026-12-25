@@ -417,6 +417,10 @@ handler raises an error, the error is logged and the default runs too,
 so the user still sees the notice. Unloading the plugin that installed
 the handler also restores the default.
 
+The handler runs for the agent whose code gave the notice, so a window it
+opens goes to the tab of that agent, or nowhere if the tab is closed. Use
+`makima.ui.toast` to show a notice whichever tab is on screen.
+
 **Parameters:**
 
 - `{handler}` (`function|nil`) Handler `function(msg, level, opts?)`, or nil. Return `false` from it to decline a notice.
@@ -500,6 +504,7 @@ only in compact mode so Python and other code callers get complete text.
   - `audiences` (`string[]`) Which model audiences see the tool. Values: "main", "sub", "all". Default: all audiences.
   - `kind` (`string`) Optional grouping label (e.g. "filesystem").
   - `resumable` (`boolean`) Default false. Stateless tools are resumable: opt in only when an in-flight call can safely run or wait again after restart. Makima records an interruption result for other in-flight calls instead of running them again.
+  - `children` (`string`) For a tool that calls other tools with `makima.agent.call_tool`. `"result"`: the calls are what the tool has to show, so a frontend shows them open and in place of the tool's own output. `"steps"` (default): they are how the tool got to its result, so a frontend shows them folded.
   - `timeout` (`number`) Execution timeout in seconds. 0 or false disables. Default: inherits agent deadline.
   - `header` (`function`) Optional. Called before execution, returns a string or BufHandle for the one-line header.
   - `restore` (`function`) Optional. Called to re-render a previous tool result. Receives `(tool_name, input, output, ctx)`. Returns a body BufHandle or a table with `body`, `header` and `agent` (the same fields as the handler's reply).
@@ -863,15 +868,13 @@ makima.api.get_tool({name})
 ```
 
 Look up a single tool by name. Returns its metadata table or nil if the
-tool does not exist. For Lua-registered tools the returned table also
-includes `header` and `restore` handle functions (wrapped so they never
-throw).
+tool does not exist.
 
 **Parameters:**
 
 - `{name}` (`string`) Exact tool name.
 
-**Returns:** (`table|nil`) Tool entry with fields { name, schema, audiences, kind?, enabled_by_default, header?, restore? }, or nil if not found.
+**Returns:** (`table|nil`) Tool entry with fields { name, schema, audiences, kind?, enabled_by_default }, or nil if not found.
 
 **Example:**
 
@@ -1034,19 +1037,25 @@ return end` keeps a listener on roots). `"TurnStart"` adds `turn_id`,
 `text` (the message that started the turn, empty when child results or the
 mailbox started it), `origin` and `selection`; `"TurnEnd"` carries the same fields as
 `AgentTurn:result` plus `reason`, `cost`, `list_cost`, `context_size`,
-`context_window` and `num_turns`; `"AgentIdle"` fires once work (a turn,
+`context_window`, `num_turns` and `started`, which is false for a turn that
+ended before it ran, like a queued message the user deleted. Such a turn
+had no `"TurnStart"`; `"AgentIdle"` fires once work (a turn,
 a compaction) settled, not after a config change alone, and adds `settled`;
 `"ConfigChanged"` adds `generation`, `selection` and `mode` (a `selection`
 is the model as `Agent:config` reports it);
-`"AgentClosed"` adds `lifecycle`. Tool events add `tool_id` and `tool`;
+`"AgentClosed"` adds `lifecycle`. Tool events add `tool_id` and `tool`, and
+`parent_tool_id` for a call that another call made, such as one in a `batch`
+(so `if ev.data.parent_tool_id then return end` keeps a listener on the calls
+of the model);
 `"ToolStart"` adds `summary`, the tool's header summary, which may span
 several lines (a one-line header takes the first);
 `"ToolDone"` adds `is_error` and `bytes`, the size of the text the model
-reads. A call that ran also has `input` (the input the tool received) and
+reads, or for a call that another call made, of the text that frontends show. A call that ran also has `input` (the input the tool received) and
 `duration_ms` (the execution alone, without the wait for a permission or a
 file lock). A call that never started, like a denied one, has neither.
-A call moved to the background fires no `"ToolDone"`, and neither does one
-that a cancel interrupts in the TUI.
+`background` is true for a call that ended in the background, after its turn
+went on without it. A call that a cancel interrupts in the TUI fires no
+`"ToolDone"`.
 `"CompactionStarted"` fires when any compaction begins (manual, automatic
 or before a turn; it replaces `"AutoCompacting"`) and adds `strategy`,
 `context_size` and `context_window`.
@@ -1246,10 +1255,10 @@ Layers wrap in registration order, so the last one registered runs
 first and sees the value before the others do.
 
 Makima fires two slots per tool itself: `tool.<name>.input` before
-permissions look at the call, and `tool.<name>.output` on the text it
+permissions look at the call, and `tool.<name>.output` on what it
 produced. Both take `function(prev, value, ctx)` and answer with a
-table to replace the value, nothing to leave it alone, or
-`nil, reason` to stop the call. Wrapping one costs the capability the
+table to replace the value, nothing to leave it as the other layers have
+it, or `nil, reason` to stop the call. Wrapping one costs the capability the
 tool declares, and a tool declaring none costs every permission. See
 [Hooks](/docs/hooks/).
 
@@ -1461,10 +1470,13 @@ and the other provider events, and returns false once the call is over.
 `stream` returns `{ message, usage, stop_reason }`. A failure returns nil
 plus an error: `{ kind = "config", message }` is a configuration error,
 such as a missing key or setting, and is not retried; a table with
-`status`, `message` and optional `retry_after` seconds is an API error,
-and `overflow = true` on it says the request does not fit the model's
-context, which the host answers by compacting instead of retrying;
-anything else is a transport error. An error is retried only when it
+`status`, `message` and optional `retry_after` seconds is an API error;
+anything else is a transport error. `overflow = true` on an API error says
+the request does not fit the model's context. The host never retries such
+an error, whatever `retry` says, and does not compact because of it: the
+turn fails with the error kind `context_overflow`. A compaction strategy
+gets that kind from `AgentTurn:wait` when a request of its helper does not
+fit, and can try again with less. Any other error is retried only when it
 names `retry`: `rate_limit`, `transient`, `connect`, `timeout` or `none`.
 The bundled `http.classify` names it from the status or the
 `makima.net.send` failure. A bare string and a raised error are not
@@ -1935,8 +1947,11 @@ makima.agent.call_tool({ctx}, {name}, {input}, {opts?})
 Run a tool by name and wait for the result. This is how you call built-in
 tools (like `read`, `bash`, `glob`) from Lua without going through the LLM.
 
-Live events (streaming output, annotations, cumulative usage) are delivered
-through optional callbacks while the tool runs.
+The call shows up under yours, with its own status and output. Say what such
+calls are to your tool with `children` in `register_tool`.
+
+Cancelling your tool cancels the call too. You still get its result, with the
+output so far, but you cannot start another call.
 
 **Parameters:**
 
@@ -1949,16 +1964,8 @@ through optional callbacks while the tool runs.
     "compact" applies model output limits and automatic RTK rewriting.
     Hooks receive the mode in both cases so presentation filters can skip
     full results. Permissions and redaction still apply in both modes.
-  - `on_live_buf` (`function?`) called with a `BufHandle` for each live buffer
-    the tool publishes. Must not yield.
-  - `on_annotation` (`function?`) called with an annotation string for each
-    annotation event. Must not yield.
-  - `on_usage` (`function?`) called with a formatted cumulative token usage
-    string. Must not yield.
 
-**Returns:** (`string?`, `string?`, `any`) Tool output text, or `(nil, err)` on
-  failure. The third value is the tool's `state` (see `register_tool`),
-  for callers that hand it back to the tool's `restore` later.
+**Returns:** (`string?`, `string?`) Tool output text, or `(nil, err)` on failure.
 
 **Example:**
 
@@ -1969,6 +1976,35 @@ local out, err = makima.agent.call_tool(ctx, "bash", {
 })
 if err then error(err) end
 print(out)
+```
+
+---
+
+### `makima.agent.refuse_call()` {#makima-agent-refuse_call}
+
+```lua
+makima.agent.refuse_call({ctx}, {name}, {input}, {reason})
+```
+
+Records a call that your tool decides not to make, so that whoever looks at
+it sees what was asked for and why it did not happen. It shows up under yours
+as a call that failed with {reason}. Nothing runs.
+
+**Parameters:**
+
+- `{ctx}` ([`LuaCtx`](#LuaCtx)) Agent context.
+- `{name}` (`string`) Tool name, as for `call_tool`.
+- `{input}` (`table|any`) The input the call would have had.
+- `{reason}` (`string`) Why the call is not made.
+
+**Returns:** (`boolean?`, `string?`) `true`, or `(nil, err)` on failure.
+
+**Example:**
+
+```lua
+if #calls > MAX_CALLS then
+  makima.agent.refuse_call(ctx, call.tool, call.input, "too many calls")
+end
 ```
 
 ---
@@ -2179,7 +2215,8 @@ Agent:latest_turn({ctx})
 ```
 
 Read the most recently admitted turn, including turns the runtime admitted
-to deliver a child's result.
+to deliver a child's result. It passes over a message of the user that was
+deleted or cancelled before it ran.
 
 **Parameters:**
 
@@ -2391,7 +2428,7 @@ A failed reactivation admits no turn.
 
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
 - `{message}` (`string`) User message (text only).
-- `{opts}` (`table`) Required `when` ("idle", "join" or "queue"). `existing_only` (join only) joins compatible work or returns busy without starting a turn. `after_turn` (idle only) must match the latest terminal turn, including failure or cancellation.
+- `{opts}` (`table`) Required `when` ("idle", "join" or "queue"). `existing_only` (join only) joins compatible work or returns busy without starting a turn. `after_turn` (idle only) must match the latest turn that ran, including failure or cancellation.
 
 **Returns:** ([`AgentTurn?`](#makima-agent-AgentTurn), `string?`) Exact-turn ticket, or an admission error. Bounded inbox rejection does not cancel accepted work.
 
@@ -2563,8 +2600,8 @@ agent: a new call replaces it and `nil` removes it. It lives in memory and
 is cleared when the plugin that set it unloads or reloads, or when the
 agent closes or is reactivated. Forks do not copy it.
 The hook is called as `hook(call, ctx)` with `call = { tool, tool_id,
-input, origin }` (`origin` is `"model"` or `"nested"`) and a tool handler
-ctx. It answers `nil` to run the call, `{ reject = text }` to return
+input, origin }` (`origin` is `"model"`, `"nested"` or `"plugin"`, see
+[Hooks](/docs/hooks/#tool-slots)) and a tool handler ctx. It answers `nil` to run the call, `{ reject = text }` to return
 `text` as the tool's error, `{ input = table }` to run it with that input,
 or `{ abort = reason }` to reject it, reject every call of the turn that
 has not started yet, and fail the turn with `error.kind = "aborted"`.
@@ -2754,7 +2791,7 @@ Alias for `create_autocmd("AgentClosed", { agent = self, callback = handler })`.
 Agent:tool_transition({ctx}, {name}, {reduce})
 ```
 
-Reduce actor-ordered facts for your opt-in tool on a pinned TUI root with a live session lease. The synchronous reducer must not yield. It receives {facts, latest, plan, faulted, closing, record}; facts are exposed {turn, scope}, settled {turn, outcome}, or stopped {reason}. latest is the latest settled turn ID. record:read(key) and record:write(key, table) are bounded, lease-checked sidecar operations valid only inside the reducer. A missing record returns nil without an error. Return {revision, scope} to publish an active revision, or nil to disarm and detach. This does not attach a detached tool. A failed reducer disarms the attachment.
+Reduce actor-ordered facts for your opt-in tool on a pinned TUI root with a live session lease. The synchronous reducer must not yield. It receives {facts, latest, plan, faulted, closing, record}; facts are exposed {turn, scope}, settled {turn, outcome}, or stopped {reason}. latest is the ID of the latest settled turn that ran. record:read(key) and record:write(key, table) are bounded, lease-checked sidecar operations valid only inside the reducer. A missing record returns nil without an error. Return {revision, scope} to publish an active revision, or nil to disarm and detach. This does not attach a detached tool. A failed reducer disarms the attachment.
 
 **Parameters:**
 
@@ -3202,7 +3239,10 @@ after the wait is too late to reach the screen.
 The callback receives the reason (`"cancelled"` or `"timeout"`) and may
 still call `ctx:finish`; the host prefers that reply over the generic
 cancelled/timeout error. Mark it `is_error = true` and end it with a
-marker, so the model knows the output it gets is cut short.
+marker, so the model knows the output it gets is cut short. After a
+cancel the host waits up to 5 seconds for your handler to return. Until
+then, each further `ctx:finish` replaces the reply before it. A result
+you gave before this callback ran is final.
 
 The callback runs outside your coroutine, so it must not yield. It
 fires at most once, immediately if the task is already cancelled. An
@@ -8054,6 +8094,29 @@ Functions for building interactive UI. Create buffers to hold
 content, open floating or split windows to display them, highlight
 code, render markdown, and show status hints.
 
+`open_win`, `open_list_picker` and `action` act in the tab of the agent
+that the calling code runs for:
+
+- the agent that made the call, for a tool handler, its `start` callback,
+  and the slot layers and pre-tool-call hook around it
+- the agent of the chat in front, if it is awake, for a command and a keymap
+- the agent of its `ctx`, for an event or state callback and a compaction
+  strategy
+- the same agent, for what these start with `makima.async.run`, for the
+  `makima.set_notify_handler` handler that takes their notice, and for an
+  event that a tool fires with `makima.api.exec_autocmds`
+
+If another tab is on screen, what opens waits in its own tab. A window that
+opens with the focus, or a list, marks that tab as needing input. If the
+tab is closed or replaced first, nothing opens: `win:recv()` returns a
+`close` event, `open_list_picker` returns `{ type = "close" }`, and `action`
+still returns `true`.
+
+All other code acts in the tab on screen, such as a timer, a
+`makima.defer_fn` callback, the `restore` of a tool, a click, the callback
+of a list picker or toast, and an event without `ctx`, also one that a
+plugin fires outside a tool.
+
 ```lua
 local buf = makima.ui.buf()
 buf:line("hello from my plugin!")
@@ -8534,6 +8597,10 @@ The menu actions open the menu next to `opts.anchor`, one of your
 none, the menu opens at the bottom left. Pressing the anchor again
 closes the menu.
 
+The action runs in the tab of the agent that asked, see [`makima.ui`](#makima-ui).
+`plan_submit` submits the plan of that agent, also when another chat is in
+front. From a tool, it returns an error when the agent has no plan yet.
+
 For slash commands rather than keybound actions, see
 `makima.api.run_command`.
 
@@ -8604,6 +8671,8 @@ makima.ui.open_editor({path})
 Opens {path} in the user's `$EDITOR` (e.g. vim, nano) and waits for
 it to close. This suspends the TUI while the editor is running.
 Returns the editor's exit code so you can check if the user saved.
+The editor takes the whole terminal, whichever tab is on screen. A
+relative {path} starts at the working directory of the agent that asked.
 
 **Parameters:**
 
@@ -8633,6 +8702,8 @@ decides. Items are ranked by match score with matched characters
 highlighted, exactly like the built-in pickers. Filter edits keep the
 current row instead of jumping to the best match.
 
+The dialog opens in the tab of the agent that asked, see [`makima.ui`](#makima-ui).
+
 An item's optional `age` field is a timestamp from `makima.time.now` or
 `makima.time.at`, not an elapsed duration. The host renders it as a live
 delta (for example `9s` or `4d 7h 23m 9s`) and refreshes it about once
@@ -8652,7 +8723,7 @@ age follows the detail.
   - `on_change` (`function`) `on_change(item, index)` with the original item and its 1-based index, fired when the selection moves.
   - `on_timeout` (`function`) `on_timeout()` when the idle window elapses.
 
-**Returns:** (`table`) `{ type = "choice", index = n }` with the 1-based index of the chosen item, `{ type = "delete", index = n }` when the user presses Ctrl+D twice on an item (the first press shows the notice "Press Ctrl+D again to delete"), or `{ type = "close" }` when dismissed with Esc or Ctrl+C, or when the UI channel drops mid-pick.
+**Returns:** (`table`) `{ type = "choice", index = n }` with the 1-based index of the chosen item, `{ type = "delete", index = n }` when the user presses Ctrl+D twice on an item (the first press shows the notice "Press Ctrl+D again to delete"), or `{ type = "close" }` when dismissed with Esc or Ctrl+C, or when its tab or the UI goes away.
 
 **Example:**
 
@@ -8674,6 +8745,8 @@ makima.ui.open_win({buf}, {opts})
 Opens a floating or split window that displays the contents of {buf}.
 Returns a Win handle you can use to receive events, update layout,
 and close the window when you are done.
+
+The window opens in the tab of the agent that asked, see [`makima.ui`](#makima-ui).
 
 A window to browse, pick or read something should name its `kind`. The
 host then sizes it to its buffer and centers it by the same rule as the
@@ -9161,15 +9234,13 @@ Supported events:
   on chrome or outside the content. Transcript buffers deliver clicks
   here; float windows deliver them from `win:recv()` as a `click` event
   that also carries `col`.
-- "change": fires synchronously after every mutation (`line`,
-  `lines`, `set_lines`). Must not yield.
 
 Calling `on()` again for the same event replaces the previous handler.
 
 **Parameters:**
 
-- `{event}` (`string`) Event name: "click" or "change".
-- `{callback}` (`function`) Handler function. For "click", receives a click-event table. For "change", receives no arguments.
+- `{event}` (`string`) Event name: "click".
+- `{callback}` (`function`) Handler function. Receives a click-event table.
 
 **Example:**
 
@@ -9177,28 +9248,6 @@ Calling `on()` again for the same event replaces the previous handler.
 buf:on("click", function(ev)
   makima.notify("Clicked row " .. ev.row)
 end)
-```
-
----
-
-### `Buf:click()` {#Buf-click}
-
-```lua
-Buf:click({ev})
-```
-
-Programmatically fires the buffer's click handler with event {ev}.
-Does nothing if no click handler is registered. Useful for testing
-or simulating user interaction from code.
-
-**Parameters:**
-
-- `{ev}` (`table`) Click event table passed to the handler.
-
-**Example:**
-
-```lua
-buf:click({ row = 1 })
 ```
 
 ---
@@ -10090,11 +10139,9 @@ return M
 -- A view that can collapse wires its buf's click to `toggle`; a caller with
 -- its own click targets registers its handler after `new`, which replaces
 -- it. Click handlers get `ev.row`, a 1-based line in this buf; 0 means the
--- click landed outside it (the header). The handler lives on the buf
--- itself, so any wrapper of the same buf (a batch child's foreign handle)
--- reaches the same toggle. Expansion is never stored: the UI records
--- clicked rows and replays them through `restore` in order, so `toggle`
--- stays a pure flag flip + re-render, deterministic across replays.
+-- click landed outside it (the header). Expansion is never stored: the UI
+-- records clicked rows and replays them through `restore` in order, so
+-- `toggle` stays a pure flag flip + re-render, deterministic across replays.
 -- Async highlighting goes through `makima.async.run`; during restore the
 -- runtime runs those tasks inline before snapshotting.
 

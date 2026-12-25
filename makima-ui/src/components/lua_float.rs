@@ -18,9 +18,7 @@ use crate::components::scrollbar::{
     ScrollbarHit, render_vertical_scrollbar, saturating_u16, saturating_u32,
 };
 use crate::components::split_layout::SplitReq;
-use crate::components::tool_display::{
-    SPINNER_STYLE_NAME, SPINNER_STYLE_PREFIX, resolve_span_style,
-};
+use crate::components::tool_display::{SPINNER_STYLE, SPINNER_STYLE_PREFIX, resolve_span_style};
 use crate::keybindings::key::DEFER_INPUT;
 use crate::keybindings::key_event_to_string;
 use crate::repaint::{Cadence, Dirty};
@@ -90,6 +88,8 @@ struct FloatWindow {
     scrollbar_hit: Option<ScrollbarHit>,
     cursor: usize,
     visible: bool,
+    /// An agent opened it to get an answer from the user.
+    awaited: bool,
     event_tx: flume::Sender<WinEvent>,
     cmd_rx: flume::Receiver<WinCommand>,
 }
@@ -252,6 +252,7 @@ impl FloatManager {
             scrollbar_hit: None,
             cursor: 0,
             visible,
+            awaited: false,
             event_tx,
             cmd_rx,
         };
@@ -363,6 +364,21 @@ impl FloatManager {
     /// would land right on top of whoever took its slot.
     fn stacks(win: &FloatWindow) -> bool {
         win.config.stack && win.config.split == Split::None
+    }
+
+    /// Notes that an agent waits for the user in the window opened last.
+    pub fn await_newest(&mut self) {
+        if let Some(newest) = self.windows.iter_mut().max_by_key(|win| win.id) {
+            newest.awaited = true;
+        }
+    }
+
+    /// Whether an awaited window has the keys. A window that never asked for
+    /// them can get them when another one closes, and nobody waits in it.
+    pub fn is_awaited(&self) -> bool {
+        self.windows
+            .iter()
+            .any(|win| win.awaited && self.focused_id == Some(win.id))
     }
 
     /// Whether any window is focused, i.e. the manager owns the keyboard.
@@ -899,7 +915,7 @@ fn snapshot_to_line(sline: &SnapshotLine) -> Line<'_> {
             .iter()
             .map(|span| match &span.style {
                 SpanStyle::Named(n)
-                    if n == SPINNER_STYLE_NAME || n.starts_with(SPINNER_STYLE_PREFIX) =>
+                    if n == SPINNER_STYLE || n.starts_with(SPINNER_STYLE_PREFIX) =>
                 {
                     Span::styled(
                         spinner_str(animation_elapsed_ms()),
@@ -2248,6 +2264,7 @@ mod tests {
             scrollbar_hit: None,
             cursor: 0,
             visible: true,
+            awaited: false,
             event_tx,
             cmd_rx,
         }

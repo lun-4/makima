@@ -2,8 +2,8 @@ use makima_domain::LockExt;
 use std::borrow::Cow;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::future::Future;
 use std::hash::{Hash, Hasher};
+use std::mem;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,34 +13,37 @@ use serde_json::{Value, json};
 use tracing::{debug, error, warn};
 
 use crate::actor::ActorHistory;
-use crate::calls::{CallGuard, CallScope, MovedBy};
-use crate::mcp::{McpSession, TOOL_SEARCH_TOOL_NAME, UNKNOWN_MCP};
+use crate::actor::calls::RegisteredCall;
+use crate::calls::{
+    Answers, CallFeed, CallSaver, CallScope, CallSpec, ModelCall, MovedBy, StartedCall,
+};
+use crate::mcp::{McpSession, TOOL_SEARCH_TOOL_NAME};
 use crate::tools::hook::{
-    Authority, HOOK_FAILED_REJECTION, HookCall, HookStage, OUTPUT_IS_ERROR, OUTPUT_TEXT,
+    Authority, HOOK_FAILED_REJECTION, HookCall, HookStage, Layers, OUTPUT_IS_ERROR, OUTPUT_TEXT,
     OUTPUT_TRAILER, PreToolCall, PreToolVerdict, Verdict,
 };
+use crate::tools::hook_output;
 use crate::tools::offload::{OutputLimitOptions, OutputLimits, PreviewShape};
 use crate::tools::registry::{InstalledHook, RegisteredTool, ToolExecResult, ToolInvocation};
 use crate::tools::{
-    BATCH_TOOL_NAME, CallOrigin, DEADLINE_EXCEEDED, Deadline, LocalTool, LocalToolFn, ToolAudience,
-    ToolContext, ToolOutputMode, TurnToolRoute, canonical_tool_name, is_file_write_tool,
-    truncate_scope,
+    DEADLINE_EXCEEDED, Deadline, LocalTool, LocalToolFn, ToolAudience, ToolContext, ToolOutputMode,
+    TurnToolRoute, canonical_tool_name, is_file_write_tool, truncate_scope,
 };
 use crate::{
     AgentError, AgentEvent, EventSender, ReasonedCancelToken, ToolDoneEvent, ToolOutput, ToolRun,
-    ToolStartEvent,
 };
 use makima_config::ToolKey;
 use makima_domain::id::SessionRef;
 use makima_providers::StreamResponse;
 use makima_storage::session_state::{StoredCallResult, StoredCallStatus};
 
-const MOVED_PERMISSION_ERR: &str = "tool moved to the background before permission was answered";
 const BACKGROUND_RECEIPT: &str =
     "Running in the background. Its result will arrive as a message when it finishes.";
 pub(crate) const USER_BACKGROUND_RECEIPT: &str = "The user moved this call to the background. Its result will arrive as a message when it finishes.";
 const DOOM_LOOP_THRESHOLD: usize = 3;
 const UNKNOWN_TOOL_PREFIX: &str = "unknown tool";
+/// Starts the error for a hook whose `output` is not one, before its slot.
+const BAD_HOOK_OUTPUT: &str = "invalid output from hook";
 const UNAVAILABLE_TOOL_PREFIX: &str = "tool not available for this agent";
 const MCP_PERM_SCOPE_MAX_BYTES: usize = 200;
 
@@ -49,7 +52,6 @@ const SOURCE_LOCAL: &str = "local";
 const SOURCE_MCP: &str = "mcp";
 
 const ERROR_CANCELLED: &str = "cancelled";
-const UNFILTERABLE_LIMITED_OUTPUT: &str = "output limits with an output hook require filterable text without instructions, structured state, image, or diff";
 
 /// The window a chain gets when the call carries no deadline of its own.
 /// Generous, because a layer may shell out before it decides, but a layer that
@@ -72,12 +74,11 @@ impl RecentCalls {
 
     /// Key order never matters, as `Value` hashes objects by sorted key.
     /// Whitespace around a string does not either, except to a tool that writes
-    /// files, or a batch that may hold one: there a call may differ only in the
-    /// indentation it corrects.
-    fn hash_input(name: &str, input: &Value) -> u64 {
-        let name = canonical_tool_name(name);
+    /// files, or to one that makes calls ({holds_calls}) and may hold such a
+    /// call: there a call may differ only in the indentation it corrects.
+    fn hash_input(name: &str, input: &Value, holds_calls: bool) -> u64 {
         let mut input = Cow::Borrowed(input);
-        if !is_file_write_tool(name) && name != BATCH_TOOL_NAME {
+        if !is_file_write_tool(canonical_tool_name(name)) && !holds_calls {
             trim_strings(input.to_mut());
         }
         let mut h = DefaultHasher::new();
@@ -85,8 +86,7 @@ impl RecentCalls {
         h.finish()
     }
 
-    fn is_doom_loop(&self, name: &str, input: &Value) -> bool {
-        let hash = Self::hash_input(name, input);
+    fn is_doom_loop(&self, name: &str, hash: u64) -> bool {
         self.0.len() >= DOOM_LOOP_THRESHOLD - 1
             && self
                 .0
@@ -96,8 +96,15 @@ impl RecentCalls {
                 .all(|(n, h)| n == name && *h == hash)
     }
 
-    fn record(&mut self, name: String, input: &Value) {
-        let hash = Self::hash_input(&name, input);
+    /// Whether the call repeats the ones before it. It counts for the next one.
+    fn repeats(&mut self, name: &str, input: &Value, holds_calls: bool) -> bool {
+        let hash = Self::hash_input(name, input, holds_calls);
+        let repeats = self.is_doom_loop(name, hash);
+        self.record(name.to_owned(), hash);
+        repeats
+    }
+
+    fn record(&mut self, name: String, hash: u64) {
         self.0.push_back((name, hash));
         if self.0.len() > DOOM_LOOP_THRESHOLD {
             self.0.pop_front();
@@ -119,26 +126,46 @@ fn trim_strings(value: &mut Value) {
 /// place [hooks] fire.
 ///
 /// [hooks]: crate::tools::hook
-pub async fn run(
-    id: String,
-    name: &str,
-    input: &Value,
-    ctx: &ToolContext,
-    origin: CallOrigin,
-) -> ToolDoneEvent {
-    run_call(id, name, input, ctx, origin, false).await
+///
+/// This runs what a tool or a plugin calls, and settles it. The model's own
+/// calls go through [`process_tool_calls`], because they can leave their turn.
+pub async fn run(name: &str, input: &Value, ctx: &ToolContext) -> ToolDoneEvent {
+    let done = run_call(name, input, ctx, false).await;
+    if let Some(call) = &ctx.call {
+        call.settle(done.clone());
+    }
+    done
+}
+
+/// A call that a tool or a plugin makes from {ctx}.
+pub fn nested_call(ctx: &ToolContext, name: &str, input: &Value) -> Arc<CallScope> {
+    let spec = call_spec(&ctx.registry, name, input);
+    CallScope::nested(ctx.call.as_ref(), spec, &ctx.event_tx, &ctx.cancel)
+}
+
+/// Records a call that the tool in {ctx} decides not to make, because of
+/// {reason}. Like one whose permission was denied, it says what it would have
+/// done.
+pub async fn refuse_call(ctx: &ToolContext, name: &str, input: &Value, reason: &str) {
+    let call = nested_call(ctx, name, input);
+    let ctx = ctx.for_child(Arc::clone(&call));
+    let tool = Arc::from(name);
+    let entry = ctx.registry.get(name);
+    match entry.and_then(|entry| entry.try_parse(input)) {
+        Some(invocation) => start_native(&ctx, &tool, invocation.as_ref(), input).await,
+        None => start_raw(&ctx, &tool, call.summary().to_owned(), input),
+    }
+    call.settle(rejected(&ctx, name, reason));
 }
 
 /// The agent's pre-tool-call hook on {input}: the input to go on with, or
 /// why the call is rejected. An abort also stops the calls that follow.
 async fn judge<'a>(
     ctx: &ToolContext,
-    id: &str,
     name: &str,
     input: &'a Value,
-    origin: CallOrigin,
 ) -> Result<Cow<'a, Value>, String> {
-    match pre_tool_call(ctx, id, name, input, origin).await {
+    match pre_tool_call(ctx, name, input).await {
         PreToolVerdict::Run => Ok(Cow::Borrowed(input)),
         PreToolVerdict::Replace(value) => Ok(Cow::Owned(value)),
         PreToolVerdict::Reject(reason) => {
@@ -154,18 +181,11 @@ async fn judge<'a>(
 
 /// A doom-loop repeat still reaches the agent's own hook, which has to see
 /// every call the agent makes; only a call it lets through is then stopped.
-async fn run_call(
-    id: String,
-    name: &str,
-    input: &Value,
-    ctx: &ToolContext,
-    origin: CallOrigin,
-    repeated: bool,
-) -> ToolDoneEvent {
+async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) -> ToolDoneEvent {
     let resolved = resolve(ctx, name);
     let name = resolved.name;
     if let Some(reason) = ctx.tool_abort.get() {
-        return rejected(id, name, reason.clone());
+        return rejected(ctx, name, reason.clone());
     }
     let unavailable = matches!(resolved.route, Route::Unknown);
     let denied = if unavailable {
@@ -173,27 +193,27 @@ async fn run_call(
     } else {
         authorize_mode(&resolved, ctx).err()
     };
-    let input = match judge(ctx, &id, name, input, origin).await {
+    let input = match judge(ctx, name, input).await {
         Ok(input) => input,
-        Err(reason) => return rejected(id, name, reason),
+        Err(reason) => return rejected(ctx, name, reason),
     };
     // The agent's hook judges every call it makes, so a budget it keeps
     // holds for calls that cannot run too; the gate still stops them.
     if unavailable {
-        return run_inner(resolved, id, &input, ctx, origin).await;
+        return run_inner(resolved, &input, ctx).await;
     }
     if let Some(reason) = denied {
         warn!(tool = %name, reason = %reason, "tool blocked by mode");
-        return rejected(id, name, reason);
+        return rejected(ctx, name, reason);
     }
     if repeated {
         warn!(tool = %name, "doom loop detected, skipping execution");
-        return rejected(id, name, doom_loop_message());
+        return rejected(ctx, name, doom_loop_message());
     }
-    let hook = Hook::of(ctx, &resolved, origin);
+    let hook = Hook::of(ctx, &resolved);
 
     let verdict = match &hook {
-        Some(hook) => hook.filter_input(&id, &input).await,
+        Some(hook) => hook.filter_input(&input).await,
         None => Verdict::Unchanged,
     };
     let input = match verdict {
@@ -204,32 +224,29 @@ async fn run_call(
         }
         Verdict::Denied(reason) => {
             warn!(tool = %name, reason = %reason, "input hook stopped the call");
-            return ToolDoneEvent {
-                id,
-                tool: Arc::from(name),
-                output: ToolOutput::Plain(reason.into()),
-                is_error: true,
-                annotation: None,
-                written_path: None,
-                run: None,
-            };
+            return rejected(ctx, name, reason);
         }
     };
 
     if let Err(reason) = authorize_mode(&resolved, ctx) {
-        return rejected(id, name, reason);
+        return rejected(ctx, name, reason);
     }
     if let Some(reason) = ctx.tool_abort.get() {
-        return rejected(id, name, reason.clone());
+        return rejected(ctx, name, reason.clone());
     }
     let is_mcp = matches!(resolved.route, Route::Mcp(..));
     let mut execution_ctx = ctx.clone();
     execution_ctx.tool_claim = None;
     execution_ctx.pending_output_limits = hook
         .as_ref()
-        .filter(|hook| hook.installed.wraps(name, HookStage::Output))
+        .filter(|hook| !hook.promised.is_empty())
         .map(|_| Arc::new(Mutex::new(None)));
-    let mut done = run_inner(resolved, id, &input, &execution_ctx, origin).await;
+    if execution_ctx.pending_output_limits.is_some()
+        && let Some(call) = &ctx.call
+    {
+        call.feed().await_hook();
+    }
+    let mut done = run_inner(resolved, &input, &execution_ctx).await;
     let mcp_succeeded = is_mcp && !done.is_error;
     let finalization = execution_ctx
         .pending_output_limits
@@ -251,19 +268,12 @@ async fn run_call(
         installed: hook.installed.clone(),
         ctx: &output_ctx,
         tool: hook.tool,
-        origin: hook.origin,
         authority: hook.authority,
+        promised: Arc::clone(&hook.promised),
     });
     let mut pending = finalization.and_then(|metadata| metadata.limits);
-    if pending.is_some()
-        && (done.output.instructions().is_some() || done.output.filterable_text_mut().is_none())
-    {
-        pending = None;
-        done.output = ToolOutput::Plain(UNFILTERABLE_LIMITED_OUTPUT.into());
-        done.is_error = true;
-    }
     if let Some(opts) = pending.as_mut()
-        && let Some(text) = done.output.filterable_text_mut()
+        && let Some(text) = done.output.text_mut()
     {
         opts.prepare_for_output_hook(text);
     }
@@ -279,24 +289,19 @@ async fn run_call(
     };
     if !denied
         && let Some(mut opts) = pending
-        && let Some(text) = done.output.filterable_text_mut()
+        && let Some(text) = done.output.text_mut()
     {
         opts.recover_filtered_trailer(text);
         if ctx.output_mode == ToolOutputMode::Full {
-            *text = opts.apply_trailer(std::mem::take(text));
+            *text = opts.apply_trailer(mem::take(text));
         } else {
-            let deadline = match (deadline, opts.deadline) {
+            opts.deadline = match (deadline, opts.deadline) {
                 (Some(left), Some(right)) => Some(left.min(right)),
                 (left, right) => left.or(right),
             };
-            let apply = opts.apply(std::mem::take(text), ctx.offload.clone());
-            match finalize_output(apply, deadline, ctx).await {
-                Ok(limited) => *text = limited,
-                Err(reason) => {
-                    *text = reason.to_owned();
-                    done.is_error = true;
-                }
-            }
+            *text = opts
+                .apply(mem::take(text), ctx.offload.clone(), Some(&ctx.cancel))
+                .await;
         }
     }
     if mcp_succeeded
@@ -306,21 +311,14 @@ async fn run_call(
     {
         let text = done.output.as_text();
         let opts = OutputLimitOptions {
-            deadline: None,
+            deadline: ctx.deadline.instant(),
             trailer: None,
             shape: PreviewShape::Head,
             lines_clipped: false,
             limits: OutputLimits::from_config(&ctx.config),
         };
-        let apply = opts.apply(text, Some(store));
-        let deadline = ctx.deadline.instant();
-        match finalize_output(apply, deadline, ctx).await {
-            Ok(limited) => done.output = ToolOutput::Plain(limited.into()),
-            Err(reason) => {
-                done.output = ToolOutput::Plain(reason.into());
-                done.is_error = true;
-            }
-        }
+        let limited = opts.apply(text, Some(store), Some(&ctx.cancel)).await;
+        done.output = ToolOutput::Plain(limited.into());
     }
     if let Some(path) = ctx.mode.plan_path().filter(|path| done.wrote_to(path))
         && let Some(turn) = &ctx.managed_turn
@@ -329,6 +327,10 @@ async fn run_call(
         let result = crate::CancelToken::with_effect(&[&ctx.cancel], || {
             crate::plan_state::set_written_with_access(&access, path, true)
         });
+        if !matches!(result, Some(Ok(_))) {
+            // A frontend offers a plan for approval by this.
+            done.written_path = None;
+        }
         if let Some(Err(error)) = result {
             warn!(agent_id = %turn.agent_id(), %error, "could not record successful plan write");
             done.output = ToolOutput::Plain(
@@ -342,13 +344,7 @@ async fn run_call(
 }
 
 /// The executing agent's own hook. Fails closed: no answer in time rejects.
-async fn pre_tool_call(
-    ctx: &ToolContext,
-    tool_id: &str,
-    tool: &str,
-    input: &Value,
-    origin: CallOrigin,
-) -> PreToolVerdict {
+async fn pre_tool_call(ctx: &ToolContext, tool: &str, input: &Value) -> PreToolVerdict {
     let (Some(hook), Some(agent_id)) = (ctx.pre_tool_call.as_ref(), ctx.execution_agent_id) else {
         return PreToolVerdict::Run;
     };
@@ -360,9 +356,9 @@ async fn pre_tool_call(
     let run = hook.run(PreToolCall {
         agent_id,
         tool,
-        tool_id,
+        tool_id: ctx.call_id().unwrap_or_default(),
         input,
-        origin,
+        origin: ctx.origin(),
         ctx,
         deadline,
     });
@@ -380,133 +376,108 @@ async fn pre_tool_call(
     }
 }
 
-async fn finalize_output(
-    apply: impl Future<Output = String>,
-    deadline: Option<Instant>,
-    ctx: &ToolContext,
-) -> Result<String, &'static str> {
-    let result = ctx
-        .cancel
-        .race(async {
-            match deadline {
-                Some(deadline) if deadline <= Instant::now() => Err(DEADLINE_EXCEEDED),
-                Some(deadline) => {
-                    futures_lite::future::race(async { Ok(apply.await) }, async {
-                        smol::Timer::at(deadline).await;
-                        Err(DEADLINE_EXCEEDED)
-                    })
-                    .await
-                }
-                None => Ok(apply.await),
-            }
-        })
-        .await;
-    if ctx.cancel.is_cancelled() {
-        return Err(ERROR_CANCELLED);
-    }
-    result.map_err(|_| ERROR_CANCELLED)?
-}
-
 /// The hook installed on this registry, bound to one call. `None` when nobody
 /// installed one, or when the name routes nowhere to run.
-///
-/// The call id is handed to each stage instead of held, because `run_inner`
-/// owns it in between.
 struct Hook<'a> {
     installed: InstalledHook,
     ctx: &'a ToolContext,
     tool: &'a str,
-    origin: CallOrigin,
     authority: Authority,
+    /// The layers on the output when the call began.
+    promised: Layers,
 }
 
 impl<'a> Hook<'a> {
-    fn of(ctx: &'a ToolContext, resolved: &Resolved<'a>, origin: CallOrigin) -> Option<Self> {
+    fn of(ctx: &'a ToolContext, resolved: &Resolved<'a>) -> Option<Self> {
+        let installed = ctx.registry.hook()?;
         Some(Self {
-            installed: ctx.registry.hook()?,
             ctx,
             tool: resolved.name,
-            origin,
             authority: resolved.route.authority()?,
+            promised: installed.layers(resolved.name, HookStage::Output),
+            installed,
         })
     }
 
-    async fn filter_input(&self, tool_id: &str, input: &Value) -> Verdict {
+    async fn filter_input(&self, input: &Value) -> Verdict {
         if !self.installed.wraps(self.tool, HookStage::Input) {
             return Verdict::Unchanged;
         }
         let cancelled = Verdict::Denied(ERROR_CANCELLED.to_owned());
-        self.fire(HookStage::Input, tool_id, input.clone(), cancelled, None)
+        self.fire(HookStage::Input, input.clone(), cancelled, None)
             .await
     }
 
-    /// Rewrites the finished event in place. Text and error flag move together,
-    /// so a hook that cannot reach the text cannot flip the flag either.
+    /// Makes the finished event what the hook left of it. Returns whether that
+    /// is an error in place of the output, which has nothing to limit or save.
     async fn filter_output(
         &self,
         done: &mut ToolDoneEvent,
         deadline: Option<Instant>,
-        mut limits: Option<&mut OutputLimitOptions>,
+        limits: Option<&mut OutputLimitOptions>,
     ) -> bool {
-        if !self.installed.wraps(self.tool, HookStage::Output) {
+        if self.promised.is_empty() && !self.installed.wraps(self.tool, HookStage::Output) {
             return false;
         }
-        let was_error = done.is_error;
-        let Some(text) = done.output.filterable_text_mut() else {
-            debug!(
+        // The hook can drop the diff that says so.
+        done.written_path = done.written_path().map(str::to_owned);
+        let trailer = limits.as_ref().and_then(|opts| opts.trailer.as_deref());
+        let given = hook_output::describe(&done.output, done.is_error, trailer);
+        let on_cancel = Verdict::Denied(ERROR_CANCELLED.to_owned());
+        let verdict = self
+            .fire(HookStage::Output, given.clone(), on_cancel, deadline)
+            .await;
+        let (answer, denied) = match verdict {
+            Verdict::Unchanged => {
+                if let Some(call) = &self.ctx.call {
+                    call.feed().pass_hook();
+                }
+                return false;
+            }
+            // Nothing left to stop, so the reason becomes what the model reads.
+            Verdict::Denied(reason) => {
+                (json!({ OUTPUT_TEXT: reason, OUTPUT_IS_ERROR: true }), true)
+            }
+            Verdict::Replaced(answer) => (answer, false),
+        };
+        let Some(text) = answer[OUTPUT_TEXT].as_str().map(str::to_owned) else {
+            warn!(
                 tool = %self.tool,
-                "output hook skipped: this output renders from fields, not prose"
+                field = OUTPUT_TEXT,
+                "output hook replaced the output without a text field, leaving it alone"
             );
             return false;
         };
-        let mut value = json!({ OUTPUT_TEXT: &*text, OUTPUT_IS_ERROR: was_error });
-        if let Some(trailer) = limits.as_ref().and_then(|opts| opts.trailer.as_deref()) {
-            value[OUTPUT_TRAILER] = Value::String(trailer.to_owned());
+        if let Some(opts) = limits {
+            opts.trailer = answer[OUTPUT_TRAILER].as_str().map(str::to_owned);
         }
-        let (rewritten, is_error, denied) = match self
-            .fire(
-                HookStage::Output,
-                &done.id,
-                value,
-                Verdict::Denied(ERROR_CANCELLED.to_owned()),
-                deadline,
-            )
-            .await
-        {
-            Verdict::Unchanged => return false,
-            // Nothing left to stop, so the reason becomes what the model reads.
-            Verdict::Denied(reason) => (reason, true, true),
-            Verdict::Replaced(value) => match value.get(OUTPUT_TEXT).and_then(Value::as_str) {
-                Some(replaced) => {
-                    if let Some(opts) = limits.as_mut() {
-                        opts.trailer = value
-                            .get(OUTPUT_TRAILER)
-                            .and_then(Value::as_str)
-                            .map(str::to_owned);
-                    }
-                    (
-                        replaced.to_owned(),
-                        value
-                            .get(OUTPUT_IS_ERROR)
-                            .and_then(Value::as_bool)
-                            .unwrap_or(was_error),
-                        false,
-                    )
-                }
-                None => {
-                    warn!(
-                        tool = %self.tool,
-                        field = OUTPUT_TEXT,
-                        "output hook replaced the output without a text field, leaving it alone"
-                    );
-                    return false;
-                }
-            },
-        };
-        *text = rewritten;
-        done.is_error = is_error;
+        if let Some(is_error) = answer[OUTPUT_IS_ERROR].as_bool() {
+            done.is_error = is_error;
+        }
+        // What the tool drew came before the hook.
+        if let Some(call) = &self.ctx.call {
+            call.feed().clear_body();
+        }
         debug!(tool = %self.tool, "output hook rewrote the output");
-        denied
+        let output = mem::replace(&mut done.output, ToolOutput::Plain(String::new().into()));
+        let left = if denied {
+            Ok(hook_output::withhold(output, text))
+        } else {
+            hook_output::rewrite(output, text, &given, answer)
+        };
+        match left {
+            Ok(output) => {
+                done.output = output;
+                denied
+            }
+            Err(error) => {
+                let reason = format!("{BAD_HOOK_OUTPUT} tool.{}.output: {error}", self.tool);
+                warn!(tool = %self.tool, %error, "output hook left an output that does not parse");
+                done.output = ToolOutput::Plain(reason.into());
+                done.is_error = true;
+                true
+            }
+        }
     }
 
     /// Cancellation outranks a hook: nobody is left to read the verdict, so
@@ -514,7 +485,6 @@ impl<'a> Hook<'a> {
     async fn fire(
         &self,
         stage: HookStage,
-        tool_id: &str,
         value: Value,
         on_cancel: Verdict,
         deadline: Option<Instant>,
@@ -524,13 +494,22 @@ impl<'a> Hook<'a> {
         }
         let call = HookCall {
             tool: self.tool,
-            tool_id,
+            tool_id: self.ctx.call_id().unwrap_or_default(),
             session_id: self.ctx.session_id.as_ref().map(SessionRef::as_str),
-            origin: self.origin,
+            agent: self
+                .ctx
+                .managed_turn
+                .as_ref()
+                .map(|turn| turn.manager().reference(turn.agent_id())),
+            origin: self.ctx.origin(),
             output_mode: self.ctx.output_mode,
             authority: self.authority,
             cancel: &self.ctx.cancel,
             deadline: deadline.map_or_else(|| self.window(), |at| at.min(self.window())),
+            promised: match stage {
+                HookStage::Input => &[],
+                HookStage::Output => &self.promised,
+            },
         };
         let run = self.installed.run(stage, value, &call);
         let verdict = self
@@ -635,16 +614,8 @@ fn finished_run(input: &Value, started: Instant) -> Option<ToolRun> {
     })
 }
 
-fn rejected(id: String, name: &str, reason: String) -> ToolDoneEvent {
-    ToolDoneEvent {
-        id,
-        tool: Arc::from(name),
-        output: ToolOutput::Plain(reason.into()),
-        is_error: true,
-        annotation: None,
-        written_path: None,
-        run: None,
-    }
+fn rejected(ctx: &ToolContext, name: &str, reason: impl Into<String>) -> ToolDoneEvent {
+    ToolDoneEvent::failed(ctx.call_ref(), Arc::from(name), reason)
 }
 
 fn binding_matches(resolved: &Resolved<'_>, ctx: &ToolContext) -> bool {
@@ -828,32 +799,16 @@ fn identifier_alias(name: &str) -> Option<String> {
 
 /// Pure router: every arm owns its own start event, permission gate and
 /// telemetry, so adding a source never means editing another one's path.
-async fn run_inner(
-    resolved: Resolved<'_>,
-    id: String,
-    input: &Value,
-    ctx: &ToolContext,
-    origin: CallOrigin,
-) -> ToolDoneEvent {
+async fn run_inner(resolved: Resolved<'_>, input: &Value, ctx: &ToolContext) -> ToolDoneEvent {
     let name = resolved.name;
     match resolved.route {
-        Route::Local(local) => run_local_tool(&local.handler, id, name, input, ctx, origin).await,
-        Route::Native(entry) => run_native_tool(entry, id, name, input, ctx, origin).await,
-        Route::ToolSearch(mcp) => run_tool_search(mcp, id, input, ctx, origin),
-        Route::Mcp(mcp, qualified) => {
-            execute_mcp_tool(ctx, mcp, &id, qualified, input, origin).await
-        }
+        Route::Local(local) => run_local_tool(&local.handler, name, input, ctx).await,
+        Route::Native(entry) => run_native_tool(entry, name, input, ctx).await,
+        Route::ToolSearch(mcp) => run_tool_search(mcp, input, ctx),
+        Route::Mcp(mcp, qualified) => execute_mcp_tool(ctx, mcp, qualified, input).await,
         Route::Unknown => {
             warn!(tool = %name, "unknown tool");
-            ToolDoneEvent {
-                id,
-                tool: Arc::from(UNKNOWN_MCP),
-                output: ToolOutput::Plain(format!("{UNKNOWN_TOOL_PREFIX}: {name}").into()),
-                is_error: true,
-                annotation: None,
-                written_path: None,
-                run: None,
-            }
+            rejected(ctx, name, format!("{UNKNOWN_TOOL_PREFIX}: {name}"))
         }
     }
 }
@@ -875,26 +830,35 @@ fn restricted_mutation_target(
     }
 }
 
+async fn start_native(
+    ctx: &ToolContext,
+    tool: &Arc<str>,
+    invocation: &dyn ToolInvocation,
+    input: &Value,
+) {
+    let header = invocation.start_header().await;
+    if let Some(call) = &ctx.call {
+        call.feed().start(StartedCall {
+            tool: Arc::clone(tool),
+            summary: header.text(),
+            input: Arc::new(input.clone()),
+            header: header.snapshot(),
+            annotation: invocation.start_annotation(),
+            output: invocation.start_output(ctx),
+        });
+    }
+}
+
 async fn run_native_tool(
     entry: RegisteredTool,
-    id: String,
     name: &str,
     input: &Value,
     ctx: &ToolContext,
-    origin: CallOrigin,
 ) -> ToolDoneEvent {
     let tool_id: Arc<str> = Arc::from(entry.tool.name());
     let started = Instant::now();
 
-    let done_error = |msg: String| ToolDoneEvent {
-        id: id.clone(),
-        tool: Arc::clone(&tool_id),
-        output: ToolOutput::Plain(msg.into()),
-        is_error: true,
-        annotation: None,
-        written_path: None,
-        run: None,
-    };
+    let done_error = |msg: String| ToolDoneEvent::failed(ctx.call_ref(), Arc::clone(&tool_id), msg);
 
     if !entry.tool.audience().contains(ctx.audience) {
         warn!(tool = %name, audience = ?ctx.audience, "tool blocked by audience");
@@ -932,24 +896,10 @@ async fn run_native_tool(
         }
     }
 
-    let header_result = invocation.start_header().await;
-    let start = ToolStartEvent {
-        id: id.clone(),
-        tool: Arc::clone(&tool_id),
-        summary: header_result.text(),
-        render_header: header_result.snapshot(),
-        annotation: invocation.start_annotation(),
-        input: None,
-        raw_input: Some(input.clone()),
-        output: invocation.start_output(ctx),
-    };
-    if origin.is_model() {
-        let _ = ctx.event_tx.send(AgentEvent::ToolStart(Box::new(start)));
-    }
-
+    start_native(ctx, &tool_id, invocation.as_ref(), input).await;
     invocation.start(ctx).await;
 
-    if let Err(e) = enforce_permission(invocation.as_ref(), name, ctx, &id).await {
+    if let Err(e) = enforce_permission(invocation.as_ref(), name, ctx).await {
         return done_error(e);
     }
     let locked = match mutable_path {
@@ -1010,13 +960,11 @@ async fn run_native_tool(
     if let Some(reason) = ctx.tool_abort.get() {
         return done_error(reason.clone());
     }
-    if origin.is_model() {
-        let _ = ctx
-            .event_tx
-            .send(AgentEvent::ToolExecutionStart { id: id.clone() });
+    if let Some(call) = &ctx.call {
+        call.feed().execute();
     }
 
-    let claim = if origin.is_model() && !entry.tool.enabled_by_default() {
+    let claim = if ctx.origin().is_model() && !entry.tool.enabled_by_default() {
         ctx.advertised_attachment(&entry)
             .zip(ctx.managed_turn.as_ref())
             .map(|(activation, turn)| crate::tools::ToolClaim {
@@ -1069,13 +1017,12 @@ async fn run_native_tool(
                 "tool ok"
             );
             ToolDoneEvent {
-                id,
-                tool: tool_id,
                 output,
                 is_error: false,
                 annotation: result.annotation,
                 written_path: result.written_path,
                 run,
+                ..done_error(String::new())
             }
         }
         Err(message) => {
@@ -1110,83 +1057,54 @@ async fn execute_caught(invocation: Box<dyn ToolInvocation>, ctx: &ToolContext) 
 
 /// MCP, local, and search tools never go through invocation parsing,
 /// so there is no parsed input to show; the UI gets the raw JSON instead.
-fn emit_raw_start(
-    ctx: &ToolContext,
-    origin: CallOrigin,
-    id: &str,
-    tool: &Arc<str>,
-    summary: String,
-    input: &Value,
-) {
-    if !origin.is_model() {
-        return;
+fn start_raw(ctx: &ToolContext, tool: &Arc<str>, summary: String, input: &Value) {
+    if let Some(call) = &ctx.call {
+        call.feed().start(StartedCall {
+            tool: Arc::clone(tool),
+            summary,
+            input: Arc::new(input.clone()),
+            header: None,
+            annotation: None,
+            output: None,
+        });
     }
-    let start = ToolStartEvent {
-        id: id.to_owned(),
-        tool: Arc::clone(tool),
-        summary,
-        render_header: None,
-        annotation: None,
-        input: None,
-        raw_input: Some(input.clone()),
-        output: None,
-    };
-    let _ = ctx.event_tx.send(AgentEvent::ToolStart(Box::new(start)));
 }
 
 /// Runs without a permission gate: search only reveals names the deferred
 /// catalog already showed the model.
-fn run_tool_search(
-    mcp: &McpSession,
-    id: String,
-    input: &Value,
-    ctx: &ToolContext,
-    origin: CallOrigin,
-) -> ToolDoneEvent {
+fn run_tool_search(mcp: &McpSession, input: &Value, ctx: &ToolContext) -> ToolDoneEvent {
     let tool_id: Arc<str> = Arc::from(TOOL_SEARCH_TOOL_NAME);
     let query = input["query"].as_str().unwrap_or_default();
-    emit_raw_start(ctx, origin, &id, &tool_id, query.to_owned(), input);
+    start_raw(ctx, &tool_id, query.to_owned(), input);
     let started = Instant::now();
-    let (output, is_error) =
-        match ctx
-            .turn_bindings
-            .search_mcp_tools(mcp, &ctx.tool_filter, query, origin)
-        {
-            Ok(out) => (out, false),
-            Err(e) => (e, true),
-        };
+    let search = ctx
+        .turn_bindings
+        .search_mcp_tools(mcp, &ctx.tool_filter, query, ctx.origin());
+    let (output, is_error) = match search {
+        Ok(out) => (out, false),
+        Err(e) => (e, true),
+    };
     ToolDoneEvent {
-        id,
-        tool: tool_id,
         output: ToolOutput::Markdown(output.into()),
         is_error,
-        annotation: None,
-        written_path: None,
         run: finished_run(input, started),
+        ..ToolDoneEvent::failed(ctx.call_ref(), tool_id, String::new())
     }
 }
 
 async fn run_local_tool(
     local: &LocalToolFn,
-    id: String,
     name: &str,
     input: &Value,
     ctx: &ToolContext,
-    origin: CallOrigin,
 ) -> ToolDoneEvent {
     let tool_id: Arc<str> = Arc::from(name);
-    emit_raw_start(ctx, origin, &id, &tool_id, name.to_owned(), input);
-    if origin.is_model() {
-        let _ = ctx
-            .event_tx
-            .send(AgentEvent::ToolExecutionStart { id: id.clone() });
+    start_raw(ctx, &tool_id, name.to_owned(), input);
+    if let Some(call) = &ctx.call {
+        call.feed().execute();
     }
-    let tool_ctx = ToolContext {
-        tool_use_id: Some(id.clone()),
-        ..ctx.clone()
-    };
     let started = Instant::now();
-    let (output, is_error) = match local(input.clone(), tool_ctx).await {
+    let (output, is_error) = match local(input.clone(), ctx.clone()).await {
         Ok(output) => (output, false),
         Err(e) => {
             warn!(tool = %name, error = %e, "local tool failed");
@@ -1194,13 +1112,9 @@ async fn run_local_tool(
         }
     };
     ToolDoneEvent {
-        id,
-        tool: tool_id,
-        output: ToolOutput::Plain(output.into()),
         is_error,
-        annotation: None,
-        written_path: None,
         run: finished_run(input, started),
+        ..ToolDoneEvent::failed(ctx.call_ref(), tool_id, output)
     }
 }
 
@@ -1212,15 +1126,11 @@ async fn enforce_permission(
     inv: &dyn ToolInvocation,
     name: &str,
     ctx: &ToolContext,
-    id: &str,
 ) -> Result<(), String> {
     if name.contains('.') {
         return Err(format!(
             "enforce_permission called with dotted name: {name}"
         ));
-    }
-    if ctx.call.as_ref().is_some_and(|call| call.is_moved()) {
-        return Err(MOVED_PERMISSION_ERR.into());
     }
     if let Some(scopes) = inv.permission_scopes(ctx.session_id.as_ref()).await {
         let scopes = if is_file_write_tool(name) {
@@ -1235,31 +1145,13 @@ async fn enforce_permission(
         } else {
             scopes
         };
-        let tool_key = ToolKey::native(name);
-        let (withdraw_trigger, ask_cancel) = ctx.cancel.child();
-        let decision = ctx.deadline.paused_while(async {
-            ctx.permissions
-                .enforce(
-                    &tool_key,
-                    &scopes,
-                    &ctx.event_tx,
-                    ctx.answer_scope(),
-                    id,
-                    &ask_cancel,
-                    ctx.restrict_write_to().as_deref(),
-                )
-                .await
-                .map_err(|e| e.to_string())
-        });
-        let withdrawn = async {
-            match &ctx.call {
-                Some(call) => call.moved().await,
-                None => std::future::pending().await,
-            }
-            withdraw_trigger.cancel();
-            Err(MOVED_PERMISSION_ERR.to_string())
-        };
-        futures_lite::future::or(decision, withdrawn).await?;
+        ctx.deadline
+            .paused_while(
+                ctx.permissions
+                    .enforce(&ToolKey::native(name), &scopes, ctx),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
     }
     Ok(())
 }
@@ -1267,20 +1159,13 @@ async fn enforce_permission(
 async fn execute_mcp_tool(
     ctx: &ToolContext,
     mcp: &McpSession,
-    id: &str,
     tool: Arc<str>,
     input: &Value,
-    origin: CallOrigin,
 ) -> ToolDoneEvent {
-    emit_raw_start(ctx, origin, id, &tool, format!("mcp: {tool}"), input);
+    start_raw(ctx, &tool, format!("mcp: {tool}"), input);
     let done = |output: String, is_error: bool| ToolDoneEvent {
-        id: id.to_owned(),
-        tool: Arc::clone(&tool),
-        output: ToolOutput::Plain(output.into()),
         is_error,
-        annotation: None,
-        written_path: None,
-        run: None,
+        ..ToolDoneEvent::failed(ctx.call_ref(), Arc::clone(&tool), output)
     };
 
     let perm_tool = match ToolKey::parse(&tool) {
@@ -1292,43 +1177,18 @@ async fn execute_mcp_tool(
     let perm_scope = truncate_scope(&input.to_string(), MCP_PERM_SCOPE_MAX_BYTES);
     let perm_scopes = crate::tools::PermissionScopes::single(perm_scope);
 
-    if ctx.call.as_ref().is_some_and(|call| call.is_moved()) {
-        return done(MOVED_PERMISSION_ERR.into(), true);
-    }
-    let (withdraw_trigger, ask_cancel) = ctx.cancel.child();
-    let decision = ctx.deadline.paused_while(async {
-        ctx.permissions
-            .enforce(
-                &perm_tool,
-                &perm_scopes,
-                &ctx.event_tx,
-                ctx.answer_scope(),
-                id,
-                &ask_cancel,
-                ctx.mode.plan_path(),
-            )
-            .await
-            .map_err(|e| e.to_string())
-    });
-    let withdrawn = async {
-        match &ctx.call {
-            Some(call) => call.moved().await,
-            None => std::future::pending().await,
-        }
-        withdraw_trigger.cancel();
-        Err(MOVED_PERMISSION_ERR.to_string())
-    };
-    if let Err(e) = futures_lite::future::or(decision, withdrawn).await {
-        return done(e, true);
+    let decision =
+        ctx.deadline
+            .paused_while(ctx.permissions.enforce(&perm_tool, &perm_scopes, ctx));
+    if let Err(error) = decision.await {
+        return done(error.to_string(), true);
     }
     if let Some(reason) = ctx.tool_abort.get() {
         return done(reason.clone(), true);
     }
 
-    if origin.is_model() {
-        let _ = ctx
-            .event_tx
-            .send(AgentEvent::ToolExecutionStart { id: id.to_owned() });
+    if let Some(call) = &ctx.call {
+        call.feed().execute();
     }
 
     // A permitted call counts as loading the tool, so its definition joins the
@@ -1336,7 +1196,7 @@ async fn execute_mcp_tool(
     let Some(TurnToolRoute::Mcp(binding)) = ctx.resolve_turn_route(&tool) else {
         return done(format!("{UNAVAILABLE_TOOL_PREFIX}: {tool}"), true);
     };
-    mcp.mark_loaded(&tool, origin);
+    mcp.mark_loaded(&tool, ctx.origin());
     let started = Instant::now();
     let result = mcp.call_bound_tool(binding, input).await;
     let run = finished_run(input, started);
@@ -1425,26 +1285,35 @@ async fn execute_tool_calls(
             input_preview = %crate::tools::schema::preview(&input.to_string()),
             "parsing tool call"
         );
+        let holds_calls = ctx
+            .registry
+            .get(canonical_tool_name(&name))
+            .is_some_and(|entry| entry.tool.children().is_some());
+        let repeated = recent_calls.repeats(&name, &input, holds_calls);
         if restarting
             && !matches!(resolve(ctx, &name).route, Route::Native(ref entry) if entry.tool.resumable())
         {
-            immediate_errors.push(ToolDoneEvent::error(
+            immediate_errors.push(ToolDoneEvent::failed(
                 id.clone(),
+                Arc::from(name.as_str()),
                 super::history::RESTART_TOOL_INTERRUPTION,
             ));
         } else {
-            let repeated = recent_calls.is_doom_loop(&name, &input);
-            runnable.push((id, name.clone(), input.clone(), repeated));
+            runnable.push((id, name, input, repeated));
         }
-        recent_calls.record(name, &input);
     }
 
     let journal = history.journal().cloned();
     for err in &immediate_errors {
         if let Some(journal) = &journal {
-            journal.record_tool_output(&err.id, &err.output);
+            journal.cut_call_short(
+                &err.call.id,
+                &err.tool,
+                super::history::RESTART_TOOL_INTERRUPTION,
+            );
         }
-        event_tx.try_send(AgentEvent::ToolDone(Box::new(err.clone())));
+        CallFeed::of_ended(err.call.clone(), Arc::clone(&err.tool), event_tx.clone())
+            .end(err.clone());
     }
 
     let owner = ctx.managed_turn.as_ref().and_then(|turn| {
@@ -1458,97 +1327,61 @@ async fn execute_tool_calls(
     let (move_tx, move_rx) = flume::unbounded::<String>();
     let (result_tx, result_rx) = flume::unbounded::<ToolDoneEvent>();
     let mut pending: HashMap<String, smol::Task<()>> = HashMap::new();
-    let mut scopes: HashMap<String, Arc<CallScope>> = HashMap::new();
+    let mut calls: HashMap<String, Arc<DispatchedCall>> = HashMap::new();
+
+    let agent = owner.as_ref().map(|(actor, _)| actor.agent_id());
+    let saver = || {
+        let journal = Arc::clone(journal.as_ref()?);
+        Some(CallSaver::new(journal, agent, &ctx.config))
+    };
 
     for (id, name, input, repeated) in runnable {
-        let tool_name: Arc<str> = Arc::from(name.as_str());
         let scope = Arc::new(CallScope::new(
-            id.clone(),
-            Arc::clone(&tool_name),
-            call_summary(&ctx.registry, &name, &input),
-            owner.as_ref().map(|(actor, _)| actor.agent_id()),
+            ModelCall {
+                id: id.clone(),
+                spec: call_spec(&ctx.registry, &name, &input),
+                agent,
+                saver: saver(),
+                limits: OutputLimits::from_config(&ctx.config),
+                events: ctx.event_tx.clone(),
+                moves: Some(move_tx.clone()),
+            },
             &ctx.cancel,
-            Some(move_tx.clone()),
         ));
+        if restarting {
+            scope.feed().announce();
+        }
         let registered = owner
             .as_ref()
             .map(|(actor, turn)| actor.register_call(*turn, Arc::clone(&scope)));
-        let mut tool_ctx = ToolContext {
-            tool_use_id: Some(id.clone()),
-            call: Some(Arc::clone(&scope)),
-            cancel: scope.cancel().clone(),
-            ..ctx.clone()
-        };
+        let call = Arc::new(DispatchedCall {
+            scope: Arc::clone(&scope),
+            registered: Mutex::new(registered),
+            results: result_tx.clone(),
+            cancel: cancel_reason.cloned(),
+        });
+        let mut tool_ctx = ctx.for_child(Arc::clone(&scope));
         if let Some(turn) = &mut tool_ctx.managed_turn {
-            turn.tool_call = Some(Arc::clone(&scope));
+            turn.tool_call = Some(scope);
         }
-        let guard = CallGuard::new(Arc::clone(&scope));
-        let event_tx_clone = ctx.event_tx.clone();
-        let result_tx_clone = result_tx.clone();
-        let task_scope = Arc::clone(&scope);
-        let cancel_reason = cancel_reason.cloned();
-        let journal = journal.clone();
+        let guard = DispatchGuard(Arc::clone(&call));
         let task = smol::spawn(async move {
-            let _guard = guard;
-            let run_id = task_scope.id().to_owned();
-            let outcome = AssertUnwindSafe(async {
-                run_call(
-                    run_id,
-                    &name,
-                    &input,
-                    &tool_ctx,
-                    CallOrigin::Model,
-                    repeated,
-                )
-                .await
-            })
-            .catch_unwind()
-            .await;
-            let lost = outcome.is_err();
-            let done = match outcome {
-                Ok(done) => done,
+            let call = &guard.0;
+            let outcome = AssertUnwindSafe(run_call(&name, &input, &tool_ctx, repeated))
+                .catch_unwind()
+                .await;
+            match outcome {
+                Ok(done) => call.settle(done, false),
                 Err(payload) => {
                     let message = panic_to_string(payload);
                     error!(error = %message, "tool task panicked");
-                    ToolDoneEvent::error(
-                        task_scope.id().to_owned(),
-                        format!("internal error: tool panicked: {message}"),
-                    )
+                    let message = format!("internal error: tool panicked: {message}");
+                    call.settle(rejected(&tool_ctx, &name, message), true);
                 }
-            };
-            if let Some(journal) = journal {
-                journal.record_tool_output(&done.id, &done.output);
-            }
-            if task_scope.claim_foreground() {
-                drop(registered);
-                let publish = || {
-                    let _ = result_tx_clone.send(done.clone());
-                };
-                if let Some(cancel) = cancel_reason {
-                    cancel.unless_suspended(publish);
-                } else {
-                    publish();
-                }
-                event_tx_clone.try_send(AgentEvent::ToolDone(Box::new(done)));
-            } else {
-                // A move took the call, or the dispatcher already claimed the
-                // receipt. Either way the result arrives as a message.
-                let _ = task_scope.claim_receipt();
-                if let Some(registered) = registered {
-                    registered.settle(StoredCallResult {
-                        status: match (lost, done.is_error) {
-                            (true, _) => StoredCallStatus::Lost,
-                            (false, true) => StoredCallStatus::Failed,
-                            (false, false) => StoredCallStatus::Finished,
-                        },
-                        text: done.output.as_text().to_string(),
-                    });
-                }
-                event_tx_clone.try_send(AgentEvent::BackgroundDone(Box::new(done)));
             }
         });
         pending.insert(id.clone(), task);
-        scopes.insert(id, scope);
+        calls.insert(id, call);
     }
 
     enum Next {
@@ -1595,20 +1428,23 @@ async fn execute_tool_calls(
                     // No result reaches the history, receipts included, and
                     // the calls stay pending for the next resume to run again.
                     if let Some((actor, _)) = &owner {
-                        actor.end_calls(&scopes.into_values().collect::<Vec<_>>());
+                        let scopes: Vec<_> =
+                            calls.values().map(|call| Arc::clone(&call.scope)).collect();
+                        actor.end_calls(&scopes);
                     }
+                    calls.values().for_each(|call| call.abandon());
                     return Err(AgentError::Cancelled);
                 }
                 results.extend(result_rx.try_iter());
                 break;
             }
             Next::Result(done) => {
-                if pending.remove(&done.id).is_some() {
+                if pending.remove(&done.call.id).is_some() {
                     results.push(*done);
                 }
             }
             Next::Moved(id) => {
-                let Some(scope) = scopes.get(&id) else {
+                let Some(scope) = calls.get(&id).map(|call| &call.scope) else {
                     continue;
                 };
                 if !pending.contains_key(&id) {
@@ -1620,20 +1456,11 @@ async fn execute_tool_calls(
                 if let Some(task) = pending.remove(&id) {
                     task.detach();
                 }
-                event_tx.try_send(AgentEvent::ToolMoved {
-                    id: id.clone(),
-                    tool: Arc::from(scope.tool()),
-                    summary: scope.summary().to_owned(),
-                });
+                let tool: Arc<str> = Arc::from(scope.tool());
                 moved.push(Arc::clone(scope));
                 results.push(ToolDoneEvent {
-                    id,
-                    tool: Arc::from(scope.tool()),
-                    output: ToolOutput::Plain(moved_receipt(scope).into()),
                     is_error: false,
-                    annotation: None,
-                    written_path: None,
-                    run: None,
+                    ..ToolDoneEvent::failed(id, tool, moved_receipt(scope))
                 });
             }
             Next::Closed => {
@@ -1663,22 +1490,85 @@ async fn execute_tool_calls(
         }
     }
     if suspended {
+        for id in pending.keys() {
+            calls[id].abandon();
+        }
         return Err(AgentError::Cancelled);
     }
     Ok(())
 }
 
-fn call_summary(
+/// A call of the model on its way to its turn, or to its agent once it moved.
+struct DispatchedCall {
+    scope: Arc<CallScope>,
+    registered: Mutex<Option<RegisteredCall>>,
+    results: flume::Sender<ToolDoneEvent>,
+    cancel: Option<ReasonedCancelToken>,
+}
+
+impl DispatchedCall {
+    /// {lost} says that the tool did not get to answer.
+    fn settle(&self, done: ToolDoneEvent, lost: bool) {
+        self.scope.settle_with(done, |done| {
+            let registered = self.registered.lock_unpoisoned().take();
+            if done.answers == Answers::Background {
+                if let Some(registered) = registered {
+                    registered.settle(StoredCallResult {
+                        status: match (lost, done.is_error) {
+                            (true, _) => StoredCallStatus::Lost,
+                            (false, true) => StoredCallStatus::Failed,
+                            (false, false) => StoredCallStatus::Finished,
+                        },
+                        text: done.output.as_text().to_string(),
+                    });
+                }
+                return;
+            }
+            // Its agent has to forget the call before the turn can go on.
+            drop(registered);
+            let publish = || {
+                let _ = self.results.send(done.clone());
+            };
+            match &self.cancel {
+                Some(cancel) => cancel.unless_suspended(publish),
+                None => publish(),
+            }
+        });
+    }
+
+    /// Ends a call that nobody waits for anymore. It can run again later.
+    fn abandon(&self) {
+        self.scope.end();
+        self.settle(self.scope.cancelled(), true);
+    }
+}
+
+/// Ends the call with the task that runs it.
+struct DispatchGuard(Arc<DispatchedCall>);
+
+impl Drop for DispatchGuard {
+    fn drop(&mut self) {
+        self.0.abandon();
+    }
+}
+
+fn call_spec(
     registry: &crate::tools::registry::ToolRegistry,
     name: &str,
     input: &Value,
-) -> String {
-    input
+) -> CallSpec {
+    let summary = input
         .get("command")
         .and_then(Value::as_str)
         .or_else(|| input.get("description").and_then(Value::as_str))
         .map(str::to_owned)
-        .unwrap_or_else(|| registry.resolve_header(name, input))
+        .unwrap_or_else(|| registry.resolve_header(name, input));
+    CallSpec {
+        tool: Arc::from(name),
+        summary,
+        input: Arc::new(input.clone()),
+        children: registry.get(name).and_then(|entry| entry.tool.children()),
+    }
 }
 
 fn moved_receipt(scope: &CallScope) -> &'static str {
@@ -1698,5 +1588,7 @@ fn panic_to_string(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+#[cfg(test)]
+mod lifecycle_tests;
 #[cfg(test)]
 mod tests;

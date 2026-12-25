@@ -7,9 +7,10 @@ use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 use super::*;
 use makima_agent::MovedBy;
 use makima_agent::TurnOutcome;
-use makima_agent::actor::{ActorLifecycle, ActorStatus};
+use makima_agent::actor::{ActorCheckpoint, ActorLifecycle, ActorStatus};
 use makima_agent::actor::{ConfigChange, ConfigPatch};
 use makima_agent::manager::{AgentResidency, GraphLifecycle};
+use makima_agent::memory::LONG_SESSION_BYTES;
 use makima_agent::session::coordinator::{SessionCheckpoint, SessionCheckpointKind};
 use makima_agent::session::options::{
     MODEL_OPTION_ID, SessionOptionCategory, SessionOptionDefinition, SessionOptionOwner,
@@ -58,6 +59,7 @@ use test_case::test_case;
 const TURN_COST: f64 = 0.25;
 const COMPACTION_COST: f64 = 0.5;
 const SDK_UNAUTHORIZED_STATUS: u16 = 401;
+const PROVIDER_GONE: &str = "provider gone";
 const SDK_AUTH_RESULT_TIMEOUT: &str = "SDK did not report a result after HTTP 401";
 const SDK_ERROR_RESULT_SUBTYPE: &str = "error_during_execution";
 const SDK_NESTED_TOOL: &str = "sdk_nested_task";
@@ -452,6 +454,39 @@ fn sdk_held_legacy_queue_is_not_continuing() {
     assert!(actor.input_held());
     assert_eq!(actor.snapshot().queued, QUEUED.len());
     smol::block_on(resumed.close()).unwrap();
+}
+
+#[test_case(false; "resume")]
+#[test_case(true; "fork")]
+fn opening_a_long_session_releases_its_load_memory(fork: bool) {
+    use clap::Parser;
+    let directory = tempfile::tempdir().unwrap();
+    let storage = StateDir::from_path(directory.path().to_path_buf());
+    let mut saved = StoredSession::new(
+        model_id(RESET_RESTORED_MODEL),
+        &directory.path().to_string_lossy(),
+    );
+    saved.push_message(Message::user("x".repeat(LONG_SESSION_BYTES)));
+    saved.save(&storage).unwrap();
+    let mut params = reset_sdk_params(directory.path().to_path_buf());
+    let mut args = vec!["makima", "-l"];
+    args.extend(fork.then_some("--fork-session"));
+    params.cli = Cli::parse_from(args);
+    if fork {
+        let cwd = directory.path().to_string_lossy();
+        let source = sdk_session_source(&params.cli, &cwd, &storage, saved.model.clone());
+        assert!(matches!(
+            source.unwrap(),
+            SessionSource::New(seed) if seed.loaded_bytes >= LONG_SESSION_BYTES
+        ));
+    }
+    let (out_tx, _out_rx) = flume::unbounded();
+    let session = SdkSession::new(params, storage, out_tx).unwrap();
+    let opened = session.current();
+    assert_eq!(opened.handle.was_existing(), !fork);
+    assert_eq!(opened.handle.opening_history().len(), 1);
+    assert!(!opened.handle.release_load_memory());
+    smol::block_on(opened.close()).unwrap();
 }
 
 #[test]
@@ -1280,7 +1315,8 @@ fn idle_params() -> InteractiveParams {
     }
 }
 
-/// Parks every request until the test releases it, then answers.
+/// Parks every request until the test releases it, then answers. Fails once
+/// the test drops the release.
 struct GatedProvider {
     entered: Sender<()>,
     release: Receiver<()>,
@@ -1301,7 +1337,12 @@ impl Provider for GatedProvider {
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
             self.entered.send_async(()).await.unwrap();
-            self.release.recv_async().await.unwrap();
+            self.release
+                .recv_async()
+                .await
+                .map_err(|_| AgentError::Config {
+                    message: PROVIDER_GONE.into(),
+                })?;
             let text = SDK_GATED_REPLY.to_owned();
             events
                 .send(ProviderEvent::TextDelta { text: text.clone() })
@@ -1388,6 +1429,17 @@ fn sdk_session(
     entering: Receiver<()>,
     release: Sender<()>,
 ) -> PendingSdkSession {
+    let session = idle_sdk_session(params, provider, entering, release);
+    session.admit();
+    session
+}
+
+fn idle_sdk_session(
+    params: InteractiveParams,
+    provider: Arc<dyn Provider>,
+    entering: Receiver<()>,
+    release: Sender<()>,
+) -> PendingSdkSession {
     let handle = headless::spawn_interactive_with_binding(
         params,
         Box::new(move |model| Box::pin(async move { Ok(PreparedProvider { model, provider }) })),
@@ -1409,14 +1461,13 @@ fn sdk_session(
         answers: handle.answers.clone(),
         include_partial_messages: false,
         synth: StreamSynth::new(),
-        tool_inputs: HashMap::new(),
         result_text: String::new(),
         cost: None,
         outside_turns_cost: None,
         terminal_run_id: None,
     }
     .spawn(handle.events.subscribe());
-    let session = PendingSdkSession {
+    PendingSdkSession {
         handle,
         coordinator,
         shared,
@@ -1424,9 +1475,160 @@ fn sdk_session(
         out_rx,
         entering,
         release,
+    }
+}
+
+/// The turn that handles the report of a subagent has no user message of its
+/// own. A message that joins it gets the one result of that turn, and the next
+/// message gets its own.
+#[test_case(false ; "completed")]
+#[test_case(true ; "interrupted")]
+fn a_message_that_joins_the_turn_of_a_report_gets_its_result(interrupt: bool) {
+    const REPORT: &str = "report of the subagent";
+    let (entered, entering) = flume::bounded(1);
+    let (release, released) = flume::unbounded();
+    let provider = Arc::new(GatedProvider {
+        entered,
+        release: released,
+    });
+    let session = idle_sdk_session(idle_params(), provider, entering, release);
+    let root = smol::block_on(session.handle.initialized_root()).unwrap();
+    let actor = root.actor().unwrap();
+    actor.receive_report(REPORT).unwrap();
+    session.entering.recv_timeout(HANG_GUARD).unwrap();
+    let turn = actor.latest_ticket().unwrap().turn_id();
+
+    let message = AgentInput::new(SDK_ROOT_PROMPT.into(), Vec::new());
+    let admitted = smol::block_on(admit_sdk_turn(&session.shared, &session.handle, message));
+    assert_eq!(admitted, Ok(true));
+    assert_eq!(actor.latest_ticket().unwrap().turn_id(), turn);
+    let requests = if interrupt {
+        cancel_sdk_work(&session.shared);
+        0
+    } else {
+        session.release.send(()).unwrap();
+        session.entering.recv_timeout(HANG_GUARD).unwrap();
+        session.release.send(()).unwrap();
+        2
     };
+    let result = session.next_result();
+    assert_eq!(result["is_error"], interrupt);
+    assert_eq!(result["num_turns"], requests);
+    assert!(session.shared.lock_unpoisoned().work.is_empty());
+
     session.admit();
-    session
+    session.release.send(()).unwrap();
+    let next = session.next_result();
+    assert_eq!(next["is_error"], false);
+    assert_eq!(next["num_turns"], 1);
+}
+
+/// Two messages join the turn of a report and wait when the provider answers
+/// or fails. Together they get the one result of the turn, and a failure
+/// leaves them in the history.
+#[test_case(false ; "answered")]
+#[test_case(true ; "provider_fails")]
+fn messages_that_join_the_turn_of_a_report_share_one_result(fails: bool) {
+    const REPORT: &str = "report of the subagent";
+    const MESSAGES: [&str; 2] = ["first message", "second message"];
+    let (entered, entering) = flume::bounded(1);
+    let (release, released) = flume::unbounded();
+    let provider = Arc::new(GatedProvider {
+        entered,
+        release: released,
+    });
+    let mut session = idle_sdk_session(idle_params(), provider, entering, release);
+    let root = smol::block_on(session.handle.initialized_root()).unwrap();
+    let actor = root.actor().unwrap();
+    actor.receive_report(REPORT).unwrap();
+    session.entering.recv_timeout(HANG_GUARD).unwrap();
+    let turn = actor.latest_ticket().unwrap();
+    for message in MESSAGES {
+        let message = AgentInput::new(message.into(), Vec::new());
+        let admitted = smol::block_on(admit_sdk_turn(&session.shared, &session.handle, message));
+        assert_eq!(admitted, Ok(true));
+        assert_eq!(actor.latest_ticket().unwrap().turn_id(), turn.turn_id());
+    }
+    if fails {
+        session.release = flume::unbounded().0;
+    } else {
+        session.release.send(()).unwrap();
+        session.entering.recv_timeout(HANG_GUARD).unwrap();
+        session.release.send(()).unwrap();
+    }
+    let result = session.next_result();
+    assert_eq!(result["is_error"], fails);
+    let history = actor.committed_history();
+    let kept: Vec<_> = history
+        .iter()
+        .filter_map(|message| message.display_text.as_deref())
+        .collect();
+    assert_eq!(kept, MESSAGES);
+
+    session.admit();
+    if !fails {
+        session.release.send(()).unwrap();
+    }
+    let next = session.next_result();
+    assert_eq!(next["is_error"], fails);
+    assert_eq!(next["num_turns"], u32::from(!fails));
+}
+
+/// A turn that handles a report has nothing to say before it starts. Cancelled
+/// by then, it gives one result to a message that joined it, and is not
+/// mentioned to a client that sent none.
+#[test_case(true ; "message_joined")]
+#[test_case(false ; "no_message")]
+fn a_report_turn_cancelled_before_it_starts_has_a_result_only_for_a_message(joined: bool) {
+    const REPORT: &str = "report of the subagent";
+    let (entered, entering) = flume::bounded(1);
+    let (release, released) = flume::unbounded();
+    let provider = Arc::new(GatedProvider {
+        entered,
+        release: released,
+    });
+    let session = idle_sdk_session(idle_params(), provider, entering, release);
+    let root = smol::block_on(session.handle.initialized_root()).unwrap();
+    let actor = root.actor().unwrap();
+    let (popped, start) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
+    actor.receive_report(REPORT).unwrap();
+    popped.recv_timeout(HANG_GUARD).unwrap();
+    let turn = actor.latest_ticket().unwrap();
+    if joined {
+        let message = AgentInput::new(SDK_ROOT_PROMPT.into(), Vec::new());
+        let admitted = smol::block_on(admit_sdk_turn(&session.shared, &session.handle, message));
+        assert_eq!(admitted, Ok(true));
+        assert_eq!(actor.latest_ticket().unwrap().turn_id(), turn.turn_id());
+        cancel_sdk_work(&session.shared);
+    } else {
+        actor.cancel_turn(turn.turn_id()).unwrap();
+    }
+    start.send(()).unwrap();
+    let outcome = smol::block_on(turn.wait());
+    assert!(matches!(outcome, TurnOutcome::Cancelled { .. }));
+
+    // The report was not taken, so it starts another turn.
+    session.entering.recv_timeout(HANG_GUARD).unwrap();
+    session.release.send(()).unwrap();
+    if joined {
+        let result = session.next_result();
+        assert_eq!(result["is_error"], true);
+        assert_eq!(result["num_turns"], 0);
+    }
+    let mut lines = Vec::new();
+    while lines
+        .last()
+        .is_none_or(|line: &Value| line["type"] != "result")
+    {
+        let line = session.out_rx.recv_timeout(HANG_GUARD).unwrap();
+        lines.push(serde_json::from_str(&line).unwrap());
+    }
+    let [answer, result] = &lines[..] else {
+        panic!("the other turn has one answer and one result: {lines:?}");
+    };
+    assert_eq!(answer["type"], "assistant");
+    assert_eq!(result["is_error"], false);
+    assert_eq!(result["num_turns"], 1);
 }
 
 impl PendingSdkSession {
@@ -1990,6 +2192,85 @@ fn sdk_permission_mode_with_pending_root(
         }
     }
     smol::block_on(runtime.close()).unwrap();
+}
+
+/// A turn that goes on after a restart with its answer already saved asks for
+/// nothing, so no message carries that answer. The result still does.
+#[test]
+fn a_continued_turn_reports_its_saved_answer() {
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = directory.path();
+    let storage = StateDir::from_path(cwd.to_path_buf());
+    let root_id = AgentId::generate();
+    let turn = TurnId::generate();
+    let mut saved = StoredSession::new(model_id(RESET_MODEL), &cwd.to_string_lossy());
+    saved.bind_root_id(root_id).unwrap();
+    saved.push_message(Message::user(SDK_ROOT_PROMPT.into()));
+    saved.push_message(Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::Text {
+            text: SDK_ROOT_RESPONSE.into(),
+        }],
+        ..Default::default()
+    });
+    saved.meta.conversation = Some(ConversationState {
+        sent: Some(1),
+        ..ConversationState::fresh(None)
+    });
+    for change in [
+        StateChange::Admitted {
+            turn,
+            origin: StoredTurnOrigin::User,
+        },
+        StateChange::TurnInput {
+            turn,
+            input: None,
+            promoted: None,
+            preambles: Vec::new(),
+            after_message: None,
+            policy_generation: None,
+        },
+    ] {
+        saved.push_state(StoredStateRecord {
+            seq: saved.next_state_seq(),
+            agent: Some(root_id),
+            generation: 0,
+            change,
+        });
+    }
+    saved.save(&storage).unwrap();
+
+    let (entered, requests) = flume::unbounded();
+    let (_release, released) = flume::unbounded();
+    let (out_tx, out_rx) = flume::unbounded();
+    let mut params = reset_sdk_params(cwd.to_path_buf());
+    params.cli = Cli::parse_from(["makima", "-c", &saved.id.to_string()]);
+    params.providers = Arc::new(ProviderRegistry::new(
+        vec![RegisteredProvider {
+            id: RESET_PROVIDER.into(),
+            display_name: RESET_PROVIDER.into(),
+            models: vec![ModelInfo::id_only(params.model.id.id.to_string())],
+            backend: Arc::new(GatedSdkBackend(Arc::new(GatedProvider {
+                entered,
+                release: released,
+            }))),
+            auth: Default::default(),
+            docs: None,
+        }],
+        ModelTiers::default(),
+    ));
+    let session = SdkSession::new(params, storage, out_tx).unwrap();
+    let result = loop {
+        let line = out_rx.recv_timeout(HANG_GUARD).unwrap();
+        let message: Value = serde_json::from_str(&line).unwrap();
+        if message["type"] == "result" {
+            break message;
+        }
+    };
+    assert_eq!(result["is_error"], false);
+    assert_eq!(result["result"], SDK_ROOT_RESPONSE);
+    assert!(requests.is_empty());
+    smol::block_on(session.current().close()).unwrap();
 }
 
 #[test]
@@ -3271,7 +3552,6 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
         answers: handle.answers.clone(),
         include_partial_messages: false,
         synth: StreamSynth::new(),
-        tool_inputs: HashMap::new(),
         result_text: String::new(),
         cost: None,
         outside_turns_cost: None,
@@ -4117,13 +4397,13 @@ fn subagent_info() -> SubagentInfo {
         prompt: None,
         model: None,
         opts: None,
-        cancel: None,
     }
 }
 
 /// A subagent runs a whole response while the root agent's is open: the
 /// partial messages show one unbroken root response, and the subagent's
-/// complete message and permission request still go out.
+/// complete message and permission request still go out, and so does the news
+/// that the request needs no answer anymore.
 #[test]
 fn partial_messages_stream_only_the_root_agent() {
     const TOOL_USE: &str = "child_tool";
@@ -4141,7 +4421,6 @@ fn partial_messages_stream_only_the_root_agent() {
         answers,
         include_partial_messages: true,
         synth: StreamSynth::new(),
-        tool_inputs: HashMap::new(),
         result_text: String::new(),
         cost: None,
         outside_turns_cost: None,
@@ -4177,7 +4456,7 @@ fn partial_messages_stream_only_the_root_agent() {
             text: SDK_CHILD_RESPONSE.into(),
         },
         AgentEvent::ToolStart(Box::new(ToolStartEvent {
-            id: TOOL_USE.into(),
+            call: TOOL_USE.into(),
             tool: SDK_NESTED_TOOL.into(),
             summary: String::new(),
             render_header: None,
@@ -4185,12 +4464,19 @@ fn partial_messages_stream_only_the_root_agent() {
             input: None,
             raw_input: Some(tool_input.clone()),
             output: None,
+            children: None,
         })),
         AgentEvent::PermissionRequest {
-            id: TOOL_USE.into(),
+            call: TOOL_USE.into(),
             ask: ask.key(),
             tool: ToolKey::native(SDK_NESTED_TOOL),
             scopes: Vec::new(),
+            called: SDK_NESTED_TOOL.into(),
+            input: Arc::new(tool_input.clone()),
+        },
+        AgentEvent::PermissionWithdrawn {
+            call: TOOL_USE.into(),
+            ask: ask.key(),
         },
         turn_complete(),
     ] {
@@ -4223,11 +4509,18 @@ fn partial_messages_stream_only_the_root_agent() {
     assert_eq!(partial[3]["delta"]["thinking"], SDK_ROOT_RESPONSE);
     assert_eq!(
         types(&complete),
-        ["control_request", "assistant", "assistant"]
+        [
+            "tool_call",
+            "control_request",
+            "control_cancel_request",
+            "assistant",
+            "assistant"
+        ]
     );
-    assert_eq!(complete[0]["request"]["input"], tool_input);
-    assert_eq!(complete[1]["parent_tool_use_id"], SDK_PARENT_TOOL_USE);
-    assert!(complete[2]["parent_tool_use_id"].is_null());
+    assert_eq!(complete[1]["request"]["input"], tool_input);
+    assert_eq!(complete[2]["request_id"], complete[1]["request_id"]);
+    assert_eq!(complete[3]["parent_tool_use_id"], SDK_PARENT_TOOL_USE);
+    assert!(complete[4]["parent_tool_use_id"].is_null());
 }
 
 #[test]
@@ -4247,7 +4540,6 @@ fn subagent_outcome_does_not_retire_sdk_turn() {
         answers: AnswerRouter::default(),
         include_partial_messages: false,
         synth: StreamSynth::new(),
-        tool_inputs: HashMap::new(),
         result_text: String::new(),
         cost: None,
         outside_turns_cost: None,
@@ -4304,7 +4596,6 @@ fn persistence_error_emits_exactly_one_result(outcome_first: bool) {
         answers: AnswerRouter::default(),
         include_partial_messages: false,
         synth: StreamSynth::new(),
-        tool_inputs: HashMap::new(),
         result_text: String::new(),
         cost: None,
         outside_turns_cost: None,
@@ -4384,7 +4675,6 @@ fn command_result_takes_the_spend_settled_during_it(end: DispatchResult) {
         answers: AnswerRouter::default(),
         include_partial_messages: false,
         synth: StreamSynth::new(),
-        tool_inputs: HashMap::new(),
         result_text: String::new(),
         cost: None,
         outside_turns_cost: None,
@@ -4456,7 +4746,6 @@ fn command_result_leaves_a_running_prompts_spend() {
         answers: AnswerRouter::default(),
         include_partial_messages: false,
         synth: StreamSynth::new(),
-        tool_inputs: HashMap::new(),
         result_text: String::new(),
         cost: None,
         outside_turns_cost: None,
@@ -4539,7 +4828,6 @@ fn result_cost_includes_compaction_spend(reported: bool, expected: f64) {
         answers: AnswerRouter::default(),
         include_partial_messages: false,
         synth: StreamSynth::new(),
-        tool_inputs: HashMap::new(),
         result_text: String::new(),
         cost: None,
         outside_turns_cost: None,

@@ -155,7 +155,8 @@ function M.stream(response, emit)
       calls[index] = acc
       call_order[#call_order + 1] = index
     end
-    if type(call.id) == "string" and call.id ~= "" then
+    -- The host joins the message to the announcement by this id.
+    if not acc.started and type(call.id) == "string" and call.id ~= "" then
       acc.id = call.id
     end
     local func = type(call["function"]) == "table" and call["function"] or {}

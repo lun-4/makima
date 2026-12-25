@@ -109,6 +109,16 @@ impl RunNotificationState {
 }
 
 impl SessionStatus {
+    /// What the user is told. An agent that waits in a plugin window of a tab
+    /// in the background waits for a user who cannot see it.
+    pub(super) fn shown(app: &App, focused: bool) -> Self {
+        if !focused && app.plugin_window_awaited() {
+            Self::NeedsInput
+        } else {
+            Self::of(app)
+        }
+    }
+
     pub(super) fn of(app: &App) -> Self {
         if app.awaiting_input() {
             Self::NeedsInput
@@ -149,7 +159,7 @@ impl EventLoop<'_> {
     pub(super) fn emit_status_changes(&mut self) {
         let handle = &self.ctx.lua_event_handle;
         for (i, rt) in self.sessions.iter_mut().enumerate() {
-            let status = SessionStatus::of(&rt.app);
+            let status = SessionStatus::shown(&rt.app, i == self.focused);
             if status == rt.last_status {
                 continue;
             }
@@ -174,7 +184,7 @@ impl EventLoop<'_> {
         for rt in &mut self.sessions {
             let candidate = rt.notifications.reconcile(
                 rt.app.attention(),
-                rt.last_status,
+                SessionStatus::of(&rt.app),
                 rt.handles.queue.is_empty(),
                 self.terminal_focused,
             );

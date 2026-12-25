@@ -17,7 +17,7 @@ mod structured_output;
 use self::activation::{InvocationGuard, ensure_agent_resident};
 pub(crate) use self::activation::{reactivate_agent, wake_restored_children};
 use self::actor::{LuaActorBackend, LuaActorState, RestoredSession, SessionBlueprint};
-use self::relay::{LiveCallbacks, dispatch_racing_live, relay_session_events_scoped};
+use self::relay::relay_session_events_scoped;
 use self::spawn::build_fork;
 use self::spawn::{
     ChildSettings, SessionOptions, SessionTools, agent_params, build_session, definition_name,
@@ -44,9 +44,11 @@ use makima_agent::tools::interpreter_bridge;
 use makima_agent::tools::registry::ToolRegistry;
 use makima_agent::tools::{
     Deadline, DescriptionContext, PermissionScopes, ToolAudience, ToolContext, ToolFilter,
-    ToolLive, ToolOutputMode,
+    ToolOutputMode,
 };
-use makima_agent::{AgentActorHandle, AgentEvent, AgentId, AgentRef, Envelope, Post, SubagentInfo};
+use makima_agent::{
+    AgentActorHandle, AgentEvent, AgentId, AgentRef, CallGuard, Envelope, Post, SubagentInfo,
+};
 use makima_config::ToolKey;
 use makima_domain::ModelPolicy;
 use makima_domain::id::SessionRef;
@@ -54,7 +56,9 @@ use makima_lua_macro::{lua_fn, lua_table};
 use makima_providers::model::ModelTier;
 use makima_providers::provider;
 use makima_providers::{Model, ModelError, ModelId, ProviderRegistry};
-use mlua::{FromLua, Function, Lua, Result as LuaResult, Value as LuaValue};
+use mlua::{
+    Function, Lua, MultiValue, RegistryKey, Result as LuaResult, Value as LuaValue, WeakLua,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use tracing::info;
@@ -64,12 +68,10 @@ use crate::api::tool::ToolAudiences;
 use crate::api::top::warn_session;
 use crate::api::util::convert::{json_to_lua, lua_to_json, lua_tool_result};
 use crate::api::util::ctx::{AgentContext, LuaCtx};
-use crate::api::util::lua_serde::{
-    LuaJson, error_text, from_lua, from_lua_data, into_lua_serde, table_expected, to_lua,
-};
-use crate::api::util::pair::{Pair, err_pair, try_pair};
+use crate::api::util::lua_serde::{LuaJson, error_text, from_lua, into_lua_serde, to_lua};
+use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
 use crate::api::util::selection::ModelAddress;
-use crate::orchestration::{OrchestrationServices, TrustedContext};
+use crate::orchestration::{OrchestrationServices, PluginAuthority, TrustedContext};
 use crate::runtime::{TaskHandle, lock_cell};
 
 /// How long a subagent's tier waits for the auth checks that decide it.
@@ -85,10 +87,6 @@ const OUTPUT_MODE_ERR: &str = "output_mode must be 'full' or 'compact'";
 const UNNAMED_AGENT_LABEL: &str = "agent";
 const LOCAL_TOOLS_NOT_RESTORABLE: &str = "agent uses plugin-local tools";
 const TOOLS_NOT_ARRAY: &str = "tools must be an array";
-const CALL_TOOL_OPTS_TYPE: &str = "call_tool options";
-const ON_LIVE_BUF_KEY: &str = "on_live_buf";
-const ON_ANNOTATION_KEY: &str = "on_annotation";
-const ON_USAGE_KEY: &str = "on_usage";
 
 #[derive(Deserialize)]
 struct SystemPromptOpts {
@@ -125,42 +123,10 @@ struct CallableTool {
     schema: Option<LuaJson>,
 }
 
-#[derive(Deserialize)]
-struct CallToolFields {
-    timeout: Option<u64>,
-    output_mode: Option<String>,
-}
-
-/// `makima.agent.call_tool` options; the live callbacks are read by hand.
-#[derive(Default)]
+#[derive(Default, Deserialize)]
 struct CallToolOpts {
     timeout: Option<u64>,
     output_mode: Option<String>,
-    on_live_buf: Option<Function>,
-    on_annotation: Option<Function>,
-    on_usage: Option<Function>,
-}
-
-impl FromLua for CallToolOpts {
-    fn from_lua(value: LuaValue, _: &Lua) -> LuaResult<Self> {
-        let LuaValue::Table(opts) = &value else {
-            return Err(table_expected(&value, CALL_TOOL_OPTS_TYPE));
-        };
-        let on_live_buf = opts.get(ON_LIVE_BUF_KEY)?;
-        let on_annotation = opts.get(ON_ANNOTATION_KEY)?;
-        let on_usage = opts.get(ON_USAGE_KEY)?;
-        let CallToolFields {
-            timeout,
-            output_mode,
-        } = from_lua_data(value)?;
-        Ok(Self {
-            timeout,
-            output_mode,
-            on_live_buf,
-            on_annotation,
-            on_usage,
-        })
-    }
 }
 
 #[derive(Deserialize)]
@@ -510,7 +476,7 @@ async fn callable_tools(
 ) -> LuaResult<Pair<Vec<CallableTool>>> {
     compaction_guard(&ctx, None)?;
     let agent = try_pair!(dispatch_ctx(&lua, &ctx, "callable_tools"));
-    let tools = tool_dispatch::callable(&agent.to_tool_context())
+    let tools = tool_dispatch::callable(agent)
         .into_iter()
         .map(|tool| CallableTool {
             name: tool.name,
@@ -526,8 +492,11 @@ async fn callable_tools(
 /// Run a tool by name and wait for the result. This is how you call built-in
 /// tools (like `read`, `bash`, `glob`) from Lua without going through the LLM.
 ///
-/// Live events (streaming output, annotations, cumulative usage) are delivered
-/// through optional callbacks while the tool runs.
+/// The call shows up under yours, with its own status and output. Say what such
+/// calls are to your tool with `children` in `register_tool`.
+///
+/// Cancelling your tool cancels the call too. You still get its result, with the
+/// output so far, but you cannot start another call.
 ///
 /// @param ctx LuaCtx Agent context.
 /// @param name string Tool name, e.g. `"bash"`, `"read"`.
@@ -538,15 +507,7 @@ async fn callable_tools(
 ///     "compact" applies model output limits and automatic RTK rewriting.
 ///     Hooks receive the mode in both cases so presentation filters can skip
 ///     full results. Permissions and redaction still apply in both modes.
-///   `on_live_buf` (function?) - called with a `BufHandle` for each live buffer
-///     the tool publishes. Must not yield.
-///   `on_annotation` (function?) - called with an annotation string for each
-///     annotation event. Must not yield.
-///   `on_usage` (function?) - called with a formatted cumulative token usage
-///     string. Must not yield.
-/// @return (string?, string?, any) Tool output text, or `(nil, err)` on
-///   failure. The third value is the tool's `state` (see `register_tool`),
-///   for callers that hand it back to the tool's `restore` later.
+/// @return (string?, string?) Tool output text, or `(nil, err)` on failure.
 /// @example
 /// local out, err = makima.agent.call_tool(ctx, "bash", {
 ///   command = "ls -la",
@@ -561,81 +522,72 @@ async fn call_tool(
     name: String,
     input: LuaValue,
     opts: Option<LuaValue>,
-) -> LuaResult<(Option<String>, Option<String>, LuaValue)> {
+) -> LuaResult<Pair<String>> {
     compaction_guard(&ctx, None)?;
-    if let Err(error) = ctx.validate_origin(&lua) {
-        return Ok((None, Some(error), LuaValue::Nil));
-    }
-    let invocation = match InvocationGuard::capture(&lua) {
-        Ok(invocation) => invocation,
-        Err(error) => return Ok((None, Some(error), LuaValue::Nil)),
-    };
+    try_pair!(ctx.validate_origin(&lua));
+    let invocation = try_pair!(InvocationGuard::capture(&lua));
     let input_json = lua_to_json(&lua, &input)?;
-    let agent = match dispatch_ctx(&lua, &ctx, "call_tool") {
-        Ok(a) => a,
-        Err(e) => return Ok((None, Some(e.to_string()), LuaValue::Nil)),
-    };
-    let mut tctx = agent.to_tool_context();
-    tctx.output_mode = ToolOutputMode::Full;
+    let agent = try_pair!(dispatch_ctx(&lua, &ctx, "call_tool"));
     let CallToolOpts {
         timeout,
         output_mode,
-        on_live_buf: on_buf,
-        on_annotation: on_ann,
-        on_usage,
-    } = opts
-        .map(|opts| CallToolOpts::from_lua(opts, &lua))
-        .transpose()?
-        .unwrap_or_default();
-    if let Some(mode) = output_mode {
-        let Some(mode) = ToolOutputMode::parse(&mode) else {
-            return Ok((None, Some(OUTPUT_MODE_ERR.to_owned()), LuaValue::Nil));
-        };
-        tctx.output_mode = mode;
+    } = opts.map(from_lua).transpose()?.unwrap_or_default();
+    let output_mode = match output_mode.as_deref().map(ToolOutputMode::parse) {
+        None => ToolOutputMode::Full,
+        Some(Some(mode)) => mode,
+        Some(None) => return Ok(err_pair(OUTPUT_MODE_ERR)),
+    };
+    let deadline = match timeout {
+        Some(secs) => {
+            let timeout = Deadline::after(Duration::from_secs(secs));
+            agent.deadline.min(&timeout)
+        }
+        None => agent.deadline.clone(),
+    };
+    if let Err(error) = deadline.check() {
+        let agent = ToolContext::clone(agent);
+        drop(ctx);
+        tool_dispatch::refuse_call(&agent, &name, &input_json, &error).await;
+        return Ok(err_pair(error));
     }
-    if let Some(secs) = timeout {
-        tctx.deadline = tctx
-            .deadline
-            .min(&Deadline::after(Duration::from_secs(secs)));
-    }
-    let mut rx = None;
-    if on_buf.is_some() || on_ann.is_some() || on_usage.is_some() {
-        let (tx, r) = flume::unbounded();
-        tctx.live_sink = Some(tx);
-        rx = Some(r);
-    }
+    let call = tool_dispatch::nested_call(agent, &name, &input_json);
+    let mut tctx = agent.for_child(Arc::clone(&call));
+    tctx.output_mode = output_mode;
+    tctx.deadline = deadline;
+    let _guard = CallGuard::new(call);
     drop(ctx);
-    if let Err(e) = tctx.deadline.check() {
-        return Ok((None, Some(e.to_string()), LuaValue::Nil));
-    }
-    let cbs = LiveCallbacks {
-        tool: &name,
-        authority: Some((&lua, &invocation)),
-        on_buf,
-        on_ann,
-        on_usage,
-    };
-    let done = dispatch_racing_live(&tctx, &name, &input_json, rx, &cbs).await;
-    if let Err(error) = invocation.validate(&lua) {
-        return Ok((None, Some(error), LuaValue::Nil));
-    }
-    // Same fallback the UI applies on tool completion, so a batch child's
-    // header carries the annotation its standalone run would get.
-    let annotation = done
-        .annotation
-        .clone()
-        .or_else(|| (!done.is_error).then(|| done.output.annotation()).flatten());
-    if let Some(a) = annotation {
-        cbs.deliver(ToolLive::Annotation(a)).await;
-    }
-    let state = match done.output.state() {
-        Some(v) => json_to_lua(&lua, v)?,
-        None => LuaValue::Nil,
-    };
-    match interpreter_bridge::flatten(&done) {
-        Ok(text) => Ok((Some(text), None, state)),
-        Err(err) => Ok((None, Some(err), state)),
-    }
+    let done = tool_dispatch::run(&name, &input_json, &tctx).await;
+    try_pair!(invocation.validate_result(&lua));
+    Ok(pair(interpreter_bridge::flatten(&done)))
+}
+
+/// Records a call that your tool decides not to make, so that whoever looks at
+/// it sees what was asked for and why it did not happen. It shows up under yours
+/// as a call that failed with {reason}. Nothing runs.
+///
+/// @param ctx LuaCtx Agent context.
+/// @param name string Tool name, as for `call_tool`.
+/// @param input table|any The input the call would have had.
+/// @param reason string Why the call is not made.
+/// @return (boolean?, string?) `true`, or `(nil, err)` on failure.
+/// @example
+/// if #calls > MAX_CALLS then
+///   makima.agent.refuse_call(ctx, call.tool, call.input, "too many calls")
+/// end
+#[lua_fn]
+async fn refuse_call(
+    lua: Lua,
+    ctx: mlua::UserDataRef<LuaCtx>,
+    name: String,
+    input: LuaValue,
+    reason: String,
+) -> LuaResult<Pair<bool>> {
+    compaction_guard(&ctx, None)?;
+    let agent = ToolContext::clone(try_pair!(dispatch_ctx(&lua, &ctx, "refuse_call")));
+    let input = lua_to_json(&lua, &input)?;
+    drop(ctx);
+    tool_dispatch::refuse_call(&agent, &name, &input, &reason).await;
+    Ok((Some(true), None))
 }
 
 /// Run the normal interactive permission prompt for a tool call, without
@@ -682,8 +634,8 @@ async fn permission_prompt(
     // Clone the ToolContext and drop the ctx borrow before awaiting: the
     // prompt wait must not hold the LuaCtx userdata's shared lock, or a
     // cancel hook firing meanwhile would deadlock on `ctx:finish`. A plain
-    // clone (not `to_tool_context`, which clears it) keeps `tool_use_id` so
-    // the TUI/ACP binds the prompt to the outer tool call.
+    // clone (not `for_child`) keeps the call, so the TUI/ACP binds the prompt
+    // to it.
     let tctx: ToolContext = (**agent).clone();
     drop(ctx);
     let tool_key = ToolKey::native(&tool);
@@ -701,15 +653,7 @@ async fn permission_prompt(
         })
         .min(&tctx.deadline);
     let result = deadline
-        .paused_while(tctx.permissions.enforce(
-            &tool_key,
-            &perm_scopes,
-            &tctx.event_tx,
-            tctx.answer_scope(),
-            tctx.tool_use_id.as_deref().unwrap_or(""),
-            &tctx.cancel,
-            tctx.restrict_write_to().as_deref(),
-        ))
+        .paused_while(tctx.permissions.enforce(&tool_key, &perm_scopes, &tctx))
         .await;
     try_pair!(invocation.validate(&lua));
     match result {
@@ -759,7 +703,6 @@ pub(crate) fn send_post(lua: &Lua, target: &TrustedContext, post: Post) -> Resul
                 prompt: None,
                 model: None,
                 opts: None,
-                cancel: None,
             });
         (target.template.event_tx.clone(), subagent)
     };
@@ -794,7 +737,8 @@ lua_table! {
     /// agent:close(ctx)
     /// ```
     "makima.agent" => pub(crate) fn create_agent_table(), DOCS [
-        resolve_model, system_prompt, tools, callable_tools, call_tool, permission_prompt,
+        resolve_model, system_prompt, tools, callable_tools, call_tool, refuse_call,
+        permission_prompt,
         root, list, get, spawn,
     ]
 }
@@ -851,25 +795,44 @@ impl Drop for LuaSession {
     }
 }
 
-/// Weak Lua ref avoids a reference cycle when the session is stored in userdata.
-fn call_local_tool(
-    weak: &mlua::WeakLua,
-    f: &Function,
-    input: &JsonValue,
-    commit: Option<&Arc<Mutex<Option<JsonValue>>>>,
+/// A tool of a session that runs a Lua function. A session ends on any thread,
+/// also while Lua runs, so it holds the function by key: dropping a [`Function`]
+/// waits for the VM. The weak VM avoids a cycle when the session is stored in
+/// userdata.
+struct LuaLocalTool {
+    lua: WeakLua,
+    handler: RegistryKey,
+    owner: Option<Arc<PluginAuthority>>,
     capture_input: bool,
-) -> Result<String, String> {
-    let lua = weak.try_upgrade().ok_or("Lua runtime shut down")?;
-    let arg = json_to_lua(&lua, input).map_err(|e| e.to_string())?;
-    let values = f.call::<mlua::MultiValue>(arg);
-    let result = lua_tool_result(values.map_err(|e| e.to_string())?);
-    if result.is_ok()
-        && capture_input
-        && let Some(commit) = commit
-    {
-        *commit.lock().unwrap() = Some(input.clone());
+}
+
+impl LuaLocalTool {
+    fn call(
+        &self,
+        input: &JsonValue,
+        commit: Option<&Arc<Mutex<Option<JsonValue>>>>,
+    ) -> Result<String, String> {
+        let lua = self.lua.try_upgrade().ok_or("Lua runtime shut down")?;
+        // Holds the VM throughout, so that the plugin is not revoked before the
+        // call, and the values of the call do not wait for the VM once more.
+        let result = lua.exec_raw_lua(|_| {
+            if self.owner.as_ref().is_some_and(|owner| !owner.is_alive()) {
+                return Err(AgentApiError::InvocationExpired.message().to_owned());
+            }
+            let values = json_to_lua(&lua, input).and_then(|arg| {
+                lua.registry_value::<Function>(&self.handler)?
+                    .call::<MultiValue>(arg)
+            });
+            lua_tool_result(values.map_err(|e| e.to_string())?)
+        });
+        if result.is_ok()
+            && self.capture_input
+            && let Some(commit) = commit
+        {
+            *commit.lock().unwrap() = Some(input.clone());
+        }
+        result
     }
-    result
 }
 
 #[cfg(test)]

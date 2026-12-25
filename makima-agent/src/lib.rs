@@ -32,8 +32,8 @@ pub use agent::{
     find_subdirectory_instructions, is_instruction_file, remove_orphaned_tool_results,
 };
 pub use calls::{
-    CallGuard, CallHome, CallScope, ChildGuard, MailboxError, MoveError, MovedBy,
-    PreparedSessionMailbox, SessionMailbox,
+    Answers, CallFeed, CallGuard, CallHome, CallOrigin, CallRef, CallScope, CallSpec, ChildGuard,
+    MailboxError, MoveError, MovedBy, PreparedSessionMailbox, SessionMailbox,
 };
 pub use cancel::{
     CancelMap, CancelScope, CancelToken, CancelTrigger, ReasonedCancelToken, ReasonedCancelTrigger,
@@ -54,6 +54,7 @@ pub mod command;
 pub mod config_change;
 pub mod context;
 pub mod diff;
+pub mod memory;
 pub mod permissions;
 pub mod plan_state;
 pub mod prompt;
@@ -89,9 +90,9 @@ pub use types::{
     ActorWorkIdentity, ActorWorkKind, AgentEvent, AgentId, BufferSnapshot, DoneReason, Envelope,
     EventSender, EventStreamGuard, GrepFileEntry, GrepLine, GrepMatchGroup, InstructionBlock,
     NO_FILES_FOUND, RunLedger, RunTotals, SessionEvents, SharedBuf, SnapshotLine, SnapshotSpan,
-    SpanStyle, SubagentCancel, SubagentInfo, TextOutput, ToolDoneEvent, ToolInput, ToolOutput,
-    ToolRun, ToolStartEvent, TurnCancellationReason, TurnCompleteEvent, TurnFailure,
-    TurnFailureKind, TurnId, TurnOutcome, event_stream,
+    SpanStyle, SubagentInfo, TextOutput, ToolDoneEvent, ToolInput, ToolOutput, ToolRun,
+    ToolStartEvent, TurnCancellationReason, TurnCompleteEvent, TurnFailure, TurnFailureKind,
+    TurnId, TurnOutcome, event_stream,
 };
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

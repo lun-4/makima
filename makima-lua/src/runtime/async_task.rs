@@ -1,18 +1,18 @@
 use super::gate::{GateGuard, InflightGate, covered, drain_mutations};
-use super::restore::send_live_body;
 use super::task::{
     CommandTaskInvocation, DelegatedTool, TaskCell, TaskHandle, TaskScope, bind_plugin_owner,
     lock_cell, resolve_root_buf, run_detached,
 };
 use super::tool_call::strip_traceback;
-use super::{CANCELLED_MSG, HANDLER_TIMEOUT_MSG, LiveCtx, committed_plugin_generation};
+use super::{CANCELLED_MSG, HANDLER_TIMEOUT_MSG, committed_plugin_generation};
 use crate::agent_errors::AgentApiError;
 use crate::api::registry::release_keys;
 use crate::api::util::ctx::LuaCtx;
 use crate::orchestration::{PluginAuthority, TrustedTarget, plugin_authority};
+use makima_agent::calls::CallStatus;
 use makima_agent::cancel::CancelToken;
 use makima_agent::manager::AgentIncarnation;
-use makima_agent::{CurrentManagedTurn, SharedBuf};
+use makima_agent::{AgentRef, CallFeed, CurrentManagedTurn, SharedBuf};
 use makima_domain::LockExt;
 use mlua::{Function, Lua, RegistryKey, Value as LuaValue};
 use std::future::Future;
@@ -24,13 +24,13 @@ use std::time::{Duration, Instant};
 /// Wall clock a cancelled handler gets before the host stops waiting for
 /// it. The watchdog alone never ends a task that parks in an await: it
 /// runs no Lua to interrupt and renews its grace at every yield.
-const CANCEL_ABANDON_AFTER: Duration = Duration::from_secs(5);
+pub(super) const CANCEL_ABANDON_AFTER: Duration = Duration::from_secs(5);
 
 pub(crate) struct PendingAsyncTask {
     pub work_fn: RegistryKey,
     pub cancel: CancelToken,
     pub deadline: Option<Instant>,
-    pub live_ctx: Option<LiveCtx>,
+    pub live_ctx: Option<Arc<CallFeed>>,
     pub owner: Option<Arc<BufsClaim>>,
     pub plugin_grant: Option<(Arc<str>, Arc<PluginAuthority>)>,
     pub managed_turn: Option<CurrentManagedTurn>,
@@ -39,6 +39,7 @@ pub(crate) struct PendingAsyncTask {
     pub command_depth: u8,
     pub command_invocation: Option<CommandTaskInvocation>,
     pub pinned_target: Option<TrustedTarget>,
+    pub caller: Option<AgentRef>,
     pub call: TaskCall,
 }
 
@@ -284,9 +285,16 @@ pub(super) fn spawn_async_task(
     callbacks: &Rc<InflightGate>,
     mut task: PendingAsyncTask,
 ) {
-    if task.cancel.is_cancelled() {
+    // A call that ends cancels its work as well. What it drew last, such as the
+    // coloring of its body, can still wait here then. It gets the same time to
+    // finish as work that has already begun.
+    let finished = task
+        .live_ctx
+        .as_ref()
+        .is_some_and(|live| live.status() == CallStatus::Ended);
+    if task.cancel.is_cancelled() && !finished {
         tracing::debug!(
-            tool_id = task.live_ctx.as_ref().map(|l| l.tool_use_id.as_str()),
+            tool_id = task.live_ctx.as_ref().map(|live| live.call().id.as_str()),
             "async.run: cancelled before spawn"
         );
         release_keys(lua, [task.work_fn]);
@@ -321,6 +329,7 @@ pub(super) fn spawn_async_task(
         cell.command_depth = task.command_depth;
         cell.command_invocation = task.command_invocation;
         cell.pinned_target = task.pinned_target;
+        cell.caller = task.caller;
         if let TaskCall::Event { depth, .. } = &task.call {
             cell.event_depth = *depth;
         }
@@ -356,7 +365,7 @@ pub(super) fn spawn_async_task(
                     tracing::warn!(error = %e, %plugin, reason, "toast on_close failed");
                 }
                 _ => {
-                    let tool_id = task.live_ctx.as_ref().map(|l| l.tool_use_id.as_str());
+                    let tool_id = task.live_ctx.as_ref().map(|live| live.call().id.as_str());
                     tracing::debug!(error = %e, tool_id, "async.run: task failed");
                 }
             }
@@ -367,7 +376,7 @@ pub(super) fn spawn_async_task(
         {
             // Not `read_if_dirty`: the consume-once flag races the UI's
             // per-frame poll.
-            send_live_body(&live.event_tx, &live.tool_use_id, "async_snapshot", &buf);
+            live.show_live_body(&buf);
         }
 
         drop(scope);

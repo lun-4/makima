@@ -44,7 +44,7 @@ use std::time::Duration;
 use makima_agent::mcp::unknown_tools_warning;
 use makima_agent::permissions::PERMISSION_DENIED_PREFIX;
 use makima_agent::session::options::MODEL_OPTION_ID;
-use makima_agent::tools::{BASH_TOOL_NAME, TASK_SPAWN_TOOL_NAME};
+use makima_agent::tools::{BASH_TOOL_NAME, BATCH_TOOL_NAME, EDIT_TOOL_NAME, TASK_SPAWN_TOOL_NAME};
 use makima_agent::{AgentInput, AgentMode, ModeDef, ModeId, ToolOutput};
 use makima_config::PROJECT_DIR;
 use makima_config::project::GatedFile;
@@ -183,25 +183,14 @@ const SSE_REPLY: &str = concat!(
     "\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n",
     "data: [DONE]\n\n",
 );
-macro_rules! sse_bash_call {
-    ($command:literal) => {
-        concat!(
-            "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,",
-            "\"delta\":{\"role\":\"assistant\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",",
-            "\"type\":\"function\",\"function\":{\"name\":\"bash\",",
-            "\"arguments\":\"{\\\"command\\\":\\\"",
-            $command,
-            "\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
-            "data: {\"id\":\"c\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,",
-            "\"delta\":{},\"finish_reason\":\"tool_calls\"}],",
-            "\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n",
-            "data: [DONE]\n\n",
-        )
-    };
-}
-const SSE_TOOL_CALL: &str = sse_bash_call!("touch asked");
+const EDIT_PROMPT: &str = "edit the note in a batch";
+const NESTED_ASK_PROMPT: &str = "run the asking tool in a batch";
+const NOTE_FILE: &str = "note.txt";
+const NOTE_BEFORE: &str = "before\n";
+const NOTE_AFTER: &str = "after\n";
+const ASKED_COMMAND: &str = "touch asked";
 const ENV_PROMPT: &str = "print the cargo env";
-const SSE_ENV_CALL: &str = sse_bash_call!("echo pkg=${CARGO_PKG_VERSION:-unset} cargo=$CARGO");
+const ENV_COMMAND: &str = "echo pkg=${CARGO_PKG_VERSION:-unset} cargo=$CARGO";
 const CARGO_PKG_VERSION_ENV: &str = "CARGO_PKG_VERSION";
 const CARGO_ENV: &str = "CARGO";
 const CARGO_PATH: &str = "/usr/bin/cargo";
@@ -1039,7 +1028,10 @@ fn command_waiting_on_an_answer_still_gets_it(frontend: Frontend) {
             session.chat_message_ids(None).last().copied()
         );
         assert!(
-            session.tool_outputs()[ASK_TOOL_USE]
+            session
+                .calls()
+                .output(ASK_TOOL_USE)
+                .unwrap()
                 .as_text()
                 .starts_with(PERMISSION_DENIED_PREFIX)
         );
@@ -1224,6 +1216,272 @@ fn print_refuses_a_child_ask_at_once() {
         bodies[1]["messages"].as_array().unwrap().last().unwrap()["role"],
         "tool"
     );
+}
+
+/// Starts {frontend} on a prompt and hands over its input and output. Its tools
+/// ask for permission unless {yolo} is set.
+fn start_turn(
+    frontend: Frontend,
+    home: &Path,
+    prompt: &str,
+    yolo: bool,
+) -> (Child, ChildStdin, Receiver<Value>) {
+    let work = home.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join(NOTE_FILE), NOTE_BEFORE).unwrap();
+    let mut args = asking_args(frontend, prompt);
+    if yolo {
+        args.insert(0, "--yolo".into());
+    }
+    let mut child = spawn_makima(home, &work, args);
+    drain(child.stderr.take().unwrap());
+    let mut stdin = child.stdin.take().unwrap();
+    let output = match frontend {
+        Frontend::Acp => {
+            let (output, session) = acp_session(&mut child, &mut stdin, &work);
+            send(
+                &mut stdin,
+                json!({"jsonrpc": "2.0", "id": PROMPT_ID, "method": "session/prompt",
+                       "params": {"sessionId": session, "prompt": [{"type": "text", "text": prompt}]}}),
+            );
+            output
+        }
+        _ => {
+            send(&mut stdin, sdk_user(prompt));
+            json_lines(child.stdout.take().unwrap())
+        }
+    };
+    (child, stdin, output)
+}
+
+/// The messages on {output} up to the first one that {ends} it.
+fn until(output: &Receiver<Value>, ends: impl Fn(&Value) -> bool) -> Vec<Value> {
+    let mut messages = Vec::new();
+    loop {
+        let message = output.recv_timeout(TIMEOUT).expect(NO_RESPONSE);
+        let last = ends(&message);
+        messages.push(message);
+        if last {
+            return messages;
+        }
+    }
+}
+
+/// The updates about calls among ACP {messages}, each with a name for the call,
+/// so that the id of a nested one can be anything.
+fn acp_calls(messages: &[Value]) -> Vec<(String, Value)> {
+    let updates = messages.iter().map(|message| &message["params"]["update"]);
+    updates
+        .filter(|update| !update["toolCallId"].is_null())
+        .map(|update| {
+            let nested = update["_meta"]["makima"]["parentToolCallId"] == ASK_TOOL_USE;
+            let outer = update["toolCallId"] == ASK_TOOL_USE;
+            assert_ne!(nested, outer, "{update}");
+            let name = if nested { "nested" } else { "outer" };
+            (name.to_owned(), update.clone())
+        })
+        .collect()
+}
+
+/// Each nested call is announced before any update to it, and names the call
+/// that made it. A client that loads the session later sees the same calls, with
+/// the diff of the edit.
+#[test]
+fn acp_shows_the_calls_of_a_batch_live_and_on_load() {
+    let (base_url, _bodies) = mock_server();
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &base_url, BLANK);
+    let (child, stdin, output) = start_turn(Frontend::Acp, home.path(), EDIT_PROMPT, true);
+    let messages = until(&output, |message| message["id"] == PROMPT_ID);
+    drop(stdin);
+    assert!(wait_exit(child).success());
+
+    let shape = |calls: &[(String, Value)]| {
+        let shape = calls.iter().map(|(name, update)| {
+            let what = update["sessionUpdate"].as_str().unwrap();
+            format!("{name} {what} {}", update["status"].as_str().unwrap())
+        });
+        shape.collect::<Vec<_>>()
+    };
+    let live = acp_calls(&messages);
+    assert_eq!(
+        shape(&live),
+        [
+            "outer tool_call pending",
+            "outer tool_call_update pending",
+            "outer tool_call_update in_progress",
+            "nested tool_call pending",
+            "nested tool_call_update pending",
+            "nested tool_call_update in_progress",
+            "nested tool_call_update completed",
+            "outer tool_call_update completed",
+        ]
+    );
+
+    let work = home.path().join("work");
+    let session = messages
+        .iter()
+        .find_map(|message| message["params"]["sessionId"].as_str())
+        .unwrap();
+    let mut child = spawn_makima(home.path(), &work, frontend_args(Frontend::Acp));
+    drain(child.stderr.take().unwrap());
+    let mut stdin = child.stdin.take().unwrap();
+    let output = json_lines(child.stdout.take().unwrap());
+    acp_send_load(&mut stdin, &work, session.parse().unwrap());
+    let loaded = acp_calls(&until(&output, |message| message["id"] == 2));
+    drop(stdin);
+    assert!(wait_exit(child).success());
+    assert_eq!(
+        shape(&loaded),
+        [
+            "outer tool_call pending",
+            "nested tool_call pending",
+            "nested tool_call_update completed",
+            "outer tool_call_update completed",
+        ]
+    );
+
+    let started = |calls: &[(String, Value)], index: usize| {
+        let update = &calls[index].1;
+        ["toolCallId", "title", "rawInput", "locations"].map(|field| update[field].clone())
+    };
+    assert_eq!(started(&live, 4), started(&loaded, 1));
+    assert_eq!(live[4].1["rawInput"], note_edit());
+    for (_, done) in [&live[6], &loaded[2]] {
+        let diff = &done["content"][0];
+        assert_eq!(diff["type"], "diff", "{done}");
+        assert_eq!(diff["oldText"], NOTE_BEFORE);
+        assert_eq!(diff["newText"], NOTE_AFTER);
+    }
+    assert_eq!(live[7].1["content"], loaded[3].1["content"]);
+}
+
+/// The messages that Claude Code knows stay as they were, and hold nothing of
+/// the nested call.
+#[test]
+fn sdk_reports_each_call_of_a_batch_next_to_the_other_messages() {
+    let (base_url, _bodies) = mock_server();
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &base_url, BLANK);
+    let (child, stdin, output) = start_turn(Frontend::Sdk, home.path(), EDIT_PROMPT, true);
+    let messages = until(&output, |message| message["type"] == "result");
+    drop(stdin);
+    assert!(wait_exit(child).success());
+
+    let (mut calls, others): (Vec<_>, Vec<_>) = messages
+        .into_iter()
+        .partition(|message| message["type"] == "tool_call");
+    let types: Vec<_> = others.iter().map(|message| &message["type"]).collect();
+    assert_eq!(
+        types,
+        ["system", "assistant", "user", "assistant", "result"]
+    );
+    let nested = calls[2]["id"].as_str().unwrap().to_owned();
+    assert!(
+        others
+            .iter()
+            .all(|message| !message.to_string().contains(&nested))
+    );
+
+    for call in &mut calls {
+        let call = call.as_object_mut().unwrap();
+        for unstable in ["uuid", "session_id", "type"] {
+            assert!(call.remove(unstable).is_some());
+        }
+        if call["status"] == "completed" {
+            assert!(call.remove("duration_ms").unwrap().is_u64());
+            assert!(!call.remove("output").unwrap().as_str().unwrap().is_empty());
+        }
+    }
+    let outer = |status: &str| json!({ "id": ASK_TOOL_USE, "tool": BATCH_TOOL_NAME, "kind": "execute", "status": status });
+    let edit = |status: &str| {
+        json!({
+            "id": nested, "parent_id": ASK_TOOL_USE, "tool": EDIT_TOOL_NAME, "kind": "edit",
+            "status": status,
+        })
+    };
+    let with_input = |mut call: Value, input: Value| {
+        call["input"] = input;
+        call
+    };
+    let batch_input =
+        json!({ "tool_calls": [{ "tool": EDIT_TOOL_NAME, "parameters": note_edit() }] });
+    assert_eq!(
+        calls,
+        [
+            outer("pending"),
+            with_input(outer("started"), batch_input),
+            edit("pending"),
+            with_input(edit("started"), note_edit()),
+            edit("completed"),
+            outer("completed"),
+        ]
+    );
+}
+
+/// A client can tell which call asks and with what input, whichever agent made
+/// it.
+#[test_case(Frontend::Acp, false ; "acp_root")]
+#[test_case(Frontend::Acp, true ; "acp_subagent")]
+#[test_case(Frontend::Sdk, false ; "sdk_root")]
+#[test_case(Frontend::Sdk, true ; "sdk_subagent")]
+fn a_nested_ask_names_its_call_and_input(frontend: Frontend, from_subagent: bool) {
+    let (base_url, _bodies) = mock_server();
+    let home = TempDir::new().unwrap();
+    write_config(home.path(), &base_url, BLANK);
+    let prompt = if from_subagent {
+        format!("{CHILD_ASK_COMMAND} {NESTED_ASK_PROMPT}")
+    } else {
+        NESTED_ASK_PROMPT.to_owned()
+    };
+    let (child, mut stdin, output) = start_turn(frontend, home.path(), &prompt, false);
+    let input = json!({ "command": ASKED_COMMAND });
+    match frontend {
+        Frontend::Acp => {
+            let before = until(&output, |message| {
+                message["method"] == "session/request_permission"
+            });
+            let ask = before.last().unwrap();
+            let call = &ask["params"]["toolCall"];
+            assert_eq!(call["_meta"]["makima"]["parentToolCallId"], ASK_TOOL_USE);
+            assert_eq!(call["rawInput"], input);
+            let known = acp_calls(&before)
+                .iter()
+                .any(|(_, update)| update["toolCallId"] == call["toolCallId"]);
+            assert_eq!(
+                known, !from_subagent,
+                "ACP shows the calls of the root agent"
+            );
+            send(
+                &mut stdin,
+                json!({"jsonrpc": "2.0", "id": ask["id"],
+                       "result": {"outcome": {"outcome": "cancelled"}}}),
+            );
+            expect(&output, |message| message["id"] == PROMPT_ID);
+        }
+        _ => {
+            let before = until(&output, |message| {
+                message["request"]["subtype"] == "can_use_tool"
+            });
+            let ask = before.last().unwrap();
+            assert_eq!(ask["request"]["input"], input);
+            let id = &ask["request"]["tool_use_id"];
+            let asking = before
+                .iter()
+                .find(|message| message["type"] == "tool_call" && message["id"] == *id)
+                .expect("the call was announced");
+            assert_eq!(asking["parent_id"], ASK_TOOL_USE);
+            assert_eq!(asking.get("parent_tool_use_id").is_some(), from_subagent);
+            send(
+                &mut stdin,
+                json!({"type": "control_response",
+                       "response": {"request_id": ask["request_id"], "behavior": "deny"}}),
+            );
+            expect(&output, |message| message["type"] == "result");
+        }
+    }
+    drop(stdin);
+    assert!(wait_exit(child).success());
 }
 
 /// Like the TUI and ACP, an SDK resume puts the session back in the mode it
@@ -1656,6 +1914,12 @@ fn resume_until_eof(
 }
 
 fn acp_load(stdin: &mut ChildStdin, output: &Receiver<Value>, work: &Path, id: MakimaId) {
+    acp_send_load(stdin, work, id);
+    let loaded = expect(output, |message| message["id"] == 2);
+    assert!(loaded.get("result").is_some(), "{loaded}");
+}
+
+fn acp_send_load(stdin: &mut ChildStdin, work: &Path, id: MakimaId) {
     send(
         stdin,
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -1666,8 +1930,6 @@ fn acp_load(stdin: &mut ChildStdin, output: &Receiver<Value>, work: &Path, id: M
         json!({"jsonrpc": "2.0", "id": 2, "method": "session/load",
                    "params": {"sessionId": id.to_string(), "cwd": work, "mcpServers": []}}),
     );
-    let loaded = expect(output, |message| message["id"] == 2);
-    assert!(loaded.get("result").is_some(), "{loaded}");
 }
 
 /// Waits for {child} to exit, killing it if it outlives the bound.
@@ -1961,10 +2223,11 @@ makima.api.register_command({{
   end,
 }})
 makima.api.register_command({{
-  name = "{CHILD_ASK_COMMAND}", tui_only = false,
-  handler = function(_, ctx)
+  name = "{CHILD_ASK_COMMAND}", tui_only = false, arguments = {{ raw = true }},
+  handler = function(opts, ctx)
     local child = assert(makima.agent.spawn(ctx, {{ auto_deliver = false }}))
-    local _, err = assert(child:send(ctx, "{ASK_PROMPT}", {{ when = "idle" }})):wait(ctx)
+    local text = opts.args ~= "" and opts.args or "{ASK_PROMPT}"
+    local _, err = assert(child:send(ctx, text, {{ when = "idle" }})):wait(ctx)
     assert(err == nil, tostring(err))
     child:close(ctx)
   end,
@@ -2047,20 +2310,55 @@ fn makima_command(home: &Path, work: &Path, args: Vec<String>) -> Command {
     command
 }
 
-/// A tool call for a request that ends on {ASK_PROMPT} or {ENV_PROMPT},
-/// text otherwise.
-fn reply_to(body: &Value) -> &'static str {
+fn sse_tool_call(tool: &str, input: &Value) -> String {
+    let call = json!({
+        "index": 0, "id": ASK_TOOL_USE, "type": "function",
+        "function": { "name": tool, "arguments": input.to_string() },
+    });
+    let chunk = |delta: Value, finish_reason: Value| {
+        let choice = json!({ "index": 0, "delta": delta, "finish_reason": finish_reason });
+        let usage = json!({ "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 });
+        let chunk = json!({
+            "id": "c", "object": "chat.completion.chunk", "choices": [choice], "usage": usage,
+        });
+        format!("data: {chunk}\n\n")
+    };
+    let calls = chunk(
+        json!({ "role": "assistant", "tool_calls": [call] }),
+        Value::Null,
+    );
+    let end = chunk(json!({}), json!("tool_calls"));
+    format!("{calls}{end}data: [DONE]\n\n")
+}
+
+/// A tool call for a request that ends on a prompt that asks for one, text
+/// otherwise.
+fn reply_to(body: &Value) -> String {
     let last = body["messages"]
         .as_array()
         .and_then(|messages| messages.last());
-    match last {
-        Some(message) if message["role"] == "user" => match content_text(&message["content"]) {
-            text if text == ASK_PROMPT => SSE_TOOL_CALL,
-            text if text == ENV_PROMPT => SSE_ENV_CALL,
-            _ => SSE_REPLY,
-        },
-        _ => SSE_REPLY,
+    let prompt = last
+        .filter(|message| message["role"] == "user")
+        .map(|message| content_text(&message["content"]))
+        .unwrap_or_default();
+    let ask = json!({ "command": ASKED_COMMAND });
+    let batch = |tool: &str, parameters: Value| {
+        let calls = json!([{ "tool": tool, "parameters": parameters }]);
+        sse_tool_call(BATCH_TOOL_NAME, &json!({ "tool_calls": calls }))
+    };
+    match prompt.as_str() {
+        ASK_PROMPT => sse_tool_call(BASH_TOOL_NAME, &ask),
+        ENV_PROMPT => sse_tool_call(BASH_TOOL_NAME, &json!({ "command": ENV_COMMAND })),
+        NESTED_ASK_PROMPT => batch(BASH_TOOL_NAME, ask),
+        EDIT_PROMPT => batch(EDIT_TOOL_NAME, note_edit()),
+        _ => SSE_REPLY.to_owned(),
     }
+}
+
+fn note_edit() -> Value {
+    json!({
+        "path": NOTE_FILE, "old_string": NOTE_BEFORE.trim(), "new_string": NOTE_AFTER.trim(),
+    })
 }
 
 /// Serves chat completions on loopback and forwards each request body.

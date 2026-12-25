@@ -7,6 +7,7 @@ use super::{HookRun, PreToolHookRun};
 use crate::api::slot::run_host_chain;
 use crate::api::util::convert::{json_to_lua, lua_to_json_within};
 use crate::api::util::lua_serde::{LuaJson, from_lua_serde, to_lua};
+use crate::hook::no_verdict;
 use crate::plugin_permissions::PluginPermissions;
 use makima_agent::agent::compaction::{CompactionCall, CompactionError, CompactionReplacement};
 use makima_agent::tools::hook::{Authority, HOOK_FAILED_REJECTION, PreToolVerdict, Verdict};
@@ -73,10 +74,10 @@ fn layer_delegation<'a>(
 }
 
 /// Fires a host-owned chain and reads back the one contract every host slot
-/// shares: a table replaces the value, `nil` leaves it alone, and
+/// shares: a table replaces the value, `nil` leaves it as it stands, and
 /// `nil, reason` stops the call with a reason the model reads.
 ///
-/// Every failure is a pass-through: a layer is never a precondition for the call.
+/// A chain that fails has no verdict, and [`no_verdict`] says what stands then.
 pub(super) async fn run_hook(
     lua: &Lua,
     plugins: &PluginMap,
@@ -84,30 +85,33 @@ pub(super) async fn run_hook(
     run: HookRun,
 ) -> Verdict {
     let HookRun {
+        stage,
         slot,
         authority,
         cancel,
         deadline,
+        promised,
+        caller,
         value,
         call,
     } = run;
     let slot = slot.as_str();
     let args = match (json_to_lua(lua, &value), json_to_lua(lua, &call)) {
         (Ok(value), Ok(call)) => MultiValue::from_vec(vec![value, call]),
-        _ => return Verdict::Unchanged,
+        _ => return no_verdict(stage, slot),
     };
     let allow_layer = layer_delegation(plugins, authority, slot);
-    let chain = run_host_chain(lua, slot, args, &allow_layer);
-    let returned = match run_awaited(lua, gate, cancel, deadline, chain).await {
+    let chain = run_host_chain(lua, slot, &value, args, &promised, &allow_layer);
+    let returned = match run_awaited(lua, gate, cancel, deadline, caller, chain).await {
         Ok(Ok(Some(values))) => values,
         Ok(Ok(None)) => return Verdict::Unchanged,
         Ok(Err(e)) => {
             tracing::warn!(slot, error = %strip_traceback(&e), "slot chain failed");
-            return Verdict::Unchanged;
+            return no_verdict(stage, slot);
         }
         Err(msg) => {
             tracing::warn!(slot, reason = msg, "slot chain abandoned");
-            return Verdict::Unchanged;
+            return no_verdict(stage, slot);
         }
     };
 
@@ -125,7 +129,7 @@ pub(super) async fn run_hook(
             }
             Err(e) => {
                 tracing::warn!(slot, error = %strip_traceback(&e), "slot returned a table that is not json");
-                Verdict::Unchanged
+                no_verdict(stage, slot)
             }
         },
         None | Some(LuaValue::Nil) => match returned.next() {
@@ -138,7 +142,7 @@ pub(super) async fn run_hook(
                 returned = other.type_name(),
                 "slot must return a table, nil, or nil plus a reason"
             );
-            Verdict::Unchanged
+            no_verdict(stage, slot)
         }
     }
 }

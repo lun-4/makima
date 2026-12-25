@@ -95,7 +95,7 @@ impl AgentApiError {
             Self::SessionLevelOption => {
                 "yolo and plugin options belong to the session; set them on its root agent"
             }
-            Self::StaleTurn => "after_turn is not the agent's latest settled turn",
+            Self::StaleTurn => "after_turn is not the agent's latest turn that ran",
             Self::RestrictedModeChange => "restricted agents cannot change mode",
             Self::NotDescendantOfCaller => "agent is not a descendant of the caller",
             Self::ForeignAgentReference => "agent reference belongs to another runtime",

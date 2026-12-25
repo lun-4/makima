@@ -5,7 +5,9 @@ use std::sync::Arc;
 use makima_agent::types::InlineStyle;
 use makima_agent::{SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle};
 use makima_lua_macro::{lua_class, lua_fn};
-use mlua::{AnyUserData, FromLua, Function, Lua, Result as LuaResult, Value as LuaValue};
+use mlua::{
+    AnyUserData, FromLua, Function, Lua, RegistryKey, Result as LuaResult, Value as LuaValue,
+};
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Unexpected, Visitor};
 use serde::ser::SerializeSeq;
@@ -25,31 +27,11 @@ const STYLE_EXPECTED: &str = "nil, a string name, or a table {fg?, bg?, bold?, .
 pub(crate) struct BufferStore {
     buffers: Vec<Arc<SharedBuf>>,
     live_buf: Option<Arc<SharedBuf>>,
-    slots: Vec<HandlerSlot>,
-}
-
-/// `buf:on(...)` roots a Lua closure from the Rust side, and that closure
-/// usually captures its own handle. The Lua GC cannot see this cycle, so
-/// each registration is tracked on the task that made it and `clear`
-/// (TaskScope drop) breaks the cycle when the task retires.
-pub(crate) enum HandlerSlot {
-    Click(Arc<SharedBuf>),
-    Change(Arc<SharedBuf>),
-}
-
-impl HandlerSlot {
-    fn clear(&self) {
-        match self {
-            Self::Click(buf) => buf.clear_click(),
-            Self::Change(buf) => buf.clear_on_change(),
-        }
-    }
-}
-
-fn track_slot(lua: &Lua, slot: HandlerSlot) {
-    if let Some(h) = lua.app_data_ref::<TaskHandle>() {
-        lock_cell(&h).bufs.track(slot);
-    }
+    /// `buf:on("click", ...)` roots a Lua closure from the Rust side, and that
+    /// closure usually captures its own handle. The Lua GC cannot see this
+    /// cycle, so each buffer with a handler is tracked on the task that set it
+    /// and `clear` (TaskScope drop) breaks the cycle when the task retires.
+    clickable: Vec<Arc<SharedBuf>>,
 }
 
 impl BufferStore {
@@ -57,7 +39,7 @@ impl BufferStore {
         Self {
             buffers: Vec::new(),
             live_buf: None,
-            slots: Vec::new(),
+            clickable: Vec::new(),
         }
     }
 
@@ -75,13 +57,13 @@ impl BufferStore {
         handle
     }
 
-    pub fn track(&mut self, slot: HandlerSlot) {
-        self.slots.push(slot);
+    pub fn track_click(&mut self, buf: Arc<SharedBuf>) {
+        self.clickable.push(buf);
     }
 
     pub fn clear(&mut self) {
-        for slot in self.slots.drain(..) {
-            slot.clear();
+        for buf in self.clickable.drain(..) {
+            buf.clear_click();
         }
         self.buffers.clear();
         self.live_buf = None;
@@ -93,33 +75,25 @@ impl BufferStore {
 }
 
 /// The click handler lives on the `SharedBuf` itself, so every handle
-/// wrapping the same buf (clones, replies, restores, foreign wrappers from
-/// `on_live_buf`) routes clicks to the one handler the owner registered.
+/// wrapping the same buf (clones, replies, restores) routes clicks to the one
+/// handler the owner registered.
 #[derive(Clone)]
 pub(crate) struct BufHandle {
     pub buf: Arc<SharedBuf>,
 }
 
 impl BufHandle {
-    /// Wraps a buf owned by another task, e.g. a child tool's live buf
-    /// delivered through `on_live_buf`. Clicks still reach the owner's
-    /// handler.
-    pub(crate) fn foreign(buf: Arc<SharedBuf>) -> Self {
-        Self { buf }
-    }
-
-    pub(crate) fn click_fn(&self) -> Option<Function> {
-        click_fn(&self.buf)
-    }
-
-    fn set_click(&self, f: Function) {
-        self.buf.set_click(Arc::new(f));
+    /// The frontend holds the buf too, so the handler goes there by key: the
+    /// drop of a [`Function`] would wait for the VM.
+    fn set_click(&self, lua: &Lua, f: Function) -> LuaResult<()> {
+        self.buf.set_click(Arc::new(lua.create_registry_value(f)?));
+        Ok(())
     }
 }
 
-pub(crate) fn click_fn(buf: &SharedBuf) -> Option<Function> {
-    let f = buf.click()?.downcast::<Function>().ok()?;
-    Some((*f).clone())
+pub(crate) fn click_fn(lua: &Lua, buf: &SharedBuf) -> Option<Function> {
+    let key = buf.click()?.downcast::<RegistryKey>().ok()?;
+    lua.registry_value(&key).ok()
 }
 
 /// The buf a tool reply or restore return uses as its body: the value
@@ -233,13 +207,11 @@ fn get_lines(lua: &Lua, this: &BufHandle) -> LuaResult<LuaValue> {
 ///   on chrome or outside the content. Transcript buffers deliver clicks
 ///   here; float windows deliver them from `win:recv()` as a `click` event
 ///   that also carries `col`.
-/// - "change": fires synchronously after every mutation (`line`,
-///   `lines`, `set_lines`). Must not yield.
 ///
 /// Calling `on()` again for the same event replaces the previous handler.
 ///
-/// @param event string Event name: "click" or "change".
-/// @param callback function Handler function. For "click", receives a click-event table. For "change", receives no arguments.
+/// @param event string Event name: "click".
+/// @param callback function Handler function. Receives a click-event table.
 /// @return
 /// @example
 /// buf:on("click", function(ev)
@@ -249,43 +221,13 @@ fn get_lines(lua: &Lua, this: &BufHandle) -> LuaResult<LuaValue> {
 fn on(lua: &Lua, this: &BufHandle, event: String, callback: Function) -> LuaResult<()> {
     match event.as_str() {
         "click" => {
-            this.set_click(callback);
-            track_slot(lua, HandlerSlot::Click(Arc::clone(&this.buf)));
-            Ok(())
-        }
-        // Change callbacks fire inline from buf mutations, so they
-        // must not yield or mutate this buffer.
-        "change" => {
-            this.buf.set_on_change(move || {
-                if let Err(e) = callback.call::<()>(()) {
-                    tracing::warn!(error = %e, "buf change callback failed");
-                }
-            });
-            track_slot(lua, HandlerSlot::Change(Arc::clone(&this.buf)));
+            this.set_click(lua, callback)?;
+            if let Some(task) = lua.app_data_ref::<TaskHandle>() {
+                lock_cell(&task).bufs.track_click(Arc::clone(&this.buf));
+            }
             Ok(())
         }
         _ => Err(mlua::Error::runtime(format!("unsupported event: {event}"))),
-    }
-}
-
-/// Programmatically fires the buffer's click handler with event {ev}.
-/// Does nothing if no click handler is registered. Useful for testing
-/// or simulating user interaction from code.
-///
-/// @param ev table Click event table passed to the handler.
-/// @return
-/// @example
-/// buf:click({ row = 1 })
-#[lua_fn]
-async fn click(_lua: Lua, this: mlua::UserDataRef<BufHandle>, ev: LuaValue) -> LuaResult<()> {
-    // Extract the handler before the await: holding the UserDataRef
-    // across it would block the handler's own calls back into this buf
-    // (mlua `send` borrows are exclusive).
-    let f = this.click_fn();
-    drop(this);
-    match f {
-        Some(f) => f.call_async::<()>(ev).await,
-        None => Ok(()),
     }
 }
 
@@ -360,7 +302,7 @@ lua_class! {
     /// buf:line("hello")
     /// buf:line({ { "world", "bold" } })
     /// ```
-    "makima.ui.Buf" => BufHandle, DOCS [line, lines, set_lines, len, get_lines, on, click, blit]
+    "makima.ui.Buf" => BufHandle, DOCS [line, lines, set_lines, len, get_lines, on, blit]
 }
 
 /// A buffer line as Lua writes it: a plain string, or a sequence of
@@ -547,10 +489,6 @@ impl Serialize for SpanRef<'_> {
     }
 }
 
-pub(crate) fn line_to_lua(lua: &Lua, line: &SnapshotLine) -> LuaResult<LuaValue> {
-    to_lua(lua, &LineRef(line))
-}
-
 pub(crate) fn lines_to_lua(lua: &Lua, lines: &[SnapshotLine]) -> LuaResult<LuaValue> {
     to_lua(lua, &LinesRef(lines))
 }
@@ -574,6 +512,7 @@ fn parse_hex_color(s: &str) -> Option<(u8, u8, u8)> {
 mod tests {
     use super::*;
     use crate::api::util::lua_serde::from_lua;
+    use crate::test_support::HANG_GUARD;
     use test_case::test_case;
 
     const UNKNOWN_FIELD_MSG: &str = "unknown field `fromat`";
@@ -810,12 +749,15 @@ mod tests {
         assert!(lines[3].spans.is_empty());
     }
 
-    #[test]
-    fn buf_on_unsupported_event_errors() {
+    #[test_case("hover" ; "unknown")]
+    #[test_case("change" ; "removed")]
+    fn buf_on_unsupported_event_errors(event: &str) {
         let lua = test_lua();
         set_buf_global(&lua);
 
-        let result = lua.load(r#"buf:on("hover", function() end)"#).exec();
+        let result = lua
+            .load(format!(r#"buf:on("{event}", function() end)"#))
+            .exec();
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(err.contains("unsupported event"), "got: {err}");
@@ -839,110 +781,46 @@ mod tests {
             let ud: mlua::AnyUserData = lua.globals().get("buf").unwrap();
             ud.borrow::<BufHandle>().unwrap().clone()
         };
-        assert!(handle.click_fn().is_none());
+        assert!(click_fn(&lua, &handle.buf).is_none());
 
         lua.load(r#"buf:on("click", function() return 1 end)"#)
             .exec()
             .unwrap();
-        let first = handle.click_fn().expect("handler stored in handle slot");
+        let first = click_fn(&lua, &handle.buf).expect("handler stored in handle slot");
 
         lua.load(r#"buf:on("click", function() return 2 end)"#)
             .exec()
             .unwrap();
-        let second = handle
-            .click_fn()
-            .expect("second on() replaces, not removes");
+        let second = click_fn(&lua, &handle.buf).expect("second on() replaces, not removes");
         assert_ne!(
             first.call::<i64>(()).unwrap(),
             second.call::<i64>(()).unwrap()
         );
     }
 
+    /// The frontend holds the buffers it shows, and lets go of them whenever.
     #[test]
-    fn buf_click_invokes_own_handler_and_noops_without_one() {
+    fn a_clickable_buffer_drops_while_lua_is_busy() {
         let lua = test_lua();
         set_buf_global(&lua);
-
-        smol::block_on(async {
-            lua.load(r#"buf:click({ row = 3 })"#)
-                .exec_async()
-                .await
-                .expect("click without handler is a no-op");
-
-            lua.load(
-                r#"
-                clicked_row = nil
-                buf:on("click", function(ev) clicked_row = ev.row end)
-                buf:click({ row = 3 })
-                "#,
-            )
-            .exec_async()
-            .await
-            .unwrap();
-        });
-        let row: i64 = lua.globals().get("clicked_row").unwrap();
-        assert_eq!(row, 3);
-    }
-
-    /// A foreign wrapper (the shape `on_live_buf` hands to a batch) must
-    /// route clicks to the handler the owning task registered: the click
-    /// slot lives on the SharedBuf, not on any one handle.
-    #[test]
-    fn foreign_handle_shares_click_handler() {
-        let lua = test_lua();
-        set_buf_global(&lua);
-        lua.load(r#"buf:on("click", function(ev) clicked_row = ev.row end)"#)
+        let handle = lua.globals().get::<AnyUserData>("buf").unwrap();
+        lua.load(r#"buf:on("click", function() end)"#)
             .exec()
             .unwrap();
+        let shown = handle.take::<BufHandle>().unwrap();
+        lua.remove_app_data::<BufferStore>();
 
-        let buf = lua
-            .globals()
-            .get::<mlua::AnyUserData>("buf")
-            .unwrap()
-            .borrow::<BufHandle>()
-            .map(|h| Arc::clone(&h.buf))
-            .unwrap();
-        lua.globals()
-            .set(
-                "foreign",
-                lua.create_userdata(BufHandle::foreign(buf)).unwrap(),
-            )
-            .unwrap();
-
-        smol::block_on(async {
-            lua.load(r#"foreign:click({ row = 7 })"#)
-                .exec_async()
-                .await
-                .unwrap();
+        let (done, is_done) = flume::bounded(1);
+        let dropped = lua.exec_raw_lua(|_| {
+            std::thread::spawn(move || {
+                assert_eq!(Arc::strong_count(&shown.buf), 1);
+                drop(shown);
+                let _ = done.send(());
+            });
+            is_done.recv_timeout(HANG_GUARD)
         });
-        let row: i64 = lua.globals().get("clicked_row").unwrap();
-        assert_eq!(row, 7);
-    }
 
-    /// A handler must be able to call back into its own buf (every
-    /// ToolView toggle does), so the click method may not hold the
-    /// userdata borrow across the handler call.
-    #[test]
-    fn buf_click_handler_can_mutate_own_buf() {
-        let lua = test_lua();
-        set_buf_global(&lua);
-
-        smol::block_on(async {
-            lua.load(
-                r#"
-                buf:on("click", function() buf:set_lines({ { { "toggled" } } }) end)
-                buf:click({ row = 1 })
-                "#,
-            )
-            .exec_async()
-            .await
-            .expect("handler mutating its own buf must not fail borrow");
-        });
-        let text: String = lua
-            .load(r#"return buf:get_lines()[1][1][1]"#)
-            .eval()
-            .unwrap();
-        assert_eq!(text, "toggled");
+        assert_eq!(dropped, Ok(()));
     }
 
     #[test]
@@ -980,31 +858,5 @@ mod tests {
 
         let err = lua.load(code).exec().unwrap_err().to_string();
         assert!(err.contains(expected), "expected {expected:?} in: {err}");
-    }
-
-    #[test]
-    fn buf_on_change_fires_for_mutations_without_recursion() {
-        let lua = test_lua();
-        set_buf_global(&lua);
-
-        lua.load(
-            r#"
-            changes = 0
-            buf:on("change", function()
-                changes = changes + 1
-                -- Mutating the watched buf must not recurse.
-                if changes == 1 then buf:line("from-watcher") end
-            end)
-            buf:line("a")
-            buf:lines({ "b", "c" })
-            buf:set_lines({ "x" })
-            "#,
-        )
-        .exec()
-        .unwrap();
-
-        // line + 2x lines + set_lines = 4; the recursive append was dropped.
-        let changes: i64 = lua.globals().get("changes").unwrap();
-        assert_eq!(changes, 4);
     }
 }

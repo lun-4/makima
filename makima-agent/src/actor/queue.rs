@@ -157,11 +157,11 @@ impl ActorQueue {
         }
     }
 
-    pub(super) fn has_prepared_turn(&self, turn_id: TurnId) -> bool {
-        self.items.lock_unpoisoned().iter().any(|work| {
-            matches!(work, ActorWork::Turn(admission)
-                if admission.turn_id == turn_id && admission.admission.is_some())
-        })
+    pub(super) fn contains_turn(&self, turn_id: TurnId) -> bool {
+        self.items
+            .lock_unpoisoned()
+            .iter()
+            .any(|work| matches!(work, ActorWork::Turn(admission) if admission.turn_id == turn_id))
     }
 
     pub fn replace_turn_input(

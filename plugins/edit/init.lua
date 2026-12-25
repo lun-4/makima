@@ -143,7 +143,7 @@ end
 -- Mirrors the standalone Rust diff render (code_view.rs): numbered gutter
 -- on removed lines, blank gutter + `+` on added lines, and no truncation
 -- ever, a diff is exactly the change and hiding part of it lies.
-local function diff_view(blocks, path)
+local function diff_view(blocks, path, note)
   local buf = makima.ui.buf()
   local view = ToolView.new(buf, { max_lines = math.huge, keep = "head" })
   resolve_block_nrs(blocks, path)
@@ -161,6 +161,9 @@ local function diff_view(blocks, path)
     append(block.old, "diff_old", "- ", block.nr)
     append(block.new, "diff_new", "+ ", not has_old and block.nr or nil)
   end
+  if note then
+    view:append({ { note, "dim" } })
+  end
   view:finish()
   local ext = (path or ""):match("%.([^%.]+)$")
   if #jobs > 0 and ext then
@@ -169,12 +172,13 @@ local function diff_view(blocks, path)
   return buf
 end
 
+-- The last line of a saved {output} says what was too large to save with it.
 local function diff_restore(blocks_from)
   return function(input, output, is_error, ctx)
     if is_error then
       return ToolView.restore(output, ToolView.tool_opts(ctx, "write"))
     end
-    return diff_view(blocks_from(input), input.path)
+    return diff_view(blocks_from(input), input.path, output:match("\n([^\n]+)$"))
   end
 end
 

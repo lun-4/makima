@@ -13,6 +13,7 @@ use event_listener::Event;
 use flume::{Receiver, Sender, TrySendError};
 use makima_config::ToolKey;
 use makima_domain::add_cost;
+use makima_domain::calls::ChildCalls;
 use makima_domain::id::MakimaId;
 pub use makima_domain::id::{AgentId, TurnId};
 use makima_domain::{ModelId, Post};
@@ -26,6 +27,7 @@ use strum::Display;
 use tracing::warn;
 
 use crate::HistorySnapshot;
+use crate::calls::{Answers, CallRef};
 use crate::paths::relative_path;
 use crate::session::AnswerKey;
 
@@ -235,9 +237,8 @@ fn display_path(path: &str) -> String {
 }
 
 impl ToolOutput {
-    /// Short header suffix summarizing the output, e.g. `12 lines`.
-    /// The UI uses it on tool completion, and `makima.agent.call_tool` falls
-    /// back to it when the tool's reply has no annotation of its own.
+    /// Short header suffix summarizing the output, e.g. `12 lines`, for a reply
+    /// that has no annotation of its own.
     pub fn annotation(&self) -> Option<String> {
         match self {
             Self::ReadCode {
@@ -317,21 +318,11 @@ impl ToolOutput {
         }
     }
 
-    /// The text a [`HookStage::Output`] hook may read and rewrite, or `None`
-    /// when the output has none to lend. Only a plain-text shape with no
-    /// `state` qualifies: the other variants render from their own fields, and
-    /// a `state` sidecar is saved with the session and re-rendered on restore,
-    /// so text a hook redacted would come back verbatim after a restart.
-    ///
-    /// One accessor for both directions, so a getter and a setter can never
-    /// drift into letting a hook read text it cannot write back.
-    ///
-    /// [`HookStage::Output`]: crate::tools::HookStage::Output
-    pub fn filterable_text_mut(&mut self) -> Option<&mut String> {
+    /// The text of an output that is text and nothing else besides what goes
+    /// with it. Only such an output is limited.
+    pub fn text_mut(&mut self) -> Option<&mut String> {
         match self {
-            Self::Plain(t) | Self::Markdown(t) | Self::ReadDir(t) if t.state.is_none() => {
-                Some(&mut t.text)
-            }
+            Self::Plain(t) | Self::Markdown(t) | Self::ReadDir(t) => Some(&mut t.text),
             _ => None,
         }
     }
@@ -456,7 +447,8 @@ impl ToolOutput {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolStartEvent {
-    pub id: String,
+    #[serde(flatten)]
+    pub call: CallRef,
     pub tool: Arc<str>,
     pub summary: String,
     pub render_header: Option<BufferSnapshot>,
@@ -464,11 +456,15 @@ pub struct ToolStartEvent {
     pub input: Option<ToolInput>,
     pub raw_input: Option<serde_json::Value>,
     pub output: Option<ToolOutput>,
+    /// What the calls are that this one will make.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub children: Option<ChildCalls>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolDoneEvent {
-    pub id: String,
+    #[serde(flatten)]
+    pub call: CallRef,
     pub tool: Arc<str>,
     pub output: ToolOutput,
     pub is_error: bool,
@@ -477,6 +473,11 @@ pub struct ToolDoneEvent {
     /// `None` for a call that never started executing, like a denied one.
     #[serde(skip)]
     pub run: Option<ToolRun>,
+    /// The host ended the call before its tool could answer.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cut_short: bool,
+    /// Known once the call has settled.
+    pub answers: Answers,
 }
 
 /// What a call executed with and how long the execution alone took, without
@@ -490,26 +491,30 @@ pub struct ToolRun {
 const UNKNOWN_TOOL: &str = "unknown";
 
 impl ToolDoneEvent {
-    pub fn error(id: String, message: impl Into<String>) -> Self {
+    pub fn error(call: impl Into<CallRef>, message: impl Into<String>) -> Self {
+        Self::failed(call, Arc::from(UNKNOWN_TOOL), message)
+    }
+
+    pub fn failed(call: impl Into<CallRef>, tool: Arc<str>, message: impl Into<String>) -> Self {
         let message: String = message.into();
         Self {
-            id,
-            tool: Arc::from(UNKNOWN_TOOL),
+            call: call.into(),
+            tool,
             output: ToolOutput::Plain(message.into()),
             is_error: true,
             annotation: None,
             written_path: None,
             run: None,
+            cut_short: false,
+            answers: Answers::default(),
         }
     }
 
+    /// Where the call wrote. That stays a fact when something made an error of
+    /// its output later, like a hook that denied it.
     pub fn written_path(&self) -> Option<&str> {
-        if self.is_error {
-            return None;
-        }
-        self.written_path
-            .as_deref()
-            .or_else(|| self.output.written_path())
+        let drawn = || self.output.written_path().filter(|_| !self.is_error);
+        self.written_path.as_deref().or_else(drawn)
     }
 
     pub fn wrote_to(&self, plan_path: &Path) -> bool {
@@ -523,7 +528,7 @@ pub fn tool_results(results: Vec<ToolDoneEvent>) -> Message {
     let mut images = Vec::new();
     for r in results {
         content.push(ContentBlock::ToolResult {
-            tool_use_id: r.id,
+            tool_use_id: r.call.id,
             content: r.output.as_text(),
             is_error: r.is_error,
         });
@@ -885,35 +890,25 @@ pub enum AgentEvent {
     /// belongs to a new block.
     ThinkingBlockEnd,
     ToolPending {
-        id: String,
+        #[serde(flatten)]
+        call: CallRef,
         name: String,
     },
     ToolStart(Box<ToolStartEvent>),
     ToolExecutionStart {
-        id: String,
+        #[serde(flatten)]
+        call: CallRef,
     },
-    /// `content` is the **full accumulated output** so far, not a delta.
-    /// Producers must accumulate into a growing buffer and send the whole thing each flush.
-    ToolOutput {
-        id: String,
-        content: String,
-    },
+    /// The one end of a call, whoever made it. A call that left its turn ends
+    /// apart from it, so frontends handle that before the run filter.
     ToolDone(Box<ToolDoneEvent>),
     /// A running call moved off its turn. The row stays in the chat and a
     /// `/tasks` entry appears under `summary`.
     ToolMoved {
-        id: String,
+        #[serde(flatten)]
+        call: CallRef,
         tool: Arc<str>,
         summary: String,
-    },
-    /// The final result of a moved call. It travels apart from the turn that
-    /// took the receipt, so frontends handle it before the run filter.
-    BackgroundDone(Box<ToolDoneEvent>),
-    /// A moved call's work died without a result.
-    BackgroundLost {
-        id: String,
-        tool: Arc<str>,
-        reason: String,
     },
     TurnComplete(Box<TurnCompleteEvent>),
     ToolResultsSubmitted {
@@ -987,15 +982,28 @@ pub enum AgentEvent {
         message: String,
     },
     PermissionRequest {
-        id: String,
+        #[serde(flatten)]
+        call: CallRef,
         ask: AnswerKey,
+        /// What the rules know the permission by. A tool can ask on behalf of
+        /// another one.
         tool: ToolKey,
         scopes: Vec<String>,
+        /// The tool that was called, and what it was called with.
+        called: Arc<str>,
+        input: Arc<serde_json::Value>,
+    },
+    /// Nobody waits for the answer to {ask} anymore, so its prompt can go.
+    PermissionWithdrawn {
+        #[serde(flatten)]
+        call: CallRef,
+        ask: AnswerKey,
     },
     /// The `question` tool needs structured input from the user through the
     /// host (e.g. an ACP elicitation form) instead of the makima TUI.
     Question {
-        id: String,
+        #[serde(flatten)]
+        call: CallRef,
         ask: AnswerKey,
         questions: serde_json::Value,
     },
@@ -1013,15 +1021,22 @@ pub enum AgentEvent {
     /// A live child was permanently closed and no longer accepts input.
     SubagentClosed,
     Post(Post),
+    /// The output is not what the tool drew anymore, so the body goes.
+    ToolBodyCleared {
+        #[serde(flatten)]
+        call: CallRef,
+    },
     ToolSnapshot {
-        id: String,
+        #[serde(flatten)]
+        call: CallRef,
         snapshot: BufferSnapshot,
         /// Which theme baked these colors. `None` for live output.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         theme_gen: Option<u64>,
     },
     ToolHeaderSnapshot {
-        id: String,
+        #[serde(flatten)]
+        call: CallRef,
         snapshot: BufferSnapshot,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         theme_gen: Option<u64>,
@@ -1030,13 +1045,15 @@ pub enum AgentEvent {
         agent: Option<String>,
     },
     LiveToolBuf {
-        id: String,
+        #[serde(flatten)]
+        call: CallRef,
         body: Arc<SharedBuf>,
     },
     /// A running tool's header links to this durable agent's chat before
     /// its reply arrives.
     ToolAgentLink {
-        id: String,
+        #[serde(flatten)]
+        call: CallRef,
         agent: String,
     },
     PromptProgress {
@@ -1050,17 +1067,36 @@ pub enum AgentEvent {
     StreamClosed,
 }
 
+impl AgentEvent {
+    /// The call this event is about.
+    pub fn call(&self) -> Option<&CallRef> {
+        match self {
+            Self::ToolStart(start) => Some(&start.call),
+            Self::ToolDone(done) => Some(&done.call),
+            Self::ToolPending { call, .. }
+            | Self::ToolExecutionStart { call }
+            | Self::ToolMoved { call, .. }
+            | Self::PermissionRequest { call, .. }
+            | Self::PermissionWithdrawn { call, .. }
+            | Self::Question { call, .. }
+            | Self::ToolBodyCleared { call }
+            | Self::ToolSnapshot { call, .. }
+            | Self::ToolHeaderSnapshot { call, .. }
+            | Self::LiveToolBuf { call, .. }
+            | Self::ToolAgentLink { call, .. } => Some(call),
+            _ => None,
+        }
+    }
+}
+
 /// Append-only buffer for streaming tool output to the UI. Writers append
 /// under a Mutex, readers get a cheap Arc clone via `read_if_dirty()`.
 pub struct SharedBuf {
     committed: Mutex<Arc<Vec<SnapshotLine>>>,
     dirty: AtomicBool,
-    on_change: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Opaque click handler owned by the Lua layer. It lives on the buffer
-    /// itself, not on any one handle, so every handle wrapping this buf,
-    /// even a foreign wrapper in another task, reaches the same handler.
+    /// itself, not on any one handle, so every handle reaches the same one.
     click: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
-    notifying: AtomicBool,
 }
 
 impl SharedBuf {
@@ -1068,9 +1104,7 @@ impl SharedBuf {
         Self {
             committed: Mutex::new(Arc::new(Vec::new())),
             dirty: AtomicBool::new(false),
-            on_change: Mutex::new(None),
             click: Mutex::new(None),
-            notifying: AtomicBool::new(false),
         }
     }
 
@@ -1086,37 +1120,11 @@ impl SharedBuf {
         *self.click.lock_unpoisoned() = None;
     }
 
-    /// Fires synchronously after every `append`/`set_lines`, on the
-    /// mutating thread. The callback must not mutate this buffer; recursive
-    /// notifications are silently dropped. One slot only: a second call
-    /// replaces the previous watcher.
-    pub fn set_on_change(&self, f: impl Fn() + Send + Sync + 'static) {
-        *self.on_change.lock_unpoisoned() = Some(Arc::new(f));
-    }
-
-    /// A watcher keeps everything it captured alive for as long as it is
-    /// installed, so owners must clear it once the watching task retires.
-    pub fn clear_on_change(&self) {
-        *self.on_change.lock_unpoisoned() = None;
-    }
-
-    fn notify_change(&self) {
-        if self.notifying.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let cb = self.on_change.lock_unpoisoned().clone();
-        if let Some(cb) = cb {
-            cb();
-        }
-        self.notifying.store(false, Ordering::Release);
-    }
-
     pub fn append(&self, line: SnapshotLine) {
         let mut guard = self.committed.lock_unpoisoned();
         Arc::make_mut(&mut guard).push(line);
         drop(guard);
         self.dirty.store(true, Ordering::Release);
-        self.notify_change();
     }
 
     pub fn set_lines(&self, lines: Vec<SnapshotLine>) {
@@ -1124,7 +1132,6 @@ impl SharedBuf {
         *guard = Arc::new(lines);
         drop(guard);
         self.dirty.store(true, Ordering::Release);
-        self.notify_change();
     }
 
     pub fn len(&self) -> usize {
@@ -1349,25 +1356,6 @@ impl RunLedger {
     }
 }
 
-#[derive(Clone)]
-pub struct SubagentCancel(Arc<dyn Fn() + Send + Sync>);
-
-impl SubagentCancel {
-    pub fn new(cancel: impl Fn() + Send + Sync + 'static) -> Self {
-        Self(Arc::new(cancel))
-    }
-
-    pub fn cancel(&self) {
-        (self.0)();
-    }
-}
-
-impl std::fmt::Debug for SubagentCancel {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("SubagentCancel")
-    }
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct SubagentInfo {
     #[serde(skip)]
@@ -1386,9 +1374,6 @@ pub struct SubagentInfo {
     /// the parent's settings.
     #[serde(skip)]
     pub opts: Option<makima_providers::ModelSettings>,
-    /// Cancel currently executing and queued work without closing the session.
-    #[serde(skip)]
-    pub cancel: Option<SubagentCancel>,
 }
 
 #[cfg(test)]
@@ -1464,6 +1449,11 @@ impl EventSender {
     /// actor admission.
     pub fn new(tx: Sender<Envelope>) -> Self {
         Self::with_identity(tx, None)
+    }
+
+    /// A sender nobody listens to.
+    pub fn unheard() -> Self {
+        Self::new(flume::unbounded().0)
     }
 
     pub fn with_identity(tx: Sender<Envelope>, identity: Option<ActorWorkIdentity>) -> Self {
@@ -1838,28 +1828,6 @@ mod tests {
         assert_eq!(output.annotation().as_deref(), expected);
     }
 
-    const FILTERABLE_TEXT: &str = "body";
-
-    fn text_with_state() -> TextOutput {
-        TextOutput {
-            text: FILTERABLE_TEXT.into(),
-            instructions: None,
-            state: Some(serde_json::json!({ "text": FILTERABLE_TEXT })),
-        }
-    }
-
-    #[test_case(ToolOutput::Plain(FILTERABLE_TEXT.into()),   Some(FILTERABLE_TEXT) ; "plain_without_state_lends_text")]
-    #[test_case(ToolOutput::Plain(text_with_state()),        None                  ; "plain_with_state_withholds_text")]
-    #[test_case(ToolOutput::Markdown(text_with_state()),     None                  ; "markdown_with_state_withholds_text")]
-    #[test_case(ToolOutput::ReadDir(FILTERABLE_TEXT.into()), Some(FILTERABLE_TEXT) ; "read_dir_without_state_lends_text")]
-    #[test_case(ToolOutput::Diff { path: "a.rs".into(), before: String::new(), after: String::new(), summary: FILTERABLE_TEXT.into() }, None ; "diff_withholds_text")]
-    fn filterable_text_needs_text_to_be_the_sole_representation(
-        mut output: ToolOutput,
-        expected: Option<&str>,
-    ) {
-        assert_eq!(output.filterable_text_mut().map(|t| t.as_str()), expected);
-    }
-
     #[test_case(None ; "no_stop_reason")]
     #[test_case(Some(StopReason::ToolUse) ; "tool_use")]
     fn stop_reason_without_its_own_ending_becomes_end_turn(stop: Option<StopReason>) {
@@ -1890,22 +1858,6 @@ mod tests {
         assert_eq!(failure.diagnostic, expected_diagnostic);
         assert_eq!(failure.user_message, expected_user_message);
         assert_eq!(failure.retryable, expected_retryable);
-    }
-
-    #[test]
-    fn clear_on_change_stops_notifications() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let buf = SharedBuf::new();
-        let fired = Arc::new(AtomicUsize::new(0));
-        let f = Arc::clone(&fired);
-        buf.set_on_change(move || {
-            f.fetch_add(1, Ordering::SeqCst);
-        });
-        buf.append(SnapshotLine { spans: vec![] });
-        assert_eq!(fired.load(Ordering::SeqCst), 1);
-        buf.clear_on_change();
-        buf.append(SnapshotLine { spans: vec![] });
-        assert_eq!(fired.load(Ordering::SeqCst), 1);
     }
 
     /// Search and the UI's error-dedup guard depend on this exact shape:
@@ -2010,22 +1962,26 @@ mod tests {
     fn tool_results_builds_message_with_tool_result_blocks() {
         let msg = tool_results(vec![
             ToolDoneEvent {
-                id: "t1".into(),
+                call: "t1".into(),
                 tool: Arc::from("bash"),
                 output: ToolOutput::Plain("ok".into()),
                 is_error: false,
                 annotation: None,
                 written_path: None,
                 run: None,
+                cut_short: false,
+                answers: Default::default(),
             },
             ToolDoneEvent {
-                id: "t2".into(),
+                call: "t2".into(),
                 tool: Arc::from("read"),
                 output: ToolOutput::Plain("fail".into()),
                 is_error: true,
                 annotation: None,
                 written_path: None,
                 run: None,
+                cut_short: false,
+                answers: Default::default(),
             },
         ]);
         assert!(matches!(msg.role, Role::User));
@@ -2048,13 +2004,15 @@ mod tests {
             text: "[image: pic.png 1KB]".into(),
         };
         let done = |id: &str, output: ToolOutput| ToolDoneEvent {
-            id: id.into(),
+            call: id.into(),
             tool: Arc::from("t"),
             output,
             is_error: false,
             annotation: None,
             written_path: None,
             run: None,
+            cut_short: false,
+            answers: Default::default(),
         };
 
         let msg = tool_results(vec![
@@ -2174,15 +2132,17 @@ mod tests {
     }
 
     #[test]
-    fn wrote_to_checks_path_and_error_flag() {
+    fn wrote_to_checks_the_path_and_not_the_later_error() {
         let ok_event = ToolDoneEvent {
-            id: "id".into(),
+            call: "id".into(),
             tool: Arc::from("write"),
             output: ToolOutput::Plain("wrote 10 bytes".into()),
             is_error: false,
             annotation: None,
             written_path: Some("/plans/slug.md".into()),
             run: None,
+            cut_short: false,
+            answers: Default::default(),
         };
         assert!(!ok_event.wrote_to(Path::new("/plans/other.md")));
 
@@ -2190,7 +2150,7 @@ mod tests {
             is_error: true,
             ..ok_event
         };
-        assert!(!err_event.wrote_to(Path::new("/plans/slug.md")));
+        assert!(err_event.wrote_to(Path::new("/plans/slug.md")));
     }
 
     #[test_case(100, 10, 2, 89 ; "middle_of_file")]
@@ -2291,8 +2251,13 @@ mod tests {
         ; "falls_back_to_output"
     )]
     #[test_case(
-        ToolOutput::Plain("failed".into()), Some("/some/path".into()), true, None
-        ; "none_when_error"
+        ToolOutput::Plain("failed".into()), Some("/some/path".into()), true, Some("/some/path")
+        ; "an_error_after_the_write"
+    )]
+    #[test_case(
+        ToolOutput::Diff { path: "/diff/path".into(), before: String::new(), after: String::new(), summary: String::new() },
+        None, true, None
+        ; "a_diff_that_failed"
     )]
     fn tool_done_written_path(
         output: ToolOutput,
@@ -2301,13 +2266,15 @@ mod tests {
         expected: Option<&str>,
     ) {
         let event = ToolDoneEvent {
-            id: "id".into(),
+            call: "id".into(),
             tool: Arc::from("tool"),
             output,
             is_error,
             annotation: None,
             written_path,
             run: None,
+            cut_short: false,
+            answers: Default::default(),
         };
         assert_eq!(event.written_path(), expected);
     }

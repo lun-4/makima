@@ -13,6 +13,7 @@ use makima_storage::session_state::{
 };
 use serde_json::{Value, json};
 
+use super::inbox::InstructionInbox;
 use super::limits::{MAX_DELIVERY_BATCH, MAX_DELIVERY_BATCH_BYTES, MAX_DELIVERY_PREVIEW_BYTES};
 use super::{
     ActorEvent, ActorInner, ActorLifecycle, ActorOperation, AgentActorHandle, TurnOrigin,
@@ -425,13 +426,15 @@ pub(super) fn publish(inner: &ActorInner, ticket: &TurnTicket) {
     else {
         return;
     };
-    if matches!(
-        ticket.peek_result().map(|result| result.outcome),
-        Some(TurnOutcome::Cancelled {
-            reason: TurnCancellationReason::Closed | TurnCancellationReason::Shutdown,
-            ..
-        })
-    ) {
+    if ticket.known_to_user_only()
+        || matches!(
+            ticket.peek_result().map(|result| result.outcome),
+            Some(TurnOutcome::Cancelled {
+                reason: TurnCancellationReason::Closed | TurnCancellationReason::Shutdown,
+                ..
+            })
+        )
+    {
         return;
     }
     let policy = {
@@ -781,6 +784,37 @@ pub(super) fn settle(inner: &ActorInner, turn_id: TurnId, reason: Option<TurnCan
     }
 }
 
+/// Drops the continuation {turn_id} when nothing is left for it: every report
+/// it was started for was withdrawn, and no message joined it.
+pub(super) fn abandon(state: &mut super::ActorState, turn_id: TurnId) -> bool {
+    let withdrawn = state
+        .delivery_runs
+        .get(&turn_id)
+        .is_some_and(|batch| batch.iter().all(|id| !state.deliveries.contains_key(id)));
+    let abandoned = withdrawn
+        && state
+            .instructions
+            .get(&turn_id)
+            .is_none_or(|inbox| inbox.pending.is_empty());
+    if abandoned {
+        state.delivery_runs.remove(&turn_id);
+        state.instructions.remove(&turn_id);
+    }
+    abandoned
+}
+
+/// The reports that the continuation {turn_id} is limited to. One that a
+/// message joined has no limit: its sender gets the result of the turn, which
+/// has to include whatever the message set off.
+pub(super) fn own_batch(state: &super::ActorState, turn_id: TurnId) -> Option<&Vec<MakimaId>> {
+    state.delivery_runs.get(&turn_id).filter(|_| {
+        state
+            .instructions
+            .get(&turn_id)
+            .is_none_or(|inbox| !inbox.ticket.end_awaited())
+    })
+}
+
 pub(super) fn drain(inner: &Arc<ActorInner>, turn_id: TurnId) -> Vec<Message> {
     let mut messages = Vec::new();
     commit(inner, turn_id, &mut |message| messages.push(message));
@@ -798,7 +832,7 @@ pub(super) fn commit(inner: &Arc<ActorInner>, turn_id: TurnId, commit: &mut dyn 
     {
         return;
     }
-    let eligible = state.delivery_runs.get(&turn_id).cloned();
+    let eligible = own_batch(&state, turn_id).cloned();
     if eligible.is_none()
         && state
             .instructions
@@ -937,6 +971,11 @@ pub(super) fn schedule(inner: &Arc<ActorInner>, state: &mut super::ActorState) {
         },
         presentation_id,
     );
+    let mut inbox = InstructionInbox::new(ticket.clone(), presentation_id);
+    inbox.operation = id;
+    inbox.submit_operation = Some(id);
+    inbox.batchable = true;
+    state.instructions.insert(turn_id, inbox);
     state.operations.push_back(ActorOperation::Turn {
         id,
         input: Box::new(AgentInput::new(String::new(), Vec::new())),

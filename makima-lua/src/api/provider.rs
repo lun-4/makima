@@ -361,10 +361,13 @@ fn spec_error(message: impl fmt::Display) -> mlua::Error {
 /// `stream` returns `{ message, usage, stop_reason }`. A failure returns nil
 /// plus an error: `{ kind = "config", message }` is a configuration error,
 /// such as a missing key or setting, and is not retried; a table with
-/// `status`, `message` and optional `retry_after` seconds is an API error,
-/// and `overflow = true` on it says the request does not fit the model's
-/// context, which the host answers by compacting instead of retrying;
-/// anything else is a transport error. An error is retried only when it
+/// `status`, `message` and optional `retry_after` seconds is an API error;
+/// anything else is a transport error. `overflow = true` on an API error says
+/// the request does not fit the model's context. The host never retries such
+/// an error, whatever `retry` says, and does not compact because of it: the
+/// turn fails with the error kind `context_overflow`. A compaction strategy
+/// gets that kind from `AgentTurn:wait` when a request of its helper does not
+/// fit, and can try again with less. Any other error is retried only when it
 /// names `retry`: `rate_limit`, `transient`, `connect`, `timeout` or `none`.
 /// The bundled `http.classify` names it from the status or the
 /// `makima.net.send` failure. A bare string and a raised error are not

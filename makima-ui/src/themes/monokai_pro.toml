@@ -101,7 +101,7 @@ selection    = "#423f46"
 user_bg            = { bg = "current_line" }
 user               = { fg = "cyan" }
 assistant          = { fg = "foreground" }
-assistant_prefix   = { fg = "pink" }
+assistant_prefix   = { fg = "purple" }
 thinking           = { fg = "comment", modifiers = ["italic"] }
 tool_bg            = { bg = "#252228" }
 tool               = { fg = "foreground" }

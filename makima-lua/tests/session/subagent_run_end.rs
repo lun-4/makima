@@ -91,6 +91,13 @@ register_probe({
 })
 
 register_probe({
+  name = "probe_cancel",
+  handler = function(input, ctx)
+    return makima.json.encode({ ok = assert(session_holder.sess:cancel(ctx)) })
+  end,
+})
+
+register_probe({
   name = "probe_send",
   handler = function(input, ctx)
     local _, err = session_holder.sess:send(ctx, input.message, { when = "queue" })
@@ -442,13 +449,7 @@ fn child_cancellation_keeps_session_open_for_recovery() {
         )
     });
     assert_eq!(entered_rx.recv_timeout(TURN_TIMEOUT).unwrap(), 0);
-    let cancel = loop {
-        let envelope = parent_rx.recv_timeout(TURN_TIMEOUT).unwrap();
-        if let Some(cancel) = envelope.subagent.and_then(|info| info.cancel) {
-            break cancel;
-        }
-    };
-    cancel.cancel();
+    exec_probe(&reg, &commands, &ctx, "probe_cancel", json!({})).unwrap();
     exec_probe(
         &reg,
         &commands,

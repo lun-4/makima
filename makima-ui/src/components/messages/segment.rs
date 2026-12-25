@@ -7,23 +7,24 @@ use crate::terminal_image::InlineImage;
 use crate::wrap;
 use makima_providers::ImageSource;
 
+use super::super::ToolStatus;
 use super::super::code_view::SectionFlags;
 use super::super::tool_display::{HighlightRequest, ToolLines};
 use ratatui::text::{Line, Span};
 use std::cell::Cell;
 
-const INST_SUFFIX: &str = "__inst";
-
-pub fn is_instruction_segment(id: &str) -> bool {
-    id.ends_with(INST_SUFFIX)
-}
-
-pub fn instruction_id(parent_id: &str) -> String {
-    format!("{parent_id}{INST_SUFFIX}")
-}
-
-pub fn instruction_parent(id: &str) -> Option<&str> {
-    id.strip_suffix(INST_SUFFIX)
+/// Names a row for as long as its message is shown. Rows come and go around it,
+/// so an index into them does not.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RowName {
+    /// A message that is not a call, by its index.
+    Message(usize),
+    /// A call, by its id.
+    Call(String),
+    /// The instruction files that a call loaded.
+    Instructions(String),
+    /// The line that stands for the steps of a call, and opens them.
+    Steps(String),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -54,9 +55,14 @@ impl HighlightKey {
 pub(super) struct Segment {
     lines: Vec<Line<'static>>,
     pub images: Vec<InlineImage>,
-    pub tool_id: Option<String>,
-    /// Backlink to the message for clicks on non-tool segments.
-    pub msg_index: Option<usize>,
+    /// `None` for the blank row between two others.
+    pub name: Option<RowName>,
+    /// The message this row belongs to.
+    pub owner: usize,
+    /// Columns this row starts right of the outermost ones.
+    pub indent: u16,
+    /// See [`super::rows::Row::step`].
+    pub step: bool,
     pub truncation: SectionFlags,
     cached_height: Cell<Option<CachedHeight>>,
     pending_highlight: Option<u64>,
@@ -64,7 +70,8 @@ pub(super) struct Segment {
     highlight_key: HighlightKey,
     pub spinner_lines: Vec<(usize, usize)>,
     snapshot_base: Option<usize>,
-    pub content_indent: &'static str,
+    /// Set for tool calls, whose label chip shows it.
+    pub status: Option<ToolStatus>,
     /// Lines were laid out at a width or theme that is no longer current.
     /// Cleared by `set_lines` (whole vector replaced) and up front by
     /// `reflow_segment`; partial splices (`apply_highlight_result`) leave it
@@ -76,26 +83,35 @@ pub(super) struct Segment {
 }
 
 impl Segment {
-    pub fn with_tool(tool_id: String) -> Self {
+    pub fn new(name: RowName, owner: usize) -> Self {
         Self {
-            tool_id: Some(tool_id),
+            name: Some(name),
+            owner,
             ..Self::default()
         }
     }
 
-    pub fn spacer() -> Self {
+    /// A row that shows {lines}, whatever they come from.
+    #[cfg(test)]
+    pub fn drawn(name: Option<RowName>, lines: Vec<Line<'static>>) -> Self {
+        Self {
+            name,
+            lines,
+            ..Self::default()
+        }
+    }
+
+    pub fn spacer(owner: usize) -> Self {
         Self {
             lines: vec![Line::default()],
+            owner,
             ..Self::default()
         }
     }
 
-    pub fn with_lines(lines: Vec<Line<'static>>, msg_index: Option<usize>) -> Self {
-        Self {
-            lines,
-            msg_index,
-            ..Self::default()
-        }
+    /// The columns the text of this row wraps to in a transcript {width} wide.
+    pub fn text_width(&self, width: u16) -> u16 {
+        width.saturating_sub(self.indent)
     }
 
     pub fn lines(&self) -> &[Line<'static>] {
@@ -158,7 +174,7 @@ impl Segment {
         {
             return c.height;
         }
-        let h = wrap::total_rows(&self.lines, width);
+        let h = wrap::total_rows(&self.lines, self.text_width(width));
         self.cached_height.set(Some(CachedHeight {
             at_width: width,
             height: h,
@@ -169,7 +185,7 @@ impl Segment {
     /// Rows the lines really take at `width`, ignoring the cache. Same as
     /// `height` for any segment that is not stale.
     pub fn drawn_height(&self, width: u16) -> u32 {
-        wrap::total_rows(&self.lines, width)
+        wrap::total_rows(&self.lines, self.text_width(width))
     }
 
     /// Maps a display row (after wrapping) back to the source line index.
@@ -181,7 +197,12 @@ impl Segment {
     pub fn grapheme_at(&self, row: u32, col: u16, width: u16) -> Option<(usize, Range<usize>)> {
         let walk = self.rows_from(row, width);
         let line = walk.line()?;
-        let grapheme = wrap::grapheme_at(&self.lines[line], width, row - walk.row, col);
+        let grapheme = wrap::grapheme_at(
+            &self.lines[line],
+            self.text_width(width),
+            row - walk.row,
+            col,
+        );
         Some((line, grapheme))
     }
 
@@ -189,7 +210,7 @@ impl Segment {
     pub fn rows_from(&self, start_row: u32, width: u16) -> RowWalk<'_> {
         let mut walk = RowWalk {
             lines: &self.lines,
-            measure: wrap::Measure::new(width),
+            measure: wrap::Measure::new(self.text_width(width)),
             next_line: 0,
             row: 0,
         };
@@ -246,7 +267,7 @@ impl Segment {
         self.highlight_key = HighlightKey::from_request(tl.highlight.as_ref(), theme_gen);
         self.spinner_lines = tl.spinner_lines;
         self.snapshot_base = tl.snapshot_base;
-        self.content_indent = tl.content_indent;
+        self.status = Some(tl.status);
         self.truncation = tl.truncation;
         self.set_lines(tl.lines);
     }
@@ -267,7 +288,7 @@ impl Segment {
             self.pending_highlight = None;
             self.spinner_lines = tl.spinner_lines;
             self.snapshot_base = tl.snapshot_base;
-            self.content_indent = tl.content_indent;
+            self.status = Some(tl.status);
         } else {
             self.apply_highlight(tl, worker, theme_gen);
         }
@@ -279,18 +300,8 @@ impl Segment {
 
     pub fn apply_highlight_result(&mut self, lines: Vec<Line<'static>>) {
         if let Some((start, end)) = self.highlight_range {
-            let indent = self.content_indent;
-            let indented: Vec<Line<'static>> = lines
-                .into_iter()
-                .map(|mut line| {
-                    if !indent.is_empty() {
-                        line.spans.insert(0, Span::raw(indent));
-                    }
-                    line
-                })
-                .collect();
-            let new_end = start + indented.len();
-            self.lines.splice(start..end, indented);
+            let new_end = start + lines.len();
+            self.lines.splice(start..end, lines);
             self.highlight_range = Some((start, new_end));
             self.shift_after(end, new_end as isize - end as isize);
             self.invalidate_height();
@@ -367,6 +378,14 @@ impl<'a> RowWalk<'a> {
     }
 }
 
+/// A place in the transcript that stays put while rows around it change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Anchor {
+    pub row: RowName,
+    /// Rows below the top of the named row. Negative on the blank row above it.
+    pub offset: i64,
+}
+
 pub(super) struct SegmentCache {
     segments: Vec<Segment>,
     msg_count: usize,
@@ -385,12 +404,24 @@ impl SegmentCache {
         self.msg_count = 0;
     }
 
+    #[cfg(test)]
     pub fn push(&mut self, seg: Segment) {
         self.segments.push(seg);
     }
 
-    pub fn insert(&mut self, pos: usize, seg: Segment) {
-        self.segments.insert(pos, seg);
+    /// Where the rows of message {owner} are, the blank one above it included.
+    pub fn rows_of(&self, owner: usize) -> Range<usize> {
+        let start = self.segments.partition_point(|seg| seg.owner < owner);
+        let end = self.segments.partition_point(|seg| seg.owner <= owner);
+        start..end
+    }
+
+    pub fn take(&mut self, rows: Range<usize>) -> Vec<Segment> {
+        self.segments.drain(rows).collect()
+    }
+
+    pub fn insert_all(&mut self, at: usize, segments: Vec<Segment>) {
+        self.segments.splice(at..at, segments);
     }
 
     pub fn needs_rebuild(&self, msg_len: usize) -> bool {
@@ -421,24 +452,36 @@ impl SegmentCache {
         None
     }
 
-    /// The segment holding `doc_row` and the row's offset inside it. Survives
-    /// a reflow, which a bare document-line offset does not.
-    pub fn anchor_at(&self, doc_row: u32, width: u16) -> Option<(usize, u32)> {
-        let (i, _, start) = self.segment_at_row(doc_row, width)?;
-        Some((i, doc_row - start))
+    /// The row at or below {doc_row} that has a name, and how far {doc_row} is
+    /// from its top. It finds its place again after other rows changed, which a
+    /// bare document-line offset does not.
+    pub fn anchor_at(&self, doc_row: u32, width: u16) -> Option<Anchor> {
+        let (index, _, mut start) = self.segment_at_row(doc_row, width)?;
+        for seg in &self.segments[index..] {
+            if let Some(name) = &seg.name {
+                return Some(Anchor {
+                    row: name.clone(),
+                    offset: i64::from(doc_row) - i64::from(start),
+                });
+            }
+            start = start.saturating_add(seg.height(width));
+        }
+        None
     }
 
-    /// Where `anchor` sits now, clamped in case the reflow shrank the segment
-    /// it points into.
-    pub fn anchor_offset(&self, (idx, rel): (usize, u32), width: u16) -> u32 {
-        let before: u32 = self
-            .segments
-            .iter()
-            .take(idx)
-            .map(|s| s.height(width))
-            .sum();
-        let h = self.segments.get(idx).map_or(0, |s| s.height(width));
-        before + rel.min(h.saturating_sub(1))
+    /// Where {anchor} sits now, clamped in case its row shrank. `None` if the row
+    /// is gone.
+    pub fn anchor_offset(&self, anchor: &Anchor, width: u16) -> Option<u32> {
+        let index = self.find(&anchor.row)?;
+        let last_row = self.segments[index].height(width).saturating_sub(1);
+        let top = i64::from(self.top_of(index, width));
+        let offset = anchor.offset.min(last_row.into());
+        Some(u32::try_from(top + offset).unwrap_or(0))
+    }
+
+    /// The document row that the segment at {index} starts on.
+    pub fn top_of(&self, index: usize, width: u16) -> u32 {
+        self.segments[..index].iter().map(|s| s.height(width)).sum()
     }
 
     pub fn segments(&self) -> &[Segment] {
@@ -457,20 +500,14 @@ impl SegmentCache {
         self.segments.get_mut(idx)
     }
 
-    pub fn find_by_tool_id(&self, id: &str) -> Option<usize> {
+    pub fn find(&self, name: &RowName) -> Option<usize> {
         self.segments
             .iter()
-            .rposition(|s| s.tool_id.as_deref() == Some(id))
+            .rposition(|seg| seg.name.as_ref() == Some(name))
     }
 
     pub fn len(&self) -> usize {
         self.segments.len()
-    }
-
-    pub fn push_spacer_if_needed(&mut self) {
-        if !self.segments.is_empty() {
-            self.segments.push(Segment::spacer());
-        }
     }
 
     pub fn mark_all_width_stale(&mut self) {
@@ -567,6 +604,47 @@ mod tests {
             seg.reuse_highlight(&key(), (1, 3)).is_none(),
             "theme mismatch must force a fresh highlight, not splice old-palette lines"
         );
+    }
+
+    fn rows(rows: &[(Option<RowName>, u32)]) -> SegmentCache {
+        let mut cache = SegmentCache::new();
+        for (name, height) in rows {
+            let lines = (0..*height).map(|_| Line::raw("row")).collect();
+            cache.push(Segment::drawn(name.clone(), lines));
+        }
+        cache
+    }
+
+    #[test_case(0, 1 ; "first_row")]
+    #[test_case(2, 5 ; "blank_row_goes_with_the_one_below")]
+    #[test_case(4, 7 ; "inside_a_row")]
+    #[test_case(5, 7 ; "row_that_shrank")]
+    fn an_anchor_finds_its_row_after_others_changed(doc_row: u32, expected: u32) {
+        const WIDTH: u16 = 80;
+        let first = || Some(RowName::Message(0));
+        let second = || Some(RowName::Call("second".into()));
+        let before = rows(&[(first(), 2), (None, 1), (second(), 3)]);
+        let after = rows(&[
+            (None, 1),
+            (first(), 2),
+            (None, 1),
+            (Some(RowName::Call("new".into())), 1),
+            (None, 1),
+            (second(), 2),
+        ]);
+        let anchor = before.anchor_at(doc_row, WIDTH).unwrap();
+        assert_eq!(after.anchor_offset(&anchor, WIDTH), Some(expected));
+    }
+
+    #[test]
+    fn an_indented_row_wraps_to_what_is_left_of_the_width() {
+        let mut row = Segment::drawn(None, vec![Line::raw("abcdef")]);
+        assert_eq!(row.height(6), 1);
+        row.indent = 2;
+        row.invalidate_height();
+        assert_eq!(row.height(6), 2);
+        assert_eq!(row.source_line_at(1, 6), Some(0));
+        assert_eq!(row.source_line_at(2, 6), None);
     }
 
     #[test_case(4, 6 ; "splice_grows")]

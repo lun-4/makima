@@ -1,5 +1,12 @@
 use super::*;
+use crate::app::queue::REMOVAL_REFUSED;
+use makima_agent::agent::{PromptSlotSource, TurnSetup};
 use test_case::test_case;
+
+const RUNNING_PROMPT: &str = "long task";
+const DELETED_PROMPT: &str = "delete me";
+const KEPT_PROMPT: &str = "keep me";
+const COMPACTION: &str = "compaction";
 
 /// A host turn can start before the app hears of it. Typed input that folds
 /// into that turn must follow its presentation, not the one reserved for a
@@ -281,7 +288,7 @@ fn focused_queue_removes_the_selected_compact_with_a_shared_run_id() {
     actor.push_compact(app.run_id, Some(SECOND.into())).unwrap();
     app.sync_focused_queue();
     app.queue.set_focus_at(1);
-    app.queue.remove_focused();
+    assert!(app.queue.remove_focused());
     let entries = actor.pending_queue();
     assert_eq!(entries.len(), 1);
     assert!(
@@ -316,11 +323,179 @@ fn focused_queue_preserves_compact_and_stale_removal_identity() {
         .unwrap();
     actor.remove_submission(first.id).unwrap();
     assert_eq!(app.queue.focus(), None);
-    app.queue.remove_focused();
+    assert!(app.queue.remove_focused());
     assert_eq!(app.queue.len(), 2);
     assert_eq!(app.queue.panel_entries()[0].text, COMPACT_WITH_GUIDANCE);
     app.queue.set_focus_at(0);
-    app.queue.remove_focused();
+    assert!(app.queue.remove_focused());
     assert_eq!(app.queue.len(), 1);
     assert_eq!(app.queue.panel_entries()[0].text, "after compact");
+}
+
+/// Prepares its turns as every real backend does, and holds each turn and
+/// compaction before it takes any input until {release} sends.
+struct PreparingBackend {
+    entered: flume::Sender<String>,
+    release: flume::Receiver<()>,
+}
+
+impl ActorBackend for PreparingBackend {
+    fn admission_preparation(&self) -> Option<makima_agent::actor::AdmissionPreparation> {
+        let setup = TurnSetup {
+            registry: Arc::new(ToolRegistry::new()),
+            local_tools: Arc::default(),
+            mcp: None,
+            slots: PromptSlotSource::default(),
+            modes: Arc::new(ModeRegistry::builtin()),
+            instructions: false,
+        };
+        Some(setup.preparation())
+    }
+
+    fn run_turn<'a>(
+        &'a mut self,
+        _: ActorHistory<'a>,
+        context: TurnContext,
+        input: AgentInput,
+        _: makima_agent::WorkKind,
+    ) -> BoxFuture<'a, BackendResult> {
+        Box::pin(async move {
+            self.entered.send_async(input.message).await.unwrap();
+            self.release.recv_async().await.unwrap();
+            context.inbox.unwrap().take_initial_submission();
+            BackendResult::EnteredRun(TurnOutcome::completed(
+                context.agent_id,
+                context.turn_id.unwrap(),
+                TokenUsage::default(),
+                1,
+                DoneReason::EndTurn,
+            ))
+        })
+    }
+
+    fn run_compact<'a>(
+        &'a mut self,
+        _: ActorHistory<'a>,
+        _: TurnContext,
+        _: Option<&'a str>,
+    ) -> BoxFuture<'a, BackendResult> {
+        Box::pin(async move {
+            self.entered.send_async(COMPACTION.into()).await.unwrap();
+            self.release.recv_async().await.unwrap();
+            BackendResult::compacted(CompactionOutcome::Completed { context_size: 0 })
+        })
+    }
+}
+
+fn preparing_app() -> (App, flume::Receiver<String>, flume::Sender<()>) {
+    let (entered_tx, entered) = flume::unbounded();
+    let (release, released) = flume::unbounded();
+    let backend = PreparingBackend {
+        entered: entered_tx,
+        release: released,
+    };
+    let root = smol::block_on(
+        AgentManagerHandle::new(Default::default())
+            .unwrap()
+            .create_root_with_config(Some(root_config()), Vec::new(), None, |_| {
+                Ok::<_, String>(Box::new(backend) as Box<dyn ActorBackend>)
+            }),
+    )
+    .unwrap();
+    (app_with_root(root), entered, release)
+}
+
+#[test_case(false, false; "pop_behind_a_turn_in_another_mode")]
+#[test_case(false, true; "enter_behind_a_turn_in_another_mode")]
+#[test_case(true, false; "pop_behind_a_compaction")]
+#[test_case(true, true; "enter_behind_a_compaction")]
+fn a_queued_message_with_its_own_turn_is_deleted(compacting: bool, focused: bool) {
+    let (mut app, entered, release) = preparing_app();
+    let running = if compacting {
+        let actor = root_actor(&app);
+        actor.push_compact(app.run_id, None).unwrap();
+        COMPACTION
+    } else {
+        type_and_submit(&mut app, RUNNING_PROMPT);
+        RUNNING_PROMPT
+    };
+    assert_eq!(wait_for_receiver(&entered, "the first work"), running);
+    if !compacting {
+        set_root_mode(&mut app, Mode::Plan);
+    }
+    let mode = app.root_mode();
+    type_and_submit(&mut app, DELETED_PROMPT);
+    assert_eq!(app.queue.text_messages(), [DELETED_PROMPT]);
+
+    if focused {
+        app.queue.set_focus_at(0);
+        app.update(Msg::Key(key(KeyCode::Enter)));
+    } else {
+        app.update(Msg::Key(kb::POP_QUEUE.to_key_event()));
+    }
+    assert!(app.queue.is_empty());
+    assert_eq!(app.last_notice(), None);
+    assert_eq!(app.root_mode(), mode);
+
+    type_and_submit(&mut app, KEPT_PROMPT);
+    release.send(()).unwrap();
+    assert_eq!(wait_for_receiver(&entered, "the next turn"), KEPT_PROMPT);
+}
+
+/// A started turn holds its message until its setup is done, for example while
+/// an MCP server connects. The queue still lists it then.
+#[test_case(false; "pop")]
+#[test_case(true; "enter")]
+fn a_refused_deletion_is_reported(focused: bool) {
+    let (mut app, entered, release) = preparing_app();
+    type_and_submit(&mut app, RUNNING_PROMPT);
+    wait_for_receiver(&entered, "the first turn");
+    set_root_mode(&mut app, Mode::Plan);
+    type_and_submit(&mut app, KEPT_PROMPT);
+    release.send(()).unwrap();
+    assert_eq!(wait_for_receiver(&entered, "the queued turn"), KEPT_PROMPT);
+
+    if focused {
+        app.queue.set_focus_at(0);
+        app.update(Msg::Key(key(KeyCode::Enter)));
+    } else {
+        app.update(Msg::Key(kb::POP_QUEUE.to_key_event()));
+    }
+    assert_eq!(app.last_notice(), Some(REMOVAL_REFUSED));
+    assert_eq!(app.queue.text_messages(), [KEPT_PROMPT]);
+}
+
+/// The journal refuses a `/compact` removal here, which leaves the entry.
+#[test_case(false; "pop")]
+#[test_case(true; "enter")]
+fn a_refused_compact_deletion_is_reported(focused: bool) {
+    let (mut app, entered, _release) = preparing_app();
+    type_and_submit(&mut app, RUNNING_PROMPT);
+    wait_for_receiver(&entered, "the first turn");
+    let actor = root_actor(&app);
+    actor.push_compact(app.run_id, None).unwrap();
+    let journal = app
+        .command_runtime
+        .target_agent(&app.command_target)
+        .unwrap()
+        .manager()
+        .journal();
+    let reservation = journal.incarnation(actor.agent_id()).reservation;
+    journal.set_incarnation(actor.agent_id(), reservation.wrapping_add(1));
+
+    if focused {
+        app.queue.set_focus_at(0);
+        app.update(Msg::Key(key(KeyCode::Enter)));
+    } else {
+        app.update(Msg::Key(kb::POP_QUEUE.to_key_event()));
+    }
+    assert_eq!(app.last_notice(), Some(REMOVAL_REFUSED));
+    assert_eq!(app.queue.len(), 1);
+}
+
+#[test]
+fn deleting_from_an_empty_queue_says_nothing() {
+    let (mut app, _entered, _release) = preparing_app();
+    app.update(Msg::Key(kb::POP_QUEUE.to_key_event()));
+    assert_eq!(app.last_notice(), None);
 }

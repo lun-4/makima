@@ -2,9 +2,11 @@ use super::*;
 use crate::BUNDLE;
 use crate::components::keybindings::key;
 use crate::model_id;
-use makima_agent::SubmitWhen;
+use makima_agent::memory::LONG_SESSION_BYTES;
+use makima_agent::{EventSender, SubmitWhen};
 use makima_lua::test_support::PluginHostTestExt;
 use makima_providers::PreparedProvider;
+use std::sync::atomic::AtomicBool;
 use test_case::test_case;
 
 const RECOVERY_ACTIVATION_FAILED: &str = "recovery activation failed";
@@ -21,6 +23,57 @@ fn reopen_app(
             harness.runtime(session)
         },
         test,
+    );
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Restore {
+    NotStarted,
+    LuaStillDraws,
+    ResultsWait,
+    Ended,
+}
+
+/// The first frame comes long before the end of a restore, and memory given
+/// back before the end would only fill up again.
+#[test_case(Restore::NotStarted; "not_started")]
+#[test_case(Restore::LuaStillDraws; "lua_still_draws")]
+#[test_case(Restore::ResultsWait; "results_wait")]
+#[test_case(Restore::Ended; "ended")]
+fn load_memory_is_released_once_when_the_restore_ended(restore: Restore) {
+    const MESSAGES: usize = 8;
+    with_event_loop_runtime(
+        |harness| {
+            let mut session = harness.session();
+            for _ in 0..MESSAGES {
+                session.push_message(Message::user("x".repeat(LONG_SESSION_BYTES / MESSAGES)));
+            }
+            session.save(&harness.ctx().storage).unwrap();
+            harness.ctx().spawn_runtime(session, None).unwrap()
+        },
+        |event_loop| {
+            if restore != Restore::NotStarted {
+                let runtime = &mut event_loop.sessions[0];
+                runtime.activate_deferred();
+                // In place of the flag that Lua clears at a time of its own.
+                let restoring = Arc::new(AtomicBool::new(true));
+                runtime.app.restoring = Arc::clone(&restoring);
+                pump_until(event_loop, |event_loop| {
+                    event_loop.sessions[0].handles.events.is_empty()
+                });
+                restoring.store(restore == Restore::LuaStillDraws, Ordering::Relaxed);
+            }
+            let handles = &event_loop.sessions[0].handles;
+            if restore == Restore::ResultsWait {
+                EventSender::new(handles.agent_tx.clone())
+                    .send(AgentEvent::QueueSettled)
+                    .unwrap();
+            }
+            let _ = event_loop.tick();
+            let left_to_release = event_loop.sessions[0].handles.release_load_memory();
+            assert_eq!(left_to_release, restore != Restore::Ended);
+            assert!(!event_loop.sessions[0].handles.release_load_memory());
+        },
     );
 }
 
@@ -1313,7 +1366,7 @@ fn replacement_restore_effects_activate_once_after_publication() {
                 .as_ref()
                 .unwrap()
                 .send(AgentEvent::ToolHeaderSnapshot {
-                    id: TOOL_ID.into(),
+                    call: TOOL_ID.into(),
                     snapshot: header.clone(),
                     theme_gen: None,
                     agent: None,
@@ -1330,7 +1383,7 @@ fn replacement_restore_effects_activate_once_after_publication() {
             assert!(runtime.app.chats[0].has_tool(TOOL_ID));
             while let Some(wake) = event_loop.next_wake(Duration::ZERO) {
                 let restored = matches!(&wake, Wake::Agent(0, event)
-                        if matches!(&event.event, AgentEvent::ToolHeaderSnapshot { id, .. } if id == TOOL_ID));
+                        if matches!(&event.event, AgentEvent::ToolHeaderSnapshot { call, .. } if call.id == TOOL_ID));
                 event_loop.handle_wake(wake).unwrap();
                 if restored {
                     break;
@@ -1697,7 +1750,10 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(
                     assert_eq!(app.selected_agent_id(), Some(root));
                     assert_eq!(app.input_box.buffer.value(), ROOT_DRAFT);
                     app.active_chat = app.agent_chat_index[&child];
+                    app.sync_focused_queue();
                 }
+                let app = &event_loop.sessions[0].app;
+                assert!(app.input_box.is_empty(), "{:?}", app.last_notice());
                 event_loop.handle_input(Event::Key(key::UNDO.to_key_event()));
                 let app = &event_loop.sessions[0].app;
                 assert!(app.input_box.is_empty(), "{:?}", app.last_notice());

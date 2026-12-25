@@ -133,19 +133,13 @@ fn rejected_command_registration_releases_completion_capture(
 }
 
 #[test]
-fn local_callbacks_release_captured_runtime_before_thread_teardown() {
+fn local_describe_releases_captured_runtime_before_thread_teardown() {
     let runtime = Arc::new(());
     let weak = Arc::downgrade(&runtime);
-    let describe_runtime = Arc::clone(&runtime);
-    let handles_runtime = Arc::clone(&runtime);
-    let callbacks = LocalCallbacks::install(
-        move |_, _, _| Some(format!("{describe_runtime:?}")),
-        move |_| Some(handles_runtime.as_ref()).map(|()| (None, None)),
-    );
-    drop(runtime);
+    let describe = LocalDescribe::install(move |_, _, _| Some(format!("{runtime:?}")));
 
     assert!(weak.upgrade().is_some());
-    drop(callbacks);
+    drop(describe);
     assert!(weak.upgrade().is_none());
 }
 
@@ -316,6 +310,7 @@ fn make_lua_tool(permission_scope_kind: Option<PermissionScopeKind>) -> LuaTool 
         enabled_by_default: true,
         audience: ToolAudience::default(),
         resumable: false,
+        children: None,
         kind: None,
         tx,
         plugin: Arc::from("test"),

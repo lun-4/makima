@@ -160,27 +160,39 @@ end
 
 -- The tail is the longest run of last lines within its budget. A last line
 -- over the budget is the whole tail, cut to the part a reply can show, until
--- the next line replaces it.
+-- the next line replaces it. The lines sit in a ring with room for one more
+-- than the budget: a window that slides on through a table makes Luau rebuild
+-- the table over and over.
 local function push_tail(self, line, bytes)
   if bytes > self.tail_bytes or self.tail_cut then
-    self.tail, self.tail_first, self.tail_last, self.tail_used = {}, 1, 0, 0
+    self.tail, self.tail_first, self.tail_last, self.tail_used = {}, 0, -1, 0
   end
   self.tail_cut = bytes > self.tail_bytes
   if self.tail_cut then
     line = (self.last_side == "first" and utf8_prefix or utf8_suffix)(line, self.tail_bytes)
   end
-  local tail = self.tail
+  local tail, size = self.tail, self.tail_lines + 1
   self.tail_last = self.tail_last + 1
-  tail[self.tail_last] = line
+  tail[self.tail_last % size + 1] = line
   self.tail_used = self.tail_used + #line + 1
   while
     self.tail_first <= self.tail_last
     and (self.tail_last - self.tail_first + 1 > self.tail_lines or self.tail_used > self.tail_bytes + 1)
   do
-    self.tail_used = self.tail_used - #tail[self.tail_first] - 1
-    tail[self.tail_first] = nil
+    local slot = self.tail_first % size + 1
+    self.tail_used = self.tail_used - #tail[slot] - 1
+    tail[slot] = nil
     self.tail_first = self.tail_first + 1
   end
+end
+
+-- The lines of the tail in order.
+local function tail_window(self)
+  local lines, size = {}, self.tail_lines + 1
+  for i = self.tail_first, self.tail_last do
+    lines[#lines + 1] = self.tail[i % size + 1]
+  end
+  return lines
 end
 
 local function log_write(self, text)
@@ -222,8 +234,9 @@ local function start_cut(self)
     self.head[1] = utf8_prefix(lines[1], #lines == 1 and self.max_bytes or head_bytes)
     head_end = 1
   end
-  self.head_bytes, self.tail_lines, self.tail_bytes = head_bytes, tail_lines, tail_bytes
-  self.tail, self.tail_first, self.tail_last, self.tail_used = {}, 1, 0, 0
+  -- A limit below zero keeps no line, and the ring needs a slot.
+  self.head_bytes, self.tail_lines, self.tail_bytes = head_bytes, math.max(tail_lines, 0), tail_bytes
+  self.tail, self.tail_first, self.tail_last, self.tail_used = {}, 0, -1, 0
   self.lines = nil
   for i = head_end + 1, #lines do
     push_tail(self, lines[i], i == #lines and self.last_bytes or #lines[i])
@@ -331,8 +344,9 @@ function Collector:result(trailer)
     head_lines, head_bytes, tail_lines, tail_bytes = budgets(head_lines - 1, head_bytes - #SEPARATOR)
   end
   local head, head_count, head_kept = take_end(self.head, 1, 1, head_lines, head_bytes, self.first_bytes, "first")
+  local window = tail_window(self)
   local tail, tail_count, tail_kept =
-    take_end(self.tail, self.tail_last, -1, tail_lines, tail_bytes, self.last_bytes, self.last_side)
+    take_end(window, #window, -1, tail_lines, tail_bytes, self.last_bytes, self.last_side)
   local parts = {}
   parts[#parts + 1] = head
   parts[#parts + 1] =

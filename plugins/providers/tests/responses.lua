@@ -176,6 +176,24 @@ t.case("stream_reasoning_text_and_tools", function()
   })
 end)
 
+t.case("announced_id_stays_when_the_server_names_another_later", function()
+  local emit, events = t.recorder()
+  local result = assert(responses.stream(
+    sse({
+      { type = "response.output_item.added", output_index = 0, item = { type = "function_call", name = "f" } },
+      {
+        type = "response.output_item.done",
+        output_index = 0,
+        item = { type = "function_call", call_id = "late", name = "f", arguments = "{}" },
+      },
+      completed("completed", {}),
+    }),
+    emit
+  ))
+  assert(events[1].id ~= "")
+  t.eq(result.message.content[1].id, events[1].id)
+end)
+
 t.case("output_item_done_carries_full_arguments", function()
   local result = assert(responses.stream(
     sse({

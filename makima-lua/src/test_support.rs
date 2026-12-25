@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use futures::future::LocalBoxFuture;
 use makima_agent::session::coordinator::SessionOptionCatalog;
 use makima_agent::tools::ToolRegistry;
-use makima_agent::{AgentId, ModeRegistry, SharedBuf, SnapshotLine};
+use makima_agent::{AgentId, ModeRegistry};
 use makima_commands::{
     CommandBehavior, CommandContent, CommandError, CommandFuture, CommandHost, CommandOutcome,
     CommandRegistry, HostRequest, HostResponse, TargetCapabilities,
@@ -43,7 +43,7 @@ use crate::api::options::PluginOpts;
 use crate::api::timer::next_deadline;
 use crate::api::ui::bar::{BarEntry, BarReader, BarWriter};
 use crate::api::ui::toast::{ToastEntry, ToastEvent, ToastReader, ToastWriter};
-use crate::api::ui::view::FrontendViewStore;
+use crate::api::ui::view::ViewPublisher;
 use crate::api::util::command::{HintEntries, HintReader, HintWriter};
 use crate::orchestration::TrustedTarget;
 use crate::plugin_permissions::PluginPermissions;
@@ -72,6 +72,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 pub use crate::api::compaction::{RESERVED_STRATEGY_ERROR, UNKNOWN_STRATEGY_ERROR};
 pub use crate::api::util::ctx::{NO_OFFLOAD_STORE_MSG, OUTPUT_HOOKED_MSG};
 pub use crate::api::util::dispatch::MAX_HOOK_DEPTH;
+pub use crate::hook::OUTPUT_HELD_BACK;
 pub use crate::runtime::{COMMAND_HANDLER_UNAVAILABLE, MAX_INFLIGHT_TOOLS};
 
 /// Awaits {future}, failing the test if it outlives [`HANG_GUARD`].
@@ -474,31 +475,6 @@ impl UiSink for RecordingUi {
     }
 }
 
-/// Waits until {done} accepts {buf}'s lines, re-checking on each change
-/// instead of polling. False when {timeout} passes first. Takes the buf's one
-/// change hook for the wait, so use it only on bufs no plugin watches.
-pub fn wait_for_buf(
-    buf: &SharedBuf,
-    timeout: Duration,
-    mut done: impl FnMut(&[SnapshotLine]) -> bool,
-) -> bool {
-    let (changed_tx, changed) = flume::bounded(1);
-    buf.set_on_change(move || {
-        let _ = changed_tx.try_send(());
-    });
-    let deadline = Instant::now() + timeout;
-    let met = loop {
-        if done(&buf.read()) {
-            break true;
-        }
-        if changed.recv_deadline(deadline).is_err() {
-            break false;
-        }
-    };
-    buf.clear_on_change();
-    met
-}
-
 /// Resolves [`TEST_STATE_DIR`] against the current drive on Windows so test seeds match paths resolved by the fs API.
 pub fn test_state_path(rel: &str) -> PathBuf {
     std::env::current_dir()
@@ -691,14 +667,14 @@ pub(crate) fn hostless_handle(
         modes: Arc::new(ModeRegistry::builtin()),
         tools: Arc::new(ToolRegistry::new()),
         session_options: SessionOptionCatalog::default(),
-        views: FrontendViewStore::default(),
+        views: ViewPublisher::default(),
         command_generations: Arc::default(),
     }
 }
 
 /// Runs {hook} on the Lua worker and waits for its result, so a reply
 /// proves the worker got that far.
-fn on_worker<T: Send + 'static>(
+pub(crate) fn on_worker<T: Send + 'static>(
     tx: &flume::Sender<Request>,
     hook: impl for<'a> FnOnce(&'a Lua, LocalBoxFuture<'a, ()>) -> LocalBoxFuture<'a, T> + Send + 'static,
 ) -> Result<T, PluginError> {

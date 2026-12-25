@@ -78,6 +78,33 @@ const FIRST: &str = "first";
 const SECOND: &str = "second";
 const GO: &str = "go";
 
+/// An answer counts only for the turn that gave it, also when that turn has
+/// taken its input again after a restart.
+#[test]
+fn a_saved_answer_belongs_to_the_turn_that_gave_it() {
+    let journal = Arc::new(SessionJournal::default());
+    let agent = AgentId::generate();
+    let mut history = History::new(Vec::new()).with_journal(agent, Arc::clone(&journal));
+    let [answered, woken] = [TurnId::generate(), TurnId::generate()];
+
+    history.append_turn_input(answered, vec![Message::user(GO.into())]);
+    for message in [calling(&[ANSWERED_CALL]), tool_result()] {
+        assert_eq!(history.saved_answer(answered), None);
+        history.push(message);
+    }
+    history.mark_sent();
+    assert_eq!(history.saved_answer(answered), None);
+    history.push(reply());
+    assert_eq!(history.saved_answer(answered).as_deref(), Some(ANSWERED));
+
+    assert_eq!(history.saved_answer(woken), None);
+    for turn in [woken, answered] {
+        history.append_turn_input(turn, Vec::new());
+    }
+    assert_eq!(history.saved_answer(woken), None);
+    assert_eq!(history.saved_answer(answered).as_deref(), Some(ANSWERED));
+}
+
 #[test]
 fn history_ids_survive_restore_append_and_compaction() {
     let mut history = History::new(vec![Message::user(FIRST.into())]);

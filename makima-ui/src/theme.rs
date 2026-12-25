@@ -1380,6 +1380,31 @@ user_bg = { bg = "background" }
         assert_eq!(theme.user_bg.bg, Some(Color::Rgb(0x12, 0x0c, 0x0c)));
     }
 
+    /// Label chips carry the turn and the tool status in their color alone.
+    #[test]
+    fn bundled_chip_colors_are_distinct() {
+        for entry in BUNDLED_THEMES {
+            let theme = load_bundled(entry.name).unwrap();
+            let chips = [
+                ("user", theme.user),
+                ("assistant_prefix", theme.assistant_prefix),
+                ("tool_success", theme.tool_success),
+                ("tool_error", theme.tool_error),
+                ("spinner", theme.spinner),
+            ];
+            for (i, (key, style)) in chips.iter().enumerate() {
+                assert!(style.fg.is_some(), "{}: {key} has no color", entry.name);
+                for (other, other_style) in &chips[i + 1..] {
+                    assert_ne!(
+                        style.fg, other_style.fg,
+                        "{}: {key} and {other} share a color",
+                        entry.name
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn cursor_styles_fall_back_at_load() {
         let t = Theme::from_toml("[ui]\n").unwrap();

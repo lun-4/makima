@@ -5,17 +5,17 @@ use super::task::{
     DelegatedTool, KillReason, LiveTasks, TaskCell, TaskHandle, TaskScope, WarmTool, WarmTools,
     fire_cancel_hooks, lock_cell, resolve_root_buf, run_callback, with_jobs,
 };
-use super::{CANCELLED_MSG, DISPATCH_POLL_INTERVAL, HANDLER_TIMEOUT_MSG, LiveCtx, WARM_TOOL_CAP};
+use super::{CANCELLED_MSG, DISPATCH_POLL_INTERVAL, HANDLER_TIMEOUT_MSG, WARM_TOOL_CAP};
 use crate::api::r#fn::{DeliverySlice, JobOwner, deliver_job_event};
 use crate::api::tool::ToolCallReply;
 use crate::api::ui::buf::BufHandle;
 use crate::api::util::convert::json_to_lua;
-use crate::api::util::ctx::LuaCtx;
+use crate::api::util::ctx::{FinishSlot, LuaCtx};
 use crate::api::util::lua_serde::into_lua_serde;
 use makima_agent::cancel::CancelToken;
+use makima_agent::tools::HeaderResult;
 use makima_agent::tools::offload::OutputLimits;
-use makima_agent::tools::{HeaderResult, ToolLive};
-use makima_agent::{SnapshotLine, SnapshotSpan, SpanStyle};
+use makima_agent::{CallFeed, SnapshotLine, SnapshotSpan, SpanStyle};
 use makima_domain::id::MakimaId;
 use mlua::{Function, Lua, RegistryKey, Value as LuaValue};
 use serde::Serialize;
@@ -359,11 +359,12 @@ pub(super) async fn run_tool_start(
     func: Function,
     tool: &str,
     input: Value,
-    live: LiveCtx,
+    live: Arc<CallFeed>,
     mut ctx: Box<LuaCtx>,
 ) {
     let mut cell = TaskCell::new(ctx.cancel.clone(), None, Some(live));
     cell.delegated_tool = Some(ctx.delegated_tool());
+    cell.caller = ctx.start_target().cloned();
     let scope = TaskScope::new(lua, cell);
     ctx.bind_origin(scope.handle());
     let run = async {
@@ -387,7 +388,7 @@ pub(super) async fn run_tool_call(
     input: Value,
     mut ctx: Box<LuaCtx>,
     worker_cancel: CancelToken,
-    live: Option<LiveCtx>,
+    live: Option<Arc<CallFeed>>,
     live_tasks: LiveTasks,
     warm_tools: WarmTools,
     plugins: PluginMap,
@@ -414,7 +415,10 @@ pub(super) async fn run_tool_call(
     }
 
     let (finish_tx, finish_rx) = flume::bounded::<ToolCallReply>(1);
-    ctx.finish_tx = Some(finish_tx);
+    ctx.finish = Some(FinishSlot {
+        tx: finish_tx,
+        queued: finish_rx.clone(),
+    });
     let cancel = ctx.cancel.clone();
 
     let input_lua = match json_to_lua(&lua, &input) {
@@ -425,15 +429,16 @@ pub(super) async fn run_tool_call(
         return ToolCallReply::err("tool handler context required");
     };
     let output_limits = OutputLimits::from_config(&agent.config);
-    let live_sink = ctx.agent().and_then(|agent| agent.live_sink.clone());
     let managed_turn = ctx.agent().and_then(|agent| agent.managed_turn.clone());
-    let live_id = live.as_ref().map(|l| l.tool_use_id.clone());
+    let live_id = live.as_ref().map(|live| live.call().id.clone());
+    // One script can make more calls than the cache holds, and would push out
+    // every call of the model.
+    let keeps_warm = live.as_ref().is_some_and(|live| !live.call().is_nested());
     let mut cell = TaskCell::new(cancel.clone(), None, live);
     *cell.deadline.get_mut() = agent.deadline.clone();
     cell.worker_cancel = Some(worker_cancel);
     cell.call = ctx.agent().and_then(|agent| agent.call.clone());
     cell.delegated_tool = Some(ctx.delegated_tool());
-    cell.live_sink = live_sink;
     cell.managed_turn = managed_turn;
     let owner = crate::orchestration::plugin_authority(&lua, plugin.clone());
     cell.set_plugin_origin(Some((plugin.clone(), owner.generation())));
@@ -460,20 +465,9 @@ pub(super) async fn run_tool_call(
         lock_cell(&handle).mutations_open = false;
         match result {
             Ok(LuaValue::Nil) => {
-                let (live, sink) = {
-                    let cell = lock_cell(&handle);
-                    (cell.live.clone(), cell.live_sink.clone())
-                };
-                if let Some(buf) = resolve_root_buf(&handle) {
-                    if let Some(live) = live {
-                        let _ = live.event_tx.send(makima_agent::AgentEvent::LiveToolBuf {
-                            id: live.tool_use_id.clone(),
-                            body: Arc::clone(&buf),
-                        });
-                    }
-                    if let Some(sink) = sink {
-                        let _ = sink.send(ToolLive::Buf(buf));
-                    }
+                let live = lock_cell(&handle).live.clone();
+                if let (Some(live), Some(buf)) = (live, resolve_root_buf(&handle)) {
+                    live.show_body(buf);
                 }
                 dispatch_async(&lua, Arc::clone(&handle), &plugin, &tool, finish_rx).await
             }
@@ -514,7 +508,7 @@ pub(super) async fn run_tool_call(
         // Best-effort cache: any tool with a root buf can serve clicks.
         // Warming a tool the UI never watches is harmless because its
         // clicks arrive as restore requests, which evict the entry.
-        if let Some(root) = resolve_root_buf(&handle) {
+        if keeps_warm && let Some(root) = resolve_root_buf(&handle) {
             // A fresh cell, because the original's cancel token and
             // deadline are stale: the watchdog interrupt would use them to
             // kill warm clicks.

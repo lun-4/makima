@@ -1,6 +1,7 @@
 use crate::BUNDLE;
 use std::env;
 use std::io::{self, IsTerminal, Read};
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -22,7 +23,8 @@ use makima_lua::ui_sink::{HeadlessUi, HostUi};
 use makima_providers::model::Model;
 use makima_providers::{ModelTiers, ProviderRegistry};
 use makima_storage::StateDir;
-use makima_ui::{AppSession, RunOutcome, StartupSessions};
+use makima_storage::sessions::SessionError;
+use makima_ui::{AppSession, Deferral, RunOutcome, StartupSessions, StopRequest};
 
 use super::load_config;
 use crate::cli::Cli;
@@ -233,17 +235,18 @@ fn initial_workspace(
     cli: &Cli,
     launch_cwd: PathBuf,
     storage: &StateDir,
-) -> Result<(PathBuf, Option<AppSession>)> {
+) -> Result<(PathBuf, Option<StartupSessions>)> {
     if cli.print || cli.is_sdk_mode() || session_picker_requested(cli) {
         return Ok((launch_cwd, None));
     }
-    let session = if let Some(raw) = cli.continue_session.as_ref().and_then(|id| id.as_deref()) {
+    let by_id = cli.continue_session.as_ref().and_then(|id| id.as_deref());
+    let session = if let Some(raw) = by_id {
         let id: MakimaId = raw
             .parse()
             .map_err(|e| color_eyre::eyre::eyre!("invalid session id {raw:?}: {e}"))?;
-        Some(AppSession::load(id, storage)?)
+        Some(AppSession::load_header(id, storage)?)
     } else if cli.last_session {
-        match AppSession::latest(&launch_cwd.to_string_lossy(), storage) {
+        match latest_header(&launch_cwd, storage) {
             Ok(session) => session,
             Err(error) => {
                 tracing::warn!(%error, "failed to load latest session, starting new");
@@ -253,10 +256,10 @@ fn initial_workspace(
     } else {
         None
     };
-    let Some(session) = session else {
+    let Some(session) = session.map(Box::new) else {
         return Ok((launch_cwd, None));
     };
-    // Loading folds the durable root config into `cwd`; the UI reopens under a lock.
+    // The history loads once, when the UI opens the session under its lease.
     let cwd = PathBuf::from(&session.cwd);
     if !cwd.is_absolute() {
         bail!(
@@ -265,7 +268,24 @@ fn initial_workspace(
             cwd.display()
         );
     }
-    Ok((cwd, Some(session)))
+    let sessions = match by_id {
+        Some(_) => StartupSessions::Open(session),
+        None => StartupSessions::Latest(session),
+    };
+    Ok((cwd, Some(sessions)))
+}
+
+fn latest_header(cwd: &Path, storage: &StateDir) -> Result<Option<AppSession>, SessionError> {
+    let Some(id) = AppSession::latest_id(&cwd.to_string_lossy(), storage)? else {
+        return Ok(None);
+    };
+    let header = AppSession::load_header(id, storage)?;
+    // A session that moved is still found where it was started. Startup enters
+    // its directory before the open can refuse the log.
+    if Path::new(&header.cwd) != cwd {
+        header.check(storage)?;
+    }
+    Ok(Some(header))
 }
 
 /// Piped stdin follows the `--prompt` text, or stands alone without it.
@@ -347,10 +367,59 @@ fn build_startup_stack(
     Ok((stack, trust, startup_warnings, notice))
 }
 
-pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
+/// Tears the last generation down and ends the process with {code}.
+fn leave(stack: Stack, mut teardown: Teardown, code: i32) -> Result<()> {
+    let started = Instant::now();
+    drop(stack);
+    let stack_ms = started.elapsed().as_millis() as u64;
+    teardown.join();
+    tracing::info!(
+        stack_ms,
+        teardown_ms = started.elapsed().as_millis() as u64 - stack_ms,
+        "plugin host and teardown joined"
+    );
+    if code != 0 {
+        crate::flush_defaults();
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
+pub fn run(cli: Cli, launch_cwd: PathBuf) -> Result<()> {
     if cli.print && session_picker_requested(&cli) {
         bail!(PICKER_NEEDS_TUI_ERR);
     }
+    let stop = if cli.print || cli.is_sdk_mode() {
+        StopRequest::default()
+    } else {
+        StopRequest::watch().context("watch for signals")?
+    };
+    let mut deferral = None;
+    let result = run_until(cli, launch_cwd, &stop, &mut deferral);
+    // The process ends by itself now, and a signal must not cut that short.
+    mem::forget(deferral);
+    let Some(code) = stop.exit_code() else {
+        return result;
+    };
+    // A request is under way, so a failure is no news: the terminal may be gone.
+    if let Err(error) = result {
+        tracing::warn!(%error, "failed while asked to stop");
+    }
+    while !stop.is_deferred() {
+        // The watching thread is about to end the process.
+        thread::park();
+    }
+    crate::flush_defaults();
+    std::process::exit(code);
+}
+
+/// Leaves a share in {deferral} while a UI is open or was closed for good.
+fn run_until(
+    mut cli: Cli,
+    launch_cwd: PathBuf,
+    stop: &StopRequest,
+    deferral: &mut Option<Deferral>,
+) -> Result<()> {
     let explicit_model = cli.model.is_some();
     let mut apply_explicit_model = explicit_model;
     let storage = StateDir::resolve().context("resolve data directory")?;
@@ -368,7 +437,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
         !cli.print && !cli.is_sdk_mode() && io::stdin().is_terminal() && io::stderr().is_terminal();
     let (mut stack, mut trust, mut startup_warnings, mut notice) =
         build_startup_stack(&cli, &cwd, &storage, &tiers, |question| {
-            can_ask.then(|| makima_ui::ask_trust(question))
+            can_ask.then(|| makima_ui::ask_trust(question, stop))
         })?;
     startup_warnings.extend(store_warnings);
     startup_warnings.extend(super::unmatched_permission_rules(&stack.config.permissions));
@@ -425,13 +494,17 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
 
     let cwd_str = cwd.to_string_lossy().into_owned();
     let mut session_picker = session_picker_requested(&cli);
-    let mut sessions = StartupSessions::Open(Box::new(
-        resumed.unwrap_or_else(|| AppSession::new(stack.model.id.clone(), &cwd_str)),
-    ));
+    let mut sessions = resumed.unwrap_or_else(|| {
+        StartupSessions::Open(Box::new(AppSession::new(stack.model.id.clone(), &cwd_str)))
+    });
     let mut focused = 0;
     let mut warnings = startup_warnings;
     let mut teardown = Teardown::default();
     loop {
+        *deferral = Some(stop.defer());
+        if let Some(code) = stop.exit_code() {
+            return leave(stack, teardown, code);
+        }
         let outcome = makima_ui::run(
             makima_ui::EventLoopParams {
                 cwd: cwd.clone(),
@@ -470,6 +543,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
                 project_config: trust.project_config.clone(),
                 trust_question: trust.state.question().cloned(),
                 startup_notice: notice.take(),
+                stop: stop.clone(),
             },
             initial_prompt.take(),
         )
@@ -482,20 +556,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
                     let colored = io::stderr().is_terminal();
                     eprintln!("{}", exit_resume_hint(&session_id.to_string(), colored));
                 }
-                let started = Instant::now();
-                drop(stack);
-                let stack_ms = started.elapsed().as_millis() as u64;
-                teardown.join();
-                tracing::info!(
-                    stack_ms,
-                    teardown_ms = started.elapsed().as_millis() as u64 - stack_ms,
-                    "plugin host and teardown joined"
-                );
-                if code != 0 {
-                    crate::flush_defaults();
-                    std::process::exit(code);
-                }
-                return Ok(());
+                return leave(stack, teardown, code);
             }
             RunOutcome::Reload {
                 tabs: reloaded,
@@ -517,12 +578,19 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
                 ToolRegistry::global().clear_lua();
                 let load_env =
                     should_load_project_env(was_trusted, trust.project_config.is_trusted());
+                // The new host may take long to load, and no session is open
+                // meanwhile. One that is still being saved defers on its own.
+                let deferral = deferral.take();
+                let end_old = move || {
+                    drop(stack);
+                    drop(deferral);
+                };
                 if load_env {
                     teardown.join();
-                    drop(stack);
+                    end_old();
                     load_env_files(&trust.project_config);
                 } else {
-                    teardown.defer(move || drop(stack));
+                    teardown.defer(end_old);
                 }
                 let (new_stack, new_warnings) =
                     build_stack(&cli, &cwd, &storage, &tiers, &trust, Some(last_good))?;
@@ -563,8 +631,12 @@ mod tests {
     use makima_config::{ProviderConfig, RawConfig};
     use makima_providers::login::AuthState;
     use makima_providers::test_util::{FakeAuth, unchecked_registry};
-    use makima_providers::{ModelId, ModelInfo, ModelTier};
-    use makima_storage::session_state::{StoredAgentConfig, StoredModeSnapshot};
+    use makima_providers::{Message, ModelId, ModelInfo, ModelTier};
+    use makima_storage::session_state::{
+        StateChange, StoredAgentConfig, StoredModeSnapshot, StoredStateRecord,
+    };
+    use makima_storage::sessions::journal_records;
+    use serde_json::json;
     use std::fs;
     use std::sync::atomic::{AtomicBool, Ordering};
     use test_case::test_case;
@@ -576,6 +648,8 @@ mod tests {
     const FOLDED_MODEL: &str = "anthropic/claude-opus-4-6";
     const LOGGED_OUT_PROVIDER: &str = "logged-out";
     const PLACEHOLDER_ID: &str = "placeholder";
+    /// Stands for the id of the saved session in a test's arguments.
+    const SESSION_ID_ARG: &str = "<id>";
 
     fn combined() -> String {
         format!("{PROMPT}{PIPED_INPUT_SEPARATOR}{PIPED}")
@@ -945,7 +1019,7 @@ mod tests {
         session.save(&storage).unwrap();
         let cli = Cli::parse_from(["makima", "-c", &session.id.to_string(), "-m", STARTUP_MODEL]);
         let (cwd, loaded) = initial_workspace(&cli, launch, &storage).unwrap();
-        assert_eq!(loaded.unwrap().id, session.id);
+        assert!(matches!(loaded, Some(StartupSessions::Open(loaded)) if loaded.id == session.id));
         assert_eq!(cwd, saved);
         let mut prompted = false;
         let (stack, trust, _, _) =
@@ -973,6 +1047,87 @@ mod tests {
             stack.plugin_host.plugin_rules(),
         );
         assert_eq!(permissions.project_is_trusted(), trusted);
+    }
+
+    /// The load that counts is the one under the lease. Startup must not hold
+    /// a copy of the history next to it.
+    #[test_case(&["-l"], true; "last_session")]
+    #[test_case(&["-c", SESSION_ID_ARG], false; "session_by_id")]
+    #[test_case(&["-l", "-c", SESSION_ID_ARG], false; "id_wins_over_last")]
+    fn startup_reads_no_history(args: &[&str], last: bool) {
+        use clap::Parser;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(tmp.path().join("state"));
+        let cwd = tmp.path().to_path_buf();
+        let mut session = AppSession::new(
+            ModelId::parse(HEADER_MODEL).unwrap(),
+            &cwd.to_string_lossy(),
+        );
+        session.push_message(Message::user(PROMPT.into()));
+        session.save(&storage).unwrap();
+        let id = session.id.to_string();
+        let args = args
+            .iter()
+            .map(|arg| if *arg == SESSION_ID_ARG { &id } else { *arg });
+        let cli = Cli::parse_from(["makima"].into_iter().chain(args));
+        // Only `-l` may start a new session in place of an unreadable one.
+        let resumed = match initial_workspace(&cli, cwd, &storage).unwrap().1.unwrap() {
+            StartupSessions::Latest(session) if last => session,
+            StartupSessions::Open(session) if !last => session,
+            _ => panic!("opened the other way"),
+        };
+        assert_eq!(resumed.id, session.id);
+        assert!(resumed.messages().is_empty());
+    }
+
+    /// `/cd` moves a session, but `-l` finds it where it was started. Startup
+    /// may enter the other directory only for a session that will open there.
+    #[test_case(true, false, true; "readable")]
+    #[test_case(false, false, false; "unreadable")]
+    #[test_case(false, true, false; "unreadable_and_directory_deleted")]
+    fn last_session_that_moved(readable: bool, deleted: bool, resumes: bool) {
+        use clap::Parser;
+
+        const UNKNOWN_RECORD: &str = r#"{"t":"from_later"}"#;
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(tmp.path().join("state"));
+        let launch = tmp.path().join("work");
+        let sub = launch.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let mut session = AppSession::new(
+            ModelId::parse(HEADER_MODEL).unwrap(),
+            &launch.to_string_lossy(),
+        );
+        session
+            .resolve_legacy_config(stored_config(HEADER_MODEL, &launch.to_string_lossy()))
+            .unwrap();
+        session.save(&storage).unwrap();
+        let moved = json!({"t": "state", "d": StoredStateRecord {
+            seq: session.next_state_seq(),
+            agent: session.root_agent_id(),
+            generation: 0,
+            change: StateChange::Config(stored_config(HEADER_MODEL, &sub.to_string_lossy())),
+        }});
+        let mut lines = moved.to_string();
+        if !readable {
+            lines = format!("{lines}\n{UNKNOWN_RECORD}");
+        }
+        let store = storage.store().unwrap();
+        let id = session.id.to_string();
+        let lease = store.claim(&id, std::process::id(), None).unwrap().unwrap();
+        let head = store.journal_head(&id).unwrap().unwrap();
+        let records = journal_records(lines.as_bytes()).unwrap();
+        store.append(&lease, &id, head.next_ord, records).unwrap();
+        store.release(&lease).unwrap();
+        if deleted {
+            fs::remove_dir(&sub).unwrap();
+        }
+
+        let cli = Cli::parse_from(["makima", "-l"]);
+        let (cwd, resumed) = initial_workspace(&cli, launch.clone(), &storage).unwrap();
+        assert_eq!(resumed.is_some(), resumes);
+        assert_eq!(cwd, if resumes { sub } else { launch });
     }
 
     #[test]

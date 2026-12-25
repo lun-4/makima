@@ -25,7 +25,8 @@ use makima_providers::{
 };
 use makima_storage::auth::load_credentials;
 use mlua::{
-    AnyUserData, FromLua, Function, IntoLuaMulti, Lua, MultiValue, RegistryKey, Value as LuaValue,
+    AnyUserData, FromLua, Function, IntoLuaMulti, Lua, MultiValue, RegistryKey, UserDataRef,
+    Value as LuaValue,
 };
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
@@ -36,7 +37,7 @@ use crate::api::env::{host_providers_file, host_state_dir};
 use crate::api::provider::{ProviderSpec, ProviderStore};
 use crate::api::util::lua_serde::{error_text, from_lua, from_lua_data, table_expected, to_lua};
 use crate::api::util::memory::unlimited;
-use crate::ctx::{Ctx, PluginCtx};
+use crate::ctx::Ctx;
 use crate::login_ui::LoginUi;
 use crate::runtime::{Request, strip_traceback};
 
@@ -117,7 +118,7 @@ fn registered(
         auth_status: optional_key(lua, &spec.auth_status)?,
         logout: optional_key(lua, &spec.logout)?,
         send: lua.create_registry_value(spec.ctx.provider_send(lua, &timeouts)?)?,
-        plugin: spec.ctx.clone(),
+        plugin: lua.create_registry_value(lua.create_userdata(Ctx::Plugin(spec.ctx.clone()))?)?,
     };
     Ok(RegisteredProvider {
         id: Arc::clone(&spec.id),
@@ -277,6 +278,8 @@ async fn call_with_ctx<T>(
     }
 }
 
+/// What a provider registered. Sessions hold it through their provider and end
+/// on any thread, so everything of the VM is held by key.
 struct Callbacks {
     id: Arc<str>,
     configs: Arc<ProviderConfigs>,
@@ -286,7 +289,7 @@ struct Callbacks {
     auth_status: Option<RegistryKey>,
     logout: Option<RegistryKey>,
     send: RegistryKey,
-    plugin: PluginCtx,
+    plugin: RegistryKey,
 }
 
 impl Callbacks {
@@ -305,8 +308,9 @@ impl Callbacks {
         lua: &Lua,
         mark_request_delivery: Option<Function>,
     ) -> mlua::Result<AnyUserData> {
+        let plugin: UserDataRef<Ctx> = lua.registry_value(&self.plugin)?;
         lua.create_userdata(Ctx::Provider {
-            plugin: self.plugin.clone(),
+            plugin: plugin.plugin().clone(),
             id: Arc::clone(&self.id),
             send: lua.registry_value(&self.send)?,
             mark_request_delivery,

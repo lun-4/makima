@@ -4,8 +4,8 @@
 use crate::support::BUNDLE;
 use std::sync::Arc;
 
-use makima_agent::agent::tool_dispatch;
-use makima_agent::tools::hook::{HookCall, HookStage, ToolHook, Verdict};
+use makima_agent::tools::hook::{HookCall, HookStage, Layers, ToolHook, Verdict};
+use makima_agent::tools::test_support::run_as;
 use makima_agent::tools::test_support::stub_ctx;
 use makima_agent::tools::{
     BoxFuture, CallOrigin, FILE_TRUNCATED_MARKER, ToolContext, ToolOutputMode, ToolRegistry,
@@ -115,7 +115,7 @@ fn model_ctx(registry: &Arc<ToolRegistry>) -> ToolContext {
 }
 
 fn dispatch_done(ctx: &ToolContext, name: &str, input: Value) -> ToolDoneEvent {
-    smol::block_on(tool_dispatch::run(
+    smol::block_on(run_as(
         DISPATCH_ID.to_owned(),
         name,
         &input,
@@ -346,11 +346,16 @@ fn full_mode_keeps_the_trailer_without_the_limits() {
     assert!(full.ends_with(TRAILER), "{full}");
 }
 
+const HOOK_PLUGIN: &str = "output_hook";
+
 struct OutputModeHook;
 
 impl ToolHook for OutputModeHook {
-    fn wraps(&self, tool: &str, stage: HookStage) -> bool {
-        tool == TRAILER_PROBE_TOOL && stage == HookStage::Output
+    fn layers(&self, tool: &str, stage: HookStage) -> Layers {
+        (tool == TRAILER_PROBE_TOOL && stage == HookStage::Output)
+            .then(|| Arc::from(HOOK_PLUGIN))
+            .into_iter()
+            .collect()
     }
 
     fn run<'a>(

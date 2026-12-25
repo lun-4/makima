@@ -9,6 +9,7 @@ use crate::components::command::ParsedCommand;
 use crate::components::file_completion::DIRECTORY_SUFFIX;
 use crate::components::file_picker::EMPTY_DIR_MSG;
 use crate::components::keybindings::{KeybindContext, key as kb};
+use crate::components::messages::RowName;
 use crate::components::{Action, ExitRequest, TEST_MODEL_PROVIDER, buffer_text, key, test_model};
 use crate::model_capabilities::test_support::{ALL_OPTIONS, seeded};
 use crate::repaint::expect::{OWED, QUIET};
@@ -32,17 +33,19 @@ use makima_agent::session::writer::SessionWriter;
 use makima_agent::session::{AnswerKey, AnswerRouter, PendingAnswer};
 use makima_agent::test_util::{ForbidStoreCalls, GateStore, poll_until};
 use makima_agent::tools::{
-    TASK_SPAWN_TOOL_NAME, ToolAudience, ToolRegistry, cli_tool_ctx, local_tool,
+    BASH_TOOL_NAME, TASK_SPAWN_TOOL_NAME, ToolAudience, ToolRegistry, cli_tool_ctx, local_tool,
 };
 use makima_agent::{
     ActorBackend, AgentId, AgentInput, AgentManagerHandle, AgentMode, AgentRef, BackendResult,
-    BufferSnapshot, DoneReason, EffectiveAgentConfig, HistorySnapshot, ImageMediaType,
+    BufferSnapshot, CallRef, DoneReason, EffectiveAgentConfig, HistorySnapshot, ImageMediaType,
     McpConfigErrors, McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader, ModeDefSpec,
-    ModeRegistry, Post, PostLevel, ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent,
-    TurnContext, TurnFailure, TurnFailureKind, TurnId, TurnOutcome,
+    ModeRegistry, Post, PostLevel, SharedBuf, SnapshotLine, ToolDoneEvent, ToolOutput,
+    ToolStartEvent, TurnCompleteEvent, TurnContext, TurnFailure, TurnFailureKind, TurnId,
+    TurnOutcome,
 };
 use makima_config::project::{GatedFile, TrustQuestion};
 use makima_config::{PermissionsConfig, ProjectConfig, UiConfig};
+use makima_domain::calls::ChildCalls;
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::test_support::EventHandleTestExt;
 use makima_lua::test_support::{HintWriterHandle, hint_writer_pair};
@@ -60,8 +63,9 @@ use makima_providers::{
 };
 use makima_providers::{IMAGE_PLACEHOLDER, PreparedProvider};
 use makima_storage::session_state::{
-    StateChange, StoredAgentLifecycle, StoredDoneReason, StoredPayload, StoredStateRecord,
-    StoredTurnOrigin, StoredTurnOutcome, StoredTurnProvenance, StoredTurnResult, StoredTurnStatus,
+    StateChange, StoredAgentLifecycle, StoredCancellationReason, StoredDoneReason, StoredPayload,
+    StoredStateRecord, StoredTurnOrigin, StoredTurnOutcome, StoredTurnProvenance, StoredTurnResult,
+    StoredTurnStatus,
 };
 use makima_storage::sessions::{HistorySnapshot as StoredHistorySnapshot, StoredMode, StoredPost};
 use makima_storage::store::fault::FaultStore;
@@ -105,6 +109,9 @@ const TEST_IMAGE_DATA: &str = "dGVzdA==";
 const IMAGE_PATH_PASTE: &str = "file:///tmp/nonexistent.png";
 const TRUST_NEVER_GRANTED: &str = "the trust grant never landed";
 const RECENTS_NEVER_SAVED: &str = "the last recent model never landed";
+const COMPLETED: StoredTurnStatus = StoredTurnStatus::Completed {
+    reason: StoredDoneReason::EndTurn,
+};
 const STORED_PROMPT: &str = "a prompt from an earlier run";
 const LOCAL_COMMAND_ATTACHMENTS_ERROR: &str =
     "command failed: local commands cannot include non-text content";
@@ -850,7 +857,6 @@ fn subagent_info_for_agent(agent_id: AgentId, parent_id: &str, name: &str) -> Su
         prompt: None,
         model: None,
         opts: None,
-        cancel: None,
     }
 }
 
@@ -929,16 +935,34 @@ fn subagent_msg_with_model(event: AgentEvent, parent_id: &str, name: &str, model
 }
 
 fn tool_start(id: &str, tool: &str) -> AgentEvent {
+    tool_start_with(&id.into(), tool, None)
+}
+
+fn tool_start_with(call: &CallRef, tool: &str, children: Option<ChildCalls>) -> AgentEvent {
     AgentEvent::ToolStart(Box::new(ToolStartEvent {
-        id: id.into(),
+        call: call.clone(),
         tool: tool.into(),
-        summary: id.into(),
+        summary: call.id.clone(),
         annotation: None,
         input: None,
         raw_input: None,
         output: None,
         render_header: None,
+        children,
     }))
+}
+
+const DRAWN_SECRET: &str = "key=secret";
+
+/// A running bash {call} that draws [`DRAWN_SECRET`] into the returned body.
+fn secret_drawn_by(call: &CallRef) -> (Arc<SharedBuf>, [AgentEvent; 2]) {
+    let body = Arc::new(SharedBuf::new());
+    body.append(SnapshotLine::plain(DRAWN_SECRET.into()));
+    let drawn = AgentEvent::LiveToolBuf {
+        call: call.clone(),
+        body: Arc::clone(&body),
+    };
+    (body, [tool_start_with(call, BASH_TOOL_NAME, None), drawn])
 }
 
 fn turn_complete(usage: TokenUsage, model: ModelId, cost: Option<f64>) -> AgentEvent {
@@ -1270,13 +1294,15 @@ fn sub_usage_text() -> String {
 
 fn finish_subagent(app: &mut App, id: &str, is_error: bool) {
     app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        id: id.into(),
+        call: id.into(),
         tool: TASK_SPAWN_TOOL_NAME.into(),
         output: ToolOutput::Plain("result".into()),
         is_error,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     }))));
 }
 
@@ -1490,10 +1516,10 @@ fn scrollbar_mouse_frame(app: &mut App, kind: MouseEventKind, x: u16, y: u16) {
     assert!(app.pending_click.is_none());
 }
 
-fn scrollbar_selection(app: &App) -> (Option<usize>, Option<usize>, usize, usize) {
+fn scrollbar_selection(app: &App) -> (Option<usize>, Option<RowName>, usize, usize) {
     (
         app.task_picker.selected_index(),
-        app.search_modal.current_segment_index(),
+        app.search_modal.current_row().cloned(),
         app.input_box.buffer.cursor_byte_offset(),
         app.active_chat,
     )
@@ -1517,7 +1543,13 @@ fn rendered_rows(app: &mut App, width: u16, height: u16) -> Vec<String> {
         .collect()
 }
 
-fn push_turn_result(app: &mut App, agent_id: AgentId, turn_id: TurnId, context_size: u32) {
+fn push_turn_result(
+    app: &mut App,
+    agent_id: AgentId,
+    turn_id: TurnId,
+    context_size: u32,
+    status: StoredTurnStatus,
+) {
     let mut session = app.session_fixture();
     let result = StoredTurnResult {
         outcome: StoredTurnOutcome {
@@ -1531,9 +1563,7 @@ fn push_turn_result(app: &mut App, agent_id: AgentId, turn_id: TurnId, context_s
             context_window: 0,
             measured_tip: None,
             request_end: None,
-            status: StoredTurnStatus::Completed {
-                reason: StoredDoneReason::EndTurn,
-            },
+            status,
         },
         text: StoredPayload::Inline(String::new()),
         output: StoredPayload::Inline(Vec::new()),
@@ -1603,7 +1633,7 @@ fn open_help(app: &mut App) {
 }
 
 fn open_search(app: &mut App) {
-    app.search_modal.open(0, true);
+    app.search_modal.open(app.chats[0].scroll_place());
 }
 
 fn focus_queue(app: &mut App) {
@@ -2213,13 +2243,15 @@ fn plan_app() -> App {
     makima_agent::plan_state::set_written(&root, Path::new("test-plan.md"), true).unwrap();
     app.state.plan = PlanState::Drafting(PathBuf::from("test-plan.md"));
     app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "write".into(),
         output: ToolOutput::Plain("wrote 42 bytes to test-plan.md".into()),
         is_error: false,
         annotation: None,
         written_path: Some("test-plan.md".into()),
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     }))));
     app.update(done_event());
     app
@@ -2244,13 +2276,15 @@ fn rendered_plan_rows(app: &mut App) -> Vec<String> {
 
 fn rewrite_plan(app: &mut App) {
     app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        id: "t2".into(),
+        call: "t2".into(),
         tool: "write".into(),
         output: ToolOutput::Plain("wrote 99 bytes to test-plan.md".into()),
         is_error: false,
         annotation: None,
         written_path: Some("test-plan.md".into()),
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     }))));
 }
 
@@ -2686,8 +2720,10 @@ const BELL_TOOL_NAME: &str = "bash";
 
 fn permission_request_event(ask: AnswerKey) -> AgentEvent {
     AgentEvent::PermissionRequest {
-        id: "perm-1".into(),
+        call: "perm-1".into(),
         ask,
+        called: BELL_TOOL_NAME.into(),
+        input: Default::default(),
         tool: makima_config::ToolKey::native(BELL_TOOL_NAME),
         scopes: vec!["execute".into()],
     }

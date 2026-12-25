@@ -38,6 +38,7 @@ use crate::test_util::stored_records;
 use crate::{ActorWorkIdentity, ActorWorkKind, Envelope};
 use makima_providers::ThinkingConfig;
 use makima_storage::StateDir;
+use makima_storage::sessions::load_jsonl;
 
 const TEST_CWD: &str = "/tmp";
 const TEST_PLAN_PATH: &str = "/tmp/plan.md";
@@ -3330,7 +3331,7 @@ fn error_emits_tool_done_event(responses: Vec<StreamResponse>, expected_error_id
 
         assert!(has_event(&events, |e| matches!(
             e,
-            AgentEvent::ToolDone(done) if done.is_error && done.id == expected_error_id
+            AgentEvent::ToolDone(done) if done.is_error && done.call.id == expected_error_id
         )));
     });
 }
@@ -3985,14 +3986,16 @@ impl Provider for SavedHistoryProbe {
 }
 
 /// A cut that no store can save is refused before a request goes out, and
-/// costs nothing. Images do not count, as the writer shrinks them to fit.
-#[test_case(false ; "text")]
-#[test_case(true ; "image")]
-fn a_resend_too_large_to_save_is_refused(image: bool) {
+/// costs nothing. A text counts with the escapes the writer counts. Images do
+/// not, as the writer shrinks them to fit.
+#[test_case("x", 1, false ; "text")]
+#[test_case("\"", 4, false ; "quotes")]
+#[test_case("x", 1, true ; "image")]
+fn a_resend_too_large_to_save_is_refused(unit: &str, escaped: usize, image: bool) {
     smol::block_on(async {
         let journal = Arc::new(SessionJournal::default());
         let owner = AgentId::generate();
-        let large = "x".repeat(MAX_RECORD_BYTES);
+        let large = unit.repeat(MAX_RECORD_BYTES / escaped);
         let question = if image {
             let source = ImageSource::new(ImageMediaType::Png, large.into());
             Message::user_with_images("question".into(), vec![source])
@@ -4244,5 +4247,424 @@ fn a_resend_compacts_what_its_model_cannot_take(last: LastTurn, kept: usize) {
             outcome.request_end(),
             Some(history.snapshot().ids[request.len() - 1])
         );
+    });
+}
+/// Runs {turn} up to its answer. The next run of the same turn is the one
+/// that goes on after a restart came before the result was saved.
+async fn answer_before_restart(
+    history: &mut History,
+    turn: TurnId,
+    reply: StreamResponse,
+) -> TurnOutcome {
+    let (mut agent, _events) = make_agent(MockProvider::replying(vec![reply]), history);
+    run_admitted(&mut agent, turn, default_input()).await
+}
+
+fn continued_input() -> AgentInput {
+    AgentInput::new(String::new(), Vec::new())
+}
+
+fn journaled_history() -> History {
+    History::new(Vec::new()).with_journal(AgentId::generate(), Arc::default())
+}
+
+/// A turn whose answer is saved has nothing left to ask, however often it is
+/// interrupted. The compaction that a long answer calls for and a note a
+/// plugin left wait for the next request, as they do without a restart.
+#[test_case(long_reply_to_small_request ; "over_the_compaction_threshold")]
+#[test_case(empty_response ; "without_text")]
+fn a_continued_turn_ends_with_its_saved_answer(reply: fn() -> StreamResponse) {
+    const RESTARTS: usize = 2;
+    smol::block_on(async {
+        let mut history = journaled_history();
+        let turn = TurnId::generate();
+        let interrupted = answer_before_restart(&mut history, turn, reply()).await;
+        let answered = history.snapshot().ids.to_vec();
+        for _ in 0..RESTARTS {
+            let provider = MockProvider::replying(Vec::new());
+            let requests = provider.requests.clone();
+            let ticket = crate::TurnTicket::new(turn, crate::actor::ActorIdentity::default());
+            let mailbox = SessionMailbox::new(MakimaId::generate());
+            mailbox.push(PLUGIN_NOTE.into(), false);
+            let (mut agent, _events) = make_agent(provider, &mut history);
+            agent.event_tx = agent.event_tx.with_output(ticket.output());
+            agent.model = Arc::new(compacting_model());
+            agent.mailbox = Some(mailbox.clone());
+            let strategy = ScriptedStrategy::install(&agent.registry);
+            let outcome = run_admitted(&mut agent, turn, continued_input()).await;
+            drop(agent);
+
+            assert!(matches!(
+                outcome,
+                TurnOutcome::Completed {
+                    reason: DoneReason::EndTurn,
+                    ..
+                }
+            ));
+            assert!(requests.is_empty());
+            assert!(strategy.calls.lock().unwrap().is_empty());
+            assert_eq!(history.snapshot().ids[..], answered);
+            assert_eq!(outcome.request_end(), interrupted.request_end());
+            assert_ne!(outcome.context_size(), 0);
+            assert_eq!(mailbox.drain().len(), 1);
+            ticket.resolve(outcome);
+            assert_eq!(
+                ticket.peek_result().unwrap().text,
+                reply().message.first_text_content().unwrap_or_default()
+            );
+        }
+    });
+}
+
+/// An MCP prompt can end with an assistant message. That one is a part of the
+/// request and not its answer, so a restart before the answer still asks, and
+/// a resend repeats it too.
+#[test]
+fn a_prompt_that_ends_with_a_reply_is_not_an_answer() {
+    smol::block_on(async {
+        let mut history = journaled_history();
+        answer_before_restart(
+            &mut history,
+            TurnId::generate(),
+            text_response(StopReason::EndTurn),
+        )
+        .await;
+        let turn = TurnId::generate();
+        let prompt = AgentInput {
+            preamble: vec![
+                Message::user(NEXT_INPUT.into()),
+                reply_text(PARTIAL_REPLY.into()),
+            ],
+            ..continued_input()
+        };
+        let refusing = MockProvider::new(vec![Err(api_error(400, None))]);
+        let (mut agent, _events) = make_agent(refusing, &mut history);
+        let interrupted = run_admitted(&mut agent, turn, prompt).await;
+        drop(agent);
+        let asked = history.snapshot().ids.last().copied();
+        assert_eq!(interrupted.request_end(), asked);
+
+        let provider = MockProvider::replying(vec![text_response(StopReason::EndTurn)]);
+        let requests = provider.requests.clone();
+        let (mut agent, _events) = make_agent(provider, &mut history);
+        let outcome = run_admitted(&mut agent, turn, continued_input()).await;
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        assert_eq!(requests.len(), 1);
+        assert_eq!(outcome.request_end(), asked);
+    });
+}
+
+#[derive(Clone, Copy)]
+enum AfterAnswer {
+    LateReport,
+    RequiredOutput,
+    JoinedInput,
+    InputAtTheEnd,
+}
+
+impl AfterAnswer {
+    fn follow<'h>(self, agent: Agent<'h>) -> Agent<'h> {
+        match self {
+            Self::LateReport => agent.with_turn_inbox(Some(Arc::new(LateReportInbox::new(true)))),
+            Self::RequiredOutput => {
+                let asked = AtomicBool::new(false);
+                agent.with_completion_check(Arc::new(move || {
+                    Ok((!asked.swap(true, Ordering::SeqCst)).then(|| RESTATE.to_owned()))
+                }))
+            }
+            Self::JoinedInput => {
+                let mut joined = default_input();
+                joined.message = STEERING_MESSAGE.into();
+                agent.with_turn_inbox(Some(Arc::new(FinishRaceInbox {
+                    pending: Mutex::new(vec![joined]),
+                    inject_on_finish: Mutex::default(),
+                    submitted: Mutex::default(),
+                })))
+            }
+            Self::InputAtTheEnd => agent.with_turn_inbox(Some(Arc::new(FinishRaceInbox {
+                pending: Mutex::default(),
+                inject_on_finish: Mutex::new(true),
+                submitted: Mutex::default(),
+            }))),
+        }
+    }
+}
+
+/// What can follow an answer still does after a restart. The request that it
+/// leads to ends with a message for the model to answer, and compacts first
+/// when the saved answer is over the threshold of the model that the provider
+/// prepared for it.
+#[test_case(AfterAnswer::LateReport, LATE_REPORT ; "late_report")]
+#[test_case(AfterAnswer::RequiredOutput, RESTATE ; "required_output")]
+#[test_case(AfterAnswer::JoinedInput, STEERING_MESSAGE ; "joined_input")]
+#[test_case(AfterAnswer::InputAtTheEnd, STEERING_MESSAGE ; "input_at_the_end")]
+fn a_continued_turn_goes_on_from_its_saved_answer(after: AfterAnswer, expected: &str) {
+    smol::block_on(async {
+        for compacts in [false, true] {
+            let mut history = journaled_history();
+            let turn = TurnId::generate();
+            answer_before_restart(&mut history, turn, long_reply_to_small_request()).await;
+            let answered = history.as_slice().to_vec();
+
+            let provider = MockProvider::replying(vec![text_response(StopReason::EndTurn)]);
+            let requests = provider.requests.clone();
+            let model = if compacts {
+                compacting_model()
+            } else {
+                default_model()
+            };
+            let preparing = Arc::new(PreparingProvider {
+                prepared: PreparedProvider { model, provider },
+            });
+            let (agent, _events) = make_agent(preparing, &mut history);
+            let mut agent = after.follow(agent);
+            let strategy = ScriptedStrategy::install(&agent.registry);
+            let outcome = run_admitted(&mut agent, turn, continued_input()).await;
+            drop(agent);
+
+            assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+            assert_eq!(strategy.calls.lock().unwrap().len(), usize::from(compacts));
+            let requests = sent_messages(&requests);
+            let [request] = &requests[..] else {
+                panic!("expected one request, got {}", requests.len());
+            };
+            let last = request.last().unwrap();
+            assert_eq!(last.role, Role::User);
+            assert!(last.first_text_content().unwrap().contains(expected));
+            assert_eq!(request.starts_with(&answered), !compacts);
+        }
+    });
+}
+
+/// What a request needs and a restarted session does not have.
+#[derive(Clone, Copy)]
+enum Unready {
+    Setup,
+    Provider,
+}
+
+impl Unready {
+    fn agent(
+        self,
+        history: &mut History,
+    ) -> (
+        Agent<'_>,
+        flume::Receiver<Captured>,
+        flume::Receiver<Envelope>,
+    ) {
+        let inner = MockProvider::replying(Vec::new());
+        let requests = inner.requests.clone();
+        let (agent, events) = match self {
+            Self::Setup => make_agent(inner, history),
+            Self::Provider => {
+                let failed = AtomicBool::new(false);
+                make_agent(Arc::new(FlakyPreparation { inner, failed }), history)
+            }
+        };
+        let setup_error = matches!(self, Self::Setup).then(|| AgentError::Config {
+            message: self.reason().into(),
+        });
+        (agent.with_setup_error(setup_error), requests, events)
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Setup => PROVIDER_FAILED,
+            Self::Provider => PREPARATION_FAILURE,
+        }
+    }
+}
+
+/// A saved answer needs no request, so nothing that only a request needs can
+/// fail its turn.
+#[test_case(Unready::Setup ; "setup_error")]
+#[test_case(Unready::Provider ; "provider_not_ready")]
+fn a_saved_answer_stands_when_no_request_can_be_sent(unready: Unready) {
+    smol::block_on(async {
+        let mut history = journaled_history();
+        let turn = TurnId::generate();
+        answer_before_restart(&mut history, turn, text_response(StopReason::EndTurn)).await;
+        let answered = history.snapshot().ids.to_vec();
+        let (mut agent, requests, _events) = unready.agent(&mut history);
+        let outcome = run_admitted(&mut agent, turn, continued_input()).await;
+        drop(agent);
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        assert!(requests.is_empty());
+        assert_eq!(history.snapshot().ids[..], answered);
+    });
+}
+
+/// When something follows the saved answer, the turn does need a request, and
+/// fails with the reason why it cannot be sent. What the user sent meanwhile
+/// goes to the history, as for every turn that fails before its request.
+#[test_case(Unready::Setup, AfterAnswer::LateReport, 0 ; "setup_error_and_late_report")]
+#[test_case(Unready::Setup, AfterAnswer::RequiredOutput, 0 ; "setup_error_and_required_output")]
+#[test_case(Unready::Setup, AfterAnswer::JoinedInput, 1 ; "setup_error_and_joined_input")]
+#[test_case(Unready::Setup, AfterAnswer::InputAtTheEnd, 1 ; "setup_error_and_input_at_the_end")]
+#[test_case(Unready::Provider, AfterAnswer::LateReport, 0 ; "provider_not_ready_and_late_report")]
+#[test_case(Unready::Provider, AfterAnswer::RequiredOutput, 0 ; "provider_not_ready_and_required_output")]
+#[test_case(Unready::Provider, AfterAnswer::JoinedInput, 1 ; "provider_not_ready_and_joined_input")]
+#[test_case(Unready::Provider, AfterAnswer::InputAtTheEnd, 1 ; "provider_not_ready_and_input_at_the_end")]
+fn a_request_after_a_saved_answer_fails_when_it_cannot_be_sent(
+    unready: Unready,
+    after: AfterAnswer,
+    kept: usize,
+) {
+    smol::block_on(async {
+        let mut history = journaled_history();
+        let turn = TurnId::generate();
+        answer_before_restart(&mut history, turn, text_response(StopReason::EndTurn)).await;
+        let answered = history.as_slice().to_vec();
+        let (agent, requests, _events) = unready.agent(&mut history);
+        let mut agent = after.follow(agent);
+        let outcome = run_admitted(&mut agent, turn, continued_input()).await;
+        drop(agent);
+        let TurnOutcome::Failed { failure, .. } = outcome else {
+            panic!("expected a failed turn, got {outcome:?}");
+        };
+        assert!(failure.diagnostic.contains(unready.reason()));
+        assert!(requests.is_empty());
+        let (before, added) = history.as_slice().split_at(answered.len());
+        assert_eq!(before, answered);
+        assert_eq!(added.len(), kept);
+        assert!(
+            texts(added)
+                .iter()
+                .all(|text| text.contains(STEERING_MESSAGE))
+        );
+    });
+}
+
+/// Children that never report. A message joins the turn as its wait begins.
+struct EndlessWaitInbox {
+    waiting: flume::Sender<()>,
+    joined: FinishRaceInbox,
+}
+
+impl TurnInbox for EndlessWaitInbox {
+    fn drain_instructions(&self) -> Vec<AgentInput> {
+        self.joined.drain_instructions()
+    }
+    fn drain_presented_instructions(&self) -> Vec<(PendingSubmission, AgentInput)> {
+        self.joined.drain_presented_instructions()
+    }
+    fn drain_completions(&self) -> Vec<Message> {
+        Vec::new()
+    }
+    fn finish(&self) -> bool {
+        self.joined.finish()
+    }
+    fn finish_instructions(&self) -> bool {
+        self.joined.finish_instructions()
+    }
+    fn join_children(&self) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {
+            self.joined.pending.lock().unwrap().push(default_input());
+            self.waiting.send(()).unwrap();
+            future::pending().await
+        })
+    }
+    fn instructions_submitted(&self) {
+        self.joined.instructions_submitted();
+    }
+    fn has_unsubmitted_instructions(&self) -> bool {
+        self.joined.has_unsubmitted_instructions()
+    }
+}
+
+/// The model learns of a cancel during the wait for subagents, also when the
+/// answer before it was saved by an earlier process. The cancel drops a message
+/// that the turn had not taken yet.
+#[test_case(false ; "same_process")]
+#[test_case(true ; "after_a_restart")]
+fn a_cancel_during_the_wait_leaves_its_marker(restarted: bool) {
+    smol::block_on(async {
+        let mut history = journaled_history();
+        let turn = TurnId::generate();
+        let input = if restarted {
+            answer_before_restart(&mut history, turn, text_response(StopReason::EndTurn)).await;
+            continued_input()
+        } else {
+            default_input()
+        };
+        let (waiting, waits) = flume::bounded(1);
+        let (trigger, cancel) = CancelToken::new();
+        let provider = MockProvider::replying(vec![text_response(StopReason::EndTurn)]);
+        let (agent, _events) = make_agent(provider, &mut history);
+        let mut agent = agent
+            .with_turn_inbox(Some(Arc::new(EndlessWaitInbox {
+                waiting,
+                joined: FinishRaceInbox {
+                    pending: Mutex::default(),
+                    inject_on_finish: Mutex::default(),
+                    submitted: Mutex::default(),
+                },
+            })))
+            .with_cancel(cancel);
+        let cancelled = async {
+            waits.recv_async().await.unwrap();
+            trigger.cancel();
+        };
+        let (outcome, ()) = future::zip(run_admitted(&mut agent, turn, input), cancelled).await;
+        drop(agent);
+        assert!(matches!(outcome, TurnOutcome::Cancelled { .. }));
+        let [.., answer, marker] = history.as_slice() else {
+            panic!("expected an answer and a marker");
+        };
+        assert_eq!(*answer, text_response(StopReason::EndTurn).message);
+        assert_eq!(marker.first_text_content(), Some(CANCEL_MARKER));
+    });
+}
+
+/// A crash must not leave a reply that the turn goes on from at the end of
+/// the saved history, where it would pass for the answer. So the reply and
+/// the prompt for the next one share a record, also when they take the place
+/// of the answer that a resend drops.
+#[test_case(vec![text_response(StopReason::MaxTokens)], false ; "cut_off_reply")]
+#[test_case(vec![tool_call_response("glob", "t1"), empty_response()], false ; "empty_reply_after_tools")]
+#[test_case(vec![text_response(StopReason::MaxTokens)], true ; "cut_off_reply_to_a_resend")]
+fn a_reply_the_turn_goes_on_from_is_never_saved_alone(
+    mut replies: Vec<StreamResponse>,
+    resent: bool,
+) {
+    smol::block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(dir.path().to_path_buf());
+        let mut session = StoredSession::new(default_model().id, TEST_CWD);
+        let root = AgentId::generate();
+        session.bind_root_id(root).unwrap();
+        let writer = SessionWriter::open_session(&storage, &session).unwrap();
+        let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
+        journal.bind_writer(writer).unwrap();
+        let mut history = History::new(Vec::new()).with_journal(root, Arc::clone(&journal));
+        let mut finished = Vec::new();
+        let input = if resent {
+            let end = run_last_turn(&mut history, LastTurn::Completed).await;
+            finished.extend(history.snapshot().ids.last().copied());
+            resend(end)
+        } else {
+            default_input()
+        };
+        replies.push(text_response(StopReason::EndTurn));
+        let (mut agent, _events) = make_agent(MockProvider::replying(replies), &mut history);
+        let outcome = run_admitted(&mut agent, TurnId::generate(), input).await;
+        drop(agent);
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        finished.extend(history.snapshot().ids.last().copied());
+
+        journal.flush().await.unwrap();
+        let records = stored_records(&*storage.store().unwrap(), &session, 0);
+        let mut saved = String::new();
+        for record in records {
+            saved.push_str(&format!("{record}\n"));
+            let crashed: StoredSession =
+                load_jsonl(saved.as_bytes(), &storage.path().to_string_lossy()).unwrap();
+            if let Some(last) = crashed.messages().last()
+                && last.role == Role::Assistant
+                && !last.has_tool_calls()
+            {
+                assert!(finished.contains(&crashed.last_message_id().unwrap()));
+            }
+        }
     });
 }

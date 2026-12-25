@@ -866,8 +866,8 @@ fn session_rewound_to_its_first_prompt_stays_once_left(leaving: Leaving) {
 
     if leaving == Leaving::Quit {
         assert_eq!(resumable, Some((id, REWIND_TARGET.to_owned())));
-        let latest = AppSession::latest(&cwd, &storage).unwrap().unwrap();
-        assert_eq!(latest.id, id);
+        let latest = AppSession::latest_id(&cwd, &storage).unwrap();
+        assert_eq!(latest, Some(id));
     }
     let listed = AppSession::list(&cwd, &storage).unwrap();
     let row = listed.iter().find(|row| row.id == id).unwrap();

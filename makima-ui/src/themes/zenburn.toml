@@ -102,7 +102,7 @@ selection    = "#525252"
 user_bg            = { bg = "current_line" }
 user               = { fg = "blue" }
 assistant          = { fg = "foreground" }
-assistant_prefix   = { fg = "cyan" }
+assistant_prefix   = { fg = "purple" }
 thinking           = { fg = "comment", modifiers = ["italic"] }
 
 tool               = { fg = "foreground" }

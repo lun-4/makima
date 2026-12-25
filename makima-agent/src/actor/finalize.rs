@@ -3,7 +3,7 @@ use super::test_support::ActorCheckpoint;
 use super::tickets::{TurnResult, TurnTicket};
 use super::types::{TerminalCheckpointSnapshot, TurnAdmission};
 use super::{ActorEvent, ActorInner, ActorWork, TERMINAL_CHECKPOINT_PANICKED, delivery};
-use crate::journal::{JournalError, TerminalGuard};
+use crate::journal::{JournalChange, JournalError, TerminalGuard};
 use crate::types::{
     ActorWorkIdentity, AgentEvent, AgentId, EventSender, TurnCancellationReason, TurnId,
     TurnOutcome,
@@ -20,6 +20,10 @@ use std::sync::Arc;
 /// event recipient can observe the outcome. When `settle_runner` is set, the
 /// runner's active slot clears in the same critical section, so no snapshot
 /// pairs a running or idle status with the wrong latest outcome.
+///
+/// A turn that never ran leaves no trace in what others read as the agent's
+/// last work: `latest`, the tool controllers, and `settled` while work that
+/// did run waits for its idle report.
 pub(super) fn retire_turn(
     inner: &ActorInner,
     turn_id: TurnId,
@@ -80,8 +84,9 @@ pub(super) fn retire_turn(
         return None;
     };
     let mut tickets = inner.tickets.lock_unpoisoned();
+    let started = tickets.get(&turn_id).is_some_and(TurnTicket::has_started);
     vacant.insert(outcome.clone());
-    state.tool_settled(turn_id, outcome, settle_runner);
+    state.tool_settled(turn_id, outcome, started);
     if state.release_idle_permission(turn_id) {
         inner.queue.notify();
         inner.policy_changed.notify(usize::MAX);
@@ -91,11 +96,16 @@ pub(super) fn retire_turn(
         turn_id,
         history_ready.then_some((history.epoch, history.messages.len())),
     );
-    state.latest = Some(outcome.clone());
+    if started {
+        state.latest = Some(outcome.clone());
+    }
     if let Some(end) = outcome.request_end() {
         state.last_request = Some((turn_id, end));
     }
-    state.settled = Some(settled);
+    // A failure to start is shown to the user, a cancelled wait is not.
+    if started || state.settled.is_none() || matches!(outcome, TurnOutcome::Failed { .. }) {
+        state.settled = Some(settled);
+    }
     if history_ready {
         state.latest_history_turn = Some((turn_id, history.epoch, history.messages.len()));
     }
@@ -111,11 +121,19 @@ pub(super) fn retire_turn(
     state.pending_publications += 1;
     state.pending_terminal_publications += 1;
     let ticket = tickets.remove(&turn_id);
+    let mut retained = inner.retained_tickets.lock_unpoisoned();
+    if ticket.as_ref().is_some_and(TurnTicket::known_to_user_only) {
+        let mut latest_admitted = inner.latest_admitted.lock_unpoisoned();
+        if *latest_admitted == Some(turn_id) {
+            let known = retained
+                .iter()
+                .filter(|(_, ticket)| !ticket.known_to_user_only())
+                .map(|(turn, _)| turn);
+            *latest_admitted = tickets.keys().chain(known).max().copied();
+        }
+    }
     if let Some(ticket) = &ticket {
-        inner
-            .retained_tickets
-            .lock_unpoisoned()
-            .insert(turn_id, ticket.clone());
+        retained.insert(turn_id, ticket.clone());
     }
     Some(ticket)
 }
@@ -150,23 +168,27 @@ pub(crate) fn settle_and_finalize_turn(
     );
 }
 
-/// Stages the turn's terminal record; `Err` when the journal refused it.
+/// Stages the turn's terminal record together with {changes}; `Err` when the
+/// journal refused it. A record that is still held is staged only once.
 pub(super) fn record_terminal(
     inner: &ActorInner,
     result: TurnResult,
+    changes: Vec<JournalChange>,
 ) -> Result<Option<TerminalGuard>, JournalError> {
     let Some(journal) = inner
         .journal
         .as_ref()
         .filter(|_| inner.persist_turn_results)
     else {
-        return Ok(None);
+        return inner.commit_changes(changes).map(|()| None);
     };
     journal
-        .record_terminal_for(
+        .stage_terminal(
             inner.journal_incarnation.clone(),
             result,
             inner.offload.clone(),
+            0,
+            changes,
         )
         .inspect_err(|error| {
             tracing::warn!(%error, agent_id = %inner.agent_id, "terminal result could not be staged");
@@ -182,11 +204,6 @@ pub(super) fn retire_and_publish(
     settle_runner: bool,
     history_ready: bool,
 ) {
-    let presentation = admission
-        .event_sender
-        .as_ref()
-        .filter(|_| deliver)
-        .map(|sender| sender.with_identity_of(sender.identity().or(Some(admission.work))));
     if let TurnOutcome::Completed {
         measured_tip: Some(measured),
         context_size,
@@ -212,13 +229,24 @@ pub(super) fn retire_and_publish(
         inner
             .checkpoints
             .hit(ActorCheckpoint::AfterFinalizationRetire);
+        // A turn that no message started has no sender of its own. Retiring it
+        // closed its inbox, so nothing joins after this check.
+        let presentation = admission
+            .event_sender
+            .as_ref()
+            .or_else(|| {
+                let session = inner.context_event_sender.as_ref();
+                session.filter(|_| admission.ticket.end_awaited())
+            })
+            .filter(|_| deliver)
+            .map(|sender| sender.with_identity_of(sender.identity().or(Some(admission.work))));
         let terminal = ticket
             .as_ref()
             .and_then(|ticket| {
                 ticket.seal(&outcome, inner.background_calls());
                 ticket.peek_result()
             })
-            .map(|result| record_terminal(inner, result));
+            .map(|result| record_terminal(inner, result, Vec::new()));
         let staged = matches!(terminal, Some(Ok(Some(_))));
         let registered_sender = ticket
             .as_ref()
@@ -333,7 +361,10 @@ pub(super) fn publish_terminal(
     if let Some(ticket) = ticket {
         ticket.resolve(outcome);
         if let Some(result) = ticket.peek_result() {
-            state.emit(ActorEvent::End(result));
+            state.emit(ActorEvent::End {
+                result,
+                started: ticket.has_started(),
+            });
         }
     }
     state.turn_work.remove(&turn_id);

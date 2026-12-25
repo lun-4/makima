@@ -58,9 +58,11 @@ use crate::input::InputReader;
 use crate::model_capabilities::ModelCapabilityCache;
 use crate::provider_usage::{ProviderUsageCoordinator, ProviderUsageInput};
 use crate::repaint::{Dirty, IDLE_POLL};
+use crate::stop::StopRequest;
 
 use crate::terminal;
 use ratatui::DefaultTerminal;
+use smol::LocalExecutor;
 
 /// Max events handled per frame so a flood cannot starve rendering.
 const DRAIN_BUDGET: usize = 256;
@@ -148,27 +150,22 @@ fn unsaved_notice(writer: &SessionPersistence) -> Option<String> {
     Some(notice)
 }
 
-/// Waits for every writer at once, each at most `AGENT_SHUTDOWN_TIMEOUT`, so
-/// one stalled writer takes no time from the others.
-fn drain_writers(writers: &[SessionPersistence]) {
+/// Waits for every writer at once, at most {timeout}, so one stalled writer
+/// takes no time from the others. The wait and its limit run on this thread and
+/// a writer saves on its own, so a blocked executor holds up neither.
+fn drain_writers(writers: &[SessionPersistence], timeout: Duration) {
+    let executor = LocalExecutor::new();
     let drains: Vec<_> = writers
         .iter()
-        .cloned()
-        .map(|writer| {
-            smol::spawn(async move {
-                bounded_session_op(
-                    async { writer.drain().await.map_err(|error| error.to_string()) },
-                    AGENT_SHUTDOWN_TIMEOUT,
-                )
-                .await
-            })
-        })
+        .map(|writer| executor.spawn(writer.drain()))
         .collect();
-    smol::block_on(async {
+    let drained = async {
         for drain in drains {
             let _ = drain.await;
         }
-    });
+        Ok(())
+    };
+    let _ = smol::block_on(executor.run(bounded_session_op(drained, timeout)));
 }
 
 /// Posts every change of the store's status until the loop is gone. Local
@@ -220,6 +217,8 @@ impl ShutdownReport {
 
 pub enum StartupSessions {
     Open(Box<AppSession>),
+    /// The last session, or a new one when its log cannot be read.
+    Latest(Box<AppSession>),
     Reload(Vec<Arc<SessionJournalSnapshot>>),
 }
 
@@ -256,10 +255,12 @@ pub struct EventLoopParams {
     pub startup_notice: Option<String>,
     pub system_prompt_override: Option<String>,
     pub append_system_prompt: Option<String>,
+    pub stop: StopRequest,
 }
 
 pub(crate) struct EventLoop<'t> {
     terminal: &'t mut DefaultTerminal,
+    stop: StopRequest,
     sessions: Vec<SessionRuntime>,
     focused: usize,
     session_picker: bool,
@@ -348,6 +349,7 @@ impl<'t> EventLoop<'t> {
             startup_notice,
             system_prompt_override,
             append_system_prompt,
+            stop,
         } = params;
 
         lua_event_handle.set_clock_format(crate::clock::resolved(ui_config.clock_format));
@@ -462,6 +464,7 @@ impl<'t> EventLoop<'t> {
         );
         let mut event_loop = Self {
             terminal,
+            stop,
             sessions: runtimes,
             focused,
             session_picker,
@@ -531,12 +534,19 @@ impl<'t> EventLoop<'t> {
         let result = loop {
             self.sync_orchestration();
             dirty |= self.tick();
-            if self.sessions[self.focused].app.take_pending_bell() {
-                terminal::ring_bell();
+            for runtime in &mut self.sessions {
+                if runtime.app.take_pending_bell() {
+                    terminal::ring_bell();
+                }
             }
             match self.drain_channels() {
                 Ok(d) => dirty |= d,
                 Err(e) => break Err(e),
+            }
+            // Before the next frame: an editor or a suspend that the request
+            // cut short did not take the terminal back.
+            if self.stop.is_requested() {
+                break Ok(());
             }
             let now = Instant::now();
             for (index, runtime) in self.sessions.iter_mut().enumerate() {
@@ -820,6 +830,7 @@ impl<'t> EventLoop<'t> {
             runtime_dirty |= session_dirty;
             rt.view_dirty |= runtime_dirty == Dirty::YES;
             rt.poll_view_flags();
+            rt.poll_restore_end();
             dirty |= runtime_dirty;
             if !actions.is_empty() {
                 login_actions.push((i, actions));
@@ -983,6 +994,7 @@ impl<'t> EventLoop<'t> {
 
     /// Runs {work}, which stops a runtime and releases its lease, off the
     /// loop; shutdown waits for it instead of exiting with the lease held.
+    /// The runtime was live until then, so the tabs still had it registered.
     /// A retired {writer} that still holds unsaved records keeps retrying
     /// them, and shutdown reports them.
     fn retire_in_background(
@@ -993,6 +1005,13 @@ impl<'t> EventLoop<'t> {
         self.retiring.retain(|(task, writer)| {
             !task.is_finished() || writer.as_ref().is_some_and(has_unsaved)
         });
+        let orchestration = Arc::clone(&self.orchestration);
+        // It may hold a whole runtime, which is too big to nest by value.
+        let work = Box::pin(work);
+        let work = async move {
+            work.await;
+            orchestration.forget_stopped();
+        };
         self.retiring.push((smol::spawn(work), writer));
     }
 
@@ -1025,9 +1044,8 @@ impl<'t> EventLoop<'t> {
     }
 
     /// Waits for the runtimes still retiring, then cancels the rest, which
-    /// drops and so releases the leases they hold, and tells which records
-    /// their writers could not save.
-    fn join_retiring(&mut self, deadline: Instant) -> Vec<String> {
+    /// drops and so releases the leases they hold. Returns their writers.
+    fn join_retiring(&mut self, deadline: Instant) -> Vec<SessionPersistence> {
         let (tasks, writers): (Vec<_>, Vec<_>) = mem::take(&mut self.retiring).into_iter().unzip();
         let joined = smol::block_on(bounded_session_op(
             async {
@@ -1041,11 +1059,20 @@ impl<'t> EventLoop<'t> {
         if let Err(error) = joined {
             warn!(%error, "retiring sessions did not stop before shutdown");
         }
-        writers
-            .iter()
-            .flatten()
-            .filter_map(unsaved_notice)
-            .collect()
+        writers.into_iter().flatten().collect()
+    }
+
+    /// Keeps a stop request waiting while {writer} still retries its records:
+    /// after a `/reload` nothing else would.
+    fn defer_until_saved(&self, writer: SessionPersistence) {
+        let deferral = self.stop.defer();
+        smol::spawn(async move {
+            if let Err(error) = writer.settle().await {
+                warn!(%error, "session writer stopped with unsaved records");
+            }
+            drop(deferral);
+        })
+        .detach();
     }
 
     fn save_drafts(&mut self) {
@@ -1118,7 +1145,7 @@ impl<'t> EventLoop<'t> {
         crate::agent::join_all(agent_tasks, AGENT_SHUTDOWN_TIMEOUT);
         let retirement_deadline = Instant::now() + RETIREMENT_TIMEOUT;
         self.settle_openings(retirement_deadline);
-        let mut unsaved = self.join_retiring(retirement_deadline);
+        writers.extend(self.join_retiring(retirement_deadline));
         // Dropping the handles is the teardown: the coordinator's loop ends
         // when its channel closes and unregisters on the way out, and `Close`
         // persists nothing. Awaiting it would buy nothing and could hang exit
@@ -1129,8 +1156,12 @@ impl<'t> EventLoop<'t> {
             smol::block_on(h.shutdown());
         }
         let mcp_shutdown_ms = lap();
-        drain_writers(&writers);
-        unsaved.extend(writers.iter().filter_map(unsaved_notice));
+        drain_writers(&writers, AGENT_SHUTDOWN_TIMEOUT);
+        writers.retain(has_unsaved);
+        let unsaved = writers.iter().filter_map(unsaved_notice).collect();
+        for writer in writers {
+            self.defer_until_saved(writer);
+        }
         if !OrderedSaves::flush_all(AGENT_SHUTDOWN_TIMEOUT) {
             warn!("settings and input history saves did not finish before shutdown");
         }

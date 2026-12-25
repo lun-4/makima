@@ -107,6 +107,12 @@ impl TurnId {
         Self(MakimaId::generate())
     }
 
+    /// The turn that a message starts which had joined another turn. The id of
+    /// the message orders it among the other turns by when it was sent.
+    pub fn of_message(message: MakimaId) -> Self {
+        Self(message)
+    }
+
     /// When the turn was admitted.
     pub fn created_at(&self) -> Option<SystemTime> {
         self.0.created_at()

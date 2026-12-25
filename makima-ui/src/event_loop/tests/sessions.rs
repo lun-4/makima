@@ -1,15 +1,18 @@
 use super::*;
 use makima_agent::ModeId;
-use makima_agent::session::recovery::continuation_notice;
+use makima_agent::session::recovery::{OpenSessionError, continuation_notice};
+use makima_commands::{CommandOutcome, InputDispatch};
 use makima_domain::{ModelSelectionPatch, ModelSettingsPatch};
+use makima_lua::test_support::PluginHostTestExt;
 use makima_providers::PreparedProvider;
 use makima_storage::session_state::{StoredCall, StoredCallOp};
+use makima_storage::sessions::{SessionError, journal_records};
 use makima_storage::store::fault::FaultStore;
 use makima_storage::store::install;
 use test_case::test_case;
 
-use super::super::lifecycle::{LOAD_FOCUS_ACTION, LOAD_PLANNING_ACTION};
-use super::super::runtime::disconnected_flash;
+use super::super::lifecycle::{LOAD_FOCUS_ACTION, LOAD_PLANNING_ACTION, LOAD_SESSION_FAILED};
+use super::super::runtime::{disconnected_flash, session_store_disconnected};
 use crate::app::Mode;
 use crate::model_id;
 
@@ -1169,6 +1172,136 @@ fn typing_is_saved_at_once_when_left(leave: fn(&mut EventLoop<'_>) -> Option<Ses
     });
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Subagent {
+    None,
+    Finished,
+    AtWork,
+}
+
+/// Lets a plugin of {host} spawn a subagent of the first tab, and waits until
+/// it is as far as {subagent} says.
+fn run_subagent(event_loop: &mut EventLoop<'_>, host: &PluginHost, subagent: Subagent) {
+    const COMMAND: &str = "/run-subagent";
+    let wait = match subagent {
+        Subagent::None => return,
+        Subagent::Finished => "assert(ticket:wait(ctx))",
+        Subagent::AtWork => "",
+    };
+    host.event_handle()
+        .install_orchestration_services(event_loop.orchestration.clone());
+    host.load_source(
+        "runs_a_subagent",
+        &format!(
+            r#"
+            makima.api.register_command({{
+                name = "{COMMAND}", tui_only = false,
+                handler = function(_, ctx)
+                    local child = assert(makima.agent.spawn(ctx, {{ inherit_provider = true }}))
+                    local ticket = assert(child:send(ctx, "{STARTUP_PROMPT}", {{ when = "idle" }}))
+                    {wait}
+                end,
+            }})
+            "#
+        ),
+    )
+    .unwrap();
+    event_loop.sync_orchestration();
+    let dispatched = smol::block_on(
+        event_loop
+            .ctx
+            .command_runtime
+            .registry
+            .dispatch_input(&event_loop.sessions[0].app.command_target, COMMAND.into()),
+    );
+    assert!(
+        matches!(
+            dispatched,
+            InputDispatch::Dispatched(CommandOutcome::Completed)
+        ),
+        "{dispatched:?}"
+    );
+    let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
+    let actor = manager.actor(subagent_of(&manager, root)).unwrap();
+    let there = smol::block_on(poll_until(HANG_GUARD, || {
+        let working = actor.snapshot().active_turn.is_some();
+        (working == (subagent == Subagent::AtWork)).then_some(())
+    }));
+    assert!(there.is_some());
+}
+
+/// The plugin that spawned the subagent has dropped its handle, so only the
+/// manager still leads to it.
+#[test]
+fn cancel_reaches_a_subagent_no_plugin_holds() {
+    let harness = RuntimeHarness::new();
+    run_event_loop_with_host(
+        harness,
+        |harness| harness.runtime(harness.session()),
+        |event_loop, host| {
+            run_subagent(event_loop, host, Subagent::AtWork);
+            host.collect_garbage_for_test().unwrap();
+            let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
+            let child = subagent_of(&manager, root);
+
+            manager.cancel_agent(child).unwrap();
+
+            let outcome = smol::block_on(poll_until(HANG_GUARD, || {
+                manager.actor(child).unwrap().snapshot().latest
+            }));
+            assert!(matches!(outcome, Some(TurnOutcome::Cancelled { .. })));
+        },
+    );
+}
+
+fn subagent_of(manager: &makima_agent::AgentManagerHandle, root: AgentId) -> AgentId {
+    let nodes = manager.snapshot();
+    let child = nodes.iter().find(|node| node.parent_id == Some(root));
+    child.unwrap().agent_id
+}
+
+/// A reload hands its tabs over as snapshots and drops the old plugin host.
+/// The views published last lead back to the old session, whose agents hold
+/// handles of that host, and nothing of the two may keep the other. Its tasks
+/// end on the executor, some after the host is gone.
+#[test_case(Subagent::None; "without_subagent")]
+#[test_case(Subagent::Finished; "with_a_finished_subagent")]
+#[test_case(Subagent::AtWork; "with_a_subagent_at_work")]
+fn reload_ends_the_old_session(subagent: Subagent) {
+    let mut harness = RuntimeHarness::new();
+    let _requests = (subagent == Subagent::Finished).then(|| answer_every_request(&mut harness));
+    let runtime = harness.runtime(harness.session_with_message());
+    let mut terminal = test_tty();
+    let mut event_loop = event_loop_on(&mut harness, runtime, &mut terminal);
+    run_subagent(&mut event_loop, &harness._host, subagent);
+    event_loop.publish_views();
+    let old = &event_loop.sessions[0];
+    let writer_lives = old.checkpoint.liveness();
+    let journal = Arc::downgrade(&old.handles.manager_and_root().0.journal());
+    event_loop.sessions[0].app.exit_request = ExitRequest::Reload;
+
+    let report = event_loop.shutdown();
+    assert_eq!(report.tabs.len(), 1);
+    drop((report, harness));
+
+    let ended = smol::block_on(poll_until(HANG_GUARD, || {
+        (journal.strong_count() == 0 && !writer_lives()).then_some(())
+    }));
+    assert!(ended.is_some(), "{} still hold it", journal.strong_count());
+}
+
+fn answer_every_request(harness: &mut RuntimeHarness) -> flume::Receiver<ModelId> {
+    let ctx = harness.ctx.as_mut().unwrap();
+    let (requests, received) = flume::unbounded();
+    let provider = AnsweringProvider {
+        requests,
+        usage: TokenUsage::default(),
+    };
+    let model = ctx.model_slot.load().model.clone();
+    ctx.model_slot = ProviderSlot::new(model, Arc::new(provider)).0;
+    received
+}
+
 /// The last keys before a reload are in no log yet.
 #[test]
 fn reload_keeps_the_draft_of_every_chat() {
@@ -1216,6 +1349,157 @@ fn reload_keeps_the_draft_of_every_chat() {
     app.sync_focused_queue();
     assert_eq!(app.input_box.buffer.value(), CHILD_DRAFT);
     release_runtime(runtime);
+}
+
+/// Opening loads the session under its lease. What looks it up before that
+/// must not hold a second copy of the history.
+#[test_case(true; "back_to_planning")]
+#[test_case(false; "focus")]
+fn looking_up_a_stored_session_reads_no_history(planning: bool) {
+    with_event_loop(|event_loop| {
+        let model = event_loop.ctx.model_slot.load().model.id.clone();
+        let mut session = AppSession::new(model, &event_loop.ctx.workspace_cwd);
+        session.push_message(Message::user(STARTUP_PROMPT.into()));
+        session.save(&event_loop.ctx.storage).unwrap();
+        if planning {
+            event_loop.back_to_planning(0, session.id);
+        } else {
+            event_loop.request_focus(session.id, flume::bounded(1).0);
+        }
+        let found = match event_loop.internal_rx.recv_timeout(PUMP_TIMEOUT).unwrap() {
+            InternalEvent::PlanningLoaded { result, .. } => result.unwrap(),
+            InternalEvent::FocusLoaded { result, .. } => result.ok().unwrap().0,
+            _ => panic!("unexpected event"),
+        };
+        assert_eq!(found.id, session.id);
+        assert!(found.messages().is_empty());
+    });
+}
+
+#[test]
+fn unreadable_session_says_that_it_failed_to_load() {
+    with_event_loop(|event_loop| {
+        let model = event_loop.ctx.model_slot.load().model.id.clone();
+        let mut session = AppSession::new(model, &event_loop.ctx.workspace_cwd);
+        session.save(&event_loop.ctx.storage).unwrap();
+        append_unreadable_record(&event_loop.ctx.storage, session.id);
+        let (reply, result) = flume::bounded(1);
+        event_loop.request_focus(session.id, reply);
+        pump_until(event_loop, |_| !result.is_empty());
+        let error = result.try_recv().unwrap().unwrap_err();
+        assert!(error.starts_with(LOAD_SESSION_FAILED), "{error}");
+    });
+}
+
+/// A header has no history, so taking it over would empty the live session.
+#[test]
+fn header_cannot_replace_its_live_session() {
+    let harness = RuntimeHarness::new();
+    let session = harness.session_with_message();
+    let id = session.id;
+    let runtime = harness.runtime(session);
+    smol::block_on(runtime.handles.manager_and_root().0.journal().flush()).unwrap();
+    let header = AppSession::load_header(id, &harness.ctx().storage).unwrap();
+    let replacement = harness
+        .ctx()
+        .prepare_replacement_runtime(header, None, &runtime);
+    assert!(replacement.is_err());
+    release_runtime(runtime);
+}
+
+#[derive(Clone, Copy)]
+enum Refused {
+    OpenElsewhere,
+    StoreGone,
+}
+
+/// Only a log that cannot be read is worth a new session. For any other
+/// reason the last one is still there, and the user has to know why it did
+/// not open.
+#[test_case(Refused::OpenElsewhere; "open_elsewhere")]
+#[test_case(Refused::StoreGone; "store_gone")]
+fn last_session_that_is_refused_starts_no_other(refused: Refused) {
+    let mut harness = RuntimeHarness::new();
+    let ctx = harness.ctx();
+    let storage = ctx.storage.clone();
+    let mut session = harness.session_with_message();
+    session.save(&storage).unwrap();
+    let header = Box::new(AppSession::load_header(session.id, &storage).unwrap());
+    let inner = storage.store().unwrap();
+    let fault = Arc::new(FaultStore::new(Arc::clone(&inner)));
+    match refused {
+        Refused::OpenElsewhere => drop(claim_as_another_process(&storage, &session.id)),
+        Refused::StoreGone => fault.fail_reads(Some(StoreError::Disconnected)),
+    }
+    let claimed = Arc::new(Mutex::new(Vec::new()));
+    let claims = Arc::clone(&claimed);
+    let gate = GateStore::new(fault, move |call| {
+        if let GateCall::Claim(id) = call {
+            claims.lock().unwrap().push(id.to_owned());
+        }
+        Ok(())
+    });
+    install(&storage, Arc::new(gate));
+    let model = ctx.model_slot.load().model.clone();
+    let opened = startup::open_runtimes(ctx, StartupSessions::Latest(header), &model, None);
+    install(&storage, inner);
+    let error = opened.err().unwrap();
+    let expected = match refused {
+        Refused::OpenElsewhere => {
+            matches!(error.downcast_ref(), Some(OpenSessionError::Busy(_)))
+        }
+        Refused::StoreGone => {
+            matches!(error.downcast_ref(), Some(OpenSessionError::Load(error)) if session_store_disconnected(error))
+        }
+    };
+    assert!(expected, "{error}");
+    assert_eq!(*claimed.lock().unwrap(), [session.id.to_string()]);
+    harness.shutdown_writer();
+}
+
+/// `-l` must not lock the user out when this build cannot read the last
+/// session. Asking for a session by its id reports the reason.
+#[test_case(true; "last_session")]
+#[test_case(false; "session_by_id")]
+fn startup_on_an_unreadable_session(last: bool) {
+    let mut harness = RuntimeHarness::new();
+    let ctx = harness.ctx();
+    let mut session = harness.session_with_message();
+    session.save(&ctx.storage).unwrap();
+    append_unreadable_record(&ctx.storage, session.id);
+    let header = Box::new(AppSession::load_header(session.id, &ctx.storage).unwrap());
+    let sessions = if last {
+        StartupSessions::Latest(header)
+    } else {
+        StartupSessions::Open(header)
+    };
+    let model = ctx.model_slot.load().model.clone();
+    let opened = startup::open_runtimes(ctx, sessions, &model, None);
+    if last {
+        let runtime = opened.unwrap().0.pop().unwrap();
+        assert_ne!(runtime.id(), session.id);
+        release_runtime(runtime);
+    } else {
+        let error = opened.err().unwrap();
+        assert!(matches!(
+            error.downcast_ref(),
+            Some(OpenSessionError::Load(
+                SessionError::UnreadableRecord { .. }
+            ))
+        ));
+    }
+    harness.shutdown_writer();
+}
+
+fn append_unreadable_record(storage: &StateDir, id: MakimaId) {
+    const UNKNOWN_CHANGE: &str = r#"{"t":"state","d":{"seq":99,"agent":null,"generation":0,"change":{"kind":"from_later"}}}"#;
+    let store = storage.store().unwrap();
+    let id = id.to_string();
+    let lease = store.claim(&id, std::process::id(), None).unwrap().unwrap();
+    let head = store.journal_head(&id).unwrap().unwrap();
+    let records = journal_records(UNKNOWN_CHANGE.as_bytes()).unwrap();
+    store.append(&lease, &id, head.next_ord, records).unwrap();
+    store.release(&lease).unwrap();
 }
 
 /// A reload opens a tab that was never saved again as it was.

@@ -2,6 +2,7 @@ use crate::SubmitWhen;
 use crate::test_util::stored_records;
 use makima_domain::ModelId;
 use makima_storage::StateDir;
+use makima_storage::calls::CallOp;
 use std::future::ready;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -15,25 +16,29 @@ use makima_config::{
     DefaultEffect, Effect, Permission, PermissionRule, PermissionsConfig, ProjectConfig, ToolKey,
 };
 use makima_domain::id::AgentId;
+use makima_providers::{ImageMediaType, ImageSource};
 use test_case::test_case;
 
 use super::*;
 use crate::AgentMode;
 use crate::agent::history::History;
-use crate::calls::CallHome;
+use crate::calls::CallOrigin;
 use crate::cancel::CancelToken;
 use crate::journal::SessionJournal;
 use crate::mcp::test_support::{stub_session, stub_session_with_result};
 use crate::mcp::tool_names;
-use crate::permissions::{PERMISSION_DENIED_PREFIX, PermissionAnswer, PermissionManager};
+use crate::permissions::{
+    PERMISSION_DENIED_PREFIX, PermissionAnswer, PermissionError, PermissionManager,
+};
 use crate::session::writer::{Record, SessionWriter, StoredSession};
 use crate::session::{AnswerKey, AnswerRouter};
 use crate::template::Vars;
+use crate::tools::hook::OUTPUT_FIELDS;
 use crate::tools::offload::{OFFLOAD_FOOTER_PREFIX, OffloadBackend, OffloadStore};
 use crate::tools::registry::{ToolRegistry, ToolSource};
 use crate::tools::schema::{JsonPath, ToolInputErrorKind};
 use crate::tools::test_support::{
-    GUARDED_TOOL_NAME, GuardedMock, ScriptedPreToolHook, mock_tool, stub_ctx,
+    GUARDED_TOOL_NAME, GuardedMock, ScriptedPreToolHook, mock_tool, run_as, stub_call, stub_ctx,
     stub_ctx_with_permissions,
 };
 use crate::tools::{
@@ -41,6 +46,7 @@ use crate::tools::{
     PermissionScopes, RequestTools, TOOL_NAME_FIELD, Tool, ToolAudience, ToolExecResult,
     ToolFilter, ToolHook, local_tool,
 };
+use crate::types::tool_results;
 use crate::{
     ActorBackend, AgentLimits, AgentManagerHandle, AgentMetadata, AgentRef, BackendResult,
     CurrentManagedTurn, DoneReason, EffectiveAgentConfig, Envelope, RunSettings, TurnContext,
@@ -60,9 +66,10 @@ const OTHER_QUALIFIED: &str = "srv.other";
 const SHADOWED_NAME: &str = "batch";
 const CLIENT_NAME: &str = "client_probe";
 const TEST_PLUGIN: &str = "test";
-const HOOK_TOOL_NAME: &str = "hook_probe";
+pub(super) const HOOK_TOOL_NAME: &str = "hook_probe";
 const HOOK_FIELD: &str = "command";
 const HOOK_PLAIN: &str = "ls";
+const HOOK_PLUGIN: &str = "recording_hook";
 const HOOK_REWRITTEN_FROM: &str = "grep -r x .";
 const HOOK_REWRITTEN_TO: &str = "rg x";
 const HOOK_DENIED: &str = "sudo rm -rf /";
@@ -73,6 +80,8 @@ const HOOK_FIELD_TYPE: &str = "string";
 const HOOK_DIFF_COMMAND: &str = "apply";
 const HOOK_DIFF_PATH: &str = "/tmp/diffed.txt";
 const HOOK_DIFF_SUMMARY: &str = "1 file changed";
+const HOOK_IMAGE_COMMAND: &str = "draw";
+const HOOK_PIXELS: &str = "cGl4ZWxz";
 const HOOK_ESCAPED_PATH: &str = "/tmp/not-the-plan.md";
 const PRE_HOOK_REJECTION: &str = "not during a handoff";
 const PRE_HOOK_ABORT: &str = "handoff only";
@@ -92,12 +101,17 @@ const DEADLINE_PROBE_HELD: &str = "deadline held";
 /// Never reached in a test, so only a pause can move it.
 const HELD_BUDGET: Duration = Duration::from_secs(600);
 
-fn recent_calls(entries: &[(&str, Value)]) -> RecentCalls {
-    let mut rc = RecentCalls::new();
-    for (n, v) in entries {
-        rc.record(n.to_string(), v);
+/// Declares that it calls other tools.
+const CALLS_OTHERS: &str = "calls_others";
+
+/// Whether the last of {calls} is stopped as a repeat of those before it.
+fn is_doom_loop(calls: &[(&str, Value)], holds_calls: bool) -> bool {
+    let mut recent = RecentCalls::new();
+    let mut repeats = false;
+    for (name, input) in calls {
+        repeats = recent.repeats(name, input, holds_calls);
     }
-    rc
+    repeats
 }
 
 #[test_case("read", &[("read", "/a"), ("read", "/a")], true  ; "triggers_at_threshold")]
@@ -106,12 +120,12 @@ fn recent_calls(entries: &[(&str, Value)]) -> RecentCalls {
 #[test_case("grep", &[("glob", "/a"), ("glob", "/a")], false ; "different_tool_name")]
 #[test_case("bash", &[("bash", "/a"), ("bash", "/b"), ("bash", "/a")], false ; "interrupted_chain")]
 fn doom_loop_detection(name: &str, history: &[(&str, &str)], expected: bool) {
-    let entries: Vec<_> = history
+    let calls: Vec<_> = history
         .iter()
-        .map(|(n, p)| (*n, serde_json::json!({"path": p})))
+        .chain([&(name, "/a")])
+        .map(|(name, path)| (*name, serde_json::json!({"path": path})))
         .collect();
-    let input = serde_json::json!({"path": "/a"});
-    assert_eq!(recent_calls(&entries).is_doom_loop(name, &input), expected);
+    assert_eq!(is_doom_loop(&calls, false), expected);
 }
 
 #[test_case("read", json!({"path": "/a", "offset": 1}), json!({"offset": 1, "path": "/a"}), true ; "reordered_keys")]
@@ -120,13 +134,13 @@ fn doom_loop_detection(name: &str, history: &[(&str, &str)], expected: bool) {
 #[test_case("edit", json!({"path": "/a", "new_string": "x"}), json!({"new_string": "x", "path": "/a"}), true ; "reordered_keys_in_file_write")]
 #[test_case("edit", json!({"path": "/a", "new_string": "x"}), json!({"path": "/a", "new_string": "    x"}), false ; "reindented_file_write")]
 #[test_case("functions.edit", json!({"path": "/a", "new_string": "x"}), json!({"path": "/a", "new_string": "    x"}), false ; "reindented_file_write_with_prefixed_name")]
-#[test_case("batch", json!({"tool_calls": [{"tool": "edit", "new_string": "x"}]}), json!({"tool_calls": [{"tool": "edit", "new_string": "    x"}]}), false ; "reindented_file_write_in_batch")]
+#[test_case(CALLS_OTHERS, json!({"tool_calls": [{"tool": "edit", "new_string": "x"}]}), json!({"tool_calls": [{"tool": "edit", "new_string": "    x"}]}), false ; "reindented_file_write_in_batch")]
 #[test_case("bash", json!({"command": "grep 'a  b'"}), json!({"command": "grep 'a b'"}), false ; "interior_whitespace")]
 #[test_case("read", json!({"path": "/a", "offset": 1}), json!({"path": "/a", "offset": 201}), false ; "paginated_read")]
-#[test_case("batch", json!({"tool_calls": ["a", "b"]}), json!({"tool_calls": ["b", "a"]}), false ; "reordered_array")]
+#[test_case(CALLS_OTHERS, json!({"tool_calls": ["a", "b"]}), json!({"tool_calls": ["b", "a"]}), false ; "reordered_array")]
 fn doom_loop_input_normalization(name: &str, input: Value, variant: Value, expected: bool) {
-    let history = [(name, input.clone()), (name, variant)];
-    assert_eq!(recent_calls(&history).is_doom_loop(name, &input), expected);
+    let calls = [(name, input.clone()), (name, variant), (name, input)];
+    assert_eq!(is_doom_loop(&calls, name == CALLS_OTHERS), expected);
 }
 
 const DEFERRED_TOOL: &str = "deferred_output_probe";
@@ -230,7 +244,7 @@ async fn dispatch(ctx: &ToolContext, name: &str, input: &Value) -> ToolDoneEvent
 async fn dispatch_nested(ctx: &ToolContext, name: &str, input: &Value) -> ToolDoneEvent {
     let mut ctx = ctx.clone();
     pin(&mut ctx);
-    run(TEST_ID.into(), name, input, &ctx, CallOrigin::Nested).await
+    run_as(TEST_ID.into(), name, input, &ctx, CallOrigin::Nested).await
 }
 
 fn with_mcp(mut ctx: ToolContext, mcp: &McpSession) -> ToolContext {
@@ -258,7 +272,10 @@ fn pin(ctx: &mut ToolContext) {
 }
 
 async fn dispatch_pinned(ctx: &ToolContext, name: &str, input: &Value) -> ToolDoneEvent {
-    run(TEST_ID.into(), name, input, ctx, CallOrigin::Model).await
+    if ctx.call.is_some() {
+        return run(name, input, ctx).await;
+    }
+    run_as(TEST_ID.into(), name, input, ctx, CallOrigin::Model).await
 }
 
 async fn dispatch_rebound(ctx: &ToolContext, name: &str, input: &Value) -> ToolDoneEvent {
@@ -328,7 +345,7 @@ fn assert_no_permission_request(rx: &flume::Receiver<crate::Envelope>) {
 
 /// Its permission scope, its write target and its output are all its
 /// input, which is how a test sees the input each stage of dispatch got.
-struct HookMock(Option<Permission>);
+pub(super) struct HookMock(pub(super) Option<Permission>);
 
 struct RestartTool(bool);
 
@@ -463,18 +480,21 @@ fn ran(command: &str) -> String {
     format!("ran {command}")
 }
 
-/// One command answers with a shape the UI renders from fields, the one
-/// kind of output a hook may not touch.
+/// Two commands answer with more than a text.
 fn output_of(command: &str) -> ToolOutput {
-    if command == HOOK_DIFF_COMMAND {
-        return ToolOutput::Diff {
+    match command {
+        HOOK_DIFF_COMMAND => ToolOutput::Diff {
             path: HOOK_DIFF_PATH.to_owned(),
             before: String::new(),
             after: String::new(),
             summary: HOOK_DIFF_SUMMARY.to_owned(),
-        };
+        },
+        HOOK_IMAGE_COMMAND => ToolOutput::Image {
+            source: ImageSource::new(ImageMediaType::Png, HOOK_PIXELS.into()),
+            text: ran(command),
+        },
+        _ => ToolOutput::Plain(ran(command).into()),
     }
-    ToolOutput::Plain(ran(command).into())
 }
 
 /// Shared by the mock and the assertion, so the test cannot pass against
@@ -602,8 +622,9 @@ impl RecordingHook {
 }
 
 impl ToolHook for RecordingHook {
-    fn wraps(&self, _tool: &str, stage: HookStage) -> bool {
-        self.wrapped.contains(&stage)
+    fn layers(&self, _tool: &str, stage: HookStage) -> Layers {
+        let wrapped = self.wrapped.iter().filter(|wrapped| **wrapped == stage);
+        wrapped.map(|_| Arc::from(HOOK_PLUGIN)).collect()
     }
 
     fn run<'a>(
@@ -959,15 +980,17 @@ fn interrupted_output_filter_denies_unfiltered_text(during_filter: bool) {
             trigger.take().unwrap().cancel();
         }
         let resolved = resolve(&ctx, HOOK_TOOL_NAME);
-        let hook = Hook::of(&ctx, &resolved, CallOrigin::Model).unwrap();
+        let hook = Hook::of(&ctx, &resolved).unwrap();
         let mut done = ToolDoneEvent {
-            id: TEST_ID.into(),
+            call: TEST_ID.into(),
             tool: Arc::from(HOOK_TOOL_NAME),
             output: ToolOutput::Plain(MCP_SECRET.into()),
             is_error: false,
             annotation: None,
             written_path: None,
             run: None,
+            cut_short: false,
+            answers: Default::default(),
         };
         let denied = if during_filter {
             let mut filtering = Box::pin(hook.filter_output(&mut done, None, None));
@@ -1012,15 +1035,17 @@ fn output_filter_spends_the_effective_absolute_deadline() {
             RecordingHook::never_answering(&[HookStage::Output]),
         );
         let resolved = resolve(&ctx, HOOK_TOOL_NAME);
-        let hook = Hook::of(&ctx, &resolved, CallOrigin::Model).unwrap();
+        let hook = Hook::of(&ctx, &resolved).unwrap();
         let mut done = ToolDoneEvent {
-            id: TEST_ID.into(),
+            call: TEST_ID.into(),
             tool: Arc::from(HOOK_TOOL_NAME),
             output: ToolOutput::Plain(MCP_SECRET.into()),
             is_error: false,
             annotation: None,
             written_path: None,
             run: None,
+            cut_short: false,
+            answers: Default::default(),
         };
         let mut filtering = Box::pin(hook.filter_output(&mut done, pending, None));
         let result = futures_lite::future::poll_once(&mut filtering).await;
@@ -1127,20 +1152,59 @@ fn the_output_stage_decides_what_the_model_reads(
     });
 }
 
-/// An output the UI renders from fields carries no prose to lend, and
-/// editing it would desync the fields from the text.
-#[test]
-fn a_rendered_output_skips_the_output_stage() {
+/// A denial holds back all of a result, not only the text of it.
+#[test_case(HOOK_PLAIN ; "a_text")]
+#[test_case(HOOK_DIFF_COMMAND ; "a_diff")]
+#[test_case(HOOK_IMAGE_COMMAND ; "an_image")]
+fn a_denied_output_is_only_the_reason(command: &str) {
     smol::block_on(async {
-        let (ctx, hook) = plain_hooked_ctx(RecordingHook::answering(deny_the_output));
+        let (ctx, _hook) = plain_hooked_ctx(RecordingHook::answering(deny_the_output));
+        let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(command)).await;
+
+        assert!(matches!(&done.output, ToolOutput::Plain(text) if text.text == HOOK_DENY_REASON));
+        let told = tool_results(vec![done]).content;
+        assert_eq!(told.len(), 1, "{told:?}");
+    });
+}
+
+/// A diff that the hook left out is gone, but not the fact that the call wrote
+/// the file. Both hooks make an error of the output.
+#[test_case(replace_the_output, HOOK_OUTPUT_TEXT ; "replaced")]
+#[test_case(deny_the_output, HOOK_DENY_REASON ; "denied")]
+fn a_diff_passes_the_output_stage(answer: fn(HookStage, &Value) -> Verdict, left: &str) {
+    smol::block_on(async {
+        let (ctx, hook) = plain_hooked_ctx(RecordingHook::answering(answer));
         let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_DIFF_COMMAND)).await;
 
-        assert!(!done.is_error);
-        assert_eq!(done.output.as_text(), HOOK_DIFF_SUMMARY);
-        assert_eq!(
-            hook.stages(),
-            vec![(HookStage::Input, Authority::Unbounded)]
-        );
+        let given = hook.at(HookStage::Output).unwrap().value;
+        assert_eq!(given[OUTPUT_TEXT], HOOK_DIFF_SUMMARY);
+        assert_eq!(given[OUTPUT_FIELDS]["type"], "diff");
+        assert_eq!(given[OUTPUT_FIELDS]["path"], HOOK_DIFF_PATH);
+        assert!(matches!(&done.output, ToolOutput::Plain(text) if text.text == left));
+        assert!(done.is_error);
+        assert!(done.wrote_to(Path::new(HOOK_DIFF_PATH)));
+    });
+}
+
+fn break_the_diff(stage: HookStage, value: &Value) -> Verdict {
+    match stage {
+        HookStage::Input => Verdict::Unchanged,
+        HookStage::Output => Verdict::Replaced(json!({
+            OUTPUT_TEXT: value[OUTPUT_TEXT], OUTPUT_FIELDS: { "type": "diff" },
+        })),
+    }
+}
+
+#[test]
+fn a_hook_that_breaks_a_diff_is_named_in_the_error() {
+    smol::block_on(async {
+        let (ctx, _hook) = plain_hooked_ctx(RecordingHook::answering(break_the_diff));
+        let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_DIFF_COMMAND)).await;
+
+        assert!(done.is_error);
+        let error = done.output.as_text();
+        let named = format!("{BAD_HOOK_OUTPUT} tool.{HOOK_TOOL_NAME}.output: ");
+        assert!(error.starts_with(&named), "{error}");
     });
 }
 
@@ -1384,10 +1448,8 @@ fn stale_mcp_catalog_filters_replaced_search_results() {
         ctx.mcp = Some(replacement);
         let done = run_tool_search(
             ctx.mcp.as_ref().unwrap(),
-            TEST_ID.into(),
             &serde_json::json!({"query": "probe"}),
-            &ctx,
-            CallOrigin::Model,
+            &ctx.for_child(stub_call(TEST_ID, &ctx.event_tx)),
         );
         assert!(!done.is_error);
         assert!(
@@ -1455,12 +1517,14 @@ fn calling_deferred_mcp_tool_marks_it_loaded() {
 /// `McpSession::new` rebuilds the loaded set from the `ToolUse` blocks in
 /// history, which hold no nested call, so loading one here would make the
 /// live tool array differ from the resumed one.
-#[test_case(PROBE_WIRE, serde_json::json!({}), PROBE_QUALIFIED ; "tool_call")]
-#[test_case(TOOL_SEARCH_TOOL_NAME, serde_json::json!({"query": "probe"}), TOOL_SEARCH_TOOL_NAME ; "tool_search")]
-fn nested_call_reaches_mcp_without_loading_anything(name: &str, input: Value, routed: &str) {
+#[test_case(CallOrigin::Nested, PROBE_WIRE, serde_json::json!({}), PROBE_QUALIFIED ; "nested_tool_call")]
+#[test_case(CallOrigin::Nested, TOOL_SEARCH_TOOL_NAME, serde_json::json!({"query": "probe"}), TOOL_SEARCH_TOOL_NAME ; "nested_tool_search")]
+#[test_case(CallOrigin::Plugin, PROBE_WIRE, serde_json::json!({}), PROBE_QUALIFIED ; "plugin_tool_call")]
+#[test_case(CallOrigin::Plugin, TOOL_SEARCH_TOOL_NAME, serde_json::json!({"query": "probe"}), TOOL_SEARCH_TOOL_NAME ; "plugin_tool_search")]
+fn only_the_model_loads_mcp_tools(origin: CallOrigin, name: &str, input: Value, routed: &str) {
     smol::block_on(async {
         let mcp = stub_mcp(&[PROBE_QUALIFIED]);
-        let done = dispatch_nested(&mcp_ctx(&mcp), name, &input).await;
+        let done = run_as(TEST_ID.into(), name, &input, &mcp_ctx(&mcp), origin).await;
         assert_eq!(done.tool.as_ref(), routed, "must route to MCP");
 
         let mut tools = serde_json::json!([]);
@@ -1468,7 +1532,7 @@ fn nested_call_reaches_mcp_without_loading_anything(name: &str, input: Value, ro
         assert_eq!(
             tool_names(&tools),
             vec![TOOL_SEARCH_TOOL_NAME],
-            "a nested call must not change the next request"
+            "only the model's own calls may change the next request"
         );
     });
 }
@@ -1570,7 +1634,7 @@ fn mcp_output_hook_redacts_before_offload() {
         )));
         let hook = RecordingHook::answering(redact_mcp_output);
         ctx.registry.set_hook(hook.clone());
-        let done = run(
+        let done = run_as(
             TEST_ID.into(),
             PROBE_WIRE,
             &json!({}),
@@ -1611,7 +1675,7 @@ fn mcp_output_hook_denial_does_not_persist() {
         )));
         ctx.registry
             .set_hook(RecordingHook::answering(deny_mcp_output));
-        let done = run(
+        let done = run_as(
             TEST_ID.into(),
             PROBE_WIRE,
             &json!({}),
@@ -1646,6 +1710,16 @@ fn answering_ctx(text: &str) -> ToolContext {
     let mut ctx = mcp_ctx(&mcp);
     ctx.config.max_output_lines = SMALL_OUTPUT_LINES;
     ctx
+}
+
+/// [`many_lines`] at the limits of [`answering_ctx`], and why it is not saved.
+fn cut_without_saving(reason: &str) -> String {
+    let kept = many_lines()
+        .lines()
+        .take(SMALL_OUTPUT_LINES - 2)
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("{kept}\n\n{FILE_TRUNCATED_MARKER} (full output not saved: {reason})")
 }
 
 struct GatedOffloadBackend {
@@ -1713,7 +1787,7 @@ fn mcp_offload_deadline_returns_while_worker_is_blocked() {
         let store = Arc::downgrade(ctx.offload.as_ref().unwrap());
         ctx.deadline = Deadline::after(HOOK_CALL_DEADLINE);
         let input = json!({});
-        let mut call = Box::pin(run(
+        let mut call = Box::pin(run_as(
             TEST_ID.into(),
             PROBE_WIRE,
             &input,
@@ -1723,8 +1797,8 @@ fn mcp_offload_deadline_returns_while_worker_is_blocked() {
         assert!(futures_lite::future::poll_once(&mut call).await.is_none());
         gate.entered().await;
         let done = call.await;
-        assert!(done.is_error);
-        assert_eq!(done.output.as_text(), DEADLINE_EXCEEDED);
+        assert!(!done.is_error);
+        assert_eq!(done.output.as_text(), cut_without_saving(DEADLINE_EXCEEDED));
         assert!(saved.lock().unwrap().is_empty());
         drop(ctx);
         assert!(
@@ -1755,7 +1829,7 @@ fn mcp_offload_cancellation_returns_while_worker_is_blocked() {
         let (cancel, token) = crate::CancelToken::new();
         ctx.cancel = token;
         let input = json!({});
-        let mut call = Box::pin(run(
+        let mut call = Box::pin(run_as(
             TEST_ID.into(),
             PROBE_WIRE,
             &input,
@@ -1766,8 +1840,8 @@ fn mcp_offload_cancellation_returns_while_worker_is_blocked() {
         gate.entered().await;
         cancel.cancel();
         let done = call.await;
-        assert!(done.is_error);
-        assert_eq!(done.output.as_text(), ERROR_CANCELLED);
+        assert!(!done.is_error);
+        assert_eq!(done.output.as_text(), cut_without_saving(ERROR_CANCELLED));
         assert!(saved.lock().unwrap().is_empty());
         drop(ctx);
         assert!(store.upgrade().is_some());
@@ -1834,7 +1908,7 @@ fn mcp_hook_cannot_offload_a_failed_execution() {
         )));
         ctx.registry
             .set_hook(RecordingHook::answering(replace_mcp_large));
-        let done = run(
+        let done = run_as(
             TEST_ID.into(),
             PROBE_WIRE,
             &json!({}),
@@ -2457,7 +2531,7 @@ fn unknown_tool_errors_and_echoes_the_name_verbatim(published: Option<&str>, nam
         };
         let done = dispatch(&ctx, name, &serde_json::json!({})).await;
         assert!(done.is_error);
-        assert_eq!(done.tool.as_ref(), UNKNOWN_MCP);
+        assert_eq!(done.tool.as_ref(), name);
         let text = done.output.as_text();
         assert!(text.starts_with(UNKNOWN_TOOL_PREFIX), "got: {text}");
         assert!(text.contains(name), "got: {text}");
@@ -2647,11 +2721,12 @@ fn mcp_tool_prompts_normally_in_plan_mode(answer: PermissionAnswer) {
             .try_iter()
             .find_map(|envelope| match envelope.event {
                 AgentEvent::PermissionRequest {
-                    id,
+                    call,
                     ask,
                     tool,
                     scopes,
-                } => Some((id, ask, tool, scopes)),
+                    ..
+                } => Some((call.id, ask, tool, scopes)),
                 _ => None,
             })
             .expect("expected permission request");
@@ -2862,37 +2937,80 @@ fn time_on_a_permission_prompt_does_not_spend_the_deadline(ctx: ToolContext, too
     });
 }
 
-#[test]
-fn withdrawn_prompt_resumes_the_deadline() {
-    smol::block_on(async {
-        let (mut ctx, _answers, events) = prompt_answering_ctx(probe_ctx(prompting_ctx()));
-        let (_run_trigger, run) = CancelToken::new();
-        let scope = Arc::new(CallScope::new(
-            TEST_ID.into(),
-            Arc::from(DEADLINE_PROBE_NAME),
-            "prompt".into(),
-            None,
-            &run,
-            None,
-        ));
-        ctx.call = Some(Arc::clone(&scope));
-        let input = json!({});
-        let mut call = Box::pin(dispatch(&ctx, DEADLINE_PROBE_NAME, &input));
+/// The model's call that runs in {ctx}, or that a call of a tool in {ctx} is
+/// nested under, two levels deep.
+fn call_in(ctx: &mut ToolContext, nested: bool) -> Arc<CallScope> {
+    let outermost = stub_call(TEST_ID, &ctx.event_tx);
+    let mut call = Arc::clone(&outermost);
+    if nested {
+        for _ in 0..2 {
+            ctx.call = Some(call);
+            call = nested_call(ctx, DEADLINE_PROBE_NAME, &json!({}));
+        }
+    }
+    ctx.call = Some(call);
+    outermost
+}
 
-        open_prompt(&mut call, &events).await;
+fn mcp_probe_ctx() -> ToolContext {
+    let mcp = stub_session_with_result(&[(PROBE_QUALIFIED, "")], HOOK_OUTPUT_TEXT);
+    with_mcp(prompting_ctx(), &mcp)
+}
+
+#[test_case(probe_ctx(prompting_ctx()), DEADLINE_PROBE_NAME, false ; "native")]
+#[test_case(probe_ctx(prompting_ctx()), DEADLINE_PROBE_NAME, true ; "nested_native")]
+#[test_case(mcp_probe_ctx(), PROBE_WIRE, false ; "mcp")]
+#[test_case(mcp_probe_ctx(), PROBE_WIRE, true ; "nested_mcp")]
+fn a_move_withdraws_the_open_prompts_of_its_tree(ctx: ToolContext, tool: &str, nested: bool) {
+    smol::block_on(async {
+        let (mut ctx, answers, events) = prompt_answering_ctx(ctx);
+        let outermost = call_in(&mut ctx, nested);
+        let input = json!({});
+        let mut call = Box::pin(dispatch(&ctx, tool, &input));
+        let ask = open_prompt(&mut call, &events).await;
         assert!(ctx.deadline.is_paused());
-        scope
-            .move_to(CallHome {
-                id: TEST_ID.into(),
-                tool: Arc::from(DEADLINE_PROBE_NAME),
-                summary: "prompt".into(),
-                moved_by: MovedBy::User,
-            })
-            .unwrap();
+
+        outermost.move_home(MovedBy::User).unwrap();
         let done = call.await;
 
-        assert!(done.output.as_text().contains(MOVED_PERMISSION_ERR));
+        assert!(done.is_error);
+        assert_eq!(
+            done.output.as_text(),
+            PermissionError::Moved.to_string().as_str()
+        );
         assert!(!ctx.deadline.is_paused());
+        assert!(
+            answers
+                .answer(ask, PermissionAnswer::AllowOnce.encode())
+                .is_err()
+        );
+    });
+}
+
+#[test_case(probe_ctx(prompting_ctx()), DEADLINE_PROBE_NAME, false ; "native")]
+#[test_case(probe_ctx(prompting_ctx()), DEADLINE_PROBE_NAME, true ; "nested_native")]
+#[test_case(mcp_probe_ctx(), PROBE_WIRE, false ; "mcp")]
+#[test_case(mcp_probe_ctx(), PROBE_WIRE, true ; "nested_mcp")]
+fn in_a_moved_tree_only_a_call_that_needs_a_prompt_is_refused(
+    ctx: ToolContext,
+    tool: &str,
+    nested: bool,
+) {
+    smol::block_on(async {
+        let (mut ctx, _answers, events) = prompt_answering_ctx(ctx);
+        let outermost = call_in(&mut ctx, nested);
+        outermost.move_home(MovedBy::Tool).unwrap();
+
+        let refused = dispatch(&ctx, tool, &json!({})).await;
+        assert_eq!(
+            refused.output.as_text(),
+            PermissionError::Moved.to_string().as_str()
+        );
+        assert_no_permission_request(&events);
+
+        ctx.permissions.set_yolo(true);
+        let allowed = dispatch(&ctx, tool, &json!({})).await;
+        assert!(!allowed.is_error, "got: {}", allowed.output.as_text());
     });
 }
 
@@ -2993,7 +3111,7 @@ use std::time::Duration;
 
 use crate::CompactionOutcome;
 use crate::tools::file_locks::SAME_PATH_MUTATION_IN_PROGRESS;
-use crate::tools::{DEADLINE_EXCEEDED, Deadline};
+use crate::tools::{DEADLINE_EXCEEDED, Deadline, FILE_TRUNCATED_MARKER};
 
 struct Gate {
     entered: flume::Sender<()>,
@@ -3141,7 +3259,7 @@ async fn dispatch_gated(
 ) -> ToolDoneEvent {
     ctx.registry = registry;
     pin(&mut ctx);
-    run(
+    run_as(
         id,
         &name,
         &serde_json::json!({ "path": path }),
@@ -3275,11 +3393,17 @@ fn journal_plans(manager: &AgentManagerHandle) -> PlanSlot {
     crate::plan_state::plan_entries(&view).unwrap()
 }
 
-#[test_case(false, false; "root_write")]
-#[test_case(true, false; "child_write")]
-#[test_case(false, true; "failed_root_write")]
-#[test_case(true, true; "failed_child_write")]
-fn managed_plan_writes_persist_without_ui_and_preserve_other_agents(child: bool, fail: bool) {
+#[test_case(false, false, false; "root_write")]
+#[test_case(true, false, false; "child_write")]
+#[test_case(false, true, false; "failed_root_write")]
+#[test_case(true, true, false; "failed_child_write")]
+#[test_case(false, false, true; "root_write_whose_output_is_denied")]
+#[test_case(false, true, true; "failed_root_write_whose_output_is_denied")]
+fn managed_plan_writes_persist_without_ui_and_preserve_other_agents(
+    child: bool,
+    fail: bool,
+    denied: bool,
+) {
     smol::block_on(async {
         let directory = tempfile::tempdir().unwrap();
         let root_path = directory.path().join("root.md");
@@ -3330,6 +3454,9 @@ fn managed_plan_writes_persist_without_ui_and_preserve_other_agents(child: bool,
         ctx.cwd = directory.path().to_path_buf();
         ctx.managed_turn = Some(turn);
         let registry = registered(Arc::new(PlanFileWrite(fail)));
+        if denied {
+            registry.set_hook(RecordingHook::answering(deny_the_output));
+        }
         let done = dispatch_gated(
             registry,
             ctx,
@@ -3338,7 +3465,8 @@ fn managed_plan_writes_persist_without_ui_and_preserve_other_agents(child: bool,
             path.display().to_string(),
         )
         .await;
-        assert_eq!(done.is_error, fail);
+        assert_eq!(done.is_error, fail || denied);
+        assert_eq!(done.wrote_to(&path), !fail);
         if fail {
             assert!(!path.exists());
         } else {
@@ -3797,7 +3925,7 @@ impl ToolInvocation for RecursiveWriteInvocation {
     }
     fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
         Box::pin(async move {
-            let inner = run(
+            let inner = run_as(
                 "inner".into(),
                 INNER_WRITE_NAME,
                 &self.input,
@@ -3962,7 +4090,7 @@ fn same_path_reentry_returns_error() {
             .unwrap();
         pin(&mut ctx);
 
-        let done = run(
+        let done = run_as(
             "outer".into(),
             RECURSIVE_WRITE_NAME,
             &serde_json::json!({ "path": "/reentrant" }),
@@ -4020,14 +4148,17 @@ fn one_call(id: &str) -> makima_providers::StreamResponse {
     }
 }
 
-/// Waits for `BackgroundDone`, and reports whether `ToolMoved` came first.
+/// Waits for the end of a background call, and reports whether `ToolMoved` came
+/// first.
 async fn background_done(events: &flume::Receiver<Envelope>) -> (bool, Box<ToolDoneEvent>) {
     let delivered = async {
         let mut moved = false;
         loop {
             match events.recv_async().await.unwrap().event {
                 AgentEvent::ToolMoved { .. } => moved = true,
-                AgentEvent::BackgroundDone(done) => return (moved, done),
+                AgentEvent::ToolDone(done) if done.answers == Answers::Background => {
+                    return (moved, done);
+                }
                 _ => {}
             }
         }
@@ -4043,117 +4174,6 @@ const BACKGROUND_NEVER_DONE: &str = "background result never landed";
 const SLOW_TOOL: &str = "slow";
 const SLOW_OUTPUT: &str = "slow done";
 const SLOW_ID: &str = "call_slow";
-
-#[test]
-fn a_call_moved_before_its_permission_check_asks_nobody() {
-    smol::block_on(async {
-        let permissions = Arc::new(PermissionManager::new(
-            PermissionsConfig::default(),
-            PathBuf::from(TEST_ROOT),
-            makima_config::ProjectConfig::discover(Path::new(TEST_ROOT)),
-            Arc::default(),
-        ));
-        let (tx, rx) = flume::unbounded::<crate::Envelope>();
-        let mut ctx = stub_ctx_with_permissions(&AgentMode::Build, permissions);
-        ctx.event_tx = crate::EventSender::new(tx);
-        ctx.answers = Some(AnswerRouter::default());
-        ctx.execution_agent_id = Some(AgentId::generate());
-        let (mut ctx, _hook) = hooked_with(ctx, Some(Permission::Run), RecordingHook::default());
-        let (_run_trigger, run) = CancelToken::new();
-        let scope = Arc::new(CallScope::new(
-            TEST_ID.into(),
-            Arc::from(HOOK_TOOL_NAME),
-            "prompt".into(),
-            None,
-            &run,
-            None,
-        ));
-        scope
-            .move_to(CallHome {
-                id: TEST_ID.into(),
-                tool: Arc::from(HOOK_TOOL_NAME),
-                summary: "prompt".into(),
-                moved_by: MovedBy::User,
-            })
-            .unwrap();
-        ctx.call = Some(scope);
-        pin(&mut ctx);
-
-        let done = dispatch_pinned(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_PLAIN)).await;
-        assert!(done.is_error);
-        assert!(done.output.as_text().contains(MOVED_PERMISSION_ERR));
-        assert_no_permission_request(&rx);
-    });
-}
-
-#[test]
-fn a_move_withdraws_the_permission_prompt() {
-    smol::block_on(async {
-        let permissions = Arc::new(PermissionManager::new(
-            PermissionsConfig::default(),
-            PathBuf::from(TEST_ROOT),
-            makima_config::ProjectConfig::discover(Path::new(TEST_ROOT)),
-            Arc::default(),
-        ));
-        let (tx, rx) = flume::unbounded::<crate::Envelope>();
-        let answers = AnswerRouter::default();
-        let mut ctx = stub_ctx_with_permissions(&AgentMode::Build, permissions);
-        ctx.event_tx = crate::EventSender::new(tx);
-        ctx.answers = Some(answers.clone());
-        ctx.execution_agent_id = Some(AgentId::generate());
-        let (mut ctx, _hook) = hooked_with(ctx, Some(Permission::Run), RecordingHook::default());
-        let (_run_trigger, run) = CancelToken::new();
-        let scope = Arc::new(CallScope::new(
-            TEST_ID.into(),
-            Arc::from(HOOK_TOOL_NAME),
-            "prompt".into(),
-            None,
-            &run,
-            None,
-        ));
-        ctx.call = Some(Arc::clone(&scope));
-        pin(&mut ctx);
-
-        let dispatch = smol::spawn(async move {
-            dispatch_pinned(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_PLAIN)).await
-        });
-        let prompt = async {
-            while let Ok(envelope) = rx.recv_async().await {
-                if let AgentEvent::PermissionRequest { ask, .. } = envelope.event {
-                    return Some(ask);
-                }
-            }
-            None
-        };
-        let ask = futures_lite::future::or(prompt, async {
-            smol::Timer::after(HANG_GUARD).await;
-            None
-        })
-        .await
-        .expect("the call must reach the prompt before the move");
-
-        scope
-            .move_to(CallHome {
-                id: TEST_ID.into(),
-                tool: Arc::from(HOOK_TOOL_NAME),
-                summary: "prompt".into(),
-                moved_by: MovedBy::User,
-            })
-            .unwrap();
-        let done = dispatch.await;
-        assert!(done.is_error);
-        assert!(
-            done.output.as_text().contains(MOVED_PERMISSION_ERR),
-            "{}",
-            done.output.as_text()
-        );
-        assert!(
-            answers
-                .answer(ask, PermissionAnswer::AllowOnce.encode())
-                .is_err()
-        );
-    });
-}
 
 #[test]
 fn a_moved_call_returns_a_receipt_and_saves_its_output() {
@@ -4207,7 +4227,7 @@ fn a_moved_call_returns_a_receipt_and_saves_its_output() {
         release_tx.send(()).unwrap();
         let (moved, done) = background_done(&events).await;
         assert!(moved);
-        assert_eq!(done.id, SLOW_ID);
+        assert_eq!(done.call.id, SLOW_ID);
         let output = done.output;
         assert_eq!(output.as_text(), SLOW_OUTPUT);
         journal.flush().await.unwrap();
@@ -4215,7 +4235,10 @@ fn a_moved_call_returns_a_receipt_and_saves_its_output() {
             .into_iter()
             .filter_map(
                 |record| match serde_json::from_value::<Record>(record).unwrap() {
-                    Record::Out { id, d } if id == SLOW_ID => Some(d),
+                    Record::Call {
+                        id,
+                        d: CallOp::Ended(end),
+                    } if id == SLOW_ID => end.output,
                     _ => None,
                 },
             )

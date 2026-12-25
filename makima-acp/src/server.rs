@@ -62,7 +62,8 @@ use serde_json::Value;
 use smol::io::AsyncBufReadExt;
 use tracing::{debug, info, warn};
 
-use crate::{AcpParams, elicitation, methods, permissions, translate};
+use crate::translate::{self, CallUpdates};
+use crate::{AcpParams, elicitation, methods, permissions};
 
 mod mcp_servers;
 use mcp_servers::start_mcp;
@@ -192,6 +193,13 @@ impl Pending {
             .actor()
             .ok()?
             .with_live_turn(turn_id, deliver)
+    }
+
+    /// Forgets the request for {ask}, whose answer nobody needs, and returns its
+    /// id.
+    fn withdraw_permission(&mut self, ask: &AnswerKey) -> Option<i64> {
+        let mut asked = self.permissions.extract_if(|_, pending| pending == ask);
+        asked.next().map(|(request_id, _)| request_id)
     }
 
     fn settle(&mut self) -> PendingOperation {
@@ -739,9 +747,15 @@ async fn load_session(
             Some(session) => session,
             None => {
                 let storage = params.storage.clone();
-                smol::unblock(move || StoredSession::load(id, &storage))
-                    .await
-                    .map_err(|error| session_open_error(id, OpenSessionError::Load(error)))?
+                smol::unblock(move || {
+                    let header = StoredSession::load_header(id, &storage)?;
+                    // Closing the live session first would leave the client
+                    // with none when the log cannot be read.
+                    header.check(&storage)?;
+                    Ok(header)
+                })
+                .await
+                .map_err(|error| session_open_error(id, OpenSessionError::Load(error)))?
             }
         };
         let state = seed
@@ -975,7 +989,7 @@ async fn open_acp_session(
     {
         warn!(session = %id, %error, "failed to publish the listed models");
     }
-    let snapshot = install_session(srv, params, handle, bound);
+    let snapshot = install_session(srv, params, handle, bound).await;
     if let Some(refusal) = refusal.get() {
         session_update(
             &srv.out_tx,
@@ -1083,7 +1097,7 @@ async fn close_handle(handle: &SessionHandle) {
     }
 }
 
-fn install_session(
+async fn install_session(
     srv: &mut Server,
     params: &AcpParams,
     handle: SessionHandle,
@@ -1112,12 +1126,13 @@ fn install_session(
         ..Pending::default()
     }));
     let session_id = SessionId::from(handle.session_id.to_string());
-    let home = makima_storage::paths::home();
-    for update in translate::replay_history(
-        handle.opening_history(),
-        Some(handle.cwd()),
-        home.as_deref(),
-    ) {
+    let mut calls = CallUpdates::new(makima_storage::paths::home());
+    let saved = &handle.projection().calls;
+    let history = handle.opening_history();
+    for update in calls
+        .replay_history(history, saved, Some(handle.cwd()))
+        .await
+    {
         session_update(&srv.out_tx, &session_id, update);
     }
     if let Some(message) = handle.continuation_notice() {
@@ -1136,7 +1151,7 @@ fn install_session(
         srv.elicitation,
         handle.answers.clone(),
         coordinator.read(),
-        home,
+        calls,
         project_trusted,
         handle.opening_cost(),
     );
@@ -1177,6 +1192,7 @@ fn install_session(
             .notify_state_restored(session.command_root.target.clone());
     }
     session.handle.activate();
+    session.handle.release_load_memory();
     option_snapshot
 }
 

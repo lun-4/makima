@@ -1,7 +1,7 @@
 use super::structured_output::StructuredOutput;
 use super::{
-    LOCAL_TOOLS_NOT_RESTORABLE, LuaSession, SessionProviderPreparer, UNNAMED_AGENT_LABEL,
-    build_session_provider, call_local_tool, dispatch_ctx, request_tools_json, send_post,
+    LOCAL_TOOLS_NOT_RESTORABLE, LuaLocalTool, LuaSession, SessionProviderPreparer,
+    UNNAMED_AGENT_LABEL, build_session_provider, dispatch_ctx, request_tools_json, send_post,
 };
 use super::{LuaActorBackend, LuaActorState, SessionBlueprint, relay_session_events_scoped};
 use crate::agent_errors::AgentApiError;
@@ -22,7 +22,7 @@ use makima_agent::manager::{SpawnPublication, SpawnRestoration, UsageLedger};
 use makima_agent::session::coordinator::SessionCoordinatorHandle;
 use makima_agent::tools::schema::sanitize_tool_input_schema;
 use makima_agent::tools::{
-    FileReadTracker, LocalTool, RequestTools, ToolAudience, ToolContext, ToolLive, TurnToolBindings,
+    FileReadTracker, LocalTool, RequestTools, ToolAudience, ToolContext, TurnToolBindings,
 };
 use makima_agent::{
     AgentActorHandle, AgentId, AgentManagerHandle, AgentMode, AgentParams, AgentRef,
@@ -284,7 +284,7 @@ impl SessionParent {
                 .await
                 .map_err(|error| error.to_string())?;
             self.revalidate(lua, ctx)?;
-            let mut template = self.context.to_tool_context();
+            let mut template = self.context.for_template();
             template.root_context = Some(recorded);
             self.context = AgentContext::from(&template);
         }
@@ -307,7 +307,7 @@ impl SessionParent {
     /// The parent's callable tool context, with turn bindings captured fresh
     /// for trusted parents, and the names it may call.
     pub(super) fn callable_tools(&self) -> (ToolContext, HashSet<String>) {
-        let mut context = self.context.to_tool_context();
+        let mut context = self.context.for_template();
         if self.trusted.is_some() {
             context.turn_bindings = Arc::new(TurnToolBindings::capture(
                 &context.registry,
@@ -413,7 +413,7 @@ impl SessionOptions {
             Err(AgentApiError::ShowTemporaryAgent.message())
         } else if silent {
             Err(AgentApiError::ShowSilentAgent.message())
-        } else if parent.context.tool_use_id.is_some() {
+        } else if parent.context.call.is_some() {
             Err(AgentApiError::ShowToolAgent.message())
         } else if parent.trusted.is_none() {
             Err(AgentApiError::ShowUntrustedParent.message())
@@ -643,7 +643,6 @@ pub(super) fn add_lua_local_tools(
         let Some(handler) = spec.handler.clone() else {
             return Ok(Err(format!("local_tools.{name}: 'handler' is required")));
         };
-        let capture_input = spec.fields.capture_input;
         definitions.push(serde_json::json!({
             "name": name,
             "description": description,
@@ -653,25 +652,17 @@ pub(super) fn add_lua_local_tools(
             .fields
             .audiences
             .map_or(ToolAudience::MODEL, |ToolAudiences(audience)| audience);
-        let weak = lua.weak();
-        let owner = crate::runtime::current_plugin(lua)
-            .map(|(plugin, _)| crate::orchestration::plugin_authority(lua, plugin));
-        let handler = lua.create_function(move |_, input: LuaValue| {
-            if owner.as_ref().is_some_and(|owner| !owner.is_alive()) {
-                return Err(mlua::Error::runtime(AgentApiError::InvocationExpired));
-            }
-            handler.call::<mlua::MultiValue>(input)
-        })?;
+        let tool = LuaLocalTool {
+            lua: lua.weak(),
+            handler: lua.create_registry_value(handler)?,
+            owner: crate::runtime::current_plugin(lua)
+                .map(|(plugin, _)| crate::orchestration::plugin_authority(lua, plugin)),
+            capture_input: spec.fields.capture_input,
+        };
         local.insert(
             name.clone(),
             makima_agent::tools::local_tool(audience, move |input, ctx| {
-                let result = call_local_tool(
-                    &weak,
-                    &handler,
-                    &input,
-                    ctx.local_tool_capture.as_ref(),
-                    capture_input,
-                );
+                let result = tool.call(&input, ctx.local_tool_capture.as_ref());
                 Box::pin(async move { result })
             }),
         );
@@ -731,7 +722,7 @@ impl ChildSettings {
         commit: &Arc<Mutex<Option<JsonValue>>>,
     ) -> ToolContext {
         let context = &parent.context;
-        let mut template = context.to_tool_context();
+        let mut template = context.for_template();
         template.clear_request_attachments();
         template.model = Arc::new(self.model.clone());
         template.provider = Arc::clone(&self.provider);
@@ -866,7 +857,7 @@ pub(super) async fn spawn_session_actor(
     let metadata = makima_agent::AgentMetadata {
         transcript_key: Some(state.ui_id.clone()),
         label: (!state.name.is_empty()).then_some(state.name.clone()),
-        spawned_by_tool_use_id: parent.context.tool_use_id.clone(),
+        spawned_by_tool_use_id: parent.context.call_id().map(str::to_owned),
     };
     let child = if let Some(current) = &parent.managed_turn {
         current
@@ -1109,15 +1100,17 @@ pub(super) async fn open_session(
     let show = options.show.take();
     let ui_id = parent
         .context
-        .tool_use_id
-        .clone()
+        .call_id()
         .filter(|key| {
             parent
                 .manager()
                 .is_none_or(|manager| !manager.transcript_key_in_use(key))
         })
-        .unwrap_or_else(|| format!("session-{}", MakimaId::generate()));
-    let (state, cancel_slot, sub_rx) = SessionBlueprint {
+        .map_or_else(
+            || format!("session-{}", MakimaId::generate()),
+            str::to_owned,
+        );
+    let (state, sub_rx) = SessionBlueprint {
         options,
         tools,
         opts: child.opts,
@@ -1152,23 +1145,20 @@ pub(super) async fn open_session(
         .manager()
         .incarnation(agent.id())
         .map_err(|error| error.to_string())?;
-    // A standalone task shows its model via SubagentInfo on the header;
-    // a dispatching caller (batch) gets the same thing as a live annotation.
-    if !silent && let Some(sink) = &parent.context.live_sink {
-        let _ = sink.send(ToolLive::Annotation(model_annotation));
+    let spawned_by = parent.context.call.as_ref().map(|call| call.feed());
+    if !silent && let Some(call) = spawned_by {
+        call.annotate(model_annotation);
     }
     info!(%name, model = %model_id, "subagent session opened");
     smol::spawn(relay_session_events_scoped(
         sub_rx,
         parent.context.event_tx.clone(),
         Arc::clone(&state.subagent_info),
-        parent.context.live_sink.clone(),
+        spawned_by.cloned(),
         silent,
         Some(Arc::downgrade(&state)),
     ))
     .detach();
-
-    cancel_slot.bind(&actor);
 
     let sess = LuaSession {
         agent_id: actor.agent_id(),

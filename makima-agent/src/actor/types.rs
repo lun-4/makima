@@ -268,7 +268,9 @@ pub struct ActorSnapshot {
 /// Captures external admission dependencies on the blocking pool, without the
 /// actor state lock. The supplied configuration is the committed FIFO predecessor;
 /// implementations must use its resolved mode definition when present. Cancellation
-/// can retire the admission before this callback returns.
+/// can retire the admission before this callback returns. Of the input only the MCP
+/// prompt may matter: messages without one share a turn, and when the first of them
+/// is removed the next one runs with the same snapshot.
 pub type AdmissionPreparation = Arc<
     dyn Fn(&crate::AgentInput, Option<&EffectiveAgentConfig>) -> crate::agent::TurnAdmissionSnapshot
         + Send

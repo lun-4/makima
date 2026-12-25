@@ -11,7 +11,7 @@ impl AgentManagerHandle {
     /// {agent} narrows it to the calls of one agent.
     pub fn move_latest_call(&self, agent: Option<AgentId>) -> Result<String, MoveError> {
         let call = self
-            .calls()
+            .running_calls()
             .into_iter()
             .filter(|(owner, call)| agent.is_none_or(|agent| agent == *owner) && call.can_move())
             .map(|(_, call)| call)
@@ -24,7 +24,7 @@ impl AgentManagerHandle {
     /// Stops the background call {id}, whose final result still arrives as a
     /// message. Agents can repeat an id, so {caller}'s own calls come first.
     pub fn stop_call(&self, caller: AgentId, id: &str) -> Result<(), String> {
-        let mut calls = self.calls();
+        let mut calls = self.running_calls();
         calls.retain(|(_, call)| call.runs_in_background());
         calls.sort_by_key(|(owner, _)| *owner != caller);
         if let Some((_, call)) = calls.iter().find(|(_, call)| call.id() == id) {
@@ -44,7 +44,7 @@ impl AgentManagerHandle {
 
     /// The background calls that did not end yet, in the order they started.
     pub fn background_calls(&self) -> Vec<StoredCall> {
-        let mut calls = self.calls();
+        let mut calls = self.running_calls();
         calls.retain(|(_, call)| call.is_moved());
         calls.sort_by_key(|(_, call)| call.key());
         calls.iter().map(|(_, call)| call.stored()).collect()
@@ -69,8 +69,9 @@ impl AgentManagerHandle {
             .any(|actor| actor.has_moved_calls() || actor.has_call_results())
     }
 
-    /// The calls of every agent, temporary ones included.
-    fn calls(&self) -> Vec<(AgentId, Arc<CallScope>)> {
+    /// The model's calls that did not answer yet, of every agent, temporary
+    /// ones included. Each leads to the calls under it.
+    pub fn running_calls(&self) -> Vec<(AgentId, Arc<CallScope>)> {
         self.actors()
             .into_iter()
             .flat_map(|actor| {

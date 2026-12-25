@@ -1,20 +1,19 @@
 //! Tests the batch plugin's policy end-to-end: real plugin source, real
 //! `makima.async.gather`, with tool dispatch replaced by a scriptable Lua stub.
 
-use crate::support::BUNDLE;
-use makima_lua::test_support::{EventHandleTestExt, wait_for_buf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use makima_agent::cancel::CancelToken;
-use makima_agent::tools::test_support::{stub_ctx, stub_ctx_with};
-use makima_agent::tools::{ToolContext, ToolRegistry, TurnToolBindings};
-use makima_agent::{
-    AgentEvent, AgentMode, BufferSnapshot, Envelope, EventSender, SpanStyle, ToolOutput,
-};
-use makima_config::ToolOutputLines;
-use makima_lua::PluginHost;
+use makima_agent::tools::test_support::{run_as, stub_ctx};
+use makima_agent::tools::{CallOrigin, Deadline, ToolContext, ToolRegistry, TurnToolBindings};
+use makima_agent::{AgentEvent, AgentMode, EventSender, ToolOutput};
+use makima_domain::calls::ChildCalls;
+use makima_lua::{PluginHost, UiAction};
 use serde_json::{Value, json};
+use test_case::test_case;
+
+use crate::support::BUNDLE;
 
 const BATCH_PLUGIN_SRC: &str = include_str!("../../../plugins/batch/init.lua");
 
@@ -25,38 +24,42 @@ const EMPTY_ERROR: &str = "provide at least one tool call";
 const NESTED_ERROR: &str = "cannot nest batch inside batch";
 const DISCARDED_ERROR: &str = "maximum of 25 tools per batch";
 const CANCELLED_ERROR: &str = "cancelled";
+const TIMEOUT_ERROR: &str = "timeout";
 const SUMMARY_ALL_OK_FMT: &str = "All {} tools executed successfully.";
 const SUMMARY_MIXED_FMT: &str = "Executed {}/{} successfully. {} failed.";
+const CANCELLED_BY_USER: &str = "cancelled by user";
+const TIMED_OUT: &str = "timed out";
 
 const BATCH_TOOL: &str = "batch";
 const PROBE_TOOL: &str = "probe";
 const OK_TOOL: &str = "ok";
 const PARKJOB_TOOL: &str = "parkjob";
-/// A second parked child, so one of the two can carry its own restore.
-const PARKJOB_HL_TOOL: &str = "parkjob_hl";
-const CMD_TOOL: &str = "cmd";
+const PARKJOB_OUTPUT: &str = "parkjob_done";
 const BOOM_TOOL: &str = "boom";
 const BOOM_ERR: &str = "stub tool exploded";
 const PARTIAL_TOOL: &str = "partial";
 const PARTIAL_ERR: &str = "half the output [cancelled by user after 3s, output above is partial]";
-const CHILD_USAGE: &str = "12.3k↑ 456↓ $0.123";
+const CUT_TOOL: &str = "cut";
+const STUCK_TOOL: &str = "stuck";
+const SPIN_TOOL: &str = "spin";
 /// How long a `parkjob` child sits in an await that ignores the token, like a
-/// child tool mid-request. It only has to outlast the cancel that follows the
-/// first paint, and stay well inside the host's 5s abandon window.
+/// child tool mid-request. It only has to outlast the cancel that follows its
+/// start, and stay well inside the host's 5s abandon window.
 const PARK_SECS: f32 = 2.0;
+/// Ends a batch while its `parkjob` child still parks.
+const SHORT_DEADLINE: Duration = Duration::from_millis(200);
 /// Deliberately generous: no assertion here is a race against the clock,
 /// so a slow machine costs time only when a test is already failing.
-const PAINT_TIMEOUT: Duration = Duration::from_secs(30);
+const START_TIMEOUT: Duration = Duration::from_secs(30);
 /// Only a batch that never settles waits this long.
 const BATCH_RESULT_TIMEOUT: Duration = Duration::from_secs(30);
-const SPINNER_STYLE: &str = "spinner";
-const ERROR_STYLE: &str = "tool_error";
-const SUCCESS_STYLE: &str = "tool_success";
+/// What the stub notifies when a child that parks or spins has started.
+const STARTED: &str = "started ";
 
-/// `makima.agent.call_tool` is stubbed; `makima.async.gather` and the semaphore
+/// `makima.agent.call_tool` and `refuse_call` are stubbed; `makima.async.gather` and the semaphore
 /// stay real, so the park/release pair proves children genuinely overlap.
 const STUB_PRELUDE: &str = r#"
-recorder = { calls = {} }
+recorder = { calls = {}, refused = {} }
 local sem = makima.async.semaphore(1)
 local held = sem:acquire()
 
@@ -64,20 +67,6 @@ makima.agent.call_tool = function(ctx, name, input, opts)
   recorder.calls[#recorder.calls + 1] = { tool = name, params = input }
   if name == "ok" then
     return "ok:" .. tostring(input.tag or "?")
-  elseif name == "annotated" then
-    if opts and opts.on_annotation then
-      opts.on_annotation("model-x")
-      opts.on_annotation("5 lines")
-    end
-    return "annotated_done"
-  elseif name == "used" then
-    if opts and opts.on_annotation then
-      opts.on_annotation("model-x")
-    end
-    if opts and opts.on_usage then
-      opts.on_usage("@CHILD_USAGE@")
-    end
-    return "used_done"
   elseif name == "park" then
     -- Deadlocks unless a sibling runs concurrently and releases.
     local p = sem:acquire()
@@ -88,21 +77,39 @@ makima.agent.call_tool = function(ctx, name, input, opts)
     return "released_done"
   elseif name == "boom" then
     return nil, "@BOOM_ERR@"
-  elseif name:find("^parkjob") then
+  elseif name == "parkjob" then
     -- Parks in an await that ignores the token, like a real child tool
-    -- waiting on a request. Any `parkjob*` name parks, so a test can give
-    -- one of them its own restore.
+    -- waiting on a request.
+    makima.notify("@STARTED@" .. name)
     makima.fn.jobwait(assert(makima.fn.jobstart("sleep @PARK_SECS@")))
-    return "parkjob_done"
+    return "@PARKJOB_OUTPUT@"
   elseif name == "partial" then
     -- Parks past the sweep, then comes back with more than "cancelled".
+    makima.notify("@STARTED@" .. name)
     makima.fn.jobwait(assert(makima.fn.jobstart("sleep @PARK_SECS@")))
     return nil, "@PARTIAL_ERR@"
+  elseif name == "cut" then
+    -- Comes back once the cancel reaches it, as bash does.
+    makima.notify("@STARTED@" .. name)
+    return nil, makima.async.await(1, function(done)
+      makima.async.on_cancel(function()
+        done("@PARTIAL_ERR@")
+      end)
+    end)
+  elseif name == "stuck" then
+    makima.notify("@STARTED@" .. name)
+    makima.async.await(1, function() end)
   elseif name == "spin" then
     -- Never yields, so nothing but the watchdog can end it.
+    makima.notify("@STARTED@" .. name)
     while true do end
   end
   return nil, "unknown tool: " .. name
+end
+
+makima.agent.refuse_call = function(ctx, name, input, reason)
+  recorder.refused[#recorder.refused + 1] = { tool = name, reason = reason }
+  return true
 end
 
 makima.api.register_tool({
@@ -115,69 +122,19 @@ makima.api.register_tool({
   end,
 })
 
-makima.api.register_tool({
-  name = "hdrtool",
-  description = "child with custom header",
-  schema = { type = "object", properties = {} },
-  audiences = { "main" },
-  header = function(input)
-    return "H:" .. tostring(input.x)
-  end,
-  handler = function() return "unused" end,
-})
-
-makima.api.register_tool({
-  name = "badhdr",
-  description = "child whose header throws",
-  schema = { type = "object", properties = {} },
-  audiences = { "main" },
-  header = function(input)
-    error("header kaboom")
-  end,
-  handler = function() return "unused" end,
-})
-
-makima.api.register_tool({
-  name = "badrestore",
-  description = "child whose restore throws",
-  schema = { type = "object", properties = {} },
-  audiences = { "main" },
-  restore = function() error("restore kaboom") end,
-  handler = function() return "unused" end,
-})
-
-local ToolView = require("makima.tool_view")
-makima.api.register_tool({
-  name = "viewer",
-  description = "child with a truncating ToolView restore",
-  schema = { type = "object", properties = {} },
-  audiences = { "main" },
-  restore = function(input, output, is_error, rctx)
-    return ToolView.restore(output, { max_lines = 2, keep = "head" })
-  end,
-  handler = function() return "unused" end,
-})
 "#;
 
 fn load_batch_host() -> (Arc<ToolRegistry>, PluginHost) {
-    load_batch_host_with("")
-}
-
-/// `child_src` registers extra child tools next to the stub ones, so a
-/// test can give a child its own header/restore behaviour.
-fn load_batch_host_with(child_src: &str) -> (Arc<ToolRegistry>, PluginHost) {
     let reg = Arc::new(ToolRegistry::new());
     let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
     let prelude = STUB_PRELUDE
         .replace("@BOOM_ERR@", BOOM_ERR)
-        .replace("@CHILD_USAGE@", CHILD_USAGE)
+        .replace("@STARTED@", STARTED)
+        .replace("@PARKJOB_OUTPUT@", PARKJOB_OUTPUT)
         .replace("@PARTIAL_ERR@", PARTIAL_ERR)
         .replace("@PARK_SECS@", &PARK_SECS.to_string());
-    host.load_source(
-        "batch_policy",
-        &format!("{prelude}\n{child_src}\n{BATCH_PLUGIN_SRC}"),
-    )
-    .unwrap();
+    host.load_source("batch_policy", &format!("{prelude}\n{BATCH_PLUGIN_SRC}"))
+        .unwrap();
     (reg, host)
 }
 
@@ -223,23 +180,23 @@ fn run_batch(reg: &ToolRegistry, tool_calls: Value) -> Result<String, String> {
     exec_tool(reg, BATCH_TOOL, batch_input(tool_calls))
 }
 
-fn run_batch_state(reg: &ToolRegistry, tool_calls: Value) -> Value {
-    exec_with_ctx(
-        reg,
-        BATCH_TOOL,
-        batch_input(tool_calls),
-        &stub_ctx(&AgentMode::Build),
-    )
-    .expect("batch failed")
-    .state()
-    .cloned()
-    .expect("no state on batch output")
+fn recorder(reg: &ToolRegistry) -> Value {
+    let out = exec_tool(reg, PROBE_TOOL, json!({})).expect("probe failed");
+    serde_json::from_str(&out).expect("probe returned invalid json")
 }
 
 fn recorded_calls(reg: &ToolRegistry) -> Vec<Value> {
-    let out = exec_tool(reg, PROBE_TOOL, json!({})).expect("probe failed");
-    let snap: Value = serde_json::from_str(&out).expect("probe returned invalid json");
-    snap["calls"].as_array().cloned().unwrap_or_default()
+    recorder(reg)["calls"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn recorded_refusals(reg: &ToolRegistry) -> Vec<Value> {
+    recorder(reg)["refused"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
 }
 
 fn section(tool: &str, body: &str) -> String {
@@ -248,6 +205,10 @@ fn section(tool: &str, body: &str) -> String {
 
 fn summary_all_ok(total: usize) -> String {
     SUMMARY_ALL_OK_FMT.replacen("{}", &total.to_string(), 1)
+}
+
+fn cut_short(how: &str, finished: usize, total: usize) -> String {
+    format!("[batch {how}, {finished} of {total} calls had finished]")
 }
 
 fn summary_mixed(ok: usize, total: usize, failed: usize) -> String {
@@ -285,8 +246,8 @@ fn all_success_exact_llm_output() {
 /// returned depends on the clock, and must not decide the reply.
 #[test]
 fn runaway_child_under_cancel_still_terminates() {
-    let batch = start_batch(json!([{ "tool": "spin", "parameters": {} }]));
-    assert_indicators(&batch.body, SPINNER_STYLE, 1, PAINT_TIMEOUT);
+    let batch = start_batch(json!([{ "tool": SPIN_TOOL, "parameters": {} }]));
+    batch.wait_for(&[SPIN_TOOL]);
 
     batch.trigger.cancel();
 
@@ -296,35 +257,44 @@ fn runaway_child_under_cancel_still_terminates() {
         .expect("a never-yielding child must be killed, not run forever");
     let expected = format!(
         "{}{}",
-        section("spin", &format!("{ERROR_PREFIX}{CANCELLED_ERROR}")),
-        summary_mixed(0, 1, 1)
+        section(SPIN_TOOL, &format!("{ERROR_PREFIX}{CANCELLED_ERROR}")),
+        cut_short(CANCELLED_BY_USER, 0, 1)
     );
     assert_eq!(outcome, Err(expected));
 }
 
 /// A batch running on its own thread, with what a cancel test needs to press
-/// esc at a chosen moment: the buf it paints into, the trigger, and where its
+/// esc at a chosen moment: what its children say, the trigger, and where its
 /// result lands.
 struct RunningBatch {
     trigger: makima_agent::cancel::CancelTrigger,
-    body: Arc<makima_agent::SharedBuf>,
+    actions: flume::Receiver<UiAction>,
     result: flume::Receiver<Result<String, String>>,
-    /// Kept alive so the handler's later events still have a receiver.
-    _events: flume::Receiver<makima_agent::Envelope>,
+}
+
+impl RunningBatch {
+    /// Waits until each of {tools} has started.
+    fn wait_for(&self, tools: &[&str]) {
+        let mut waiting = tools.to_vec();
+        while !waiting.is_empty() {
+            let action = self.actions.recv_timeout(START_TIMEOUT);
+            if let UiAction::Notice { text, .. } = action.expect("a child never started")
+                && let Some(tool) = text.strip_prefix(STARTED)
+            {
+                waiting.retain(|name| *name != tool);
+            }
+        }
+    }
 }
 
 fn start_batch(tool_calls: Value) -> RunningBatch {
-    start_batch_with(String::new(), tool_calls)
-}
-
-fn start_batch_with(child_src: String, tool_calls: Value) -> RunningBatch {
-    let (event_tx, events) = flume::unbounded();
-    let event_tx = EventSender::new(event_tx);
     let (trigger, token) = CancelToken::new();
+    let (reg, host) = load_batch_host();
+    let actions = host.ui_action_rx();
     let (result_tx, result) = flume::bounded(1);
     std::thread::spawn(move || {
-        let (reg, _host) = load_batch_host_with(&child_src);
-        let mut ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), Some(BATCH_ID));
+        let _host = host;
+        let mut ctx = stub_ctx(&AgentMode::Build);
         ctx.cancel = token;
         let input = batch_input(tool_calls);
         result_tx
@@ -333,97 +303,103 @@ fn start_batch_with(child_src: String, tool_calls: Value) -> RunningBatch {
     });
     RunningBatch {
         trigger,
-        body: recv_live_buf(&events),
+        actions,
         result,
-        _events: events,
     }
 }
 
-fn recv_live_buf(rx: &flume::Receiver<makima_agent::Envelope>) -> Arc<makima_agent::SharedBuf> {
-    let deadline = Instant::now() + PAINT_TIMEOUT;
-    while let Ok(env) = rx.recv_deadline(deadline) {
-        if let AgentEvent::LiveToolBuf { id, body } = env.event
-            && id == BATCH_ID
-        {
-            return body;
-        }
-    }
-    panic!("batch must publish its live buf");
-}
-
-/// A child header opens with the indicator span the batch draws for its
-/// status, so counting one style counts the children in that state.
-fn wait_for_indicators(
-    buf: &makima_agent::SharedBuf,
-    style: &str,
-    want: usize,
-    budget: Duration,
-) -> bool {
-    let wanted = SpanStyle::Named(style.to_owned());
-    wait_for_buf(buf, budget, |lines| {
-        lines
-            .iter()
-            .filter(|l| l.spans.first().is_some_and(|s| s.style == wanted))
-            .count()
-            == want
-    })
-}
-
-fn assert_indicators(buf: &makima_agent::SharedBuf, style: &str, want: usize, budget: Duration) {
-    assert!(
-        wait_for_indicators(buf, style, want, budget),
-        "expected {want} {style} children"
-    );
-}
-
-/// The bug esc still had: the token reaches neither `call_tool` nor `gather`,
-/// so a child parked in a request stayed drawn as running until the host
-/// abandoned the handler seconds later. Only the cancel hook can repaint one,
-/// so no budget here has to be tight: a sweep that waits for `gather` finds
-/// both parked children back as plain successes, however long we wait.
-///
-/// That sweep runs outside the coroutine, where a child restore that awaits
-/// raises, and one such body must not swallow the rest of the sweep. Children
-/// that already finished keep their own status and output, and a child whose
-/// own call lands after the sweep with more than "cancelled" trades the
-/// placeholder for it.
+/// Children that already finished keep their own status and output. One whose
+/// call ends after the sweep trades the placeholder for how it ended: the model
+/// must not read "cancelled" about work that was done.
 #[test]
-fn cancel_mid_flight_repaints_parked_children_and_spares_finished_ones() {
-    let batch = start_batch_with(
-        hl_child_src(PARKJOB_HL_TOOL),
-        json!([
-            { "tool": OK_TOOL, "parameters": { "tag": "a" } },
-            { "tool": PARKJOB_TOOL, "parameters": {} },
-            { "tool": PARKJOB_HL_TOOL, "parameters": {} },
-            { "tool": PARTIAL_TOOL, "parameters": {} },
-            { "tool": BOOM_TOOL, "parameters": {} },
-        ]),
-    );
-    for (style, want) in [(SUCCESS_STYLE, 1), (ERROR_STYLE, 1), (SPINNER_STYLE, 3)] {
-        assert_indicators(&batch.body, style, want, PAINT_TIMEOUT);
-    }
+fn cancel_mid_flight_reports_every_call_as_it_ended() {
+    let batch = start_batch(json!([
+        { "tool": OK_TOOL, "parameters": { "tag": "a" } },
+        { "tool": PARKJOB_TOOL, "parameters": {} },
+        { "tool": PARTIAL_TOOL, "parameters": {} },
+        { "tool": BOOM_TOOL, "parameters": {} },
+    ]));
+    batch.wait_for(&[PARKJOB_TOOL, PARTIAL_TOOL]);
 
     batch.trigger.cancel();
 
-    assert_indicators(&batch.body, ERROR_STYLE, 4, PAINT_TIMEOUT);
-    assert_indicators(&batch.body, SPINNER_STYLE, 0, Duration::ZERO);
-    assert_indicators(&batch.body, SUCCESS_STYLE, 1, Duration::ZERO);
-
-    let cancelled = format!("{ERROR_PREFIX}{CANCELLED_ERROR}");
     let expected = format!(
-        "{}{}{}{}{}{}",
+        "{}{}{}{}{}",
         section(OK_TOOL, "ok:a"),
-        section(PARKJOB_TOOL, &cancelled),
-        section(PARKJOB_HL_TOOL, &cancelled),
+        section(PARKJOB_TOOL, PARKJOB_OUTPUT),
         section(PARTIAL_TOOL, &format!("{ERROR_PREFIX}{PARTIAL_ERR}")),
         section(BOOM_TOOL, &format!("{ERROR_PREFIX}{BOOM_ERR}")),
-        summary_mixed(1, 5, 4)
+        cut_short(CANCELLED_BY_USER, 3, 4)
     );
     let settled = batch
         .result
         .recv_timeout(BATCH_RESULT_TIMEOUT)
         .expect("batch must settle instead of hanging on its cancelled children");
     assert_eq!(settled, Err(expected));
+}
+
+/// Every call can end well after the cancel. The batch still says that the user
+/// wanted it to stop.
+#[test]
+fn a_cancelled_batch_never_reads_as_a_success() {
+    let batch = start_batch(json!([{ "tool": PARKJOB_TOOL, "parameters": {} }]));
+    batch.wait_for(&[PARKJOB_TOOL]);
+
+    batch.trigger.cancel();
+
+    let expected = format!(
+        "{}{}",
+        section(PARKJOB_TOOL, PARKJOB_OUTPUT),
+        cut_short(CANCELLED_BY_USER, 1, 1)
+    );
+    let settled = batch.result.recv_timeout(BATCH_RESULT_TIMEOUT).unwrap();
+    assert_eq!(settled, Err(expected));
+}
+
+/// The host stops waiting for a call that ignores the cancel. What the other
+/// calls brought until then must not go with it.
+#[test]
+fn a_call_that_never_ends_does_not_take_the_output_of_the_others() {
+    let batch = start_batch(json!([
+        { "tool": CUT_TOOL, "parameters": {} },
+        { "tool": STUCK_TOOL, "parameters": {} },
+    ]));
+    batch.wait_for(&[CUT_TOOL, STUCK_TOOL]);
+
+    batch.trigger.cancel();
+
+    let expected = format!(
+        "{}{}{}",
+        section(CUT_TOOL, &format!("{ERROR_PREFIX}{PARTIAL_ERR}")),
+        section(STUCK_TOOL, &format!("{ERROR_PREFIX}{CANCELLED_ERROR}")),
+        cut_short(CANCELLED_BY_USER, 0, 2)
+    );
+    let settled = batch
+        .result
+        .recv_timeout(BATCH_RESULT_TIMEOUT)
+        .expect("the host must give up on a call that never ends");
+    assert_eq!(settled, Err(expected));
+}
+
+/// A deadline must not read as an Esc, or the model does not know that it can
+/// try again with more time.
+#[test]
+fn a_deadline_names_itself_as_the_reason() {
+    let (reg, _host) = load_batch_host();
+    let mut ctx = stub_ctx(&AgentMode::Build);
+    ctx.deadline = Deadline::after(SHORT_DEADLINE);
+    let tool_calls = json!([
+        { "tool": OK_TOOL, "parameters": { "tag": "a" } },
+        { "tool": PARKJOB_TOOL, "parameters": {} },
+    ]);
+    let out = exec_with_ctx(&reg, BATCH_TOOL, batch_input(tool_calls), &ctx).map(output_text);
+    let expected = format!(
+        "{}{}{}",
+        section(OK_TOOL, "ok:a"),
+        section(PARKJOB_TOOL, &format!("{ERROR_PREFIX}{TIMEOUT_ERROR}")),
+        cut_short(TIMED_OUT, 1, 2)
+    );
+    assert_eq!(out, Err(expected));
 }
 
 /// Esc pressed before the batch is even dispatched: the handler still runs
@@ -446,7 +422,7 @@ fn cancelled_batch_dispatches_nothing_and_keeps_born_terminal_errors() {
         "{}{}{}",
         section(BATCH_TOOL, &format!("{ERROR_PREFIX}{NESTED_ERROR}")),
         section(OK_TOOL, &format!("{ERROR_PREFIX}{CANCELLED_ERROR}")),
-        summary_mixed(0, 2, 2)
+        cut_short(CANCELLED_BY_USER, 0, 2)
     );
     assert_eq!(out, expected);
     assert!(
@@ -501,8 +477,8 @@ fn functions_prefix_stripped_from_child_tool_names() {
     assert_eq!(calls[0]["tool"], json!("ok"));
 }
 
-#[test_case::test_case(json!([]), EMPTY_ERROR ; "empty_list")]
-#[test_case::test_case(json!([{ "tool": "ok", "parameters": { "tag": "x" }, "tag": "y" }]), "duplicate parameter 'tag'" ; "duplicate_key")]
+#[test_case(json!([]), EMPTY_ERROR ; "empty_list")]
+#[test_case(json!([{ "tool": "ok", "parameters": { "tag": "x" }, "tag": "y" }]), "duplicate parameter 'tag'" ; "duplicate_key")]
 fn invalid_input_errors_without_dispatch(tool_calls: Value, expected_err: &str) {
     let (reg, _host) = load_batch_host();
     let err = run_batch(&reg, tool_calls).unwrap_err();
@@ -534,6 +510,8 @@ fn nested_batch_rejected_without_dispatch() {
     let calls = recorded_calls(&reg);
     assert_eq!(calls.len(), 1, "nested batch must not be dispatched");
     assert_eq!(calls[0]["tool"], json!("ok"));
+    let refused = json!([{ "tool": "batch", "reason": NESTED_ERROR }]);
+    assert_eq!(json!(recorded_refusals(&reg)), refused);
 }
 
 #[test]
@@ -556,6 +534,8 @@ fn overflow_entries_discarded_with_section() {
         MAX_BATCH_SIZE,
         "only the first {MAX_BATCH_SIZE} entries may dispatch"
     );
+    let refused = json!([{ "tool": "ok", "reason": DISCARDED_ERROR }]);
+    assert_eq!(json!(recorded_refusals(&reg)), refused);
 }
 
 /// One exact-string assertion pins the llm output contract: success
@@ -608,620 +588,70 @@ fn children_overlap_and_output_keeps_input_order() {
     assert_eq!(out, expected);
 }
 
-fn restore_snapshot_lines(
-    host: &PluginHost,
-    input: Value,
-    output: &str,
-    state: Option<Value>,
-) -> Vec<Vec<(String, SpanStyle)>> {
-    restore_snapshot_lines_opts(host, input, output, state, Vec::new())
-}
-
-fn restore_snapshot_lines_opts(
-    host: &PluginHost,
-    input: Value,
-    output: &str,
-    state: Option<Value>,
-    clicks: Vec<usize>,
-) -> Vec<Vec<(String, SpanStyle)>> {
-    let handle = host.event_handle();
-    let (tx, rx) = flume::unbounded();
-    handle.request_restore(
-        makima_lua::RestoreItem {
-            state_target: None,
-            tool: Arc::from(BATCH_TOOL),
-            tool_use_id: BATCH_ID.to_owned(),
-            output: output.to_owned(),
-            input,
-            is_error: false,
-            tool_output_lines: ToolOutputLines::default(),
-            theme_gen: None,
-            clicks,
-            state,
-        },
-        EventSender::new(tx),
-    );
-    handle.wait_restore_complete_for_test();
-    barrier(host);
-    snapshot_lines(drain_snapshots(&rx).last().expect("no snapshot emitted"))
-}
-
-/// The empty LoadSource drains the async gate, so spawned follow-ups
-/// (highlight rewrites etc.) finish before we read snapshots.
-fn barrier(host: &PluginHost) {
-    host.load_source("barrier", "").unwrap();
-}
-
-fn drain_snapshots(rx: &flume::Receiver<Envelope>) -> Vec<BufferSnapshot> {
-    rx.drain()
-        .filter_map(|env| match env.event {
-            AgentEvent::ToolSnapshot { id, snapshot, .. } => {
-                assert_eq!(id, BATCH_ID);
-                Some(snapshot)
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-fn snapshot_lines(snapshot: &BufferSnapshot) -> Vec<Vec<(String, SpanStyle)>> {
-    snapshot
-        .lines
-        .iter()
-        .map(|l| {
-            l.spans
-                .iter()
-                .map(|s| (s.text.clone(), s.style.clone()))
-                .collect()
-        })
-        .collect()
-}
-
-fn lines_text(lines: &[Vec<(String, SpanStyle)>]) -> String {
-    lines
-        .iter()
-        .map(|l| l.iter().map(|(t, _)| t.as_str()).collect::<String>())
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// Pins the child header contract: indicator span, `{tool}> ` prefix in
-/// `tool_prefix` style, the child's own header spans, then the persisted
-/// annotation like standalone (`push_header` in tool_display.rs).
-#[test]
-fn restore_with_state_renders_child_header_contract() {
-    let (_reg, host) = load_batch_host();
-    let lines = restore_snapshot_lines(
-        &host,
-        json!({ "tool_calls": [{ "tool": "hdrtool", "parameters": { "x": "A" } }] }),
-        "irrelevant",
-        Some(json!({ "children": [
-            { "tool": "hdrtool", "status": "success", "output": "line one\nline two", "annotation": "12 lines" }
-        ] })),
-    );
-    let header = &lines[0];
-    assert_eq!(
-        header[0],
-        ("● ".to_owned(), SpanStyle::Named("tool_success".to_owned()))
-    );
-    assert_eq!(
-        header[1],
-        (
-            "hdrtool> ".to_owned(),
-            SpanStyle::Named("tool_prefix".to_owned())
-        )
-    );
-    assert_eq!(header[2].0, "H:A", "child's own header spans must follow");
-    assert_eq!(
-        header.last().unwrap(),
-        &(
-            " (12 lines)".to_owned(),
-            SpanStyle::Named("tool_annotation".to_owned())
-        ),
-        "persisted annotation ends the header"
-    );
-
-    let text = lines_text(&lines);
-    assert!(text.contains("line one"), "body from state: {text}");
-    assert!(text.contains("line two"), "body from state: {text}");
-}
-
-/// Errors render like standalone: red `●` indicator and the plain body,
-/// without the llm-only `[ERROR]` prefix or a red body.
-#[test]
-fn restore_error_child_renders_error_style() {
-    let (_reg, host) = load_batch_host();
-    let lines = restore_snapshot_lines(
-        &host,
-        json!({ "tool_calls": [{ "tool": "ok", "parameters": {} }] }),
-        "irrelevant",
-        Some(json!({ "children": [
-            { "tool": "ok", "status": "error", "output": "it broke" }
-        ] })),
-    );
-    assert_eq!(
-        lines[0][0],
-        ("● ".to_owned(), SpanStyle::Named("tool_error".to_owned()))
-    );
-    let text = lines_text(&lines);
-    assert!(text.contains("it broke"), "got: {text}");
-    assert!(
-        !text.contains(ERROR_PREFIX),
-        "UI body must not carry the llm error prefix: {text}"
-    );
-    let body_spans: Vec<_> = lines[1..].iter().flatten().collect();
-    assert!(
-        body_spans
-            .iter()
-            .all(|(_, style)| *style != SpanStyle::Named("tool_error".to_owned())),
-        "error body must render plain, not red: {body_spans:?}"
-    );
-}
-
-/// A batch child's body is the child tool's own restore view, including
-/// its ToolView truncation notice.
-#[test]
-fn restore_child_body_equals_child_restore_view() {
-    let (_reg, host) = load_batch_host();
-    let lines = restore_snapshot_lines(
-        &host,
-        json!({ "tool_calls": [{ "tool": "viewer", "parameters": {} }] }),
-        "irrelevant",
-        Some(json!({ "children": [
-            { "tool": "viewer", "status": "success", "output": "l1\nl2\nl3\nl4\nl5" }
-        ] })),
-    );
-    let text = lines_text(&lines);
-    assert!(text.contains("l1"), "visible head line: {text}");
-    assert!(text.contains("l2"), "visible head line: {text}");
-    assert!(
-        !text.contains("l3"),
-        "lines beyond the child's own cap stay hidden: {text}"
-    );
-    assert!(
-        text.contains("... (3 lines) (click to expand)"),
-        "the child's own ToolView notice must render: {text}"
-    );
-}
-
-#[test]
-fn usage_renders_inline_on_matching_child() {
-    let (reg, host) = load_batch_host();
-    let (state, snapshots) = exec_batch_live(
-        &host,
-        &reg,
-        json!([
-            { "tool": "used", "parameters": {} },
-            { "tool": "ok", "parameters": { "tag": "b" } }
-        ]),
-    );
-    assert_eq!(state["children"][0]["usage"], CHILD_USAGE);
-
-    let lines = snapshot_lines(snapshots.last().expect("no snapshot emitted"));
-    let header = &lines[0];
-    assert_eq!(
-        &header[header.len() - 2..],
-        [
-            (
-                " (model-x)".to_owned(),
-                SpanStyle::Named("tool_annotation".to_owned())
-            ),
-            (
-                format!("  {CHILD_USAGE}"),
-                SpanStyle::Named("dim".to_owned())
-            ),
-        ],
-        "usage closes the child header, after the annotation"
-    );
-    let text = lines_text(&lines);
-    assert_eq!(
-        text.matches(CHILD_USAGE).count(),
-        1,
-        "usage belongs to one child only: {text}"
-    );
-}
-
-/// A child can annotate more than once (a task child streams its model,
-/// then its completion note arrives on the same channel); batch joins
-/// them on the child header in order.
-#[test]
-fn annotations_append_on_child_in_order() {
-    let (reg, _host) = load_batch_host();
-    let state = run_batch_state(&reg, json!([{ "tool": "annotated", "parameters": {} }]));
-    assert_eq!(
-        state["children"][0]["annotation"],
-        json!("model-x · 5 lines")
-    );
-}
-
-/// Throwing child header/restore callbacks degrade that child to plain
-/// rendering without failing the batch.
-#[test]
-fn throwing_child_callbacks_degrade_to_plain() {
-    let (_reg, host) = load_batch_host();
-    let lines = restore_snapshot_lines(
-        &host,
-        json!({ "tool_calls": [
-            { "tool": "badhdr", "parameters": {} },
-            { "tool": "badrestore", "parameters": {} },
-        ] }),
-        "irrelevant",
-        Some(json!({ "children": [
-            { "tool": "badhdr", "status": "success", "output": "hdr body" },
-            { "tool": "badrestore", "status": "success", "output": "restore body" },
-        ] })),
-    );
-    let text = lines_text(&lines);
-    assert!(text.contains("badhdr> "), "plain-name header: {text}");
-    assert!(text.contains("hdr body"), "body still renders: {text}");
-    assert!(text.contains("restore body"), "plain body fallback: {text}");
-}
-
-/// No state: parse `## tool` sections from the LLM output.
-#[test]
-fn restore_without_state_parses_llm_sections() {
-    let (_reg, host) = load_batch_host();
-    let stored = format!(
-        "{}{}{}",
-        section("hdrtool", "line one\nline two"),
-        section("ok", &format!("{ERROR_PREFIX}{BOOM_ERR}")),
-        summary_mixed(1, 2, 1)
-    );
-    let lines = restore_snapshot_lines(
-        &host,
-        json!({ "tool_calls": [
-            { "tool": "hdrtool", "parameters": { "x": "A" } },
-            { "tool": "ok", "parameters": {} },
-        ] }),
-        &stored,
-        None,
-    );
-    assert_eq!(lines[0][2].0, "H:A", "child header fn still applies");
-    let text = lines_text(&lines);
-    assert!(
-        lines.iter().any(|l| l
-            .iter()
-            .any(|(_, s)| *s == SpanStyle::Named("tool_error".into()))),
-        "[ERROR] section maps to error status: {lines:?}"
-    );
-    assert!(text.contains("line one"), "body from section: {text}");
-    assert!(text.contains(BOOM_ERR), "error body: {text}");
-    assert!(
-        !text.contains(ERROR_PREFIX),
-        "llm error prefix must not render: {text}"
-    );
-    assert!(
-        !text.contains("successfully"),
-        "summary line must not render: {text}"
-    );
-}
-
-/// A body line that looks like the next section header, but is not
-/// preceded by the blank line `render_llm` always emits, must stay body
-/// text instead of splitting the section early.
-#[test]
-fn restore_without_state_keeps_header_lookalike_in_body() {
-    let (_reg, host) = load_batch_host();
-    let stored = format!(
-        "{}{}{}",
-        section("ok", "body line\n## hdrtool\nbody tail"),
-        section("hdrtool", "real body"),
-        summary_all_ok(2)
-    );
-    let lines = restore_snapshot_lines(
-        &host,
-        json!({ "tool_calls": [
-            { "tool": "ok", "parameters": {} },
-            { "tool": "hdrtool", "parameters": { "x": "A" } },
-        ] }),
-        &stored,
-        None,
-    );
-    let text = lines_text(&lines);
-    assert!(text.contains("## hdrtool"), "lookalike stays body: {text}");
-    assert!(text.contains("body tail"), "section 1 intact: {text}");
-    assert!(text.contains("real body"), "section 2 body: {text}");
-    assert!(
-        !text.contains("successfully"),
-        "parsed path, not legacy fallback: {text}"
-    );
-}
-
-/// Unparseable output: raw text as one plain body.
-#[test]
-fn restore_without_state_falls_back_to_raw_output() {
-    let (_reg, host) = load_batch_host();
-    let lines = restore_snapshot_lines(
-        &host,
-        json!({ "tool_calls": [{ "tool": "ok", "parameters": { "tag": "a" } }] }),
-        "not the section format",
-        None,
-    );
-    let text = lines_text(&lines);
-    assert!(text.contains("ok> "), "header from input: {text}");
-    assert!(text.contains("not the section format"), "raw body: {text}");
-}
-
-/// Two viewer children, five lines each, long enough that both start
-/// truncated with a "(click to expand)" notice.
-fn two_truncated_viewers() -> (Value, Value) {
-    let input = json!({ "tool_calls": [
-        { "tool": "viewer", "parameters": {} },
-        { "tool": "viewer", "parameters": {} },
-    ] });
-    let state = json!({ "children": [
-        { "tool": "viewer", "status": "success", "output": "a1\na2\na3\na4\na5" },
-        { "tool": "viewer", "status": "success", "output": "b1\nb2\nb3\nb4\nb5" },
-    ] });
-    (input, state)
-}
-
-/// A replayed click row must reach exactly the child it lands on and run
-/// its real toggle. Two regressions pinned here: the async `buf:click`
-/// held the child userdata borrow across the handler, silently dropping
-/// the click, and the `{row=0}` replay toggled every child instead of the
-/// clicked one.
-#[test]
-fn replayed_click_expands_only_the_clicked_child() {
-    let (_reg, host) = load_batch_host();
-    let (input, state) = two_truncated_viewers();
-
-    // Rows are 1-based (row 0 = header), so snapshot line i = row i+1.
-    // Find child2's notice dynamically so layout changes can't break this.
-    let collapsed = restore_snapshot_lines(&host, input.clone(), "irrelevant", Some(state.clone()));
-    let notice_row = 1 + collapsed
-        .iter()
-        .enumerate()
-        .filter(|(_, l)| l.iter().any(|(t, _)| t.contains("(click to expand)")))
-        .nth(1)
-        .map(|(i, _)| i)
-        .expect("second child's truncation notice");
-
-    let text = lines_text(&restore_snapshot_lines_opts(
-        &host,
-        input.clone(),
-        "irrelevant",
-        Some(state.clone()),
-        vec![notice_row],
-    ));
-    assert!(text.contains("b5"), "clicked child expands: {text}");
-    assert!(!text.contains("a3"), "other child stays truncated: {text}");
-    assert!(
-        text.contains("(click to expand)"),
-        "other child keeps its notice: {text}"
-    );
-
-    // A second click inside the now-expanded child collapses it again.
-    let text = lines_text(&restore_snapshot_lines_opts(
-        &host,
-        input,
-        "irrelevant",
-        Some(state),
-        vec![notice_row, notice_row],
-    ));
-    assert!(!text.contains("b3"), "second click collapses: {text}");
-}
-
-/// Row 0 is the batch header: a click there fans out to every child.
-/// The second click must collapse again, pinning the broadcast as a real
-/// toggle rather than an expand-all.
-#[test]
-fn header_click_toggles_all_children() {
-    let (_reg, host) = load_batch_host();
-    let (input, state) = two_truncated_viewers();
-
-    let text = lines_text(&restore_snapshot_lines_opts(
-        &host,
-        input.clone(),
-        "irrelevant",
-        Some(state.clone()),
-        vec![0],
-    ));
-    assert!(
-        text.contains("a5") && text.contains("b5"),
-        "header click expands every child: {text}"
-    );
-
-    let text = lines_text(&restore_snapshot_lines_opts(
-        &host,
-        input,
-        "irrelevant",
-        Some(state),
-        vec![0, 0],
-    ));
-    assert!(
-        !text.contains("a3") && !text.contains("b3"),
-        "second header click collapses every child: {text}"
-    );
-}
-
-/// Regression: an edit child's body must show the code change (old lines
-/// in `diff_old`, new lines in `diff_new`), not the llm summary. Runs the
-/// real edit and batch plugins. The extensionless path outside any real
-/// filesystem pins the plain diff render: no async highlight rewrite (which
-/// replaces these spans; covered at text level in real_plugins_restore.rs)
-/// and no line numbers read back from disk.
-#[test]
-fn edit_child_body_renders_diff_not_summary() {
-    let reg = Arc::new(ToolRegistry::new());
-    let host = PluginHost::with_all_builtins(BUNDLE, Arc::clone(&reg)).unwrap();
-    let lines = restore_snapshot_lines(
-        &host,
-        json!({ "tool_calls": [{ "tool": "edit", "parameters": {
-            "path": "/nonexistent/f",
-            "old_string": "let a = 1;",
-            "new_string": "let a = 2;",
-        } }] }),
-        "irrelevant",
-        Some(json!({ "children": [
-            { "tool": "edit", "status": "success", "output": "edited /nonexistent/f" }
-        ] })),
-    );
-    let spans: Vec<(String, SpanStyle)> = lines.into_iter().flatten().collect();
-    let old_span = (
-        "- let a = 1;".to_owned(),
-        SpanStyle::Named("diff_old".into()),
-    );
-    let new_span = (
-        "+ let a = 2;".to_owned(),
-        SpanStyle::Named("diff_new".into()),
-    );
-    assert!(spans.contains(&old_span), "old line in diff_old: {spans:?}");
-    assert!(spans.contains(&new_span), "new line in diff_new: {spans:?}");
-    assert!(
-        !spans
-            .iter()
-            .any(|(t, _)| t.contains("edited /nonexistent/f")),
-        "summary must not be the body: {spans:?}"
-    );
-}
-
-// --- Live execution snapshots (real dispatch, no call_tool stub) ---
-
-/// Regression: child restores used to snapshot the first-created buf
-/// instead of the batch root buf, letting a tiny header overwrite the
-/// full batch render.
-#[test]
-fn async_highlight_tasks_never_shrink_and_reach_final_snapshot() {
-    let snapshots = run_live_batch(HL_CHILD_SRC, "hl");
-    let header_counts: Vec<usize> = snapshots
-        .iter()
-        .map(|s| s.text().matches("hl> ").count())
-        .collect();
-    assert!(
-        header_counts.windows(2).all(|w| w[0] <= w[1]),
-        "a later snapshot must never lose children: {header_counts:?}"
-    );
-    assert_eq!(
-        header_counts.last(),
-        Some(&2),
-        "final snapshot must carry all children"
-    );
-    let last = snapshots.last().expect("at least one batch snapshot");
-    let has_inline = last
-        .lines
-        .iter()
-        .flat_map(|l| &l.spans)
-        .any(|s| matches!(s.style, SpanStyle::Inline(_)));
-    assert!(
-        has_inline,
-        "final snapshot must contain highlighted spans, got:\n{}",
-        last.text()
-    );
-}
-
-/// Restores that await async APIs (like bash highlighting its header)
-/// must not throw out of the `get_tool` wrapper.
-#[test]
-fn child_restore_awaiting_async_api_keeps_its_body() {
-    let snapshots = run_live_batch(&hl_child_src(CMD_TOOL), CMD_TOOL);
-    let last = snapshots.last().expect("at least one batch snapshot");
-    let text = last.text();
-    assert!(
-        text.contains("echo header-marker"),
-        "child restore header must survive, got:\n{text}"
-    );
-}
-
-const BATCH_ID: &str = "batch_id";
-
-const HL_CHILD_SRC: &str = r#"
-local ToolView = require("makima.tool_view")
-makima.api.register_tool({
-  name = "hl",
-  description = "styled header + async-highlight restore",
-  schema = { type = "object", properties = {} },
-  audiences = { "main" },
-  header = function(input)
-    local b = makima.ui.buf()
-    b:set_lines({ { { "hl-header", "tool" } } })
-    return b
-  end,
-  restore = function(input, output, is_error, rctx)
-    local buf = makima.ui.buf()
-    local view = ToolView.new(buf, { max_lines = 10, keep = "head" })
-    view:set_highlight(output, "lua")
-    view:finish()
-    return buf
-  end,
-  handler = function() return "local x = 1" end,
-})
+const CHILDREN_SRC: &str = r#"
+for name, reply in pairs({
+  passes = "passed",
+  fails = { llm_output = "failed", is_error = true },
+}) do
+  makima.api.register_tool({
+    name = name,
+    description = "answers at once",
+    schema = { type = "object", properties = {}, additionalProperties = false },
+    audiences = { "main" },
+    handler = function() return reply end,
+  })
+end
 "#;
 
-/// A child whose restore awaits an async api inline, the way bash highlights
-/// its header. Registered under `@TOOL@` so the same source can stand in for
-/// whichever child a test needs.
-const SYNC_HL_CHILD_SRC: &str = r#"
-local ToolView = require("makima.tool_view")
-makima.api.register_tool({
-  name = "@TOOL@",
-  description = "restore awaits makima.ui.highlight inline",
-  schema = { type = "object", properties = {} },
-  audiences = { "main" },
-  restore = function(input, output, is_error, rctx)
-    local buf = makima.ui.buf()
-    local view = ToolView.new(buf, { max_lines = 10, keep = "tail" })
-    local header = makima.ui.highlight("echo header-marker", "bash") or { { { "echo header-marker" } } }
-    view:set_header(header)
-    view:append(output)
-    view:finish()
-    return buf
-  end,
-  handler = function() return "cmd-output" end,
-})
-"#;
-
-/// Real dispatch, no `call_tool` stub, so children stream their snapshots the
-/// way they do in a session.
-fn exec_batch_live(
-    host: &PluginHost,
-    reg: &Arc<ToolRegistry>,
-    tool_calls: Value,
-) -> (Value, Vec<BufferSnapshot>) {
-    let (tx, rx) = flume::unbounded();
-    let event_tx = EventSender::new(tx);
-    let mut ctx = stub_ctx_with(&AgentMode::Build, Some(&event_tx), Some(BATCH_ID));
-    ctx.registry = Arc::clone(reg);
-    ctx.turn_bindings = Arc::new(TurnToolBindings::capture(
-        reg,
-        &ctx.local_tools,
-        ctx.mcp.as_ref(),
-    ));
-
-    let input = json!({ "tool_calls": tool_calls });
-    let inv = reg
-        .get(BATCH_TOOL)
-        .expect("batch registered")
-        .tool
-        .parse(&input)
-        .expect("parse failed");
-    let state = smol::block_on(async { inv.execute(&ctx).await })
-        .output
-        .expect("batch failed")
-        .state()
-        .cloned()
-        .expect("no state on batch output");
-
-    barrier(host);
-    (state, drain_snapshots(&rx))
-}
-
-fn hl_child_src(tool: &str) -> String {
-    SYNC_HL_CHILD_SRC.replace("@TOOL@", tool)
-}
-
-fn run_live_batch(child_src: &str, tool: &str) -> Vec<BufferSnapshot> {
+/// Everything `batch` does comes from what it registers, so a copy under another
+/// name does the same, down to refusing to nest itself.
+#[test_case(BATCH_TOOL ; "as_bundled")]
+#[test_case("bundle" ; "under_another_name")]
+fn each_entry_becomes_a_call_under_the_batch(name: &str) {
     let reg = Arc::new(ToolRegistry::new());
     let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
-    host.load_source("live_batch", &format!("{child_src}\n{BATCH_PLUGIN_SRC}"))
+    let declared = format!("local NAME = \"{BATCH_TOOL}\"");
+    assert!(BATCH_PLUGIN_SRC.contains(&declared));
+    let source = BATCH_PLUGIN_SRC.replace(&declared, &format!("local NAME = \"{name}\""));
+    host.load_source("batch_copy", &format!("{CHILDREN_SRC}\n{source}"))
         .unwrap();
-    let (_state, snapshots) = exec_batch_live(
-        &host,
-        &reg,
-        json!([
-            { "tool": tool, "parameters": {} },
-            { "tool": tool, "parameters": {} },
-        ]),
-    );
-    snapshots
+    let children = reg.get(name).unwrap().tool.children();
+    assert_eq!(children, Some(ChildCalls::Result));
+
+    let (tx, events) = flume::unbounded();
+    let mut ctx = stub_ctx(&AgentMode::Build);
+    ctx.event_tx = EventSender::new(tx);
+    ctx.registry = Arc::clone(&reg);
+    ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
+    let input = batch_input(json!([
+        { "tool": "passes", "parameters": {} },
+        { "tool": "fails", "parameters": {} },
+        { "tool": name, "parameters": { "tool_calls": [] } },
+    ]));
+    let done = smol::block_on(run_as(name.into(), name, &input, &ctx, CallOrigin::Model));
+    assert!(done.output.as_text().contains(&summary_mixed(1, 3, 2)));
+
+    let mut made = Vec::new();
+    let mut ended = Vec::new();
+    for envelope in events.drain() {
+        match envelope.event {
+            AgentEvent::ToolPending { call, name: tool } => {
+                assert_eq!(call.parent.as_deref(), Some(name));
+                made.push(tool);
+            }
+            AgentEvent::ToolDone(done) if done.call.is_nested() => {
+                ended.push((done.tool.to_string(), done.is_error));
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(made, ["passes", "fails", name]);
+    ended.sort();
+    let mut expected = vec![
+        ("fails".to_owned(), true),
+        ("passes".to_owned(), false),
+        (name.to_owned(), true),
+    ];
+    expected.sort();
+    assert_eq!(ended, expected);
 }

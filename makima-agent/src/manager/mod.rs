@@ -479,6 +479,12 @@ impl WeakAgentManagerHandle {
     pub fn upgrade(&self) -> Option<AgentManagerHandle> {
         self.0.upgrade().map(AgentManagerHandle)
     }
+
+    /// How many handles are left, for tests that take the last one away.
+    #[cfg(debug_assertions)]
+    pub fn strong_count(&self) -> usize {
+        self.0.strong_count()
+    }
 }
 
 impl AgentManagerHandle {
@@ -853,7 +859,7 @@ impl AgentManagerHandle {
         }
         let snapshot = self.0.journal.checkpoint_snapshot().ok()?;
         let reduced = snapshot.reduced().ok()?;
-        let (turn, result) = reduced.last_result(agent_id)?;
+        let (turn, result) = reduced.last_run(agent_id)?;
         let end = result.outcome.request_end?;
         let history = snapshot.histories.get(&agent_id)?;
         history.ids.contains(&end).then_some(*turn)
@@ -1002,7 +1008,7 @@ impl AgentManagerHandle {
                 return Ok(Some(RetainedTurn::Restoring(turn)));
             }
         }
-        let stored = turn.or_else(|| scope?.results.back().map(|(turn, _)| *turn));
+        let stored = turn.or_else(|| scope?.last_known_turn());
         drop(graph);
         stored
             .map(|turn| self.stored_turn_ticket(agent.agent_id, turn, &view, resolve))

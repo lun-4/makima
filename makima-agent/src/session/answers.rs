@@ -80,11 +80,16 @@ impl PendingAnswer {
     pub fn is_empty(&self) -> bool {
         self.rx.is_empty()
     }
+
+    /// Takes the ask back. Returns whether it was still open.
+    pub(crate) fn withdraw(&self) -> bool {
+        self.router.0.lock_unpoisoned().remove(&self.key).is_some()
+    }
 }
 
 impl Drop for PendingAnswer {
     fn drop(&mut self) {
-        self.router.0.lock_unpoisoned().remove(&self.key);
+        self.withdraw();
     }
 }
 

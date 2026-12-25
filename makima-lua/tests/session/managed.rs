@@ -1,4 +1,5 @@
 use crate::support::BUNDLE;
+use makima_agent::Answers;
 use makima_agent::SubmitWhen;
 use makima_agent::test_util::poll_until;
 use makima_providers::PreparedProvider;
@@ -72,6 +73,29 @@ const AUTO_DELIVERY_INTERIM_REPLY: &str = "parent interim reply";
 const LATE_RESULTS_NOTE: &str = "work you started finished after your last answer";
 const COORDINATION_UPDATES: [&str; 3] = ["update: scope", "update: owner", "update: deadline"];
 const LATE_UPDATE: &str = "update: after the fact";
+const STRUCTURED_OUTPUT_TOOL: &str = "structured_output";
+/// Leaves the subagent open that the driver would close with its first answer.
+const KEEP_OPEN_PRELUDE: &str = r#"
+local register = makima.api.register_tool
+makima.api.register_tool = function(spec)
+  if spec.name == "task_despawn" then spec.handler = function() return "kept" end end
+  return register(spec)
+end
+"#;
+/// Gives the first subagent an output schema.
+const OUTPUT_SCHEMA_PRELUDE: &str = r#"
+local spawn, first = makima.agent.spawn, true
+makima.agent.spawn = function(ctx, opts)
+  if first then
+    first = false
+    opts.output_schema = {
+      type = "object", required = { "answer" },
+      properties = { answer = { type = "integer" } },
+    }
+  end
+  return spawn(ctx, opts)
+end
+"#;
 const GATED_CHILD_PROMPTS: [&str; 2] = [AUTO_DELIVERY_CHILD_PROMPT, LATE_UPDATE];
 const UPDATE_COUNT: usize = COORDINATION_UPDATES.len();
 const AUTO_DELIVERY_PARENT_PROMPT: &str = "parent prompt";
@@ -1346,7 +1370,7 @@ fn nested_lua_parent_receives_completions_mid_turn() {
         let parent_result = bounded(async {
             loop {
                 match parent_events.recv_async().await.unwrap() {
-                    ActorEvent::End(result) => break result,
+                    ActorEvent::End { result, .. } => break result,
                     event => observed.push(event),
                 }
             }
@@ -1425,6 +1449,7 @@ enum ParentStep {
     Send(&'static str),
     Wait(&'static str),
     Reply(&'static str),
+    Capture(i64),
 }
 
 /// Plays `script` for the model-driven parent, one step per prior assistant
@@ -1544,6 +1569,10 @@ impl Provider for ScriptedTaskProvider {
                     ))
                 }
                 Some(ParentStep::Reply(text)) => Ok(support::canned_reply(text)),
+                Some(ParentStep::Capture(answer)) => Ok(support::canned_tool_use(
+                    STRUCTURED_OUTPUT_TOOL,
+                    json!({ "answer": answer }),
+                )),
                 None => Err(AgentError::Config {
                     message: UNEXPECTED_PARENT_REQUEST.into(),
                 }),
@@ -1601,7 +1630,7 @@ fn turn_ends(events: &[ActorEvent]) -> Vec<TurnId> {
     events
         .iter()
         .filter_map(|event| match event {
-            ActorEvent::End(result) => Some(result.outcome.turn_id()),
+            ActorEvent::End { result, .. } => Some(result.outcome.turn_id()),
             _ => None,
         })
         .collect()
@@ -1614,7 +1643,7 @@ async fn next_end(
     bounded(async {
         loop {
             match events.recv_async().await.unwrap() {
-                ActorEvent::End(result) => break result,
+                ActorEvent::End { result, .. } => break result,
                 event => observed.push(event),
             }
         }
@@ -1763,7 +1792,7 @@ fn backgrounding_task_wait_resumes_parent_with_queued_prompt(wait_tool: &'static
         handles.child_release.send(()).unwrap();
         while !matches!(
             run.events.recv_async().await.unwrap().event,
-            AgentEvent::BackgroundDone(_)
+            AgentEvent::ToolDone(done) if done.answers == Answers::Background
         ) {}
         handles.parent_release.send(()).unwrap();
         let late = next_request().await.unwrap();
@@ -1842,6 +1871,73 @@ fn subagent_joins_unwaited_child_before_reporting() {
         ));
         assert_eq!(parent_result.text, AUTO_DELIVERY_PARENT_REPLY);
         run.finish(AUTO_DELIVERY_PARENT_REPLY).await;
+    });
+}
+
+/// A message joins a subagent while it handles a report, and makes it start a
+/// subagent of its own. The sender waits for that turn, so its result has to
+/// include what the new subagent found, not the answer from before.
+#[test_case::test_case(false ; "text")]
+#[test_case::test_case(true ; "output_schema")]
+fn a_joined_message_is_answered_after_the_subagents_it_starts(schema: bool) {
+    const FIRST: &str = "first answer";
+    const NOTED: &str = "report noted";
+    const REPORT: &str = "an earlier report";
+    const WORK: &str = "look into this with a subagent";
+    const EARLY: i64 = 3;
+    const FULL: i64 = 4;
+    smol::block_on(async {
+        let mut script = Vec::new();
+        let answer = |script: &mut Vec<ParentStep>, value, text| {
+            script.extend(schema.then_some(ParentStep::Capture(value)));
+            script.push(ParentStep::Reply(text));
+        };
+        answer(&mut script, 1, FIRST);
+        let report_request = script.len();
+        script.extend([ParentStep::Reply(NOTED), ParentStep::Spawn]);
+        answer(&mut script, EARLY, AUTO_DELIVERY_INTERIM_REPLY);
+        let early_requests = script.len();
+        answer(&mut script, FULL, AUTO_DELIVERY_PARENT_REPLY);
+        let mut prelude = KEEP_OPEN_PRELUDE.to_owned();
+        prelude.extend(schema.then_some(OUTPUT_SCHEMA_PRELUDE));
+        let (provider, handles) = scripted_provider(script, Some(report_request));
+        let limits = AgentLimits::default();
+        let run = AutoDeliveryRun::start_with_prelude(Arc::new(provider), limits, &prelude).await;
+        let first = bounded(run.completed.recv_async()).await.unwrap();
+        assert_eq!(first, Ok(FIRST.into()));
+        let subagent = only_child(&run.manager, run.driver.id());
+        let subagent = run.manager.actor(subagent).unwrap();
+
+        subagent.receive_report(REPORT).unwrap();
+        bounded(handles.parent_paused.recv_async()).await.unwrap();
+        let options = TurnAdmissionOptions {
+            provenance: TurnProvenance {
+                origin: TurnOrigin::Plugin,
+                source_agent: Some(run.driver.id()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let work = AgentInput::new(WORK.into(), Vec::new());
+        let sent = subagent.submit(work, None, WORK.into(), options).unwrap();
+        assert_eq!(
+            sent.turn_id(),
+            subagent.latest_ticket().unwrap().turn_id(),
+            "the message joins"
+        );
+        handles.parent_release.send(()).unwrap();
+        bounded(handles.child_started.recv_async()).await.unwrap();
+        for _ in 0..early_requests {
+            bounded(handles.parent_requests.recv_async()).await.unwrap();
+        }
+        handles.child_release.send(()).unwrap();
+
+        let result = bounded(sent.wait_result()).await;
+        assert_eq!(result.text, AUTO_DELIVERY_PARENT_REPLY);
+        let output = schema.then(|| json!({ "answer": FULL }));
+        assert_eq!(result.output, Vec::from_iter(output));
+        run.driver_release.send(()).unwrap();
+        run.manager.shutdown(SETTLE_TIMEOUT).await;
     });
 }
 
@@ -2193,9 +2289,7 @@ fn managed_scope_rejects_foreign_unmanaged_ctx_before_side_effects() {
         let host = PluginHost::new(BUNDLE, Arc::clone(&registry)).unwrap();
         host.load_source("managed-session", &session_plugin_source())
             .unwrap();
-        let (mut context, events, _cancel) = support::ctx_with_canned_provider();
-        let (live_tx, live_rx) = flume::unbounded();
-        context.live_sink = Some(live_tx);
+        let (context, events, _cancel) = support::ctx_with_canned_provider();
         let origin_manager = AgentManagerHandle::new(AgentLimits::default()).unwrap();
         let (captured_tx, captured_rx) = flume::bounded(1);
         let origin = origin_manager
@@ -2258,7 +2352,6 @@ fn managed_scope_rejects_foreign_unmanaged_ctx_before_side_effects() {
         assert_eq!(after.graph_lifecycle, before.graph_lifecycle);
         assert_eq!(after.metadata, before.metadata);
         assert!(events.is_empty());
-        assert!(live_rx.is_empty());
         let origin_after = origin.snapshot().unwrap();
         assert!(origin_after.children.is_empty());
         assert_eq!(origin_manager.snapshot().len(), 1);

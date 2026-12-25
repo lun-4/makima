@@ -75,6 +75,7 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind as CrosstermKeyEventKind, KeyModifiers, MouseEvent,
 };
 use makima_agent::actor::EffectiveAgentConfig;
+use makima_agent::calls::Answers;
 use makima_agent::journal::SessionJournalSnapshot;
 use makima_agent::mcp::MCP_SERVERS_NOT_READY;
 use makima_agent::permissions::PermissionManager;
@@ -87,7 +88,7 @@ use makima_agent::{
     ActorWorkKind, AgentConfig, AgentEvent, AgentId, AgentInput, AgentMode, AgentRef,
     CompactionStatus, Envelope, GraphLifecycle, HistorySnapshot, ImageMediaType, ImageSource,
     McpConfigErrors, McpPromptRef, McpSnapshotReader, Post, SharedBuf, SharedMessages,
-    SubagentInfo, ToolDoneEvent, ToolOutput,
+    SubagentInfo, ToolDoneEvent,
 };
 #[cfg(test)]
 use makima_commands::CommandOutcome;
@@ -1722,17 +1723,17 @@ impl App {
                             &mut self.chats[self.active_chat],
                         );
                     }
-                    SearchAction::Select(idx) => {
+                    SearchAction::Select(row) => {
                         let chat = &mut self.chats[self.active_chat];
-                        chat.scroll_to_segment(idx);
-                        chat.set_highlight_segment(None);
+                        chat.scroll_to_row(&row);
+                        chat.set_highlight_row(None);
                         self.search_modal.close();
                     }
-                    SearchAction::Close(saved) => {
+                    SearchAction::Close(place) => {
                         let chat = &mut self.chats[self.active_chat];
-                        chat.set_highlight_segment(None);
-                        if let Some((top, auto)) = saved {
-                            chat.restore_scroll(top, auto);
+                        chat.set_highlight_row(None);
+                        if let Some(place) = place {
+                            chat.return_to(place);
                         }
                         self.search_modal.close();
                     }
@@ -1988,15 +1989,11 @@ impl App {
     }
 
     fn settle_background_call(&mut self, chat_idx: usize, done: &ToolDoneEvent) {
-        self.chats[chat_idx].handle_event(AgentEvent::BackgroundDone(Box::new(done.clone())), None);
-        if self.background_calls.iter().all(|call| call.id != done.id) {
-            self.track_background_call(chat_idx, &done.id, &done.tool, "");
+        let id = &done.call.id;
+        if self.background_calls.iter().all(|call| call.id != *id) {
+            self.track_background_call(chat_idx, id, &done.tool, "");
         }
-        if let Some(call) = self
-            .background_calls
-            .iter_mut()
-            .find(|call| call.id == done.id)
-        {
+        if let Some(call) = self.background_calls.iter_mut().find(|call| call.id == *id) {
             call.finished = Some(done.is_error);
         }
         self.sync_task_picker();
@@ -2343,14 +2340,10 @@ impl App {
             match key.code {
                 KeyCode::Up => self.queue.move_focus_up(),
                 KeyCode::Down => self.queue.move_focus_down(),
-                KeyCode::Enter => {
-                    self.queue.remove_focused();
-                }
+                KeyCode::Enter => self.remove_focused_queue_entry(),
                 KeyCode::Esc => self.queue.unfocus(),
                 _ if key::QUIT.matches(key) => self.queue.unfocus(),
-                _ if key::POP_QUEUE.matches(key) => {
-                    self.queue.pop_newest();
-                }
+                _ if key::POP_QUEUE.matches(key) => self.pop_queue(),
                 _ => {}
             }
             return Some(vec![]);
@@ -2512,8 +2505,22 @@ impl App {
             && self.lua_event_handle.has_native_tool(PLAN_SUBMIT_TOOL)
     }
 
-    fn submit_plan(&mut self) -> Vec<Action> {
-        let Some(path) = self.focused_plan_path() else {
+    /// Shows the plan of {agent} in its chat for review, or without one, that
+    /// of the chat in front.
+    pub(crate) fn submit_plan(&mut self, agent: Option<&AgentRef>) -> Vec<Action> {
+        let chat = match agent {
+            Some(agent) => self.chat_of(agent.id()),
+            None => Some(self.active_chat),
+        };
+        let path = match (chat, agent) {
+            (Some(0), _) => self.state.plan.path().map(Path::to_path_buf),
+            (_, None) => self.focused_plan_path(),
+            (_, Some(agent)) => {
+                let config = agent.effective_config().ok().flatten();
+                config.and_then(|config| config.mode.plan_path().map(Path::to_path_buf))
+            }
+        };
+        let (Some(chat), Some(path)) = (chat, path) else {
             self.notify(Notice::warn(FLASH_NO_PLAN));
             return vec![];
         };
@@ -2524,12 +2531,16 @@ impl App {
                 return vec![];
             }
         };
-        if self.is_main_chat() {
+        let key = if chat == 0 {
             self.state.plan.mark_ready();
+            None
+        } else {
+            self.chats[chat].agent_id
+        };
+        if let Some((form, _)) = self.plan_form_entry(key) {
+            form.on_plan_ready();
         }
-        self.plan_form.on_plan_ready();
-        self.active_chat()
-            .push(DisplayMessage::plan(content, path.display().to_string()));
+        self.chats[chat].push(DisplayMessage::plan(content, path.display().to_string()));
         vec![]
     }
 
@@ -2553,9 +2564,8 @@ impl App {
                 self.file_picker.open(&self.focused_cwd().to_string_lossy());
             }
             BuiltinAction::Search => {
-                let top = self.chats[self.active_chat].scroll_top();
-                let auto = self.chats[self.active_chat].auto_scroll();
-                self.search_modal.open(top, auto);
+                let place = self.chats[self.active_chat].scroll_place();
+                self.search_modal.open(place);
             }
             BuiltinAction::Tasks => {
                 if self.task_picker.is_open() {
@@ -2579,11 +2589,9 @@ impl App {
                     }
                 };
             }
-            BuiltinAction::PlanSubmit => return self.submit_plan(),
+            BuiltinAction::PlanSubmit => return self.submit_plan(None),
             BuiltinAction::EditInput => return vec![Action::EditInputInEditor],
-            BuiltinAction::PopQueue => {
-                self.queue.pop_newest();
-            }
+            BuiltinAction::PopQueue => self.pop_queue(),
             BuiltinAction::PrevChat => self.active_chat = self.active_chat.saturating_sub(1),
             BuiltinAction::NextChat => {
                 self.active_chat = (self.active_chat + 1).min(self.chats.len() - 1);
@@ -3283,10 +3291,11 @@ impl App {
     /// Shows {history} once a turn dropped the end of what the chat shows, or
     /// got it back.
     fn rewind_chat(&mut self, index: usize, history: &HistorySnapshot, context_size: u32) {
+        let running = self.running_calls();
         self.refresh_session_projection();
-        self.chats[index].stream_reset();
+        self.chats[index].drop_stream();
         self.chats[index].context_size = context_size;
-        self.show_history(index, history);
+        self.show_history(index, history, &running);
     }
 
     pub(crate) fn adopt_actor_presentation(&mut self, envelope: &Envelope) {
@@ -3309,26 +3318,52 @@ impl App {
         }
     }
 
+    fn fire_autocmd(&self, envelope: &Envelope) {
+        if let Some(root) = &self.root_agent {
+            makima_lua::agent_autocmd::dispatch(&self.lua_event_handle, root, envelope);
+        }
+    }
+
+    fn chat_for_event(&mut self, envelope: &Envelope) -> usize {
+        envelope
+            .subagent
+            .as_ref()
+            .map_or(0, |subagent| self.resolve_or_create_chat(subagent))
+    }
+
+    /// Whether {event} draws a call that left its turn, or a call under one.
+    fn is_from_background(&self, event: &AgentEvent) -> bool {
+        match event {
+            AgentEvent::PermissionRequest { .. } | AgentEvent::Question { .. } => false,
+            AgentEvent::ToolDone(done) if done.answers == Answers::Background => true,
+            event => event.call().is_some_and(|call| {
+                self.background_calls
+                    .iter()
+                    .any(|background| background.id == call.root)
+            }),
+        }
+    }
+
     fn handle_agent_event(&mut self, envelope: Envelope) -> Vec<Action> {
         // Re-bake replies belong to no run and arrive on the restore channel,
         // so they skip the staleness filter outright.
         if envelope.presentation() == Some(RESTORE_PRESENTATION) {
             let (id, snapshot, theme_gen, header_agent) = match envelope.event {
                 AgentEvent::ToolSnapshot {
-                    id,
+                    call,
                     snapshot,
                     theme_gen,
-                } => (id, snapshot, theme_gen, None),
+                } => (call.id, snapshot, theme_gen, None),
                 AgentEvent::ToolHeaderSnapshot {
-                    id,
+                    call,
                     snapshot,
                     theme_gen,
                     agent,
-                } => (id, snapshot, theme_gen, Some(agent)),
+                } => (call.id, snapshot, theme_gen, Some(agent)),
                 _ => return vec![],
             };
             let is_header = header_agent.is_some();
-            if let Some(chat) = self.chats.iter_mut().find(|chat| chat.has_tool(&id)) {
+            if let Some(chat) = self.chat_with_call(&id) {
                 match header_agent {
                     Some(agent) => {
                         chat.tool_header_snapshot(&id, snapshot, theme_gen, agent.as_deref())
@@ -3343,53 +3378,53 @@ impl App {
             }
             return vec![];
         }
+        // What was asked is gone, whatever became of the run that asked.
+        if let AgentEvent::PermissionWithdrawn { ask, .. } = &envelope.event {
+            self.drop_permission_prompts(|shown| shown == ask);
+            return vec![];
+        }
+        // The body shows what a hook held back, so it goes from the screen even
+        // when the run is over or its agent is closed.
+        if let AgentEvent::ToolBodyCleared { .. } = &envelope.event {
+            let index = match &envelope.subagent {
+                Some(subagent) => self.agent_chat_index.get(&subagent.agent_id).copied(),
+                None => Some(0),
+            };
+            if let Some(index) = index {
+                self.chats[index].handle_event(envelope.event, None);
+            }
+            return vec![];
+        }
         // Posts belong to no run, so the stale-run filter below must not see them.
         if let AgentEvent::Post(post) = envelope.event {
             self.display_post(envelope.subagent.as_ref(), &post);
             return vec![];
         }
-        // A moved call reports after the turn that took its receipt is gone,
-        // so these skip the run filter like posts do.
-        match &envelope.event {
-            AgentEvent::ToolMoved { id, tool, summary } => {
-                let chat_idx = envelope
-                    .subagent
-                    .as_ref()
-                    .map(|subagent| self.resolve_or_create_chat(subagent))
-                    .unwrap_or(0);
-                self.track_background_call(chat_idx, id, tool, summary);
-                self.chats[chat_idx].mark_tool_backgrounded(id);
-                self.sync_task_picker();
-                return vec![];
-            }
-            AgentEvent::BackgroundDone(done) => {
-                let chat_idx = envelope
-                    .subagent
-                    .as_ref()
-                    .map(|subagent| self.resolve_or_create_chat(subagent))
-                    .unwrap_or(0);
+        if let AgentEvent::ToolMoved {
+            call,
+            tool,
+            summary,
+        } = &envelope.event
+        {
+            let chat_idx = self.chat_for_event(&envelope);
+            self.track_background_call(chat_idx, &call.id, tool, summary);
+            self.chats[chat_idx].mark_tool_backgrounded(&call.id);
+            self.sync_task_picker();
+            return vec![];
+        }
+        // A moved call goes on after the turn that took its receipt is gone, so
+        // what it reports skips the run filter like posts do.
+        if self.is_from_background(&envelope.event) {
+            self.fire_autocmd(&envelope);
+            let chat_idx = self.chat_for_event(&envelope);
+            // Only the call that moved is in the task picker.
+            if let AgentEvent::ToolDone(done) = &envelope.event
+                && !done.call.is_nested()
+            {
                 self.settle_background_call(chat_idx, done);
-                return vec![];
             }
-            AgentEvent::BackgroundLost { id, tool, reason } => {
-                let done = ToolDoneEvent {
-                    id: id.clone(),
-                    tool: std::sync::Arc::clone(tool),
-                    output: ToolOutput::Plain(format!("Background task lost: {reason}").into()),
-                    is_error: true,
-                    annotation: None,
-                    written_path: None,
-                    run: None,
-                };
-                let chat_idx = envelope
-                    .subagent
-                    .as_ref()
-                    .map(|subagent| self.resolve_or_create_chat(subagent))
-                    .unwrap_or(0);
-                self.settle_background_call(chat_idx, &done);
-                return vec![];
-            }
-            _ => {}
+            self.chats[chat_idx].handle_event(envelope.event, None);
+            return vec![];
         }
         self.adopt_actor_presentation(&envelope);
         let presentation = envelope.presentation();
@@ -3410,13 +3445,13 @@ impl App {
                 self.main_chat().show_cancel_notice(CANCELLED_TEXT);
             }
             // A snapshot dropped here degrades the tool body to llm_output.
-            if let AgentEvent::ToolSnapshot { id, .. }
-            | AgentEvent::ToolHeaderSnapshot { id, .. }
-            | AgentEvent::LiveToolBuf { id, .. }
-            | AgentEvent::ToolAgentLink { id, .. } = &envelope.event
+            if let AgentEvent::ToolSnapshot { call, .. }
+            | AgentEvent::ToolHeaderSnapshot { call, .. }
+            | AgentEvent::LiveToolBuf { call, .. }
+            | AgentEvent::ToolAgentLink { call, .. } = &envelope.event
             {
                 tracing::debug!(
-                    tool_id = %id,
+                    tool_id = %call.id,
                     ?presentation,
                     current_run_id = self.run_id,
                     "tool render event dropped: stale presentation"
@@ -3466,7 +3501,7 @@ impl App {
                     .retain(|(agent_id, _)| *agent_id != subagent.agent_id);
                 self.cleanup_subagent_input(subagent.agent_id);
                 if let Some(&chat_idx) = self.agent_chat_index.get(&subagent.agent_id) {
-                    self.chats[chat_idx].cancel_in_progress();
+                    self.chats[chat_idx].stop_all();
                     self.chats[chat_idx].retry_info = None;
                     if !self.chats[chat_idx].is_finished() {
                         self.chats[chat_idx].mark_finished(DisplayRole::Error, CANCELLED_TEXT);
@@ -3532,9 +3567,7 @@ impl App {
             return vec![];
         }
 
-        if let Some(root) = &self.root_agent {
-            makima_lua::agent_autocmd::dispatch(&self.lua_event_handle, root, &envelope);
-        }
+        self.fire_autocmd(&envelope);
 
         let subagent_id = envelope
             .subagent
@@ -3556,8 +3589,7 @@ impl App {
         }
 
         if let AgentEvent::ToolDone(ref e) = envelope.event {
-            if !e.is_error
-                && chat_idx > 0
+            if chat_idx > 0
                 && self
                     .focused_config()
                     .filter(|_| self.active_chat == chat_idx)
@@ -3566,8 +3598,7 @@ impl App {
             {
                 self.plan_form.on_plan_ready();
             }
-            if !e.is_error
-                && chat_idx == 0
+            if chat_idx == 0
                 && self.root_mode() == Mode::Plan
                 && !self.plan_submit_active()
                 && self.state.plan.path().is_some_and(|pp| e.wrote_to(pp))
@@ -3576,7 +3607,7 @@ impl App {
             }
             let sub_idx = subagent_agent_id
                 .is_none()
-                .then(|| self.chat_index.get(&e.id).copied())
+                .then(|| self.chat_index.get(&e.call.id).copied())
                 .flatten();
             if let Some(sub_idx) = sub_idx {
                 if e.is_error {
@@ -3623,8 +3654,9 @@ impl App {
             self.chats[chat_idx].set_pending_turn_usage(tc.usage.format(tc.cost));
             if let Some(tool_id) = &subagent_id {
                 let formatted = tc.usage.format_sum_cost(self.chats[chat_idx].cost);
-                let parent = self.parent_chat(self.chats[chat_idx].parent_agent_id);
-                self.chats[parent].set_tool_turn_usage(tool_id, formatted);
+                if let Some(chat) = self.chat_with_call(tool_id) {
+                    chat.set_tool_turn_usage(tool_id, formatted);
+                }
             }
         }
 
@@ -3787,10 +3819,9 @@ impl App {
         self.chats[chat_idx].push_post(post);
     }
 
-    /// The chat whose task header stands for a child of {parent}: the main
-    /// one when the parent is unknown.
-    fn parent_chat(&self, parent: Option<AgentId>) -> usize {
-        parent.and_then(|id| self.chat_of(id)).unwrap_or(0)
+    /// The chat that draws the call {id}, which any agent can have made.
+    fn chat_with_call(&mut self, id: &str) -> Option<&mut Chat> {
+        self.chats.iter_mut().find(|chat| chat.has_tool(id))
     }
 
     fn resolve_or_create_chat(&mut self, subagent: &SubagentInfo) -> usize {
@@ -3823,10 +3854,11 @@ impl App {
         self.agent_chat_index.insert(subagent.agent_id, idx);
         self.observed_live_agents.insert(subagent.agent_id);
         let name = name();
-        let parent = self.parent_chat(subagent.parent_agent_id);
-        self.chats[parent].update_tool_summary(id, &name);
-        if let Some(ref model) = subagent.model {
-            self.chats[parent].update_tool_model(id, &model.to_string());
+        if let Some(chat) = self.chat_with_call(id) {
+            chat.update_tool_summary(id, &name);
+            if let Some(model) = &subagent.model {
+                chat.update_tool_model(id, &model.to_string());
+            }
         }
         let mut chat = Chat::new(
             name,
@@ -4265,16 +4297,19 @@ impl App {
     }
 
     fn cleanup_subagent_input(&mut self, agent_id: AgentId) {
-        self.input_queue.retain(|demand| {
-            demand
-                .perm
-                .as_ref()
-                .is_none_or(|perm| perm.ask.agent_id() != agent_id)
-        });
-        if self.permission_prompt.answer_key().map(AnswerKey::agent_id) == Some(agent_id) {
-            self.permission_prompt.close();
-        }
         self.clear_agent_auth(agent_id);
+        self.drop_permission_prompts(|ask| ask.agent_id() == agent_id);
+    }
+
+    /// Takes away the prompts whose ask is {gone}, whether they are open, wait
+    /// for the user to stop typing or are put off, and shows the next one.
+    fn drop_permission_prompts(&mut self, gone: impl Fn(&AnswerKey) -> bool) {
+        self.input_queue
+            .retain(|demand| !demand.perm.as_ref().is_some_and(|perm| gone(&perm.ask)));
+        if self.permission_prompt.answer_key().is_some_and(&gone) {
+            self.permission_prompt.close();
+            self.pending_dirty |= Dirty::YES;
+        }
         self.reconcile_active();
         let dirty = self.promote_deferred_if_ready();
         self.pending_dirty |= dirty;
@@ -4477,8 +4512,7 @@ impl App {
     /// copy is cheaper than the match pass that follows it over the same bytes.
     fn refresh_search_matches(&mut self) {
         let chat = &mut self.chats[self.active_chat];
-        self.search_modal
-            .update_matches(|| chat.segment_search_texts());
+        self.search_modal.update_matches(|| chat.search_texts());
         sync_search_highlight(&self.search_modal, chat);
     }
 
@@ -4486,6 +4520,11 @@ impl App {
     /// session status.
     pub(crate) fn awaiting_input(&self) -> bool {
         self.permission_active() || !self.pending_auth.is_empty() || self.question_active()
+    }
+
+    /// True when a plugin window or list that an agent opened has the keys.
+    pub(crate) fn plugin_window_awaited(&self) -> bool {
+        self.float_mgr.is_awaited() || (self.lua_picker.is_open() && self.lua_picker.awaited)
     }
 
     pub fn has_modal_overlay(&self) -> bool {
@@ -4819,8 +4858,7 @@ fn is_streaming_stop_key(key: KeyEvent) -> bool {
 }
 
 fn sync_search_highlight(modal: &SearchModal, chat: &mut Chat) {
-    let idx = modal.current_segment_index();
-    if let Some(i) = idx {
-        chat.scroll_to_segment(i);
+    if let Some(row) = modal.current_row() {
+        chat.scroll_to_row(row);
     }
 }

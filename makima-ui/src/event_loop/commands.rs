@@ -37,7 +37,7 @@ pub(super) fn live_session_row(app: &App, focused: bool) -> serde_json::Value {
     json!({
         "id": projection.id,
         "title": projection.title(),
-        "status": SessionStatus::of(app).as_str(),
+        "status": SessionStatus::shown(app, focused).as_str(),
         "updated_at": projection.updated_at,
         "message_count": projection.root_history().map_or(0, |history| history.messages.len()),
         "focused": focused,
@@ -418,7 +418,7 @@ impl EventLoop<'_> {
         let snapshot = SessionSnapshot {
             id: runtime.id().to_string(),
             title: Some(projection.title().to_owned()),
-            status: SessionStatus::of(app).as_str(),
+            status: SessionStatus::shown(app, idx == self.focused).as_str(),
             updated_at: projection.updated_at,
             usage: session_usage(&usage.tokens, usage.cost, &usage.by_model),
         };

@@ -49,17 +49,14 @@ const BACKGROUND_PROBE_OUTPUT: &str = "XY";
 
 const BACKGROUND_SLEEP_COMMAND: &str = "sleep 2; printf '%s%s\\n' X Y";
 
-fn background_bash_ctx(command: &str) -> (ToolContext, Arc<CallScope>) {
+fn background_bash_ctx() -> (ToolContext, Arc<CallScope>) {
     let mut ctx = makima_agent::tools::test_support::stub_ctx(&AgentMode::Build);
     ctx.config.rtk = false;
-    let scope = Arc::new(CallScope::new(
-        BACKGROUND_CALL_ID.into(),
-        Arc::from("bash"),
-        command.into(),
-        Some(AgentId::generate()),
-        &CancelToken::none(),
-        None,
-    ));
+    let call = ModelCall {
+        agent: Some(AgentId::generate()),
+        ..ModelCall::stub(BACKGROUND_CALL_ID, "bash")
+    };
+    let scope = Arc::new(CallScope::new(call, &CancelToken::none()));
     ctx.call = Some(Arc::clone(&scope));
     (ctx, scope)
 }
@@ -67,7 +64,7 @@ fn background_bash_ctx(command: &str) -> (ToolContext, Arc<CallScope>) {
 #[test]
 fn bash_background_moves_the_call_and_still_returns_its_output() {
     let (reg, _host) = builtins_host();
-    let (ctx, scope) = background_bash_ctx(BACKGROUND_PROBE_COMMAND);
+    let (ctx, scope) = background_bash_ctx();
     let output = exec_with_ctx(
         &reg,
         "bash",
@@ -88,7 +85,7 @@ fn bash_background_on_timeout_moves_the_call_instead_of_killing_it() {
         json_obj(json!({ "background_on_timeout": true })),
     );
     let (reg, _host) = builtins_host_with(&config);
-    let (ctx, scope) = background_bash_ctx(BACKGROUND_SLEEP_COMMAND);
+    let (ctx, scope) = background_bash_ctx();
     let reg = Arc::clone(&reg);
     let (tx, rx) = flume::bounded(1);
     let worker = std::thread::spawn(move || {
@@ -121,9 +118,9 @@ fn completed_bash_reports_plain_output() {
 }
 
 #[cfg(unix)]
-const FLOOD_LINES: usize = 1_000_000;
+const FLOOD_LINES: usize = 20_000;
 
-/// A million lines, about 7 MB: the reply keeps the head and the tail within
+/// Ten times the lines a reply may have: it keeps the head and the tail within
 /// the limits and names the offload log, which holds every line.
 #[cfg(unix)]
 #[test]
@@ -258,6 +255,38 @@ fn bash_that_cannot_start_tells_the_model_why() {
             "{BASH_START_ERR_PREFIX}{JOB_BAD_CWD_ERR_PREFIX}{MISSING_WORKDIR}"
         ))
     );
+}
+
+#[cfg(unix)]
+const CD_DIR: &str = "src";
+#[cfg(unix)]
+const CD_SPACED_DIR: &str = "my dir";
+
+/// Each directory holds one file named like itself, so `ls` tells where it ran.
+#[cfg(unix)]
+#[test_case::test_case("cd src && ls", CD_DIR ; "plain_word")]
+#[test_case::test_case("cd \"my dir\" && ls", CD_SPACED_DIR ; "quoted_word")]
+#[test_case::test_case("cd src; true && ls", CD_DIR ; "semicolon")]
+#[test_case::test_case("cd src\ntrue && ls", CD_DIR ; "own_line")]
+#[test_case::test_case("cd \"$(pwd)/src\" && ls", CD_DIR ; "substitution")]
+#[test_case::test_case("cd $PWD/src && ls", CD_DIR ; "variable")]
+#[test_case::test_case("cd my\\ dir && ls", CD_SPACED_DIR ; "escaped_space")]
+#[test_case::test_case("cd -- src/ && ls", CD_DIR ; "end_of_options")]
+fn bash_runs_a_leading_cd(command: &str, expected: &str) {
+    let (reg, _host) = builtins_host();
+    let root = tempfile::tempdir().unwrap();
+    for dir in [CD_DIR, CD_SPACED_DIR] {
+        let dir_path = root.path().join(dir);
+        std::fs::create_dir(&dir_path).unwrap();
+        std::fs::write(dir_path.join(dir), "").unwrap();
+    }
+    let mut ctx = makima_agent::tools::test_support::stub_ctx(&AgentMode::Build);
+    ctx.config.rtk = false;
+    ctx.cwd = root.path().into();
+
+    let result = exec_with_ctx(&reg, "bash", json!({ "command": command }), &ctx);
+
+    assert_eq!(result.as_deref(), Ok(expected));
 }
 
 /// rtk only saves tokens, so a command must not fail because rtk was never

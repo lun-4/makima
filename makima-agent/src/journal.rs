@@ -7,7 +7,7 @@ use std::sync::{
     Arc, Mutex, MutexGuard,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_lock::{RwLock, RwLockReadGuardArc, RwLockWriteGuardArc};
 use event_listener::{Event, EventListener};
@@ -18,6 +18,7 @@ use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_domain::title::{generate_title, normalize_title};
 use makima_domain::{ModelId, StoredTokenUsage};
 use makima_providers::{Message, TokenUsage};
+use makima_storage::calls::{CallOp, CallStart, SavedCalls};
 use makima_storage::now_epoch;
 use makima_storage::plans::PLAN_STATE_KEY;
 use makima_storage::session_state::StoredOptions;
@@ -37,6 +38,7 @@ use crate::actor::{
     ChildDelivery, DeliveryRejection, MAX_DELIVERY_PREVIEW_BYTES, MAX_PENDING_DELIVERIES,
     MAX_PENDING_PREVIEW_BYTES, StoredTurnProgress, TurnResult, TurnResultStorageError,
 };
+use crate::calls::{CallIds, uses_call_id};
 use crate::context::{CONTEXT_MANIFEST, ContextUpdate, manifest_hash};
 use crate::session::writer::{AppendAck, Receipt, SessionWriter, WriterError};
 use crate::state::{
@@ -51,6 +53,8 @@ use crate::{HistorySnapshot, Post, ToolOutput, TurnOutcome};
 mod records;
 pub use records::{JournalRecord, JournalRecords};
 
+/// Longest that a crash can take the record of a call inside another with it.
+const NESTED_CALL_DELAY: Duration = Duration::from_millis(100);
 const CONVERSION_RETRY_DELAYS: [Duration; 2] =
     [Duration::from_millis(100), Duration::from_millis(200)];
 const CONVERSION_FAILED: &str = "turn result could not be saved: ";
@@ -174,6 +178,8 @@ pub enum JournalError {
     PreparedAgents,
     #[error("pending journal conversion does not match its reserved records")]
     InvalidPending,
+    #[error("the terminal record of turn {0} cannot carry other changes")]
+    TerminalChanges(TurnId),
     #[error(transparent)]
     State(#[from] StateError),
 }
@@ -236,7 +242,7 @@ pub struct SessionJournalSnapshot {
     pub histories: OrdMap<AgentId, HistorySnapshot>,
     pub managed_histories: OrdSet<AgentId>,
     pub authoritative: bool,
-    pub tool_outputs: Arc<HashMap<String, Arc<ToolOutput>>>,
+    pub calls: SavedCalls<ToolOutput>,
     pub posts: Arc<Vec<StoredPost>>,
     title: Option<Arc<str>>,
     cwd: Arc<str>,
@@ -377,7 +383,7 @@ impl SessionJournalSnapshot {
             .collect();
         self.drafts_changed = false;
         self.usage = Arc::new(SessionUsage::from_session(session));
-        self.tool_outputs = Arc::new(session.tool_outputs().clone());
+        self.calls = session.calls().clone();
         self.posts = Arc::new(session.posts().to_vec());
         self.refresh_root_header();
     }
@@ -480,7 +486,7 @@ impl SessionJournalSnapshot {
             histories: OrdMap::new(),
             managed_histories: OrdSet::new(),
             authoritative: false,
-            tool_outputs: Arc::default(),
+            calls: SavedCalls::default(),
             posts: Arc::default(),
             title: None,
             cwd: Arc::default(),
@@ -563,7 +569,7 @@ impl SessionJournalSnapshot {
     }
 
     fn apply_session_fields(&self, session: &mut StoredSession) {
-        session.replace_tool_outputs(self.tool_outputs.as_ref().clone());
+        session.replace_calls(self.calls.clone());
         session.replace_posts(self.posts.as_ref().clone());
         if session.token_usage != self.usage.tokens
             || session.usage_by_model() != &self.usage.by_model
@@ -906,6 +912,7 @@ pub struct SessionJournal {
     persistent: bool,
     state: Mutex<JournalState>,
     writer_error: Mutex<Option<String>>,
+    call_ids: CallIds,
     conversion_changed: Event,
     #[cfg(test)]
     pub(crate) checkpoints: Checkpoints<JournalCheckpoint>,
@@ -949,6 +956,7 @@ impl Default for SessionJournal {
                 held: false,
             }),
             writer_error: Mutex::default(),
+            call_ids: CallIds::default(),
             conversion_changed: Event::new(),
             #[cfg(test)]
             checkpoints: Checkpoints::default(),
@@ -1343,20 +1351,67 @@ impl SessionJournal {
         }
     }
 
-    pub(crate) fn record_tool_output(&self, id: &str, output: &ToolOutput) {
+    /// An id for a tool call that no other call of the session has, `id` itself
+    /// when it is free.
+    pub(crate) fn claim_call_id(&self, id: &str) -> String {
+        let projection = self.projection();
+        self.call_ids.claim(id, |id| {
+            projection.calls.contains(id)
+                || projection
+                    .histories
+                    .values()
+                    .any(|history| uses_call_id(&history.messages, id))
+        })
+    }
+
+    pub(crate) fn record_call(&self, id: &str, op: CallOp<ToolOutput>) {
+        self.record_calls(id, None, |_| [op]);
+    }
+
+    /// Like [`Self::record_call`] for a call that another call made. A script
+    /// can make thousands, and each write of its own rewrites several pages of
+    /// the database, so the record waits a moment for others.
+    pub(crate) fn record_nested_call(&self, id: &str, op: CallOp<ToolOutput>) {
+        let due = Instant::now() + NESTED_CALL_DELAY;
+        self.record_calls(id, Some(due), |_| [op]);
+    }
+
+    /// Records that the model was told {text} in place of a result of the call
+    /// {id} to {tool}, whatever the call came to.
+    pub(crate) fn cut_call_short(&self, id: &str, tool: &str, text: &str) {
+        let output = ToolOutput::Plain(text.into());
+        let start = || CallStart {
+            tool: tool.to_owned(),
+            summary: tool.to_owned(),
+            ..CallStart::default()
+        };
+        self.record_calls(id, None, |calls| {
+            calls.cut_short(id, start, output).collect::<Vec<_>>()
+        });
+    }
+
+    fn record_calls<Ops: IntoIterator<Item = CallOp<ToolOutput>>>(
+        &self,
+        id: &str,
+        due: Option<Instant>,
+        ops: impl FnOnce(&SavedCalls<ToolOutput>) -> Ops,
+    ) {
         let mut state = self.lock();
-        if state.ready.tool_outputs.contains_key(id) {
-            return;
-        }
+        let ops = ops(&state.ready.calls);
         let snapshot = Arc::make_mut(&mut state.ready);
         snapshot.updated_at = now_epoch();
-        Arc::make_mut(&mut snapshot.tool_outputs).insert(id.to_owned(), Arc::new(output.clone()));
+        let mut records = Vec::new();
+        for op in ops {
+            if self.persistent {
+                let id = id.to_owned();
+                let d = op.clone();
+                records.push(SessionRecord::Call { id, d });
+            }
+            snapshot.calls.apply(id, op);
+        }
         if self.persistent {
-            state.unwritten.push(SessionRecord::Out {
-                id: id.to_owned(),
-                d: output.clone(),
-            });
-            Self::emit_unwritten(&mut state);
+            state.unwritten.extend(records);
+            Self::emit_unwritten_by(&mut state, due);
         }
     }
 
@@ -1404,6 +1459,27 @@ impl SessionJournal {
                     .copied()
                     .collect()
             }))
+    }
+
+    /// The last message before {turn} took its input, or `None` while it has
+    /// not. A turn that goes on after a restart records its input again, so
+    /// the oldest record counts.
+    pub(crate) fn message_before_turn(&self, turn: TurnId) -> Option<Option<MakimaId>> {
+        self.projection()
+            .state
+            .iter()
+            .rev()
+            .take_while(|record| record.change.admitted_turn() != Some(turn))
+            .filter_map(|record| match &record.change {
+                StateChange::TurnInput {
+                    turn: started,
+                    input: None,
+                    after_message,
+                    ..
+                } if *started == turn => Some(*after_message),
+                _ => None,
+            })
+            .last()
     }
 
     pub fn checkpoint_snapshot(&self) -> Result<SessionJournalSnapshot, String> {
@@ -1639,29 +1715,41 @@ impl SessionJournal {
         result: TurnResult,
         store: Option<Arc<OffloadStore>>,
     ) -> Result<Option<TerminalGuard>, JournalError> {
-        self.stage_terminal(incarnation, result, store, 0)
+        self.stage_terminal(incarnation, result, store, 0, Vec::new())
     }
 
+    /// Stages the record that ends a turn, with {changes} in the same commit.
+    /// While the record is held, a second call returns another guard for it.
+    /// {changes} that no new record would carry are an error.
     pub(crate) fn stage_terminal(
         self: &Arc<Self>,
         incarnation: Option<JournalIncarnation>,
         result: TurnResult,
         store: Option<Arc<OffloadStore>>,
         generation: u64,
+        changes: Vec<JournalChange>,
     ) -> Result<Option<TerminalGuard>, JournalError> {
+        let key = (result.outcome.agent_id(), result.outcome.turn_id());
+        let mut state = self.lock();
+        if !changes.is_empty() && (!self.persistent || state.results.contains_key(&key)) {
+            return Err(JournalError::TerminalChanges(key.1));
+        }
         if !self.persistent {
             return Ok(None);
         }
-        let key = (result.outcome.agent_id(), result.outcome.turn_id());
-        let mut state = self.lock();
         Self::validate_incarnations(&state, &incarnation.clone().into_iter().collect::<Vec<_>>())?;
-        if state.results.contains_key(&key) {
-            return Ok(None);
+        if let Some(staged) = state.results.get(&key) {
+            return Ok((!staged.released).then(|| TerminalGuard {
+                journal: Arc::clone(self),
+                key,
+                revision: staged.pending.revision,
+            }));
         }
         let history = state.snapshot.histories.get(&key.0).cloned();
         let pending = Self::stage_locked(
             &mut state,
             JournalCommit {
+                changes,
                 histories: history
                     .map(|history| (key.0, history))
                     .into_iter()
@@ -2145,7 +2233,7 @@ impl SessionJournal {
                     Self::validate_incarnations(&state, &commit.incarnations)?;
                     self.resolve_state_edits(&mut state, &mut commit)?;
                     let mut candidate = Self::apply_commit(&state.snapshot, commit.clone())?;
-                    candidate.tool_outputs = Arc::clone(&state.ready.tool_outputs);
+                    candidate.calls = state.ready.calls.clone();
                     candidate.posts = Arc::clone(&state.ready.posts);
                     candidate.prepared_installed = Some(Arc::new(AtomicBool::new(false)));
                     let pending = if commit.changes.is_empty() {
@@ -2899,13 +2987,21 @@ impl SessionJournal {
     }
 
     fn emit_unwritten(state: &mut JournalState) {
+        Self::emit_unwritten_by(state, None);
+    }
+
+    fn emit_unwritten_by(state: &mut JournalState, due: Option<Instant>) {
         Self::capture_unwritten(state);
         state.held = state.held && !state.ready.has_content();
         if !state.held
             && let Some(writer) = &state.writer
             && !state.unwritten.is_empty()
         {
-            drop(writer.append(take(&mut state.unwritten)));
+            let records = take(&mut state.unwritten);
+            drop(match due {
+                Some(due) => writer.append_by(records, due),
+                None => writer.append(records),
+            });
             state.captured_unwritten = 0;
         }
     }
@@ -2955,7 +3051,7 @@ impl SessionJournal {
         entry.snapshot.model = state.ready.model.clone();
         entry.snapshot.root = state.ready.root;
         entry.snapshot.usage = Arc::clone(&state.ready.usage);
-        entry.snapshot.tool_outputs = Arc::clone(&state.ready.tool_outputs);
+        entry.snapshot.calls = state.ready.calls.clone();
         entry.snapshot.posts = Arc::clone(&state.ready.posts);
         let mut records: Vec<_> = entry
             .snapshot

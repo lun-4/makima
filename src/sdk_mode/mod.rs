@@ -20,6 +20,7 @@ use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
 use flume::{Receiver, Sender};
 use makima_agent::agent::isolated_turn::collect_answer;
+use makima_agent::calls::CallRef;
 use makima_agent::cancel::{CancelScope, CancelToken, CancelTrigger, SessionCancellation};
 #[cfg(test)]
 use makima_agent::command::CustomCommand;
@@ -41,6 +42,7 @@ use makima_agent::session::{
     AnswerKey, AnswerRouter, Durability, FrontendServices, OpenRequest, PrepareOptions, ResetSeed,
     SessionEvent, SessionHandle, SessionSubscription, prepare,
 };
+use makima_agent::tools::ToolRegistry;
 use makima_agent::turn_result::{TurnEnd, TurnResult, add_event_cost};
 use makima_agent::{
     AgentEvent, AgentInput, AgentManagerHandle, AgentMode, Envelope, ModeId, ToolOutput, TurnId,
@@ -75,12 +77,13 @@ use crate::headless::{HeadlessParams, start_mcp};
 
 mod wire;
 use wire::{
-    AssistantMessage, AssistantPayload, ControlRequestInner, ControlRequestPayload,
-    ControlResponseInner, ControlResponsePayload, InboundControlCancelRequest,
-    InboundControlRequest, InboundControlRequestType, InboundControlResponse, InboundMessage,
-    InboundMessageType, InboundUser, ResultPayload, StreamEventPayload, StreamSynth, SystemPayload,
-    UserMessage, UserPayload, WireInner, WireMessage, content_images, content_text,
-    makima_to_claude_tool_name, map_tool_names_in_content, wire_uuid,
+    AssistantMessage, AssistantPayload, ControlCancelRequestPayload, ControlRequestInner,
+    ControlRequestPayload, ControlResponseInner, ControlResponsePayload,
+    InboundControlCancelRequest, InboundControlRequest, InboundControlRequestType,
+    InboundControlResponse, InboundMessage, InboundMessageType, InboundUser, ResultPayload,
+    StreamEventPayload, StreamSynth, SystemPayload, ToolCallPayload, ToolCallStatus, UserMessage,
+    UserPayload, WireInner, WireMessage, content_images, content_text, makima_to_claude_tool_name,
+    map_tool_names_in_content, wire_uuid,
 };
 
 const WORK_ACTIVE: &str = "a command is already running";
@@ -630,7 +633,6 @@ impl SdkRuntime {
             answers: self.handle.answers.clone(),
             include_partial_messages: params.cli.include_partial_messages,
             synth: StreamSynth::new(),
-            tool_inputs: HashMap::new(),
             result_text: String::new(),
             cost: None,
             outside_turns_cost: None,
@@ -650,6 +652,7 @@ impl SdkRuntime {
                 .discover(params.model.id.provider.to_string(), |_| {}),
         );
         self.handle.activate();
+        self.handle.release_load_memory();
     }
 
     fn dispatch(&self) -> UserDispatch {
@@ -1330,13 +1333,12 @@ fn sdk_session_source(
         })
         .transpose()?;
     let latest = if explicit.is_none() && cli.last_session {
-        StoredSession::latest(cwd, storage)?
+        StoredSession::latest_id(cwd, storage)?
     } else {
         None
     };
-    let selected = explicit.or_else(|| latest.as_ref().map(|session| session.id));
     if !cli.fork_session
-        && let Some(id) = selected
+        && let Some(id) = explicit.or(latest)
     {
         if pinned.is_some_and(|pinned| pinned != id) {
             return Err(eyre!(SESSION_ID_CONFLICT));
@@ -1353,7 +1355,8 @@ fn sdk_session_source(
             let source = StoredSession::load(id, storage)
                 .map_err(|error| eyre!("load session {id}: {error}"))?;
             seed_fork(&mut seed, &source, cwd)?;
-        } else if let Some(source) = latest {
+        } else if let Some(id) = latest {
+            let source = StoredSession::load(id, storage)?;
             if let Some(block) = session_lock::resume_block(
                 &source.cwd,
                 cwd,
@@ -1730,7 +1733,6 @@ struct EventPump {
     answers: AnswerRouter,
     include_partial_messages: bool,
     synth: StreamSynth,
-    tool_inputs: HashMap<String, (String, Value)>,
     result_text: String,
     /// Summed as the turns land: rates move mid-prompt, and only a turn knows
     /// the rate it paid.
@@ -1852,7 +1854,6 @@ impl EventPump {
 
     fn reset_turn(&mut self) {
         self.synth.reset();
-        self.tool_inputs.clear();
         self.result_text.clear();
         self.cost = None;
     }
@@ -1920,6 +1921,9 @@ impl EventPump {
             &envelope.event,
         );
 
+        if let Some(call) = tool_call(&envelope.event, parent_tool_use_id.as_deref()) {
+            self.writer.emit(WireInner::ToolCall(call))?;
+        }
         match &envelope.event {
             AgentEvent::TextDelta { text } => {
                 if stream_partial {
@@ -1941,7 +1945,7 @@ impl EventPump {
                     self.emit_stream(events)?;
                 }
             }
-            AgentEvent::ToolStart(ts) => {
+            AgentEvent::ToolStart(ts) if !ts.call.is_nested() => {
                 let name = ts.tool.to_string();
                 let input = ts.raw_input.clone().unwrap_or(Value::Null);
 
@@ -1949,13 +1953,12 @@ impl EventPump {
                     let model = self.model_id();
                     let events = self.synth.tool_use(
                         &model,
-                        &ts.id,
+                        &ts.call.id,
                         makima_to_claude_tool_name(&name),
                         &serde_json::to_string(&input)?,
                     );
                     self.emit_stream(events)?;
                 }
-                self.tool_inputs.insert(ts.id.clone(), (name, input));
             }
             AgentEvent::Retry {
                 attempt,
@@ -2002,19 +2005,19 @@ impl EventPump {
                     parent_tool_use_id,
                 }))?;
             }
-            AgentEvent::PermissionRequest { ask, id, tool, .. } => {
+            AgentEvent::PermissionRequest {
+                call,
+                ask,
+                called,
+                input,
+                ..
+            } => {
                 if self.permissions.is_yolo() {
                     let _ = self
                         .answers
                         .answer(ask.clone(), PermissionAnswer::AllowSession.encode());
                     return Ok(());
                 }
-
-                let (tool_name, input) = self
-                    .tool_inputs
-                    .get(id)
-                    .cloned()
-                    .unwrap_or_else(|| (tool.to_string(), Value::Null));
 
                 let req_id = wire_uuid();
                 {
@@ -2032,11 +2035,21 @@ impl EventPump {
                         request_id: req_id,
                         request: ControlRequestInner {
                             subtype: "can_use_tool",
-                            tool_name: Some(makima_to_claude_tool_name(&tool_name).into()),
-                            input: Some(input),
-                            tool_use_id: Some(id.clone()),
+                            tool_name: Some(makima_to_claude_tool_name(called).into()),
+                            input: Some(Value::clone(input)),
+                            tool_use_id: Some(call.id.clone()),
                         },
                     }))?;
+            }
+            AgentEvent::PermissionWithdrawn { ask, .. } => {
+                let mut shared = self.shared.lock_unpoisoned();
+                let asked = shared.pending.extract_if(|_, pending| pending == ask);
+                let withdrawn: Vec<_> = asked.map(|(request_id, _)| request_id).collect();
+                drop(shared);
+                for request_id in withdrawn {
+                    let cancel = ControlCancelRequestPayload { request_id };
+                    self.writer.emit(WireInner::ControlCancelRequest(cancel))?;
+                }
             }
             AgentEvent::TurnOutcome(outcome) => {
                 self.shared
@@ -2051,6 +2064,12 @@ impl EventPump {
                 let text = mem::take(&mut self.result_text);
                 let result = TurnResult::from(outcome);
                 let (is_error, text) = match result.end {
+                    // A turn that a restart continued after its answer was
+                    // saved ends without a `TurnComplete`.
+                    TurnEnd::Completed(_) if text.is_empty() => {
+                        let saved = self.read.turn_text(outcome.turn_id());
+                        (false, saved.unwrap_or_default())
+                    }
                     TurnEnd::Completed(_) => (false, text),
                     TurnEnd::Cancelled => (true, text),
                     TurnEnd::Failed(failure) if text.is_empty() => (true, failure),
@@ -2071,6 +2090,44 @@ impl EventPump {
         }
         Ok(())
     }
+}
+
+/// What {event} says of a call. {parent_tool_use_id} is the call that spawned
+/// the agent it belongs to.
+fn tool_call(event: &AgentEvent, parent_tool_use_id: Option<&str>) -> Option<ToolCallPayload> {
+    let of = |call: &CallRef, tool: &str, status| ToolCallPayload {
+        id: call.id.clone(),
+        parent_id: call.parent.clone(),
+        tool: tool.to_owned(),
+        kind: ToolRegistry::global()
+            .get(tool)
+            .and_then(|entry| entry.tool.tool_kind().map(str::to_owned)),
+        status,
+        input: None,
+        output: None,
+        duration_ms: None,
+        parent_tool_use_id: parent_tool_use_id.map(str::to_owned),
+    };
+    Some(match event {
+        AgentEvent::ToolPending { call, name } => of(call, name, ToolCallStatus::Pending),
+        AgentEvent::ToolStart(start) => ToolCallPayload {
+            input: start.raw_input.clone(),
+            ..of(&start.call, &start.tool, ToolCallStatus::Started)
+        },
+        AgentEvent::ToolDone(done) => {
+            let status = if done.is_error {
+                ToolCallStatus::Failed
+            } else {
+                ToolCallStatus::Completed
+            };
+            ToolCallPayload {
+                output: Some(done.output.as_text()),
+                duration_ms: done.run.as_ref().map(|run| run.duration.as_millis()),
+                ..of(&done.call, &done.tool, status)
+            }
+        }
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

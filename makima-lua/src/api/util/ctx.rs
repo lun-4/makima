@@ -10,8 +10,7 @@ use makima_agent::cancel::CancelToken;
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::state::StateAccess;
 use makima_agent::tools::{
-    Deadline, FileReadTracker, QuestionMode, ToolAudience, ToolClaim, ToolContext, ToolLive,
-    ToolOutputMode,
+    Deadline, FileReadTracker, QuestionMode, ToolAudience, ToolClaim, ToolContext, ToolOutputMode,
 };
 use makima_agent::{AgentEvent, AgentRef, MoveError, MovedBy};
 use makima_config::{AgentConfig, ToolOutputLines};
@@ -77,36 +76,21 @@ into_lua_serde!(ToolClaimInfo, InstructionFile);
 fn send_live_buf(lua: &mlua::Lua, buf: &mlua::AnyUserData) -> mlua::Result<()> {
     let shared = buf.borrow::<BufHandle>().map(|h| Arc::clone(&h.buf))?;
     let task = active_task(lua);
-    let (live, sink) = {
+    let live = {
         let mut cell = lock_cell(&task);
         cell.root_buf = Some(Arc::clone(&shared));
-        (cell.live.clone(), cell.live_sink.clone())
+        cell.live.clone()
     };
     if let Some(live) = live {
-        let _ = live.event_tx.send(makima_agent::AgentEvent::LiveToolBuf {
-            id: live.tool_use_id.clone(),
-            body: Arc::clone(&shared),
-        });
-    }
-    if let Some(sink) = sink {
-        let _ = sink.send(ToolLive::Buf(shared));
+        live.show_body(shared);
     }
     Ok(())
 }
 
 fn send_agent_link(lua: &mlua::Lua, agent: String) {
-    let Some(live) = lock_cell(&active_task(lua)).live.clone() else {
-        return;
-    };
-    crate::runtime::send_render_event(
-        &live.event_tx,
-        &live.tool_use_id,
-        "agent_link",
-        AgentEvent::ToolAgentLink {
-            id: live.tool_use_id.clone(),
-            agent,
-        },
-    );
+    if let Some(live) = lock_cell(&active_task(lua)).live.clone() {
+        live.link_agent(agent);
+    }
 }
 
 /// Captured snapshot of the parent `ToolContext`. Per-call state that must
@@ -133,17 +117,11 @@ impl Deref for AgentContext {
     }
 }
 
-impl AgentContext {
-    /// Drops `tool_use_id` so an inner tool never emits UI events under the
-    /// outer call's id, and `live_sink` so a grandchild never streams into
-    /// a sink meant for its parent.
-    pub(crate) fn to_tool_context(&self) -> ToolContext {
-        let mut c = self.0.clone();
-        c.tool_use_id = None;
-        c.live_sink = None;
-        c.call = None;
-        c
-    }
+/// Holds the one reply `ctx:finish` leaves for the host.
+#[derive(Clone)]
+pub(crate) struct FinishSlot {
+    pub(crate) tx: flume::Sender<ToolCallReply>,
+    pub(crate) queued: flume::Receiver<ToolCallReply>,
 }
 
 /// One ctx type for handler, `start`, and restore invocations. Each kind's
@@ -157,7 +135,7 @@ pub(crate) struct LuaCtx {
     origin: Option<crate::runtime::TaskHandle>,
     pub(crate) cancel: CancelToken,
     tool_output_lines: ToolOutputLines,
-    pub(crate) finish_tx: Option<flume::Sender<ToolCallReply>>,
+    pub(crate) finish: Option<FinishSlot>,
     /// Set on the ctx a compaction strategy runs with.
     compaction: Option<Arc<CompactionInvocation>>,
 }
@@ -202,7 +180,7 @@ impl LuaCtx {
             origin: None,
             cancel: ctx.cancel.clone(),
             tool_output_lines: ctx.tool_output_lines,
-            finish_tx: None,
+            finish: None,
             compaction: None,
         }
     }
@@ -227,6 +205,14 @@ impl LuaCtx {
     pub(crate) fn delegated_tool(&self) -> crate::runtime::DelegatedTool {
         crate::runtime::DelegatedTool {
             session: self.session_id().flatten().map(SessionRef::id),
+        }
+    }
+
+    /// The agent whose call a `start` callback previews.
+    pub(crate) fn start_target(&self) -> Option<&AgentRef> {
+        match &self.caps {
+            Caps::Start { target, .. } => target.as_ref(),
+            _ => None,
         }
     }
 
@@ -278,7 +264,7 @@ impl LuaCtx {
             origin: None,
             cancel: CancelToken::none(),
             tool_output_lines,
-            finish_tx: None,
+            finish: None,
             compaction: None,
         }
     }
@@ -328,7 +314,7 @@ impl LuaCtx {
             origin: None,
             cancel,
             tool_output_lines: ToolOutputLines::default(),
-            finish_tx: None,
+            finish: None,
             compaction: None,
         }
     }
@@ -788,7 +774,7 @@ impl UserData for LuaCtx {
                 return Ok(this.cap_err_pair("background"));
             };
             try_pair!(this.validate_origin(lua));
-            let Some(call) = &agent.call else {
+            let Some(call) = agent.call.as_ref().filter(|call| call.origin().is_model()) else {
                 return Ok(err_pair(NOT_A_MODEL_CALL_MSG));
             };
             if call.agent().is_none() {
@@ -935,7 +921,7 @@ impl UserData for LuaCtx {
             };
             let pending = answers.register(agent_id);
             if let Err(e) = agent.event_tx.send(AgentEvent::Question {
-                id: agent.tool_use_id.clone().unwrap_or_default(),
+                call: agent.call_ref(),
                 ask: pending.key(),
                 questions: questions_value,
             }) {
@@ -961,15 +947,26 @@ impl UserData for LuaCtx {
             // Cancellation hooks may finish, but only in their original live scope.
             try_pair!(validate_task_origin(lua, this.origin.as_ref(), true));
             let reply = ToolCallReply::from_lua_value_with_config(lua, &val, &agent.config);
-            let tx = this
-                .finish_tx
+            let slot = this
+                .finish
                 .take()
                 .ok_or_else(|| mlua::Error::runtime("ctx:finish() already called"))?;
+            // The host waits a while for a cancelled handler. What its calls
+            // bring until then makes a better reply than that of a cancel hook.
+            // One from before the hooks says how the work ended, and is final.
+            let hooks_fired = this
+                .origin
+                .as_ref()
+                .is_some_and(|origin| lock_cell(origin).cancel_hooks_fired);
+            if this.cancel.is_cancelled() && hooks_fired {
+                slot.queued.drain();
+                this.finish = Some(slot.clone());
+            }
 
             if let Some(buf) = crate::api::ui::buf::buf_from_reply(lua, &val) {
                 lock_cell(&active_task(lua)).root_buf = Some(buf);
             }
-            let _ = tx.send(reply);
+            let _ = slot.tx.send(reply);
             Ok((Some(true), None))
         });
     }
@@ -1011,10 +1008,11 @@ mod tests {
     use std::thread;
     use std::time::Instant;
 
-    use makima_agent::AgentMode;
+    use makima_agent::agent::tool_dispatch;
     use makima_agent::tools::Deadline;
     use makima_agent::tools::test_support::stub_ctx_with;
     use makima_agent::tools::{LocalTool, ToolAudience};
+    use makima_agent::{AgentMode, CallOrigin};
 
     use super::*;
 
@@ -1206,7 +1204,10 @@ mod tests {
         let mut ctx = LuaCtx::handler(&populated_ctx());
         ctx.bind_origin(scope.handle());
         let (tx, rx) = flume::bounded(1);
-        ctx.finish_tx = Some(tx);
+        ctx.finish = Some(FinishSlot {
+            tx,
+            queued: rx.clone(),
+        });
         lua.globals().set("ctx", ctx).unwrap();
         let sibling = crate::runtime::TaskScope::detached(&lua);
         let (_, err): Pair<bool> = lua.load("return ctx:finish('done')").eval().unwrap();
@@ -1277,14 +1278,13 @@ mod tests {
             }),
         );
         ctx.local_tools = Arc::new(tools);
-        ctx.live_sink = Some(flume::unbounded().0);
         ctx
     }
 
     #[test]
-    fn agent_context_keeps_tool_use_id_and_resets_per_call_state() {
+    fn agent_context_keeps_its_call_and_resets_per_call_state() {
         let agent = AgentContext::from(&populated_ctx());
-        assert_eq!(agent.tool_use_id.as_deref(), Some(TOOL_USE_ID));
+        assert_eq!(agent.call_id(), Some(TOOL_USE_ID));
         assert_eq!(
             agent.session_id,
             Some(session_ref()),
@@ -1308,21 +1308,19 @@ mod tests {
     }
 
     #[test]
-    fn agent_context_to_tool_context_drops_tool_use_id_and_sink() {
+    fn a_child_context_serves_its_own_call_and_a_template_serves_none() {
         let agent = AgentContext::from(&populated_ctx());
-        assert!(
-            agent.live_sink.is_some(),
-            "the sink set by the caller must survive into AgentContext"
-        );
-        let inner = agent.to_tool_context();
-        assert_eq!(inner.tool_use_id, None);
-        assert!(inner.live_sink.is_none(), "sink must not be inherited");
-        assert_eq!(agent.tool_use_id.as_deref(), Some(TOOL_USE_ID));
-        assert_eq!(
-            inner.session_id,
-            Some(session_ref()),
-            "a dispatched child runs in the same session, unlike tool_use_id"
-        );
+        let call = tool_dispatch::nested_call(&agent, LOCAL_TOOL_NAME, &serde_json::Value::Null);
+        let child = agent.for_child(Arc::clone(&call));
+        let template = agent.for_template();
+
+        assert_eq!(child.call_id(), Some(call.id()));
+        assert_eq!(call.parent().unwrap().id(), TOOL_USE_ID);
+        assert_eq!(child.origin(), CallOrigin::Nested);
+        assert_eq!(template.call_id(), None);
+        for ctx in [child, template] {
+            assert_eq!(ctx.session_id, Some(session_ref()));
+        }
     }
 
     #[test]

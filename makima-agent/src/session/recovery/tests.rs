@@ -2,6 +2,7 @@ use super::*;
 use crate::{
     AgentLimits, AgentManagerHandle,
     agent::History,
+    calls::{INTERRUPTED_TEXT, saved_end},
     journal::{JournalChange, JournalCommit},
     message_labels::MessageConfigs,
     test_util::stored_records,
@@ -10,9 +11,10 @@ use makima_domain::ModelId;
 use makima_domain::id::{AgentId, TurnId};
 use makima_providers::{ModelInfo, test_util::offline_registry};
 use makima_storage::{
-    StateDir, checkpoint::CheckpointClaim, checkpoint::CheckpointPublication,
-    plans::PLAN_STATE_KEY, plans::PLAN_STATE_VERSION, plans::PlanEntry, plans::PlanSlot,
-    session_state::StoredAgentConfig, session_state::StoredTurnOrigin, sessions::encode_records,
+    StateDir, calls::CallEnd, calls::CallOp, checkpoint::CheckpointClaim,
+    checkpoint::CheckpointPublication, plans::PLAN_STATE_KEY, plans::PLAN_STATE_VERSION,
+    plans::PlanEntry, plans::PlanSlot, session_state::StoredAgentConfig, session_state::StoredCall,
+    session_state::StoredJoinedInput, session_state::StoredTurnOrigin, sessions::encode_records,
     sessions::journal_records, sessions::load_jsonl, store::CwdKey, store::NewSession,
 };
 use serde_json::json;
@@ -228,7 +230,9 @@ fn sanitization_preserves_surviving_message_ids(repair_existing: bool) {
         messages.push(Message::user(DRAFT.into()));
     }
     let original = HistorySnapshot::new(messages);
-    let history = sanitize(original.clone());
+    let (history, closed) = sanitize(original.clone());
+    let closed: Vec<_> = closed.iter().map(|call| call.id.as_str()).collect();
+    assert_eq!(closed, [TOOL]);
     assert_ne!(history.epoch, original.epoch);
     assert_eq!(history.covered, original.ids.last().copied());
     assert_eq!(history.ids.len(), history.messages.len());
@@ -239,7 +243,8 @@ fn sanitization_preserves_surviving_message_ids(repair_existing: bool) {
         assert!(!original.ids.contains(&history.ids[1]));
         assert_eq!(history.ids[2], original.ids[2]);
     }
-    let again = sanitize(history.clone());
+    let (again, closed) = sanitize(history.clone());
+    assert!(closed.is_empty());
     assert_eq!(again.epoch, history.epoch);
     assert!(Arc::ptr_eq(&again.ids, &history.ids));
     assert!(Arc::ptr_eq(&again.messages, &history.messages));
@@ -647,6 +652,51 @@ fn disabled_continuation_holds_unstarted_input_on_its_agent(continue_turns: bool
             !continue_turns
         );
     }
+}
+
+/// The turns had started, and a message waited in each for the next request.
+/// The parent of the subagent hears that the turn failed, so it can send its
+/// message again. A held copy would make the subagent work twice.
+#[test]
+fn disabled_continuation_holds_joined_messages_of_the_main_agent_once() {
+    const JOINED: &str = "message that joined";
+    let (mut session, root, child, root_turn, child_turn) = fixture();
+    for (agent, turn) in [(root, root_turn), (child, child_turn)] {
+        let input = AgentInput::new(JOINED.into(), Vec::new());
+        session.push_state(StoredStateRecord {
+            seq: session.next_state_seq(),
+            agent: Some(agent),
+            generation: 0,
+            change: StateChange::JoinedInput {
+                turn,
+                id: MakimaId::generate(),
+                input: Some(StoredJoinedInput {
+                    input: serde_json::to_value(input).unwrap(),
+                }),
+            },
+        });
+    }
+    let first = RecoveryCandidate::prepare_with_continuation(session, false).unwrap();
+    let view = first.session().latest_state().unwrap();
+    for (agent, turn) in [(root, root_turn), (child, child_turn)] {
+        let scope = &view.scopes[&Some(agent)];
+        assert!(scope.results.iter().any(|(id, _)| *id == turn));
+        assert!(scope.joined_inputs.is_empty());
+        if agent == child {
+            assert!(scope.admitted.is_empty());
+            continue;
+        }
+        let held: Vec<_> = scope.admitted.iter().collect();
+        let [(held, origin)] = held[..] else {
+            panic!("{held:?}");
+        };
+        assert!(scope.holds_input(origin));
+        assert_eq!(scope.turn_inputs[held]["message"], JOINED);
+    }
+
+    let session = first.session().clone();
+    let second = RecoveryCandidate::prepare_with_continuation(session, false).unwrap();
+    assert!(second.records.is_empty(), "a held message stays as it is");
 }
 
 #[test]
@@ -1091,4 +1141,128 @@ fn fork_of_a_legacy_session_keeps_its_queued_prompts() {
 
     assert_eq!(held_root_queue(&seed), LEGACY_QUEUED);
     assert_eq!(source.legacy_queue(), LEGACY_QUEUED);
+}
+
+/// A crash loses the output of the calls that still ran, and nothing else. The
+/// call the model made says what the model is told, even if it had ended.
+#[test_case(false ; "its_caller_still_ran")]
+#[test_case(true ; "its_caller_had_ended")]
+fn nested_calls_that_ended_survive_a_crash(caller_ended: bool) {
+    const SCRIPT: &str = "script";
+    const READ: &str = "read";
+    const BASH: &str = "bash";
+    const FOUND: &str = "what the script read";
+    let opened = |parent: &str| {
+        CallOp::Opened(CallStart {
+            parent: Some(parent.into()),
+            ..CallStart::default()
+        })
+    };
+    let ended = || CallOp::Ended(CallEnd::of(ToolOutput::Plain(FOUND.into())));
+    smol::block_on(async {
+        let directory = TempDir::new().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
+        let (session, ..) = fixture();
+        let id = session.id;
+        let writer = SessionWriter::open_session(&storage, &session).unwrap();
+        let journal = SessionJournal::from_session(&session).unwrap();
+        journal.bind_writer(writer).unwrap();
+        journal.record_call(TOOL, CallOp::Opened(CallStart::default()));
+        journal.record_call(SCRIPT, opened(TOOL));
+        journal.record_call(READ, opened(SCRIPT));
+        journal.record_call(READ, ended());
+        journal.record_call(BASH, opened(TOOL));
+        if caller_ended {
+            journal.record_call(TOOL, ended());
+        }
+        journal.flush().await.unwrap();
+        drop(journal);
+
+        let loaded = StoredSession::load(id, &storage).unwrap();
+        let writer = SessionWriter::open_session(&storage, &loaded).unwrap();
+        RecoveryCandidate::prepare_with_continuation(loaded, false)
+            .unwrap()
+            .publish(&writer, CheckpointPublication::default(), claim())
+            .await
+            .unwrap();
+        drop(writer);
+
+        let stored = StoredSession::load(id, &storage).unwrap();
+        let calls = stored.calls();
+        let caller = calls.get(TOOL).unwrap().end.as_ref().unwrap();
+        assert!(caller.is_error && caller.cut_short);
+        assert_eq!(
+            calls.output(TOOL).unwrap().as_text(),
+            crate::agent::UNAVAILABLE_RESULT
+        );
+        let ids: Vec<_> = calls.iter().map(|(id, _)| id).collect();
+        assert_eq!(ids, [TOOL, SCRIPT, READ, BASH]);
+        assert_eq!(calls.output(READ).unwrap().as_text(), FOUND);
+        for lost in [SCRIPT, BASH] {
+            assert!(calls.get(lost).unwrap().end.is_none(), "{lost}");
+        }
+    });
+}
+
+/// The history has the receipt of a call that moved to the background, which
+/// says nothing about its end. The model is told that the call was interrupted,
+/// so its record says so too, and the calls under it agree with it.
+#[test]
+fn a_background_call_that_a_crash_cut_off_is_interrupted() {
+    const RECEIPT: &str = "Running in the background.";
+    const SCRIPT: &str = "script";
+    let (mut session, root, ..) = fixture();
+    let receipt = Message {
+        role: Role::User,
+        content: vec![ContentBlock::ToolResult {
+            tool_use_id: TOOL.into(),
+            content: RECEIPT.into(),
+            is_error: false,
+        }],
+        ..Default::default()
+    };
+    let mut messages = session.history_snapshot().messages.as_ref().clone();
+    messages.insert(2, receipt);
+    session.adopt_history(&HistorySnapshot::new(messages));
+    session.apply_call(TOOL, CallOp::Opened(CallStart::default()));
+    session.apply_call(
+        SCRIPT,
+        CallOp::Opened(CallStart {
+            parent: Some(TOOL.into()),
+            ..CallStart::default()
+        }),
+    );
+    session.push_state(StoredStateRecord {
+        seq: 6,
+        agent: Some(root),
+        generation: 0,
+        change: StateChange::BackgroundCall {
+            id: MakimaId::generate(),
+            op: StoredCallOp::Moved {
+                call: StoredCall {
+                    tool_use_id: TOOL.into(),
+                    tool: TOOL.into(),
+                    summary: TOOL.into(),
+                },
+            },
+        },
+    });
+
+    let recovered = RecoveryCandidate::prepare(session).unwrap();
+    let saved = recovered.records.iter().filter_map(|record| match record {
+        SessionRecord::Call { id, d } => Some((id.as_str(), d)),
+        _ => None,
+    });
+    let saved: Vec<_> = saved.collect();
+    let [(TOOL, CallOp::Ended(end))] = saved.as_slice() else {
+        panic!("one end is saved: {saved:?}");
+    };
+    assert!(end.is_error && end.cut_short);
+    let calls = recovered.session.calls();
+    assert_eq!(calls.output(TOOL).unwrap().as_text(), INTERRUPTED_TEXT);
+    for id in [TOOL, SCRIPT] {
+        let end = saved_end(calls.get(id), None);
+        assert!(end.is_error, "{id}");
+        assert_eq!(end.output.unwrap().as_text(), INTERRUPTED_TEXT);
+    }
 }

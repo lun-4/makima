@@ -42,8 +42,9 @@ pub trait TurnInbox: Send + Sync {
         false
     }
     /// Resolves once no child that reports to this agent has unsettled work,
-    /// yielding the turn permit while it waits. Roots resolve immediately,
-    /// since their idle continuations already reach the user.
+    /// except input held for the user, yielding the turn permit while it waits.
+    /// Roots resolve immediately, since their idle continuations already reach
+    /// the user.
     fn join_children(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async {})
     }
@@ -92,6 +93,9 @@ pub(super) struct InstructionInbox {
     pub submit_operation: Option<u64>,
     pub policy: Option<Arc<EffectiveAgentConfig>>,
     pub initial: Option<PendingSubmission>,
+    /// The pending preambles the initial input took. They wait for the next
+    /// input again when that one is removed.
+    pub preambles: Vec<(MakimaId, String)>,
     pub operation: u64,
     pub batchable: bool,
     pub correlations: Vec<String>,
@@ -108,6 +112,7 @@ impl InstructionInbox {
             submit_operation: None,
             policy: None,
             initial: None,
+            preambles: Vec::new(),
             operation: 0,
             batchable: false,
             correlations: Vec::new(),
@@ -142,7 +147,7 @@ impl ActorTurnInbox {
         })
     }
 
-    fn unsettled_reporting_child(
+    fn unheld_reporting_child(
         current: &CurrentManagedTurn,
         skipped: &[AgentId],
     ) -> Option<(AgentId, TurnTicket)> {
@@ -158,7 +163,7 @@ impl ActorTurnInbox {
                 if !actor.reports_to_parent() {
                     return None;
                 }
-                Some((child_id, actor.unsettled_ticket()?))
+                Some((child_id, actor.unheld_ticket()?))
             })
     }
 
@@ -205,7 +210,10 @@ impl ActorTurnInbox {
             return true;
         };
         let mut state = inner.state.lock_unpoisoned();
+        // A continuation leaves what arrives while it runs to the next turn, so
+        // waiting for it here would never end.
         let pending_completions = await_completions
+            && super::delivery::own_batch(&state, self.turn_id).is_none()
             && !state.deliveries.is_empty()
             && !super::delivery::held(&inner, &state);
         let Some(inbox) = state.instructions.get_mut(&self.turn_id) else {
@@ -231,6 +239,10 @@ impl TurnInbox for ActorTurnInbox {
         let inner = self.inner.upgrade()?;
         let mut state = inner.state.lock_unpoisoned();
         let submission = state.instructions.get_mut(&self.turn_id)?.initial.take()?;
+        // No message started a continuation, so there is none to show.
+        if state.delivery_runs.contains_key(&self.turn_id) {
+            return None;
+        }
         state.emit(super::ActorEvent::SubmissionConsumed(submission.clone()));
         Some(submission)
     }
@@ -279,12 +291,15 @@ impl TurnInbox for ActorTurnInbox {
             if !self.is_managed_child() {
                 return;
             }
+            if let Ok(node) = current.node_snapshot() {
+                let manager = current.manager();
+                manager.wait_for_restored_children(&node.children).await;
+            }
             let mut skipped = Vec::new();
-            while let Some((child_id, ticket)) = Self::unsettled_reporting_child(current, &skipped)
-            {
+            while let Some((child_id, ticket)) = Self::unheld_reporting_child(current, &skipped) {
                 let waited = match current
                     .lease()
-                    .observe_descendant(current, child_id, ticket, None)
+                    .observe_unheld_descendant(current, child_id, ticket)
                 {
                     Ok(wait) => wait.wait().await.is_ok(),
                     Err(_) => false,

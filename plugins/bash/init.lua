@@ -25,26 +25,11 @@ local IS_BASH = SHELL == "bash"
 
 local rtk_available
 
-local function unquote(s)
-  local q = s:sub(1, 1)
-  if (q == '"' or q == "'") and s:sub(-1) == q then
-    return s:sub(2, -2)
-  end
-  return s
-end
-
 local function parse_cd_hint(input)
   if input.workdir then
     return input.command, input.workdir
   end
-  local rest = input.command:match("^cd%s+(.+)$")
-  if rest then
-    local dir, tail = rest:match("^(.-)%s+&&%s+(.+)$")
-    if dir and dir ~= "" then
-      return tail, unquote(dir)
-    end
-  end
-  return input.command, nil
+  return bh.split_cd(SHELL, input.command)
 end
 
 local function normalize_sep(s)

@@ -1,6 +1,6 @@
--- Pure logic + classifier glue for bash auto mode, shared by `init.lua` and
--- `tests/spec.lua`. Following the `*_helpers` pattern: the harness loads this
--- module directly and never `init.lua`, so everything testable lives here.
+-- Pure command logic + classifier glue for bash auto mode, shared by `init.lua` and
+-- `tests/spec.lua`. Following the `*_helpers` pattern: the spec requires this
+-- module directly, so what needs a test for every shell lives here.
 --
 -- Verdicts are tri-state: "approve" (run), "deny" (clean, do not run), or
 -- "error" (classifier failed -> fall back to the interactive user prompt).
@@ -20,6 +20,21 @@ local WINDOWS_COMMAND_HEADS = {
     ["write-output"] = "Microsoft.PowerShell.Utility\\Write-Output",
     echo = "Microsoft.PowerShell.Utility\\Write-Output",
   },
+}
+
+local PATH_CHARS = "~%w_./:@+\128-\255"
+local PLAIN_WORD = "([" .. PATH_CHARS .. "][" .. PATH_CHARS .. "-]*)"
+local PLAIN_WINDOWS_WORD = "([\\" .. PATH_CHARS .. "][\\" .. PATH_CHARS .. "-]*)"
+-- Bash makes `C:work` of `C:\work`. Nobody means that, and models write it in
+-- Git Bash, so it is the one word taken as written and not as bash reads it.
+local DRIVE_PATH = "(%a:\\[\\" .. PATH_CHARS .. "-]*)"
+local SINGLE_QUOTED_WORD = "'([^'%c~-][^'%c]*)'"
+-- The words each shell takes literally. None starts with `-`, which is an
+-- option or the last directory, and a quoted `~` is not the home directory.
+local LITERAL_WORDS = {
+  bash = { PLAIN_WORD, DRIVE_PATH, SINGLE_QUOTED_WORD, '"([^"$`\\%c~-][^"$`\\%c]*)"' },
+  cmd = { PLAIN_WINDOWS_WORD, '"([^"%%%c~-][^"%%%c]*)"' },
+  powershell = { PLAIN_WINDOWS_WORD, SINGLE_QUOTED_WORD, '"([^"$`%c~-][^"$`%c]*)"' },
 }
 
 local function simple_windows_command(shell, command)
@@ -43,6 +58,20 @@ end
 function M.qualify_powershell_command(command)
   local resolved, rest = simple_windows_command("powershell", command)
   return resolved and resolved .. rest or command
+end
+
+-- Splits a leading `cd <dir> &&` off {command} and returns the rest and the
+-- directory. When that is not one literal word, only {shell} knows where the
+-- `cd` leads, so the command stays whole.
+function M.split_cd(shell, command)
+  for _, word in ipairs(LITERAL_WORDS[shell]) do
+    local dir, rest = command:match("^cd[ \t]+" .. word .. "[ \t]+&&%s+(.+)$")
+    local other_home = dir and dir:match("^~[^/\\]")
+    if dir and not other_home then
+      return rest, dir
+    end
+  end
+  return command, nil
 end
 
 -- Strict tri-state decoder: anything that is not `{approved: boolean}` (with an

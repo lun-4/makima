@@ -8,7 +8,7 @@ use makima_agent::agent::RESTART_TOOL_INTERRUPTION;
 use makima_agent::manager::AgentResidency;
 use makima_agent::session::coordinator::SessionCoordinatorHandle;
 use makima_agent::test_util::poll_until;
-use makima_agent::{AgentEvent, AgentId, ToolDoneEvent};
+use makima_agent::{AgentEvent, AgentId, Answers, ToolDoneEvent};
 use makima_domain::id::SessionRef;
 use makima_lua::test_support::{HANG_GUARD, InMemoryFs, bounded_at, run_command};
 use makima_providers::{
@@ -242,7 +242,9 @@ impl Session {
         bounded_at("end of the background call", async {
             loop {
                 let envelope = self.host.events.recv_async().await.unwrap();
-                if let AgentEvent::BackgroundDone(done) = envelope.event {
+                if let AgentEvent::ToolDone(done) = envelope.event
+                    && done.answers == Answers::Background
+                {
                     return done;
                 }
             }
@@ -305,7 +307,7 @@ fn a_result_joins_the_turn_of_the_busy_subagent_that_made_the_call() {
                 .unwrap();
         }
         session.run("release first").await;
-        assert_eq!(session.background_done().await.id, CALL);
+        assert_eq!(session.background_done().await.call.id, CALL);
         assert!(turn.is_empty());
         session.run("release second").await;
 
@@ -346,8 +348,8 @@ fn task_stop_ends_a_call_and_its_owner_gets_the_result(own: bool) {
 }
 
 /// Opening a session runs nobody. A message wakes the dormant agent that made
-/// the call, however deep it is, and only then it learns about the call. Both
-/// calls have the same id. Neither ends by itself, so a suspend that waits for
+/// the call, however deep it is, and only then it learns about the call. The
+/// provider gives both calls the same id, so one gets another. Neither ends by itself, so a suspend that waits for
 /// them would not return.
 #[test_case(false; "crash")]
 #[test_case(true; "suspend")]
@@ -396,6 +398,7 @@ fn after_a_restart_an_ancestors_message_tells_a_subagent_about_its_call(suspend:
         }
         assert!(session.requests.is_empty());
 
+        let mut told = Vec::new();
         for holder in holders {
             let input = json!({ "agent": holder });
             let replies = &session.provider.replies;
@@ -406,11 +409,14 @@ fn after_a_restart_an_ancestors_message_tells_a_subagent_about_its_call(suspend:
             session.run("send driver").await;
             let (agent, results) = session.next_delivery().await;
             assert_eq!(agent, holder);
-            let interrupted = header("was interrupted") + RESTART_TOOL_INTERRUPTION;
-            assert_eq!(results, [interrupted]);
+            told.extend(results);
             session.assert_settled_without_the_root().await;
             while session.requests.try_recv().is_ok() {}
         }
+        told.sort();
+        let interrupted = header("was interrupted") + RESTART_TOOL_INTERRUPTION;
+        let renamed = interrupted.replace(CALL, &format!("{CALL}-2"));
+        assert_eq!(told, [interrupted, renamed]);
     });
 }
 
@@ -450,7 +456,7 @@ fn closing_a_subagent_cancels_its_call_and_tells_nobody() {
 
         session.run("close owner").await;
         let done = session.background_done().await;
-        assert_eq!(done.id, CALL);
+        assert_eq!(done.call.id, CALL);
         assert!(done.is_error, "nothing opened the gate of the call");
         session.assert_settled_without_the_root().await;
         assert!(session.requests.is_empty());

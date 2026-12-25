@@ -227,6 +227,7 @@ fn startup_draws_and_quits_while_saved_model_is_preparing() {
                 startup_notice: None,
                 system_prompt_override: None,
                 append_system_prompt: None,
+                stop: StopRequest::default(),
             },
             prepare,
             || InputReader::from_receiver(input),

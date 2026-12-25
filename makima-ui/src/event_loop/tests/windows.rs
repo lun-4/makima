@@ -176,6 +176,7 @@ fn press_ctrl(event_loop: &mut EventLoop<'_>, letter: char) {
 
 fn builtin(event_loop: &mut EventLoop<'_>, action: BuiltinAction) {
     event_loop.render(UiAction::Builtin {
+        target: None,
         action,
         anchor: None,
     });

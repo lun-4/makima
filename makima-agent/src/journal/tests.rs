@@ -13,6 +13,7 @@ use makima_domain::ModelId;
 use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_providers::{Message, TokenUsage};
 use makima_storage::StateDir;
+use makima_storage::calls::{CallEnd, CallOp, CallStart};
 use makima_storage::plans::PLAN_STATE_KEY;
 use makima_storage::session_state::{
     MAX_INLINE_TURN_RESULT_BYTES, ParentLink, StateChange, StoredAgentConfig, StoredDelivery,
@@ -116,7 +117,9 @@ fn live_projection_matches_log_replay(clear_draft: bool) {
             },
             Some(0.5),
         );
-        journal.record_tool_output(OUTPUT, &ToolOutput::TodoList(Vec::new()));
+        journal.record_call(OUTPUT, CallOp::Opened(CallStart::default()));
+        let output = ToolOutput::TodoList(Vec::new());
+        journal.record_call(OUTPUT, CallOp::Ended(CallEnd::of(output)));
         journal.record_post(
             root,
             Post {
@@ -164,10 +167,7 @@ fn live_projection_matches_log_replay(clear_draft: bool) {
         assert_eq!(live.draft(None), replayed.draft(None));
         assert_eq!(live.usage(), replayed.usage());
         assert_eq!(live.posts, replayed.posts);
-        assert_eq!(
-            serde_json::to_value(&*live.tool_outputs).unwrap(),
-            serde_json::to_value(&*replayed.tool_outputs).unwrap()
-        );
+        assert_eq!(format!("{:?}", live.calls), format!("{:?}", replayed.calls));
     });
 }
 
@@ -1888,4 +1888,34 @@ fn admission_error_clears_only_with_its_turn(own_turn: bool) {
         journal.persistence_error(),
         (!own_turn).then(|| ADMISSION_ERROR.to_owned())
     );
+}
+
+/// What a removed message returns must reach the journal or keep the message.
+#[test_case(false; "not_persistent")]
+#[test_case(true; "already_staged")]
+fn a_terminal_record_refuses_changes_it_cannot_carry(staged: bool) {
+    let journal = Arc::new(if staged {
+        SessionJournal::default()
+    } else {
+        SessionJournal::nonpersistent()
+    });
+    let agent = AgentId::generate();
+    let turn = TurnId::generate();
+    let user = TurnCancellationReason::User;
+    let result = TurnResult {
+        outcome: TurnOutcome::cancelled(agent, turn, TokenUsage::default(), 0, user),
+        text: String::new(),
+        output: Vec::new(),
+        provenance: TurnProvenance::default(),
+        duration_ms: 0,
+        background_calls: Vec::new(),
+    };
+    let stage = |changes| journal.stage_terminal(None, result.clone(), None, 0, changes);
+    let guard = stage(Vec::new()).unwrap();
+    assert_eq!(guard.is_some(), staged);
+    assert!(matches!(
+        stage(vec![admitted(agent)]),
+        Err(JournalError::TerminalChanges(refused)) if refused == turn
+    ));
+    assert_eq!(stage(Vec::new()).unwrap().is_some(), staged);
 }

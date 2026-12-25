@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use flume::Sender;
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::tools::hook::{
-    HOOK_FAILED_REJECTION, HookCall, HookStage, PreToolCall, PreToolCallHook, PreToolVerdict,
-    ToolHook, Verdict,
+    HOOK_FAILED_REJECTION, HookCall, HookStage, Layers, PreToolCall, PreToolCallHook,
+    PreToolVerdict, ToolHook, Verdict,
 };
 use makima_agent::tools::registry::BoxFuture;
 use makima_agent::{AgentId, WeakAgentManagerHandle};
@@ -23,14 +23,17 @@ use crate::api::util::ctx::LuaCtx;
 use crate::orchestration::PluginAuthority;
 use crate::runtime::{HookRun, PreToolHookRun, Request};
 
+pub const OUTPUT_HELD_BACK: &str = "output held back: the layers on";
+const NO_VERDICT: &str = "gave no answer";
+
 pub(crate) struct SlotHook {
     pub(crate) tx: Sender<Request>,
     pub(crate) layered: Arc<LayeredTools>,
 }
 
 impl ToolHook for SlotHook {
-    fn wraps(&self, tool: &str, stage: HookStage) -> bool {
-        self.layered.wraps(tool, stage)
+    fn layers(&self, tool: &str, stage: HookStage) -> Layers {
+        self.layered.layers(tool, stage)
     }
 
     fn run<'a>(
@@ -40,12 +43,16 @@ impl ToolHook for SlotHook {
         call: &'a HookCall<'a>,
     ) -> BoxFuture<'a, Verdict> {
         let (reply, answer) = flume::bounded(1);
+        let slot = host_slot_name(call.tool, stage);
         let request = Request::RunHook {
             run: HookRun {
-                slot: host_slot_name(call.tool, stage),
+                stage,
+                slot: slot.clone(),
                 authority: call.authority,
                 cancel: call.cancel.clone(),
                 deadline: call.deadline,
+                promised: call.promised.into(),
+                caller: call.agent.clone(),
                 value,
                 // The `ctx` table a layer receives.
                 call: json!({
@@ -58,15 +65,24 @@ impl ToolHook for SlotHook {
             },
             reply,
         };
-        // A runtime that is gone, or one that drops the request on the way
-        // down, leaves the call as it found it. A missing opinion about a
-        // call is not a failure of that call.
+        // The runtime can be gone, or drop the request on the way down.
         Box::pin(async move {
             if self.tx.send_async(request).await.is_err() {
-                return Verdict::Unchanged;
+                return no_verdict(stage, &slot);
             }
-            answer.recv_async().await.unwrap_or(Verdict::Unchanged)
+            let verdict = answer.recv_async().await;
+            verdict.unwrap_or_else(|_| no_verdict(stage, &slot))
         })
+    }
+}
+
+/// What stands when the layers on {slot} came to no verdict. A missing opinion
+/// about a call is not a failure of that call, so its input goes on. Its output
+/// can hold what a layer takes out, so nobody gets that.
+pub(crate) fn no_verdict(stage: HookStage, slot: &str) -> Verdict {
+    match stage {
+        HookStage::Input => Verdict::Unchanged,
+        HookStage::Output => Verdict::Denied(format!("{OUTPUT_HELD_BACK} {slot} {NO_VERDICT}")),
     }
 }
 

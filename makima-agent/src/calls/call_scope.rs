@@ -2,15 +2,54 @@
 //! call still answers its turn or has moved to the background.
 
 use makima_domain::LockExt;
-use std::sync::{Arc, Mutex};
+use makima_domain::calls::ChildCalls;
+use std::sync::{Arc, Mutex, Weak};
 
 use event_listener::Event;
 use makima_domain::id::MakimaId;
 use makima_storage::session_state::StoredCall;
+use serde_json::Value;
 use thiserror::Error;
 
+use super::CallSaver;
+use super::call_feed::{Answers, CallFeed, CallRef, CallStatus, CallView};
 use crate::cancel::{CancelToken, CancelTrigger};
-use crate::types::AgentId;
+use crate::tools::offload::OutputLimits;
+use crate::types::{AgentId, EventSender, ToolDoneEvent};
+
+pub(crate) const CALL_CANCELLED: &str = "cancelled";
+/// The call around a nested stub.
+const STUB_CALLER: &str = "caller";
+/// A tool that was told to stop can still finish what it had begun.
+const CALL_CANCELLED_WHILE_RUNNING: &str = "cancelled while it ran, it may have completed";
+
+/// Who made a tool call. A resumed session rebuilds its state from the `ToolUse`
+/// blocks in history, and those hold the model's own calls only, so no other
+/// call may change what the next request carries.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CallOrigin {
+    /// Emitted by the model and recorded in history under its own id.
+    Model,
+    /// Made by a tool that itself runs as part of a call: batch children,
+    /// `code_execution` scripts, Lua `call_tool`.
+    Nested,
+    /// Made by a plugin with no call around it, such as a compaction strategy.
+    Plugin,
+}
+
+impl CallOrigin {
+    pub fn is_model(self) -> bool {
+        matches!(self, Self::Model)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::Nested => "nested",
+            Self::Plugin => "plugin",
+        }
+    }
+}
 
 /// Why a call left its turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +78,64 @@ pub enum MoveError {
     AlreadyMoved,
     #[error("call already ended")]
     Cancelled,
+    #[error("only a call the model made can move to the background")]
+    NotAModelCall,
+}
+
+/// What a call was made with, before any hook changed it.
+#[derive(Clone)]
+pub struct CallSpec {
+    pub tool: Arc<str>,
+    pub summary: String,
+    pub input: Arc<Value>,
+    pub children: Option<ChildCalls>,
+}
+
+impl CallSpec {
+    fn view(&self) -> CallView {
+        CallView {
+            children: self.children,
+            ..CallView::new(
+                Arc::clone(&self.tool),
+                self.summary.clone(),
+                Arc::clone(&self.input),
+            )
+        }
+    }
+}
+
+/// A call in a message of the model, and who has to do with it.
+pub struct ModelCall {
+    pub id: String,
+    pub spec: CallSpec,
+    /// Gets the result if the call moves. Without one it cannot move.
+    pub agent: Option<AgentId>,
+    pub saver: Option<Arc<CallSaver>>,
+    /// How much of what a call under it returned others get to see.
+    pub limits: OutputLimits,
+    pub events: EventSender,
+    /// Hears the id of the call when it moves.
+    pub moves: Option<flume::Sender<String>>,
+}
+
+impl ModelCall {
+    /// A call nobody waits for, which a test fills in.
+    pub fn stub(id: &str, tool: &str) -> Self {
+        Self {
+            id: id.to_owned(),
+            spec: CallSpec {
+                tool: tool.into(),
+                summary: tool.to_owned(),
+                input: Arc::default(),
+                children: None,
+            },
+            agent: None,
+            saver: None,
+            limits: OutputLimits::default(),
+            events: EventSender::unheard(),
+            moves: None,
+        }
+    }
 }
 
 struct CallState {
@@ -48,39 +145,78 @@ struct CallState {
     foreground: bool,
     /// The dispatcher told the model the call moved; its result is a message.
     receipt: bool,
+    /// The call has its outcome.
+    settled: bool,
+    /// The calls this one made that have not settled.
+    children: Vec<Arc<CallScope>>,
 }
 
+/// The call a nested one was made from. Weak, because a caller owns its
+/// children for as long as it runs.
+struct Caller {
+    parent: Weak<CallScope>,
+    root: Weak<CallScope>,
+}
+
+/// One tool call, whoever made it.
 pub struct CallScope {
-    /// Orders calls by their start and stays unique when providers repeat `id`.
+    /// Orders calls by their start.
     key: MakimaId,
-    id: String,
-    tool: Arc<str>,
-    summary: String,
+    origin: CallOrigin,
+    caller: Option<Caller>,
+    spec: CallSpec,
+    feed: Arc<CallFeed>,
+    saver: Option<Arc<CallSaver>>,
+    limits: OutputLimits,
     agent: Option<AgentId>,
     run: CancelToken,
     cancel: CancelToken,
     state: Mutex<CallState>,
     moved: Event,
-    move_tx: Option<flume::Sender<String>>,
+    moves: Option<flume::Sender<String>>,
 }
 
 impl CallScope {
-    /// {agent} gets the result of the call if it moves; without one it cannot.
-    pub fn new(
-        id: String,
-        tool: Arc<str>,
-        summary: String,
-        agent: Option<AgentId>,
+    pub fn new(call: ModelCall, run: &CancelToken) -> Self {
+        let ModelCall {
+            id,
+            spec,
+            agent,
+            saver,
+            limits,
+            events,
+            moves,
+        } = call;
+        let feed = CallFeed::new(CallRef::outermost(id), Some(events), spec.view());
+        if let Some(saver) = &saver {
+            saver.opened(feed.call(), &spec);
+        }
+        Self {
+            saver,
+            limits,
+            agent,
+            moves,
+            ..Self::with_feed(MakimaId::generate(), CallOrigin::Model, spec, feed, run)
+        }
+    }
+
+    fn with_feed(
+        key: MakimaId,
+        origin: CallOrigin,
+        spec: CallSpec,
+        feed: CallFeed,
         run: &CancelToken,
-        move_tx: Option<flume::Sender<String>>,
     ) -> Self {
         let (trigger, cancel) = run.child();
         Self {
-            key: MakimaId::generate(),
-            id,
-            tool,
-            summary,
-            agent,
+            key,
+            origin,
+            caller: None,
+            spec,
+            feed: Arc::new(feed),
+            saver: None,
+            limits: OutputLimits::default(),
+            agent: None,
             run: run.clone(),
             cancel,
             state: Mutex::new(CallState {
@@ -88,9 +224,98 @@ impl CallScope {
                 home: None,
                 foreground: false,
                 receipt: false,
+                settled: false,
+                children: Vec::new(),
             }),
             moved: Event::new(),
-            move_tx,
+            moves: None,
+        }
+    }
+
+    /// A call a tool makes while it serves {caller}, or a plugin makes on its
+    /// own when there is none. {run} cancels it.
+    ///
+    /// {events} hear of it unless a plugin is at the root of it, or {caller} has
+    /// settled and nobody is left to end what it starts.
+    pub fn nested(
+        caller: Option<&Arc<Self>>,
+        spec: CallSpec,
+        events: &EventSender,
+        run: &CancelToken,
+    ) -> Arc<Self> {
+        let key = MakimaId::generate();
+        let Some(parent) = caller else {
+            let feed = CallFeed::new(CallRef::outermost(key.to_string()), None, spec.view());
+            return Arc::new(Self::with_feed(key, CallOrigin::Plugin, spec, feed, run));
+        };
+        let mut family = parent.state.lock_unpoisoned();
+        let public = parent.feed.is_public() && !family.settled;
+        let feed = CallFeed::new(
+            parent.feed.call().child(key.to_string()),
+            public.then(|| events.clone()),
+            spec.view(),
+        );
+        let call = Arc::new(Self {
+            caller: Some(Caller {
+                parent: Arc::downgrade(parent),
+                root: match &parent.caller {
+                    Some(caller) => Weak::clone(&caller.root),
+                    None => Arc::downgrade(parent),
+                },
+            }),
+            saver: parent.saver.clone().filter(|_| public),
+            limits: parent.limits.clone(),
+            ..Self::with_feed(key, CallOrigin::Nested, spec, feed, run)
+        });
+        // Held until the call is announced, so its caller cannot end it first.
+        let opening = call.state.lock_unpoisoned();
+        if !family.settled {
+            family.children.push(Arc::clone(&call));
+        }
+        drop(family);
+        if let Some(saver) = &call.saver {
+            saver.opened(call.feed.call(), &call.spec);
+        }
+        call.feed.announce();
+        drop(opening);
+        call
+    }
+
+    /// A call with the {origin} a test asks for, which nobody waits for.
+    pub fn stub(
+        id: &str,
+        tool: &str,
+        origin: CallOrigin,
+        events: &EventSender,
+        run: &CancelToken,
+    ) -> Arc<Self> {
+        let spec = ModelCall::stub(id, tool).spec;
+        let outermost = CallRef::outermost(STUB_CALLER);
+        let (call, events) = match origin {
+            CallOrigin::Model => (CallRef::outermost(id), Some(events.clone())),
+            CallOrigin::Nested => (outermost.child(id.to_owned()), Some(events.clone())),
+            CallOrigin::Plugin => (CallRef::outermost(id), None),
+        };
+        let feed = CallFeed::new(call, events, spec.view());
+        let key = MakimaId::generate();
+        Arc::new(Self::with_feed(key, origin, spec, feed, run))
+    }
+
+    pub fn origin(&self) -> CallOrigin {
+        self.origin
+    }
+
+    /// The call this one was made from, while that still runs.
+    pub fn parent(&self) -> Option<Arc<Self>> {
+        self.caller.as_ref()?.parent.upgrade()
+    }
+
+    /// The outermost call around this one, which can be itself, while that still
+    /// runs.
+    pub fn root(self: &Arc<Self>) -> Option<Arc<Self>> {
+        match &self.caller {
+            Some(caller) => caller.root.upgrade(),
+            None => Some(Arc::clone(self)),
         }
     }
 
@@ -99,22 +324,31 @@ impl CallScope {
     }
 
     pub fn id(&self) -> &str {
-        &self.id
+        &self.feed.call().id
+    }
+
+    pub fn feed(&self) -> &Arc<CallFeed> {
+        &self.feed
     }
 
     pub fn tool(&self) -> &str {
-        &self.tool
+        &self.spec.tool
     }
 
     pub fn summary(&self) -> &str {
-        &self.summary
+        &self.spec.summary
+    }
+
+    /// The calls this one made that still run, in the order it made them.
+    pub fn children(&self) -> Vec<Arc<Self>> {
+        self.state.lock_unpoisoned().children.clone()
     }
 
     pub(crate) fn stored(&self) -> StoredCall {
         StoredCall {
-            tool_use_id: self.id.clone(),
-            tool: self.tool.as_ref().to_owned(),
-            summary: self.summary.clone(),
+            tool_use_id: self.id().to_owned(),
+            tool: self.tool().to_owned(),
+            summary: self.summary().to_owned(),
         }
     }
 
@@ -156,8 +390,13 @@ impl CallScope {
         }
     }
 
-    /// Detaches the call from its turn, which no longer cancels it.
+    /// Detaches the call from its turn, which no longer cancels it. Only the
+    /// model can be told of a move, and a nested call would leave its caller
+    /// without a result.
     pub fn move_to(&self, home: CallHome) -> Result<(), MoveError> {
+        if !self.origin.is_model() {
+            return Err(MoveError::NotAModelCall);
+        }
         {
             let mut state = self.state.lock_unpoisoned();
             if state.home.is_some() {
@@ -173,9 +412,12 @@ impl CallScope {
                 return Err(MoveError::Cancelled);
             }
             state.home = Some(home);
+            // Under the lock, which the end of the call takes before it is told.
+            self.feed
+                .moved(Arc::clone(&self.spec.tool), self.spec.summary.clone());
         }
-        if let Some(tx) = &self.move_tx {
-            let _ = tx.try_send(self.id.clone());
+        if let Some(moves) = &self.moves {
+            let _ = moves.try_send(self.id().to_owned());
         }
         self.moved.notify(usize::MAX);
         Ok(())
@@ -183,15 +425,15 @@ impl CallScope {
 
     pub fn move_home(&self, moved_by: MovedBy) -> Result<(), MoveError> {
         self.move_to(CallHome {
-            id: self.id.clone(),
-            tool: Arc::clone(&self.tool),
-            summary: self.summary.clone(),
+            id: self.id().to_owned(),
+            tool: Arc::clone(&self.spec.tool),
+            summary: self.spec.summary.clone(),
             moved_by,
         })
     }
 
     /// The call finished before a move: its result answers the turn.
-    pub fn claim_foreground(&self) -> bool {
+    fn claim_foreground(&self) -> bool {
         let mut state = self.state.lock_unpoisoned();
         if state.home.is_some() || state.foreground || state.receipt {
             return false;
@@ -217,14 +459,100 @@ impl CallScope {
         self.state.lock_unpoisoned().receipt
     }
 
-    /// Cancels the call, moved or not.
+    /// Cancels the call, moved or not. What it did until then is its outcome,
+    /// which [`Self::settle`] takes.
     pub fn end(&self) {
         let trigger = self.state.lock_unpoisoned().trigger.take();
         drop(trigger);
     }
+
+    /// Gives a nested call its outcome, unless it has one.
+    pub fn settle(&self, done: ToolDoneEvent) {
+        self.settle_with(done, |_| {});
+    }
+
+    /// Gives this run of the call its outcome. The first one counts, and also
+    /// ends the calls under it that are still open. {deliver} hands the result
+    /// to whom it answers, after it is saved and before anyone hears of it.
+    ///
+    /// It takes the lock of the actor, so nothing that holds that lock may call
+    /// this. [`Self::end`] is for there.
+    pub(crate) fn settle_with(
+        &self,
+        mut done: ToolDoneEvent,
+        deliver: impl FnOnce(&ToolDoneEvent),
+    ) {
+        let open = {
+            let mut state = self.state.lock_unpoisoned();
+            if std::mem::replace(&mut state.settled, true) {
+                return;
+            }
+            std::mem::take(&mut state.children)
+        };
+        for child in open {
+            child.settle(child.cancelled());
+        }
+        self.cut(&mut done);
+        if let Some(saver) = &self.saver {
+            saver.ended(&done, self.feed.view().usage);
+        }
+        done.answers = self.close_gate();
+        deliver(&done);
+        if let Some(parent) = self.parent() {
+            let key = self.key;
+            let mut family = parent.state.lock_unpoisoned();
+            family.children.retain(|child| child.key != key);
+        }
+        self.feed.end(done);
+    }
+
+    /// The call that made this one has all of its text already, which can be any
+    /// length. Everybody else gets as much of it as a model would.
+    fn cut(&self, done: &mut ToolDoneEvent) {
+        if self.caller.is_none() {
+            return;
+        }
+        let size = done.output.annotation();
+        if done
+            .output
+            .text_mut()
+            .is_some_and(|text| self.limits.cut(text))
+        {
+            done.annotation = done.annotation.take().or(size);
+        }
+    }
+
+    /// Refuses any later move, which decides who the result answers.
+    fn close_gate(&self) -> Answers {
+        if !self.origin.is_model() {
+            Answers::Parent
+        } else if self.claim_foreground() {
+            Answers::Turn
+        } else {
+            // A move took the call, or the dispatcher already claimed the
+            // receipt. Either way the result arrives as a message.
+            let _ = self.claim_receipt();
+            Answers::Background
+        }
+    }
+
+    /// The outcome of a call that nothing else gives one.
+    pub(crate) fn cancelled(&self) -> ToolDoneEvent {
+        let view = self.feed.view();
+        let reason = match view.status {
+            CallStatus::Executing => CALL_CANCELLED_WHILE_RUNNING,
+            CallStatus::Pending | CallStatus::Started | CallStatus::Ended => CALL_CANCELLED,
+        };
+        ToolDoneEvent {
+            cut_short: true,
+            ..ToolDoneEvent::failed(self.feed.call().clone(), view.tool, reason)
+        }
+    }
 }
 
-/// Ends the call with the task that runs it, so nothing under it outlives it.
+/// Cancels the call with the task that runs it, so nothing under it outlives it.
+/// A garbage collector can drop it, so it leaves the outcome of the call to the
+/// caller, which settles what is still open when it ends.
 pub struct CallGuard(Arc<CallScope>);
 
 impl CallGuard {
@@ -242,20 +570,15 @@ impl Drop for CallGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::calls::StartedCall;
+    use crate::{AgentEvent, SharedBuf};
     use test_case::test_case;
 
     const CALL_ID: &str = "toolu_1";
     const TOOL: &str = "bash";
 
     fn scope_under(run: &CancelToken) -> (Arc<CallScope>, CallGuard) {
-        let scope = Arc::new(CallScope::new(
-            CALL_ID.to_owned(),
-            Arc::from(TOOL),
-            "cargo test".into(),
-            None,
-            run,
-            None,
-        ));
+        let scope = Arc::new(CallScope::new(ModelCall::stub(CALL_ID, TOOL), run));
         let guard = CallGuard::new(Arc::clone(&scope));
         (scope, guard)
     }
@@ -345,6 +668,104 @@ mod tests {
         assert_eq!(scope.home(), Some(home()));
     }
 
+    /// A call can end as soon as it moved, long before the turn takes its
+    /// receipt.
+    #[test]
+    fn a_move_is_told_before_the_end() {
+        let (events, told) = flume::unbounded();
+        let call = ModelCall {
+            events: EventSender::new(events),
+            ..ModelCall::stub(CALL_ID, TOOL)
+        };
+        let scope = CallScope::new(call, &CancelToken::none());
+        scope.move_home(MovedBy::Tool).unwrap();
+        scope.settle(ToolDoneEvent::error(CALL_ID, ""));
+
+        let told: Vec<_> = told.drain().map(|envelope| envelope.event).collect();
+        assert!(
+            matches!(
+                told.as_slice(),
+                [AgentEvent::ToolMoved { .. }, AgentEvent::ToolDone(done)]
+                    if done.answers == Answers::Background
+            ),
+            "{told:?}"
+        );
+    }
+
+    /// A task of the call can come late, when a cancel settled it already.
+    #[test_case(|feed| feed.start(started()) ; "start")]
+    #[test_case(CallFeed::execute ; "execution")]
+    #[test_case(|feed| feed.show_body(Arc::default()) ; "body")]
+    fn an_ended_call_does_not_go_on(late: fn(&CallFeed)) {
+        let (events, told) = flume::unbounded();
+        let call = ModelCall {
+            events: EventSender::new(events),
+            ..ModelCall::stub(CALL_ID, TOOL)
+        };
+        let scope = CallScope::new(call, &CancelToken::none());
+        scope.settle(ToolDoneEvent::error(CALL_ID, ""));
+        late(scope.feed());
+
+        let told: Vec<_> = told.drain().map(|envelope| envelope.event).collect();
+        assert!(
+            matches!(told.as_slice(), [AgentEvent::ToolDone(_)]),
+            "{told:?}"
+        );
+        let view = scope.feed().view();
+        assert_eq!(view.status, CallStatus::Ended);
+        assert!(view.body.is_none());
+    }
+
+    /// A caller that is cancelled drops its calls where they are, so one of them
+    /// can end before the hook saw its output. Nobody can say what the hook would
+    /// have taken out of the body.
+    #[test_case(false ; "hook_never_ran")]
+    #[test_case(true ; "hook_left_it_alone")]
+    fn a_body_stays_only_when_its_hook_saw_the_output(seen: bool) {
+        let (events, told) = flume::unbounded();
+        let events = EventSender::new(events);
+        let run = CancelToken::none();
+        let outer = CallScope::stub(CALL_ID, TOOL, CallOrigin::Model, &events, &run);
+        let spec = ModelCall::stub(CALL_ID, TOOL).spec;
+        let inner = CallScope::nested(Some(&outer), spec, &events, &run);
+        inner.feed().await_hook();
+        inner.feed().show_body(Arc::default());
+        if seen {
+            inner.feed().pass_hook();
+        }
+
+        outer.settle(ToolDoneEvent::error(CALL_ID, ""));
+        inner.feed().show_live_body(&SharedBuf::default());
+
+        let bodies: Vec<_> = told
+            .drain()
+            .filter_map(|envelope| match envelope.event {
+                AgentEvent::LiveToolBuf { .. } => Some("drawn"),
+                AgentEvent::ToolBodyCleared { .. } => Some("cleared"),
+                AgentEvent::ToolSnapshot { .. } => Some("drawn late"),
+                _ => None,
+            })
+            .collect();
+        let expected = if seen {
+            ["drawn", "drawn late"]
+        } else {
+            ["drawn", "cleared"]
+        };
+        assert_eq!(bodies, expected);
+        assert_eq!(inner.feed().view().body.is_some(), seen);
+    }
+
+    fn started() -> StartedCall {
+        StartedCall {
+            tool: TOOL.into(),
+            summary: String::new(),
+            input: Arc::default(),
+            header: None,
+            annotation: None,
+            output: None,
+        }
+    }
+
     #[test]
     fn a_finished_foreground_call_keeps_its_result() {
         let (_run_trigger, run) = CancelToken::new();
@@ -364,17 +785,52 @@ mod tests {
     }
 
     #[test]
+    fn a_nested_call_knows_its_callers_and_cannot_move() {
+        let (_run_trigger, run) = CancelToken::new();
+        let (outer, _guard) = scope_under(&run);
+        let nested = |caller: &Arc<CallScope>| {
+            let run = caller.cancel();
+            let spec = ModelCall::stub(CALL_ID, TOOL).spec;
+            CallScope::nested(Some(caller), spec, &EventSender::unheard(), run)
+        };
+        let middle = nested(&outer);
+        let inner = nested(&middle);
+
+        assert_eq!(inner.origin(), CallOrigin::Nested);
+        assert_eq!(inner.parent().unwrap().id(), middle.id());
+        assert_eq!(inner.root().unwrap().id(), CALL_ID);
+        assert_ne!(inner.id(), middle.id());
+        assert_eq!(
+            inner.move_home(MovedBy::User),
+            Err(MoveError::NotAModelCall)
+        );
+
+        outer.end();
+        assert!(inner.cancel().is_cancelled());
+    }
+
+    #[test]
+    fn a_call_without_a_caller_belongs_to_a_plugin() {
+        let run = CancelToken::none();
+        let spec = ModelCall::stub(CALL_ID, TOOL).spec;
+        let scope = CallScope::nested(None, spec, &EventSender::unheard(), &run);
+        assert_eq!(scope.origin(), CallOrigin::Plugin);
+        assert!(scope.parent().is_none());
+        assert_eq!(
+            scope.move_home(MovedBy::User),
+            Err(MoveError::NotAModelCall)
+        );
+    }
+
+    #[test]
     fn a_move_notifies_the_batch() {
         let (_run_trigger, run) = CancelToken::new();
         let (tx, rx) = flume::unbounded();
-        let scope = Arc::new(CallScope::new(
-            CALL_ID.to_owned(),
-            Arc::from(TOOL),
-            "cargo test".into(),
-            None,
-            &run,
-            Some(tx),
-        ));
+        let call = ModelCall {
+            moves: Some(tx),
+            ..ModelCall::stub(CALL_ID, TOOL)
+        };
+        let scope = Arc::new(CallScope::new(call, &run));
         let _guard = CallGuard::new(Arc::clone(&scope));
         scope.move_home(MovedBy::User).unwrap();
         assert_eq!(rx.try_recv().as_deref(), Ok(CALL_ID));

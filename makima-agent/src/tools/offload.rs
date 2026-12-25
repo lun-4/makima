@@ -24,7 +24,11 @@ use rustix::io::Errno;
 use thiserror::Error;
 use tracing::warn;
 
-use super::truncation::{FILE_TRUNCATED_MARKER, format_line_cut};
+use super::DEADLINE_EXCEEDED;
+use super::truncation::{
+    FILE_TRUNCATED_MARKER, FILE_TRUNCATED_PREFIX, NOTE_SEPARATOR, format_line_cut,
+};
+use crate::cancel::CancelToken;
 
 #[cfg(windows)]
 mod windows;
@@ -712,20 +716,61 @@ impl OutputLimitOptions {
         self.trailer = Some(trailer);
     }
 
-    pub async fn apply(self, body: String, store: Option<Arc<OffloadStore>>) -> String {
-        smol::unblock(move || {
-            limit_output(
-                &body,
-                &LimitOpts {
-                    trailer: self.trailer.as_deref(),
-                    shape: self.shape,
-                    lines_clipped: self.lines_clipped,
-                    limits: self.limits,
-                },
-                store.as_deref(),
-            )
+    /// Saves `body` and cuts it to the limits. The saving ends at the deadline,
+    /// or when `cancel` fires. What the tool printed is then cut all the same
+    /// and says why it is not saved.
+    pub async fn apply(
+        self,
+        body: String,
+        store: Option<Arc<OffloadStore>>,
+        cancel: Option<&CancelToken>,
+    ) -> String {
+        let deadline = self.deadline;
+        let has_store = store.is_some();
+        let output = Arc::new((self, body));
+        let save = async {
+            let output = Arc::clone(&output);
+            smol::unblock(move || {
+                let (opts, body) = &*output;
+                limit_output(body, &opts.borrowed(), store.as_deref())
+            })
+            .await
+        };
+        let bounded = async {
+            match deadline {
+                Some(at) if at <= Instant::now() => Err(DEADLINE_EXCEEDED.to_owned()),
+                Some(at) => {
+                    futures_lite::future::race(async { Ok(save.await) }, async {
+                        smol::Timer::at(at).await;
+                        Err(DEADLINE_EXCEEDED.to_owned())
+                    })
+                    .await
+                }
+                None => Ok(save.await),
+            }
+        };
+        let saved = match cancel {
+            Some(cancel) => cancel.race(bounded).await.flatten(),
+            None => bounded.await,
+        };
+        saved.unwrap_or_else(|reason| {
+            let (opts, body) = &*output;
+            limit_with(body, &opts.borrowed(), |body| {
+                has_store.then(|| {
+                    warn!(%reason, bytes = body.len(), "tool output not offloaded in time");
+                    Err(reason)
+                })
+            })
         })
-        .await
+    }
+
+    fn borrowed(&self) -> LimitOpts<'_> {
+        LimitOpts {
+            trailer: self.trailer.as_deref(),
+            shape: self.shape,
+            lines_clipped: self.lines_clipped,
+            limits: self.limits.clone(),
+        }
     }
 
     /// Full results skip the limits but keep the trailer, which carries text
@@ -748,12 +793,39 @@ pub struct OutputLimits {
     pub max_bytes: usize,
 }
 
+impl Default for OutputLimits {
+    fn default() -> Self {
+        Self::from_config(&AgentConfig::default())
+    }
+}
+
 impl OutputLimits {
     pub fn from_config(config: &AgentConfig) -> Self {
         Self {
             max_lines: config.max_output_lines,
             max_bytes: config.max_output_bytes,
         }
+    }
+
+    /// Cuts the {text} for somebody who looks on. Returns whether it was too
+    /// long. One that its tool cut to these limits is not, although the note
+    /// about that comes on top.
+    pub(crate) fn cut(&self, text: &mut String) -> bool {
+        let body = match text.rsplit_once(NOTE_SEPARATOR) {
+            Some((body, note)) if note.starts_with(FILE_TRUNCATED_PREFIX) => body,
+            _ => text,
+        };
+        if fits(body, self.max_lines, self.max_bytes) {
+            return false;
+        }
+        let opts = LimitOpts {
+            trailer: None,
+            shape: PreviewShape::Head,
+            lines_clipped: false,
+            limits: self.clone(),
+        };
+        *text = limit_output(text, &opts, None);
+        true
     }
 }
 
@@ -771,24 +843,38 @@ pub struct LimitOpts<'a> {
 /// text: preview, footer and trailer. Metadata is never cut, so when it alone
 /// exceeds the limits the result is the metadata with no preview.
 pub fn limit_output(body: &str, opts: &LimitOpts, store: Option<&OffloadStore>) -> String {
+    limit_with(body, opts, |body| {
+        let store = store?;
+        let saved = store.put(body).inspect_err(|e| {
+            warn!(error = %e, dir = %store.dir().display(), bytes = body.len(), "tool output not offloaded");
+        });
+        Some(
+            saved
+                .map(|saved| (store.path_of(&saved), saved))
+                .map_err(|e| e.to_string()),
+        )
+    })
+}
+
+/// `save` keeps the whole body and says where, or why it could not. It is
+/// `None` where nothing is ever saved.
+fn limit_with(
+    body: &str,
+    opts: &LimitOpts,
+    save: impl FnOnce(&str) -> Option<Result<(PathBuf, Saved), String>>,
+) -> String {
     let body = body.trim_end_matches('\n');
     let whole = with_trailer(body, opts.trailer);
     if fits(&whole, opts.limits.max_lines, opts.limits.max_bytes) {
         return whole;
     }
-    let (metadata, shape) = match store.map(|store| (store, store.put(body))) {
+    let (metadata, shape) = match save(body) {
         None => (FILE_TRUNCATED_MARKER.to_owned(), PreviewShape::Head),
-        Some((store, Err(e))) => {
-            warn!(error = %e, dir = %store.dir().display(), bytes = body.len(), "tool output not offloaded");
-            (
-                format!("{FILE_TRUNCATED_MARKER} (full output not saved: {e})"),
-                PreviewShape::Head,
-            )
-        }
-        Some((store, Ok(saved))) => {
-            let path = store.path_of(&saved);
-            (footer(&saved, &path, opts), opts.shape)
-        }
+        Some(Err(reason)) => (
+            format!("{FILE_TRUNCATED_MARKER} (full output not saved: {reason})"),
+            PreviewShape::Head,
+        ),
+        Some(Ok((path, saved))) => (footer(&saved, &path, opts), opts.shape),
     };
     let metadata = with_trailer(&metadata, opts.trailer);
     let budget = Budget {
@@ -803,7 +889,7 @@ pub fn limit_output(body: &str, opts: &LimitOpts, store: Option<&OffloadStore>) 
         PreviewShape::HeadTail => head_tail(body, budget),
     };
     match preview {
-        Some(preview) if !preview.is_empty() => format!("{preview}\n\n{metadata}"),
+        Some(preview) if !preview.is_empty() => format!("{preview}{NOTE_SEPARATOR}{metadata}"),
         _ => metadata,
     }
 }
@@ -968,8 +1054,11 @@ mod tests {
     };
     use crate::tools::FILE_TRUNCATED_MARKER;
     use crate::tools::truncation::LINE_CUT_PREFIX;
+    use crate::tools::truncation::truncate_file;
 
     const TEST_BODY: &str = "stored body";
+    const LOOKED_AT: usize = 6;
+    const LOOKED_AT_BYTES: usize = 200;
     const TRAILER: &str = "Exit code: 3";
     const REDACTED_TRAILER: &str = "[redacted]";
     const CREATE_ERROR: &str = "disk full";
@@ -1195,7 +1284,7 @@ mod tests {
         body = body.replace(TRAILER, REDACTED_TRAILER);
         options.recover_filtered_trailer(&mut body);
         assert!(options.trailer.is_none());
-        let output = smol::block_on(options.apply(body, None));
+        let output = smol::block_on(options.apply(body, None, None));
         assert_eq!(output, format!("{TEST_BODY}\n{REDACTED_TRAILER}"));
     }
 
@@ -1732,5 +1821,26 @@ mod tests {
             fs::metadata(log.path()).unwrap().permissions().mode() & 0o777,
             PRIVATE_FILE_MODE
         );
+    }
+
+    /// A tool cuts its text to the same limits first and then says so, which
+    /// must not cost the text another cut.
+    #[test_case("a\nb\nc".to_owned(), None ; "fits")]
+    #[test_case("x\n".repeat(9), Some(LOOKED_AT) ; "too_long")]
+    #[test_case("x".repeat(400), Some(1 + 2) ; "one_long_line")]
+    #[test_case(truncate_file(&"x\n".repeat(9), LOOKED_AT, LOOKED_AT_BYTES, Some(0)), None ; "cut_by_its_tool")]
+    fn a_text_is_cut_once(text: String, cut_to: Option<usize>) {
+        let limits = OutputLimits {
+            max_lines: LOOKED_AT,
+            max_bytes: LOOKED_AT_BYTES,
+        };
+        let mut shown = text.clone();
+        assert_eq!(limits.cut(&mut shown), cut_to.is_some());
+        assert_eq!(shown.starts_with('x'), text.starts_with('x'));
+        match cut_to {
+            Some(lines) => assert_eq!(shown.lines().count(), lines),
+            None => assert_eq!(shown, text),
+        }
+        assert!(!limits.cut(&mut shown));
     }
 }

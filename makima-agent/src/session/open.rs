@@ -1,6 +1,7 @@
 use makima_providers::PreparedProvider;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use makima_config::SessionDefaults;
@@ -22,6 +23,7 @@ use tracing::warn;
 
 use super::defaults;
 use crate::actor::PreparedTransactionSnapshot;
+use crate::calls::CallScope;
 use crate::cancel::SessionCancellation;
 use crate::command::SessionCommandHost;
 use crate::headless::{
@@ -31,6 +33,7 @@ use crate::headless::{
 };
 use crate::journal::{JournalChange, JournalCommit, SessionJournalSnapshot};
 use crate::mcp::McpHandle;
+use crate::memory;
 use crate::permissions::{PermissionManager, PermissionSnapshot};
 use crate::session::checkpoint::stored_agent_config;
 use crate::session::coordinator::{
@@ -151,6 +154,7 @@ pub struct SessionHandle {
     interrupted_calls: usize,
     opening_history: Arc<Vec<Message>>,
     opening_cost: Option<f64>,
+    loaded_bytes: AtomicUsize,
     cwd: PathBuf,
 }
 
@@ -159,6 +163,18 @@ impl SessionHandle {
         if let Some(start) = self.start.lock_unpoisoned().take() {
             let _ = start.try_send(());
         }
+    }
+
+    /// Gives back what loading a long session left behind, on the first call
+    /// only, and answers whether it did. For the frontend to call once it has
+    /// drawn the session, since drawing leaves as much behind.
+    pub fn release_load_memory(&self) -> bool {
+        memory::release_after_load(self.loaded_bytes.swap(0, Ordering::Relaxed))
+    }
+
+    /// See [`AgentManagerHandle::running_calls`].
+    pub fn running_calls(&self) -> Vec<(AgentId, Arc<CallScope>)> {
+        self.manager.running_calls()
     }
 
     pub fn runner_start_is_pending(&self) -> bool {
@@ -192,7 +208,7 @@ impl SessionHandle {
         let checkpoint = self
             .checkpoint
             .as_ref()
-            .filter(|writer| writer.session_id() == seed.id)
+            .filter(|writer| writer.session_id() == seed.id && !seed.is_header_only())
             .ok_or_else(|| OpenSessionError::Compose(REUSE_UNAVAILABLE.into()))?;
         Ok(SessionReuse {
             guard,
@@ -322,6 +338,12 @@ impl SessionPersistence {
     #[cfg(debug_assertions)]
     pub fn from_writer(writer: Arc<SessionWriter>) -> Self {
         Self(writer)
+    }
+
+    /// See [`SessionWriter::liveness`].
+    #[cfg(debug_assertions)]
+    pub fn liveness(&self) -> impl Fn() -> bool + use<> {
+        self.0.liveness()
     }
 
     pub async fn drain(&self) -> Result<(), OpenSessionError> {
@@ -497,6 +519,7 @@ pub async fn prepare(
     let mut publication = None;
     let mut history = None;
     let mut opening_cost = None;
+    let mut loaded_bytes = 0;
     let mut skip_startup = false;
     let mut effective_config = None;
     let mut permissions = None;
@@ -554,6 +577,7 @@ pub async fn prepare(
             let guard = lease.publication_guard();
             (stored, guard, Some(lease), None, None)
         };
+        loaded_bytes = stored.loaded_bytes;
         let root = stored.root_agent_id().unwrap_or_else(AgentId::generate);
         stored.bind_root_id(root)?;
         adopt_legacy_queue(&mut stored, root)?;
@@ -865,6 +889,7 @@ pub async fn prepare(
         interrupted_calls,
         opening_history,
         opening_cost,
+        loaded_bytes: AtomicUsize::new(loaded_bytes),
         cwd,
     };
     services

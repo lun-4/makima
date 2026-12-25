@@ -25,7 +25,7 @@ use super::{AgentCall, RegisteredCall, change};
 use crate::agent::RESTART_TOOL_INTERRUPTION;
 use crate::agent::test_support::{Captured, MockProvider};
 use crate::agent::tool_dispatch::USER_BACKGROUND_RECEIPT;
-use crate::calls::{CallScope, MovedBy};
+use crate::calls::{CallScope, ModelCall, MovedBy};
 use crate::headless::tests::interactive_params;
 use crate::headless::{InteractiveHandle, spawn_interactive_with_binding};
 use crate::journal::{JournalChange, JournalCommit, SessionJournal};
@@ -807,14 +807,11 @@ fn every_waiting_result_arrives_in_the_order_the_calls_ended() {
 /// {owner}'s registered call after it moved to the background.
 fn background_call(owner: &AgentRef) -> (Arc<CallScope>, RegisteredCall) {
     let actor = owner.actor().unwrap();
-    let scope = Arc::new(CallScope::new(
-        CALL.into(),
-        TOOL.into(),
-        TOOL.into(),
-        Some(owner.id()),
-        &CancelToken::none(),
-        None,
-    ));
+    let call = ModelCall {
+        agent: Some(owner.id()),
+        ..ModelCall::stub(CALL, TOOL)
+    };
+    let scope = Arc::new(CallScope::new(call, &CancelToken::none()));
     let registered = actor.register_call(TurnId::generate(), Arc::clone(&scope));
     scope.move_home(MovedBy::Tool).unwrap();
     (scope, registered)

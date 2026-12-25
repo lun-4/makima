@@ -5,7 +5,7 @@ use super::cut::ActiveCancel;
 use super::idle::IdleReservation;
 use super::inbox::{PendingSubmission, SubmissionId};
 use super::limits::{MAX_PENDING_INSTRUCTION_BYTES, MAX_PENDING_INSTRUCTIONS};
-use super::queue::QueueProjection;
+use super::queue::{ActorQueue, QueueProjection};
 use super::tickets::{CompactionHandle, TurnOrigin, TurnTicket};
 use super::tool_lifecycle::ToolMailbox;
 use super::types::{ActorLifecycle, ActorStatus, EffectiveAgentConfig};
@@ -98,9 +98,9 @@ pub(crate) struct ActorState {
     pub(super) next_submission_id: u64,
     /// Handles of queued and running compactions, by journal id, until they settle.
     pub(super) compactions: HashMap<MakimaId, CompactionHandle>,
-    /// Identity of the work that settled most recently, published with the
-    /// idle notification so a frontend can fence the settlement against the
-    /// presentation that actually produced it.
+    /// Identity of the work that settled most recently and is not reported
+    /// yet, published once with the idle notification so a frontend can fence
+    /// the settlement against the presentation that actually produced it.
     pub(super) settled: Option<ActorWorkIdentity>,
 }
 
@@ -170,6 +170,7 @@ impl ActorState {
         self.input_held = held;
         inner.queue.set_holds_every_turn(false);
         inner.queue.notify();
+        inner.policy_changed.notify(usize::MAX);
     }
 
     pub(super) fn hold_queued_input(&mut self, inner: &ActorInner, failed: Option<TurnId>) {
@@ -339,9 +340,10 @@ impl ActorState {
             && inner.tickets.lock_unpoisoned().is_empty()
         {
             self.idle_pending = false;
+            let settled = self.settled.take();
             self.emit(ActorEvent::Idle {
                 agent_id: inner.agent_id,
-                settled: self.settled,
+                settled,
             });
         }
     }
@@ -410,6 +412,14 @@ impl ActorState {
             .then_some(turn)
     }
 
+    /// Whether a cancel has reached the turn being processed. Its inbox can
+    /// still be open then, for the input it had accepted before.
+    pub(super) fn is_cancelling(&self, turn: TurnId) -> bool {
+        self.processing.as_ref().is_some_and(|processing| {
+            processing.turn_id == Some(turn) && processing.cancellation_reason.is_some()
+        })
+    }
+
     /// The one way a cancel or close drops turn inboxes: it drops those `cut`
     /// selects but never the inbox of the turn that has not taken its input
     /// yet, which writes what joined it to its history together with its
@@ -422,6 +432,30 @@ impl ActorState {
 
     pub(super) fn cut_inbox(&mut self, turn_id: TurnId) {
         self.cut_inboxes(|id| id == turn_id);
+    }
+
+    /// Lets {preambles} wait for the next user input again, in the order the
+    /// user made them.
+    pub(super) fn return_preambles(&mut self, preambles: Vec<(MakimaId, String)>) {
+        self.preambles.extend(preambles);
+        self.preambles.sort_unstable_by_key(|(id, _)| *id);
+    }
+
+    /// Whether {turn} still waits to run, prepared or not. The runner takes a
+    /// turn from {queue} under the state lock, so the answer holds as long as
+    /// the caller keeps that lock.
+    pub(super) fn turn_waits(&self, queue: &ActorQueue, turn: TurnId) -> bool {
+        queue.contains_turn(turn)
+            || self.operations.iter().any(|work| {
+                matches!(work, ActorOperation::Turn { ticket, .. } if ticket.turn_id() == turn)
+            })
+    }
+
+    /// Whether the input hold keeps the turn of {ticket} waiting for the user.
+    pub(super) fn holds_turn(&self, queue: &ActorQueue, ticket: &TurnTicket) -> bool {
+        self.input_held
+            && queue.holds(&ticket.provenance().origin)
+            && self.turn_waits(queue, ticket.turn_id())
     }
 
     pub(super) fn drain_work(&mut self) -> Vec<ActorOperation> {

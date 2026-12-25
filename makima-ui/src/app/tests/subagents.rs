@@ -1,7 +1,7 @@
 use super::*;
 use crate::BUNDLE;
-use makima_agent::SnapshotLine;
 use makima_agent::tools::TASK_SPAWN_TOOL_NAME;
+use makima_agent::{CallRef, SnapshotLine};
 use test_case::test_case;
 
 const MAIN_CHAT_NAME: &str = "Main";
@@ -125,12 +125,12 @@ fn linked_tool_header_opens_its_agent(click: HeaderClick, restored: bool) {
     ));
     for event in [
         AgentEvent::ToolSnapshot {
-            id: TOOL_ID.into(),
+            call: TOOL_ID.into(),
             snapshot: body,
             theme_gen: None,
         },
         AgentEvent::ToolHeaderSnapshot {
-            id: TOOL_ID.into(),
+            call: TOOL_ID.into(),
             snapshot: BufferSnapshot::plain_text(HEADER_TEXT.into()),
             theme_gen: None,
             agent: Some(target.to_string()),
@@ -472,7 +472,7 @@ fn cancel_preserves_descendant_chats_and_indices() {
     open_tasks_picker(&mut app);
     app.update(subagent_msg(
         AgentEvent::ToolStart(Box::new(ToolStartEvent {
-            id: "sub_t1".into(),
+            call: "sub_t1".into(),
             tool: "bash".into(),
             summary: "running".into(),
             annotation: None,
@@ -480,6 +480,7 @@ fn cancel_preserves_descendant_chats_and_indices() {
             raw_input: None,
             output: None,
             render_header: None,
+            children: None,
         })),
         TASK_ID,
         None,
@@ -487,7 +488,7 @@ fn cancel_preserves_descendant_chats_and_indices() {
     let buf = Arc::new(makima_agent::SharedBuf::new());
     app.update(subagent_msg(
         AgentEvent::LiveToolBuf {
-            id: "sub_t1".into(),
+            call: "sub_t1".into(),
             body: buf,
         },
         "task1",
@@ -809,7 +810,7 @@ fn tick_drains_live_bufs_of_background_chats() {
     let buf = Arc::new(makima_agent::SharedBuf::new());
     app.update(subagent_msg(
         AgentEvent::LiveToolBuf {
-            id: SUB_TOOL_ID.into(),
+            call: SUB_TOOL_ID.into(),
             body: Arc::clone(&buf),
         },
         TASK_ID,
@@ -827,7 +828,7 @@ fn retry_clears_subagent_in_progress_tools() {
     let mut app = streaming_app();
     app.update(subagent_msg(
         AgentEvent::ToolPending {
-            id: "st1".into(),
+            call: "st1".into(),
             name: "bash".into(),
         },
         TASK_ID,
@@ -901,7 +902,7 @@ fn expired_subagent_auth_retry_does_not_fall_back() {
 fn parent_done_preserves_unresolved_children_and_reconciles_own_tools() {
     let mut app = streaming_app_with_history();
     app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
-        id: "task1".into(),
+        call: "task1".into(),
         tool: TASK_SPAWN_TOOL_NAME.into(),
         summary: "research".into(),
         annotation: None,
@@ -909,10 +910,11 @@ fn parent_done_preserves_unresolved_children_and_reconciles_own_tools() {
         raw_input: None,
         output: None,
         render_header: None,
+        children: None,
     }))));
     app.update(subagent_msg(
         AgentEvent::ToolStart(Box::new(ToolStartEvent {
-            id: "child-tool".into(),
+            call: "child-tool".into(),
             tool: "read".into(),
             summary: "reading".into(),
             annotation: None,
@@ -920,6 +922,7 @@ fn parent_done_preserves_unresolved_children_and_reconciles_own_tools() {
             raw_input: None,
             output: None,
             render_header: None,
+            children: None,
         })),
         "task1",
         Some("research"),
@@ -927,7 +930,7 @@ fn parent_done_preserves_unresolved_children_and_reconciles_own_tools() {
     let buf = Arc::new(makima_agent::SharedBuf::new());
     app.update(subagent_msg(
         AgentEvent::LiveToolBuf {
-            id: "child-tool".into(),
+            call: "child-tool".into(),
             body: buf,
         },
         "task1",
@@ -952,7 +955,7 @@ fn parent_done_preserves_unresolved_children_and_reconciles_own_tools() {
             .len(),
         2
     );
-    assert!(app.session_projection().tool_outputs.is_empty());
+    assert!(app.session_projection().calls.is_empty());
     assert_eq!(app.chat_index.get("task1"), Some(&1));
 }
 
@@ -1275,6 +1278,44 @@ fn woken_agent_gets_the_message_of_its_own_chat(text: &str) {
     app.active_chat = 1;
     app.update(Msg::Key(kb::UNDO.to_key_event()));
     assert!(app.input_box.is_empty());
+}
+
+/// A closed agent gets no more events, and what its last call drew stays to be
+/// read. Not what a hook held back.
+/// The main chat has a call with the same id, which keeps its body.
+#[test]
+fn a_closed_subagent_shows_no_body_that_was_cleared() {
+    let (mut app, _input_rx) = app_with_subagent_actor(TASK_ID);
+    let (_main_body, events) = secret_drawn_by(&CallRef::outermost("call"));
+    for event in events {
+        app.update(agent_msg_with_run_id(event, app.run_id));
+    }
+    let agent_id = app.chats[app.active_chat].agent_id.unwrap();
+    let info = subagent_info_for_agent(agent_id, TASK_ID, "research");
+    let msg = |event| {
+        Msg::Agent(Box::new(Envelope {
+            event,
+            subagent: Some(info.clone()),
+            identity: Some(work_identity(1)),
+        }))
+    };
+    let call = CallRef::outermost("call");
+    let (_body, events) = secret_drawn_by(&call);
+    for event in events {
+        app.update(msg(event));
+    }
+    let _ = app.tick_at(Instant::now());
+    assert!(rendered(&mut app).contains(DRAWN_SECRET));
+
+    close_input_child(&mut app, &info);
+    app.update(msg(AgentEvent::SubagentClosed));
+    app.update(msg(AgentEvent::ToolBodyCleared { call }));
+
+    let screen = rendered(&mut app);
+    assert!(!screen.contains(DRAWN_SECRET), "{screen}");
+    app.active_chat = 0;
+    let _ = app.tick_at(Instant::now());
+    assert!(rendered(&mut app).contains(DRAWN_SECRET));
 }
 
 #[test]

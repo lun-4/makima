@@ -17,12 +17,15 @@ fn shift_tab_toggles_mode_without_mutating_state() {
     assert_eq!(app.root_mode(), Mode::Build);
 }
 
-#[test_case(ToolOutput::Plain("wrote 100 bytes to /tmp/plans/test.md".into()), Some("/tmp/plans/test.md".into()), true  ; "write_matching")]
-#[test_case(ToolOutput::Diff { path: "/tmp/plans/test.md".into(), before: String::new(), after: String::new(), summary: String::new() }, None, true  ; "edit_matching")]
-#[test_case(ToolOutput::Plain("wrote 100 bytes to /tmp/other.rs".into()), Some("/tmp/other.rs".into()), false ; "write_non_matching")]
+#[test_case(ToolOutput::Plain("wrote 100 bytes to /tmp/plans/test.md".into()), Some("/tmp/plans/test.md".into()), false, true  ; "write_matching")]
+#[test_case(ToolOutput::Plain("denied by a hook".into()), Some("/tmp/plans/test.md".into()), true, true ; "write_whose_output_is_denied")]
+#[test_case(ToolOutput::Plain("no space left".into()), None, true, false ; "failed_write")]
+#[test_case(ToolOutput::Diff { path: "/tmp/plans/test.md".into(), before: String::new(), after: String::new(), summary: String::new() }, None, false, true  ; "edit_matching")]
+#[test_case(ToolOutput::Plain("wrote 100 bytes to /tmp/other.rs".into()), Some("/tmp/other.rs".into()), false, false ; "write_non_matching")]
 fn tool_done_transitions_plan_to_ready(
     output: ToolOutput,
     written_path: Option<String>,
+    is_error: bool,
     expect_ready: bool,
 ) {
     let mut app = test_app();
@@ -32,13 +35,15 @@ fn tool_done_transitions_plan_to_ready(
     app.run_id = 1;
 
     app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "write".into(),
         output,
-        is_error: false,
+        is_error,
         annotation: None,
         written_path,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     }))));
 
     assert_eq!(app.state.plan.is_ready(), expect_ready);
@@ -305,7 +310,7 @@ fn model_no_arg_opens_picker_and_refreshes() {
 fn resolve_or_create_chat_sets_model_id_and_annotation() {
     let mut app = streaming_app();
     app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
-        id: TASK_ID.into(),
+        call: TASK_ID.into(),
         tool: TASK_SPAWN_TOOL_NAME.into(),
         summary: "research".into(),
         annotation: None,
@@ -313,6 +318,7 @@ fn resolve_or_create_chat_sets_model_id_and_annotation() {
         raw_input: None,
         output: None,
         render_header: None,
+        children: None,
     }))));
 
     app.update(subagent_msg_with_model(

@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::Connection;
+use rusqlite::{Connection, ErrorCode};
 
 pub const DB_FILE: &str = "makima.db";
 pub(super) const BUSY_TIMEOUT_MS: u64 = 5000;
@@ -52,7 +52,22 @@ pub(super) fn open(path: &Path, role: Role) -> rusqlite::Result<Connection> {
 pub(super) fn prepare_file(conn: &Connection) -> rusqlite::Result<()> {
     conn.pragma_update(None, "page_size", PAGE_SIZE_BYTES)?;
     conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
-    conn.pragma_update(None, "journal_mode", "WAL")
+    switch_to_wal(conn)
+}
+
+/// The switch turns a read lock into a write lock, and SQLite answers that
+/// with Busy at once when another connection writes, whatever the busy
+/// timeout. So wait for that connection by taking a lock that does honour the
+/// timeout, then try again.
+fn switch_to_wal(conn: &Connection) -> rusqlite::Result<()> {
+    loop {
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => {
+                conn.execute_batch("BEGIN EXCLUSIVE; ROLLBACK")?;
+            }
+            switched => return switched,
+        }
+    }
 }
 
 /// A durable commit fsyncs the WAL, and with it every commit before it.
@@ -99,6 +114,8 @@ pub(super) fn incremental_vacuum_step(conn: &Connection) -> rusqlite::Result<boo
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use test_case::test_case;
 
     use super::*;
@@ -129,6 +146,31 @@ mod tests {
         assert!(pragma(&conn, "freelist_count") > 0);
 
         assert!(!incremental_vacuum_step(&conn).unwrap());
+    }
+
+    thread_local! {
+        static LOCK_HOLDER: Cell<Option<Connection>> = const { Cell::new(None) };
+    }
+
+    /// Several makimas may start on a new state dir at once. The lock is held
+    /// until SQLite waits for it, so a switch that does not wait fails.
+    #[test]
+    fn switch_to_wal_waits_for_another_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DB_FILE);
+        let holder = open(&path, Role::Write).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        LOCK_HOLDER.set(Some(holder));
+        let mut conn = open(&path, Role::Write).unwrap();
+        conn.busy_handler(Some(|_| LOCK_HOLDER.take().is_some()))
+            .unwrap();
+
+        switch_to_wal(&conn).unwrap();
+
+        let journal_mode: String = conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))
+            .unwrap();
+        assert_eq!(journal_mode, "wal");
     }
 
     #[test_case(Role::Write, AUTOCHECKPOINT_OFF; "write")]

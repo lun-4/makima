@@ -10,7 +10,7 @@ use makima_storage::session_state::{
     StateChange, StoredCall, StoredCallOp, StoredCallResult, StoredCallStatus,
 };
 
-use super::{ActorInner, ActorLifecycle, AgentActorHandle, delivery};
+use super::{ActorInner, ActorLifecycle, ActorState, AgentActorHandle, delivery};
 use crate::agent::RESTART_TOOL_INTERRUPTION;
 use crate::calls::CallScope;
 use crate::journal::{JournalChange, take_history_changes, with_history_changes};
@@ -136,9 +136,13 @@ impl ActorInner {
     }
 
     pub(super) fn background_calls(&self) -> Vec<StoredCall> {
-        self.state
-            .lock_unpoisoned()
-            .calls
+        self.state.lock_unpoisoned().background_calls()
+    }
+}
+
+impl ActorState {
+    pub(super) fn background_calls(&self) -> Vec<StoredCall> {
+        self.calls
             .iter()
             .filter(|call| call.scope.runs_in_background())
             .map(|call| call.scope.stored())

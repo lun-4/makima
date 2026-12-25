@@ -75,6 +75,7 @@ All fields are optional. Typos in field names cause an error right away.
 | `scrollbar` | bool | `true` | - | Show a draggable vertical scrollbar in scrollable areas |
 | `inline_images` | bool | `true` | - | Render inline images in terminals with graphics support (Kitty graphics and tmux passthrough are detected automatically without manual multiplexer flags), falling back to an [image] line when off |
 | `copy_markdown` | bool | `true` | - | Copy messages as Markdown when selecting them with the mouse. When off, the text is copied as it is drawn |
+| `powerline_arrows` | bool | `true` | - | End message and tool labels in a Powerline arrow, which needs a Nerd Font or a terminal that draws the glyph itself. When off, they end in a plain `>` |
 | `notifications` | string | `auto` | - | Terminal notification method: auto, osc9, bell, or off |
 | `flash_duration_ms` | u64 | `1500` | - | How long host notices stay up, and the double-Esc window (ms) |
 | `typewriter_ms_per_char` | u64 | `4` | - | Typewriter effect speed (ms/char) |
@@ -150,6 +151,7 @@ Ring the terminal bell (`\x07`) on these events. All values are `bool`, defaulti
 | `max_output_bytes` | usize | `51200` | 1024 | Max tool output size (bytes) |
 | `max_output_lines` | usize | `2000` | 10 | Max tool output lines |
 | `max_line_bytes` | usize | `1000` | 80 | Max bytes of one line shown by read and grep; longer lines are cut, and write and edit_lines refuse to alter them |
+| `max_nested_output_bytes` | usize | `1048576` | - | Max input and output (bytes) a session saves of the calls that one tool call makes, as in batch and code_execution. Past it, their rows stay and their bodies are not saved |
 | `max_continuation_turns` | u32 | `3` | 1 | Max automatic continuation turns |
 | `max_turn_output` | u32 | `32768` | 1024 | Output tokens one turn asks for, raised where an effort level needs the room and capped by the model's own limit |
 | `max_concurrent_agent_turns` | usize | `16` | 1 | Max agent turns running concurrently. When all are in use, the waiting agent closest to the main agent goes next |

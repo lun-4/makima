@@ -12,16 +12,30 @@ use serde_json::Value;
 
 use super::registry::BoxFuture;
 use super::{CallOrigin, ToolContext, ToolOutputMode};
-use crate::AgentId;
 use crate::cancel::CancelToken;
+use crate::{AgentId, AgentRef};
 use makima_config::Permission;
 
 /// Fields of the value a [`HookStage::Output`] hook sees and returns.
 pub const OUTPUT_TEXT: &str = "text";
 pub const OUTPUT_TRAILER: &str = "trailer";
 pub const OUTPUT_IS_ERROR: &str = "is_error";
+/// What an output has besides its text, such as the two sides of a diff.
+pub const OUTPUT_FIELDS: &str = "output";
+/// What the tool saves with the session to draw its output again.
+pub const OUTPUT_STATE: &str = "state";
 /// What the model reads when a [`PreToolCallHook`] could not give an answer.
 pub const HOOK_FAILED_REJECTION: &str = "tool call rejected: the agent's pre-tool-call hook failed";
+
+/// The fields of the {after} that a hook made of {before} which it left alone
+/// next to a text it changed. They may still hold what it took out.
+pub fn stale_fields(before: &Value, after: &Value) -> impl Iterator<Item = &'static str> {
+    let changed = before[OUTPUT_TEXT] != after[OUTPUT_TEXT];
+    let stale = move |field| changed && !after[field].is_null() && before[field] == after[field];
+    [OUTPUT_FIELDS, OUTPUT_STATE]
+        .into_iter()
+        .filter(move |field| stale(*field))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum HookStage {
@@ -29,8 +43,8 @@ pub enum HookStage {
     /// rules judge the call as the hook left it. Any later and a hook could
     /// smuggle in an argument the rules never approved.
     Input,
-    /// After the call finished, on the text it produced (failures included),
-    /// before that text becomes history.
+    /// After the call finished, on what it produced (failures included),
+    /// before any of it becomes history.
     Output,
 }
 
@@ -68,6 +82,8 @@ pub struct HookCall<'a> {
     pub tool: &'a str,
     pub tool_id: &'a str,
     pub session_id: Option<&'a str>,
+    /// The agent that made the call. It grants no authority.
+    pub agent: Option<AgentRef>,
     pub origin: CallOrigin,
     pub output_mode: ToolOutputMode,
     pub authority: Authority,
@@ -76,7 +92,13 @@ pub struct HookCall<'a> {
     pub cancel: &'a CancelToken,
     /// When the chain has to be dead by, whatever it is waiting on.
     pub deadline: Instant,
+    /// Who wrapped the output when the call began. The tool ran under the
+    /// promise that they see it, so without one of them the hook denies.
+    pub promised: &'a [Arc<str>],
 }
+
+/// The plugins with a layer on one stage of one tool.
+pub type Layers = Arc<[Arc<str>]>;
 
 /// How a hook answered. Broken layers can return `Unchanged`; dispatch denies
 /// output when its hook is cancelled or exceeds the deadline.
@@ -126,11 +148,17 @@ pub type InstalledPreToolCallHook = Arc<Box<dyn PreToolCallHook>>;
 pub trait ToolHook: Send + Sync + 'static {
     /// Synchronous and allocation free, because dispatch asks it for every
     /// call: a stage nobody wrapped never leaves the calling thread.
-    fn wraps(&self, tool: &str, stage: HookStage) -> bool;
+    fn layers(&self, tool: &str, stage: HookStage) -> Layers;
+
+    fn wraps(&self, tool: &str, stage: HookStage) -> bool {
+        !self.layers(tool, stage).is_empty()
+    }
 
     /// `value` is the call's input at [`HookStage::Input`], and
     /// `{ [OUTPUT_TEXT]: string, [OUTPUT_IS_ERROR]: bool }` at
-    /// [`HookStage::Output`], with optional `[OUTPUT_TRAILER]: string` for staged limits.
+    /// [`HookStage::Output`], with `[OUTPUT_TRAILER]: string` for staged
+    /// limits, and `[OUTPUT_FIELDS]` and `[OUTPUT_STATE]` for an output that has
+    /// them.
     fn run<'a>(
         &'a self,
         stage: HookStage,

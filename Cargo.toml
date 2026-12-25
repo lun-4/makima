@@ -157,6 +157,7 @@ smol = "2"
 async-process = "2"
 async-lock = "3"
 async-signal = "0.2"
+signal-hook-registry = "1"
 arc-swap = "1"
 imbl = "7.0.2"
 bitflags = "2"
@@ -218,7 +219,7 @@ serde-saphyr = { version = "2", default-features = false }
 serde-value = "0.7"
 serde_path_to_error = "0.1"
 shell-words = "1"
-agent-client-protocol-schema = { version = "0.13", features = ["unstable_boolean_config", "unstable_elicitation"] }
+agent-client-protocol-schema = { version = "0.13", features = ["unstable_boolean_config", "unstable_cancel_request", "unstable_elicitation"] }
 
 wait-timeout = "0.2"
 

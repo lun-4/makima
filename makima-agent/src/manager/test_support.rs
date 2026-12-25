@@ -4,9 +4,9 @@ use std::io;
 use std::sync::Arc;
 
 use makima_providers::Message;
-use makima_storage::session_state::StoredAgentSpec;
 #[cfg(test)]
 use makima_storage::session_state::StoredOffloadRef;
+use makima_storage::session_state::{StoredAgentSpec, StoredScopeState};
 
 use super::{AgentIncarnation, AgentManagerHandle, AgentRef, GraphLifecycle, ManagerError};
 #[cfg(test)]
@@ -66,8 +66,8 @@ impl AgentManagerHandle {
             .map_err(|error| ManagerError::InvalidGraph(error.to_string()))?;
         view.scopes
             .get(&Some(agent.agent_id))
-            .and_then(|scope| scope.results.back())
-            .map(|(turn, _)| self.retained_turn_ticket(agent, *turn))
+            .and_then(StoredScopeState::last_known_turn)
+            .map(|turn| self.retained_turn_ticket(agent, turn))
             .transpose()
     }
 

@@ -1,6 +1,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use makima_domain::LockExt;
+use makima_domain::calls::ChildCalls;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::fmt;
@@ -16,17 +17,13 @@ use makima_agent::tools::schema::{ParamSchema, to_json_schema, try_from_json, va
 use makima_agent::tools::{
     BoxFuture, Deadline, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, ParseError,
     PermissionScopes, TIMEOUT_CLEANUP_FINALIZATION_TIMEOUT, ToolAudience, ToolContext,
-    ToolExecResult, ToolFilter, ToolInvocation, ToolOutputMode, is_tool_enabled,
-    timeout_annotation,
+    ToolExecResult, ToolFilter, ToolInvocation, is_tool_enabled, timeout_annotation,
 };
-use makima_agent::{AgentEvent, TextOutput, ToolOutput};
-use makima_config::{Effect, Permission, ToolOutputLines};
+use makima_agent::{TextOutput, ToolOutput};
+use makima_config::{Effect, Permission};
 use makima_domain::id::SessionRef;
 use makima_lua_macro::{lua_fn, lua_table};
-use mlua::{
-    AnyUserData, FromLua, Function, IntoLua, Lua, MultiValue, RegistryKey, Result as LuaResult,
-    Table, Value as LuaValue,
-};
+use mlua::{FromLua, Function, Lua, RegistryKey, Result as LuaResult, Table, Value as LuaValue};
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
@@ -35,13 +32,12 @@ use crate::api::completion::add_completion_fns;
 use crate::api::options::{PluginOpts, register_options__doc, register_options__register};
 use crate::api::registry::PluginRegistrations;
 use crate::api::session_option::add_session_option_fn;
-use crate::api::ui::buf::{BufHandle, line_to_lua};
 use crate::api::util::command::PendingCommandMap;
 use crate::api::util::ctx::LuaCtx;
 use crate::api::util::lua_serde::{
-    LuaJson, from_lua_data, from_lua_serde, into_lua_serde, table_expected, to_lua,
+    LuaJson, from_lua_data, from_lua_serde, into_lua_serde, table_expected,
 };
-use crate::runtime::{LiveCtx, Request};
+use crate::runtime::Request;
 
 mod command;
 mod hint;
@@ -62,8 +58,6 @@ use self::rules::{register_permission_rule__doc, register_permission_rule__regis
 const TOOL_NAME_MAX: usize = 64;
 const TOOL_HANDLER_RETURN_ERR: &str =
     "tool handler must return string or {output=string, is_error?=bool}";
-const OUTPUT_TIMEOUT_ERR: &str = "timeout exceeded";
-const OUTPUT_CANCELLED_ERR: &str = "cancelled";
 const TIMEOUT_PARSE_ERR: &str = "register_tool: 'timeout' must be a positive number, 0, or false";
 const TOOL_SPEC_TYPE: &str = "tool spec";
 const HANDLER_REQUIRED_ERR: &str = "register_tool: missing 'handler'";
@@ -83,14 +77,12 @@ const LIFECYCLE_KEY: &str = "lifecycle";
 const MUTABLE_PATH_KEY: &str = "mutable_path";
 const PERMISSION_SCOPES_KEY: &str = "permission_scopes";
 const PERMISSION_SCOPE_KEY: &str = "permission_scope";
-const BODY_KEY: &str = "body";
 const MAX_HINT_CONTENT_SIZE: usize = 1024 * 1024;
 const DESCRIBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MUTABLE_PATH_TIMEOUT: Duration = Duration::from_secs(3);
 const MUTABLE_PATH_DISCONNECTED: &str = "mutable_path callback runtime disconnected";
 const MUTABLE_PATH_TIMED_OUT: &str = "mutable_path callback timed out";
 const MUTABLE_PATH_INVALID_FIELD: &str = "mutable_path field must contain a string";
-const PLAIN_HEADER_STYLE: &str = "tool";
 
 type DescribeFn = Box<dyn Fn(&str, &str, &Value) -> Option<String>>;
 
@@ -104,39 +96,23 @@ fn local_describe(plugin: &str, tool: &str, dctx: &Value) -> Option<Option<Strin
     LOCAL_DESCRIBE.with(|c| c.borrow().as_ref().map(|f| f(plugin, tool, dctx)))
 }
 
-type ToolHandles = (Option<Function>, Option<Function>);
-type ToolHandlesFn = Box<dyn Fn(&str) -> Option<ToolHandles>>;
+/// Installs the Lua thread's in-thread describe until dropped. It captures the
+/// VM, so dropping this releases it.
+pub(crate) struct LocalDescribe(());
 
-thread_local! {
-    static LOCAL_TOOL_HANDLES: RefCell<Option<ToolHandlesFn>> = const { RefCell::new(None) };
-
-
-}
-
-/// Installs the Lua thread's in-thread describe and tool-handle lookups until
-/// dropped. The lookups capture the VM, so dropping this releases it.
-pub(crate) struct LocalCallbacks(());
-
-impl LocalCallbacks {
+impl LocalDescribe {
     pub(crate) fn install(
         describe: impl Fn(&str, &str, &Value) -> Option<String> + 'static,
-        handles: impl Fn(&str) -> Option<ToolHandles> + 'static,
     ) -> Self {
         LOCAL_DESCRIBE.with(|c| *c.borrow_mut() = Some(Box::new(describe)));
-        LOCAL_TOOL_HANDLES.with(|c| *c.borrow_mut() = Some(Box::new(handles)));
         Self(())
     }
 }
 
-impl Drop for LocalCallbacks {
+impl Drop for LocalDescribe {
     fn drop(&mut self) {
         LOCAL_DESCRIBE.with(|cell| cell.borrow_mut().take());
-        LOCAL_TOOL_HANDLES.with(|cell| cell.borrow_mut().take());
     }
-}
-
-fn local_tool_handles(tool: &str) -> Option<ToolHandles> {
-    LOCAL_TOOL_HANDLES.with(|c| c.borrow().as_ref().and_then(|f| f(tool)))
 }
 
 fn dctx_json(ctx: &DescriptionContext) -> Value {
@@ -215,6 +191,7 @@ pub(crate) struct PendingTool {
     pub(crate) enabled_by_default: bool,
     pub(crate) audience: ToolAudience,
     pub(crate) resumable: bool,
+    pub(crate) children: Option<ChildCalls>,
     pub(crate) kind: Option<Arc<str>>,
     pub(crate) handler_key: RegistryKey,
     pub(crate) header_key: Option<RegistryKey>,
@@ -273,6 +250,7 @@ pub(crate) struct LuaTool {
     pub(crate) enabled_by_default: bool,
     pub(crate) audience: ToolAudience,
     pub(crate) resumable: bool,
+    pub(crate) children: Option<ChildCalls>,
     pub(crate) kind: Option<Arc<str>>,
     pub(crate) tx: Sender<Request>,
     pub(crate) plugin: Arc<str>,
@@ -371,6 +349,10 @@ impl Tool for LuaTool {
 
     fn resumable(&self) -> bool {
         self.resumable
+    }
+
+    fn children(&self) -> Option<ChildCalls> {
+        self.children
     }
 
     fn tool_kind(&self) -> Option<&str> {
@@ -493,8 +475,7 @@ impl ToolInvocation for LuaToolInvocation {
     }
 
     fn start<'a>(&'a self, ctx: &'a ToolContext) -> BoxFuture<'a, ()> {
-        let id = ctx.tool_use_id.as_ref().filter(|_| self.has_start_fn);
-        let Some(id) = id else {
+        let Some(call) = ctx.call.as_ref().filter(|_| self.has_start_fn) else {
             return Box::pin(std::future::ready(()));
         };
         let (reply_tx, reply_rx) = flume::bounded::<()>(1);
@@ -502,10 +483,7 @@ impl ToolInvocation for LuaToolInvocation {
             plugin: Arc::clone(&self.plugin),
             tool: Arc::clone(&self.tool),
             input: self.input.clone(),
-            live: LiveCtx {
-                event_tx: ctx.event_tx.clone(),
-                tool_use_id: id.clone(),
-            },
+            live: Arc::clone(call.feed()),
             ctx: Box::new(LuaCtx::start(ctx)),
             reply: reply_tx,
             nested: self.nested,
@@ -600,10 +578,7 @@ impl ToolInvocation for LuaToolInvocation {
             invocation_ctx.deadline = invocation;
             let ctx = &invocation_ctx;
             let (reply_tx, reply_rx) = flume::bounded::<ToolCallReply>(1);
-            let live = ctx.tool_use_id.clone().map(|id| LiveCtx {
-                event_tx: ctx.event_tx.clone(),
-                tool_use_id: id,
-            });
+            let live = ctx.call.as_ref().map(|call| Arc::clone(call.feed()));
             let lua_ctx = LuaCtx::handler(ctx);
 
             if tx
@@ -634,72 +609,28 @@ impl ToolInvocation for LuaToolInvocation {
                             (runtime, invocation) => runtime.or(invocation),
                         }
                     };
-                    let limiting =
-                        reply.has_output_limits() && ctx.output_mode == ToolOutputMode::Compact;
+                    // A partial reply is made after the cancel, and still gets
+                    // the time to save its output.
                     let already_cancelled = ctx.cancel.is_cancelled();
-                    let finalization_deadline = if limiting && already_cancelled {
-                        Some(Instant::now() + TIMEOUT_CLEANUP_FINALIZATION_TIMEOUT)
-                    } else {
-                        reply.deadline.filter(|_| limiting)
-                    };
-                    if !limiting {
-                        reply = reply.finalize(ctx).await;
-                    } else {
-                        let finalize = reply.finalize(ctx);
-                        let finalize = async {
-                            match finalization_deadline {
-                                Some(deadline) if deadline <= Instant::now() => {
-                                    ToolCallReply::err(OUTPUT_TIMEOUT_ERR)
-                                }
-                                Some(deadline) => {
-                                    futures_lite::future::race(finalize, async {
-                                        smol::Timer::at(deadline).await;
-                                        ToolCallReply::err(OUTPUT_TIMEOUT_ERR)
-                                    })
-                                    .await
-                                }
-                                None => finalize.await,
-                            }
-                        };
-                        if already_cancelled {
-                            reply = finalize.await;
-                        } else {
-                            let finalized = ctx.cancel.race(finalize).await;
-                            reply = match finalized {
-                                _ if ctx.cancel.is_cancelled() => {
-                                    ToolCallReply::err(OUTPUT_CANCELLED_ERR)
-                                }
-                                Ok(reply) => reply,
-                                Err(reason) => ToolCallReply::err(reason),
-                            };
-                        }
+                    if already_cancelled {
+                        reply.deadline =
+                            Some(Instant::now() + TIMEOUT_CLEANUP_FINALIZATION_TIMEOUT);
                     }
-                    if let Some(ref id) = ctx.tool_use_id {
+                    let cancel = (!already_cancelled).then_some(&ctx.cancel);
+                    reply = reply.finalize(ctx, cancel).await;
+                    if let Some(call) = &ctx.call {
                         if let Some(live_buf) = reply.live_buf {
-                            crate::runtime::send_render_event(
-                                &ctx.event_tx,
-                                id,
-                                "live_buf",
-                                AgentEvent::LiveToolBuf {
-                                    id: id.clone(),
-                                    body: Arc::clone(&live_buf),
-                                },
-                            );
+                            call.feed().show_body(Arc::clone(&live_buf));
                             // Read now, not when the handler returned: a task
                             // it started may have sent newer lines already.
-                            crate::runtime::send_live_body(
-                                &ctx.event_tx,
-                                id,
-                                "body_snapshot",
-                                &live_buf,
-                            );
+                            call.feed().show_live_body(&live_buf);
                         }
                         crate::runtime::RestoreReply {
                             body: None,
                             header: reply.header,
                             agent: reply.agent,
                         }
-                        .emit(id, None, &ctx.event_tx);
+                        .emit(call.feed(), None);
                     }
                     let format = reply.format;
                     let instructions = reply.instructions;
@@ -781,6 +712,7 @@ fn invocation_deadline(inherited: &Deadline, timeout: Option<Duration>, now: Ins
 ///   audiences       (string[]) Which model audiences see the tool. Values: "main", "sub", "all". Default: all audiences.
 ///   kind            (string)   Optional grouping label (e.g. "filesystem").
 ///   resumable       (boolean)  Default false. Stateless tools are resumable: opt in only when an in-flight call can safely run or wait again after restart. Makima records an interruption result for other in-flight calls instead of running them again.
+///   children        (string)   For a tool that calls other tools with `makima.agent.call_tool`. `"result"`: the calls are what the tool has to show, so a frontend shows them open and in place of the tool's own output. `"steps"` (default): they are how the tool got to its result, so a frontend shows them folded.
 ///   timeout         (number)   Execution timeout in seconds. 0 or false disables. Default: inherits agent deadline.
 ///   header          (function) Optional. Called before execution, returns a string or BufHandle for the one-line header.
 ///   restore         (function) Optional. Called to re-render a previous tool result. Receives `(tool_name, input, output, ctx)`. Returns a body BufHandle or a table with `body`, `header` and `agent` (the same fields as the handler's reply).
@@ -853,34 +785,22 @@ fn get_tools(lua: &Lua, opts: Option<GetToolsOpts>) -> LuaResult<Vec<ToolEntry>>
 }
 
 /// Look up a single tool by name. Returns its metadata table or nil if the
-/// tool does not exist. For Lua-registered tools the returned table also
-/// includes `header` and `restore` handle functions (wrapped so they never
-/// throw).
+/// tool does not exist.
 ///
 /// @param name string Exact tool name.
-/// @return (table|nil) Tool entry with fields { name, schema, audiences, kind?, enabled_by_default, header?, restore? }, or nil if not found.
+/// @return (table|nil) Tool entry with fields { name, schema, audiences, kind?, enabled_by_default }, or nil if not found.
 /// @example
 /// local t = makima.api.get_tool("bash")
 /// if t then
 ///   print("bash audiences:", table.concat(t.audiences, ", "))
 /// end
 #[lua_fn]
-fn get_tool(lua: &Lua, name: String) -> LuaResult<Option<ToolHandleEntry>> {
+fn get_tool(lua: &Lua, name: String) -> LuaResult<Option<ToolEntry>> {
     let registry = lua
         .app_data_ref::<Arc<ToolRegistry>>()
         .map(|r| Arc::clone(&r))
         .ok_or_else(|| mlua::Error::runtime("get_tool: tool registry not available"))?;
-    let Some(entry) = registry.get(&name) else {
-        return Ok(None);
-    };
-    let (header, restore) = local_tool_handles(&name).unwrap_or_default();
-    Ok(Some(ToolHandleEntry {
-        entry: ToolEntry::new(&entry),
-        header: header
-            .map(|f| wrap_header(lua, name.clone(), f))
-            .transpose()?,
-        restore: restore.map(|f| wrap_restore(lua, name, f)).transpose()?,
-    }))
+    Ok(registry.get(&name).map(|entry| ToolEntry::new(&entry)))
 }
 
 lua_table! {
@@ -1010,142 +930,6 @@ impl ToolEntry {
     }
 }
 
-/// A [`ToolEntry`] plus the never-throwing `header` and `restore` handles of a
-/// Lua-registered tool.
-struct ToolHandleEntry {
-    entry: ToolEntry,
-    header: Option<Function>,
-    restore: Option<Function>,
-}
-
-impl IntoLua for ToolHandleEntry {
-    fn into_lua(self, lua: &Lua) -> LuaResult<LuaValue> {
-        let value = to_lua(lua, &self.entry)?;
-        if let LuaValue::Table(table) = &value {
-            table.set(HEADER_KEY, self.header)?;
-            table.set(RESTORE_KEY, self.restore)?;
-        }
-        Ok(value)
-    }
-}
-
-/// Async so wrapped fns can yield (e.g. bash restore highlights inline).
-fn wrap_nothrow(
-    lua: &Lua,
-    tool: String,
-    handle: &'static str,
-    f: Function,
-    norm: fn(&Lua, LuaValue) -> LuaResult<LuaValue>,
-) -> LuaResult<Function> {
-    lua.create_async_function(move |lua, args: MultiValue| {
-        let (f, tool) = (f.clone(), tool.clone());
-        async move {
-            match f.call_async::<LuaValue>(args).await {
-                Ok(v) => norm(&lua, v),
-                Err(e) => {
-                    tracing::warn!(tool, handle, error = %e, "get_tool handle failed");
-                    Ok(LuaValue::Nil)
-                }
-            }
-        }
-    })
-}
-
-/// Normalizes a header fn to one spans line or nil: a plain string gets
-/// the standalone header style, a buf return contributes its first line.
-fn wrap_header(lua: &Lua, tool: String, f: Function) -> LuaResult<Function> {
-    wrap_nothrow(lua, tool, "header", f, |lua, v| match v {
-        LuaValue::String(s) => to_lua(lua, &[(s, PLAIN_HEADER_STYLE)]),
-        LuaValue::UserData(ud) => {
-            let Ok(h) = ud.borrow::<BufHandle>() else {
-                return Ok(LuaValue::Nil);
-            };
-            match h.buf.read().first() {
-                Some(line) => line_to_lua(lua, line),
-                None => Ok(LuaValue::Nil),
-            }
-        }
-        _ => Ok(LuaValue::Nil),
-    })
-}
-
-/// Normalizes a restore fn to its body buf or nil (whether it returned
-/// the buf directly or a `{ body = buf }` reply), so callers composing
-/// another tool's rendering need no pcall of their own. The ctx arg may be
-/// a real `LuaCtx` or a plain `{ tool_output_lines =, state = }` table (how
-/// batch drives child restores); either way the fn sees a restore `LuaCtx`.
-fn wrap_restore(lua: &Lua, tool: String, f: Function) -> LuaResult<Function> {
-    let prepped = lua.create_async_function(move |lua, mut args: MultiValue| {
-        let f = f.clone();
-        async move {
-            let ctx = RestoreCtxArg::from_lua(args.get(3).cloned().unwrap_or(LuaValue::Nil), &lua)?
-                .into_ctx(&lua)?;
-            while args.len() < 4 {
-                args.push_back(LuaValue::Nil);
-            }
-            args[3] = LuaValue::UserData(ctx);
-            f.call_async::<MultiValue>(args).await
-        }
-    })?;
-    wrap_nothrow(lua, tool, "restore", prepped, |lua, v| {
-        RestoredBody::from_lua(v, lua)?.0.into_lua(lua)
-    })
-}
-
-/// What a restore fn returned: its body buf, directly or as `{ body = buf }`.
-struct RestoredBody(Option<AnyUserData>);
-
-impl FromLua for RestoredBody {
-    fn from_lua(value: LuaValue, _: &Lua) -> LuaResult<Self> {
-        let body = match value {
-            LuaValue::UserData(ud) => Some(ud),
-            LuaValue::Table(reply) => reply.get::<AnyUserData>(BODY_KEY).ok(),
-            _ => None,
-        };
-        Ok(Self(body.filter(|ud| ud.is::<BufHandle>())))
-    }
-}
-
-/// The ctx a restore fn is called with: a real `LuaCtx`, or the plain
-/// `{ tool_output_lines =, state = }` table batch drives child restores with.
-enum RestoreCtxArg {
-    Ctx(AnyUserData),
-    Fields(RestoreCtxFields),
-}
-
-#[derive(Default, Deserialize)]
-struct RestoreCtxFields {
-    #[serde(default)]
-    tool_output_lines: ToolOutputLines,
-    state: Option<LuaJson>,
-}
-
-impl FromLua for RestoreCtxArg {
-    fn from_lua(value: LuaValue, _: &Lua) -> LuaResult<Self> {
-        Ok(match value {
-            LuaValue::UserData(ud) if ud.is::<LuaCtx>() => Self::Ctx(ud),
-            LuaValue::Table(_) => Self::Fields(from_lua_data(value)?),
-            _ => Self::Fields(RestoreCtxFields::default()),
-        })
-    }
-}
-
-impl RestoreCtxArg {
-    fn into_ctx(self, lua: &Lua) -> LuaResult<AnyUserData> {
-        let fields = match self {
-            Self::Ctx(ud) => return Ok(ud),
-            Self::Fields(fields) => fields,
-        };
-        let state = fields
-            .state
-            .map(|LuaJson(state)| state)
-            .filter(|state| !state.is_null());
-        let mut ctx = LuaCtx::restore(fields.tool_output_lines, state, None);
-        ctx.bind_origin(&crate::runtime::active_task(lua));
-        lua.create_userdata(ctx)
-    }
-}
-
 fn is_valid_tool_name(name: &str) -> bool {
     if name.is_empty() || name.len() > TOOL_NAME_MAX {
         return false;
@@ -1231,6 +1015,7 @@ struct ToolSpecFields {
     enabled_by_default: Option<bool>,
     #[serde(default)]
     resumable: bool,
+    children: Option<ChildCalls>,
     #[serde(default)]
     timeout: ToolTimeout,
     start_annotation: Option<StartAnnotationSpec>,
@@ -1411,6 +1196,7 @@ fn register_tool_from_lua(lua: &Lua, spec: ToolSpec, pending: PendingTools) -> L
             .audiences
             .map_or_else(ToolAudience::default, |ToolAudiences(a)| a),
         resumable: fields.resumable,
+        children: fields.children,
         kind: fields.kind.map(Arc::from),
         handler_key: lua.create_registry_value(handler)?,
         header_key: register(header)?,

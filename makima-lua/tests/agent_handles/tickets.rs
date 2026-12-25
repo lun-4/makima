@@ -972,7 +972,7 @@ fn managed_capacity_one_delivers_child_once_unless_waited(bundled_tasks: bool, w
         let continuation_ends: Vec<_> = lifecycle
             .iter()
             .filter_map(|event| match event {
-                ActorEvent::End(result) if result.outcome.turn_id() == parent_turn_id => {
+                ActorEvent::End { result, .. } if result.outcome.turn_id() == parent_turn_id => {
                     Some(result.outcome.clone())
                 }
                 _ => None,
