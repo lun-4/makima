@@ -229,7 +229,7 @@ export function Pick(props: {
     if (step !== undefined) {
       event.preventDefault();
       move(at + step);
-    } else if (event.key === "Enter") {
+    } else if (event.key === "Enter" && event.target instanceof HTMLInputElement) {
       event.preventDefault();
       const option = shown[at];
       if (option) props.pick(option.key);
@@ -252,8 +252,6 @@ export function Pick(props: {
           {props.action && (
             <button
               type="button"
-              // Enter would choose from the list otherwise.
-              onKeyDown={(event) => event.key === "Enter" && event.stopPropagation()}
               onClick={props.action.run}
             >
               {props.action.label}
