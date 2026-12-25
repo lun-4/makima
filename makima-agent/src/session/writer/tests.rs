@@ -480,27 +480,70 @@ fn small_append_refused_as_too_large_ends_the_writer() {
     });
 }
 
-/// A store that takes less than it says costs what it refused, not the records
-/// around it.
+/// Appends of at most `limit` payload bytes pass, whatever limit the store tells
+/// the writer.
+fn takes(limit: usize) -> impl FnMut(GateCall<'_>) -> Result<(), StoreError> + Send + 'static {
+    move |call| match call {
+        GateCall::Append(records) => {
+            let bytes = records.iter().map(|record| record.payload.len()).sum();
+            match bytes > limit {
+                true => Err(StoreError::TooLarge { bytes, limit }),
+                false => Ok(()),
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+fn long_output(bytes: usize) -> Record {
+    Record::Out {
+        id: bytes.to_string(),
+        d: ToolOutput::Plain("x".repeat(bytes).into()),
+    }
+}
+
+fn prompt(bytes: usize) -> Record {
+    Record::Msg {
+        id: MakimaId::generate(),
+        agent: AgentId::generate(),
+        d: Message::user("x".repeat(bytes)),
+    }
+}
+
+/// A call refused as too large says nothing about the records in it: each of
+/// these fits alone, and must be saved as it is.
+#[test_case(400 << 10, vec![long_output(300 << 10), long_output(200 << 10), long_output(100 << 10)] ; "large_outputs")]
+#[test_case(300 << 10, vec![long_output(3 << 10); 200] ; "many_small_outputs")]
+#[test_case(300 << 10, vec![prompt(3 << 10); 200] ; "nothing_to_cut")]
+fn refused_call_is_split_before_a_record_is_cut(limit: usize, records: Vec<Record>) {
+    smol::block_on(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = stored_session(tmp.path());
+        let (writer, store) = gated_writer(tmp.path(), &session, takes(limit));
+        writer.append(Vec::new()).await.unwrap();
+        let published = store.load_all(&session.id.to_string()).unwrap().len();
+        let expected: Vec<_> = records.iter().map(|record| json!(record)).collect();
+
+        writer.append(records).await.unwrap();
+
+        let mut saved = stored_records(&*store, &session, published);
+        for record in &mut saved {
+            record.as_object_mut().unwrap().remove("seq");
+        }
+        assert!(saved == expected, "saved other records than were appended");
+        assert_eq!(writer.status().unsaved_records, 0);
+    });
+}
+
+/// A record that a store refuses alone costs what is cut from it, not the
+/// records around it.
 #[test]
 fn refused_record_is_saved_smaller_and_the_writer_goes_on() {
     smol::block_on(async {
         const TAKES_BYTES: usize = OVERSIZED_BYTES / 8;
         let tmp = tempfile::tempdir().unwrap();
         let session = stored_session(tmp.path());
-        let (writer, store) = gated_writer(tmp.path(), &session, |call| match call {
-            GateCall::Append(records) => {
-                let bytes = records.iter().map(|record| record.payload.len()).sum();
-                match bytes > TAKES_BYTES {
-                    true => Err(StoreError::TooLarge {
-                        bytes,
-                        limit: TAKES_BYTES,
-                    }),
-                    false => Ok(()),
-                }
-            }
-            _ => Ok(()),
-        });
+        let (writer, store) = gated_writer(tmp.path(), &session, takes(TAKES_BYTES));
         let refused = Record::Out {
             id: "refused".into(),
             d: ToolOutput::Plain("x".repeat(OVERSIZED_BYTES).into()),

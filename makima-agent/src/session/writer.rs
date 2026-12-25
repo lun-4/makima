@@ -457,6 +457,8 @@ enum Landed {
 /// How sending one chunk of a batch ended.
 enum Written {
     Committed(StoreAck),
+    /// Too large together, which says nothing about each record alone.
+    Refused(Vec<RecordIn>),
     /// The batch ended without it; false once the writer stopped too.
     Ended(bool),
 }
@@ -798,11 +800,11 @@ impl Actor {
             return true;
         }
         let records = mem::take(&mut batch.records);
-        let chunks = match batch.atomic {
+        let mut chunks = VecDeque::from(match batch.atomic {
             true => vec![records],
             false => chunked(records),
-        };
-        for chunk in chunks {
+        });
+        while let Some(chunk) = chunks.pop_front() {
             let saved = chunk.len();
             match self.write_chunk(&mut batch, chunk).await {
                 Written::Committed(ack) => {
@@ -810,6 +812,10 @@ impl Actor {
                     self.next_seq = ack.next_seq;
                     batch.count -= saved;
                     self.status.lock_unpoisoned().unsaved_records -= saved;
+                }
+                Written::Refused(mut first) => {
+                    chunks.push_front(first.split_off(saved / 2));
+                    chunks.push_front(first);
                 }
                 Written::Ended(go_on) => return go_on,
             }
@@ -843,14 +849,17 @@ impl Actor {
                 Err(error) => error,
             };
             let mut kind = failure(&error);
-            if batch.atomic && matches!(error, SessionError::Store(StoreError::TooLarge { .. })) {
-                return Written::Ended(self.fail_batch(batch, error));
-            }
-            if matches!(error, SessionError::Store(StoreError::TooLarge { .. }))
-                && self.halve(&mut chunk)
-            {
-                warn!(session_id = %self.session_id, %error, "the store refused records within its limit; saving less of them");
-                continue;
+            if matches!(error, SessionError::Store(StoreError::TooLarge { .. })) {
+                if batch.atomic {
+                    return Written::Ended(self.fail_batch(batch, error));
+                }
+                if chunk.len() > 1 {
+                    return Written::Refused(chunk);
+                }
+                if self.halve(&mut chunk) {
+                    warn!(session_id = %self.session_id, %error, "the store refused a record within its limit; saving less of it");
+                    continue;
+                }
             }
             if batch.atomic && kind == Failure::Transient {
                 match self.landed(base_ord, &chunk).await {
@@ -913,11 +922,11 @@ impl Actor {
         }
     }
 
-    /// Cuts `chunk` to half its size. False when that is not possible, so a
-    /// store that takes nothing at all still ends the writer.
-    fn halve(&self, chunk: &mut [RecordIn]) -> bool {
-        let half = json_len(&chunk) / 2;
-        fit_records(self.session_id, chunk, half).is_ok() && json_len(&chunk) <= half
+    /// Cuts `record`, alone in its call, to half its size. False when that is
+    /// not possible, so a store that takes nothing at all still ends the writer.
+    fn halve(&self, record: &mut [RecordIn]) -> bool {
+        let half = json_len(&record) / 2;
+        fit_records(self.session_id, record, half).is_ok() && json_len(&record) <= half
     }
 
     /// Fails every request of the atomic {batch}; the writer goes on.
