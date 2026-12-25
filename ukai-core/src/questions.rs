@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::{
-    connection::{Call, Connection, Heard},
+    connection::{Call, Connection, Heard, Pushes},
     known::Known,
     part::{Part, Turn},
     time::Time,
@@ -89,7 +89,7 @@ impl Questions {
                 return answer(turn, asked, Err(failure));
             }
         };
-        let connection = Connection::open(turn, via);
+        let connection = Connection::open(turn, via, Pushes::Ignored);
         let question = Question { connection, asked };
         self.0.insert(question.connection.stream, question);
     }

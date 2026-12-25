@@ -19,7 +19,7 @@ export const CONFIRM_CODE = -32004;
 
 export const NOT_ADOPTED_CODE = -32003;
 
-export type Hello = { protocol_version: number; token: string; client: string };
+export type Hello = { protocol_version: number; token: string; client: string; ignores_pushes?: boolean };
 
 export type Welcome = { protocol_version: number; makima_version: string; node: string; device_token?: string };
 

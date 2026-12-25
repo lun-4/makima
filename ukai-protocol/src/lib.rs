@@ -34,6 +34,10 @@ pub struct Hello {
     pub token: String,
     /// What other clients call this one, as in "answered on phone".
     pub client: String,
+    /// It shows no [`Event::Push`] to the user, so it is sent none, and those that wait are left to
+    /// a client that does. Whoever does not say it gets them.
+    #[serde(default)]
+    pub ignores_pushes: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -608,7 +612,7 @@ pub enum Event {
     RestartNeeded { message: String },
     /// Threads came, went or changed: list them again.
     ThreadsChanged,
-    /// Sent to a client that connects later if there was none.
+    /// Sent to those that show it, see [`Hello::ignores_pushes`]. Without one it waits for the next.
     Push(Push),
     /// Entries started, stopped or failed: list them again.
     PluginsChanged,

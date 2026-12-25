@@ -47,7 +47,7 @@ pub struct Client {
 }
 
 impl Client {
-    /// Finds this machine's daemon and says hello.
+    /// Finds this machine's daemon and says hello, as somebody who asks and shows no pushes.
     pub fn connect(dir: &StateDir, name: &str) -> Result<Self, ClientError> {
         let daemon = find(dir)?;
         daemon.check_version()?;
@@ -55,6 +55,7 @@ impl Client {
             protocol_version: PROTOCOL_VERSION,
             token: daemon.token,
             client: name.to_owned(),
+            ignores_pushes: true,
         };
         Self::connect_with(daemon.port, &hello)
     }
@@ -240,6 +241,7 @@ mod tests {
             protocol_version: PROTOCOL_VERSION,
             token: String::new(),
             client: String::new(),
+            ignores_pushes: true,
         };
         Client::connect_with(port, &hello).unwrap()
     }

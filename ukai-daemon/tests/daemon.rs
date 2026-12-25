@@ -183,6 +183,18 @@ impl Machine {
         Client::connect(&self.state(), CLIENT).unwrap()
     }
 
+    /// A client that shows pushes.
+    fn screen(&self) -> Client {
+        let DaemonFile { port, token, .. } = find(&self.state()).unwrap();
+        let hello = Hello {
+            protocol_version: PROTOCOL_VERSION,
+            token,
+            client: CLIENT.to_owned(),
+            ignores_pushes: false,
+        };
+        Client::connect_with(port, &hello).unwrap()
+    }
+
     fn folder(&self, name: &str) -> String {
         let path = self.root.path().join(name);
         fs::create_dir_all(&path).unwrap();
@@ -229,6 +241,7 @@ fn a_bad_hello_is_refused(token: Option<&str>, protocol_version: u32, refusal: &
         protocol_version,
         token: token.map_or(file.token, str::to_owned),
         client: CLIENT.to_owned(),
+        ignores_pushes: true,
     };
     let refused = Client::connect_with(file.port, &hello).err().unwrap();
     assert_eq!(refused.to_string(), refusal.to_string());

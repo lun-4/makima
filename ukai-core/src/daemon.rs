@@ -13,7 +13,7 @@ use std::{collections::BTreeMap, time::Duration};
 use ukai_protocol::{EVENT, REFUSED_CODE};
 
 use crate::{
-    connection::{Call, Connection, Heard},
+    connection::{Call, Connection, Heard, Pushes},
     known::Known,
     part::{Part, Turn, read},
     questions::BROKEN,
@@ -155,7 +155,7 @@ impl Daemon {
         turn.known.has_threads = false;
         if let Ok(via) = turn.known.way {
             self.lists.iter_mut().for_each(List::begin);
-            self.connection = Some(Connection::open(turn, via));
+            self.connection = Some(Connection::open(turn, via, Pushes::Shown));
         }
     }
 

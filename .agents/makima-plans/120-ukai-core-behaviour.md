@@ -37,6 +37,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **lists-5** An error in place of a list changes nothing. *A gives up the whole link. New.*
 - **lists-6** To stop or delete a thread goes to its machine. An error is told.
 - **lists-7** Once a machine is shut out, a notice says so with its name. An error is told.
+- **lists-8** Only the connection with the lists takes pushes. Those of threads and questions say `ignores_pushes` in their hello, since nobody would see a push there. *New.*
 
 ## Start
 

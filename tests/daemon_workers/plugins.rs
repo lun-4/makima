@@ -3,8 +3,9 @@
 use serde::de::DeserializeOwned;
 use test_case::test_case;
 use ukai_daemon::{Client as Ukai, ClientError, RECOVERY_PAUSE};
-use ukai_protocol::{EntryInfo, EntryState, Event, PluginsInfo, ProjectInfo, Request};
+use ukai_protocol::{EntryInfo, EntryState, PluginsInfo, ProjectInfo, Request};
 
+use super::fleet::{next_push, screen};
 use super::*;
 
 const MARK: &str = "SPAWNED_BY";
@@ -563,16 +564,12 @@ fn a_daemon_that_starts_with_a_broken_composition_starts_no_worker() {
 fn a_finished_turn_without_a_client_is_pushed() {
     let home = Home::new();
     let host = Host::start(&home.place);
-    let mut cli = Cli::new(&home);
+    let mut client = screen(&home.place);
     let (session, turn) = host.asking(&home);
     turn.finish(ANSWER);
-    let push = loop {
-        if let Event::Push(push) = cli.0.next_event().unwrap() {
-            break push;
-        }
-    };
+    let push = next_push(&mut client);
     assert_eq!(push.thread.unwrap().thread, session);
-    assert_eq!(cli.entry("notifications").diagnostic, None);
+    assert_eq!(Cli::new(&home).entry("notifications").diagnostic, None);
     host.stop();
 }
 
@@ -581,7 +578,7 @@ fn a_finished_turn_without_a_client_is_pushed() {
 fn a_turn_goes_on_after_one_crash_and_the_user_hears_of_the_next() {
     let home = Home::new();
     let host = Host::start(&home.place);
-    let mut cli = Cli::new(&home);
+    let mut client = screen(&home.place);
     let (session, turn) = host.asking(&home);
     let crash_again = |turn: Turn| {
         host.crash(&session, &turn);
@@ -592,9 +589,8 @@ fn a_turn_goes_on_after_one_crash_and_the_user_hears_of_the_next() {
     };
     crash_again(turn);
     let push = loop {
-        if let Event::Push(push) = cli.0.next_event().unwrap()
-            && push.title.contains("failed")
-        {
+        let push = next_push(&mut client);
+        if push.title.contains("failed") {
             break push;
         }
     };

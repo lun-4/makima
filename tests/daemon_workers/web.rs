@@ -640,6 +640,7 @@ fn a_browser_is_let_in_once_and_stays_until_it_is_logged_out() {
         protocol_version: UKAI_VERSION + 1,
         token: address.split("#login=").nth(1).unwrap().to_owned(),
         client: "an old page".to_owned(),
+        ignores_pushes: false,
     } });
     let says_hello = format!(
         "new Promise((done) => {{
