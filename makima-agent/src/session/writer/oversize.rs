@@ -20,6 +20,11 @@ use crate::ToolOutput;
 
 /// A shorter string can be an id or a path, which has to stay as it is.
 const MIN_CUT_BYTES: usize = 4 << 10;
+/// The most image data one call carries. A call to a storage server has to
+/// arrive within its timeout of 30 seconds, or it is sent again forever, so
+/// this is what a link of about 1 MiB/s can take. Images can shrink to fit it;
+/// a text would be lost, so only the limit of a record holds it back.
+const IMAGE_BYTES_PER_CALL: usize = 32 << 20;
 /// Providers refuse these when they come back changed.
 const SEALED_BLOCKS: [&str; 2] = ["thinking", "redacted_thinking"];
 const SEALED_FIELD: &str = "thought_signature";
@@ -34,15 +39,18 @@ pub(crate) fn payload_len<T: Serialize>(value: &T) -> usize {
 /// `MAX_RECORD_BYTES` is. Texts give way only when they are over the limit
 /// without the images, the longest first, and leave a note with their size.
 /// Whole tool outputs and inputs follow when that is not enough. Then the
-/// largest images are compressed. One that cannot be loses its data, and a
-/// request carries a note in its place. Records that fit stay as they are.
+/// largest images are compressed, until all fit in what is left and in
+/// `IMAGE_BYTES_PER_CALL`. One that cannot be loses its data, and a request
+/// carries a note in its place. Records that fit stay as they are.
 pub(super) fn fit_records(
     session_id: MakimaId,
     records: &mut [RecordIn],
     limit: usize,
 ) -> Result<(), SessionError> {
     let total = json_len(&records);
-    if total <= limit {
+    // Too small to hold too many images, like nearly every record, so it is
+    // not worth a parse.
+    if total <= limit.min(IMAGE_BYTES_PER_CALL) {
         return Ok(());
     }
     let mut values: Vec<Value> = records
@@ -51,6 +59,9 @@ pub(super) fn fit_records(
         .collect::<Result<_, _>>()
         .map_err(StorageError::from)?;
     let images: usize = values.iter_mut().map(image_bytes).sum();
+    if total <= limit && images <= IMAGE_BYTES_PER_CALL {
+        return Ok(());
+    }
     let mut text = total - images;
     if text > limit {
         let room = limit - images.min(limit / 2);
@@ -59,7 +70,8 @@ pub(super) fn fit_records(
     if text > limit {
         text -= cut_texts(&mut values, true, text - limit);
     }
-    let compressed = compress_images(&mut values, limit.saturating_sub(text));
+    let room = limit.saturating_sub(text).min(IMAGE_BYTES_PER_CALL);
+    let compressed = compress_images(&mut values, room);
     warn!(%session_id, total, limit, cut = total - images - text, compressed, "saved less of a record than the session holds");
     let fitted = journal_records(&encode_records(&values)?)?;
     for (record, fitted) in records.iter_mut().zip(fitted) {
@@ -240,8 +252,11 @@ fn fair_share(mut sizes: Vec<usize>, mut room: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
+
     use makima_providers::ImageMediaType;
     use makima_providers::test_util::noise_image;
+    use makima_storage::store::MAX_RECORD_BYTES;
     use test_case::test_case;
 
     use super::*;
@@ -331,6 +346,39 @@ mod tests {
         let limit = size(&fitted) / 2;
         let values = fit(&mut fitted, limit);
         assert_eq!(values, [message(&[image(&small), image(&unreadable(0))])]);
+    }
+
+    /// Images take the time of a call, so they shrink before a record is over its
+    /// limit. A text of the same size cannot shrink, only get lost.
+    #[test]
+    fn images_shrink_to_what_one_call_carries_and_text_does_not() {
+        const EACH: usize = 12 << 20;
+        /// Zero bytes in base64. A decoder ignores what follows the end of a PNG.
+        const TRAILING: char = 'A';
+        let small = noise_image(SMALL_SIDE, SMALL_SIDE);
+        let mut data = small.data.trim_end_matches('=').to_owned();
+        data.extend(iter::repeat_n(TRAILING, EACH - data.len()));
+        let large = image(&ImageSource::new(small.media_type, data.into()));
+        let text = |bytes: usize| json!({ "type": "text", "text": "x".repeat(bytes) });
+
+        let mut with_images = records(&[message(&[large.clone(), large.clone(), large, text(1)])]);
+        assert!(size(&with_images) < MAX_RECORD_BYTES);
+        let values = fit(&mut with_images, MAX_RECORD_BYTES);
+        let content = values[0]["d"]["content"].as_array().unwrap();
+        let images: Vec<_> = content
+            .iter()
+            .filter_map(|block| as_image(&block["source"]))
+            .collect();
+        assert_eq!((images.len(), &content[3]), (3, &text(1)));
+        assert!(images.iter().map(|image| image.data.len()).sum::<usize>() <= IMAGE_BYTES_PER_CALL);
+        for image in &images {
+            assert!(compress_image(image, EACH).is_some(), "unreadable image");
+        }
+
+        let original = records(&[message(&[text(3 * EACH)])]);
+        let mut with_text = original.clone();
+        fit(&mut with_text, MAX_RECORD_BYTES);
+        assert!(with_text == original, "a text within the limit was changed");
     }
 
     /// The limit counts what a server gets: a quote is one byte of text, two in
