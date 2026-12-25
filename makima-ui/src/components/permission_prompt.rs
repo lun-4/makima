@@ -15,6 +15,7 @@ use crate::click::{ClickTarget, HitTarget};
 use crate::components::Overlay;
 use crate::components::is_ctrl;
 use crate::components::keybindings::key;
+use crate::components::scrollbar::saturating_u16;
 use crate::text_buffer::TextBuffer;
 use crate::theme;
 use crate::wrap::{Measure, index_at};
@@ -435,7 +436,7 @@ impl PermissionPrompt {
         let body = self.body_lines();
         let guidance_start = {
             let mut measure = Measure::new(inner.width);
-            let mut row = 0u16;
+            let mut row = 0u32;
             let mut start = None;
             for (index, line) in body.iter().enumerate() {
                 if index + 2 == body.len() {
@@ -447,8 +448,8 @@ impl PermissionPrompt {
         };
         let body_rows = Paragraph::new(body.clone())
             .wrap(Wrap { trim: false })
-            .line_count(inner.width) as u16;
-        let body_h = body_rows.min(inner.height);
+            .line_count(inner.width);
+        let body_h = saturating_u16(body_rows).min(inner.height);
         let body_area = Rect {
             x: inner.x,
             y: inner.y,
@@ -494,7 +495,7 @@ impl PermissionPrompt {
         } = self
             && *state == PromptState::DenyEditing
         {
-            let start = guidance_start.unwrap_or(0);
+            let start = saturating_u16(guidance_start.unwrap_or(0));
             let rect = Rect::new(
                 inner.x,
                 inner.y.saturating_add(start),
@@ -550,7 +551,7 @@ impl PermissionPrompt {
         }
         let row = pos.y.saturating_sub(guidance.rect.y);
         let col = pos.x.saturating_sub(guidance.rect.x);
-        let index = index_at(&line, guidance.rect.width, row, col)
+        let index = index_at(&line, guidance.rect.width, row.into(), col)
             .saturating_sub(GUIDANCE_PREFIX.len())
             .min(buffer.value().len());
         buffer.set_cursor_byte_offset(index);
@@ -560,8 +561,8 @@ impl PermissionPrompt {
         let inner_width = width.saturating_sub(2);
         let body_rows = Paragraph::new(self.body_lines())
             .wrap(Wrap { trim: false })
-            .line_count(inner_width) as u16;
-        body_rows + self.hint_rows().len() as u16 + 3
+            .line_count(inner_width);
+        saturating_u16(body_rows + self.hint_rows().len() + 3)
     }
 }
 

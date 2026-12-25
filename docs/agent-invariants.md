@@ -68,12 +68,12 @@ These invariants cover the actor, manager and agent frontends as they are curren
 ## Managed concurrency and descendant waits
 
 43. `max_concurrent_agent_turns` limits executing managed turns across one graph. It does not count live agents or merely queued turns.
-44. Per-agent serialization stays in the actor. The manager limiter must not become a second scheduler.
+44. Per-agent serialization stays in the actor. The manager limiter orders only turns that wait for a permit, by agent depth and then by arrival, and must not become a second scheduler.
 45. Managed permit acquisition happens after actor active cancellation is installed and before backend execution. Cancellation while waiting for capacity must settle without entering the backend.
 46. While unsuspended, every opaque backend poll holds physical permit ownership for the entire poll. Capacity must not be released from underneath cleanup or a concurrent suspension race.
 47. A blocking parent wait may yield capacity only after validating active authority, descendant relationship, child actor identity, and ticket ownership.
 48. Multiple descendant waits from one parent share a reference-counted suspension. The first releases capacity; only the last retirement requires reacquisition.
-49. Suspension guard drop is synchronous and non-blocking. The managed execution poll gate is the only authority that reacquires the semaphore.
+49. Suspension guard drop is synchronous and non-blocking. The managed execution poll gate is the only authority that reacquires the permit.
 50. A completed child waiter must not resume Lua/model/tool continuation until the parent lease reports ownership restored.
 51. Dropping or timing out a wait ends its watcher, never the child.
 52. A wait without a current managed invocation uses an ordinary exact-ticket wait and yields no parent permit.

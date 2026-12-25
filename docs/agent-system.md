@@ -306,13 +306,13 @@ The manager enforces these per-outer-session limits:
 
 | Configuration key | Default | Meaning |
 |---|---:|---|
-| `agent.max_concurrent_agent_turns` | 8 | Managed turns executing across the graph |
+| `agent.max_concurrent_agent_turns` | 16 | Managed turns executing across the graph |
 | `agent.max_agent_depth` | 4 | Maximum child-edge depth; root depth is 0 |
 | `agent.max_children_per_agent` | 16 | Direct children with outstanding work |
 | `agent.max_active_agents` | 64 | Agents with outstanding work, including the root when active |
 | `agent.max_retained_agents` | 1024 | Non-retired durable identities; imported legacy agents are exempt |
 
-Every value must be at least one. The work ledger reserves active-agent and direct-child capacity atomically at admission and retains it through queued, running, background-call, delivery, and cleanup work. Reporting descendant work also retains capacity for its reporting ancestors. Idle resident and dormant agents consume neither limit. Retired identities release retained capacity. `max_live_agents` is an input alias for `max_active_agents`; new configuration uses the latter name. The manager's `max_concurrent_agent_turns` limiter is the only cross-agent turn limit.
+Every value must be at least one. The work ledger reserves active-agent and direct-child capacity atomically at admission and retains it through queued, running, background-call, delivery, and cleanup work. Reporting descendant work also retains capacity for its reporting ancestors. Idle resident and dormant agents consume neither limit. Retired identities release retained capacity. `max_live_agents` is an input alias for `max_active_agents`; new configuration uses the latter name. The manager's `max_concurrent_agent_turns` limiter is the only cross-agent turn limit. When every permit is in use, a freed one goes to the waiting agent with the lowest depth, and among agents of one depth to the one that waited longest. A running turn is never interrupted for it.
 
 ### Managed turn authority
 
