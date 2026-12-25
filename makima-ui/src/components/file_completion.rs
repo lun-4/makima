@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use makima_lua::path_completion::{DIRECTORY_SUFFIX, ends_with_path_separator};
-use makima_lua::{ItemSpec, LuaPort, PathCandidate, WalkStatus};
+use makima_lua::{ItemSpec, Late, LuaPort, PathCandidate, Unanswered, WalkStatus};
 #[cfg(test)]
 use makima_match::completion_match_default;
 use makima_match::{
@@ -287,7 +287,21 @@ pub enum CompletionAction {
 
 enum Discovery {
     Project(FileWalker),
-    Explicit { candidates: Vec<PathCandidate> },
+    Explicit {
+        candidates: Vec<PathCandidate>,
+        late: Option<Late<Vec<PathCandidate>>>,
+    },
+}
+
+impl Discovery {
+    fn explicit(found: Result<Vec<PathCandidate>, Unanswered<Vec<PathCandidate>>>) -> Self {
+        let (candidates, late) = match found {
+            Ok(candidates) => (candidates, None),
+            Err(Unanswered::Late(late)) => (Vec::new(), Some(late)),
+            Err(Unanswered::Refused(_)) => Default::default(),
+        };
+        Self::Explicit { candidates, late }
+    }
 }
 
 struct Session {
@@ -322,7 +336,9 @@ struct Session {
 
 type WalkerSpawner = Arc<dyn Fn(&str) -> FileWalker + Send + Sync>;
 /// Answers what an explicit path, seen from a directory, may go on as.
-type PathCompleter = Arc<dyn Fn(&str, &str) -> Vec<PathCandidate> + Send + Sync>;
+type PathCompleter = Arc<
+    dyn Fn(&str, &str) -> Result<Vec<PathCandidate>, Unanswered<Vec<PathCandidate>>> + Send + Sync,
+>;
 
 pub struct FileCompletionMenu {
     session: Option<Session>,
@@ -362,12 +378,8 @@ impl FileCompletionMenu {
         let root = PathBuf::from(cwd);
         let explicit = is_explicit_path(query);
         let (discovery, walking) = if explicit {
-            (
-                Discovery::Explicit {
-                    candidates: (self.complete_path)(cwd, query),
-                },
-                false,
-            )
+            // The query says which, below.
+            (Discovery::explicit(Ok(Vec::new())), false)
         } else {
             (Discovery::Project((self.walker_spawner)(cwd)), true)
         };
@@ -470,9 +482,8 @@ impl FileCompletionMenu {
         session.intent = parse_query(query);
         let was_explicit = matches!(session.discovery, Discovery::Explicit { .. });
         if explicit {
-            session.discovery = Discovery::Explicit {
-                candidates: (self.complete_path)(&session.root.to_string_lossy(), query),
-            };
+            let found = (self.complete_path)(&session.root.to_string_lossy(), query);
+            session.discovery = Discovery::explicit(found);
             session.walking = false;
             session.matching = false;
             session.publication.synchronous_commit();
@@ -576,6 +587,10 @@ impl FileCompletionMenu {
                 s.publication.needs_repaint(s.matching) && !s.walking,
                 Cadence::PENDING,
             ),
+            Cadence::when(
+                matches!(s.discovery, Discovery::Explicit { late: Some(_), .. }),
+                Cadence::PENDING,
+            ),
         ])
     }
 
@@ -606,15 +621,27 @@ impl FileCompletionMenu {
                 }
             }
         }
-        if matches!(s.discovery, Discovery::Explicit { .. }) {
+        let mut has_come = false;
+        if let Discovery::Explicit { candidates, late } = &mut s.discovery {
             s.walking = false;
             s.matching = false;
+            if let Some(found) = late.as_mut().and_then(Late::poll) {
+                *candidates = found.unwrap_or_default();
+                *late = None;
+                has_come = true;
+            }
+        }
+        if has_come {
+            refresh_explicit_matches(s);
+            rebuild_combined(s);
+            s.visible = !s.matches.is_empty();
+            dirty = Dirty::YES;
         }
 
         if !s.visible {
             let has_files = match &s.discovery {
                 Discovery::Project(walker) => walker.nucleo.injector().injected_items() > 0,
-                Discovery::Explicit { candidates } => !candidates.is_empty(),
+                Discovery::Explicit { candidates, .. } => !candidates.is_empty(),
             };
             let has_refs = !s.ref_matches.is_empty();
             let debounce_elapsed = s.started_at.elapsed().as_millis() >= PENDING_DEBOUNCE_MS;
@@ -875,7 +902,7 @@ fn refresh_file_matches(s: &mut Session) {
 }
 
 fn refresh_explicit_matches(s: &mut Session) {
-    let Discovery::Explicit { candidates } = &s.discovery else {
+    let Discovery::Explicit { candidates, .. } = &s.discovery else {
         return;
     };
     let mut paths = candidates.clone();
@@ -1265,12 +1292,33 @@ mod tests {
     fn completer(resolver: Arc<dyn FileResolver>) -> PathCompleter {
         let discovery = PathDiscovery::with_resolver(resolver, None);
         Arc::new(move |cwd, query| {
-            discovery
-                .explicit_candidates(Path::new(cwd), query)
-                .into_iter()
-                .map(PathCandidate::from)
-                .collect()
+            let candidates = discovery.explicit_candidates(Path::new(cwd), query);
+            Ok(candidates.into_iter().map(PathCandidate::from).collect())
         })
+    }
+
+    /// A worker that is busy holds nothing up.
+    #[test]
+    fn a_path_is_offered_once_a_busy_worker_answers() {
+        let (reply, late) = Unanswered::late_for_test();
+        let late = std::sync::Mutex::new(Some(late));
+        let complete: PathCompleter =
+            Arc::new(move |_, _| Err(late.lock().unwrap().take().unwrap()));
+        let mut menu =
+            FileCompletionMenu::with_dependencies(complete, Arc::new(|_| test_walker().0));
+        menu.open("/project", Vec::new(), "../ma", (0, 5));
+        assert!(menu.match_items().is_empty());
+        assert_ne!(menu.cadence(), Cadence::IDLE);
+        reply
+            .send(Ok(vec![PathCandidate {
+                path: "../main.rs".into(),
+                directory: false,
+            }]))
+            .unwrap();
+        assert_eq!(menu.tick().0, Dirty::YES);
+        let items = menu.match_items();
+        assert_eq!(items[0].label, "../main.rs");
+        assert_eq!(menu.cadence(), Cadence::IDLE);
     }
 
     #[test]

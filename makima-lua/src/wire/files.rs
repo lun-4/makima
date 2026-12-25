@@ -18,10 +18,10 @@ use makima_protocol::files::{
 use makima_protocol::method::{FILES_COMPLETE, FILES_EXIST, FILES_LIST};
 use makima_protocol::rpc::{INTERNAL_ERROR, RpcError};
 use makima_storage::paths::home;
-use smol::future::{block_on, or};
+use smol::future::or;
 use thiserror::Error;
 
-use super::LuaPort;
+use super::{LuaPort, Unanswered};
 use crate::path_completion::{DIRECTORY_SUFFIX, FileCandidate, PathDiscovery};
 use crate::session_host::Refusal;
 
@@ -346,39 +346,38 @@ impl LuaPort {
     }
 
     /// What the directory that the typed path {query} leads to has, seen from
-    /// {dir}. Blocks until the worker answers or is gone.
-    pub fn complete_path(&self, dir: &str, query: &str) -> Vec<PathCandidate> {
+    /// {dir}.
+    pub fn complete_path(
+        &self,
+        dir: &str,
+        query: &str,
+    ) -> Result<Vec<PathCandidate>, Unanswered<Vec<PathCandidate>>> {
         let params = FilesCompleteParams {
             dir: dir.to_owned(),
             query: query.to_owned(),
         };
-        match block_on(self.ask_host::<FILES_COMPLETE>(&params)) {
-            Ok(FilesCompletion { candidates }) => candidates,
-            Err(refusal) => {
-                tracing::warn!(error = refusal.message, "a path was not completed");
-                Vec::new()
-            }
-        }
+        let answer =
+            self.ask::<FILES_COMPLETE, _>(&params, |FilesCompletion { candidates }| candidates);
+        self.wait_or(answer, Vec::new())
     }
 
     /// Whether each of {paths}, seen from {dir}, is a file or a directory; one
-    /// that the worker does not answer for is not. Blocks until it answers or
-    /// is gone.
-    pub fn files_exist(&self, dir: &str, paths: Vec<String>) -> Vec<bool> {
+    /// that the worker does not answer for is not.
+    pub fn files_exist(
+        &self,
+        dir: &str,
+        paths: Vec<String>,
+    ) -> Result<Vec<bool>, Unanswered<Vec<bool>>> {
         let asked = paths.len();
         let params = FilesExistParams {
             dir: dir.to_owned(),
             paths,
         };
-        let mut exist = match block_on(self.ask_host::<FILES_EXIST>(&params)) {
-            Ok(FilesExist { exist }) => exist,
-            Err(refusal) => {
-                tracing::warn!(error = refusal.message, "files were not looked up");
-                Vec::new()
-            }
-        };
-        exist.resize(asked, false);
-        exist
+        let answer = self.ask::<FILES_EXIST, _>(&params, move |FilesExist { mut exist }| {
+            exist.resize(asked, false);
+            exist
+        });
+        self.wait_or(answer, vec![false; asked])
     }
 }
 
@@ -610,19 +609,19 @@ mod tests {
         with_port(wire, |port| {
             assert_eq!(
                 port.complete_path(dir, "./src/ma"),
-                [PathCandidate {
+                Ok(vec![PathCandidate {
                     path: "./src/main.rs".into(),
                     directory: false,
-                }]
+                }])
             );
             assert_eq!(
                 port.complete_path(dir, "./sr"),
-                [PathCandidate {
+                Ok(vec![PathCandidate {
                     path: "./src".into(),
                     directory: true,
-                }]
+                }])
             );
-            assert!(port.complete_path(dir, "./gone/").is_empty());
+            assert_eq!(port.complete_path(dir, "./gone/"), Ok(Vec::new()));
         });
     }
 
@@ -643,7 +642,7 @@ mod tests {
         with_port(wire, |port| {
             let paths = known.iter().map(|(path, _)| (*path).to_owned()).collect();
             let expected: Vec<bool> = known.iter().map(|(_, exists)| *exists).collect();
-            assert_eq!(port.files_exist(dir, paths), expected);
+            assert_eq!(port.files_exist(dir, paths), Ok(expected));
         });
     }
 }

@@ -4,6 +4,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::app::shell::parse_shell_prefix;
 use crate::highlight;
+use crate::repaint::Dirty;
 use crate::text_buffer::TextBuffer;
 use crate::text_buffer::layout::{Layout, Row};
 use crate::text_buffer::{EditKind, EditResult, Recall, Replaced, is_newline_key};
@@ -11,7 +12,7 @@ use crate::theme;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use makima_commands::{SlashClass, classify_input};
-use makima_lua::LuaPort;
+use makima_lua::{Late, LuaPort, Unanswered};
 use makima_storage::input_history::{InputHistory, Prompt};
 use makima_storage::store::HistoryEntry;
 use std::cell::{RefCell, RefMut};
@@ -96,6 +97,8 @@ struct KnownFiles {
     text: (u64, u64),
     cwd: String,
     exist: HashMap<String, bool>,
+    /// What a busy worker was asked, and has not answered yet.
+    late: Option<(Vec<String>, Late<Vec<bool>>)>,
 }
 
 impl KnownFiles {
@@ -914,6 +917,25 @@ impl InputBox {
         };
     }
 
+    /// Whether an answer about the files that the text names came late.
+    pub(crate) fn poll_files(&mut self) -> Dirty {
+        let KnownFiles { exist, late, .. } = &mut self.known_files;
+        let Some((paths, answer)) = late else {
+            return Dirty::NO;
+        };
+        let Some(found) = answer.poll() else {
+            return Dirty::NO;
+        };
+        exist.extend(mem::take(paths).into_iter().zip(found.unwrap_or_default()));
+        *late = None;
+        Dirty::YES
+    }
+
+    /// Whether [`Self::poll_files`] waits for one.
+    pub(crate) fn awaits_files(&self) -> bool {
+        self.known_files.late.is_some()
+    }
+
     /// Asks the worker about the files that {rows} name and that it has not
     /// been asked about since the text last changed.
     fn look_up_files(&mut self, cwd: &str, rows: &[Row]) {
@@ -922,11 +944,17 @@ impl InputBox {
         };
         let text = (self.buffer.generation(), self.buffer.version());
         let known = &mut self.known_files;
+        // It was asked already, and is busy. What it says of an older text is
+        // asked again.
+        if known.late.is_some() {
+            return;
+        }
         if known.text != text || known.cwd != cwd {
             *known = KnownFiles {
                 text,
                 cwd: cwd.to_owned(),
                 exist: HashMap::new(),
+                late: None,
             };
         }
         let unknown: Vec<String> = rows
@@ -936,8 +964,11 @@ impl InputBox {
             .map(|token| token.value)
             .collect();
         if !unknown.is_empty() {
-            let exist = worker.files_exist(cwd, unknown.clone());
-            known.exist.extend(unknown.into_iter().zip(exist));
+            match worker.files_exist(cwd, unknown.clone()) {
+                Ok(exist) => known.exist.extend(unknown.into_iter().zip(exist)),
+                Err(Unanswered::Late(late)) => known.late = Some((unknown, late)),
+                Err(Unanswered::Refused(_)) => {}
+            }
         }
     }
 
@@ -3062,7 +3093,7 @@ abcdef"
     }
 
     fn exists(cwd: &str, path: &str) -> bool {
-        LuaPort::disconnected_for_test().files_exist(cwd, vec![path.to_owned()]) == [true]
+        LuaPort::disconnected_for_test().files_exist(cwd, vec![path.to_owned()]) == Ok(vec![true])
     }
 
     #[test]

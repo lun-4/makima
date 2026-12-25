@@ -4218,6 +4218,7 @@ impl App {
             | self.tick_edge_scroll()
             | self.tick_error_expiry()
             | self.poll_image_paste()
+            | self.input_box.poll_files()
             | self.btw_modal.poll()
             | self.mcp_picker.refresh()
             | self.poll_models()
@@ -4326,6 +4327,7 @@ impl App {
             self.command_palette.cadence(),
             Cadence::any(self.chats.iter().map(Chat::cadence)),
             Cadence::when(self.message_labels.is_pending(), Cadence::PENDING),
+            Cadence::when(self.input_box.awaits_files(), Cadence::PENDING),
             // Wake precisely at the 2s idle mark to promote a queued demand.
             Cadence::when(
                 !self.input_queue.is_empty() && !self.any_input_active(),

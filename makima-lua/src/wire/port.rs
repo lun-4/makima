@@ -271,7 +271,7 @@ impl LuaPort {
 
     /// What {read} makes of the answer. `None` without a host, and the receiver
     /// closes when there is no answer.
-    fn ask<M: RequestMethod, T: Send + 'static>(
+    pub(super) fn ask<M: RequestMethod, T: Send + 'static>(
         &self,
         params: &M::Params,
         read: impl FnOnce(M::Result) -> T + Send + 'static,
@@ -402,9 +402,22 @@ impl LuaPort {
         ctx: &CompletionCtx,
     ) -> Result<Vec<ItemSpec>, Unanswered<Vec<ItemSpec>>> {
         let items = |list: ReferenceList| list.items.into_iter().map(Into::into).collect();
-        match self.ask::<REFERENCES_LIST, _>(&ctx.clone().into(), items) {
-            Some(answer) => wait(answer, self.route.patience(), Ok, || Ok(Vec::new())),
-            None => Ok(Vec::new()),
+        let answer = self.ask::<REFERENCES_LIST, _>(&ctx.clone().into(), items);
+        self.wait_or(answer, Vec::new())
+    }
+
+    /// What {answer} brings, or {nothing} if none comes.
+    pub(super) fn wait_or<T: Clone + Send + 'static>(
+        &self,
+        answer: Option<flume::Receiver<T>>,
+        nothing: T,
+    ) -> Result<T, Unanswered<T>> {
+        match answer {
+            Some(answer) => {
+                let gone = move || Ok(nothing.clone());
+                wait(answer, self.route.patience(), Ok, gone)
+            }
+            None => Ok(nothing),
         }
     }
 
