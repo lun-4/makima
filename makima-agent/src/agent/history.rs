@@ -19,6 +19,7 @@ use serde_json::Value;
 use tracing::warn;
 
 use crate::actor::HistoryMutationError;
+use crate::calls::{CallIdSource, CallIds};
 use crate::journal::{
     JournalChange, JournalCommit, JournalError, JournalIncarnation, SessionJournal,
     take_history_changes,
@@ -53,6 +54,8 @@ pub struct History {
     /// may already have been ended.
     conversation: ConversationState,
     compact_settlements: CompactSettlements,
+    /// Used without a journal, which otherwise hands out the ids.
+    own_call_ids: Arc<CallIds>,
     replaced: Option<Replaced>,
 }
 
@@ -79,6 +82,7 @@ impl History {
             policy_generation: None,
             conversation,
             compact_settlements: CompactSettlements::default(),
+            own_call_ids: Arc::default(),
             replaced: None,
         }
     }
@@ -97,6 +101,7 @@ impl History {
             policy_generation: None,
             conversation,
             compact_settlements: CompactSettlements::default(),
+            own_call_ids: Arc::default(),
             replaced: None,
         }
     }
@@ -593,6 +598,16 @@ impl History {
         self.journal.as_ref().map(|(_, journal)| journal)
     }
 
+    pub(crate) fn call_ids(&self) -> CallIdSource {
+        match &self.journal {
+            Some((_, journal)) => CallIdSource::Session(Arc::clone(journal)),
+            None => CallIdSource::Own {
+                ids: Arc::clone(&self.own_call_ids),
+                history: Arc::clone(&self.snapshot.messages),
+            },
+        }
+    }
+
     pub(crate) fn record_usage(&self, model: &ModelId, usage: TokenUsage, cost: Option<f64>) {
         if let Some((_, journal)) = &self.journal {
             journal.record_usage(model, usage, cost);
@@ -958,6 +973,11 @@ pub fn close_dangling_tool_calls(messages: &mut Vec<Message>, note: &str) {
 pub(crate) fn sanitize_cancelled_history(history: &mut History, rollback_len: usize) {
     if history.len() <= rollback_len && pending_tool_calls(history.as_slice()).is_empty() {
         return;
+    }
+    if let Some(journal) = history.journal() {
+        for (id, tool, _) in pending_tool_calls(history.as_slice()) {
+            journal.cut_call_short(&id, &tool, USER_TOOL_INTERRUPTION);
+        }
     }
     history.edit(|msgs| {
         close_dangling_tool_calls(msgs, USER_TOOL_INTERRUPTION);

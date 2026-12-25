@@ -160,6 +160,7 @@ fn body(clicks: Vec<usize>) -> ToolBodyRequest {
         agent: None,
         clicks,
         theme: 0,
+        header_only: false,
     }
 }
 
@@ -491,7 +492,6 @@ fn session(title: &str, agents: &[AgentId]) -> FrontendSession {
             focused: true,
             title: title.into(),
             displayed_agent: agents.first().map(ToString::to_string),
-            tasks_key: "Ctrl+X".into(),
             ..SessionView::default()
         }),
         agents: agents

@@ -108,7 +108,7 @@ pub(super) struct EditorState {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub(super) enum Wish {
     Save,
-    Restore { scroll_top: u16 },
+    Restore { scroll_top: u32 },
     Follow,
 }
 

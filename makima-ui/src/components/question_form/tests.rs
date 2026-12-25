@@ -818,7 +818,7 @@ fn wheel_scroll_survives_redraws_until_the_next_key() {
         "{SELECTION_VISIBLE}"
     );
 
-    form.scroll_to_line(u16::MAX);
+    form.scroll_to_line(u32::MAX);
     let visible = form.content_len() - form.scroll_line();
     assert!(visible > 0 && visible < 10);
     form.scroll(i32::MAX);

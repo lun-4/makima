@@ -14,11 +14,11 @@ use crate::animation::{animation_elapsed_ms, spinner_str};
 use crate::click::{ClickTarget, HitTarget, ScrollOwner, Surface};
 use crate::components::Overlay;
 use crate::components::modal::centered;
-use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u16};
-use crate::components::split_layout::SplitReq;
-use crate::components::tool_display::{
-    SPINNER_STYLE_NAME, SPINNER_STYLE_PREFIX, resolve_span_style,
+use crate::components::scrollbar::{
+    ScrollbarHit, render_vertical_scrollbar, saturating_u16, saturating_u32,
 };
+use crate::components::split_layout::SplitReq;
+use crate::components::tool_display::{SPINNER_STYLE, SPINNER_STYLE_PREFIX, resolve_span_style};
 use crate::keybindings::key::DEFER_INPUT;
 use crate::keybindings::key_event_to_string;
 use crate::repaint::{Cadence, Dirty};
@@ -521,10 +521,9 @@ impl FloatManager {
             } else {
                 1 + top + scrolled_row
             };
-            let max_row = lines.max(1).min(usize::from(u16::MAX));
             let col = 1 + pos.x.saturating_sub(win.last_content.x);
             (
-                row.clamp(1, max_row) as u16,
+                saturating_u32(row.clamp(1, lines.max(1))),
                 col.min(win.last_content.width.max(1)) + win.left,
             )
         };
@@ -545,21 +544,21 @@ impl FloatManager {
         }
     }
 
-    pub fn scroll_line(&self, id: u32) -> Option<u16> {
+    pub fn scroll_line(&self, id: u32) -> Option<u32> {
         self.windows
             .iter()
             .find(|w| w.id == id)
-            .map(|w| saturating_u16(w.scroll_offset))
+            .map(|w| saturating_u32(w.scroll_offset))
     }
 
-    pub fn content_len(&self, id: u32) -> Option<u16> {
+    pub fn content_len(&self, id: u32) -> Option<u32> {
         self.windows
             .iter()
             .find(|w| w.id == id)
-            .map(|w| saturating_u16(w.layout().scrollable))
+            .map(|w| saturating_u32(w.layout().scrollable))
     }
 
-    pub fn scroll_to_line(&mut self, id: u32, line: u16) {
+    pub fn scroll_to_line(&mut self, id: u32, line: u32) {
         let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else {
             return;
         };
@@ -701,8 +700,8 @@ impl FloatManager {
             render_vertical_scrollbar(
                 frame,
                 scroll_area,
-                saturating_u16(scrollable),
-                saturating_u16(win.scroll_offset),
+                saturating_u32(scrollable),
+                saturating_u32(win.scroll_offset),
             )
         } else {
             None
@@ -921,7 +920,7 @@ fn snapshot_to_line(sline: &SnapshotLine) -> Line<'_> {
             .iter()
             .map(|span| match &span.style {
                 SpanStyle::Named(n)
-                    if n == SPINNER_STYLE_NAME || n.starts_with(SPINNER_STYLE_PREFIX) =>
+                    if n == SPINNER_STYLE || n.starts_with(SPINNER_STYLE_PREFIX) =>
                 {
                     Span::styled(
                         spinner_str(animation_elapsed_ms()),
@@ -1335,7 +1334,7 @@ mod tests {
     #[test_case(17 => 0 ; "last_empty_row")]
     #[test_case(18 => 4 ; "pinned_bottom")]
     #[test_case(19 => 0 ; "border")]
-    fn a_click_hits_only_rows_that_are_there(y: u16) -> u16 {
+    fn a_click_hits_only_rows_that_are_there(y: u16) -> u32 {
         let mut mgr = FloatManager::new();
         let (event_tx, cmd_rx, events, _commands) = make_channels();
         let config = FloatConfig {
@@ -1404,7 +1403,7 @@ mod tests {
                 let Some(WinEvent::Click { row, .. }) = events.drain().next() else {
                     panic!("expected a click");
                 };
-                assert_eq!(lines[usize::from(row) - 1], text.trim_end());
+                assert_eq!(lines[row as usize - 1], text.trim_end());
                 text.trim_end().to_owned()
             })
             .collect();

@@ -214,7 +214,7 @@ pub enum WindowEvent {
     },
     /// `row` is 1-based; 0 means the border, title or footer.
     Click {
-        row: u16,
+        row: u32,
         col: u16,
     },
     Close,

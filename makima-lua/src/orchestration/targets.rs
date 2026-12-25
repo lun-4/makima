@@ -329,7 +329,7 @@ impl OrchestrationServices for AgentOrchestration {
                 .map(|entry| &entry.target)
                 .ok_or("child agent template is unavailable")?
         };
-        let mut template = source.template.clone();
+        let mut template = source.template.for_template();
         let config = target
             .effective_config()
             .map_err(|error| error.to_string())?
@@ -337,8 +337,6 @@ impl OrchestrationServices for AgentOrchestration {
         template.apply_effective_config(&config);
         template.cwd = config.context.cwd().to_path_buf();
         template.managed_turn = None;
-        template.tool_use_id = None;
-        template.live_sink = None;
         template.cancel = CancelToken::none();
         template.deadline = Deadline::default();
         template.loaded_instructions = LoadedInstructions::new();

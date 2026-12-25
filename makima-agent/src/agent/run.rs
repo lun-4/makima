@@ -1051,6 +1051,7 @@ impl<'h> Agent<'h> {
         let owed = self.temporary_usage().map(TemporaryUsage::owe);
         let delivery = RequestDeliveryTracker::new();
         let system = std::mem::take(&mut inputs.system);
+        let call_ids = self.history.call_ids();
         let result = {
             let managed = self.managed_turn.as_ref();
             let request_tools = &mut inputs;
@@ -1071,6 +1072,7 @@ impl<'h> Agent<'h> {
                 &messages,
                 &system,
                 move || request_tools.publish(managed),
+                &call_ids,
                 &self.event_tx,
                 &self.cancel,
                 self.opts,
@@ -1395,7 +1397,6 @@ impl<'h> Agent<'h> {
             interactive_reauth: self.interactive_reauth,
             session_id: self.session_id.clone(),
             cwd,
-            tool_use_id: None,
             call: None,
             // Nobody sees a temporary agent's prompts: a call that needs one
             // is denied instead of waiting forever.
@@ -1427,7 +1428,6 @@ impl<'h> Agent<'h> {
             local_tools: Arc::clone(&self.local_tools),
             local_tool_capture: self.local_tool_capture.clone(),
             turn_bindings: Arc::clone(&self.turn_bindings),
-            live_sink: None,
             model_policy: Arc::clone(&self.model_policy),
             providers: Arc::clone(&self.providers),
             file_write_locks: Arc::clone(&self.file_write_locks),

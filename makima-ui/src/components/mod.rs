@@ -43,7 +43,8 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyEvent, KeyModifiers};
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::message_labels::ConfigSeq;
-use makima_agent::{AgentId, BufferSnapshot, PostLevel, ToolInput, ToolOutput};
+use makima_agent::{AgentId, BufferSnapshot, PostLevel, SharedBuf, ToolInput, ToolOutput};
+use makima_domain::calls::ChildCalls;
 use makima_domain::id::MakimaId;
 use makima_providers::{ImageSource, ModelId, ModelSelectionPatch, ModelTier};
 use makima_storage::now_millis;
@@ -314,6 +315,16 @@ pub struct DisplayMessage {
     pub label_origin: LabelOrigin,
     /// The resolved label prefix; the role's default until it is resolved.
     pub label: Option<Arc<str>>,
+    /// The calls this one made, in the order it made them.
+    pub calls: Vec<DisplayMessage>,
+    /// What those are to its tool.
+    pub children: Option<ChildCalls>,
+    /// The host ended the call before its tool could answer.
+    pub cut_short: bool,
+    /// What a running call draws into, until the panel watches it.
+    pub live_body: Option<Arc<SharedBuf>>,
+    /// The call left its turn.
+    pub backgrounded: bool,
 }
 
 impl DisplayMessage {
@@ -341,6 +352,11 @@ impl DisplayMessage {
             thinking_collapsed: false,
             label_origin: LabelOrigin::Unset,
             label: None,
+            calls: Vec::new(),
+            children: None,
+            cut_short: false,
+            live_body: None,
+            backgrounded: false,
         }
     }
 
@@ -358,28 +374,8 @@ impl DisplayMessage {
 
     pub fn plan(text: String, plan_path: String) -> Self {
         Self {
-            role: DisplayRole::Assistant,
-            text,
-            images: Vec::new(),
-            tool_input: None,
-            tool_raw_input: None,
-            tool_output: None,
-            live_output: None,
-            annotation: None,
             plan_path: Some(plan_path),
-            result_agent: None,
-            result_preview: None,
-            result_expanded: false,
-            agent_link: None,
-            timestamp: None,
-            turn_usage: None,
-            truncated_lines: 0,
-            render_snapshot: None,
-            render_header: None,
-            snapshot_theme_gen: 0,
-            thinking_collapsed: false,
-            label_origin: LabelOrigin::Unset,
-            label: None,
+            ..Self::new(DisplayRole::Assistant, text)
         }
     }
 
@@ -409,16 +405,23 @@ pub enum DisplayRole {
 }
 
 impl DisplayRole {
-    pub(crate) fn tool_id(&self) -> Option<&str> {
+    pub fn tool_name(&self) -> Option<&str> {
         match self {
-            Self::Tool(tool) => Some(&tool.id),
+            DisplayRole::Tool(t) => Some(&t.name),
             _ => None,
         }
     }
 
-    pub fn tool_name(&self) -> Option<&str> {
+    pub fn tool_id(&self) -> Option<&str> {
         match self {
-            DisplayRole::Tool(t) => Some(&t.name),
+            DisplayRole::Tool(t) => Some(&t.id),
+            _ => None,
+        }
+    }
+
+    pub fn tool_status(&self) -> Option<ToolStatus> {
+        match self {
+            DisplayRole::Tool(t) => Some(t.status),
             _ => None,
         }
     }

@@ -44,9 +44,15 @@ fn settled_app_owes_no_frame_and_does_not_animate() {
 /// from that thread. The footer they draw in is on screen the whole time, so a
 /// publish nobody polled for shows up on some later, unrelated keypress, or
 /// never.
-#[test]
-fn status_hints_published_by_a_plugin_reach_the_screen() {
+#[test_case(false ; "main_chat")]
+#[test_case(true ; "subagent_chat")]
+fn status_hints_published_by_a_plugin_reach_the_screen(subagent: bool) {
     let (mut app, plugin) = app_with_hints();
+    if subagent {
+        app = with_subagent(app, TASK_ID);
+        app.active_chat = 1;
+        let _ = app.tick();
+    }
     plugin.publish(vec![(
         Arc::from(HINT_PLUGIN),
         vec![(HINT_TEXT.into(), HINT_STYLE.into())],

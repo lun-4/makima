@@ -14,7 +14,9 @@ use makima_domain::{ModelSelection, ModelSettings};
 use makima_lua::{LuaPort, MessageLabel, MessageLabelAgent, MessageLabelContext};
 use makima_providers::ModelReport;
 
-use crate::components::tool_display::{assistant_prefix, label_prefix, thinking_prefix};
+use crate::components::tool_display::{
+    assistant_prefix, chip_prefix, label_prefix, thinking_prefix,
+};
 
 type LabelKey = (MessageLabel, AgentId, ConfigSeq);
 
@@ -105,7 +107,11 @@ impl MessageLabels {
         self.pending
             .retain(|pending| match pending.reply.try_recv() {
                 Ok(label) => {
-                    resolved.insert(pending.key, label.map(|label| label_prefix(&label)));
+                    let prefix = match pending.key.0 {
+                        MessageLabel::Assistant => chip_prefix,
+                        MessageLabel::Thinking => label_prefix,
+                    };
+                    resolved.insert(pending.key, label.map(|label| prefix(&label)));
                     false
                 }
                 Err(TryRecvError::Disconnected) => {

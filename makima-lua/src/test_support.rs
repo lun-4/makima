@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use futures::future::LocalBoxFuture;
 use makima_agent::session::coordinator::SessionOptionCatalog;
 use makima_agent::tools::ToolRegistry;
-use makima_agent::{AgentId, ModeRegistry, SharedBuf, SnapshotLine};
+use makima_agent::{AgentId, ModeRegistry};
 use makima_commands::{
     CommandBehavior, CommandContent, CommandError, CommandFuture, CommandHost, CommandOutcome,
     CommandRegistry, HostRequest, HostResponse, TargetCapabilities,
@@ -323,11 +323,11 @@ impl RequestProbe {
         })
     }
 
-    /// The handle of the next bar item click already sent, skipping other
-    /// requests.
-    pub fn try_recv_bar_click(&self) -> Option<u32> {
+    /// The handle and span of the next bar item click already sent, skipping
+    /// other requests.
+    pub fn try_recv_bar_click(&self) -> Option<(u32, Option<String>)> {
         self.0.try_iter().find_map(|request| match request {
-            Request::ClickRegion { id, .. } => Some(id),
+            Request::ClickRegion { id, span, .. } => Some((id, span)),
             _ => None,
         })
     }
@@ -504,31 +504,6 @@ impl UiSink for RecordingUi {
     fn notify(&mut self, text: String, _level: NoticeLevel) {
         let _ = self.0.send(text);
     }
-}
-
-/// Waits until {done} accepts {buf}'s lines, re-checking on each change
-/// instead of polling. False when {timeout} passes first. Takes the buf's one
-/// change hook for the wait, so use it only on bufs no plugin watches.
-pub fn wait_for_buf(
-    buf: &SharedBuf,
-    timeout: Duration,
-    mut done: impl FnMut(&[SnapshotLine]) -> bool,
-) -> bool {
-    let (changed_tx, changed) = flume::bounded(1);
-    buf.set_on_change(move || {
-        let _ = changed_tx.try_send(());
-    });
-    let deadline = Instant::now() + timeout;
-    let met = loop {
-        if done(&buf.read()) {
-            break true;
-        }
-        if changed.recv_deadline(deadline).is_err() {
-            break false;
-        }
-    };
-    buf.clear_on_change();
-    met
 }
 
 /// Resolves [`TEST_STATE_DIR`] against the current drive on Windows so test seeds match paths resolved by the fs API.

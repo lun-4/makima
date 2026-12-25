@@ -6,13 +6,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use makima_agent::agent::tool_dispatch;
 use makima_agent::cancel::CancelToken;
 use makima_agent::tools::hook::{
     HookCall, HookStage, OUTPUT_TEXT, OUTPUT_TRAILER, ToolHook, Verdict,
 };
 use makima_agent::tools::offload::{OFFLOAD_FOOTER_PREFIX, OffloadBackend, OffloadStore};
 use makima_agent::tools::registry::BoxFuture;
+use makima_agent::tools::test_support::run_as;
 use makima_agent::tools::test_support::stub_ctx;
 use makima_agent::tools::{CallOrigin, Deadline, ToolContext, ToolRegistry, TurnToolBindings};
 use makima_agent::{AgentMode, ToolDoneEvent};
@@ -230,7 +230,7 @@ fn dispatch(
         "deadline": deadline,
     });
     smol::spawn(async move {
-        tool_dispatch::run(
+        run_as(
             DISPATCH_ID.to_owned(),
             "limited",
             &input,
@@ -242,7 +242,7 @@ fn dispatch(
 }
 
 async fn sibling(ctx: &ToolContext) {
-    let done = checked(tool_dispatch::run(
+    let done = checked(run_as(
         DISPATCH_ID.to_owned(),
         "sibling",
         &json!({}),

@@ -500,6 +500,7 @@ only in compact mode so Python and other code callers get complete text.
   - `audiences` (`string[]`) Which model audiences see the tool. Values: "main", "sub", "all". Default: all audiences.
   - `kind` (`string`) Optional grouping label (e.g. "filesystem").
   - `resumable` (`boolean`) Default false. Stateless tools are resumable: opt in only when an in-flight call can safely run or wait again after restart. Makima records an interruption result for other in-flight calls instead of running them again.
+  - `children` (`string`) For a tool that calls other tools with `makima.agent.call_tool`. `"result"`: the calls are what the tool has to show, so a frontend shows them open and in place of the tool's own output. `"steps"` (default): they are how the tool got to its result, so a frontend shows them folded.
   - `timeout` (`number`) Execution timeout in seconds. 0 or false disables. Default: inherits agent deadline.
   - `header` (`function`) Optional. Called before execution, returns a string or BufHandle for the one-line header.
   - `restore` (`function`) Optional. Called to re-render a previous tool result. Receives `(tool_name, input, output, ctx)`. Returns a body BufHandle or a table with `body`, `header` and `agent` (the same fields as the handler's reply).
@@ -863,15 +864,13 @@ makima.api.get_tool({name})
 ```
 
 Look up a single tool by name. Returns its metadata table or nil if the
-tool does not exist. For Lua-registered tools the returned table also
-includes `header` and `restore` handle functions (wrapped so they never
-throw).
+tool does not exist.
 
 **Parameters:**
 
 - `{name}` (`string`) Exact tool name.
 
-**Returns:** (`table|nil`) Tool entry with fields { name, schema, audiences, kind?, enabled_by_default, header?, restore? }, or nil if not found.
+**Returns:** (`table|nil`) Tool entry with fields { name, schema, audiences, kind?, enabled_by_default }, or nil if not found.
 
 **Example:**
 
@@ -1038,15 +1037,19 @@ mailbox started it), `origin` and `selection`; `"TurnEnd"` carries the same fiel
 a compaction) settled, not after a config change alone, and adds `settled`;
 `"ConfigChanged"` adds `generation`, `selection` and `mode` (a `selection`
 is the model as `Agent:config` reports it);
-`"AgentClosed"` adds `lifecycle`. Tool events add `tool_id` and `tool`;
+`"AgentClosed"` adds `lifecycle`. Tool events add `tool_id` and `tool`, and
+`parent_tool_id` for a call that another call made, such as one in a `batch`
+(so `if ev.data.parent_tool_id then return end` keeps a listener on the calls
+of the model);
 `"ToolStart"` adds `summary`, the tool's header summary, which may span
 several lines (a one-line header takes the first);
 `"ToolDone"` adds `is_error` and `bytes`, the size of the text the model
-reads. A call that ran also has `input` (the input the tool received) and
+reads, or for a call that another call made, of the text that frontends show. A call that ran also has `input` (the input the tool received) and
 `duration_ms` (the execution alone, without the wait for a permission or a
 file lock). A call that never started, like a denied one, has neither.
-A call moved to the background fires no `"ToolDone"`, and neither does one
-that a cancel interrupts in the TUI.
+`background` is true for a call that ended in the background, after its turn
+went on without it. A call that a cancel interrupts in the TUI fires no
+`"ToolDone"`.
 `"CompactionStarted"` fires when any compaction begins (manual, automatic
 or before a turn; it replaces `"AutoCompacting"`) and adds `strategy`,
 `context_size` and `context_window`.
@@ -1252,10 +1255,10 @@ Layers wrap in registration order, so the last one registered runs
 first and sees the value before the others do.
 
 Makima fires two slots per tool itself: `tool.<name>.input` before
-permissions look at the call, and `tool.<name>.output` on the text it
+permissions look at the call, and `tool.<name>.output` on what it
 produced. Both take `function(prev, value, ctx)` and answer with a
-table to replace the value, nothing to leave it alone, or
-`nil, reason` to stop the call. Wrapping one costs the capability the
+table to replace the value, nothing to leave it as the other layers have
+it, or `nil, reason` to stop the call. Wrapping one costs the capability the
 tool declares, and a tool declaring none costs every permission. See
 [Hooks](/docs/hooks/).
 
@@ -1941,8 +1944,8 @@ makima.agent.call_tool({ctx}, {name}, {input}, {opts?})
 Run a tool by name and wait for the result. This is how you call built-in
 tools (like `read`, `bash`, `glob`) from Lua without going through the LLM.
 
-Live events (streaming output, annotations, cumulative usage) are delivered
-through optional callbacks while the tool runs.
+The call shows up under yours, with its own status and output. Say what such
+calls are to your tool with `children` in `register_tool`.
 
 **Parameters:**
 
@@ -1955,16 +1958,8 @@ through optional callbacks while the tool runs.
     "compact" applies model output limits and automatic RTK rewriting.
     Hooks receive the mode in both cases so presentation filters can skip
     full results. Permissions and redaction still apply in both modes.
-  - `on_live_buf` (`function?`) called with a `BufHandle` for each live buffer
-    the tool publishes. Must not yield.
-  - `on_annotation` (`function?`) called with an annotation string for each
-    annotation event. Must not yield.
-  - `on_usage` (`function?`) called with a formatted cumulative token usage
-    string. Must not yield.
 
-**Returns:** (`string?`, `string?`, `any`) Tool output text, or `(nil, err)` on
-  failure. The third value is the tool's `state` (see `register_tool`),
-  for callers that hand it back to the tool's `restore` later.
+**Returns:** (`string?`, `string?`) Tool output text, or `(nil, err)` on failure.
 
 **Example:**
 
@@ -1975,6 +1970,35 @@ local out, err = makima.agent.call_tool(ctx, "bash", {
 })
 if err then error(err) end
 print(out)
+```
+
+---
+
+### `makima.agent.refuse_call()` {#makima-agent-refuse_call}
+
+```lua
+makima.agent.refuse_call({ctx}, {name}, {input}, {reason})
+```
+
+Records a call that your tool decides not to make, so that whoever looks at
+it sees what was asked for and why it did not happen. It shows up under yours
+as a call that failed with {reason}. Nothing runs.
+
+**Parameters:**
+
+- `{ctx}` ([`LuaCtx`](#LuaCtx)) Agent context.
+- `{name}` (`string`) Tool name, as for `call_tool`.
+- `{input}` (`table|any`) The input the call would have had.
+- `{reason}` (`string`) Why the call is not made.
+
+**Returns:** (`boolean?`, `string?`) `true`, or `(nil, err)` on failure.
+
+**Example:**
+
+```lua
+if #calls > MAX_CALLS then
+  makima.agent.refuse_call(ctx, call.tool, call.input, "too many calls")
+end
 ```
 
 ---
@@ -2569,8 +2593,8 @@ agent: a new call replaces it and `nil` removes it. It lives in memory and
 is cleared when the plugin that set it unloads or reloads, or when the
 agent closes or is reactivated. Forks do not copy it.
 The hook is called as `hook(call, ctx)` with `call = { tool, tool_id,
-input, origin }` (`origin` is `"model"` or `"nested"`) and a tool handler
-ctx. It answers `nil` to run the call, `{ reject = text }` to return
+input, origin }` (`origin` is `"model"`, `"nested"` or `"plugin"`, see
+[Hooks](/docs/hooks/#tool-slots)) and a tool handler ctx. It answers `nil` to run the call, `{ reject = text }` to return
 `text` as the tool's error, `{ input = table }` to run it with that input,
 or `{ abort = reason }` to reject it, reject every call of the turn that
 has not started yet, and fail the turn with `error.kind = "aborted"`.
@@ -8462,7 +8486,7 @@ agent has no chat.
 
 - `{agent}` ([`AgentRef`](#makima-agent-AgentRef)) The agent, from `agent:ref()`, `makima.agent.root` or an entry of `agent_views`.
 
-**Returns:** (`table|nil`, `string|nil`) A `{view, agent}` entry, where `agent` is the agent's `AgentRef`, or nil and an error. `view` has `session_id`, `agent` (the agent id), `name`, `subagent`, `finished`, `status` ("idle" or "streaming"), `model` (`{ id, switch_queued }`), `thinking`, `thinking_supported?`, `fast`, `workflow`, `mode` (`{ id, label }`), `context` (`{ size, window }`), `cost?`, `retry?` (`{ message, attempt, deadline_ms }`, the deadline in unix milliseconds), `auto_scroll` and `closed`.
+**Returns:** (`table|nil`, `string|nil`) A `{view, agent}` entry, where `agent` is the agent's `AgentRef`, or nil and an error. `view` has `session_id`, `agent` (the agent id), `name`, `subagent`, `parent?` (the id of the agent that spawned it), `finished`, `status` ("idle" or "streaming"), `model` (`{ id, switch_queued }`), `thinking`, `thinking_supported?`, `fast`, `workflow`, `mode` (`{ id, label }`), `context` (`{ size, window }`), `cost?`, `retry?` (`{ message, attempt, deadline_ms }`, the deadline in unix milliseconds), `auto_scroll` and `closed`.
 
 **Example:**
 
@@ -8509,14 +8533,14 @@ makima.ui.session_view({session_id?})
 ```
 
 The view of a session: its title, focus, permissions, storage state,
-working directory and branch, costs and tasks, as the interactive
-frontend shows them.
+working directory, branch and cost, as the interactive frontend shows
+them.
 
 **Parameters:**
 
 - `{session_id?}` (`string?`) The session. Omit for the focused one.
 
-**Returns:** (`table|nil`, `string|nil`) The view, or nil and an error without an interactive UI or for an unknown session. It has `session_id`, `focused`, `title`, `displayed_agent?` (the agent whose chat is on screen, including a task picker preview), `active_agent?`, `yolo`, `restricted`, `storage` (`{ connected, since_ms?, refusal? }`), `daemon?` (`{ status, waiting_for }` once `/rc` was used: `status` is "pending" while the ukai daemon waits to take the session over, with the calls it waits for in `waiting_for`, and "attached" once it runs the session), `save_error?`, `cwd`, `branch?`, `total_cost?`, `chat_count`, `running_tasks`, `tasks_key`, `input_prefix?` ("bash" while the input starts with `!`), `restoring` and `closed`.
+**Returns:** (`table|nil`, `string|nil`) The view, or nil and an error without an interactive UI or for an unknown session. It has `session_id`, `focused`, `title`, `displayed_agent?` (the agent whose chat is on screen, including a task picker preview), `active_agent?`, `yolo`, `restricted`, `storage` (`{ connected, since_ms?, refusal? }`), `daemon?` (`{ status, waiting_for }` once `/rc` was used: `status` is "pending" while the ukai daemon waits to take the session over, with the calls it waits for in `waiting_for`, and "attached" once it runs the session), `save_error?`, `cwd`, `branch?`, `total_cost?`, `chat_count`, `input_prefix?` ("bash" while the input starts with `!`), `restoring` and `closed`.
 
 **Example:**
 
@@ -8604,6 +8628,35 @@ makima.ui.bar.set("mode", {
     makima.ui.action("mode_menu", { anchor = "mode" })
   end,
 })
+```
+
+---
+
+### `makima.ui.focus_agent()` {#makima-ui-focus_agent}
+
+```lua
+makima.ui.focus_agent({agent})
+```
+
+Switches the focused session to {agent}'s chat, closing the task switcher
+if it is open. The user sees a warning when the session shows no chat for
+that agent.
+
+**Parameters:**
+
+- `{agent}` ([`AgentRef`](#makima-agent-AgentRef)) The agent, from `agent:ref()` or an entry of `agent_views`.
+
+**Returns:** (`boolean|nil`, `string|nil`) `true` once asked, or nil and an error.
+
+**Example:**
+
+```lua
+for _, entry in ipairs(makima.ui.agent_views() or {}) do
+  if entry.view.status == "streaming" then
+    makima.ui.focus_agent(entry.agent)
+    break
+  end
+end
 ```
 
 ---
@@ -9179,15 +9232,13 @@ Supported events:
   on chrome or outside the content. Transcript buffers deliver clicks
   here; float windows deliver them from `win:recv()` as a `click` event
   that also carries `col`.
-- "change": fires synchronously after every mutation (`line`,
-  `lines`, `set_lines`). Must not yield.
 
 Calling `on()` again for the same event replaces the previous handler.
 
 **Parameters:**
 
-- `{event}` (`string`) Event name: "click" or "change".
-- `{callback}` (`function`) Handler function. For "click", receives a click-event table. For "change", receives no arguments.
+- `{event}` (`string`) Event name: "click".
+- `{callback}` (`function`) Handler function. Receives a click-event table.
 
 **Example:**
 
@@ -9195,28 +9246,6 @@ Calling `on()` again for the same event replaces the previous handler.
 buf:on("click", function(ev)
   makima.notify("Clicked row " .. ev.row)
 end)
-```
-
----
-
-### `Buf:click()` {#Buf-click}
-
-```lua
-Buf:click({ev})
-```
-
-Programmatically fires the buffer's click handler with event {ev}.
-Does nothing if no click handler is registered. Useful for testing
-or simulating user interaction from code.
-
-**Parameters:**
-
-- `{ev}` (`table`) Click event table passed to the handler.
-
-**Example:**
-
-```lua
-buf:click({ row = 1 })
 ```
 
 ---
@@ -9378,15 +9407,18 @@ closes.
   - `bar` (`string`) "top" or "bottom".
   - `side` (`string`) "left" or "right".
   - `order` (`integer`) where it sits among the items on its side, which run left to right in ascending order.
-  - `content` (`string|table`) plain text, or a list of spans. A span is `{text, style?}`, `{spinner = true, style?}`, `{countdown_to = unix_ms, style?}` (seconds left) or `{elapsed_since = unix_ms, style?}` (time passed). A style is a theme name or a `#rrggbb` color.
+  - `content` (`string|table`) plain text, or a list of spans. A span is `{text, style?}`, `{spinner = true, style?}`, `{countdown_to = unix_ms, style?}` (seconds left) or `{elapsed_since = unix_ms, style?}` (time passed). A style is a theme name or a `#rrggbb` color. The keyed form also takes `bold`, `dim` and an `id`, and writes text as `{text = "...", id = "..."}`. Once a span has an id, only the spans with one are clickable. Control characters show as spaces.
+  - `shorter` (`table?`) a list of contents to show instead when `content` is too wide. The first one that fits wins, so put the ones you prefer first.
   - `style` (`string?`) the style of spans that name none.
   - `priority` (`integer`) higher keeps its room longer when the bar is narrow. Default 0.
   - `truncate` (`string?`) "start" keeps the tail, "end" keeps the head. Absent shows the item whole or not at all.
   - `min_width` (`integer`) the narrowest a truncated item gets before it hides. Default 0.
+  - `joined` (`boolean`) leave no space between this item and the next one on its side. Default false.
   - `pinned` (`boolean`) a top item that moves to the bottom bar when the top bar has no room. Default false.
+  - `over_tasks` (`boolean`) keep it clickable while the task switcher is open. Default false.
   - `scope` (`string|table`) "global" (default) shows it everywhere, `{ session = id }` only while that session is focused, `{ agent = AgentRef }` only while that agent's chat is on screen.
   - `provider_scoped` (`boolean`) hide it after a provider change until the usage callbacks have run. Default false.
-  - `on_click` (`function?`) called when the user clicks the item.
+  - `on_click` (`function?`) called when the user clicks the item, with the `id` of the clicked span if it has one.
 
   Any other key is an error.
 
@@ -10105,11 +10137,9 @@ return M
 -- A view that can collapse wires its buf's click to `toggle`; a caller with
 -- its own click targets registers its handler after `new`, which replaces
 -- it. Click handlers get `ev.row`, a 1-based line in this buf; 0 means the
--- click landed outside it (the header). The handler lives on the buf
--- itself, so any wrapper of the same buf (a batch child's foreign handle)
--- reaches the same toggle. Expansion is never stored: the UI records
--- clicked rows and replays them through `restore` in order, so `toggle`
--- stays a pure flag flip + re-render, deterministic across replays.
+-- click landed outside it (the header). Expansion is never stored: the UI
+-- records clicked rows and replays them through `restore` in order, so
+-- `toggle` stays a pure flag flip + re-render, deterministic across replays.
 -- Async highlighting goes through `makima.async.run`; during restore the
 -- runtime runs those tasks inline before snapshotting.
 

@@ -119,6 +119,7 @@ const CLOSED_THERE: &str = "Another client closed this thread";
 const OPENING: &str = "The thread is still being opened";
 const READ_ONLY: &str = "The folder of this thread is gone, so nothing can run there";
 const DROPPED: &str = "The agent was stopped or went back, and did not get your message";
+const NO_SUCH_AGENT: &str = "This agent has said nothing yet";
 const UNKNOWN_PROMPT: &str = "This prompt is not in the history, or the field is not free";
 const NOTHING: &str = "null";
 const MAY_GO_ON: &str = "The machine did not confirm the stop, so the agent may not have stopped. Look at the thread again.";
@@ -379,10 +380,13 @@ impl Thread {
                 for (writer, call) in self.items.ask_writers(&self.journal) {
                     self.ask(turn, &call, About::Name(writer));
                 }
-                let root = self.journal.root().unwrap_or_default();
-                let is_working = self.lives.is_working(root);
+                let shown = self.agent().unwrap_or_default();
+                let lives = &self.lives;
+                let is_working = |agent: &str| lives.is_working(agent);
                 let front = self.setups.front(&self.id);
-                let views = self.setups.views(&self.id, &self.journal, is_working);
+                let views = self
+                    .setups
+                    .views(&self.id, &self.journal, &shown, is_working);
                 if let Some(views) = views {
                     self.notify(turn, &views);
                     // A plugin may look at the views when it hears of it.
@@ -739,8 +743,7 @@ impl Thread {
                         Some(workplace) => self.workplaces.insert(news.agent.clone(), workplace),
                         None => self.workplaces.remove(&news.agent),
                     };
-                    let journal = self.coming.as_ref().unwrap_or(&self.journal);
-                    self.setups.configured(journal, news);
+                    self.setups.configured(news);
                 }
             }
             SESSION_STATE => {
@@ -872,6 +875,13 @@ impl Thread {
                 Todo::Session { request, asked } => self.run(turn, request, asked),
                 Todo::NewThread => self.wanted = Some(Place::NewThread),
                 Todo::Turn { is_next } => self.turn_on(is_next),
+                Todo::Focus { agent } => {
+                    if self.journal.agents().iter().any(|known| known.id == agent) {
+                        self.turn_to(Some(agent));
+                    } else {
+                        turn.out.notice(NO_SUCH_AGENT.to_owned(), true);
+                    }
+                }
                 Todo::DeleteNewest => {
                     let agent = self.items.agent(&self.journal);
                     if let Some(id) = self.queue.newest(agent) {
@@ -963,6 +973,12 @@ impl Thread {
         self.do_dialogs(turn, composer);
     }
 
+    /// Shows this agent, or the main one.
+    fn turn_to(&mut self, agent: Option<String>) {
+        let agent = agent.filter(|agent| self.journal.root() != Some(agent));
+        self.items.turn_to(agent);
+    }
+
     /// Shows the agent after or before the one on screen.
     fn turn_on(&mut self, is_next: bool) {
         let agents = self.journal.agents();
@@ -976,8 +992,7 @@ impl Thread {
             }
         });
         if let Some(agent) = place.and_then(|place| agents.into_iter().nth(place)) {
-            let agent = Some(agent.id).filter(|id| self.journal.root() != Some(id));
-            self.items.turn_to(agent);
+            self.turn_to(Some(agent.id));
         }
     }
 
@@ -1011,7 +1026,7 @@ impl Thread {
             journal.name(&agent, &described.name);
         }
         self.lives.happened(turn.out, &agent, &happened);
-        self.setups.happened(journal, &agent, &happened.event);
+        self.setups.happened(&agent, &happened.event);
         self.calls.happened(journal, happened.event);
     }
 
@@ -1274,10 +1289,7 @@ impl Thread {
     fn act(&mut self, turn: &mut Turn<'_>, composer: &mut Composer, act: ThreadAction) {
         match act {
             ThreadAction::Earlier => self.items.earlier(),
-            ThreadAction::Agent { agent } => {
-                let agent = agent.filter(|agent| self.journal.root() != Some(agent));
-                self.items.turn_to(agent);
-            }
+            ThreadAction::Agent { agent } => self.turn_to(agent),
             ThreadAction::Look { call, is_seen } => {
                 let agent = self.agent().unwrap_or_default();
                 let asked = self.calls.look(&self.journal, &agent, &call, is_seen);

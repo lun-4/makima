@@ -10,6 +10,7 @@ use super::{LEGACY_CHILD_UNRESTORABLE, LEGACY_PLAN_SLOT, StoredMode};
 use super::{Post, StoredPost};
 use super::{Prefs, read_prefs, write_prefs};
 use crate::StateDir;
+use crate::calls::{CallEnd, CallOp, CallStart, SavedCalls};
 use crate::plans::{PLAN_STATE_KEY, PlanSlot};
 use crate::session_lock;
 use crate::session_state::{
@@ -52,9 +53,6 @@ const TEST_PROVIDER: &str = "p";
 const POST_TEXT: &str = "reviewer has findings";
 const POST_AGENT: &str = "session-reviewer";
 const POST_APPEND_COUNT: usize = 64;
-const POST_DESCENDANT: &str = "post-descendant";
-const MESSAGE_DESCENDANT: &str = "message-descendant";
-const LIVE_CHILD: &str = "live-child";
 const ORPHAN_CHILD: &str = "orphan-child";
 /// A pid no live process on this machine has.
 const FAKE_LOCK_PID: u32 = u32::MAX - 1;
@@ -202,6 +200,12 @@ fn replay_fork_metadata_and_note_id(later_history: bool) {
         context_entries(&transcript_events, root).unwrap()[0].id(),
         note_id
     );
+}
+
+/// Adds a call that ended with {output}.
+fn open_call(session: &mut TestSession, id: &str, output: Value) {
+    session.apply_call(id, CallOp::Opened(CallStart::default()));
+    session.apply_call(id, CallOp::Ended(CallEnd::of(output)));
 }
 
 /// A cut that keeps the note of a rewind keeps it as a note, while a copy
@@ -365,7 +369,7 @@ fn drafts_are_replayed_as_their_build_meant_them(
     let (_tmp, dir) = state_dir();
     let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     session.push_message(user_message("root prompt"));
-    let child = register_child(&mut session, LIVE_CHILD);
+    let child = register_child(&mut session, POST_AGENT);
     session.save(&dir).unwrap();
     let root = session.root_agent_id();
     let records: Vec<_> = drafts
@@ -630,7 +634,7 @@ fn authoritative_replacement_removes_discarded_collections_and_fences_identical_
         current.next_state_seq(),
         Some(Value::Bool(true)),
     ));
-    current.insert_tool_output(POST_AGENT.into(), Value::Bool(true));
+    open_call(&mut current, POST_AGENT, Value::Bool(true));
     current.set_subagent_messages(POST_AGENT.into(), vec![user_message(PENDING_DRAFT)]);
     current.push_post(stored_post(None, None));
     let high_water = current.sequence_high_water();
@@ -638,7 +642,7 @@ fn authoritative_replacement_removes_discarded_collections_and_fences_identical_
     current.replace_authoritative(replacement).unwrap();
     assert!(current.revision() > revision);
     assert!(!current.agents().contains_key(&child));
-    assert!(current.tool_outputs().is_empty());
+    assert!(current.calls().is_empty());
     assert!(current.subagent_messages().is_empty());
     assert!(current.posts().is_empty());
     assert_eq!(current.sequence_high_water(), high_water);
@@ -723,7 +727,6 @@ fn authoritative_replacement_keeps_removed_child_epoch_tombstones() {
     assert!(session.adopt_subagent_history(POST_AGENT.into(), &stale));
     session.replace_authoritative(replacement).unwrap();
     assert!(!session.adopt_subagent_history(POST_AGENT.into(), &stale));
-    session.prune_orphans(|_| Vec::new());
     session.replace_authoritative(session.clone()).unwrap();
     assert!(!session.adopt_subagent_history(POST_AGENT.into(), &stale));
     assert!(session.subagent_messages().is_empty());
@@ -1674,34 +1677,6 @@ fn initialize(dir: &StateDir, session: &TestSession) {
 }
 
 #[test]
-fn prune_orphans_drops_unreachable_tool_state() {
-    fn ids(m: &Value) -> Vec<String> {
-        vec![m.as_str().unwrap().to_owned()]
-    }
-    let mut session: TestSession = Session::new(ModelId::new("p", "model"), "/p");
-    session.push_message("task-live".into());
-    let live = register_child(&mut session, "task-live");
-    let stale = register_child(&mut session, "task-stale");
-    session.set_subagent_messages("task-live".into(), vec!["sub-tool".into()]);
-    session.set_subagent_messages("task-stale".into(), vec!["stale-sub-tool".into()]);
-    for id in ["task-live", "sub-tool", "stale-sub-tool", "orphan"] {
-        session.insert_tool_output(id.into(), Value::Null);
-    }
-
-    session.prune_orphans(ids);
-
-    assert_eq!(
-        session.subagent_messages().keys().collect::<Vec<_>>(),
-        ["task-live"]
-    );
-    assert!(session.agents().contains_key(&live));
-    assert!(session.agents().contains_key(&stale));
-    let mut outputs: Vec<_> = session.tool_outputs().keys().cloned().collect();
-    outputs.sort();
-    assert_eq!(outputs, ["sub-tool", "task-live"]);
-}
-
-#[test]
 fn roundtrip_save_load() {
     let (_tmp, dir) = state_dir();
     let mut session: TestSession = Session::new(
@@ -1859,10 +1834,7 @@ fn roundtrip_jsonl_incremental() {
 
     session.push_message(assistant_message("reply"));
     session.push_message(user_message("second"));
-    session.tool_outputs.insert(
-        "tool-1".into(),
-        Arc::new(serde_json::json!({"result": "ok"})),
-    );
+    open_call(&mut session, "tool-1", serde_json::json!({"result": "ok"}));
     register_child(&mut session, "sub-1");
     session.set_subagent_messages("sub-1".into(), vec![user_message("sub-prompt")]);
     session.save(&dir).unwrap();
@@ -1877,8 +1849,7 @@ fn roundtrip_jsonl_incremental() {
 
     let loaded = TestSession::load(session.id, &dir).unwrap();
     assert_eq!(loaded.messages().len(), 3);
-    assert_eq!(loaded.tool_outputs().len(), 1);
-    assert!(loaded.tool_outputs().contains_key("tool-1"));
+    assert_eq!(loaded.calls(), session.calls());
     assert_eq!(loaded.subagent_messages["sub-1"].len(), 2);
     assert_eq!(loaded.subagent_messages["sub-2"].len(), 1);
 }
@@ -1893,93 +1864,6 @@ fn stored_post(agent: Option<AgentId>, subject: Option<AgentId>) -> StoredPost {
             agent: subject.map(|id| id.to_string()),
         },
     }
-}
-
-#[test_case(false; "in_memory")]
-#[test_case(true; "reloaded")]
-fn durable_post_references_retain_transcript_keys(reload: bool) {
-    const CHILD_KEY: &str = "post-child-transcript";
-    const DESCENDANT_KEY: &str = "post-descendant-transcript";
-    const ORPHAN_KEY: &str = "post-orphan-transcript";
-    let mut session = TestSession::new(ModelId::new("p", "m"), "/project");
-    let root = AgentId::generate();
-    session.bind_root_id(root).unwrap();
-    let mut ids = Vec::new();
-    for key in [CHILD_KEY, DESCENDANT_KEY, ORPHAN_KEY] {
-        let mut record = root_record(
-            AgentId::generate(),
-            session.agent_revisions().last().unwrap().0 + 1,
-        );
-        record.parent = Some(root);
-        record.depth = 1;
-        record.transcript_key = key.into();
-        ids.push(record.id);
-        session.push_agent_revision(record.created_seq, record);
-        session.set_subagent_messages(key.into(), vec![user_message(key)]);
-    }
-    let kept = stored_post(Some(root), Some(ids[0]));
-    let nested = stored_post(Some(ids[0]), Some(ids[1]));
-    session.push_post(kept.clone());
-    session.push_post(nested.clone());
-    session.push_post(stored_post(Some(ids[2]), Some(ids[2])));
-    let (_tmp, dir) = state_dir();
-    if reload {
-        session.save(&dir).unwrap();
-        session = TestSession::load(session.id, &dir).unwrap();
-    }
-    assert_eq!(session.subagent_messages().len(), ids.len());
-    session.prune_orphans(|_| Vec::new());
-    assert_eq!(
-        session.subagent_messages()[CHILD_KEY].as_slice(),
-        [user_message(CHILD_KEY)]
-    );
-    assert_eq!(
-        session.subagent_messages()[DESCENDANT_KEY].as_slice(),
-        [user_message(DESCENDANT_KEY)]
-    );
-    assert!(!session.subagent_messages().contains_key(ORPHAN_KEY));
-    assert_eq!(session.posts(), [kept, nested]);
-}
-
-#[test]
-fn prune_orphans_retains_live_children_and_recursive_message_and_post_references() {
-    fn ids(message: &Value) -> Vec<String> {
-        message
-            .as_str()
-            .map(|id| vec![id.to_owned()])
-            .unwrap_or_default()
-    }
-    let mut session = TestSession::new(ModelId::new("p", "m"), "/project");
-    session.push_message(Value::String(POST_AGENT.into()));
-    for (id, references) in [
-        (POST_AGENT, vec![Value::String(MESSAGE_DESCENDANT.into())]),
-        (MESSAGE_DESCENDANT, vec![Value::String(POST_AGENT.into())]),
-        (POST_DESCENDANT, Vec::new()),
-        (LIVE_CHILD, Vec::new()),
-        (ORPHAN_CHILD, Vec::new()),
-    ] {
-        register_child(&mut session, id);
-        session.set_subagent_messages(id.into(), references);
-        session.insert_tool_output(id.into(), Value::Null);
-    }
-    let kept = stored_post(
-        session.child_agent(MESSAGE_DESCENDANT),
-        session.child_agent(POST_DESCENDANT),
-    );
-    let orphan = session.child_agent(ORPHAN_CHILD);
-    session.push_post(kept.clone());
-    session.push_post(stored_post(orphan, orphan));
-    session.prune_orphans_preserving(ids, &[LIVE_CHILD.into()]);
-    for id in [POST_AGENT, MESSAGE_DESCENDANT, POST_DESCENDANT, LIVE_CHILD] {
-        assert!(session.subagent_messages().contains_key(id));
-        assert!(session.tool_outputs().contains_key(id));
-    }
-    assert!(!session.subagent_messages().contains_key(ORPHAN_CHILD));
-    assert!(!session.tool_outputs().contains_key(ORPHAN_CHILD));
-    assert_eq!(session.posts(), [kept]);
-    let revision = session.revision();
-    session.prune_orphans_preserving(ids, &[LIVE_CHILD.into()]);
-    assert_eq!(session.revision(), revision);
 }
 
 #[test]
@@ -2047,7 +1931,7 @@ fn rewind_compact() {
     session.save(&dir).unwrap();
 
     session.truncate_messages(5);
-    session.tool_outputs.clear();
+    session.calls = SavedCalls::default();
     session.subagent_messages.remove("sub-1");
     session.save(&dir).unwrap();
 
@@ -2425,7 +2309,7 @@ fn list_counts_msg_records_and_ignores_other_tags() {
     s.push_message(user_message("two"));
     register_child(&mut s, "sub");
     s.set_subagent_messages("sub".into(), vec![user_message("hidden")]);
-    s.insert_tool_output("t1".into(), Value::String("output".into()));
+    open_call(&mut s, "t1", Value::String("output".into()));
     s.save(&dir).unwrap();
 
     let list = TestSession::list("/project", &dir).unwrap();
@@ -2881,7 +2765,7 @@ fn normalized_epoch_state(session: &TestSession) -> Vec<StoredStateRecord> {
 #[track_caller]
 fn assert_same_session(loaded: &TestSession, expected: &TestSession) {
     assert_eq!(loaded.messages(), expected.messages(), "messages");
-    assert_eq!(loaded.tool_outputs(), expected.tool_outputs(), "outputs");
+    assert_eq!(loaded.calls(), expected.calls(), "calls");
     assert_eq!(
         loaded.subagent_messages(),
         expected.subagent_messages(),

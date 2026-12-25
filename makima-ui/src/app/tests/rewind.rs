@@ -1,5 +1,7 @@
 use super::*;
 use crate::app::shell::ShellEvent;
+use crate::components::ToolStatus;
+use makima_storage::calls::{CallEnd, CallOp, CallStart};
 use test_case::test_case;
 
 const OLD_ANSWER: &str = "old answer";
@@ -11,7 +13,7 @@ fn double_esc_cancels_flushes_and_fails_tools() {
         text: "partial".into(),
     }));
     app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "bash".into(),
         summary: "running".into(),
         annotation: None,
@@ -19,6 +21,7 @@ fn double_esc_cancels_flushes_and_fails_tools() {
         raw_input: None,
         output: None,
         render_header: None,
+        children: None,
     }))));
 
     let actions = app.update(Msg::Key(key(KeyCode::Esc)));
@@ -263,6 +266,77 @@ fn a_failed_resend_shows_the_old_answer_again() {
     assert_eq!(app.chats[0].context_size, ANSWERED_TOKENS);
 }
 
+/// The history has only the calls of the model. Those inside them come from the
+/// saved calls, each with its own status, also when the old answer comes back.
+#[test]
+fn a_resend_redraws_the_calls_inside_a_call() {
+    const OUTER: &str = "outer";
+    const INNER: [(&str, bool); 2] = [("passed", false), ("failed", true)];
+    let mut session = AppSession::new(model_id("p/model"), "/tmp/test");
+    let mut ended = |id: &str, parent: Option<&str>, is_error| {
+        let start = CallStart {
+            parent: parent.map(str::to_owned),
+            tool: id.to_owned(),
+            ..CallStart::default()
+        };
+        session.apply_call(id, CallOp::Opened(start));
+        let end = CallEnd {
+            is_error,
+            ..CallEnd::of(ToolOutput::Plain(id.into()))
+        };
+        session.apply_call(id, CallOp::Ended(end));
+    };
+    ended(OUTER, None, false);
+    for (id, is_error) in INNER {
+        ended(id, Some(OUTER), is_error);
+    }
+    let mut app = streaming_app();
+    app.set_session_fixture(&session);
+
+    let round = [
+        Message::user("prompt".into()),
+        Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(OUTER, OUTER, serde_json::json!({}))],
+            ..Default::default()
+        },
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: OUTER.into(),
+                content: OUTER.into(),
+                is_error: false,
+            }],
+            ..Default::default()
+        },
+    ];
+    let answer = Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::Text {
+            text: OLD_ANSWER.into(),
+        }],
+        ..Default::default()
+    };
+    for history in [round.to_vec(), [&round[..], &[answer]].concat()] {
+        app.update(agent_msg(AgentEvent::HistoryRewound {
+            history: HistorySnapshot::new(history),
+            context_size: 0,
+        }));
+        let row = app.chats[0].message_at(1).unwrap();
+        assert_eq!(row.role.tool_status(), Some(ToolStatus::Success));
+        let inner: Vec<_> = row
+            .calls
+            .iter()
+            .map(|call| {
+                let failed = call.role.tool_status() == Some(ToolStatus::Error);
+                (call.role.tool_id().unwrap(), failed)
+            })
+            .collect();
+        assert_eq!(inner, INNER);
+    }
+    assert_eq!(app.chats[0].last_message_text(), OLD_ANSWER);
+}
+
 /// Only the chat has the rows of a `!` command, so a redraw keeps them, and
 /// the output of one that still runs arrives in its row.
 #[test]
@@ -284,6 +358,7 @@ fn a_resend_keeps_the_rows_of_a_running_shell_command() {
         history: HistorySnapshot::new(vec![Message::user(PROMPT.into())]),
         context_size: 0,
     }));
+    assert_eq!(app.chats[0].in_progress_count(), 1);
     app.handle_shell_event(ShellEvent::Done {
         id,
         output: OUTPUT.into(),
@@ -368,7 +443,7 @@ fn a_cancel_does_not_hide_the_cut_of_a_resend() {
     let shown: Vec<_> = (0..app.chats[0].message_count())
         .map(|index| app.chats[0].message_at(index).unwrap().text.clone())
         .collect();
-    assert_eq!(shown, [PROMPT, JOINED, CANCEL_MSG]);
+    assert_eq!(shown, [PROMPT, JOINED, CANCELLED_TEXT]);
 }
 
 #[test]

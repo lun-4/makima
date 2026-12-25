@@ -15,7 +15,7 @@
 //! | `editor` | another one for each file | `path`, `file_name`, `field`, `is_saving`, `is_unsaved`, `is_refused`, `asks_to_discard`, `problem`, `earlier` | `write` with a [`Written`], `save`, `close`, `discard` |
 //! | `view` | another one for each wish | `type`: `save`, `restore` with `scroll_top`, or `follow` | once it is done: the `WinView` for `save`, else anything |
 //! | `toasts` | 0 | a list of `ToastEntry` | `dismissed` with an `id` |
-//! | `bars` | 0 | `items`, a list of `BarEntry`, and `provider_stale` | `click` with a `handle` |
+//! | `bars` | 0 | `items`, a list of `BarEntry`, and `provider_stale` | `click` with a `handle`, and with the `id` of the `span` if that has one |
 //! | `hints` | 0 | a list of `HintEntry` | |
 //! | `keymaps` | 0 | a list of `KeymapEntry` | `press` with a `key`, a `KeyEvent`, or `run` with an `id` |
 //! | `title` | 0 | what a plugin calls the window of the app | |
@@ -133,6 +133,10 @@ pub(crate) enum Todo {
     /// Show the agent after or before the one on screen.
     Turn {
         is_next: bool,
+    },
+    /// Show this agent.
+    Focus {
+        agent: String,
     },
     /// Delete what waits last.
     DeleteNewest,
@@ -389,8 +393,10 @@ enum ToastNews {
 }
 
 #[derive(Serialize)]
-struct Handle {
+struct BarPart {
     handle: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    span: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -452,6 +458,8 @@ record! {
 record! {
     struct Clicked {
         handle: u32,
+        /// The part of the item that has a name of its own.
+        span: Option<String>,
     }
 }
 
@@ -778,6 +786,7 @@ impl Surfaces {
                 };
                 self.todos.push(recall);
             }
+            (ScreenAct::Focus { agent }, None) => self.todos.push(Todo::Focus { agent }),
             (ScreenAct::PromptRemoved, None) => self.todos.push(Todo::HistoryChanged),
             (_, Some(request)) if !self.is_rich => {
                 self.refuse(request, NO_CLIENT_ATTACHED_CODE, NOT_HERE.to_owned());
@@ -983,8 +992,8 @@ impl Surfaces {
                 }
             }
             BAR_LIST => {
-                if let Some(Clicked { handle }) = read(out, name, event) {
-                    self.tell(BAR_CLICK, &Handle { handle });
+                if let Some(Clicked { handle, span }) = read(out, name, event) {
+                    self.tell(BAR_CLICK, &BarPart { handle, span });
                 }
             }
             KEYMAP_LIST => {
@@ -2039,10 +2048,13 @@ mod tests {
                 side: BarSide::Left,
                 order: 1,
                 content: Vec::new(),
+                shorter: Vec::new(),
                 priority: 0,
                 truncate: None,
                 min_width: 0,
+                joined: false,
                 pinned: false,
+                over_tasks: false,
                 scope,
                 provider_scoped: false,
             },
@@ -2070,8 +2082,12 @@ mod tests {
         assert_eq!(handles(&mut worker), [1, 3]);
         OTHER.clone_into(&mut worker.agent);
         assert_eq!(handles(&mut worker), [1, 4]);
-        worker.user(BAR_LIST, ONLY, &json!({ "type": "click", "handle": 4 }));
-        assert_eq!(worker.todos(), [tell(BAR_CLICK, &BarClick { handle: 4 })]);
+        for span in [None, Some("segment".to_owned())] {
+            let click = json!({ "type": "click", "handle": 4, "span": span });
+            worker.user(BAR_LIST, ONLY, &click);
+            let expected = BarClick { handle: 4, span };
+            assert_eq!(worker.todos(), [tell(BAR_CLICK, &expected)]);
+        }
     }
 
     fn key(code: KeyCode, ctrl: bool, shift: bool) -> KeyEvent {

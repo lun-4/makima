@@ -36,7 +36,7 @@ use std::{
     sync::{Arc, LazyLock, Mutex, MutexGuard, Weak},
     task::{Context, Poll},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tracing::warn;
 
@@ -106,6 +106,9 @@ struct Request {
     payload: Payload,
     guard: Option<SessionPublicationGuard>,
     reply: Reply,
+    /// How long the request can wait for others to be written with. `None` for
+    /// one that cannot, which also ends the wait of those before it.
+    due: Option<Instant>,
 }
 
 enum Payload {
@@ -276,6 +279,12 @@ impl SessionWriter {
         self.enqueue(Payload::Records(records), None)
     }
 
+    /// Like [`Self::append`] for records that can wait for company until {due}.
+    /// Whatever is queued behind them takes them along.
+    pub(crate) fn append_by(&self, records: Vec<Record>, due: Instant) -> Receipt {
+        self.enqueue_by(Payload::Records(records), None, Some(due))
+    }
+
     pub(crate) fn append_fork(&self, record: Record) -> Receipt {
         self.enqueue(Payload::Fork(Box::new(record)), None)
     }
@@ -321,6 +330,15 @@ impl SessionWriter {
     }
 
     fn enqueue(&self, payload: Payload, guard: Option<SessionPublicationGuard>) -> Receipt {
+        self.enqueue_by(payload, guard, None)
+    }
+
+    fn enqueue_by(
+        &self,
+        payload: Payload,
+        guard: Option<SessionPublicationGuard>,
+        due: Option<Instant>,
+    ) -> Receipt {
         let guard = guard.or_else(|| self.0.publication_guard.lock_unpoisoned().clone());
         let (reply, response) = flume::bounded(1);
         let count = payload.count();
@@ -330,6 +348,7 @@ impl SessionWriter {
             payload,
             guard,
             reply,
+            due,
         });
         if sent.is_err() {
             status.unsaved_records -= count;
@@ -604,7 +623,30 @@ impl Actor {
             }
         }
         self.pending.extend(self.rx.try_iter());
+        while let Some(due) = self.can_wait_until()
+            && let Some(request) = self.request_before(due).await
+        {
+            self.pending.push_back(request);
+            self.pending.extend(self.rx.try_iter());
+        }
         !self.close_if_requested()
+    }
+
+    /// When the first of the queued requests is due. `None` when one of them
+    /// cannot wait, as that is less than any time.
+    fn can_wait_until(&self) -> Option<Instant> {
+        let due = self.pending.iter().map(|request| request.due);
+        due.min().flatten()
+    }
+
+    /// The next request, if one comes before {due}.
+    async fn request_before(&self, due: Instant) -> Option<Request> {
+        let request = async { self.rx.recv_async().await.ok() };
+        smol::future::or(request, async {
+            smol::Timer::at(due).await;
+            None
+        })
+        .await
     }
 
     /// A close discards whatever is still queued, wherever it sits.
@@ -715,6 +757,7 @@ impl Actor {
             payload,
             guard,
             reply,
+            ..
         } = self.pending.pop_front()?;
         if let Payload::Settle = payload {
             let _ = reply.send(Ok(AppendAck {

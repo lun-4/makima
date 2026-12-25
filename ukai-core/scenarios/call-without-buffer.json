@@ -1,6 +1,6 @@
 {
-  "about": "a call that prints without a drawing shows its last lines",
-  "behaviour": ["items-8"],
+  "about": "a call that draws nothing lists the calls that it makes while it runs",
+  "behaviour": ["items-14"],
   "steps": [
     {"include": "parts/open-agents.json"},
     {"on": "thread", "say": [
@@ -16,7 +16,11 @@
       {"jsonrpc": "2.0", "method": "_makima/session/event", "params": {"session_id": "CiM72dBSt6P8sSWsNGc6F", "event": {"type": "tool_start", "id": "call_2", "tool": "bash", "summary": "touch started; for i in $(seq 20); do echo line $i; done; until [ -e go ]; do sleep 0.01; done; echo went", "raw_input": {"command": "touch started; for i in $(seq 20); do echo line $i; done; until [ -e go ]; do sleep 0.01; done; echo went"}}, "work": {"agent": "CiM72dnvDAyAxKhRWZEBu", "kind": {"type": "turn", "operation": 1, "turn": "CiM72dssrYGaSQSJso3ZU"}, "presentation": 1}}},
       {"jsonrpc": "2.0", "method": "_makima/session/event", "params": {"session_id": "CiM72dBSt6P8sSWsNGc6F", "event": {"type": "tool_execution_start", "id": "call_1"}, "work": {"agent": "CiM72dnvDAyAxKhRWZEBu", "kind": {"type": "turn", "operation": 1, "turn": "CiM72dssrYGaSQSJso3ZU"}, "presentation": 1}}}
     ]},
-    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/event", "params": {"session_id": "CiM72dBSt6P8sSWsNGc6F", "event": {"type": "tool_output", "id": "call_2", "content": "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\nline 9\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\nline 16\nline 17\nline 18\nline 19\nline 20"}, "work": {"agent": "CiM72dnvDAyAxKhRWZEBu", "kind": {"type": "turn", "operation": 1, "turn": "CiM72dssrYGaSQSJso3ZU"}, "presentation": 1}}}},
-    {"see": {"thread": {"items": [{}, {}, {"call": "call_2", "last_line": "line 20"}]}}}
+    {"on": "thread", "say": [
+      {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM72dBSt6P8sSWsNGc6F", "live": true, "record": {"t": "call", "id": "nested_1", "d": {"op": "opened", "parent": "call_2", "tool": "read", "summary": "notes.txt"}}}},
+      {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM72dBSt6P8sSWsNGc6F", "live": true, "record": {"t": "call", "id": "nested_1", "d": {"op": "ended", "is_error": true}}}},
+      {"jsonrpc": "2.0", "method": "_makima/journal", "params": {"session_id": "CiM72dBSt6P8sSWsNGc6F", "live": true, "record": {"t": "call", "id": "nested_2", "d": {"op": "opened", "parent": "call_2", "tool": "read", "summary": "main.rs"}}}}
+    ]},
+    {"see": {"thread": {"items": [{}, {}, {"call": "call_2", "text": "read notes.txt: failed\nread main.rs ..."}]}}}
   ]
 }

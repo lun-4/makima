@@ -4837,6 +4837,7 @@ dependencies = [
  "ukai-client",
  "ukai-core-host",
  "ukai-protocol",
+ "unicode-segmentation",
  "unicode-width",
  "wait-timeout",
  "windows-sys 0.61.2",

@@ -454,8 +454,9 @@ pub enum WinEvent {
     Paste {
         text: String,
     },
+    /// `row` is a line of the buffer, `col` a column on the screen.
     Click {
-        row: u16,
+        row: u32,
         col: u16,
     },
     Close,
@@ -560,8 +561,8 @@ pub struct ProviderUsageAck {
 /// UI; `makima.fn.winsaveview` is what puts it in Vim's 1-based shape.
 /// `auto_scroll` is true while the transcript follows streaming output.
 pub struct WinView {
-    pub scroll_top: u16,
-    pub line_count: u16,
+    pub scroll_top: u32,
+    pub line_count: u32,
     pub height: u16,
     pub auto_scroll: bool,
 }
@@ -668,8 +669,10 @@ pub enum UiAction {
         reply_tx: flume::Sender<WinView>,
     },
     WinRestView {
-        scroll_top: u16,
+        scroll_top: u32,
     },
+    /// Switches the focused session to this agent's chat.
+    FocusAgent(makima_agent::AgentId),
     /// Answers with the stored prompts, oldest first.
     ListInputHistory {
         reply_tx: flume::Sender<Result<Arc<Vec<HistoryEntry>>, String>>,

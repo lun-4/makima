@@ -34,7 +34,7 @@ use crate::protocol::{
     PROTOCOL_MISMATCH, PROTOCOL_VERSION, Request, RpcError, RpcRequest, RpcResponse, STORE_PATH,
     UNAUTHORIZED, UNAUTHORIZED_MSG, Welcome, generate_token, mismatch_message, ws_config,
 };
-use crate::server::{Limits, Server};
+use crate::server::{Limits, NOT_READING, Server};
 
 const LOOPBACK: &str = "127.0.0.1:0";
 const PID: u32 = 11;
@@ -58,6 +58,8 @@ const SMALL_REPLY_BYTES: usize = 4096;
 const ONE_RECORD_PAGE_BYTES: usize = 1;
 const BIG_RECORD_BYTES: usize = 4 << 20;
 const UNREAD_REQUESTS: u64 = 32;
+/// A page from the start ends after the header when the next record is big.
+const HEADER_ORD: u64 = 0;
 /// Records of `BIG_RECORD_BYTES` in one append: more than loopback socket
 /// buffers hold, under `MAX_MESSAGE_BYTES`.
 const STALLING_RECORDS: usize = 8;
@@ -1328,10 +1330,14 @@ fn records_page_is_capped_by_the_server() {
     running.stop();
 }
 
+/// Each reply is a page with the big record alone, and calls run one at a time,
+/// so only replies stuck in the socket can fill the queue. A client that misses
+/// pings is dropped as well, so the reason counts.
 #[test]
 fn client_that_does_not_read_is_dropped() {
     let harness = Harness::with_limits(Limits {
         outbound_queue: 1,
+        max_calls: 1,
         ..Limits::default()
     });
     let running = harness.start();
@@ -1358,7 +1364,7 @@ fn client_that_does_not_read_is_dropped() {
                 id,
                 Request::Records {
                     session_id: SESSION.to_owned(),
-                    after_ord: None,
+                    after_ord: Some(HEADER_ORD),
                     limit_bytes: usize::MAX,
                 },
             );
@@ -1369,7 +1375,7 @@ fn client_that_does_not_read_is_dropped() {
         ws
     });
 
-    assert!(closed.wait_timeout(TEST_WAIT).is_some());
+    assert_eq!(closed.wait_timeout(TEST_WAIT), Some(NOT_READING));
     running.stop();
 }
 

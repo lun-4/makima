@@ -86,7 +86,7 @@ fn app_with_open_picker(id: PickerId) -> App {
                     let _ = app.tick();
                     app.file_picker
                         .content_len()
-                        .is_some_and(|rows| rows >= ROWS as u16)
+                        .is_some_and(|rows| rows >= ROWS as u32)
                 },
                 FILES_NEVER_LISTED,
             );

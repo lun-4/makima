@@ -24,7 +24,7 @@ pub(crate) const REPLACEMENT_IN_PROGRESS: &str =
     "This tab is opening another session; your prompt is kept";
 pub(crate) const EMPTY_PROMPT_ERR: &str = "prompt is empty";
 const TAKEN_BACK: &str = "You wrote something else meanwhile";
-pub(crate) const NO_SUBAGENT_ERR: &str = "subagent is no longer accepting messages";
+pub(crate) const CLOSED_AGENT_ERR: &str = "This agent is no longer accepting messages";
 
 pub(crate) struct QueuedMessage {
     pub(crate) text: String,
@@ -363,7 +363,7 @@ impl App {
             .filter(|agent| self.chat_key(*agent).is_none() || !self.agent_closed(*agent))
             .filter(|agent| self.queue.input(*agent).is_some())
         else {
-            return SubmitOutcome::Rejected(NO_SUBAGENT_ERR.into());
+            return SubmitOutcome::Rejected(CLOSED_AGENT_ERR.into());
         };
         let input = self.build_agent_input(&msg);
         match self.admit_user_turn(agent, input, msg.text) {
@@ -387,7 +387,7 @@ impl App {
         if let Some(reason) = self.phase.refusal() {
             return Err(reason.into());
         }
-        let session = self.queue.session().ok_or(NO_SUBAGENT_ERR)?;
+        let session = self.queue.session().ok_or(CLOSED_AGENT_ERR)?;
         let images = input.images.clone();
         let sent = input.message.clone();
         let AgentInput {

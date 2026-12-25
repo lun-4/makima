@@ -370,9 +370,10 @@ impl LuaPort {
         self.tell::<KEYMAP_PRESS>(&KeymapPress { id, target })
     }
 
-    /// Runs the `on_click` of the bar item with {handle}.
-    pub fn click_region(&self, handle: u32) {
-        self.tell::<BAR_CLICK>(&BarClick { handle });
+    /// Runs the `on_click` of the bar item with {handle}, on its span named
+    /// {span} when the click hit one.
+    pub fn click_region(&self, handle: u32, span: Option<String>) {
+        self.tell::<BAR_CLICK>(&BarClick { handle, span });
     }
 
     /// Reports that toast {id} was dismissed or that its timer ran out.
@@ -472,11 +473,13 @@ impl LuaPort {
             agent,
             clicks,
             theme,
+            header_only,
         } = request;
         let params = ToolBodyParams {
             id: id.clone(),
             agent,
             clicks: click_targets(clicks),
+            header_only,
         };
         self.request::<TOOL_BODY>(&params, move |body| {
             match body {

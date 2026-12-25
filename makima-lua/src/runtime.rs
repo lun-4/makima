@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use makima_agent::AgentId;
 use makima_agent::cancel::CancelToken;
 use makima_agent::prompt::{PromptId, Slot};
-use makima_agent::tools::hook::Authority;
+use makima_agent::tools::hook::{Authority, HookStage};
 use mlua::RegistryKey;
 
 use serde_json::Value;
@@ -55,9 +55,7 @@ pub(crate) use self::commands::{
 pub(crate) mod test_util;
 pub(crate) use self::gate::{MutationGuard, under_inflight_slot, validate_fs_mutation};
 pub use self::restore::RestoreItem;
-pub(crate) use self::restore::{
-    ClickFallback, RestoreReply, RestoreSink, send_live_body, send_render_event,
-};
+pub(crate) use self::restore::{ClickFallback, RestoreReply, RestoreSink};
 
 pub const COMMAND_HANDLER_UNAVAILABLE: &str = "command handler is unavailable";
 static NEXT_COMMAND_GENERATION: AtomicU64 = AtomicU64::new(1);
@@ -109,6 +107,7 @@ pub(crate) type PromptHintCallbacks = BTreeMap<Arc<str>, Vec<PromptHintRegistrat
 pub(crate) type PendingPromptHintCallbacks = Arc<Mutex<PromptHintCallbacks>>;
 
 pub(crate) struct HookRun {
+    pub stage: HookStage,
     pub slot: String,
     pub authority: Authority,
     /// The filtered call's own cancellation and window, so a layer that parks
@@ -129,12 +128,6 @@ pub(crate) struct PreToolHookRun {
 
 /// Names this host to the graphs it observes, so each graph feeds it once.
 pub(crate) struct HostId(pub(crate) u64);
-
-#[derive(Clone)]
-pub struct LiveCtx {
-    pub event_tx: makima_agent::EventSender,
-    pub tool_use_id: String,
-}
 
 #[cfg(test)]
 mod tests;

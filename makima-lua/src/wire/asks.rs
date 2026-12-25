@@ -75,22 +75,27 @@ impl Ask {
     fn of(session_id: &str, envelope: &Envelope) -> Option<Self> {
         let (key, kind) = match &envelope.event {
             AgentEvent::PermissionRequest {
-                id,
+                call,
                 ask,
                 tool,
                 scopes,
+                ..
             } => (
                 ask,
                 AskKind::Permission {
-                    id: id.clone(),
+                    id: call.id.clone(),
                     tool: tool.to_string(),
                     scopes: scopes.clone(),
                 },
             ),
-            AgentEvent::Question { id, ask, questions } => (
+            AgentEvent::Question {
+                call,
+                ask,
+                questions,
+            } => (
                 ask,
                 AskKind::Question {
-                    id: id.clone(),
+                    id: call.id.clone(),
                     questions: questions.clone(),
                 },
             ),

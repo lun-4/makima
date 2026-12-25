@@ -7,6 +7,7 @@
 
 use std::future::pending;
 use std::sync::Arc;
+use std::time::Instant;
 
 use event_listener::EventListener;
 use futures_lite::future::{block_on, or, poll_once};
@@ -344,11 +345,24 @@ impl SessionJournal {
     /// Queues {record} for the writer. A nonpersistent journal keeps none, so
     /// only its feeds get it.
     pub(super) fn push_record(&self, state: &mut JournalState, record: JournalSessionRecord) {
+        self.push_records(state, vec![record], None);
+    }
+
+    /// As [`Self::push_record`]. The writer may wait for others until {due}, the
+    /// feeds do not.
+    pub(super) fn push_records(
+        &self,
+        state: &mut JournalState,
+        records: Vec<JournalSessionRecord>,
+        due: Option<Instant>,
+    ) {
         if self.persistent {
-            state.unwritten.push(record);
-            Self::emit_unwritten(state);
+            state.unwritten.extend(records);
+            Self::emit_unwritten_by(state, due);
         } else if !state.feeds.is_empty() {
-            Self::feed(state, record);
+            for record in records {
+                Self::feed(state, record);
+            }
         }
     }
 

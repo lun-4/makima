@@ -2,6 +2,7 @@ use crate::click::{ClickTarget, HitTarget};
 use crate::components::hint_line;
 use crate::components::keybindings::key;
 use crate::components::modal::{framed_height, render_form};
+use crate::components::scrollbar::saturating_u16;
 use crate::theme::{self, Theme};
 use crate::wrap::Measure;
 
@@ -273,7 +274,7 @@ impl PlanForm {
         let inner = Rect::new(area.x + 1, area.y + 1, width, area.height.saturating_sub(2));
         let mut hits = Vec::new();
         for (index, line) in lines.iter().enumerate() {
-            let rows = measure.rows(line).max(1);
+            let rows = saturating_u16(measure.rows(line).max(1));
             let line_area =
                 Rect::new(inner.x, inner.y.saturating_add(row), width, rows).intersection(inner);
             let menu_row = match index {
@@ -467,7 +468,7 @@ fn selected_prefix(t: &Theme, is_selected: bool) -> (&'static str, Style) {
 mod tests {
     use super::{
         MODEL_ROW, ModelSelectionPatch, PlanForm, PlanFormAction, USE_CURRENT_LABEL,
-        USE_CURRENT_ROW,
+        USE_CURRENT_ROW, saturating_u16,
     };
     use crate::click::ClickTarget;
     use crate::components::keybindings::key;
@@ -584,10 +585,10 @@ mod tests {
         let mut measure = Measure::new(inner_width);
         let mut y = 1;
         for line in lines.iter().take(MODEL_ROW + 1) {
-            y += measure.rows(line).max(1);
+            y += saturating_u16(measure.rows(line).max(1));
         }
         if has_options {
-            let summary_height = measure.rows(&lines[MODEL_ROW + 1]).max(1);
+            let summary_height = saturating_u16(measure.rows(&lines[MODEL_ROW + 1]).max(1));
             let summary_area = Rect::new(1, y, inner_width, summary_height);
             assert!(hits.iter().all(|hit| !hit.rect.intersects(summary_area)));
             y += summary_height;

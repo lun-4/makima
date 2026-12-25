@@ -138,6 +138,7 @@ pub(in crate::wire) fn wire_click(click: ToolClickRequest) -> ToolClick {
                 agent,
                 clicks,
                 theme,
+                header_only: _,
             },
         detached,
     } = click;
@@ -167,6 +168,7 @@ pub(in crate::wire) fn clicked(click: ToolClick) -> ToolClickRequest {
             agent,
             clicks: click_rows(clicks),
             theme,
+            header_only: false,
         },
         detached,
     }

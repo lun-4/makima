@@ -90,7 +90,14 @@ impl Lives {
                 let has_missed = self.missed.remove(agent);
                 add(&mut self.goes_on(agent).thinking, text, has_missed);
             }
-            Happening::CallComing { id, name } => {
+            // What a call makes is not what the model writes.
+            Happening::CallComing {
+                parent: Some(_), ..
+            }
+            | Happening::CallStarted {
+                parent: Some(_), ..
+            } => {}
+            Happening::CallComing { id, name, .. } => {
                 let call = (id.clone(), name.clone());
                 self.goes_on(agent).coming.push(call);
             }

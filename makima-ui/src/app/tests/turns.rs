@@ -40,7 +40,7 @@ fn mailbox_wake_starts_without_an_empty_user_bubble() {
 
     assert_eq!(app.run_id, RUN_ID);
     assert_eq!(app.status, Status::Streaming);
-    assert!(app.main_chat().segment_search_texts().is_empty());
+    assert!(app.main_chat().search_texts().is_empty());
 }
 
 #[test_case(with_text as fn(&mut App)  ; "clears_text")]
@@ -372,7 +372,12 @@ fn buffered_mixed_fifo_presentations_preserve_prior_bubbles_and_cancel_fence(can
     if cancel {
         assert_eq!(
             shown_from(&mut app, before),
-            ["input a", "earlier deferred input", "input b", CANCEL_MSG]
+            [
+                "input a",
+                "earlier deferred input",
+                "input b",
+                CANCELLED_TEXT
+            ]
         );
         assert_eq!(app.status, Status::Idle);
         assert_eq!(app.run_id, SECOND_RUN + 1);
@@ -393,7 +398,7 @@ fn shown_from(app: &mut App, start: usize) -> Vec<String> {
 
 /// The cancelled run reports a message that had joined it only after the
 /// cancel, when the next prompt may be on screen already.
-#[test_case(false, &[FIRST, JOINED, CANCEL_MSG, NEXT]; "above_the_notice")]
+#[test_case(false, &[FIRST, JOINED, CANCELLED_TEXT, NEXT]; "above_the_notice")]
 #[test_case(true, &[]; "not_twice_after_a_reload")]
 fn a_message_that_joined_a_cancelled_run_is_shown(reloaded: bool, expected: &[&str]) {
     const RUN_ID: u64 = 7;
@@ -718,7 +723,7 @@ fn focused_retry_tracks_only_target_until_request_progress(child: bool) {
 fn retry_clears_in_progress_tools() {
     let mut app = streaming_app();
     app.update(agent_msg(AgentEvent::ToolPending {
-        id: "t1".into(),
+        call: "t1".into(),
         name: "bash".into(),
     }));
     assert_eq!(app.chats[0].in_progress_count(), 1);
@@ -811,13 +816,15 @@ fn search_reaches_output_that_lands_in_an_existing_segment() {
     app.update(Msg::Key(kb::SEARCH.to_key_event()));
 
     app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        id: "tool-1".into(),
+        call: "tool-1".into(),
         tool: "bash".into(),
         output: ToolOutput::Plain(LATE_TEXT.into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     }))));
     rendered(&mut app);
     for c in LATE_TEXT.chars() {
@@ -825,7 +832,7 @@ fn search_reaches_output_that_lands_in_an_existing_segment() {
     }
 
     assert!(
-        app.search_modal.current_segment_index().is_some(),
+        app.search_modal.current_row().is_some(),
         "search must see output that landed in a segment opened before it"
     );
 }
@@ -853,7 +860,7 @@ fn search_reaches_output_that_lands_while_the_modal_is_open(status: Status) {
     }
 
     assert!(
-        app.search_modal.current_segment_index().is_some(),
+        app.search_modal.current_row().is_some(),
         "search must see the message that arrived after the modal opened"
     );
 }

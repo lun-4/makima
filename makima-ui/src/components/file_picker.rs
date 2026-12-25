@@ -23,7 +23,7 @@ use crate::components::list_view::{
 };
 use crate::components::modal::Modal;
 use crate::components::picker::{Picker, PickerList};
-use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u16};
+use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u32};
 use crate::repaint::{Cadence, Dirty};
 use crate::text_buffer::TextBuffer;
 use crate::theme;
@@ -292,7 +292,7 @@ impl FilePickerModal {
         s.search_line().click(&mut s.search, s.input_area, pos)
     }
 
-    pub fn scroll_to_line(&mut self, line: u16) {
+    pub fn scroll_to_line(&mut self, line: u32) {
         let Some(s) = &mut self.session else { return };
         let content_rows = s.content_rows();
         s.viewport.scroll_to(line, content_rows);
@@ -329,16 +329,16 @@ impl FilePickerModal {
         hits
     }
 
-    pub fn scroll_line(&self) -> u16 {
+    pub fn scroll_line(&self) -> u32 {
         self.session
             .as_ref()
-            .map_or(0, |s| saturating_u16(s.viewport.offset))
+            .map_or(0, |s| saturating_u32(s.viewport.offset))
     }
 
-    pub fn content_len(&self) -> Option<u16> {
+    pub fn content_len(&self) -> Option<u32> {
         self.session
             .as_ref()
-            .map(|s| saturating_u16(s.content_rows()))
+            .map(|s| saturating_u32(s.content_rows()))
     }
 
     pub fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
@@ -351,7 +351,7 @@ impl FilePickerModal {
             }
         };
 
-        let match_count = saturating_u16(s.matches.len());
+        let match_count = saturating_u32(s.matches.len());
         let title = if s.walking { TITLE_WALKING } else { TITLE };
 
         let has_query_without_matches = s.matches.is_empty() && !s.search.value().is_empty();
@@ -365,7 +365,11 @@ impl FilePickerModal {
             title,
             size: &mut s.size,
         };
-        let (popup, inner) = modal.render(frame, area, content_rows.saturating_add(SEARCH_ROW));
+        let (popup, inner) = modal.render(
+            frame,
+            area,
+            content_rows.saturating_add(u32::from(SEARCH_ROW)),
+        );
         s.inner_area = inner;
         let follow_selection = s.viewport.height == 0 || s.viewport.is_visible(s.viewport.selected);
         let viewport_height = inner.height.saturating_sub(SEARCH_ROW) as usize;
@@ -391,8 +395,8 @@ impl FilePickerModal {
             render_vertical_scrollbar(
                 frame,
                 list_area,
-                saturating_u16(content_len),
-                saturating_u16(s.viewport.offset),
+                saturating_u32(content_len),
+                saturating_u32(s.viewport.offset),
             )
         } else {
             None
@@ -433,15 +437,15 @@ impl PickerList for FilePickerModal {
         self.scroll(delta);
     }
 
-    fn content_len(&self) -> Option<u16> {
+    fn content_len(&self) -> Option<u32> {
         self.content_len()
     }
 
-    fn scroll_line(&self) -> u16 {
+    fn scroll_line(&self) -> u32 {
         self.scroll_line()
     }
 
-    fn scroll_to_line(&mut self, line: u16) {
+    fn scroll_to_line(&mut self, line: u32) {
         self.scroll_to_line(line);
     }
 }
@@ -659,17 +663,18 @@ mod tests {
 
     #[test_case(u16::MAX as usize; "maximum")]
     #[test_case(u16::MAX as usize + 2; "over_maximum")]
-    fn large_picker_saturates_rendered_ranges(count: usize) {
+    fn large_picker_keeps_its_full_range(count: usize) {
         let mut picker = picker_with_matches(count);
         picker.session.as_mut().unwrap().viewport.offset = count - 1;
-        assert_eq!(picker.scroll_line(), saturating_u16(count - 1));
+        assert_eq!(picker.scroll_line() as usize, count - 1);
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal
             .draw(|frame| {
                 picker.view(frame, frame.area());
             })
             .unwrap();
-        assert_eq!(picker.content_len(), Some(u16::MAX));
+        let content_rows = picker.session.as_ref().unwrap().content_rows();
+        assert_eq!(picker.content_len(), Some(content_rows as u32));
         assert!(picker.scrollbar_hit.is_some());
         assert_eq!(picker.session.as_ref().unwrap().matches.len(), count);
     }
@@ -701,7 +706,7 @@ mod tests {
         picker.handle_key(key(KeyCode::Down));
         render(&mut picker, 18);
         assert_eq!(picker.row_hits.first().unwrap().1, 1);
-        picker.scroll_to_line(u16::MAX);
+        picker.scroll_to_line(u32::MAX);
         render(&mut picker, 24);
         let session = picker.session.as_ref().unwrap();
         assert_eq!(session.viewport.offset, 40 - session.viewport.height);

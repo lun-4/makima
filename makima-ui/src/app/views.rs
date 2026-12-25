@@ -18,7 +18,6 @@ use super::App;
 use super::mode::Mode;
 use super::session_state::ConfigSource;
 use crate::components::Status;
-use crate::components::keybindings::key;
 
 impl App {
     /// Fills {view} with chat {index}, which must be bound to an agent.
@@ -64,6 +63,7 @@ impl App {
         }
         set_text(&mut view.name, &chat.name);
         view.subagent = chat.subagent_id.is_some();
+        set_opt_display(&mut view.parent, chat.parent_agent_id);
         view.finished = chat.is_finished();
         view.status = if streaming {
             AgentStatus::Streaming
@@ -142,13 +142,6 @@ impl App {
         }
         view.total_cost = self.session_cost();
         view.chat_count = self.chats.len();
-        view.running_tasks = self
-            .chats
-            .iter()
-            .skip(1)
-            .filter(|chat| !chat.is_finished())
-            .count();
-        view.tasks_key = key::TASKS.label.into();
         view.input_prefix = self.is_bash_input().then_some(InputPrefix::Bash);
         view.restoring = self.restoring.load(Ordering::Relaxed);
         view.closed = false;

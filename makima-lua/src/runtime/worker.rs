@@ -787,7 +787,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             })
                             .detach();
                         }
-                        Request::ClickRegion { id, client } => {
+                        Request::ClickRegion { id, span, client } => {
                             if let Some((func, plugin)) = bar::click_callback(&rt.lua, id) {
                                 let owner = crate::orchestration::plugin_authority(&rt.lua, plugin.clone());
                                 let mut cell = TaskCell::new(CancelToken::none(), None, None);
@@ -799,7 +799,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                     let slot = Some(g.acquire().await);
                                     let run = async {
                                         bind_plugin_owner(&lua, plugin, owner)?;
-                                        func.call_async::<()>(()).await
+                                        func.call_async::<()>(span).await
                                     };
                                     let call = covered(slot, ScopedFuture::new(lua.clone(), handle, run));
                                     if let Err(e) = call.await {

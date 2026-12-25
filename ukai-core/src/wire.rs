@@ -412,13 +412,28 @@ tagged! {
         "fork" => Fork { agent: String, target: Option<String>, note_id: String },
         "post" => Post { posted = "d": Posted },
         "state" => State { state = "d": StateRecord },
+        // Of a makima from before calls had records of their own.
         "out" => Out { call = "id": String },
+        "call" => Call { id: String, op = "d": CallOp },
         "usage" => Usage { models = "usage_by_model": Vec<ModelSpent> = default },
         "meta" => Meta {
             context_size: Option<u32>,
             models = "usage_by_model": Vec<ModelSpent> = default,
         },
         "title" => Title { title: String },
+    }
+}
+
+tagged! {
+    /// Of `makima_storage::calls::CallOp`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) enum CallOp by "op" {
+        "opened" => Opened {
+            parent: Option<String>,
+            tool: String,
+            summary: String = default,
+        },
+        "ended" => Ended { is_error: bool = default },
     }
 }
 
@@ -786,24 +801,24 @@ tagged! {
     pub(crate) enum Happening by "type" {
         "text_delta" => Text { text: String },
         "thinking_delta" => Thinking { text: String },
-        "tool_pending" => CallComing { id: String, name: String },
-        "tool_start" => CallStarted { id: String, summary: String, annotation: Option<String> },
-        "tool_output" => CallPrinted { id: String, content: String },
+        // The parent is the call that made this one.
+        "tool_pending" => CallComing { id: String, parent: Option<String>, name: String },
+        "tool_start" => CallStarted {
+            id: String,
+            parent: Option<String>,
+            summary: String,
+            annotation: Option<String>,
+        },
         "live_tool_buf" => CallShows { id: String, buffer: Buffer },
         "tool_snapshot" => CallDrawn { id: String, snapshot: Buffer },
+        "tool_body_cleared" => CallUndrawn { id: String },
         "tool_done" => CallDone {
             id: String,
             is_error: bool,
             annotation: Option<String>,
             run: Option<ToolRun>,
+            answers: String = default,
         },
-        "background_done" => JobDone {
-            id: String,
-            is_error: bool,
-            annotation: Option<String>,
-            run: Option<ToolRun>,
-        },
-        "background_lost" => JobLost { id: String, reason: String },
         "turn_complete" => AnswerDone {
             context_size: Option<u32>,
             context_window: u32 = default,
@@ -1812,6 +1827,7 @@ tagged! {
         "set_window_title" => Title { title: Raw },
         "message_label_changed" => NamesChanged { label: String },
         "builtin" => Builtin { action: String, anchor: Option<u32> },
+        "focus_agent" => Focus { agent: String },
         "win_rest_view" => Scroll { scroll_top: Raw },
         "win_save_view" => Scrolled,
         "open_list_picker" => Pick {
@@ -2027,8 +2043,8 @@ mod tests {
         buffer::{self, BufferDiff, BufferSnapshot, Span, Style},
         command, config,
         event::{
-            self, CompactionStatus, SessionEvent, SessionEventParams, ToolFinished, ToolStarted,
-            WorkKind,
+            self, CallAnswers, CallRef, CompactionStatus, SessionEvent, SessionEventParams,
+            ToolFinished, ToolStarted, WorkKind,
         },
         files, input, login, mcp, plan,
         queue::{self, GoesIn, QueueEntry, QueueEntryId, QueueEntryKind},
@@ -2431,7 +2447,7 @@ mod tests {
 
     fn finished() -> ToolFinished {
         ToolFinished {
-            id: CALL.to_owned(),
+            call: call(),
             tool: NAME.to_owned(),
             output: json!({ "Plain": { "text": "" } }),
             is_error: true,
@@ -2441,12 +2457,22 @@ mod tests {
                 input: json!({}),
                 duration_us: 7,
             }),
+            cut_short: false,
+            answers: CallAnswers::Background,
+        }
+    }
+
+    fn call() -> CallRef {
+        CallRef {
+            id: CALL.to_owned(),
+            parent: Some(NODE.to_owned()),
+            root: Some(NODE.to_owned()),
         }
     }
 
     fn started() -> ToolStarted {
         ToolStarted {
-            id: CALL.to_owned(),
+            call: call(),
             tool: NAME.to_owned(),
             summary: MESSAGE.to_owned(),
             header: None,
@@ -2454,6 +2480,7 @@ mod tests {
             input: None,
             raw_input: None,
             output: None,
+            children: None,
         }
     }
 
@@ -2466,14 +2493,12 @@ mod tests {
 
     #[test_case(SessionEvent::TextDelta { text: NAME.to_owned() }, Happening::Text { text: NAME.to_owned() } ; "text")]
     #[test_case(SessionEvent::ThinkingDelta { text: NAME.to_owned() }, Happening::Thinking { text: NAME.to_owned() } ; "thinking")]
-    #[test_case(SessionEvent::ToolPending { id: CALL.to_owned(), name: NAME.to_owned() }, Happening::CallComing { id: CALL.to_owned(), name: NAME.to_owned() } ; "a_call_that_comes")]
-    #[test_case(SessionEvent::ToolStart(started()), Happening::CallStarted { id: CALL.to_owned(), summary: MESSAGE.to_owned(), annotation: None } ; "a_call_that_starts")]
-    #[test_case(SessionEvent::ToolOutput { id: CALL.to_owned(), content: NAME.to_owned() }, Happening::CallPrinted { id: CALL.to_owned(), content: NAME.to_owned() } ; "output")]
-    #[test_case(SessionEvent::LiveToolBuf { id: CALL.to_owned(), buffer: snapshot() }, Happening::CallShows { id: CALL.to_owned(), buffer: buffer() } ; "a_buffer")]
-    #[test_case(SessionEvent::ToolSnapshot { id: CALL.to_owned(), snapshot: snapshot(), theme: None }, Happening::CallDrawn { id: CALL.to_owned(), snapshot: buffer() } ; "a_body")]
-    #[test_case(SessionEvent::ToolDone(finished()), Happening::CallDone { id: CALL.to_owned(), is_error: true, annotation: Some(MESSAGE.to_owned()), run: Some(ToolRun { duration_us: 7 }) } ; "a_call_that_ends")]
-    #[test_case(SessionEvent::BackgroundDone(finished()), Happening::JobDone { id: CALL.to_owned(), is_error: true, annotation: Some(MESSAGE.to_owned()), run: Some(ToolRun { duration_us: 7 }) } ; "a_job_that_ends")]
-    #[test_case(SessionEvent::BackgroundLost { id: CALL.to_owned(), tool: NAME.to_owned(), reason: MESSAGE.to_owned() }, Happening::JobLost { id: CALL.to_owned(), reason: MESSAGE.to_owned() } ; "a_job_that_is_lost")]
+    #[test_case(SessionEvent::ToolPending { call: call(), name: NAME.to_owned() }, Happening::CallComing { id: CALL.to_owned(), parent: Some(NODE.to_owned()), name: NAME.to_owned() } ; "a_call_that_comes")]
+    #[test_case(SessionEvent::ToolStart(started()), Happening::CallStarted { id: CALL.to_owned(), parent: Some(NODE.to_owned()), summary: MESSAGE.to_owned(), annotation: None } ; "a_call_that_starts")]
+    #[test_case(SessionEvent::LiveToolBuf { call: call(), buffer: snapshot() }, Happening::CallShows { id: CALL.to_owned(), buffer: buffer() } ; "a_buffer")]
+    #[test_case(SessionEvent::ToolSnapshot { call: call(), snapshot: snapshot(), theme: None }, Happening::CallDrawn { id: CALL.to_owned(), snapshot: buffer() } ; "a_body")]
+    #[test_case(SessionEvent::ToolDone(finished()), Happening::CallDone { id: CALL.to_owned(), is_error: true, annotation: Some(MESSAGE.to_owned()), run: Some(ToolRun { duration_us: 7 }), answers: "background".to_owned() } ; "a_call_that_ends")]
+    #[test_case(SessionEvent::ToolBodyCleared { call: call() }, Happening::CallUndrawn { id: CALL.to_owned() } ; "a_body_that_goes")]
     #[test_case(SessionEvent::CompactionStarted { strategy: NAME.to_owned(), context_size: 1, context_window: 2 }, Happening::Compacting ; "a_compaction")]
     #[test_case(SessionEvent::CompactionDone { status: CompactionStatus::Failed, context_size: None, summary: None, error: Some(MESSAGE.to_owned()), cost: None, reported: true }, Happening::Compacted { status: "failed".to_owned(), error: Some(MESSAGE.to_owned()), context_size: None } ; "a_compaction_that_ends")]
     #[test_case(SessionEvent::Retry { attempt: 2, message: MESSAGE.to_owned(), delay_ms: 1 }, Happening::Retry { attempt: 2, message: MESSAGE.to_owned() } ; "a_retry")]

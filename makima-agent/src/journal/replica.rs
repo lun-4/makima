@@ -298,8 +298,9 @@ impl SessionJournalSnapshot {
                 }
             }
             SessionRecord::Out { id, d } => {
-                Arc::make_mut(&mut self.tool_outputs).insert(id, Arc::new(d));
+                self.calls.insert_output(&id, d);
             }
+            SessionRecord::Call { id, d } => self.calls.apply(&id, d),
             SessionRecord::Post { d } => Arc::make_mut(&mut self.posts).push(d),
             SessionRecord::Draft {
                 agent,

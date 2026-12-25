@@ -3494,7 +3494,7 @@ fn error_emits_tool_done_event(responses: Vec<StreamResponse>, expected_error_id
 
         assert!(has_event(&events, |e| matches!(
             e,
-            AgentEvent::ToolDone(done) if done.is_error && done.id == expected_error_id
+            AgentEvent::ToolDone(done) if done.is_error && done.call.id == expected_error_id
         )));
     });
 }

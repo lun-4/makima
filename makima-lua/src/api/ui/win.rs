@@ -80,7 +80,7 @@ enum RecvEvent {
     /// `row` is 1-based; 0 means the border, title or footer, or an empty row
     /// below the content.
     Click {
-        row: u16,
+        row: u32,
         col: u16,
     },
     Close,

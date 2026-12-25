@@ -10,6 +10,7 @@ use crossterm::event::{
 };
 use makima_agent::permissions::PermissionAnswer;
 use makima_config::{ToolKey, UiConfig};
+use makima_lua::BarEntry;
 use makima_providers::ImageSource;
 use makima_storage::now_millis;
 use ratatui::Frame;
@@ -31,7 +32,7 @@ use crate::components::keybindings::{KEYBINDS, ResolvedLabel, key, key_display};
 use crate::components::list_picker::{ListPicker, PickerAction};
 use crate::components::menu::{Menu, MenuAction};
 use crate::components::model_picker::tier_for_shortcut;
-use crate::components::permission_prompt::PermissionPrompt;
+use crate::components::permission_prompt::{Asker, PermissionPrompt};
 use crate::components::picker::Picker;
 use crate::components::question_form::{QuestionAction, QuestionForm};
 use crate::components::queue_panel::{self, QueueEntry};
@@ -128,7 +129,10 @@ pub(super) enum Edited {
 }
 
 enum Asking {
-    Permission(PermissionPrompt),
+    Permission {
+        prompt: PermissionPrompt,
+        asker: Option<Asker>,
+    },
     Question(QuestionForm),
     Other(String),
 }
@@ -185,6 +189,10 @@ pub(super) struct Open {
     copies: bool,
     /// Where the conversation is, without its scrollbar.
     talk_area: Rect,
+    /// Where the last frame drew what is asked.
+    ask_area: Rect,
+    /// What the bars in the last frame were drawn from.
+    drawn_bars: Vec<Arc<BarEntry>>,
     wants: Vec<Want>,
 }
 
@@ -202,7 +210,13 @@ fn asking(ask: &Ask) -> Asking {
             let tool =
                 ToolKey::parse(tool).unwrap_or_else(|_| ToolKey::Native(tool.as_str().into()));
             let scopes = scope.lines().map(str::to_owned).collect();
-            Asking::Permission(PermissionPrompt::of_ukai(tool, scopes, from.clone()))
+            Asking::Permission {
+                prompt: PermissionPrompt::of_ukai(tool, scopes),
+                asker: from.clone().map(|name| Asker {
+                    name,
+                    named_by_model: true,
+                }),
+            }
         }
         Ask::Question {
             from, questions, ..
@@ -285,6 +299,8 @@ impl Open {
             selection: None,
             copies: false,
             talk_area: Rect::default(),
+            ask_area: Rect::default(),
+            drawn_bars: Vec::new(),
             wants: Vec::new(),
         }
     }
@@ -469,26 +485,25 @@ impl Open {
     }
 
     fn open_search(&mut self) {
-        let view = self.talk.win_view();
-        self.search.open(view.scroll_top, view.auto_scroll);
+        self.search.open(self.talk.panel.scroll_place());
     }
 
     fn search_key(&mut self, key: KeyEvent) {
         let panel = &mut self.talk.panel;
         match self.search.handle_key(key) {
             SearchAction::Consumed => {
-                self.search.update_matches(|| panel.segment_search_texts());
+                self.search.update_matches(|| panel.search_texts());
             }
             SearchAction::Navigate => {}
-            SearchAction::Select(segment) => {
-                panel.scroll_to_segment(segment);
-                panel.set_highlight_segment(None);
+            SearchAction::Select(row) => {
+                panel.scroll_to_row(&row);
+                panel.set_highlight_row(None);
                 return self.search.close();
             }
-            SearchAction::Close(saved) => {
-                panel.set_highlight_segment(None);
-                if let Some((top, auto)) = saved {
-                    panel.restore_scroll(top, auto);
+            SearchAction::Close(place) => {
+                panel.set_highlight_row(None);
+                if let Some(place) = place {
+                    panel.return_to(place);
                 }
                 return self.search.close();
             }
@@ -497,10 +512,10 @@ impl Open {
     }
 
     fn show_match(&mut self) {
-        let segment = self.search.current_segment_index();
-        self.talk.panel.set_highlight_segment(segment);
-        if let Some(segment) = segment {
-            self.talk.panel.scroll_to_segment(segment);
+        let row = self.search.current_row();
+        self.talk.panel.set_highlight_row(row.cloned());
+        if let Some(row) = row {
+            self.talk.panel.scroll_to_row(row);
         }
     }
 
@@ -899,7 +914,7 @@ impl Open {
             return;
         };
         let act = match self.answers_now() {
-            Some(Asking::Permission(prompt)) => prompt.handle_key(key).map(|answer| {
+            Some(Asking::Permission { prompt, .. }) => prompt.handle_key(key).map(|answer| {
                 let choice = permitted(answer);
                 ThreadAction::Permit { ask, choice }
             }),
@@ -1176,7 +1191,7 @@ impl Open {
     fn paste(&mut self, text: &str) {
         let is_early = self.is_plan_early();
         match self.answers_now() {
-            Some(Asking::Permission(prompt)) => {
+            Some(Asking::Permission { prompt, .. }) => {
                 prompt.handle_paste(text);
                 return;
             }
@@ -1192,7 +1207,7 @@ impl Open {
         } else if self.search.is_open() {
             self.search.handle_paste(text);
             let panel = &self.talk.panel;
-            self.search.update_matches(|| panel.segment_search_texts());
+            self.search.update_matches(|| panel.search_texts());
             self.show_match();
         } else if let Some(dialog) = self.dialog.as_mut().filter(|_| !is_early) {
             dialog.paste(text);
@@ -1252,12 +1267,12 @@ impl Open {
                 let is_free = target.is_none() && self.talk_area.contains(at);
                 self.selection = is_free.then(|| {
                     let zone = SelectionZone::Messages;
-                    let top = u32::from(self.talk.panel.scroll_top());
+                    let top = self.talk.panel.scroll_top();
                     Selection::start(at.y, at.x, self.talk_area, zone, top)
                 });
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                let top = u32::from(self.talk.panel.scroll_top());
+                let top = self.talk.panel.scroll_top();
                 if let Some(selection) = &mut self.selection {
                     selection.update(at.y, at.x, top);
                 }
@@ -1295,6 +1310,10 @@ impl Open {
             self.surfaces.floats.scroll_window(id, rows);
         } else if let Some(Asking::Question(form)) = self.asks_now() {
             form.scroll(rows);
+        } else if self.ask_area.contains(at)
+            && let Some(Asking::Permission { prompt, .. }) = self.asks_now()
+        {
+            prompt.scroll(rows);
         } else {
             self.scroll(rows);
         }
@@ -1317,6 +1336,12 @@ impl Open {
                     &json!({ "type": "click", "handle": handle }),
                 ));
             }
+            ClickTarget::BarSpan { handle, span } => {
+                let entry = self.drawn_bars.iter().find(|entry| entry.handle == handle);
+                let span = entry.and_then(|entry| entry.item.span(span)?.id.clone());
+                let event = json!({ "type": "click", "handle": handle, "span": span });
+                self.act(touch(BARS, ONLY, &event));
+            }
             ClickTarget::ToastClose(id) => {
                 self.act(touch(
                     TOASTS,
@@ -1338,7 +1363,8 @@ impl Open {
                 self.close_menu();
             }
             ClickTarget::PermissionHint { row, cell } => {
-                if let (Some(Asking::Permission(prompt)), Some(ask)) = (self.answers_now(), ask)
+                if let (Some(Asking::Permission { prompt, .. }), Some(ask)) =
+                    (self.answers_now(), ask)
                     && let Some(answer) = prompt.click_hint(row, cell)
                 {
                     let choice = permitted(answer);
@@ -1522,7 +1548,9 @@ impl Open {
         let is_hidden = is_asked || self.answers == Answers::Writing;
         let mut plan = self.dialog.take_if(|dialog| dialog.is_plan() && !is_hidden);
         let bottom_rows = match (&self.asking, &why) {
-            (Some(Asking::Permission(prompt)), _) if is_asked => prompt.height(area.width),
+            (Some(Asking::Permission { prompt, asker }), _) if is_asked => {
+                prompt.height(area.width, asker.as_ref())
+            }
             (Some(Asking::Question(form)), _) if is_asked => form.height(area.width, area.height),
             (Some(Asking::Other(text)), _) if is_asked => {
                 Paragraph::new(text.as_str())
@@ -1594,8 +1622,9 @@ impl Open {
     }
 
     fn draw_ask(&mut self, frame: &mut Frame, area: Rect) {
+        self.ask_area = area;
         let hits = match &mut self.asking {
-            Some(Asking::Permission(prompt)) => prompt.view(frame, area),
+            Some(Asking::Permission { prompt, asker }) => prompt.view(frame, area, asker.as_ref()),
             Some(Asking::Question(form)) => {
                 self.hits.push(area, ClickTarget::Question);
                 form.view(frame, area)
@@ -1662,10 +1691,10 @@ impl Open {
             let placed = bar::layout_bar(shown, row, top.height > 0, area.width, &clock);
             bar::render(frame.buffer_mut(), area, &placed, &clock, None);
             for item in placed {
-                let target = ClickTarget::BarItem(item.entry.handle);
-                self.hits.push(item.rect(area), target);
+                item.hits(area, &clock, |rect, target| self.hits.push(rect, target));
             }
         }
+        self.drawn_bars.clone_from(items);
     }
 
     fn draw_above(&mut self, frame: &mut Frame, area: Rect) {
@@ -1716,7 +1745,7 @@ impl Open {
         let Some(selection) = self.selection else {
             return;
         };
-        let top = u32::from(self.talk.panel.scroll_top());
+        let top = self.talk.panel.scroll_top();
         if let Some(on_screen) = selection.to_screen(top) {
             let area = selection.highlight_area();
             apply_highlight(frame.buffer_mut(), area, &on_screen);

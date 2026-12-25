@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -22,12 +23,15 @@ pub use scope::{
     scope_matches,
 };
 
+use crate::calls::{CallRef, CallScope};
 use crate::journal::{
     JournalChange, JournalCommit, JournalError, JournalIncarnation, SessionJournal,
 };
-use crate::session::AnswerRouter;
-use crate::tools::{BASH_TOOL_NAME, TASK_SPAWN_TOOL_NAME, is_file_write_tool};
-use crate::{AgentEvent, AgentId, CancelToken, EventSender, Post, PostLevel};
+use crate::session::PendingAnswer;
+use crate::tools::{
+    BASH_TOOL_NAME, PermissionScopes, TASK_SPAWN_TOOL_NAME, ToolContext, is_file_write_tool,
+};
+use crate::{AgentEvent, EventSender, Post, PostLevel};
 
 pub const DEFAULT_DENY_GUIDANCE: &str =
     "Do not retry. Try a different approach or ask the user for guidance.";
@@ -76,43 +80,15 @@ pub enum PermissionCheck {
 }
 
 #[derive(Debug, Error)]
-pub struct PermissionError {
-    tool: String,
-    scope: String,
-    guidance: Option<String>,
-}
-
-impl std::fmt::Display for PermissionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "{} `{}` ({}).",
-            PERMISSION_DENIED_PREFIX, self.tool, self.scope
-        )?;
-        if let Some(g) = &self.guidance {
-            write!(f, " User guidance: {}", g)
-        } else {
-            write!(f, " {}", DEFAULT_DENY_GUIDANCE)
-        }
-    }
-}
-
-impl PermissionError {
-    fn new(tool: &str, scope: &str) -> Self {
-        Self {
-            tool: tool.to_string(),
-            scope: scope.to_string(),
-            guidance: None,
-        }
-    }
-
-    fn with_guidance(tool: &str, scope: &str, guidance: String) -> Self {
-        Self {
-            tool: tool.to_string(),
-            scope: scope.to_string(),
-            guidance: Some(guidance),
-        }
-    }
+pub enum PermissionError {
+    #[error("{PERMISSION_DENIED_PREFIX} `{tool}` ({scope}). {guidance}")]
+    Denied {
+        tool: ToolKey,
+        scope: String,
+        guidance: String,
+    },
+    #[error("tool moved to the background before permission was answered")]
+    Moved,
 }
 
 #[derive(Debug, Error)]
@@ -938,19 +914,18 @@ impl PermissionManager {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Asks about what no rule decides, on behalf of the call in {ctx}. Once its
+    /// outermost call moved to the background, nobody is asked.
     pub async fn enforce(
         &self,
         tool: &ToolKey,
-        scopes: &crate::tools::PermissionScopes,
-        event_tx: &EventSender,
-        answer_scope: Option<(&AnswerRouter, AgentId)>,
-        request_id: &str,
-        cancel: &CancelToken,
-        plan_path: Option<&Path>,
+        scopes: &PermissionScopes,
+        ctx: &ToolContext,
     ) -> Result<(), PermissionError> {
+        let ToolContext {
+            event_tx, cancel, ..
+        } = ctx;
         let scope_refs: Vec<&str> = scopes.scopes.iter().map(|s| s.as_str()).collect();
-        let tool_string = tool.to_string();
         let scope_display = || {
             if scopes.scopes.is_empty() {
                 scopes.deny_scopes.first().cloned().unwrap_or_default()
@@ -958,9 +933,13 @@ impl PermissionManager {
                 scopes.scopes.join("; ")
             }
         };
-        let deny = |guidance: Option<String>| match guidance {
-            Some(g) => PermissionError::with_guidance(&tool_string, &scope_display(), g),
-            None => PermissionError::new(&tool_string, &scope_display()),
+        let deny = |guidance: Option<&str>| PermissionError::Denied {
+            tool: tool.clone(),
+            scope: scope_display(),
+            guidance: guidance.map_or_else(
+                || DEFAULT_DENY_GUIDANCE.to_owned(),
+                |guidance| format!("User guidance: {guidance}"),
+            ),
         };
 
         let (t2, s2) = match self.check_inner(
@@ -969,30 +948,59 @@ impl PermissionManager {
             &scopes.deny_scopes,
             scopes.force_prompt,
             scopes.ignore_command_head_case,
-            plan_path,
+            ctx.restrict_write_to().as_deref(),
         ) {
             PermissionCheck::Allowed => return Ok(()),
             PermissionCheck::Denied => return Err(deny(None)),
             PermissionCheck::NeedsPrompt { tool, scopes, .. } => (tool, scopes),
         };
 
-        let Some((answers, agent_id)) = answer_scope else {
+        let outermost = ctx.call.as_ref().and_then(CallScope::root);
+        let moved = async {
+            match &outermost {
+                Some(call) => call.moved().await,
+                None => std::future::pending().await,
+            }
+        };
+        if outermost.as_ref().is_some_and(|call| call.is_moved()) {
+            return Err(PermissionError::Moved);
+        }
+        let Some((answers, agent_id)) = ctx.answer_scope() else {
             warn!(tool = %tool, scope = %scope_display(), "no permission response route");
             return Err(deny(None));
         };
-        let pending = answers.register(agent_id);
+        let ask = PermissionAsk {
+            pending: answers.register(agent_id),
+            call: ctx.call_ref(),
+            events: event_tx,
+        };
         let prompt_binding = self.session().binding.clone();
+        let (called, input) = match &ctx.call {
+            Some(call) => {
+                let view = call.feed().view();
+                (view.tool, view.input)
+            }
+            None => (tool.to_string().into(), Arc::default()),
+        };
         event_tx
             .send(AgentEvent::PermissionRequest {
-                id: request_id.to_owned(),
-                ask: pending.key(),
+                call: ask.call.clone(),
+                ask: ask.pending.key(),
                 tool: t2.clone(),
                 scopes: s2.clone(),
+                called,
+                input,
             })
             .map_err(|_| deny(None))?;
-        let answer = match cancel.race(pending.recv()).await {
-            Ok(Ok(raw)) => PermissionAnswer::decode(&raw).ok_or_else(|| deny(None))?,
-            _ => return Err(deny(None)),
+        let answered = async { Some(cancel.race(ask.pending.recv()).await) };
+        let withdrawn = async {
+            moved.await;
+            None
+        };
+        let answer = match futures_lite::future::or(answered, withdrawn).await {
+            Some(Ok(Ok(raw))) => PermissionAnswer::decode(&raw).ok_or_else(|| deny(None))?,
+            Some(_) => return Err(deny(None)),
+            None => return Err(PermissionError::Moved),
         };
         let journal = prompt_binding
             .as_ref()
@@ -1048,7 +1056,27 @@ impl PermissionManager {
         if answer.is_allow() {
             Ok(())
         } else {
-            Err(deny(answer.guidance().map(String::from)))
+            Err(deny(answer.guidance()))
+        }
+    }
+}
+
+/// A prompt that waits for its answer. When the wait ends without one, whatever
+/// ended it, the frontends hear of it. They would show a prompt for a call that
+/// has failed otherwise.
+struct PermissionAsk<'a> {
+    pending: PendingAnswer,
+    call: CallRef,
+    events: &'a EventSender,
+}
+
+impl Drop for PermissionAsk<'_> {
+    fn drop(&mut self) {
+        if self.pending.withdraw() {
+            self.events.try_send(AgentEvent::PermissionWithdrawn {
+                call: mem::take(&mut self.call),
+                ask: self.pending.key(),
+            });
         }
     }
 }

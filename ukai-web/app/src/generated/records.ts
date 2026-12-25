@@ -41,6 +41,7 @@ export type SessionRecord<M, U, T> =
   | { t: "fork"; agent: AgentId; target: MakimaId | null; note_id: MakimaId; note: string; conversation: ConversationState; input_draft?: string; cleared_turns?: Array<TurnId> }
   | { t: "history"; agent: AgentId; compacted: boolean; conversation: ConversationState | null }
   | { t: "out"; id: string; d: T }
+  | { t: "call"; id: string; d: CallOp<T> }
   | { t: "post"; d: StoredPost }
   | { t: "draft"; agent?: AgentId; text: string | null; images?: Array<unknown>; keeps_images?: boolean }
   | { t: "title"; title: string }
@@ -178,6 +179,14 @@ export type StoredCallStatus =
 
 export type StoredJoinedInput = { input: unknown };
 
+export type CallStart = { parent?: string; agent?: AgentId; tool: string; summary?: string; children?: ChildCalls; input?: unknown };
+
+export type CallEnd<O> = { output?: O; is_error?: boolean; cut_short?: boolean; annotation?: string; usage?: string; duration_ms?: number; written_path?: string };
+
+export type CallOp<O> =
+  | ({ op: "opened" } & CallStart)
+  | ({ op: "ended" } & CallEnd<O>);
+
 export type Role =
   | "user"
   | "assistant";
@@ -202,6 +211,10 @@ export type Message = { role: Role; content: Array<ContentBlock>; display_text?:
 export type TokenUsage = { input_tokens?: number; output_tokens?: number; cache_creation_input_tokens?: number; cache_read_input_tokens?: number };
 
 export type StoredTokenUsage = { input?: number; output?: number; cache_creation?: number; cache_read?: number; cost?: number };
+
+export type ChildCalls =
+  | "result"
+  | "steps";
 
 export type ConversationRelation =
   | "continues"

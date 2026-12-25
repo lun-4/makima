@@ -39,6 +39,7 @@ use crate::clipboard::{ClipboardState, CopyResult};
 use crate::components::keybindings::key;
 use crate::components::list_picker::PickerAction;
 use crate::components::login_picker::browse;
+use crate::components::scrollbar::saturating_u16;
 use crate::components::truncate::{ELLIPSIS, ellipsize_end};
 use crate::components::{hint_line, is_alt, is_ctrl};
 use crate::image::load_clipboard_image;
@@ -1767,10 +1768,10 @@ fn said(told: &[(String, bool)], area: Rect) -> (Paragraph<'static>, u16) {
     });
     let mut lines: Vec<Line<'static>> = lines.collect();
     let most = area.height / SAID_SHARE;
-    while lines.len() > 1 && total_rows(&lines, area.width) > most {
+    while lines.len() > 1 && total_rows(&lines, area.width) > u32::from(most) {
         lines.remove(0);
     }
-    let rows = total_rows(&lines, area.width).min(most.max(1));
+    let rows = saturating_u16(total_rows(&lines, area.width)).min(most.max(1));
     (Paragraph::new(lines).wrap(Wrap { trim: false }), rows)
 }
 

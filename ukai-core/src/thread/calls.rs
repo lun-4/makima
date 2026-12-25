@@ -32,6 +32,10 @@ const DESCRIPTION: &str = "description";
 const ANNOTATION: &str = " · ";
 const BODY: &str = "body";
 const US_PER_MS: u64 = 1000;
+/// Of `makima_protocol::event::CallAnswers`: the call had left its turn.
+const BACKGROUND: &str = "background";
+/// Of the calls that a call made, in its body.
+const SHOWN_MADE: usize = 100;
 
 #[derive(Default)]
 struct Seen {
@@ -157,12 +161,12 @@ impl Calls {
                 id,
                 summary,
                 annotation,
+                ..
             } => {
                 let seen = self.seen(id);
                 seen.header = Some(summary);
                 seen.annotation = annotation.or(seen.annotation.take());
             }
-            Happening::CallPrinted { id, content } => self.seen(id).output = Some(content),
             Happening::CallShows { id, buffer } => self.seen(id).buffer.draw(buffer),
             Happening::CallDrawn { id, snapshot } => {
                 let body = Some(snapshot);
@@ -173,22 +177,18 @@ impl Calls {
                 is_error,
                 annotation,
                 run,
-            } => self.done(id, is_error, annotation, run),
-            Happening::JobDone {
-                id,
-                is_error,
-                annotation,
-                run,
+                answers,
             } => {
-                journal.job_ended(&id);
+                if answers == BACKGROUND {
+                    journal.job_ended(&id);
+                }
                 self.done(id, is_error, annotation, run);
             }
-            Happening::JobLost { id, reason } => {
-                self.mark(&id);
+            Happening::CallUndrawn { id } => {
+                self.seen(id.clone()).buffer = Followed::default();
                 if let Some(looked) = self.looked.get_mut(&id) {
                     looked.body = None;
                 }
-                journal.job_lost(id, &reason);
             }
             _ => {}
         }
@@ -413,7 +413,7 @@ impl Calls {
             },
             lines: match outcome {
                 Some(outcome) => outcome.content.lines().take(SHOWN_LINES).map(cut).collect(),
-                None => last_lines(&seen.printed()),
+                None => last_lines(&printed(journal, &call.id, Some(seen))),
             },
             duration_ms: seen.duration_ms,
         }
@@ -438,12 +438,12 @@ impl Calls {
         let outcome = journal.outcome(call).filter(|_| buffer.is_none());
         let buffer = buffer.or_else(|| self.buffer(call).filter(|_| outcome.is_none()));
         let buffer = buffer.filter(|buffer| !buffer.is_blank());
-        let printed = || self.seen.get(call).map(Seen::printed);
+        let printed = || printed(journal, call, self.seen.get(call));
         let text = buffer.map(Buffer::plain);
         let text = text.or_else(|| journal.outcome(call).map(|outcome| outcome.content.clone()));
         ThreadPart::Body {
             call: call.to_owned(),
-            text: text.or_else(printed).unwrap_or_default(),
+            text: text.unwrap_or_else(printed),
             styled: buffer.filter(|_| self.is_rich).and_then(Buffer::styled),
         }
     }
@@ -455,6 +455,27 @@ impl Seen {
         let drawn = drawn.map(Buffer::plain);
         drawn.or_else(|| self.output.clone()).unwrap_or_default()
     }
+}
+
+/// What a call that runs shows without a body: what it prints, or else the calls that it made.
+fn printed(journal: &Journal, call: &str, seen: Option<&Seen>) -> String {
+    let printed = seen.map(Seen::printed).unwrap_or_default();
+    if !printed.is_empty() {
+        return printed;
+    }
+    let made: Vec<String> = journal
+        .made_by(call)
+        .take(SHOWN_MADE)
+        .map(|made| {
+            let state = match made.has_failed {
+                None => " ...",
+                Some(true) => ": failed",
+                Some(false) => ": done",
+            };
+            format!("{}{state}", made.what.trim_end())
+        })
+        .collect();
+    made.into_iter().rev().collect::<Vec<_>>().join("\n")
 }
 
 fn last_lines(text: &str) -> Vec<String> {
@@ -642,12 +663,14 @@ mod tests {
                 id: CALL.to_owned(),
                 agent: AGENT.parse().ok(),
                 clicks,
+                header_only: false,
             };
             assert_eq!(asked, Call::new(TOOL_BODY, &params));
         }
     }
 
     #[test_case(&json!({ "t": "out", "id": CALL, "d": {} }), ToolState::Done ; "its_output")]
+    #[test_case(&json!({ "t": "call", "id": CALL, "d": { "op": "ended" } }), ToolState::Done ; "its_record")]
     #[test_case(&result("", false), ToolState::Done ; "its_result")]
     #[test_case(&result("", true), ToolState::Failed ; "a_result_that_is_an_error")]
     fn a_call_is_over_with(record: &Value, expected: ToolState) {
@@ -656,15 +679,33 @@ mod tests {
         assert_eq!(only(&Calls::new(false), &journal).1, expected);
     }
 
-    #[test]
-    fn a_lost_job_failed() {
+    fn made(op: &Value) -> Value {
+        json!({ "t": "call", "id": "nested", "d": op })
+    }
+
+    #[test_case("a_buffer" ; "unless_it_draws")]
+    #[test_case("" ; "if_it_draws_nothing")]
+    fn a_running_call_lists_those_that_it_made(drawn: &str) {
         let (mut calls, mut journal) = (Calls::new(false), journal(&json!({})));
-        apply(&mut journal, &result("Running in the background.", false));
-        let lost = json!({ "type": "background_lost", "id": CALL, "reason": "gone" });
-        hear(&mut calls, &mut journal, &lost);
-        let (_, state, shown, _) = only(&calls, &journal);
-        assert_eq!(state, ToolState::Failed);
-        assert_eq!(shown, ["Background task lost: gone"]);
+        shows(&mut calls, &[drawn]);
+        let opened =
+            json!({ "op": "opened", "parent": CALL, "tool": "read", "summary": "notes.txt" });
+        let steps = [
+            (&opened, "read notes.txt ..."),
+            (&json!({ "op": "ended" }), "read notes.txt: done"),
+            // It runs again.
+            (&opened, "read notes.txt ..."),
+            (
+                &json!({ "op": "ended", "is_error": true }),
+                "read notes.txt: failed",
+            ),
+        ];
+        for (op, expected) in steps {
+            let change = apply(&mut journal, &made(op));
+            assert!(change.calls.iter().any(|call| call == CALL));
+            let expected = if drawn.is_empty() { expected } else { drawn };
+            assert_eq!(only(&calls, &journal).2, [expected]);
+        }
     }
 
     fn job(change: &Value) -> Value {
@@ -702,12 +743,8 @@ mod tests {
                 let is_over = journal.outcome(CALL).is_some();
                 assert_eq!(shown.1 == ToolState::Running, !is_over);
             }
-            let event = if status == "lost" {
-                json!({ "type": "background_lost", "id": CALL, "reason": text })
-            } else {
-                let is_error = expected == ToolState::Failed;
-                json!({ "type": "background_done", "id": CALL, "is_error": is_error })
-            };
+            let is_error = expected == ToolState::Failed;
+            let event = json!({ "type": "tool_done", "id": CALL, "is_error": is_error, "answers": BACKGROUND });
             hear(&mut live, &mut journal, &event);
             let shown = only(&live, &journal);
             assert_eq!(shown, only(&Calls::new(false), &replayed));
@@ -734,7 +771,8 @@ mod tests {
         };
         // Its record could not be saved.
         let (mut calls, mut journal) = begun();
-        let done = json!({ "type": "background_done", "id": CALL, "is_error": false });
+        let done =
+            json!({ "type": "tool_done", "id": CALL, "is_error": false, "answers": BACKGROUND });
         hear(&mut calls, &mut journal, &done);
         let shown = only(&calls, &journal);
         assert_eq!(
@@ -839,6 +877,7 @@ mod tests {
             id: CALL.to_owned(),
             agent: AGENT.parse().ok(),
             clicks: Vec::new(),
+            header_only: false,
         };
         assert_eq!(asked, Call::new(TOOL_BODY, &params));
         let answer = json!({ "body": { "version": 0, "lines": lines(&["drawn"]) } });

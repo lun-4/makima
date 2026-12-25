@@ -1247,18 +1247,24 @@ impl CommandPalette {
             self.command_publication.cadence(),
             self.argument_publication.cadence(),
             Cadence::when(self.pending_arguments.is_some(), Cadence::PENDING),
-            Cadence::when(self.command_matching, Cadence::PENDING),
+            Cadence::when(
+                self.command_matching && self.shows_matches(),
+                Cadence::PENDING,
+            ),
         ])
+    }
+
+    /// Whether an answer of the matcher can still change the rows of a query
+    /// that is already committed.
+    fn shows_matches(&self) -> bool {
+        self.command_publication.can_accept() && !self.command_query.is_empty()
     }
 
     fn tick_commands(&mut self) -> Dirty {
         let status = self.nucleo.tick(0);
         self.command_matching = status.running;
         let Some((generation, request)) = self.pending_command.clone() else {
-            if status.changed
-                && self.command_publication.can_accept()
-                && !self.command_query.is_empty()
-            {
+            if status.changed && self.shows_matches() {
                 let query = self.command_query.clone();
                 self.refresh_matches(&query);
                 return Dirty::YES;
@@ -2942,6 +2948,25 @@ mod tests {
 
         assert!(!palette.is_active());
         assert!(palette.filtered.is_empty());
+    }
+
+    /// The matcher starts with the palette, so it also runs while no rows wait
+    /// for it.
+    #[test_case("", Cadence::IDLE ; "closed")]
+    #[test_case("/model", Cadence::PENDING ; "open")]
+    fn a_running_matcher_is_polled_only_for_rows(input: &str, expected: Cadence) {
+        let registry = CommandRegistry::new();
+        let producer = registry.create_producer(ProducerPrecedence::Plugin);
+        producer
+            .replace(vec![registration("/model", "Switch model")])
+            .unwrap();
+        let target = registry.bind_target(TargetCapabilities::default(), Arc::new(Noop));
+        let mut palette = registry_palette(registry, target, CompletionProviders::default());
+        let _ = palette.sync(input);
+        settle(&mut palette);
+
+        palette.command_matching = true;
+        assert_eq!(palette.cadence(), expected);
     }
 
     #[test]

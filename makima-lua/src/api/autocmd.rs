@@ -532,15 +532,19 @@ impl FromLua for ExecOpts {
 /// a compaction) settled, not after a config change alone, and adds `settled`;
 /// `"ConfigChanged"` adds `generation`, `selection` and `mode` (a `selection`
 /// is the model as `Agent:config` reports it);
-/// `"AgentClosed"` adds `lifecycle`. Tool events add `tool_id` and `tool`;
+/// `"AgentClosed"` adds `lifecycle`. Tool events add `tool_id` and `tool`, and
+/// `parent_tool_id` for a call that another call made, such as one in a `batch`
+/// (so `if ev.data.parent_tool_id then return end` keeps a listener on the calls
+/// of the model);
 /// `"ToolStart"` adds `summary`, the tool's header summary, which may span
 /// several lines (a one-line header takes the first);
 /// `"ToolDone"` adds `is_error` and `bytes`, the size of the text the model
-/// reads. A call that ran also has `input` (the input the tool received) and
+/// reads, or for a call that another call made, of the text that frontends show. A call that ran also has `input` (the input the tool received) and
 /// `duration_ms` (the execution alone, without the wait for a permission or a
 /// file lock). A call that never started, like a denied one, has neither.
-/// A call moved to the background fires no `"ToolDone"`, and neither does one
-/// that a cancel interrupts in the TUI.
+/// `background` is true for a call that ended in the background, after its turn
+/// went on without it. A call that a cancel interrupts in the TUI fires no
+/// `"ToolDone"`.
 /// `"CompactionStarted"` fires when any compaction begins (manual, automatic
 /// or before a turn; it replaces `"AutoCompacting"`) and adds `strategy`,
 /// `context_size` and `context_window`.

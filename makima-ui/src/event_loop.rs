@@ -628,7 +628,7 @@ impl<'t> EventLoop<'t> {
             | Wake::Approval(index, _)
             | Wake::Command(index, _)
             | Wake::Dropped(index, _)
-            | Wake::Resumed(index)
+            | Wake::Resumed(index, _)
             | Wake::Actor(index, _)
             | Wake::Shell(index, _)
             | Wake::Changed(index)
@@ -656,12 +656,7 @@ impl<'t> EventLoop<'t> {
             Wake::Changed(_) => {}
             Wake::Command(i, event) => self.handle_command(i, event),
             Wake::Dropped(i, prompt) => self.sessions[i].app.take_back_dropped(prompt),
-            Wake::Resumed(i) => {
-                let app = &mut self.sessions[i].app;
-                app.doubt_draft();
-                app.redraw_session();
-                app.join_run();
-            }
+            Wake::Resumed(i, running) => self.sessions[i].app.resume_session(*running),
             Wake::Internal(event) => self.handle_internal(event),
         }
         Ok(())

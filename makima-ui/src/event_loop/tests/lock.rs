@@ -1,9 +1,12 @@
 use super::*;
 use crate::app::DRAFT_CARRIED;
 use crate::app::{Msg, Phase, REPLACEMENT_IN_PROGRESS};
+use crate::components::input::Submission;
 use crate::event_loop::lifecycle::RUNTIME_GONE_ERR;
 use crate::event_loop::lock::{LOCK_LOST_MSG, SESSION_DELETED_MSG};
 use crate::model_id;
+use makima_agent::journal::Draft;
+use makima_agent::{ImageMediaType, ImageSource};
 use test_case::test_case;
 
 #[test]
@@ -454,6 +457,72 @@ fn prompt_typed_during_a_replacement_moves_to_the_new_session() {
         let app = &event_loop.sessions[0].app;
         assert_eq!(app.input_box.buffer.value(), DRAFT);
         assert_eq!(app.last_notice(), Some(DRAFT_CARRIED));
+    });
+}
+
+const SENT_BEFORE: &str = "a prompt sent before";
+const TYPED: &str = "typed, not sent";
+
+/// Puts {draft} in the input of the first tab, under the last sent prompt
+/// when {recalled}, and replaces the session.
+fn replace_over_draft(event_loop: &mut EventLoop<'_>, draft: Submission, recalled: bool) {
+    let ended = event_loop.sessions[0].id();
+    let input = &mut event_loop.sessions[0].app.input_box;
+    input.record_and_discard(SENT_BEFORE.into());
+    input.set_input(draft.text);
+    draft
+        .images
+        .into_iter()
+        .for_each(|image| input.attach_image(image));
+    if recalled {
+        input.history_up();
+        assert_eq!(input.buffer.value(), SENT_BEFORE);
+    }
+    event_loop.request_replacement(0, SessionReplacementKind::Reset);
+    pump_until(event_loop, |event_loop| {
+        event_loop.sessions[0].id() != ended
+    });
+}
+
+/// The history still has the prompt. The draft under it is what the old
+/// session saves, and what moves to the new one.
+#[test_case(TYPED ; "over_a_draft")]
+#[test_case("" ; "over_an_empty_input")]
+fn a_recalled_prompt_does_not_move_to_the_new_session(typed: &str) {
+    with_event_loop(|event_loop| {
+        let (old, _) = event_loop.sessions[0].handles.manager_and_root();
+        let draft = Submission {
+            text: typed.into(),
+            images: Vec::new(),
+        };
+
+        replace_over_draft(event_loop, draft, true);
+
+        let app = &event_loop.sessions[0].app;
+        assert_eq!(app.input_box.buffer.value(), typed);
+        assert_eq!(app.last_notice() == Some(DRAFT_CARRIED), !typed.is_empty());
+        let saved = old.journal().projection();
+        assert_eq!(saved.draft(None).map_or("", Draft::text), typed);
+    });
+}
+
+/// No session saves the images of a draft, so one left behind is lost.
+#[test_case(TYPED, false ; "with_text")]
+#[test_case("", false ; "without_text")]
+#[test_case(TYPED, true ; "under_a_recalled_prompt")]
+#[test_case("", true ; "attached_for_a_recalled_prompt")]
+fn the_images_of_a_draft_move_to_the_new_session(typed: &str, recalled: bool) {
+    with_event_loop(|event_loop| {
+        let draft = Submission {
+            text: typed.into(),
+            images: vec![ImageSource::new(ImageMediaType::Png, "image".into())],
+        };
+
+        replace_over_draft(event_loop, draft.clone(), recalled);
+
+        let app = &event_loop.sessions[0].app;
+        assert_eq!(app.last_notice(), Some(DRAFT_CARRIED));
+        assert!(app.input_box.current_submission() == Some(draft));
     });
 }
 

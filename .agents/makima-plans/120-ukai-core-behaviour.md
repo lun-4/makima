@@ -69,14 +69,15 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **items-3** A compaction leaves a note and keeps what was said. A fork may go to what it kept.
 - **items-4** An error that a plugin posts looks like one. *W drops the level.*
 - **items-5** The first agent without a parent is the main one.
-- **items-6** A call is over with `tool_done`, its result or its `out` record, whichever comes first. *W waits for the result, so of several calls all seem to run until the last is done. A does not read `out`, so one that ended while the link was gone seems to run. New for A.*
-- **items-6b** A call that went to the background runs until the job ends (`background_done`, `background_lost`, or its `background_call` record), live and after a replay alike. Its receipt is not its end. *W and A show it as done once the receipt is there.*
+- **items-6** A call is over with `tool_done`, its result or the end in its `call` record (`out` in older journals), whichever comes first. *W waits for the result, so of several calls all seem to run until the last is done. A does not read `out`, so one that ended while the link was gone seems to run. New for A.*
+- **items-6b** A call that went to the background runs until the job ends (`tool_done` that answers the background, or its `background_call` record), live and after a replay alike. Its receipt is not its end. *W and A show it as done once the receipt is there.*
 - **items-7** The header is the first of these: from the worker, unless it is only the tool's name; what the agent says in `description`; the first text of the input. *W reads "bash bash": once a finished call is on screen it asks for headers and takes them over the better ones. In the recording the worker answered with the bare name for each of its `bash` calls, so this does not need a worker that lacks the tool, as the study thought.*
 - **items-8** A running call shows its last lines. A diff that does not fit asks for a snapshot. *W shows the first 12 lines if there is no buffer.*
 - **items-9** A record that cannot be read costs only itself. *W loses the rest of the chunk.*
 - **items-10** Messages of old logs without an agent are of the main one. *W loses them.*
 - **items-12** A resend writes a `compaction` that begins with ids that are known. What follows the last of them takes the place of what was there, without a note, and a rewind finds the ids where they were.
 - **items-11** A lost background job failed.
+- **items-14** A running call that draws and prints nothing, as `batch`, lists the calls that it made, each with how it goes. They come from their `call` records. Once it is over, its result is shown. *The makima TUI draws them as rows of their own.*
 - **items-13** A call that runs on while the link is gone shows its lines again once that is back. The worker sends its buffer to each new subscription, as it is by then.
 
 ## Live text

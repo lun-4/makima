@@ -17,9 +17,11 @@ use crate::components::keybindings::key;
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
 use crate::components::list_view::SearchLine;
 use crate::components::modal::{CHROME_LINES, Modal, panel_block};
+use crate::components::scrollbar::saturating_u16;
 use crate::components::streaming_content::StreamingContent;
 use crate::text_buffer::TextBuffer;
 use crate::theme;
+use crate::wrap::{total_rows, window};
 use makima_lua::{WindowKind, WindowSize};
 
 const WAITING: &str = "Waiting... (Esc to cancel)";
@@ -262,13 +264,11 @@ impl Shown {
     pub(super) fn height(&mut self, width: u16, theme: u64) -> u16 {
         let text = self.text_rows(width.saturating_sub(CHROME_LINES), theme);
         let options = self.dialog.options.len() as u16;
-        text.min(PLAN_ROWS) + options + CHROME_LINES + 2
+        saturating_u16(text).min(PLAN_ROWS) + options + CHROME_LINES + 2
     }
 
-    fn text_rows(&mut self, width: u16, theme: u64) -> u16 {
-        let lines = self.text.render_lines(width, theme).to_vec();
-        let text = Paragraph::new(lines).wrap(Wrap { trim: false });
-        u16::try_from(text.line_count(width)).unwrap_or(u16::MAX)
+    fn text_rows(&mut self, width: u16, theme: u64) -> u32 {
+        total_rows(self.text.render_lines(width, theme), width)
     }
 
     /// In `area`, which is as high as [`Self::height`] if there was room.
@@ -295,9 +295,10 @@ impl Shown {
         };
         let total = self.text_rows(inner.width, theme);
         self.scroll.update_dimensions(total, above.height);
-        let lines = self.text.render_lines(inner.width, theme).to_vec();
-        let text = Paragraph::new(lines).wrap(Wrap { trim: false });
-        frame.render_widget(text.scroll((self.scroll.offset(), 0)), above);
+        let lines = self.text.render_lines(inner.width, theme);
+        let (lines, top) = window(lines, inner.width, self.scroll.offset(), above.height);
+        let text = Paragraph::new(lines.to_vec()).wrap(Wrap { trim: false });
+        frame.render_widget(text.scroll((top, 0)), above);
         let rows = Rect {
             y: inner.y + above.height,
             height: below_rows,
@@ -347,16 +348,17 @@ impl Shown {
             }
             None => {}
         }
-        let text = Paragraph::new(lines).wrap(Wrap { trim: false });
-        let total = u16::try_from(text.line_count(width)).unwrap_or(u16::MAX);
+        let total = total_rows(&lines, width);
         let room = area.height.saturating_sub(CHROME_LINES);
-        let (popup, inner) = modal.render(frame, area, total.min(room));
+        let (popup, inner) = modal.render(frame, area, total.min(u32::from(room)));
         self.scroll.update_dimensions(total, inner.height);
         // Where the user writes is the last row.
         let top = match self.dialog.field {
-            Some(_) => total.saturating_sub(inner.height),
+            Some(_) => total.saturating_sub(u32::from(inner.height)),
             None => self.scroll.offset(),
         };
+        let (lines, top) = window(&lines, inner.width, top, inner.height);
+        let text = Paragraph::new(lines.to_vec()).wrap(Wrap { trim: false });
         frame.render_widget(text.scroll((top, 0)), inner);
         popup
     }

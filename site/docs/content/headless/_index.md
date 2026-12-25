@@ -83,10 +83,11 @@ your orchestrator                     makima --print --input-format stream-json
         │                                             │
         ◄─────────────────────────────────────────────┤
         │  system / assistant / stream_event / result │
+        │  tool_call                                  │
         │  one JSON object per line       (stdout)    │
 ```
 
-Inbound messages (`user`, `control_request`, `control_response`, `control_cancel_request`) drive the agent; outbound messages match the Claude Code SDK shape. The initialization and control projections list the active slash commands. A `system/commands_update` event reports registry changes after plugin reloads or MCP updates. Under the hood it shares the ACP server's driver and the TUI's turn setup, command host and session rules, so sessions, tools, and permissions all work the same way. When stdin closes, the work still running finishes and reports its `result`, then the process exits, as it does in ACP. This includes subagents left working in the background, [background calls](/docs/agent-work/#background-calls), and the turns that their results start. How long it waits for background calls is described in [Waiting for background calls](#waiting-for-background-calls). So `echo '{"type":"user",...}' | makima --print --input-format stream-json --output-format stream-json` works. Permission asks that come after stdin closed are denied, since no answer can arrive. To stop a turn early, send an `interrupt` control request before closing stdin. If stdout breaks instead (the reading process died), the work in flight is cancelled, since its result can no longer reach anyone.
+Inbound messages (`user`, `control_request`, `control_response`, `control_cancel_request`) drive the agent; outbound messages match the Claude Code SDK shape, except [`tool_call`](#tool-calls). The initialization and control projections list the active slash commands. A `system/commands_update` event reports registry changes after plugin reloads or MCP updates. Under the hood it shares the ACP server's driver and the TUI's turn setup, command host and session rules, so sessions, tools, and permissions all work the same way. When stdin closes, the work still running finishes and reports its `result`, then the process exits, as it does in ACP. This includes subagents left working in the background, [background calls](/docs/agent-work/#background-calls), and the turns that their results start. How long it waits for background calls is described in [Waiting for background calls](#waiting-for-background-calls). So `echo '{"type":"user",...}' | makima --print --input-format stream-json --output-format stream-json` works. Permission asks that come after stdin closed are denied, since no answer can arrive. To stop a turn early, send an `interrupt` control request before closing stdin. If stdout breaks instead (the reading process died), the work in flight is cancelled, since its result can no longer reach anyone.
 
 A `user` message sent while a turn runs can [join that turn](/docs/agent-work/#messages-and-turns). One `result` covers all joined messages. A message that cannot join gets its own turn and `result`. The SDK rejects new messages during `/compact`, but `/btw` can run alongside an active turn. A plugin command that runs turns returns the reply of its last turn.
 
@@ -101,6 +102,32 @@ SDK sessions follow the shared [persistence and resume rules](/docs/agent-work/#
 Rewind is not available in SDK mode. See [Rewind](/docs/agent-work/#rewind).
 
 SDK `set_permission_mode` commits plan mode for `plan` and build mode for any other value, as durable session config, the same way `/mode` does in the TUI.
+
+### Tool calls
+
+Claude Code's messages show the calls that a model makes, and not the ones that a tool makes. So SDK mode also sends a `tool_call` message for every call, with those of `batch` and `code_execution`, and those of subagents:
+
+```json
+{"type":"tool_call","id":"toolu_01","tool":"batch","kind":"execute","status":"pending"}
+{"type":"tool_call","id":"toolu_01","tool":"batch","kind":"execute","status":"started","input":{"tool_calls":[]}}
+{"type":"tool_call","id":"CiHX4pkJ","parent_id":"toolu_01","tool":"edit","kind":"edit","status":"pending"}
+```
+
+Every client gets these messages, and one that does not know the type should skip it. The Python `claude-agent-sdk` does that from version 0.1.40. Up to 0.1.39 it stops at the first one with a `MessageParseError`, so update it before you use it with Makima.
+
+| Field | Holds |
+| --- | --- |
+| `id` | the id of the call, unique in the session |
+| `parent_id` | the call that made this one. Missing for a call of the model |
+| `tool` | the name the tool is registered under, such as `edit` and not `Edit` |
+| `kind` | what sort of tool it says it is: `read`, `edit`, `execute` and so on. Missing if it does not say |
+| `status` | `pending`, then `started`, then `completed` or `failed` |
+| `input` | what the call runs with, in the `started` message |
+| `output` | the text that the tool returned, in the last message. For a call inside another it is cut to `agent.max_output_lines` and `agent.max_output_bytes`, because a script gets outputs of any length |
+| `duration_ms` | how long the tool ran, without the wait for a permission. Missing for a call that never ran |
+| `parent_tool_use_id` | the call that spawned the agent, for a call of a subagent |
+
+A call that fails before it starts, such as one for an unknown tool, sends no `started`. A call moved to the background sends its last message when it ends, which can be after the `result` of its turn. A `can_use_tool` request has the `id` of the call in `tool_use_id`, so you can tell which call asks. When a call stops waiting for the answer, a `control_cancel_request` with the `request_id` of that request says so.
 
 ### Waiting for background calls
 

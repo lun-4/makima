@@ -407,7 +407,9 @@ impl Picker for LoginPicker {
                     .collect();
                 let (popup, inner, scroll) = notes_modal(frame, area, lines);
                 let row = crate::wrap::total_rows(&above, inner.width).saturating_sub(scroll);
-                if row < inner.height {
+                if let Ok(row) = u16::try_from(row)
+                    && row < inner.height
+                {
                     self.input_area = Rect::new(inner.x, inner.y + row, inner.width, 1);
                 }
                 popup
@@ -472,19 +474,20 @@ fn placeholder_line(text: &str) -> Line<'static> {
 /// rows scrolled off the top. Lines that do not fit scroll off the top, so
 /// the last line, where an input or the outcome sits, always shows. Wrapping
 /// keeps leading spaces so the rows drawn match the rows measured.
-fn notes_modal(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>) -> (Rect, Rect, u16) {
+fn notes_modal(frame: &mut Frame, area: Rect, lines: Vec<Line<'static>>) -> (Rect, Rect, u32) {
     let modal = Modal {
         title: TITLE,
         size: &mut WindowSize::new(WindowKind::Dialog),
     };
     let rows = crate::wrap::total_rows(&lines, Modal::inner_width(area));
     let (popup, inner) = modal.render(frame, area, rows);
-    let scroll = rows.saturating_sub(inner.height);
+    let scroll = rows.saturating_sub(u32::from(inner.height));
+    let (visible, skip) = crate::wrap::window(&lines, inner.width, scroll, inner.height);
     frame.render_widget(
-        ratatui::widgets::Paragraph::new(lines)
+        ratatui::widgets::Paragraph::new(visible.to_vec())
             .style(Style::new().bg(theme::current().background))
             .wrap(Wrap { trim: false })
-            .scroll((scroll, 0)),
+            .scroll((skip, 0)),
         inner,
     );
     (popup, inner, scroll)

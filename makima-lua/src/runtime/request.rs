@@ -2,7 +2,7 @@ use super::commands::{
     CommandArgumentLifecycleRequest, CommandArgumentRequest, lifecycle_superseded,
 };
 use super::restore::{ClickFallback, RestoreItem, RestoreSink};
-use super::{HookRun, LiveCtx, LoadResult, PreToolHookRun};
+use super::{HookRun, LoadResult, PreToolHookRun};
 use crate::agent_autocmd::ToolEvents;
 use crate::api::completion::{CompletionCtx, ItemSpec};
 use crate::api::options::{PluginOptionSpecs, PluginOpts};
@@ -25,7 +25,7 @@ use makima_agent::prompt::ResolvedSlots;
 use makima_agent::shell::ResolvedShell;
 use makima_agent::tools::hook::{PreToolVerdict, Verdict};
 use makima_agent::tools::{HeaderResult, PermissionScopes};
-use makima_agent::{AgentId, AgentManagerHandle, WakeError};
+use makima_agent::{AgentId, AgentManagerHandle, CallFeed, WakeError};
 use makima_commands::CommandInvocation;
 use makima_config::RawConfig;
 use makima_domain::Timeouts;
@@ -106,7 +106,7 @@ pub(crate) enum Request {
         input: Value,
         ctx: Box<LuaCtx>,
         reply: flume::Sender<ToolCallReply>,
-        live: Option<LiveCtx>,
+        live: Option<Arc<CallFeed>>,
         /// Runs on the caller's slot instead of taking one of its own.
         /// See [`under_inflight_slot`].
         nested: bool,
@@ -228,6 +228,7 @@ pub(crate) enum Request {
     },
     ClickRegion {
         id: u32,
+        span: Option<String>,
         client: Option<ClientId>,
     },
     /// The frontend dismissed toast {id}, or its timer ran out.
@@ -277,7 +278,7 @@ pub(crate) enum Request {
         plugin: Arc<str>,
         tool: Arc<str>,
         input: Value,
-        live: LiveCtx,
+        live: Arc<CallFeed>,
         ctx: Box<LuaCtx>,
         reply: flume::Sender<()>,
         /// See [`Request::CallTool::nested`].

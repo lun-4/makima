@@ -125,12 +125,12 @@ fn linked_tool_header_opens_its_agent(click: HeaderClick, restored: bool) {
     ));
     for event in [
         AgentEvent::ToolSnapshot {
-            id: TOOL_ID.into(),
+            call: TOOL_ID.into(),
             snapshot: body,
             theme_gen: None,
         },
         AgentEvent::ToolHeaderSnapshot {
-            id: TOOL_ID.into(),
+            call: TOOL_ID.into(),
             snapshot: BufferSnapshot::plain_text(HEADER_TEXT.into()),
             theme_gen: None,
             agent: Some(target.to_string()),
@@ -378,6 +378,43 @@ fn subagent_turn_complete_updates_matching_parent_header_with_last_turn() {
     assert_eq!(app.chats[0].tool_turn_usage("task2"), None);
 }
 
+/// A nested subagent describes itself on the task header in its parent's chat,
+/// as a direct child does in the main chat.
+#[test]
+fn nested_subagent_updates_the_header_in_its_parents_chat() {
+    const NESTED_ID: &str = "nested-task";
+    const NESTED_NAME: &str = "grep callers";
+    const NESTED_MODEL: &str = "nested-model";
+    let mut app = streaming_app();
+    let child = subagent_info(TASK_ID, SUBAGENT_NAME);
+    let model = ModelId::new(TEST_MODEL_PROVIDER, NESTED_MODEL);
+    let mut nested = subagent_info(NESTED_ID, NESTED_NAME);
+    nested.parent_agent_id = Some(child.agent_id);
+    nested.model = Some(model.clone());
+    for (event, subagent) in [
+        (tool_start(NESTED_ID, TASK_SPAWN_TOOL_NAME), child),
+        (turn_complete(SUB_TOKENS, model, SUB_COST), nested),
+    ] {
+        app.update(Msg::Agent(Box::new(Envelope {
+            event,
+            subagent: Some(subagent),
+            identity: Some(work_identity(1)),
+        })));
+    }
+
+    let parent = &app.chats[1];
+    let header = (0..parent.message_count())
+        .filter_map(|index| parent.message_at(index))
+        .find(|message| matches!(&message.role, DisplayRole::Tool(tool) if tool.id == NESTED_ID))
+        .unwrap();
+    assert_eq!(header.text, NESTED_NAME);
+    assert!(header.annotation.as_ref().unwrap().contains(NESTED_MODEL));
+    assert_eq!(
+        parent.tool_turn_usage(NESTED_ID),
+        Some(sub_usage_text().as_str())
+    );
+}
+
 #[test_case(false ; "plain_tool_takes_the_parent_turn")]
 #[test_case(true  ; "subagent_stamp_is_not_overwritten")]
 fn parent_turn_flush_stamps_the_last_unstamped_tool(subagent_ran: bool) {
@@ -435,7 +472,7 @@ fn cancel_preserves_descendant_chats_and_indices() {
     open_tasks_picker(&mut app);
     app.update(subagent_msg(
         AgentEvent::ToolStart(Box::new(ToolStartEvent {
-            id: "sub_t1".into(),
+            call: "sub_t1".into(),
             tool: "bash".into(),
             summary: "running".into(),
             annotation: None,
@@ -443,6 +480,7 @@ fn cancel_preserves_descendant_chats_and_indices() {
             raw_input: None,
             output: None,
             render_header: None,
+            children: None,
         })),
         TASK_ID,
         None,
@@ -450,7 +488,7 @@ fn cancel_preserves_descendant_chats_and_indices() {
     let buf = Arc::new(makima_agent::SharedBuf::new());
     app.update(subagent_msg(
         AgentEvent::LiveToolBuf {
-            id: "sub_t1".into(),
+            call: "sub_t1".into(),
             body: buf,
         },
         "task1",
@@ -474,18 +512,37 @@ fn cancel_preserves_descendant_chats_and_indices() {
     assert!(!app.chats[1].streaming_text_is_empty());
 }
 
-#[test_case(|app: &mut App| finish_subagent_task(app, false), DONE_TEXT,      &DisplayRole::Done  ; "task_success")]
-#[test_case(|app: &mut App| finish_subagent_task(app, true),  "result",       &DisplayRole::Error ; "task_failure")]
-fn subagent_terminal_marker(
-    terminate: fn(&mut App),
+/// A completed turn ends on the reply itself, which the task switcher shows
+/// as the row's snippet. A failed one adds its error.
+#[test_case(false, "x", &DisplayRole::Assistant ; "task_success")]
+#[test_case(true, "result", &DisplayRole::Error ; "task_failure")]
+fn subagent_end_adds_a_row_only_on_failure(
+    failed: bool,
     expected_text: &str,
     expected_role: &DisplayRole,
 ) {
     let mut app = app_with_subagent();
-    terminate(&mut app);
+    finish_subagent_task(&mut app, failed);
+    assert!(app.chats[1].is_finished());
     assert_eq!(app.chats[1].last_message_text(), expected_text);
     assert_eq!(app.chats[1].last_message_role(), Some(expected_role));
-    assert_ne!(app.chats[0].last_message_role(), Some(expected_role));
+    let row = &app.task_entries()[1];
+    assert_eq!(row.snippet, expected_text);
+}
+
+/// The row shows the reply on one line: a line break takes a column when
+/// measured but none when drawn.
+#[test_case("\n\n## Findings\n\tThe parser", "x ## Findings The parser".into() ; "line_breaks")]
+#[test_case(&"\na".repeat(100), format!("x {}…", "a ".repeat(31)) ; "cut")]
+fn task_snippet_is_one_line(reply: &str, expected: String) {
+    let mut app = app_with_subagent();
+    app.update(subagent_msg(
+        AgentEvent::TextDelta { text: reply.into() },
+        TASK_ID,
+        None,
+    ));
+    app.chats[1].flush();
+    assert_eq!(app.task_entries()[1].snippet, expected);
 }
 
 #[test_case(error_app  as fn(&mut App) ; "error")]
@@ -496,7 +553,6 @@ fn subagent_already_done_not_double_marked(terminate: fn(&mut App)) {
     let count_before = app.chats[1].message_count();
     terminate(&mut app);
     assert_eq!(app.chats[1].message_count(), count_before);
-    assert_eq!(app.chats[1].last_message_text(), DONE_TEXT);
 }
 
 #[test]
@@ -663,35 +719,12 @@ fn focused_running_subagent_view_streams_while_main_is_idle() {
 }
 
 #[test]
-fn session_view_counts_running_tasks_and_names_the_cwd() {
-    let mut app = app_with_subagent_id("task1");
-    app.update(subagent_msg(
-        AgentEvent::TextDelta { text: "y".into() },
-        "task2",
-        Some("build"),
-    ));
-    finish_subagent(&mut app, "task2", false);
-
+fn session_view_names_the_cwd_and_branch() {
+    let app = test_app();
     let main = agent_view(&app, 0);
     assert_eq!((main.name.as_str(), main.subagent), (MAIN_CHAT_NAME, false));
     let view = session_view(&app);
-    assert_eq!(view.running_tasks, 1, "one running subagent");
-    assert_eq!(view.tasks_key, kb::TASKS.label);
     assert_eq!(view.cwd, app.focused_cwd().to_string_lossy());
-
-    app.update(subagent_msg(
-        AgentEvent::TextDelta { text: "z".into() },
-        "task3",
-        Some("third"),
-    ));
-    assert_eq!(session_view(&app).running_tasks, 2, "two running");
-}
-
-#[test]
-fn session_view_counts_no_tasks_without_subagents() {
-    let app = test_app();
-    assert_eq!(session_view(&app).running_tasks, 0);
-    assert_eq!(agent_view(&app, 0).name, MAIN_CHAT_NAME);
 }
 
 #[test]
@@ -706,22 +739,6 @@ fn subagent_view_names_the_focused_subagent() {
         session.active_agent,
         app.chats[1].agent_id.map(|id| id.to_string())
     );
-    assert_eq!(
-        session.running_tasks, 1,
-        "the count includes the focused subagent"
-    );
-}
-
-#[test]
-fn session_view_excludes_finished_subagents() {
-    let mut app = app_with_subagent_id("task1");
-    app.update(subagent_msg(
-        AgentEvent::TextDelta { text: "y".into() },
-        "task2",
-        Some("build"),
-    ));
-    finish_subagent(&mut app, "task1", false);
-    assert_eq!(session_view(&app).running_tasks, 1, "only running counted");
 }
 
 #[test_case(false, false; "parent_first")]
@@ -755,7 +772,7 @@ fn task_entries_preserve_hierarchy_with_unknown_ancestry(
         add_picker_agent(&mut app, grandchild, child, "grandchild");
     }
     let child_index = app.agent_chat_index[&child];
-    app.chats[child_index].mark_finished(DisplayRole::Assistant, DONE_TEXT);
+    app.chats[child_index].finish();
     add_picker_agent(&mut app, AgentId::generate(), root, "sibling");
 
     let entries = app.task_entries();
@@ -792,7 +809,7 @@ fn tick_drains_live_bufs_of_background_chats() {
     let buf = Arc::new(makima_agent::SharedBuf::new());
     app.update(subagent_msg(
         AgentEvent::LiveToolBuf {
-            id: SUB_TOOL_ID.into(),
+            call: SUB_TOOL_ID.into(),
             body: Arc::clone(&buf),
         },
         TASK_ID,
@@ -810,7 +827,7 @@ fn retry_clears_subagent_in_progress_tools() {
     let mut app = streaming_app();
     app.update(subagent_msg(
         AgentEvent::ToolPending {
-            id: "st1".into(),
+            call: "st1".into(),
             name: "bash".into(),
         },
         TASK_ID,
@@ -881,7 +898,7 @@ fn expired_subagent_auth_retry_does_not_fall_back() {
 fn parent_done_preserves_unresolved_children_and_reconciles_own_tools() {
     let mut app = streaming_app_with_history();
     app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
-        id: "task1".into(),
+        call: "task1".into(),
         tool: TASK_SPAWN_TOOL_NAME.into(),
         summary: "research".into(),
         annotation: None,
@@ -889,10 +906,11 @@ fn parent_done_preserves_unresolved_children_and_reconciles_own_tools() {
         raw_input: None,
         output: None,
         render_header: None,
+        children: None,
     }))));
     app.update(subagent_msg(
         AgentEvent::ToolStart(Box::new(ToolStartEvent {
-            id: "child-tool".into(),
+            call: "child-tool".into(),
             tool: "read".into(),
             summary: "reading".into(),
             annotation: None,
@@ -900,6 +918,7 @@ fn parent_done_preserves_unresolved_children_and_reconciles_own_tools() {
             raw_input: None,
             output: None,
             render_header: None,
+            children: None,
         })),
         "task1",
         Some("research"),
@@ -907,7 +926,7 @@ fn parent_done_preserves_unresolved_children_and_reconciles_own_tools() {
     let buf = Arc::new(makima_agent::SharedBuf::new());
     app.update(subagent_msg(
         AgentEvent::LiveToolBuf {
-            id: "child-tool".into(),
+            call: "child-tool".into(),
             body: buf,
         },
         "task1",
@@ -932,7 +951,7 @@ fn parent_done_preserves_unresolved_children_and_reconciles_own_tools() {
             .len(),
         2
     );
-    assert!(app.session_projection().tool_outputs.is_empty());
+    assert!(app.session_projection().calls.is_empty());
     assert_eq!(app.chat_index.get("task1"), Some(&1));
 }
 
@@ -1301,7 +1320,7 @@ fn subagent_closed_marks_despawned_and_rejects_input() {
     assert_eq!(app.chats[chat_idx].last_message_text(), CANCELLED_TEXT);
 
     match app.submit_prompt(queued_msg("poke")) {
-        SubmitOutcome::Rejected(e) => assert_eq!(e, crate::app::queue::NO_SUBAGENT_ERR),
+        SubmitOutcome::Rejected(e) => assert_eq!(e, crate::app::queue::CLOSED_AGENT_ERR),
         _ => panic!("closed subagent must reject, not start a main turn"),
     }
     assert!(
@@ -1364,7 +1383,7 @@ fn subagent_closed_promotes_and_routes_live_root_permission(deferred: bool) {
     );
 }
 
-#[test_case(false, DONE_TEXT, &DisplayRole::Done ; "completed")]
+#[test_case(false, "reply", &DisplayRole::Assistant ; "completed")]
 #[test_case(true, "failed", &DisplayRole::Error ; "failed")]
 fn subagent_closed_preserves_terminal_status(
     failed: bool,
@@ -1378,7 +1397,7 @@ fn subagent_closed_preserves_terminal_status(
     if failed {
         app.chats[chat_idx].mark_failed(expected_text);
     } else {
-        app.chats[chat_idx].mark_finished(DisplayRole::Done, expected_text);
+        app.chats[chat_idx].mark_finished(DisplayRole::Assistant, expected_text);
     }
 
     app.update(Msg::Agent(Box::new(Envelope {
@@ -1408,7 +1427,7 @@ fn final_history_after_subagent_closed_leaves_chat_closed() {
         }],
         ..Default::default()
     }];
-    app.chats[chat_idx].mark_finished(DisplayRole::Done, DONE_TEXT);
+    app.chats[chat_idx].finish();
 
     close_input_child(&mut app, &info);
     app.update(Msg::Agent(Box::new(Envelope {
@@ -1455,7 +1474,7 @@ fn turn_complete_after_subagent_closed_only_updates_chat_cost() {
         cache_creation: 10,
         cache_read: 5,
     };
-    app.chats[chat_idx].mark_finished(DisplayRole::Done, DONE_TEXT);
+    app.chats[chat_idx].finish();
 
     close_input_child(&mut app, &info);
     app.update(Msg::Agent(Box::new(Envelope {
@@ -1551,7 +1570,8 @@ fn progress_after_subagent_closed_does_not_reopen_chat() {
     let chat_idx = app.active_chat;
     let agent_id = app.chats[chat_idx].agent_id.unwrap();
     let info = subagent_info_for_agent(agent_id, TASK_ID, "research");
-    app.chats[chat_idx].mark_finished(DisplayRole::Done, DONE_TEXT);
+    app.chats[chat_idx].finish();
+    let last_text = app.chats[chat_idx].last_message_text().to_owned();
 
     close_input_child(&mut app, &info);
     for event in [
@@ -1569,7 +1589,7 @@ fn progress_after_subagent_closed_does_not_reopen_chat() {
 
     app.chats[chat_idx].flush();
     assert!(app.chats[chat_idx].is_finished());
-    assert_eq!(app.chats[chat_idx].last_message_text(), DONE_TEXT);
+    assert_eq!(app.chats[chat_idx].last_message_text(), last_text);
 
     app.update(post_msg(Some(info)));
     assert_last_is_post(&app.chats[chat_idx]);

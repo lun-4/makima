@@ -20,8 +20,22 @@ use makima_config::Permission;
 pub const OUTPUT_TEXT: &str = "text";
 pub const OUTPUT_TRAILER: &str = "trailer";
 pub const OUTPUT_IS_ERROR: &str = "is_error";
+/// What an output has besides its text, such as the two sides of a diff.
+pub const OUTPUT_FIELDS: &str = "output";
+/// What the tool saves with the session to draw its output again.
+pub const OUTPUT_STATE: &str = "state";
 /// What the model reads when a [`PreToolCallHook`] could not give an answer.
 pub const HOOK_FAILED_REJECTION: &str = "tool call rejected: the agent's pre-tool-call hook failed";
+
+/// The fields of the {after} that a hook made of {before} which it left alone
+/// next to a text it changed. They may still hold what it took out.
+pub fn stale_fields(before: &Value, after: &Value) -> impl Iterator<Item = &'static str> {
+    let changed = before[OUTPUT_TEXT] != after[OUTPUT_TEXT];
+    let stale = move |field| changed && !after[field].is_null() && before[field] == after[field];
+    [OUTPUT_FIELDS, OUTPUT_STATE]
+        .into_iter()
+        .filter(move |field| stale(*field))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum HookStage {
@@ -29,8 +43,8 @@ pub enum HookStage {
     /// rules judge the call as the hook left it. Any later and a hook could
     /// smuggle in an argument the rules never approved.
     Input,
-    /// After the call finished, on the text it produced (failures included),
-    /// before that text becomes history.
+    /// After the call finished, on what it produced (failures included),
+    /// before any of it becomes history.
     Output,
 }
 
@@ -130,7 +144,9 @@ pub trait ToolHook: Send + Sync + 'static {
 
     /// `value` is the call's input at [`HookStage::Input`], and
     /// `{ [OUTPUT_TEXT]: string, [OUTPUT_IS_ERROR]: bool }` at
-    /// [`HookStage::Output`], with optional `[OUTPUT_TRAILER]: string` for staged limits.
+    /// [`HookStage::Output`], with `[OUTPUT_TRAILER]: string` for staged
+    /// limits, and `[OUTPUT_FIELDS]` and `[OUTPUT_STATE]` for an output that has
+    /// them.
     fn run<'a>(
         &'a self,
         stage: HookStage,

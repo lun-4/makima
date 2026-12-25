@@ -313,7 +313,7 @@ impl Fixture {
         let (mut context, _events, cancel) = support::ctx_with_provider(Arc::new(GatedProvider {
             requests: requests_tx,
         }));
-        context.tool_use_id = None;
+        context.call = None;
         context.config.max_turns = max_turns;
         if let Some(cwd) = cwd {
             context.cwd = cwd.to_path_buf();
@@ -1120,7 +1120,7 @@ impl ActorBackend for ManagedDriver {
                 ));
             }
             self.started = true;
-            self.context.tool_use_id = None;
+            self.context.call = None;
             self.context.execution_agent_id = Some(context.agent_id);
             self.context.managed_turn = context.managed_turn;
             self.context.cancel = context.cancel;

@@ -11,7 +11,7 @@ use makima_lua::{
 use tracing::warn;
 
 use crate::app::shell::ShellEvent;
-use crate::app::{App, NO_SUBAGENT_ERR, Notice};
+use crate::app::{App, CLOSED_AGENT_ERR, Notice};
 use crate::command_runtime::CLOSED_TARGET_ERR;
 use crate::components::input::Submission;
 use crate::components::{Action, SessionReplacementKind};
@@ -303,7 +303,7 @@ impl EventLoop<'_> {
             Action::AgentCommand { agent, submission } => {
                 let Some(target) = self.sessions[idx].live_activation(agent) else {
                     let app = &mut self.sessions[idx].app;
-                    return app.notify_not_sent(agent, NO_SUBAGENT_ERR);
+                    return app.notify_not_sent(agent, CLOSED_AGENT_ERR);
                 };
                 let Submission { text, images } = submission.clone();
                 self.run_command(idx, Some(target), text, images);
@@ -319,7 +319,7 @@ impl EventLoop<'_> {
                 let rt = &mut self.sessions[idx];
                 let Some(target) = agent.filter(|agent| rt.is_live(*agent)) else {
                     match agent {
-                        Some(agent) => rt.app.notify_not_sent(agent, NO_SUBAGENT_ERR),
+                        Some(agent) => rt.app.notify_not_sent(agent, CLOSED_AGENT_ERR),
                         None => rt.app.notify(Notice::error(CLOSED_TARGET_ERR)),
                     }
                     return;

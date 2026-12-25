@@ -7,8 +7,8 @@ use crate::support::BUNDLE;
 use makima_lua::test_support::EventHandleTestExt;
 use std::sync::Arc;
 
-use makima_agent::agent::tool_dispatch;
 use makima_agent::cancel::CancelToken;
+use makima_agent::tools::test_support::run_as;
 use makima_agent::tools::test_support::stub_ctx;
 use makima_agent::tools::{CallOrigin, ToolRegistry, TurnToolBindings};
 use makima_agent::{AgentMode, ToolDoneEvent};
@@ -108,7 +108,7 @@ fn dispatch_memory(reg: &Arc<ToolRegistry>, input: &Value) -> ToolDoneEvent {
         &ctx.local_tools,
         ctx.mcp.as_ref(),
     ));
-    smol::block_on(tool_dispatch::run(
+    smol::block_on(run_as(
         MEMORY_TOOL.into(),
         MEMORY_TOOL,
         input,

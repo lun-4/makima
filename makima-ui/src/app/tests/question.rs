@@ -13,7 +13,7 @@ const MANY_OPTIONS: usize = 40;
 
 fn question_event(pending: &PendingAnswer, questions: Value) -> AgentEvent {
     AgentEvent::Question {
-        id: "question-1".into(),
+        call: "question-1".into(),
         ask: pending.key(),
         questions,
     }

@@ -32,7 +32,7 @@ use crate::api::autocmd::{AutocmdEntry, AutocmdStore, next_autocmd_id};
 use crate::api::r#fn::JobCommand;
 use crate::api::r#fn::{JobCallbacks, JobOwner, JobSpawn};
 use crate::api::tool::{ToolCallReply, ToolKeys};
-use crate::api::ui::buf::{BufHandle, BufferStore};
+use crate::api::ui::buf::{BufHandle, BufferStore, click_fn};
 use crate::api::util::command::CommandHandlerMap;
 use crate::api::util::ctx::LuaCtx;
 use crate::bundle::Bundle;
@@ -53,7 +53,10 @@ use luau_host::{
 use makima_agent::cancel::{CancelToken, CancelTrigger};
 use makima_agent::tools::hook::{HOOK_FAILED_REJECTION, PreToolVerdict};
 use makima_agent::tools::{Deadline, ToolRegistry};
-use makima_agent::{AgentId, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle};
+use makima_agent::{
+    AgentId, CallFeed, CallOrigin, CallScope, EventSender, SharedBuf, SnapshotLine, SnapshotSpan,
+    SpanStyle, ToolDoneEvent,
+};
 use makima_commands::{
     CommandArguments, CommandBehavior, CommandCompletion, CommandDocs, CommandError, CommandFuture,
     CommandInvocation, CommandOutcome, CommandRegistry, CommandSpec, CompletionContext,
@@ -195,6 +198,52 @@ fn presentation_worker_keeps_caller_cancellation_after_handler_retirement() {
     drop(parent);
     caller.cancel();
     assert!(task.cancel.is_cancelled());
+}
+
+/// The end of a call cancels it, and can come before the coloring of its body
+/// has begun. A call that is stopped leaves nothing to color.
+#[test_case(true ; "finished")]
+#[test_case(false ; "stopped")]
+fn queued_work_of_a_finished_call_still_runs(finished: bool) {
+    const CALL: &str = "call";
+    let lua = enqueue_test_lua();
+    let (_trigger, cancel) = CancelToken::new();
+    let call = CallScope::stub(
+        CALL,
+        CALL,
+        CallOrigin::Model,
+        &EventSender::unheard(),
+        &cancel,
+    );
+    let live = Some(Arc::clone(call.feed()));
+    let parent = TaskScope::new(&lua, TaskCell::new(call.cancel().clone(), None, live));
+    let ran = Arc::new(AtomicBool::new(false));
+    let runs = Arc::clone(&ran);
+    let work = lua
+        .create_function(move |_, ()| {
+            runs.store(true, Ordering::Release);
+            Ok(())
+        })
+        .unwrap();
+    enqueue_async_task(&lua, lua.create_registry_value(work).unwrap()).unwrap();
+    let task = lua.app_data_ref::<SpawnQueue>().unwrap().rx.recv().unwrap();
+    drop(parent);
+    if finished {
+        call.settle(ToolDoneEvent::error(CALL, CALL));
+    }
+    call.end();
+    assert!(task.cancel.is_cancelled());
+
+    let ex = Rc::new(smol::LocalExecutor::new());
+    let gate = Rc::new(InflightGate::new(lua.clone()));
+    let callbacks = Rc::new(InflightGate::new(lua.clone()));
+    smol::block_on(ex.run(async {
+        spawn_async_task(&lua, &ex, &gate, &callbacks, task);
+        while !ex.is_empty() {
+            smol::future::yield_now().await;
+        }
+    }));
+    assert_eq!(ran.load(Ordering::Acquire), finished);
 }
 
 #[test]
@@ -846,7 +895,7 @@ fn make_buf_handle(text: &str) -> BufHandle {
             style: SpanStyle::Default,
         }],
     });
-    BufHandle::foreign(buf)
+    BufHandle { buf }
 }
 
 fn test_lua() -> Lua {
@@ -992,28 +1041,22 @@ fn task_scope_clears_only_its_jobs_on_drop() {
 }
 
 #[test]
-fn task_scope_drop_clears_buf_handler_slots() {
+fn task_scope_drop_clears_click_handlers() {
     let lua = Lua::new();
     let scope = TaskScope::new(&lua, task_cell(None));
     let handle = with_task_bufs(&lua, |store| store.create());
-    let shared = Arc::clone(&handle.buf);
     lua.globals()
         .set("buf", lua.create_userdata(handle.clone()).unwrap())
         .unwrap();
-    lua.load(r#"buf:on("click", function() end); buf:on("change", function() hit = true end)"#)
+    lua.load(r#"buf:on("click", function() end)"#)
         .exec()
         .unwrap();
-    shared.append(SnapshotLine { spans: vec![] });
-    assert!(lua.globals().get::<bool>("hit").unwrap());
-    assert!(handle.click_fn().is_some());
+    assert!(click_fn(&handle.buf).is_some());
     drop(scope);
-    lua.globals().set("hit", false).unwrap();
-    shared.append(SnapshotLine { spans: vec![] });
-    assert!(!lua.globals().get::<bool>("hit").unwrap());
-    assert!(handle.click_fn().is_none());
+    assert!(click_fn(&handle.buf).is_none());
 }
 
-fn task_cell(live: Option<LiveCtx>) -> TaskCell {
+fn task_cell(live: Option<Arc<CallFeed>>) -> TaskCell {
     TaskCell::new(CancelToken::none(), None, live)
 }
 
@@ -1021,11 +1064,11 @@ fn task_cell(live: Option<LiveCtx>) -> TaskCell {
 fn with_live_ctx_follows_task_live_field() {
     let lua = Lua::new();
 
-    let (tx, _rx) = flume::unbounded();
-    let with_live = task_cell(Some(LiveCtx {
-        event_tx: makima_agent::EventSender::new(tx),
-        tool_use_id: "tool_abc".into(),
-    }));
+    let with_live = task_cell(Some(Arc::new(CallFeed::of_ended(
+        "tool_abc",
+        "tool".into(),
+        EventSender::unheard(),
+    ))));
 
     let scope = TaskScope::new(&lua, task_cell(None));
     assert!(with_live_ctx(&lua, |_| ()).is_none());
@@ -1033,7 +1076,7 @@ fn with_live_ctx_follows_task_live_field() {
 
     let _scope = TaskScope::new(&lua, with_live);
     assert_eq!(
-        with_live_ctx(&lua, |ctx| ctx.tool_use_id.clone()).unwrap(),
+        with_live_ctx(&lua, |live| live.call().id.clone()).unwrap(),
         "tool_abc"
     );
 }
@@ -1462,28 +1505,21 @@ fn enqueue_async_task_uses_fresh_deadline_regardless_of_parent() {
 }
 
 #[test]
-fn scope_drop_defers_watcher_clear_until_owned_tasks_release() {
-    use crate::api::ui::buf::HandlerSlot;
-
+fn scope_drop_defers_click_clear_until_owned_tasks_release() {
     let lua = enqueue_test_lua();
     let scope = set_active(&lua, TaskCell::new(CancelToken::none(), None, None));
     let handle = Arc::clone(scope.handle());
 
     let buf = Arc::new(SharedBuf::new());
-    let fired = Arc::new(AtomicBool::new(false));
-    let f = Arc::clone(&fired);
-    buf.set_on_change(move || f.store(true, Ordering::Release));
-    lock_cell(&handle)
-        .bufs
-        .track(HandlerSlot::Change(Arc::clone(&buf)));
+    buf.set_click(Arc::new(()));
+    lock_cell(&handle).bufs.track_click(Arc::clone(&buf));
 
     enqueue_async_task(&lua, enqueue_dummy(&lua)).unwrap();
     drop(scope);
 
-    buf.set_lines(Vec::new());
     assert!(
-        fired.load(Ordering::Acquire),
-        "watcher must survive scope drop while an owned async task is pending"
+        buf.click().is_some(),
+        "handler must survive scope drop while an owned async task is pending"
     );
 
     let task = lua
@@ -1493,11 +1529,9 @@ fn scope_drop_defers_watcher_clear_until_owned_tasks_release() {
         .try_recv()
         .unwrap();
     drop(task);
-    fired.store(false, Ordering::Release);
-    buf.set_lines(Vec::new());
     assert!(
-        !fired.load(Ordering::Acquire),
-        "dropping the last owned task must clear the deferred watcher"
+        buf.click().is_none(),
+        "dropping the last owned task must clear the deferred handler"
     );
 }
 
@@ -2514,7 +2548,7 @@ fn defer_queue_cancels_only_the_doomed_plugins_timers() {
     );
 }
 
-fn with_live_ctx<R>(lua: &Lua, f: impl FnOnce(&LiveCtx) -> R) -> Option<R> {
+fn with_live_ctx<R>(lua: &Lua, f: impl FnOnce(&CallFeed) -> R) -> Option<R> {
     let handle = lua.app_data_ref::<TaskHandle>()?;
-    lock_cell(&handle).live.as_ref().map(f)
+    lock_cell(&handle).live.as_deref().map(f)
 }

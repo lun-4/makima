@@ -72,7 +72,7 @@ An actor commit publishes its identity, generation, and full configuration to fr
 |---|---|
 | Agent identity, ancestry, lifecycle, spawn specification and usage | Ordered agent revisions. Reservations, resident actors and runner tasks are rebuilt. |
 | Transcripts and observations | `Msg` records with stable message and agent IDs. Compactions and forks are separate records. |
-| Tool outputs and posts | `Out` and `Post` records. Posts refer to messages by ID. |
+| Tool calls and posts | `Call` and `Post` records. Posts refer to messages by ID. Older sessions have `Out` records, with just the output of a call. |
 | Turn admissions, outcomes and deliveries | Journal records. Recovery continues unfinished turns by default. Terminal delivery records prevent duplicate observations after restart and compaction. |
 | Background calls and their undelivered results | Journal records. Recovery marks a call without a result as interrupted. Its agent receives the result or the notice in its next turn, but neither starts one. |
 | Queued compact requests | `CompactQueued` and `CompactSettled` records. Recovery queues unsettled requests again in queue order with continued turns, or settles them when continuation is off. A completed compaction settles its request in the same commit as its `Compaction` record, whether it ran alone or was pulled into a running turn, so it never runs twice. A request whose compaction did not complete is settled when its run or turn ends, unless the agent is suspending; after a crash before then, it runs again. A compaction rolled back after settling its request is queued again when the agent is suspending. Cancelling or removing a request settles it under the same lock that removes it, so a later suspension cannot keep it. Two windows are accepted limits. A compaction already taken off the queue and cancelled by the user is settled only when its run ends, so quitting before then keeps it and it runs once more after restart. A compaction rolled back while suspending writes the rollback and the requeue separately, so a crash between the two writes loses that one request. |
@@ -95,15 +95,15 @@ Prepared configuration and history changes reserve an actor operation and a jour
 
 ## Session journal and recovery
 
-`SessionJournal` owns session facts and orders their records in one sequence. The actor owns mutable conversation history. The journal retains the records that rebuild it and the latest values of other session state. `SessionJournal::projection()` returns an `Arc<SessionJournalSnapshot>` shared by readers. It includes committed transcripts, including those of dormant agents, before the writer flushes. Readers keep a projection while the journal commits the next one, so the lists in it that grow with the session are persistent (`JournalRecords`, `ContextEvents`): a save shares the earlier records with the projections in use and copies only the last list node and the path to it.
+`SessionJournal` owns session facts and orders their records in one sequence. The actor owns mutable conversation history. The journal retains the records that rebuild it and the latest values of other session state. `SessionJournal::projection()` returns an `Arc<SessionJournalSnapshot>` shared by readers. It includes committed transcripts, including those of dormant agents, before the writer flushes. Readers keep a projection while the journal commits the next one, so the lists in it that grow with the session are persistent (`JournalRecords`, `ContextEvents`, `SavedCalls`): a save shares the earlier records with the projections in use and copies only the nodes it changes and the path to them.
 
-Each fact has one write path. The journal derives the title from the first root user text while the title is still the default and records explicit renames. It folds usage once and projects live session cost. Shared tool dispatch records `Out` once per tool-use ID. Posts refer to the target agent's last committed message; `StoredPost.agent` identifies the target, with no agent ID for root posts. The journal also records draft changes, input holds, and shell preambles.
+Each fact has one write path. The journal derives the title from the first root user text while the title is still the default and records explicit renames. It folds usage once and projects live session cost. Shared tool dispatch records each [tool call](#tool-calls) when it starts and when it ends. Posts refer to the target agent's last committed message; `StoredPost.agent` identifies the target, with no agent ID for root posts. The journal also records draft changes, input holds, and shell preambles.
 
 ### Session writer
 
 One `SessionWriter` in `makima-agent` serves each open saved session. The journal submits typed records to it. Frontends never append session records directly. The writer assigns sequence numbers in arrival order, appends batches to `sessions/<id>.jsonl`, and fsyncs once per batch. Turn completion, rewind, configuration changes, and spawns wait for durability. Streaming and presentation updates can enqueue without waiting. The writer holds no state mutex during I/O. Failed writes retain records for retry and return errors to waiting callers. See [Session storage](../site/docs/content/agent-work/_index.md#session-storage) for the TUI warning.
 
-Compaction and rewind leave prior records intact. The reader ignores a torn final line, which the writer truncates before appending. Opening a v2 log migrates it to v3 once and archives the original. There is no downgrade path. The v3 header starts with an empty feature set. Unknown versions, unsupported features, and complete records with unsupported schemas fail loading. Later incompatible schema additions require a named feature gate.
+Compaction and rewind leave prior records intact. The reader ignores a torn final line, which the writer truncates before appending. Opening a v2 log migrates it to v3 once and archives the original. There is no downgrade path. The v3 header starts with an empty feature set. Unknown versions, unsupported features, and complete records with unsupported schemas fail loading. A new kind of record needs no feature gate, because a build that does not know it refuses to load the session and changes nothing. The PR that adds it says that older builds cannot open such sessions. A named feature is required for a change that older builds would read without noticing.
 
 ### Opening and continuing a session
 
@@ -221,6 +221,27 @@ Actor operations have different semantics:
 The reusable cancellation cut spans active removal and queue draining under the actor state/queue linearization. Work admitted after the cut survives. The first installed terminal lifecycle and cancellation reason wins; repeated close/shutdown calls are no-ops.
 
 Ordinary completion, failure, and user cancellation do not close an actor.
+
+### Tool calls
+
+A tool call is one thing, whoever makes it: the model, a `batch`, or a `code_execution` script. Every dispatched call has a `CallScope`:
+
+```
+CallScope  batch             origin: Model
+|-- CallScope  bash          origin: Nested
+`-- CallScope  my_script     origin: Nested
+    `-- CallScope  read      origin: Nested
+```
+
+- **Identity.** An id is unique in the session. A model call keeps the id of the provider, unless the session has it already, and then gets a suffix (`call_0-2`). Events, records, history, hooks and frontends all use this id.
+- **Origin.** `Model`, `Nested`, or `Plugin` for a call that a plugin makes with no call around it. Loading MCP tools, tool claims and a move to the background need `Model`. A `Plugin` call is not saved, and shows only what needs an answer.
+- **Feed.** `CallFeed` holds what there is to see of a call, and is the only sender of its events. A frontend reads what runs from `AgentManagerHandle::running_calls`, and the rest from the journal.
+- **End.** `CallScope::settle` is the only way to an outcome. The first outcome of a run wins. It also decides who the result answers: the turn, the agent (from the background), or the call that made this one. A call settles the ones it made that are still open. `CallScope::end` only cancels, for code that holds the actor's lock, which `settle` takes. The tool that made a call gets all of its text. The record and the events get it cut to the output limits of the model, with the size of the whole text as the annotation.
+- **Record.** `SessionRecord::Call` opens and ends a call. Opening an id again replaces the call and all it made, because it runs again. A call that was opened, never ended and does not run is shown as interrupted. Input and summary are those from before the input hooks, so a value that a hook injects is not saved. The record of a nested call waits up to 100 ms for others (`SessionWriter::append_by`), because each write costs several pages of the database. Any other request to the writer, such as the end of the outermost call, a drain or a settle, takes the waiting ones along.
+
+A tool that calls other tools declares `children` in `register_tool`. With `"result"`, the calls are what it has to show. With `"steps"`, they are how it got there. The host never asks for the name of the tool.
+
+Each frontend draws the tree in its own way. The TUI indents the calls under the one that made them, and folds steps into a line. ACP names the parent in `_meta`, and SDK mode in `parent_id`.
 
 ### Background calls
 
@@ -411,6 +432,8 @@ Live execution resources, pending permission prompts, shell processes, and plugi
 | Actor execution state machine | `makima-agent/src/actor/runner.rs` |
 | Tickets and exact waits | `makima-agent/src/actor/tickets.rs` |
 | Tool calls of an agent, their move to the background and `task_stop` | `makima-agent/src/actor/calls.rs`, `makima-agent/src/calls/call_scope.rs`, `makima-agent/src/manager/calls.rs` |
+| What there is to see of a tool call, and its saved record | `makima-agent/src/calls/call_feed.rs`, `makima-agent/src/calls/call_saver.rs`, `makima-storage/src/calls.rs` |
+| Rows, updates and messages of tool calls in the frontends | `makima-ui/src/call_rows.rs`, `makima-acp/src/translate.rs`, `src/sdk_mode/mod.rs` |
 | Delivery queue of child reports and background results | `makima-agent/src/actor/delivery.rs` |
 | Backend and work types | `makima-agent/src/actor/types.rs` |
 | Manager graph and permit machinery | `makima-agent/src/manager/mod.rs` |

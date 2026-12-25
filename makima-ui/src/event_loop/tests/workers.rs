@@ -502,7 +502,9 @@ fn a_tab_that_missed_events_draws_its_session_again(child: bool) {
         runtime.app.refresh_session_projection();
 
         for _ in 0..2 {
-            event_loop.handle_wake(Wake::Resumed(0)).unwrap();
+            event_loop
+                .handle_wake(Wake::Resumed(0, Box::default()))
+                .unwrap();
             let app = &event_loop.sessions[0].app;
             assert_eq!(posts(app), 1);
             assert_eq!(app.input_box.buffer.value(), DRAFT);

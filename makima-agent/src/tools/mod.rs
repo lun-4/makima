@@ -10,6 +10,7 @@ pub mod file_locks;
 mod file_tracker;
 pub mod grep;
 pub mod hook;
+pub(crate) mod hook_output;
 pub mod interpreter_bridge;
 mod names;
 pub mod offload;
@@ -50,6 +51,8 @@ use humantime::format_duration;
 use serde_json::Value;
 
 use crate::agent::LoadedInstructions;
+pub use crate::calls::CallOrigin;
+use crate::calls::{CallRef, CallScope};
 use crate::cancel::{CancelMap, CancelToken};
 use crate::context::RootContext;
 use crate::mcp::{
@@ -59,9 +62,7 @@ use crate::mcp::{
 use crate::paths;
 use crate::permissions::PermissionManager;
 use crate::session::AnswerRouter;
-use crate::{
-    AgentConfig, AgentId, AgentMode, CurrentManagedTurn, EventSender, RunLedger, SharedBuf, TurnId,
-};
+use crate::{AgentConfig, AgentId, AgentMode, CurrentManagedTurn, EventSender, RunLedger, TurnId};
 use makima_config::ToolOutputLines;
 use makima_domain::ModelPolicy;
 use makima_domain::id::{MakimaId, SessionRef};
@@ -397,31 +398,6 @@ pub fn timeout_annotation(secs: u64) -> String {
     format!("{formatted} timeout")
 }
 
-/// Who made a tool call. A resumed session rebuilds its state from the `ToolUse`
-/// blocks in history, and those hold the model's own calls only, so a nested
-/// call must never change what the next request carries.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum CallOrigin {
-    /// Emitted by the model and recorded in history under its own id.
-    Model,
-    /// Made on the model's behalf and invisible to history: batch children,
-    /// `code_execution` scripts, Lua `call_tool`.
-    Nested,
-}
-
-impl CallOrigin {
-    pub fn is_model(self) -> bool {
-        matches!(self, Self::Model)
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Model => "model",
-            Self::Nested => "nested",
-        }
-    }
-}
-
 /// Result presentation, independent of tool visibility and history ownership.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ToolOutputMode {
@@ -617,10 +593,9 @@ pub struct ToolContext {
     /// when there is no session at all, like the `makima index` one-shot.
     pub session_id: Option<SessionRef>,
     pub cwd: PathBuf,
-    pub tool_use_id: Option<String>,
-    /// The model call this context serves, shared by nested calls. `None`
-    /// outside a model call and for calls a batch started.
-    pub call: Option<Arc<crate::calls::CallScope>>,
+    /// The call this context serves. `None` outside of one, as in what an
+    /// agent keeps to spawn others from.
+    pub call: Option<Arc<CallScope>>,
     pub answers: Option<AnswerRouter>,
     pub loaded_instructions: LoadedInstructions,
     pub cancel: CancelToken,
@@ -649,11 +624,6 @@ pub struct ToolContext {
     pub local_tools: LocalTools,
     pub local_tool_capture: Option<Arc<Mutex<Option<Value>>>>,
     pub turn_bindings: Arc<TurnToolBindings>,
-    /// Streams a dispatched child's live bufs and annotations back to the
-    /// caller (`makima.agent.call_tool` with `on_live_buf`/`on_annotation`).
-    /// Never inherited: `to_tool_context` clears it, and each caller sets
-    /// it for its own call only.
-    pub live_sink: Option<flume::Sender<ToolLive>>,
     pub model_policy: Arc<ModelPolicy>,
     pub providers: Arc<ProviderRegistry>,
     /// Shared same-process per-path mutation locks for every context cloned
@@ -679,6 +649,42 @@ pub struct ToolContext {
 }
 
 impl ToolContext {
+    /// What {call}, made from this context, runs in.
+    pub fn for_child(&self, call: Arc<CallScope>) -> Self {
+        Self {
+            cancel: call.cancel().clone(),
+            call: Some(call),
+            ..self.clone()
+        }
+    }
+
+    /// What outlives the call this context serves, such as the context a new
+    /// agent spawns its own agents from.
+    pub fn for_template(&self) -> Self {
+        Self {
+            call: None,
+            ..self.clone()
+        }
+    }
+
+    pub fn call_id(&self) -> Option<&str> {
+        self.call.as_deref().map(CallScope::id)
+    }
+
+    /// Names the call in an event about it.
+    pub fn call_ref(&self) -> CallRef {
+        self.call
+            .as_deref()
+            .map(|call| call.feed().call().clone())
+            .unwrap_or_default()
+    }
+
+    pub fn origin(&self) -> CallOrigin {
+        self.call
+            .as_deref()
+            .map_or(CallOrigin::Plugin, CallScope::origin)
+    }
+
     /// The models this agent may switch to now.
     pub fn listed_models(&self) -> Vec<ModelId> {
         self.providers.listed_models(&self.model_policy)
@@ -775,13 +781,6 @@ impl ToolContext {
     }
 }
 
-/// Live progress of a dispatched child tool, streamed while it runs.
-pub enum ToolLive {
-    Buf(Arc<SharedBuf>),
-    Annotation(String),
-    Usage(String),
-}
-
 use makima_providers::{Message, ProviderEvent, StreamResponse};
 
 pub(crate) struct NullProvider;
@@ -834,7 +833,6 @@ fn modelless_ctx(
         interactive_reauth: false,
         session_id: None,
         cwd,
-        tool_use_id: None,
         call: None,
         answers: None,
         loaded_instructions: LoadedInstructions::new(),
@@ -865,7 +863,6 @@ fn modelless_ctx(
         audience: ToolAudience::MAIN,
         local_tools: LocalTools::default(),
         local_tool_capture: None,
-        live_sink: None,
         model_policy: Arc::new(ModelPolicy::default()),
         providers: Arc::default(),
         file_write_locks: Arc::new(FileWriteLocks::new()),
@@ -908,7 +905,7 @@ pub mod test_support {
     use std::env;
     use std::path::Path;
 
-    use crate::{Envelope, EventSender, ToolOutput};
+    use crate::{EventSender, ToolOutput};
 
     use super::*;
 
@@ -1037,7 +1034,7 @@ pub mod test_support {
         let event_tx = match event_tx {
             Some(tx) => tx,
             None => {
-                fallback_tx = EventSender::new(flume::unbounded::<Envelope>().0);
+                fallback_tx = EventSender::unheard();
                 &fallback_tx
             }
         };
@@ -1048,9 +1045,27 @@ pub mod test_support {
             Arc::new(ToolRegistry::new()),
             env::current_dir().expect(TEST_CWD_ERR),
         );
-        ctx.tool_use_id = tool_use_id.map(String::from);
+        ctx.call = tool_use_id.map(|id| stub_call(id, event_tx));
         ctx.output_mode = ToolOutputMode::Compact;
         ctx
+    }
+
+    /// A call the model made, with nobody to give its result to.
+    pub fn stub_call(id: &str, events: &EventSender) -> Arc<CallScope> {
+        let run = crate::CancelToken::none();
+        CallScope::stub(id, id, CallOrigin::Model, events, &run)
+    }
+
+    /// Dispatches a call under {id}, as the model makes it or as a tool does.
+    pub async fn run_as(
+        id: String,
+        name: &str,
+        input: &Value,
+        ctx: &ToolContext,
+        origin: CallOrigin,
+    ) -> crate::ToolDoneEvent {
+        let call = CallScope::stub(&id, name, origin, &ctx.event_tx, &ctx.cancel);
+        crate::agent::tool_dispatch::run(name, input, &ctx.for_child(call)).await
     }
 
     pub fn stub_ctx_with_session(
@@ -1086,7 +1101,6 @@ pub mod test_support {
             Arc::new(ToolRegistry::new()),
             env::current_dir().expect(TEST_CWD_ERR),
         );
-        ctx.tool_use_id = None;
         ctx.output_mode = ToolOutputMode::Compact;
         ctx
     }

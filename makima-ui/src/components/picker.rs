@@ -14,9 +14,9 @@ pub(crate) trait PickerList {
     fn select(&mut self, index: usize) -> bool;
     fn click_input(&mut self, pos: Position) -> bool;
     fn scroll(&mut self, delta: i32);
-    fn content_len(&self) -> Option<u16>;
-    fn scroll_line(&self) -> u16;
-    fn scroll_to_line(&mut self, line: u16);
+    fn content_len(&self) -> Option<u32>;
+    fn scroll_line(&self) -> u32;
+    fn scroll_to_line(&mut self, line: u32);
 }
 
 pub(crate) trait Picker: Overlay {
@@ -46,15 +46,15 @@ pub(crate) trait Picker: Overlay {
         }
     }
 
-    fn content_len(&self) -> Option<u16> {
+    fn content_len(&self) -> Option<u32> {
         self.list().and_then(|list| list.content_len())
     }
 
-    fn scroll_line(&self) -> Option<u16> {
+    fn scroll_line(&self) -> Option<u32> {
         self.list().map(|list| list.scroll_line())
     }
 
-    fn scroll_to_line(&mut self, line: u16) {
+    fn scroll_to_line(&mut self, line: u32) {
         if let Some(list) = self.list_mut() {
             list.scroll_to_line(line);
         }

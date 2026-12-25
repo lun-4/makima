@@ -1,4 +1,5 @@
 use std::future::{Future, poll_fn};
+use std::mem::discriminant;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -7,6 +8,7 @@ use flume::{Receiver, Sender};
 use makima_domain::LockExt;
 use makima_domain::id::AgentId;
 
+use crate::calls::CallRef;
 use crate::{AgentEvent, Envelope};
 
 #[derive(Clone)]
@@ -24,14 +26,14 @@ struct Subscriber {
 struct PumpState {
     observer: Option<Observer>,
     subscribers: Option<Vec<Subscriber>>,
-    drawing: Vec<Drawing>,
+    running: Vec<RunningCall>,
 }
 
-/// A running call and the event that gave its buffer. Whoever subscribes later
-/// needs that too, since only the buffer tells what the call prints.
-struct Drawing {
-    shown: Envelope,
-    call: String,
+/// A running call, with the last event of each kind that shows something of it.
+/// Whoever subscribes later needs those: the journal tells only that it began.
+struct RunningCall {
+    call: CallRef,
+    shown: Vec<Envelope>,
     /// Goes on after its turn.
     moved: bool,
 }
@@ -40,36 +42,94 @@ fn agent_of(envelope: &Envelope) -> Option<AgentId> {
     envelope.subagent.as_ref().map(|subagent| subagent.agent_id)
 }
 
+/// The call that {event} tells something lasting of.
+fn call_of(event: &AgentEvent) -> Option<&CallRef> {
+    match event {
+        AgentEvent::ToolPending { call, .. }
+        | AgentEvent::ToolExecutionStart { call }
+        | AgentEvent::ToolMoved { call, .. }
+        | AgentEvent::ToolBodyCleared { call }
+        | AgentEvent::ToolSnapshot { call, .. }
+        | AgentEvent::ToolHeaderSnapshot { call, .. }
+        | AgentEvent::LiveToolBuf { call, .. }
+        | AgentEvent::ToolAgentLink { call, .. } => Some(call),
+        AgentEvent::ToolStart(start) => Some(&start.call),
+        AgentEvent::ToolDone(done) => Some(&done.call),
+        _ => None,
+    }
+}
+
+impl RunningCall {
+    fn agent(&self) -> Option<AgentId> {
+        self.shown.first().and_then(agent_of)
+    }
+
+    fn show(&mut self, envelope: &Envelope) {
+        let kind = discriminant(&envelope.event);
+        let is_start = matches!(envelope.event, AgentEvent::ToolStart(_));
+        match self.shown.iter_mut().find(|shown| {
+            discriminant(&shown.event) == kind
+                || is_start && matches!(shown.event, AgentEvent::ToolPending { .. })
+        }) {
+            Some(shown) => *shown = envelope.clone(),
+            None => self.shown.push(envelope.clone()),
+        }
+    }
+}
+
 impl PumpState {
     fn follow_calls(&mut self, envelope: &Envelope) {
         let agent = agent_of(envelope);
-        let is_it =
-            |drawing: &Drawing, id: &str| drawing.call == *id && agent_of(&drawing.shown) == agent;
-        match &envelope.event {
-            AgentEvent::LiveToolBuf { id, .. } => {
-                self.drawing.retain(|drawing| !is_it(drawing, id));
-                self.drawing.push(Drawing {
-                    shown: envelope.clone(),
-                    call: id.clone(),
-                    moved: false,
+        if matches!(envelope.event, AgentEvent::TurnOutcome(_)) {
+            self.running
+                .retain(|running| running.moved || running.agent() != agent);
+            return;
+        }
+        let Some(call) = call_of(&envelope.event) else {
+            return;
+        };
+        let index = self
+            .running
+            .iter()
+            .position(|running| running.call.id == call.id && running.agent() == agent);
+        match (&envelope.event, index) {
+            (AgentEvent::ToolDone(_), _) => {
+                self.running.retain(|running| {
+                    running.agent() != agent
+                        || running.call.id != call.id
+                            && running.call.parent.as_ref() != Some(&call.id)
                 });
             }
-            AgentEvent::ToolDone(done) | AgentEvent::BackgroundDone(done) => {
-                self.drawing.retain(|drawing| !is_it(drawing, &done.id));
+            (AgentEvent::ToolPending { .. } | AgentEvent::ToolStart(_), None) => {
+                let moved = self.running.iter().any(|running| {
+                    running.moved && running.call.root == call.root && running.agent() == agent
+                });
+                self.running.push(RunningCall {
+                    call: call.clone(),
+                    shown: vec![envelope.clone()],
+                    moved,
+                });
             }
-            AgentEvent::BackgroundLost { id, .. } => {
-                self.drawing.retain(|drawing| !is_it(drawing, id));
+            (_, None) => {}
+            // It runs again.
+            (AgentEvent::ToolPending { .. }, Some(index)) => {
+                self.running[index].shown = vec![envelope.clone()];
             }
-            AgentEvent::ToolMoved { id, .. } => {
-                for drawing in &mut self.drawing {
-                    drawing.moved |= is_it(drawing, id);
+            (AgentEvent::ToolBodyCleared { .. }, Some(index)) => {
+                self.running[index].shown.retain(|shown| {
+                    !matches!(
+                        shown.event,
+                        AgentEvent::LiveToolBuf { .. } | AgentEvent::ToolSnapshot { .. }
+                    )
+                });
+            }
+            (AgentEvent::ToolMoved { .. }, Some(index)) => {
+                self.running[index].show(envelope);
+                for running in &mut self.running {
+                    running.moved |= running.call.root == call.root && running.agent() == agent;
                 }
             }
-            // A cancelled call ends with its turn, without a result.
-            AgentEvent::TurnOutcome(_) => self
-                .drawing
-                .retain(|drawing| drawing.moved || agent_of(&drawing.shown) != agent),
-            _ => {}
+            (_, Some(index)) => self.running[index].show(envelope),
         }
     }
 
@@ -120,7 +180,7 @@ impl SessionEventPump {
             state: Mutex::new(PumpState {
                 observer: None,
                 subscribers: Some(Vec::new()),
-                drawing: Vec::new(),
+                running: Vec::new(),
             }),
         })
     }
@@ -129,7 +189,7 @@ impl SessionEventPump {
         self.state.lock_unpoisoned().observer = Some(Box::new(observe));
     }
 
-    /// Begins with the buffers of the calls that run already.
+    /// Begins with what there is to see of the calls that run already.
     pub fn subscribe(self: &Arc<Self>) -> SessionSubscription {
         self.add_subscriber(false)
     }
@@ -143,8 +203,9 @@ impl SessionEventPump {
         let (tx, rx) = flume::unbounded();
         let state = &mut *self.state.lock_unpoisoned();
         if let Some(subscribers) = &mut state.subscribers {
-            for drawing in state.drawing.iter().filter(|_| !asks_only) {
-                let _ = tx.send(SessionEvent::Agent(drawing.shown.clone()));
+            let running = state.running.iter().filter(|_| !asks_only);
+            for shown in running.flat_map(|running| &running.shown) {
+                let _ = tx.send(SessionEvent::Agent(shown.clone()));
             }
             subscribers.push(Subscriber { tx, asks_only });
         }
@@ -212,10 +273,15 @@ impl SessionSubscription {
 #[cfg(test)]
 mod tests {
     use futures_lite::future::poll_once;
+    use makima_providers::TokenUsage;
 
-    use super::{SessionEvent, SessionEventPump};
+    use super::{SessionEvent, SessionEventPump, SessionSubscription};
+    use crate::calls::CallRef;
     use crate::session::AnswerRouter;
-    use crate::{AgentEvent, AgentId, event_stream};
+    use crate::{
+        AgentEvent, AgentId, SharedBuf, ToolDoneEvent, TurnCancellationReason, TurnId, TurnOutcome,
+        event_stream,
+    };
 
     const TEXT: [&str; 2] = ["first", "second"];
 
@@ -246,6 +312,97 @@ mod tests {
                 assert_eq!(event.ask(), expected);
             }
         });
+    }
+
+    fn shown_ids(events: &SessionSubscription) -> Vec<(String, &'static str)> {
+        std::iter::from_fn(|| events.try_next())
+            .map(|SessionEvent::Agent(envelope)| match envelope.event {
+                AgentEvent::ToolPending { call, .. } => (call.id, "pending"),
+                AgentEvent::ToolStart(start) => (start.call.id, "start"),
+                AgentEvent::ToolExecutionStart { call } => (call.id, "execution"),
+                AgentEvent::LiveToolBuf { call, .. } => (call.id, "body"),
+                AgentEvent::ToolMoved { call, .. } => (call.id, "moved"),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect()
+    }
+
+    /// Whoever subscribes late learns of the calls that run, also of those that
+    /// another call made, and nothing of what ended.
+    #[test]
+    fn a_late_subscriber_gets_the_calls_that_run() {
+        const SCRIPT: &str = "script";
+        const READ: &str = "read";
+        const BASH: &str = "bash";
+        const PLAIN: &str = "plain";
+        let (guard, raw) = event_stream();
+        let pump = SessionEventPump::new(raw.into_receiver());
+        let first = pump.subscribe();
+        let script = CallRef::outermost(SCRIPT);
+        let send = |event| guard.sender().send(event).unwrap();
+        let begin = |call: &CallRef| {
+            send(AgentEvent::ToolPending {
+                call: call.clone(),
+                name: call.id.clone(),
+            });
+            send(AgentEvent::ToolExecutionStart { call: call.clone() });
+        };
+        begin(&script);
+        send(AgentEvent::LiveToolBuf {
+            call: script.clone(),
+            body: SharedBuf::new().into(),
+        });
+        begin(&script.child(READ.into()));
+        begin(&CallRef::outermost(PLAIN));
+        send(AgentEvent::ToolDone(Box::new(ToolDoneEvent::error(
+            script.child(READ.into()),
+            READ,
+        ))));
+        send(AgentEvent::ToolMoved {
+            call: script.clone(),
+            tool: SCRIPT.into(),
+            summary: SCRIPT.into(),
+        });
+        send(AgentEvent::ToolBodyCleared {
+            call: script.clone(),
+        });
+        begin(&script.child(BASH.into()));
+        while first.try_next().is_some() {}
+        let shown = |id: &str, kinds: &[&'static str]| {
+            kinds
+                .iter()
+                .map(|kind| (id.to_owned(), *kind))
+                .collect::<Vec<_>>()
+        };
+        let script_shown = shown(SCRIPT, &["pending", "execution", "moved"]);
+        let bash_shown = shown(BASH, &["pending", "execution"]);
+        assert_eq!(
+            shown_ids(&pump.subscribe()),
+            [
+                script_shown.clone(),
+                shown(PLAIN, &["pending", "execution"]),
+                bash_shown.clone()
+            ]
+            .concat()
+        );
+
+        send(AgentEvent::TurnOutcome(TurnOutcome::Cancelled {
+            agent_id: AgentId::generate(),
+            turn_id: TurnId::generate(),
+            usage: TokenUsage::default(),
+            num_turns: 1,
+            reason: TurnCancellationReason::User,
+            cost: None,
+            list_cost: None,
+            context_size: 0,
+            context_window: 0,
+            request_end: None,
+        }));
+        while first.try_next().is_some() {}
+        assert_eq!(
+            shown_ids(&pump.subscribe()),
+            [script_shown, bash_shown].concat()
+        );
     }
 
     #[test]

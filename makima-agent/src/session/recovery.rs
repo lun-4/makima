@@ -3,10 +3,11 @@ use crate::journal::SessionJournalSnapshot;
 use crate::{
     AgentId, AgentInput, AgentMode, ModeId, ModeRegistry, ToolOutput,
     agent::UNAVAILABLE_RESULT,
+    calls::INTERRUPTED_TEXT,
     journal::{DeliveryInboxUsage, SessionJournal, restored_preview_bytes},
     modes, plan_state,
     session::coordinator::{SessionCoordinatorError, SessionCoordinatorHandle},
-    session::writer::{SessionWriter, WriterError},
+    session::writer::{Record, SessionWriter, WriterError},
 };
 use makima_domain::ModelPolicy;
 use makima_domain::{
@@ -17,9 +18,10 @@ use makima_providers::{
     ContentBlock, Message, Model, ProviderRegistry, Role, TokenUsage, settle_session,
 };
 use makima_storage::{
-    StateDir, StorageError, checkpoint::CheckpointClaim, checkpoint::CheckpointError,
-    checkpoint::CheckpointPublication, session_lock, session_lock::ClaimedSessionLock,
-    session_lock::LockHeartbeat, session_lock::OPEN_ELSEWHERE_MSG, session_lock::ResumeBlock,
+    StateDir, StorageError, calls::CallStart, checkpoint::CheckpointClaim,
+    checkpoint::CheckpointError, checkpoint::CheckpointPublication, session_lock,
+    session_lock::ClaimedSessionLock, session_lock::LockHeartbeat,
+    session_lock::OPEN_ELSEWHERE_MSG, session_lock::ResumeBlock,
     session_lock::SessionPublicationGuard, session_state::ParentLink, session_state::StateChange,
     session_state::StoredAgentLifecycle, session_state::StoredCallOp,
     session_state::StoredCancellationReason, session_state::StoredDelivery,
@@ -539,11 +541,12 @@ impl RecoveryCandidate {
             .unwrap_or(0);
         let previous_epoch = session.history_snapshot().epoch;
         let covered = session.last_message_id();
-        let history = if continue_turns {
-            session.history_snapshot()
+        let (history, closed) = if continue_turns {
+            (session.history_snapshot(), Vec::new())
         } else {
             sanitize(session.history_snapshot())
         };
+        close_calls(&mut session, closed, UNAVAILABLE_RESULT, &mut records);
         session.adopt_history(&history);
         if history.epoch != previous_epoch
             && let Some(root) = session.root_agent_id()
@@ -590,11 +593,12 @@ impl RecoveryCandidate {
             let history = session.subagent_history_snapshot(&key).unwrap_or_default();
             let previous_epoch = history.epoch;
             let covered = session.chat_message_ids(Some(&key)).last().copied();
-            let history = if continue_turns {
-                history
+            let (history, closed) = if continue_turns {
+                (history, Vec::new())
             } else {
                 sanitize(history)
             };
+            close_calls(&mut session, closed, UNAVAILABLE_RESULT, &mut records);
             session.adopt_subagent_history(key.clone(), &history);
             if let Some(agent) = view
                 .agents
@@ -765,10 +769,15 @@ impl RecoveryCandidate {
             let has_future = view.agents.get(&agent).is_none_or(|record| {
                 record.lifecycle == StoredAgentLifecycle::Open && record.restorable.is_ok()
             });
+            let mut interrupted = Vec::new();
             let calls = scope.background_calls.iter().filter_map(|(&id, call)| {
                 let op = if !has_future {
                     StoredCallOp::Dropped
                 } else if call.result.is_none() {
+                    interrupted.push(ClosedCall {
+                        id: call.call.tool_use_id.clone(),
+                        tool: call.call.tool.clone(),
+                    });
                     StoredCallOp::interrupted()
                 } else {
                     return None;
@@ -793,6 +802,7 @@ impl RecoveryCandidate {
                 session.push_state(record.clone());
                 records.push(SessionRecord::State { d: record });
             }
+            close_calls(&mut session, interrupted, INTERRUPTED_TEXT, &mut records);
         }
         let journal = Arc::new(
             SessionJournal::from_session(&session).map_err(|error| failure(error.to_string()))?,
@@ -911,10 +921,26 @@ impl RecoveredSession {
     }
 }
 
-pub(crate) fn sanitize(mut history: HistorySnapshot<Message>) -> HistorySnapshot<Message> {
+/// A call that got no result, and was given one that says so.
+pub(crate) struct ClosedCall {
+    pub(crate) id: String,
+    pub(crate) tool: String,
+}
+
+/// A call of the last reply, until the message after it was looked at.
+struct AwaitedCall<'a> {
+    id: &'a str,
+    tool: &'a str,
+    answered: bool,
+}
+
+pub(crate) fn sanitize(
+    mut history: HistorySnapshot<Message>,
+) -> (HistorySnapshot<Message>, Vec<ClosedCall>) {
     let mut messages: Vec<Message> = Vec::with_capacity(history.messages.len());
     let mut ids = Vec::with_capacity(history.messages.len());
-    let mut calls: Vec<(&str, bool)> = Vec::new();
+    let mut calls: Vec<AwaitedCall> = Vec::new();
+    let mut closed = Vec::new();
     for (index, original) in history.messages.iter().enumerate() {
         let mut message = original.clone();
         let (mut had_results, mut kept_results) = (false, false);
@@ -923,9 +949,9 @@ pub(crate) fn sanitize(mut history: HistorySnapshot<Message>) -> HistorySnapshot
                 ContentBlock::ToolResult { tool_use_id, .. } => {
                     had_results = true;
                     let mut matched = false;
-                    for (id, seen) in &mut calls {
-                        if *id == tool_use_id {
-                            *seen = true;
+                    for call in &mut calls {
+                        if call.id == tool_use_id {
+                            call.answered = true;
                             matched = true;
                         }
                     }
@@ -949,27 +975,56 @@ pub(crate) fn sanitize(mut history: HistorySnapshot<Message>) -> HistorySnapshot
                     .last()
                     .is_some_and(|last| last.role == Role::Assistant)
             {
-                message.content.extend(missing_results(&mut calls));
+                message
+                    .content
+                    .extend(missing_results(&mut calls, &mut closed));
             } else {
-                complete_tool_results(&mut messages, &mut ids, &mut calls);
+                complete_tool_results(&mut messages, &mut ids, &mut calls, &mut closed);
             }
         }
         if matches!(message.role, Role::Assistant) {
-            calls.extend(original.tool_uses().map(|(id, _, _)| (id, false)));
+            calls.extend(original.tool_uses().map(|(id, tool, _)| AwaitedCall {
+                id,
+                tool,
+                answered: false,
+            }));
         }
         if !message.content.is_empty() {
             messages.push(message);
             ids.push(history.ids[index]);
         }
     }
-    complete_tool_results(&mut messages, &mut ids, &mut calls);
+    complete_tool_results(&mut messages, &mut ids, &mut calls, &mut closed);
     if history.messages.as_ref() != &messages {
         history.epoch = next_epoch();
         history.covered = history.ids.last().copied();
         history.ids = Arc::new(ids);
         history.messages = Arc::new(messages);
     }
-    history
+    (history, closed)
+}
+
+/// Makes the records of the {closed} calls agree with what the model is {told}.
+fn close_calls(
+    session: &mut StoredSession,
+    closed: Vec<ClosedCall>,
+    told: &str,
+    records: &mut Vec<Record>,
+) {
+    for ClosedCall { id, tool } in closed {
+        let start = || CallStart {
+            tool: tool.clone(),
+            summary: tool.clone(),
+            ..CallStart::default()
+        };
+        let output = ToolOutput::Plain(told.into());
+        let ops: Vec<_> = session.calls().cut_short(&id, start, output).collect();
+        for op in ops {
+            session.apply_call(&id, op.clone());
+            let id = id.clone();
+            records.push(SessionRecord::Call { id, d: op });
+        }
+    }
 }
 
 fn unavailable(tool_use_id: String) -> ContentBlock {
@@ -980,30 +1035,37 @@ fn unavailable(tool_use_id: String) -> ContentBlock {
     }
 }
 
-fn missing_results<'a>(
-    calls: &'a mut Vec<(&str, bool)>,
-) -> impl Iterator<Item = ContentBlock> + 'a {
-    calls
-        .drain(..)
-        .filter(|(_, seen)| !seen)
-        .map(|(id, _)| unavailable(id.to_owned()))
+fn missing_results(
+    calls: &mut Vec<AwaitedCall>,
+    closed: &mut Vec<ClosedCall>,
+) -> Vec<ContentBlock> {
+    let missing: Vec<_> = calls.drain(..).filter(|call| !call.answered).collect();
+    closed.extend(missing.iter().map(|call| ClosedCall {
+        id: call.id.to_owned(),
+        tool: call.tool.to_owned(),
+    }));
+    missing
+        .iter()
+        .map(|call| unavailable(call.id.to_owned()))
+        .collect()
 }
 
 fn complete_tool_results(
     messages: &mut Vec<Message>,
     ids: &mut Vec<MakimaId>,
-    calls: &mut Vec<(&str, bool)>,
+    calls: &mut Vec<AwaitedCall>,
+    closed: &mut Vec<ClosedCall>,
 ) {
     if calls.is_empty() {
         return;
     }
-    let missing = missing_results(calls);
+    let missing = missing_results(calls, closed);
     if let Some(last) = messages.last_mut().filter(|last| last.role == Role::User) {
         last.content.extend(missing);
     } else {
         messages.push(Message {
             role: Role::User,
-            content: missing.collect(),
+            content: missing,
             display_text: Some(String::new()),
             ..Default::default()
         });

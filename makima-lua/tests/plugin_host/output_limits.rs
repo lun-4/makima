@@ -1,4 +1,5 @@
 use super::*;
+use makima_agent::test_util::poll_until;
 
 const ZERO_LINES_OPTION: &str = "max_output_lines";
 
@@ -70,13 +71,7 @@ fn cancelled_bash_keeps_streamed_output_as_partial() {
     });
 
     let buf = await_live_buf(&events, &result_rx, BASH_CANCEL_ID);
-    assert!(
-        wait_for_buf(&buf, CANCEL_TEST_TIMEOUT, |_| buf
-            .take()
-            .text()
-            .contains(BASH_PARTIAL_PROBE)),
-        "bash output never reached the live buf"
-    );
+    wait_for_partial_output(&buf);
 
     trigger.cancel();
 
@@ -90,6 +85,13 @@ fn cancelled_bash_keeps_streamed_output_as_partial() {
     assert_partial_marker(marker);
 }
 
+fn wait_for_partial_output(buf: &makima_agent::SharedBuf) {
+    block_on(poll_until(CANCEL_TEST_TIMEOUT, || {
+        buf.take().text().contains(BASH_PARTIAL_PROBE).then_some(())
+    }))
+    .expect("bash output never reached the live buf");
+}
+
 /// The live buf {id} publishes, failing if its call settles first.
 fn await_live_buf<T: std::fmt::Debug>(
     events: &flume::Receiver<makima_agent::Envelope>,
@@ -100,7 +102,7 @@ fn await_live_buf<T: std::fmt::Debug>(
     loop {
         let published = flume::Selector::new()
             .recv(events, |env| match env.expect("event sender alive").event {
-                makima_agent::AgentEvent::LiveToolBuf { id: got, body } if got == id => Some(body),
+                makima_agent::AgentEvent::LiveToolBuf { call, body } if call.id == id => Some(body),
                 _ => None,
             })
             .recv(result, |settled| {
@@ -459,7 +461,7 @@ fn builtin_output_hook_precedes_offload(deny: bool) {
     reg.set_hook(OffloadOutputHook { deny });
     ctx.registry = Arc::clone(&reg);
     ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
-    let done = smol::block_on(tool_dispatch::run(
+    let done = smol::block_on(run_as(
         OFFLOAD_HOOK_ID.to_owned(),
         "glob",
         &json!({ "pattern": "*", "path": work_dir.path() }),
@@ -608,7 +610,7 @@ fn cancelled_output_hook_does_not_offload_raw_output() {
     ctx.cancel = token;
     let done = smol::block_on(async {
         let caller = smol::spawn(async move {
-            tool_dispatch::run(
+            run_as(
                 OFFLOAD_HOOK_ID.to_owned(),
                 CANCEL_OFFLOAD_DISPATCH_TOOL,
                 &json!({}),
@@ -679,7 +681,7 @@ fn timed_out_bash_keeps_hooked_partial_output_offloaded() {
     ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
     let command = format!("printf '%s\\n' '{BASH_TIMEOUT_SENTINEL}'; kill -STOP $$");
     let done = smol::block_on(futures_lite::future::race(
-        tool_dispatch::run(
+        run_as(
             OFFLOAD_HOOK_ID.to_owned(),
             "bash",
             &json!({ "command": command, "timeout": BASH_TIMEOUT_SECS }),
@@ -733,7 +735,7 @@ fn output_hook_gets_the_whole_output(tool: &str, input: Value) {
     ctx.registry = Arc::clone(&reg);
     ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
 
-    let done = block_on(tool_dispatch::run(
+    let done = block_on(run_as(
         OFFLOAD_HOOK_ID.to_owned(),
         tool,
         &input,
@@ -776,7 +778,7 @@ fn a_call_knows_its_output_hook_and_may_not_log_past_it(layer: &str, expected: &
     ctx.registry = Arc::clone(&reg);
     ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
 
-    let done = block_on(tool_dispatch::run(
+    let done = block_on(run_as(
         OFFLOAD_HOOK_ID.to_owned(),
         HOOK_PROBE_TOOL,
         &json!({}),
@@ -876,13 +878,7 @@ fn cancelled_bash_large_output_keeps_partial_marker_last() {
     });
 
     let buf = await_live_buf(&events, &result_rx, BASH_CANCEL_ID);
-    assert!(
-        wait_for_buf(&buf, CANCEL_TEST_TIMEOUT, |_| buf
-            .take()
-            .text()
-            .contains(BASH_PARTIAL_PROBE)),
-        "bash output never reached the live buf"
-    );
+    wait_for_partial_output(&buf);
 
     trigger.cancel();
 
@@ -988,7 +984,10 @@ fn code_execution_cancel_deferred_output_offloads() {
     ctx.cancel = token;
     let (events_tx, events_rx) = flume::unbounded();
     ctx.event_tx = makima_agent::EventSender::new(events_tx);
-    ctx.tool_use_id = Some("interpreter-cancel-output".to_owned());
+    ctx.call = Some(makima_agent::tools::test_support::stub_call(
+        "interpreter-cancel-output",
+        &ctx.event_tx,
+    ));
     let invocation = reg.get("code_execution").unwrap().tool.parse(&json!({
         "code": format!("print({})\nawait {CODE_EXECUTION_BLOCKED_TOOL}()", json!(CODE_EXECUTION_CANCEL_BODY)),
         "timeout": 10,

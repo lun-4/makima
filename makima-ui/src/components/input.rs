@@ -31,7 +31,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
 use super::apply_scroll_delta;
 use super::keybindings::key;
-use super::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u16};
+use super::scrollbar::{ScrollbarHit, render_vertical_scrollbar};
 use crate::selection::LineBreaks;
 
 const CHEVRON: &str = super::CHEVRON;
@@ -197,12 +197,12 @@ pub struct InputBox {
     /// The prompt the history last put in the input. It stays the place to go
     /// on from when it is edited or deleted.
     recalled: Option<Recall>,
-    scroll_y: u16,
+    scroll_y: u32,
     follow_cursor: bool,
     placeholder_hint: &'static str,
     pending_images: Vec<ImageSource>,
     max_input_lines: u16,
-    last_total_lines: u16,
+    last_total_lines: u32,
     last_content_height: u16,
     scrollbar_hit: Option<ScrollbarHit>,
     last_width: u16,
@@ -398,11 +398,7 @@ impl InputBox {
     }
 
     pub fn line_breaks(&self, content_width: u16) -> LineBreaks {
-        LineBreaks::from_heights(
-            self.layout(content_width)
-                .heights()
-                .map(|h| saturating_u16(h as usize)),
-        )
+        LineBreaks::from_heights(self.layout(content_width).heights())
     }
 
     pub fn height(&self, width: u16) -> u16 {
@@ -691,8 +687,8 @@ impl InputBox {
         self.history.remove(id);
     }
 
-    fn visual_cursor_y(&self, width: u16) -> u16 {
-        saturating_u16(self.layout(width).cursor_row(&self.buffer) as usize)
+    fn visual_cursor_y(&self, width: u16) -> u32 {
+        self.layout(width).cursor_row(&self.buffer)
     }
 
     /// Moves the caret a drawn row up or down, or gives `false` when there is none.
@@ -792,6 +788,7 @@ impl InputBox {
 
         if self.follow_cursor {
             let visual_cursor_y = self.visual_cursor_y(area.width);
+            let content_height = u32::from(content_height);
             if visual_cursor_y < self.scroll_y {
                 self.scroll_y = visual_cursor_y;
             } else if visual_cursor_y >= self.scroll_y.saturating_add(content_height) {
@@ -802,17 +799,14 @@ impl InputBox {
         }
 
         let text_rows = self.layout(area.width).total_rows();
-        let mut total_vl = saturating_u16(text_rows as usize);
-        if !self.pending_images.is_empty() {
-            total_vl = total_vl.saturating_add(1);
-        }
-        self.last_total_lines = total_vl;
+        let total_rows = text_rows + u32::from(!self.pending_images.is_empty());
+        self.last_total_lines = total_rows;
         self.last_content_height = content_height.max(1);
         let max_scroll = self.max_scroll();
         self.scroll_y = self.scroll_y.min(max_scroll);
         let rows = self
             .layout(area.width)
-            .rows_from(&self.buffer, u32::from(self.scroll_y))
+            .rows_from(&self.buffer, self.scroll_y)
             .take(usize::from(content_height))
             .collect::<Vec<Row>>();
 
@@ -882,8 +876,8 @@ impl InputBox {
         };
 
         if !self.pending_images.is_empty()
-            && text_rows >= u32::from(self.scroll_y)
-            && text_rows < u32::from(self.scroll_y) + u32::from(content_height)
+            && text_rows >= self.scroll_y
+            && text_rows < self.scroll_y + u32::from(content_height)
         {
             let n = self.pending_images.len();
             let label = match n {
@@ -911,7 +905,7 @@ impl InputBox {
 
         self.scrollbar_hit = if max_scroll > 0 {
             let inner = area.inner(ratatui::layout::Margin::new(0, 1));
-            render_vertical_scrollbar(frame, inner, total_vl, self.scroll_y)
+            render_vertical_scrollbar(frame, inner, total_rows, self.scroll_y)
         } else {
             None
         };
@@ -972,16 +966,16 @@ impl InputBox {
         }
     }
 
-    fn max_scroll(&self) -> u16 {
+    fn max_scroll(&self) -> u32 {
         self.last_total_lines
-            .saturating_sub(self.last_content_height)
+            .saturating_sub(u32::from(self.last_content_height))
     }
 
-    pub fn scroll_y(&self) -> u16 {
+    pub fn scroll_y(&self) -> u32 {
         self.scroll_y
     }
 
-    pub fn scroll_to_line(&mut self, line: u16) {
+    pub fn scroll_to_line(&mut self, line: u32) {
         self.scroll_y = line.min(self.max_scroll());
         self.follow_cursor = false;
     }
@@ -990,7 +984,7 @@ impl InputBox {
         self.scrollbar_hit
     }
 
-    pub fn content_len(&self) -> u16 {
+    pub fn content_len(&self) -> u32 {
         self.last_total_lines
     }
 
@@ -1062,7 +1056,7 @@ impl InputBox {
         let content_y = row.checked_sub(area.y)?;
         let content_x = col.checked_sub(area.x)?;
 
-        let visual_line = u32::from(content_y) + u32::from(self.scroll_y);
+        let visual_line = u32::from(content_y) + self.scroll_y;
         let layout = self.layout_at(area.width, focused);
         if visual_line >= layout.total_rows() {
             return None;
@@ -1513,7 +1507,7 @@ mod tests {
 
     #[test_case(false; "text_only")]
     #[test_case(true; "with_image")]
-    fn large_input_saturates_rendered_ranges(with_image: bool) {
+    fn large_input_keeps_its_full_range(with_image: bool) {
         let count = usize::from(u16::MAX) + 2;
         let mut input = InputBox::new(InputHistory::default(), 20);
         input.set_input("\n".repeat(count));
@@ -1522,9 +1516,10 @@ mod tests {
             input.attach_image(test_image());
         }
         render_input(&mut input, 20, 6);
-        assert_eq!(input.content_len(), u16::MAX);
+        let rows = count as u32 + 1 + u32::from(with_image);
+        assert_eq!(input.content_len(), rows);
         assert!(input.scrollbar_hit().is_some());
-        assert_eq!(input.scroll_y(), u16::MAX - 4);
+        assert_eq!(input.scroll_y(), count as u32 + 1 - 4);
         assert_eq!(input.buffer.lines().len(), count + 1);
     }
 
@@ -2595,7 +2590,7 @@ abcdef"
         let terminal = render_input(&mut input, 40, 6);
         assert_eq!(input.scroll_y(), 0);
         assert!(rendered_row(&terminal, 1).contains("line 00"));
-        input.scroll_to_line(u16::MAX);
+        input.scroll_to_line(u32::MAX);
         let _ = render_input(&mut input, 40, 10);
         assert_eq!(input.scroll_y(), input.max_scroll());
         input.scroll_to_line(0);
@@ -2633,7 +2628,7 @@ abcdef"
             assert!(rendered_row(&terminal, row as u16 + 1).contains(text));
         }
         if with_image {
-            input.scroll_to_line(u16::MAX);
+            input.scroll_to_line(u32::MAX);
             let terminal = render_input(&mut input, 30, 5);
             for (row, text) in ["four", "five", "1 image"].iter().enumerate() {
                 assert!(rendered_row(&terminal, row as u16 + 1).contains(text));
@@ -2982,7 +2977,7 @@ abcdef"
     const WRAPPED_MIDDLE: &str = "top\nabcdefghijklmnopqrst\n界nd";
     const WRAPPED_WIDTH: u16 = 10;
     /// The row of `ijklmnop`, the middle of the wrapped line.
-    const WRAPPED_SCROLL: u16 = 2;
+    const WRAPPED_SCROLL: u32 = 2;
 
     /// Renders {WRAPPED_MIDDLE} once so the scroll range is known, then scrolls
     /// into the middle of the wrapped line.

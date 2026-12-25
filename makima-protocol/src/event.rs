@@ -2,6 +2,7 @@
 //! [`ask`](crate::ask), which is a request. Messages, outcomes and tool
 //! outputs travel in the JSON form the journal stores them in.
 
+use makima_domain::calls::ChildCalls;
 use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_domain::{ModelId, ModelSettings, Post};
 use serde::{Deserialize, Serialize};
@@ -62,9 +63,35 @@ pub struct Subagent {
     pub settings: Option<ModelSettings>,
 }
 
+/// Names a tool call in its events, with the calls around it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallRef {
+    pub id: String,
+    /// The call that made this one. Absent when no call did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+    /// The outermost call, absent when it is this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+}
+
+/// Who gets the result of a call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallAnswers {
+    /// The turn that made the call, which waits for it.
+    #[default]
+    Turn,
+    /// The agent, in a message of its own, because the call left its turn.
+    Background,
+    /// The tool that made the call.
+    Parent,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolStarted {
-    pub id: String,
+    #[serde(flatten)]
+    pub call: CallRef,
     pub tool: String,
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -77,11 +104,15 @@ pub struct ToolStarted {
     pub raw_input: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<Value>,
+    /// Absent for a tool that calls no others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub children: Option<ChildCalls>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolFinished {
-    pub id: String,
+    #[serde(flatten)]
+    pub call: CallRef,
     pub tool: String,
     pub output: Value,
     pub is_error: bool,
@@ -92,6 +123,11 @@ pub struct ToolFinished {
     /// Absent for a call that never ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<ToolRun>,
+    /// The host ended the call before its tool could answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut_short: bool,
+    #[serde(default)]
+    pub answers: CallAnswers,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -111,28 +147,23 @@ pub enum SessionEvent {
     },
     ThinkingBlockEnd,
     ToolPending {
-        id: String,
+        #[serde(flatten)]
+        call: CallRef,
         name: String,
     },
     ToolStart(ToolStarted),
     ToolExecutionStart {
-        id: String,
+        #[serde(flatten)]
+        call: CallRef,
     },
-    ToolOutput {
-        id: String,
-        content: String,
-    },
+    /// The one end of a call, whoever made it.
     ToolDone(ToolFinished),
+    /// A running call moved off its turn.
     ToolMoved {
-        id: String,
+        #[serde(flatten)]
+        call: CallRef,
         tool: String,
         summary: String,
-    },
-    BackgroundDone(ToolFinished),
-    BackgroundLost {
-        id: String,
-        tool: String,
-        reason: String,
     },
     TurnComplete {
         message: Value,
@@ -210,14 +241,21 @@ pub enum SessionEvent {
         context_size: u32,
     },
     Post(Post),
+    /// The output is not what the tool drew any more, so the body goes.
+    ToolBodyCleared {
+        #[serde(flatten)]
+        call: CallRef,
+    },
     ToolSnapshot {
-        id: String,
+        #[serde(flatten)]
+        call: CallRef,
         snapshot: BufferSnapshot,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         theme: Option<u64>,
     },
     ToolHeaderSnapshot {
-        id: String,
+        #[serde(flatten)]
+        call: CallRef,
         snapshot: BufferSnapshot,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         theme: Option<u64>,
@@ -227,11 +265,13 @@ pub enum SessionEvent {
     /// A running call shows a buffer from now on, which later
     /// [`ToolBufUpdate`](crate::tool::ToolBufUpdate)s change.
     LiveToolBuf {
-        id: String,
+        #[serde(flatten)]
+        call: CallRef,
         buffer: BufferSnapshot,
     },
     ToolAgentLink {
-        id: String,
+        #[serde(flatten)]
+        call: CallRef,
         agent: String,
     },
     PromptProgress {

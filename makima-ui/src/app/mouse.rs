@@ -23,9 +23,13 @@ const MIDDLE_SCROLL_MAX_RATE: f64 = 120.0;
 const MIDDLE_SCROLL_MAX_ELAPSED: Duration = Duration::from_millis(100);
 pub(super) const MIDDLE_SCROLL_ANCHOR: &str = "+";
 
-fn result_action_hit(action: &str, width: u16, row: u16, col: u16) -> bool {
-    let line = ratatui::text::Line::raw(action);
-    crate::wrap::index_at(&line, width, row, col) < action.len()
+/// A left press that a release on the same target turns into a click.
+pub(super) struct PendingClick {
+    target: ClickTarget,
+    pos: Position,
+    /// The id of the bar segment pressed, whose index can change with a frame
+    /// drawn before the release.
+    segment: Option<String>,
 }
 
 pub(super) struct MiddleScroll {
@@ -70,7 +74,7 @@ impl MiddleScroll {
 pub(super) struct ScrollDrag {
     pub(super) owner: ScrollOwner,
     pub(super) area: Rect,
-    pub(super) content_len: u16,
+    pub(super) content_len: u32,
     pub(super) grab: u16,
     chat: usize,
 }
@@ -124,7 +128,7 @@ impl App {
         let before = chat.scroll_top();
         chat.scroll(delta);
         let after = chat.scroll_top();
-        if u32::from(before.abs_diff(after)) < delta.unsigned_abs() {
+        if before.abs_diff(after) < delta.unsigned_abs() {
             state.fractional_lines = 0.0;
         }
         dirty | Dirty::from(before != after)
@@ -214,10 +218,11 @@ impl App {
             && !self.hits.inside_modal(pos)
             && self.hits.surface_at(pos).is_none()
         {
-            self.pending_click = self
-                .hits
-                .modal()
-                .map(|(surface, _)| (ClickTarget::DismissSurface(surface), pos));
+            self.pending_click = self.hits.modal().map(|(surface, _)| PendingClick {
+                target: ClickTarget::DismissSurface(surface),
+                pos,
+                segment: None,
+            });
             return Dirty::NO;
         }
 
@@ -244,7 +249,11 @@ impl App {
             self.start_scroll_drag(owner, pos);
             return Dirty::NO;
         }
-        self.pending_click = target.map(|target| (target, pos));
+        self.pending_click = target.map(|target| PendingClick {
+            target,
+            pos,
+            segment: self.bar_span_id(target).map(str::to_owned),
+        });
         if !matches!(
             target,
             Some(ClickTarget::Toast(_) | ClickTarget::ToastClose(_))
@@ -284,6 +293,17 @@ impl App {
         }
     }
 
+    /// Whether a release on {target} completes {click}.
+    fn completes(&self, click: &PendingClick, target: Option<ClickTarget>) -> bool {
+        match (click.target, target) {
+            (
+                ClickTarget::BarSpan { handle, .. },
+                Some(released @ ClickTarget::BarSpan { handle: other, .. }),
+            ) => handle == other && click.segment.as_deref() == self.bar_span_id(released),
+            (pressed, target) => target == Some(pressed),
+        }
+    }
+
     fn left_up(&mut self, row: u16, col: u16) -> (Dirty, Vec<Action>) {
         if self.scroll_drag.is_some() {
             self.apply_scroll_drag(row);
@@ -292,9 +312,12 @@ impl App {
         }
         let pos = Position::new(col, row);
         let target = self.hits.target_at(pos);
-        if let Some((ClickTarget::DismissSurface(surface), _)) = self
+        if let Some(PendingClick {
+            target: ClickTarget::DismissSurface(surface),
+            ..
+        }) = self
             .pending_click
-            .take_if(|(target, _)| matches!(target, ClickTarget::DismissSurface(_)))
+            .take_if(|click| matches!(click.target, ClickTarget::DismissSurface(_)))
         {
             if self
                 .hits
@@ -309,17 +332,17 @@ impl App {
         let click = self
             .pending_click
             .take()
-            .filter(|(pending, _)| Some(*pending) == target);
+            .filter(|click| self.completes(click, target));
         let empty = match &self.selection_state {
             None => true,
             Some(SelectionState::Dragging { sel, .. }) => sel.is_empty(),
             Some(SelectionState::PendingCopy { .. }) => false,
         };
-        if let Some((target, pos)) = click
+        if let (Some(click), Some(target)) = (click, target)
             && empty
         {
             self.selection_state = None;
-            return (Dirty::NO, self.dispatch_click(target, pos));
+            return (Dirty::NO, self.dispatch_click(target, click.pos));
         }
         if let Some(SelectionState::Dragging { sel, .. }) = self.selection_state {
             if !sel.is_empty() {
@@ -329,8 +352,9 @@ impl App {
                 self.selection_state = None;
                 if zone == SelectionZone::Messages {
                     let area = self.msg_area();
-                    if let Some(id) = self.chats[self.active_chat].result_navigation_at(row, area) {
-                        if !self.result_action_contains(row, col, area, id) {
+                    let chat = &self.chats[self.active_chat];
+                    if let Some(id) = chat.result_navigation_at(row, area) {
+                        if !chat.is_text_at(row, col, area) {
                             return (Dirty::NO, vec![]);
                         }
                         self.open_agent_chat(id);
@@ -348,55 +372,25 @@ impl App {
         (Dirty::NO, vec![])
     }
 
-    fn open_agent_chat(&mut self, id: AgentId) {
-        if let Some(&index) = self.agent_chat_index.get(&id) {
+    /// The chat of agent {id}, the main one included.
+    pub(super) fn chat_of(&self, id: AgentId) -> Option<usize> {
+        self.agent_chat_index
+            .get(&id)
+            .copied()
+            .or_else(|| (self.chats[0].agent_id == Some(id)).then_some(0))
+    }
+
+    /// Switches to {id}'s chat, which settles an open task switcher.
+    pub(crate) fn open_agent_chat(&mut self, id: AgentId) {
+        if let Some(index) = self.chat_of(id) {
+            self.task_picker.close();
+            self.task_picker_original = None;
             self.active_chat = index;
+            // A plugin may go on with the input, with no `update` in between.
+            self.sync_loaded_chat();
         } else {
             self.notify(Notice::warn(FLASH_NO_AGENT_CHAT));
         }
-    }
-
-    fn result_action_contains(
-        &self,
-        row: u16,
-        col: u16,
-        area: Rect,
-        id: makima_agent::AgentId,
-    ) -> bool {
-        let width = area.width;
-        if col < area.x || col >= area.x.saturating_add(width) {
-            return false;
-        }
-        let chat = &self.chats[self.active_chat];
-        let Some(message) = chat.message_at_row(row, area) else {
-            return false;
-        };
-        let text = if message.result_expanded {
-            &message.text
-        } else {
-            message.result_preview.as_ref().unwrap_or(&message.text)
-        };
-        let Some(action) = text.lines().last() else {
-            return false;
-        };
-        let mut first_row = row;
-        while first_row > area.y && chat.result_navigation_at(first_row - 1, area) == Some(id) {
-            first_row -= 1;
-        }
-        let mut last_row = row;
-        while last_row + 1 < area.bottom()
-            && chat.result_navigation_at(last_row + 1, area) == Some(id)
-        {
-            last_row += 1;
-        }
-        let line = ratatui::text::Line::raw(action);
-        let height = crate::wrap::total_rows(std::slice::from_ref(&line), width);
-        let wrapped_row = if last_row + 1 < area.bottom() {
-            height.saturating_sub(1 + last_row - row)
-        } else {
-            row - first_row
-        };
-        result_action_hit(action, width, wrapped_row, col - area.x)
     }
 
     fn hover_update(&mut self, pos: Position) -> Dirty {
@@ -680,8 +674,8 @@ impl App {
 
     pub(super) fn scroll_offset(&self, zone: SelectionZone) -> u32 {
         match zone {
-            SelectionZone::Messages => self.chats[self.active_chat].scroll_top() as u32,
-            SelectionZone::Input => self.input_box.scroll_y() as u32,
+            SelectionZone::Messages => self.chats[self.active_chat].win_view().scroll_top,
+            SelectionZone::Input => self.input_box.scroll_y(),
             SelectionZone::Overlay => 0,
         }
     }
@@ -702,22 +696,5 @@ impl App {
                 Rect::new(a.x, a.y, a.width.saturating_sub(1), a.height)
             })
             .unwrap_or_default()
-    }
-}
-
-#[cfg(test)]
-mod result_action_tests {
-    use super::result_action_hit;
-    use test_case::test_case;
-
-    #[test_case(80, 0, 0, true; "first_column")]
-    #[test_case(80, 0, 22, true; "last_column")]
-    #[test_case(80, 0, 23, false; "blank_after_action")]
-    #[test_case(10, 2, 9, true; "wrapped_text")]
-    fn action_bounds(width: u16, row: u16, col: u16, expected: bool) {
-        assert_eq!(
-            result_action_hit("[View child transcript]", width, row, col),
-            expected
-        );
     }
 }

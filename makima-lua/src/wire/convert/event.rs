@@ -7,8 +7,9 @@ use makima_agent::actor::{
     ActorEvent, ChildDelivery, CompactionStatus, DeliveryEvent, DeliveryStatus,
 };
 use makima_agent::{
-    ActorWorkIdentity, ActorWorkKind, AgentEvent, BufferSnapshot, HistorySnapshot, SharedBuf,
-    SubagentInfo, ToolDoneEvent, ToolRun, ToolStartEvent, TurnCompleteEvent,
+    ActorWorkIdentity, ActorWorkKind, AgentEvent, Answers, BufferSnapshot, CallRef,
+    HistorySnapshot, SharedBuf, SubagentInfo, ToolDoneEvent, ToolRun, ToolStartEvent,
+    TurnCompleteEvent,
 };
 use makima_domain::id::MakimaId;
 use makima_protocol::buffer;
@@ -151,9 +152,43 @@ pub(in crate::wire) fn subagent_info(subagent: event::Subagent) -> SubagentInfo 
     }
 }
 
+fn wire_call(call: CallRef) -> event::CallRef {
+    let root = call.is_nested().then_some(call.root);
+    event::CallRef {
+        id: call.id,
+        parent: call.parent,
+        root,
+    }
+}
+
+fn call_ref(call: event::CallRef) -> CallRef {
+    let event::CallRef { id, parent, root } = call;
+    CallRef {
+        root: root.unwrap_or_else(|| id.clone()),
+        parent,
+        id,
+    }
+}
+
+fn wire_answers(answers: Answers) -> event::CallAnswers {
+    match answers {
+        Answers::Turn => event::CallAnswers::Turn,
+        Answers::Background => event::CallAnswers::Background,
+        Answers::Parent => event::CallAnswers::Parent,
+    }
+}
+
+fn answers(answers: event::CallAnswers) -> Answers {
+    match answers {
+        event::CallAnswers::Turn => Answers::Turn,
+        event::CallAnswers::Background => Answers::Background,
+        event::CallAnswers::Parent => Answers::Parent,
+    }
+}
+
 fn wire_started(start: ToolStartEvent) -> Result<event::ToolStarted, Error> {
     let ToolStartEvent {
-        id,
+        call,
         tool,
         summary,
         render_header,
@@ -161,9 +196,10 @@ fn wire_started(start: ToolStartEvent) -> Result<event::ToolStarted, Error> {
         input,
         raw_input,
         output,
+        children,
     } = start;
     Ok(event::ToolStarted {
-        id,
+        call: wire_call(call),
         tool: tool.to_string(),
         summary,
         header: render_header.as_ref().map(wire_snapshot),
@@ -171,12 +207,13 @@ fn wire_started(start: ToolStartEvent) -> Result<event::ToolStarted, Error> {
         input: input.map(to_value).transpose()?,
         raw_input,
         output: output.map(to_value).transpose()?,
+        children,
     })
 }
 
 fn tool_start(started: event::ToolStarted) -> Result<ToolStartEvent, Error> {
     let event::ToolStarted {
-        id,
+        call,
         tool,
         summary,
         header,
@@ -184,9 +221,10 @@ fn tool_start(started: event::ToolStarted) -> Result<ToolStartEvent, Error> {
         input,
         raw_input,
         output,
+        children,
     } = started;
     Ok(ToolStartEvent {
-        id,
+        call: call_ref(call),
         tool: tool.into(),
         summary,
         render_header: header.as_ref().map(snapshot),
@@ -194,21 +232,24 @@ fn tool_start(started: event::ToolStarted) -> Result<ToolStartEvent, Error> {
         input: input.map(from_value).transpose()?,
         raw_input,
         output: output.map(from_value).transpose()?,
+        children,
     })
 }
 
 fn wire_finished(done: ToolDoneEvent) -> Result<event::ToolFinished, Error> {
     let ToolDoneEvent {
-        id,
+        call,
         tool,
         output,
         is_error,
         annotation,
         written_path,
         run,
+        cut_short,
+        answers,
     } = done;
     Ok(event::ToolFinished {
-        id,
+        call: wire_call(call),
         tool: tool.to_string(),
         output: to_value(output)?,
         is_error,
@@ -218,21 +259,25 @@ fn wire_finished(done: ToolDoneEvent) -> Result<event::ToolFinished, Error> {
             input: Arc::unwrap_or_clone(input),
             duration_us: u64::try_from(duration.as_micros()).unwrap_or(u64::MAX),
         }),
+        cut_short,
+        answers: wire_answers(answers),
     })
 }
 
 fn tool_done(finished: event::ToolFinished) -> Result<ToolDoneEvent, Error> {
     let event::ToolFinished {
-        id,
+        call,
         tool,
         output,
         is_error,
         annotation,
         written_path,
         run,
+        cut_short,
+        answers: to,
     } = finished;
     Ok(ToolDoneEvent {
-        id,
+        call: call_ref(call),
         tool: tool.into(),
         output: from_value(output)?,
         is_error,
@@ -242,30 +287,35 @@ fn tool_done(finished: event::ToolFinished) -> Result<ToolDoneEvent, Error> {
             input: Arc::new(input),
             duration: Duration::from_micros(duration_us),
         }),
+        cut_short,
+        answers: answers(to),
     })
 }
 
-/// `None` for an ask, which every client gets as a request.
+/// `None` for an ask, which every client gets as a request, and for its end,
+/// which is a notice of its own.
 pub(in crate::wire) fn wire_event(event: AgentEvent) -> Result<Option<SessionEvent>, Error> {
     Ok(Some(match event {
         AgentEvent::TextDelta { text } => SessionEvent::TextDelta { text },
         AgentEvent::ThinkingDelta { text } => SessionEvent::ThinkingDelta { text },
         AgentEvent::ThinkingBlockEnd => SessionEvent::ThinkingBlockEnd,
-        AgentEvent::ToolPending { id, name } => SessionEvent::ToolPending { id, name },
+        AgentEvent::ToolPending { call, name } => SessionEvent::ToolPending {
+            call: wire_call(call),
+            name,
+        },
         AgentEvent::ToolStart(start) => SessionEvent::ToolStart(wire_started(*start)?),
-        AgentEvent::ToolExecutionStart { id } => SessionEvent::ToolExecutionStart { id },
-        AgentEvent::ToolOutput { id, content } => SessionEvent::ToolOutput { id, content },
+        AgentEvent::ToolExecutionStart { call } => SessionEvent::ToolExecutionStart {
+            call: wire_call(call),
+        },
         AgentEvent::ToolDone(done) => SessionEvent::ToolDone(wire_finished(*done)?),
-        AgentEvent::ToolMoved { id, tool, summary } => SessionEvent::ToolMoved {
-            id,
+        AgentEvent::ToolMoved {
+            call,
+            tool,
+            summary,
+        } => SessionEvent::ToolMoved {
+            call: wire_call(call),
             tool: tool.to_string(),
             summary,
-        },
-        AgentEvent::BackgroundDone(done) => SessionEvent::BackgroundDone(wire_finished(*done)?),
-        AgentEvent::BackgroundLost { id, tool, reason } => SessionEvent::BackgroundLost {
-            id,
-            tool: tool.to_string(),
-            reason,
         },
         AgentEvent::TurnComplete(turn) => {
             let TurnCompleteEvent {
@@ -348,6 +398,7 @@ pub(in crate::wire) fn wire_event(event: AgentEvent) -> Result<Option<SessionEve
         },
         AgentEvent::ControlError { message } => SessionEvent::ControlError { message },
         AgentEvent::PermissionRequest { .. }
+        | AgentEvent::PermissionWithdrawn { .. }
         | AgentEvent::Question { .. }
         | AgentEvent::AuthRequired { .. } => return Ok(None),
         AgentEvent::Nudge => SessionEvent::Nudge,
@@ -372,30 +423,36 @@ pub(in crate::wire) fn wire_event(event: AgentEvent) -> Result<Option<SessionEve
         },
         AgentEvent::Post(post) => SessionEvent::Post(post),
         AgentEvent::ToolSnapshot {
-            id,
+            call,
             snapshot,
             theme_gen,
         } => SessionEvent::ToolSnapshot {
-            id,
+            call: wire_call(call),
             snapshot: wire_snapshot(&snapshot),
             theme: theme_gen,
         },
         AgentEvent::ToolHeaderSnapshot {
-            id,
+            call,
             snapshot,
             theme_gen,
             agent,
         } => SessionEvent::ToolHeaderSnapshot {
-            id,
+            call: wire_call(call),
             snapshot: wire_snapshot(&snapshot),
             theme: theme_gen,
             agent,
         },
-        AgentEvent::LiveToolBuf { id, body } => SessionEvent::LiveToolBuf {
-            id,
+        AgentEvent::LiveToolBuf { call, body } => SessionEvent::LiveToolBuf {
+            call: wire_call(call),
             buffer: wire_snapshot(&body.take()),
         },
-        AgentEvent::ToolAgentLink { id, agent } => SessionEvent::ToolAgentLink { id, agent },
+        AgentEvent::ToolAgentLink { call, agent } => SessionEvent::ToolAgentLink {
+            call: wire_call(call),
+            agent,
+        },
+        AgentEvent::ToolBodyCleared { call } => SessionEvent::ToolBodyCleared {
+            call: wire_call(call),
+        },
         AgentEvent::PromptProgress {
             processed,
             total,
@@ -409,34 +466,44 @@ pub(in crate::wire) fn wire_event(event: AgentEvent) -> Result<Option<SessionEve
     }))
 }
 
+pub(in crate::wire) fn live_tool_buf(
+    call: CallRef,
+    buffer: buffer::BufferSnapshot,
+) -> SessionEvent {
+    SessionEvent::LiveToolBuf {
+        call: wire_call(call),
+        buffer,
+    }
+}
+
 /// {live} makes the buffer a running call shows from its first lines, and
 /// {rewound} cuts what the journal has of the agent's history after a message.
 pub(in crate::wire) fn agent_event(
     event: SessionEvent,
     rewound: impl FnOnce(Option<MakimaId>) -> HistorySnapshot,
-    live: impl FnOnce(&str, &buffer::BufferSnapshot) -> Arc<SharedBuf>,
+    live: impl FnOnce(&CallRef, &buffer::BufferSnapshot) -> Arc<SharedBuf>,
 ) -> Result<AgentEvent, Error> {
     Ok(match event {
         SessionEvent::TextDelta { text } => AgentEvent::TextDelta { text },
         SessionEvent::ThinkingDelta { text } => AgentEvent::ThinkingDelta { text },
         SessionEvent::ThinkingBlockEnd => AgentEvent::ThinkingBlockEnd,
-        SessionEvent::ToolPending { id, name } => AgentEvent::ToolPending { id, name },
+        SessionEvent::ToolPending { call, name } => AgentEvent::ToolPending {
+            call: call_ref(call),
+            name,
+        },
         SessionEvent::ToolStart(started) => AgentEvent::ToolStart(Box::new(tool_start(started)?)),
-        SessionEvent::ToolExecutionStart { id } => AgentEvent::ToolExecutionStart { id },
-        SessionEvent::ToolOutput { id, content } => AgentEvent::ToolOutput { id, content },
+        SessionEvent::ToolExecutionStart { call } => AgentEvent::ToolExecutionStart {
+            call: call_ref(call),
+        },
         SessionEvent::ToolDone(done) => AgentEvent::ToolDone(Box::new(tool_done(done)?)),
-        SessionEvent::ToolMoved { id, tool, summary } => AgentEvent::ToolMoved {
-            id,
+        SessionEvent::ToolMoved {
+            call,
+            tool,
+            summary,
+        } => AgentEvent::ToolMoved {
+            call: call_ref(call),
             tool: tool.into(),
             summary,
-        },
-        SessionEvent::BackgroundDone(done) => {
-            AgentEvent::BackgroundDone(Box::new(tool_done(done)?))
-        }
-        SessionEvent::BackgroundLost { id, tool, reason } => AgentEvent::BackgroundLost {
-            id,
-            tool: tool.into(),
-            reason,
         },
         SessionEvent::TurnComplete {
             message,
@@ -532,30 +599,37 @@ pub(in crate::wire) fn agent_event(
         },
         SessionEvent::Post(post) => AgentEvent::Post(post),
         SessionEvent::ToolSnapshot {
-            id,
+            call,
             snapshot: lines,
             theme,
         } => AgentEvent::ToolSnapshot {
-            id,
+            call: call_ref(call),
             snapshot: snapshot(&lines),
             theme_gen: theme,
         },
         SessionEvent::ToolHeaderSnapshot {
-            id,
+            call,
             snapshot: lines,
             theme,
             agent,
         } => AgentEvent::ToolHeaderSnapshot {
-            id,
+            call: call_ref(call),
             snapshot: snapshot(&lines),
             theme_gen: theme,
             agent,
         },
-        SessionEvent::LiveToolBuf { id, buffer } => {
-            let body = live(&id, &buffer);
-            AgentEvent::LiveToolBuf { id, body }
+        SessionEvent::LiveToolBuf { call, buffer } => {
+            let call = call_ref(call);
+            let body = live(&call, &buffer);
+            AgentEvent::LiveToolBuf { call, body }
         }
-        SessionEvent::ToolAgentLink { id, agent } => AgentEvent::ToolAgentLink { id, agent },
+        SessionEvent::ToolAgentLink { call, agent } => AgentEvent::ToolAgentLink {
+            call: call_ref(call),
+            agent,
+        },
+        SessionEvent::ToolBodyCleared { call } => AgentEvent::ToolBodyCleared {
+            call: call_ref(call),
+        },
         SessionEvent::PromptProgress {
             processed,
             total,

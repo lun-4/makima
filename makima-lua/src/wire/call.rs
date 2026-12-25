@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use futures_lite::future::{or, pending};
 #[cfg(debug_assertions)]
 use makima_agent::EventSender;
-use makima_agent::{AgentEvent, AgentId, AgentRef, SessionMailbox};
+use makima_agent::{AgentEvent, AgentId, AgentRef, CallFeed, SessionMailbox};
 use makima_domain::LockExt;
 use makima_protocol::frontend::{
     Autocmd, ClockFormatParams, LabelResult, SessionClosed, SessionRestored, VersionInfo,
@@ -26,7 +26,7 @@ use makima_protocol::plan::PlanEditParams;
 use makima_protocol::reference::{EXPANSION_REFUSED_CODE, Expansion, ReferenceList};
 use makima_protocol::rpc::{CodecError, INTERNAL_ERROR, INVALID_PARAMS, Notification, RpcError};
 use makima_protocol::session::{Handover, SessionNotify};
-use makima_protocol::status::ToastEventParams;
+use makima_protocol::status::{BarClick, ToastEventParams};
 use makima_protocol::subscribe::SessionParams;
 use makima_protocol::tool::{Appearance, ToolBodyParams, ToolRedrawn};
 use makima_protocol::ui::PickerEventParams;
@@ -91,7 +91,12 @@ impl BodySink {
     }
 
     pub(super) fn take(&self, id: &str, theme: u64, reply: RestoreReply) {
-        reply.emit(id, Some(theme), |_, event| (self.0)(event));
+        let (events, sent) = flume::unbounded();
+        let feed = CallFeed::of_ended(id, "".into(), EventSender::new(events));
+        reply.emit(&feed, Some(theme));
+        for envelope in sent.try_iter() {
+            (self.0)(envelope.event);
+        }
     }
 }
 
@@ -422,7 +427,10 @@ impl HostBridge {
                 let target = target.and_then(|target| self.trusted(&target));
                 return Ok(host.run_keybind_callback_for(client, id, target));
             }
-            BAR_CLICK => host.click_region_for(client, read::<BAR_CLICK>(params)?.handle),
+            BAR_CLICK => {
+                let BarClick { handle, span } = read::<BAR_CLICK>(params)?;
+                host.click_region_for(client, handle, span);
+            }
             TOAST_EVENT => {
                 let ToastEventParams { id, event } = read::<TOAST_EVENT>(params)?;
                 host.toast_event(id, event.into());
@@ -481,12 +489,14 @@ pub(super) fn answer_request(
                 id: call,
                 agent,
                 clicks,
+                header_only,
             } = read::<TOOL_BODY>(params)?;
             let request = ToolBodyRequest {
                 id: call,
                 agent,
                 clicks: click_rows(clicks),
                 theme: 0,
+                header_only,
             };
             match bridge.calls.restore_item(&request) {
                 Some(item) => host.restore_into(

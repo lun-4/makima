@@ -133,10 +133,11 @@ impl ToolCallLog {
         let mut log = self.0.lock_unpoisoned();
         log.keep_compacted(journal);
         match event {
-            AgentEvent::ToolStart(start) => {
+            // The journal keeps the input of a call that another one made.
+            AgentEvent::ToolStart(start) if !start.call.is_nested() => {
                 if let Some(input) = &start.raw_input {
                     log.calls.insert(
-                        start.id.clone(),
+                        start.call.id.clone(),
                         LoggedCall {
                             tool: Arc::clone(&start.tool),
                             input: Arc::new(input.clone()),
@@ -147,8 +148,8 @@ impl ToolCallLog {
                 }
             }
             AgentEvent::ToolDone(done) => {
-                if let Some(call) = log.calls.get_mut(&done.id) {
-                    let stored = journal.tool_outputs.contains_key(&done.id);
+                if let Some(call) = log.calls.get_mut(&done.call.id) {
+                    let stored = journal.calls.output(&done.call.id).is_some();
                     call.done = Some(LoggedResult {
                         output: (!stored).then(|| done.output.clone()),
                         is_error: done.is_error,
@@ -169,8 +170,9 @@ impl ToolCallLog {
             tool, input, done, ..
         } = log.calls.get(id)?;
         let LoggedResult { output, is_error } = done.as_ref()?;
-        let stored = journal.tool_outputs.get(id).map(Arc::as_ref);
-        FinishedCall::new(tool, input, output.as_ref().or(stored)?, *is_error)
+        let stored = journal.calls.output(id).map(Arc::as_ref);
+        let output = output.as_ref().or(stored)?;
+        Some(FinishedCall::new(tool, input, output, *is_error))
     }
 }
 
@@ -187,7 +189,7 @@ impl LoggedCalls {
                 let Some((is_error, text)) = tool_result(&history.messages, id) else {
                     continue;
                 };
-                let stored = journal.tool_outputs.contains_key(id);
+                let stored = journal.calls.output(id).is_some();
                 self.calls.insert(
                     id.to_owned(),
                     LoggedCall {
@@ -213,20 +215,32 @@ pub(crate) fn tool_headers(
     ids: Option<HashSet<String>>,
 ) -> Vec<ToolHeader> {
     let mut seen = HashSet::new();
-    journal
+    let of_model = journal
         .histories
         .values()
         .flat_map(|history| tool_uses(&history.messages))
+        .map(|(id, name, input)| (id, name, name, Some(input)));
+    let of_calls = journal.calls.iter().filter_map(|(id, call)| {
+        let start = call.start.as_ref()?;
+        let summary = match start.summary.as_str() {
+            "" => &start.tool,
+            summary => summary,
+        };
+        start.parent.as_ref()?;
+        Some((id, start.tool.as_str(), summary, start.input.as_ref()))
+    });
+    of_model
+        .chain(of_calls)
         .filter(|(id, ..)| ids.as_ref().is_none_or(|ids| ids.contains(*id)))
         .filter(|(id, ..)| seen.insert(*id))
-        .map(|(id, name, input)| {
+        .map(|(id, name, unparsed, input)| {
             let call = tools
                 .and_then(|tools| tools.get(name))
-                .and_then(|tool| tool.try_parse(input));
+                .and_then(|tool| tool.try_parse(input?));
             ToolHeader {
                 id: id.to_owned(),
                 text: call.as_ref().map_or_else(
-                    || name.to_owned(),
+                    || unparsed.to_owned(),
                     |call| call.start_header().into_ready().text(),
                 ),
                 annotation: call.and_then(|call| call.start_annotation()),
@@ -271,22 +285,30 @@ struct FinishedCall {
     output: String,
     state: Option<Value>,
     is_error: bool,
+    /// Set for structured outputs like a diff: the frontend draws those with
+    /// full fidelity, and a plugin would replace them with less.
+    header_only: bool,
 }
 
 impl FinishedCall {
-    /// `None` for structured outputs like a diff: the frontend draws those
-    /// with full fidelity, and a plugin would replace them with less.
-    fn new(tool: &Arc<str>, input: &Value, output: &ToolOutput, is_error: bool) -> Option<Self> {
-        if output.structured_display_text().is_some() {
-            return None;
-        }
-        Some(Self {
+    fn new(tool: &Arc<str>, input: &Value, output: &ToolOutput, is_error: bool) -> Self {
+        Self {
             tool: Arc::clone(tool),
             input: input.clone(),
             output: output.as_text(),
             state: output.state().cloned(),
             is_error,
-        })
+            header_only: output.structured_display_text().is_some(),
+        }
+    }
+
+    /// A call that another one made. No history has those.
+    fn nested(journal: &SessionJournalSnapshot, id: &str) -> Option<Self> {
+        let call = journal.calls.get(id)?;
+        let (start, end) = (call.start.as_ref()?, call.end.as_ref()?);
+        let tool = Arc::from(start.tool.as_str());
+        let input = start.input.as_ref()?;
+        Some(Self::new(&tool, input, end.output.as_ref()?, end.is_error))
     }
 }
 
@@ -313,23 +335,27 @@ impl OpenSession {
         if let Some(call) = self.log.find(id, &journal) {
             return Some(call);
         }
-        let SavedCall {
+        let Some(SavedCall {
             tool,
             input,
             is_error,
             text,
-        } = saved_call(&journal, agent, id)?;
+        }) = saved_call(&journal, agent, id)
+        else {
+            return FinishedCall::nested(&journal, id);
+        };
         let tool = Arc::from(tool);
-        match journal.tool_outputs.get(id) {
+        Some(match journal.calls.output(id) {
             Some(output) => FinishedCall::new(&tool, input, output, is_error),
-            None => Some(FinishedCall {
+            None => FinishedCall {
                 tool,
                 input: input.clone(),
                 output: text.to_owned(),
                 state: None,
                 is_error,
-            }),
-        }
+                header_only: false,
+            },
+        })
     }
 }
 
@@ -371,6 +397,8 @@ pub struct ToolBodyRequest {
     /// Rows to click on the fresh body, oldest first.
     pub clicks: Vec<usize>,
     pub theme: u64,
+    /// Leaves the body out, for a call that is shown on one line.
+    pub header_only: bool,
 }
 
 /// The sessions a worker has open, and how their client draws tools.
@@ -415,14 +443,14 @@ impl ToolCalls {
         self.output_lines = output_lines;
     }
 
-    /// `None` when no open session made the call, it has not finished, or
-    /// the frontend draws its output itself.
+    /// `None` when no open session made the call, or it has not finished.
     pub(crate) fn restore_item(&self, request: &ToolBodyRequest) -> Option<RestoreItem> {
         let ToolBodyRequest {
             id,
             agent,
             clicks,
             theme,
+            header_only,
         } = request;
         let (call, root) = self
             .sessions
@@ -443,6 +471,7 @@ impl ToolCalls {
                 Some(agent) => root.manager().reference(*agent),
                 None => root.clone(),
             }),
+            header_only: call.header_only || *header_only,
         })
     }
 }
@@ -470,6 +499,7 @@ mod tests {
             agent,
             clicks: Vec::new(),
             theme: RESTORE_THEME_GEN,
+            header_only: false,
         }
     }
 
@@ -485,7 +515,7 @@ mod tests {
 
     fn start() -> AgentEvent {
         AgentEvent::ToolStart(Box::new(ToolStartEvent {
-            id: CALL.into(),
+            call: CALL.into(),
             tool: TOOL.into(),
             summary: String::new(),
             render_header: None,
@@ -493,18 +523,15 @@ mod tests {
             input: None,
             raw_input: Some(json!({ "q": TOOL })),
             output: None,
+            children: None,
         }))
     }
 
     fn done(output: ToolOutput) -> AgentEvent {
         AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-            id: CALL.into(),
-            tool: TOOL.into(),
             output,
             is_error: false,
-            annotation: None,
-            written_path: None,
-            run: None,
+            ..ToolDoneEvent::failed(CALL, TOOL, "")
         }))
     }
 
@@ -606,7 +633,7 @@ mod tests {
     }
 
     #[test]
-    fn a_structured_output_has_no_plugin_body() {
+    fn a_structured_output_gets_only_its_header_from_the_plugin() {
         let (calls, log, _) = opened(Vec::new());
         let journal = calls.sessions[0].root.manager().journal().projection();
         log.record(&start(), &journal);
@@ -617,7 +644,7 @@ mod tests {
             summary: String::new(),
         };
         log.record(&done(diff), &journal);
-        assert!(calls.restore_item(&request(None)).is_none());
+        assert!(calls.restore_item(&request(None)).unwrap().header_only);
     }
 
     #[test]

@@ -3,11 +3,9 @@
 -- A view that can collapse wires its buf's click to `toggle`; a caller with
 -- its own click targets registers its handler after `new`, which replaces
 -- it. Click handlers get `ev.row`, a 1-based line in this buf; 0 means the
--- click landed outside it (the header). The handler lives on the buf
--- itself, so any wrapper of the same buf (a batch child's foreign handle)
--- reaches the same toggle. Expansion is never stored: the UI records
--- clicked rows and replays them through `restore` in order, so `toggle`
--- stays a pure flag flip + re-render, deterministic across replays.
+-- click landed outside it (the header). Expansion is never stored: the UI
+-- records clicked rows and replays them through `restore` in order, so
+-- `toggle` stays a pure flag flip + re-render, deterministic across replays.
 -- Async highlighting goes through `makima.async.run`; during restore the
 -- runtime runs those tasks inline before snapshotting.
 local tool_text = require("makima.tool_text")

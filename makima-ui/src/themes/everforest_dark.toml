@@ -99,7 +99,7 @@ selection    = "#3d484d"
 
 [ui]
 user_bg            = { bg = "current_line" }
-user               = { fg = "cyan" }
+user               = { fg = "blue" }
 assistant          = { fg = "foreground" }
 assistant_prefix   = { fg = "pink" }
 thinking           = { fg = "comment", modifiers = ["italic"] }

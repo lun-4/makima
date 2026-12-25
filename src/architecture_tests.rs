@@ -69,6 +69,31 @@ const FORBIDDEN_FRONTEND_IDENTIFIERS: &[&str] = &[
     "resolve_theme_arg",
     "cmd_cd",
 ];
+const CALL_FEED: &str = "makima-agent/src/calls/call_feed.rs";
+/// Where a client makes the events again that a worker sent it.
+const CALL_EVENTS_DECODED_IN: &str = "makima-lua/src/wire/convert/event.rs";
+const CALL_EVENTS: &[&str] = &[
+    "AgentEvent::ToolPending",
+    "AgentEvent::ToolStart",
+    "AgentEvent::ToolExecutionStart",
+    "AgentEvent::ToolDone",
+    "AgentEvent::ToolMoved",
+    "AgentEvent::ToolBodyCleared",
+    "AgentEvent::ToolSnapshot",
+    "AgentEvent::ToolHeaderSnapshot",
+    "AgentEvent::ToolAgentLink",
+    "AgentEvent::LiveToolBuf",
+];
+const BATCH_TOOL: &str = "batch";
+const BATCH_CONST: &str = "BATCH_TOOL_NAME";
+/// The name itself with its re-export, the default tool list, and the page that
+/// lists the tools.
+const BATCH_KNOWN_IN: &[&str] = &[
+    "makima-agent/src/tools/names.rs",
+    "makima-agent/src/tools/mod.rs",
+    "makima-config/src/lib.rs",
+    "makima-docgen/src/gen_tools.rs",
+];
 const FORBIDDEN_ACP_IDENTIFIERS: &[&str] = &[
     "BuiltinId",
     "BuiltinOperation",
@@ -1224,6 +1249,49 @@ fn makima_db_opened_only_by_storage() {
     );
 }
 
+/// The events of a tool call. What is there to see of a call is in its feed, so
+/// an event sent past it would tell of something that nobody can ask for later.
+#[test]
+fn only_the_call_feed_sends_the_events_of_a_call() {
+    let roots = workspace_source_roots();
+    let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
+    let sources = production_sources(&roots).expect(SOURCE_SCAN_ERROR);
+    for event in CALL_EVENTS {
+        let sent: Vec<_> = sources
+            .iter()
+            .flat_map(|source| {
+                let built = source.built.iter();
+                let sends = built.filter(|name| *name == event);
+                let path = source.path.strip_prefix(".").unwrap_or(&source.path);
+                sends.map(|_| path.to_string_lossy().into_owned())
+            })
+            .filter(|path| path != CALL_EVENTS_DECODED_IN)
+            .collect();
+        assert_eq!(sent, [CALL_FEED], "{event} is sent in one place");
+    }
+}
+
+/// A tool declares what the host has to know of it, so that a plugin can bring
+/// its own `batch`.
+#[test]
+fn rust_does_not_know_the_batch_tool() {
+    let roots = workspace_source_roots();
+    let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
+    let mut found = Vec::new();
+    for source in production_sources(&roots).expect(SOURCE_SCAN_ERROR) {
+        let path = source.path.strip_prefix(".").unwrap_or(&source.path);
+        if BATCH_KNOWN_IN.iter().any(|known| path == Path::new(known)) {
+            continue;
+        }
+        let names_it = source.strings.iter().any(|value| value == BATCH_TOOL)
+            || source.identifiers.iter().any(|name| name == BATCH_CONST);
+        if names_it {
+            found.push(path.display().to_string());
+        }
+    }
+    assert!(found.is_empty(), "{BATCH_TOOL} named in {found:?}");
+}
+
 struct Source {
     path: PathBuf,
     identifiers: Vec<String>,
@@ -1231,6 +1299,8 @@ struct Source {
     strings: Vec<String>,
     /// The files, without extension, of the modules only tests have.
     test_modules: Vec<PathBuf>,
+    /// The structs and enum variants that an expression builds, by their path.
+    built: Vec<String>,
     /// Names after a dot: methods and fields.
     members: Vec<String>,
     /// Types with arguments, without whitespace.
@@ -1325,6 +1395,7 @@ fn parse_source_text(path: PathBuf, text: &str) -> Result<Source, String> {
         calls: Vec::new(),
         strings: Vec::new(),
         test_modules: Vec::new(),
+        built: Vec::new(),
         members: Vec::new(),
         generic_types: Vec::new(),
     };
@@ -1351,12 +1422,12 @@ fn collect(node: Node<'_>, text: &[u8], in_test: bool, source: &mut Source) {
             }
         }
         "call_expression" => {
-            if let Some(function) = node.child_by_field_name("function")
-                && let Some(name) = terminal_identifier(function, text)
-            {
-                source.calls.push(name);
+            if let Some(function) = node.child_by_field_name("function") {
+                source.calls.extend(terminal_identifier(function, text));
+                source.built.extend(field_text(node, "function", text));
             }
         }
+        "struct_expression" => source.built.extend(field_text(node, "name", text)),
         "field_identifier" => {
             if let Ok(member) = node.utf8_text(text) {
                 source.members.push(member.to_owned());
@@ -1744,6 +1815,16 @@ fn source_scan_filters_only_test_attributes(source: &str, collected: bool) {
         source.strings.contains(&"provider/model".to_owned()),
         collected
     );
+}
+
+#[test_case::test_case("fn send() { tx(E::A { x: 1 }); }", 1 ; "struct_variant")]
+#[test_case::test_case("fn send() { tx(E::A(1)); }", 1 ; "tuple_variant")]
+#[test_case::test_case("fn read(e: E) { match e { E::A { x } => x, E::A(x) => x } }", 0 ; "patterns")]
+#[test_case::test_case("#[test] fn send() { tx(E::A { x: 1 }); }", 0 ; "test_code")]
+fn source_scan_tells_building_from_matching(source: &str, expected: usize) {
+    let source = parse_source_text(PathBuf::from("fixture.rs"), source).unwrap();
+    let built = source.built.iter().filter(|name| *name == "E::A");
+    assert_eq!(built.count(), expected);
 }
 
 #[test]

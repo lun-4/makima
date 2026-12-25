@@ -452,7 +452,7 @@ fn replacement_restore_effects_activate_once_after_publication() {
                 .as_ref()
                 .unwrap()
                 .send_for_test(AgentEvent::ToolHeaderSnapshot {
-                    id: TOOL_ID.into(),
+                    call: TOOL_ID.into(),
                     snapshot: header.clone(),
                     theme_gen: None,
                     agent: None,
@@ -468,7 +468,7 @@ fn replacement_restore_effects_activate_once_after_publication() {
             assert!(runtime.app.chats[0].has_tool(TOOL_ID));
             while let Some(wake) = event_loop.next_wake(Duration::ZERO) {
                 let restored = matches!(&wake, Wake::Agent(0, event)
-                        if matches!(&event.event, AgentEvent::ToolHeaderSnapshot { id, .. } if id == TOOL_ID));
+                        if matches!(&event.event, AgentEvent::ToolHeaderSnapshot { call, .. } if call.id == TOOL_ID));
                 event_loop.handle_wake(wake).unwrap();
                 if restored {
                     break;

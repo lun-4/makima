@@ -2,7 +2,7 @@ use super::async_task::{BufsClaim, PendingAsyncTask, SpawnQueue, TaskCall, until
 use super::gate::{ActiveMutationTask, GateGuard, InflightGate, MUTATION_TASK, covered};
 use super::tool_call::strip_traceback;
 use super::{
-    ASYNC_RUN_DEFAULT_DEADLINE, CANCELLED_MSG, DISPATCH_POLL_INTERVAL, HANDLER_TIMEOUT_MSG, LiveCtx,
+    ASYNC_RUN_DEFAULT_DEADLINE, CANCELLED_MSG, DISPATCH_POLL_INTERVAL, HANDLER_TIMEOUT_MSG,
 };
 use crate::api::autocmd::{self, EventData};
 use crate::api::r#fn::{JobOwner, JobStore, deliver_job_event};
@@ -14,8 +14,8 @@ use crate::orchestration::TrustedTarget;
 use event_listener::Event;
 use luau_host::KILL_GRACE;
 use makima_agent::cancel::{CancelToken, CancelTrigger, PublicationRegistration};
-use makima_agent::tools::{Deadline, ToolLive};
-use makima_agent::{AgentRef, CurrentManagedTurn, MoveError, MovedBy, SharedBuf};
+use makima_agent::tools::Deadline;
+use makima_agent::{AgentRef, CallFeed, CurrentManagedTurn, MoveError, MovedBy, SharedBuf};
 use makima_commands::CommandInvocation;
 use makima_domain::LockExt;
 use makima_domain::id::{MakimaId, SessionRef};
@@ -81,14 +81,11 @@ pub(crate) struct TaskCell {
     /// new deadline instead of staying parked on the one it started with.
     pub(crate) deadline_changed: Event,
     pub(crate) bufs: BufferStore,
-    pub(crate) live: Option<LiveCtx>,
+    pub(crate) live: Option<Arc<CallFeed>>,
     /// The buf that owns click routing for this task: the last one passed
     /// to `ctx:live_buf` or returned as a reply/restore `body`. Fallback is
     /// the first buf the task created (`bufs.live_buf()`).
     pub(crate) root_buf: Option<Arc<SharedBuf>>,
-    /// Forwards live bufs and annotations to a parent
-    /// `makima.agent.call_tool(on_live_buf/on_annotation)`.
-    pub(crate) live_sink: Option<flume::Sender<ToolLive>>,
     /// When `Some`, `makima.async.run` tasks queue here instead of the global
     /// `SpawnQueue` so restore can run them inline before snapshotting.
     pub(crate) inline_spawn: Option<Vec<PendingAsyncTask>>,
@@ -196,7 +193,7 @@ impl TaskCell {
     pub(crate) fn new(
         cancel: CancelToken,
         deadline: Option<Instant>,
-        live: Option<LiveCtx>,
+        live: Option<Arc<CallFeed>>,
     ) -> Self {
         let (publication_trigger, publication_cancel) = CancelToken::new();
         Self {
@@ -227,7 +224,6 @@ impl TaskCell {
             bufs: BufferStore::new(),
             live,
             root_buf: None,
-            live_sink: None,
             inline_spawn: None,
             cancel_hooks: Vec::new(),
             bufs_claim: Weak::new(),

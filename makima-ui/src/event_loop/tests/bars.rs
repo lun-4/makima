@@ -26,6 +26,8 @@ const NARROWEST: u16 = 10;
 const GIT_DIR: &str = ".git";
 const HEAD_FILE: &str = "HEAD";
 const BRANCH: &str = "golden";
+/// Wider than the `min_width` of its bar item.
+const LONG_BRANCH: &str = "philpax.452-task-breadcrumb";
 const PROMPT_LINE: &str = "bill this turn\n";
 /// Taller than the chat, so it scrolls and auto-scroll can pause.
 const PROMPT_LINES: usize = 3 * HEIGHT as usize;
@@ -65,12 +67,12 @@ makima.api.create_autocmd("AgentViewChanged", { callback = function(ev)
 end })
 "#;
 const REPLACEMENT_TOP: &str = "chats:1";
+const MAIN_NAME: &str = "Main";
 const REPLACEMENT_BOTTOM: &str = "model:anthropic/test-model";
 
 /// The top bar at 200 columns, whitespace runs collapsed. The working
 /// directory, new on every run, stands at [`CWD_MARK`].
-const GOLDEN_TOP: &str =
-    "[Main] (Ctrl+X to see 1 tasks) Session not saved Σ$1.500 [restricted] [normal] {cwd}";
+const GOLDEN_TOP: &str = "Main Session not saved Σ$1.500 [restricted] [normal] {cwd}";
 const CWD_MARK: &str = "{cwd}";
 const HOME_MARK: &str = "~";
 /// The bottom bar at 200 columns, whitespace runs collapsed, with the plugin
@@ -78,9 +80,8 @@ const HOME_MARK: &str = "~";
 const GOLDEN_BOTTOM: &str = "anthropic/test-model [thinking: high] [fast] 12.0k/200.0k (6%) $0.250 auto-scroll paused PLUGIN [workflow] [BUILD]";
 /// The bars' click targets, top bar first and left to right: the text each
 /// covers, trimmed, and the action a click on it runs.
-const GOLDEN_CLICKS: [(&str, BuiltinAction); 7] = [
-    ("[Main]", BuiltinAction::Tasks),
-    ("(Ctrl+X to see 1 tasks)", BuiltinAction::Tasks),
+const GOLDEN_CLICKS: [(&str, BuiltinAction); 6] = [
+    ("Main", BuiltinAction::Tasks),
     ("[normal]", BuiltinAction::PermissionMenu),
     ("anthropic/test-model", BuiltinAction::ModelPicker),
     ("[thinking: high]", BuiltinAction::ThinkingMenu),
@@ -111,6 +112,7 @@ const RETRY_MESSAGE: &str = "rate limited";
 const RETRY_ATTEMPT: u32 = 2;
 /// Long past, so the countdown reads `0s` however long the test runs.
 const RETRY_DEADLINE_MS: u64 = 0;
+const CURRENT: &str = "current";
 const CLOSE_PROBE_PLUGIN: &str = "close_probe";
 const CLOSE_PROBE_ITEM: &str = "closed";
 /// Shows an item once the host has handled an `AgentClosed`.
@@ -149,12 +151,13 @@ const BOTTOM_GIVE_WAY: [&[&str]; 9] = [
     &["model"],
     &["mode"],
 ];
-const TOP_GIVE_WAY: [&[&str]; 6] = [
-    &["tasks"],
+const TOP_GIVE_WAY: [&[&str]; 7] = [
     &["total_cost"],
     &["storage", "save_error"],
-    &["cwd"],
-    &["badge"],
+    &["folder"],
+    &["ancestors"],
+    &["branch"],
+    &[CURRENT],
     &["restricted", "permission"],
 ];
 const SPINNER: &str = "spinner";
@@ -163,10 +166,17 @@ const PERMISSION: &str = "permission";
 const NEVER_CUT: [&str; 2] = [MODE, PERMISSION];
 /// Items that shrink from the start, keeping their tail and at least
 /// [`MIN_TAIL_WIDTH`] columns.
-const TAIL_KEEPERS: [&str; 2] = ["model", "cwd"];
+const TAIL_KEEPERS: [&str; 2] = ["model", "folder"];
 const MIN_TAIL_WIDTH: usize = 8;
 /// The items the sweep sees cut: every one that truncates.
-const TRUNCATED: [&str; 5] = ["usage", "retry", "save_error", "model", "cwd"];
+const TRUNCATED: [&str; 5] = ["usage", "retry", "save_error", "model", "folder"];
+
+/// Puts {harness}'s working directory on {branch}.
+fn check_out(harness: &RuntimeHarness, branch: &str) {
+    let git = harness._temp_dir.path().join(GIT_DIR);
+    fs::create_dir_all(&git).unwrap();
+    fs::write(git.join(HEAD_FILE), format!("ref: refs/heads/{branch}\n")).unwrap();
+}
 
 /// A runtime billing {INPUT_TOKENS} a turn, in a working directory on branch
 /// {BRANCH}.
@@ -174,9 +184,7 @@ fn full_order_runtime(
     harness: &mut RuntimeHarness,
     requests: flume::Sender<ModelId>,
 ) -> SessionRuntime {
-    let git = harness._temp_dir.path().join(GIT_DIR);
-    fs::create_dir_all(&git).unwrap();
-    fs::write(git.join(HEAD_FILE), format!("ref: refs/heads/{BRANCH}\n")).unwrap();
+    check_out(harness, BRANCH);
     harness
         .ctx()
         .spawn_runtime_with_provider(
@@ -335,7 +343,10 @@ fn targets(
 }
 
 fn is_bar_item(target: ClickTarget) -> bool {
-    matches!(target, ClickTarget::BarItem(_))
+    matches!(
+        target,
+        ClickTarget::BarItem(_) | ClickTarget::BarSpan { .. }
+    )
 }
 
 /// [`GOLDEN_TOP`] in {app}'s working directory, with the home directory as
@@ -380,21 +391,11 @@ type Shown = Vec<(String, String)>;
 
 /// What the bar items show in a frame {width} by {height}: the top row's,
 /// then the bottom row's.
-fn shown_items(app: &mut App, host: &PluginHost, width: u16, height: u16) -> (Shown, Shown) {
+fn shown_items(app: &mut App, width: u16, height: u16) -> (Shown, Shown) {
     let buffer = draw_sized(app, width, height);
-    let snapshot = host.bar_reader().load_full();
     let mut placed: Vec<(Rect, String, String)> = app
-        .bar_rects
-        .iter()
-        .map(|(handle, rect)| {
-            let entry = snapshot
-                .items
-                .iter()
-                .find(|entry| entry.handle == *handle)
-                .unwrap();
-            let name = entry.id.rsplit(ITEM_ID_SEPARATOR).next().unwrap();
-            (*rect, name.to_owned(), covered(&buffer, *rect))
-        })
+        .drawn_bar_items()
+        .map(|(drawn, entry)| (drawn.rect, item_name(entry), covered(&buffer, drawn.rect)))
         .collect();
     placed.sort_by_key(|(rect, ..)| (rect.y, rect.x));
     let (bottom, top): (Vec<_>, Vec<_>) = placed
@@ -433,13 +434,10 @@ fn agent_items(host: &PluginHost, plugin: &str, agent: AgentId) -> BTreeSet<Stri
 }
 
 /// The names of the items scoped to {agent} that the last frame placed.
-fn placed_agent_items(app: &App, host: &PluginHost, agent: AgentId) -> BTreeSet<String> {
-    let snapshot = host.bar_reader().load_full();
-    app.bar_rects
-        .iter()
-        .filter_map(|(handle, _)| snapshot.items.iter().find(|entry| entry.handle == *handle))
-        .filter(|entry| entry.item.scope == BarScope::Agent(agent))
-        .map(|entry| item_name(entry))
+fn placed_agent_items(app: &App, agent: AgentId) -> BTreeSet<String> {
+    app.drawn_bar_items()
+        .filter(|(_, entry)| entry.item.scope == BarScope::Agent(agent))
+        .map(|(_, entry)| item_name(entry))
         .collect()
 }
 
@@ -513,7 +511,7 @@ fn bars_new_layout_order_wide() {
         let buffer = draw(app, WIDE);
         assert_eq!(collapse(&row(&buffer, 0)), golden_top(app));
         assert_eq!(collapse(&row(&buffer, HEIGHT - 1)), GOLDEN_BOTTOM);
-        let (_, idle) = shown_items(app, host, WIDE, HEIGHT);
+        let (_, idle) = shown_items(app, WIDE, HEIGHT);
         assert!(
             !names(&idle).contains(&SPINNER),
             "an idle chat shows no spinner: {idle:?}"
@@ -521,7 +519,8 @@ fn bars_new_layout_order_wide() {
 
         let mut clicks = Vec::new();
         for (rect, target, text) in targets(app, &buffer, is_bar_item) {
-            let ClickTarget::BarItem(handle) = target else {
+            let (ClickTarget::BarItem(handle) | ClickTarget::BarSpan { handle, .. }) = target
+            else {
                 unreachable!("only bar items are picked");
             };
             click(app, rect);
@@ -541,7 +540,7 @@ fn bars_new_layout_order_wide() {
 
         busy(event_loop, host);
         let app = &mut event_loop.sessions[0].app;
-        let (_, busy) = shown_items(app, host, WIDE, HEIGHT);
+        let (_, busy) = shown_items(app, WIDE, HEIGHT);
         assert_eq!(names(&busy), BUSY_BOTTOM);
     });
 }
@@ -551,12 +550,12 @@ fn bars_new_layout_narrow_priorities() {
     with_full_order(|event_loop, host| {
         busy(event_loop, host);
         let app = &mut event_loop.sessions[0].app;
-        let (top, bottom) = shown_items(app, host, WIDE, HEIGHT);
+        let (top, bottom) = shown_items(app, WIDE, HEIGHT);
         let (full_top, full_bottom): (BTreeMap<_, _>, BTreeMap<_, _>) =
             (top.into_iter().collect(), bottom.into_iter().collect());
         let mut cut = BTreeSet::new();
         for width in (NARROWEST..WIDE).rev() {
-            let (top, bottom) = shown_items(app, host, width, HEIGHT);
+            let (top, bottom) = shown_items(app, width, HEIGHT);
             cut.extend(check_give_way(&TOP_GIVE_WAY, &full_top, &top, width));
             cut.extend(check_give_way(
                 &BOTTOM_GIVE_WAY,
@@ -565,7 +564,7 @@ fn bars_new_layout_narrow_priorities() {
                 width,
             ));
         }
-        let (top, bottom) = shown_items(app, host, NARROWEST, HEIGHT);
+        let (top, bottom) = shown_items(app, NARROWEST, HEIGHT);
         assert_eq!(
             (names(&top), names(&bottom)),
             (vec![PERMISSION], vec![MODE])
@@ -576,9 +575,9 @@ fn bars_new_layout_narrow_priorities() {
 
 #[test]
 fn bars_pinned_fallback_on_short_terminal() {
-    with_full_order(|event_loop, host| {
+    with_full_order(|event_loop, _| {
         let app = &mut event_loop.sessions[0].app;
-        let (top, _) = shown_items(app, host, WIDE, SHORT_HEIGHT);
+        let (top, _) = shown_items(app, WIDE, SHORT_HEIGHT);
         assert_eq!(top, Shown::new(), "the top bar takes no row");
         let buffer = draw_sized(app, WIDE, SHORT_HEIGHT);
         assert_eq!(collapse(&row(&buffer, SHORT_HEIGHT - 1)), SHORT_BOTTOM);
@@ -637,6 +636,131 @@ fn replacement_bar_plugin_renders() {
             let buffer = draw(&mut event_loop.sessions[0].app, WIDE);
             assert_eq!(collapse(&row(&buffer, 0)), REPLACEMENT_TOP);
             assert_eq!(collapse(&row(&buffer, HEIGHT - 1)), REPLACEMENT_BOTTOM);
+        },
+    );
+}
+
+/// Clicks the breadcrumb segment {name}, lets the plugin and the loop act on
+/// it, and returns the redrawn top row.
+fn click_segment(event_loop: &mut EventLoop<'_>, host: &PluginHost, name: &str) -> Buffer {
+    let app = &mut event_loop.sessions[0].app;
+    let buffer = draw(app, WIDE);
+    let (rect, ..) = targets(app, &buffer, is_bar_item)
+        .into_iter()
+        .find(|(.., text)| text == name)
+        .unwrap_or_else(|| panic!("no segment {name}: {}", row(&buffer, 0)));
+    click(app, rect);
+    host.drain_tasks_for_test();
+    let action = host
+        .ui_action_rx()
+        .recv_timeout(PUMP_TIMEOUT)
+        .expect("the click ran no action");
+    event_loop.render_in(0, action);
+    publish(event_loop, host);
+    draw(&mut event_loop.sessions[0].app, WIDE)
+}
+
+/// The text of the bold cells of the top row: the lit segment.
+fn lit(buffer: &Buffer) -> String {
+    (0..buffer.area.width)
+        .map(|x| &buffer[(x, 0)])
+        .filter(|cell| cell.modifier.contains(Modifier::BOLD))
+        .map(|cell| cell.symbol())
+        .collect()
+}
+
+/// The open chat's segment opens the switcher, whose preview lights another
+/// segment of the same path, and a click on an ancestor switches to it.
+#[test]
+fn breadcrumb_segments_switch_chats() {
+    let mut harness = RuntimeHarness::new();
+    load_builtins(&mut harness, &[BARS_PLUGIN]);
+    run_event_loop_with_host(
+        harness,
+        |harness| harness.runtime(harness.session()),
+        |event_loop, host| {
+            let child = spawn_child_chat(event_loop);
+            publish(event_loop, host);
+            let app = &event_loop.sessions[0].app;
+            let child_chat = app.agent_chat_index[&child];
+            let child_name = app.chats[child_chat].name.clone();
+            let path = format!("{MAIN_NAME} › {child_name} ");
+            let state = |event_loop: &EventLoop<'_>| {
+                let app = &event_loop.sessions[0].app;
+                (app.task_picker.is_open(), app.resolve_render_chat())
+            };
+            let buffer = draw(&mut event_loop.sessions[0].app, WIDE);
+            assert!(row(&buffer, 0).starts_with(&path), "{}", row(&buffer, 0));
+            assert_eq!(lit(&buffer), child_name);
+
+            click_segment(event_loop, host, &child_name);
+            assert_eq!(state(event_loop), (true, child_chat));
+            let app = &mut event_loop.sessions[0].app;
+            assert!(app.task_picker.select(0));
+            publish(event_loop, host);
+            let buffer = draw(&mut event_loop.sessions[0].app, WIDE);
+            assert_eq!(state(event_loop), (true, 0));
+            assert!(
+                row(&buffer, 0).starts_with(&path),
+                "a preview leaves the path alone: {}",
+                row(&buffer, 0)
+            );
+            assert_eq!(lit(&buffer), MAIN_NAME);
+
+            click_segment(event_loop, host, &child_name);
+            assert_eq!(state(event_loop), (false, child_chat));
+
+            let buffer = click_segment(event_loop, host, MAIN_NAME);
+            assert_eq!(state(event_loop), (false, 0));
+            assert_eq!(event_loop.sessions[0].app.active_chat, 0);
+            assert!(!row(&buffer, 0).contains(&child_name));
+            assert_eq!(lit(&buffer), MAIN_NAME);
+        },
+    );
+}
+
+/// As the bar narrows, what matters least goes first: the folder, the
+/// ancestors, the branch, then the open chat's name, which is only ever cut in
+/// a full bar.
+#[test]
+fn nested_path_gives_way_in_order() {
+    const NAME_WIDTH: usize = 72;
+    let mut harness = RuntimeHarness::new();
+    load_builtins(&mut harness, &[BARS_PLUGIN]);
+    run_event_loop_with_host(
+        harness,
+        |harness| {
+            check_out(harness, LONG_BRANCH);
+            harness.runtime(harness.session())
+        },
+        |event_loop, host| {
+            let child = spawn_child_chat(event_loop);
+            let app = &mut event_loop.sessions[0].app;
+            let chat = app.agent_chat_index[&child];
+            app.chats[chat].name = "n".repeat(NAME_WIDTH);
+            publish(event_loop, host);
+            let app = &mut event_loop.sessions[0].app;
+            let (top, _) = shown_items(app, WIDE, HEIGHT);
+            assert_eq!(
+                names(&top),
+                ["ancestors", CURRENT, PERMISSION, "folder", "branch"]
+            );
+            let full: BTreeMap<_, _> = top.into_iter().collect();
+            let mut cut = BTreeSet::new();
+            for width in (NARROWEST..WIDE).rev() {
+                let (top, _) = shown_items(app, width, HEIGHT);
+                let cut_here = check_give_way(&TOP_GIVE_WAY, &full, &top, width);
+                if cut_here.iter().any(|name| name == CURRENT) {
+                    let texts: usize = top.iter().map(|(_, text)| text.width()).sum();
+                    let gaps = top.len() - 1;
+                    assert_eq!(texts + gaps, usize::from(width), "{top:?}");
+                }
+                cut.extend(cut_here);
+            }
+            assert_eq!(
+                cut,
+                BTreeSet::from(["folder", "ancestors", "branch", CURRENT].map(str::to_owned))
+            );
         },
     );
 }
@@ -711,7 +835,7 @@ fn stopped_subagent_chat_keeps_bar_items() {
             let app = &mut event_loop.sessions[0].app;
             assert_eq!(app.active_chat, app.agent_chat_index[&child]);
             draw(app, WIDE);
-            let placed = placed_agent_items(app, host, child);
+            let placed = placed_agent_items(app, child);
             assert!(
                 CHAT_ITEMS.iter().all(|name| placed.contains(*name)),
                 "{placed:?}"

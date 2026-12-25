@@ -5,6 +5,7 @@ use std::time::Duration;
 use crossterm::event::Event;
 use futures_lite::future::or;
 use makima_agent::actor::ActorEvent;
+use makima_agent::calls::RunningCalls;
 use makima_agent::{AgentId, Envelope};
 use makima_lua::session_host::Refusal;
 use makima_lua::{
@@ -63,7 +64,7 @@ pub(super) enum Wake {
     Command(usize, CommandEvent),
     Dropped(usize, DroppedPrompt),
     /// See [`SessionNews::Resumed`].
-    Resumed(usize),
+    Resumed(usize, Box<RunningCalls>),
     Actor(usize, ActorEvent),
     Shell(usize, ShellEvent),
     /// Something the session shows changed without an event.
@@ -79,7 +80,7 @@ impl Wake {
             SessionNews::Approval(news) => Self::Approval(index, news),
             SessionNews::Command(event) => Self::Command(index, event),
             SessionNews::Dropped(prompt) => Self::Dropped(index, prompt),
-            SessionNews::Resumed => Self::Resumed(index),
+            SessionNews::Resumed(running) => Self::Resumed(index, running),
         }
     }
 }

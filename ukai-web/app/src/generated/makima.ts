@@ -246,9 +246,16 @@ export type WorkKind =
 
 export type Subagent = { agent: AgentId; parent?: AgentId; tool_call: string; name: string; prompt?: string; model?: ModelId; settings?: ModelSettings };
 
-export type ToolStarted = { id: string; tool: string; summary: string; header?: BufferSnapshot; annotation?: string; input?: unknown; raw_input?: unknown; output?: unknown };
+export type CallRef = { id: string; parent?: string; root?: string };
 
-export type ToolFinished = { id: string; tool: string; output: unknown; is_error: boolean; annotation?: string; written_path?: string; run?: ToolRun };
+export type CallAnswers =
+  | "turn"
+  | "background"
+  | "parent";
+
+export type ToolStarted = { tool: string; summary: string; header?: BufferSnapshot; annotation?: string; input?: unknown; raw_input?: unknown; output?: unknown; children?: ChildCalls } & CallRef;
+
+export type ToolFinished = { tool: string; output: unknown; is_error: boolean; annotation?: string; written_path?: string; run?: ToolRun; cut_short?: boolean; answers: CallAnswers } & CallRef;
 
 export type ToolRun = { input: unknown; duration_us: number };
 
@@ -256,14 +263,11 @@ export type SessionEvent =
   | { type: "text_delta"; text: string }
   | { type: "thinking_delta"; text: string }
   | { type: "thinking_block_end" }
-  | { type: "tool_pending"; id: string; name: string }
+  | { type: "tool_pending"; name: string } & CallRef
   | ({ type: "tool_start" } & ToolStarted)
-  | { type: "tool_execution_start"; id: string }
-  | { type: "tool_output"; id: string; content: string }
+  | { type: "tool_execution_start" } & CallRef
   | ({ type: "tool_done" } & ToolFinished)
-  | { type: "tool_moved"; id: string; tool: string; summary: string }
-  | ({ type: "background_done" } & ToolFinished)
-  | { type: "background_lost"; id: string; tool: string; reason: string }
+  | { type: "tool_moved"; tool: string; summary: string } & CallRef
   | { type: "turn_complete"; message: unknown; usage: TokenUsage; model: ModelId; cost?: number; context_size?: number; context_window: number }
   | { type: "tool_results_submitted"; message: unknown }
   | { type: "queue_item_consumed"; text: string; images: Array<unknown>; mcp_startup_notice?: number; already_displayed: boolean }
@@ -280,10 +284,11 @@ export type SessionEvent =
   | { type: "subagent_closed" }
   | { type: "history_rewound"; last?: MakimaId; context_size: number }
   | ({ type: "post" } & Post)
-  | { type: "tool_snapshot"; id: string; snapshot: BufferSnapshot; theme?: number }
-  | { type: "tool_header_snapshot"; id: string; snapshot: BufferSnapshot; theme?: number; agent?: string }
-  | { type: "live_tool_buf"; id: string; buffer: BufferSnapshot }
-  | { type: "tool_agent_link"; id: string; agent: string }
+  | { type: "tool_body_cleared" } & CallRef
+  | { type: "tool_snapshot"; snapshot: BufferSnapshot; theme?: number } & CallRef
+  | { type: "tool_header_snapshot"; snapshot: BufferSnapshot; theme?: number; agent?: string } & CallRef
+  | { type: "live_tool_buf"; buffer: BufferSnapshot } & CallRef
+  | { type: "tool_agent_link"; agent: string } & CallRef
   | { type: "prompt_progress"; processed: number; total: number; cache: number }
   | { type: "stream_closed" };
 
@@ -1016,15 +1021,15 @@ export type BarSpanKind =
   | { countdown_to: number }
   | { elapsed_since: number };
 
-export type BarSpan = { kind: BarSpanKind; style: Style };
+export type BarSpan = { kind: BarSpanKind; style: Style; bold?: boolean; dim?: boolean; id?: string };
 
-export type BarItem = { bar: BarRow; side: BarSide; order: number; content: Array<BarSpan>; priority: number; truncate?: BarTruncate; min_width: number; pinned: boolean; scope: BarScope; provider_scoped: boolean };
+export type BarItem = { bar: BarRow; side: BarSide; order: number; content: Array<BarSpan>; shorter?: Array<Array<BarSpan>>; priority: number; truncate?: BarTruncate; min_width: number; joined?: boolean; pinned: boolean; over_tasks?: boolean; scope: BarScope; provider_scoped: boolean };
 
 export type BarEntry = { handle: number; plugin: string; id: string; clickable: boolean; item: BarItem };
 
 export type BarSnapshot = { items: Array<BarEntry>; generation: number; provider_stale?: boolean };
 
-export type BarClick = { handle: number };
+export type BarClick = { handle: number; span?: string };
 
 export type ToastScope =
   | "global"
@@ -1066,7 +1071,7 @@ export type ToolBufUpdate = { session_id: string; id: string; agent?: AgentId; p
 
 export type ToolBufResync = { session_id: string; id: string; agent?: AgentId };
 
-export type ToolBodyParams = { id: string; agent?: AgentId; clicks?: Array<ToolClickTarget> };
+export type ToolBodyParams = { id: string; agent?: AgentId; clicks?: Array<ToolClickTarget>; header_only?: boolean };
 
 export type ToolBody = { body?: BufferSnapshot; header?: BufferSnapshot; agent?: string };
 
@@ -1122,6 +1127,7 @@ export type UiAction =
   | { type: "set_window_title"; title: string }
   | { type: "message_label_changed"; label: MessageLabel }
   | { type: "builtin"; action: BuiltinAction; anchor?: number }
+  | { type: "focus_agent"; agent: AgentId }
   | { type: "win_rest_view"; scroll_top: number }
   | { type: "win_save_view" }
   | ({ type: "open_list_picker" } & ListPicker)
@@ -1166,7 +1172,7 @@ export type ContextView = { size: number; window: number };
 
 export type RetryView = { message: string; attempt: number; deadline_ms: number };
 
-export type AgentView = { session_id: string; agent: AgentId; name: string; subagent: boolean; finished: boolean; status: AgentStatus; model: ModelView; thinking: ThinkingConfig; thinking_supported?: boolean; fast: boolean; workflow: boolean; mode: ModeView; context: ContextView; cost?: number; retry?: RetryView; auto_scroll: boolean; closed: boolean };
+export type AgentView = { session_id: string; agent: AgentId; name: string; subagent: boolean; parent?: AgentId; finished: boolean; status: AgentStatus; model: ModelView; thinking: ThinkingConfig; thinking_supported?: boolean; fast: boolean; workflow: boolean; mode: ModeView; context: ContextView; cost?: number; retry?: RetryView; auto_scroll: boolean; closed: boolean };
 
 export type StorageView = { connected: boolean; since_ms?: number; refusal?: string };
 
@@ -1179,7 +1185,7 @@ export type DaemonView = { status: DaemonStatus; waiting_for?: Array<string> };
 export type InputPrefix =
   | "bash";
 
-export type SessionView = { session_id: string; focused: boolean; title: string; displayed_agent?: AgentId; active_agent?: AgentId; yolo: boolean; restricted: boolean; storage: StorageView; daemon?: DaemonView; save_error?: string; cwd: string; total_cost?: number; chat_count: number; running_tasks: number; tasks_key: string; input_prefix?: InputPrefix; restoring: boolean; closed: boolean };
+export type SessionView = { session_id: string; focused: boolean; title: string; displayed_agent?: AgentId; active_agent?: AgentId; yolo: boolean; restricted: boolean; storage: StorageView; daemon?: DaemonView; save_error?: string; cwd: string; total_cost?: number; chat_count: number; input_prefix?: InputPrefix; restoring: boolean; closed: boolean };
 
 export type ViewSnapshot = { sessions: Array<SessionView>; agents: Array<AgentView> };
 
@@ -1247,6 +1253,10 @@ export type WindowEvent =
 export type WindowEventParams = { win: WindowId; event: WindowEvent };
 
 export type WindowResync = { win: WindowId };
+
+export type ChildCalls =
+  | "result"
+  | "steps";
 
 export type ModelId = { provider: string; id: string };
 

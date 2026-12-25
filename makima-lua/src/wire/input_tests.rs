@@ -237,7 +237,7 @@ impl Fixture {
             SessionNews::Approval(_) => panic!("nobody approved anything"),
             SessionNews::Command(_) => panic!("nobody ran a command"),
             SessionNews::Dropped(_) => panic!("nothing was dropped"),
-            SessionNews::Resumed => panic!("the connection was never lost"),
+            SessionNews::Resumed(_) => panic!("the connection was never lost"),
         }
     }
 
@@ -505,7 +505,7 @@ fn a_cancel_fences_queued_events_and_the_next_prompt_goes_past_it(wire: bool) {
             .stream
             .send(Envelope {
                 identity: Some(ActorWorkIdentity::new(root, work, first.presentation)),
-                ..event(AgentEvent::ToolExecutionStart { id: id.into() })
+                ..event(AgentEvent::ToolExecutionStart { call: id.into() })
             })
             .unwrap();
     }
@@ -1110,7 +1110,7 @@ fn a_hold_counts_until_its_client_ends_it(another_looks: bool) {
         cable.cut();
         cable.plug_in();
         let resumed = || in_time(fixture.client.next()).unwrap();
-        while !matches!(resumed(), SessionNews::Resumed) {}
+        while !matches!(resumed(), SessionNews::Resumed(_)) {}
     }
     synced();
     assert!(heard.is_empty(), "the client holds the session");

@@ -16,7 +16,7 @@ use crate::components::keybindings::key;
 use crate::components::list_view::{SearchLine, highlighted_spans, no_matches_line};
 use crate::components::modal::Modal;
 use crate::components::picker::{Picker, PickerList};
-use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u16};
+use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u32};
 use crate::components::truncate::{self, ELLIPSIS};
 use crate::components::{is_alt, is_ctrl};
 use crate::repaint::Cadence;
@@ -923,9 +923,9 @@ impl<T: PickerItem> ListPicker<T> {
         hits
     }
 
-    pub fn content_len(&self) -> Option<u16> {
+    pub fn content_len(&self) -> Option<u32> {
         let s = self.state.as_ref()?;
-        Some(saturating_u16(visual_rows_in_range(
+        Some(saturating_u32(visual_rows_in_range(
             s.filtered(),
             &s.items,
             0,
@@ -933,11 +933,11 @@ impl<T: PickerItem> ListPicker<T> {
         )))
     }
 
-    pub fn scroll_line(&self) -> u16 {
+    pub fn scroll_line(&self) -> u32 {
         let Some(s) = self.state.as_ref() else {
             return 0;
         };
-        saturating_u16(visual_rows_in_range(
+        saturating_u32(visual_rows_in_range(
             s.filtered(),
             &s.items,
             0,
@@ -945,7 +945,7 @@ impl<T: PickerItem> ListPicker<T> {
         ))
     }
 
-    pub fn scroll_to_line(&mut self, line: u16) {
+    pub fn scroll_to_line(&mut self, line: u32) {
         let Some(s) = self.state.as_mut() else {
             return;
         };
@@ -955,10 +955,10 @@ impl<T: PickerItem> ListPicker<T> {
         } else {
             find_scroll_offset_for_bottom(s.filtered(), &s.items, s.viewport_height)
         };
-        s.scroll_offset = if usize::from(line) >= total_visual.saturating_sub(s.viewport_height) {
+        s.scroll_offset = if line as usize >= total_visual.saturating_sub(s.viewport_height) {
             max_offset
         } else {
-            item_at_visual_row(s.filtered(), &s.items, usize::from(line)).min(max_offset)
+            item_at_visual_row(s.filtered(), &s.items, line as usize).min(max_offset)
         };
     }
 }
@@ -994,15 +994,15 @@ impl<T: PickerItem> PickerList for ListPicker<T> {
         self.scroll(delta);
     }
 
-    fn content_len(&self) -> Option<u16> {
+    fn content_len(&self) -> Option<u32> {
         self.content_len()
     }
 
-    fn scroll_line(&self) -> u16 {
+    fn scroll_line(&self) -> u32 {
         self.scroll_line()
     }
 
-    fn scroll_to_line(&mut self, line: u16) {
+    fn scroll_to_line(&mut self, line: u32) {
         self.scroll_to_line(line);
     }
 }
@@ -1044,7 +1044,7 @@ fn render_ready<T: PickerItem>(
     let content_rows = if s.filtered().is_empty() {
         1
     } else {
-        saturating_u16(visual_rows_in_range(
+        saturating_u32(visual_rows_in_range(
             s.filtered(),
             &s.items,
             0,
@@ -1060,9 +1060,9 @@ fn render_ready<T: PickerItem>(
         frame,
         area,
         content_rows
-            .saturating_add(SEARCH_ROW)
-            .saturating_add(footer_rows.max(footer_room))
-            .saturating_add(error_rows),
+            .saturating_add(u32::from(SEARCH_ROW))
+            .saturating_add(u32::from(footer_rows.max(footer_room)))
+            .saturating_add(u32::from(error_rows)),
     );
     let footer_rows = footer_rows.min(inner.height.saturating_sub(SEARCH_ROW + error_rows));
     let viewport_h = inner
@@ -1131,8 +1131,8 @@ fn render_ready<T: PickerItem>(
         render_vertical_scrollbar(
             frame,
             list_area,
-            saturating_u16(total_visual),
-            saturating_u16(visual_offset),
+            saturating_u32(total_visual),
+            saturating_u32(visual_offset),
         )
     } else {
         None
@@ -1479,8 +1479,8 @@ mod tests {
     use test_case::test_case;
 
     #[test_case(2; "bottom")]
-    #[test_case(u16::MAX; "past_bottom")]
-    fn scroll_to_line_reaches_sectioned_bottom(line: u16) {
+    #[test_case(u32::MAX; "past_bottom")]
+    fn scroll_to_line_reaches_sectioned_bottom(line: u32) {
         let mut picker = ListPicker::new();
         picker.open(
             (0..3)
@@ -1498,18 +1498,18 @@ mod tests {
 
     #[test_case(u16::MAX as usize; "maximum")]
     #[test_case(u16::MAX as usize + 2; "over_maximum")]
-    fn large_picker_saturates_rendered_ranges(count: usize) {
+    fn large_picker_keeps_its_full_range(count: usize) {
         let mut picker = ListPicker::new();
         picker.open(vec![String::new(); count], " Test ");
         ready_state_mut(&mut picker).scroll_offset = count - 1;
-        assert_eq!(picker.scroll_line(), saturating_u16(count - 1));
+        assert_eq!(picker.scroll_line() as usize, count - 1);
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal
             .draw(|frame| {
                 picker.view(frame, frame.area());
             })
             .unwrap();
-        assert_eq!(picker.content_len(), Some(u16::MAX));
+        assert_eq!(picker.content_len(), Some(count as u32));
         assert!(picker.scrollbar_hit.is_some());
         assert_eq!(ready_state(&picker).items.len(), count);
     }
@@ -1572,7 +1572,7 @@ mod tests {
         picker.handle_key(key(KeyCode::Down));
         render(&mut picker, 18);
         assert_eq!(picker.row_hits.first().unwrap().1, 1);
-        picker.scroll_to_line(u16::MAX);
+        picker.scroll_to_line(u32::MAX);
         render(&mut picker, 24);
         let state = ready_state(&picker);
         assert_eq!(state.scroll_offset, 40 - state.viewport_height);

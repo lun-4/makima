@@ -7,6 +7,8 @@ use makima_config::DEFAULT_TYPEWRITER_MS_PER_CHAR;
 const SPINNER_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const SPINNER_STRS: [&str; 10] = ["⠋ ", "⠙ ", "⠹ ", "⠸ ", "⠼ ", "⠴ ", "⠦ ", "⠧ ", "⠇ ", "⠏ "];
 const SPINNER_FRAME_MS: u128 = 80;
+/// A whole number of [`SPINNER_FRAME_MS`], so every pulse shows the same steps.
+pub(crate) const PULSE_PERIOD_MS: u128 = 1200;
 
 /// How long one glyph stays up. [`crate::repaint::Cadence::SPINNER`] paints at
 /// exactly this rate, so no two frames show the same glyph.
@@ -14,6 +16,13 @@ pub const SPINNER_FRAME: Duration = Duration::from_millis(SPINNER_FRAME_MS as u6
 
 pub fn spinner_frame(elapsed_ms: u128) -> char {
     SPINNER_FRAMES[(elapsed_ms / SPINNER_FRAME_MS) as usize % SPINNER_FRAMES.len()]
+}
+
+/// Rises from 0 to 1 and falls back once per period. It is slow enough to paint
+/// at the rate of a spinner.
+pub fn pulse(elapsed_ms: u128) -> f32 {
+    let phase = (elapsed_ms % PULSE_PERIOD_MS) as f32 / PULSE_PERIOD_MS as f32;
+    1.0 - (2.0 * phase - 1.0).abs()
 }
 
 pub fn spinner_str(elapsed_ms: u128) -> &'static str {
@@ -170,6 +179,8 @@ impl std::fmt::Debug for Typewriter {
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
 
     #[test]
@@ -178,6 +189,15 @@ mod tests {
         let wrapped = spinner_frame(SPINNER_FRAME_MS * SPINNER_FRAMES.len() as u128);
         assert_eq!(first, wrapped);
         assert_ne!(first, spinner_frame(SPINNER_FRAME_MS));
+    }
+
+    #[test_case(0 => 0.0; "starts_low")]
+    #[test_case(PULSE_PERIOD_MS / 4 => 0.5; "rises")]
+    #[test_case(PULSE_PERIOD_MS / 2 => 1.0; "peaks_halfway")]
+    #[test_case(PULSE_PERIOD_MS * 3 / 4 => 0.5; "falls")]
+    #[test_case(PULSE_PERIOD_MS => 0.0; "repeats")]
+    fn pulse_rises_and_falls(elapsed_ms: u128) -> f32 {
+        pulse(elapsed_ms)
     }
 
     #[test]

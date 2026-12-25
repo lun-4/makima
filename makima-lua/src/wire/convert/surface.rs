@@ -90,6 +90,14 @@ impl From<status::BarEntry> for BarEntry {
     }
 }
 
+fn wire_spans(spans: &[BarSpan]) -> Vec<status::BarSpan> {
+    spans.iter().map(Into::into).collect()
+}
+
+fn spans(spans: Vec<status::BarSpan>) -> Vec<BarSpan> {
+    spans.into_iter().map(Into::into).collect()
+}
+
 impl From<&BarItem> for status::BarItem {
     fn from(item: &BarItem) -> Self {
         let BarItem {
@@ -97,10 +105,13 @@ impl From<&BarItem> for status::BarItem {
             side,
             order,
             content,
+            shorter,
             priority,
             truncate,
             min_width,
+            joined,
             pinned,
+            over_tasks,
             scope,
             provider_scoped,
         } = item;
@@ -108,11 +119,14 @@ impl From<&BarItem> for status::BarItem {
             bar: (*bar).into(),
             side: (*side).into(),
             order: *order,
-            content: content.iter().map(Into::into).collect(),
+            content: wire_spans(content),
+            shorter: shorter.iter().map(|spans| wire_spans(spans)).collect(),
             priority: *priority,
             truncate: truncate.map(Into::into),
             min_width: *min_width,
+            joined: *joined,
             pinned: *pinned,
+            over_tasks: *over_tasks,
             scope: scope.into(),
             provider_scoped: *provider_scoped,
         }
@@ -126,10 +140,13 @@ impl From<status::BarItem> for BarItem {
             side,
             order,
             content,
+            shorter,
             priority,
             truncate,
             min_width,
+            joined,
             pinned,
+            over_tasks,
             scope,
             provider_scoped,
         } = item;
@@ -137,11 +154,14 @@ impl From<status::BarItem> for BarItem {
             bar: bar.into(),
             side: side.into(),
             order,
-            content: content.into_iter().map(Into::into).collect(),
+            content: spans(content),
+            shorter: shorter.into_iter().map(spans).collect(),
             priority,
             truncate: truncate.map(Into::into),
             min_width,
+            joined,
             pinned,
+            over_tasks,
             scope: scope.into(),
             provider_scoped,
         }
@@ -170,7 +190,13 @@ impl From<status::BarScope> for BarScope {
 
 impl From<&BarSpan> for status::BarSpan {
     fn from(span: &BarSpan) -> Self {
-        let BarSpan { kind, style } = span;
+        let BarSpan {
+            kind,
+            style,
+            bold,
+            dim,
+            id,
+        } = span;
         Self {
             kind: match kind {
                 BarSpanKind::Text(text) => status::BarSpanKind::Text(text.clone()),
@@ -179,13 +205,22 @@ impl From<&BarSpan> for status::BarSpan {
                 BarSpanKind::ElapsedSince(at) => status::BarSpanKind::ElapsedSince(*at),
             },
             style: wire_style(style),
+            bold: *bold,
+            dim: *dim,
+            id: id.clone(),
         }
     }
 }
 
 impl From<status::BarSpan> for BarSpan {
     fn from(span: status::BarSpan) -> Self {
-        let status::BarSpan { kind, style } = span;
+        let status::BarSpan {
+            kind,
+            style,
+            bold,
+            dim,
+            id,
+        } = span;
         Self {
             kind: match kind {
                 status::BarSpanKind::Text(text) => BarSpanKind::Text(text),
@@ -194,6 +229,9 @@ impl From<status::BarSpan> for BarSpan {
                 status::BarSpanKind::ElapsedSince(at) => BarSpanKind::ElapsedSince(at),
             },
             style: span_style(&style),
+            bold,
+            dim,
+            id,
         }
     }
 }

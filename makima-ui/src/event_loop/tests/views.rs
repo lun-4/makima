@@ -49,7 +49,7 @@ local function session_text(v)
     tostring(v.active_agent), tostring(v.yolo), tostring(v.restricted),
     tostring(v.storage.connected), tostring(v.storage.since_ms), tostring(v.storage.refusal),
     tostring(v.save_error), v.cwd, tostring(v.branch), tostring(v.total_cost),
-    tostring(v.chat_count), tostring(v.running_tasks), v.tasks_key,
+    tostring(v.chat_count),
     tostring(v.input_prefix), tostring(v.restoring),
   }, "|")
 end
@@ -371,9 +371,7 @@ fn session_view_fields_cover_outage_save_error_yolo_restricted() {
         assert_eq!(session["input_prefix"], json!(BASH));
         assert_eq!(session["focused"], json!(true));
         assert_eq!(session["cwd"], json!(cwd));
-        assert_eq!(session["tasks_key"], json!(key::TASKS.label));
         assert_eq!(session["chat_count"], json!(1));
-        assert_eq!(session["running_tasks"], json!(0));
         assert_eq!(session["displayed_agent"], json!(root.to_string()));
         assert_eq!(session["active_agent"], json!(root.to_string()));
         assert_eq!(session["restoring"], json!(false));

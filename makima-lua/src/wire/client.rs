@@ -828,6 +828,7 @@ impl Client {
                 ui::UiAction::SetWindowTitle { title } => {
                     self.show(UiAction::SetWindowTitle(title));
                 }
+                ui::UiAction::FocusAgent { agent } => self.show(UiAction::FocusAgent(agent)),
                 ui::UiAction::PromptRemoved { id } => self.show(UiAction::PromptRemoved(id)),
                 ui::UiAction::MessageLabelChanged { label } => {
                     self.show(UiAction::MessageLabelChanged(label.into()));
@@ -919,6 +920,7 @@ impl Client {
             action @ (ui::UiAction::Notice { .. }
             | ui::UiAction::SetWindowTitle { .. }
             | ui::UiAction::PromptRemoved { .. }
+            | ui::UiAction::FocusAgent { .. }
             | ui::UiAction::MessageLabelChanged { .. }
             | ui::UiAction::Builtin { .. }) => {
                 tracing::warn!(?action, "action has no answer");

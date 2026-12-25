@@ -234,6 +234,31 @@ fn a_prompt_deleted_under_a_parked_chat_keeps_its_text_and_place(step: KeyCode, 
     });
 }
 
+/// A plugin can focus an agent and go on with its input at once.
+#[test]
+fn an_agent_focused_by_a_plugin_brings_its_own_input() {
+    const PROMPT: &str = "stored";
+    with_tabs(&[PROMPT], |event_loop| {
+        let child = spawn_child_chat(event_loop);
+        let (_, root) = event_loop.sessions[0].handles.manager_and_root();
+        event_loop.render_in(0, UiAction::FocusAgent(root));
+        event_loop.sessions[0].app.update(Msg::Paste(DRAFT.into()));
+
+        event_loop.render_in(0, UiAction::FocusAgent(child));
+        event_loop.render_in(
+            0,
+            UiAction::Builtin {
+                action: BuiltinAction::HistoryPrev,
+                anchor: None,
+            },
+        );
+        assert_eq!(input(event_loop, 0), PROMPT);
+
+        event_loop.render_in(0, UiAction::FocusAgent(root));
+        assert_eq!(input(event_loop, 0), DRAFT);
+    });
+}
+
 /// Runs {test} with a store that fails when told to.
 fn with_fault_store(
     event_loop: &mut EventLoop<'_>,

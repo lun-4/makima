@@ -12,8 +12,8 @@ use futures_lite::future::or;
 use makima_agent::manager::GraphEvents;
 use makima_agent::session::{SessionEvent, SessionSubscription};
 use makima_agent::{
-    ActorEvent, ActorWorkIdentity, AgentEvent, AgentId, AgentManagerHandle, AgentRef, DoneReason,
-    Envelope, TurnId, TurnOutcome,
+    ActorEvent, ActorWorkIdentity, AgentEvent, AgentId, AgentManagerHandle, AgentRef, Answers,
+    CallRef, DoneReason, Envelope, TurnId, TurnOutcome,
 };
 use serde_json::{Value, json};
 
@@ -35,6 +35,11 @@ pub const COMPACTION_DONE_EVENT: &str = "CompactionDone";
 pub const TOOL_START_EVENT: &str = "ToolStart";
 pub const TOOL_DONE_EVENT: &str = "ToolDone";
 pub const SESSION_CWD_CHANGED_EVENT: &str = "SessionCwdChanged";
+/// The call that made the one an event is about. Not `parent_id`, which every
+/// agent event has for the parent of the agent.
+const PARENT_TOOL_ID_KEY: &str = "parent_tool_id";
+/// Set when the call ended after its turn, in the background.
+const BACKGROUND_KEY: &str = "background";
 
 /// Fires the autocmd for one envelope a frontend read from {root}'s graph.
 pub fn dispatch(handle: &EventHandle, root: &AgentRef, envelope: &Envelope) {
@@ -295,19 +300,30 @@ impl IdleFilter {
     }
 }
 
+fn add_parent(data: &mut Value, call: &CallRef) {
+    if let Some(parent) = &call.parent {
+        data[PARENT_TOOL_ID_KEY] = json!(parent);
+    }
+}
+
 fn envelope_autocmd(event: &AgentEvent) -> Option<(&'static str, Value)> {
     match event {
-        AgentEvent::ToolStart(e) => Some((
-            TOOL_START_EVENT,
-            json!({ "tool_id": e.id, "tool": e.tool, "summary": e.summary }),
-        )),
+        AgentEvent::ToolStart(e) => {
+            let mut data = json!({ "tool_id": e.call.id, "tool": e.tool, "summary": e.summary });
+            add_parent(&mut data, &e.call);
+            Some((TOOL_START_EVENT, data))
+        }
         AgentEvent::ToolDone(e) => {
             let mut data = json!({
-                "tool_id": e.id,
+                "tool_id": e.call.id,
                 "tool": e.tool,
                 "is_error": e.is_error,
                 "bytes": e.output.text_len(),
             });
+            add_parent(&mut data, &e.call);
+            if e.answers == Answers::Background {
+                data[BACKGROUND_KEY] = json!(true);
+            }
             if let Some(run) = &e.run {
                 data["input"] = Value::clone(&run.input);
                 data["duration_ms"] = json!(run.duration.as_millis() as u64);
@@ -552,6 +568,7 @@ mod tests {
         );
     }
 
+    const PARENT_ID: &str = "tool-parent";
     const TOOL_ID: &str = "t1";
     const TOOL_NAME: &str = "bash";
     const CALL_DURATION: Duration = Duration::from_millis(1500);
@@ -563,7 +580,7 @@ mod tests {
     #[test]
     fn tool_start_carries_the_header_summary() {
         let (event, data) = envelope_autocmd(&AgentEvent::ToolStart(Box::new(ToolStartEvent {
-            id: TOOL_ID.into(),
+            call: TOOL_ID.into(),
             tool: TOOL_NAME.into(),
             summary: TOOL_COMMAND.into(),
             render_header: None,
@@ -571,6 +588,7 @@ mod tests {
             input: None,
             raw_input: None,
             output: None,
+            children: None,
         })))
         .unwrap();
         assert_eq!(event, TOOL_START_EVENT);
@@ -580,6 +598,25 @@ mod tests {
         );
     }
 
+    /// A plugin that counts calls has to tell those of the model from those
+    /// that a tool made, and a late end from one the turn waited for.
+    #[test]
+    fn tool_events_say_who_made_the_call_and_who_it_answers() {
+        let call = CallRef::outermost(PARENT_ID).child(TOOL_ID.into());
+        let done = ToolDoneEvent {
+            answers: Answers::Background,
+            ..ToolDoneEvent::failed(call.clone(), TOOL_NAME, TOOL_OUTPUT)
+        };
+        let (_, data) = envelope_autocmd(&AgentEvent::ToolDone(Box::new(done))).unwrap();
+        assert_eq!(data[PARENT_TOOL_ID_KEY], PARENT_ID);
+        assert_eq!(data[BACKGROUND_KEY], true);
+
+        let done = ToolDoneEvent::failed(TOOL_ID, TOOL_NAME, TOOL_OUTPUT);
+        let (_, data) = envelope_autocmd(&AgentEvent::ToolDone(Box::new(done))).unwrap();
+        assert!(data.get(PARENT_TOOL_ID_KEY).is_none());
+        assert!(data.get(BACKGROUND_KEY).is_none());
+    }
+
     /// A budget plugin charges what ran, so a call that never started has no
     /// input or duration to charge.
     #[test_case(true ; "ran")]
@@ -587,7 +624,7 @@ mod tests {
     fn tool_done_carries_the_call_only_when_it_ran(ran: bool) {
         let input = json!({ "command": TOOL_COMMAND });
         let (event, data) = envelope_autocmd(&AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-            id: TOOL_ID.into(),
+            call: TOOL_ID.into(),
             tool: TOOL_NAME.into(),
             output: ToolOutput::Plain(TOOL_OUTPUT.to_owned().into()),
             is_error: !ran,
@@ -597,6 +634,8 @@ mod tests {
                 input: Arc::new(input.clone()),
                 duration: CALL_DURATION,
             }),
+            cut_short: false,
+            answers: Answers::Turn,
         })))
         .unwrap();
         assert_eq!(event, TOOL_DONE_EVENT);
@@ -682,7 +721,7 @@ mod tests {
                 0,
             ));
             let start = AgentEvent::ToolStart(Box::new(ToolStartEvent {
-                id: id.into(),
+                call: id.into(),
                 tool: TOOL_NAME.into(),
                 summary: String::new(),
                 render_header: None,
@@ -690,15 +729,11 @@ mod tests {
                 input: None,
                 raw_input: None,
                 output: None,
+                children: None,
             }));
             let done = AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-                id: id.into(),
-                tool: TOOL_NAME.into(),
-                output: ToolOutput::Plain(TOOL_OUTPUT.to_owned().into()),
                 is_error: false,
-                annotation: None,
-                written_path: None,
-                run: None,
+                ..ToolDoneEvent::failed(id, TOOL_NAME, TOOL_OUTPUT)
             }));
             [start, done].map(|event| Envelope {
                 event,

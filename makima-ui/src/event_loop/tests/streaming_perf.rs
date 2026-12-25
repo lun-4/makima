@@ -6,6 +6,7 @@ use std::cell::Cell;
 
 use makima_agent::{TextOutput, ToolOutput};
 use makima_providers::{ProviderEvent, StopReason};
+use makima_storage::calls::{CallEnd, CallOp, CallStart};
 use ratatui::buffer::Buffer;
 use test_case::test_case;
 
@@ -180,19 +181,18 @@ fn long_session(harness: &RuntimeHarness, source: &str, lines: &[String]) -> App
                 "It holds **{RESULT_LINES}** bindings, see `{SOURCE_FILE}`.\n\n- first\n- second"
             ),
         }]));
-        session.insert_tool_output(
-            call,
-            ToolOutput::Plain(TextOutput {
-                text: numbered.clone(),
-                instructions: None,
-                state: Some(json!({
-                    "lines": lines,
-                    "start_line": 1,
-                    "total_lines": RESULT_LINES,
-                    "path": source,
-                })),
-            }),
-        );
+        let output = ToolOutput::Plain(TextOutput {
+            text: numbered.clone(),
+            instructions: None,
+            state: Some(json!({
+                "lines": lines,
+                "start_line": 1,
+                "total_lines": RESULT_LINES,
+                "path": source,
+            })),
+        });
+        session.apply_call(&call, CallOp::Opened(CallStart::default()));
+        session.apply_call(&call, CallOp::Ended(CallEnd::of(output)));
     }
     session.push_message(Message::user("Anything else?".into()));
     session.push_message(assistant(vec![ContentBlock::Text {

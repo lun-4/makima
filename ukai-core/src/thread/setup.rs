@@ -17,15 +17,13 @@ use crate::{
     part::json,
     thread::journal::Journal,
     values::Raw,
-    view::{Setup, ThinkingChoice, ThreadPart},
+    view::{Agent, Setup, ThinkingChoice, ThreadPart},
     wire::{AgentSetup, ConfigNews, Happening, ModelName, Models, Modes, SessionNews, Thinking},
 };
 
 const NOTHING_LISTED: &str = "[]";
 const MAIN: &str = "Main";
 const CANNOT_THINK: &str = "no";
-/// Plugins put it into "(… to see tasks)", and that can be clicked.
-const TASKS_KEY: &str = "tap";
 /// Of the autocmds of plugins.
 const FOCUS_CHANGED: &str = "SessionFocusChanged";
 
@@ -40,10 +38,10 @@ pub(crate) struct Setups {
     models: Models,
     /// Those that an agent may use, by agent, once it was on screen.
     usable: BTreeMap<String, Raw>,
-    /// Of the main agent, in tokens.
-    window: u32,
-    /// While its turn runs, and more than the journal says.
-    size: Option<u32>,
+    /// Of each agent, in tokens.
+    windows: BTreeMap<String, u32>,
+    /// While a turn runs, and more than the journal says.
+    sizes: BTreeMap<String, u32>,
     /// What the screen has is not all of this.
     is_changed: bool,
     told_agent: String,
@@ -87,7 +85,7 @@ struct Context {
 #[derive(Serialize)]
 struct Views<'a> {
     sessions: [SessionView<'a>; 1],
-    agents: [AgentView<'a>; 1],
+    agents: Vec<AgentView<'a>>,
 }
 
 #[derive(Serialize)]
@@ -104,8 +102,6 @@ struct SessionView<'a> {
     save_error: Option<&'a str>,
     cwd: &'a str,
     chat_count: usize,
-    running_tasks: usize,
-    tasks_key: &'a str,
     restoring: bool,
     closed: bool,
 }
@@ -121,6 +117,8 @@ struct AgentView<'a> {
     agent: &'a str,
     name: &'a str,
     subagent: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent: Option<&'a str>,
     finished: bool,
     status: AgentStatus,
     model: ModelView,
@@ -181,8 +179,8 @@ impl Setups {
                 tiers: None,
             },
             usable: BTreeMap::new(),
-            window: 0,
-            size: None,
+            windows: BTreeMap::new(),
+            sizes: BTreeMap::new(),
             is_changed: true,
             told_agent: String::new(),
             told_views: String::new(),
@@ -190,17 +188,15 @@ impl Setups {
     }
 
     /// `SESSION_CONFIG`.
-    pub(crate) fn configured(&mut self, journal: &Journal, news: ConfigNews) {
+    pub(crate) fn configured(&mut self, news: ConfigNews) {
         let ConfigNews { agent, config } = news;
         self.is_changed = true;
         let Some(config) = config else {
             self.configs.remove(&agent);
             return;
         };
-        if journal.root() == Some(&agent)
-            && let Ok(AgentSetup { model, .. }) = from_str(config.text())
-        {
-            self.window = model.context_window;
+        if let Ok(AgentSetup { model, .. }) = from_str(config.text()) {
+            self.windows.insert(agent.clone(), model.context_window);
         }
         self.configs.insert(agent, config);
     }
@@ -226,21 +222,19 @@ impl Setups {
     }
 
     /// `SESSION_EVENT`, by `agent`.
-    pub(crate) fn happened(&mut self, journal: &Journal, agent: &str, happening: &Happening) {
-        if journal.root() != Some(agent) {
-            return;
-        }
-        match happening {
+    pub(crate) fn happened(&mut self, agent: &str, happening: &Happening) {
+        let size = match happening {
             Happening::AnswerDone {
                 context_size,
                 context_window,
             } => {
-                self.size = context_size.or(self.size);
-                self.window = *context_window;
+                self.windows.insert(agent.to_owned(), *context_window);
+                context_size
             }
-            Happening::Compacted { context_size, .. } => self.size = context_size.or(self.size),
-            _ => {}
-        }
+            Happening::Compacted { context_size, .. } => context_size,
+            _ => return,
+        };
+        self.sizes.extend(size.map(|size| (agent.to_owned(), size)));
     }
 
     /// The models that `agent` may use.
@@ -278,7 +272,7 @@ impl Setups {
     pub(crate) fn lost(&mut self) {
         self.told_views.clear();
         // The journal may have more by the time it is back.
-        self.size = None;
+        self.sizes.clear();
     }
 
     /// What the user changes, in the shape of `makima_protocol::config::ConfigureChange`.
@@ -311,73 +305,100 @@ impl Setups {
     }
 
     /// A notice to the worker if plugins would see something else than before. For after every
-    /// input, while the link is ready.
+    /// input, while the link is ready. `shown` is on screen.
     pub(crate) fn views(
         &mut self,
         session: &str,
         journal: &Journal,
-        is_working: bool,
+        shown: &str,
+        is_working: impl Fn(&str) -> bool,
     ) -> Option<Call> {
         let root = journal.root().filter(|_| self.is_rich)?;
-        let setup = self.setup(root)?;
-        let AgentSetup {
-            model,
-            settings,
-            has_workflow,
-            mode,
-            cwd,
-        } = &setup;
-        let agent = AgentView {
-            session_id: session,
-            agent: root,
-            name: MAIN,
-            subagent: false,
-            finished: false,
-            status: if is_working {
-                AgentStatus::Streaming
-            } else {
-                AgentStatus::Idle
-            },
-            model: ModelView {
-                id: format!("{}/{}", model.id.provider, model.id.id),
-                switch_queued: false,
-            },
-            thinking: settings.thinking.thinking(),
-            thinking_supported: model.thinking.as_ref().is_some_and(|it| it != CANNOT_THINK),
-            fast: settings.is_fast,
-            workflow: *has_workflow,
-            mode: ModeView {
-                id: &mode.id,
-                label: mode.label.as_ref().unwrap_or(&mode.id),
-            },
-            context: Context {
-                size: self.size.unwrap_or(journal.context_size()),
-                window: self.window,
-            },
-            cost: journal.cost(),
-            auto_scroll: true,
-            closed: false,
-        };
+        let AgentSetup { cwd, .. } = self.setup(root)?;
+        let mut known = journal.agents();
+        // The main agent is there before anybody says something.
+        if known.iter().all(|agent| agent.id != root) {
+            known.insert(
+                0,
+                Agent {
+                    id: root.to_owned(),
+                    name: String::new(),
+                },
+            );
+        }
+        let shown = if shown.is_empty() { root } else { shown };
+        let setups = known.iter().filter_map(|agent| {
+            let is_main = agent.id == root;
+            Some((agent, is_main, self.setup(&agent.id)?))
+        });
+        let setups: Vec<_> = setups.collect();
+        let agents = setups.iter().map(|(agent, is_main, setup)| {
+            let id = agent.id.as_str();
+            let is_working = is_working(id);
+            let size = self.sizes.get(id).copied();
+            let AgentSetup {
+                model,
+                settings,
+                has_workflow,
+                mode,
+                ..
+            } = setup;
+            AgentView {
+                session_id: session,
+                agent: id,
+                name: match agent.name.as_str() {
+                    _ if *is_main => MAIN,
+                    "" => id,
+                    name => name,
+                },
+                subagent: !is_main,
+                parent: journal.parent(id),
+                finished: !is_main && !is_working,
+                status: if is_working {
+                    AgentStatus::Streaming
+                } else {
+                    AgentStatus::Idle
+                },
+                model: ModelView {
+                    id: format!("{}/{}", model.id.provider, model.id.id),
+                    switch_queued: false,
+                },
+                thinking: settings.thinking.thinking(),
+                thinking_supported: model.thinking.as_ref().is_some_and(|it| it != CANNOT_THINK),
+                fast: settings.is_fast,
+                workflow: *has_workflow,
+                mode: ModeView {
+                    id: &mode.id,
+                    label: mode.label.as_ref().unwrap_or(&mode.id),
+                },
+                context: Context {
+                    size: size.unwrap_or_else(|| journal.context_size(id)),
+                    window: self.windows.get(id).copied().unwrap_or_default(),
+                },
+                // Nothing says what one of them cost.
+                cost: journal.cost().filter(|_| *is_main),
+                auto_scroll: true,
+                closed: false,
+            }
+        });
         let session = SessionView {
             session_id: session,
             focused: true,
             title: journal.title().unwrap_or_default(),
-            displayed_agent: root,
-            active_agent: root,
+            displayed_agent: shown,
+            active_agent: shown,
             yolo: self.allows_everything,
             restricted: false,
             storage: StorageView { connected: true },
             save_error: self.save_error.as_deref(),
-            cwd,
-            chat_count: journal.agents().len(),
-            running_tasks: 0,
-            tasks_key: TASKS_KEY,
+            cwd: &cwd,
+            chat_count: known.len(),
             restoring: false,
             closed: false,
         };
         let views = Views {
             sessions: [session],
-            agents: [agent],
+            agents: agents.collect(),
         };
         let text = json(&views);
         let is_new = mem::replace(&mut self.told_views, text.clone()) != text;
@@ -484,7 +505,7 @@ mod tests {
 
     fn setups(is_rich: bool, thinking: &Value) -> Setups {
         let mut setups = Setups::new(is_rich);
-        setups.configured(&journal(), config(AGENT, thinking));
+        setups.configured(config(AGENT, thinking));
         setups
     }
 
@@ -508,7 +529,7 @@ mod tests {
     #[test_case(&json!(7), ThinkingConfig::Budget(7) ; "a_budget")]
     fn plugins_see_how_the_main_agent_thinks(setting: &Value, expected: ThinkingConfig) {
         let mut setups = setups(true, setting);
-        assert!(setups.views(SESSION, &journal(), true).is_some());
+        assert!(setups.views(SESSION, &journal(), AGENT, |_| true).is_some());
         let ViewSnapshot { sessions, agents } = views(&setups);
         assert_eq!(agents[0].thinking, expected);
         assert_eq!(agents[0].status, Shown::Streaming);
@@ -522,26 +543,26 @@ mod tests {
     #[test]
     fn plugins_hear_only_what_is_new_and_all_of_it_on_a_new_link() {
         let (mut setups, mut journal) = (setups(true, &json!("off")), journal());
-        assert!(setups.views(SESSION, &journal, false).is_some());
-        assert_eq!(setups.views(SESSION, &journal, false), None);
+        assert!(setups.views(SESSION, &journal, AGENT, |_| false).is_some());
+        assert_eq!(setups.views(SESSION, &journal, AGENT, |_| false), None);
         let done = known(
             &json!({ "type": "turn_complete", "context_size": 5, "context_window": 200, "cost": 0.25 }),
         );
-        setups.happened(&journal, AGENT, &done);
+        setups.happened(AGENT, &done);
         journal.read(
             &mut Out::default(),
             &spent("usage", &[0.25, 0.5]).to_string(),
         );
-        assert!(setups.views(SESSION, &journal, false).is_some());
+        assert!(setups.views(SESSION, &journal, AGENT, |_| false).is_some());
         let agent = views(&setups).agents.remove(0);
         assert_eq!((agent.context.size, agent.context.window), (5, 200));
         assert_eq!(agent.cost, Some(0.75));
         setups.stands(known(&json!({ "yolo": false, "save_error": TITLE })));
-        assert!(setups.views(SESSION, &journal, false).is_some());
+        assert!(setups.views(SESSION, &journal, AGENT, |_| false).is_some());
         let session = views(&setups).sessions.remove(0);
         assert_eq!(session.save_error.as_deref(), Some(TITLE));
         setups.lost();
-        assert!(setups.views(SESSION, &journal, false).is_some());
+        assert!(setups.views(SESSION, &journal, AGENT, |_| false).is_some());
     }
 
     fn spent(kind: &str, costs: &[f64]) -> Value {
@@ -558,7 +579,7 @@ mod tests {
         let (mut setups, mut journal) = (setups(true, &json!("off")), journal());
         let mut reads = |record: &Value| {
             journal.read(&mut Out::default(), &record.to_string());
-            setups.views(SESSION, &journal, false);
+            setups.views(SESSION, &journal, AGENT, |_| false);
             let agent = views(&setups).agents.remove(0);
             (agent.context.size, agent.cost)
         };
@@ -573,10 +594,43 @@ mod tests {
         assert_eq!(reads(&turn(OTHER, 11)).0, 9);
     }
 
+    /// So that the path to the agent on screen can be shown, and who works.
+    #[test]
+    fn plugins_see_every_agent_and_which_one_is_on_screen() {
+        let (mut setups, mut journal) = (setups(true, &json!("off")), journal());
+        setups.configured(config(OTHER, &json!("off")));
+        for record in [
+            json!({ "t": "agent", "d": { "id": OTHER, "parent": AGENT, "label": "scout" } }),
+            json!({ "t": "msg", "id": "1", "agent": OTHER,
+                "d": { "role": "user", "content": [{ "type": "text", "text": TITLE }] } }),
+        ] {
+            journal.read(&mut Out::default(), &record.to_string());
+        }
+        let done = json!({ "type": "turn_complete", "context_size": 5, "context_window": 200 });
+        setups.happened(OTHER, &known(&done));
+        setups.views(SESSION, &journal, OTHER, |agent| agent == OTHER);
+        let ViewSnapshot { sessions, agents } = views(&setups);
+        let session = &sessions[0];
+        assert_eq!(session.active_agent, OTHER.parse().ok());
+        assert_eq!(session.displayed_agent, session.active_agent);
+        assert_eq!(session.chat_count, 2);
+        let [main, scout] = agents.as_slice() else {
+            panic!("{agents:?}");
+        };
+        assert_eq!((main.name.as_str(), main.parent), (MAIN, None));
+        assert_eq!(main.status, Shown::Idle);
+        assert_eq!(
+            (scout.name.as_str(), scout.parent),
+            ("scout", Some(main.agent))
+        );
+        assert_eq!(scout.status, Shown::Streaming);
+        assert_eq!((scout.context.size, scout.context.window), (5, 200));
+    }
+
     #[test]
     fn a_plain_screen_tells_plugins_nothing() {
         let mut setups = setups(false, &json!("off"));
-        assert_eq!(setups.views(SESSION, &journal(), false), None);
+        assert_eq!(setups.views(SESSION, &journal(), AGENT, |_| false), None);
     }
 
     #[test]
@@ -592,7 +646,7 @@ mod tests {
         assert_eq!(shown(&mut setups, AGENT), None);
         assert_eq!(shown(&mut setups, OTHER).unwrap().config, None);
         let gone = json!({ "session_id": SESSION, "agent": AGENT });
-        setups.configured(&journal(), known(&gone));
+        setups.configured(known(&gone));
         assert_eq!(shown(&mut setups, AGENT).unwrap().config, None);
     }
 

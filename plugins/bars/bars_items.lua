@@ -20,7 +20,6 @@ local RETRY_ERROR = "status_retry_error"
 local RETRY_INFO = "status_retry_info"
 local ACCENT = "accent"
 local SPINNER_STYLE = "spinner"
-local TASKS_STYLE = "item_desc"
 
 local BASH_PREFIX = "bash"
 local BASH_LABEL = "[BASH]"
@@ -41,7 +40,15 @@ local SWITCH_QUEUED = " [switch queued]"
 local THINKING_PENDING = "?"
 local THINKING_OFF = "[thinking: off]"
 local SESSION_TOTAL = "Σ"
-local SUBAGENT_MARK = "↳ "
+local PATH_SEPARATOR = " › "
+-- Ends the ancestors: the bar leaves the space before the open chat's name.
+local PATH_END = " ›"
+local ELLIPSIS = "…"
+-- The columns of an agent's name in the breadcrumb: at most, which is wider
+-- than most bars, and at least for an ancestor and for the open chat.
+local MAX_NAME = 300
+local MIN_ANCESTOR = 4
+local MIN_CURRENT = 16
 local FAST = "[fast]"
 local WORKFLOW = "[workflow]"
 local RESTRICTED = "[restricted]"
@@ -84,15 +91,17 @@ local LAYOUT = {
   auto_scroll = { bar = BOTTOM, side = RIGHT, order = 40, priority = 50 },
   workflow = { bar = BOTTOM, side = RIGHT, order = 70, priority = 60 },
   mode = { bar = BOTTOM, side = RIGHT, order = 80, priority = 80 },
-  badge = { bar = TOP, side = LEFT, order = 10, priority = 70 },
-  tasks = { bar = TOP, side = LEFT, order = 20, priority = 30 },
+  ancestors = { bar = TOP, side = LEFT, order = 10, priority = 57, over_tasks = true },
+  current = { bar = TOP, side = LEFT, order = 15, priority = 70, over_tasks = true },
+  active = { bar = TOP, side = LEFT, order = 20, priority = 65 },
   storage = { bar = TOP, side = RIGHT, order = 10, priority = 50, truncate = CUT_END },
   save_error = { bar = TOP, side = RIGHT, order = 20, priority = 50, truncate = CUT_END },
   daemon = { bar = TOP, side = RIGHT, order = 25, priority = 55, truncate = CUT_END, min_width = 8 },
   total_cost = { bar = TOP, side = RIGHT, order = 30, priority = 40 },
   restricted = { bar = TOP, side = RIGHT, order = 40, priority = 80, pinned = true },
   permission = { bar = TOP, side = RIGHT, order = 50, priority = 80, pinned = true },
-  cwd = { bar = TOP, side = RIGHT, order = 60, priority = 60, truncate = CUT_START, min_width = 8 },
+  folder = { bar = TOP, side = RIGHT, order = 60, priority = 55, truncate = CUT_START, min_width = 8 },
+  branch = { bar = TOP, side = RIGHT, order = 61, priority = 60, truncate = CUT_END, min_width = 8 },
 }
 
 -- The action a click on each item runs.
@@ -102,9 +111,11 @@ M.ACTIONS = {
   model = "model_picker",
   thinking = "thinking_menu",
   permission = "permission_menu",
-  badge = "tasks",
-  tasks = "tasks",
+  active = "tasks",
 }
+-- The breadcrumb's items. Their clicks name a segment, so `init.lua` runs
+-- them itself.
+M.BREADCRUMB = { ancestors = true, current = true }
 
 local function item(name, content, style)
   local spec = { content = content, style = style }
@@ -142,20 +153,120 @@ function M.thinking_label(thinking, supported)
   return nil
 end
 
--- `[name]`, or `[↳ name]` in the accent for a subagent.
-function M.badge(agent)
-  if agent.subagent then
-    return "[" .. SUBAGENT_MARK .. agent.name .. "]", ACCENT
+-- {name} in at most {width} columns.
+local function cut(name, width)
+  if makima.ui.display_width(name) <= width then
+    return name
   end
-  return "[" .. agent.name .. "]", DIM
+  return makima.ui.truncate_text(name, width - 1).head:gsub("%s+$", "") .. ELLIPSIS
 end
 
--- {cwd}, with {home} as `~`, and `:branch` when there is one.
-function M.cwd_label(cwd, branch, home)
-  if home and home ~= "" and cwd:sub(1, #home) == home then
-    cwd = HOME_MARK .. cwd:sub(#home + 1)
+-- The agents from the main chat down to {id}, whose views {agents} holds by
+-- id.
+local function path_to(id, agents)
+  local path = {}
+  local agent = agents[id]
+  while agent do
+    table.insert(path, 1, { agent = agent.agent, name = cut(agent.name, MAX_NAME) })
+    agent = agent.parent and agents[agent.parent]
   end
-  return branch and cwd .. BRANCH_SEPARATOR .. branch or cwd
+  return path
+end
+
+local function segment(agent, name, lit)
+  return { text = name, id = agent.agent, style = lit and ACCENT or DIM, bold = lit }
+end
+
+-- {ancestors} as spans, one clickable segment per agent and the one on screen
+-- ({shown}) lit, with names of at most {width} columns. The segments {from}
+-- to {to} collapse into a mark that stands for the last of them.
+local function ancestor_spans(ancestors, shown, width, from, to)
+  local spans = {}
+  local lit = false
+  for index, agent in ipairs(ancestors) do
+    lit = lit or agent.agent == shown
+    local collapsed = from and index >= from and index <= to
+    if not collapsed or index == to then
+      spans[#spans + 1] = segment(agent, collapsed and ELLIPSIS or cut(agent.name, width), lit)
+      spans[#spans + 1] = { text = index == #ancestors and PATH_END or PATH_SEPARATOR, style = DIM, dim = true }
+      lit = false
+    end
+  end
+  return spans
+end
+
+-- The ancestors of the open chat. In a narrow bar the longest names shorten
+-- first, then they collapse from the second one on.
+local function ancestors_item(ancestors, shown)
+  local longest = 0
+  for _, agent in ipairs(ancestors) do
+    longest = math.max(longest, makima.ui.display_width(agent.name))
+  end
+  local shorter = {}
+  for width = longest - 1, MIN_ANCESTOR, -1 do
+    shorter[#shorter + 1] = ancestor_spans(ancestors, shown, width)
+  end
+  for to = 2, #ancestors do
+    shorter[#shorter + 1] = ancestor_spans(ancestors, shown, MIN_ANCESTOR, 2, to)
+  end
+  shorter[#shorter + 1] = ancestor_spans(ancestors, shown, MIN_ANCESTOR, 1, #ancestors)
+  local spec = item("ancestors", ancestor_spans(ancestors, shown, MAX_NAME))
+  spec.shorter = shorter
+  return spec
+end
+
+-- The path to the chat {session} has open: the item of its ancestors, nil for
+-- the main chat, and the item of the chat itself, which gives way later.
+-- Previewing in the task switcher lights another segment and leaves the path
+-- alone, so no segment moves under the pointer.
+function M.breadcrumb(session, agents)
+  local ancestors = path_to(session.active_agent, agents)
+  local open = table.remove(ancestors)
+  if not open then
+    return nil, nil
+  end
+  local shown = session.displayed_agent
+  local lit = open.agent == shown
+  local current = item("current", { segment(open, open.name, lit) })
+  current.shorter = {}
+  for width = makima.ui.display_width(open.name) - 1, MIN_CURRENT, -1 do
+    table.insert(current.shorter, { segment(open, cut(open.name, width), lit) })
+  end
+  return #ancestors > 0 and ancestors_item(ancestors, shown) or nil, current
+end
+
+-- `N` and a spinner while {session} has agents with a turn running, the main
+-- one and the one on screen included.
+local function active_agents(session, agents)
+  local count = 0
+  for _, agent in pairs(agents) do
+    if agent.session_id == session.session_id and agent.status == STREAMING then
+      count += 1
+    end
+  end
+  if count > 0 then
+    return item("active", { { tostring(count) }, { spinner = true } }, SPINNER_STYLE)
+  end
+end
+
+-- {cwd}, with {home} as `~`.
+function M.folder_label(cwd, home)
+  if home and home ~= "" and cwd:sub(1, #home) == home then
+    return HOME_MARK .. cwd:sub(#home + 1)
+  end
+  return cwd
+end
+
+-- The working directory and, when it has one, its branch, read as
+-- `folder:branch`. They are two items because the folder gives way first.
+local function place(session, home)
+  local label = M.folder_label(session.cwd, home)
+  if not session.branch then
+    return item("folder", label, DIM), nil
+  end
+  local folder = item("folder", label .. BRANCH_SEPARATOR, DIM)
+  folder.joined = true
+  return folder, item("branch", session.branch, DIM)
 end
 
 -- The mode label, in its theme style, which the host draws bold.
@@ -248,20 +359,18 @@ local function daemon(view)
   return item("daemon", string.format(DAEMON_WAITS_MORE, first, more), NOTICE)
 end
 
-local function tasks_hint(session)
-  if session.running_tasks > 0 then
-    return string.format("(%s to see %d tasks)", session.tasks_key, session.running_tasks)
-  end
-  return string.format("(%s to see tasks)", session.tasks_key)
-end
-
--- The items of {session}, by name. {active} is the view of the chat the
--- session has open, and {home} the directory shown as `~`.
-function M.session_items(session, active, home)
+-- The items of {session}, by name. {agents} holds the agents' views by id,
+-- and {home} is the directory shown as `~`.
+function M.session_items(session, agents, home)
+  local ancestors, current = M.breadcrumb(session, agents)
+  local folder, branch = place(session, home)
   local items = {
+    ancestors = ancestors,
+    current = current,
+    active = active_agents(session, agents),
     permission = item("permission", session.yolo and YOLO or NORMAL, session.yolo and YOLO_STYLE or DIM),
-    tasks = item("tasks", tasks_hint(session), TASKS_STYLE),
-    cwd = item("cwd", M.cwd_label(session.cwd, session.branch, home), DIM),
+    folder = folder,
+    branch = branch,
   }
   if not session.storage.connected then
     items.storage = storage(session.storage)
@@ -277,9 +386,6 @@ function M.session_items(session, active, home)
   end
   if session.restricted then
     items.restricted = item("restricted", RESTRICTED, DIM)
-  end
-  if active then
-    items.badge = item("badge", M.badge(active))
   end
   return items
 end

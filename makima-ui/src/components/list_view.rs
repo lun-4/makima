@@ -9,7 +9,6 @@ use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthChar;
 
 use crate::components::keybindings::key;
-use crate::components::scrollbar::saturating_u16;
 use crate::text_buffer::TextBuffer;
 use crate::theme::{self, Theme};
 
@@ -98,8 +97,8 @@ impl ListViewport {
         self.clamp_scroll(content_rows);
     }
 
-    pub fn scroll_to(&mut self, line: u16, content_rows: usize) {
-        self.offset = usize::from(line).min(self.max_offset(content_rows));
+    pub fn scroll_to(&mut self, line: u32, content_rows: usize) {
+        self.offset = (line as usize).min(self.max_offset(content_rows));
     }
 }
 
@@ -113,13 +112,13 @@ fn scroll_by(offset: usize, delta: i32) -> usize {
     }
 }
 
-pub(crate) fn apply_scroll_delta(offset: u16, delta: i32) -> u16 {
-    saturating_u16(scroll_by(offset.into(), delta))
+pub(crate) fn apply_scroll_delta(offset: u32, delta: i32) -> u32 {
+    offset.saturating_add_signed(delta.saturating_neg())
 }
 
 pub(crate) struct ModalScroll {
-    offset: u16,
-    max_offset: u16,
+    offset: u32,
+    max_offset: u32,
     viewport_h: u16,
     auto_scroll: bool,
 }
@@ -147,13 +146,13 @@ impl ModalScroll {
         self.auto_scroll = auto_scroll;
     }
 
-    pub fn offset(&self) -> u16 {
+    pub fn offset(&self) -> u32 {
         self.offset
     }
 
-    pub fn update_dimensions(&mut self, total: u16, viewport_h: u16) {
+    pub fn update_dimensions(&mut self, total: u32, viewport_h: u16) {
         self.viewport_h = viewport_h;
-        self.max_offset = total.saturating_sub(viewport_h);
+        self.max_offset = total.saturating_sub(u32::from(viewport_h));
         if self.auto_scroll {
             self.offset = self.max_offset;
         } else {
@@ -170,13 +169,13 @@ impl ModalScroll {
         self.auto_scroll = self.offset >= self.max_offset;
     }
 
-    pub fn scroll_to(&mut self, offset: u16) {
+    pub fn scroll_to(&mut self, offset: u32) {
         self.offset = offset.min(self.max_offset);
         self.auto_scroll = self.offset >= self.max_offset;
     }
 
-    pub fn content_len(&self) -> u16 {
-        self.max_offset.saturating_add(self.viewport_h)
+    pub fn content_len(&self) -> u32 {
+        self.max_offset.saturating_add(u32::from(self.viewport_h))
     }
 
     pub fn handle_key(&mut self, key_event: KeyEvent) -> bool {

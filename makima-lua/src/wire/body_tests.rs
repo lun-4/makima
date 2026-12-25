@@ -115,12 +115,12 @@ impl Fixture {
     fn next_body(&self) -> (BufferSnapshot, Option<u64>) {
         loop {
             if let AgentEvent::ToolSnapshot {
-                id,
+                call,
                 snapshot,
                 theme_gen,
             } = self.received.recv_timeout(HANG_GUARD).unwrap().event
             {
-                assert_eq!(id, CALL);
+                assert_eq!(call.id, CALL);
                 return (snapshot, theme_gen);
             }
         }
@@ -137,6 +137,7 @@ fn request(id: &str, clicks: Vec<usize>, theme: u64) -> ToolBodyRequest {
         agent: None,
         clicks,
         theme,
+        header_only: false,
     }
 }
 

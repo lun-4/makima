@@ -44,6 +44,9 @@ pub struct AgentView {
     pub agent: AgentId,
     pub name: String,
     pub subagent: bool,
+    /// The agent that spawned it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<AgentId>,
     pub finished: bool,
     pub status: AgentStatus,
     pub model: ModelView,
@@ -114,8 +117,6 @@ pub struct SessionView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_cost: Option<f64>,
     pub chat_count: usize,
-    pub running_tasks: usize,
-    pub tasks_key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_prefix: Option<InputPrefix>,
     pub restoring: bool,

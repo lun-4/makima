@@ -123,15 +123,22 @@ impl PendingAnswer {
     pub fn is_empty(&self) -> bool {
         self.rx.is_empty()
     }
+
+    /// Takes the ask back. Returns whether it was still open.
+    pub(crate) fn withdraw(&self) -> bool {
+        let mut asks = self.router.0.lock_unpoisoned();
+        let was_open = asks.pending.remove(&self.key).is_some();
+        if was_open {
+            asks.watchers
+                .retain(|watcher| watcher.send(self.key.clone()).is_ok());
+        }
+        was_open
+    }
 }
 
 impl Drop for PendingAnswer {
     fn drop(&mut self) {
-        let mut asks = self.router.0.lock_unpoisoned();
-        if asks.pending.remove(&self.key).is_some() {
-            asks.watchers
-                .retain(|watcher| watcher.send(self.key.clone()).is_ok());
-        }
+        self.withdraw();
     }
 }
 

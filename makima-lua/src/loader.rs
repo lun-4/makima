@@ -850,15 +850,16 @@ impl EventHandle {
         self.post(Request::RestoreToolAsync { item, sink });
     }
 
-    /// Runs the `on_click` of the bar item with {id}.
-    pub fn click_region(&self, id: u32) {
-        self.click_region_for(None, id);
+    /// Runs the `on_click` of the bar item with {id}, on its span named
+    /// {span} when the click hit one.
+    pub fn click_region(&self, id: u32, span: Option<String>) {
+        self.click_region_for(None, id, span);
     }
 
     /// Like [`Self::click_region`]. What the plugin opens then is for
     /// {client}.
-    pub(crate) fn click_region_for(&self, client: Option<ClientId>, id: u32) {
-        self.post(Request::ClickRegion { id, client });
+    pub(crate) fn click_region_for(&self, client: Option<ClientId>, id: u32, span: Option<String>) {
+        self.post(Request::ClickRegion { id, span, client });
     }
 
     /// Reports that toast {id} was dismissed or that its timer ran out.

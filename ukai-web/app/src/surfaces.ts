@@ -62,7 +62,7 @@ type Events = {
   editor: ({ type: "write" } & Written) | { type: "save" } | { type: "close" } | { type: "discard" };
   view: WinView | null;
   toasts: { type: "dismissed"; id: number };
-  bars: { type: "click"; handle: number };
+  bars: { type: "click"; handle: number; span?: string };
   keymaps: { type: "run"; id: number };
 };
 

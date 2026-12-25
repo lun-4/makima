@@ -172,6 +172,12 @@ When a gated tool needs permission, Makima asks you.
 
 Session and always-allow / always-deny choices need a second key (`Enter` or `y`) so a fat-finger does not rewrite your rules. Deny-once with `n` lets you type a short reason the agent will see.
 
+Each line of a command has a row of its own. A tab is shown as spaces, and any other character that takes no space as its code, like `\u{1b}`.
+
+A request too long for the screen ends with the number of rows that are missing. Scroll it with `PageDown`, `PageUp` or the mouse wheel. The answer keys stay in place.
+
+When the agent that asks is not the one whose chat is open, the prompt names it in a row of its own. The model writes the names of subagents, so the row says `agent named by the model:` before such a name. Two subagents can have the same name.
+
 ### Scope Generalization
 
 When you pick "always allow" (or always deny for MCP), the saved scope is generalized so it stays useful beyond that one call:

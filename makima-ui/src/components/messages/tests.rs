@@ -1,7 +1,9 @@
-use super::segment;
+mod tree;
+
 use super::*;
 use crate::BUNDLE;
 use crate::components::scrollbar::SCROLLBAR_THUMB;
+use crate::components::tool_display::CHIP_SEPARATOR;
 use crate::markdown::PAINTED;
 use crate::repaint::expect::{OWED, QUIET};
 use crate::selection::{Selection, SelectionZone};
@@ -11,14 +13,12 @@ use makima_agent::mcp::MCP_SERVERS_NOT_READY;
 use makima_agent::message_labels::ConfigSeq;
 use makima_agent::session::SessionEventPump;
 use makima_agent::test_util::MockBackend;
-use makima_agent::tools::{
-    BASH_TOOL_NAME, BATCH_TOOL_NAME, GREP_TOOL_NAME, TASK_SPAWN_TOOL_NAME, ToolRegistry,
-};
+use makima_agent::tools::{BASH_TOOL_NAME, GREP_TOOL_NAME, TASK_SPAWN_TOOL_NAME, ToolRegistry};
 use makima_agent::{
     AgentEvent, AgentLimits, AgentManagerHandle, GrepFileEntry, GrepMatchGroup, SnapshotLine,
     SnapshotSpan, SpanStyle, ToolInput, ToolOutput,
 };
-use makima_lua::test_support::EventHandleTestExt;
+use makima_lua::test_support::{EventHandleTestExt, HANG_GUARD};
 use makima_lua::{PluginHost, RestoreItem, SessionSource};
 use makima_providers::{ContentBlock, Message, Role};
 use ratatui::backend::TestBackend;
@@ -41,7 +41,7 @@ fn snap_line(text: &str) -> SnapshotLine {
 
 fn start(id: &str, tool: &str) -> ToolStartEvent {
     ToolStartEvent {
-        id: id.into(),
+        call: id.into(),
         tool: tool.into(),
         summary: id.into(),
         annotation: None,
@@ -49,6 +49,7 @@ fn start(id: &str, tool: &str) -> ToolStartEvent {
         raw_input: None,
         output: None,
         render_header: None,
+        children: None,
     }
 }
 
@@ -66,13 +67,15 @@ fn panel_with_tools(ids: &[(&str, &'static str)]) -> MessagesPanel {
 
 fn done(id: &str) -> ToolDoneEvent {
     ToolDoneEvent {
-        id: id.into(),
+        call: id.into(),
         tool: BASH_TOOL_NAME.into(),
         output: ToolOutput::Plain("output".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     }
 }
 
@@ -84,9 +87,10 @@ fn finish_with_live_buf(
 ) -> Arc<makima_agent::SharedBuf> {
     let buf = Arc::new(makima_agent::SharedBuf::new());
     buf.set_lines(vec![snap_line(text)]);
-    panel.register_live_buf(id.into(), Arc::clone(&buf));
     let mut ev = start(id, BASH_TOOL_NAME);
     ev.raw_input = Some(serde_json::json!({ "command": "true" }));
+    panel.tool_start(ev.clone());
+    panel.register_live_buf(id.into(), Arc::clone(&buf));
     finish(
         panel,
         ev,
@@ -106,7 +110,7 @@ fn finish(panel: &mut MessagesPanel, start: ToolStartEvent, done: ToolDoneEvent)
         Message {
             role: Role::Assistant,
             content: vec![ContentBlock::tool_use(
-                start.id.as_str(),
+                start.call.id.as_str(),
                 &*start.tool,
                 input,
             )],
@@ -115,7 +119,7 @@ fn finish(panel: &mut MessagesPanel, start: ToolStartEvent, done: ToolDoneEvent)
         Message {
             role: Role::User,
             content: vec![ContentBlock::ToolResult {
-                tool_use_id: done.id.clone(),
+                tool_use_id: done.call.id.clone(),
                 content: done.output.as_text(),
                 is_error: done.is_error,
             }],
@@ -132,7 +136,7 @@ fn finish(panel: &mut MessagesPanel, start: ToolStartEvent, done: ToolDoneEvent)
         .unwrap()
         .sessions_for_test()
         .serve(
-            start.id.clone(),
+            start.call.id.clone(),
             SessionSource::new(root, &SessionEventPump::new(raw)),
         );
     panel.tool_start(start);
@@ -165,13 +169,15 @@ fn tool_done_updates_start_status(is_error: bool, expected: ToolStatus) {
     );
     panel.tool_start(start("t1", "bash"));
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "bash".into(),
         output: ToolOutput::Plain("output".into()),
         is_error,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     });
 
     assert_eq!(panel.messages.len(), 1);
@@ -193,13 +199,15 @@ fn tool_done_sets_annotation(tool: &'static str, output: ToolOutput, expected: O
     );
     panel.tool_start(start("t1", tool));
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: tool.into(),
         output,
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     });
     assert_eq!(panel.messages[0].annotation.as_deref(), expected);
 }
@@ -216,13 +224,15 @@ fn tool_done_annotation_merge(output: &str, expected: Option<&str>) {
     event.annotation = Some("2m timeout".into());
     panel.tool_start(event);
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: BASH_TOOL_NAME.into(),
         output: ToolOutput::Plain(output.into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     });
     assert_eq!(panel.messages[0].annotation.as_deref(), expected);
 }
@@ -247,13 +257,15 @@ fn tool_done_grep_shows_matches() {
     );
     panel.tool_start(start("t1", GREP_TOOL_NAME));
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: GREP_TOOL_NAME.into(),
         output: grep_output(2),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     });
     let text = &panel.messages[0].text;
     assert!(!text.contains('\n'), "grep body should not be in msg.text");
@@ -366,7 +378,7 @@ fn agent_link_target_follows_wrapping_and_scroll(linked: bool) {
     const POST_TEXT: &str = "reviewer started checking the pending changes";
     const WIDTH: u16 = 16;
     const HEIGHT: u16 = 2;
-    const SCROLL_ROW: u16 = 1;
+    const SCROLL_ROW: u32 = 1;
     let mut panel = panel_with_tools(&[]);
     let mut post = DisplayMessage::new(
         DisplayRole::Post(makima_agent::PostLevel::Info),
@@ -382,7 +394,7 @@ fn agent_link_target_follows_wrapping_and_scroll(linked: bool) {
     let expected = linked.then_some(agent_id);
     for row in 0..HEIGHT {
         assert_eq!(panel.agent_link_at(row, area), expected);
-        let cell = &terminal.backend().buffer()[(0, row)];
+        let cell = &terminal.backend().buffer()[(GUTTER, row)];
         assert_eq!(cell.modifier.contains(AGENT_LINK), linked);
     }
     assert_eq!(panel.agent_link_at(HEIGHT, area), None);
@@ -430,71 +442,39 @@ fn tool_agent_link_only_on_header_row(linked: bool) {
     }
 }
 
-/// A table laid out wider than its body wraps its right border onto the next
-/// row. Draws the same call standalone and as a batch child, whose body is
-/// narrower.
-#[test_case("task_wait" ; "report")]
-#[test_case("task_send" ; "quoted_message")]
-fn task_markdown_table_fits_the_transcript(tool: &str) {
-    const TOOL_ID: &str = "t1";
-    const WIDTH: u16 = 60;
-    const HEIGHT: u16 = 24;
-    let host = PluginHost::new(BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
-    for plugin in [BATCH_TOOL_NAME, "task"] {
-        let source = BUNDLE.file(plugin, "init.lua").unwrap();
-        host.load_source(
-            plugin,
-            &format!(
-                "makima.ui.terminal_size = function() return {{ cols = {WIDTH}, rows = {HEIGHT} }} end\n{source}"
-            ),
-        )
-        .unwrap();
-    }
-    let top_border = |tool: &str, input: Value, output: &str, state: Option<Value>| {
-        let (tx, rx) = flume::unbounded();
-        let handle = host.event_handle();
-        handle.request_restore(
-            RestoreItem {
-                tool: tool.into(),
-                tool_use_id: TOOL_ID.into(),
-                output: output.into(),
-                input,
-                is_error: false,
-                tool_output_lines: ToolOutputLines::DEFAULT,
-                theme_gen: None,
-                clicks: Vec::new(),
-                state,
-                state_target: None,
-            },
-            EventSender::new(tx),
-        );
-        handle.wait_restore_complete_for_test();
-        let body = rx
-            .drain()
-            .find_map(|envelope| match envelope.event {
-                AgentEvent::ToolSnapshot { snapshot, .. } => Some(snapshot),
-                _ => None,
-            })
-            .expect("restore draws a body");
-        let mut panel = panel_with_tools(&[(TOOL_ID, BATCH_TOOL_NAME)]);
-        panel.tool_snapshot(TOOL_ID, body, None);
-        let text = buffer_text(&render(&mut panel, WIDTH, HEIGHT));
-        let row = text.lines().find(|row| row.contains('╭')).expect(&text);
-        row.trim().to_owned()
-    };
-
-    let table = format!("| a | b |\n|---|---|\n| {} | c |", "word ".repeat(40));
-    let input = json!({ "task_id": "task", "message": table });
-    let output = json!({ "status": "done", "result": { "text": table } }).to_string();
-    let standalone = top_border(tool, input.clone(), &output, None);
-    let batch_child = top_border(
-        BATCH_TOOL_NAME,
-        json!({ "tool_calls": [{ "tool": tool, "parameters": input }] }),
-        "",
-        Some(json!({ "children": [{ "tool": tool, "status": "success", "output": output }] })),
+/// The body {tool}'s own plugin draws for a call that finished earlier.
+fn restored_body(
+    host: &PluginHost,
+    tool: &str,
+    input: Value,
+    output: &str,
+    state: Option<Value>,
+) -> BufferSnapshot {
+    let (tx, rx) = flume::unbounded();
+    let handle = host.event_handle();
+    handle.request_restore(
+        RestoreItem {
+            tool: tool.into(),
+            tool_use_id: "restored".into(),
+            output: output.into(),
+            input,
+            is_error: false,
+            tool_output_lines: ToolOutputLines::DEFAULT,
+            theme_gen: None,
+            clicks: Vec::new(),
+            state,
+            state_target: None,
+            header_only: false,
+        },
+        EventSender::new(tx),
     );
-    assert!(standalone.ends_with('╮'), "{standalone}");
-    assert_eq!(batch_child, standalone);
+    handle.wait_restore_complete_for_test();
+    rx.drain()
+        .find_map(|envelope| match envelope.event {
+            AgentEvent::ToolSnapshot { snapshot, .. } => Some(snapshot),
+            _ => None,
+        })
+        .expect("restore draws a body")
 }
 
 #[test]
@@ -527,13 +507,15 @@ fn unknown_tool_id_is_noop() {
     );
     panel.tool_output("ghost", "data");
     panel.tool_done(ToolDoneEvent {
-        id: "orphan".into(),
+        call: "orphan".into(),
         tool: "bash".into(),
         output: ToolOutput::Plain("output".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     });
     assert!(panel.messages.is_empty());
 }
@@ -557,24 +539,28 @@ fn in_progress_tracking() {
     assert_eq!(panel.in_progress_count(), 2);
 
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "bash".into(),
         output: ToolOutput::Plain("ok".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     });
     assert_eq!(panel.in_progress_count(), 1);
 
     panel.tool_done(ToolDoneEvent {
-        id: "t2".into(),
+        call: "t2".into(),
         tool: "read".into(),
         output: ToolOutput::Plain("ok".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     });
     assert_eq!(panel.in_progress_count(), 0);
 }
@@ -602,12 +588,20 @@ fn scrollbar_visibility(line_count: usize, expected: bool) {
     assert_eq!(has_scrollbar_thumb(&terminal), expected);
 }
 
+fn call_row(id: &str) -> RowName {
+    RowName::Call(id.to_owned())
+}
+
+fn instructions_row(id: &str) -> RowName {
+    RowName::Instructions(id.to_owned())
+}
+
 fn seg_text(panel: &MessagesPanel, tool_id: &str) -> String {
     panel
         .cache
         .segments()
         .iter()
-        .find(|s| s.tool_id.as_deref() == Some(tool_id))
+        .find(|s| s.name == Some(call_row(tool_id)))
         .unwrap()
         .lines()
         .iter()
@@ -632,7 +626,7 @@ fn has_seg(panel: &MessagesPanel, tool_id: &str) -> bool {
         .cache
         .segments()
         .iter()
-        .any(|s| s.tool_id.as_deref() == Some(tool_id))
+        .any(|s| s.name == Some(call_row(tool_id)))
 }
 
 #[test]
@@ -640,13 +634,15 @@ fn events_before_cache_built_render_correctly() {
     let mut panel = panel_with_tools(&[("t1", "bash"), ("t2", "bash")]);
     panel.tool_output("t1", "early output");
     panel.tool_done(ToolDoneEvent {
-        id: "t2".into(),
+        call: "t2".into(),
         tool: "bash".into(),
         output: ToolOutput::Plain("result".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     });
     rebuild(&mut panel);
     assert!(seg_text(&panel, "t1").contains("early output"));
@@ -656,7 +652,7 @@ fn events_before_cache_built_render_correctly() {
 
 fn bash_code_start(panel: &mut MessagesPanel, id: &str, code: &str) {
     panel.tool_start(ToolStartEvent {
-        id: id.into(),
+        call: id.into(),
         tool: BASH_TOOL_NAME.into(),
         summary: code.into(),
         annotation: None,
@@ -667,6 +663,7 @@ fn bash_code_start(panel: &mut MessagesPanel, id: &str, code: &str) {
         raw_input: None,
         output: None,
         render_header: None,
+        children: None,
     });
 }
 
@@ -684,13 +681,15 @@ fn bash_live_output_with_code_input() {
     assert!(seg_text(&panel, "t1").contains("streaming"));
 
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: BASH_TOOL_NAME.into(),
         output: ToolOutput::Plain("done".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     });
     let text = seg_text(&panel, "t1");
     assert!(text.contains("echo hello") && text.contains("done"));
@@ -702,13 +701,15 @@ fn bash_live_output_with_code_input() {
 fn cancel_in_progress_marks_pending_as_error(cache_built: bool) {
     let mut panel = panel_with_tools(&[("t1", "bash"), ("t2", "read")]);
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "bash".into(),
         output: ToolOutput::Plain("ok".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     });
     if cache_built {
         rebuild(&mut panel);
@@ -731,7 +732,7 @@ const HIGHLIGHT_DEADLINE: Duration = Duration::from_secs(60);
 
 #[test_case(-1 => Cadence::SMOOTH ; "expanded_thinking_reveals")]
 #[test_case(3 => Cadence::SMOOTH ; "tail_thinking_reveals")]
-#[test_case(0 => Cadence::IDLE ; "header_only_reveals_nothing")]
+#[test_case(0 => Cadence::SPINNER ; "header_only_just_spins")]
 fn thinking_animates_only_while_it_is_on_screen(thinking_lines: i64) -> Cadence {
     let config = UiConfig {
         thinking_lines,
@@ -873,7 +874,7 @@ fn tick_drains_the_highlight_worker() {
     );
     panel.tool_start(start("t1", "read"));
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "read".into(),
         output: ToolOutput::ReadCode {
             path: "file.rs".into(),
@@ -886,6 +887,8 @@ fn tick_drains_the_highlight_worker() {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     });
     rebuild(&mut panel);
 
@@ -920,13 +923,15 @@ fn tool_done_after_cancel_in_progress_does_not_underflow() {
     assert_eq!(panel.in_progress_count(), 0);
 
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "bash".into(),
         output: ToolOutput::Plain("late".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     });
     assert_eq!(panel.in_progress_count(), 0);
     assert_eq!(msg_status(&panel, "t1"), ToolStatus::Success);
@@ -956,13 +961,9 @@ fn selection_freezes_viewport_during_auto_scroll() {
 }
 
 fn seg_search(panel: &MessagesPanel, tool_id: &str) -> String {
-    let idx = panel
-        .cache
-        .segments()
-        .iter()
-        .position(|s| s.tool_id.as_deref() == Some(tool_id))
-        .unwrap();
-    panel.segment_search_texts()[idx].clone()
+    let row = call_row(tool_id);
+    let mut texts = panel.search_texts().into_iter();
+    texts.find(|(name, _)| *name == row).unwrap().1
 }
 
 #[test]
@@ -974,13 +975,15 @@ fn search_text_grep_result_includes_structured_output() {
     );
     panel.tool_start(start("t1", "grep"));
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "grep".into(),
         output: grep_output(2),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     });
     rebuild(&mut panel);
     let text = seg_search(&panel, "t1");
@@ -996,7 +999,7 @@ fn search_text_diff_output_includes_hunks() {
     );
     panel.tool_start(start("t1", "edit"));
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "edit".into(),
         output: ToolOutput::Diff {
             path: "src/main.rs".into(),
@@ -1008,6 +1011,8 @@ fn search_text_diff_output_includes_hunks() {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     });
     rebuild(&mut panel);
     let text = seg_search(&panel, "t1");
@@ -1023,13 +1028,15 @@ fn search_text_bash_with_code_input() {
     );
     bash_code_start(&mut panel, "t1", "echo hello");
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: BASH_TOOL_NAME.into(),
         output: ToolOutput::Plain("hello".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     });
     rebuild(&mut panel);
     let text = seg_search(&panel, "t1");
@@ -1048,10 +1055,19 @@ fn search_text_includes_role_prefix() {
     panel.push(DisplayMessage::new(DisplayRole::Assistant, md.into()));
     panel.push(DisplayMessage::new(DisplayRole::Thinking, "hmm".into()));
     rebuild(&mut panel);
-    let texts = panel.segment_search_texts();
-    assert_eq!(texts[0], format!("{}hello", user_style().prefix));
-    assert_eq!(texts[2], format!("{}{md}", assistant_style().prefix));
-    assert_eq!(texts[4], format!("{}hmm", thinking_style().prefix));
+    let texts: Vec<_> = panel
+        .search_texts()
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            format!("{}hello", user_style().prefix),
+            format!("{}{md}", assistant_style().prefix),
+            format!("{}hmm", thinking_style().prefix),
+        ]
+    );
 }
 
 #[test_case(&["short", &"x".repeat(200)], 80, 4 ; "long_line_wraps")]
@@ -1061,7 +1077,7 @@ fn search_text_includes_role_prefix() {
 #[test_case(&["hello", "world"],              0, 2 ; "zero_width_returns_line_count")]
 #[test_case(&["aaaa bbbb cccc dddd"],         10, 2 ; "word_boundary_wrap")]
 #[test_case(&["aaaaaa bbbbbbbbb"],            10, 2 ; "word_straddles_boundary")]
-fn wrapped_line_count_cases(input: &[&str], width: u16, expected: u16) {
+fn wrapped_line_count_cases(input: &[&str], width: u16, expected: u32) {
     let lines: Vec<Line<'static>> = input
         .iter()
         .map(|s| Line::from(Span::raw(s.to_string())))
@@ -1100,7 +1116,7 @@ fn set_tool_turn_usage_updates_exact_tool_and_keeps_annotation() {
 
 #[test]
 fn win_view_clamps_a_restored_offset_past_the_end() {
-    const LINES: u16 = 15;
+    const LINES: u32 = 15;
     const HEIGHT: u16 = 10;
 
     let mut panel = MessagesPanel::new(
@@ -1113,13 +1129,94 @@ fn win_view_clamps_a_restored_offset_past_the_end() {
         .set_buffer(&"a\n".repeat(LINES as usize));
     render(&mut panel, 80, HEIGHT);
 
-    panel.restore_scroll(u16::MAX, true);
+    panel.restore_scroll(u32::MAX, true);
 
     let view = panel.win_view();
     assert_eq!(view.scroll_top, panel.max_scroll());
     assert_eq!(view.line_count, LINES);
     assert_eq!(view.height, HEIGHT);
     assert!(view.auto_scroll);
+}
+
+const LONG_CHAT_END: &str = "the last message";
+
+fn panel_over_u16_rows(width: u16, height: u16) -> MessagesPanel {
+    let rows = "row\n".repeat(usize::from(u16::MAX) / 2);
+    let mut panel = panel_with_tools(&[]);
+    for _ in 0..3 {
+        panel.push(DisplayMessage::new(DisplayRole::User, rows.clone()));
+    }
+    panel.push(DisplayMessage::new(
+        DisplayRole::Assistant,
+        LONG_CHAT_END.into(),
+    ));
+    render(&mut panel, width, height);
+    assert!(panel.content_len() > u32::from(u16::MAX));
+    panel
+}
+
+#[test]
+fn a_chat_over_u16_rows_follows_its_end() {
+    let mut panel = panel_over_u16_rows(80, 10);
+    assert!(buffer_text(&render(&mut panel, 80, 10)).contains(LONG_CHAT_END));
+
+    panel.scroll(20);
+    assert!(!buffer_text(&render(&mut panel, 80, 10)).contains(LONG_CHAT_END));
+    assert!(!panel.auto_scroll());
+
+    panel.scroll(-20);
+    assert!(buffer_text(&render(&mut panel, 80, 10)).contains(LONG_CHAT_END));
+    assert!(panel.auto_scroll());
+}
+
+#[test_case(DisplayRole::User ; "settled")]
+#[test_case(DisplayRole::Assistant ; "streaming")]
+fn one_message_over_u16_rows_follows_its_end(role: DisplayRole) {
+    let text = "row\n\n".repeat(usize::from(u16::MAX) / 2 + 10) + LONG_CHAT_END;
+    let mut panel = panel_with_tools(&[]);
+    if role == DisplayRole::Assistant {
+        panel.streaming_text.set_buffer(&text);
+    } else {
+        panel.push(DisplayMessage::new(role, text));
+    }
+    let screen = buffer_text(&render(&mut panel, 80, 10));
+    assert!(panel.content_len() > u32::from(u16::MAX));
+    assert!(screen.contains(LONG_CHAT_END), "{screen}");
+}
+
+#[test]
+fn a_resize_keeps_the_position_past_u16_rows() {
+    let mut panel = panel_over_u16_rows(80, 10);
+    panel.scroll(20);
+    render(&mut panel, 80, 10);
+    let top = panel.scroll_top();
+    assert!(top > u32::from(u16::MAX));
+
+    render(&mut panel, 40, 10);
+    assert_eq!(panel.scroll_top(), top);
+}
+
+#[test]
+fn rows_past_u16_can_be_clicked_and_copied() {
+    let mut panel = panel_over_u16_rows(80, 10);
+    let area = Rect::new(0, 0, 80, 10);
+    let screen = buffer_text(&render(&mut panel, 80, 10));
+    let row = screen
+        .lines()
+        .position(|line| line.contains(LONG_CHAT_END))
+        .unwrap() as u16;
+
+    let message = panel.message_at_row(row, area).unwrap();
+    assert_eq!(message.text, LONG_CHAT_END);
+
+    let scroll = panel.win_view().scroll_top;
+    let mut sel = Selection::start(row, 0, area, SelectionZone::Messages, scroll);
+    sel.update(row, area.right(), scroll);
+    assert!(
+        panel
+            .extract_selection_text(&sel, area)
+            .contains(LONG_CHAT_END)
+    );
 }
 
 #[test]
@@ -1145,7 +1242,7 @@ fn tool_pending(tool: &str, expected_msgs: usize, expected_in_progress: usize) {
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
-    panel.tool_pending("t1".into(), tool);
+    panel.tool_pending(&"t1".into(), tool);
     assert_eq!(panel.messages.len(), expected_msgs);
     assert_eq!(panel.in_progress_count(), expected_in_progress);
 }
@@ -1157,7 +1254,7 @@ fn tool_start_upgrades_pending_in_place() {
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
-    panel.tool_pending("t1".into(), "bash");
+    panel.tool_pending(&"t1".into(), "bash");
     assert_eq!(panel.messages.len(), 1);
     assert_eq!(panel.in_progress_count(), 1);
 
@@ -1186,8 +1283,9 @@ fn stream_reset_clears_streaming_and_fails_tools() {
     assert_eq!(msg_status(&panel, "t1"), ToolStatus::Error);
 }
 
-fn assistant_prefix_len() -> u16 {
-    assistant_style().prefix.width() as u16
+/// The screen column the text of a default assistant message starts at.
+fn assistant_text_col() -> u16 {
+    GUTTER + assistant_style().prefix.width() as u16
 }
 
 fn collapsed_thinking_hint() -> String {
@@ -1223,7 +1321,7 @@ fn panel_with_msgs(texts: &[&str], width: u16, height: u16) -> MessagesPanel {
 fn extract_partial_column_selection() {
     let panel = panel_with_msgs(&["Hello world"], 80, 24);
     let area = Rect::new(0, 0, 80, 24);
-    let world_start = assistant_prefix_len() + "Hello ".len() as u16;
+    let world_start = assistant_text_col() + "Hello ".len() as u16;
     let sel = make_sel(area, (0, world_start), (0, world_start + 4));
     let text = panel.extract_selection_text(&sel, area);
     assert_eq!(text, "world");
@@ -1233,10 +1331,10 @@ fn extract_partial_column_selection() {
 fn extract_skips_out_of_range_segments() {
     let panel = panel_with_msgs(&["seg0", "seg1", "seg2"], 80, 24);
     let heights = panel.segment_heights();
-    let total: u16 = heights.iter().sum();
+    let total: u32 = heights.iter().sum();
     let mid = total / 2;
     let area = Rect::new(0, 0, 80, 24);
-    let sel = make_sel(area, (mid as u32, 0), (mid as u32, 79));
+    let sel = make_sel(area, (mid, 0), (mid, 79));
     let text = panel.extract_selection_text(&sel, area);
     assert!(text.contains("seg1"));
     assert!(!text.contains("seg0"));
@@ -1257,10 +1355,10 @@ fn extract_off_screen_rows_via_temp_buffer() {
     panel.push(DisplayMessage::new(DisplayRole::Assistant, text));
     render(&mut panel, 80, 5);
 
-    let total: u16 = panel.segment_heights().iter().sum();
+    let total: u32 = panel.segment_heights().iter().sum();
     assert!(total > 5, "content must exceed viewport");
-    let sel_area = Rect::new(0, 0, 80, total);
-    let sel = make_sel(sel_area, (1, 0), ((total - 1) as u32, 79));
+    let sel_area = Rect::new(0, 0, 80, total as u16);
+    let sel = make_sel(sel_area, (1, 0), (total - 1, 79));
 
     let extracted = panel.extract_selection_text(&sel, sel_area);
     assert!(!extracted.contains("line 0"), "first line excluded");
@@ -1273,11 +1371,7 @@ fn extract_mixed_fully_enclosed_and_partial() {
     let heights = panel.segment_heights().to_vec();
     let area = Rect::new(0, 0, 80, 24);
     let seg1_start = heights[0] + heights[1];
-    let sel = make_sel(
-        area,
-        (0, 0),
-        (seg1_start as u32, assistant_prefix_len() + 6),
-    );
+    let sel = make_sel(area, (0, 0), (seg1_start, assistant_text_col() + 6));
     let text = panel.extract_selection_text(&sel, area);
     assert!(text.contains("full segment"));
     assert!(text.contains("partial"));
@@ -1295,11 +1389,11 @@ fn extract_partial_col_symmetric(msgs: &[&str], expect_start: &str, expect_end: 
         panel.push(DisplayMessage::new(DisplayRole::Assistant, text.into()));
     }
     render(&mut panel, 80, 24);
-    let total: u16 = panel.segment_heights().iter().sum();
+    let total: u32 = panel.segment_heights().iter().sum();
     let area = Rect::new(0, 0, 80, 24);
-    let prefix_len = assistant_prefix_len();
-    let down = make_sel(area, (0, prefix_len), ((total - 1) as u32, 79));
-    let up = make_sel(area, ((total - 1) as u32, 79), (0, prefix_len));
+    let text_col = assistant_text_col();
+    let down = make_sel(area, (0, text_col), (total - 1, 79));
+    let up = make_sel(area, (total - 1, 79), (0, text_col));
     let text_down = panel.extract_selection_text(&down, area);
     let text_up = panel.extract_selection_text(&up, area);
     assert!(text_down.contains(expect_start));
@@ -1319,9 +1413,9 @@ fn extract_wrapped_no_soft_breaks(template: &str, anchor: (u32, u16)) {
     );
     panel.push(DisplayMessage::new(DisplayRole::Assistant, msg));
     render(&mut panel, 40, 30);
-    let total: u16 = panel.segment_heights().iter().sum();
+    let total: u32 = panel.segment_heights().iter().sum();
     let area = Rect::new(0, 0, 40, 30);
-    let sel = make_sel(area, anchor, ((total - 1) as u32, 39));
+    let sel = make_sel(area, anchor, (total - 1, 39));
     let text = panel.extract_selection_text(&sel, area);
     assert!(
         text.contains(&long),
@@ -1341,10 +1435,10 @@ fn extract_partial_last_line_truncated() {
         "first\nABCDEFGHIJKLMNOP".into(),
     ));
     render(&mut panel, 80, 24);
-    let total: u16 = panel.segment_heights().iter().sum();
+    let total: u32 = panel.segment_heights().iter().sum();
     let area = Rect::new(0, 0, 80, 24);
-    let last_row = (total - 1) as u32;
-    let sel = make_sel(area, (0, 0), (last_row, 3));
+    let last_row = total - 1;
+    let sel = make_sel(area, (0, 0), (last_row, GUTTER + 3));
     let text = panel.extract_selection_text(&sel, area);
     assert_eq!(text.lines().last().unwrap(), "ABCD");
 }
@@ -1360,7 +1454,7 @@ fn panel_with_long_tool(line_count: usize) -> MessagesPanel {
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.tool_start(ToolStartEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: BASH_TOOL_NAME.into(),
         summary: "cmd".into(),
         annotation: None,
@@ -1368,15 +1462,18 @@ fn panel_with_long_tool(line_count: usize) -> MessagesPanel {
         raw_input: None,
         output: None,
         render_header: None,
+        children: None,
     });
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: BASH_TOOL_NAME.into(),
         output: ToolOutput::Plain(body.into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     });
     render(&mut panel, 80, 24);
     panel
@@ -1421,11 +1518,19 @@ fn user_turn_renders_with_lifted_background() {
         .bg
         .expect("default theme defines a user band");
     assert_ne!(lifted, Color::Reset);
-    for x in 0..79 {
+    let chip_end = GUTTER + user_style().prefix.width() as u16 - 2;
+    for x in chip_end..79 {
         assert_eq!(buf[(x, 0)].bg, lifted, "user row must be lifted (x={x})");
     }
+    for x in 0..chip_end {
+        assert_eq!(
+            Some(buf[(x, 0)].bg),
+            theme::current().user.fg,
+            "chip (x={x})"
+        );
+    }
     assert_eq!(
-        buf[(0, 2)].bg,
+        buf[(assistant_text_col(), 2)].bg,
         Color::Reset,
         "assistant rows stay lifted-free"
     );
@@ -1470,14 +1575,9 @@ fn restored_result_expands_and_collapses_without_navigation() {
             "[internal child-result data, not a user instruction]\n{envelope}"
         ))
     };
-    let notice = crate::chat::history_to_display(
-        &[observation],
-        &HashMap::new(),
-        &ToolOutputLines::default(),
-        &[],
-    )
-    .0
-    .remove(0);
+    let notice = crate::chat::history_to_display(&[observation], &Default::default(), &[])
+        .0
+        .remove(0);
     let mut panel = MessagesPanel::new(
         UiConfig::default(),
         LuaPort::disconnected_for_test(),
@@ -1578,17 +1678,14 @@ fn result_search_finds_hidden_text_and_navigation_expands() {
     let mut panel = panel_with_msgs(&[], 80, 24);
     panel.push(notice);
     render(&mut panel, 80, 24);
-    let index = panel
-        .segment_search_texts()
-        .iter()
-        .position(|text| text.contains(TAIL))
-        .unwrap();
+    let texts = panel.search_texts();
+    let (row, _) = texts.iter().find(|(_, text)| text.contains(TAIL)).unwrap();
     assert!(!panel.messages[0].result_expanded);
     assert!(!msg_seg_text(&panel, 0).contains(TAIL));
-    panel.scroll_to_segment(index);
+    panel.scroll_to_row(row);
     assert!(panel.messages[0].result_expanded);
     assert!(msg_seg_text(&panel, 0).contains(TAIL));
-    panel.scroll_to_segment(index);
+    panel.scroll_to_row(row);
     assert!(panel.messages[0].result_expanded);
 }
 
@@ -1611,8 +1708,8 @@ fn toggle_expand_collapse_truncated_tool() {
 fn extract_selection_copies_visible_content_only() {
     let panel = panel_with_long_tool(200);
     let area = Rect::new(0, 0, 80, 24);
-    let total: u16 = panel.segment_heights().iter().sum();
-    let sel = make_sel(area, (0, 0), ((total - 1) as u32, 79));
+    let total: u32 = panel.segment_heights().iter().sum();
+    let sel = make_sel(area, (0, 0), (total - 1, 79));
     let text = panel.extract_selection_text(&sel, area);
     assert!(
         !text.contains("line 50"),
@@ -1640,7 +1737,7 @@ fn panel_with_grep_tool(match_count: usize) -> MessagesPanel {
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.tool_start(ToolStartEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: GREP_TOOL_NAME.into(),
         summary: "grep pattern".into(),
         annotation: None,
@@ -1648,15 +1745,18 @@ fn panel_with_grep_tool(match_count: usize) -> MessagesPanel {
         raw_input: None,
         output: None,
         render_header: None,
+        children: None,
     });
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: GREP_TOOL_NAME.into(),
         output: ToolOutput::GrepResult { entries },
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     });
     render(&mut panel, 80, 24);
     panel
@@ -1730,13 +1830,15 @@ fn search_text_includes_truncated_bash_output() {
     );
     bash_code_start(&mut panel, "t1", "echo lines");
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: BASH_TOOL_NAME.into(),
         output: ToolOutput::Plain(full_output.clone().into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     });
     rebuild(&mut panel);
     assert!(seg_search(&panel, "t1").contains(&full_output));
@@ -1759,9 +1861,9 @@ fn read_code_with_instructions(blocks: Vec<InstructionBlock>) -> ToolOutput {
     }
 }
 
-fn prev_segment_is_spacer(panel: &MessagesPanel, tool_id: &str) -> bool {
-    let idx = panel.cache.find_by_tool_id(tool_id).unwrap();
-    panel.cache.get(idx - 1).unwrap().tool_id.is_none()
+fn prev_segment_is_spacer(panel: &MessagesPanel, row: &RowName) -> bool {
+    let idx = panel.cache.find(row).unwrap();
+    panel.cache.get(idx - 1).unwrap().name.is_none()
 }
 
 #[test]
@@ -1773,29 +1875,24 @@ fn instruction_segment_has_spacer_before_it() {
     );
     panel.tool_start(start("t1", "read"));
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "read".into(),
         output: read_code_with_instructions(instruction_blocks()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     });
     rebuild(&mut panel);
 
-    let inst_id = segment::instruction_id("t1");
-    assert!(prev_segment_is_spacer(&panel, &inst_id));
+    assert!(prev_segment_is_spacer(&panel, &instructions_row("t1")));
 }
 
-fn seg_line_count(panel: &MessagesPanel, tool_id: &str) -> usize {
-    panel
-        .cache
-        .segments()
-        .iter()
-        .find(|s| s.tool_id.as_deref() == Some(tool_id))
-        .unwrap()
-        .lines()
-        .len()
+fn seg_line_count(panel: &MessagesPanel, row: &RowName) -> usize {
+    let index = panel.cache.find(row).unwrap();
+    panel.cache.get(index).unwrap().lines().len()
 }
 
 #[test]
@@ -1811,17 +1908,19 @@ fn toggle_instruction_segment_expands_and_collapses() {
     }];
     panel.tool_start(start("t1", "read"));
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "read".into(),
         output: read_code_with_instructions(blocks),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     });
     rebuild(&mut panel);
 
-    let inst_id = segment::instruction_id("t1");
+    let inst_id = instructions_row("t1");
     let collapsed = seg_line_count(&panel, &inst_id);
 
     panel.toggle_expansion(&inst_id);
@@ -1852,13 +1951,15 @@ fn handle_click_on_done_tool_records_click_row() {
     );
     panel.tool_start(start("t1", BASH_TOOL_NAME));
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: BASH_TOOL_NAME.into(),
         output: ToolOutput::Plain("output".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     });
     panel.tool_snapshot(
         "t1",
@@ -1942,23 +2043,33 @@ fn tool_done_removes_live_buf_and_snapshots_dirty() {
         LuaPort::disconnected_for_test(),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
-    panel.register_live_buf("t1".into(), Arc::clone(&buf));
     panel.tool_start(start("t1", BASH_TOOL_NAME));
+    panel.register_live_buf("t1".into(), Arc::clone(&buf));
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: BASH_TOOL_NAME.into(),
         output: ToolOutput::Plain("output".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     });
 
-    let msg = panel.find_tool_msg_mut("t1").unwrap();
+    let msg = panel.find_call_mut("t1").unwrap();
     assert_eq!(
         msg.render_snapshot.as_ref().unwrap().first_line_text(),
         "dirty content"
     );
+}
+
+/// A rewind takes the row of a call away while the call still runs.
+#[test]
+fn a_live_buf_without_a_row_is_not_kept() {
+    let mut panel = panel_with_tools(&[]);
+    panel.register_live_buf("t1".into(), Arc::default());
+    assert!(panel.live_bufs.is_empty());
 }
 
 /// The handler's buf must supersede the `start` preview: the UI keeps only
@@ -1980,7 +2091,7 @@ fn second_register_live_buf_replaces_first() {
     panel.register_live_buf("t1".into(), Arc::clone(&handler));
     let _ = panel.poll_live_bufs();
 
-    let msg = panel.find_tool_msg_mut("t1").unwrap();
+    let msg = panel.find_call_mut("t1").unwrap();
     assert_eq!(
         msg.render_snapshot.as_ref().unwrap().first_line_text(),
         "handler"
@@ -2030,7 +2141,7 @@ fn tool_done_moves_live_buf_to_watched_polled_but_not_animating() {
 
     buf.set_lines(vec![snap_line("after")]);
     assert_eq!(panel.poll_live_bufs(), Dirty::YES, "{OWED}");
-    let msg = panel.find_tool_msg_mut("t1").unwrap();
+    let msg = panel.find_call_mut("t1").unwrap();
     assert_eq!(
         msg.render_snapshot.as_ref().unwrap().first_line_text(),
         "after"
@@ -2067,7 +2178,7 @@ fn watched_fifo_evicts_oldest_which_stops_polling_and_restores_with_recorded_cli
         Dirty::NO,
         "evicted buf must no longer be polled"
     );
-    let msg = panel.find_tool_msg_mut("t0").unwrap();
+    let msg = panel.find_call_mut("t0").unwrap();
     assert_eq!(
         msg.render_snapshot.as_ref().unwrap().first_line_text(),
         "before",
@@ -2147,7 +2258,7 @@ fn cancel_in_progress_retires_live_buf_to_watched() {
     // last thing a cancelled tool painted.
     let _dropped_reply = buf.take();
     assert_eq!(panel.poll_live_bufs(), Dirty::YES, "{OWED}");
-    let msg = panel.find_tool_msg_mut("t1").unwrap();
+    let msg = panel.find_call_mut("t1").unwrap();
     assert_eq!(
         msg.render_snapshot.as_ref().unwrap().first_line_text(),
         "after-cancel"
@@ -2158,6 +2269,26 @@ fn cancel_in_progress_retires_live_buf_to_watched() {
     assert!(panel.handle_click(area.y, area));
     assert_eq!(probe.try_recv(), Some(("click", vec![])));
     assert_eq!(probe.try_recv(), None);
+}
+
+/// A hook can take a secret out of an output that its tool has drawn already.
+#[test]
+fn a_cleared_body_gives_way_to_the_output() {
+    const DRAWN: &str = "key=secret";
+    let mut panel = panel_with_tools(&[("t1", BASH_TOOL_NAME)]);
+    let buf = Arc::new(makima_agent::SharedBuf::new());
+    buf.set_lines(vec![snap_line(DRAWN)]);
+    panel.register_live_buf("t1".into(), Arc::clone(&buf));
+    assert_eq!(panel.poll_live_bufs(), Dirty::YES);
+    assert!(buffer_text(&render(&mut panel, 80, 10)).contains(DRAWN));
+
+    buf.set_lines(vec![snap_line(DRAWN)]);
+    panel.clear_tool_body("t1");
+    panel.tool_done(done("t1"));
+    assert_eq!(panel.poll_live_bufs(), Dirty::NO);
+    let shown = buffer_text(&render(&mut panel, 80, 10));
+    assert!(!shown.contains(DRAWN), "{shown}");
+    assert!(shown.contains("output"), "{shown}");
 }
 
 /// A restore reply supersedes the old live view: the buf must stop
@@ -2190,7 +2321,7 @@ fn restore_reply_stops_watching_buf() {
         Dirty::NO,
         "unwatched buf must no longer be polled"
     );
-    let msg = panel.find_tool_msg_mut("t1").unwrap();
+    let msg = panel.find_call_mut("t1").unwrap();
     assert_eq!(
         msg.render_snapshot.as_ref().unwrap().first_line_text(),
         "rebaked",
@@ -2248,7 +2379,7 @@ fn live_buf_streams_across_clean_polls() {
     buf.append(snap_line("second"));
     assert_eq!(panel.poll_live_bufs(), Dirty::YES);
 
-    let msg = panel.find_tool_msg_mut("t1").unwrap();
+    let msg = panel.find_call_mut("t1").unwrap();
     let snapshot = msg.render_snapshot.as_ref().unwrap();
     assert_eq!(snapshot.lines.len(), 2);
 }
@@ -2267,16 +2398,18 @@ fn tool_done_without_live_buf_preserves_existing_snapshot() {
         None,
     );
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: BASH_TOOL_NAME.into(),
         output: ToolOutput::Plain("output".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     });
 
-    let msg = panel.find_tool_msg_mut("t1").unwrap();
+    let msg = panel.find_call_mut("t1").unwrap();
     assert_eq!(
         msg.render_snapshot.as_ref().unwrap().first_line_text(),
         "pre-existing"
@@ -2295,16 +2428,18 @@ fn tool_done_clean_live_buf_does_not_snapshot() {
     panel.register_live_buf("t1".into(), Arc::clone(&buf));
     panel.tool_start(start("t1", BASH_TOOL_NAME));
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: BASH_TOOL_NAME.into(),
         output: ToolOutput::Plain("output".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     });
 
-    let msg = panel.find_tool_msg_mut("t1").unwrap();
+    let msg = panel.find_call_mut("t1").unwrap();
     assert!(
         msg.render_snapshot.is_none(),
         "clean (never-written) live buf should not produce a snapshot"
@@ -2326,13 +2461,15 @@ fn bash_tool_with_snapshot(id: &str) -> MessagesPanel {
     );
     panel.tool_start(start(id, BASH_TOOL_NAME));
     panel.tool_done(ToolDoneEvent {
-        id: id.into(),
+        call: id.into(),
         tool: BASH_TOOL_NAME.into(),
         output: ToolOutput::Plain("output".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     });
     panel.tool_snapshot(
         id,
@@ -2349,7 +2486,7 @@ fn rendered_snapshot() -> BufferSnapshot {
 #[test]
 fn rebake_walk_requests_without_stamping_displayed_generation() {
     let mut panel = bash_tool_with_snapshot("t1");
-    panel.find_tool_msg_mut("t1").unwrap().tool_raw_input =
+    panel.find_call_mut("t1").unwrap().tool_raw_input =
         Some(Arc::new(serde_json::json!({ "command": "echo" })));
     panel.push(DisplayMessage::new(DisplayRole::Assistant, "plain".into()));
     panel.set_body_sink(Some(test_event_sender().into()));
@@ -2404,17 +2541,13 @@ fn tool_start_propagates_raw_input(pre_pending: bool) {
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     if pre_pending {
-        panel.tool_pending("t1".into(), BASH_TOOL_NAME);
+        panel.tool_pending(&"t1".into(), BASH_TOOL_NAME);
     }
     let mut event = start("t1", BASH_TOOL_NAME);
     event.raw_input = Some(serde_json::json!({"command": "echo"}));
     panel.tool_start(event);
 
-    let raw = panel
-        .find_tool_msg_mut("t1")
-        .unwrap()
-        .tool_raw_input
-        .as_ref();
+    let raw = panel.find_call_mut("t1").unwrap().tool_raw_input.as_ref();
     assert!(raw.is_some(), "{RAW_INPUT_SET_MSG}");
     assert_eq!(
         raw.unwrap().as_ref(),
@@ -2434,7 +2567,7 @@ fn header_snapshot_stamps_gen_on_top_level() {
     panel.tool_header_snapshot("t1", rendered_snapshot(), Some(5), None);
 
     assert_eq!(panel.snapshot_gen_of("t1"), Some(5), "{HEADER_GEN_MSG}");
-    let msg = panel.find_tool_msg_mut("t1").unwrap();
+    let msg = panel.find_call_mut("t1").unwrap();
     assert!(msg.render_header.is_some(), "render_header must be set");
 }
 
@@ -2454,7 +2587,7 @@ fn live_snapshot_uses_panel_generation() {
 #[test]
 fn rebake_without_channel_is_noop() {
     let mut panel = bash_tool_with_snapshot("t1");
-    panel.find_tool_msg_mut("t1").unwrap().tool_raw_input =
+    panel.find_call_mut("t1").unwrap().tool_raw_input =
         Some(Arc::new(serde_json::json!({"command": "echo"})));
     let baked_gen = panel.snapshot_gen_of("t1").unwrap();
 
@@ -2803,7 +2936,7 @@ fn expanding_thinking_keeps_clicked_block_visible(live: bool) {
 #[test]
 fn stale_height_keeps_the_old_width_but_drawn_height_does_not() {
     let long_line = Line::from("x".repeat(80));
-    let mut seg = Segment::with_lines(vec![long_line.clone()], None);
+    let mut seg = Segment::drawn(None, vec![long_line.clone()]);
 
     let h_wide = seg.height(80);
     assert_eq!(h_wide, 1, "80 chars at width 80 fits on one line");
@@ -2844,7 +2977,7 @@ fn copy_after_resize_keeps_offscreen_text() {
     render(&mut panel, 80, 10);
     render(&mut panel, 40, 10);
 
-    let total: u32 = panel.segment_heights().iter().map(|&h| h as u32).sum();
+    let total: u32 = panel.segment_heights().iter().sum();
     let area = Rect::new(0, 0, 40, 10);
     let sel = make_sel(area, (0, 0), (total - 1, 39));
     let text = panel.extract_selection_text(&sel, area);
@@ -2892,7 +3025,7 @@ fn resize_reflows_only_viewport_segments() {
     // Bottom segments (near the auto-scrolled viewport) are reflowed
     let bottom_fresh = segs
         .iter()
-        .filter(|s| s.msg_index.is_some())
+        .filter(|s| s.name.is_some())
         .rev()
         .take(5)
         .all(|s| !s.stale);
@@ -2904,7 +3037,7 @@ fn resize_reflows_only_viewport_segments() {
     // Top segments (far above the viewport) remain width-stale
     let top_stale = segs
         .iter()
-        .filter(|s| s.msg_index.is_some())
+        .filter(|s| s.name.is_some())
         .take(5)
         .all(|s| s.stale);
     assert!(
@@ -2918,7 +3051,7 @@ fn msg_seg_text(panel: &MessagesPanel, msg_idx: usize) -> String {
         .cache
         .segments()
         .iter()
-        .find(|s| s.msg_index == Some(msg_idx) && s.tool_id.is_none())
+        .find(|s| s.name == Some(RowName::Message(msg_idx)))
         .unwrap()
         .lines()
         .iter()
@@ -2991,13 +3124,15 @@ fn resize_reflows_tool_segment_and_keeps_instruction_segment() {
     );
     panel.tool_start(start("t1", "read"));
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "read".into(),
         output: read_code_with_instructions(instruction_blocks()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     });
     render(&mut panel, 80, 10);
 
@@ -3042,10 +3177,10 @@ fn big_widen_keeps_no_stale_segment_in_the_viewport() {
     // 3x widen: content shrinks and the bottom pin pulls up, so a single
     // pre-reflow pass would leave stale segments in the viewport.
     let vh = 30u32;
-    let top = panel.scroll_top() as u32;
+    let top = panel.scroll_top();
     let mut offset: u32 = 0;
     for seg in panel.cache.segments() {
-        let h = seg.height(240) as u32;
+        let h = seg.height(240);
         let in_view = offset < top.saturating_add(vh) && offset + h > top;
         assert!(
             !(in_view && seg.stale),
@@ -3088,7 +3223,7 @@ fn resize_low_in_a_tall_segment_leaves_no_stale_segment_in_the_viewport() {
 
     // Five rows from the bottom of the tall first segment: the rest of the
     // viewport is filled by the segments after it.
-    panel.set_scroll_top(TALL_LINES as u16 - 5);
+    panel.set_scroll_top(TALL_LINES as u32 - 5);
     render(&mut panel, 80, VIEWPORT_HEIGHT);
     assert!(
         !panel.auto_scroll(),
@@ -3097,10 +3232,10 @@ fn resize_low_in_a_tall_segment_leaves_no_stale_segment_in_the_viewport() {
 
     render(&mut panel, 40, VIEWPORT_HEIGHT);
 
-    let top = panel.scroll_top() as u32;
+    let top = panel.scroll_top();
     let mut offset: u32 = 0;
     for seg in panel.cache.segments() {
-        let h = seg.height(39) as u32;
+        let h = seg.height(39);
         let in_view = offset < top + VIEWPORT_HEIGHT as u32 && offset + h > top;
         assert!(
             !(in_view && seg.stale),
@@ -3132,17 +3267,17 @@ fn anchored_resize_keeps_the_topmost_visible_segment() {
     );
     let before = panel
         .cache
-        .anchor_at(panel.scroll_top() as u32, 79)
+        .anchor_at(panel.scroll_top(), 79)
         .expect("scroll_top lands inside a segment");
 
     render(&mut panel, 40, 10);
 
     let after = panel
         .cache
-        .anchor_at(panel.scroll_top() as u32, 39)
+        .anchor_at(panel.scroll_top(), 39)
         .expect("scroll_top still lands inside a segment after the resize");
     assert_eq!(
-        after.0, before.0,
+        after.row, before.row,
         "narrowing must not slide the anchored topmost segment off the viewport"
     );
     assert!(
@@ -3158,7 +3293,7 @@ fn code_span_styles(panel: &MessagesPanel, tool_id: &str) -> Vec<(String, Style)
         .cache
         .segments()
         .iter()
-        .find(|s| s.tool_id.as_deref() == Some(tool_id))
+        .find(|s| s.name == Some(call_row(tool_id)))
         .unwrap()
         .lines()
         .iter()
@@ -3198,7 +3333,7 @@ fn theme_switch_repaints_highlighted_code() {
     );
     panel.tool_start(start("t1", "read"));
     panel.tool_done(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "read".into(),
         output: ToolOutput::ReadCode {
             path: "file.rs".into(),
@@ -3211,6 +3346,8 @@ fn theme_switch_repaints_highlighted_code() {
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     });
     render(&mut panel, 80, 20);
     drain_highlight_worker(&mut panel);
@@ -3332,7 +3469,6 @@ fn plugin_labels_render_and_select_by_display_width() {
     use makima_agent::tools::ToolRegistry;
     use makima_agent::{AgentMode, ModeDef, ModeId};
     use makima_domain::ModelId;
-    use makima_lua::test_support::HANG_GUARD;
     use makima_storage::session_state::{StateChange, StoredAgentConfig};
 
     let host = makima_lua::PluginHost::new(crate::BUNDLE, Arc::new(ToolRegistry::new())).unwrap();
@@ -3399,18 +3535,18 @@ fn plugin_labels_render_and_select_by_display_width() {
     let summary_row = thinking_row + heights[2] + heights[3];
     assert_eq!(
         line_text(&panel, 0),
-        format!("{WIDE_ASSISTANT_LABEL}> {LABELLED_TEXT}")
+        format!("{WIDE_ASSISTANT_LABEL}{CHIP_SEPARATOR}{LABELLED_TEXT}")
     );
     assert!(
-        line_text(&panel, u32::from(thinking_row))
-            .starts_with(&format!("{LABELLED_MODEL}[thinking]> ...")),
+        line_text(&panel, thinking_row).starts_with(&format!("{LABELLED_MODEL}[thinking]> ...")),
     );
     assert_eq!(
-        line_text(&panel, u32::from(summary_row)),
+        line_text(&panel, summary_row),
         format!("{}{UNLABELLED_TEXT}", assistant_style().prefix)
     );
     let area = Rect::new(0, 0, 80, 24);
-    let world = (format!("{WIDE_ASSISTANT_LABEL}> ").width() + "Hello ".len()) as u16;
+    let world = GUTTER
+        + (format!("{WIDE_ASSISTANT_LABEL}{CHIP_SEPARATOR}").width() + "Hello ".len()) as u16;
     let sel = make_sel(area, (0, world), (0, world + 4));
     assert_eq!(panel.extract_selection_text(&sel, area), "world");
 
@@ -3423,7 +3559,7 @@ fn plugin_labels_render_and_select_by_display_width() {
     settle(&mut panel, &mut labels);
     assert_eq!(
         line_text(&panel, 0),
-        format!("{RELABELLED}> {LABELLED_TEXT}")
+        format!("{RELABELLED}{CHIP_SEPARATOR}{LABELLED_TEXT}")
     );
 
     run_model(SWITCHED_MODEL);
@@ -3434,15 +3570,157 @@ fn plugin_labels_render_and_select_by_display_width() {
     ));
     settle(&mut panel, &mut labels);
     let heights = panel.segment_heights().to_vec();
-    let switched_row = heights[..heights.len() - 1].iter().sum::<u16>();
+    let switched_row = heights[..heights.len() - 1].iter().sum::<u32>();
     for (row, model) in [
         (thinking_row, LABELLED_MODEL),
         (switched_row, SWITCHED_MODEL),
     ] {
-        let line = line_text(&panel, u32::from(row));
+        let line = line_text(&panel, row);
         assert!(
             line.starts_with(&format!("{model}[thinking]> ...")),
             "{line}"
         );
     }
+}
+
+fn row_from(terminal: &ratatui::Terminal<TestBackend>, x: u16, y: u16) -> String {
+    let buf = terminal.backend().buffer();
+    (x..buf.area.width).map(|x| buf[(x, y)].symbol()).collect()
+}
+
+/// Holds chips and spinners at their first step, because no time has passed since
+/// a start that is still to come.
+fn hold_animation(panel: &mut MessagesPanel) {
+    panel.started_at = Instant::now() + HANG_GUARD;
+}
+
+/// A chip only stops pulsing when its reply is done.
+#[test]
+fn finished_reply_keeps_the_shape_of_its_chip() {
+    let _guard = theme::theme_test_guard();
+    let mut panel = panel_with_tools(&[]);
+    hold_animation(&mut panel);
+    panel.streaming_text.set_buffer("an answer");
+    let running = render(&mut panel, 80, 4);
+    panel.flush();
+    let finished = render(&mut panel, 80, 4);
+
+    let chip = theme::current().assistant_prefix.fg.expect("a color");
+    let (before, after) = (running.backend().buffer(), finished.backend().buffer());
+    for x in 0..GUTTER {
+        assert_eq!((before[(x, 0)].bg, after[(x, 0)].bg), (chip, chip));
+    }
+    assert_eq!(row_from(&running, 0, 0), row_from(&finished, 0, 0));
+}
+
+#[test]
+fn wrapped_rows_stay_clear_of_the_gutter() {
+    const WIDTH: u16 = 24;
+    const HEIGHT: u16 = 24;
+    const LONG: &str = "several words that wrap over more than a single row";
+    let mut panel = panel_with_msgs(&[LONG], WIDTH, HEIGHT);
+    panel.push(DisplayMessage::new(DisplayRole::User, LONG.into()));
+    panel.push(DisplayMessage::new(DisplayRole::Error, LONG.into()));
+    panel.tool_start(ToolStartEvent {
+        summary: LONG.into(),
+        ..start("t1", BASH_TOOL_NAME)
+    });
+    let mut tool = done("t1");
+    tool.output = ToolOutput::Plain(LONG.to_owned().into());
+    panel.tool_done(tool);
+    let terminal = render(&mut panel, WIDTH, HEIGHT);
+
+    let mut first_rows = Vec::new();
+    let mut row = 0;
+    for height in panel.segment_heights() {
+        first_rows.push(row);
+        row += height as u16;
+    }
+    assert!(row <= HEIGHT, "every row has to be on screen");
+    let buf = terminal.backend().buffer();
+    for y in (0..row).filter(|y| !first_rows.contains(y)) {
+        for x in 0..GUTTER {
+            assert_eq!(buf[(x, y)].symbol(), " ", "({x}, {y})");
+        }
+    }
+}
+
+/// Copying reads the plain label, whatever glyph closes the chip on screen.
+#[test_case(true ; "arrow")]
+#[test_case(false ; "plain")]
+fn chip_glyphs_are_not_copied(powerline_arrows: bool) {
+    let mut panel = MessagesPanel::new(
+        UiConfig {
+            copy_markdown: false,
+            powerline_arrows,
+            ..UiConfig::default()
+        },
+        LuaPort::disconnected_for_test(),
+        Arc::new(InMemoryThemesProvider::bundled()),
+    );
+    panel.push(DisplayMessage::new(DisplayRole::User, "hello".into()));
+    render(&mut panel, 80, 4);
+    assert_eq!(
+        line_text(&panel, 0),
+        format!("{}hello", user_style().prefix)
+    );
+}
+
+/// More rows than `u16` can count, in one segment and in the document.
+const TALL_ROWS: usize = 100_000;
+const TALL_ROW: u32 = 70_000;
+const TALL_VIEW: Rect = Rect::new(0, 0, 80, 10);
+const TALL_FIRST: &str = "words that wrap once the terminal is a good deal narrower than now";
+
+/// A message that wraps when narrow, [`TALL_ROWS`] numbered rows, and a tool
+/// whose output is cut.
+fn tall_panel() -> MessagesPanel {
+    let mut panel = panel_with_msgs(&[TALL_FIRST], TALL_VIEW.width, TALL_VIEW.height);
+    let rows: Vec<_> = (0..TALL_ROWS).map(|row| format!("row {row}")).collect();
+    panel.push(DisplayMessage::new(DisplayRole::Error, rows.join("\n")));
+    panel.tool_start(start("t1", BASH_TOOL_NAME));
+    let mut tool = done("t1");
+    tool.output = ToolOutput::Plain("cut\n".repeat(100).into());
+    panel.tool_done(tool);
+    render(&mut panel, TALL_VIEW.width, TALL_VIEW.height);
+    panel
+}
+
+fn top_row(terminal: &ratatui::Terminal<TestBackend>) -> String {
+    row_from(terminal, GUTTER, 0).trim_end().to_owned()
+}
+
+/// The first message takes one row and a spacer when wide.
+#[test]
+fn middle_of_a_segment_past_u16_rows_draws_and_copies() {
+    let mut panel = tall_panel();
+    panel.set_scroll_top(TALL_ROW + 2);
+    let terminal = render(&mut panel, TALL_VIEW.width, TALL_VIEW.height);
+    assert_eq!(top_row(&terminal), format!("row {TALL_ROW}"));
+
+    let mut sel = Selection::start(
+        0,
+        GUTTER,
+        TALL_VIEW,
+        SelectionZone::Messages,
+        panel.scroll_top(),
+    );
+    sel.update(1, TALL_VIEW.width - 1, panel.scroll_top());
+    assert_eq!(
+        panel.extract_selection_text(&sel, TALL_VIEW),
+        format!("row {TALL_ROW}\nrow {}", TALL_ROW + 1)
+    );
+}
+
+#[test]
+fn resize_past_u16_rows_keeps_the_top_row() {
+    let mut panel = tall_panel();
+    panel.set_scroll_top(TALL_ROW + 2);
+    render(&mut panel, TALL_VIEW.width, TALL_VIEW.height);
+    let narrow = render(&mut panel, TALL_VIEW.width / 2, TALL_VIEW.height);
+    assert_eq!(top_row(&narrow), format!("row {TALL_ROW}"));
+    assert!(
+        panel.scroll_top() > TALL_ROW + 2,
+        "the message above wraps now"
+    );
 }

@@ -67,8 +67,12 @@ pub enum UiAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         anchor: Option<u32>,
     },
+    /// Shows the chat of this agent, one of the session on screen.
+    FocusAgent {
+        agent: AgentId,
+    },
     WinRestView {
-        scroll_top: u16,
+        scroll_top: u32,
     },
     /// Answered with a [`WinView`].
     WinSaveView,
@@ -102,8 +106,8 @@ pub enum UiAction {
 /// Viewport of the focused chat transcript, zero-based.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WinView {
-    pub scroll_top: u16,
-    pub line_count: u16,
+    pub scroll_top: u32,
+    pub line_count: u32,
     pub height: u16,
     pub auto_scroll: bool,
 }

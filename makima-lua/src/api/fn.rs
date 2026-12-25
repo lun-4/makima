@@ -281,7 +281,7 @@ struct JobResult {
 #[derive(Serialize)]
 struct SavedView {
     topline: i64,
-    line_count: u16,
+    line_count: u32,
     height: u16,
     auto_scroll: bool,
 }
@@ -1191,7 +1191,7 @@ fn winrestview(
     view: RestoredView,
 ) -> LuaResult<Pair<bool>> {
     let topline = view.topline.unwrap_or(DEFAULT_TOPLINE);
-    let scroll_top = topline.saturating_sub(1).clamp(0, u16::MAX as i64) as u16;
+    let scroll_top = topline.saturating_sub(1).clamp(0, i64::from(u32::MAX)) as u32;
     let action = for_acting_client(lua, UiAction::WinRestView { scroll_top });
     try_pair!(ui_send(tx.as_ref(), action));
     Ok((Some(true), None))
@@ -1723,8 +1723,8 @@ mod tests {
 
     #[test]
     fn winsaveview_reports_the_viewport_one_based() {
-        const SCROLL_TOP: u16 = 6;
-        const LINE_COUNT: u16 = 100;
+        const SCROLL_TOP: u32 = 70_000;
+        const LINE_COUNT: u32 = 100_000;
         const HEIGHT: u16 = 24;
 
         let (tx, rx) = flume::unbounded::<UiAction>();
@@ -1745,16 +1745,17 @@ mod tests {
         let (view, err): (Table, Option<String>) =
             smol::block_on(lua.load("return f.winsaveview()").eval_async()).unwrap();
         assert_eq!(err, None);
-        assert_eq!(view.get::<u16>("topline").unwrap(), SCROLL_TOP + 1);
-        assert_eq!(view.get::<u16>("line_count").unwrap(), LINE_COUNT);
+        assert_eq!(view.get::<u32>("topline").unwrap(), SCROLL_TOP + 1);
+        assert_eq!(view.get::<u32>("line_count").unwrap(), LINE_COUNT);
         assert_eq!(view.get::<u16>("height").unwrap(), HEIGHT);
         assert!(!view.get::<bool>("auto_scroll").unwrap());
     }
 
     #[test_case::test_case("{ topline = 12 }", 11 ; "explicit_topline")]
+    #[test_case::test_case("{ topline = 70001 }", 70_000 ; "topline_over_u16")]
     #[test_case::test_case("{}", 0 ; "missing_topline_defaults_to_first_line")]
     #[test_case::test_case("{ topline = -5 }", 0 ; "below_range_clamps_to_first_line")]
-    fn winrestview_forwards_zero_based_scroll_top(arg: &str, expected: u16) {
+    fn winrestview_forwards_zero_based_scroll_top(arg: &str, expected: u32) {
         let (tx, rx) = flume::unbounded::<UiAction>();
         let lua = lua_with_view(Some(tx));
         let (ok, err): (bool, Option<String>) = smol::block_on(

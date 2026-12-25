@@ -100,13 +100,15 @@ impl Kind {
         let ask = pending.key();
         match self {
             Self::Permission => AgentEvent::PermissionRequest {
-                id: CALL.into(),
+                call: CALL.into(),
                 ask,
                 tool: ToolKey::native(TOOL),
                 scopes: SCOPES.map(String::from).to_vec(),
+                called: TOOL.into(),
+                input: Arc::default(),
             },
             Self::Question => AgentEvent::Question {
-                id: CALL.into(),
+                call: CALL.into(),
                 ask,
                 questions: questions(),
             },
@@ -173,7 +175,7 @@ fn next_ask(client: &SessionClient) -> AskNews {
         SessionNews::Agent(envelope) => panic!("{NOT_ASKED}, got {:?}", envelope.event),
         SessionNews::Approval(news) => panic!("{NOT_ASKED}, got {news:?}"),
         SessionNews::Command(event) => panic!("{NOT_ASKED}, got {event:?}"),
-        SessionNews::Dropped(_) | SessionNews::Resumed => panic!("{NOT_ASKED}"),
+        SessionNews::Dropped(_) | SessionNews::Resumed(_) => panic!("{NOT_ASKED}"),
     }
 }
 
@@ -225,7 +227,7 @@ fn an_ask_reaches_the_client_and_its_answer_the_agent(wire: bool, kind: Kind) {
             | SessionNews::Approval(_)
             | SessionNews::Command(_)
             | SessionNews::Dropped(_)
-            | SessionNews::Resumed => {
+            | SessionNews::Resumed(_) => {
                 panic!("{NOT_ASKED}")
             }
         }

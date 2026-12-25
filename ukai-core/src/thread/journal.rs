@@ -18,8 +18,8 @@ use crate::{
     values::Raw,
     view::Agent,
     wire::{
-        AgentRecord, Block, Change as StateChange, JobCall, JobResult, Maybe, Message, ModeName,
-        ModelName, Picture, PlanEntry, Record, Thinking, TurnOutcome, cost_of,
+        AgentRecord, Block, CallOp, Change as StateChange, JobCall, JobResult, Maybe, Message,
+        ModeName, ModelName, Picture, PlanEntry, Record, Thinking, TurnOutcome, cost_of,
     },
 };
 
@@ -113,6 +113,15 @@ struct Job {
     is_over: bool,
 }
 
+/// A call that another one made.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Made {
+    by: String,
+    pub(crate) what: String,
+    /// Once it is over.
+    pub(crate) has_failed: Option<bool>,
+}
+
 /// How an agent is set up.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Config {
@@ -202,6 +211,9 @@ pub(crate) struct Journal {
     outcomes: BTreeMap<String, Outcome>,
     /// Calls that are over, maybe without an outcome yet.
     ended: BTreeSet<String>,
+    /// The calls that other calls made, and which each of those made, in order.
+    made: BTreeMap<String, Made>,
+    makers: BTreeMap<String, Vec<String>>,
     /// How agents were set up, by the generation it began with, the oldest first.
     configs: BTreeMap<String, Vec<(u64, Config)>>,
     /// The generation that each turn was let in with, by turn.
@@ -232,8 +244,14 @@ impl Journal {
         self.cost
     }
 
-    pub(crate) fn context_size(&self) -> u32 {
-        self.context_size
+    pub(crate) fn context_size(&self, agent: &str) -> u32 {
+        if self.root() == Some(agent) {
+            return self.context_size;
+        }
+        let outcome = self.conversation(agent).and_then(|it| it.outcome.as_ref());
+        outcome
+            .and_then(|outcome| outcome.context_size)
+            .unwrap_or_default()
     }
 
     /// Every agent that said something, the main one first.
@@ -310,24 +328,51 @@ impl Journal {
         self.ended.contains(call) && !self.is_job(call)
     }
 
+    /// The calls that this one made, the newest first.
+    pub(crate) fn made_by(&self, call: &str) -> impl Iterator<Item = &Made> {
+        let made = self.makers.get(call).into_iter().flatten().rev();
+        made.filter_map(|id| self.made.get(id))
+    }
+
+    /// One that is there already runs again, and what it made is void.
+    fn open_call(&mut self, id: String, by: Option<String>, what: String, change: &mut Change) {
+        let mut void = vec![id.clone()];
+        while let Some(id) = void.pop() {
+            self.ended.remove(&id);
+            if let Some(Made { by, .. }) = self.made.remove(&id)
+                && let Some(made) = self.makers.get_mut(&by)
+            {
+                made.retain(|made| *made != id);
+            }
+            void.extend(self.makers.remove(&id).unwrap_or_default());
+        }
+        if let Some(by) = by {
+            let made = self.makers.entry(by.clone()).or_default();
+            made.push(id.clone());
+            change.calls.push(by.clone());
+            let has_failed = None;
+            let made = Made {
+                by,
+                what,
+                has_failed,
+            };
+            self.made.insert(id.clone(), made);
+        }
+        change.calls.push(id);
+    }
+
     /// Whether it goes on in the background.
     pub(crate) fn is_job(&self, call: &str) -> bool {
         let mut jobs = self.jobs.values();
         jobs.any(|job| job.call == call && !job.is_over)
     }
 
-    /// `background_done`. It usually has a record before that, which says more.
+    /// `tool_done` of a job. It usually has a record before that, which says more.
     pub(crate) fn job_ended(&mut self, call: &str) {
         if self.end_job(call) {
             self.outcomes.remove(call);
             self.ended.insert(call.to_owned());
         }
-    }
-
-    /// `background_lost`.
-    pub(crate) fn job_lost(&mut self, call: String, reason: &str) {
-        self.end_job(&call);
-        self.settle(call, Outcome::lost(reason));
     }
 
     /// Whether it still ran.
@@ -476,6 +521,22 @@ impl Journal {
                 self.ended.insert(call.clone());
                 change.calls.push(call);
             }
+            Record::Call { id, op } => match op {
+                CallOp::Opened {
+                    parent,
+                    tool,
+                    summary,
+                } => self.open_call(id, parent, format!("{tool} {summary}"), change),
+                CallOp::Ended { is_error } => {
+                    if let Some(made) = self.made.get_mut(&id) {
+                        made.has_failed = Some(is_error);
+                        change.calls.push(made.by.clone());
+                    }
+                    self.ended.insert(id.clone());
+                    change.calls.push(id);
+                }
+                CallOp::Unknown => {}
+            },
             Record::Title { title } => self.title = Some(title),
             Record::Usage { models } => self.cost = cost_of(&models),
             Record::Meta {

@@ -1,7 +1,7 @@
 use crate::support;
 use crate::support::BUNDLE;
 use crossterm::event::{KeyCode, KeyModifiers};
-use makima_agent::agent::tool_dispatch;
+use makima_agent::calls::ModelCall;
 use makima_agent::context::RootContext;
 use makima_agent::permissions::{PERMISSION_DENIED_PREFIX, PermissionAnswer, PermissionManager};
 use makima_agent::prompt::{PromptId, ResolvedSlots, Slot, SlotEntry};
@@ -13,11 +13,12 @@ use makima_agent::tools::hook::{
 use makima_agent::tools::offload::OffloadStore;
 #[cfg(unix)]
 use makima_agent::tools::offload::{INSPECTION_ADVICE, MAX_OFFLOAD_FILE_BYTES};
+use makima_agent::tools::test_support::run_as;
 use makima_agent::tools::truncation::LINE_CUT_PREFIX;
 use makima_agent::tools::{
     BUILTIN_TOOLS, BoxFuture, CallOrigin, Deadline, DescriptionContext, ExecFuture, HeaderFuture,
     HeaderResult, ParseError, QuestionMode, Tool, ToolAudience, ToolContext, ToolExecResult,
-    ToolFilter, ToolInvocation, ToolLive, ToolRegistry, ToolSource, TurnToolBindings,
+    ToolFilter, ToolInvocation, ToolRegistry, ToolSource, TurnToolBindings,
     format_line_truncated_marker, test_support::stub_ctx_with, timeout_annotation,
 };
 use makima_agent::{
@@ -31,10 +32,10 @@ use makima_config::{
 };
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::agent_errors::AgentApiError;
-use makima_lua::test_support::EventHandleTestExt;
 use makima_lua::test_support::bounded;
+use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 use makima_lua::test_support::{HANG_GUARD, poll_until_within};
-use makima_lua::test_support::{InMemoryFs, InMemoryOffloadBackend, run_command, wait_for_buf};
+use makima_lua::test_support::{InMemoryFs, InMemoryOffloadBackend, run_command};
 use makima_lua::test_support::{
     MAX_INFLIGHT_TOOLS, NO_OFFLOAD_STORE_MSG, OUTPUT_HOOKED_MSG, RESERVED_STRATEGY_ERROR,
 };
@@ -386,7 +387,7 @@ fn configured_shell_is_used_when_builtins_load(
             ProjectConfig::for_project(&ctx.cwd),
             Arc::default(),
         ));
-        let done = smol::block_on(tool_dispatch::run(
+        let done = smol::block_on(run_as(
             SHELL_PROBE_ID.to_owned(),
             "bash",
             &input,
@@ -421,7 +422,7 @@ fn configured_shell_is_used_when_builtins_load(
             ProjectConfig::for_project(&ctx.cwd),
             Arc::default(),
         ));
-        let done = smol::block_on(tool_dispatch::run(
+        let done = smol::block_on(run_as(
             SHELL_PROBE_ID.to_owned(),
             "bash",
             &json!({ "command": ALIAS }),
@@ -467,7 +468,7 @@ fn recv_live_buf(
     id: &str,
 ) -> Option<Arc<makima_agent::SharedBuf>> {
     rx.drain().find_map(|env| match env.event {
-        makima_agent::AgentEvent::LiveToolBuf { id: got, body } if got == id => Some(body),
+        makima_agent::AgentEvent::LiveToolBuf { call, body } if call.id == id => Some(body),
         _ => None,
     })
 }
@@ -646,7 +647,7 @@ mod nested_bash {
     }
 
     fn dispatch_bash_probe(ctx: &ToolContext, tool: &str) -> String {
-        let done = smol::block_on(tool_dispatch::run(
+        let done = smol::block_on(run_as(
             NESTED_BASH_ID.to_owned(),
             tool,
             &json!({ "command": seq_command(1) }),

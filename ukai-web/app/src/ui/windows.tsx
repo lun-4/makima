@@ -1,7 +1,7 @@
 // Windows, bars and toasts of plugins, which run in the thread's worker. They are lines of styled
 // text, and what the user does with them goes back as events.
 
-import { type KeyboardEvent, type MouseEvent, useEffect, useLayoutEffect, useRef } from "react";
+import { type KeyboardEvent, type MouseEvent, type ReactNode, useEffect, useLayoutEffect, useRef } from "react";
 import type { BarSpan, KeyCode, KeyEvent, ToastEntry, WindowEvent } from "../generated/makima.ts";
 import { ONLY, type WindowState, surface, surfaces, touch } from "../surfaces.ts";
 import { secondsSince, useSeconds } from "./parts.tsx";
@@ -221,13 +221,14 @@ export function Windows({ here }: { here: Here }) {
   ));
 }
 
-function Span({ span: { kind, style } }: { span: BarSpan }) {
+function Span({ span: { kind, style, bold, dim } }: { span: BarSpan }) {
   let text = "";
   if (kind === "spinner") text = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[Math.floor(Date.now() / 1000) % 10] ?? "";
   else if ("text" in kind) text = kind.text;
   else if ("countdown_to" in kind) text = `${Math.max(0, Math.ceil((kind.countdown_to - Date.now()) / 1000))}`;
   else text = `${secondsSince(kind.elapsed_since)}s`;
-  return <span style={css(style)}>{text}</span>;
+  const weight = { ...(bold && { fontWeight: "bold" }), ...(dim && { opacity: 0.7 }) };
+  return <span style={{ ...css(style), ...weight }}>{text}</span>;
 }
 
 export function Bar({ here, row }: { here: Here; row: "top" | "bottom" }) {
@@ -238,14 +239,22 @@ export function Bar({ here, row }: { here: Here; row: "top" | "bottom" }) {
       .filter(({ item }) => item.side === of)
       .sort((one, other) => one.item.order - other.item.order)
       .map(({ handle, clickable, item }) => {
-        const content = item.content.map((span, index) => <Span key={index} span={span} />);
-        return clickable ? (
-          <button key={handle} type="button" className="quiet" onClick={() => here.tell(touch("bars", ONLY, { type: "click", handle }))}>
+        const button = (key: number, content: ReactNode, span?: string) => (
+          <button
+            key={key}
+            type="button"
+            className="quiet"
+            onClick={() => here.tell(touch("bars", ONLY, { type: "click", handle, ...(span !== undefined && { span }) }))}
+          >
             {content}
           </button>
-        ) : (
-          <span key={handle}>{content}</span>
         );
+        const hasParts = clickable && item.content.some(({ id }) => id !== undefined);
+        const content = item.content.map((span, index) => {
+          const shown = <Span key={index} span={span} />;
+          return hasParts && span.id !== undefined ? button(index, shown, span.id) : shown;
+        });
+        return clickable && !hasParts ? button(handle, content) : <span key={handle}>{content}</span>;
       });
   if (!items.length) return null;
   return (

@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use crate::click::{ClickTarget, HitTarget, PickerId, ScrollOwner, Surface};
 use crate::components::bar::{self, BarRows};
 use crate::components::input::Placeholder;
@@ -7,7 +9,7 @@ use crate::components::split_layout::{MIN_CHAT_ROWS, SplitLayout, SplitReq, carv
 use crate::components::toasts::{self, PlacedToast};
 use crate::selection::{self, SelectableZone, SelectionZone, ZoneRegistry};
 use crate::theme;
-use makima_lua::{BarRow, Split};
+use makima_lua::{BarEntry, BarRow, Split};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
@@ -18,22 +20,6 @@ use super::{App, Mode, mouse::MIDDLE_SCROLL_ANCHOR};
 
 #[cfg(test)]
 mod test_support;
-
-const SUBAGENT_INPUT_HINT: &str = "sends to this subagent \u{b7} TAB mode \u{b7} ESC cancel";
-const DESPAWNED_SUBAGENT_INPUT_HINT: &str =
-    "DESPAWNED \u{b7} sends to this subagent \u{b7} TAB mode \u{b7} ESC cancel";
-
-/// Target hint shown under the input box so a user typing on a subagent chat
-/// knows their Enter goes to that subagent, not the main agent.
-fn subagent_input_hint(is_subagent: bool, despawned: bool) -> Option<Line<'static>> {
-    is_subagent.then(|| {
-        Line::from(if despawned {
-            DESPAWNED_SUBAGENT_INPUT_HINT
-        } else {
-            SUBAGENT_INPUT_HINT
-        })
-    })
-}
 
 struct ViewLayout {
     msg_area: Rect,
@@ -54,7 +40,7 @@ struct ViewLayout {
 impl App {
     pub fn view(&mut self, frame: &mut Frame) {
         self.hits.clear();
-        self.bar_rects.clear();
+        self.bar_items.clear();
         self.float_mgr.begin_frame();
         self.sync_focused_queue();
         let form_visible = self.permission_active() || self.plan_form_active();
@@ -182,7 +168,9 @@ impl App {
         let bottom_takeover = form_visible || below_active;
         let max_bottom = inner.height.saturating_sub(MIN_CHAT_ROWS);
         let bottom_height = if permission_open {
-            self.permission_prompt.height(inner.width).min(max_bottom)
+            self.permission_prompt
+                .height(inner.width, self.permission_asker().as_ref())
+                .min(max_bottom)
         } else if below_active {
             0
         } else if form_visible {
@@ -272,33 +260,63 @@ impl App {
             };
             (area, placed)
         });
-        let hovered = match self.hover {
-            Some(ClickTarget::BarItem(handle)) => Some(handle),
-            _ => None,
-        };
         for (area, placed) in &bars {
-            bar::render(frame.buffer_mut(), *area, placed, &clock, hovered);
+            bar::render(frame.buffer_mut(), *area, placed, &clock, self.hover);
             for item in placed {
-                let rect = item.rect(*area);
-                self.bar_rects.push((item.entry.handle, rect));
-                if item.entry.clickable {
-                    self.hits
-                        .push(rect, ClickTarget::BarItem(item.entry.handle));
-                }
+                self.bar_items.push(item.drawn(*area));
+                item.hits(*area, &clock, |rect, target| self.hits.push(rect, target));
             }
         }
+        self.bar_drawn = Some(Arc::clone(&snapshot));
+    }
+
+    /// The bar items in the last frame, each with its data as it was drawn,
+    /// which a newer snapshot may have replaced since.
+    pub(crate) fn drawn_bar_items(&self) -> impl Iterator<Item = (&bar::Drawn, &BarEntry)> {
+        let entries = self
+            .bar_drawn
+            .as_deref()
+            .map_or(&[][..], |snapshot| &snapshot.items[..]);
+        self.bar_items.iter().filter_map(move |drawn| {
+            let entry = entries.iter().find(|entry| entry.handle == drawn.handle)?;
+            Some((drawn, entry.as_ref()))
+        })
+    }
+
+    /// Keeps the `over_tasks` bar items live beside the task switcher's
+    /// {popup}.
+    fn raise_bar_items(&mut self, popup: Rect) {
+        let raised: Vec<(u32, Rect)> = self
+            .drawn_bar_items()
+            .filter(|(drawn, entry)| entry.item.over_tasks && !drawn.rect.intersects(popup))
+            .map(|(drawn, _)| (drawn.handle, drawn.rect))
+            .collect();
+        for (handle, rect) in raised {
+            self.hits.raise_bar_item(handle, rect);
+        }
+    }
+
+    /// The id of the bar item span {target} stands for in the last frame.
+    pub(super) fn bar_span_id(&self, target: ClickTarget) -> Option<&str> {
+        let ClickTarget::BarSpan { handle, span } = target else {
+            return None;
+        };
+        let (_, entry) = self
+            .drawn_bar_items()
+            .find(|(drawn, _)| drawn.handle == handle)?;
+        entry.item.span(span)?.id.as_deref()
     }
 
     /// Where the bar item with {handle} sits in the last frame, clickable or
     /// not.
     pub(super) fn bar_item_rect(&self, handle: u32) -> Option<Rect> {
-        self.bar_rects
+        self.bar_items
             .iter()
-            .find(|(placed, _)| *placed == handle)
-            .map(|(_, rect)| *rect)
+            .find(|drawn| drawn.handle == handle)
+            .map(|drawn| drawn.rect)
     }
 
-    pub(super) fn resolve_render_chat(&self) -> usize {
+    pub(crate) fn resolve_render_chat(&self) -> usize {
         self.task_picker
             .selected_item()
             .map_or(self.active_chat, |entry| entry.chat_index)
@@ -365,14 +383,10 @@ impl App {
             } else {
                 Placeholder::Blank
             };
-            let panel_hint =
-                subagent_input_hint(!self.is_main_chat(), self.active_subagent_closed())
-                    .or_else(|| {
-                        (self.focused_mode() == Mode::Plan)
-                            .then(|| self.plan_form.hint_line())
-                            .flatten()
-                    })
-                    .or_else(|| self.lua_hint_line());
+            let panel_hint = (self.focused_mode() == Mode::Plan)
+                .then(|| self.plan_form.hint_line())
+                .flatten()
+                .or_else(|| self.lua_hint_line());
             let cwd = self.focused_cwd().to_string_lossy().into_owned();
             let focused = !self.any_overlay_open();
             let buffer = &self.input_box.buffer;
@@ -443,7 +457,10 @@ impl App {
             );
             self.hits
                 .surface(Surface::Permission, layout.bottom_area, false);
-            let hits = self.permission_prompt.view(frame, layout.bottom_area);
+            let asker = self.permission_asker();
+            let hits = self
+                .permission_prompt
+                .view(frame, layout.bottom_area, asker.as_ref());
             self.absorb_hits(hits);
         } else if self.question_active()
             && let Some(rect) = layout.splits.rect(Split::Below)
@@ -479,6 +496,9 @@ impl App {
             self.hits.surface(Surface::Picker(id), rect, true);
             rects.push(rect);
             self.absorb_hits(hits);
+            if id == PickerId::Task {
+                self.raise_bar_items(rect);
+            }
         }
 
         rects
@@ -664,25 +684,5 @@ impl App {
             }
         }
         Some(Line::from(spans))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use ratatui::text::Line;
-
-    use super::{DESPAWNED_SUBAGENT_INPUT_HINT, SUBAGENT_INPUT_HINT, subagent_input_hint};
-
-    #[test]
-    fn subagent_input_hint_cases() {
-        assert_eq!(
-            subagent_input_hint(true, false),
-            Some(Line::from(SUBAGENT_INPUT_HINT))
-        );
-        assert_eq!(
-            subagent_input_hint(true, true),
-            Some(Line::from(DESPAWNED_SUBAGENT_INPUT_HINT))
-        );
-        assert!(subagent_input_hint(false, false).is_none());
     }
 }

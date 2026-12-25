@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tracing::warn;
 
+use crate::calls::{self, CallOp, SavedCalls};
 use crate::plans::{PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanSlot};
 use crate::session_state::{
     ParentLink, SessionStateView, StateChange, StateFoldError, StoredAgentConfig,
@@ -321,7 +322,7 @@ pub struct Session<M, U, T> {
     context_events: ContextEvents,
     history_error: Option<String>,
     pub token_usage: U,
-    tool_outputs: HashMap<String, Arc<T>>,
+    calls: SavedCalls<T>,
     subagent_messages: HashMap<String, Arc<Vec<M>>>,
     subagent_history_epochs: HashMap<String, u64>,
     posts: Vec<StoredPost>,
@@ -488,8 +489,11 @@ pub enum SessionRecord<M, U, T> {
         compacted: bool,
         conversation: Option<ConversationState>,
     },
+    /// The output of a call, from before calls had records of their own.
     #[serde(rename = "out")]
     Out { id: String, d: T },
+    #[serde(rename = "call")]
+    Call { id: String, d: CallOp<T> },
     #[serde(rename = "post")]
     Post { d: StoredPost },
     #[serde(rename = "draft")]
@@ -978,14 +982,21 @@ where
             append_record(&mut buf, event)?;
         }
     }
-    for (id, output) in &session.tool_outputs {
-        append_record(
-            &mut buf,
-            &SessionRecord::<&M, &U, &T>::Out {
-                id: id.clone(),
-                d: output,
-            },
-        )?;
+    for (id, call) in session.calls.iter() {
+        if call.start.is_none()
+            && let Some(output) = call.output()
+        {
+            let id = id.to_owned();
+            append_record(
+                &mut buf,
+                &SessionRecord::<&M, &U, &T>::Out { id, d: output },
+            )?;
+            continue;
+        }
+        for d in calls::ops(call) {
+            let id = id.to_owned();
+            append_record(&mut buf, &SessionRecord::<&M, &U, &T>::Call { id, d })?;
+        }
     }
     for post in &session.posts {
         append_record(
@@ -1286,7 +1297,7 @@ where
     let mut forked_agents = BTreeSet::new();
     let mut agent_messages: BTreeMap<AgentId, Vec<M>> = BTreeMap::new();
     let mut agent_message_ids: BTreeMap<AgentId, Vec<MakimaId>> = BTreeMap::new();
-    let mut tool_outputs = HashMap::new();
+    let mut calls = SavedCalls::default();
     let mut legacy_children = LegacyChildren::default();
     let mut legacy_queue = Vec::new();
     let mut legacy_child_messages = Vec::new();
@@ -1530,9 +1541,8 @@ where
                         }
                     }
                 }
-                SessionRecord::Out { id: out_id, d } => {
-                    tool_outputs.insert(out_id, Arc::new(d));
-                }
+                SessionRecord::Out { id, d } => calls.insert_output(&id, d),
+                SessionRecord::Call { id, d } => calls.apply(&id, d),
                 SessionRecord::Post { d } => posts.push(d),
                 SessionRecord::Draft {
                     agent,
@@ -1659,7 +1669,7 @@ where
         context_events,
         history_error: None,
         token_usage,
-        tool_outputs,
+        calls,
         subagent_messages: child_messages
             .into_iter()
             .map(|(key, messages)| (key, Arc::new(messages)))
@@ -2190,7 +2200,7 @@ where
             context_events: ContextEvents::new(),
             history_error: None,
             token_usage: U::default(),
-            tool_outputs: HashMap::new(),
+            calls: SavedCalls::default(),
             subagent_messages: HashMap::new(),
             subagent_history_epochs: HashMap::new(),
             posts: Vec::new(),
@@ -2487,8 +2497,8 @@ where
         }
     }
 
-    pub fn tool_outputs(&self) -> &HashMap<String, Arc<T>> {
-        &self.tool_outputs
+    pub fn calls(&self) -> &SavedCalls<T> {
+        &self.calls
     }
 
     pub fn subagent_messages(&self) -> &HashMap<String, Arc<Vec<M>>> {
@@ -2626,19 +2636,14 @@ where
         self.touch();
     }
 
-    /// A change under an existing id is not expressible as an append, so it
-    /// voids the cursors; a new id is a pure append.
-    pub fn insert_tool_output(&mut self, id: String, output: T) {
-        if self.tool_outputs.insert(id, Arc::new(output)).is_some() {
-            self.rewrite();
-        } else {
-            self.touch();
-        }
+    pub fn apply_call(&mut self, id: &str, op: CallOp<T>) {
+        self.calls.apply(id, op);
+        self.touch();
     }
 
-    /// Applies the journal's tool outputs to the in-memory projection.
-    pub fn replace_tool_outputs(&mut self, outputs: HashMap<String, Arc<T>>) {
-        self.tool_outputs = outputs;
+    /// Applies the journal's calls to the in-memory projection.
+    pub fn replace_calls(&mut self, calls: SavedCalls<T>) {
+        self.calls = calls;
     }
 
     pub fn subagent_history_snapshot(&self, id: &str) -> Option<HistorySnapshot<M>> {
@@ -2849,94 +2854,6 @@ where
     pub fn add_model_usage(&mut self, model: &ModelId, usage: StoredTokenUsage) {
         *self.usage_by_model.entry(model.clone()).or_default() += usage;
         self.touch();
-    }
-
-    /// Removes state unreachable from the main history, its posts, or live
-    /// children. Child messages and posts can retain further descendants.
-    /// Call only for explicit history edits, not compaction.
-    pub fn prune_orphans(&mut self, tool_ids: impl Fn(&M) -> Vec<String>) {
-        self.prune_orphans_preserving(tool_ids, &[]);
-    }
-
-    pub fn prune_orphans_preserving(
-        &mut self,
-        tool_ids: impl Fn(&M) -> Vec<String>,
-        live_ids: &[String],
-    ) {
-        let previous_counts = (
-            self.subagent_messages.len(),
-            self.subagent_history_epochs.len(),
-            self.posts.len(),
-            self.tool_outputs.len(),
-        );
-        let root = self.message_agent();
-        let mut post_agents: HashMap<Option<&str>, Vec<&str>> = HashMap::new();
-        for stored in &self.posts {
-            let chat = match stored.agent {
-                None => None,
-                Some(agent) if agent == root => None,
-                Some(agent) => {
-                    let Some(record) = self.agents.get(&agent) else {
-                        continue;
-                    };
-                    Some(record.transcript_key.as_str())
-                }
-            };
-            if let Some(subject) = stored.post.agent.as_deref() {
-                let transcript_key = subject
-                    .parse::<AgentId>()
-                    .ok()
-                    .and_then(|id| self.agents.get(&id))
-                    .map_or(subject, |record| record.transcript_key.as_str());
-                post_agents.entry(chat).or_default().push(transcript_key);
-            }
-        }
-        let mut pending: Vec<String> = self
-            .messages
-            .iter()
-            .flat_map(&tool_ids)
-            .chain(live_ids.iter().cloned())
-            .chain(
-                post_agents
-                    .get(&None)
-                    .into_iter()
-                    .flatten()
-                    .map(|id| (*id).to_owned()),
-            )
-            .collect();
-        let mut reachable = HashSet::new();
-        while let Some(id) = pending.pop() {
-            if !reachable.insert(id.clone()) {
-                continue;
-            }
-            if let Some(messages) = self.subagent_messages.get(&id) {
-                pending.extend(messages.iter().flat_map(&tool_ids));
-            }
-            if let Some(agents) = post_agents.get(&Some(id.as_str())) {
-                pending.extend(agents.iter().map(|id| (*id).to_owned()));
-            }
-        }
-        self.subagent_messages
-            .retain(|id, _| reachable.contains(id));
-        self.posts.retain(|stored| {
-            let agent = stored.agent.unwrap_or(root);
-            agent == root
-                || self
-                    .agents
-                    .get(&agent)
-                    .is_some_and(|record| reachable.contains(&record.transcript_key))
-        });
-        self.tool_outputs.retain(|id, _| reachable.contains(id));
-        if previous_counts
-            != (
-                self.subagent_messages.len(),
-                self.subagent_history_epochs.len(),
-                self.posts.len(),
-                self.tool_outputs.len(),
-            )
-        {
-            self.rewrite();
-        }
     }
 
     /// Writes a complete fixture, replacing what the store holds for this

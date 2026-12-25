@@ -46,6 +46,9 @@ pub struct ToolBodyParams {
     /// Clicks to replay on the fresh body, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub clicks: Vec<ToolClickTarget>,
+    /// Leaves the body out, for a call that is shown on one line.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub header_only: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

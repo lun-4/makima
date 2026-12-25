@@ -38,6 +38,7 @@ pub use project::{GatedFile, ProjectConfig, policy_grant};
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 50 * 1024;
 pub const DEFAULT_MAX_OUTPUT_LINES: usize = 2000;
 pub const DEFAULT_MAX_LINE_BYTES: usize = 1000;
+pub const DEFAULT_MAX_NESTED_OUTPUT_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_FLASH_DURATION_MS: u64 = 1500;
 pub const DEFAULT_TYPEWRITER_MS_PER_CHAR: u64 = 4;
 pub const DEFAULT_MOUSE_SCROLL_LINES: u32 = 3;
@@ -566,6 +567,7 @@ pub struct UiFileConfig {
     pub scrollbar: Option<bool>,
     pub inline_images: Option<bool>,
     pub copy_markdown: Option<bool>,
+    pub powerline_arrows: Option<bool>,
     pub notifications: Option<NotificationMethod>,
     pub flash_duration_ms: Option<u64>,
     pub typewriter_ms_per_char: Option<u64>,
@@ -593,6 +595,7 @@ impl UiFileConfig {
             scrollbar,
             inline_images,
             copy_markdown,
+            powerline_arrows,
             notifications,
             flash_duration_ms,
             typewriter_ms_per_char,
@@ -740,6 +743,7 @@ file_config! {
         pub max_output_bytes: Option<usize>,
         pub max_output_lines: Option<usize>,
         pub max_line_bytes: Option<usize>,
+        pub max_nested_output_bytes: Option<usize>,
         pub max_continuation_turns: Option<u32>,
         pub max_turn_output: Option<u32>,
         pub max_concurrent_agent_turns: Option<usize>,
@@ -866,6 +870,12 @@ pub struct UiConfig {
     pub copy_markdown: bool,
 
     #[config(
+        default = true,
+        desc = "End message and tool labels in a Powerline arrow, which needs a Nerd Font or a terminal that draws the glyph itself. When off, they end in a plain `>`"
+    )]
+    pub powerline_arrows: bool,
+
+    #[config(
         default = NotificationMethod::Auto,
         ty = "string",
         default_doc = "auto",
@@ -932,6 +942,7 @@ impl UiConfig {
             scrollbar: f.scrollbar.unwrap_or(defaults.scrollbar),
             inline_images: f.inline_images.unwrap_or(defaults.inline_images),
             copy_markdown: f.copy_markdown.unwrap_or(defaults.copy_markdown),
+            powerline_arrows: f.powerline_arrows.unwrap_or(defaults.powerline_arrows),
             notifications: f.notifications.unwrap_or(defaults.notifications),
             flash_duration_ms: f.flash_duration_ms.unwrap_or(defaults.flash_duration_ms),
             typewriter_ms_per_char: f
@@ -1095,6 +1106,9 @@ pub struct AgentConfig {
 
     #[config(default = DEFAULT_MAX_LINE_BYTES, min = MIN_LINE_BYTES, desc = "Max bytes of one line shown by read and grep; longer lines are cut, and write and edit_lines refuse to alter them")]
     pub max_line_bytes: usize,
+
+    #[config(default = DEFAULT_MAX_NESTED_OUTPUT_BYTES, desc = "Max input and output (bytes) a session saves of the calls that one tool call makes, as in batch and code_execution. Past it, their rows stay and their bodies are not saved")]
+    pub max_nested_output_bytes: usize,
 
     #[config(default = DEFAULT_MAX_CONTINUATION_TURNS, min = MIN_MAX_CONTINUATION_TURNS, desc = "Max automatic continuation turns")]
     pub max_continuation_turns: u32,

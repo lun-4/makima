@@ -552,7 +552,7 @@ fn tool_autocmds_follow_the_journal_without_the_event_loop() {
                 assert_eq!(fired, expected);
                 if fired == "ToolDone" {
                     let journaled = manager.journal().projection();
-                    assert!(journaled.tool_outputs.contains_key(ORDERED_CALL));
+                    assert!(journaled.calls.output(ORDERED_CALL).is_some());
                 }
             }
         },
@@ -1619,7 +1619,7 @@ fn a_background_tab_keeps_its_question_until_it_is_focused(wire: bool) {
             .agent_sender()
             .send(Envelope {
                 event: AgentEvent::Question {
-                    id: "question-1".into(),
+                    call: "question-1".into(),
                     ask: pending.key(),
                     questions,
                 },

@@ -125,10 +125,11 @@ fn click_on_scrolled_palette_runs_command_under_pointer() {
 #[test_case(ScrollbarFixture::Split; "passive_split_pinned")]
 #[test_case(ScrollbarFixture::Float; "passive_float_pinned")]
 #[test_case(ScrollbarFixture::Transcript; "transcript")]
+#[test_case(ScrollbarFixture::LongTranscript; "transcript_over_u16_rows")]
 fn scrollbar_drag_survives_each_render(fixture: ScrollbarFixture) {
     let (mut app, owner) = scrollbar_fixture(fixture);
     let selection = scrollbar_selection(&app);
-    app.scroll_owner_to(owner, u16::MAX);
+    app.scroll_owner_to(owner, u32::MAX);
     render_app(&mut app, RENDER_AREA.width, RENDER_AREA.height);
     let bottom = app.scroll_line(owner);
     assert!(bottom > 0);
@@ -208,9 +209,10 @@ fn scrollbar_drag_survives_each_render(fixture: ScrollbarFixture) {
 #[test_case(ScrollbarFixture::Split; "passive_split")]
 #[test_case(ScrollbarFixture::Float; "passive_float")]
 #[test_case(ScrollbarFixture::Transcript; "transcript")]
+#[test_case(ScrollbarFixture::LongTranscript; "transcript_over_u16_rows")]
 fn scrollbar_track_jumps_and_release_uses_final_coordinates(fixture: ScrollbarFixture) {
     let (mut app, owner) = scrollbar_fixture(fixture);
-    app.scroll_owner_to(owner, u16::MAX);
+    app.scroll_owner_to(owner, u32::MAX);
     render_app(&mut app, RENDER_AREA.width, RENDER_AREA.height);
     let bottom = app.scroll_line(owner);
     let selection = scrollbar_selection(&app);
@@ -327,7 +329,6 @@ fn rendered_upper_surface_blocks_covered_picker_and_wheel(surface: u8) {
             app.permission_prompt.open(
                 makima_config::ToolKey::native(PERM_TOOL),
                 vec![PERM_SCOPE.into()],
-                None,
             );
             app.active_input = Some(InputKind::Permission);
         }
@@ -581,7 +582,6 @@ fn click_permission_hint_answers() {
     app.permission_prompt.open(
         makima_config::ToolKey::native("bash"),
         vec!["execute".into()],
-        None,
     );
     app.active_input = Some(crate::app::InputKind::Permission);
     render_app(&mut app, 100, 40);
@@ -1262,7 +1262,7 @@ fn scroll_preserves_dragging_and_updates_cursor() {
     );
 
     let (start, end) = app.selection_state.as_ref().unwrap().sel().normalized();
-    let anchor_row = scroll_before as u32 + DRAG_ROW as u32;
+    let anchor_row = scroll_before + DRAG_ROW as u32;
     assert_eq!(start.row, anchor_row, "anchor keeps its doc row");
     assert_eq!(
         end.row,
@@ -1491,7 +1491,7 @@ fn copy_typed_completion_destination_policy(
 
 #[test_case(42, false ; "restores_scroll_position")]
 #[test_case(0,  true  ; "restores_auto_scroll")]
-fn search_escape_restores_scroll(scroll_top: u16, auto_scroll: bool) {
+fn search_escape_restores_scroll(scroll_top: u32, auto_scroll: bool) {
     let mut app = test_app();
     app.active_chat().restore_scroll(scroll_top, auto_scroll);
 

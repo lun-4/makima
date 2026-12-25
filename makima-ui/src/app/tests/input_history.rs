@@ -2,7 +2,7 @@ use makima_storage::store::HistoryEntry;
 use test_case::test_case;
 
 use super::*;
-use crate::app::queue::NO_SUBAGENT_ERR;
+use crate::app::queue::CLOSED_AGENT_ERR;
 use makima_agent::journal::Draft;
 use makima_domain::id::MakimaId;
 use makima_lua::LuaPort;
@@ -95,9 +95,10 @@ fn a_prompt_waiting_for_its_agent_stays_in_the_input() {
     app.active_chat = 1;
     close_input_child(app, &info);
     app.active_chat = 0;
-} => Err(NO_SUBAGENT_ERR) ; "closed")]
+} => Err(CLOSED_AGENT_ERR) ; "closed")]
 #[test_case(|app, child| {
     app.chats.retain(|chat| chat.agent_id != Some(child));
+    app.agent_chat_index.remove(&child);
 } => Err(FLASH_NO_AGENT_CHAT) ; "without_a_chat")]
 fn recall_behind_the_front_chat_depends_on_the_agent_that_asked(
     change: fn(&mut App, AgentId),

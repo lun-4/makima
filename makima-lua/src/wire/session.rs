@@ -17,6 +17,7 @@ use futures::future::BoxFuture;
 use futures::stream::{FuturesUnordered, StreamExt};
 use futures_lite::future::{or, pending};
 use makima_agent::actor::ActorEvent;
+use makima_agent::calls::{CallRef, RunningCalls};
 use makima_agent::journal::{
     Cursor, Head, JournalMessage, JournalReplica, JournalSubscription, Pace, ReplicaError,
     SessionJournalSnapshot, SubscribeError,
@@ -88,8 +89,8 @@ use super::asks::{AskAnswer, AskNews, AskOutlet, AskSource, Asks, Effect, Sessio
 use super::call::{BodySink, HostRequest};
 use super::config::ShownConfig;
 use super::convert::event::{
-    actor_event, agent_event, root_news, subagent_info, wire_event, wire_subagent, wire_work,
-    work_identity,
+    actor_event, agent_event, live_tool_buf, root_news, subagent_info, wire_event, wire_subagent,
+    wire_work, work_identity,
 };
 use super::convert::input::{question, wire_content, wire_incarnation};
 use super::convert::model::{model_capabilities, model_listing, wire_tier};
@@ -551,13 +552,13 @@ impl SessionStream {
         } = envelope;
         let agent = subagent.as_ref().map(|subagent| subagent.agent_id);
         let event = match event {
-            AgentEvent::LiveToolBuf { id, body } => {
-                let buffer = self.bufs.follow((agent, id.clone()), body);
-                SessionEvent::LiveToolBuf { id, buffer }
+            AgentEvent::LiveToolBuf { call, body } => {
+                let buffer = self.bufs.follow(agent, &call, body);
+                live_tool_buf(call, buffer)
             }
             event => {
-                if let AgentEvent::ToolDone(done) | AgentEvent::BackgroundDone(done) = &event {
-                    self.flush_buffer(&(agent, done.id.clone()))?;
+                if let AgentEvent::ToolDone(done) = &event {
+                    self.flush_buffer(&(agent, done.call.id.clone()))?;
                 }
                 self.bufs.calls.observe(agent, &event);
                 let Some(event) = wire_event(event)? else {
@@ -761,6 +762,8 @@ struct CallBufs<T> {
 
 struct CallBuf<T> {
     buf: T,
+    /// The outermost call around it.
+    root: String,
     /// Goes on after its turn.
     moved: bool,
 }
@@ -779,23 +782,23 @@ impl<T> CallBufs<T> {
         self.bufs.get_mut(key).map(|call| &mut call.buf)
     }
 
-    fn is_running(&self, key: &BufKey) -> bool {
-        self.bufs.contains_key(key) && !self.warm.contains(key)
-    }
-
-    fn follow(&mut self, key: BufKey, buf: T) {
+    fn follow(&mut self, agent: Option<AgentId>, call: &CallRef, buf: T) {
+        let key = (agent, call.id.clone());
         self.warm.retain(|warm| *warm != key);
-        self.bufs.insert(key, CallBuf { buf, moved: false });
+        let moved = self
+            .bufs
+            .values()
+            .any(|other| other.moved && other.root == call.root);
+        let root = call.root.clone();
+        self.bufs.insert(key, CallBuf { buf, root, moved });
     }
 
     fn observe(&mut self, agent: Option<AgentId>, event: &AgentEvent) {
         match event {
-            AgentEvent::ToolDone(done) | AgentEvent::BackgroundDone(done) => {
-                self.finish((agent, done.id.clone()));
-            }
-            AgentEvent::ToolMoved { id, .. } => {
-                if let Some(call) = self.bufs.get_mut(&(agent, id.clone())) {
-                    call.moved = true;
+            AgentEvent::ToolDone(done) => self.finish((agent, done.call.id.clone())),
+            AgentEvent::ToolMoved { call, .. } => {
+                for buf in self.bufs.values_mut() {
+                    buf.moved |= buf.root == call.root;
                 }
             }
             // A cancelled call ends with its turn, without a result.
@@ -852,7 +855,12 @@ impl ToolBuf {
 }
 
 impl ToolBufs {
-    fn follow(&mut self, key: BufKey, buf: Arc<SharedBuf>) -> BufferSnapshot {
+    fn follow(
+        &mut self,
+        agent: Option<AgentId>,
+        call: &CallRef,
+        buf: Arc<SharedBuf>,
+    ) -> BufferSnapshot {
         let lines = buf.read();
         let shown = BufferSnapshot {
             version: 0,
@@ -860,7 +868,8 @@ impl ToolBufs {
         };
         self.last_generation += 1;
         self.calls.follow(
-            key.clone(),
+            agent,
+            call,
             ToolBuf {
                 buf,
                 shown: shown.clone(),
@@ -868,7 +877,7 @@ impl ToolBufs {
                 generation: self.last_generation,
             },
         );
-        self.watch(&key, Instant::now());
+        self.watch(&(agent, call.id.clone()), Instant::now());
         shown
     }
 
@@ -979,7 +988,7 @@ pub enum SessionNews {
     Dropped(DroppedPrompt),
     /// The connection was lost and is back. The projection is complete, but
     /// events in between were missed, so what was drawn from them is void.
-    Resumed,
+    Resumed(Box<RunningCalls>),
 }
 
 /// Rebuilds one session from the lines about it.
@@ -995,6 +1004,7 @@ pub(super) struct SessionReceiver {
     changed: flume::Sender<()>,
     subagents: HashMap<AgentId, SubagentInfo>,
     bufs: CallBufs<ShownBuffer>,
+    running: RunningCalls,
     /// The worker's stream for this subscription began. What comes earlier is
     /// of the one before.
     started: bool,
@@ -1013,9 +1023,6 @@ struct Parted {
     answers: HashMap<AnswerKey, AskAnswer>,
     inputs: HashSet<AgentId>,
     configs: HashSet<AgentId>,
-    /// Of calls that run on. The client draws the session anew once it goes on,
-    /// and only then has a place for them.
-    bufs: Vec<(BufKey, Box<Envelope>)>,
 }
 
 impl SessionReceiver {
@@ -1060,6 +1067,7 @@ impl SessionReceiver {
             });
         }
         self.mirror.mending.store(false, Ordering::Release);
+        self.running = RunningCalls::default();
         let parted = self.parted.get_or_insert_default();
         parted.asks.extend(self.asks.drain().map(|(ask, _)| ask));
         parted.asks.extend(self.given.keys());
@@ -1087,7 +1095,6 @@ impl SessionReceiver {
             answers,
             inputs,
             configs,
-            bufs,
         }) = self.parted.take()
         else {
             return;
@@ -1103,12 +1110,8 @@ impl SessionReceiver {
         for ask in asks.into_iter().filter(|ask| !answers.contains_key(ask)) {
             self.tell(AskNews::Withdrawn(ask));
         }
-        let _ = self.events.send(SessionNews::Resumed);
-        for (key, news) in bufs {
-            if self.bufs.is_running(&key) {
-                let _ = self.events.send(SessionNews::Agent(news));
-            }
-        }
+        let running = Box::new(self.running.clone());
+        let _ = self.events.send(SessionNews::Resumed(running));
         self.wake();
     }
 
@@ -1281,26 +1284,20 @@ impl SessionReceiver {
         let mirror = &self.mirror;
         let bufs = &mut self.bufs;
         let rewound = |last| mirror.rewound(agent, last);
-        let event = agent_event(event, rewound, |id, buffer| {
+        let event = agent_event(event, rewound, |call, buffer| {
             let shown = ShownBuffer::new(buffer);
             let lines = shown.lines();
-            bufs.follow((agent, id.to_owned()), shown);
+            bufs.follow(agent, call, shown);
             lines
         })?;
         bufs.observe(agent, &event);
+        self.running.observe(agent, &event);
         let news = Box::new(Envelope {
             event,
             subagent,
             identity: work.map(work_identity),
         });
-        match (&mut self.parted, &news.event) {
-            (Some(parted), AgentEvent::LiveToolBuf { id, .. }) => {
-                parted.bufs.push(((agent, id.clone()), news));
-            }
-            _ => {
-                let _ = self.events.send(SessionNews::Agent(news));
-            }
-        }
+        let _ = self.events.send(SessionNews::Agent(news));
         Ok(())
     }
 
@@ -1617,6 +1614,7 @@ fn ends(session_id: String) -> (SessionReceiver, Inbound) {
         changed: changed_tx,
         subagents: HashMap::new(),
         bufs: CallBufs::default(),
+        running: RunningCalls::default(),
         started: false,
         given: HashMap::new(),
         parted: None,

@@ -6702,12 +6702,8 @@ fn moved_call_retires_only_its_suspension(stop: bool) {
         };
         let other = observe();
         let call = crate::CallScope::new(
-            "call".into(),
-            "task_wait".into(),
-            String::new(),
-            None,
+            crate::calls::ModelCall::stub("call", "task_wait"),
             &CancelToken::none(),
-            None,
         );
         let mut wait = Box::pin(observe().wait_for_call(&call));
         rx.recv_async().await.unwrap(); // The child holds the only permit.

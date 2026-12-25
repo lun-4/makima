@@ -26,11 +26,38 @@ pub(crate) enum Break {
 /// ratatui reports nothing, because that is what makima's layout expects.
 ///
 /// Public so `benches/wrap.rs` can race it against `Paragraph::line_count`.
-pub fn total_rows(lines: &[Line<'_>], width: u16) -> u16 {
+pub fn total_rows(lines: &[Line<'_>], width: u16) -> u32 {
     let mut measure = Measure::new(width);
-    lines
-        .iter()
-        .fold(0, |rows, line| rows.saturating_add(measure.rows(line)))
+    lines.iter().map(|line| measure.rows(line)).sum()
+}
+
+/// The part of `lines` that draws `height` rows from row `top` on, and how far
+/// to scroll into it. ratatui scrolls by `u16`, so taller text has to be cut to
+/// what is on screen before it is drawn.
+pub(crate) fn window<'a, 'b>(
+    lines: &'a [Line<'b>],
+    width: u16,
+    top: u32,
+    height: u16,
+) -> (&'a [Line<'b>], u16) {
+    let mut measure = Measure::new(width);
+    let mut scroll = top;
+    let mut start = 0;
+    while let Some(line) = lines.get(start) {
+        let rows = measure.rows(line);
+        if rows > scroll {
+            break;
+        }
+        scroll -= rows;
+        start += 1;
+    }
+    // Every line draws at least one row, so this many reach the last row even
+    // when only the end of the first one shows.
+    let end = lines.len().min(start + usize::from(height) + 1);
+    (
+        &lines[start..end],
+        u16::try_from(scroll).unwrap_or(u16::MAX),
+    )
 }
 
 /// Measures one line at a time, keeping the scan machine between them, so a
@@ -48,7 +75,7 @@ impl Measure {
         }
     }
 
-    pub(crate) fn rows(&mut self, line: &Line<'_>) -> u16 {
+    pub(crate) fn rows(&mut self, line: &Line<'_>) -> u32 {
         self.scan
             .as_mut()
             .map_or(1, |scan| scan.run(line, &mut |_| {}))
@@ -83,13 +110,13 @@ pub(crate) fn breaks(line: &Line<'_>, width: u16, mut on_break: impl FnMut(Break
     }
 }
 
-pub(crate) fn index_at(line: &Line<'_>, width: u16, row: u16, col: u16) -> usize {
+pub(crate) fn index_at(line: &Line<'_>, width: u16, row: u32, col: u16) -> usize {
     grapheme_at(line, width, row, col).start
 }
 
 /// The bytes of `line` that are drawn in one cell. Past the end of a row, an empty range
 /// after its last grapheme.
-pub(crate) fn grapheme_at(line: &Line<'_>, width: u16, row: u16, col: u16) -> Range<usize> {
+pub(crate) fn grapheme_at(line: &Line<'_>, width: u16, row: u32, col: u16) -> Range<usize> {
     if width == 0 {
         return 0..0;
     }
@@ -230,12 +257,12 @@ impl Scan {
         };
     }
 
-    fn run(&mut self, line: &Line<'_>, on_break: &mut impl FnMut(Break)) -> u16 {
+    fn run(&mut self, line: &Line<'_>, on_break: &mut impl FnMut(Break)) -> u32 {
         self.reset();
 
-        let mut rows = 0u16;
+        let mut rows = 0;
         let mut broke = |kind| {
-            rows = rows.saturating_add(1);
+            rows += 1;
             on_break(kind);
         };
 
@@ -260,7 +287,7 @@ impl Scan {
         }
 
         if !self.line_empty || !self.whitespace.is_empty() || !self.word_empty {
-            rows = rows.saturating_add(1);
+            rows += 1;
         }
         rows.max(1)
     }
@@ -334,7 +361,7 @@ impl Scan {
 
 #[cfg(test)]
 mod tests {
-    use super::{Break, breaks, index_at, total_rows};
+    use super::{Break, breaks, index_at, total_rows, window};
     use ratatui::buffer::{Buffer, CellWidth};
     use ratatui::layout::{Position, Rect};
     use ratatui::style::{Color, Style};
@@ -369,10 +396,10 @@ mod tests {
         "carriage\r\nreturn cluster",
     ];
 
-    fn ratatui_rows(lines: &[Line<'_>], width: u16) -> u16 {
+    fn ratatui_rows(lines: &[Line<'_>], width: u16) -> u32 {
         Paragraph::new(lines.to_vec())
             .wrap(Wrap { trim: false })
-            .line_count(width) as u16
+            .line_count(width) as u32
     }
 
     fn corpus_lines() -> Vec<Line<'static>> {
@@ -416,13 +443,48 @@ mod tests {
         }
     }
 
+    fn drawn(lines: &[Line<'_>], scroll: u16, area: Rect) -> Buffer {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, area.width * 2, area.height));
+        Paragraph::new(lines.to_vec())
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0))
+            .render(area, &mut buffer);
+        buffer
+    }
+
+    #[test]
+    fn window_draws_what_scrolling_all_the_lines_draws() {
+        let lines = corpus_lines();
+        for width in [3, 10, 40] {
+            for height in [1, 7] {
+                let area = Rect::new(0, 0, width, height);
+                for top in 0..=total_rows(&lines, width) as u16 {
+                    let (visible, scroll) = window(&lines, width, top.into(), height);
+                    assert_eq!(
+                        drawn(visible, scroll, area),
+                        drawn(&lines, top, area),
+                        "width {width}, height {height}, top {top}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn window_reaches_rows_past_u16() {
+        let last = usize::from(u16::MAX) + 10;
+        let lines: Vec<Line<'_>> = (0..=last).map(|i| Line::from(i.to_string())).collect();
+        let (visible, scroll) = window(&lines, 80, last as u32, 5);
+        assert_eq!((visible, scroll), (&lines[last..], 0));
+    }
+
     /// Canaries for a ratatui change the differential test would happily follow,
     /// plus the zero width case where we differ on purpose.
     #[test_case(&["hello", "world"],  0, 2 ; "zero_width_returns_line_count")]
     #[test_case(&["", "a", ""],      40, 3 ; "empty_lines_count_as_one")]
     #[test_case(&[&"a".repeat(80)],  80, 1 ; "exactly_width_no_wrap")]
     #[test_case(&[&"a".repeat(81)],  80, 2 ; "one_over_width_wraps")]
-    fn total_rows_cases(input: &[&str], width: u16, expected: u16) {
+    fn total_rows_cases(input: &[&str], width: u16, expected: u32) {
         let lines: Vec<Line<'_>> = input.iter().copied().map(Line::from).collect();
         assert_eq!(total_rows(&lines, width), expected);
     }
@@ -494,7 +556,7 @@ mod tests {
                                 .collect::<String>()
                                 .len();
                             assert_eq!(
-                                index_at(&line, width, row, inside),
+                                index_at(&line, width, row.into(), inside),
                                 expected,
                                 "{text:?}, width {width}, row {row}, col {inside}"
                             );
@@ -508,7 +570,7 @@ mod tests {
                             .collect::<String>()
                             .len();
                         assert_eq!(
-                            index_at(&line, width, row, width),
+                            index_at(&line, width, row.into(), width),
                             expected,
                             "row end of {text:?}, width {width}, row {row}"
                         );

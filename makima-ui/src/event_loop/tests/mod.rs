@@ -77,6 +77,7 @@ use crate::command_runtime::CommandRuntime;
 use crate::workers::WorkerLink;
 
 mod bars;
+mod calls;
 mod commands;
 mod config;
 mod discovery;

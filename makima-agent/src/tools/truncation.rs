@@ -4,6 +4,10 @@
 pub const LINE_TRUNCATED_PREFIX: &str = "[line truncated";
 pub const LEGACY_LINE_TRUNCATED_MARKER: &str = "[line truncated]";
 pub const FILE_TRUNCATED_MARKER: &str = "[file truncated]";
+/// Starts each form of the note about a cut file.
+pub(crate) const FILE_TRUNCATED_PREFIX: &str = "[file truncated";
+/// Sets a note about a cut apart from the text above it.
+pub(crate) const NOTE_SEPARATOR: &str = "\n\n";
 pub const LINE_CUT_PREFIX: &str = "[line cut: ";
 
 pub fn format_line_truncated_marker(hidden_bytes: usize) -> String {
@@ -102,7 +106,7 @@ pub fn truncate_file(
     }
     if truncated {
         if !result.is_empty() {
-            result.push_str("\n\n");
+            result.push_str(NOTE_SEPARATOR);
         }
         let cut_here = text.split('\n').count() - emitted;
         result.push_str(&format_file_truncated_marker(
@@ -114,7 +118,7 @@ pub fn truncate_file(
 
 pub fn format_file_truncated_marker(remaining_lines: Option<usize>) -> String {
     match remaining_lines {
-        Some(lines) => format!("[file truncated, {lines} lines remaining]"),
+        Some(lines) => format!("{FILE_TRUNCATED_PREFIX}, {lines} lines remaining]"),
         None => FILE_TRUNCATED_MARKER.to_owned(),
     }
 }

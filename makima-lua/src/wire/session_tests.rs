@@ -11,10 +11,11 @@ use makima_agent::session::SessionEventPump;
 use makima_agent::test_util::MockBackend;
 use makima_agent::{
     ActorWorkIdentity, ActorWorkKind, AgentEvent, AgentId, AgentLimits, AgentManagerHandle,
-    AgentRef, BufferSnapshot, DoneReason, Envelope, HistorySnapshot, ImageMediaType, ImageSource,
-    Post, SharedBuf, SnapshotLine, SubagentInfo, ToolDoneEvent, ToolOutput, ToolRun,
-    ToolStartEvent, TurnCompleteEvent, TurnId, TurnOutcome,
+    AgentRef, Answers, BufferSnapshot, CallRef, DoneReason, Envelope, HistorySnapshot,
+    ImageMediaType, ImageSource, Post, SharedBuf, SnapshotLine, SubagentInfo, ToolDoneEvent,
+    ToolOutput, ToolRun, ToolStartEvent, TurnCompleteEvent, TurnId, TurnOutcome,
 };
+use makima_domain::calls::ChildCalls;
 use makima_domain::id::MakimaId;
 use makima_domain::{ModelId, ModelSettings};
 use makima_providers::{Message as ModelMessage, TokenUsage};
@@ -29,6 +30,7 @@ use crate::{SessionNews, SessionSource, WARM_TOOL_CAP};
 const SESSION: &str = "session";
 const OTHER: &str = "other";
 const CALL: &str = "call";
+const PARENT: &str = "parent";
 const TOOL: &str = "bash";
 const TEXT: &str = "text";
 const COST: f64 = 0.1;
@@ -129,7 +131,7 @@ impl Open {
     fn live_buffer(&self, id: &str) -> (Arc<SharedBuf>, Arc<SharedBuf>) {
         let ours = Arc::new(SharedBuf::new());
         self.send(AgentEvent::LiveToolBuf {
-            id: id.into(),
+            call: id.into(),
             body: Arc::clone(&ours),
         });
         let AgentEvent::LiveToolBuf { body, .. } = self.next().event else {
@@ -180,7 +182,7 @@ fn envelope(event: AgentEvent) -> Envelope {
 
 fn done(id: &str) -> ToolDoneEvent {
     ToolDoneEvent {
-        id: id.into(),
+        call: id.into(),
         tool: TOOL.into(),
         output: ToolOutput::Plain(TEXT.to_owned().into()),
         is_error: false,
@@ -190,6 +192,8 @@ fn done(id: &str) -> ToolDoneEvent {
             input: Arc::new(json!({ "command": TEXT })),
             duration: Duration::from_micros(1500),
         }),
+        cut_short: false,
+        answers: Answers::Turn,
     }
 }
 
@@ -202,18 +206,18 @@ fn snapshot() -> BufferSnapshot {
 }
 
 fn events() -> Vec<AgentEvent> {
-    let id = || CALL.to_owned();
+    let call = || CallRef::outermost(PARENT).child(CALL.to_owned());
     let text = || TEXT.to_owned();
     vec![
         AgentEvent::TextDelta { text: text() },
         AgentEvent::ThinkingDelta { text: text() },
         AgentEvent::ThinkingBlockEnd,
         AgentEvent::ToolPending {
-            id: id(),
+            call: call(),
             name: text(),
         },
         AgentEvent::ToolStart(Box::new(ToolStartEvent {
-            id: id(),
+            call: call(),
             tool: TOOL.into(),
             summary: text(),
             render_header: Some(snapshot()),
@@ -221,24 +225,26 @@ fn events() -> Vec<AgentEvent> {
             input: None,
             raw_input: Some(json!({ "a": 1 })),
             output: Some(ToolOutput::TodoList(Vec::new())),
+            children: Some(ChildCalls::Steps),
         })),
-        AgentEvent::ToolExecutionStart { id: id() },
-        AgentEvent::ToolOutput {
-            id: id(),
-            content: text(),
-        },
+        AgentEvent::ToolExecutionStart { call: call() },
         AgentEvent::ToolDone(Box::new(done(CALL))),
         AgentEvent::ToolMoved {
-            id: id(),
+            call: call(),
             tool: TOOL.into(),
             summary: text(),
         },
-        AgentEvent::BackgroundDone(Box::new(done(CALL))),
-        AgentEvent::BackgroundLost {
-            id: id(),
-            tool: TOOL.into(),
-            reason: text(),
-        },
+        AgentEvent::ToolDone(Box::new(ToolDoneEvent {
+            call: call(),
+            cut_short: true,
+            answers: Answers::Parent,
+            ..done(CALL)
+        })),
+        AgentEvent::ToolDone(Box::new(ToolDoneEvent {
+            answers: Answers::Background,
+            ..done(CALL)
+        })),
+        AgentEvent::ToolBodyCleared { call: call() },
         AgentEvent::TurnComplete(Box::new(TurnCompleteEvent {
             message: ModelMessage::user(text()),
             usage: TokenUsage::default(),
@@ -292,7 +298,7 @@ fn events() -> Vec<AgentEvent> {
         AgentEvent::ControlError { message: text() },
         AgentEvent::Nudge,
         AgentEvent::SubagentHistory {
-            tool_use_id: id(),
+            tool_use_id: CALL.to_owned(),
             history_epoch: 1,
             conversation_id: Some(TEXT.into()),
             messages: vec![ModelMessage::user(text())],
@@ -304,18 +310,18 @@ fn events() -> Vec<AgentEvent> {
             agent: None,
         }),
         AgentEvent::ToolSnapshot {
-            id: id(),
+            call: call(),
             snapshot: snapshot(),
             theme_gen: Some(1),
         },
         AgentEvent::ToolHeaderSnapshot {
-            id: id(),
+            call: call(),
             snapshot: snapshot(),
             theme_gen: None,
             agent: Some(text()),
         },
         AgentEvent::ToolAgentLink {
-            id: id(),
+            call: call(),
             agent: text(),
         },
         AgentEvent::PromptProgress {

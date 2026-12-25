@@ -17,11 +17,12 @@ use crate::components::keybindings::key;
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
 use crate::components::list_view::{ListViewport, SearchLine};
 use crate::components::modal::{CHROME_LINES, Modal};
-use crate::components::scrollbar::{render_vertical_scrollbar, saturating_u16};
+use crate::components::scrollbar::{render_vertical_scrollbar, saturating_u16, saturating_u32};
 use crate::components::truncate::{ELLIPSIS, ellipsize_end};
 use crate::components::{hint_line, is_ctrl};
 use crate::text_buffer::TextBuffer;
 use crate::theme;
+use crate::wrap::total_rows;
 use makima_lua::{WindowKind, WindowSize};
 
 use super::compose::Field;
@@ -223,8 +224,8 @@ impl Rows {
             render_vertical_scrollbar(
                 frame,
                 area,
-                saturating_u16(len),
-                saturating_u16(self.view.offset),
+                saturating_u32(len),
+                saturating_u32(self.view.offset),
             );
         }
     }
@@ -482,9 +483,9 @@ fn boxed(frame: &mut Frame, area: Rect, title: &str, text: &[String], hint: &[(&
         size: &mut WindowSize::new(WindowKind::Dialog),
     };
     let lines: Vec<Line> = text.iter().map(|line| Line::raw(line.clone())).collect();
+    let wrapped = total_rows(&lines, Modal::inner_width(area));
     let text = Paragraph::new(lines).wrap(Wrap { trim: false });
-    let wrapped = saturating_u16(text.line_count(Modal::inner_width(area)));
-    let (_, inner) = modal.render(frame, area, wrapped + CHROME_LINES);
+    let (_, inner) = modal.render(frame, area, wrapped.saturating_add(u32::from(CHROME_LINES)));
     let foot = Rect {
         y: inner.bottom().saturating_sub(1),
         height: 1.min(inner.height),

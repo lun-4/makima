@@ -182,10 +182,16 @@ fn bars(text: &str) -> Vec<Arc<BarEntry>> {
             BarSpan {
                 kind: BarSpanKind::Text(text.into()),
                 style: SpanStyle::Named("accent".into()),
+                bold: true,
+                dim: false,
+                id: Some("segment".into()),
             },
             BarSpan {
                 kind: BarSpanKind::Spinner,
                 style: SpanStyle::Default,
+                bold: false,
+                dim: true,
+                id: None,
             },
             BarSpan {
                 kind: BarSpanKind::CountdownTo(1_700_000_000_123),
@@ -194,12 +200,27 @@ fn bars(text: &str) -> Vec<Arc<BarEntry>> {
                     bold: true,
                     ..InlineStyle::default()
                 }),
+                bold: false,
+                dim: false,
+                id: None,
             },
             BarSpan {
                 kind: BarSpanKind::ElapsedSince(7),
                 style: SpanStyle::Default,
+                bold: false,
+                dim: false,
+                id: None,
             },
         ],
+        shorter: vec![vec![BarSpan {
+            kind: BarSpanKind::Text("short".into()),
+            style: SpanStyle::Default,
+            bold: false,
+            dim: false,
+            id: Some("segment".into()),
+        }]],
+        joined: true,
+        over_tasks: true,
         priority: 70,
         truncate: Some(BarTruncate::Start),
         min_width: 8,
@@ -479,9 +500,10 @@ fn bars_arrive_before_the_action_that_follows_them() {
 fn bar_clicks_reach_the_host() {
     let host = Host::new();
     let loopback = host.attach();
-    loopback.port().click_region(HANDLE);
+    let span = Some("segment".to_owned());
+    loopback.port().click_region(HANDLE, span.clone());
     let clicked = poll_until("bar click", || host.probe.try_recv_bar_click());
-    assert_eq!(clicked, HANDLE);
+    assert_eq!(clicked, (HANDLE, span));
 }
 
 #[test_case(ToastEvent::Dismissed ; "dismissed")]
@@ -500,7 +522,7 @@ fn a_dropped_client_leaves_the_surfaces_for_the_next_one() {
     let gone = host.attach();
     let handle = gone.port();
     drop(gone);
-    handle.click_region(HANDLE);
+    handle.click_region(HANDLE, None);
     host.publish_all(NEW);
     assert_same(&host.attach().surfaces(), &host.readers);
 }

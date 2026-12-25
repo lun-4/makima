@@ -836,6 +836,13 @@ impl Worker {
                     None => Ok(()),
                 }
             }
+            UiAction::FocusAgent(agent) => match self.one_client(asked_by) {
+                Some(client) => {
+                    let focus = ui::UiAction::FocusAgent { agent };
+                    client.out.notify::<UI_ACTION>(&focus)
+                }
+                None => Ok(()),
+            },
             UiAction::WinRestView { scroll_top } => self.request(
                 asked_by,
                 &ui::UiAction::WinRestView { scroll_top },

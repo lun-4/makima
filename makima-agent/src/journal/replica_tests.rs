@@ -11,6 +11,7 @@ use makima_domain::conversation::ConversationState;
 use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_providers::{Message, TokenUsage};
 use makima_storage::StateDir;
+use makima_storage::calls::{CallEnd, CallOp, CallStart};
 use makima_storage::session_state::{
     StateChange, StoredAgentConfig, StoredAgentLifecycle, StoredModeSnapshot, StoredOptions,
     StoredTurnOrigin, StoredTurnResult,
@@ -71,7 +72,7 @@ enum Op {
     },
     Title(u8),
     Draft(Option<u8>),
-    Output(u8),
+    Call(u8),
     Post {
         agent: usize,
     },
@@ -92,7 +93,7 @@ fn op() -> impl Strategy<Value = Op> {
         2 => (agent.clone(), any::<Option<u8>>()).prop_map(|(agent, title)| Op::Revise { agent, title }),
         1 => any::<u8>().prop_map(Op::Title),
         1 => any::<Option<u8>>().prop_map(Op::Draft),
-        1 => any::<u8>().prop_map(Op::Output),
+        1 => any::<u8>().prop_map(Op::Call),
         1 => agent.prop_map(|agent| Op::Post { agent }),
         1 => any::<u32>().prop_map(Op::Usage),
         1 => any::<u8>().prop_map(Op::Config),
@@ -261,10 +262,7 @@ impl Fixture {
                     images,
                 );
             }
-            Op::Output(id) => self.journal.record_tool_output(
-                &id.to_string(),
-                &ToolOutput::Plain("done".to_owned().into()),
-            ),
+            Op::Call(id) => self.call(id),
             Op::Post { agent } => self.journal.record_post(
                 self.agents[agent],
                 Post {
@@ -302,6 +300,26 @@ impl Fixture {
                 version: 1,
                 value: Some(value.into()),
             }),
+        }
+    }
+
+    /// Every other call was made by the one before it. Some still run.
+    fn call(&self, id: u8) {
+        let parent = (id % 2 == 1).then(|| (id - 1).to_string());
+        let nested = parent.is_some();
+        let start = CallStart {
+            parent,
+            tool: "tool".into(),
+            ..CallStart::default()
+        };
+        let end = CallEnd::of(ToolOutput::Plain("done".to_owned().into()));
+        let ended = (!id.is_multiple_of(3)).then_some(CallOp::Ended(end));
+        for op in [CallOp::Opened(start)].into_iter().chain(ended) {
+            if nested {
+                self.journal.record_nested_call(&id.to_string(), op);
+            } else {
+                self.journal.record_call(&id.to_string(), op);
+            }
         }
     }
 
@@ -493,10 +511,7 @@ fn assert_same(live: &SessionJournalSnapshot, replica: &SessionJournalSnapshot) 
     assert_eq!(live.state, replica.state);
     assert_eq!(live.agent_revisions, replica.agent_revisions);
     assert_eq!(live.fold().unwrap(), replica.fold().unwrap());
-    assert_eq!(
-        serde_json::to_value(&*live.tool_outputs).unwrap(),
-        serde_json::to_value(&*replica.tool_outputs).unwrap()
-    );
+    assert_eq!(format!("{:?}", live.calls), format!("{:?}", replica.calls));
     let empty = HistorySnapshot::default();
     for record in live.fold().unwrap().agents.keys() {
         let [live, replica] =

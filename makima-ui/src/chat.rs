@@ -8,14 +8,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::app::COMPACTION_FAILED;
+use crate::call_rows::{CallRows, ToolUse, drawn_by_tools};
 use crate::components::keybindings::key;
+use crate::components::messages::RowName;
 use crate::components::messages::labels::MessageLabels;
-use crate::components::messages::{COMPACTION_TOOL, MessagesPanel, PromptProgress};
-use crate::components::tool_display::append_annotation;
-use crate::components::{
-    DisplayMessage, DisplayRole, LabelOrigin, RetryInfo, ToolRole, ToolStatus,
-};
-use crate::markdown::truncate_output;
+use crate::components::messages::{COMPACTION_TOOL, MessagesPanel, PromptProgress, ScrollPlace};
+use crate::components::{DisplayMessage, DisplayRole, LabelOrigin, RetryInfo};
 
 use crate::selection::Selection;
 #[cfg(test)]
@@ -25,7 +23,7 @@ use makima_agent::{
     AgentEvent, AgentId, BufferSnapshot, CompactionStatus, Post, PostLevel, ToolDoneEvent,
     ToolOutput, ToolStartEvent, TurnId,
 };
-use makima_config::{ToolOutputLines, UiConfig};
+use makima_config::UiConfig;
 use makima_domain::id::MakimaId;
 #[cfg(test)]
 use makima_lua::SplashLines;
@@ -34,6 +32,7 @@ use makima_lua::{RestoreBatch, WinView};
 use makima_providers::{
     ContentBlock, ImageSource, Message, ModelId, ObservationSource, Role, format_tokens,
 };
+use makima_storage::calls::SavedCalls;
 use makima_storage::sessions::StoredPost;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -43,7 +42,6 @@ use crate::repaint::{Cadence, Dirty};
 use crate::theme::ThemesProvider;
 use std::time::SystemTime;
 
-pub(crate) const DONE_TEXT: &str = "Done!";
 /// The argument of the write tool that is the whole file.
 const CONTENT_ARGUMENT: &str = "content";
 pub(crate) const ERROR_TEXT: &str = "Error";
@@ -69,7 +67,7 @@ struct CompactionRow {
 
 fn compaction_row_event(id: String, header: String) -> ToolStartEvent {
     ToolStartEvent {
-        id,
+        call: id.into(),
         tool: Arc::from(COMPACTION_TOOL),
         summary: header,
         render_header: None,
@@ -77,6 +75,7 @@ fn compaction_row_event(id: String, header: String) -> ToolStartEvent {
         input: None,
         raw_input: None,
         output: None,
+        children: None,
     }
 }
 
@@ -194,12 +193,11 @@ impl Chat {
                 self.messages_panel.clear_prompt_progress();
                 self.messages_panel.text_delta(&text);
             }
-            AgentEvent::ToolPending { id, name } => self.messages_panel.tool_pending(id, &name),
+            AgentEvent::ToolPending { call, name } => {
+                self.messages_panel.tool_pending(&call, &name)
+            }
             AgentEvent::ToolStart(e) => self.messages_panel.tool_start(*e),
             AgentEvent::ToolExecutionStart { .. } => {}
-            AgentEvent::ToolOutput { id, content } => {
-                self.messages_panel.tool_output(&id, &content)
-            }
             AgentEvent::ToolDone(e) => {
                 let plan_write = plan_path.filter(|pp| e.wrote_to(pp));
                 let content = plan_write.and_then(|_| written_content(&e));
@@ -281,23 +279,26 @@ impl Chat {
             }
             // The app asks the user itself.
             AgentEvent::PermissionRequest { .. }
+            | AgentEvent::PermissionWithdrawn { .. }
             | AgentEvent::Question { .. }
             | AgentEvent::AuthRequired { .. } => {}
+            AgentEvent::ToolBodyCleared { call } => self.messages_panel.clear_tool_body(&call.id),
             AgentEvent::ToolSnapshot {
-                id,
+                call,
                 snapshot,
                 theme_gen,
             } => {
-                self.messages_panel.tool_snapshot(&id, snapshot, theme_gen);
+                self.messages_panel
+                    .tool_snapshot(&call.id, snapshot, theme_gen);
             }
             AgentEvent::ToolHeaderSnapshot {
-                id,
+                call,
                 snapshot,
                 theme_gen,
                 agent,
             } => {
                 self.messages_panel.tool_header_snapshot(
-                    &id,
+                    &call.id,
                     snapshot,
                     theme_gen,
                     parse_agent_link(agent.as_deref()),
@@ -312,20 +313,18 @@ impl Chat {
                     ));
                 }
             }
-            AgentEvent::BackgroundDone(e) => self.messages_panel.tool_done(*e),
             AgentEvent::HistoryRewound { .. }
             | AgentEvent::SubagentHistory { .. }
             | AgentEvent::SubagentClosed
             | AgentEvent::ToolMoved { .. }
-            | AgentEvent::BackgroundLost { .. }
             | AgentEvent::Post(_)
             | AgentEvent::StreamClosed => {}
-            AgentEvent::LiveToolBuf { id, body } => {
-                self.messages_panel.register_live_buf(id, body);
+            AgentEvent::LiveToolBuf { call, body } => {
+                self.messages_panel.register_live_buf(call.id, body);
             }
-            AgentEvent::ToolAgentLink { id, agent } => {
+            AgentEvent::ToolAgentLink { call, agent } => {
                 if let Some(link) = parse_agent_link(Some(&agent)) {
-                    self.messages_panel.tool_agent_link(&id, link);
+                    self.messages_panel.tool_agent_link(&call.id, link);
                 }
             }
             AgentEvent::PromptProgress {
@@ -356,7 +355,7 @@ impl Chat {
         self.messages_panel.scroll(delta);
     }
 
-    pub fn set_scroll_top(&mut self, top: u16) {
+    pub fn set_scroll_top(&mut self, top: u32) {
         self.messages_panel.set_scroll_top(top);
     }
 
@@ -380,16 +379,25 @@ impl Chat {
         self.messages_panel.enable_auto_scroll();
     }
 
-    pub fn scroll_to_segment(&mut self, segment_index: usize) {
-        self.messages_panel.scroll_to_segment(segment_index);
+    pub fn scroll_to_row(&mut self, row: &RowName) {
+        self.messages_panel.scroll_to_row(row);
     }
 
-    pub fn restore_scroll(&mut self, scroll_top: u16, auto_scroll: bool) {
+    pub fn scroll_place(&self) -> ScrollPlace {
+        self.messages_panel.scroll_place()
+    }
+
+    pub fn return_to(&mut self, place: ScrollPlace) {
+        self.messages_panel.return_to(place);
+    }
+
+    #[cfg(test)]
+    pub fn restore_scroll(&mut self, scroll_top: u32, auto_scroll: bool) {
         self.messages_panel.restore_scroll(scroll_top, auto_scroll);
     }
 
-    pub fn set_highlight_segment(&mut self, idx: Option<usize>) {
-        self.messages_panel.set_highlight_segment(idx);
+    pub fn set_highlight_row(&mut self, row: Option<RowName>) {
+        self.messages_panel.set_highlight_row(row);
     }
 
     pub fn set_accent(&mut self, color: Color) {
@@ -466,7 +474,7 @@ impl Chat {
             .view(frame, area, has_selection, images_visible);
     }
 
-    pub fn scroll_top(&self) -> u16 {
+    pub fn scroll_top(&self) -> u32 {
         self.messages_panel.scroll_top()
     }
 
@@ -474,24 +482,29 @@ impl Chat {
         self.messages_panel.scrollbar_hit()
     }
 
-    pub fn content_len(&self) -> u16 {
+    pub fn content_len(&self) -> u32 {
         self.messages_panel.content_len()
     }
 
-    pub fn scroll_to_line(&mut self, line: u16) {
+    pub fn scroll_to_line(&mut self, line: u32) {
         self.messages_panel.scroll_to_line(line);
     }
 
-    pub fn segment_search_texts(&self) -> Vec<String> {
-        self.messages_panel.segment_search_texts()
+    pub fn search_texts(&self) -> Vec<(RowName, String)> {
+        self.messages_panel.search_texts()
     }
 
     pub fn extract_selection_text(&self, sel: &Selection, msg_area: Rect) -> String {
         self.messages_panel.extract_selection_text(sel, msg_area)
     }
 
+    #[cfg(test)]
     pub fn message_at_row(&self, row: u16, area: Rect) -> Option<&DisplayMessage> {
         self.messages_panel.message_at_row(row, area)
+    }
+
+    pub fn is_text_at(&self, row: u16, col: u16, area: Rect) -> bool {
+        self.messages_panel.is_text_at(row, col, area)
     }
 
     pub fn result_navigation_at(&self, row: u16, area: Rect) -> Option<AgentId> {
@@ -539,6 +552,10 @@ impl Chat {
         self.messages_panel.stream_reset();
     }
 
+    pub fn drop_stream(&mut self) {
+        self.messages_panel.drop_stream();
+    }
+
     pub fn flush(&mut self) {
         self.messages_panel.flush();
     }
@@ -552,6 +569,12 @@ impl Chat {
             );
         }
         self.messages_panel.cancel_in_progress();
+    }
+
+    /// Ends what the closed agent of this chat had running.
+    pub fn stop_all(&mut self) {
+        self.cancel_in_progress();
+        self.messages_panel.stop_all_calls();
     }
 
     fn start_compaction_row(&mut self, strategy: String, context_size: u32) {
@@ -618,13 +641,9 @@ impl Chat {
         self.messages_panel
             .tool_start(compaction_row_event(id.clone(), header));
         self.messages_panel.tool_done(ToolDoneEvent {
-            id,
-            tool: Arc::from(COMPACTION_TOOL),
             output: ToolOutput::Markdown(summary.unwrap_or_default().into()),
             is_error: status != CompactionStatus::Completed,
-            annotation: None,
-            written_path: None,
-            run: None,
+            ..ToolDoneEvent::failed(id, Arc::from(COMPACTION_TOOL), "")
         });
     }
 
@@ -651,19 +670,22 @@ impl Chat {
         self.finished = false;
     }
 
+    pub fn finish(&mut self) {
+        self.finished = true;
+        self.messages_panel.flush();
+    }
+
     pub fn mark_finished(&mut self, role: DisplayRole, text: &str) {
         if self.finished {
             return;
         }
-        self.finished = true;
-        self.messages_panel.flush();
+        self.finish();
         self.messages_panel
             .push(DisplayMessage::new(role, text.into()));
     }
 
     pub fn mark_failed(&mut self, text: &str) {
-        self.finished = true;
-        self.messages_panel.flush();
+        self.finish();
         self.messages_panel
             .push(DisplayMessage::new(DisplayRole::Error, text.into()));
     }
@@ -814,16 +836,32 @@ impl ToolHeadings {
         );
     }
 
-    /// The calls in {messages} without a header.
-    pub(crate) fn missing(&self, messages: &[Message]) -> Vec<String> {
-        messages
-            .iter()
-            .flat_map(|message| &message.content)
+    pub(crate) fn get(&self, id: &str) -> Option<&ToolHeader> {
+        self.0.get(id)
+    }
+
+    /// The calls in {messages}, and those of {saved} under them, without a
+    /// header.
+    pub(crate) fn missing(
+        &self,
+        messages: &[Message],
+        saved: &SavedCalls<ToolOutput>,
+    ) -> Vec<String> {
+        let blocks = messages.iter().flat_map(|message| &message.content);
+        let mut open: Vec<&str> = blocks
             .filter_map(|block| match block {
-                ContentBlock::ToolUse { id, .. } if !self.0.contains_key(id) => Some(id.clone()),
+                ContentBlock::ToolUse { id, .. } => Some(id.as_str()),
                 _ => None,
             })
-            .collect()
+            .collect();
+        let mut missing = Vec::new();
+        while let Some(id) = open.pop() {
+            open.extend(saved.children(id).map(|(child, _)| child));
+            if !self.0.contains_key(id) {
+                missing.push(id.to_owned());
+            }
+        }
+        missing
     }
 }
 
@@ -831,15 +869,12 @@ impl ToolHeadings {
 #[cfg(test)]
 pub fn history_to_display(
     messages: &[Message],
-    tool_outputs: &HashMap<String, Arc<ToolOutput>>,
-    tool_output_lines: &ToolOutputLines,
+    saved: &SavedCalls<ToolOutput>,
     posts: &[&StoredPost],
 ) -> (Vec<DisplayMessage>, Vec<String>) {
     history_to_display_with_notes(
         messages,
-        &ToolHeadings::default(),
-        tool_outputs,
-        tool_output_lines,
+        CallRows::finished(saved),
         posts,
         (&[], &HashMap::new()),
     )
@@ -848,16 +883,13 @@ pub fn history_to_display(
 /// The transcript, and the calls whose bodies plugins draw.
 pub(crate) fn history_to_display_with_notes(
     messages: &[Message],
-    headings: &ToolHeadings,
-    tool_outputs: &HashMap<String, Arc<ToolOutput>>,
-    tool_output_lines: &ToolOutputLines,
+    rows: CallRows<'_>,
     posts: &[&StoredPost],
     context: (&[MakimaId], &HashMap<MakimaId, String>),
 ) -> (Vec<DisplayMessage>, Vec<String>) {
     let (message_ids, fork_notes) = context;
     let results = build_tool_results_map(messages);
     let mut display = Vec::new();
-    let mut bodies = Vec::new();
     let mut turn = 0;
     for (boundary, msg) in messages.iter().enumerate() {
         push_posts_at(&mut display, posts, boundary, message_ids);
@@ -921,71 +953,12 @@ pub(crate) fn history_to_display_with_notes(
                         ContentBlock::ToolUse {
                             id, name, input, ..
                         } => {
-                            let static_name = name.as_str();
-                            let heading = headings.0.get(id);
-                            let summary = heading.map_or(name, |heading| &heading.text);
-                            let (status, result_text) = results
-                                .get(id.as_str())
-                                .map(|(err, text)| {
-                                    let s = if *err {
-                                        ToolStatus::Error
-                                    } else {
-                                        ToolStatus::Success
-                                    };
-                                    (s, Some(&**text))
-                                })
-                                .unwrap_or((ToolStatus::Success, None));
-                            let stored = tool_outputs.get(id.as_str()).map(Arc::as_ref);
-                            let (text, truncated_lines, tool_output, mut annotation) =
-                                build_loaded_tool(
-                                    static_name,
-                                    summary,
-                                    stored.cloned(),
-                                    result_text,
-                                    tool_output_lines,
-                                );
-                            if let Some(ta) =
-                                heading.and_then(|heading| heading.annotation.as_deref())
-                            {
-                                append_annotation(&mut annotation, ta);
-                            }
-                            // Structured outputs (e.g. Diff) render natively
-                            // in Rust with full fidelity; a Lua restore
-                            // snapshot would replace that with a poorer text
-                            // view.
-                            let rust_rendered =
-                                stored.is_some_and(|o| o.structured_display_text().is_some());
-                            if !rust_rendered {
-                                bodies.push(id.clone());
-                            }
-                            display.push(DisplayMessage {
-                                role: DisplayRole::Tool(Box::new(ToolRole {
-                                    id: id.clone(),
-                                    status,
-                                    name: static_name.into(),
-                                })),
-                                text,
-                                images: Vec::new(),
-                                tool_input: None,
-                                tool_raw_input: Some(Arc::new(input.clone())),
-                                tool_output,
-                                live_output: None,
-                                annotation,
-                                plan_path: None,
-                                result_agent: None,
-                                result_expanded: false,
-                                result_preview: None,
-                                agent_link: None,
-                                timestamp: None,
-                                turn_usage: None,
-                                truncated_lines,
-                                render_snapshot: None,
-                                render_header: None,
-                                snapshot_theme_gen: 0,
-                                thinking_collapsed: false,
-                                label_origin: Default::default(),
-                                label: None,
-                            });
+                            display.push(rows.of_history(ToolUse {
+                                id,
+                                tool: name,
+                                input,
+                                result: results.get(id.as_str()).copied(),
+                            }));
                         }
                         _ => {}
                     }
@@ -994,6 +967,7 @@ pub(crate) fn history_to_display_with_notes(
         }
     }
     push_posts_at(&mut display, posts, messages.len(), message_ids);
+    let bodies = drawn_by_tools(&display);
     (display, bodies)
 }
 
@@ -1100,53 +1074,6 @@ fn post_message(post: &Post) -> DisplayMessage {
     }
 }
 
-/// Whether a plugin draws the body of {msg}. Structured outputs (e.g. Diff)
-/// are drawn here.
-pub(crate) fn has_plugin_body(msg: &DisplayMessage) -> bool {
-    matches!(msg.role, DisplayRole::Tool(_))
-        && msg.tool_raw_input.is_some()
-        && msg
-            .tool_output
-            .as_ref()
-            .is_some_and(|output| output.structured_display_text().is_none())
-}
-
-/// Mirrors the live `tool_done` path so restored sessions
-/// look the same as streamed ones.
-fn build_loaded_tool(
-    tool: &str,
-    summary: &str,
-    reconstructed: Option<ToolOutput>,
-    result_text: Option<&str>,
-    tool_output_lines: &ToolOutputLines,
-) -> (String, usize, Option<Arc<ToolOutput>>, Option<String>) {
-    match reconstructed {
-        Some(output) => {
-            let annotation = output.annotation();
-            (summary.to_owned(), 0, Some(Arc::new(output)), annotation)
-        }
-        None => {
-            let result = result_text.unwrap_or("");
-            let annotation = if !result.is_empty() {
-                ToolOutput::Plain(result.into()).annotation()
-            } else {
-                None
-            };
-            if result.is_empty() {
-                (summary.to_owned(), 0, None, annotation)
-            } else {
-                let tr = truncate_output(result, tool_output_lines.get(tool));
-                (
-                    format!("{}\n{}", summary, tr.kept),
-                    tr.skipped,
-                    None,
-                    annotation,
-                )
-            }
-        }
-    }
-}
-
 /// Images the user attached. A tool result also rides in a user message, and
 /// its images already render under the tool itself, so those stay out.
 fn user_images(msg: &Message) -> Vec<ImageSource> {
@@ -1189,15 +1116,18 @@ fn build_tool_results_map(messages: &[Message]) -> HashMap<&str, (bool, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::components::IMAGE_PLACEHOLDER;
+    use crate::call_rows::is_drawn_by_tool;
+    use crate::components::{IMAGE_PLACEHOLDER, ToolRole, ToolStatus};
     use crate::theme::InMemoryThemesProvider;
     use makima_agent::ToolRun;
     use makima_agent::{
-        AgentEvent, Post, PostLevel, ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent,
+        AgentEvent, Post, PostLevel, TextOutput, ToolDoneEvent, ToolOutput, ToolStartEvent,
+        TurnCompleteEvent,
     };
     use makima_config::UiConfig;
     use makima_lua::test_support::EventHandleTestExt;
     use makima_providers::ImageMediaType;
+    use makima_storage::calls::{CallEnd, CallOp, CallStart};
     use serde_json::json;
     use test_case::test_case;
 
@@ -1219,9 +1149,7 @@ mod tests {
         let notes = HashMap::from([(note, NOTE.to_owned())]);
         let (display, _) = history_to_display_with_notes(
             &messages,
-            &ToolHeadings::default(),
-            &HashMap::new(),
-            &ToolOutputLines::default(),
+            CallRows::finished(&empty_outputs()),
             &[],
             (&[first, note], &notes),
         );
@@ -1291,7 +1219,6 @@ mod tests {
                 assistant,
             ],
             &empty_outputs(),
-            &ToolOutputLines::default(),
             &[],
         );
         assert_eq!(display.len(), 2);
@@ -1366,7 +1293,7 @@ mod tests {
 
     fn tool_start(id: &str, tool: &str) -> AgentEvent {
         AgentEvent::ToolStart(Box::new(ToolStartEvent {
-            id: id.into(),
+            call: id.into(),
             tool: tool.into(),
             summary: String::new(),
             annotation: None,
@@ -1374,6 +1301,7 @@ mod tests {
             raw_input: None,
             output: None,
             render_header: None,
+            children: None,
         }))
     }
 
@@ -1388,13 +1316,15 @@ mod tests {
         written_path: Option<String>,
     ) -> AgentEvent {
         AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-            id: id.into(),
+            call: id.into(),
             tool: tool.into(),
             output,
             is_error: false,
             annotation: None,
             written_path,
             run: None,
+            cut_short: false,
+            answers: Default::default(),
         }))
     }
 
@@ -1414,8 +1344,8 @@ mod tests {
         }
     }
 
-    fn empty_outputs() -> HashMap<String, Arc<ToolOutput>> {
-        HashMap::new()
+    fn empty_outputs() -> SavedCalls<ToolOutput> {
+        SavedCalls::default()
     }
 
     #[test]
@@ -1515,7 +1445,7 @@ mod tests {
             ..Default::default()
         }];
         assert!(
-            history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default(), &[])
+            history_to_display(&msgs, &empty_outputs(), &[])
                 .0
                 .is_empty()
         );
@@ -1555,9 +1485,7 @@ mod tests {
         };
         let display = history_to_display_with_notes(
             &msgs,
-            &ToolHeadings::default(),
-            &empty_outputs(),
-            &ToolOutputLines::default(),
+            CallRows::finished(&empty_outputs()),
             &[&post],
             (&message_ids, &HashMap::new()),
         )
@@ -1606,9 +1534,7 @@ mod tests {
         ];
         let display = history_to_display_with_notes(
             &messages,
-            &ToolHeadings::default(),
-            &empty_outputs(),
-            &ToolOutputLines::default(),
+            CallRows::finished(&empty_outputs()),
             &[&post],
             (&[post.after_message.unwrap()], &HashMap::new()),
         )
@@ -1658,14 +1584,9 @@ mod tests {
             ..Message::observation(format!("{DELIVERY_HEADER}\n{payload}"))
         };
         assert!(
-            history_to_display(
-                &[observation],
-                &empty_outputs(),
-                &ToolOutputLines::default(),
-                &[]
-            )
-            .0
-            .is_empty()
+            history_to_display(&[observation], &empty_outputs(), &[])
+                .0
+                .is_empty()
         );
     }
 
@@ -1681,8 +1602,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let display =
-            history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default(), &[]).0;
+        let display = history_to_display(&msgs, &empty_outputs(), &[]).0;
         assert_eq!(display.len(), 1);
         assert_eq!(display[0].role, DisplayRole::Assistant);
         assert_eq!(display[0].text, "I will fix it");
@@ -1721,8 +1641,7 @@ mod tests {
             "output",
             is_error,
         );
-        let display =
-            history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default(), &[]).0;
+        let display = history_to_display(&msgs, &empty_outputs(), &[]).0;
         assert_eq!(display.len(), 1);
         assert!(matches!(&display[0].role, DisplayRole::Tool(t) if t.status == expected));
     }
@@ -1782,8 +1701,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let display =
-            history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default(), &[]).0;
+        let display = history_to_display(&msgs, &empty_outputs(), &[]).0;
         assert_eq!(display.len(), 4);
         assert_eq!(display[0].role, DisplayRole::User);
         assert_eq!(display[1].role, DisplayRole::Assistant);
@@ -1830,8 +1748,9 @@ mod tests {
         for (tool_name, input_json, output) in variants {
             let discriminant = std::mem::discriminant(&output);
             let msgs = tool_use_pair(tool_name, input_json, "ok", false);
-            let outputs = HashMap::from([("t1".into(), Arc::new(output))]);
-            let display = history_to_display(&msgs, &outputs, &ToolOutputLines::default(), &[]).0;
+            let mut outputs = empty_outputs();
+            outputs.insert_output("t1", output);
+            let display = history_to_display(&msgs, &outputs, &[]).0;
             assert_eq!(
                 std::mem::discriminant(display[0].tool_output.as_deref().unwrap()),
                 discriminant,
@@ -1850,8 +1769,7 @@ mod tests {
             &joined,
             false,
         );
-        let display =
-            history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default(), &[]).0;
+        let display = history_to_display(&msgs, &empty_outputs(), &[]).0;
         let line_count = display[0].text.lines().count();
         assert!(
             line_count < long_output.len(),
@@ -1867,10 +1785,70 @@ mod tests {
             "1: fn main() {}",
             false,
         );
-        let display =
-            history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default(), &[]).0;
-        assert!(display[0].tool_output.is_none());
-        assert!(display[0].text.contains("fn main"));
+        let display = history_to_display(&msgs, &empty_outputs(), &[]).0;
+        let output = display[0].tool_output.as_deref().unwrap();
+        assert_eq!(output.as_text(), "1: fn main() {}");
+    }
+
+    /// Its state holds the children that its plugin drew, which nothing reads.
+    #[test]
+    fn a_batch_from_an_older_version_shows_its_text() {
+        const TEXT: &str = "## read\nfn main() {}\n\nAll 1 tools executed successfully.";
+        let input = serde_json::json!({ "tool_calls": [{ "tool": "read", "path": "main.rs" }] });
+        let msgs = tool_use_pair("batch", input, TEXT, false);
+        let mut saved = empty_outputs();
+        let state = serde_json::json!({ "children": [{ "tool": "read", "status": "success" }] });
+        let output = TextOutput {
+            state: Some(state),
+            ..TEXT.into()
+        };
+        saved.insert_output("t1", ToolOutput::Plain(output));
+        let display = history_to_display(&msgs, &saved, &[]).0;
+        assert!(display[0].calls.is_empty());
+        assert_eq!(display[0].tool_output.as_ref().unwrap().as_text(), TEXT);
+        assert!(!display[0].cut_short);
+    }
+
+    /// A provider that counts its calls from zero in each message gets a suffix
+    /// from the second one on, so each row has its own output and calls.
+    #[test]
+    fn calls_with_a_repeated_provider_id_keep_apart() {
+        let mut msgs = Vec::new();
+        let mut saved = empty_outputs();
+        for id in ["call_0", "call_0-2"] {
+            let mut pair = tool_use_pair("script", serde_json::json!({}), id, false);
+            pair[0].content = vec![ContentBlock::tool_use(id, "script", serde_json::json!({}))];
+            pair[1].content = vec![ContentBlock::ToolResult {
+                tool_use_id: id.into(),
+                content: id.into(),
+                is_error: false,
+            }];
+            msgs.extend(pair);
+            let child = format!("child of {id}");
+            let open = |parent: Option<&str>| {
+                CallOp::Opened(CallStart {
+                    parent: parent.map(str::to_owned),
+                    ..CallStart::default()
+                })
+            };
+            saved.apply(id, open(None));
+            saved.apply(&child, open(Some(id)));
+            for ended in [id, &child] {
+                let output = ToolOutput::Plain(format!("output of {ended}").into());
+                saved.apply(ended, CallOp::Ended(CallEnd::of(output)));
+            }
+        }
+        let display = history_to_display(&msgs, &saved, &[]).0;
+        let said = |msg: &DisplayMessage| msg.tool_output.as_ref().unwrap().as_text();
+        let rows: Vec<_> = display
+            .iter()
+            .map(|row| (said(row), row.calls.iter().map(said).collect::<Vec<_>>()))
+            .collect();
+        let expected = ["call_0", "call_0-2"].map(|id| {
+            let calls = vec![format!("output of child of {id}")];
+            (format!("output of {id}"), calls)
+        });
+        assert_eq!(rows, expected);
     }
 
     #[test]
@@ -1889,8 +1867,7 @@ mod tests {
             ],
             ..Default::default()
         }];
-        let display =
-            history_to_display(&msgs, &HashMap::new(), &ToolOutputLines::default(), &[]).0;
+        let display = history_to_display(&msgs, &empty_outputs(), &[]).0;
         assert_eq!(display.len(), 2);
         assert_eq!(display[0].role, DisplayRole::Thinking);
         assert_eq!(display[0].text, "reasoning");
@@ -1916,8 +1893,7 @@ mod tests {
             ],
             ..Default::default()
         }];
-        let display =
-            history_to_display(&msgs, &HashMap::new(), &ToolOutputLines::default(), &[]).0;
+        let display = history_to_display(&msgs, &empty_outputs(), &[]).0;
         assert_eq!(display.len(), 3);
         assert_eq!(display[0].role, DisplayRole::Thinking);
         assert_eq!(display[0].text, "first");
@@ -1941,43 +1917,33 @@ mod tests {
         msg
     }
 
-    #[test]
-    fn restore_item_for_skips_structured_outputs_rust_renders() {
-        let mut msg = tool_msg_with_input("edit");
-        assert!(has_plugin_body(&msg));
-        msg.tool_output = Some(Arc::new(edit_output("/src/main.rs")));
-        assert!(!has_plugin_body(&msg));
-    }
-
-    #[test]
-    fn history_structured_output_produces_no_restore_item() {
+    #[test_case(edit_output("a") ; "a_diff_for_its_header")]
+    #[test_case(ToolOutput::Plain("edited a".into()) ; "text")]
+    fn the_tool_draws_a_finished_call_again(output: ToolOutput) {
         let msgs = tool_use_pair(
             "edit",
             serde_json::json!({"path": "a", "old_string": "x", "new_string": "y"}),
             "edited a",
             false,
         );
-        let outputs = HashMap::from([("t1".to_owned(), Arc::new(edit_output("a")))]);
-        let (_, items) = history_to_display(&msgs, &outputs, &ToolOutputLines::default(), &[]);
-        assert!(items.is_empty(), "Rust owns Diff rendering on restore");
-
-        let (_, items) =
-            history_to_display(&msgs, &empty_outputs(), &ToolOutputLines::default(), &[]);
-        assert_eq!(items.len(), 1, "text-only history still restores via Lua");
+        let mut outputs = empty_outputs();
+        outputs.insert_output("t1", output);
+        let (_, items) = history_to_display(&msgs, &outputs, &[]);
+        assert_eq!(items, ["t1"]);
     }
 
     #[test]
     fn restore_item_for_returns_none_when_data_missing() {
         let plain = DisplayMessage::new(DisplayRole::Assistant, "hi".into());
-        assert!(!has_plugin_body(&plain));
+        assert!(!is_drawn_by_tool(&plain));
 
         let mut no_input = tool_msg_with_input("bash");
         no_input.tool_raw_input = None;
-        assert!(!has_plugin_body(&no_input));
+        assert!(!is_drawn_by_tool(&no_input));
 
         let mut no_output = tool_msg_with_input("bash");
         no_output.tool_output = None;
-        assert!(!has_plugin_body(&no_output));
+        assert!(!is_drawn_by_tool(&no_output));
     }
 
     #[test]

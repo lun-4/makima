@@ -129,6 +129,9 @@ impl UiSink for Tab<'_, '_> {
             UiAction::WinRestView { scroll_top } => {
                 event_loop.sessions[idx].app.set_scroll_top(scroll_top);
             }
+            UiAction::FocusAgent(agent) => {
+                event_loop.sessions[idx].app.open_agent_chat(agent);
+            }
             UiAction::RecallPrompt {
                 session_id,
                 agent,

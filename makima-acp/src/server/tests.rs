@@ -570,7 +570,7 @@ async fn managed_test_session(
         false,
         handle.answers.clone(),
         coordinator.read(),
-        None,
+        CallUpdates::default(),
         PUMP_TRUSTED,
         None,
     );
@@ -3189,7 +3189,7 @@ fn cancel_during_permission_allows_the_next_prompt() {
             false,
             session.answers().clone(),
             session.coordinator().read(),
-            makima_storage::paths::home(),
+            CallUpdates::new(makima_storage::paths::home()),
             PUMP_TRUSTED,
             None,
         )
@@ -3208,10 +3208,12 @@ fn cancel_during_permission_allows_the_next_prompt() {
         event_tx
             .send_async(Envelope {
                 event: AgentEvent::PermissionRequest {
-                    id: "tool-1".to_string(),
+                    call: "tool-1".into(),
                     ask: answer_rx.key(),
                     tool: makima_config::ToolKey::Native(Arc::from("bash")),
                     scopes: vec!["echo first".to_string()],
+                    called: "tool".into(),
+                    input: Default::default(),
                 },
                 subagent: None,
                 identity: None,
@@ -3242,10 +3244,12 @@ fn cancel_during_permission_allows_the_next_prompt() {
         event_tx
             .send_async(Envelope {
                 event: AgentEvent::PermissionRequest {
-                    id: "tool-stale".to_string(),
+                    call: "tool-stale".into(),
                     ask: stale_answer.key(),
                     tool: makima_config::ToolKey::Native(Arc::from("bash")),
                     scopes: vec!["echo stale".to_string()],
+                    called: "tool".into(),
+                    input: Default::default(),
                 },
                 subagent: None,
                 identity: None,
@@ -3627,7 +3631,7 @@ fn primary_completion_with_reusable_subagent_activity_survives_cancellation_stre
                 false,
                 session.answers().clone(),
                 session.coordinator().read(),
-                makima_storage::paths::home(),
+                CallUpdates::new(makima_storage::paths::home()),
                 PUMP_TRUSTED,
                 None,
             )
@@ -3762,7 +3766,7 @@ fn cancel_during_completed_turn_checkpoint_does_not_cancel_next_prompt() {
             false,
             session.answers().clone(),
             session.coordinator().read(),
-            None,
+            CallUpdates::default(),
             PUMP_TRUSTED,
             None,
         )
@@ -3934,7 +3938,7 @@ fn finished_pump_forwards_queued_events() {
         true,
         AnswerRouter::default(),
         coordinator.read(),
-        makima_storage::paths::home(),
+        CallUpdates::new(makima_storage::paths::home()),
         PUMP_TRUSTED,
         None,
     );
@@ -3979,7 +3983,7 @@ fn test_question(turn_id: TurnId, ask: AnswerKey) -> Envelope {
     let identity = question_identity(ask.agent_id(), turn_id);
     Envelope {
         event: AgentEvent::Question {
-            id: QUESTION_ID.into(),
+            call: QUESTION_ID.into(),
             ask,
             questions: serde_json::json!([{ "question": QUESTION_TEXT }]),
         },
@@ -4045,7 +4049,7 @@ fn attach_parked_event_pump(srv: &mut Server) {
         true,
         session.answers().clone(),
         session.coordinator().read(),
-        None,
+        CallUpdates::default(),
         PUMP_TRUSTED,
         None,
     );
@@ -4185,10 +4189,12 @@ fn cancelled_operation_drops_queued_ask(permission: bool) {
         let (mut ask, answer) = parked_question(session, &turns);
         if permission {
             ask.event = AgentEvent::PermissionRequest {
-                id: QUESTION_TOOL.into(),
+                call: QUESTION_TOOL.into(),
                 ask: answer.key(),
                 tool: ToolKey::native(QUESTION_TOOL),
                 scopes: Vec::new(),
+                called: "tool".into(),
+                input: Default::default(),
             };
         }
         let events = session.command_root.template.event_tx.clone();
@@ -4242,7 +4248,10 @@ fn expired_waiter_cannot_answer_the_next_ask_in_the_same_turn() {
         context.event_tx = context
             .event_tx
             .with_identity_of(Some(parked_turn_identity(session, &turns)));
-        context.tool_use_id = Some(QUESTION_TOOL.into());
+        context.call = Some(makima_agent::tools::test_support::stub_call(
+            QUESTION_TOOL,
+            &context.event_tx,
+        ));
         context.question_mode = QuestionMode::Elicitation;
 
         let respond = |id, answer| {
@@ -4372,7 +4381,7 @@ fn late_checkpoint_error_cannot_terminate_next_prompt() {
             true,
             AnswerRouter::default(),
             coordinator.read(),
-            makima_storage::paths::home(),
+            CallUpdates::new(makima_storage::paths::home()),
             PUMP_TRUSTED,
             None,
         )
@@ -4472,7 +4481,7 @@ fn standalone_compaction_settlement_ends_waiting_prompt(
             true,
             AnswerRouter::default(),
             coordinator.read(),
-            makima_storage::paths::home(),
+            CallUpdates::new(makima_storage::paths::home()),
             PUMP_TRUSTED,
             None,
         )
@@ -4606,7 +4615,7 @@ fn queued_prompt_takes_over_when_the_turn_ahead_ends() {
             false,
             AnswerRouter::default(),
             coordinator.read(),
-            None,
+            CallUpdates::default(),
             PUMP_TRUSTED,
             None,
         )
@@ -4663,7 +4672,7 @@ fn event_pump_projects_tool_permission_lifecycle_in_wire_order() {
         true,
         answers,
         coordinator.read(),
-        makima_storage::paths::home(),
+        CallUpdates::new(makima_storage::paths::home()),
         PUMP_TRUSTED,
         None,
     )
@@ -4671,11 +4680,11 @@ fn event_pump_projects_tool_permission_lifecycle_in_wire_order() {
 
     for event in [
         AgentEvent::ToolPending {
-            id: tool_id.to_string(),
+            call: tool_id.into(),
             name: "bash".to_string(),
         },
         AgentEvent::ToolStart(Box::new(makima_agent::ToolStartEvent {
-            id: tool_id.to_string(),
+            call: tool_id.into(),
             tool: Arc::from("bash"),
             summary: "Run command".to_string(),
             render_header: None,
@@ -4683,15 +4692,18 @@ fn event_pump_projects_tool_permission_lifecycle_in_wire_order() {
             input: None,
             raw_input: Some(serde_json::json!({ "command": "true" })),
             output: None,
+            children: None,
         })),
         AgentEvent::PermissionRequest {
-            id: tool_id.to_string(),
+            call: tool_id.into(),
             ask: answer.key(),
             tool: makima_config::ToolKey::native("bash"),
             scopes: vec!["true".to_string()],
+            called: "tool".into(),
+            input: Default::default(),
         },
         AgentEvent::ToolExecutionStart {
-            id: tool_id.to_string(),
+            call: tool_id.into(),
         },
     ] {
         event_tx
@@ -4752,7 +4764,7 @@ fn event_pump_reports_standalone_compaction_usage(
         false,
         AnswerRouter::default(),
         coordinator.read(),
-        None,
+        CallUpdates::default(),
         PUMP_TRUSTED,
         None,
     )
@@ -4820,7 +4832,7 @@ fn standalone_compaction_usage_uses_the_current_model_window() {
         false,
         AnswerRouter::default(),
         session.coordinator().read(),
-        None,
+        CallUpdates::default(),
         PUMP_TRUSTED,
         None,
     )
@@ -4880,7 +4892,7 @@ fn event_pump_includes_subagent_cost_in_next_root_usage_update() {
         false,
         AnswerRouter::default(),
         coordinator.read(),
-        None,
+        CallUpdates::default(),
         PUMP_TRUSTED,
         Some(INITIAL_COST),
     )
@@ -5012,7 +5024,7 @@ fn event_pump_emits_thinking_separator() {
         true,
         AnswerRouter::default(),
         coordinator.read(),
-        makima_storage::paths::home(),
+        CallUpdates::new(makima_storage::paths::home()),
         PUMP_TRUSTED,
         None,
     );
@@ -5497,7 +5509,7 @@ fn btw_tool_call_is_separate_from_primary_chunks() {
         send(
             &srv,
             AgentEvent::ToolPending {
-                id: PRIMARY_TOOL_ID.into(),
+                call: PRIMARY_TOOL_ID.into(),
                 name: PRIMARY_TOOL_NAME.into(),
             },
         );
@@ -6294,7 +6306,7 @@ fn completed_then_cancelled_session_can_be_replaced_and_prompted() {
             false,
             old.answers().clone(),
             old.coordinator().read(),
-            None,
+            CallUpdates::default(),
             PUMP_TRUSTED,
             None,
         )
@@ -7644,7 +7656,7 @@ fn permission_request_carries_file_context_and_diff() {
             false,
             session.answers().clone(),
             session.coordinator().read(),
-            None,
+            CallUpdates::default(),
             PUMP_TRUSTED,
             None,
         )
@@ -7662,32 +7674,16 @@ fn permission_request_carries_file_context_and_diff() {
 
         event_tx
             .send_async(Envelope {
-                event: AgentEvent::ToolStart(Box::new(makima_agent::ToolStartEvent {
-                    id: "call_write".to_string(),
-                    tool: Arc::from("write"),
-                    summary: String::new(),
-                    render_header: None,
-                    annotation: None,
-                    input: None,
-                    raw_input: Some(serde_json::json!({
-                        "path": "/project/file.txt",
-                        "content": "new text",
-                    })),
-                    output: None,
-                })),
-                subagent: None,
-                identity: None,
-            })
-            .await
-            .unwrap();
-
-        event_tx
-            .send_async(Envelope {
                 event: AgentEvent::PermissionRequest {
-                    id: "call_write".to_string(),
+                    call: "call_write".into(),
                     ask: answer.key(),
                     tool: makima_config::ToolKey::Native(Arc::from("write")),
                     scopes: vec!["/project/file.txt".to_string()],
+                    called: "write".into(),
+                    input: Arc::new(serde_json::json!({
+                        "path": "/project/file.txt",
+                        "content": "new text",
+                    })),
                 },
                 subagent: None,
                 identity: None,
@@ -7703,6 +7699,76 @@ fn permission_request_carries_file_context_and_diff() {
         };
         let call = &request["params"]["toolCall"];
         assert_eq!(call["rawInput"]["content"], "new text");
+    });
+}
+
+/// A request that nobody needs an answer to is cancelled. The call of a subagent
+/// ends with it, since the client hears nothing else of it.
+#[test_case::test_case(false ; "root")]
+#[test_case::test_case(true ; "subagent")]
+fn a_withdrawn_permission_request_is_cancelled(from_subagent: bool) {
+    const CALL: &str = "call_bash";
+    smol::block_on(async {
+        let (srv, _, out_rx, _turns) = server_awaiting_answer();
+        let (event_tx, event_rx) = flume::unbounded::<Envelope>();
+        let session = srv.session.as_ref().unwrap();
+        let answer = session.answers().register(session.command_root.target.id());
+        start_event_pump(
+            &test_event_source(event_rx),
+            session.handle.session_id.clone(),
+            srv.out_tx.clone(),
+            Arc::clone(&session.pending),
+            false,
+            session.answers().clone(),
+            session.coordinator().read(),
+            CallUpdates::default(),
+            PUMP_TRUSTED,
+            None,
+        )
+        .detach();
+        let withdrawn = || AgentEvent::PermissionWithdrawn {
+            call: CALL.into(),
+            ask: answer.key(),
+        };
+        let asked = AgentEvent::PermissionRequest {
+            call: CALL.into(),
+            ask: answer.key(),
+            tool: ToolKey::native(CALL),
+            scopes: Vec::new(),
+            called: CALL.into(),
+            input: Arc::default(),
+        };
+        let delta = AgentEvent::TextDelta { text: CALL.into() };
+        // The second one is about a request that is gone already.
+        for event in [asked, withdrawn(), withdrawn(), delta] {
+            let envelope = if from_subagent {
+                subagent_activity(event)
+            } else {
+                Envelope {
+                    event,
+                    subagent: None,
+                    identity: None,
+                }
+            };
+            event_tx.send(envelope).unwrap();
+        }
+        let next = || within(out_rx.recv_async(), "missing message");
+        let request = next().await.unwrap();
+        assert_eq!(request["method"], "session/request_permission");
+        let cancel = next().await.unwrap();
+        assert_eq!(cancel["method"], "$/cancel_request");
+        assert_eq!(cancel["params"]["requestId"], request["id"]);
+        if from_subagent {
+            let ended = next().await.unwrap();
+            assert_eq!(ended["params"]["update"]["toolCallId"], CALL);
+            assert_eq!(ended["params"]["update"]["status"], "failed");
+        } else {
+            let text = next().await.unwrap();
+            assert_eq!(text["params"]["update"]["content"]["text"], CALL);
+        }
+        let id = request["id"].as_i64().unwrap();
+        let pending = session.pending.lock_unpoisoned();
+        assert!(!pending.permissions.contains_key(&id));
     });
 }
 

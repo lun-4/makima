@@ -1409,7 +1409,6 @@ fn sdk_session(
         answers: handle.answers.clone(),
         include_partial_messages: false,
         synth: StreamSynth::new(),
-        tool_inputs: HashMap::new(),
         result_text: String::new(),
         cost: None,
         outside_turns_cost: None,
@@ -3336,7 +3335,6 @@ fn sdk_model_route_and_nested_task_use_managed_root() {
         answers: handle.answers.clone(),
         include_partial_messages: false,
         synth: StreamSynth::new(),
-        tool_inputs: HashMap::new(),
         result_text: String::new(),
         cost: None,
         outside_turns_cost: None,
@@ -4188,7 +4186,8 @@ fn subagent_info() -> SubagentInfo {
 
 /// A subagent runs a whole response while the root agent's is open: the
 /// partial messages show one unbroken root response, and the subagent's
-/// complete message and permission request still go out.
+/// complete message and permission request still go out, and so does the news
+/// that the request needs no answer anymore.
 #[test]
 fn partial_messages_stream_only_the_root_agent() {
     const TOOL_USE: &str = "child_tool";
@@ -4206,7 +4205,6 @@ fn partial_messages_stream_only_the_root_agent() {
         answers,
         include_partial_messages: true,
         synth: StreamSynth::new(),
-        tool_inputs: HashMap::new(),
         result_text: String::new(),
         cost: None,
         outside_turns_cost: None,
@@ -4242,7 +4240,7 @@ fn partial_messages_stream_only_the_root_agent() {
             text: SDK_CHILD_RESPONSE.into(),
         },
         AgentEvent::ToolStart(Box::new(ToolStartEvent {
-            id: TOOL_USE.into(),
+            call: TOOL_USE.into(),
             tool: SDK_NESTED_TOOL.into(),
             summary: String::new(),
             render_header: None,
@@ -4250,12 +4248,19 @@ fn partial_messages_stream_only_the_root_agent() {
             input: None,
             raw_input: Some(tool_input.clone()),
             output: None,
+            children: None,
         })),
         AgentEvent::PermissionRequest {
-            id: TOOL_USE.into(),
+            call: TOOL_USE.into(),
             ask: ask.key(),
             tool: ToolKey::native(SDK_NESTED_TOOL),
             scopes: Vec::new(),
+            called: SDK_NESTED_TOOL.into(),
+            input: Arc::new(tool_input.clone()),
+        },
+        AgentEvent::PermissionWithdrawn {
+            call: TOOL_USE.into(),
+            ask: ask.key(),
         },
         turn_complete(),
     ] {
@@ -4288,11 +4293,18 @@ fn partial_messages_stream_only_the_root_agent() {
     assert_eq!(partial[3]["delta"]["thinking"], SDK_ROOT_RESPONSE);
     assert_eq!(
         types(&complete),
-        ["control_request", "assistant", "assistant"]
+        [
+            "tool_call",
+            "control_request",
+            "control_cancel_request",
+            "assistant",
+            "assistant"
+        ]
     );
-    assert_eq!(complete[0]["request"]["input"], tool_input);
-    assert_eq!(complete[1]["parent_tool_use_id"], SDK_PARENT_TOOL_USE);
-    assert!(complete[2]["parent_tool_use_id"].is_null());
+    assert_eq!(complete[1]["request"]["input"], tool_input);
+    assert_eq!(complete[2]["request_id"], complete[1]["request_id"]);
+    assert_eq!(complete[3]["parent_tool_use_id"], SDK_PARENT_TOOL_USE);
+    assert!(complete[4]["parent_tool_use_id"].is_null());
 }
 
 #[test]
@@ -4312,7 +4324,6 @@ fn subagent_outcome_does_not_retire_sdk_turn() {
         answers: AnswerRouter::default(),
         include_partial_messages: false,
         synth: StreamSynth::new(),
-        tool_inputs: HashMap::new(),
         result_text: String::new(),
         cost: None,
         outside_turns_cost: None,
@@ -4369,7 +4380,6 @@ fn persistence_error_emits_exactly_one_result(outcome_first: bool) {
         answers: AnswerRouter::default(),
         include_partial_messages: false,
         synth: StreamSynth::new(),
-        tool_inputs: HashMap::new(),
         result_text: String::new(),
         cost: None,
         outside_turns_cost: None,
@@ -4449,7 +4459,6 @@ fn command_result_takes_the_spend_settled_during_it(end: DispatchResult) {
         answers: AnswerRouter::default(),
         include_partial_messages: false,
         synth: StreamSynth::new(),
-        tool_inputs: HashMap::new(),
         result_text: String::new(),
         cost: None,
         outside_turns_cost: None,
@@ -4521,7 +4530,6 @@ fn command_result_leaves_a_running_prompts_spend() {
         answers: AnswerRouter::default(),
         include_partial_messages: false,
         synth: StreamSynth::new(),
-        tool_inputs: HashMap::new(),
         result_text: String::new(),
         cost: None,
         outside_turns_cost: None,
@@ -4604,7 +4612,6 @@ fn result_cost_includes_compaction_spend(reported: bool, expected: f64) {
         answers: AnswerRouter::default(),
         include_partial_messages: false,
         synth: StreamSynth::new(),
-        tool_inputs: HashMap::new(),
         result_text: String::new(),
         cost: None,
         outside_turns_cost: None,

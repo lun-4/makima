@@ -16,7 +16,7 @@ use crate::click::{ClickTarget, HitTarget};
 use crate::components::keybindings::key;
 use crate::components::lua_float::hint_footer;
 use crate::components::modal::panel_block;
-use crate::components::scrollbar::{render_vertical_scrollbar, saturating_u16};
+use crate::components::scrollbar::{render_vertical_scrollbar, saturating_u16, saturating_u32};
 use crate::components::truncate::{ELLIPSIS, head};
 use crate::markdown::paint_semantic;
 use crate::text_buffer::{EditResult, TextBuffer, is_newline_key};
@@ -470,16 +470,16 @@ impl QuestionForm {
         self.set_offset(offset);
     }
 
-    pub fn scroll_to_line(&mut self, line: u16) {
-        self.set_offset(usize::from(line));
+    pub fn scroll_to_line(&mut self, line: u32) {
+        self.set_offset(line as usize);
     }
 
-    pub fn scroll_line(&self) -> u16 {
-        saturating_u16(self.viewport.offset)
+    pub fn scroll_line(&self) -> u32 {
+        saturating_u32(self.viewport.offset)
     }
 
-    pub fn content_len(&self) -> u16 {
-        saturating_u16(self.viewport.content)
+    pub fn content_len(&self) -> u32 {
+        saturating_u32(self.viewport.content)
     }
 
     /// Where the last [`Self::view`] drew the scrollbar.

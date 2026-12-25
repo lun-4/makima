@@ -53,6 +53,14 @@ pub struct BarSpan {
     pub kind: BarSpanKind,
     #[serde(default)]
     pub style: Style,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bold: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dim: bool,
+    /// Makes the span a click target of its own, see [`BarClick`]. Once an item
+    /// has such a span, only those are clickable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,13 +69,22 @@ pub struct BarItem {
     pub side: BarSide,
     pub order: i64,
     pub content: Vec<BarSpan>,
+    /// What to show instead when `content` is too wide, in order of preference.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shorter: Vec<Vec<BarSpan>>,
     /// Higher keeps its room longer when the bar is too narrow.
     pub priority: i64,
     /// Absent shows the item whole or not at all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub truncate: Option<BarTruncate>,
     pub min_width: u16,
+    /// Leaves no space before the next item on its side.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub joined: bool,
     pub pinned: bool,
+    /// Keeps its clicks while the client shows its list of agents.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub over_tasks: bool,
     pub scope: BarScope,
     pub provider_scoped: bool,
 }
@@ -95,6 +112,9 @@ pub struct BarSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BarClick {
     pub handle: u32,
+    /// The `id` of the span that was clicked, if it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

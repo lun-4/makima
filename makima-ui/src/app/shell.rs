@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use makima_agent::shell::shell_message_start;
-use makima_agent::{AgentId, ToolDoneEvent, ToolInput, ToolOutput, ToolStartEvent};
+use makima_agent::{AgentId, ToolDoneEvent, ToolInput, ToolStartEvent};
 use makima_lua::{ShellNews, ShellNewsParams};
 
 use super::App;
@@ -236,7 +236,7 @@ impl App {
         match event {
             ShellEvent::Start { id, command } => {
                 self.chats[chat_idx].shell_tool_start(ToolStartEvent {
-                    id,
+                    call: id.into(),
                     tool: "bash".into(),
                     summary: command.clone(),
                     annotation: None,
@@ -247,6 +247,7 @@ impl App {
                     raw_input: None,
                     output: None,
                     render_header: None,
+                    children: None,
                 });
             }
             ShellEvent::Output { id, content } => {
@@ -258,13 +259,8 @@ impl App {
                 is_error,
             } => {
                 self.chats[chat_idx].shell_tool_done(ToolDoneEvent {
-                    id,
-                    tool: "bash".into(),
-                    output: ToolOutput::Plain(output.into()),
                     is_error,
-                    annotation: None,
-                    written_path: None,
-                    run: None,
+                    ..ToolDoneEvent::failed(id, "bash", output)
                 });
             }
         }

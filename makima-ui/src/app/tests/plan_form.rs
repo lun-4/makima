@@ -17,13 +17,15 @@ fn tool_done_write_opens_plan_form(mode: Mode, expect_form: bool) {
     set_root_mode(&mut app, mode);
     app.state.plan = PlanState::Drafting(PathBuf::from("/tmp/plans/test.md"));
     app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "write".into(),
         output: ToolOutput::Plain("wrote 42 bytes to /tmp/plans/test.md".into()),
         is_error: false,
         annotation: None,
         written_path: Some("/tmp/plans/test.md".into()),
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     }))));
     assert_eq!(app.plan_form.is_visible(), expect_form);
     if expect_form {
@@ -48,13 +50,15 @@ fn re_edit_keeps_plan_form_visible() {
 
     // Agent edits the plan again (second write to same path) — idempotent, stays Ready
     app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        id: "t2".into(),
+        call: "t2".into(),
         tool: "write".into(),
         output: ToolOutput::Plain("wrote 50 bytes to test-plan.md".into()),
         is_error: false,
         annotation: None,
         written_path: Some("test-plan.md".into()),
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     }))));
     assert!(matches!(app.state.plan, PlanState::Ready(_)));
     assert!(app.plan_form.is_visible());
@@ -182,13 +186,15 @@ fn plan_submit_availability_gates_auto_open(
     set_root_mode(&mut app, Mode::Plan);
 
     app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "write".into(),
         output: ToolOutput::Plain("wrote 42 bytes to /tmp/plans/test.md".into()),
         is_error: false,
         annotation: None,
         written_path: Some("/tmp/plans/test.md".into()),
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     }))));
     assert_eq!(app.plan_form.is_visible(), expect_form);
     assert_eq!(app.state.plan.is_ready(), expect_form);
@@ -768,7 +774,6 @@ fn plan_picker_yields_to_blocking_overlay(surface: BlockingSurface) {
             app.permission_prompt.open(
                 makima_config::ToolKey::native("bash"),
                 vec!["execute".into()],
-                None,
             );
             app.active_input = Some(InputKind::Permission);
         }
@@ -1414,7 +1419,6 @@ fn subagent_history_finishes_workflow_chat() {
         1,
     ));
     assert!(app.chats[1].is_finished());
-    assert_eq!(app.chats[1].last_message_text(), DONE_TEXT);
 }
 
 #[test]
@@ -1423,7 +1427,7 @@ fn stamped_child_tool_done_does_not_finish_the_child_turn() {
     let info = subagent_info(TASK_ID, "worker");
     app.update(Msg::Agent(Box::new(Envelope {
         event: AgentEvent::ToolStart(Box::new(ToolStartEvent {
-            id: "child-tool".into(),
+            call: "child-tool".into(),
             tool: "read".into(),
             summary: "reading".into(),
             annotation: None,
@@ -1431,19 +1435,22 @@ fn stamped_child_tool_done_does_not_finish_the_child_turn() {
             raw_input: None,
             output: None,
             render_header: None,
+            children: None,
         })),
         subagent: Some(info.clone()),
         identity: Some(work_identity(1)),
     })));
     app.update(Msg::Agent(Box::new(Envelope {
         event: AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-            id: "child-tool".into(),
+            call: "child-tool".into(),
             tool: "read".into(),
             output: ToolOutput::Plain("read complete".into()),
             is_error: false,
             annotation: None,
             written_path: None,
             run: None,
+            cut_short: false,
+            answers: Default::default(),
         })),
         subagent: Some(info.clone()),
         identity: Some(work_identity(1)),
@@ -1465,7 +1472,6 @@ fn stamped_child_tool_done_does_not_finish_the_child_turn() {
         identity: Some(work_identity(1)),
     })));
     assert!(app.chats[1].is_finished());
-    assert_eq!(app.chats[1].last_message_text(), DONE_TEXT);
 }
 
 #[test]
@@ -1492,17 +1498,19 @@ fn outer_task_done_does_not_duplicate_stamped_child_completion() {
     })));
     let count_after_outcome = app.chats[1].message_count();
     app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        id: TASK_ID.into(),
+        call: TASK_ID.into(),
         tool: TASK_SPAWN_TOOL_NAME.into(),
         output: ToolOutput::Plain("answer".into()),
         is_error: false,
         annotation: None,
         written_path: None,
         run: None,
+        cut_short: false,
+        answers: Default::default(),
     }))));
 
     assert_eq!(app.chats[1].message_count(), count_after_outcome);
-    assert_eq!(app.chats[1].last_message_text(), DONE_TEXT);
+    assert_eq!(app.chats[1].last_message_text(), "answer");
 }
 
 #[test]
@@ -1665,7 +1673,7 @@ fn agent_error_creates_synthetic_tool_done_with_message() {
     let mut app = streaming_app();
 
     app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
-        id: "t1".into(),
+        call: "t1".into(),
         tool: "bash".into(),
         summary: "echo hello".into(),
         annotation: None,
@@ -1673,6 +1681,7 @@ fn agent_error_creates_synthetic_tool_done_with_message() {
         raw_input: None,
         output: None,
         render_header: None,
+        children: None,
     }))));
     assert_eq!(app.main_chat().in_progress_count(), 1);
 
@@ -1695,7 +1704,6 @@ fn ctrl_c_denies_permission_prompt() {
     app.permission_prompt.open(
         makima_config::ToolKey::native("bash"),
         vec!["execute".into()],
-        None,
     );
     app.active_input = Some(InputKind::Permission);
     assert!(app.permission_prompt.is_open());
@@ -1842,11 +1850,8 @@ fn permission_prompt_takes_bottom_precedence_over_below_split() {
     open_split_window(&mut app, makima_lua::Split::Below);
     open_split_window(&mut app, makima_lua::Split::Left);
     open_split_window(&mut app, makima_lua::Split::Above);
-    app.permission_prompt.open(
-        makima_config::ToolKey::native("bash"),
-        vec!["ls".into()],
-        None,
-    );
+    app.permission_prompt
+        .open(makima_config::ToolKey::native("bash"), vec!["ls".into()]);
     app.active_input = Some(InputKind::Permission);
 
     let (_msg, _bottom, _status, _input, splits) = app.layout_geometry(TEST_AREA);
@@ -1989,7 +1994,7 @@ fn focused_agent_status_independent_of_root(root_busy: bool) {
         Status::Idle
     };
     assert!(app.focused_streaming());
-    app.chats[1].mark_finished(DisplayRole::Done, DONE_TEXT);
+    app.chats[1].finish();
     assert!(!app.focused_streaming());
 }
 
@@ -2050,7 +2055,7 @@ fn normalized_focused_render_matrix(width: u16, height: u16) {
                         };
                         app.active_chat = usize::from(child);
                         if !selected_busy {
-                            app.chats[1].mark_finished(DisplayRole::Done, DONE_TEXT);
+                            app.chats[1].finish();
                         }
                         app.sync_focused_queue();
                         if child && selected_busy {
@@ -2079,8 +2084,9 @@ fn normalized_focused_render_matrix(width: u16, height: u16) {
                             }
                             RenderSurface::Permission => {
                                 let mut demand = bash_perm_demand();
-                                demand.perm.as_mut().unwrap().asker =
-                                    child.then(|| "subtask".to_owned());
+                                let asker = app.chats[app.active_chat].agent_id.unwrap();
+                                demand.perm.as_mut().unwrap().ask =
+                                    shown_key(&AnswerRouter::default().register(asker));
                                 assert!(!app.begin_input_demand(demand));
                                 assert!(app.permission_active());
                             }
@@ -2112,22 +2118,7 @@ fn normalized_focused_render_matrix(width: u16, height: u16) {
                             .into_iter()
                             .skip(start as usize)
                             .take(geometry.2.y.saturating_sub(start) as usize)
-                            .map(|row| {
-                                let row = if row.contains("[subtask] ") {
-                                    let mut normalized = row.replace("[subtask] ", "");
-                                    if let Some(border) = normalized.rfind('│') {
-                                        normalized.insert_str(border, "          ");
-                                    }
-                                    normalized
-                                } else { row };
-                                row.replace(
-                                    "DESPAWNED · sends to this subagent · TAB mode · ESC cancel",
-                                    &"─".repeat("DESPAWNED · sends to this subagent · TAB mode · ESC cancel".chars().count()),
-                                )
-                                .replace("sends to this subagent · TAB mode · ESC cancel", &"─".repeat("sends to this subagent · TAB mode · ESC cancel".chars().count()))
-                                .trim_end()
-                                .to_owned()
-                            })
+                            .map(|row| row.trim_end().to_owned())
                             .collect();
                         assert!(!panel.is_empty());
                         panels.push(panel);
@@ -2164,7 +2155,7 @@ fn subagent_view_does_not_leak_root_state(root_busy: bool, child_busy: bool) {
     app.run_model = Some(ModelId::new(TEST_MODEL_PROVIDER, "old-root-model"));
     app.chats[1].model_id = Some(ModelId::new(TEST_MODEL_PROVIDER, CHILD_MODEL));
     if !child_busy {
-        app.chats[1].mark_finished(DisplayRole::Done, DONE_TEXT);
+        app.chats[1].finish();
     }
     assert_eq!(agent_view(&app, 0).model.switch_queued, root_busy);
     app.active_chat = 1;

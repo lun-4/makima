@@ -7,6 +7,7 @@ mod animation;
 mod app;
 #[doc(hidden)]
 pub mod bench_support;
+mod call_rows;
 mod chat;
 mod click;
 mod clipboard;

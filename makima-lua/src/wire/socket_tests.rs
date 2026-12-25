@@ -18,7 +18,7 @@ use makima_agent::test_util::MockBackend;
 use makima_agent::tools::ToolRegistry;
 use makima_agent::{
     AgentEvent, AgentId, AgentLimits, AgentManagerHandle, AgentRef, Envelope, Post, SharedBuf,
-    SnapshotLine, ToolDoneEvent, ToolOutput,
+    SnapshotLine, ToolDoneEvent,
 };
 use makima_config::ToolKey;
 use makima_domain::id::MakimaId;
@@ -574,10 +574,12 @@ impl Agents {
     fn ask(&self) -> PendingAnswer {
         let pending = self.router.register(self.root.id());
         self.send(AgentEvent::PermissionRequest {
-            id: CALL.into(),
+            call: CALL.into(),
             ask: pending.key(),
             tool: ToolKey::native(TOOL),
             scopes: Vec::new(),
+            called: TOOL.into(),
+            input: Arc::default(),
         });
         pending
     }
@@ -591,7 +593,7 @@ fn next_ask(client: &SessionClient) -> AskNews {
     loop {
         match block_on_bounded(client.next()).expect("the session goes on") {
             SessionNews::Ask(news) => return news,
-            SessionNews::Resumed => {}
+            SessionNews::Resumed(_) => {}
             _ => panic!("expected an ask"),
         }
     }
@@ -693,12 +695,12 @@ fn an_answer_counts_although_the_connection_was_lost(on_its_way: bool) {
     assert_allowed(&pending);
     assert!(matches!(next_ask(&client), AskNews::Withdrawn(key) if key == gone.key));
     let resumed = block_on_bounded(client.next()).unwrap();
-    assert!(matches!(resumed, SessionNews::Resumed));
+    assert!(matches!(resumed, SessionNews::Resumed(_)));
     settle(&phone);
     assert!(client.is_empty(), "nothing is asked again");
 }
 
-/// The buffer that a call draws in comes with its start, which is long over by then.
+/// The start of a call is long over by then, and its buffer was given only once.
 #[test_case(true ; "that_comes_back")]
 #[test_case(false ; "that_comes_later")]
 fn a_client_sees_what_a_running_call_prints(comes_back: bool) {
@@ -711,11 +713,10 @@ fn a_client_sees_what_a_running_call_prints(comes_back: bool) {
     let next_buffer = |client: &SessionClient| loop {
         match block_on_bounded(client.next()).expect("the session goes on") {
             SessionNews::Agent(envelope) => match envelope.event {
-                AgentEvent::LiveToolBuf { id, body } => return (id, body),
-                AgentEvent::ToolDone(_) => {}
+                AgentEvent::LiveToolBuf { call, body } => return (call.id, body),
+                AgentEvent::ToolPending { .. } | AgentEvent::ToolDone(_) => {}
                 _ => panic!("expected a buffer"),
             },
-            SessionNews::Resumed => {}
             _ => panic!("expected a buffer"),
         }
     };
@@ -723,42 +724,47 @@ fn a_client_sees_what_a_running_call_prints(comes_back: bool) {
         let body = Arc::new(SharedBuf::new());
         body.append(line("first"));
         let sent = Arc::clone(&body);
+        agents.send(AgentEvent::ToolPending {
+            call: id.into(),
+            name: TOOL.into(),
+        });
         agents.send(AgentEvent::LiveToolBuf {
-            id: id.into(),
+            call: id.into(),
             body: sent,
         });
         assert_eq!(next_buffer(&client).0, id);
         body
     });
-    agents.send(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-        id: OVER.into(),
-        tool: TOOL.into(),
-        output: ToolOutput::Plain(String::new().into()),
-        is_error: false,
-        annotation: None,
-        written_path: None,
-        run: None,
-    })));
+    agents.send(AgentEvent::ToolDone(Box::new(ToolDoneEvent::error(
+        OVER, "",
+    ))));
     let over = block_on_bounded(client.next()).unwrap();
     assert!(
         matches!(over, SessionNews::Agent(event) if matches!(event.event, AgentEvent::ToolDone(_)))
     );
 
     let laptop;
-    let client = if comes_back {
+    let (client, shown) = if comes_back {
         cable.cut();
         running.append(line("second"));
         cable.plug_in();
-        // What came before that is drawn over.
-        let resumed = block_on_bounded(client.next()).unwrap();
-        assert!(matches!(resumed, SessionNews::Resumed));
-        client
+        let again = next_buffer(&client);
+        // What came before that is drawn over, with what runs.
+        let Some(SessionNews::Resumed(calls)) = block_on_bounded(client.next()) else {
+            panic!("the session goes on");
+        };
+        assert!(calls.get(OVER).is_none());
+        let shown = calls.get(CALL).and_then(|call| call.view.body.clone());
+        assert!(Arc::ptr_eq(shown.as_ref().unwrap(), &again.1));
+        (client, again)
     } else {
         running.append(line("second"));
         laptop = served.connect(LAPTOP);
-        follow(&laptop, SESSION)
+        let client = follow(&laptop, SESSION);
+        let shown = next_buffer(&client);
+        (client, shown)
     };
-    let (id, shown) = next_buffer(&client);
+    let (id, shown) = shown;
     assert_eq!(id, CALL);
     wait_for_line(&shown, "second");
     running.append(line("third"));
@@ -1049,7 +1055,7 @@ fn a_client_that_comes_back_mid_turn_has_every_record_once() {
         cable.plug_in();
         post("around the end of");
         poll_until("the session goes on", || {
-            matches!(client.try_next(), Some(SessionNews::Resumed)).then_some(())
+            matches!(client.try_next(), Some(SessionNews::Resumed(_))).then_some(())
         });
         client.sync().recv_timeout(HANG_GUARD).unwrap();
         assert_eq!(posts(&client), expected);

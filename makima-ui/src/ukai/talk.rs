@@ -31,7 +31,7 @@ pub(super) struct Talk {
     /// More was asked for, and is not here yet.
     wants_earlier: bool,
     /// How many rows were below the top of the view before earlier items came.
-    below: Option<u16>,
+    below: Option<u32>,
     /// Of pictures that nobody asked for yet: the item, and which of its pictures.
     wanted: Vec<(u32, u32)>,
     pictures: BTreeMap<u32, BTreeMap<u32, ImageSource>>,
