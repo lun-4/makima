@@ -185,8 +185,11 @@ pub struct Handler {
 struct Registration {
     registry: &'static str,
     contract: String,
-    /// Whose narrowing applies.
     caller: ActivationId,
+    /// Whose narrowing applies, also once another source of it runs than the caller.
+    entry: String,
+    /// How messages name the caller.
+    label: String,
     fields: BTreeMap<String, String>,
     value: Value,
     /// Why its last run failed.
@@ -1058,11 +1061,14 @@ impl Host {
         let mut entries = state.runtime.entries();
         for entry in &mut entries {
             let failure = || {
-                state.registrations.values().find_map(|registration| {
-                    let failure = registration.failure.as_ref()?;
-                    let (runtime, caller) = (&state.runtime, registration.caller);
-                    let is_its_own = runtime.belongs(caller, &entry.path);
-                    is_its_own.then(|| runtime.attribute(caller, failure))
+                state.registrations.iter().find_map(|((owner, _), it)| {
+                    let failure = it.failure.as_ref()?;
+                    let is_its_own = it.entry == entry.path;
+                    let counts = is_its_own && state.runtime.check(*owner).is_ok();
+                    counts.then(|| match it.label == it.entry {
+                        true => failure.clone(),
+                        false => format!("'{}': {failure}", it.label),
+                    })
                 })
             };
             entry.diagnostic = entry.diagnostic.take().or_else(failure);
@@ -1102,7 +1108,7 @@ impl Host {
             .filter(|((owner, _), registration)| {
                 let narrowing = state
                     .runtime
-                    .narrowing(registration.caller, &registration.contract);
+                    .narrowing_of(&registration.entry, &registration.contract);
                 registration.registry == registry
                     && state.runtime.check(*owner).is_ok()
                     && about.iter().all(|(dimension, value)| {
@@ -1110,10 +1116,7 @@ impl Host {
                     })
             })
             .map(|(key, registration)| Handler {
-                entry: state
-                    .runtime
-                    .entry_name(registration.caller)
-                    .unwrap_or_default(),
+                entry: registration.label.clone(),
                 fields: registration.fields.clone(),
                 key: *key,
             })
@@ -1583,12 +1586,13 @@ fn register(
     let mut state = lock(&state);
     let (caller, _) = state.activation(raw)?;
     // A replacement starts before the one it replaces stops, and brings the same names.
-    let entry = state.runtime.entry_name(caller);
+    let entry = state.runtime.owner(caller).unwrap_or_default().to_owned();
+    let label = state.runtime.entry_name(caller).unwrap_or_default();
     let taken = fields.contains_key(NAME_FIELD)
         && state.registrations.values().any(|other| {
             other.registry == registry
                 && other.fields.get(NAME_FIELD) == fields.get(NAME_FIELD)
-                && state.runtime.entry_name(other.caller) != entry
+                && other.entry != entry
         });
     if taken {
         return Err(mlua::Error::runtime(format!(
@@ -1620,3 +1624,5 @@ fn register(
     state.registrations.insert(key, registration);
     Ok(())
 }
+        entry,
+        label,

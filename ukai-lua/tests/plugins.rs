@@ -19,6 +19,7 @@ use ukai_lua::{
 type Plugin = Entry<Package, Value>;
 
 const WATCHERS: &str = "watchers";
+const NO_LUCK: &str = "no luck";
 /// Code that never ends takes all of it.
 const LUA_SLICE: Duration = Duration::from_millis(200);
 
@@ -871,6 +872,106 @@ fn a_handler_lives_as_long_as_its_owner() {
     fixture.compose(&[journal()]);
     assert!(fixture.host.handlers(WATCHERS, &[]).is_empty());
     assert!(handle(&fixture, "seen").is_err());
+}
+
+const HOOKS_CONTRACT: &str = "
+local plugin = require '@ukai-plugin'
+export type Service = { read watch: (Service, owner: plugin.Owner, name: string) -> () }
+return plugin.contract<<Service>> { name = 'test/hooks', version = 1 }
+";
+/// Registers for whoever asks.
+const HOOKS: &str = "
+local plugin = require '@ukai-plugin'
+local journal = require '@test/journal'
+return plugin.provider<<{}, unknown>> {
+  name = 'subject', contract = require '@test/hooks-contract', requires = { journal },
+  build = function(context)
+    local log = context:require(journal)
+    return {
+      watch = function(self, owner, name)
+        log:watch(owner, { name = name, seen = function() end })
+      end,
+    }
+  end,
+}
+";
+const HOOKED: &str = "
+local plugin = require '@ukai-plugin'
+local hooks = require '@test/hooks-contract'
+return plugin.consumer<<{}>> {
+  name = 'hooked', requires = { hooks },
+  init = function(context) context:require(hooks):watch(context.owner, 'greets') end,
+}
+";
+
+fn edit(fixture: &mut Fixture, entries: &[Plugin], sources: SourceTree) {
+    fixture.host.reload(sources, |_| Ok(plan(entries))).unwrap();
+    fixture.settle();
+}
+
+/// The plugin that registered it runs on with another source, and what it may do still holds.
+#[test]
+fn a_handler_for_another_owner_stays_that_of_the_entry_that_registered_it() {
+    let tree = |hooks: &str, hooked: &str| {
+        sources(&[
+            ("@test/hooks-contract", HOOKS_CONTRACT),
+            ("@test/subject", hooks),
+            ("@test/hooked", hooked),
+        ])
+    };
+    let mut fixture = Fixture::new(tree(HOOKS, HOOKED));
+    let entries = [
+        journal(),
+        narrowed("test/journal", "lines", "a"),
+        plugin("hooked"),
+    ];
+    fixture.compose(&entries);
+    let edited = format!("{HOOKS}-- edited");
+    edit(&mut fixture, &entries, tree(&edited, HOOKED));
+
+    assert!(
+        fixture
+            .host
+            .handlers(WATCHERS, &[("lines", "b")])
+            .is_empty()
+    );
+    let handler = fixture.host.handlers(WATCHERS, &[]).remove(0);
+    assert_eq!(handler.entry, "subject");
+    assert!(fixture.host.handled(&handler, Some(NO_LUCK.to_owned())));
+    assert_eq!(diagnostic(&fixture, "subject").as_deref(), Some(NO_LUCK));
+
+    edit(
+        &mut fixture,
+        &entries,
+        tree(&edited, &format!("{HOOKED}-- edited")),
+    );
+    assert_eq!(diagnostic(&fixture, "hooked"), None);
+    assert_eq!(fixture.host.handlers(WATCHERS, &[]).len(), 1);
+}
+
+#[test]
+fn a_name_moves_between_a_child_and_its_entry() {
+    let watch = "log:watch(OWNER, { name = 'greets', seen = function() end })";
+    let in_init = noting(&watch.replace("OWNER", "context.owner"));
+    let in_child = noting(&format!(
+        "context:child(plugin.consumer {{ name = 'inner', requires = {{ journal }}, init = function(inner)
+           local log = inner:require(journal)
+           {}
+         end }})",
+        watch.replace("OWNER", "inner.owner")
+    ));
+    let entries = [journal(), plugin("subject")];
+    let mut fixture = Fixture::new(sources(&[("@test/subject", &in_child)]));
+    fixture.compose(&entries);
+    for source in [&in_init, &in_child] {
+        edit(
+            &mut fixture,
+            &entries,
+            sources(&[("@test/subject", source)]),
+        );
+        assert_eq!(diagnostic(&fixture, "subject"), None);
+        assert_eq!(fixture.host.handlers(WATCHERS, &[]).len(), 1);
+    }
 }
 
 /// A run learns from its call alone who it is, what it may do, and that nobody needs it any more.

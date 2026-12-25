@@ -1177,14 +1177,12 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
     }
 
     /// Whether an activation is one of an entry or its children, and not on its way out.
-    #[must_use]
-    pub fn belongs(&self, activation: ActivationId, entry: &str) -> bool {
+    fn belongs(&self, activation: ActivationId, entry: &str) -> bool {
         self.owner(activation) == Some(entry) && self.check(activation).is_ok()
     }
 
     /// Says which child of an entry an error is from.
-    #[must_use]
-    pub fn attribute(&self, activation: ActivationId, error: &str) -> String {
+    fn attribute(&self, activation: ActivationId, error: &str) -> String {
         match self.entry_name(activation) {
             Some(name) if self.owner(activation) != Some(&name) => format!("'{name}': {error}"),
             _ => error.to_owned(),
@@ -1224,11 +1222,17 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
     /// The limits on an activation's use of a contract, as the composition states them now.
     #[must_use]
     pub fn narrowing(&self, activation: ActivationId, contract: &str) -> Narrowing {
-        let limits = self.owner(activation).and_then(|entry| {
-            let present = self.fibers.get(entry).map(|fiber| &fiber.wanted.narrowing);
-            present.or_else(|| self.left.get(entry))
-        });
-        limits
+        self.owner(activation)
+            .map(|entry| self.narrowing_of(entry, contract))
+            .unwrap_or_default()
+    }
+
+    /// The same for an entry, which goes on when one of its activations ends.
+    #[must_use]
+    pub fn narrowing_of(&self, entry: &str, contract: &str) -> Narrowing {
+        let present = self.fibers.get(entry).map(|fiber| &fiber.wanted.narrowing);
+        present
+            .or_else(|| self.left.get(entry))
             .and_then(|limits| limits.get(contract).cloned())
             .unwrap_or_default()
     }

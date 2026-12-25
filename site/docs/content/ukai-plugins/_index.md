@@ -140,7 +140,7 @@ A module returns `plugin.provider`, which serves a contract, or `plugin.consumer
 Every side effect goes through the context, so that ukai can undo it when the plugin is replaced, disabled or reloaded:
 
 - `context:effect(acquire)` runs `acquire` and keeps the function it returns. That one runs at the end, newest first.
-- `context:resource(owner, acquire)` does the same for something you use meanwhile: `acquire` returns it together with its inverse. With the `context.owner` of another plugin, it ends when that one does.
+- `context:resource(owner, acquire)` does the same for something you use meanwhile: `acquire` returns it together with its inverse. With the `context.owner` of another plugin, it ends when that one does. That may be after your plugin was replaced, and the services of your old source are gone then. So neither that inverse nor a handler that you register for another owner may use them.
 - `context:drain(finish)` waits for `finish` before anything is undone.
 - `context:spawn(task)` runs something beside the rest. It may wait, and it is cancelled at the end.
 - Methods that register a handler take `context.owner`, and forget the handler with it.
