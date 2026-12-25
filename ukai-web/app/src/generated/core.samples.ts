@@ -8,6 +8,7 @@ export const starts: Start[] = [
 
 export const inputs: Input[] = [
   "awake",
+  {"token":"1"},
   "asleep",
   {"joined":{"node":"1"}},
   {"link_up":{"link":1}},

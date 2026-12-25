@@ -123,6 +123,16 @@ impl Daemon {
         }
     }
 
+    /// There is another token, so it does not count that the last one was refused.
+    pub(crate) fn let_in(&mut self, turn: &mut Turn<'_>) {
+        if self.is_over() {
+            self.contact = Contact::Connecting;
+        }
+        if self.is_awake && self.connection.is_none() {
+            self.connect(turn);
+        }
+    }
+
     pub(crate) fn asleep(&mut self, turn: &mut Turn<'_>) {
         self.is_awake = false;
         self.hang_up(turn);
@@ -209,7 +219,11 @@ impl Daemon {
         match news {
             // The folder of a thread may be gone, or back.
             News::DirectoryChanged => self.list_all(turn),
-            News::ThreadsChanged => self.list(turn, About::Threads),
+            // So it is told that the folder of a project is gone, or back.
+            News::ThreadsChanged => {
+                self.list(turn, About::Threads);
+                self.list(turn, About::Projects);
+            }
             News::RestartNeeded { message } => self.warning = Some(message),
             News::Push {
                 title,

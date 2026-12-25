@@ -31,7 +31,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 ## Lists
 
 - **lists-1** Connected means that machines, projects and threads are all there.
-- **lists-2** An event asks for a list again. There is one request for each list at a time, and one more after it if something changed meanwhile. *W asks once for each event.*
+- **lists-2** An event asks for a list again. One about threads asks for the projects too, since their folders may be gone. There is one request for each list at a time, and one more after it if something changed meanwhile. *W asks once for each event.*
 - **lists-3** Copies on their way and the warning are forgotten with the connection. The daemon tells again what still holds.
 - **lists-4** News are told as `title: body`, or the title alone. Not over the thread that they are about. *T drops those. W and A show them, and A leaves ": " behind an empty body.*
 - **lists-5** An error in place of a list changes nothing. *A gives up the whole link. New.*
@@ -178,7 +178,7 @@ Found bugs worth a fix in today's clients, if the core takes long: stop-1 and se
 
 ## The scenarios
 
-122 files. A client passes one if every step holds. The core passes all of them, natively and as `ukai-core.wasm`, and every client runs that.
+123 files. A client passes one if every step holds. The core passes all of them, natively and as `ukai-core.wasm`, and every client runs that.
 
 The messages are recordings of real daemons and workers (`tests/daemon_workers`), some with one field changed. Records, ids and order are as they came. The Rust types read all of them and write them back the same, but for the four that are unknown on purpose (`from_the_future`). That check was a throwaway test.
 

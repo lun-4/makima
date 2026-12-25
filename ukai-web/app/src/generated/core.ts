@@ -9,6 +9,7 @@ export type Screen = { name: string; needs_relay: boolean; is_rich: boolean; app
 
 export type Input =
   | "awake"
+  | { token: string }
   | "asleep"
   | { joined: { node: string } }
   | { link_up: { link: LinkId } }
