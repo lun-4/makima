@@ -205,6 +205,9 @@ methods! {
     "_makima/session/root" => SESSION_ROOT: FromSession(RootNewsParams);
     /// Answered once the client got all that happened in the session before it.
     "_makima/session/sync" => SESSION_SYNC: ToSession(SessionParams) -> ();
+    /// Answered once all that happened in the session before it is saved. A write that fails is tried
+    /// again for as long as that takes, so it can be a while.
+    "_makima/session/flush" => SESSION_FLUSH: ToSession(SessionParams) -> ();
 
     "_makima/session/input" => SESSION_INPUT: FromSession(InputState);
     "_makima/session/config" => SESSION_CONFIG: FromSession(ConfigState);

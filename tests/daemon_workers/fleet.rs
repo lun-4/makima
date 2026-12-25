@@ -22,6 +22,11 @@ use ukai_daemon::INTERRUPTED;
 use super::follower::{LocalDoor, News, Thread};
 use super::*;
 
+/// Messages with words that no prompt and no tool has.
+const FIRST: &str = "what the desk said at dawn";
+const SECOND: &str = "what the desk said at noon";
+const THIRD: &str = "what the desk said at dusk";
+
 #[path = "phone.rs"]
 mod phone;
 #[path = "tui.rs"]
@@ -1347,14 +1352,14 @@ fn a_thread_that_waits_for_its_copy_outlives_the_daemon() {
     fs::write(&root, "").unwrap();
     let new = New {
         project: Some(project.id),
-        prompt: Some("first".to_owned()),
+        prompt: Some(FIRST.to_owned()),
         ..on(&laptop.node)
     };
     let started = laptop.start(new).unwrap();
     laptop.ask::<Value>(&Request::PromptThread {
         machine: laptop.node.clone(),
         thread: started.thread.clone(),
-        text: "second".to_owned(),
+        text: SECOND.to_owned(),
     });
     let Machine {
         home, host, cli, ..
@@ -1372,13 +1377,13 @@ fn a_thread_that_waits_for_its_copy_outlives_the_daemon() {
     assert!(matches!(waits.state, State::Failed { reason } if reason == INTERRUPTED));
     laptop.host.daemon.learn(desk.host.daemon.address());
     let turn = laptop.home.provider.next_turn();
-    assert!(turn.request.contains("first"));
+    assert!(turn.request.contains(FIRST));
     // It may have come in time for the first request.
-    let together = turn.request.contains("second");
+    let together = turn.request.contains(SECOND);
     turn.finish(ANSWER);
     if !together {
         let turn = laptop.home.provider.next_turn();
-        assert!(turn.request.contains("second"));
+        assert!(turn.request.contains(SECOND));
         turn.finish(ANSWER);
     }
     let ids = laptop.threads().into_iter().map(|thread| thread.id);
@@ -1406,7 +1411,7 @@ fn with_a_message_left(spawner: &str) -> (Machine, String, UkaiStore) {
     drop(cli);
     host.stop();
     let waiting = json!({
-        "project": project.id, "model": null, "from": null, "since": 1, "prompts": ["first"],
+        "project": project.id, "model": null, "from": null, "since": 1, "prompts": [FIRST],
     });
     let store = UkaiStore::open(&home.place.ukai()).unwrap();
     store
@@ -1427,6 +1432,26 @@ fn wait_not_taken(machine: &mut Machine, thread: &str) {
     );
 }
 
+/// Waits until the model heard these messages, in this order.
+fn hear(machine: &mut Machine, texts: &[&str]) {
+    let mut rest = texts;
+    while !rest.is_empty() {
+        // Later ones may join the turn of the first.
+        let turn = machine.home.provider.next_turn();
+        let came = rest.iter().take_while(|text| turn.request.contains(**text));
+        let came = came.count();
+        assert!(came > 0, "{rest:?} is not next in {}", turn.request);
+        rest = &rest[came..];
+        turn.finish(ANSWER);
+    }
+}
+
+fn wait_all_out(machine: &mut Machine, store: &UkaiStore) {
+    machine.wait_for("the last message to be out", |_| {
+        store.waiting_threads().unwrap().is_empty().then_some(())
+    });
+}
+
 /// No worker starts.
 #[test_case(false ; "and goes on")]
 #[test_case(true ; "and is deleted")]
@@ -1441,7 +1466,7 @@ fn a_message_that_is_not_taken_waits(deletes: bool) {
             text: text.to_owned(),
         });
     };
-    say(&mut machine, "second");
+    say(&mut machine, SECOND);
     wait_not_taken(&mut machine, &thread);
     assert_eq!(store.waiting_threads().unwrap().len(), 1);
     if deletes {
@@ -1457,21 +1482,43 @@ fn a_message_that_is_not_taken_waits(deletes: bool) {
     }
 
     plugins::compose(&machine.home, &plugins::replaced("", ""));
-    say(&mut machine, "third");
-    let mut rest = vec!["first", "second", "third"];
-    while !rest.is_empty() {
-        // Later ones may join the turn of the first.
-        let turn = machine.home.provider.next_turn();
-        let came = rest.iter().take_while(|text| turn.request.contains(**text));
-        let came = came.count();
-        assert!(came > 0, "{rest:?} is not next in {}", turn.request);
-        rest.drain(..came);
-        turn.finish(ANSWER);
-    }
+    say(&mut machine, THIRD);
+    hear(&mut machine, &[FIRST, SECOND, THIRD]);
     machine.host.wait_idle(&thread);
-    machine.wait_for("the last message to be out", |_| {
-        store.waiting_threads().unwrap().is_empty().then_some(())
+    wait_all_out(&mut machine, &store);
+    machine.stop();
+}
+
+/// The model hears the message, but the worker crashes before the store took it.
+#[test]
+fn a_message_that_was_not_saved_outlives_its_worker() {
+    let (mut machine, thread, store) = with_a_message_left("wrong = 'build'");
+    wait_not_taken(&mut machine, &thread);
+    let sessions = SqliteStore::open(machine.home.place.state().path()).unwrap();
+    sessions.fail_saving(FIRST, true).unwrap();
+    plugins::compose(&machine.home, &plugins::replaced("", ""));
+    let say = |text: &str| Request::PromptThread {
+        machine: machine.node.clone(),
+        thread: thread.clone(),
+        text: text.to_owned(),
+    };
+    let (second, third) = (say(SECOND), say(THIRD));
+    let place = machine.home.place.clone();
+    // Answered once the thread took the messages, or did not.
+    let sending = thread::spawn(move || connect(&place, "sender").request::<Value>(&second));
+    let turn = machine.home.provider.next_turn();
+    assert!(turn.request.contains(FIRST), "{}", turn.request);
+    signal(machine.host.pid(&thread), libc::SIGKILL);
+    sending.join().unwrap().unwrap();
+    machine.wait_state(&thread, "the crash", |thread| {
+        matches!(thread.state, State::Failed { .. })
     });
+
+    sessions.fail_saving(FIRST, false).unwrap();
+    machine.ask::<Value>(&third);
+    hear(&mut machine, &[FIRST, SECOND, THIRD]);
+    machine.host.wait_idle(&thread);
+    wait_all_out(&mut machine, &store);
     machine.stop();
 }
 
@@ -1512,10 +1559,10 @@ fn a_deletion_that_fails_keeps_the_waiting_messages() {
     machine.ask::<Value>(&Request::PromptThread {
         machine: machine.node.clone(),
         thread,
-        text: "second".to_owned(),
+        text: SECOND.to_owned(),
     });
     let turn = machine.home.provider.next_turn();
-    assert!(turn.request.contains("first"), "{}", turn.request);
+    assert!(turn.request.contains(FIRST), "{}", turn.request);
     turn.finish(ANSWER);
     machine.stop();
 }
@@ -1556,7 +1603,7 @@ fn a_thread_whose_copy_failed_tries_again_with_the_next_message() {
     fs::write(&root, "").unwrap();
     let new = New {
         project: Some(project.id),
-        prompt: Some("first".to_owned()),
+        prompt: Some(FIRST.to_owned()),
         ..on(&laptop.node)
     };
     let started = laptop.start(new).unwrap();
@@ -1570,16 +1617,16 @@ fn a_thread_whose_copy_failed_tries_again_with_the_next_message() {
     laptop.ask::<Value>(&Request::PromptThread {
         machine: laptop.node.clone(),
         thread: started.thread.clone(),
-        text: "second".to_owned(),
+        text: SECOND.to_owned(),
     });
     let turn = laptop.home.provider.next_turn();
-    assert!(turn.request.contains("first"));
+    assert!(turn.request.contains(FIRST));
     // It may have come in time for the first request.
-    let together = turn.request.contains("second");
+    let together = turn.request.contains(SECOND);
     turn.finish(ANSWER);
     if !together {
         let turn = laptop.home.provider.next_turn();
-        assert!(turn.request.contains("second"));
+        assert!(turn.request.contains(SECOND));
         turn.finish(ANSWER);
     }
     desk.stop();

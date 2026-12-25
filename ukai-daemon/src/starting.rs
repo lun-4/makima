@@ -482,8 +482,8 @@ impl Starter {
         self.deliver(id, pending).await
     }
 
-    /// Gives a thread the messages that waited for it, in order. One that it does not take stays
-    /// first, for the next try.
+    /// Gives a thread the messages that waited for it, in order. One that it does not take, or whose
+    /// worker ends before it is saved, stays first, for the next try.
     async fn deliver(&self, id: &str, pending: &Arc<Pending>) -> Result<(), ThreadError> {
         loop {
             let prompt = {

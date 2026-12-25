@@ -45,9 +45,9 @@ use makima_protocol::method::{
     LOGIN_NEWS, MODELS_ASSIGN, MODELS_CAPABILITIES, MODELS_LIST, PLAN_APPROVE, PLAN_APPROVE_CANCEL,
     PLAN_READ, QUEUE_LIST, QUEUE_REMOVE, REWIND, REWIND_CANCEL, REWIND_COMMIT, RequestMethod,
     SESSION_ADMITTED, SESSION_BACKGROUND, SESSION_CANCELLED, SESSION_COMPACT, SESSION_CONFIG,
-    SESSION_CONFIGURE, SESSION_DRAFT, SESSION_HOLD, SESSION_INPUT, SESSION_INTERRUPTED,
-    SESSION_PLAN, SESSION_STATE, SESSION_TITLE, SESSION_WAKE, SHELL_CANCEL, SHELL_NEWS, SHELL_RUN,
-    TOOL_HEADERS, notice, read,
+    SESSION_CONFIGURE, SESSION_DRAFT, SESSION_FLUSH, SESSION_HOLD, SESSION_INPUT,
+    SESSION_INTERRUPTED, SESSION_PLAN, SESSION_STATE, SESSION_TITLE, SESSION_WAKE, SHELL_CANCEL,
+    SHELL_NEWS, SHELL_RUN, TOOL_HEADERS, notice, read,
 };
 use makima_protocol::model::{AssignTierParams, CapabilitiesParams, TierAssignment};
 use makima_protocol::plan::{ApproveCancel, ApproveParams, PlanChange, PlanParams, PlanReadParams};
@@ -863,6 +863,13 @@ impl SessionInput {
                         id,
                         Ok(wire_capabilities(cache.resolve(&model).await)),
                     )
+                });
+                Ok(())
+            }
+            SESSION_FLUSH => {
+                let journal = self.root.manager().journal();
+                self.answer_later(async move {
+                    encode_outcome::<SESSION_FLUSH>(id, journal.settle().await)
                 });
                 Ok(())
             }
