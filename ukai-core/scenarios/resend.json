@@ -1,6 +1,6 @@
 {
   "about": "the answer of a resend takes the place of the one before, and going back after it works",
-  "behaviour": ["items-11"],
+  "behaviour": ["items-12"],
   "steps": [
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},

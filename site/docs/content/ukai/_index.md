@@ -121,7 +121,7 @@ The web client and the Android app can do the same. **Go back** and **Plan** are
 A few things are different from a session:
 
 - **A plan starts with the context it was written in.** A session can also clear the context first. A thread cannot, because that begins a new session, and a thread is one session for good. Start a new thread and give it the plan instead.
-- **The output of `!` is gone once you leave the thread.** The agent still knows it, unless you wrote `!!`.
+- **The output of `!` is gone once you leave the thread.** The agent still knows it, unless you wrote `!!`. A command that runs when you leave goes on to its end, as long as the client is there.
 - **The splash stands still**, because each of its frames would have to cross the network.
 - **The list of models** has no recent ones on top. Thinking has a menu of its own.
 - **`/theme` is for the TUI.** The other two have their own look.
@@ -135,12 +135,12 @@ When the connection breaks, the row at the top says so, and for how long. What y
 
 ## Jobs in the background
 
-A thread that nobody watches keeps running while it has something to do. A turn counts, and so does a [call in the background](/docs/agent-work/#background-calls), such as a dev server or a long build. Once neither is left and nobody watches, the thread rests after 15 minutes. The next message wakes it.
+A thread that nobody watches keeps running while it has something to do. A turn counts, and so does a [call in the background](/docs/agent-work/#background-calls), such as a dev server or a long build. Once neither is left and nobody watches, the thread rests after 15 minutes. If the machine could not save the end of it, for example because the disk is full, the thread says so and stays awake until it can. The next message wakes it.
 
 A thread that only has calls in the background shows `1 job running` instead of `idle`. A dev server never ends by itself, so such a thread keeps running until one of these happens:
 
 - You ask the agent to stop the job. It has the `task_stop` tool for that.
-- You stop the thread: `s` in the list, **Stop** in the browser, or `makima ukai thread stop <ID>`. That also cuts off a turn. With your next message the agent hears that the job was cut off.
+- You stop the thread: `s` in the list, **Stop** in the browser, or `makima ukai thread stop <ID>`. That also ends a turn: it does not go on when you open the thread again, and messages that waited for it go in with your next one. With that the agent hears that the job was cut off.
 - The daemon stops. A turn goes on when the daemon is back, but a job does not.
 
 ## The lists

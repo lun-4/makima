@@ -74,7 +74,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **items-8** A running call shows its last lines. A diff that does not fit asks for a snapshot. *W shows the first 12 lines if there is no buffer.*
 - **items-9** A record that cannot be read costs only itself. *W loses the rest of the chunk.*
 - **items-10** Messages of old logs without an agent are of the main one. *W loses them.*
-- **items-11** A resend writes a `compaction` that begins with ids that are known. What follows the last of them takes the place of what was there, without a note, and a rewind finds the ids where they were.
+- **items-12** A resend writes a `compaction` that begins with ids that are known. What follows the last of them takes the place of what was there, without a note, and a rewind finds the ids where they were.
 - **items-11** A lost background job failed.
 
 ## Live text
