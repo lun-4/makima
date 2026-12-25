@@ -15,6 +15,7 @@ use makima_domain::{LockExt, ModelId};
 use makima_providers::test_util::noise_image;
 use makima_providers::{ContentBlock, ImageSource, Message as ChatMessage, compress_image};
 use makima_storage::StateDir;
+use makima_storage::calls::{CallEnd, CallOp, CallStart};
 use makima_storage::session_lock::STALE_AFTER;
 use makima_storage::sessions::publish_new_session;
 use makima_storage::store::contract::ManualClock;
@@ -997,16 +998,27 @@ fn an_edit_of_a_large_file_on_the_host_opens_through_the_server() {
     let before = ROW.repeat(FILE_BYTES / ROW.len());
     let after = format!("{before}{ROW}");
     let files = before.len() + after.len();
-    let edit = Record::Out {
-        id: EDIT.to_owned(),
-        d: ToolOutput::Diff {
+    let edit = [
+        CallOp::Opened(CallStart {
+            tool: EDIT.to_owned(),
+            ..CallStart::default()
+        }),
+        CallOp::Ended(CallEnd::of(ToolOutput::Diff {
             path: CWD.to_owned(),
             before,
             after,
             summary: SUMMARY.to_owned(),
-        },
-    };
-    smol::block_on(writer.append(vec![edit, text_message(&session, LATER.to_owned())])).unwrap();
+        })),
+    ];
+    let mut records: Vec<_> = edit
+        .into_iter()
+        .map(|d| Record::Call {
+            id: EDIT.to_owned(),
+            d,
+        })
+        .collect();
+    records.push(text_message(&session, LATER.to_owned()));
+    smol::block_on(writer.append(records)).unwrap();
 
     let vm = tempfile::tempdir().unwrap();
     let state = StateDir::from_path(vm.path().to_path_buf());

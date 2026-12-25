@@ -138,37 +138,56 @@ fn cut_texts(records: &mut [Value], whole: bool, excess: usize) -> usize {
     freed
 }
 
-/// Both files of a diff go together, as one against a note would show a change
-/// nobody made. No record is ever dropped, as a later one can name the ids in
-/// it.
+/// No record is ever dropped, as a later one can name the ids in it.
 fn collect_cuts<'a>(record: &'a mut Value, whole: bool, cuts: &mut Vec<Cut<'a>>) {
-    match record["t"].as_str() {
-        Some("group") => {
-            for record in record["records"].as_array_mut().into_iter().flatten() {
-                collect_cuts(record, whole, cuts);
-            }
+    if record["t"] == "group" {
+        for record in record["records"].as_array_mut().into_iter().flatten() {
+            collect_cuts(record, whole, cuts);
         }
-        Some("out") if whole => {
-            let output = &mut record["d"];
-            let bytes = output.to_string().len();
-            offer(cuts, output, bytes, plain);
+    } else if let Some(path) = output_path(record) {
+        if let Some(output) = record.pointer_mut(path) {
+            collect_output(output, whole, cuts);
         }
-        Some("out") if record["d"]["Diff"].is_object() => {
-            let diff = &record["d"]["Diff"];
-            let text = |field: &str| diff[field].as_str().unwrap_or_default();
-            let files = text("before").len() + text("after").len();
-            let summary = text("summary").to_owned();
-            offer(cuts, &mut record["d"], files, |note| {
-                plain(format!("{summary}\n{note}"))
-            });
-        }
-        _ if whole => collect_inputs(record, cuts),
-        _ => collect_texts(record, cuts),
+    } else if whole {
+        collect_inputs(record, cuts);
+    } else {
+        collect_texts(record, cuts);
     }
 }
 
+/// Where `record` holds the output of a tool, if it does. Older versions saved
+/// one by itself, without its call.
+fn output_path(record: &Value) -> Option<&'static str> {
+    match record["t"].as_str()? {
+        "out" => Some("/d"),
+        "call" if record["d"]["output"].is_object() => Some("/d/output"),
+        _ => None,
+    }
+}
+
+/// Both files of a diff go together, as one against a note would show a change
+/// nobody made.
+fn collect_output<'a>(output: &'a mut Value, whole: bool, cuts: &mut Vec<Cut<'a>>) {
+    if whole {
+        let bytes = output.to_string().len();
+        offer(cuts, output, bytes, plain);
+    } else if output["Diff"].is_object() {
+        let text = |field: &str| output["Diff"][field].as_str().unwrap_or_default();
+        let files = text("before").len() + text("after").len();
+        let summary = text("summary").to_owned();
+        offer(cuts, output, files, |note| {
+            plain(format!("{summary}\n{note}"))
+        });
+    } else {
+        collect_texts(output, cuts);
+    }
+}
+
+/// The history holds the input of a call the model made, and the record of the
+/// call that of one which another call made.
 fn collect_inputs<'a>(value: &'a mut Value, cuts: &mut Vec<Cut<'a>>) {
-    if value["type"] == "tool_use" && value["input"].is_object() {
+    let is_call = value["type"] == "tool_use" || value["op"] == "opened";
+    if is_call && value["input"].is_object() {
         let input = &mut value["input"];
         let bytes = input.to_string().len();
         offer(cuts, input, bytes, |note| json!({ "cut": note }));
@@ -522,10 +541,12 @@ mod tests {
         assert_eq!(values, [message(&[small, text(note(long.len()))])]);
     }
 
-    #[test]
-    fn a_diff_loses_both_files_and_keeps_its_summary() {
+    /// Older versions saved the output of a call by itself.
+    #[test_case(|output| json!({ "t": "call", "id": CALL, "d": { "op": "ended", "output": output, "written_path": CALL } }) ; "in_a_call")]
+    #[test_case(|output| json!({ "t": "out", "id": CALL, "d": output }) ; "by_itself")]
+    fn a_diff_loses_both_files_and_keeps_its_summary(record: fn(ToolOutput) -> Value) {
         let (before, after) = ("x".repeat(SMALL_LIMIT), "y".repeat(SMALL_LIMIT));
-        let out = |output: ToolOutput| json!({ "t": "group", "records": [{ "t": "out", "id": CALL, "d": output }] });
+        let out = |output: ToolOutput| json!({ "t": "group", "records": [record(output)] });
         let left = format!("{TEXT}\n{}", note(before.len() + after.len()));
         let diff = ToolOutput::Diff {
             path: CALL.into(),
@@ -541,6 +562,12 @@ mod tests {
     #[test_case(json!({ "t": "out", "id": CALL, "d": { "ReadCode": {
         "path": TEXT, "start_line": 1, "lines": vec![TEXT; SMALL_LIMIT], "total_lines": 1,
     } } }), "/d", "/Plain/text" ; "tool_output")]
+    #[test_case(json!({ "t": "call", "id": CALL, "d": { "op": "ended", "output": { "ReadCode": {
+        "path": TEXT, "start_line": 1, "lines": vec![TEXT; SMALL_LIMIT], "total_lines": 1,
+    } } } }), "/d/output", "/Plain/text" ; "output_of_a_call")]
+    #[test_case(json!({ "t": "call", "id": CALL, "d": { "op": "opened", "tool": CALL,
+        "input": { "items": vec![TEXT; SMALL_LIMIT] },
+    } }), "/d/input", "/cut" ; "input_of_a_nested_call")]
     #[test_case(json!({ "t": "msg", "d": { "role": "assistant", "content": [
         { "type": "text", "text": TEXT },
         { "type": "tool_use", "id": CALL, "name": CALL, "input": { "items": vec![TEXT; SMALL_LIMIT] } },
