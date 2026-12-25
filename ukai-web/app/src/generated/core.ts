@@ -3,7 +3,7 @@
 /** JSON in the shape of the protocol that it comes from. */
 export type Raw = unknown;
 
-export type Start = { stored: Record<string, string>; text: string; is_served: boolean; screen: Screen };
+export type Start = { stored: Record<string, string>; text: string; is_served: boolean; seed: Array<number>; screen: Screen };
 
 export type Screen = { name: string; needs_relay: boolean; is_rich: boolean; appearance: Raw; themes: Array<string>; own_menus: Array<string> };
 
@@ -69,6 +69,7 @@ export type ThreadAction =
   | { attachment: { question: QuestionId; id: number } }
   | { compose: ComposeAction }
   | "stop"
+  | { stop_asker: { ask: string } }
   | "background"
   | { delete_queued: { id: string } }
   | { edit_queued: { id: string } }

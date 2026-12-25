@@ -248,7 +248,12 @@ test("the core hears of what other tabs wrote, at once or when the page is back"
   Object.assign(globalThis, { localStorage: { "ukai.drafts": "c", "of another page": "d" } });
   it.wake();
   const stored = (text: string | null) => ({ stored: { slot: "ukai.drafts", text } });
-  assert.deepEqual(heard, [stored("a"), stored(null), stored("c"), "awake"]);
+  assert.deepEqual(heard.splice(0), [stored("a"), stored(null), stored("c"), "awake"]);
+  // Another tab deleted it while this page was put away.
+  Object.assign(globalThis, { localStorage: {} });
+  it.wake();
+  it.wake();
+  assert.deepEqual(heard, [stored(null), "awake", "awake"]);
 });
 
 test("a picture that came back with its message is asked for", async () => {

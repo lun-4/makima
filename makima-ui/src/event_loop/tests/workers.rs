@@ -405,6 +405,27 @@ fn a_lost_worker_is_told_and_replaced_only_on_request(typed: &str) {
     });
 }
 
+/// The worker saved a post, and was gone before the tab heard of it.
+#[test]
+fn a_restarted_tab_that_looks_blank_goes_on_with_its_session() {
+    with_event_loop(|event_loop| {
+        let runtime = &event_loop.sessions[0];
+        let (before, id) = (runtime.generation, runtime.id());
+        let (manager, root) = runtime.handles.manager_and_root();
+        post(&manager, root);
+        assert!(!runtime.app.has_content());
+
+        event_loop.request_replacement(0, SessionReplacementKind::Restarted);
+        pump_until(event_loop, |event_loop| {
+            event_loop.sessions[0].generation != before
+        });
+
+        let runtime = &event_loop.sessions[0];
+        assert_eq!(runtime.id(), id);
+        assert!(runtime.app.has_content());
+    });
+}
+
 /// Nobody is there to press a key.
 #[test]
 fn a_lost_worker_ends_an_exit_on_done_run_with_an_error() {

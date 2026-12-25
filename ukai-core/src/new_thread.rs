@@ -16,6 +16,8 @@
 //!   answer starts exactly what was asked about.
 //! - The text is a draft, which outlives the form and the app.
 //! - A form that is closed while its thread starts opens nothing, and a failure is a notice.
+//! - A thread that failed to start may be there all the same, if only the answer got lost. The same
+//!   one again goes with the same id, and the machine starts it once. Another text is another thread.
 //! - A thread that was just started may not be in the list yet: who follows it waits 2 s for that.
 
 use std::{collections::BTreeMap, mem};
@@ -158,6 +160,9 @@ impl Form {
 
     fn keep_draft(&self, known: &mut Known) {
         let text = &self.writing.field().text;
+        if known.drafts.get(Drafts::NEW_THREAD) != text {
+            known.stored.starting = None;
+        }
         known.drafts.set(Drafts::NEW_THREAD, text);
     }
 
@@ -218,7 +223,7 @@ impl Form {
         self.project.clone_from(&route.project);
         self.machine = route.is_machine_chosen.then(|| route.machine.clone());
         if matches!(self.step, Step::Routing) {
-            let thread = Wanted {
+            let mut thread = Wanted {
                 machine: Some(route.machine.clone()),
                 project: route.project.clone(),
                 model: self.model.clone(),
@@ -226,6 +231,8 @@ impl Form {
                 ..Wanted::default()
             };
             self.route = Some(route);
+            let id = id_of_same(turn.known.stored.starting.as_ref(), &thread);
+            thread.id = Some(id.unwrap_or_else(|| turn.known.fresh_id(turn.now)));
             return self.start(turn, thread);
         }
         self.route = Some(route);
@@ -280,6 +287,7 @@ impl Form {
         self.problem = None;
         let call = Call::new(START, &StartOf { thread: &thread });
         let ask = turn.out.ask(Asker::NewThread(Topic::Start), call);
+        turn.known.stored.starting = Some(thread.clone());
         self.step = Step::Starting { thread, ask };
     }
 
@@ -308,6 +316,7 @@ impl Form {
         let failure = match answer {
             Ok(answer) => match read::<Started>(turn.out, START, answer) {
                 Some(Started { thread }) => {
+                    turn.known.stored.starting = None;
                     self.writing.change(String::new(), 0);
                     self.keep_draft(turn.known);
                     self.started = self.is_open.then_some(thread);
@@ -449,6 +458,15 @@ impl Form {
             },
         }
     }
+}
+
+/// If it was `tried` before. What the user said about its copy then does not count.
+fn id_of_same(tried: Option<&Wanted>, thread: &Wanted) -> Option<String> {
+    let mut tried = tried?.clone();
+    let id = tried.id.take();
+    tried.from = None;
+    tried.confirmed = false;
+    id.filter(|_| tried == *thread)
 }
 
 /// A name that another one has too, or that cannot be quoted, says nothing.
@@ -806,6 +824,45 @@ mod tests {
         assert_eq!(after.places, Vec::from_iter(place));
         act(&mut desk, NewThreadAction::Open { project: None });
         assert_eq!(form(&mut desk).field.text, "");
+    }
+
+    /// The id that the thread is started with, after the user pressed the button.
+    fn started_id(desk: &mut Desk, text: &str, machine: &str) -> Value {
+        act(desk, NewThreadAction::Start);
+        desk.answer(ROUTE, &route(text, None, machine));
+        desk.asked(START)[0]["thread"]["id"].clone()
+    }
+
+    #[test_case(|_| {}, "desk", true ; "as_it_was")]
+    #[test_case(|desk| { act(desk, NewThreadAction::Close); act(desk, NewThreadAction::Open { project: None }); }, "desk", true ; "in_a_new_form")]
+    #[test_case(|desk| { desk.wait(1_000); desk.restart(); act(desk, NewThreadAction::Open { project: None }); }, "desk", true ; "after_a_restart")]
+    #[test_case(|_| {}, "laptop", false ; "on_another_machine")]
+    #[test_case(|desk| { let revision = form(desk).field.revision; write(desk, revision, "x"); write(desk, revision, " fix it "); }, "desk", false ; "written_anew")]
+    fn a_thread_whose_answer_got_lost_starts_again_with_its_id(
+        meanwhile: fn(&mut Desk),
+        machine: &str,
+        is_same: bool,
+    ) {
+        let mut desk = starting();
+        let first = desk.asked(START)[0]["thread"]["id"].clone();
+        assert!(first.is_string());
+        desk.fail(START, FAILED_CODE, REASON, &Value::Null);
+        desk.wait(1);
+        meanwhile(&mut desk);
+        let second = started_id(&mut desk, "fix it", machine);
+        assert_eq!(second == first, is_same);
+    }
+
+    #[test]
+    fn a_thread_after_one_that_started_is_another_one() {
+        let mut desk = starting();
+        let first = desk.asked(START)[0]["thread"]["id"].clone();
+        desk.answer(START, &json!({ "machine": "desk", "thread": THREAD }));
+        desk.wait(1);
+        act(&mut desk, NewThreadAction::Open { project: None });
+        let revision = form(&mut desk).field.revision;
+        write(&mut desk, revision, "fix it");
+        assert_ne!(started_id(&mut desk, "fix it", "desk"), first);
     }
 
     #[test]

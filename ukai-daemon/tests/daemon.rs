@@ -4,9 +4,9 @@ mod copies;
 mod plugins;
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
-    io::{Read, Seek, Write},
+    io::{BufRead, BufReader, Read, Seek, Write},
     net::Ipv4Addr,
     path::PathBuf,
     slice,
@@ -19,24 +19,26 @@ use std::{
 };
 
 use ed25519_dalek::SigningKey;
+use makima_protocol::hello::PROTOCOL_VERSION as WORKER_PROTOCOL_VERSION;
 use makima_storage::{
     StateDir,
-    store::{SqliteStore, Store, UkaiStore},
+    store::{OwnedSession, SqliteStore, Store, UkaiStore},
 };
 use makima_store_remote::{Endpoint, discovery::HostId};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::test_case;
 use ukai_daemon::{
-    Address, BAD_SECRET, Client, ClientError, Daemon, DaemonFile, NOT_ENROLLED, NativeSpawner,
-    Network, NoDaemon, Options, PluginLimits, PluginOptions, REVOKED, Relay, StartError,
-    TICKET_LIFETIME, Web, WorkerOptions, find,
+    ADOPTION_TIMEOUT, Address, BAD_SECRET, BUSY, Client, ClientError, Daemon, DaemonFile,
+    LaunchRequest, LaunchSpec, NOT_ENROLLED, NativeSpawner, Network, NoDaemon, OWNER_ONLY, Options,
+    PluginLimits, PluginOptions, REVOKED, Relay, Spawner, StartError, TICKET_LIFETIME, Web,
+    WorkerOptions, find,
 };
 use ukai_directory::{Body, Directory, Key, Node, NodeId, SignedEntry};
 use ukai_net::{Link, Net};
 use ukai_protocol::{
-    Event, Hello, Invitation, NodeInfo, PROTOCOL_VERSION, ProjectInfo, Refusal, Request,
-    RevocationImpact,
+    Event, HELLO, Hello, Invitation, NOT_ADOPTED_CODE, NodeInfo, OfferedThread, PROTOCOL_VERSION,
+    ProjectInfo, Refusal, Request, RevocationImpact, Takeover,
 };
 
 const ELSEWHERE: &str = "elsewhere";
@@ -44,7 +46,9 @@ const CLIENT: &str = "test";
 /// How nodes talk to each other.
 const PEER_VERSION: u32 = 2;
 const VERSION: &str = "1.2.3";
+const SESSION: &str = "CiH9VbhdECTNHWhseYhXf";
 const ACTOR_SECRET: &str = "5ec2e75ec2e75ec2e75ec2e75ec2e75e";
+const STORE_TOKEN: &str = "70c3e70c3e70c3e7";
 const NEVER: Duration = Duration::from_secs(3600);
 const OFTEN: Duration = Duration::from_millis(50);
 /// A dial to a node that is gone hangs for 15 seconds, so more of them would pile up.
@@ -57,6 +61,7 @@ struct Machine {
     late: Arc<AtomicU64>,
     limits: PluginLimits,
     web: Web,
+    spawner: Arc<dyn Spawner>,
 }
 
 struct Running {
@@ -81,6 +86,7 @@ impl Machine {
             late: Arc::default(),
             limits: PluginLimits::default(),
             web: Web::default(),
+            spawner: Arc::new(NativeSpawner),
         }
     }
 
@@ -168,18 +174,30 @@ impl Machine {
             program: "makima".into(),
             store: Endpoint {
                 url: String::new(),
-                token: String::new(),
+                token: STORE_TOKEN.to_owned(),
             },
             state: self.state().path().to_owned(),
             paths: Vec::new(),
             env: BTreeMap::new(),
-            spawner: Arc::new(NativeSpawner),
+            spawner: Arc::clone(&self.spawner),
             idle_poll: NEVER,
         }
     }
 
     fn client(&self) -> Client {
         Client::connect(&self.state(), CLIENT).unwrap()
+    }
+
+    /// A client that shows pushes.
+    fn screen(&self) -> Client {
+        let DaemonFile { port, token, .. } = find(&self.state()).unwrap();
+        let hello = Hello {
+            protocol_version: PROTOCOL_VERSION,
+            token,
+            client: CLIENT.to_owned(),
+            ignores_pushes: false,
+        };
+        Client::connect_with(port, &hello).unwrap()
     }
 
     fn folder(&self, name: &str) -> String {
@@ -228,6 +246,7 @@ fn a_bad_hello_is_refused(token: Option<&str>, protocol_version: u32, refusal: &
         protocol_version,
         token: token.map_or(file.token, str::to_owned),
         client: CLIENT.to_owned(),
+        ignores_pushes: true,
     };
     let refused = Client::connect_with(file.port, &hello).err().unwrap();
     assert_eq!(refused.to_string(), refusal.to_string());
@@ -571,6 +590,11 @@ impl Actor {
         format!("ukai1{}{ACTOR_SECRET}{places}", self.node())
     }
 
+    fn write(&self, key: Key, body: Body) -> SignedEntry {
+        let mut directory = Directory::new(NodeId::of(&self.key));
+        directory.write(key, body, &self.key, 1).unwrap()
+    }
+
     /// What it says about itself, as the first entry of its directory.
     fn entry(&self) -> SignedEntry {
         let node = NodeId::of(&self.key);
@@ -578,11 +602,9 @@ impl Actor {
             name: "actor".to_owned(),
             introduced_by: node,
             client_only: false,
+            asked_by: None,
         });
-        let mut directory = Directory::new(node);
-        directory
-            .write(Key::Node { node }, body, &self.key, 1)
-            .unwrap()
+        self.write(Key::Node { node }, body)
     }
 }
 
@@ -620,6 +642,167 @@ fn an_enrollment_names_the_machine_to_update(version: u32, says: &str) {
     laptop_up.stop();
 }
 
+/// Or one that was not updated would go on trusting whoever was revoked. It is good for nothing else.
+#[test_case(PEER_VERSION - 1, "actor has an older version of ukai; update makima there" ; "an older one")]
+#[test_case(PEER_VERSION + 1, "this machine has an older version of ukai than actor; update makima here" ; "a newer one")]
+fn revocations_pass_between_versions(version: u32, says: &str) {
+    let (desk, laptop, tablet) = (Machine::new(), Machine::new(), Machine::new());
+    let (desk_up, mut at_desk) = desk.up();
+    let (laptop_up, mut at_laptop) = laptop.up();
+    let (tablet_up, mut at_tablet) = tablet.up();
+    join(&mut at_desk, &mut at_laptop);
+    join(&mut at_desk, &mut at_tablet);
+    let actor = Actor::new(9);
+    let id = actor.node();
+    let meet = |hello: &Value| {
+        let link = actor.dial(&desk_up);
+        say(&link, hello);
+        assert_eq!(hear(&link)["type"], "hello");
+        assert_eq!(hear(&link)["type"], "welcome");
+        say(&link, &json!({ "type": "welcome" }));
+        assert_eq!(hear(&link)["type"], "digest");
+        link
+    };
+    let ticket = ticket(&mut at_desk);
+    let link = meet(&hello(Some(copies::secret_of(&ticket))));
+    say(
+        &link,
+        &json!({ "type": "entries", "entries": [actor.entry()] }),
+    );
+    wait_until(&mut at_desk, |client| sees_online(client, &id, true));
+    link.streams.cut();
+    drop(link);
+    wait_until(&mut at_desk, |client| sees_online(client, &id, false));
+
+    let mut other = hello(None);
+    other["version"] = json!(version);
+    let link = meet(&other);
+    let unknown = json!([{ "kind": "from_the_future" }, id, { "wall_ms": 1, "counter": 0 }]);
+    say(&link, &json!({ "type": "from_the_future" }));
+    say(&link, &json!({ "type": "digest", "digest": [unknown] }));
+    while hear(&link)["type"] != "entries" {}
+    assert!(sees_online(&mut at_desk, &id, false));
+    let asked = Request::PromptThread {
+        machine: id.clone(),
+        thread: SESSION.to_owned(),
+        text: "hi".to_owned(),
+    };
+    let refused = at_desk.request::<Value>(&asked).unwrap_err().to_string();
+    assert!(refused.contains(says), "{refused}");
+
+    let [laptop_id, tablet_id] = [&at_laptop, &at_tablet].map(|client| client.welcome.node.clone());
+    revoke(&mut at_desk, &laptop_id);
+    while !hear(&link).to_string().contains("revocation") {}
+    let node = NodeId::try_from(tablet_id.clone()).unwrap();
+    let body = Body::Revocation {
+        kept: Vec::new(),
+        declined: BTreeSet::new(),
+    };
+    let revocation = actor.write(Key::Revocation { node }, body);
+    say(
+        &link,
+        &json!({ "type": "entries", "entries": [revocation] }),
+    );
+    wait_until(&mut at_desk, |client| {
+        nodes(client).iter().all(|node| node.id != tablet_id)
+    });
+    drop((link, actor, at_desk, at_laptop, at_tablet));
+    for running in [desk_up, laptop_up, tablet_up] {
+        running.stop();
+    }
+}
+
+/// A phone may have been updated, and the machine where the thread is not.
+#[test_case(false ; "here")]
+#[test_case(true ; "on_another_machine")]
+fn a_thread_is_not_opened_in_another_worker_protocol(is_away: bool) {
+    let (desk, laptop) = (Machine::new(), Machine::new());
+    let (desk_up, mut at_desk) = desk.up();
+    let (laptop_up, mut at_laptop) = laptop.up();
+    join(&mut at_desk, &mut at_laptop);
+    let machine = if is_away { &at_laptop } else { &at_desk };
+    let open = Request::OpenThread {
+        machine: machine.welcome.node.clone(),
+        thread: SESSION.to_owned(),
+        worker_protocol: WORKER_PROTOCOL_VERSION + 1,
+    };
+    let refused = at_desk.request::<Value>(&open).unwrap_err().to_string();
+    let says = format!(
+        "speaks worker protocol {WORKER_PROTOCOL_VERSION} and this client {}",
+        WORKER_PROTOCOL_VERSION + 1
+    );
+    assert!(refused.contains(&says), "{refused}");
+    drop((at_desk, at_laptop));
+    for running in [desk_up, laptop_up] {
+        running.stop();
+    }
+}
+
+/// Starts no worker until the test is over.
+struct Stuck {
+    asked: flume::Sender<()>,
+    over: flume::Receiver<()>,
+}
+
+impl Spawner for Stuck {
+    fn spec(&self, _: &LaunchRequest) -> Result<LaunchSpec, String> {
+        let _ = self.asked.send(());
+        let _ = self.over.recv();
+        Err("the test is over".to_owned())
+    }
+}
+
+/// Later the worker would have given up on the answer and left, and nobody had the session.
+#[test]
+fn an_adoption_does_not_wait_for_long_for_a_worker_that_starts() {
+    let mut desk = Machine::new();
+    let (asked, starting) = flume::unbounded();
+    let (end, over) = flume::bounded(0);
+    desk.spawner = Arc::new(Stuck { asked, over });
+    desk.limits.slice = NEVER;
+    desk.limits.call = NEVER;
+    let cwd = desk.folder("app");
+    let known = OwnedSession {
+        session_id: SESSION.to_owned(),
+        project: None,
+        cwd: cwd.clone(),
+        lease: None,
+    };
+    let ukai = UkaiStore::open(&desk.root.path().join("ukai")).unwrap();
+    ukai.own_session(&known).unwrap();
+    drop(ukai);
+    let (desk_up, mut at_desk) = desk.up();
+    let prompt = Request::PromptThread {
+        machine: at_desk.welcome.node.clone(),
+        thread: SESSION.to_owned(),
+        text: "hi".to_owned(),
+    };
+    at_desk.send_request(&prompt).unwrap();
+    starting.recv_timeout(Duration::from_secs(20)).unwrap();
+
+    let adopt = Request::AdoptThread {
+        thread: Box::new(OfferedThread {
+            session: SESSION.to_owned(),
+            cwd,
+            pid: std::process::id(),
+            port: 1,
+            token: String::new(),
+            lease_token: String::new(),
+            lease_pid: 1,
+        }),
+    };
+    let mut worker = desk.client();
+    worker.wait_at_most(ADOPTION_TIMEOUT).unwrap();
+    let refused = worker.request::<Value>(&adopt).unwrap_err();
+    let ClientError::Daemon(refused) = refused else {
+        panic!("{refused}");
+    };
+    assert_eq!(refused.code, NOT_ADOPTED_CODE);
+    assert_eq!(refused.message, BUSY);
+    drop((end, worker, at_desk));
+    desk_up.stop();
+}
+
 /// Nothing in a ticket says for which of the two it is.
 #[test]
 fn a_phone_and_a_machine_come_in_with_the_same_ticket() {
@@ -655,6 +838,70 @@ fn a_phone_and_a_machine_come_in_with_the_same_ticket() {
     drop((phone, other, at_desk, at_laptop));
     desk_up.stop();
     laptop_up.stop();
+}
+
+/// An offer is answered with the token of the store, and an adoption has that of a worker.
+#[test]
+fn only_the_owner_hands_a_session_over() {
+    let desk = Machine::new();
+    let (desk_up, mut at_desk) = desk.up();
+    let ticket = ticket(&mut at_desk);
+    let phone = Actor::new(9);
+    let link = phone.dial(&desk_up);
+    let mut greeting = hello(Some(copies::secret_of(&ticket)));
+    greeting["client_only"] = json!(true);
+    say(&link, &greeting);
+    assert_eq!(hear(&link)["type"], "hello");
+    let device_token = hear(&link)["device_token"].as_str().unwrap().to_owned();
+    say(&link, &json!({ "type": "welcome" }));
+
+    let offer = Request::OfferThread {
+        session: "s".to_owned(),
+    };
+    let adoption = Request::AdoptThread {
+        thread: Box::new(OfferedThread {
+            session: "s".to_owned(),
+            cwd: desk.folder("app"),
+            pid: 0,
+            port: 0,
+            token: String::new(),
+            lease_token: String::new(),
+            lease_pid: 0,
+        }),
+    };
+    let hello = |token: String| Hello {
+        protocol_version: PROTOCOL_VERSION,
+        token,
+        client: CLIENT.to_owned(),
+        ignores_pushes: true,
+    };
+    let port = find(&desk.state()).unwrap().port;
+    let mut with_device_token = Client::connect_with(port, &hello(device_token)).unwrap();
+    let mut stream = link.streams.open().recv().unwrap().unwrap();
+    let hello = json!({ "method": HELLO, "params": hello(String::new()) });
+    let asked = [&offer, &adoption].map(|request| json!(request));
+    writeln!(stream.writer, "{}", json!({ "type": "client" })).unwrap();
+    for (id, mut request) in [hello].into_iter().chain(asked).enumerate() {
+        request["jsonrpc"] = json!("2.0");
+        request["id"] = json!(id);
+        writeln!(stream.writer, "{request}").unwrap();
+    }
+    let mut answers = BufReader::new(stream.reader)
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+        .filter(|message| message.get("id").is_some());
+    assert!(answers.next().unwrap()["result"].is_object());
+    for request in [&offer, &adoption] {
+        let over_iroh = answers.next().unwrap();
+        assert_eq!(over_iroh["error"]["message"], OWNER_ONLY, "{over_iroh}");
+        let refused = with_device_token.request::<Value>(request).unwrap_err();
+        assert_eq!(refused.to_string(), OWNER_ONLY);
+    }
+
+    let takeover: Takeover = at_desk.request(&offer).unwrap();
+    assert_eq!(takeover.store_token, STORE_TOKEN);
+    drop((answers, with_device_token, link, phone, at_desk));
+    desk_up.stop();
 }
 
 /// Wherever the newcomer is cut off, it gets in with the ticket that it has.
@@ -836,6 +1083,132 @@ fn an_impact_covers_everybody_who_leaves() {
     for running in [desk_up, phone_up, tablet_up, laptop_up] {
         running.stop();
     }
+}
+
+/// Lets a phone in, with the token that it was given.
+fn admit_phone(desk_up: &Running, at_desk: &mut Client, phone: &Actor) -> (Link, String) {
+    let ticket = ticket(at_desk);
+    let link = phone.dial(desk_up);
+    let mut hello = hello(Some(copies::secret_of(&ticket)));
+    hello["client_only"] = json!(true);
+    say(&link, &hello);
+    say(&link, &json!({ "type": "welcome" }));
+    assert_eq!(hear(&link)["type"], "hello");
+    let welcome = hear(&link);
+    let id = phone.node();
+    wait_until(at_desk, |client| sees_online(client, &id, true));
+    (link, welcome["device_token"].as_str().unwrap().to_owned())
+}
+
+fn hello_with(token: &str) -> Hello {
+    Hello {
+        protocol_version: PROTOCOL_VERSION,
+        token: token.to_owned(),
+        client: "phone".to_owned(),
+        ignores_pushes: true,
+    }
+}
+
+/// Asks a daemon as the page on a phone does.
+fn ask_over(link: &Link, request: &Request) -> Value {
+    let mut stream = link.streams.open().recv().unwrap().unwrap();
+    let mut lines = vec![json!({ "type": "client" })];
+    let request = json!(request);
+    let calls = [
+        (HELLO, json!(hello_with(""))),
+        (
+            request["method"].as_str().unwrap(),
+            request["params"].clone(),
+        ),
+    ];
+    for (id, (method, params)) in calls.into_iter().enumerate() {
+        lines.push(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+    }
+    for line in lines {
+        stream
+            .writer
+            .write_all(format!("{line}\n").as_bytes())
+            .unwrap();
+    }
+    let answers = BufReader::new(stream.reader).lines();
+    let mut answers = answers.map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap());
+    let answer = answers.find(|answer| answer["id"] == 1).unwrap();
+    assert_eq!(answer.get("error"), None);
+    answer["result"].clone()
+}
+
+fn brought_in_by(client: &mut Client, node: &str) -> Vec<String> {
+    let request = Request::RevocationImpactOf {
+        node: node.to_owned(),
+        keep_nodes: Vec::new(),
+        decline_revocations: Vec::new(),
+    };
+    let impact: RevocationImpact = client.request(&request).unwrap();
+    impact.introduced
+}
+
+/// The desk made the tickets and signed for whoever used them, but it was the phone that asked.
+#[test_case(false ; "over its link")]
+#[test_case(true ; "with its token")]
+fn a_revoked_phone_takes_along_whoever_used_a_ticket_it_asked_for(by_token: bool) {
+    let (desk, laptop, tablet) = (Machine::new(), Machine::new(), Machine::new());
+    let (desk_up, mut at_desk) = desk.up();
+    let (laptop_up, mut at_laptop) = laptop.up();
+    let (tablet_up, mut at_tablet) = tablet.up();
+    let phone = Actor::new(9);
+    let (link, token) = admit_phone(&desk_up, &mut at_desk, &phone);
+    let invite = || -> String {
+        let invitation = if by_token {
+            let port = find(&desk.state()).unwrap().port;
+            let mut at_phone = Client::connect_with(port, &hello_with(&token)).unwrap();
+            at_phone.request(&Request::Invite {}).unwrap()
+        } else {
+            ask_over(&link, &Request::Invite {})
+        };
+        let Invitation { ticket, .. } = serde_json::from_value(invitation).unwrap();
+        ticket
+    };
+    let (used, open) = (invite(), invite());
+    enroll(&mut at_laptop, &used).unwrap();
+    let (phone_id, laptop_id) = (phone.node(), at_laptop.welcome.node.clone());
+    assert_eq!(
+        brought_in_by(&mut at_desk, &phone_id),
+        slice::from_ref(&laptop_id)
+    );
+
+    revoke(&mut at_desk, &phone_id);
+    assert_eq!(nodes(&mut at_desk).len(), 1);
+    let desk_id = at_desk.welcome.node.clone();
+    wait_until(&mut at_laptop, |client| {
+        !sees_online(client, &desk_id, true)
+    });
+    let refused = enroll(&mut at_tablet, &open).unwrap_err().to_string();
+    assert!(refused.contains(BAD_SECRET), "{refused}");
+    enroll(&mut at_tablet, &ticket(&mut at_desk)).unwrap();
+    drop((link, phone, at_desk, at_laptop, at_tablet));
+    for running in [desk_up, laptop_up, tablet_up] {
+        running.stop();
+    }
+}
+
+/// The other way in: the phone has the desk use a ticket.
+#[test]
+fn a_revoked_phone_takes_along_whom_it_had_the_desk_enroll_with() {
+    let (desk, other) = (Machine::new(), Machine::new());
+    let (desk_up, mut at_desk) = desk.up();
+    let (other_up, mut at_other) = other.up();
+    let phone = Actor::new(9);
+    let (link, _) = admit_phone(&desk_up, &mut at_desk, &phone);
+    let ticket = ticket(&mut at_other);
+    ask_over(&link, &Request::Enroll { ticket });
+    let (phone_id, other_id) = (phone.node(), at_other.welcome.node.clone());
+    assert!(sees_online(&mut at_desk, &other_id, true));
+    assert_eq!(brought_in_by(&mut at_desk, &phone_id), [other_id]);
+    revoke(&mut at_desk, &phone_id);
+    assert_eq!(nodes(&mut at_desk).len(), 1);
+    drop((link, phone, at_desk, at_other));
+    desk_up.stop();
+    other_up.stop();
 }
 
 #[test]

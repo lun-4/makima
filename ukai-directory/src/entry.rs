@@ -6,12 +6,10 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::clock::Stamp;
+use crate::clock::{LATEST_WALL_MS, Stamp};
 
 const HEX_RADIX: u32 = 16;
 const SHORT_ID_BYTES: usize = 5;
-/// The end of the year 9999. One entry from the end of time would leave no later stamp for anybody.
-pub(crate) const LATEST_WALL_MS: u64 = 253_402_300_799_999;
 
 /// A node's public key.
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -105,6 +103,10 @@ pub struct Node {
     /// A phone or a browser: nobody can dial it, and it runs no threads.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub client_only: bool,
+    /// Who had the author let it in, if that was another node: it goes when that one goes. Nodes of
+    /// older versions overlook this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_by: Option<NodeId>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -142,7 +144,11 @@ pub enum Body {
         #[serde(default)]
         declined: BTreeSet<NodeId>,
     },
-    Anchor,
+    Anchor {
+        /// As in [`Node::asked_by`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asked_by: Option<NodeId>,
+    },
     /// The key was removed.
     Tombstone,
 }
@@ -169,7 +175,7 @@ impl Entry {
             | (Key::Project { .. }, Body::Project(_) | Body::Tombstone)
             | (Key::Copy { .. }, Body::Copy(_) | Body::Tombstone)
             | (Key::Revocation { .. }, Body::Revocation { .. })
-            | (Key::Anchor { .. }, Body::Anchor) => Ok(()),
+            | (Key::Anchor { .. }, Body::Anchor { .. }) => Ok(()),
             _ => Err(EntryError::WrongBody),
         }
     }
@@ -216,6 +222,11 @@ pub enum EntryError {
     ForgedIntroduction,
     #[error("the entry was written thousands of years from now")]
     FarFuture,
+    #[error(
+        "nothing can replace what the machine {0} wrote here, its date is too far ahead: change it \
+         there, or revoke that machine"
+    )]
+    OutOfReach(NodeId),
     #[error("a node cannot revoke itself")]
     SelfRevocation,
     #[error(

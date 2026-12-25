@@ -61,6 +61,8 @@ use crate::{
     web::{self, Logins},
 };
 
+/// What a client hears that asks for something of [`Mark::OwnerOnly`] without the daemon's token.
+pub const OWNER_ONLY: &str = "only a makima on the daemon's own machine may ask for this";
 const TOKEN_FILE: &str = "daemon.token";
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// A client that has not shown the token may not make the daemon buffer much.
@@ -154,6 +156,8 @@ enum RequestError {
     Web(Arc<str>),
     #[error("{0}")]
     Plugins(String),
+    #[error("{OWNER_ONLY}")]
+    OwnerOnly,
     #[error(transparent)]
     Fleet(#[from] RpcError),
 }
@@ -201,41 +205,53 @@ struct Shared {
 
 #[derive(Default)]
 pub(crate) struct Clients {
-    outboxes: Mutex<Vec<flume::Sender<String>>>,
+    listeners: Mutex<Vec<Listener>>,
     /// Told to every client that attaches from now on.
     standing: Mutex<Option<Event>>,
     plugins: OnceLock<Plugins>,
-    /// The newest per thread, while there is no client.
+    /// The newest per thread, while no client shows them.
     kept: Mutex<Vec<Push>>,
     /// Connections of devices with a token. Dropping the sender ends one.
     devices: Mutex<Vec<(NodeId, flume::Sender<()>)>>,
 }
 
+/// A client that hears events.
+struct Listener {
+    outbox: flume::Sender<String>,
+    ignores_pushes: bool,
+}
+
 impl Clients {
-    fn attach(&self, outbox: &flume::Sender<String>) {
-        let mut outboxes = self.outboxes.lock_unpoisoned();
+    fn attach(&self, outbox: &flume::Sender<String>, ignores_pushes: bool) {
+        let mut listeners = self.listeners.lock_unpoisoned();
         if let Some(event) = &*self.standing.lock_unpoisoned() {
             send_event(outbox, event);
         }
-        for push in self.kept.lock_unpoisoned().drain(..) {
-            send_event(outbox, &Event::Push(push));
+        if !ignores_pushes {
+            for push in self.kept.lock_unpoisoned().drain(..) {
+                send_event(outbox, &Event::Push(push));
+            }
         }
-        outboxes.push(outbox.clone());
+        listeners.push(Listener {
+            outbox: outbox.clone(),
+            ignores_pushes,
+        });
     }
 
     /// For a connection that carries something else from now on.
     fn detach(&self, outbox: &flume::Sender<String>) {
-        self.outboxes
+        self.listeners
             .lock_unpoisoned()
-            .retain(|other| !other.same_channel(outbox));
+            .retain(|listener| !listener.outbox.same_channel(outbox));
     }
 
-    /// Tells every client, or else the next one.
+    /// Tells every client that shows pushes, or else the next one.
     pub(crate) fn push(&self, push: Push) {
-        let mut outboxes = self.outboxes.lock_unpoisoned();
+        let mut listeners = self.listeners.lock_unpoisoned();
         let event = Event::Push(push.clone());
-        outboxes.retain(|outbox| send_event(outbox, &event));
-        if !outboxes.is_empty() {
+        listeners
+            .retain(|listener| listener.ignores_pushes || send_event(&listener.outbox, &event));
+        if listeners.iter().any(|listener| !listener.ignores_pushes) {
             return;
         }
         let mut kept = self.kept.lock_unpoisoned();
@@ -281,17 +297,17 @@ impl Clients {
         if *event == Event::DirectoryChanged {
             self.tell_plugins(News::Directory);
         }
-        self.outboxes
+        self.listeners
             .lock_unpoisoned()
-            .retain(|outbox| send_event(outbox, event));
+            .retain(|listener| send_event(&listener.outbox, event));
     }
 
     fn announce(&self, event: Event) {
         if let Event::RestartNeeded { message } = &event {
             self.tell_plugins(News::Warning(message.clone()));
         }
-        let mut outboxes = self.outboxes.lock_unpoisoned();
-        outboxes.retain(|outbox| send_event(outbox, &event));
+        let mut listeners = self.listeners.lock_unpoisoned();
+        listeners.retain(|listener| send_event(&listener.outbox, &event));
         *self.standing.lock_unpoisoned() = Some(event);
     }
 }
@@ -510,11 +526,11 @@ impl Daemon {
             }
         };
         let answer_nodes = async {
-            while let Ok(stream) = self.shared.mesh.asks().recv_async().await {
+            while let Ok((node, stream)) = self.shared.mesh.asks().recv_async().await {
                 let (fleet, shared) = (Arc::clone(&self.fleet), self.shared.clone());
                 let hearing = async move {
                     if let Some((incoming, outgoing)) = fleet.hear(stream).await {
-                        ended(attend(incoming, outgoing, Door::Node, shared)).await;
+                        ended(attend(incoming, outgoing, Door::Node(node), shared)).await;
                     }
                 };
                 smol::spawn(hearing).detach();
@@ -612,7 +628,7 @@ enum Door {
     /// A login code, or the token that one was exchanged for.
     Browser,
     /// It is a node, and its link ends with its welcome.
-    Node,
+    Node(NodeId),
 }
 
 async fn serve(stream: TcpStream, shared: Shared) -> io::Result<()> {
@@ -648,11 +664,11 @@ async fn attend(
     let known = shared.clone();
     let (greeting, guest) = smol::unblock(move || greet(&hello, door, &known)).await;
     outgoing.send(greeting.into_bytes()).await?;
-    let Some(Guest { name, device }) = guest else {
+    let Some(guest) = guest else {
         return outgoing.finish().await;
     };
     let revoked = async {
-        match &device {
+        match &guest.device {
             Some(revoked) => {
                 let _ = revoked.recv_async().await;
                 Ok(())
@@ -661,7 +677,7 @@ async fn attend(
         }
     };
     revoked
-        .or(converse(incoming, outgoing, &name, &shared))
+        .or(converse(incoming, outgoing, &guest, &shared))
         .await
 }
 
@@ -669,11 +685,11 @@ async fn attend(
 async fn converse(
     mut incoming: Incoming,
     mut outgoing: Outgoing,
-    client: &str,
+    guest: &Guest,
     shared: &Shared,
 ) -> io::Result<()> {
     let (outbox, queue) = flume::bounded::<String>(MAX_QUEUED);
-    shared.clients.attach(&outbox);
+    shared.clients.attach(&outbox, guest.ignores_pushes);
     // Only the list keeps it, so a client that is dropped from there for not reading is hung up on.
     let listed = outbox.downgrade();
     drop(outbox);
@@ -687,15 +703,22 @@ async fn converse(
         let read = async {
             while let Some(line) = incoming.next_line(MAX_MESSAGE_BYTES).await? {
                 let answer = match asks_for_channel(&line) {
-                    Some((id, machine, thread)) => {
-                        match shared.fleet.open(&machine, &thread, client).await {
+                    Some((id, asked)) => {
+                        let ask::OpenThread {
+                            machine,
+                            thread,
+                            worker_protocol,
+                        } = asked;
+                        let (fleet, client) = (&shared.fleet, &guest.name);
+                        match fleet.open(&machine, &thread, client, worker_protocol).await {
                             Ok(pipe) => return Ok(Some((id, pipe))),
                             Err(error) => Some(respond(Some(id), Err(error))),
                         }
                     }
                     None => {
-                        let shared = shared.clone();
-                        smol::unblock(move || answer(&line, &shared)).await
+                        let (shared, is_owner) = (shared.clone(), guest.is_owner);
+                        let node = guest.node;
+                        smol::unblock(move || answer(&line, is_owner, node, &shared)).await
                     }
                 };
                 let Some(answer) = answer else {
@@ -734,13 +757,23 @@ async fn converse(
     Ok(())
 }
 
-/// The id of the request, the machine and the thread.
-fn asks_for_channel(line: &str) -> Option<(RequestId, String, String)> {
+fn asks_for_channel(line: &str) -> Option<(RequestId, ask::OpenThread)> {
     let Ok(Message::Request(request)) = Message::decode(line) else {
         return None;
     };
     match parse(&request) {
-        Ok(Request::OpenThread { machine, thread }) => Some((request.id, machine, thread)),
+        Ok(Request::OpenThread {
+            machine,
+            thread,
+            worker_protocol,
+        }) => Some((
+            request.id,
+            ask::OpenThread {
+                machine,
+                thread,
+                worker_protocol,
+            },
+        )),
         _ => None,
     }
 }
@@ -755,6 +788,11 @@ fn parse(request: &RpcRequest) -> Result<Request, serde_json::Error> {
 /// Who said hello.
 struct Guest {
     name: String,
+    /// It showed the daemon's own token.
+    is_owner: bool,
+    /// The node that it is, unless it is this one.
+    node: Option<NodeId>,
+    ignores_pushes: bool,
     /// Of one that has a token of its own. Closes when that is revoked.
     device: Option<flume::Receiver<()>>,
 }
@@ -776,12 +814,12 @@ fn log_in(code: &str, shared: &Shared) -> Result<Option<String>, StateError> {
 fn let_device_in(
     clients: &Clients,
     trusted_device: impl Fn() -> Result<Option<NodeId>, StateError>,
-) -> Result<Option<flume::Receiver<()>>, StateError> {
+) -> Result<Option<(NodeId, flume::Receiver<()>)>, StateError> {
     let Some(node) = trusted_device()? else {
         return Ok(None);
     };
     let connection = clients.device(node);
-    Ok(trusted_device()?.map(|_| connection))
+    Ok(trusted_device()?.map(|_| (node, connection)))
 }
 
 fn greet(line: &str, door: Door, shared: &Shared) -> (String, Option<Guest>) {
@@ -806,23 +844,23 @@ fn greet(line: &str, door: Door, shared: &Shared) -> (String, Option<Guest>) {
             tracing::error!(%error, "a browser was not logged in");
             None
         }),
-        Door::Local | Door::Node => None,
+        Door::Local | Door::Node(_) => None,
     };
     let token = device_token.as_ref().unwrap_or(&hello.token);
-    let is_known = match door {
-        Door::Node => true,
-        Door::Local => token_matches(&shared.token, token),
-        Door::Browser => false,
+    let is_owner = door == Door::Local && token_matches(&shared.token, token);
+    let known = match door {
+        Door::Node(node) => Some(node),
+        Door::Local | Door::Browser => is_owner.then_some(shared.state.node),
     };
-    let device = if is_known {
-        None
+    let (node, device) = if let Some(node) = known {
+        (node, None)
     } else {
         let trusted_device = || {
             let device = shared.state.device_of(token)?;
             Ok(device.filter(|node| shared.state.directory().trusts(*node)))
         };
         match let_device_in(&shared.clients, trusted_device) {
-            Ok(Some(connection)) => Some(connection),
+            Ok(Some((node, connection))) => (node, Some(connection)),
             Ok(None) => return (refuse(id, &Refusal::WrongToken), None),
             Err(error) => {
                 tracing::error!(%error, "a device token was not looked up");
@@ -838,6 +876,9 @@ fn greet(line: &str, door: Door, shared: &Shared) -> (String, Option<Guest>) {
     };
     let guest = Guest {
         name: hello.client,
+        is_owner,
+        node: Some(node).filter(|node| *node != shared.state.node),
+        ignores_pushes: hello.ignores_pushes,
         device,
     };
     (respond(id, Ok(json!(welcome))), Some(guest))
@@ -860,7 +901,7 @@ fn respond(id: Option<RequestId>, result: Result<Value, RpcError>) -> String {
 }
 
 /// `None` for what needs no answer.
-fn answer(line: &str, shared: &Shared) -> Option<String> {
+fn answer(line: &str, is_owner: bool, client: Option<NodeId>, shared: &Shared) -> Option<String> {
     let request = match Message::decode(line) {
         Ok(Message::Request(request)) => request,
         Ok(Message::Notification(_) | Message::Response(_)) => return None,
@@ -870,14 +911,21 @@ fn answer(line: &str, shared: &Shared) -> Option<String> {
         }
     };
     let result = match parse(&request) {
-        Ok(request) => smol::block_on(perform(request, shared)).map_err(RpcError::from),
+        Ok(request) if request.is(Mark::OwnerOnly) && !is_owner => {
+            Err(RequestError::OwnerOnly.into())
+        }
+        Ok(request) => smol::block_on(perform(request, client, shared)).map_err(RpcError::from),
         Err(error) => Err(RpcError::new(INVALID_REQUEST, error.to_string())),
     };
     Some(respond(Some(request.id), result))
 }
 
-/// Blocks between its awaits too.
-async fn perform(request: Request, shared: &Shared) -> Result<Value, RequestError> {
+/// Does what a client asks, which may be another node. Blocks between its awaits too.
+async fn perform(
+    request: Request,
+    client: Option<NodeId>,
+    shared: &Shared,
+) -> Result<Value, RequestError> {
     let Shared {
         state,
         mesh,
@@ -892,8 +940,8 @@ async fn perform(request: Request, shared: &Shared) -> Result<Value, RequestErro
     let changes_directory = request.is(Mark::ChangesDirectory);
     let answer = match request {
         Request::ListNodes {} => ask::ListNodes::written(mesh.nodes()),
-        Request::Invite {} => ask::Invite::written(mesh.invite()),
-        Request::Enroll { ticket } => ask::Enroll::written(mesh.enroll(&ticket)?),
+        Request::Invite {} => ask::Invite::written(mesh.invite(client)),
+        Request::Enroll { ticket } => ask::Enroll::written(mesh.enroll(&ticket, client)?),
         Request::RevocationImpactOf {
             node,
             keep_nodes,
@@ -1042,8 +1090,9 @@ impl<R: Asks<T>, T: Serialize> Written<T> for R {}
 mod tests {
     use std::cell::Cell;
 
+    use serde_json::{from_value, json};
     use ukai_directory::NodeId;
-    use ukai_protocol::StartedThread;
+    use ukai_protocol::{Hello, StartedThread};
 
     use super::{
         AdoptionError, Clients, KEPT_PUSHES, Push, RequestError, RpcError, ThreadError,
@@ -1075,24 +1124,38 @@ mod tests {
         assert!(let_in.unwrap().is_none());
 
         let connection = let_device_in(&clients, || Ok(Some(phone))).unwrap();
-        assert!(!connection.unwrap().is_disconnected());
+        assert!(!connection.unwrap().1.is_disconnected());
+    }
+
+    fn attach(clients: &Clients, ignores_pushes: bool) -> flume::Receiver<String> {
+        let (outbox, events) = flume::unbounded();
+        clients.attach(&outbox, ignores_pushes);
+        events
     }
 
     #[test]
-    fn the_newest_push_of_a_thread_waits_for_the_next_client() {
+    fn the_newest_push_of_a_thread_waits_for_the_next_client_that_shows_it() {
         let clients = Clients::default();
         clients.push(push("first", "a"));
+        let command = attach(&clients, true);
         clients.push(push("second", "a"));
         clients.push(push("third", "b"));
-        let attach = || {
-            let (outbox, events) = flume::unbounded();
-            clients.attach(&outbox);
-            events.drain().collect::<Vec<String>>()
-        };
-        let events = attach();
-        assert_eq!(events.len(), 2);
-        assert!(events[0].contains("second") && events[1].contains("third"));
-        assert!(attach().is_empty());
+        let screen = attach(&clients, false);
+        clients.push(push("fourth", "b"));
+        let shown: Vec<String> = screen.drain().collect();
+        assert_eq!(shown.len(), 3);
+        for (event, title) in shown.iter().zip(["second", "third", "fourth"]) {
+            assert!(event.contains(title), "{event}");
+        }
+        assert!(command.is_empty());
+        assert!(attach(&clients, false).is_empty());
+    }
+
+    /// Clients from before `ignores_pushes` do not say it.
+    #[test]
+    fn a_client_that_says_nothing_about_pushes_gets_them() {
+        let hello = json!({ "protocol_version": 1, "token": "", "client": "phone" });
+        assert!(!from_value::<Hello>(hello).unwrap().ignores_pushes);
     }
 
     #[test]
@@ -1101,9 +1164,7 @@ mod tests {
         for thread in 0..=KEPT_PUSHES {
             clients.push(push("done", &format!("thread {thread}")));
         }
-        let (outbox, events) = flume::unbounded();
-        clients.attach(&outbox);
-        let events: Vec<String> = events.drain().collect();
+        let events: Vec<String> = attach(&clients, false).drain().collect();
         assert_eq!(events.len(), KEPT_PUSHES);
         assert!(events[0].contains("thread 1\""));
     }

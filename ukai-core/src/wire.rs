@@ -980,7 +980,16 @@ pub(crate) const READ_THREAD: &str = "_ukai/threads/read";
 pub(crate) const RENAME_THREAD: &str = "_ukai/threads/rename";
 pub(crate) const DELETE_THREAD: &str = "_ukai/threads/delete";
 
-/// For [`OPEN_THREAD`] and [`DELETE_THREAD`].
+/// For [`OPEN_THREAD`].
+#[derive(Serialize)]
+pub(crate) struct OpenOf<'a> {
+    pub(crate) machine: &'a str,
+    pub(crate) thread: &'a str,
+    /// The version that this client speaks.
+    pub(crate) worker_protocol: u32,
+}
+
+/// For [`DELETE_THREAD`].
 #[derive(Serialize)]
 pub(crate) struct ThreadOf<'a> {
     pub(crate) machine: &'a str,
@@ -2575,8 +2584,12 @@ mod tests {
 
     #[test_case(
         OPEN_THREAD,
-        &ThreadOf { machine: NODE, thread: TOKEN },
-        &Request::OpenThread { machine: NODE.to_owned(), thread: TOKEN.to_owned() };
+        &OpenOf { machine: NODE, thread: TOKEN, worker_protocol: 1 },
+        &Request::OpenThread {
+            machine: NODE.to_owned(),
+            thread: TOKEN.to_owned(),
+            worker_protocol: 1,
+        };
         "to_open"
     )]
     #[test_case(

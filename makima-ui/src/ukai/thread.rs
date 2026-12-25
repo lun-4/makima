@@ -73,6 +73,8 @@ const THEME_APPLIED: &str = "Theme applied";
 const AGAIN_TO_REWIND: &str = "Press esc again to rewind...";
 const NOTHING_TO_TRUST: &str = "There is nothing to trust here";
 const SLASH: char = '/';
+/// Between a message that came back and what the user wrote.
+const BETWEEN: &str = "\n\n";
 const MARK: char = '@';
 const CLIPBOARD_IMAGE: &str = "clipboard.png";
 const MODEL_PICKER: &str = "model_picker";
@@ -117,8 +119,8 @@ pub(super) enum Want {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Edited {
-    /// What is written to the agent.
-    Message,
+    /// What is written to the agent, as it was before.
+    Message { revision: u32, before: String },
     /// A file, in this editor of the core.
     File { id: u64, revision: u32 },
 }
@@ -503,7 +505,10 @@ impl Open {
 
     fn edit_message(&mut self) {
         let (name, text) = ("message.md".to_owned(), self.field.text());
-        let what = Edited::Message;
+        let what = Edited::Message {
+            revision: self.field.revision,
+            before: text.clone(),
+        };
         self.wants.push(Want::Edit { what, name, text });
     }
 
@@ -722,7 +727,7 @@ impl Open {
         let EditorState {
             file_name,
             field,
-            is_saving,
+            is_refused,
             problem,
         } = state;
         let Field { revision, text, .. } = field;
@@ -734,8 +739,8 @@ impl Open {
                 text,
             });
         }
-        // It is saved by itself once there is a link again.
-        if let Some(problem) = problem.filter(|_| !is_saving) {
+        // What waits for a link is saved by itself, and the core may not have the text yet.
+        if let Some(problem) = problem.filter(|_| is_refused) {
             let title = format!(" {file_name}: {problem} ");
             self.wants.push(Want::Keep { title, text });
             self.act(close(EDITOR, id));
@@ -744,8 +749,8 @@ impl Open {
 
     pub(super) fn was_edited(&mut self, what: Edited, text: Result<String, String>) {
         match (what, text) {
-            (Edited::Message, Ok(text)) => self.rewrite(text.trim_end()),
-            (Edited::Message, Err(_)) => {}
+            (Edited::Message { .. }, Ok(text)) => self.rewrite(text.trim_end()),
+            (Edited::Message { .. }, Err(_)) => {}
             (Edited::File { id, .. }, Err(_)) => self.act(close(EDITOR, id)),
             (Edited::File { id, revision }, Ok(text)) => {
                 let written =
@@ -754,6 +759,18 @@ impl Open {
                 self.act(touch(EDITOR, id, &json!({ "type": "save" })));
             }
         }
+    }
+
+    /// The core may have written into the field while the user had it in `$EDITOR`, as when a
+    /// message came back, and then it did not take what was made of `before`.
+    pub(super) fn keep_message(&mut self, revision: u32, before: &str, text: &str) {
+        let (now, text) = (self.field.text(), text.trim_end());
+        if self.field.revision == revision {
+            return;
+        }
+        let came = now.strip_suffix(before).unwrap_or(&now).trim_end();
+        let parts = [came, text].into_iter().filter(|part| !part.is_empty());
+        self.rewrite(&parts.collect::<Vec<_>>().join(BETWEEN));
     }
 
     // Keys
@@ -854,7 +871,7 @@ impl Open {
             Some(Asking::Question(form)) => answered(ask, form.handle_key(key)),
             Some(Asking::Other(_)) => match key.code {
                 KeyCode::Enter => Some(ThreadAction::Done { ask }),
-                KeyCode::Esc => Some(ThreadAction::Stop),
+                KeyCode::Esc => Some(ThreadAction::StopAsker { ask }),
                 _ => None,
             },
             None => None,
@@ -1025,16 +1042,17 @@ impl Open {
         {
             return;
         }
-        let buffer = &self.field.input.buffer;
         match key.code {
             KeyCode::Tab => self.next_mode(),
             KeyCode::Esc if is_working => self.act(ThreadAction::Stop),
             KeyCode::Esc => self.go_back(),
-            KeyCode::Up if key.modifiers.is_empty() && buffer.y() == 0 => {
-                self.compose(ComposeAction::Recall { is_older: true });
-            }
-            KeyCode::Down if key.modifiers.is_empty() && buffer.y() + 1 == buffer.line_count() => {
-                self.compose(ComposeAction::Recall { is_older: false });
+            KeyCode::Up | KeyCode::Down if key.modifiers.is_empty() => {
+                let is_older = key.code == KeyCode::Up;
+                if self.field.input.move_row(!is_older) {
+                    self.typed();
+                } else {
+                    self.compose(ComposeAction::Recall { is_older });
+                }
             }
             KeyCode::Backspace if self.field.text().is_empty() => {
                 let last = self.draft.pictures.last().map(|picture| picture.id);

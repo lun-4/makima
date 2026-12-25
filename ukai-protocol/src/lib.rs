@@ -34,6 +34,10 @@ pub struct Hello {
     pub token: String,
     /// What other clients call this one, as in "answered on phone".
     pub client: String,
+    /// It shows no [`Event::Push`] to the user, so it is sent none, and those that wait are left to
+    /// a client that does. Whoever does not say it gets them.
+    #[serde(default)]
+    pub ignores_pushes: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -128,6 +132,9 @@ pub enum Mark {
     Slow,
     /// Every client hears [`Event::DirectoryChanged`] once it is done.
     ChangesDirectory,
+    /// Carries secrets that never leave this machine. Only a client that showed the daemon's own
+    /// token gets an answer: no other node, no phone and no browser.
+    OwnerOnly,
 }
 
 // `"method" => Name { params } -> Answer, Mark;`
@@ -185,14 +192,16 @@ requests! {
         -> Records, Slow;
     // What a message says about where it goes.
     "_ukai/threads/route" => RouteMessage { message: Box<Message> } -> Route, Slow;
-    // Makes the connection a channel, see above.
-    "_ukai/thread/open" => OpenThread { machine: String, thread: String } -> (), Slow;
+    // Makes the connection a channel, see above. The machine of the thread refuses a client that
+    // speaks another version of the worker protocol.
+    "_ukai/thread/open" => OpenThread { machine: String, thread: String, worker_protocol: u32 }
+        -> (), Slow;
     // Of this machine without `machine`.
     "_ukai/models/list" => ListModels { machine: Option<String>, refresh: bool }
         -> Vec<ModelInfo>, Slow;
     // Whether the daemon would take a session over.
-    "_ukai/threads/offer" => OfferThread { session: String } -> Takeover;
-    "_ukai/threads/adopt" => AdoptThread { thread: Box<OfferedThread> } -> ();
+    "_ukai/threads/offer" => OfferThread { session: String } -> Takeover, OwnerOnly;
+    "_ukai/threads/adopt" => AdoptThread { thread: Box<OfferedThread> } -> (), OwnerOnly;
     // Answered with an address that opens the web client in a browser of this machine. It works
     // once, and not for long.
     "_ukai/web/login" => LogInBrowser {} -> String;
@@ -312,6 +321,11 @@ pub struct ProjectInfo {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct NewThread {
+    /// The id that the thread gets, from whoever starts it, in the form of a session's. The same
+    /// one again starts nothing: it is answered with the thread that is there, so a client that
+    /// heard no answer can ask again. Machines from before ignore it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// Without one, `routing` decides.
     pub machine: Option<String>,
     /// A thread without a project works in a new folder of its own.
@@ -605,7 +619,7 @@ pub enum Event {
     RestartNeeded { message: String },
     /// Threads came, went or changed: list them again.
     ThreadsChanged,
-    /// Sent to a client that connects later if there was none.
+    /// Sent to those that show it, see [`Hello::ignores_pushes`]. Without one it waits for the next.
     Push(Push),
     /// Entries started, stopped or failed: list them again.
     PluginsChanged,

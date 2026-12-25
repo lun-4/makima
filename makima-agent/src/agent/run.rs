@@ -931,6 +931,7 @@ impl<'h> Agent<'h> {
         }
         self.compact_if_pending().await?;
         self.consume_turn_inbox().await?;
+        self.save_history().await?;
         self.pending_instruction_request = false;
         self.reconcile_request_tools().await;
         let mut inputs = self.assemble_request_inputs()?;
@@ -1577,6 +1578,21 @@ impl<'h> Agent<'h> {
             if let Some(error) = error {
                 return Err(error);
             }
+        }
+        Ok(())
+    }
+
+    /// Waits until the store has what the next request sends, so that a crash
+    /// during the request loses none of it. A store that fails does not stop
+    /// the turn: the writer keeps the records and tells the user.
+    async fn save_history(&self) -> Result<(), AgentError> {
+        let journal = self.history.journal();
+        let Some(journal) = journal.filter(|journal| journal.has_writer()) else {
+            return Ok(());
+        };
+        let saved = self.cancel.race(journal.flush()).await;
+        if let Err(error) = saved.map_err(|_| AgentError::Cancelled)? {
+            warn!(%error, agent_id = %self.agent_id, "sending a request that is not saved yet");
         }
         Ok(())
     }

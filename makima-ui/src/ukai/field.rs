@@ -26,7 +26,7 @@ pub(super) enum Picked {
 
 pub(super) struct TextField {
     pub(super) input: InputBox,
-    revision: u32,
+    pub(super) revision: u32,
     /// What the core knows of the input: its text, and the letters before the caret.
     written: (String, u32),
     choices: Vec<Choice>,

@@ -2,7 +2,7 @@ import { type ClipboardEvent, type DragEvent, type KeyboardEvent, useEffect, use
 import type { Attached, ComposeAction } from "../generated/core.ts";
 import { PICTURES } from "../pictures.ts";
 import type { Here } from "./thread.tsx";
-import { TextField, isTouch } from "./field.tsx";
+import { TextField, isInEndRow, isTouch } from "./field.tsx";
 import { Completions, useChoices } from "./parts.tsx";
 import { usePicture, useShell } from "./use.ts";
 
@@ -31,7 +31,8 @@ export function Composer({ here }: { here: Here }) {
   useEffect(() => files.follow(id, pictures), [files, id, pictures]);
 
   const key = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    const { value, selectionStart } = event.currentTarget;
+    const box = event.currentTarget;
+    const { value } = box;
     const isPlain = !(event.shiftKey || event.ctrlKey || event.altKey || event.metaKey);
     /** Whether something was done with it. */
     const isUsed = (): boolean => {
@@ -50,11 +51,10 @@ export function Composer({ here }: { here: Here }) {
         tell("stop");
         return true;
       }
-      // Within a message of many lines, the arrows move between those first.
+      // Within a message of many rows, the arrows move between those first.
       const is_older = event.key === "ArrowUp";
       if (!isPlain || !(is_older || event.key === "ArrowDown")) return false;
-      const rest = is_older ? value.slice(0, selectionStart) : value.slice(selectionStart);
-      if (rest.includes("\n")) return false;
+      if (!isInEndRow(box, is_older)) return false;
       compose({ recall: { is_older } });
       return true;
     };

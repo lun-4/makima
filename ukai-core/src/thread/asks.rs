@@ -46,6 +46,9 @@ const CHOICES: [PermissionChoice; 7] = [
     PermissionChoice::DenyAlways,
 ];
 
+/// In the key of an ask, which begins with its agent.
+const BETWEEN_IDS: char = ' ';
+
 /// An answer to a request of the worker.
 #[derive(Debug, Eq, PartialEq)]
 pub(crate) struct Reply {
@@ -83,7 +86,7 @@ enum Chosen {
 }
 
 fn key(AnswerKey { agent_id, ask_id }: &AnswerKey) -> String {
-    format!("{agent_id} {ask_id}")
+    format!("{agent_id}{BETWEEN_IDS}{ask_id}")
 }
 
 fn id(ask: &Ask) -> &str {
@@ -221,6 +224,15 @@ impl Asks {
         let answer = answers.map_or(Chosen::Dismissed(true), Chosen::Answers);
         let is_it = |ask: &Ask| matches!(ask, Ask::Question { .. });
         self.answer_with(ask, is_it, json(&QuestionAnswer { answer }))
+    }
+
+    /// The agent that asks it.
+    pub(crate) fn asker(&self, ask: &str) -> Option<&str> {
+        let mut open = self.waiting.iter().filter(|it| it.answer.is_none());
+        let waiting = open.find(|it| id(&it.ask) == ask)?;
+        id(&waiting.ask)
+            .split_once(BETWEEN_IDS)
+            .map(|(agent, _)| agent)
     }
 
     /// The user did what it says.

@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    mem,
     sync::{Arc, Mutex, MutexGuard, OnceLock},
     time::Duration,
 };
@@ -69,6 +70,8 @@ struct Doing {
     idle_since_ms: u64,
     /// What agents wait for the user with, by the key of the ask.
     asks: Vec<(String, Ask)>,
+    /// A worker ended in the middle of a turn, and nobody looked into it yet.
+    cut_off: bool,
 }
 
 impl Doing {
@@ -93,6 +96,7 @@ impl Activity {
             clients: Vec::new(),
             idle_since_ms: now(),
             asks: Vec::new(),
+            cut_off: false,
         };
         Self {
             now,
@@ -158,12 +162,18 @@ impl Activity {
 
     pub(crate) fn worker_ended(&self) {
         self.change(|doing| {
+            doing.cut_off |= doing.has_turn();
             doing.work.clear();
             doing.asks.clear();
             // The next worker counts from the start again.
             doing.clients.clear();
             doing.ours.clear();
         });
+    }
+
+    /// Whether a turn was cut off since the last call.
+    pub(crate) fn take_cut_off(&self) -> bool {
+        mem::take(&mut self.doing().cut_off)
     }
 
     pub(crate) fn connected(&self, client: ClientId) {
@@ -335,6 +345,22 @@ mod tests {
         activity.agent(agent, A_JOB);
         activity.worker_ended();
         assert_eq!(activity.jobs(), 0);
+    }
+
+    #[test]
+    fn only_a_turn_is_cut_off_by_the_end_of_its_worker() {
+        let (_clock, activity) = clocked();
+        let agent = AgentId::generate();
+        activity.agent(agent, A_JOB);
+        activity.worker_ended();
+        assert!(!activity.take_cut_off());
+
+        activity.agent(agent, A_TURN);
+        // The end of the connection, and that of the process.
+        activity.worker_ended();
+        activity.worker_ended();
+        assert!(activity.take_cut_off());
+        assert!(!activity.take_cut_off());
     }
 
     #[test]

@@ -30,13 +30,8 @@ pub(super) fn retire_turn(
 ) -> Option<Option<TurnTicket>> {
     let mut outcomes = inner.outcomes.lock_unpoisoned();
     let mut state = inner.state.lock_unpoisoned();
-    let cancellation_reason = state
-        .processing
-        .as_ref()
-        .filter(|processing| processing.turn_id == Some(turn_id))
-        .and_then(|processing| processing.cancellation_reason);
-    if state.suspended
-        && cancellation_reason != Some(TurnCancellationReason::User)
+    let cancellation_reason = state.cancellation_reason(turn_id);
+    if state.resumes_after_restart(turn_id)
         && !matches!(
             outcome,
             TurnOutcome::Cancelled {

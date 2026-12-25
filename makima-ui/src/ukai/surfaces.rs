@@ -95,7 +95,7 @@ pub(super) struct MenuState {
 pub(super) struct EditorState {
     pub(super) file_name: String,
     pub(super) field: Field,
-    pub(super) is_saving: bool,
+    pub(super) is_refused: bool,
     pub(super) problem: Option<String>,
 }
 

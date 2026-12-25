@@ -298,6 +298,12 @@ impl Home {
         }
         for happened in happened {
             match happened {
+                Happened::Anew => {
+                    if let Some(mut open) = self.thread.take() {
+                        open.end();
+                        self.thread = Some(self.blank(open.id));
+                    }
+                }
                 Happened::Notice(notice) => {
                     // More than a line is something to read, or a text that is nowhere else.
                     if notice.text.trim_end().contains('\n') {
@@ -583,10 +589,19 @@ impl Home {
         if let Err(error) = &text {
             self.complain(error.clone());
         }
-        if let Some(thread) = &mut self.thread {
-            thread.was_edited(what, text);
-        }
+        let Some(thread) = &mut self.thread else {
+            return self.follow_core();
+        };
+        let id = thread.id.clone();
+        thread.was_edited(what.clone(), text.clone());
         self.follow_core();
+        let thread = self.thread.as_mut().filter(|thread| thread.id == id);
+        if let (Some(thread), Edited::Message { revision, before }, Ok(text)) =
+            (thread, &what, &text)
+        {
+            thread.keep_message(*revision, before, text);
+            self.follow_thread();
+        }
     }
 
     pub(super) fn take_title(&mut self) -> Option<String> {
@@ -622,9 +637,12 @@ impl Home {
 
     fn open(&mut self, thread: String) {
         self.said = None;
-        let themes = Arc::clone(&self.themes);
-        self.thread = Some(Open::new(thread.clone(), ui_config(), themes));
+        self.thread = Some(self.blank(thread.clone()));
         self.act(Action::Open { thread });
+    }
+
+    fn blank(&self, thread: String) -> Open {
+        Open::new(thread, ui_config(), Arc::clone(&self.themes))
     }
 
     /// Whether the key brings back the folder of the thread on screen.

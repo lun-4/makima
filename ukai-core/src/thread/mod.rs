@@ -43,6 +43,7 @@ use std::{collections::BTreeMap, mem, time::Duration};
 
 use makima_protocol::{
     acp::{SESSION_CANCEL, SESSION_PROMPT},
+    hello::PROTOCOL_VERSION,
     method::{
         ANSWERED, APPEARANCE, ASIDE_NEWS, ASK_WITHDRAWN, COMMANDS_COMPLETE_UPDATE, COMMANDS_LIST,
         COMMANDS_NEWS, COMMANDS_RUN, FILES_COMPLETE, FILES_LIST, JOURNAL, JOURNAL_SAVED,
@@ -70,14 +71,14 @@ use self::{
     items::Items,
     journal::{Cursor, Journal},
     live::Lives,
-    queue::Queue,
+    queue::{Queue, Way},
     setup::Setups,
     surfaces::{Surfaces, Todo, Wanted},
     writers::Writer,
 };
 use crate::{
     action::{ComposeAction, ThreadAction},
-    connection::{Call, Connection, Heard, NOT_HERE, Question},
+    connection::{Call, Connection, Heard, NOT_HERE, Pushes, Question},
     input::{Screen, Start},
     known::{Known, NOT_CONNECTED},
     part::{Part, Turn, json, read},
@@ -88,10 +89,10 @@ use crate::{
     wire::{
         Admission, AskOver, Attachment, Body, BufferNews, CancelMeta, CancelOf, CommandList,
         CommandNews, CommandOutcome, CommandReport, Completion, ConfigNews, Content, Entry,
-        Expansion, Failure, Happened, Headers, History, HistoryOf, OPEN_THREAD, Page,
+        Expansion, Failure, Happened, Headers, History, HistoryOf, OPEN_THREAD, OpenOf, Page,
         PathCompletion, PromptMeta, PromptOf, READ_THREAD, ReadOf, Redrawn, References,
         ReplayStart, RunOf, START, SavedUpTo, ShellNews, ShellReport, Standing, Started, Stopped,
-        Subscribed, ThreadOf, ThreadsAsk, UnqueueOf, Unqueued, Walked, Workplace, WriterName,
+        Subscribed, ThreadsAsk, UnqueueOf, Unqueued, Walked, Workplace, WriterName,
     },
 };
 
@@ -372,7 +373,7 @@ impl Thread {
             let journal = Box::default();
             self.step = Step::Reading { ask, journal };
         } else {
-            self.connection = Some(Connection::open(turn, via));
+            self.connection = Some(Connection::open(turn, via, Pushes::Ignored));
             self.step = Step::Opening;
         }
     }
@@ -584,9 +585,10 @@ impl Thread {
         match heard {
             Heard::Welcome(_) => {
                 let machine = turn.known.thread(&self.id).map(|it| it.machine.clone());
-                let of = ThreadOf {
+                let of = OpenOf {
                     machine: &machine.unwrap_or_default(),
                     thread: &self.id,
+                    worker_protocol: PROTOCOL_VERSION,
                 };
                 self.ask(turn, &Call::new(OPEN_THREAD, &of), About::Open);
             }
@@ -1197,7 +1199,16 @@ impl Thread {
                 answer_picture(turn, question, picture);
             }
             ThreadAction::Compose(act) => self.compose(turn, composer, act),
-            ThreadAction::Stop => self.stop(turn),
+            ThreadAction::Stop => {
+                if let Some(agent) = self.agent() {
+                    self.stop(turn, composer, &agent);
+                }
+            }
+            ThreadAction::StopAsker { ask } => {
+                if let Some(agent) = self.asks.asker(&ask).map(str::to_owned) {
+                    self.stop(turn, composer, &agent);
+                }
+            }
             ThreadAction::Background => {
                 if self.is_ready() {
                     let call = Call::new(SESSION_BACKGROUND, &self.session());
@@ -1393,7 +1404,7 @@ impl Thread {
             let expand = ExpandParams { text: text.clone() };
             let request = self.ask(turn, &Call::new(REFERENCES_EXPAND, &expand), about);
             if let Some(request) = request {
-                self.queue.sends(request, agent, message, false);
+                self.queue.sends(request, agent, message, Way::Expanding);
             }
         } else {
             self.prompt(turn, agent, message, &text);
@@ -1474,7 +1485,8 @@ impl Thread {
         // answers this it has the command.
         let sync = Call::new(SESSION_SYNC, &self.session());
         self.ask(turn, &sync, About::Ran(request));
-        self.queue.sends(request, agent, message, !is_known);
+        let way = if is_known { Way::Sent } else { Way::Doubtful };
+        self.queue.sends(request, agent, message, way);
     }
 
     /// `text` is that of the message, with what plugins made of its references. The user gets the
@@ -1496,7 +1508,7 @@ impl Thread {
             agent: agent.clone(),
         };
         if let Some(request) = self.ask(turn, &prompt, about) {
-            self.queue.sends(request, agent, message, false);
+            self.queue.sends(request, agent, message, Way::Sent);
         }
     }
 
@@ -1530,10 +1542,10 @@ impl Thread {
     }
 
     /// Whatever waits would end with the turn, and nobody would have it.
-    fn stop(&mut self, turn: &mut Turn<'_>) {
-        let Some(agent) = self.agent().filter(|_| self.is_ready()) else {
+    fn stop(&mut self, turn: &mut Turn<'_>, composer: &mut Composer, agent: &str) {
+        if !self.is_ready() {
             return;
-        };
+        }
         let is_beside = |of: &String| *of == agent;
         let shells = self.shells.iter().filter(|(_, of)| is_beside(of));
         let shells: Vec<String> = shells.map(|(id, _)| id.clone()).collect();
@@ -1551,18 +1563,17 @@ impl Thread {
             self.end_shell(&id, SHELL_STOPPED.to_owned(), true);
         }
         let mut asked = Vec::new();
-        for (id, waits) in self.queue.messages(&agent) {
-            let request = self.remove(turn, &agent, &id, About::Stop);
+        for (id, waits) in self.queue.messages(agent) {
+            let request = self.remove(turn, agent, &id, About::Stop);
             asked.extend(request.map(|request| (request, waits)));
         }
-        if !asked.is_empty() {
-            self.queue.takes_back(asked);
-        }
+        let messages = self.queue.stops(agent, asked);
+        composer.take_back(turn.known, messages);
         let cancel = CancelOf {
             session_id: &self.id,
             meta: CancelMeta {
-                agent: Some(&agent),
-                displayed: self.queue.presentation(&agent),
+                agent: Some(agent),
+                displayed: self.queue.presentation(agent),
             },
         };
         self.notify(turn, &Call::new(SESSION_CANCEL, &cancel));
@@ -2017,8 +2028,8 @@ impl Part for Threads {
 #[cfg(test)]
 mod tests {
     use makima_protocol::method::{
-        EDITOR_SAVE, REWIND_COMMIT, SESSION_CONFIG, SESSION_CONFIGURE, SESSION_INPUT, UI_ACTION,
-        VIEWS, WIN_EVENT, WIN_OPEN,
+        AUTH_REQUIRED, EDITOR_SAVE, REWIND_COMMIT, SESSION_CONFIG, SESSION_CONFIGURE,
+        SESSION_INPUT, UI_ACTION, VIEWS, WIN_EVENT, WIN_OPEN,
     };
     use serde_json::{Value, json};
     use test_case::test_case;
@@ -2037,6 +2048,7 @@ mod tests {
     const THREAD: &str = "a thread";
     const OTHER: &str = "another thread";
     const ROOT: &str = "root";
+    const CHILD: &str = "child";
     const DESK: &str = "desk";
     const TEXT: &str = "hello";
     const REFERENCE: &str = "use @skill:review";
@@ -2152,6 +2164,26 @@ mod tests {
 
     fn closes(effects: &[Effect]) -> bool {
         effects.contains(&Effect::Close { stream: WORKER })
+    }
+
+    #[test_case(ROOT ; "on_screen")]
+    #[test_case(CHILD ; "that_is_not_on_screen")]
+    fn a_stop_at_an_ask_is_for_the_agent_that_asks(agent: &str) {
+        let mut replay = ready();
+        let params = json!({ "ask": { "agent_id": agent, "ask_id": "a" } });
+        replay.says(
+            WORKER,
+            &json!({ "id": "x", "method": AUTH_REQUIRED, "params": params }),
+        );
+        let stop = |ask: String| act(ThreadAction::StopAsker { ask });
+        assert!(methods(&replay.give(stop(format!("{agent} b"))), WORKER).is_empty());
+        let effects = replay.give(stop(format!("{agent} a")));
+        let written = Replay::written(&effects, WORKER);
+        let cancelled: Vec<_> = written
+            .iter()
+            .map(|it| (&it["method"], &it["params"]["_meta"]["agent"]))
+            .collect();
+        assert_eq!(cancelled, [(&json!(SESSION_CANCEL), &json!(agent))]);
     }
 
     #[test]

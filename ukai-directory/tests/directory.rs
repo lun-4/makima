@@ -9,6 +9,9 @@ use ukai_directory::{
 };
 
 const NOW: u64 = 1_000_000;
+/// The last millisecond that an entry may name.
+const LAST_MS: u64 = 253_402_300_799_999;
+const YEAR_2099_MS: u64 = 4_070_908_800_000;
 
 fn key(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&[seed; 32])
@@ -66,10 +69,15 @@ impl Device {
     }
 
     fn introduce(&mut self, seed: u8) {
+        self.introduce_for(seed, None);
+    }
+
+    fn introduce_for(&mut self, seed: u8, asker: Option<u8>) {
         let entry = Body::Node(Node {
             name: format!("device {seed}"),
             introduced_by: id(self.seed),
             client_only: false,
+            asked_by: asker.map(id),
         });
         self.write(node(seed), entry, NOW);
     }
@@ -85,7 +93,11 @@ impl Device {
 
     /// Trusts whoever let it in.
     fn anchor(&mut self, seed: u8) {
-        self.write(Key::Anchor { node: id(seed) }, Body::Anchor, NOW);
+        self.write(
+            Key::Anchor { node: id(seed) },
+            Body::Anchor { asked_by: None },
+            NOW,
+        );
     }
 
     fn describe_itself(&mut self) {
@@ -113,7 +125,7 @@ fn pull(to: &mut Device, from: &Device) {
         to.directory.accept(entry).unwrap();
     }
     if let Some(node) = to.directory.way_back(&before) {
-        to.write(Key::Anchor { node }, Body::Anchor, NOW);
+        to.write(Key::Anchor { node }, Body::Anchor { asked_by: None }, NOW);
     }
 }
 
@@ -310,6 +322,68 @@ fn a_machine_keeps_its_say_when_whoever_let_it_in_is_revoked() {
     assert!(tablet.directory.is_revoked(id(3)));
 }
 
+/// The desk signed for the tablet, but it was the phone that asked for the ticket.
+#[test]
+fn whoever_a_revoked_node_had_another_let_in_goes_with_it() {
+    let mut desk = Device::founder(1);
+    let mut laptop = desk.enroll(3);
+    desk.enroll(2);
+    desk.introduce_for(4, Some(2));
+    pull(&mut laptop, &desk);
+    assert!(laptop.directory.trusts(id(4)));
+
+    let mut keeper = Device {
+        seed: 1,
+        directory: desk.directory.clone(),
+    };
+    for (device, choices) in [
+        (&mut desk, Choices::default()),
+        (&mut keeper, keeping(&[4])),
+    ] {
+        let impact = device.directory.impact(id(2), &choices);
+        assert_eq!(impact.introduced, [id(4)]);
+        device.revoke(2, &choices);
+        let mut other = Device {
+            seed: 3,
+            directory: laptop.directory.clone(),
+        };
+        pull(&mut other, device);
+        let kept = !choices.keep_nodes.is_empty();
+        for directory in [&device.directory, &other.directory] {
+            assert!(!directory.trusts(id(2)));
+            assert_eq!(directory.trusts(id(4)), kept);
+        }
+    }
+}
+
+/// Otherwise the thief would choose where the desk holds on once both are gone.
+#[test]
+fn a_machine_does_not_hold_on_where_a_revoked_node_led_it() {
+    let mut desk = Device::founder(1);
+    desk.enroll(2);
+    let mut friend = Device::founder(4);
+    let accomplice = friend.enroll(3);
+    pull(&mut desk, &accomplice);
+    let asked_by = Some(id(2));
+    desk.write(Key::Anchor { node: id(3) }, Body::Anchor { asked_by }, NOW);
+    assert!(desk.directory.trusts(id(3)) && desk.directory.trusts(id(4)));
+
+    let impact = desk.directory.impact(id(2), &Choices::default());
+    let introduced: BTreeSet<NodeId> = impact.introduced.into_iter().collect();
+    assert_eq!(introduced, [id(3), id(4)].into());
+    desk.revoke(2, &Choices::default());
+    assert!(desk.directory.trusted().eq([id(1)]));
+}
+
+/// Nodes of older versions write and read these.
+#[test]
+fn an_entry_that_nobody_asked_for_is_written_as_it_always_was() {
+    let anchor = r#"{"type":"anchor"}"#;
+    let body: Body = serde_json::from_str(anchor).unwrap();
+    assert_eq!(body, Body::Anchor { asked_by: None });
+    assert_eq!(serde_json::to_string(&body).unwrap(), anchor);
+}
+
 #[test]
 fn two_groups_become_one_when_one_member_enrolls() {
     let mut desk = Device::founder(1);
@@ -352,7 +426,7 @@ fn a_kept_machine_finds_back_only_to_one_that_is_certain() {
     pull(&mut desk, &phone);
     desk.revoke(2, &keeping(&[3]));
     pull(&mut tablet, &desk);
-    assert!(tablet.directory.is_anchored_to(id(1)));
+    assert!(tablet.directory.is_anchored_to(id(1), None));
 
     // Of two that threw the founder out, one may be a friend of the thief.
     let mut founder = Device::founder(1);
@@ -366,7 +440,7 @@ fn a_kept_machine_finds_back_only_to_one_that_is_certain() {
     pull(&mut second, &third);
     pull(&mut last, &second);
     assert!(last.directory.is_revoked(id(1)));
-    let anchored = [2, 3].map(|seed| last.directory.is_anchored_to(id(seed)));
+    let anchored = [2, 3].map(|seed| last.directory.is_anchored_to(id(seed), None));
     assert_eq!(anchored, [false, false]);
 }
 
@@ -386,6 +460,90 @@ fn an_entry_from_the_end_of_time_is_refused() {
     assert!(matches!(refused, EntryError::FarFuture));
 }
 
+/// A stolen phone chooses its stamps so that nothing can be newer.
+#[test_case(LAST_MS, u32::MAX; "the last stamp")]
+#[test_case(LAST_MS, u32::MAX - 1; "the last but one")]
+#[test_case(LAST_MS, 0; "the last millisecond")]
+#[test_case(LAST_MS - 1, u32::MAX; "just before the last millisecond")]
+#[test_case(YEAR_2099_MS, 0; "a clock that is wrong")]
+fn no_stamp_keeps_others_from_writing_and_revoking(wall_ms: u64, counter: u32) {
+    let mut desk = Device::founder(1);
+    let mut laptop = desk.enroll(2);
+    let mut phone = desk.enroll(3);
+    desk.write(project("p"), at(1, "/old"), NOW);
+    pull(&mut phone, &desk);
+    for key_of in [project("p"), project("new")] {
+        let entry = Entry {
+            key: key_of,
+            body: at(3, "/phone"),
+            stamp: Stamp { wall_ms, counter },
+            author: id(3),
+        };
+        let signed = SignedEntry::sign(&entry, &key(3)).unwrap();
+        phone.directory.accept(signed).unwrap();
+    }
+    sync(&mut desk, &mut phone);
+    pull(&mut laptop, &desk);
+
+    laptop.write(project("q"), at(2, "/q"), NOW);
+    let tablet = desk.enroll(4);
+    assert!(tablet.directory.trusts(id(1)));
+    desk.revoke(3, &Choices::default());
+    sync(&mut laptop, &mut desk);
+    for device in [&laptop, &desk] {
+        assert!(!device.directory.trusts(id(3)));
+        // What the phone wrote last was taken over, and can be changed again.
+        assert_eq!(device.directory.get(&project("p")), Some(&at(3, "/phone")));
+        assert!(device.directory.get(&project("q")).is_some());
+    }
+    laptop.write(project("p"), at(2, "/laptop"), NOW);
+    pull(&mut desk, &laptop);
+    assert_eq!(
+        desk.directory.get(&project("p")),
+        laptop.directory.get(&project("p"))
+    );
+    desk.write(project("p"), at(1, "/desk"), NOW);
+    pull(&mut laptop, &desk);
+    assert_eq!(laptop.directory.get(&project("p")), Some(&at(1, "/desk")));
+}
+
+/// Nobody is told that something was changed while the entry of another one still counts.
+#[test]
+fn a_change_that_would_not_count_is_refused() {
+    let mut desk = Device::founder(1);
+    let mut phone = desk.enroll(2);
+    phone.write(project("p"), at(2, "/phone"), LAST_MS);
+    pull(&mut desk, &phone);
+    let change = |desk: &mut Device| {
+        let body = at(1, "/desk");
+        desk.directory.write(project("p"), body, &key(1), NOW)
+    };
+    let refused = change(&mut desk).unwrap_err();
+    assert!(matches!(refused, EntryError::OutOfReach(by) if by == id(2)));
+    phone.write(project("p"), at(2, "/again"), NOW);
+    pull(&mut desk, &phone);
+    assert_eq!(desk.directory.get(&project("p")), Some(&at(2, "/again")));
+
+    desk.revoke(2, &Choices::default());
+    change(&mut desk).unwrap();
+    assert_eq!(desk.directory.get(&project("p")), Some(&at(1, "/desk")));
+}
+
+#[test]
+fn a_machine_whose_own_clock_is_past_the_end_can_revoke() {
+    let mut desk = Device::founder(1);
+    let mut laptop = desk.enroll(2);
+    desk.enroll(3);
+    desk.write(project("p"), at(1, "/p"), u64::MAX);
+    desk.directory
+        .revoke(id(3), &Choices::default(), &key(1), u64::MAX)
+        .unwrap();
+    desk.write(project("p"), at(1, "/later"), NOW);
+    pull(&mut laptop, &desk);
+    assert!(laptop.directory.is_revoked(id(3)));
+    assert_eq!(laptop.directory.get(&project("p")), Some(&at(1, "/later")));
+}
+
 #[test]
 fn a_revoked_node_is_out_everywhere_and_cannot_come_back() {
     let mut desk = Device::founder(1);
@@ -396,6 +554,7 @@ fn a_revoked_node_is_out_everywhere_and_cannot_come_back() {
         name: "me again".to_owned(),
         introduced_by: id(2),
         client_only: false,
+        asked_by: None,
     });
     phone.write(node(2), comeback, NOW * 9);
     phone.write(project("p"), at(2, "/evil"), NOW * 9);
@@ -472,6 +631,7 @@ fn a_node_cannot_claim_that_nobody_introduced_it() {
         name: "tablet".to_owned(),
         introduced_by: id(3),
         client_only: false,
+        asked_by: None,
     });
     tablet.write(node(3), itself, NOW * 9);
     sync(&mut desk, &mut phone);
@@ -907,6 +1067,7 @@ fn forged_entries_are_refused() {
             name: "tablet".to_owned(),
             introduced_by: id(1),
             client_only: false,
+            asked_by: None,
         }),
         stamp: Stamp::default(),
         author: id(1),

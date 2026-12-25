@@ -11,8 +11,8 @@ pub enum Action {
     Enroll {
         ticket: String,
         name: String,
-        /// Fresh random bytes from the system. The only ones that the core ever needs. They are
-        /// dropped if this ticket was tried with another key before.
+        /// Fresh random bytes from the system. They are dropped if this
+        /// ticket was tried with another key before.
         key: Key,
     },
     /// What other devices call this one from now on.
@@ -144,6 +144,10 @@ pub enum ThreadAction {
     Compose(ComposeAction),
     /// End the turn. What waits comes back into the field.
     Stop,
+    /// End the turn of the agent that asks this, whichever is on screen.
+    StopAsker {
+        ask: String,
+    },
     /// Let the call that runs go on in the background.
     Background,
     DeleteQueued {

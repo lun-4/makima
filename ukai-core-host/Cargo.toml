@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 flate2 = { workspace = true }
+getrandom = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 # For its types only. `tests/architecture.rs` checks that.

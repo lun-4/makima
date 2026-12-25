@@ -1,11 +1,15 @@
 use std::collections::BTreeMap;
 
+use makima_domain::id::RANDOM_BYTES;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     action::Action,
     values::{LinkId, Raw, SaveId, StreamId},
 };
+
+/// Of [`Start::seed`].
+pub const SEED_BYTES: usize = RANDOM_BYTES;
 
 /// What a [`Core`](crate::Core) begins with. The same again makes the same core, also after the
 /// shell was killed.
@@ -18,6 +22,9 @@ pub struct Start {
     pub text: String,
     /// A daemon sent this page, and takes streams without a link.
     pub is_served: bool,
+    /// Fresh random bytes from the system. With the time they become the ids of what is started
+    /// here.
+    pub seed: [u8; SEED_BYTES],
     pub screen: Screen,
 }
 
@@ -79,7 +86,7 @@ pub enum Input {
     },
     /// Another core of this device wrote the slot, such as the same page in another tab, or may have
     /// done so while this one was away. Without a `text` it is empty now. The drafts of both are
-    /// kept, and other slots do nothing yet.
+    /// kept, and a device that was forgotten there is forgotten here.
     Stored { slot: String, text: Option<String> },
     /// The screen has all of the last [`Effect::Show`](crate::Effect::Show), and time for more.
     /// Best about once for each frame.

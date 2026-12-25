@@ -81,7 +81,7 @@ fun AskPanel(ask: Ask, more: Int, thread: OpenThread, tallest: Dp, modifier: Mod
                 is Ask.Question -> Questions(ask, tallest, listens) { thread.answer(ask, it) }
                 is Ask.Other -> {
                     Text(ask.text)
-                    Pair("Stop", thread::cancel, "Try again", Kind.NEEDS, listens) { thread.answer(ask) }
+                    Pair("Stop", { thread.cancel(ask) }, "Try again", Kind.NEEDS, listens) { thread.answer(ask) }
                 }
             }
         }

@@ -22,17 +22,17 @@ mod worker;
 
 pub use self::{
     copies::{CopyError, LOST_CONTACT},
-    handover::{AdoptError, HandoverError, Offer, Offered},
+    handover::{ADOPTION_TIMEOUT, AdoptError, HandoverError, Offer, Offered},
     launch::{LaunchRequest, LaunchSpec, Mount, NativeSpawner, NetworkAccess, Spawner, SpecError},
     mesh::{BAD_SECRET, MeshError, NOT_ENROLLED, REVOKED, TICKET_LIFETIME},
     plugins::{Clock, PLUGINS_GONE, PLUGINS_STUCK, PluginLimits, PluginOptions},
     process::detach,
     projects::ProjectError,
-    server::{Daemon, Network, Options, StartError, Web},
+    server::{Daemon, Network, OWNER_ONLY, Options, StartError, Web},
     state::Now,
     threads::{
-        Attachment, IDLE_LIMIT, MODELS_LIFETIME, NO_PROVIDER, NewThread, SHUTTING_DOWN,
-        ThreadError, ThreadInfo, ThreadState, Threads, WorkerOptions,
+        Attachment, BUSY, IDLE_LIMIT, MODELS_LIFETIME, NO_PROVIDER, NewThread, RECOVERY_PAUSE,
+        SHUTTING_DOWN, ThreadError, ThreadInfo, ThreadState, Threads, WorkerOptions,
     },
     web::{CONTENT_POLICY, LOGIN_LIFETIME, SERVER, WRONG_HOST, WRONG_ORIGIN},
     worker::WorkerError,

@@ -39,6 +39,8 @@ pub(crate) enum Ask {
         thread: String,
         /// What the other clients call this one.
         client: String,
+        /// The version that the client speaks.
+        worker_protocol: u32,
     },
     /// From a node that only shows threads. The stream goes on as the connection of a local client
     /// does, from its hello on, which needs no token here.
@@ -288,13 +290,14 @@ mod tests {
     #[test_case(r#"{"type":"relocate","project":"p","path":"/p"}"#)]
     #[test_case(r#"{"type":"watch"}"#)]
     #[test_case(r#"{"type":"start","thread":{"machine":"n","project":null,"cwd":null,"model":"a/b","prompt":"hi","from":null,"confirmed":true}}"#)]
+    #[test_case(r#"{"type":"start","thread":{"id":"i","machine":null,"project":null,"cwd":null,"model":null,"prompt":null,"from":null,"confirmed":false}}"#)]
     #[test_case(r#"{"type":"prompt","thread":"t","text":"hi"}"#)]
     #[test_case(r#"{"type":"stop","thread":"t"}"#)]
     #[test_case(r#"{"type":"delete","thread":"t"}"#)]
     #[test_case(r#"{"type":"rename","thread":"t","title":"new"}"#)]
     #[test_case(r#"{"type":"read","thread":"t","after_ord":7}"#)]
     #[test_case(r#"{"type":"models","refresh":true}"#)]
-    #[test_case(r#"{"type":"open","thread":"t","client":"desk"}"#)]
+    #[test_case(r#"{"type":"open","thread":"t","client":"desk","worker_protocol":1}"#)]
     #[test_case(r#"{"type":"client"}"#)]
     fn an_ask_is_written_as_it_always_was(line: &str) {
         let ask: Ask = serde_json::from_str(line).unwrap();

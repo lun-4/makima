@@ -156,7 +156,7 @@ run = function(_self: commands.Command, arguments: string, call: plugin.Call): s
 end
 ```
 
-To remember something over a restart of the daemon, use `ukai/state`. Every entry has its own keys, on this machine only, and a value is plain data:
+To remember something over a restart of the daemon, use `ukai/state`. Every entry has its own keys on this machine, and shares them with its children. A value is plain data:
 
 ```luau
 local kept = context:require(state)
@@ -260,6 +260,6 @@ A transfer policy works the same way. Copies wait while an entry that requires `
 
 - `threads:list` answers with what this daemon last heard. It leaves out the threads of machines that are offline, and names those machines under `missing`.
 - Starting a thread on a machine that is offline, or listing its models, raises an error.
-- When a link comes back, you hear of each thread that now waits for something else than before, and of each one that worked or waited before and is done now. What began and ended during the outage is lost: a second approval right after the first, or a whole turn of a thread that was idle.
+- When a link comes back, you hear of each thread that now waits for something else than before, and of each one that worked or waited before and is done or failed now. What began and ended during the outage is lost: a second approval right after the first, or a whole turn of a thread that was idle.
 
-`notify:push` goes to every client of this daemon. If there is none, the newest push of each thread waits for the next one, up to 50 in all, and a daemon that stops forgets them.
+`notify:push` goes to every client of this daemon that shows it: the ukai screens, a browser, a phone. A CLI command does not. If there is none, the newest push of each thread waits for the next one, up to 50 in all, and a daemon that stops forgets them.

@@ -190,15 +190,25 @@ impl Network {
         rename(turn.known, name);
     }
 
-    pub(crate) fn forget(&mut self, turn: &mut Turn<'_>) {
+    /// Goes on as the device that `stored` is, if it is one, and as none otherwise.
+    pub(crate) fn begin_anew(&mut self, turn: &mut Turn<'_>, stored: Stored) {
         self.leave(turn, NOT_CONNECTED);
         self.text.clear();
         self.ticket = None;
-        self.state = State::Out;
-        turn.known.stored = Stored::default();
-        turn.known.must_save = true;
         turn.known.code = None;
-        turn.known.standing = Some(self.out(None));
+        let is_device = stored.device.is_some();
+        turn.known.stored = stored;
+        if !is_device {
+            self.state = State::Out;
+            turn.known.standing = Some(self.out(None));
+            return;
+        }
+        turn.known.standing = None;
+        if self.is_awake {
+            self.dial_all(turn);
+        } else {
+            self.state = State::Resting(None);
+        }
     }
 
     pub(crate) fn awake(&mut self, turn: &mut Turn<'_>) {
@@ -313,7 +323,8 @@ impl Network {
             return;
         };
         let dial = dialing.dials.remove(at);
-        match reason {
+        let mismatch = dial.peer.and_then(|peer| peer.mismatch);
+        match mismatch.or(reason) {
             Some(reason) => dialing.said = Some(reason),
             None => dialing.silent.push(dial.machine),
         }

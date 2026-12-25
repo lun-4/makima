@@ -230,6 +230,49 @@ fn two_tabs_keep_the_drafts_of_both() {
     desk.stop();
 }
 
+/// The arrows go through the rows on screen first, and then to earlier messages.
+#[test]
+fn a_long_message_is_gone_through_row_by_row() {
+    const TITLE: &str = "alpha";
+    const EARLIER: &str = "look around";
+    const MOST_ROWS: usize = 20;
+    let long = "word ".repeat(120);
+    let is = |text: &str, and: &str| {
+        let text = json!(text);
+        format!(
+            "((it) => it.value === {text} && {and})(document.querySelector('.composer textarea'))"
+        )
+    };
+    let mut desk = Machine::new();
+    start_threads(&mut desk, &[TITLE]);
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Desktop);
+    page.click(TITLE);
+    page.wait_until("document.querySelector('.composer') !== null");
+    page.wait_for_text(ANSWER);
+    send(&page, EARLIER);
+    desk.home.provider.next_turn().finish(ANSWER);
+    page.wait_until("document.querySelector('.composer textarea').value === ''");
+    page.click("Message");
+    page.write(&long);
+    page.press("ArrowUp");
+    page.wait_until(&is(&long, "it.selectionStart < it.value.length"));
+    for _ in 0..MOST_ROWS {
+        page.press("ArrowUp");
+    }
+    page.wait_until(&is(EARLIER, "true"));
+    page.press("ArrowDown");
+    let is_at_end = is(&long, "it.selectionStart === it.value.length");
+    page.wait_until(&is_at_end);
+    page.press("ArrowUp");
+    page.wait_until(&is(&long, "it.selectionStart < it.value.length"));
+    page.press("ArrowDown");
+    page.wait_until(&is_at_end);
+    assert_quiet(&page);
+    drop(browser);
+    desk.stop();
+}
+
 /// The page has no file for a picture that came out of the queue.
 #[test]
 fn a_picture_that_comes_back_is_shown() {
@@ -640,6 +683,7 @@ fn a_browser_is_let_in_once_and_stays_until_it_is_logged_out() {
         protocol_version: UKAI_VERSION + 1,
         token: address.split("#login=").nth(1).unwrap().to_owned(),
         client: "an old page".to_owned(),
+        ignores_pushes: false,
     } });
     let says_hello = format!(
         "new Promise((done) => {{
@@ -683,6 +727,35 @@ fn a_browser_is_let_in_once_and_stays_until_it_is_logged_out() {
     page.reload();
     page.wait_for_text("makima ukai web");
     drop(first);
+    desk.stop();
+}
+
+/// The address only changes what is behind the `#` of the page that is there.
+#[test]
+fn an_address_lets_in_the_page_that_is_open_and_all_tabs_forget_together() {
+    const IS_EMPTY: &str = "localStorage['ukai.core'] === undefined";
+    let mut desk = Machine::new();
+    let address: String = desk.ask(&Request::LogInBrowser {});
+    let browser = Browser::start();
+    let page = browser.open(&format!("http://{}/", desk.web()), Screen::Desktop);
+    page.wait_for_text("not logged in");
+    page.eval(&format!("void (location.href = {})", json!(address)));
+    page.wait_for_text("No threads yet");
+    assert_eq!(page.eval("location.hash"), "");
+
+    let other = browser.open(&format!("http://{}/", desk.web()), Screen::Desktop);
+    other.wait_for_text("No threads yet");
+    page.click("Machines");
+    page.click("Forget this browser");
+    page.click("Forget");
+    for tab in [&page, &other] {
+        tab.wait_for_text("not logged in");
+        tab.wait_until(IS_EMPTY);
+        assert_quiet(tab);
+    }
+    other.reload();
+    other.wait_for_text("not logged in");
+    drop(browser);
     desk.stop();
 }
 

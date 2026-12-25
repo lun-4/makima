@@ -3,7 +3,7 @@
 import type { Effect, Input, Start } from "./core.ts";
 
 export const starts: Start[] = [
-  {"stored":{"1":"1"},"text":"1","is_served":true,"screen":{"name":"1","needs_relay":true,"is_rich":true,"appearance":1,"themes":["1"],"own_menus":["1"]}},
+  {"stored":{"1":"1"},"text":"1","is_served":true,"seed":[1,1,1,1,1,1,1,1,1,1],"screen":{"name":"1","needs_relay":true,"is_rich":true,"appearance":1,"themes":["1"],"own_menus":["1"]}},
 ];
 
 export const inputs: Input[] = [
@@ -53,23 +53,24 @@ export const inputs: Input[] = [
   {"act":{"new_thread":{"models":{"refresh":true}}}},
   {"act":{"thread":{"thread":"1","act":"stop"}}},
   {"act":{"new_thread":"start"}},
-  {"act":{"thread":{"thread":"1","act":"background"}}},
+  {"act":{"thread":{"thread":"1","act":{"stop_asker":{"ask":"1"}}}}},
   {"act":{"new_thread":{"answer":"no"}}},
-  {"act":{"thread":{"thread":"1","act":{"delete_queued":{"id":"1"}}}}},
+  {"act":{"thread":{"thread":"1","act":"background"}}},
   {"act":{"new_thread":{"open":{"project":null}}}},
+  {"act":{"thread":{"thread":"1","act":{"delete_queued":{"id":"1"}}}}},
   {"act":{"thread":{"thread":"1","act":{"edit_queued":{"id":"1"}}}}},
   {"act":{"thread":{"thread":"1","act":{"permit":{"ask":"1","choice":"allow_once"}}}}},
   {"act":{"thread":{"thread":"1","act":{"answer":{"ask":"1","answers":[["1"]]}}}}},
-  {"act":{"thread":{"thread":"1","act":{"done":{"ask":"1"}}}}},
   {"act":{"new_thread":{"project":{"project":null}}}},
-  {"act":{"thread":{"thread":"1","act":{"configure":1}}}},
+  {"act":{"thread":{"thread":"1","act":{"done":{"ask":"1"}}}}},
   {"act":{"new_thread":{"machine":{"machine":null}}}},
-  {"act":{"thread":{"thread":"1","act":"rewind"}}},
+  {"act":{"thread":{"thread":"1","act":{"configure":1}}}},
   {"act":{"new_thread":{"model":{"model":null}}}},
+  {"act":{"thread":{"thread":"1","act":"rewind"}}},
   {"act":{"thread":{"thread":"1","act":"plan"}}},
   {"act":{"thread":{"thread":"1","act":"edit_plan"}}},
-  {"act":{"thread":{"thread":"1","act":{"dialog":{"id":1,"act":{"choose":{"option":1}}}}}}},
   {"act":{"new_thread":{"answer":"copy"}}},
+  {"act":{"thread":{"thread":"1","act":{"dialog":{"id":1,"act":{"choose":{"option":1}}}}}}},
   {"act":{"thread":{"thread":"1","act":{"tier":{"model":"1","tier":"1","is_assigned":true}}}}},
   {"act":{"thread":{"thread":"1","act":{"surface":{"name":"1","id":1,"event":1}}}}},
   {"act":{"thread":{"thread":"1","act":{"agent":{"agent":null}}}}},

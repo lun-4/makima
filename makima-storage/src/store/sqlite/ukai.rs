@@ -250,6 +250,19 @@ impl UkaiStore {
         })
     }
 
+    /// Whether every attempt to record a session fails from now on.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn fail_owning_sessions(&self, fails: bool) -> Result<(), StoreError> {
+        let sql = match fails {
+            true => {
+                "CREATE TRIGGER not_owned BEFORE INSERT ON owned_sessions
+                 BEGIN SELECT RAISE(ABORT, 'not owned'); END"
+            }
+            false => "DROP TRIGGER not_owned",
+        };
+        self.write(|tx| tx.execute_batch(sql))
+    }
+
     /// Forgets a session of the daemon together with the messages that wait for it, or neither.
     pub fn disown_session(&self, session_id: &str) -> Result<(), StoreError> {
         self.write(|tx| {

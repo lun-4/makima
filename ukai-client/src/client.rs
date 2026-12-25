@@ -7,7 +7,10 @@ use std::{
     time::Duration,
 };
 
-use makima_protocol::rpc::{CodecError, Message, Request as RpcRequest, RequestId, RpcError};
+use makima_protocol::{
+    hello::PROTOCOL_VERSION as WORKER_PROTOCOL_VERSION,
+    rpc::{CodecError, Message, Request as RpcRequest, RequestId, RpcError},
+};
 use makima_storage::StateDir;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -47,7 +50,7 @@ pub struct Client {
 }
 
 impl Client {
-    /// Finds this machine's daemon and says hello.
+    /// Finds this machine's daemon and says hello, as somebody who asks and shows no pushes.
     pub fn connect(dir: &StateDir, name: &str) -> Result<Self, ClientError> {
         let daemon = find(dir)?;
         daemon.check_version()?;
@@ -55,6 +58,7 @@ impl Client {
             protocol_version: PROTOCOL_VERSION,
             token: daemon.token,
             client: name.to_owned(),
+            ignores_pushes: true,
         };
         Self::connect_with(daemon.port, &hello)
     }
@@ -87,20 +91,6 @@ impl Client {
     /// How long the daemon may take for an answer from here on.
     pub fn wait_at_most(&self, limit: Duration) -> io::Result<()> {
         self.writer.set_read_timeout(Some(limit))
-    }
-
-    /// False once the daemon hung up, so that nothing sent now reaches it.
-    pub fn is_connected(&self) -> bool {
-        if self.writer.set_nonblocking(true).is_err() {
-            return false;
-        }
-        let read = self.writer.peek(&mut [0]);
-        let blocks = self.writer.set_nonblocking(false).is_ok();
-        let open = match read {
-            Ok(bytes) => bytes > 0,
-            Err(error) => error.kind() == io::ErrorKind::WouldBlock,
-        };
-        open && blocks
     }
 
     pub fn request<T: DeserializeOwned>(
@@ -159,6 +149,7 @@ impl Client {
         self.request(ask::OpenThread {
             machine: machine.to_owned(),
             thread: thread.to_owned(),
+            worker_protocol: WORKER_PROTOCOL_VERSION,
         })?;
         Ok((self.reader, self.writer))
     }
@@ -240,6 +231,7 @@ mod tests {
             protocol_version: PROTOCOL_VERSION,
             token: String::new(),
             client: String::new(),
+            ignores_pushes: true,
         };
         Client::connect_with(port, &hello).unwrap()
     }

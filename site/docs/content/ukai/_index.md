@@ -201,7 +201,7 @@ Then make a code as [for a machine](#from-nothing-to-a-thread-on-the-desk), with
 
 A few things to know about it:
 
-- Whoever holds the unlocked phone can run commands on your machines. If you lose it, revoke it like any other machine. Its connection ends at once, and it cannot come back.
+- Whoever holds the unlocked phone can run commands on your machines. If you lose it, revoke it like any other machine. Its connection ends at once, and it cannot come back. Machines you added with a code from that phone go with it unless you keep them. Revoke it on a machine that you did not add that way, or your other machines shut that one out too.
 - Whoever controls the web server controls the page, and with it what your phone may do. Use a server you trust.
 - The phone needs a relay, so it does not work with `--relay off`. The relay sees who talks to whom and how much, but not what.
 - If the browser's data is deleted, the key is gone too, and so is what you did not send. Revoke the old entry and scan a new code.
@@ -214,7 +214,8 @@ There is also an app for Android. It is an experiment, and you [build it yoursel
 - **A thread never moves.** To go on elsewhere, start another one there.
 - **A machine that is off is off.** You see its threads in the list as they were, but you cannot read them until it is back.
 - **Nobody shares.** There are no accounts and no read-only access: whoever is in, is you.
-- **Versions should match.** Machines with very different versions of makima refuse to talk, and say which one to update.
+- **Versions should match.** Machines with very different versions of makima refuse to work together, and say which one to update. They still tell each other which devices are yours, so a device that you revoke is out everywhere.
+- **A thread that crashes goes on once.** If the process of a thread dies in the middle of a turn, another one goes on with the turn within half a minute. If that happens again within an hour, the thread stays failed until you open it or send a message, and you get the notice "A thread failed".
 - **A killed thread may leave something running.** If the system kills the process of a thread, for example because memory ran out, on Linux the command of a running tool ends with it. What that command had started may go on, and on macOS so does the command. In every other case all of it ends.
 - **A sleeping phone hears nothing.** The page shows what waits for you once you open it. It sends no push notifications.
 

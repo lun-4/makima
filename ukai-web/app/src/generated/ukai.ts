@@ -19,7 +19,7 @@ export const CONFIRM_CODE = -32004;
 
 export const NOT_ADOPTED_CODE = -32003;
 
-export type Hello = { protocol_version: number; token: string; client: string };
+export type Hello = { protocol_version: number; token: string; client: string; ignores_pushes: boolean };
 
 export type Welcome = { protocol_version: number; makima_version: string; node: string; device_token?: string };
 
@@ -45,7 +45,7 @@ export type Requests = {
   "_ukai/threads/rename": { machine: string; thread: string; title: string };
   "_ukai/threads/read": { machine: string; thread: string; after_ord: number | null };
   "_ukai/threads/route": { message: Message };
-  "_ukai/thread/open": { machine: string; thread: string };
+  "_ukai/thread/open": { machine: string; thread: string; worker_protocol: number };
   "_ukai/models/list": { machine: string | null; refresh: boolean };
   "_ukai/threads/offer": { session: string };
   "_ukai/threads/adopt": { thread: OfferedThread };
@@ -107,7 +107,7 @@ export type RevocationImpact = { introduced: Array<string>; revoked: Array<strin
 
 export type ProjectInfo = { id: string; name: string; primary: Place; copies: Array<CopyInfo>; missing: Array<string> };
 
-export type NewThread = { machine: string | null; project: string | null; cwd: string | null; model: string | null; prompt: string | null; from: string | null; confirmed: boolean };
+export type NewThread = { id?: string; machine: string | null; project: string | null; cwd: string | null; model: string | null; prompt: string | null; from: string | null; confirmed: boolean };
 
 export type StartedThread = { machine: string; thread: string };
 

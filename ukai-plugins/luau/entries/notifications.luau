@@ -1,5 +1,5 @@
 --!strict
--- Tells the user when a thread waits for them or is done, and what the daemon warns about.
+-- Tells the user when a thread waits for them, is done or failed, and what the daemon warns about.
 
 local plugin = require '@ukai-plugin'
 local schema = require '@ukai-schema'
@@ -10,12 +10,14 @@ local settings = schema.object {
   permission = schema.default(schema.boolean, true),
   question = schema.default(schema.boolean, true),
   finished = schema.default(schema.boolean, true),
+  failed = schema.default(schema.boolean, true),
 }
 
 local TITLES: { [threads.Happening]: string } = {
   permission = 'A thread asks for permission',
   question = 'A thread has a question',
   finished = 'A thread is done',
+  failed = 'A thread failed',
 }
 
 return plugin.consumer<<schema.Output<typeof(settings)>>> {
@@ -28,6 +30,7 @@ return plugin.consumer<<schema.Output<typeof(settings)>>> {
       permission = config.permission,
       question = config.question,
       finished = config.finished,
+      failed = config.failed,
     }
     context:require(threads):subscribe(context.owner, function(event: threads.ThreadEvent)
       -- Whoever follows the thread sees it there.

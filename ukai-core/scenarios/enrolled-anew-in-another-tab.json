@@ -1,0 +1,17 @@
+{
+  "about": "another tab forgot the device and became another one: this one goes on with the new key",
+  "behaviour": ["enrol-9"],
+  "over": "net",
+  "stored": {"key": "0707070707070707070707070707070707070707070707070707070707070707", "first": "1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3", "relay": "https://relay.example/", "machines": ["1c1514c26213e6b2c3e85edae469554aec269a112d6b0527e6241c8b889009a3"]},
+  "steps": [
+    {"include": "parts/phone.json"},
+    {"keys": 1},
+    {"stored": "ukai.core", "is": {"version": 2, "name": "other", "phone": {"key": [9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9], "name": "other", "relay": "https://relay.example/", "first": "0053c945073362625b4d531f6cd32042918ec553a257f1720479b210402c2420", "machines": ["0053c945073362625b4d531f6cd32042918ec553a257f1720479b210402c2420"], "directory": {}}}},
+    {"on": "main", "closed": true},
+    {"only_dial": "0053c945073362625b4d531f6cd32042918ec553a257f1720479b210402c2420"},
+    {"keys": 2},
+    {"user": "restart"},
+    {"only_dial": "0053c945073362625b4d531f6cd32042918ec553a257f1720479b210402c2420"},
+    {"keys": 2}
+  ]
+}

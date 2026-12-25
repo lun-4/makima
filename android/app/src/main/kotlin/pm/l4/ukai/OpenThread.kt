@@ -24,6 +24,8 @@ import net.ln4.ukai.core.ThreadLink
 import net.ln4.ukai.core.ThreadPart
 import net.ln4.ukai.core.Waiting
 
+private val NOTHING_LIVE = Live(false, "", "", null, emptyList(), null)
+
 /** A thread that is followed. [Client] gives it what the core shows. */
 class OpenThread(val id: String, private val core: CoreInterface, private val files: Pictures) {
     var link by mutableStateOf<ThreadLink>(ThreadLink.Opening)
@@ -38,7 +40,7 @@ class OpenThread(val id: String, private val core: CoreInterface, private val fi
         private set
     var conversation by mutableStateOf(Conversation())
         private set
-    var live by mutableStateOf(Live(false, "", "", null, emptyList(), null))
+    var live by mutableStateOf(NOTHING_LIVE)
         private set
     val bodies = mutableStateMapOf<String, String>()
     var asks by mutableStateOf(emptyList<Ask>())
@@ -90,6 +92,24 @@ class OpenThread(val id: String, private val core: CoreInterface, private val fi
         }
     }
 
+    /** Another core shows all of it from the beginning. */
+    fun beginAnew() {
+        link = ThreadLink.Opening
+        agents = emptyList()
+        agent = null
+        conversation = Conversation()
+        live = NOTHING_LIVE
+        bodies.clear()
+        asks = emptyList()
+        status = Status(false, null)
+        waiting = Waiting(emptyList(), emptyList())
+        dialog = null
+        choices = emptyList()
+        pictures = emptyList()
+        isHeld = false
+        writing.beginAnew()
+    }
+
     fun send() = compose(ComposeAction.Send)
 
     fun choose(choice: Int) = compose(ComposeAction.Take(choice.toUInt()))
@@ -124,6 +144,9 @@ class OpenThread(val id: String, private val core: CoreInterface, private val fi
     fun answer(dialog: Dialog, answer: DialogAction) = act(ThreadAction.Dialog(dialog.id, answer))
 
     fun cancel() = act(ThreadAction.Stop)
+
+    /** Stops the agent that asks, which may be another one than the one on screen. */
+    fun cancel(ask: Ask.Other) = act(ThreadAction.StopAsker(ask.id))
 
     fun earlier() = act(ThreadAction.Earlier)
 

@@ -52,13 +52,13 @@ const DAEMON_LOST: &str = "The ukai daemon stopped";
 const LIVE: &str = "still-counting";
 
 /// One process that stops at a named step until the test lets it go on.
-struct Halt {
+pub(super) struct Halt {
     dir: PathBuf,
     step: &'static str,
 }
 
 impl Halt {
-    fn at(home: &Home, step: &'static str) -> Self {
+    pub(super) fn at(home: &Home, step: &'static str) -> Self {
         let dir = home.place.0.join("halt");
         fs::create_dir_all(&dir).unwrap();
         Self { dir, step }
@@ -68,21 +68,21 @@ impl Halt {
         (HALT_ENV, format!("{}={}", self.step, self.dir.display()))
     }
 
-    fn wait(&self) {
+    pub(super) fn wait(&self) {
         let reached = self.dir.join(self.step);
         poll_until(self.step, || reached.exists());
     }
 
-    fn go_on(&self) {
+    pub(super) fn go_on(&self) {
         fs::remove_file(self.dir.join(self.step)).unwrap();
     }
 }
 
 /// A daemon that can be killed. It has no threads of its own.
-struct DaemonProcess(Child);
+pub(super) struct DaemonProcess(Child);
 
 impl DaemonProcess {
-    fn start(place: &Place, halt: Option<&Halt>) -> Self {
+    pub(super) fn start(place: &Place, halt: Option<&Halt>) -> Self {
         let mut process = Command::new(env::current_exe().unwrap())
             .args(["--exact", "--ignored", "--nocapture", "daemon_alone"])
             .env(HOME_ENV, &place.0)
@@ -513,12 +513,7 @@ fn rc_handoff_failure(halted: Side, step: &'static str, killed: Side, then: Then
         Daemons => {
             turn.assert_cancelled();
             poll_until("the first worker to leave", || !is_running(tab.pid()));
-            if killed == Worker && step == "released" {
-                // One that crashes later is replaced for the next client, or
-                // by the next daemon.
-                daemon.kill();
-            }
-            if killed == Daemon || step == "released" {
+            if killed == Daemon {
                 next_daemon = Some(Host::start(&home.place));
             }
             home.provider.next_turn()

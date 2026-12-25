@@ -76,14 +76,8 @@ impl SessionReplacementKind {
             ),
             Self::Linked { id, .. } => (OpenSession::Linked { id: *id }, OpenReason::Tab),
             Self::Planning { id } => (OpenSession::Stored { id: *id }, OpenReason::Planning),
-            // A blank session was never stored.
-            Self::Restarted if !runtime.app.has_content() => (
-                OpenSession::New {
-                    model: None,
-                    id: None,
-                },
-                OpenReason::Startup,
-            ),
+            // Also one that looks blank: a session is stored once it is open, and
+            // the worker may have saved what this client never heard of.
             Self::Restarted => (OpenSession::Stored { id: current }, OpenReason::Restart),
         };
         OpenParams {

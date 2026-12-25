@@ -127,12 +127,14 @@ shared! {
 }
 
 shared! {
-    /// `permission` and `question` wait for the user. `finished` ends a turn. `state` comes whenever
-    /// the thread's `state` is another one, also beside the others.
+    /// `permission` and `question` wait for the user. `finished` ends a turn. `failed` comes when a
+    /// crash cut a turn off and no other worker went on with it. `state` comes whenever the thread's
+    /// `state` is another one, also beside the others.
     pub enum Happening {
         Permission = "permission",
         Question = "question",
         Finished = "finished",
+        Failed = "failed",
         State = "state",
     }
 }
@@ -739,7 +741,7 @@ contract! {
 contract! {
     /// Tells the user something, also on a phone.
     here Notify = "notify" for NotifyHost [] {
-        /// Without a client, the newest one per thread waits for the next that connects.
+        /// Without a client that shows it, the newest one per thread waits for the next.
         sync push(push: Push) -> ();
         /// Calls `handler` with warnings of the daemon, such as that it has to be restarted.
         register subscribe(handler: Listener<Warning>);

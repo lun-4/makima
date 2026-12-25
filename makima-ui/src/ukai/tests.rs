@@ -1,6 +1,8 @@
 //! What the screens show and what their keys do, without a daemon.
 
 use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use makima_storage::now_millis;
@@ -20,6 +22,7 @@ use ukai_core_host::{
 };
 use ukai_protocol::{CopyPlan, EntryInfo, EntryState, Invitation, PluginsInfo};
 
+use crate::components::keybindings::key;
 use crate::theme::InMemoryThemesProvider;
 
 use super::compose::NO_PROJECT;
@@ -27,8 +30,10 @@ use super::home::{ASKING_MODELS, Answer, DAEMON_LOST, Go, Home, LOOKING, NO_DAEM
 use super::parts::percent;
 use super::qr::qr_lines;
 use super::shell::Shell;
+use super::surfaces::{EDITOR, touch};
 use super::world::World;
 
+const PATIENCE: Duration = Duration::from_secs(20);
 const DESK: &str = "desk-id";
 const LAPTOP: &str = "laptop-id";
 const SHOP: &str = "prj_shop";
@@ -330,17 +335,7 @@ fn a_thread_shows_what_was_said_and_where_it_is() {
 #[test]
 fn a_message_is_written_and_sent() {
     let mut screen = opened();
-    let draft = |revision, text: &str| {
-        ThreadPart::Draft(Draft {
-            field: view::Field {
-                revision,
-                text: text.to_owned(),
-                caret: text.len() as u32,
-            },
-            ..Draft::default()
-        })
-    };
-    screen.part(draft(1, ""));
+    screen.part(field(1, ""));
     screen.keys("hi");
     let written = |text: &str| {
         ThreadAction::Compose(ComposeAction::Write(Written {
@@ -352,10 +347,152 @@ fn a_message_is_written_and_sent() {
     assert_eq!(screen.told(), [written("h"), written("hi")]);
     screen.key(KeyCode::Enter);
     assert_eq!(screen.told(), [ThreadAction::Compose(ComposeAction::Send)]);
-    screen.part(draft(2, ""));
+    screen.part(field(2, ""));
     screen.key(KeyCode::Up);
     let recall = ComposeAction::Recall { is_older: true };
     assert_eq!(screen.told(), [ThreadAction::Compose(recall)]);
+}
+
+fn field(revision: u32, text: &str) -> ThreadPart {
+    ThreadPart::Draft(Draft {
+        field: view::Field {
+            revision,
+            text: text.to_owned(),
+            caret: text.len() as u32,
+        },
+        ..Draft::default()
+    })
+}
+
+#[test]
+fn the_arrows_go_through_the_rows_of_a_long_message_first() {
+    let mut screen = opened();
+    let text = "word ".repeat(30);
+    screen.part(field(1, &text));
+    screen.text();
+    let recall = |is_older| ThreadAction::Compose(ComposeAction::Recall { is_older });
+    for (key, is_older) in [(KeyCode::Up, true), (KeyCode::Down, false)] {
+        screen.key(key);
+        let told = screen.told();
+        let [ThreadAction::Compose(ComposeAction::Write(written))] = told.as_slice() else {
+            panic!("the caret did not move: {told:?}");
+        };
+        assert_eq!(written.text, text);
+        screen.key(key);
+        assert_eq!(screen.told(), [recall(is_older)]);
+    }
+}
+
+fn file(is_refused: bool, text: &str, problem: Option<&str>) -> ThreadPart {
+    let state = json!({ "path": "/note.txt", "file_name": "note.txt",
+        "field": { "revision": 1, "text": text, "caret": 0 }, "is_saving": false,
+        "is_unsaved": is_refused, "is_refused": is_refused, "problem": problem, "earlier": [] });
+    ThreadPart::Surface(view::Surface {
+        name: EDITOR.to_owned(),
+        id: 1,
+        state: Some(serde_json::from_str(&state.to_string()).unwrap()),
+    })
+}
+
+impl Screen {
+    /// The user makes `text` of what is in `$EDITOR`, while the core shows `meanwhile`.
+    fn edit(&mut self, go: Option<Go>, meanwhile: ThreadPart, text: &str) {
+        let Some(Go::Edit { what, .. }) = go else {
+            panic!("nothing is edited");
+        };
+        let thread = "one".to_owned();
+        let part = meanwhile;
+        self.home.shell().show(View::Thread { thread, part });
+        self.home.go_away();
+        self.home.come_back(what, Ok(text.to_owned()));
+    }
+}
+
+#[test]
+fn a_file_is_saved_also_if_the_link_broke_while_it_was_edited() {
+    let mut screen = opened();
+    let thread = "one".to_owned();
+    let part = file(false, "before", None);
+    screen.home.shell().show(View::Thread { thread, part });
+    let go = screen.home.catch_up();
+    screen.edit(go, file(false, "before", Some(REASON)), "after");
+    let event = |event: Value| touch(EDITOR, 1, &event);
+    let written = json!({ "type": "write", "revision": 1, "text": "after", "caret": 0 });
+    let save = json!({ "type": "save" });
+    assert_eq!(screen.told(), [event(written), event(save)]);
+    assert!(!screen.text().contains("before"));
+
+    screen.part(file(true, "after", Some(REASON)));
+    assert_eq!(screen.told(), [event(json!({ "type": "close" }))]);
+    let shown = screen.text();
+    assert!(shown.contains(REASON) && shown.contains("after"), "{shown}");
+}
+
+#[test_case("old", "back\n\nold", "back\n\nnew" ; "a message came back")]
+#[test_case("", "back", "back\n\nnew" ; "a message came back to an empty field")]
+#[test_case("old", "old", "new" ; "nothing came")]
+fn a_message_from_an_editor_stays_beside_what_came_meanwhile(
+    before: &str,
+    now: &str,
+    expected: &str,
+) {
+    let mut screen = opened();
+    screen.part(field(1, before));
+    let key = key::EDIT_INPUT.to_key_event();
+    let go = screen.home.handle(Event::Key(key));
+    let go = go.or_else(|| screen.home.catch_up());
+    screen.edit(go, field(2, now), "new\n");
+    let told = screen.told();
+    let Some(ThreadAction::Compose(ComposeAction::Write(written))) = told.last() else {
+        panic!("nothing was written: {told:?}");
+    };
+    assert_eq!((written.revision, written.text.as_str()), (2, expected));
+}
+
+#[test]
+fn an_ask_of_another_agent_stops_that_one() {
+    let mut screen = opened();
+    let id = "child a".to_owned();
+    screen.part(ThreadPart::Asks(vec![Ask::Other {
+        id: id.clone(),
+        from: Some("a look".to_owned()),
+        text: REASON.to_owned(),
+    }]));
+    screen.key(KeyCode::Esc);
+    assert_eq!(screen.told(), [ThreadAction::StopAsker { ask: id }]);
+}
+
+/// The next core is a real one, and shows the thread from the beginning.
+#[test]
+fn nothing_stays_on_screen_of_a_core_that_ended() {
+    const LIVE: &str = "half an answer";
+    const SCOPE: &str = "rm -r *";
+    let mut screen = opened();
+    screen.part(ThreadPart::Live(view::Live {
+        text: LIVE.to_owned(),
+        ..view::Live::default()
+    }));
+    // It comes letter by letter.
+    let begun = Instant::now();
+    while !screen.text().contains(LIVE) {
+        assert!(begun.elapsed() < PATIENCE, "the answer never came");
+        thread::yield_now();
+    }
+    screen.part(ThreadPart::Asks(vec![Ask::Permission {
+        id: "ask".to_owned(),
+        from: None,
+        tool: "bash".to_owned(),
+        scope: SCOPE.to_owned(),
+        choices: Vec::new(),
+    }]));
+    assert!(screen.text().contains(SCOPE));
+    screen.home.shell().break_core();
+    screen.home.catch_up();
+    let shown = screen.text();
+    assert!(
+        !shown.contains(LIVE) && !shown.contains(SCOPE) && shown.contains("opening"),
+        "{shown}"
+    );
 }
 
 #[test_case("y", PermissionChoice::AllowOnce)]

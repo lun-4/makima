@@ -6,6 +6,7 @@ const SOURCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
 const MANIFEST: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
 /// Types and methods, and nothing that does I/O.
 const DEPENDENCIES: &[&str] = &[
+    "makima-domain",
     "makima-protocol",
     "serde",
     "serde_json",
@@ -30,8 +31,8 @@ const LARGE_TYPES: &[&str] = &[
 const FORBIDDEN: &[(&str, &str)] = &[
     ("SystemTime", "time comes with each input"),
     ("Instant", "time comes with each input"),
-    ("::generate(", "random bytes come with an action"),
-    ("getrandom", "random bytes come with an action"),
+    ("::generate(", "random bytes come from the shell"),
+    ("getrandom", "random bytes come from the shell"),
     ("HashMap", "its order is another one each time"),
     ("HashSet", "its order is another one each time"),
     ("async ", "the shell waits, and the core does not"),

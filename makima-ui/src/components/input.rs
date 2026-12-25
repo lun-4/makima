@@ -497,6 +497,16 @@ impl InputBox {
         saturating_u16(self.layout(width).cursor_row(&self.buffer) as usize)
     }
 
+    /// Moves the caret a drawn row up or down, or gives `false` when there is none.
+    pub(crate) fn move_row(&mut self, down: bool) -> bool {
+        self.follow_cursor = true;
+        let has_moved = self.move_visual(down, false);
+        if !has_moved {
+            self.preferred_column = None;
+        }
+        has_moved
+    }
+
     /// A row up or down, or `false` when there is none. Shift keeps the anchor
     /// so the motion selects.
     fn move_visual(&mut self, down: bool, select: bool) -> bool {

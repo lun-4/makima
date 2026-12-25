@@ -1,0 +1,23 @@
+{
+  "about": "a stop takes back a message whose references are still being replaced, behind those that wait",
+  "behaviour": ["stop-4"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/session/input", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "agent": "CiM7WjYTqWDzhkpJRaNin", "lifecycle": "live", "incarnation": {"generation": 1, "reservation": 1}, "status": "running", "presentation": 3, "queue": [{"id": {"submission": 4}, "type": "message", "turn_id": "CiM7WuRHtToRBDvwQBfhk", "text": "first waits", "goes_in": "next_step"}, {"id": {"submission": 5}, "type": "message", "turn_id": "CiM7WuRHtToRBDvwQBfhk", "text": "second waits", "goes_in": "next_step"}], "background_calls": 0}}},
+    {"user": "send", "text": "use @skill:review"},
+    {"on": "thread", "expect": {"method": "_makima/references/expand", "params": {"text": "use @skill:review"}}, "as": "expand"},
+    {"user": "type", "text": "typed"},
+    {"user": "stop"},
+    {"on": "thread", "expect": {"method": "_makima/queue/remove", "params": {"id": {"submission": 4}}}, "as": "one"},
+    {"on": "thread", "expect": {"method": "_makima/queue/remove", "params": {"id": {"submission": 5}}}, "as": "two"},
+    {"on": "thread", "expect": {"method": "session/cancel", "params": {"sessionId": "CiM7Wiw1Z99zn1uHHFCRj"}}},
+    {"on": "thread", "answer": "expand", "result": {"text": "what the skill says"}},
+    {"on": "thread", "never": {"method": "session/prompt"}},
+    {"on": "thread", "answer": "one", "result": {}},
+    {"on": "thread", "answer": "two", "result": {"removed": {"id": {"submission": 5}, "type": "message", "turn_id": "CiM7WuRHtToRBDvwQBfhk", "text": "second waits", "goes_in": "next_step"}}},
+    {"see": {"thread": {"draft": {"text": "second waits\n\nuse @skill:review\n\ntyped"}}}},
+    {"on": "thread", "never": {"method": "session/prompt"}},
+    {"see": {"notices": []}}
+  ]
+}

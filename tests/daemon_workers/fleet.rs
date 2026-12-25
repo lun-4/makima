@@ -8,7 +8,7 @@ use makima_protocol::rpc::Message as Rpc;
 use makima_protocol::rpc::RequestId;
 use serde::de::DeserializeOwned;
 use test_case::test_case;
-use ukai_client::{Client as Ukai, ClientError};
+use ukai_client::{Client as Ukai, ClientError, DaemonFile};
 use ukai_net::test_support::TestRelay;
 use ukai_protocol::{
     Ask, CONFIRM_CODE, CopyInfo, CopyPlan, Enrolled, Event, Hello, Invitation, Message, ModelInfo,
@@ -20,8 +20,10 @@ use ukai_protocol::{
 use ukai_daemon::INTERRUPTED;
 
 use super::follower::{LocalDoor, News, Thread};
+use super::rc::{DaemonProcess, Halt};
 use super::*;
 
+const OF_USER: &str = r#""role":"user""#;
 /// Messages with words that no prompt and no tool has.
 const FIRST: &str = "what the desk said at dawn";
 const SECOND: &str = "what the desk said at noon";
@@ -153,6 +155,20 @@ impl Machine {
 fn connect(place: &Place, name: &str) -> Ukai {
     let mut client = Ukai::connect(&place.state(), name).unwrap();
     client.wait_forever().unwrap();
+    client
+}
+
+/// A client that shows pushes.
+pub(super) fn screen(place: &Place) -> Ukai {
+    let DaemonFile { port, token, .. } = ukai_client::find(&place.state()).unwrap();
+    let hello = Hello {
+        protocol_version: UKAI_VERSION,
+        token,
+        client: PHONE.to_owned(),
+        ignores_pushes: false,
+    };
+    let client = Ukai::connect_with(port, &hello).unwrap();
+    client.wait_at_most(HANG_GUARD).unwrap();
     client
 }
 
@@ -810,7 +826,7 @@ fn fan_out() {
     });
     // Nobody follows the thread, so the clients of both machines are pushed to.
     for machine in [&mut desk, &mut laptop] {
-        let Push { title, thread, .. } = next_push(&mut machine.cli);
+        let Push { title, thread, .. } = next_push(&mut screen(&machine.home.place));
         assert!(title.contains("permission"), "{title}");
         assert_eq!(thread.unwrap().thread, id);
     }
@@ -856,7 +872,7 @@ pub(super) fn a_question() -> Value {
     }] })
 }
 
-fn next_push(client: &mut Ukai) -> Push {
+pub(super) fn next_push(client: &mut Ukai) -> Push {
     loop {
         if let Event::Push(push) = client.next_event().unwrap() {
             return push;
@@ -864,21 +880,35 @@ fn next_push(client: &mut Ukai) -> Push {
     }
 }
 
-/// The newest push of a thread waits for the next client.
+/// The newest push of a thread waits for the next client that shows it, whoever else connects.
 #[test]
 fn a_push_waits_for_a_client() {
     let home = Home::new();
     let host = Host::start(&home.place);
+    let mut command = connect(&home.place, "test");
     let (session, turn) = host.asking(&home);
     turn.finish(ANSWER);
     host.wait_idle(&session);
     host.prompt(&session, PROMPT);
     let turn = home.provider.next_turn();
     turn.call("bash", &json!({ "command": "true" }));
-    host.wait_for(&session, "the permission", |state| {
-        matches!(state, ThreadState::Running { working: true, .. })
-    });
-    let mut client = connect(&home.place, PHONE);
+    let asks = |thread: &Info| {
+        thread.state
+            == State::Waiting {
+                on: Ask::Permission,
+            }
+    };
+    let list = Request::ListThreads {};
+    while !command
+        .request::<Vec<Info>>(&list)
+        .unwrap()
+        .iter()
+        .any(asks)
+    {
+        command.next_event().unwrap();
+    }
+    drop(connect(&home.place, "test"));
+    let mut client = screen(&home.place);
     // The one about the end of the first turn may still be there.
     let push = loop {
         let push = next_push(&mut client);
@@ -1100,6 +1130,65 @@ fn plugins_hear_of_permissions_and_questions_elsewhere() {
     laptop.stop();
 }
 
+/// The daemon stops serving a client while the worker that this client asked for starts. The worker
+/// has the session by then, so it must not get lost.
+#[test]
+fn a_worker_that_starts_for_a_client_that_leaves_is_kept() {
+    let (mut desk, mut laptop) = (Machine::new(), Machine::new());
+    let token = join(&mut desk, &mut laptop).device_token.unwrap();
+    let mut new = on(&desk.node);
+    new.prompt = Some(PROMPT.to_owned());
+    let thread = desk.start(new).unwrap().thread;
+    desk.home.provider.next_turn().finish(ANSWER);
+    desk.host.wait_idle(&thread);
+    let Machine {
+        home,
+        host,
+        cli,
+        node,
+    } = desk;
+    drop(cli);
+    host.stop();
+
+    let halt = Halt::at(&home, "owning");
+    let _daemon = DaemonProcess::start(&home.place, Some(&halt));
+    let hello = Hello {
+        protocol_version: UKAI_VERSION,
+        token,
+        client: TABLET.to_owned(),
+        ignores_pushes: true,
+    };
+    let port = ukai_client::find(&home.place.state()).unwrap().port;
+    let mut device = Ukai::connect_with(port, &hello).unwrap();
+    let open = Request::OpenThread {
+        machine: node.clone(),
+        thread: thread.clone(),
+        worker_protocol: PROTOCOL_VERSION,
+    };
+    device.send_request(&open).unwrap();
+    device.wait_at_most(HANG_GUARD).unwrap();
+    halt.wait();
+    let mut owner = connect(&home.place, "owner");
+    owner
+        .request::<Value>(&Request::RevokeNode {
+            node: laptop.node.clone(),
+            keep_nodes: Vec::new(),
+            decline_revocations: Vec::new(),
+        })
+        .unwrap();
+    let over = loop {
+        if let Err(over) = device.next_event() {
+            break over;
+        }
+    };
+    assert!(matches!(over, ClientError::Closed), "{over}");
+    halt.go_on();
+
+    let opened = owner.open(&node, &thread);
+    assert!(opened.is_ok(), "{}", opened.err().unwrap());
+    laptop.stop();
+}
+
 /// Revoking a machine, or the token of a device, ends what it has open at once.
 #[test]
 fn revoke_ends_open_channels() {
@@ -1137,6 +1226,7 @@ fn revoke_ends_open_channels() {
         protocol_version: UKAI_VERSION,
         token,
         client: TABLET.to_owned(),
+        ignores_pushes: true,
     };
     let mut device = Ukai::connect_with(port, &hello).unwrap();
     assert_eq!(
@@ -1390,6 +1480,113 @@ fn a_thread_that_waits_for_its_copy_outlives_the_daemon() {
     assert_eq!(ids.collect::<Vec<_>>(), [started.thread]);
     desk.stop();
     laptop.stop();
+}
+
+/// How often the thread was told `text`.
+/// How often the user says it in the conversation. The record of the turn has it too.
+fn times_told(machine: &mut Machine, started: &StartedThread, text: &str) -> usize {
+    let read: Records = machine.ask(&Request::ReadThread {
+        machine: started.machine.clone(),
+        thread: started.thread.clone(),
+        after_ord: None,
+    });
+    let records = read.records.iter();
+    let is_told = |record: &str| record.contains(text) && record.contains(OF_USER);
+    records.filter(|(_, record)| is_told(record)).count()
+}
+
+/// A client that lost its connection cannot know whether the thread is there. It asks again while
+/// the first request is under way, after it, and after the machine's daemon was started anew.
+#[test]
+fn a_thread_started_again_with_its_id_is_there_once() {
+    let (desk, mut laptop) = pair();
+    let new = New {
+        id: Some(MakimaId::generate().to_string()),
+        prompt: Some(PROMPT.to_owned()),
+        ..on(&desk.node)
+    };
+    let mut other = connect(&laptop.home.place, "other");
+    let (first, second) = thread::scope(|scope| {
+        let thread = Box::new(new.clone());
+        let second = scope.spawn(move || other.request(&Request::StartThread { thread }));
+        let first = laptop.start(new.clone()).unwrap();
+        let second: StartedThread = second.join().unwrap().unwrap();
+        (first, second)
+    });
+    assert_eq!(Some(&first.thread), new.id.as_ref());
+    assert_eq!(second, first);
+    desk.home.provider.next_turn().finish(ANSWER);
+    desk.host.wait_idle(&first.thread);
+    assert_eq!(laptop.start(new.clone()).unwrap(), first);
+
+    let Machine {
+        home, host, cli, ..
+    } = desk;
+    drop(cli);
+    host.stop();
+    let mut desk = {
+        let host = Host::start(&home.place);
+        Machine::on(home, host)
+    };
+    assert_eq!(desk.start(new).unwrap(), first);
+    assert_eq!(desk.threads().len(), 1);
+    assert_eq!(times_told(&mut desk, &first, PROMPT), 1);
+    desk.stop();
+    laptop.stop();
+}
+
+/// The daemon stopped after it wrote the thread down and before its worker was there.
+#[test]
+fn a_thread_that_was_about_to_start_goes_on_with_the_next_daemon() {
+    let home = Home::new();
+    let id = MakimaId::generate().to_string();
+    let waiting = json!({
+        "project": null, "cwd": home.place.project(), "model": null, "from": null, "since": 1,
+        "prompts": [PROMPT],
+    });
+    let store = UkaiStore::open(&home.place.ukai()).unwrap();
+    store
+        .set_waiting_thread(&id, Some(&waiting.to_string()))
+        .unwrap();
+    let mut machine = Machine::with(home);
+    let new = New {
+        id: Some(id.clone()),
+        prompt: Some(PROMPT.to_owned()),
+        ..on(&machine.node)
+    };
+    let started = machine.start(new).unwrap();
+    assert_eq!(started.thread, id);
+    machine.home.provider.next_turn().finish(ANSWER);
+    machine.host.wait_idle(&id);
+    assert_eq!(times_told(&mut machine, &started, PROMPT), 1);
+    machine.wait_for("the message to be out", |_| {
+        store.waiting_threads().unwrap().is_empty().then_some(())
+    });
+    machine.stop();
+}
+
+/// Nothing is left of it, so the same id starts it once that works.
+#[test]
+fn a_thread_that_cannot_start_can_be_started_again() {
+    let home = plugins::home();
+    plugins::compose(&home, &plugins::replaced("wrong = 'build'", ""));
+    let store = UkaiStore::open(&home.place.ukai()).unwrap();
+    let mut machine = Machine::with(home);
+    let new = New {
+        id: Some(MakimaId::generate().to_string()),
+        prompt: Some(PROMPT.to_owned()),
+        ..on(&machine.node)
+    };
+    let refused = machine.start(new.clone()).unwrap_err().to_string();
+    assert!(refused.contains("cannot start"), "{refused}");
+    assert!(machine.threads().is_empty());
+    assert!(store.waiting_threads().unwrap().is_empty());
+
+    plugins::compose(&machine.home, &plugins::replaced("", ""));
+    let started = machine.start(new).unwrap();
+    machine.home.provider.next_turn().finish(ANSWER);
+    machine.host.wait_idle(&started.thread);
+    machine.stop();
 }
 
 /// A thread that an earlier daemon began, which stopped before the message `first` was out. The

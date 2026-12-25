@@ -13,19 +13,25 @@ pub(crate) type Edge = (NodeId, NodeId);
 
 /// Who somebody let in, or came in through, by who says so.
 ///
+/// Some did so because another node asked them to. Such a way is open only while there is also a way
+/// to whoever asked, so a stolen phone takes along whom it had others let in.
+///
 /// This alone tells whom the owner trusts, who has a say in who is out, and who goes along with a
 /// revoked node, so that these cannot disagree.
 #[derive(Debug, Default)]
-pub(crate) struct Ways(BTreeMap<NodeId, BTreeSet<NodeId>>);
+pub(crate) struct Ways(BTreeMap<NodeId, BTreeSet<Way>>);
+
+/// Where it leads, and who asked for it.
+type Way = (NodeId, Option<NodeId>);
 
 impl Ways {
-    pub(crate) fn add(&mut self, from: NodeId, to: NodeId) {
-        self.0.entry(from).or_default().insert(to);
+    pub(crate) fn add(&mut self, from: NodeId, to: NodeId, asked_by: Option<NodeId>) {
+        self.0.entry(from).or_default().insert((to, asked_by));
     }
 
     /// Everybody that somebody leads to.
     pub(crate) fn ends(&self) -> BTreeSet<NodeId> {
-        self.0.values().flatten().copied().collect()
+        self.0.values().flatten().map(|(to, _)| *to).collect()
     }
 
     /// Everybody that there is a way to from `starts` which leads past nobody who is `out`.
@@ -36,10 +42,21 @@ impl Ways {
     ) -> BTreeSet<NodeId> {
         let mut pending: Vec<NodeId> = starts.into_iter().collect();
         let mut found: BTreeSet<NodeId> = pending.iter().copied().collect();
+        // Where it goes on once whoever asked for it is found.
+        let mut waiting: BTreeMap<NodeId, Vec<NodeId>> = BTreeMap::new();
         while let Some(node) = pending.pop() {
-            for next in self.0.get(&node).into_iter().flatten() {
-                if !out.contains(next) && found.insert(*next) {
-                    pending.push(*next);
+            let mut open = waiting.remove(&node).unwrap_or_default();
+            for (next, asked_by) in self.0.get(&node).into_iter().flatten() {
+                match asked_by {
+                    Some(asker) if !found.contains(asker) => {
+                        waiting.entry(*asker).or_default().push(*next);
+                    }
+                    _ => open.push(*next),
+                }
+            }
+            for next in open {
+                if !out.contains(&next) && found.insert(next) {
+                    pending.push(next);
                 }
             }
         }

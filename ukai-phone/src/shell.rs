@@ -300,6 +300,7 @@ impl Shell<'_> {
                 self.lost_since = None;
             }
             self.executor.spawn(session.leave()).detach();
+            self.listener.begin_anew();
         }
         self.lost_since.get_or_insert_with(|| Time(wall_ms()));
         self.ends.retain(|at| at.elapsed() < ENDS_WITHIN);
@@ -530,28 +531,42 @@ fn wall_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, mem, sync::Mutex};
+    use std::{
+        collections::HashMap,
+        mem,
+        sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
 
     use makima_domain::LockExt;
-    use ukai_core_host::Screen;
+    use ukai_core_host::{Screen, fresh_seed};
 
     use super::*;
 
     const EARLIER: Time = Time(1);
 
     #[derive(Default)]
-    struct Shown(Mutex<Vec<View>>);
+    struct Shown {
+        views: Mutex<Vec<View>>,
+        begun_anew: AtomicUsize,
+    }
 
     impl Listener for Shown {
         fn show(&self, views: Vec<View>) {
-            self.0.lock_unpoisoned().extend(views);
+            self.views.lock_unpoisoned().extend(views);
+        }
+
+        fn begin_anew(&self) {
+            self.begun_anew.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     impl Shown {
         /// Since when the only view says that there is no core. It is forgotten then.
         fn take_since(&self) -> Time {
-            let views = mem::take(&mut *self.0.lock_unpoisoned());
+            let views = mem::take(&mut *self.views.lock_unpoisoned());
             match views.as_slice() {
                 [View::Contact(Contact::Lost { since, .. })] => *since,
                 _ => panic!("{views:?}"),
@@ -582,6 +597,7 @@ mod tests {
                 stored: BTreeMap::new(),
                 text: String::new(),
                 is_served: false,
+                seed: fresh_seed(),
                 screen: Screen {
                     name: String::new(),
                     needs_relay: false,
@@ -632,7 +648,7 @@ mod tests {
         shell.unread = Some(Arc::new(Stored(Mutex::new(answers))));
         shell.begin();
         assert!(shell.session.is_some());
-        let views = mem::take(&mut *shown.0.lock_unpoisoned());
+        let views = mem::take(&mut *shown.views.lock_unpoisoned());
         assert!(matches!(views.as_slice(), [View::Notice(it)] if it.text.contains(REASON)));
     }
 
@@ -650,11 +666,13 @@ mod tests {
         let order = block_on(shell.next(&received)).unwrap();
         shell.follow(order);
         assert!(shell.session.is_some() && shell.begin_at.is_none());
+        assert_eq!(shown.begun_anew.load(Ordering::Relaxed), 0);
 
         // The time goes on from the first failure, until a core ran for long.
         shell.lost_since = Some(EARLIER);
         shell.ended(&Fault::NotBuilt);
         assert_eq!(shown.take_since(), EARLIER);
+        assert_eq!(shown.begun_anew.load(Ordering::Relaxed), 1);
         shell.begin();
         shell.session.as_mut().unwrap().began -= ENDS_WITHIN;
         shell.ended(&Fault::NotBuilt);
