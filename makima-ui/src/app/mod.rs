@@ -3415,6 +3415,14 @@ impl App {
         self.adopt_actor_presentation(&envelope);
         let presentation = envelope.presentation();
         if envelope.subagent.is_none() && presentation != Some(self.run_id) {
+            // A hook took what the call drew, also after a cancel. What it left,
+            // or why it left nothing, goes there.
+            if let AgentEvent::ToolDone(done) = &envelope.event
+                && self.chats[0].awaits_output(&done.call.id)
+            {
+                self.chats[0].handle_event(envelope.event, None);
+                return vec![];
+            }
             // A cancelled run's compaction still spent: only its presentation
             // is stale, so its cost is counted.
             if let AgentEvent::CompactionDone { cost, .. } = &envelope.event {

@@ -1,5 +1,11 @@
 use super::*;
 use crate::support::BUNDLE;
+#[cfg(unix)]
+use makima_agent::agent::tool_dispatch;
+#[cfg(unix)]
+use makima_agent::{CallGuard, CallScope};
+#[cfg(unix)]
+use rustix::process::{Signal, kill_process_group};
 
 const JOB_BAD_CWD: &str = "~/definitely/not/a/dir";
 
@@ -705,4 +711,112 @@ fn jobwait_on_a_flooding_job_lets_other_tools_run() {
 
     let err = flood.join().unwrap().unwrap_err();
     assert!(err.contains(FLOOD_STOPPED), "{err}");
+}
+
+/// The job of a call that ends well while it runs, and which goes on without it.
+#[cfg(unix)]
+const LEAVES_A_JOB: &str = r#"local left
+    makima.async.run(function()
+        left = job(SPARED)
+        makima.fn.jobwait(left)
+    end)
+    while not left do makima.async.sleep(1) end"#;
+
+/// The job that a call starts when it is cancelled, to clean up.
+#[cfg(unix)]
+const CLEANS_UP: &str = r#"makima.async.on_cancel(function()
+        job(SPARED)
+        hold = true
+    end)
+    makima.fn.jobwait(job(OTHER))"#;
+
+/// One call runs a command, and another one loops and holds the Lua thread. The
+/// command of a cancelled call ends all the same, but no other job does.
+#[cfg(unix)]
+#[test_case::test_case(LEAVES_A_JOB, false ; "a_job_of_a_call_that_ended_goes_on")]
+#[test_case::test_case(CLEANS_UP, true ; "a_job_that_cleans_up_goes_on")]
+fn only_cancelled_jobs_end_while_something_holds_the_lua_thread(spares: &str, cancelled: bool) {
+    let reg = fresh_registry();
+    let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let tools: String = [
+        ("runs", "makima.fn.jobwait(job(RUNS))"),
+        ("spares", spares),
+        ("holds", "hold = true"),
+        (
+            "loops",
+            "while not hold do makima.async.sleep(1) end job(LOOPS) while true do end",
+        ),
+    ]
+    .map(|(name, handler)| {
+        format!(
+            r#"makima.api.register_tool({{
+                name = "{name}", description = "{name}", schema = {MINIMAL_SCHEMA},
+                audiences = {{ "main" }}, handler = function() {handler} return "ok" end,
+            }})
+            "#
+        )
+    })
+    .concat();
+    let source = format!(
+        r#"local RUNS, SPARED, OTHER, LOOPS = "runs", "spared", "other", "loops"
+        local hold = false
+        local function job(name)
+            local path = "{}/" .. name
+            return assert(makima.fn.jobstart(
+                "echo $$ > '" .. path .. "'; kill -STOP $$; echo > '" .. path .. "-goes-on'"
+            ))
+        end
+        {tools}"#,
+        dir.path().display()
+    );
+    host.load_source("holds_the_thread", &source).unwrap();
+    let start = |name: &'static str| {
+        let (trigger, token) = CancelToken::new();
+        let mut ctx = makima_agent::tools::test_support::stub_ctx(&AgentMode::Build);
+        ctx.registry = Arc::clone(&reg);
+        ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
+        let scope = CallScope::stub(name, name, CallOrigin::Model, &ctx.event_tx, &token);
+        let call = smol::spawn(async move {
+            let _guard = CallGuard::new(Arc::clone(&scope));
+            tool_dispatch::run(name, &json!({}), &ctx.for_child(scope)).await
+        });
+        (trigger, call)
+    };
+    let group = |name: &str| {
+        poll_until_within(CANCEL_TEST_TIMEOUT, "the job must run", || {
+            let pid = std::fs::read_to_string(path(name)).ok()?;
+            Pid::from_raw(pid.trim().parse().ok()?)
+        })
+    };
+    let (cancel_runs, runs) = start("runs");
+    let running = group("runs");
+    let (cancel_loops, loops) = start("loops");
+    let (cancel_spares, spares) = start("spares");
+    if cancelled {
+        group("other");
+        cancel_spares.cancel();
+    } else {
+        block_on(spares);
+        block_on(start("holds").1);
+    }
+    let spared = group("spared");
+    group("loops");
+
+    cancel_runs.cancel();
+
+    poll_until_within(HANG_GUARD, "the command must end", || {
+        test_kill_process_group(running).is_err().then_some(())
+    });
+    // One that was just killed can still be there, but does nothing any more.
+    poll_until_within(HANG_GUARD, "the other job must go on", || {
+        // Fails when it has ended, after it went on.
+        kill_process_group(spared, Signal::CONT).ok();
+        path("spared-goes-on").exists().then_some(())
+    });
+    assert!(!loops.is_finished(), "the thread is still held");
+    cancel_loops.cancel();
+    block_on(loops);
+    block_on(runs);
 }

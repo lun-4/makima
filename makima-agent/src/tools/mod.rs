@@ -1099,6 +1099,66 @@ pub mod test_support {
         ctx
     }
 
+    /// An output hook that hands each output to the test, which answers for it.
+    #[cfg(test)]
+    pub struct AskingHook(pub flume::Sender<AskedHook>);
+
+    #[cfg(test)]
+    pub struct AskedHook {
+        pub text: String,
+        /// Fires once nobody waits for the answer.
+        pub cancel: crate::CancelToken,
+        reply: flume::Sender<String>,
+    }
+
+    #[cfg(test)]
+    impl AskedHook {
+        pub fn leaves(&self, text: &str) {
+            self.reply.send(text.to_owned()).unwrap();
+        }
+    }
+
+    #[cfg(test)]
+    impl AskingHook {
+        pub const PLUGIN: &str = "asking_hook";
+
+        pub fn install(registry: &ToolRegistry) -> flume::Receiver<AskedHook> {
+            let (asks, asked) = flume::unbounded();
+            registry.set_hook(Self(asks));
+            asked
+        }
+    }
+
+    #[cfg(test)]
+    impl hook::ToolHook for AskingHook {
+        fn layers(&self, _tool: &str, stage: HookStage) -> hook::Layers {
+            let wrapped = (stage == HookStage::Output).then(|| Arc::from(Self::PLUGIN));
+            wrapped.into_iter().collect()
+        }
+
+        fn run<'a>(
+            &'a self,
+            _stage: HookStage,
+            mut value: Value,
+            call: &'a hook::HookCall<'a>,
+        ) -> BoxFuture<'a, hook::Verdict> {
+            Box::pin(async move {
+                let (reply, answer) = flume::bounded(1);
+                let asked = AskedHook {
+                    text: value[hook::OUTPUT_TEXT].as_str().unwrap().to_owned(),
+                    cancel: call.cancel.clone(),
+                    reply,
+                };
+                self.0.send(asked).unwrap();
+                match answer.recv_async().await {
+                    Ok(text) => value[hook::OUTPUT_TEXT] = text.into(),
+                    Err(_) => std::future::pending().await,
+                }
+                hook::Verdict::Replaced(value)
+            })
+        }
+    }
+
     /// Stands in for a plugin's per-agent hook: records each call it judges
     /// as `(tool, input)` and answers with what the test scripted.
     #[cfg(test)]

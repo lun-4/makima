@@ -4,8 +4,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use makima_domain::ModelId;
+use makima_domain::{LockExt, ModelId};
 use makima_providers::Message;
+use makima_storage::session_state::StateChange;
 use test_case::test_case;
 
 use super::{
@@ -18,9 +19,10 @@ use crate::actor::{
     SubmitWhen, ToolMailbox, TurnAdmissionOptions, TurnOrigin, TurnProvenance, TurnTicket,
 };
 use crate::agent::TurnAdmissionSnapshot;
+use crate::journal::SessionJournal;
 use crate::modes::ModeRegistry;
 use crate::session::writer::StoredSession;
-use crate::test_util::{GateCall, gated_writer};
+use crate::test_util::{GateCall, HANG_GUARD, gated_writer};
 use crate::tools::{RegisteredTool, ToolSource};
 use crate::{
     AgentInput, AgentManagerHandle, AgentMode, CancelToken, ModeDef, TurnCancellationReason,
@@ -560,6 +562,22 @@ fn idle_names_a_waiting_turn_when_nothing_else_settled(removal: bool) {
     });
 }
 
+fn cancel_turn(actor: &AgentActorHandle, turn: TurnId, reason: TurnCancellationReason) {
+    let mut state = actor.inner.state.lock_unpoisoned();
+    let cut = actor.capture_turn_cancel(&mut state, turn, reason).unwrap();
+    drop(state);
+    actor.settle_turn_cancel(cut, reason);
+}
+
+/// How often the end of a turn was saved.
+fn saved_ends(journal: &SessionJournal) -> usize {
+    let changes = &journal.snapshot().state;
+    let ends = changes
+        .iter()
+        .filter(|record| matches!(record.change, StateChange::Turn { .. }));
+    ends.count()
+}
+
 async fn child_that_reports(
     backend: ScriptedBackend,
 ) -> (AgentManagerHandle, AgentActorHandle, AgentActorHandle) {
@@ -579,6 +597,61 @@ async fn child_that_reports(
         .unwrap();
     child.configure_parent_delivery(true).unwrap();
     (manager, parent, child)
+}
+
+/// A crash must not bring back a turn that the user cancelled and that still winds
+/// down, however often. Some cases are left as they were. A turn that has not taken
+/// its input would lose it, a parent has to hear of the end of its task, and what
+/// was not the user's wish can go on after a restart.
+#[test_case(|actor, _| { actor.cancel_local(0); }, true, false, true; "esc")]
+#[test_case(|actor, turn| cancel_turn(actor, turn, TurnCancellationReason::User), true, false, true; "the_turn")]
+#[test_case(|actor, turn| cancel_turn(actor, turn, TurnCancellationReason::Shutdown), true, false, false; "the_turn_by_a_shutdown")]
+#[test_case(|actor, _| actor.cancel_existing(), true, false, true; "all_work")]
+#[test_case(|actor, _| actor.cancel_correlation(CORRELATION, TurnCancellationReason::User), true, false, true; "a_correlation")]
+#[test_case(|actor, _| actor.cancel_correlation(CORRELATION, TurnCancellationReason::Shutdown), true, false, false; "a_correlation_by_a_shutdown")]
+#[test_case(|actor, _| { actor.cancel_local(0); }, false, false, false; "before_its_input")]
+#[test_case(|actor, _| { actor.cancel_local(0); }, true, true, false; "of_a_subagent")]
+fn a_cancel_is_saved_while_the_turn_winds_down(
+    cancel: fn(&AgentActorHandle, TurnId),
+    takes_input: bool,
+    child: bool,
+    saved: bool,
+) {
+    smol::block_on(async {
+        let gate = Gate::new();
+        let backend = ScriptedBackend {
+            takes_input,
+            ..ScriptedBackend::gated(Arc::clone(&gate))
+        };
+        let state = Arc::clone(&backend.state);
+        let (manager, actor) = if child {
+            let (manager, _, child) = child_that_reports(backend).await;
+            (manager, child)
+        } else {
+            let (manager, root, _) = journaled_root(backend).await;
+            (manager, root)
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let session = StoredSession::new(ModelId::new("test", "test"), "/");
+        let (writer, _) = gated_writer(directory.path(), &session, |_| Ok(()));
+        let journal = manager.journal();
+        journal.bind_writer(writer).unwrap();
+        let turn = submit(&actor, RUNNING);
+        until(|| state.entered.load(Ordering::SeqCst) == 1).await;
+
+        cancel(&actor, turn.turn_id());
+        cancel(&actor, turn.turn_id());
+
+        let scope = compact_scope(&journal, actor.agent_id());
+        assert_eq!(!scope.admitted.contains_key(&turn.turn_id()), saved);
+        assert_eq!(saved_ends(&journal), usize::from(saved));
+        gate.open();
+        assert!(matches!(turn.wait().await, TurnOutcome::Cancelled { .. }));
+        let scope = compact_scope(&journal, actor.agent_id());
+        let ends: Vec<_> = scope.results.iter().map(|(turn, _)| *turn).collect();
+        assert_eq!(ends, [turn.turn_id()]);
+        manager.shutdown(HANG_GUARD).await;
+    });
 }
 
 /// The turns the parent got a report about.

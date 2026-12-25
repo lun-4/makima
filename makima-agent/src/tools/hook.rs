@@ -87,8 +87,9 @@ pub struct HookCall<'a> {
     pub origin: CallOrigin,
     pub output_mode: ToolOutputMode,
     pub authority: Authority,
-    /// The call's own cancellation, so a hook that runs elsewhere (the Lua
-    /// thread) dies with the call rather than outliving the reply channel.
+    /// Fires when nobody waits for the hook, so that one that runs elsewhere (the
+    /// Lua thread) dies rather than outlives the reply channel. An input hook
+    /// ends with its call, an output hook some time after the call is cancelled.
     pub cancel: &'a CancelToken,
     /// When the chain has to be dead by, whatever it is waiting on.
     pub deadline: Instant,

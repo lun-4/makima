@@ -10,7 +10,9 @@ use crate::api::util::lua_serde::{LuaJson, from_lua_serde, to_lua};
 use crate::hook::no_verdict;
 use crate::plugin_permissions::PluginPermissions;
 use makima_agent::agent::compaction::{CompactionCall, CompactionError, CompactionReplacement};
-use makima_agent::tools::hook::{Authority, HOOK_FAILED_REJECTION, PreToolVerdict, Verdict};
+use makima_agent::tools::hook::{
+    Authority, HOOK_FAILED_REJECTION, HookStage, PreToolVerdict, Verdict,
+};
 use mlua::{Lua, MultiValue, Value as LuaValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -106,13 +108,22 @@ pub(super) async fn run_hook(
         call,
     } = run;
     let slot = slot.as_str();
+    if cancel.is_cancelled() {
+        return no_verdict(stage, slot);
+    }
     let args = match (json_to_lua(lua, &value), json_to_lua(lua, &call)) {
         (Ok(value), Ok(call)) => MultiValue::from_vec(vec![value, call]),
         _ => return no_verdict(stage, slot),
     };
     let allow_layer = layer_delegation(plugins, authority, slot);
     let chain = run_host_chain(lua, slot, &value, args, &promised, &allow_layer);
-    let returned = match run_awaited(lua, gate, cancel, deadline, caller, chain).await {
+    // A chain that waits when its time is over goes on, so that it can clean up.
+    // The output hooks of all cancelled calls end together, and each could loop.
+    let shares_grace = stage == HookStage::Output;
+    let token = cancel.clone();
+    let answer = run_awaited(lua, gate, token, deadline, caller, shares_grace, chain).await;
+    let returned = match answer {
+        _ if cancel.is_cancelled() => return no_verdict(stage, slot),
         Ok(Ok(HostAnswer::Values(values))) => values,
         Ok(Ok(HostAnswer::Untouched)) => return Verdict::Unchanged,
         Ok(Ok(HostAnswer::Broken(reason))) => return Verdict::Broken(reason),

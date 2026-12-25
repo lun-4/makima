@@ -602,6 +602,7 @@ pub(super) fn drain_session_tool_lifecycles<'a>(
     let mut drains = Vec::new();
     for handles in sessions {
         let (manager, id) = handles.manager_and_root();
+        manager.end_cancelled_calls();
         if let Ok(root) = manager.lookup(id) {
             for entry in manager.close_tool_lifecycles(id, None) {
                 drains.push((root.clone(), entry));

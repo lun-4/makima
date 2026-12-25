@@ -57,7 +57,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-const BASH_PROBE_COMMAND: &str = "printf '%s%s\\n' X Y";
+const BASH_PROBE_COMMAND: &str = "printf '%s_%s\\n' partial probe";
 
 const JOB_BAD_CWD_ERR_PREFIX: &str = "cwd is not a directory: ";
 
@@ -264,8 +264,9 @@ fn json_obj(v: serde_json::Value) -> serde_json::Map<String, serde_json::Value> 
 /// with every builtin loaded, which a starved CI box can stretch past 30s.
 const CANCEL_TEST_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Assembled by printf so the probe never appears in the command header.
-const BASH_PARTIAL_PROBE: &str = "XY";
+/// Assembled by printf so the probe never appears in the command header. Too long
+/// to be part of the random name of a directory.
+const BASH_PARTIAL_PROBE: &str = "partial_probe";
 
 #[cfg_attr(not(windows), test_case::test_case("auto", "bash", "echo Ready", "echo $(echo Ready)"; "bash"))]
 #[cfg_attr(windows, test_case::test_case("cmd", "cmd", "echo Ready", "if 1==1 echo Ready"; "cmd"))]

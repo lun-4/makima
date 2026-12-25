@@ -1,6 +1,7 @@
 use super::*;
 use crate::{
-    AgentLimits, AgentManagerHandle,
+    AgentLimits, AgentManagerHandle, TurnCancellationReason, TurnOutcome,
+    actor::{TurnProvenance, TurnResult},
     agent::History,
     calls::{INTERRUPTED_TEXT, saved_end},
     journal::{JournalChange, JournalCommit},
@@ -574,6 +575,66 @@ fn restart_policy_preserves_admissions_and_inflight_calls(continue_turns: bool) 
         assert_eq!(restored.ids, original.ids);
         assert!(candidate.records.is_empty());
     }
+}
+
+/// A crash can leave calls open in a turn whose cancel is saved. They are closed,
+/// so that the next turn does not run them. A turn that goes on needs its open
+/// calls, and only the user's cancel says that nobody wants them any more.
+#[test_case(TurnCancellationReason::User, &[], true; "nothing_goes_on")]
+#[test_case(TurnCancellationReason::User, &[false], true; "a_message_waits")]
+#[test_case(TurnCancellationReason::User, &[false, true], false; "another_turn_goes_on")]
+#[test_case(TurnCancellationReason::Shutdown, &[], false; "not_by_the_user")]
+fn open_calls_of_a_cancelled_turn_are_closed(
+    reason: TurnCancellationReason,
+    later_turns_started: &[bool],
+    closed: bool,
+) {
+    let (mut session, root, _, turn, _) = fixture();
+    let original = session.history_snapshot();
+    let cancelled = TurnResult {
+        outcome: TurnOutcome::cancelled(root, turn, TokenUsage::default(), 0, reason),
+        text: String::new(),
+        output: Vec::new(),
+        provenance: TurnProvenance::default(),
+        duration_ms: 1,
+        background_calls: Vec::new(),
+    };
+    let result = cancelled.to_stored(session.id, None).unwrap();
+    let mut changes = vec![StateChange::Turn { turn, result }];
+    for started in later_turns_started {
+        let turn = TurnId::generate();
+        let origin = StoredTurnOrigin::User;
+        changes.push(StateChange::Admitted { turn, origin });
+        if !started {
+            let input = AgentInput::new(DRAFT.into(), Vec::new());
+            changes.push(StateChange::TurnInput {
+                turn,
+                input: Some(serde_json::to_value(input).unwrap()),
+                promoted: None,
+                preambles: Vec::new(),
+                after_message: None,
+                policy_generation: None,
+            });
+        }
+    }
+    for change in changes {
+        session.push_state(StoredStateRecord {
+            seq: session.next_state_seq(),
+            agent: Some(root),
+            generation: 0,
+            change,
+        });
+    }
+
+    let candidate = RecoveryCandidate::prepare_with_continuation(session, true).unwrap();
+
+    let history = candidate.session().history_snapshot();
+    let answered = history.messages.iter().flat_map(|message| &message.content);
+    let answered = answered.into_iter().any(|block| {
+        matches!(block, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == TOOL)
+    });
+    assert_eq!(answered, closed);
+    assert_eq!(history.epoch != original.epoch, closed);
 }
 
 #[test_case(false; "continuation_disabled")]

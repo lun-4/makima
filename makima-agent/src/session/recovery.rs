@@ -25,7 +25,7 @@ use makima_storage::{
     session_lock::SessionPublicationGuard, session_state::ParentLink, session_state::StateChange,
     session_state::StoredAgentLifecycle, session_state::StoredCallOp,
     session_state::StoredCancellationReason, session_state::StoredDelivery,
-    session_state::StoredDeliveryOp, session_state::StoredPayload,
+    session_state::StoredDeliveryOp, session_state::StoredPayload, session_state::StoredScopeState,
     session_state::StoredStateRecord, session_state::StoredTurnFailure,
     session_state::StoredTurnFailureKind, session_state::StoredTurnOrigin,
     session_state::StoredTurnOutcome, session_state::StoredTurnProvenance,
@@ -519,7 +519,8 @@ impl RecoveryCandidate {
             .unwrap_or(0);
         let previous_epoch = session.history_snapshot().epoch;
         let covered = session.last_message_id();
-        let (history, closed) = if continue_turns {
+        let root_scope = view.scopes.get(&session.root_agent_id());
+        let (history, closed) = if continue_turns && !root_scope.is_some_and(ends_cancelled) {
             (session.history_snapshot(), Vec::new())
         } else {
             sanitize(session.history_snapshot())
@@ -907,6 +908,22 @@ impl RecoveredSession {
     pub fn into_parts(self) -> (StoredSession, Arc<SessionJournal>) {
         (self.session, self.journal)
     }
+}
+
+/// Whether the user cancelled what the agent did last and no turn goes on from
+/// it. The cancel is saved before the turn has closed its calls, so a crash can
+/// leave some open, which the next turn would otherwise run again.
+fn ends_cancelled(scope: &StoredScopeState) -> bool {
+    let last = scope
+        .results
+        .back()
+        .map(|(_, result)| &result.outcome.status);
+    let by_user = StoredCancellationReason::User;
+    matches!(last, Some(StoredTurnStatus::Cancelled { reason }) if *reason == by_user)
+        && scope
+            .admitted
+            .keys()
+            .all(|turn| scope.turn_inputs.contains_key(turn))
 }
 
 /// A call that got no result, and was given one that says so.

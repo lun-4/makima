@@ -16,14 +16,14 @@ use makima_config::{
     DefaultEffect, Effect, Permission, PermissionRule, PermissionsConfig, ProjectConfig, ToolKey,
 };
 use makima_domain::id::AgentId;
-use makima_providers::{ImageMediaType, ImageSource};
+use makima_providers::{ImageMediaType, ImageSource, Message, Role};
 use test_case::test_case;
 
 use super::*;
 use crate::AgentMode;
 use crate::agent::history::History;
-use crate::calls::CallOrigin;
-use crate::cancel::CancelToken;
+use crate::calls::{CallGuard, CallOrigin};
+use crate::cancel::{CancelToken, CancelTrigger};
 use crate::journal::SessionJournal;
 use crate::mcp::test_support::{stub_session, stub_session_with_result};
 use crate::mcp::tool_names;
@@ -38,8 +38,8 @@ use crate::tools::offload::{OFFLOAD_FOOTER_PREFIX, OffloadBackend, OffloadStore}
 use crate::tools::registry::{ToolRegistry, ToolSource};
 use crate::tools::schema::{JsonPath, ToolInputErrorKind};
 use crate::tools::test_support::{
-    GUARDED_TOOL_NAME, GuardedMock, ScriptedPreToolHook, mock_tool, run_as, stub_call, stub_ctx,
-    stub_ctx_with_permissions,
+    AskedHook, AskingHook, GUARDED_TOOL_NAME, GuardedMock, ScriptedPreToolHook, mock_tool, run_as,
+    stub_call, stub_ctx, stub_ctx_with_permissions,
 };
 use crate::tools::{
     BoxFuture, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, ParseError,
@@ -73,6 +73,7 @@ pub(super) const HOOK_TOOL_NAME: &str = "hook_probe";
 const HOOK_FIELD: &str = "command";
 const HOOK_PLAIN: &str = "ls";
 const HOOK_PLUGIN: &str = "recording_hook";
+const LOCAL_PROBE: &str = "local_probe";
 const HOOK_REWRITTEN_FROM: &str = "grep -r x .";
 const HOOK_REWRITTEN_TO: &str = "rg x";
 const HOOK_DENIED: &str = "sudo rm -rf /";
@@ -1037,71 +1038,258 @@ fn a_stage_the_hook_declines_never_fires(wrapped: &'static [HookStage]) {
     });
 }
 
-#[test_case(&[HookStage::Input],  true, ERROR_CANCELLED.to_owned() ; "input")]
-#[test_case(&[HookStage::Output], true, ERROR_CANCELLED.to_owned() ; "output")]
-fn a_cancelled_call_does_not_wait_for_a_verdict(
-    wrapped: &'static [HookStage],
-    is_error: bool,
-    expected: String,
-) {
+#[test]
+fn a_cancelled_call_does_not_wait_for_an_input_hook() {
     smol::block_on(async {
         let mut ctx = build_ctx();
         ctx.cancel = cancelled_token();
-        let (ctx, _hook) = hooked_with(ctx, None, RecordingHook::never_answering(wrapped));
+        let hook = RecordingHook::never_answering(&[HookStage::Input]);
+        let (ctx, _hook) = hooked_with(ctx, None, hook);
 
         let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_PLAIN)).await;
 
-        assert_eq!(done.is_error, is_error);
-        assert_eq!(done.output.as_text(), expected);
+        assert!(done.is_error);
+        assert_eq!(done.output.as_text(), ERROR_CANCELLED);
     });
 }
 
-#[test_case(false; "already_cancelled")]
+fn asking_ctx() -> (ToolContext, CancelTrigger, flume::Receiver<AskedHook>) {
+    let (trigger, token) = CancelToken::new();
+    let mut ctx = build_ctx();
+    ctx.cancel = token;
+    ctx.registry = registered(Arc::new(HookMock(None)));
+    let asked = AskingHook::install(&ctx.registry);
+    pin(&mut ctx);
+    (ctx, trigger, asked)
+}
+
+/// Drives {call} until its output hook is asked.
+async fn until_asked(
+    call: &mut (impl Future<Output = ToolDoneEvent> + Unpin),
+    asked: &flume::Receiver<AskedHook>,
+) -> AskedHook {
+    futures_lite::future::or(async { asked.recv_async().await.unwrap() }, async {
+        panic!("ended before its hook: {:?}", call.await);
+    })
+    .await
+}
+
+#[test_case(false; "asked_after_the_cancel")]
 #[test_case(true; "cancelled_while_filtering")]
-fn interrupted_output_filter_denies_unfiltered_text(during_filter: bool) {
+fn an_output_hook_may_finish_after_a_cancel(during_filter: bool) {
     smol::block_on(async {
-        let (trigger, token) = CancelToken::new();
-        let mut ctx = build_ctx();
-        ctx.cancel = token;
-        let (ctx, recording) = hooked_with(
-            ctx,
-            None,
-            RecordingHook::never_answering(&[HookStage::Output]),
-        );
+        let (ctx, trigger, asked) = asking_ctx();
         let mut trigger = Some(trigger);
         if !during_filter {
-            trigger.take().unwrap().cancel();
+            drop(trigger.take());
         }
-        let resolved = resolve(&ctx, HOOK_TOOL_NAME);
-        let hook = Hook::of(&ctx, &resolved).unwrap();
-        let mut done = ToolDoneEvent {
-            call: TEST_ID.into(),
-            tool: Arc::from(HOOK_TOOL_NAME),
-            output: ToolOutput::Plain(MCP_SECRET.into()),
-            is_error: false,
-            annotation: None,
-            written_path: None,
-            run: None,
-            cut_short: false,
-            answers: Default::default(),
+        let input = call_input(HOOK_PLAIN);
+        let mut call = Box::pin(dispatch(&ctx, HOOK_TOOL_NAME, &input));
+        let hook = until_asked(&mut call, &asked).await;
+        assert_eq!(hook.text, ran(HOOK_PLAIN));
+        drop(trigger);
+
+        assert!(poll_once(&mut call).await.is_none());
+        assert!(!hook.cancel.is_cancelled(), "what the hook calls goes on");
+        hook.leaves(HOOK_OUTPUT_TEXT);
+
+        let done = call.await;
+        assert_eq!(done.output.as_text(), HOOK_OUTPUT_TEXT);
+        assert!(!done.is_error);
+    });
+}
+
+/// The cancel came so long ago that no time is left. The hook is stopped, or not
+/// asked at all.
+#[test_case(false; "not_asked_yet")]
+#[test_case(true; "still_filtering")]
+fn an_output_hook_that_is_late_after_a_cancel_holds_the_output_back(during_filter: bool) {
+    smol::block_on(async {
+        let (ctx, trigger, asked) = asking_ctx();
+        let mut trigger = Some(trigger);
+        let cancel = |trigger: &mut Option<CancelTrigger>| {
+            let long_ago = Instant::now() - CANCELLED_FILTER_MAX;
+            trigger.take().unwrap().cancel_at(long_ago);
         };
-        let denied = if during_filter {
-            let mut filtering = Box::pin(hook.filter_output(&mut done, None, None, None));
-            assert!(
-                futures_lite::future::poll_once(&mut filtering)
-                    .await
-                    .is_none()
-            );
-            assert_eq!(recording.seen().len(), 1);
-            trigger.take().unwrap().cancel();
-            filtering.await
+        if !during_filter {
+            cancel(&mut trigger);
+        }
+        let input = call_input(HOOK_PLAIN);
+        let mut call = Box::pin(dispatch(&ctx, HOOK_TOOL_NAME, &input));
+        let hook = if during_filter {
+            let hook = until_asked(&mut call, &asked).await;
+            cancel(&mut trigger);
+            Some(hook)
         } else {
-            hook.filter_output(&mut done, None, None, None).await
+            None
         };
-        assert!(denied);
+
+        let done = call.await;
+
         assert!(done.is_error);
-        assert_eq!(done.output.as_text(), ERROR_CANCELLED);
-        assert_eq!(recording.seen().len(), usize::from(during_filter));
+        assert_eq!(
+            done.output.as_text(),
+            format!(
+                "{HOOK_CUT_OFF} '{}' {NOT_FINISHED} within {} seconds. {MAY_HAVE_RUN}",
+                AskingHook::PLUGIN,
+                CANCELLED_FILTER_MAX.as_secs()
+            )
+        );
+        assert!(hook.is_none_or(|hook| hook.cancel.is_cancelled()));
+        assert!(asked.is_empty());
+    });
+}
+
+/// The calls that a tool made share the time of that tool. Esc again ends it for
+/// them too.
+#[test_case(false; "in_time")]
+#[test_case(true; "cut_off_with_its_caller")]
+fn an_output_hook_of_a_nested_call_may_finish_after_a_cancel(cut: bool) {
+    smol::block_on(async {
+        let (ctx, trigger, asked) = asking_ctx();
+        let outer = CallScope::stub(
+            TEST_ID,
+            HOOK_TOOL_NAME,
+            CallOrigin::Model,
+            &ctx.event_tx,
+            &ctx.cancel,
+        );
+        let ctx = ctx.for_child(Arc::clone(&outer));
+        let input = call_input(HOOK_PLAIN);
+        let nested = ctx.for_child(nested_call(&ctx, HOOK_TOOL_NAME, &input));
+        let mut call = Box::pin(run(HOOK_TOOL_NAME, &input, &nested));
+        let hook = until_asked(&mut call, &asked).await;
+        drop(trigger);
+        assert!(!hook.cancel.is_cancelled());
+
+        if cut {
+            outer.end_now();
+            assert!(hook.cancel.is_cancelled());
+        } else {
+            hook.leaves(HOOK_OUTPUT_TEXT);
+        }
+
+        let text = call.await.output.as_text().to_string();
+        assert_eq!(text.starts_with(HOOK_CUT_OFF), cut, "{text}");
+        assert_eq!(text == HOOK_OUTPUT_TEXT, !cut, "{text}");
+    });
+}
+
+/// The tool that made the call is gone, so nobody waits for the hook either.
+#[test]
+fn a_dropped_nested_call_ends_its_output_hook() {
+    smol::block_on(async {
+        let (ctx, _trigger, asked) = asking_ctx();
+        let ctx = ctx.for_child(stub_call(TEST_ID, &ctx.event_tx));
+        let input = call_input(HOOK_PLAIN);
+        let nested = nested_call(&ctx, HOOK_TOOL_NAME, &input);
+        let nested_ctx = ctx.for_child(Arc::clone(&nested));
+        let guard = CallGuard::new(nested);
+        let mut call = Box::pin(run(HOOK_TOOL_NAME, &input, &nested_ctx));
+        let hook = until_asked(&mut call, &asked).await;
+
+        drop(call);
+        drop(guard);
+
+        assert!(hook.cancel.is_cancelled());
+    });
+}
+
+/// A suspended turn drops its calls. Something can still hold on to one of them.
+#[test]
+fn a_call_that_its_turn_drops_ends_its_output_hook() {
+    smol::block_on(async {
+        let (mut ctx, _trigger, asked) = asking_ctx();
+        let (scopes, held) = flume::unbounded();
+        let tool = local_tool(ToolAudience::all(), move |_, ctx: ToolContext| {
+            scopes.send(ctx.call.unwrap()).unwrap();
+            Box::pin(ready(Ok(HOOK_OUTPUT_TEXT.to_owned())))
+        });
+        ctx.local_tools = Arc::new(HashMap::from([(LOCAL_PROBE.to_owned(), tool)]));
+        pin(&mut ctx);
+        let mut history = History::new(Vec::new());
+        let mut recent = RecentCalls::new();
+        let mut turn = Box::pin(process_tool_calls(
+            StreamResponse {
+                message: Message {
+                    role: Role::Assistant,
+                    content: vec![ContentBlock::tool_use(TEST_ID, LOCAL_PROBE, json!({}))],
+                    ..Default::default()
+                },
+                usage: Default::default(),
+                stop_reason: None,
+            },
+            &mut recent,
+            ActorHistory::new(&mut history),
+            &ctx.event_tx,
+            &ctx,
+            None,
+        ));
+        let hook = futures_lite::future::or(async { asked.recv_async().await.unwrap() }, async {
+            panic!("ended before its hook: {:?}", turn.as_mut().await);
+        })
+        .await;
+        let _scope = held.recv_async().await.unwrap();
+
+        drop(turn);
+
+        futures_lite::future::or(hook.cancel.cancelled(), async {
+            smol::Timer::after(HANG_GUARD).await;
+            panic!("the hook goes on");
+        })
+        .await;
+    });
+}
+
+/// The disk does not answer. Who does not wait for the output hooks after a
+/// cancel does not wait for it either.
+#[test]
+fn a_save_after_a_cancel_ends_for_who_does_not_wait() {
+    smol::block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = Gate::new();
+        let (mut ctx, trigger, asked) = asking_ctx();
+        ctx.config.max_output_lines = SMALL_OUTPUT_LINES;
+        ctx.offload = Some(Arc::new(OffloadStore::new(Box::new(GatedOffloadBackend {
+            dir: dir.path().to_path_buf(),
+            saved: Arc::default(),
+            gate: Arc::clone(&gate),
+        }))));
+        let tool = local_tool(ToolAudience::all(), |_, ctx: ToolContext| {
+            ctx.defer_output_limits(OutputLimitOptions {
+                deadline: None,
+                trailer: None,
+                shape: PreviewShape::Head,
+                lines_clipped: false,
+                limits: OutputLimits::from_config(&ctx.config),
+            });
+            Box::pin(ready(Ok(many_lines())))
+        });
+        ctx.local_tools = Arc::new(HashMap::from([(LOCAL_PROBE.to_owned(), tool)]));
+        pin(&mut ctx);
+        let call = CallScope::stub(
+            TEST_ID,
+            LOCAL_PROBE,
+            CallOrigin::Model,
+            &ctx.event_tx,
+            &ctx.cancel,
+        );
+        let ctx = ctx.for_child(Arc::clone(&call));
+        let input = json!({});
+        let mut running = Box::pin(run(LOCAL_PROBE, &input, &ctx));
+        let hook = until_asked(&mut running, &asked).await;
+        drop(trigger);
+        hook.leaves(&many_lines());
+        futures_lite::future::or(gate.entered(), async {
+            panic!("ended before the save: {:?}", running.as_mut().await);
+        })
+        .await;
+
+        call.end_now();
+
+        let done = running.await;
+        gate.release();
+        assert_eq!(done.output.as_text(), cut_without_saving(ERROR_CANCELLED));
     });
 }
 
