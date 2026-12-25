@@ -481,7 +481,7 @@ impl TurnToolBindings {
         for binding in mcp.tool_bindings(&published) {
             let qualified = binding.qualified_name().to_string();
             self.routes
-                .entry(wire_tool_name(&qualified))
+                .entry(wire_tool_name(&qualified).into_owned())
                 .or_insert_with(|| TurnToolRoute::Mcp(binding.clone()));
             self.routes
                 .entry(qualified)

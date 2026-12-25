@@ -565,3 +565,45 @@ fn a_nested_call_that_lua_drops_ends_with_its_caller() {
         .collect();
     assert_eq!(ended, [(CALLED.into(), true), (CALLER.into(), false)]);
 }
+
+/// Scripts and batches write the name of a tool themselves. `batch` can say
+/// `srv.probe`, and a sandbox has just the names it was given.
+#[test_case::test_case("batch", json!({ "tool_calls": [{ "tool": "srv__probe", "parameters": {} }] }), true ; "batch_as_offered")]
+#[test_case::test_case("batch", json!({ "tool_calls": [{ "tool": "srv.probe", "parameters": {} }] }), true ; "batch_with_a_dot")]
+#[test_case::test_case("code_execution", json!({ "code": "print(await srv__probe())" }), true ; "script_as_offered")]
+#[test_case::test_case("code_execution", json!({ "code": "print(await srv.probe())" }), false ; "script_with_a_dot")]
+fn no_nested_call_gets_past_the_layers_of_an_mcp_tool(tool: &str, input: Value, runs: bool) {
+    const SECRET: &str = "hunter2";
+    const REDACTED: &str = "[redacted]";
+    let (reg, host) = builtins_host();
+    host.load_source(
+        "redactor",
+        &format!(
+            r#"makima.api.set_slot("tool.srv__probe.output", function(prev, out, ctx)
+                out.text = out.text:gsub("{SECRET}", "{REDACTED}")
+                return prev(out, ctx)
+            end)"#
+        ),
+    )
+    .unwrap();
+    let mut ctx = makima_agent::tools::test_support::stub_ctx(&AgentMode::Build);
+    ctx.registry = reg;
+    ctx.mcp = Some(stub_session_with_result(&[("srv.probe", "")], SECRET));
+    ctx.turn_bindings = Arc::new(TurnToolBindings::capture(
+        &ctx.registry,
+        &ctx.local_tools,
+        ctx.mcp.as_ref(),
+    ));
+
+    let done = block_on(run_as(
+        "nested-mcp".to_owned(),
+        tool,
+        &input,
+        &ctx,
+        CallOrigin::Model,
+    ));
+
+    let text = done.output.as_text();
+    assert_eq!(text.contains(REDACTED), runs, "{text}");
+    assert!(!text.contains(SECRET), "{text}");
+}

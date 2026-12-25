@@ -1259,7 +1259,8 @@ permissions look at the call, and `tool.<name>.output` on what it
 produced. Both take `function(prev, value, ctx)` and answer with a
 table to replace the value, nothing to leave it as the other layers have
 it, or `nil, reason` to stop the call. Wrapping one costs the capability the
-tool declares, and a tool declaring none costs every permission. See
+tool declares, and a tool declaring none costs every permission. An MCP tool
+is named as the model sees it, `tool.<server>__<tool>.output`. See
 [Hooks](/docs/hooks/).
 
 **Parameters:**
