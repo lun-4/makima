@@ -110,6 +110,7 @@ pub struct ListPicker<T> {
     row_hits: Vec<(Rect, usize)>,
     title: String,
     footer: Option<Line<'static>>,
+    footer_room: u16,
     error_text: Option<String>,
     submit_keys: Vec<KeyEvent>,
     delete_key: Option<KeyEvent>,
@@ -456,6 +457,7 @@ impl<T: PickerItem> ListPicker<T> {
             row_hits: Vec::new(),
             title: String::new(),
             footer: None,
+            footer_room: 0,
             error_text: None,
             submit_keys: Vec::new(),
             delete_key: None,
@@ -466,6 +468,13 @@ impl<T: PickerItem> ListPicker<T> {
 
     pub fn with_footer_line(mut self, line: Line<'static>) -> Self {
         self.footer = Some(line);
+        self
+    }
+
+    /// Sizes the window for a footer of {rows} lines, for one that changes with
+    /// the selection.
+    pub fn with_footer_room(mut self, rows: u16) -> Self {
+        self.footer_room = rows;
         self
     }
 
@@ -868,6 +877,7 @@ impl<T: PickerItem> ListPicker<T> {
                 s,
                 &self.title,
                 footer,
+                self.footer_room,
                 self.error_text.as_deref(),
                 now,
             ),
@@ -977,6 +987,7 @@ fn render_ready<T: PickerItem>(
     s: &mut State<T>,
     title: &str,
     footer: Vec<Line<'static>>,
+    footer_room: u16,
     error_text: Option<&str>,
     now: &ClockSample,
 ) -> (Rect, Option<ScrollbarHit>, Vec<(Rect, usize)>) {
@@ -1001,7 +1012,7 @@ fn render_ready<T: PickerItem>(
         area,
         content_rows
             .saturating_add(SEARCH_ROW)
-            .saturating_add(footer_rows)
+            .saturating_add(footer_rows.max(footer_room))
             .saturating_add(error_rows),
     );
     let footer_rows = footer_rows.min(inner.height.saturating_sub(SEARCH_ROW + error_rows));
