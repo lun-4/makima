@@ -32,6 +32,7 @@ const BATCH_TOOL: &str = "batch";
 const PROBE_TOOL: &str = "probe";
 const OK_TOOL: &str = "ok";
 const PARKJOB_TOOL: &str = "parkjob";
+const PARKJOB_OUTPUT: &str = "parkjob_done";
 const BOOM_TOOL: &str = "boom";
 const BOOM_ERR: &str = "stub tool exploded";
 const PARTIAL_TOOL: &str = "partial";
@@ -77,7 +78,7 @@ makima.agent.call_tool = function(ctx, name, input, opts)
     -- waiting on a request.
     makima.notify("@STARTED@" .. name)
     makima.fn.jobwait(assert(makima.fn.jobstart("sleep @PARK_SECS@")))
-    return "parkjob_done"
+    return "@PARKJOB_OUTPUT@"
   elseif name == "partial" then
     -- Parks past the sweep, then comes back with more than "cancelled".
     makima.notify("@STARTED@" .. name)
@@ -114,6 +115,7 @@ fn load_batch_host() -> (Arc<ToolRegistry>, PluginHost) {
     let prelude = STUB_PRELUDE
         .replace("@BOOM_ERR@", BOOM_ERR)
         .replace("@STARTED@", STARTED)
+        .replace("@PARKJOB_OUTPUT@", PARKJOB_OUTPUT)
         .replace("@PARTIAL_ERR@", PARTIAL_ERR)
         .replace("@PARK_SECS@", &PARK_SECS.to_string());
     host.load_source("batch_policy", &format!("{prelude}\n{BATCH_PLUGIN_SRC}"))
@@ -287,12 +289,11 @@ fn start_batch(tool_calls: Value) -> RunningBatch {
     }
 }
 
-/// The token reaches neither `call_tool` nor `gather`, so only the cancel hook
-/// can settle a child that is parked in a request. Children that already
-/// finished keep their own status and output, and a child whose own call lands
-/// after the sweep with more than "cancelled" trades the placeholder for it.
+/// Children that already finished keep their own status and output. One whose
+/// call ends after the sweep trades the placeholder for how it ended: the model
+/// must not read "cancelled" about work that was done.
 #[test]
-fn cancel_mid_flight_settles_parked_children_and_spares_finished_ones() {
+fn cancel_mid_flight_reports_every_call_as_it_ended() {
     let batch = start_batch(json!([
         { "tool": OK_TOOL, "parameters": { "tag": "a" } },
         { "tool": PARKJOB_TOOL, "parameters": {} },
@@ -306,10 +307,10 @@ fn cancel_mid_flight_settles_parked_children_and_spares_finished_ones() {
     let expected = format!(
         "{}{}{}{}{}",
         section(OK_TOOL, "ok:a"),
-        section(PARKJOB_TOOL, &format!("{ERROR_PREFIX}{CANCELLED_ERROR}")),
+        section(PARKJOB_TOOL, PARKJOB_OUTPUT),
         section(PARTIAL_TOOL, &format!("{ERROR_PREFIX}{PARTIAL_ERR}")),
         section(BOOM_TOOL, &format!("{ERROR_PREFIX}{BOOM_ERR}")),
-        summary_mixed(1, 4, 3)
+        summary_mixed(2, 4, 2)
     );
     let settled = batch
         .result

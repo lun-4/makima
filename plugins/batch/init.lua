@@ -157,7 +157,7 @@ local Batch = {}
 Batch.__index = Batch
 
 -- A child the sweep settled may be settled once more, when its own call
--- comes back with the partial output the sweep could not know about.
+-- comes back and says how it really ended.
 function Batch:settle(c, status, output)
   if TERMINAL[c.status] and not c.swept then
     error(string.format(RESETTLE_FMT, c.tool, c.status, status))
@@ -184,16 +184,9 @@ function Batch:run_child(c, ctx)
     -- for hands its own full mode down.
     output_mode = ctx:output_mode(),
   })
-  -- The sweep may have settled this child mid-call, and the call knows
-  -- nothing about that, so its result is moot. Unless it came back with
-  -- more than the sweep's bare reason: that partial output is worth
-  -- keeping.
-  if TERMINAL[c.status] then
-    if err and c.swept and err ~= c.output then
-      self:settle(c, STATUS.ERROR, err)
-    end
-    return
-  end
+  -- The sweep may have settled this child mid-call. How the call ended is
+  -- worth more than the sweep's bare reason: it brings the partial output, or
+  -- a success that must not read as work that was never done.
   if err then
     self:settle(c, STATUS.ERROR, err)
   else
