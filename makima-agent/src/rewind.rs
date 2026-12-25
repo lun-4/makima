@@ -199,7 +199,7 @@ impl RewindGuard {
                             .is_some_and(|ids| ids.contains(&prompt_value)))
             })
             .ok_or(RewindError::InvalidTarget)?;
-        let through = context_entries(&events[..=position], agent)
+        let through = context_entries(events.iter().take(position + 1), agent)
             .map_err(|error| RewindError::Context(error.to_string()))?;
         let at = through
             .iter()
@@ -230,9 +230,10 @@ impl RewindGuard {
             cleared_turns: cleared_turns.clone(),
         };
         let event = serde_json::to_value(&record)
+            .map(Arc::new)
             .map_err(|error| RewindError::Context(error.to_string()))?;
-        let mut events = self.journal.projection().context_events().to_vec();
-        events.push(event.clone());
+        let mut events = self.journal.context_events();
+        events.push_back(Arc::clone(&event));
         let entries = context_entries(&events, agent)
             .map_err(|error| RewindError::Context(error.to_string()))?;
         let mut messages = Vec::new();
