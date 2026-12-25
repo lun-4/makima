@@ -71,6 +71,8 @@ const TERMINAL_GONE_LOG: &str = "terminal is gone, shutting down";
 const SIGNAL_LOG: &str = "signal received, shutting down";
 const FORCED_LOG: &str = "exiting without a shutdown";
 const LATE_LOG: &str = "shutdown did not end in time";
+/// A worker that has a session gets 27 s to end.
+const LESS_THAN_A_WORKER_GETS: Duration = Duration::from_secs(20);
 const STUCK_LOG: &str = "a session worker was stuck";
 const LIMIT_ENV: &str = "MAKIMA_SHUTDOWN_LIMIT_SECS";
 const SHORT_LIMIT: &str = "1";
@@ -305,6 +307,7 @@ fn a_reload_that_hangs_ends_at_once() {
     makima.terminal.write(RELOAD);
     loading.wait_for_start(Signalled::Process);
     makima.signal(libc::SIGINT);
+    assert!(makima.exits_within(LESS_THAN_A_WORKER_GETS));
 
     assert_eq!(makima.exit_code(), 128 + libc::SIGINT);
     let log = world.log();
