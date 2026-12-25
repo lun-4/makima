@@ -3419,6 +3419,7 @@ dependencies = [
  "arboard",
  "arc-swap",
  "async-lock",
+ "async-signal",
  "base64 0.22.1",
  "color-eyre",
  "criterion",

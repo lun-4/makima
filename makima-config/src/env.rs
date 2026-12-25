@@ -49,7 +49,8 @@ fn load_env_files_with_global(global_env: Option<&Path>, project_config: &Projec
 
     for (key, value) in vars {
         if std::env::var_os(&key).is_none() {
-            // SAFETY: single-threaded at startup, before any async runtime
+            // SAFETY: at startup, before any async runtime. The thread that
+            // watches for signals does not read the environment.
             unsafe { std::env::set_var(&key, &value) };
         }
     }

@@ -58,6 +58,7 @@ use crate::input::InputReader;
 use crate::model_capabilities::ModelCapabilityCache;
 use crate::provider_usage::{ProviderUsageCoordinator, ProviderUsageInput};
 use crate::repaint::{Dirty, IDLE_POLL};
+use crate::stop::StopRequest;
 
 use crate::terminal;
 use ratatui::DefaultTerminal;
@@ -258,10 +259,12 @@ pub struct EventLoopParams {
     pub startup_notice: Option<String>,
     pub system_prompt_override: Option<String>,
     pub append_system_prompt: Option<String>,
+    pub stop: StopRequest,
 }
 
 pub(crate) struct EventLoop<'t> {
     terminal: &'t mut DefaultTerminal,
+    stop: StopRequest,
     sessions: Vec<SessionRuntime>,
     focused: usize,
     session_picker: bool,
@@ -350,6 +353,7 @@ impl<'t> EventLoop<'t> {
             startup_notice,
             system_prompt_override,
             append_system_prompt,
+            stop,
         } = params;
 
         lua_event_handle.set_clock_format(crate::clock::resolved(ui_config.clock_format));
@@ -464,6 +468,7 @@ impl<'t> EventLoop<'t> {
         );
         let mut event_loop = Self {
             terminal,
+            stop,
             sessions: runtimes,
             focused,
             session_picker,
@@ -539,6 +544,9 @@ impl<'t> EventLoop<'t> {
             match self.drain_channels() {
                 Ok(d) => dirty |= d,
                 Err(e) => break Err(e),
+            }
+            if self.stop.is_requested() {
+                break Ok(());
             }
             let now = Instant::now();
             for (index, runtime) in self.sessions.iter_mut().enumerate() {

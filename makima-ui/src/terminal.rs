@@ -2,6 +2,7 @@ use shell_words::split;
 use std::io::{Write, stdout};
 use std::path::Path;
 use std::process::{Command as ProcessCommand, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use color_eyre::Result;
@@ -32,6 +33,9 @@ const POP_WINDOW_TITLE_SEQUENCE: &str = "\u{1b}[23;2t";
 /// Raw mode is already on when the tmux query runs, so a wedged tmux server
 /// must not be able to hang startup with Ctrl-C disabled.
 const TMUX_QUERY_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Whether the UI has the terminal, not the shell or an editor.
+static HELD: AtomicBool = AtomicBool::new(false);
 
 pub(crate) struct TerminalGuard;
 
@@ -313,8 +317,9 @@ impl TerminalMux {
 
 impl TerminalGuard {
     pub(crate) fn init() -> Result<(Self, ratatui::DefaultTerminal)> {
-        let terminal = ratatui::init();
+        HELD.store(true, Ordering::Release);
         let guard = Self;
+        let terminal = ratatui::try_init()?;
         write_mux_sequence(PUSH_WINDOW_TITLE_SEQUENCE);
         crate::terminal_image::init_graphics_detection();
         stdout().execute(EnableBracketedPaste)?;
@@ -328,13 +333,36 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let started = Instant::now();
-        pop_terminal_modes();
-        ratatui::restore();
+        restore();
         tracing::info!(
             elapsed_ms = started.elapsed().as_millis() as u64,
             "terminal restored"
         );
     }
+}
+
+fn restore() {
+    if !HELD.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    pop_terminal_modes();
+    if let Err(error) = ratatui::try_restore() {
+        tracing::warn!(%error, "terminal not restored");
+    }
+}
+
+/// Restores the terminal for an exit that leaves the UI where it stands, also
+/// from the folder trust question, which is raw but holds no screen. Input
+/// comes first, since output may block. No frame follows: the lock stays taken.
+#[cfg(unix)]
+pub(crate) fn abandon() {
+    let raw = terminal::is_raw_mode_enabled().unwrap_or(false);
+    terminal::disable_raw_mode().ok();
+    std::mem::forget(stdout().lock());
+    if raw {
+        stdout().execute(crossterm::cursor::Show).ok();
+    }
+    restore();
 }
 
 pub(crate) fn suspend(terminal: &mut ratatui::DefaultTerminal) {
@@ -347,6 +375,7 @@ pub(crate) fn suspend(terminal: &mut ratatui::DefaultTerminal) {
 }
 
 fn teardown() {
+    HELD.store(false, Ordering::Release);
     pop_terminal_modes();
     terminal::disable_raw_mode().ok();
     stdout().execute(LeaveAlternateScreen).ok();
@@ -363,6 +392,7 @@ fn pop_terminal_modes() {
 }
 
 fn resume(terminal: &mut ratatui::DefaultTerminal) {
+    HELD.store(true, Ordering::Release);
     write_mux_sequence(PUSH_WINDOW_TITLE_SEQUENCE);
     crate::terminal_image::invalidate();
     stdout().execute(EnterAlternateScreen).ok();

@@ -378,6 +378,8 @@ The TUI renders the shared session projection and reads in-flight history and qu
 
 Child routing uses durable `AgentId`. The bundled task plugin returns that id as `task_id` and an exact `turn_id` for each admitted turn. Restorable dormant children can reactivate; imported legacy children without a complete spawn specification remain display-only. A message wakes the agent of its chat first, and so does a command or key registered with `wakes_agent`. Once that agent is awake they run on it, also when another chat is in front by then. Tool-use ids remain history correlation. The UI is a flat list of agents, not a graph navigator.
 
+`makima_ui::StopRequest` ends the TUI from outside. A thread of its own waits for SIGHUP, SIGINT, SIGTERM and for a terminal that is gone, since the main thread may be in an editor, a plugin load or a shutdown. The event loop waits for the request like for any other event and then shuts down as on a normal exit. Before the first event loop (`StopRequest::defer`) no session is open, so a request ends the process at once. After a request the thread ends the process itself on a second signal, or when the shutdown has not ended within 60 s. When the terminal is gone, the thread first points the standard descriptors at nothing: `eprintln!` would panic on them, and crossterm would read their end of input for ever.
+
 The TUI coordinates tab replacement and teardown and schedules session lease heartbeats. `ProviderSlot` projects the committed provider for discovery and usage. The replacement runtime stays inactive until the TUI installs the new tab and its routes.
 
 ### Lua agent API

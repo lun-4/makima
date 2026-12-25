@@ -23,7 +23,7 @@ use makima_providers::model::Model;
 use makima_providers::{ModelTiers, ProviderRegistry};
 use makima_storage::StateDir;
 use makima_storage::sessions::SessionError;
-use makima_ui::{AppSession, RunOutcome, StartupSessions};
+use makima_ui::{AppSession, RunOutcome, StartupSessions, StopRequest};
 
 use super::load_config;
 use crate::cli::Cli;
@@ -366,10 +366,33 @@ fn build_startup_stack(
     Ok((stack, trust, startup_warnings, notice))
 }
 
+/// Tears the last generation down and ends the process with {code}.
+fn leave(stack: Stack, mut teardown: Teardown, code: i32) -> Result<()> {
+    let started = Instant::now();
+    drop(stack);
+    let stack_ms = started.elapsed().as_millis() as u64;
+    teardown.join();
+    tracing::info!(
+        stack_ms,
+        teardown_ms = started.elapsed().as_millis() as u64 - stack_ms,
+        "plugin host and teardown joined"
+    );
+    if code != 0 {
+        crate::flush_defaults();
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
 pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
     if cli.print && session_picker_requested(&cli) {
         bail!(PICKER_NEEDS_TUI_ERR);
     }
+    let stop = if cli.print || cli.is_sdk_mode() {
+        StopRequest::default()
+    } else {
+        StopRequest::watch().context("watch for signals")?
+    };
     let explicit_model = cli.model.is_some();
     let mut apply_explicit_model = explicit_model;
     let storage = StateDir::resolve().context("resolve data directory")?;
@@ -450,7 +473,11 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
     let mut focused = 0;
     let mut warnings = startup_warnings;
     let mut teardown = Teardown::default();
+    stop.defer();
     loop {
+        if let Some(code) = stop.exit_code() {
+            return leave(stack, teardown, code);
+        }
         let outcome = makima_ui::run(
             makima_ui::EventLoopParams {
                 cwd: cwd.clone(),
@@ -489,6 +516,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
                 project_config: trust.project_config.clone(),
                 trust_question: trust.state.question().cloned(),
                 startup_notice: notice.take(),
+                stop: stop.clone(),
             },
             initial_prompt.take(),
         )
@@ -501,20 +529,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
                     let colored = io::stderr().is_terminal();
                     eprintln!("{}", exit_resume_hint(&session_id.to_string(), colored));
                 }
-                let started = Instant::now();
-                drop(stack);
-                let stack_ms = started.elapsed().as_millis() as u64;
-                teardown.join();
-                tracing::info!(
-                    stack_ms,
-                    teardown_ms = started.elapsed().as_millis() as u64 - stack_ms,
-                    "plugin host and teardown joined"
-                );
-                if code != 0 {
-                    crate::flush_defaults();
-                    std::process::exit(code);
-                }
-                return Ok(());
+                return leave(stack, teardown, code);
             }
             RunOutcome::Reload {
                 tabs: reloaded,
