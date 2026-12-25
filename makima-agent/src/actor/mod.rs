@@ -133,6 +133,9 @@ pub enum SubmitWhen {
         turn: TurnId,
         tool_fence: Option<ToolIdleFence>,
     },
+    /// Admits a turn that sends {turn}'s last request again, only when the
+    /// actor is idle and that request is the last one of its history.
+    Resend { turn: TurnId },
 }
 
 /// How the frontend already presents a submission.
@@ -510,7 +513,7 @@ impl ActorInner {
         let turn = ticket.turn_id();
         let user = eligible && ticket.provenance().origin == TurnOrigin::User;
         let release = eligible && state.input_held && self.queue.holds(&ticket.provenance().origin);
-        let pending = user && !state.preambles.is_empty();
+        let pending = user && input.resend.is_none() && !state.preambles.is_empty();
         if pending {
             input.preamble.splice(
                 ..0,
@@ -544,6 +547,14 @@ impl ActorInner {
             state.input_held &= !release;
         }
         Ok(bytes)
+    }
+
+    /// The history no longer holds the end of a request that a rewind or a
+    /// compaction took away.
+    fn last_request(&self, state: &ActorState) -> Option<(TurnId, MakimaId)> {
+        state
+            .last_request
+            .filter(|(_, end)| self.history.load().ids.contains(end))
     }
 
     fn record_input_change(&self, generation: u64, change: StateChange) -> Result<(), ActorError> {
@@ -1083,6 +1094,7 @@ fn preparation_input(input: &AgentInput) -> AgentInput {
         images: input.images.clone(),
         preamble: input.preamble.clone(),
         prompt: input.prompt.clone(),
+        resend: input.resend,
     }
 }
 
@@ -1247,6 +1259,9 @@ pub struct ActorRestoration {
     pub preambles: Vec<(MakimaId, String)>,
     pub history: HistorySnapshot,
     pub results: Vec<TurnResult>,
+    /// From the last stored result, also when {results} lacks it because its
+    /// payload could not be read.
+    pub last_request: Option<(TurnId, MakimaId)>,
     pub deliveries: Vec<Arc<ChildDelivery>>,
     pub delivery_seen: Vec<TurnId>,
     pub usage: TokenUsage,
@@ -1467,6 +1482,7 @@ impl AgentActorHandle {
                 .set_holds_every_turn(restoration.hold_every_origin);
             state.preambles = restoration.preambles;
             state.policy_generation = restoration.generation;
+            state.last_request = restoration.last_request;
             state.delivery_seen = restoration.delivery_seen.into();
             let latest_continuation = restoration
                 .admitted
@@ -2115,7 +2131,10 @@ impl AgentActorHandle {
             SubmitWhen::Join | SubmitWhen::Existing => {
                 self.join_or_admit(input, event_sender, correlation, options)
             }
-            SubmitWhen::Queue | SubmitWhen::Idle | SubmitWhen::After { .. } => {
+            SubmitWhen::Queue
+            | SubmitWhen::Idle
+            | SubmitWhen::After { .. }
+            | SubmitWhen::Resend { .. } => {
                 self.admit_distinct(input, event_sender, correlation, options)
             }
         }
@@ -2368,6 +2387,15 @@ impl AgentActorHandle {
                 return Err(ActorError::StaleTurn);
             }
         }
+        if let SubmitWhen::Resend { turn } = options.when {
+            input.resend = self
+                .inner
+                .last_request(&state)
+                .and_then(|(last, end)| (last == turn).then_some(end));
+            if input.resend.is_none() {
+                return Err(ActorError::RequestGone);
+            }
+        }
         if self.inner.tickets.lock_unpoisoned().len() >= MAX_STORED_TURN_RESULTS {
             return Err(ActorError::InstructionOverflow);
         }
@@ -2398,6 +2426,7 @@ impl AgentActorHandle {
         );
         let presentation = state.pending_submission(turn_id, &input, options.presentation);
         if let Some(inbox) = state.instructions.get_mut(&turn_id) {
+            inbox.batchable = input.resend.is_some();
             inbox.initial = Some(presentation);
             inbox.drained.push((ticket.provenance().clone(), bytes));
             inbox.operation = after;
@@ -2424,6 +2453,15 @@ impl AgentActorHandle {
     /// Installs a policy snapshot for subsequent admissions.
     pub fn effective_config(&self) -> Option<Arc<EffectiveAgentConfig>> {
         self.inner.state.lock_unpoisoned().policy.clone()
+    }
+
+    /// The turn whose last request [`SubmitWhen::Resend`] would send again now.
+    pub fn resendable_turn(&self) -> Option<TurnId> {
+        let state = self.inner.state.lock_unpoisoned();
+        if state.idle.is_some() || state.has_pending_work(&self.inner.queue) {
+            return None;
+        }
+        self.inner.last_request(&state).map(|(turn, _)| turn)
     }
 
     /// What the actor is doing now, without the allocations of a full

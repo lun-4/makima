@@ -104,10 +104,15 @@ pub(crate) struct LuaCommandBehavior {
     pub(crate) plugin: Arc<str>,
     pub(crate) command: Arc<str>,
     pub(crate) generation: u64,
+    pub(crate) wakes_agent: bool,
     pub(crate) tx: flume::Sender<Request>,
 }
 
 impl CommandBehavior for LuaCommandBehavior {
+    fn wakes_agent(&self) -> bool {
+        self.wakes_agent
+    }
+
     fn execute(
         &self,
         invocation: CommandInvocation,
@@ -433,6 +438,7 @@ pub(super) fn command_registrations(
                     plugin: Arc::clone(plugin),
                     command: Arc::clone(name),
                     generation: entry.generation,
+                    wakes_agent: entry.wakes_agent,
                     tx: tx.clone(),
                 }),
                 argument_completions,

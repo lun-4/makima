@@ -13,6 +13,7 @@ use event_listener::Event;
 use flume::{Receiver, Sender, TrySendError};
 use makima_config::ToolKey;
 use makima_domain::add_cost;
+use makima_domain::id::MakimaId;
 pub use makima_domain::id::{AgentId, TurnId};
 use makima_domain::{ModelId, Post};
 use makima_providers::{
@@ -24,6 +25,7 @@ use serde_json::Value;
 use strum::Display;
 use tracing::warn;
 
+use crate::HistorySnapshot;
 use crate::paths::relative_path;
 use crate::session::AnswerKey;
 
@@ -658,6 +660,8 @@ pub enum TurnOutcome {
         /// carried the final reply's history and that history still stands.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         measured_tip: Option<MeasuredTip>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_end: Option<MakimaId>,
     },
     Failed {
         agent_id: AgentId,
@@ -673,6 +677,8 @@ pub enum TurnOutcome {
         context_size: u32,
         #[serde(default)]
         context_window: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_end: Option<MakimaId>,
     },
     Cancelled {
         agent_id: AgentId,
@@ -688,6 +694,8 @@ pub enum TurnOutcome {
         context_size: u32,
         #[serde(default)]
         context_window: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_end: Option<MakimaId>,
     },
 }
 
@@ -710,6 +718,7 @@ impl TurnOutcome {
             context_size: 0,
             context_window: 0,
             measured_tip: None,
+            request_end: None,
         }
     }
 
@@ -730,6 +739,7 @@ impl TurnOutcome {
             list_cost: None,
             context_size: 0,
             context_window: 0,
+            request_end: None,
         }
     }
 
@@ -750,6 +760,7 @@ impl TurnOutcome {
             list_cost: None,
             context_size: 0,
             context_window: 0,
+            request_end: None,
         }
     }
 
@@ -773,6 +784,7 @@ impl TurnOutcome {
             list_cost: self.list_cost(),
             context_size: self.context_size(),
             context_window: self.context_window(),
+            request_end: self.request_end(),
         }
     }
 
@@ -839,6 +851,18 @@ impl TurnOutcome {
         }
     }
 
+    /// The last message of the turn's last request, which a resend sends
+    /// again. `None` when the turn's input never reached the history, when a
+    /// restart ended the turn without continuing it, and in the results that
+    /// older builds saved.
+    pub fn request_end(&self) -> Option<MakimaId> {
+        match self {
+            Self::Completed { request_end, .. }
+            | Self::Failed { request_end, .. }
+            | Self::Cancelled { request_end, .. } => *request_end,
+        }
+    }
+
     pub fn context_window(&self) -> u32 {
         match self {
             Self::Completed { context_window, .. }
@@ -900,6 +924,14 @@ pub enum AgentEvent {
         images: Vec<ImageSource>,
         mcp_startup_notice: Option<usize>,
         already_displayed: bool,
+    },
+    /// The turn repeats an earlier request, so the history lost what
+    /// followed it, or got it back because the repeated request failed. A
+    /// frontend shows {history} in place of what it has.
+    HistoryRewound {
+        #[serde(skip)]
+        history: HistorySnapshot,
+        context_size: u32,
     },
     /// Actor work settled and the actor queue is empty. Emitted once per
     /// settlement cycle under the actor state lock, carrying the identity of

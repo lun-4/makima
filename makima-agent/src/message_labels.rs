@@ -208,11 +208,29 @@ impl MessageConfigs {
                         .into_iter()
                         .map(|RetainedMessage { id, origin }| (id, origin))
                         .collect();
+                let mut previous = None;
                 for id in &ids {
-                    let owner = retained.get(id).map_or(Owner::NoTurn, |origin| {
-                        self.owners.get(origin).copied().unwrap_or_default()
-                    });
+                    let origin = retained.get(id).unwrap_or(id);
+                    // A message that a cut kept has its id and its turn. The
+                    // first answer of a resend is saved together with the cut.
+                    let owner = match self.owners.get(origin) {
+                        Some(owner) => *owner,
+                        None if retained.contains_key(id) => Owner::default(),
+                        None if previous.is_none() => Owner::NoTurn,
+                        None => {
+                            let point = (agent, previous);
+                            self.followed.insert(point);
+                            match self.anchors.get(&point) {
+                                Some(config) => {
+                                    walk.owner = Owner::Turn(*config);
+                                    walk.owner
+                                }
+                                None => Owner::NoTurn,
+                            }
+                        }
+                    };
                     self.owners.insert(*id, owner);
+                    previous = Some(*id);
                 }
                 if let Some(last) = ids.last() {
                     walk.last = Some(*last);
@@ -436,6 +454,53 @@ mod tests {
         );
     }
 
+    /// The messages a resend keeps stay with their turns, and the new answer
+    /// shows the model of the turn that sent the request again.
+    #[test]
+    fn a_resent_request_keeps_its_turn_and_the_new_answer_has_its_own() {
+        let journal = Arc::new(SessionJournal::default());
+        let agent = AgentId::generate();
+        let mut history = History::new(Vec::new()).with_journal(agent, Arc::clone(&journal));
+        let [first, last, resend] = [(); 3].map(|_| TurnId::generate());
+        commit(&journal, agent, 1, StateChange::Config(config(FIRST_MODEL)));
+        history.set_policy_generation(1);
+        commit(&journal, agent, 1, admitted(first));
+        history.append_turn_input(first, vec![Message::user("one".into())]);
+        history.push(reply("one"));
+        commit(&journal, agent, 1, admitted(last));
+        history.append_turn_input(last, vec![Message::user("two".into())]);
+        let request_end = history.snapshot().ids[2];
+        history.push(reply("two"));
+
+        commit(
+            &journal,
+            agent,
+            2,
+            StateChange::Config(config(SECOND_MODEL)),
+        );
+        history.set_policy_generation(2);
+        commit(&journal, agent, 2, admitted(resend));
+        history.rewind_to(request_end);
+        history.append_turn_input(resend, Vec::new());
+        history.push(reply("two again"));
+        history.push(reply("two again, continued"));
+        assert_eq!(
+            models(
+                &MessageConfigs::project(&journal.snapshot()),
+                agent,
+                &ids(&journal, agent)
+            ),
+            [
+                FIRST_MODEL,
+                FIRST_MODEL,
+                FIRST_MODEL,
+                SECOND_MODEL,
+                SECOND_MODEL
+            ]
+            .map(Some)
+        );
+    }
+
     /// Commits a rewind of {history} to its first {kept} messages.
     fn rewind(journal: &Arc<SessionJournal>, agent: AgentId, history: &mut History, kept: usize) {
         let mut snapshot = history.snapshot().clone();
@@ -541,6 +606,55 @@ mod tests {
         history.push(reply("more"));
         look("ordinary save", agent);
         assert_eq!(full_passes, [ANCHORED_AGAIN]);
+    }
+
+    /// A resend that compacts first saves its answer in the record of the
+    /// compaction, so nothing but that record follows the anchor. Sending the
+    /// request again moves the anchor, which needs the full pass.
+    #[test]
+    fn projection_follows_a_resend_saved_with_its_compaction() {
+        let journal = Arc::new(SessionJournal::default());
+        let agent = AgentId::generate();
+        let mut history = History::new(Vec::new()).with_journal(agent, Arc::clone(&journal));
+        let resend = |history: &mut History, model: &str, generation: u64, text: &str| {
+            let turn = TurnId::generate();
+            commit(
+                &journal,
+                agent,
+                generation,
+                StateChange::Config(config(model)),
+            );
+            commit(&journal, agent, generation, admitted(turn));
+            history.set_policy_generation(generation);
+            history.append_turn_input(turn, Vec::new());
+            history.push(reply(text));
+        };
+        let turn = TurnId::generate();
+        commit(&journal, agent, 1, StateChange::Config(config(FIRST_MODEL)));
+        commit(&journal, agent, 1, admitted(turn));
+        history.set_policy_generation(1);
+        history.append_turn_input(turn, vec![Message::user("one".into())]);
+        let first_end = history.snapshot().ids[0];
+        history.push(reply("one"));
+
+        history.rewind_to(first_end);
+        history
+            .replace_compacted_with_reason(vec![Message::user("summary".into())], &[], None)
+            .unwrap();
+        let second_end = history.snapshot().ids[0];
+        resend(&mut history, SECOND_MODEL, 2, "two");
+        let seen = journal.snapshot();
+        history.rewind_to(second_end);
+        resend(&mut history, FIRST_MODEL, 3, "three");
+
+        let next = journal.snapshot();
+        let mut moved = MessageConfigs::project(&seen);
+        moved.update(&seen, &next);
+        assert_eq!(moved, MessageConfigs::project(&next));
+        assert_eq!(
+            models(&moved, agent, &ids(&journal, agent)),
+            [None, Some(FIRST_MODEL)]
+        );
     }
 
     /// A message can follow the note of a rewind before any turn does, and be

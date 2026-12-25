@@ -650,6 +650,7 @@ impl RecoveryCandidate {
                         context_size: 0,
                         context_window: 0,
                         measured_tip: None,
+                        request_end: None,
                         status,
                     },
                     text: StoredPayload::Inline(String::new()),
