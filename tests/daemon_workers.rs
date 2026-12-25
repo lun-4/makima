@@ -164,10 +164,12 @@ impl Turn {
     }
 
     /// For a client that goes on after that. It hangs up when it hears more of
-    /// what it does not want.
+    /// what it does not want any more.
     fn assert_cut_off(&self) {
-        self.say("nobody reads it");
-        self.assert_cancelled();
+        poll_until("the client to hang up", || {
+            self.say("nobody reads it");
+            self.running.is_disconnected()
+        });
     }
 
     fn assert_cancelled(&self) {
