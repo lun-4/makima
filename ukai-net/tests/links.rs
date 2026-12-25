@@ -140,3 +140,37 @@ fn a_writer_waits_for_its_reader_and_stops_with_it() {
     drop(opened.reader);
     assert!(writer.join().unwrap().is_err());
 }
+
+/// It could keep the link, and all that waits in it, for as long as it likes.
+#[test]
+fn a_dropped_link_ends_though_its_peer_reads_nothing() {
+    const FILLS_THE_QUEUE: usize = 1024;
+    let (desk, phone) = (node(1), node(2));
+    let (at_desk, at_phone) = connect(&desk, &phone);
+    let small = std::iter::repeat_n("x\n".to_owned(), FILLS_THE_QUEUE);
+    let big = std::iter::repeat_n(format!("{}\n", "x".repeat(BIG)), 3);
+    for line in small.chain(big) {
+        at_desk.outgoing.send(line).unwrap();
+    }
+    drop(at_desk);
+    // Fewer than a link takes streams that nobody accepts.
+    let (_waits, never) = flume::bounded::<()>(0);
+    let ended = (0..80).any(|_| {
+        let _ = never.recv_timeout(PATIENCE / 80);
+        let opened = at_phone.streams.open().recv_timeout(PATIENCE).unwrap();
+        opened.is_err()
+    });
+    assert!(ended, "the link is still open");
+}
+
+#[test]
+fn a_first_line_without_an_end_is_not_kept() {
+    let (desk, phone) = (node(1), node(2));
+    desk.learn(phone.address());
+    let dialed = desk.dial(phone.address().node());
+    let dialed = dialed.recv_timeout(PATIENCE).unwrap().unwrap();
+    dialed.outgoing.send("x".repeat(BIG) + "\n").unwrap();
+    let accepted = phone.links().recv_timeout(PATIENCE).unwrap();
+    let heard = accepted.incoming.recv_timeout(PATIENCE);
+    assert_eq!(heard, Err(flume::RecvTimeoutError::Disconnected));
+}

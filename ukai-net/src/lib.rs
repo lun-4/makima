@@ -7,7 +7,7 @@ pub mod test_support;
 mod ticket;
 
 use std::{
-    io,
+    io, mem,
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
@@ -22,7 +22,7 @@ use thiserror::Error;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
     runtime::{Builder, Handle, Runtime},
-    time::timeout,
+    time::{sleep, timeout},
 };
 
 pub use self::{
@@ -38,10 +38,14 @@ const ALPN: &[u8] = b"ukai/1";
 const THREAD_NAME: &str = "ukai-net";
 const WORKER_THREADS: usize = 2;
 const MAX_LINE_BYTES: u64 = 64 << 20;
+/// Whoever dials greets first, and nobody knows yet whether it may come in.
+const MAX_FIRST_LINE_BYTES: u64 = 64 << 10;
 const QUEUED_LINES: usize = 1024;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a closing link waits for the peer to have read its last line.
 const FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
+/// How often a link that its peer does not read is looked after.
+const LEFT_POLL: Duration = Duration::from_secs(1);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const RELAY_TIMEOUT: Duration = Duration::from_secs(5);
 /// Of those that [`Address::places`] names. More would make its QR code hard to scan.
@@ -372,7 +376,15 @@ async fn write(connection: Connection, mut send: SendStream, lines: flume::Recei
         let Ok(line) = line else {
             break;
         };
-        if send.write_all(line.as_bytes()).await.is_err() {
+        let is_written = tokio::select! {
+            written = send.write_all(line.as_bytes()) => written.is_ok(),
+            _ = &mut closed => false,
+            () = left(&lines) => {
+                connection.close(DONE.into(), &[]);
+                false
+            }
+        };
+        if !is_written {
             return;
         }
     }
@@ -382,12 +394,22 @@ async fn write(connection: Connection, mut send: SendStream, lines: flume::Recei
     connection.close(DONE.into(), &[]);
 }
 
+/// Resolves some time after nobody has the link any more. A peer that reads nothing would keep it
+/// open else.
+async fn left(lines: &flume::Receiver<String>) {
+    while !lines.is_disconnected() {
+        sleep(LEFT_POLL).await;
+    }
+    sleep(FLUSH_TIMEOUT).await;
+}
+
 async fn read(receive: RecvStream, lines: flume::Sender<String>) {
     let mut reader = BufReader::new(receive);
+    let mut limit = MAX_FIRST_LINE_BYTES;
     loop {
         let mut line = String::new();
         let read = (&mut reader)
-            .take(MAX_LINE_BYTES)
+            .take(mem::replace(&mut limit, MAX_LINE_BYTES))
             .read_line(&mut line)
             .await;
         if read.is_err() || !line.ends_with('\n') || lines.send_async(line).await.is_err() {
