@@ -522,6 +522,7 @@ fn event_loop_on<'t>(
     let (warn_tx, warn_rx) = flume::unbounded();
     EventLoop {
         terminal,
+        stop: StopRequest::default(),
         sessions: vec![runtime],
         focused: 0,
         session_picker: false,

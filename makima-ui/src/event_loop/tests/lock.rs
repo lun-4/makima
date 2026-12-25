@@ -450,6 +450,28 @@ fn shutdown_reports_unsaved_records_for_after_the_tui(retiring: bool) {
     assert!(report.unsaved[0].contains(&notice), "{:?}", report.unsaved);
 }
 
+/// After a `/reload` nothing else holds a stop request back while a writer
+/// still retries what the shutdown could not save.
+#[test]
+fn a_stop_waits_for_a_writer_that_outlives_the_shutdown() {
+    let (unstick, stuck) = flume::bounded::<()>(0);
+    let mut harness = RuntimeHarness::new();
+    let runtime = runtime_with_stuck_drain(&harness, stuck);
+    let mut terminal = test_tty();
+    let event_loop = event_loop_on(&mut harness, runtime, &mut terminal);
+    let stop = event_loop.stop.clone();
+
+    event_loop.shutdown();
+
+    assert!(stop.is_deferred());
+    drop(unstick);
+    let deadline = Instant::now() + HANG_GUARD;
+    while stop.is_deferred() && Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert!(!stop.is_deferred());
+}
+
 #[test]
 fn shutdown_retains_held_lock_through_storage_drain() {
     const FINAL_MESSAGE: &str = "final checkpoint";
