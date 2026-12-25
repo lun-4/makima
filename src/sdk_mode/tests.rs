@@ -2060,6 +2060,85 @@ fn sdk_permission_mode_with_pending_root(
     smol::block_on(runtime.close()).unwrap();
 }
 
+/// A turn that goes on after a restart with its answer already saved asks for
+/// nothing, so no message carries that answer. The result still does.
+#[test]
+fn a_continued_turn_reports_its_saved_answer() {
+    let directory = tempfile::tempdir().unwrap();
+    let cwd = directory.path();
+    let storage = StateDir::from_path(cwd.to_path_buf());
+    let root_id = AgentId::generate();
+    let turn = TurnId::generate();
+    let mut saved = StoredSession::new(model_id(RESET_MODEL), &cwd.to_string_lossy());
+    saved.bind_root_id(root_id).unwrap();
+    saved.push_message(Message::user(SDK_ROOT_PROMPT.into()));
+    saved.push_message(Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::Text {
+            text: SDK_ROOT_RESPONSE.into(),
+        }],
+        ..Default::default()
+    });
+    saved.meta.conversation = Some(ConversationState {
+        sent: Some(1),
+        ..ConversationState::fresh(None)
+    });
+    for change in [
+        StateChange::Admitted {
+            turn,
+            origin: StoredTurnOrigin::User,
+        },
+        StateChange::TurnInput {
+            turn,
+            input: None,
+            promoted: None,
+            preambles: Vec::new(),
+            after_message: None,
+            policy_generation: None,
+        },
+    ] {
+        saved.push_state(StoredStateRecord {
+            seq: saved.next_state_seq(),
+            agent: Some(root_id),
+            generation: 0,
+            change,
+        });
+    }
+    saved.save(&storage).unwrap();
+
+    let (entered, requests) = flume::unbounded();
+    let (_release, released) = flume::unbounded();
+    let (out_tx, out_rx) = flume::unbounded();
+    let mut params = reset_sdk_params(cwd.to_path_buf());
+    params.cli = Cli::parse_from(["makima", "-c", &saved.id.to_string()]);
+    params.providers = Arc::new(ProviderRegistry::new(
+        vec![RegisteredProvider {
+            id: RESET_PROVIDER.into(),
+            display_name: RESET_PROVIDER.into(),
+            models: vec![ModelInfo::id_only(params.model.id.id.to_string())],
+            backend: Arc::new(GatedSdkBackend(Arc::new(GatedProvider {
+                entered,
+                release: released,
+            }))),
+            auth: Default::default(),
+            docs: None,
+        }],
+        ModelTiers::default(),
+    ));
+    let session = SdkSession::new(params, storage, out_tx).unwrap();
+    let result = loop {
+        let line = out_rx.recv_timeout(HANG_GUARD).unwrap();
+        let message: Value = serde_json::from_str(&line).unwrap();
+        if message["type"] == "result" {
+            break message;
+        }
+    };
+    assert_eq!(result["is_error"], false);
+    assert_eq!(result["result"], SDK_ROOT_RESPONSE);
+    assert!(requests.is_empty());
+    smol::block_on(session.current().close()).unwrap();
+}
+
 #[test]
 fn protocol_interrupt_cancels_continuing_root_before_any_prompt() {
     use clap::Parser;

@@ -186,6 +186,8 @@ pub enum JournalError {
     PreparedAgents,
     #[error("pending journal conversion does not match its reserved records")]
     InvalidPending,
+    #[error("the terminal record of turn {0} cannot carry other changes")]
+    TerminalChanges(TurnId),
     #[error(transparent)]
     State(#[from] StateError),
 }
@@ -1653,6 +1655,27 @@ impl SessionJournal {
             }))
     }
 
+    /// The last message before {turn} took its input, or `None` while it has
+    /// not. A turn that goes on after a restart records its input again, so
+    /// the oldest record counts.
+    pub(crate) fn message_before_turn(&self, turn: TurnId) -> Option<Option<MakimaId>> {
+        self.projection()
+            .state
+            .iter()
+            .rev()
+            .take_while(|record| record.change.admitted_turn() != Some(turn))
+            .filter_map(|record| match &record.change {
+                StateChange::TurnInput {
+                    turn: started,
+                    input: None,
+                    after_message,
+                    ..
+                } if *started == turn => Some(*after_message),
+                _ => None,
+            })
+            .last()
+    }
+
     pub fn checkpoint_snapshot(&self) -> Result<SessionJournalSnapshot, String> {
         let state = self.lock();
         if let Some(error) = state.conversion_errors.values().next() {
@@ -1902,29 +1925,41 @@ impl SessionJournal {
         result: TurnResult,
         store: Option<Arc<OffloadStore>>,
     ) -> Result<Option<TerminalGuard>, JournalError> {
-        self.stage_terminal(incarnation, result, store, 0)
+        self.stage_terminal(incarnation, result, store, 0, Vec::new())
     }
 
+    /// Stages the record that ends a turn, with {changes} in the same commit.
+    /// While the record is held, a second call returns another guard for it.
+    /// {changes} that no new record would carry are an error.
     pub(crate) fn stage_terminal(
         self: &Arc<Self>,
         incarnation: Option<JournalIncarnation>,
         result: TurnResult,
         store: Option<Arc<OffloadStore>>,
         generation: u64,
+        changes: Vec<JournalChange>,
     ) -> Result<Option<TerminalGuard>, JournalError> {
+        let key = (result.outcome.agent_id(), result.outcome.turn_id());
+        let mut state = self.lock();
+        if !changes.is_empty() && (!self.persistent || state.results.contains_key(&key)) {
+            return Err(JournalError::TerminalChanges(key.1));
+        }
         if !self.persistent {
             return Ok(None);
         }
-        let key = (result.outcome.agent_id(), result.outcome.turn_id());
-        let mut state = self.lock();
         Self::validate_incarnations(&state, &incarnation.clone().into_iter().collect::<Vec<_>>())?;
-        if state.results.contains_key(&key) {
-            return Ok(None);
+        if let Some(staged) = state.results.get(&key) {
+            return Ok((!staged.released).then(|| TerminalGuard {
+                journal: Arc::clone(self),
+                key,
+                revision: staged.pending.revision,
+            }));
         }
         let history = state.snapshot.histories.get(&key.0).cloned();
         let pending = Self::stage_locked(
             &mut state,
             JournalCommit {
+                changes,
                 histories: history
                     .map(|history| (key.0, history))
                     .into_iter()

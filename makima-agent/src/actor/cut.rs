@@ -314,6 +314,16 @@ impl AgentActorHandle {
         if !self.inner.tickets.lock_unpoisoned().contains_key(&turn_id) {
             return Err(ActorError::UnknownTurn(turn_id));
         }
+        Ok(self.cut_turn(state, turn_id, reason))
+    }
+
+    /// Takes a turn that is known to be admitted out of the actor.
+    pub(super) fn cut_turn(
+        &self,
+        state: &mut ActorState,
+        turn_id: TurnId,
+        reason: TurnCancellationReason,
+    ) -> TurnCancelCut {
         state.cut_inbox(turn_id);
         let running = state.status == ActorStatus::Running(turn_id);
         if let Some(processing) = &mut state.processing
@@ -338,10 +348,10 @@ impl AgentActorHandle {
             matches!(admission, ActorOperation::Turn { ticket, .. } if ticket.turn_id() == turn_id)
         }).and_then(|index| state.operations.remove(index));
         drive_operations(&self.inner, state);
-        Ok(TurnCancelCut {
+        TurnCancelCut {
             deferred: deferred.into_iter().collect(),
             queued,
-        })
+        }
     }
 
     pub(crate) fn settle_turn_cancel(&self, cut: TurnCancelCut, reason: TurnCancellationReason) {

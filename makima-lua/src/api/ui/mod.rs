@@ -1,6 +1,7 @@
 use makima_domain::LockExt;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -11,6 +12,7 @@ use makima_config::ClockFormat;
 use makima_highlight::StyledSegment;
 use makima_lua_macro::{lua_fn, lua_table};
 use makima_markdown::render::{Line as MarkdownLine, Span as MarkdownSpan, StyleToken};
+use makima_protocol::ui::Asker;
 use mlua::{FromLua, Function, Lua, Result as LuaResult, Table, UserDataRef, Value as LuaValue};
 use serde::de::{self, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -18,7 +20,7 @@ use strum::VariantNames;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use makima_agent::types::InlineStyle;
-use makima_agent::{POST_LEVELS, Post, PostLevel, SnapshotLine, SnapshotSpan, SpanStyle};
+use makima_agent::{AgentRef, POST_LEVELS, Post, PostLevel, SnapshotLine, SnapshotSpan, SpanStyle};
 
 use crate::agent_errors::AgentApiError;
 use crate::api::agent::{LuaAgent, LuaAgentRef, focused_agent_ref, send_post};
@@ -46,7 +48,8 @@ pub(crate) mod view;
 pub(crate) mod win;
 
 use crate::runtime::{
-    current_managed_turn, in_delegated_tool, pinned_target, validate_plugin_effect, with_task_bufs,
+    calling_agent, current_managed_turn, in_delegated_tool, pinned_target, tool_call_agent,
+    validate_plugin_effect, with_task_bufs,
 };
 use buf::lines_to_lua;
 use label::{set_assistant_label__doc, set_thinking_label__doc};
@@ -59,6 +62,8 @@ use win::WinHandle;
 
 const POST_OPTIONS: &[&str] = &[POST_AGENT_KEY, "level"];
 const POST_AGENT_KEY: &str = "agent";
+const NO_PLAN_FILE_ERR: &str = "this agent has no plan file";
+const NO_PLAN_ERR: &str = "write the plan first, this file is missing or empty";
 const POST_OPTS_TYPE: &str = "post options";
 const DIMENSION_EXPECTED: &str = "a cell count or a \"N%\" string";
 const PERCENT_SUFFIX: char = '%';
@@ -614,6 +619,10 @@ fn set_window_title(
 /// none, the menu opens at the bottom left. Pressing the anchor again
 /// closes the menu.
 ///
+/// The action runs in the tab of the agent that asked, see [`makima.ui`](#makima-ui).
+/// `plan_submit` submits the plan of that agent, also when another chat is in
+/// front. From a tool, it returns an error when the agent has no plan yet.
+///
 /// For slash commands rather than keybound actions, see
 /// `makima.api.run_command`.
 ///
@@ -654,14 +663,51 @@ fn action(
         )),
         None => None,
     };
-    let action = for_acting_client(lua, UiAction::Builtin { action, anchor });
+    if action == BuiltinAction::PlanSubmit
+        && let Some(agent) = tool_call_agent(lua)
+    {
+        try_pair!(require_plan(&agent));
+    }
+    let action = for_acting_client(
+        lua,
+        UiAction::Builtin {
+            asker: asker(lua),
+            action,
+            anchor,
+        },
+    );
     try_pair!(ui_send(Some(&tx), action));
     Ok((Some(true), None))
+}
+
+fn asker(lua: &Lua) -> Option<Asker> {
+    calling_agent(lua).map(|agent| Asker {
+        session_id: agent.manager().journal().session_id(),
+        agent: agent.id(),
+    })
+}
+
+/// The frontend warns the user when there is no plan to show, but it does not
+/// answer, so a tool would tell the model that its plan was submitted.
+fn require_plan(agent: &AgentRef) -> Result<(), String> {
+    let config = agent
+        .effective_config()
+        .map_err(|error| error.to_string())?;
+    let path = config
+        .as_ref()
+        .and_then(|config| config.mode.plan_path())
+        .ok_or(NO_PLAN_FILE_ERR)?;
+    match fs::read_to_string(path) {
+        Ok(plan) if !plan.trim().is_empty() => Ok(()),
+        _ => Err(format!("{NO_PLAN_ERR}: {}", path.display())),
+    }
 }
 
 /// Opens {path} in the user's `$EDITOR` (e.g. vim, nano) and waits for
 /// it to close. This suspends the TUI while the editor is running.
 /// Returns the editor's exit code so you can check if the user saved.
+/// The editor takes the whole terminal, whichever tab is on screen. A
+/// relative {path} starts at the working directory of the agent that asked.
 ///
 /// The user edits a copy, and the changes are written to {path} when the
 /// editor closes. A file over 8 MiB or one that is not UTF-8 text is refused
@@ -726,6 +772,8 @@ async fn open_editor(lua: Lua, #[ctx] tx: flume::Sender<UiAction>, path: String)
 /// highlighted, exactly like the built-in pickers. Filter edits keep the
 /// current row instead of jumping to the best match.
 ///
+/// The dialog opens in the tab of the agent that asked, see [`makima.ui`](#makima-ui).
+///
 /// An item's optional `age` field is a timestamp from `makima.time.now` or
 /// `makima.time.at`, not an elapsed duration. The host renders it as a live
 /// delta (for example `9s` or `4d 7h 23m 9s`) and refreshes it about once
@@ -742,7 +790,7 @@ async fn open_editor(lua: Lua, #[ctx] tx: flume::Sender<UiAction>, path: String)
 ///   - timeout_ms (integer): idle window; when it elapses `on_timeout` fires, and keeps firing while the dialog stays idle. Zero or omitted disables the window.
 ///   - on_change (function): `on_change(item, index)` with the original item and its 1-based index, fired when the selection moves.
 ///   - on_timeout (function): `on_timeout()` when the idle window elapses.
-/// @return (table) `{ type = "choice", index = n }` with the 1-based index of the chosen item, `{ type = "delete", index = n }` when the user presses Ctrl+D twice on an item (the first press shows the notice "Press Ctrl+D again to delete"), or `{ type = "close" }` when dismissed with Esc or Ctrl+C, or when the UI channel drops mid-pick.
+/// @return (table) `{ type = "choice", index = n }` with the 1-based index of the chosen item, `{ type = "delete", index = n }` when the user presses Ctrl+D twice on an item (the first press shows the notice "Press Ctrl+D again to delete"), or `{ type = "close" }` when dismissed with Esc or Ctrl+C, or when its tab or the UI goes away.
 /// @example
 /// local result = makima.ui.open_list_picker({ "alpha", "beta" }, { title = "Pick" })
 /// if result.type == "choice" then
@@ -782,6 +830,7 @@ async fn open_list_picker(
         .try_send(for_acting_client(
             &lua,
             UiAction::OpenListPicker {
+                asker: asker(&lua),
                 id,
                 items: specs,
                 config,
@@ -812,6 +861,8 @@ async fn open_list_picker(
 /// Opens a floating or split window that displays the contents of {buf}.
 /// Returns a Win handle you can use to receive events, update layout,
 /// and close the window when you are done.
+///
+/// The window opens in the tab of the agent that asked, see [`makima.ui`](#makima-ui).
 ///
 /// A window to browse, pick or read something should name its `kind`. The
 /// host then sizes it to its buffer and centers it by the same rule as the
@@ -886,6 +937,7 @@ fn open_win(
     let _ = tx.try_send(for_acting_client(
         lua,
         UiAction::OpenWin {
+            asker: asker(lua),
             buf: buf_handle.buf.clone(),
             config,
             focus,
@@ -1023,6 +1075,29 @@ lua_table! {
     /// Functions for building interactive UI. Create buffers to hold
     /// content, open floating or split windows to display them, highlight
     /// code, render markdown, and show status hints.
+    ///
+    /// `open_win`, `open_list_picker` and `action` act in the tab of the agent
+    /// that the calling code runs for:
+    ///
+    /// - the agent that made the call, for a tool handler, its `start` callback,
+    ///   and the slot layers and pre-tool-call hook around it
+    /// - the agent of the chat in front, if it is awake, for a command and a keymap
+    /// - the agent of its `ctx`, for an event or state callback and a compaction
+    ///   strategy
+    /// - the same agent, for what these start with `makima.async.run`, for the
+    ///   `makima.set_notify_handler` handler that takes their notice, and for an
+    ///   event that a tool fires with `makima.api.exec_autocmds`
+    ///
+    /// If another tab is on screen, what opens waits in its own tab. A window that
+    /// opens with the focus, or a list, marks that tab as needing input. If the
+    /// tab is closed or replaced first, nothing opens: `win:recv()` returns a
+    /// `close` event, `open_list_picker` returns `{ type = "close" }`, and `action`
+    /// still returns `true`.
+    ///
+    /// All other code acts in the tab on screen, such as a timer, a
+    /// `makima.defer_fn` callback, the `restore` of a tool, a click, the callback
+    /// of a list picker or toast, and an event without `ctx`, also one that a
+    /// plugin fires outside a tool.
     ///
     /// ```lua
     /// local buf = makima.ui.buf()

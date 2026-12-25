@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use makima_domain::ModelPolicy;
-use makima_domain::id::MakimaId;
+use makima_domain::id::{MakimaId, TurnId};
 use makima_domain::{ModelId, ModelSelectionPatch};
 use makima_providers::provider::BoxFuture;
 use makima_providers::{Message, ThinkingConfig};
@@ -1659,6 +1659,14 @@ impl SessionReadHandle {
     pub fn cwd(&self) -> Option<PathBuf> {
         self.config()
             .map(|config| config.context.cwd().to_path_buf())
+    }
+
+    /// The text of the result of {turn}, once this turn of the main agent has
+    /// ended.
+    pub fn turn_text(&self, turn: TurnId) -> Option<String> {
+        let binding = self.binding.lock_unpoisoned().clone()?;
+        let ticket = binding.agent.turn_ticket(turn).ok()?;
+        ticket.peek_result().map(|result| result.text)
     }
 
     pub fn context_window(&self) -> Option<u32> {

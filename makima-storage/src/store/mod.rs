@@ -45,10 +45,11 @@ const MIB: u64 = 1 << 20;
 /// Payload bytes one journal write call carries at most, so a remote request
 /// stays far below its message cap even when JSON escaping doubles it.
 pub const WRITE_BATCH_BYTES: usize = 8 << 20;
-/// Payload bytes a record may have in any store. The local one could hold far
-/// more, but a session saved there is also read through a storage server, and
-/// one record has to fit in its reply with what JSON escaping adds.
-pub const MAX_RECORD_BYTES: usize = 32 << 20;
+/// Bytes the records of one write may have in any store, as the JSON of the
+/// `RecordIn`s: a message to a storage server escapes their payloads once more.
+/// The local store could hold far more, but a session saved there is also read
+/// through a server, and one record has to fit in its reply.
+pub const MAX_RECORD_BYTES: usize = 63 << 20;
 
 /// Identity of one claimed session lease. Appends and plugin state writes
 /// carry it, and the store refuses them once another owner holds the session.
@@ -267,8 +268,9 @@ pub trait Store: Send + Sync {
         base_ord: u64,
         records: Vec<RecordIn>,
     ) -> Result<AppendAck, StoreError>;
-    /// The most payload bytes one journal write should carry. It is the same
-    /// for every store, so whatever one saves another can read.
+    /// The most one journal write should carry, counted as
+    /// [`MAX_RECORD_BYTES`] is. It is the same for every store, so whatever
+    /// one saves another can read.
     fn max_write_bytes(&self) -> usize {
         MAX_RECORD_BYTES
     }

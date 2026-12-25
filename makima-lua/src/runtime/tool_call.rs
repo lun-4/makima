@@ -364,6 +364,7 @@ pub(super) async fn run_tool_start(
 ) {
     let mut cell = TaskCell::new(ctx.cancel.clone(), None, Some(live));
     cell.delegated_tool = Some(ctx.delegated_tool());
+    cell.caller = ctx.start_target().cloned();
     let scope = TaskScope::new(lua, cell);
     ctx.bind_origin(scope.handle());
     let run = async {

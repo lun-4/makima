@@ -12,12 +12,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use event_listener::Event;
-use makima_storage::session_state::StoredCall;
+use makima_storage::session_state::{StoredCall, turn_ran};
 use serde::{Deserialize, Serialize};
 
 use super::ActorIdentity;
 use crate::agent::compaction::CompactionOutcome;
 use crate::types::{TurnId, TurnOutcome};
+
+/// Tells a turn that ran from one that never did, which has a duration of 0.
+const MIN_RUN_MS: u64 = 1;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TurnResult {
@@ -29,6 +32,16 @@ pub struct TurnResult {
     /// The background calls that still ran when the turn ended.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub background_calls: Vec<StoredCall>,
+}
+
+impl TurnResult {
+    fn ran(&self) -> bool {
+        let cancelled = match &self.outcome {
+            TurnOutcome::Cancelled { reason, .. } => Some((*reason).into()),
+            _ => None,
+        };
+        turn_ran(self.duration_ms, cancelled.as_ref())
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,9 +127,12 @@ pub struct TurnTicket {
     provenance: TurnProvenance,
 }
 
+#[derive(Default)]
 struct Shared {
     outcome: Mutex<Option<TurnOutcome>>,
     dropped: AtomicBool,
+    /// Input that did not come from the user joined this turn.
+    joined_by_others: AtomicBool,
     event: Event,
 }
 
@@ -132,10 +148,10 @@ impl TurnTicket {
             provenance: result.provenance.clone(),
             shared: Arc::new(Shared {
                 outcome: Mutex::new(Some(result.outcome.clone())),
-                dropped: AtomicBool::new(false),
-                event: Event::new(),
+                ..Default::default()
             }),
             output: TurnOutput(Arc::new(Mutex::new(OutputState {
+                started: result.ran().then(Instant::now),
                 result: Some(result),
                 ..Default::default()
             }))),
@@ -148,11 +164,7 @@ impl TurnTicket {
             actor_identity,
             output: TurnOutput::default(),
             provenance: TurnProvenance::default(),
-            shared: Arc::new(Shared {
-                outcome: Mutex::new(None),
-                dropped: AtomicBool::new(false),
-                event: Event::new(),
-            }),
+            shared: Arc::default(),
         }
     }
 
@@ -206,6 +218,27 @@ impl TurnTicket {
         }
     }
 
+    /// Whether the turn ran. This is the one record of it: a turn starts in
+    /// the critical section that emits [`super::ActorEvent::Start`]. A restored
+    /// turn that goes on has started before.
+    pub(crate) fn has_started(&self) -> bool {
+        self.output.0.lock_unpoisoned().started.is_some()
+    }
+
+    pub(crate) fn note_joined(&self, origin: &TurnOrigin) {
+        if *origin != TurnOrigin::User {
+            self.shared.joined_by_others.store(true, Ordering::Release);
+        }
+    }
+
+    /// Whether only the user knows of this turn: it never ran, and nobody
+    /// else sent input to it.
+    pub(crate) fn known_to_user_only(&self) -> bool {
+        self.provenance.origin == TurnOrigin::User
+            && !self.shared.joined_by_others.load(Ordering::Acquire)
+            && !self.has_started()
+    }
+
     /// Freezes the result for [`Self::peek_result`] without waking waiters.
     pub(crate) fn seal(&self, outcome: &TurnOutcome, background_calls: Vec<StoredCall>) {
         let mut state = self.output.0.lock_unpoisoned();
@@ -216,7 +249,8 @@ impl TurnTicket {
                 output: take(&mut state.output),
                 provenance: self.provenance.clone(),
                 duration_ms: state.started.map_or(0, |start| {
-                    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+                    let elapsed = u64::try_from(start.elapsed().as_millis());
+                    elapsed.unwrap_or(u64::MAX).max(MIN_RUN_MS)
                 }),
                 background_calls,
             });
@@ -373,6 +407,7 @@ mod tests {
     use futures_lite::future::poll_once;
     use makima_providers::TokenUsage;
     use serde_json::json;
+    use test_case::test_case;
 
     use super::{TurnOrigin, TurnProvenance, TurnResult, TurnTicket};
     use crate::{AgentId, TurnCancellationReason, TurnId, TurnOutcome};
@@ -380,6 +415,24 @@ mod tests {
     const TEXT: &str = "frozen response";
     const LATE_TEXT: &str = "late response";
     const PLUGIN: &str = "task";
+
+    #[test_case(true; "ran")]
+    #[test_case(false; "never_ran")]
+    fn a_result_keeps_whether_the_turn_ran(ran: bool) {
+        let ticket = TurnTicket::new(TurnId::generate(), Default::default());
+        if ran {
+            ticket.mark_started();
+        }
+        ticket.resolve(TurnOutcome::cancelled(
+            AgentId::generate(),
+            ticket.turn_id(),
+            TokenUsage::default(),
+            0,
+            TurnCancellationReason::User,
+        ));
+        let restored = TurnTicket::from_result(ticket.peek_result().unwrap());
+        assert_eq!(restored.has_started(), ran);
+    }
 
     #[test]
     fn restored_ticket_is_resolved_without_actor_execution() {

@@ -833,7 +833,12 @@ impl Client {
                 ui::UiAction::MessageLabelChanged { label } => {
                     self.show(UiAction::MessageLabelChanged(label.into()));
                 }
-                ui::UiAction::Builtin { action, anchor } => self.show(UiAction::Builtin {
+                ui::UiAction::Builtin {
+                    asker,
+                    action,
+                    anchor,
+                } => self.show(UiAction::Builtin {
+                    asker,
                     action: action.into(),
                     anchor,
                 }),
@@ -895,8 +900,10 @@ impl Client {
             }
             ui::UiAction::OpenListPicker(picker) => {
                 let (reply_tx, reply) = flume::bounded(1);
+                let asker = picker.asker;
                 let (id_in_lua, items, config) = list_picker(picker);
                 self.show(UiAction::OpenListPicker {
+                    asker,
                     id: id_in_lua,
                     items,
                     config,
@@ -1034,6 +1041,7 @@ impl Client {
 
     fn open_window(&mut self, open: WindowOpen) {
         let WindowOpen {
+            asker,
             win,
             config,
             focus,
@@ -1056,6 +1064,7 @@ impl Client {
             },
         );
         self.show(UiAction::OpenWin {
+            asker,
             buf,
             config: config.into(),
             focus,

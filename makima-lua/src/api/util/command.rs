@@ -9,6 +9,7 @@ use makima_domain::id::MakimaId;
 use makima_protocol::frontend::WorkerNotice;
 use makima_protocol::hello::ClientId;
 use makima_protocol::session::{Handover, SessionNotify, StorageState};
+use makima_protocol::ui::Asker;
 use makima_storage::store::HistoryEntry;
 use mlua::{Lua, RegistryKey, Result as LuaResult, Value};
 use serde::Serialize;
@@ -594,6 +595,9 @@ pub enum BuiltinAction {
     HistoryNext,
 }
 
+/// `OpenWin`, `OpenListPicker` and `Builtin` act in the session of their
+/// `asker`, or nowhere once that session is gone. Without one, they act in the
+/// session on screen.
 pub enum UiAction {
     /// {action} of a plugin that acts for one of several clients. Only a
     /// worker sees it.
@@ -610,6 +614,7 @@ pub enum UiAction {
         generation: u64,
     },
     OpenWin {
+        asker: Option<Asker>,
         buf: Arc<SharedBuf>,
         config: FloatConfig,
         focus: bool,
@@ -620,6 +625,7 @@ pub enum UiAction {
     /// app-data: mlua `Function`s cannot cross this channel, so the host
     /// reports dialog events by id instead.
     OpenListPicker {
+        asker: Option<Asker>,
         id: u64,
         items: Vec<crate::api::util::picker::PickerItemSpec>,
         config: crate::api::util::picker::PickerConfig,
@@ -700,6 +706,7 @@ pub enum UiAction {
     PromptRemoved(u64),
     /// `anchor` is the handle of the bar item a menu opens next to.
     Builtin {
+        asker: Option<Asker>,
         action: BuiltinAction,
         anchor: Option<u32>,
     },

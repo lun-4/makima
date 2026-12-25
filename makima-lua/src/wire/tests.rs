@@ -4,12 +4,14 @@ use std::{env, fs};
 
 use makima_agent::types::InlineStyle;
 use makima_agent::{SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle};
+use makima_domain::id::{MakimaId, RANDOM_BYTES};
 use makima_protocol::buffer::{
     BufferDiff, BufferSnapshot, BufferUpdate, Line, Span, Splice, Style,
 };
 use makima_protocol::method::{
     JOURNAL_START, SESSION_EVENT, WIN_COMMAND, WIN_OPEN, WIN_RESYNC, WIN_UPDATE,
 };
+use makima_protocol::ui::Asker;
 use makima_protocol::window::{WindowCommandParams, WindowId, WindowOpen, WindowUpdate};
 use makima_storage::{StateDir, input_history};
 use proptest::collection::vec;
@@ -88,6 +90,14 @@ impl Bridge {
     }
 }
 
+fn an_asker() -> Option<Asker> {
+    let id = MakimaId::from_parts(1, &[7; RANDOM_BYTES]);
+    Some(Asker {
+        session_id: Some(id),
+        agent: id.to_string().parse().unwrap(),
+    })
+}
+
 /// Lua's ends of a window.
 struct LuaWindow {
     buf: Arc<SharedBuf>,
@@ -97,6 +107,7 @@ struct LuaWindow {
 
 /// The UI's ends of a window.
 struct UiWindow {
+    asker: Option<Asker>,
     buf: Arc<SharedBuf>,
     config: FloatConfig,
     focus: bool,
@@ -110,6 +121,7 @@ fn lua_window(rows: &[&str], config: FloatConfig) -> (LuaWindow, UiAction) {
     let (event_tx, events) = flume::unbounded();
     let (commands, cmd_rx) = flume::unbounded();
     let open = UiAction::OpenWin {
+        asker: an_asker(),
         buf: Arc::clone(&buf),
         config,
         focus: true,
@@ -126,6 +138,7 @@ fn lua_window(rows: &[&str], config: FloatConfig) -> (LuaWindow, UiAction) {
 
 fn ui_window(action: UiAction) -> UiWindow {
     let UiAction::OpenWin {
+        asker,
         buf,
         config,
         focus,
@@ -136,6 +149,7 @@ fn ui_window(action: UiAction) -> UiWindow {
         panic!("{NOT_A_WINDOW}");
     };
     UiWindow {
+        asker,
         buf,
         config,
         focus,
@@ -218,6 +232,7 @@ fn window_opens_updates_and_closes_with_events_back() {
     assert_eq!(*ui.buf.read(), lines(&["one", "two"]));
     assert_eq!(ui.config, full_config());
     assert!(ui.focus);
+    assert_eq!(ui.asker, an_asker());
     assert!(!Arc::ptr_eq(&ui.buf, &lua.buf));
 
     let styled = SnapshotLine {
@@ -377,11 +392,13 @@ fn picker_reply_reaches_lua() {
     }];
     let (reply_tx, reply) = flume::bounded(1);
     let UiAction::OpenListPicker {
+        asker,
         id,
         items: shown,
         config,
         reply_tx,
     } = bridge.cross(UiAction::OpenListPicker {
+        asker: an_asker(),
         id: PICKER,
         items: items.clone(),
         config: PickerConfig::default(),
@@ -391,8 +408,8 @@ fn picker_reply_reaches_lua() {
         panic!("expected a picker");
     };
     assert_eq!(
-        (id, shown, config),
-        (PICKER, items, PickerConfig::default())
+        (asker, id, shown, config),
+        (an_asker(), PICKER, items, PickerConfig::default())
     );
     reply_tx.send(PickerResult::Delete(0)).unwrap();
     assert_eq!(reply.recv_timeout(HANG_GUARD), Ok(PickerResult::Delete(0)));
@@ -511,6 +528,7 @@ fn actions_without_a_reply_arrive_in_order() {
         UiAction::SetWindowTitle(TITLE.into()),
         UiAction::MessageLabelChanged(MessageLabel::Thinking),
         UiAction::Builtin {
+            asker: an_asker(),
             action: BuiltinAction::ModeMenu,
             anchor: Some(4),
         },
@@ -530,9 +548,10 @@ fn actions_without_a_reply_arrive_in_order() {
     assert!(matches!(
         next(),
         UiAction::Builtin {
+            asker,
             action: BuiltinAction::ModeMenu,
             anchor: Some(4)
-        }
+        } if asker == an_asker()
     ));
     assert!(matches!(next(), UiAction::WinRestView { scroll_top: 12 }));
 }
@@ -708,6 +727,7 @@ impl Waiting {
         for action in [
             UiAction::WinSaveView { reply_tx: view_tx },
             UiAction::OpenListPicker {
+                asker: None,
                 id: PICKER,
                 items: Vec::new(),
                 config: PickerConfig::default(),

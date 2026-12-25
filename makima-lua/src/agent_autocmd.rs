@@ -12,8 +12,8 @@ use futures_lite::future::or;
 use makima_agent::manager::GraphEvents;
 use makima_agent::session::{SessionEvent, SessionSubscription};
 use makima_agent::{
-    ActorEvent, ActorWorkIdentity, AgentEvent, AgentId, AgentManagerHandle, AgentRef, Answers,
-    CallRef, DoneReason, Envelope, TurnId, TurnOutcome,
+    ActorEvent, AgentEvent, AgentId, AgentManagerHandle, AgentRef, Answers, CallRef, DoneReason,
+    Envelope, TurnId, TurnOutcome,
 };
 use serde_json::{Value, json};
 
@@ -83,12 +83,10 @@ pub(crate) fn observe(lua: &Lua, manager: &AgentManagerHandle, tools: Option<Too
             tools,
             merge: Merge::default(),
         };
-        let mut idle = IdleFilter::default();
         while let Some(events) = feed.next().await {
             for (agent, event) in events {
                 let fired = match event {
-                    Observed::Actor(event) if idle.passes(&event) => actor_autocmd(*event),
-                    Observed::Actor(_) => None,
+                    Observed::Actor(event) => actor_autocmd(*event),
                     Observed::Tool(event) => envelope_autocmd(&event),
                 };
                 let Some((name, data)) = fired else {
@@ -279,27 +277,6 @@ fn fires(event: &AgentEvent) -> bool {
     )
 }
 
-/// Lets an actor's idle through only when work settled since the last one.
-/// A config-only commit passes through idle too, and an AgentIdle callback
-/// that changes config would otherwise wake itself forever.
-#[derive(Default)]
-struct IdleFilter(HashMap<AgentId, ActorWorkIdentity>);
-
-impl IdleFilter {
-    fn passes(&mut self, event: &ActorEvent) -> bool {
-        match event {
-            ActorEvent::Idle { agent_id, settled } => {
-                settled.is_some_and(|settled| self.0.insert(*agent_id, settled) != Some(settled))
-            }
-            ActorEvent::Close { agent_id, .. } => {
-                self.0.remove(agent_id);
-                true
-            }
-            _ => true,
-        }
-    }
-}
-
 fn add_parent(data: &mut Value, call: &CallRef) {
     if let Some(parent) = &call.parent {
         data[PARENT_TOOL_ID_KEY] = json!(parent);
@@ -363,8 +340,9 @@ fn actor_autocmd(event: ActorEvent) -> Option<(&'static str, Value)> {
                 "text": text,
             }),
         )),
-        ActorEvent::End(result) => {
+        ActorEvent::End { result, started } => {
             let mut data = result_json(&result);
+            data["started"] = started.into();
             let outcome = &result.outcome;
             if let TurnOutcome::Completed { reason, .. } = outcome {
                 data["reason"] = turn_end_reason(*reason)?.into();
@@ -376,10 +354,11 @@ fn actor_autocmd(event: ActorEvent) -> Option<(&'static str, Value)> {
             data["num_turns"] = outcome.num_turns().into();
             Some((TURN_END_EVENT, data))
         }
-        ActorEvent::Idle { settled, .. } => Some((
-            AGENT_IDLE_EVENT,
-            json!({ "settled": settled.map(|work| work.presentation_id) }),
-        )),
+        // A config-only commit passes through idle too, and an AgentIdle
+        // callback that changes config would otherwise wake itself forever.
+        ActorEvent::Idle { settled, .. } => {
+            settled.map(|work| (AGENT_IDLE_EVENT, json!({ "settled": work.presentation_id })))
+        }
         ActorEvent::Config(commit) => Some((
             CONFIG_CHANGED_EVENT,
             json!({
@@ -426,9 +405,9 @@ mod tests {
     use makima_agent::session::SessionEventPump;
     use makima_agent::test_util::MockBackend;
     use makima_agent::{
-        ActorWorkKind, AgentId, AgentLimits, CompactionStatus, ToolDoneEvent, ToolOutput, ToolRun,
-        ToolStartEvent, TurnCancellationReason, TurnFailure, TurnFailureKind, TurnId,
-        TurnProvenance, TurnResult,
+        ActorWorkIdentity, ActorWorkKind, AgentId, AgentLimits, CompactionStatus, ToolDoneEvent,
+        ToolOutput, ToolRun, ToolStartEvent, TurnCancellationReason, TurnFailure, TurnFailureKind,
+        TurnId, TurnProvenance, TurnResult,
     };
     use std::sync::Arc;
     use std::time::Duration;
@@ -440,16 +419,20 @@ mod tests {
 
     const DIAGNOSTIC: &str = "turn diagnostic";
     const CONTEXT_SIZE: u32 = 1_234;
+    const PRESENTATION: u64 = 1;
 
     fn ended(outcome: TurnOutcome) -> ActorEvent {
-        ActorEvent::End(TurnResult {
-            outcome,
-            text: String::new(),
-            output: Vec::new(),
-            provenance: TurnProvenance::default(),
-            duration_ms: 0,
-            background_calls: Vec::new(),
-        })
+        ActorEvent::End {
+            result: TurnResult {
+                outcome,
+                text: String::new(),
+                output: Vec::new(),
+                provenance: TurnProvenance::default(),
+                duration_ms: 0,
+                background_calls: Vec::new(),
+            },
+            started: true,
+        }
     }
 
     fn failed(kind: TurnFailureKind) -> TurnOutcome {
@@ -843,25 +826,33 @@ mod tests {
         assert_eq!(streams.settle(), ["ToolStart a", "ToolDone a"]);
     }
 
-    /// Idle after a config-only commit settles no new work, so only the idle
-    /// that follows new work fires AgentIdle.
-    #[test]
-    fn agent_idle_fires_once_per_settled_work() {
+    /// Idle after a config-only commit settles no work.
+    #[test_case(Some(PRESENTATION) ; "after_work")]
+    #[test_case(None ; "after_a_config_change")]
+    fn agent_idle_fires_only_for_settled_work(presentation: Option<u64>) {
         let agent_id = AgentId::generate();
-        let work = |presentation| {
-            Some(ActorWorkIdentity::new(
+        let settled = presentation.map(|presentation| {
+            ActorWorkIdentity::new(
                 agent_id,
-                makima_agent::ActorWorkKind::Control { operation_id: 0 },
+                ActorWorkKind::Control { operation_id: 0 },
                 presentation,
-            ))
-        };
-        let idle = |settled| ActorEvent::Idle { agent_id, settled };
-        let mut filter = IdleFilter::default();
-        let fired: Vec<_> = [idle(None), idle(work(1)), idle(work(1)), idle(work(2))]
-            .iter()
-            .map(|event| filter.passes(event))
-            .collect();
-        assert_eq!(fired, [false, true, false, true]);
+            )
+        });
+        let fired = actor_autocmd(ActorEvent::Idle { agent_id, settled });
+        let expected =
+            presentation.map(|presentation| (AGENT_IDLE_EVENT, json!({ "settled": presentation })));
+        assert_eq!(fired, expected);
+    }
+
+    #[test_case(true ; "ran")]
+    #[test_case(false ; "never_started")]
+    fn turn_end_says_whether_the_turn_started(ran: bool) {
+        let mut event = ended(failed(TurnFailureKind::Internal));
+        if let ActorEvent::End { started, .. } = &mut event {
+            *started = ran;
+        }
+        let (_, data) = actor_autocmd(event).unwrap();
+        assert_eq!(data["started"], ran);
     }
 
     /// A budget watchdog reads the whole bill off this one payload, so the keys

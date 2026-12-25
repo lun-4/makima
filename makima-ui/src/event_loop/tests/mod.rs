@@ -76,6 +76,7 @@ use makima_storage::store::StoreStatus;
 use crate::command_runtime::CommandRuntime;
 use crate::workers::WorkerLink;
 
+mod agent_tabs;
 mod bars;
 mod calls;
 mod commands;

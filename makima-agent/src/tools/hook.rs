@@ -12,8 +12,8 @@ use serde_json::Value;
 
 use super::registry::BoxFuture;
 use super::{CallOrigin, ToolContext, ToolOutputMode};
-use crate::AgentId;
 use crate::cancel::CancelToken;
+use crate::{AgentId, AgentRef};
 use makima_config::Permission;
 
 /// Fields of the value a [`HookStage::Output`] hook sees and returns.
@@ -82,6 +82,8 @@ pub struct HookCall<'a> {
     pub tool: &'a str,
     pub tool_id: &'a str,
     pub session_id: Option<&'a str>,
+    /// The agent that made the call. It grants no authority.
+    pub agent: Option<AgentRef>,
     pub origin: CallOrigin,
     pub output_mode: ToolOutputMode,
     pub authority: Authority,

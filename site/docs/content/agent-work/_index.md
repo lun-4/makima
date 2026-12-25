@@ -17,7 +17,7 @@ An open agent without a running instance is dormant. Loading a session restores 
 
 ### Restart
 
-When a saved session is reopened after a quit or crash, unfinished turns continue by default, including the root turn and any subagent turns. A queued `/compact` keeps its place in the queue. Messages held after an error stay in the queue until the user sends another message or cancels them. Makima requests a reply again if it was cut off while streaming. A resumable tool call runs or waits again. For example, `question` asks again and `task_wait` resumes waiting. For other in-flight calls, Makima sends the model this result instead of retrying the call:
+When a saved session is reopened after a quit or crash, unfinished turns continue by default, including the root turn and any subagent turns. A queued `/compact` keeps its place in the queue. Messages held after an error stay in the queue until the user sends another message or cancels them. Makima requests a reply again if it was cut off while streaming. A reply that was complete is kept and not requested again: a subagent that had answered and was waiting for its own subagents goes on waiting, and its parent gets the answer. A resumable tool call runs or waits again. For example, `question` asks again and `task_wait` resumes waiting. For other in-flight calls, Makima sends the model this result instead of retrying the call:
 
 > This tool call was interrupted when makima stopped. It may have partly run. Check the current state before retrying, then continue your task.
 
@@ -40,6 +40,8 @@ A tool call is saved when it starts and when it ends, and so is each call that `
 An older version of Makima refuses to open a session that has such records.
 
 If a write fails, the terminal UI shows an unsaved warning. Makima keeps the records in memory and retries while agents keep working. If any records remain unsaved at quit, Makima warns before exiting. Unsaved records may be lost on exit or crash.
+
+One saved record holds at most 63 MiB, of which 32 MiB can be images. Makima saves larger images in a smaller size. Editing a file of more than about 20 MiB can pass that, because the record of an edit holds the file before and after the change. Makima then saves a note with the size in place of the longest text, or of both versions of the file. The running session keeps everything, so you see the note only after you open the session again.
 
 ## Rewind
 
@@ -72,7 +74,7 @@ An ordinary message starts work on an idle agent or joins compatible work that s
 
 A queued configuration change, working-directory change, control operation, or explicitly queued turn keeps later messages from joining earlier work. Those messages receive a new turn ID. What Makima refreshes by itself does not separate them: a message still joins the running turn after a provider has told more about the current model. Messages and attachments stay separate. Instructions consumed after a turn starts use the `<user-interrupt>` wrapper; its initial input remains an ordinary user message.
 
-Acceptance does not mean the model has received the message. The TUI, the web page and the Android app list pending messages above the input, and say of each whether it goes in at the next step or after this turn. There you can delete it, or take it back into the empty input to edit it, with its images where the client takes images. In the TUI, `/queue` moves to the list, `Enter` deletes and `e` edits. Removing one message does not cancel its turn or other messages in that turn. A stale queue selection cannot remove a different message after consumption. Queue limits reject further input without cancelling accepted work.
+Acceptance does not mean the model has received the message. The TUI, the web page and the Android app list pending messages above the input, and say of each whether it goes in at the next step or after this turn. There you can delete it, or take it back into the empty input to edit it, with its images where the client takes images. In the TUI, `/queue` moves to the list, `Enter` deletes and `e` edits. Removing one message does not cancel its turn or other messages in that turn. A message that waits for its own turn, for example after a mode change or behind `/compact`, can be removed until that turn starts. The mode change stays. If it is too late, Makima says so. The output of a `!` command that the removed message would have carried waits for the next message you send; messages already in the queue do not get it. A stale queue selection cannot remove a different message after consumption. Queue limits reject further input without cancelling accepted work.
 
 In the TUI, a failed turn or compaction holds the agent's queued user messages. They stay visible in the queue. The next message releases them in order and starts a separate turn behind them. Cancelling the agent discards the held messages. A message that had already joined the failed turn goes into the conversation instead, and the model reads it with the next turn.
 
@@ -90,7 +92,7 @@ Reset and new-session operations remain session-wide. The Lua `makima.session.*`
 
 ## Cancellation
 
-UI cancellation stops the viewed agent's current work and removes its ordinary messages already pending when cancellation is accepted. Descendants, siblings, pending child reports, queued configuration and control operations, and later messages survive. If no work is active, cancellation clears only pending ordinary messages.
+UI cancellation stops the viewed agent's current work and removes its ordinary messages already pending when cancellation is accepted. Descendants, siblings, pending child reports, queued configuration and control operations, and later messages survive. If no work is active, cancellation clears only pending ordinary messages. A subagent reports its cancelled turn to its parent, but not your messages that never ran.
 
 In a [thread of ukai](/docs/ukai/#what-you-wrote-stays), stopping first takes back the messages that still wait, and they are in the input again. Those that you sent from another device come back too, on the device where you stop.
 

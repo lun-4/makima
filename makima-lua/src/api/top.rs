@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use makima_agent::AgentRef;
 use makima_domain::id::MakimaId;
 use makima_lua_macro::{lua_class, lua_fn, lua_table};
 use mlua::{Function, Lua, RegistryKey, Result as LuaResult, Value};
@@ -26,9 +27,9 @@ use crate::api::util::lua_serde::{LuaJson, from_lua_serde, into_lua_serde};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::orchestration::plugin_authority;
 use crate::runtime::{
-    DeferQueue, DeferredCallback, TaskScope, bind_plugin_owner, committed_plugin_generation,
-    deny_delegated_registration, in_delegated_tool, loading_plugin_generation,
-    validate_plugin_effect,
+    DeferQueue, DeferredCallback, TaskScope, bind_plugin_owner, calling_agent,
+    committed_plugin_generation, deny_delegated_registration, in_delegated_tool,
+    loading_plugin_generation, lock_cell, validate_plugin_effect,
 };
 
 const HOST_NOTICE_SOURCE: &str = "makima";
@@ -309,7 +310,16 @@ fn notify(
     let Some(level) = level.map_or(Some(NoticeLevel::default()), |NotifyLevel(level)| level) else {
         return Ok((Some(true), None));
     };
-    try_pair!(deliver_notice(lua, tx.as_ref(), &plugin, msg, level, opts));
+    let caller = calling_agent(lua);
+    try_pair!(deliver_notice(
+        lua,
+        tx.as_ref(),
+        &plugin,
+        caller,
+        msg,
+        level,
+        opts
+    ));
     Ok((Some(true), None))
 }
 
@@ -355,7 +365,8 @@ fn deliver_host(lua: &Lua, msg: String, level: NoticeLevel, opts: Option<NotifyO
     let tx = lua
         .app_data_ref::<flume::Sender<UiAction>>()
         .map(|tx| tx.clone());
-    if let Err(error) = deliver_notice(lua, tx.as_ref(), HOST_NOTICE_SOURCE, msg, level, opts) {
+    if let Err(error) = deliver_notice(lua, tx.as_ref(), HOST_NOTICE_SOURCE, None, msg, level, opts)
+    {
         tracing::warn!(%error, "host notice failed");
     }
 }
@@ -364,6 +375,7 @@ fn deliver_notice(
     lua: &Lua,
     tx: Option<&flume::Sender<UiAction>>,
     plugin: &str,
+    caller: Option<AgentRef>,
     msg: String,
     level: NoticeLevel,
     opts: Option<NotifyOpts>,
@@ -383,7 +395,8 @@ fn deliver_notice(
         // authority when a delegated tool notifies; its own timers must work.
         // A handler from a copy still loading runs unbound, so what it
         // registers belongs to that copy and goes if its load fails.
-        let _scope = TaskScope::detached(lua);
+        let scope = TaskScope::detached(lua);
+        lock_cell(scope.handle()).caller = caller;
         let owner = plugin_authority(lua, owner_plugin.clone());
         if owner.is_alive() && generation == committed_plugin_generation(lua, &owner_plugin) {
             bind_plugin_owner(lua, owner_plugin, owner)?;
@@ -428,6 +441,10 @@ fn deliver_notice(
 /// handler raises an error, the error is logged and the default runs too,
 /// so the user still sees the notice. Unloading the plugin that installed
 /// the handler also restores the default.
+///
+/// The handler runs for the agent whose code gave the notice, so a window it
+/// opens goes to the tab of that agent, or nowhere if the tab is closed. Use
+/// `makima.ui.toast` to show a notice whichever tab is on screen.
 ///
 /// @param handler function|nil Handler `function(msg, level, opts?)`, or nil. Return `false` from it to decline a notice.
 /// @return (boolean|nil, string|nil) true, or nil and an error. Returns nil and an error when called from a delegated tool handler.

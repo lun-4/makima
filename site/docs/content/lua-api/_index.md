@@ -417,6 +417,10 @@ handler raises an error, the error is logged and the default runs too,
 so the user still sees the notice. Unloading the plugin that installed
 the handler also restores the default.
 
+The handler runs for the agent whose code gave the notice, so a window it
+opens goes to the tab of that agent, or nowhere if the tab is closed. Use
+`makima.ui.toast` to show a notice whichever tab is on screen.
+
 **Parameters:**
 
 - `{handler}` (`function|nil`) Handler `function(msg, level, opts?)`, or nil. Return `false` from it to decline a notice.
@@ -1033,7 +1037,9 @@ return end` keeps a listener on roots). `"TurnStart"` adds `turn_id`,
 `text` (the message that started the turn, empty when child results or the
 mailbox started it), `origin` and `selection`; `"TurnEnd"` carries the same fields as
 `AgentTurn:result` plus `reason`, `cost`, `list_cost`, `context_size`,
-`context_window` and `num_turns`; `"AgentIdle"` fires once work (a turn,
+`context_window`, `num_turns` and `started`, which is false for a turn that
+ended before it ran, like a queued message the user deleted. Such a turn
+had no `"TurnStart"`; `"AgentIdle"` fires once work (a turn,
 a compaction) settled, not after a config change alone, and adds `settled`;
 `"ConfigChanged"` adds `generation`, `selection` and `mode` (a `selection`
 is the model as `Agent:config` reports it);
@@ -1470,10 +1476,13 @@ and the other provider events, and returns false once the call is over.
 `stream` returns `{ message, usage, stop_reason }`. A failure returns nil
 plus an error: `{ kind = "config", message }` is a configuration error,
 such as a missing key or setting, and is not retried; a table with
-`status`, `message` and optional `retry_after` seconds is an API error,
-and `overflow = true` on it says the request does not fit the model's
-context, which the host answers by compacting instead of retrying;
-anything else is a transport error. An error is retried only when it
+`status`, `message` and optional `retry_after` seconds is an API error;
+anything else is a transport error. `overflow = true` on an API error says
+the request does not fit the model's context. The host never retries such
+an error, whatever `retry` says, and does not compact because of it: the
+turn fails with the error kind `context_overflow`. A compaction strategy
+gets that kind from `AgentTurn:wait` when a request of its helper does not
+fit, and can try again with less. Any other error is retried only when it
 names `retry`: `rate_limit`, `transient`, `connect`, `timeout` or `none`.
 The bundled `http.classify` names it from the status or the
 `makima.net.send` failure. A bare string and a raised error are not
@@ -2209,7 +2218,8 @@ Agent:latest_turn({ctx})
 ```
 
 Read the most recently admitted turn, including turns the runtime admitted
-to deliver a child's result.
+to deliver a child's result. It passes over a message of the user that was
+deleted or cancelled before it ran.
 
 **Parameters:**
 
@@ -2421,7 +2431,7 @@ A failed reactivation admits no turn.
 
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
 - `{message}` (`string`) User message (text only).
-- `{opts}` (`table`) Required `when` ("idle", "join" or "queue"). `existing_only` (join only) joins compatible work or returns busy without starting a turn. `after_turn` (idle only) must match the latest terminal turn, including failure or cancellation.
+- `{opts}` (`table`) Required `when` ("idle", "join" or "queue"). `existing_only` (join only) joins compatible work or returns busy without starting a turn. `after_turn` (idle only) must match the latest turn that ran, including failure or cancellation.
 
 **Returns:** ([`AgentTurn?`](#makima-agent-AgentTurn), `string?`) Exact-turn ticket, or an admission error. Bounded inbox rejection does not cancel accepted work.
 
@@ -2784,7 +2794,7 @@ Alias for `create_autocmd("AgentClosed", { agent = self, callback = handler })`.
 Agent:tool_transition({ctx}, {name}, {reduce})
 ```
 
-Reduce actor-ordered facts for your opt-in tool on a pinned TUI root with a live session lease. The synchronous reducer must not yield. It receives {facts, latest, plan, faulted, closing, record}; facts are exposed {turn, scope}, settled {turn, outcome}, or stopped {reason}. latest is the latest settled turn ID. record:read(key) and record:write(key, table) are bounded, lease-checked sidecar operations valid only inside the reducer. A missing record returns nil without an error. Return {revision, scope} to publish an active revision, or nil to disarm and detach. This does not attach a detached tool. A failed reducer disarms the attachment.
+Reduce actor-ordered facts for your opt-in tool on a pinned TUI root with a live session lease. The synchronous reducer must not yield. It receives {facts, latest, plan, faulted, closing, record}; facts are exposed {turn, scope}, settled {turn, outcome}, or stopped {reason}. latest is the ID of the latest settled turn that ran. record:read(key) and record:write(key, table) are bounded, lease-checked sidecar operations valid only inside the reducer. A missing record returns nil without an error. Return {revision, scope} to publish an active revision, or nil to disarm and detach. This does not attach a detached tool. A failed reducer disarms the attachment.
 
 **Parameters:**
 
@@ -8119,6 +8129,29 @@ Functions for building interactive UI. Create buffers to hold
 content, open floating or split windows to display them, highlight
 code, render markdown, and show status hints.
 
+`open_win`, `open_list_picker` and `action` act in the tab of the agent
+that the calling code runs for:
+
+- the agent that made the call, for a tool handler, its `start` callback,
+  and the slot layers and pre-tool-call hook around it
+- the agent of the chat in front, if it is awake, for a command and a keymap
+- the agent of its `ctx`, for an event or state callback and a compaction
+  strategy
+- the same agent, for what these start with `makima.async.run`, for the
+  `makima.set_notify_handler` handler that takes their notice, and for an
+  event that a tool fires with `makima.api.exec_autocmds`
+
+If another tab is on screen, what opens waits in its own tab. A window that
+opens with the focus, or a list, marks that tab as needing input. If the
+tab is closed or replaced first, nothing opens: `win:recv()` returns a
+`close` event, `open_list_picker` returns `{ type = "close" }`, and `action`
+still returns `true`.
+
+All other code acts in the tab on screen, such as a timer, a
+`makima.defer_fn` callback, the `restore` of a tool, a click, the callback
+of a list picker or toast, and an event without `ctx`, also one that a
+plugin fires outside a tool.
+
 ```lua
 local buf = makima.ui.buf()
 buf:line("hello from my plugin!")
@@ -8600,6 +8633,10 @@ The menu actions open the menu next to `opts.anchor`, one of your
 none, the menu opens at the bottom left. Pressing the anchor again
 closes the menu.
 
+The action runs in the tab of the agent that asked, see [`makima.ui`](#makima-ui).
+`plan_submit` submits the plan of that agent, also when another chat is in
+front. From a tool, it returns an error when the agent has no plan yet.
+
 For slash commands rather than keybound actions, see
 `makima.api.run_command`.
 
@@ -8670,6 +8707,8 @@ makima.ui.open_editor({path})
 Opens {path} in the user's `$EDITOR` (e.g. vim, nano) and waits for
 it to close. This suspends the TUI while the editor is running.
 Returns the editor's exit code so you can check if the user saved.
+The editor takes the whole terminal, whichever tab is on screen. A
+relative {path} starts at the working directory of the agent that asked.
 
 The user edits a copy, and the changes are written to {path} when the
 editor closes. A file over 8 MiB or one that is not UTF-8 text is refused
@@ -8704,6 +8743,8 @@ decides. Items are ranked by match score with matched characters
 highlighted, exactly like the built-in pickers. Filter edits keep the
 current row instead of jumping to the best match.
 
+The dialog opens in the tab of the agent that asked, see [`makima.ui`](#makima-ui).
+
 An item's optional `age` field is a timestamp from `makima.time.now` or
 `makima.time.at`, not an elapsed duration. The host renders it as a live
 delta (for example `9s` or `4d 7h 23m 9s`) and refreshes it about once
@@ -8723,7 +8764,7 @@ age follows the detail.
   - `on_change` (`function`) `on_change(item, index)` with the original item and its 1-based index, fired when the selection moves.
   - `on_timeout` (`function`) `on_timeout()` when the idle window elapses.
 
-**Returns:** (`table`) `{ type = "choice", index = n }` with the 1-based index of the chosen item, `{ type = "delete", index = n }` when the user presses Ctrl+D twice on an item (the first press shows the notice "Press Ctrl+D again to delete"), or `{ type = "close" }` when dismissed with Esc or Ctrl+C, or when the UI channel drops mid-pick.
+**Returns:** (`table`) `{ type = "choice", index = n }` with the 1-based index of the chosen item, `{ type = "delete", index = n }` when the user presses Ctrl+D twice on an item (the first press shows the notice "Press Ctrl+D again to delete"), or `{ type = "close" }` when dismissed with Esc or Ctrl+C, or when its tab or the UI goes away.
 
 **Example:**
 
@@ -8745,6 +8786,8 @@ makima.ui.open_win({buf}, {opts})
 Opens a floating or split window that displays the contents of {buf}.
 Returns a Win handle you can use to receive events, update layout,
 and close the window when you are done.
+
+The window opens in the tab of the agent that asked, see [`makima.ui`](#makima-ui).
 
 A window to browse, pick or read something should name its `kind`. The
 host then sizes it to its buffer and centers it by the same rule as the

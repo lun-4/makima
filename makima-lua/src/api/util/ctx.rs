@@ -201,6 +201,14 @@ impl LuaCtx {
         }
     }
 
+    /// The agent whose call a `start` callback previews.
+    pub(crate) fn start_target(&self) -> Option<&AgentRef> {
+        match &self.caps {
+            Caps::Start { target, .. } => target.as_ref(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn validate_origin(&self, lua: &mlua::Lua) -> Result<(), String> {
         if matches!(self.caps, Caps::Trusted { .. }) {
             return self.trusted(lua).map(|_| ());

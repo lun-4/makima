@@ -12,8 +12,9 @@ use crate::orchestration::{PluginAuthority, TrustedTarget, plugin_authority};
 use makima_agent::calls::CallStatus;
 use makima_agent::cancel::CancelToken;
 use makima_agent::manager::AgentIncarnation;
-use makima_agent::{CallFeed, CurrentManagedTurn, SharedBuf};
+use makima_agent::{AgentRef, CallFeed, CurrentManagedTurn, SharedBuf};
 use makima_domain::LockExt;
+use makima_protocol::hello::ClientId;
 use mlua::{Function, Lua, RegistryKey, Value as LuaValue};
 use std::future::Future;
 use std::rc::Rc;
@@ -39,6 +40,7 @@ pub(crate) struct PendingAsyncTask {
     pub command_depth: u8,
     pub command_invocation: Option<CommandTaskInvocation>,
     pub pinned_target: Option<TrustedTarget>,
+    pub caller: Option<AgentRef>,
     pub call: TaskCall,
 }
 
@@ -60,6 +62,8 @@ pub(crate) enum TaskCall {
         event: Arc<str>,
         depth: u8,
         incarnation: Option<Result<AgentIncarnation, String>>,
+        /// Whose key or click led to the event.
+        client: Option<ClientId>,
     },
 }
 
@@ -328,8 +332,10 @@ pub(super) fn spawn_async_task(
         cell.command_depth = task.command_depth;
         cell.command_invocation = task.command_invocation;
         cell.pinned_target = task.pinned_target;
-        if let TaskCall::Event { depth, .. } = &task.call {
+        cell.caller = task.caller;
+        if let TaskCall::Event { depth, client, .. } = &task.call {
             cell.event_depth = *depth;
+            cell.client = *client;
         }
         if let Some(owner) = &task.owner {
             let owner_handle = Arc::clone(&owner.0);

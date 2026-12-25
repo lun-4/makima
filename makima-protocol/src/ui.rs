@@ -47,6 +47,16 @@ pub enum BuiltinAction {
     HistoryNext,
 }
 
+/// The agent that a plugin asked for, when one did. What it opens belongs to
+/// that agent's session, and the agent waits in it for the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Asker {
+    /// Absent when the session was not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<MakimaId>,
+    pub agent: AgentId,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum UiAction {
@@ -62,6 +72,8 @@ pub enum UiAction {
         label: MessageLabel,
     },
     Builtin {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asker: Option<Asker>,
         action: BuiltinAction,
         /// Handle of the bar item a menu opens next to.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -114,6 +126,8 @@ pub struct WinView {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListPicker {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asker: Option<Asker>,
     /// Names the picker in [`PickerEventParams`].
     pub picker: u64,
     pub items: Vec<PickerItem>,

@@ -674,7 +674,7 @@ fn restored_subagents_keep_age_and_context_and_are_finished(with_turn: bool) {
     register_restored_child(&mut app, child_id, root, KEY, LABEL);
     let turn: TurnId = OLD_TURN.parse().unwrap();
     if with_turn {
-        push_turn_result(&mut app, child_id, turn, CONTEXT_SIZE);
+        push_turn_result(&mut app, child_id, turn, CONTEXT_SIZE, COMPLETED);
     }
     app.restore_display();
 
@@ -714,6 +714,27 @@ fn restored_subagents_keep_age_and_context_and_are_finished(with_turn: bool) {
             ("old task", 0)
         ]
     );
+}
+
+/// A removed message leaves a result too, which knows no context.
+#[test]
+fn a_message_that_never_ran_keeps_the_restored_context() {
+    const CONTEXT_SIZE: u32 = 4200;
+    let mut app = test_app();
+    let root = bind_test_session_root(&mut app);
+    let child = AgentId::generate();
+    register_restored_child(&mut app, child, root, "restored-sub", "old task");
+    let removed = StoredTurnStatus::Cancelled {
+        reason: StoredCancellationReason::User,
+    };
+    for agent in [root, child] {
+        push_turn_result(&mut app, agent, TurnId::generate(), CONTEXT_SIZE, COMPLETED);
+        push_turn_result(&mut app, agent, TurnId::generate(), 0, removed.clone());
+    }
+    app.restore_display();
+    for chat in &app.chats {
+        assert_eq!(chat.context_size, CONTEXT_SIZE);
+    }
 }
 
 #[test]

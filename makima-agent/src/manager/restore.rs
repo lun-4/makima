@@ -3,6 +3,7 @@ use super::types::{AgentLimits, AgentMetadata, AgentResidency, GraphLifecycle};
 use super::{AgentManagerHandle, Node};
 use crate::actor::delivery::{ChildDelivery, DeliveryRejection};
 use crate::actor::{TurnProvenance, TurnResult};
+use crate::agent::saved_answer;
 use crate::journal::{JournalChange, JournalCommit, SessionJournal};
 use crate::{
     AgentId, HistorySnapshot, TurnCancellationReason, TurnFailure, TurnFailureKind, TurnId,
@@ -225,6 +226,63 @@ impl AgentManagerHandle {
         })
     }
 
+    /// Waits until recovery has reactivated those of {children} that report
+    /// to their parent and have an unfinished turn, or has failed that turn.
+    /// Until then such a child has no ticket that its parent could wait for.
+    /// Held input does not count: it waits for the user, and recovery does not
+    /// fail it when the child cannot come back.
+    pub(crate) async fn wait_for_restored_children(&self, children: &[AgentId]) {
+        for (child, turn) in self.restoring_children(children) {
+            let target = self.reference(child);
+            let restored = self.wait_for_restored_turn(&target, turn, |reference| {
+                self.resolve_result_payload(reference)
+            });
+            if let Err(error) = restored.await {
+                warn!(agent_id = %child, %turn, %error, "restored child could not be waited for");
+            }
+        }
+    }
+
+    fn restoring_children(&self, children: &[AgentId]) -> Vec<(AgentId, TurnId)> {
+        let dormant: Vec<_> = {
+            let graph = self.lock_graph();
+            children
+                .iter()
+                .filter(|child| {
+                    graph
+                        .nodes
+                        .get(child)
+                        .is_some_and(|node| node.lifecycle == GraphLifecycle::Dormant)
+                })
+                .collect()
+        };
+        if dormant.is_empty() {
+            return Vec::new();
+        }
+        let view = match self.0.journal.snapshot().fold() {
+            Ok(view) => view,
+            Err(error) => {
+                warn!(%error, "restored children could not be read");
+                return Vec::new();
+            }
+        };
+        dormant
+            .into_iter()
+            .filter(|child| {
+                view.agents
+                    .get(child)
+                    .and_then(|record| record.spec.as_ref())
+                    .is_some_and(|spec| spec.auto_deliver && !spec.silent)
+            })
+            .filter_map(|child| {
+                let scope = view.scopes.get(&Some(*child))?;
+                let mut admitted = scope.admitted.iter();
+                let (turn, _) = admitted.rfind(|(_, origin)| !scope.holds_input(origin))?;
+                Some((*child, *turn))
+            })
+            .collect()
+    }
+
     pub(super) fn settle_pending_continuations(
         &self,
         agent_id: AgentId,
@@ -256,6 +314,7 @@ impl AgentManagerHandle {
                 .then_some((parent, record.label.as_ref()))
         });
         let child = view.is_child(agent_id);
+        let history = snapshot.histories.get(&agent_id);
         let mut held = false;
         let mut count = 0;
         for (&turn, origin) in &scope.admitted {
@@ -271,7 +330,9 @@ impl AgentManagerHandle {
             }
             let result = TurnResult {
                 outcome: outcome(turn),
-                text: String::new(),
+                text: history
+                    .and_then(|history| saved_answer(history, &self.0.journal, turn))
+                    .unwrap_or_default(),
                 output: Vec::new(),
                 provenance: TurnProvenance {
                     origin: origin.clone().into(),
@@ -298,7 +359,13 @@ impl AgentManagerHandle {
             let terminal = self
                 .0
                 .journal
-                .stage_terminal(None, result.clone(), None, scope.generation)
+                .stage_terminal(
+                    None,
+                    result.clone(),
+                    self.0.result_store.lock_unpoisoned().clone(),
+                    scope.generation,
+                    Vec::new(),
+                )
                 .map_err(|error| ManagerError::Persistence(error.to_string()))?;
             if let Some((parent, label, work)) = report {
                 let delivery = Arc::new(ChildDelivery {

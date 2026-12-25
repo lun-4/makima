@@ -1122,11 +1122,13 @@ export type BuiltinAction =
   | "history_prev"
   | "history_next";
 
+export type Asker = { session_id?: MakimaId; agent: AgentId };
+
 export type UiAction =
   | { type: "notice"; text: string; level: NoticeLevel }
   | { type: "set_window_title"; title: string }
   | { type: "message_label_changed"; label: MessageLabel }
-  | { type: "builtin"; action: BuiltinAction; anchor?: number }
+  | { type: "builtin"; asker?: Asker; action: BuiltinAction; anchor?: number }
   | { type: "focus_agent"; agent: AgentId }
   | { type: "win_rest_view"; scroll_top: number }
   | { type: "win_save_view" }
@@ -1138,7 +1140,7 @@ export type UiAction =
 
 export type WinView = { scroll_top: number; line_count: number; height: number; auto_scroll: boolean };
 
-export type ListPicker = { picker: number; items: Array<PickerItem>; title?: string; footer?: Array<[string, string]>; cursor?: number; submit_keys: Array<KeyEvent>; notify_initial: boolean; timeout_ms?: number };
+export type ListPicker = { asker?: Asker; picker: number; items: Array<PickerItem>; title?: string; footer?: Array<[string, string]>; cursor?: number; submit_keys: Array<KeyEvent>; notify_initial: boolean; timeout_ms?: number };
 
 export type PickerItem = { label: string; detail?: string; section?: string; section_detail?: string; since_ms?: number };
 
@@ -1230,7 +1232,7 @@ export type WindowConfigPatch = { content_rows?: number; width?: Dimension; heig
 
 export type Size = { width: number; height: number };
 
-export type WindowOpen = { win: WindowId; config: WindowConfig; focus: boolean; buffer: BufferSnapshot; sized_by: ClientId; size?: Size };
+export type WindowOpen = { asker?: Asker; win: WindowId; config: WindowConfig; focus: boolean; buffer: BufferSnapshot; sized_by: ClientId; size?: Size };
 
 export type WindowUpdate = { win: WindowId; update: BufferUpdate };
 

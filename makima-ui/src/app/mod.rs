@@ -2254,8 +2254,18 @@ impl App {
             .is_some_and(|ended| !ended.is_disconnected())
     }
 
-    fn submit_plan(&mut self) -> Vec<Action> {
-        if self.focused_plan_path().is_none() {
+    /// Shows the plan of {agent} in its chat for review, or without one, that
+    /// of the chat in front.
+    pub(crate) fn submit_plan(&mut self, agent: Option<AgentId>) -> Vec<Action> {
+        let has_plan = match agent {
+            Some(agent) if self.chat_key(agent).is_some() => {
+                let config = self.agent_config(agent);
+                config.is_some_and(|config| config.plan_path().is_some())
+            }
+            Some(_) => self.state.plan.path().is_some(),
+            None => self.focused_plan_path().is_some(),
+        };
+        if !has_plan {
             self.notify(Notice::warn(FLASH_NO_PLAN));
             return vec![];
         }
@@ -2263,7 +2273,7 @@ impl App {
             self.notify(Notice::warn(PLAN_EDIT_RUNS));
             return vec![];
         }
-        match self.selected_agent_id() {
+        match agent.or_else(|| self.selected_agent_id()) {
             Some(agent) => vec![Action::ReadPlan(agent)],
             None => vec![],
         }
@@ -2342,7 +2352,7 @@ impl App {
                     }
                 };
             }
-            BuiltinAction::PlanSubmit => return self.submit_plan(),
+            BuiltinAction::PlanSubmit => return self.submit_plan(None),
             BuiltinAction::EditInput => return vec![Action::EditInputInEditor],
             BuiltinAction::PopQueue => self.pop_newest_queued(),
             BuiltinAction::PrevChat => self.active_chat = self.active_chat.saturating_sub(1),
@@ -4168,6 +4178,11 @@ impl App {
     /// session status.
     pub(crate) fn awaiting_input(&self) -> bool {
         self.permission_active() || !self.pending_auth.is_empty() || self.question_active()
+    }
+
+    /// True when a plugin window or list that an agent opened has the keys.
+    pub(crate) fn plugin_window_awaited(&self) -> bool {
+        self.float_mgr.is_awaited() || (self.lua_picker.is_open() && self.lua_picker.awaited)
     }
 
     /// A modal overlay (e.g. the `/model` picker) is open. Neither the

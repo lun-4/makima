@@ -162,6 +162,10 @@ impl HistoryBatch<'_> {
         self.history.push(message);
     }
 
+    pub(crate) fn push_unfinished_reply(&mut self, reply: Message, prompt: Message) {
+        self.history.push_unfinished_reply(reply, prompt);
+    }
+
     pub fn rewind_to(&mut self, end: MakimaId) -> Option<Arc<str>> {
         self.history.rewind_to(end)
     }

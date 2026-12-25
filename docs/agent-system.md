@@ -103,6 +103,10 @@ Each fact has one write path. The journal derives the title from the first root 
 
 One `SessionWriter` in `makima-agent` serves each open saved session. The journal submits typed records to it. Frontends never append session records directly. The writer assigns sequence numbers in arrival order, appends batches to `sessions/<id>.jsonl`, and fsyncs once per batch. Turn completion, rewind, configuration changes, and spawns wait for durability. Streaming and presentation updates can enqueue without waiting. The writer holds no state mutex during I/O. Failed writes retain records for retry and return errors to waiting callers. See [Session storage](../site/docs/content/agent-work/_index.md#session-storage) for the TUI warning.
 
+Every store has the same limit for a record, `MAX_RECORD_BYTES`, so a session saved on the host can be read through a storage server. It counts the record as a message to the server carries it, with the escapes of the JSON around it. Images have a smaller budget inside it, `IMAGE_BYTES_PER_CALL`. A call that does not arrive within its timeout is sent again forever, and keeps every later record from being saved. Images can shrink for a slow link, where a text would be lost. The writer saves less of a record that is over either (`session/writer/oversize.rs`): it cuts the longest texts, or both files of a diff, leaves a note with their size, and then shrinks the images. When a record holds only small texts, whole tool outputs and tool inputs give way. A record is never dropped, since a later one can name its ids: a fork whose target is missing makes the session unreadable. Every tool call keeps its result, and what a provider signed stays as it is. Only the saved record changes, so the running session keeps the originals until a restart.
+
+The writer fits a record before it sends it, so no store of today refuses one as too large. Should one do it, a plain append still goes on: the writer splits a call of several records, and halves a record that is refused alone. This covers plain appends only. A refused fork, recovery or agent revision fails alone, and its caller gets the error. A refused first publication of a session ends the writer, and so does a record with nothing left to cut.
+
 Compaction and rewind leave prior records intact. The reader ignores a torn final line, which the writer truncates before appending. Opening a v2 log migrates it to v3 once and archives the original. There is no downgrade path. The v3 header starts with an empty feature set. Unknown versions, unsupported features, and complete records with unsupported schemas fail loading. A new kind of record needs no feature gate, because a build that does not know it refuses to load the session and changes nothing. The PR that adds it says that older builds cannot open such sessions. A named feature is required for a change that older builds would read without noticing.
 
 ### Opening and continuing a session
@@ -113,7 +117,7 @@ A session the store does not have is not saved before `SessionJournalSnapshot::h
 
 `PreparedSession::publish` installs the prepared state and returns a `SessionHandle`. `SessionHandle::activate` releases recovered runners after the frontend installs its routing and presentation. The TUI uses the phases separately for tab replacement. `reuse` transfers saved session resources for same-session replacement, and `close` shuts down the runtime.
 
-Recovery rebuilds runtime providers, tools, permissions, and authority from current registrations and saved state. It continues unfinished turns with their recorded turn IDs, including child turns and parents waiting on them. It requests a cut-off streaming reply again. It reissues only in-flight tool calls marked resumable and inserts an interruption result for the rest. `MAKIMA_CONTINUE_ALL_AGENTS=0` records unfinished turns as `Interrupted` instead. See [Restart](../site/docs/content/agent-work/_index.md#restart) for the user-visible notice and tool result.
+Recovery rebuilds runtime providers, tools, permissions, and authority from current registrations and saved state. It continues unfinished turns with their recorded turn IDs, including child turns and parents waiting on them. It requests a cut-off streaming reply again, but not a reply that was saved (see [Answers saved before a restart](#answers-saved-before-a-restart)). It reissues only in-flight tool calls marked resumable and inserts an interruption result for the rest. `MAKIMA_CONTINUE_ALL_AGENTS=0` records unfinished turns as `Interrupted` instead. See [Restart](../site/docs/content/agent-work/_index.md#restart) for the user-visible notice and tool result.
 
 Child result and delivery records key by `(AgentId, TurnId)`. Recovery reconstructs pending deliveries but does not deliver a consumed or withdrawn result again. This is independent of best-effort presentation events.
 
@@ -122,6 +126,22 @@ Background calls use `StateChange::BackgroundCall` records, keyed by `CallScope:
 A restored call result never starts a turn or reactivates an agent, so that opening a session runs nothing because of it. `ActorState::delivery_wakes` skips it, while child reports wake their parent as before. The first turn of the root after a restart adds a note that lists the open descendants that hold a restored result. It is built from the journal at that moment, and a process-wide set of session ids keeps it from repeating when the same process opens the session again. It leaves out agents with an unfinished turn, which see their results in that turn.
 
 `/reload-context` can run from any agent. It reloads the session's recorded context and journals it on the root. Children retain the system prompt resolved at spawn.
+
+### Answers saved before a restart
+
+A final reply is saved at once. The result of its turn follows only after the steps that can still extend the turn: joined messages, the check for required output, and the wait for reporting children, which can take many minutes. A turn that a restart stops in between goes on with these steps. `History::saved_answer` finds the reply, the result takes its text from there, and no request goes out unless one of the steps needs one. The compaction that a long reply calls for waits for that request too, and so do the errors of the setup and the preparation of the provider. A subagent that cannot be reactivated fails its turn, and the failure carries the saved answer.
+
+Nothing in a saved reply says why it ended or which turn it belongs to. A message at the end of a history counts as the answer of the turn that continues under three rules:
+
+- A reply that the turn goes on from, because the token limit cut it off or because it was empty after tool calls, is saved in one record with the prompt for the next request (`History::push_unfinished_reply`).
+- The reply must be newer than the turn. The oldest `TurnInput` record of the turn names the message before its input. A turn that a child report started has added nothing until it takes the report, and the reply at the end is then from an earlier turn.
+- The last request must have held every message but the reply (`ConversationState::sent`). An MCP prompt can end with an assistant message, which looks like a reply but was never asked for.
+
+One case passes all three rules without being an answer: an MCP prompt that is a single assistant message, sent right after a turn that failed once its request was out, when makima stops before the request of the prompt goes out. The history looks the same as after a resend. The prompt then ends its turn as its own answer. Text that a user typed cannot get there, because it is a user message.
+
+Makima versions before these rules wrote the cut-off reply and its prompt as two records, one right after the other. If such a version died between the two, its reply counts as the answer. This is the cheap mistake: the user sees a reply that breaks off and can send a message or `/resend`, while the other choice would repeat every finished answer in older files.
+
+Recovery reactivates parents before their children. A dormant child has no ticket, so `join_children` first waits until recovery has reactivated each reporting child with an unfinished turn or has failed that turn. A turn that only holds input for the user does not count. Recovery never fails it, so a parent would wait forever for a child that cannot come back.
 
 ### Legacy import identity
 
@@ -145,7 +165,7 @@ Clear-context plan approval creates a separate implementation session with a dur
 
 After a restart the request comes from the last stored turn result. A turn that the restart ended without continuing it has no `request_end`, so there is nothing to resend until the next turn. A dormant agent offers its request too, and the TUI wakes it first.
 
-A resend saves the remaining transcript in one record. The session writer shrinks the images of a record that is over the limit of the store. The run refuses the resend before its request when the text alone is over it.
+A resend saves the remaining transcript in one record. When its text alone is over the limit of a record, the [session writer](#session-writer) would cut messages that are already saved whole, so the run refuses the resend before its request. Images do not count, as the writer shrinks them.
 
 The run cuts the history, not the admission. It does so once the model is prepared, and at first only in memory (`History::rewind_to`). The journal and the published history keep the old answer until the first message of the new attempt is added. That message, the cut, and the end of the journaled turn input are then saved in one commit, whose `Compaction` record keeps the IDs of the remaining messages. A compaction that runs before the request waits for the same commit.
 
@@ -184,7 +204,7 @@ The actor returns to `Idle` before publishing the retained outcome and resolving
 
 ### Shared ordinary-message submission
 
-TUI input, child input, Lua `Agent:send` with `when = "join"`, and print, SDK, and ACP prompts use shared submit semantics. An ordinary message starts work or joins compatible work whose instruction admission remains open. The call returns the `TurnTicket` covering that message. Several submissions can share one turn. Each pending message has its own stable `SubmissionId` for queue projection, consumption, and removal. SDK and ACP register protocol correlation before the event pump can deliver events for the submission.
+TUI input, child input, Lua `Agent:send` with `when = "join"`, and print, SDK, and ACP prompts use shared submit semantics. An ordinary message starts work or joins compatible work whose instruction admission remains open. The call returns the `TurnTicket` covering that message. Several submissions can share one turn. Each pending message has its own stable `SubmissionId` for queue projection, consumption, and removal. A message can be removed until the runner takes its turn. Configuration changes committed before the message stay, and the output of `!` commands the message had taken waits for the next user submission again. SDK and ACP register protocol correlation before the event pump can deliver events for the submission.
 
 The actor orders submissions with configuration, working-directory changes, controls, and explicit turns. Those operations prevent later messages from joining earlier work across the operation. Every backend consumes pending inputs before an eligible model request, preserving separate messages, images, preambles, and presentation metadata. Admission and finish share actor-state synchronization so an input joins the open turn or receives a new ticket.
 

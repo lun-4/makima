@@ -63,8 +63,9 @@ use makima_providers::{
 };
 use makima_providers::{IMAGE_PLACEHOLDER, PreparedProvider};
 use makima_storage::session_state::{
-    StateChange, StoredAgentLifecycle, StoredDoneReason, StoredPayload, StoredStateRecord,
-    StoredTurnOrigin, StoredTurnOutcome, StoredTurnProvenance, StoredTurnResult, StoredTurnStatus,
+    StateChange, StoredAgentLifecycle, StoredCancellationReason, StoredDoneReason, StoredPayload,
+    StoredStateRecord, StoredTurnOrigin, StoredTurnOutcome, StoredTurnProvenance, StoredTurnResult,
+    StoredTurnStatus,
 };
 use makima_storage::sessions::{HistorySnapshot as StoredHistorySnapshot, StoredPost};
 use makima_storage::store::fault::FaultStore;
@@ -108,6 +109,9 @@ const TEST_IMAGE_DATA: &str = "dGVzdA==";
 const IMAGE_PATH_PASTE: &str = "file:///tmp/nonexistent.png";
 const TRUST_NEVER_GRANTED: &str = "the trust grant never landed";
 const RECENTS_NEVER_SAVED: &str = "the last recent model never landed";
+const COMPLETED: StoredTurnStatus = StoredTurnStatus::Completed {
+    reason: StoredDoneReason::EndTurn,
+};
 const STORED_PROMPT: &str = "a prompt from an earlier run";
 const LOCAL_COMMAND_ATTACHMENTS_ERROR: &str =
     "command failed: local commands cannot include non-text content";
@@ -1551,7 +1555,13 @@ fn rendered_rows(app: &mut App, width: u16, height: u16) -> Vec<String> {
         .collect()
 }
 
-fn push_turn_result(app: &mut App, agent_id: AgentId, turn_id: TurnId, context_size: u32) {
+fn push_turn_result(
+    app: &mut App,
+    agent_id: AgentId,
+    turn_id: TurnId,
+    context_size: u32,
+    status: StoredTurnStatus,
+) {
     let mut session = app.session_fixture();
     let result = StoredTurnResult {
         outcome: StoredTurnOutcome {
@@ -1565,9 +1575,7 @@ fn push_turn_result(app: &mut App, agent_id: AgentId, turn_id: TurnId, context_s
             context_window: 0,
             measured_tip: None,
             request_end: None,
-            status: StoredTurnStatus::Completed {
-                reason: StoredDoneReason::EndTurn,
-            },
+            status,
         },
         text: StoredPayload::Inline(String::new()),
         output: StoredPayload::Inline(Vec::new()),

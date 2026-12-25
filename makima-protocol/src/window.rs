@@ -6,6 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::buffer::{BufferSnapshot, BufferUpdate};
 use crate::hello::ClientId;
 use crate::key::KeyEvent;
+use crate::ui::Asker;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -159,6 +160,8 @@ pub struct Size {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowOpen {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asker: Option<Asker>,
     pub win: WindowId,
     pub config: WindowConfig,
     pub focus: bool,

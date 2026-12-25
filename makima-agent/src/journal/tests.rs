@@ -1951,3 +1951,33 @@ fn admission_error_clears_only_with_its_turn(own_turn: bool) {
         (!own_turn).then(|| ADMISSION_ERROR.to_owned())
     );
 }
+
+/// What a removed message returns must reach the journal or keep the message.
+#[test_case(false; "not_persistent")]
+#[test_case(true; "already_staged")]
+fn a_terminal_record_refuses_changes_it_cannot_carry(staged: bool) {
+    let journal = Arc::new(if staged {
+        SessionJournal::default()
+    } else {
+        SessionJournal::nonpersistent()
+    });
+    let agent = AgentId::generate();
+    let turn = TurnId::generate();
+    let user = TurnCancellationReason::User;
+    let result = TurnResult {
+        outcome: TurnOutcome::cancelled(agent, turn, TokenUsage::default(), 0, user),
+        text: String::new(),
+        output: Vec::new(),
+        provenance: TurnProvenance::default(),
+        duration_ms: 0,
+        background_calls: Vec::new(),
+    };
+    let stage = |changes| journal.stage_terminal(None, result.clone(), None, 0, changes);
+    let guard = stage(Vec::new()).unwrap();
+    assert_eq!(guard.is_some(), staged);
+    assert!(matches!(
+        stage(vec![admitted(agent)]),
+        Err(JournalError::TerminalChanges(refused)) if refused == turn
+    ));
+    assert_eq!(stage(Vec::new()).unwrap().is_some(), staged);
+}

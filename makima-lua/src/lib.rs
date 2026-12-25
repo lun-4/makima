@@ -96,6 +96,7 @@ pub use makima_protocol::session::{
 pub use makima_protocol::splash::FIELD_STYLE as SPLASH_FIELD_STYLE;
 pub use makima_protocol::state::StateSetParams;
 pub use makima_protocol::tool::ToolHeader;
+pub use makima_protocol::ui::Asker;
 pub use plugin_permissions::{Permission, PluginPermissions};
 pub use runtime::{CommandArgumentContext, CommandArgumentLifecycle, RestoreItem, WARM_TOOL_CAP};
 pub use splash::{

@@ -1601,6 +1601,7 @@ mod tests {
 
     fn window() -> WindowOpen {
         WindowOpen {
+            asker: None,
             win: WindowId(WIN),
             config: config(),
             focus: true,
@@ -1635,6 +1636,7 @@ mod tests {
             since_ms: None,
         });
         UiAction::OpenListPicker(ListPicker {
+            asker: None,
             picker: PICKED,
             items: items.into(),
             title: Some("Choose one".to_owned()),
@@ -2206,7 +2208,14 @@ mod tests {
     ) {
         let mut worker = Worker::new(true);
         let anchor = Some(4);
-        worker.says(UI_ACTION, &UiAction::Builtin { action, anchor });
+        worker.says(
+            UI_ACTION,
+            &UiAction::Builtin {
+                asker: None,
+                action,
+                anchor,
+            },
+        );
         assert_eq!(worker.todos(), todos);
         let expected = menu.map(|action| json!({ "action": action, "anchor": 4 }));
         assert_eq!(worker.sees(MENU, ONLY), expected.unwrap_or_default());
@@ -2219,7 +2228,14 @@ mod tests {
         let mut worker = Worker::new(true);
         let action = BuiltinAction::EditInput;
         let anchor = None;
-        worker.says(UI_ACTION, &UiAction::Builtin { action, anchor });
+        worker.says(
+            UI_ACTION,
+            &UiAction::Builtin {
+                asker: None,
+                action,
+                anchor,
+            },
+        );
         assert_eq!(worker.notices(), [cannot("edit_input")]);
     }
 

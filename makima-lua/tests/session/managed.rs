@@ -1347,7 +1347,7 @@ fn nested_lua_parent_receives_completions_mid_turn() {
         let parent_result = bounded(async {
             loop {
                 match parent_events.recv_async().await.unwrap() {
-                    ActorEvent::End(result) => break result,
+                    ActorEvent::End { result, .. } => break result,
                     event => observed.push(event),
                 }
             }
@@ -1602,7 +1602,7 @@ fn turn_ends(events: &[ActorEvent]) -> Vec<TurnId> {
     events
         .iter()
         .filter_map(|event| match event {
-            ActorEvent::End(result) => Some(result.outcome.turn_id()),
+            ActorEvent::End { result, .. } => Some(result.outcome.turn_id()),
             _ => None,
         })
         .collect()
@@ -1615,7 +1615,7 @@ async fn next_end(
     bounded(async {
         loop {
             match events.recv_async().await.unwrap() {
-                ActorEvent::End(result) => break result,
+                ActorEvent::End { result, .. } => break result,
                 event => observed.push(event),
             }
         }

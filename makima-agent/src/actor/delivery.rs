@@ -421,13 +421,15 @@ pub(super) fn publish(inner: &ActorInner, ticket: &TurnTicket) {
     else {
         return;
     };
-    if matches!(
-        ticket.peek_result().map(|result| result.outcome),
-        Some(TurnOutcome::Cancelled {
-            reason: TurnCancellationReason::Closed | TurnCancellationReason::Shutdown,
-            ..
-        })
-    ) {
+    if ticket.known_to_user_only()
+        || matches!(
+            ticket.peek_result().map(|result| result.outcome),
+            Some(TurnOutcome::Cancelled {
+                reason: TurnCancellationReason::Closed | TurnCancellationReason::Shutdown,
+                ..
+            })
+        )
+    {
         return;
     }
     let policy = {

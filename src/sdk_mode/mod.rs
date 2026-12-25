@@ -2101,6 +2101,12 @@ impl EventPump {
                 let text = mem::take(&mut self.result_text);
                 let result = TurnResult::from(outcome);
                 let (is_error, text) = match result.end {
+                    // A turn that a restart continued after its answer was
+                    // saved ends without a `TurnComplete`.
+                    TurnEnd::Completed(_) if text.is_empty() => {
+                        let saved = self.read.turn_text(outcome.turn_id());
+                        (false, saved.unwrap_or_default())
+                    }
                     TurnEnd::Completed(_) => (false, text),
                     TurnEnd::Cancelled => (true, text),
                     TurnEnd::Failed(failure) if text.is_empty() => (true, failure),

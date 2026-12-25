@@ -95,7 +95,7 @@ local function over_budget(message)
 end
 
 -- Whether the server refused the request because it does not fit the
--- model's context, which the host answers by compacting the session.
+-- model's context, so the host fails the turn without a retry.
 function M.overflows(status, message)
   if status ~= BAD_REQUEST and status ~= TOO_LARGE then
     return false

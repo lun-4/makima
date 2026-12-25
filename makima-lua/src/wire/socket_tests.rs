@@ -1515,6 +1515,7 @@ fn every_client_draws_a_window_and_one_sizes_it() {
     let (event_tx, events) = flume::unbounded();
     let (commands, cmd_rx) = flume::unbounded();
     let open = UiAction::OpenWin {
+        asker: None,
         buf: Arc::clone(&buf),
         config: FloatConfig::default(),
         focus: true,
@@ -1571,6 +1572,7 @@ fn a_window_closes_before_what_comes_after_it() {
         let (event_tx, _events) = flume::unbounded();
         let (commands, cmd_rx) = flume::unbounded();
         let open = UiAction::OpenWin {
+            asker: None,
             buf: Arc::new(SharedBuf::new()),
             config: FloatConfig::default(),
             focus: true,

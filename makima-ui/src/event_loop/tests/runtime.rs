@@ -825,7 +825,10 @@ fn reactivation_persists_plan_fallback_before_first_provider_call(
                     assert_eq!(app.selected_agent_id(), Some(root));
                     assert_eq!(app.input_box.buffer.value(), ROOT_DRAFT);
                     app.active_chat = app.agent_chat_index[&child];
+                    app.sync_focused_queue();
                 }
+                let app = &event_loop.sessions[0].app;
+                assert!(app.input_box.is_empty(), "{:?}", app.last_notice());
                 event_loop.handle_input(Event::Key(key::UNDO.to_key_event()));
                 let app = &event_loop.sessions[0].app;
                 assert!(app.input_box.is_empty(), "{:?}", app.last_notice());

@@ -101,9 +101,9 @@ pub(crate) struct ActorState {
     pub(super) next_submission_id: u64,
     /// Handles of queued and running compactions, by journal id, until they settle.
     pub(super) compactions: HashMap<MakimaId, CompactionHandle>,
-    /// Identity of the work that settled most recently, published with the
-    /// idle notification so a frontend can fence the settlement against the
-    /// presentation that actually produced it.
+    /// Identity of the work that settled most recently and is not reported
+    /// yet, published once with the idle notification so a frontend can fence
+    /// the settlement against the presentation that actually produced it.
     pub(super) settled: Option<ActorWorkIdentity>,
 }
 
@@ -388,9 +388,10 @@ impl ActorState {
             && inner.tickets.lock_unpoisoned().is_empty()
         {
             self.idle_pending = false;
+            let settled = self.settled.take();
             self.emit(ActorEvent::Idle {
                 agent_id: inner.agent_id,
-                settled: self.settled,
+                settled,
             });
         }
     }
@@ -486,6 +487,23 @@ impl ActorState {
 
     pub(super) fn cut_inbox(&mut self, turn_id: TurnId) {
         self.cut_inboxes(|id| id == turn_id);
+    }
+
+    /// Lets {preambles} wait for the next user input again, in the order the
+    /// user made them.
+    pub(super) fn return_preambles(&mut self, preambles: Vec<(MakimaId, String)>) {
+        self.preambles.extend(preambles);
+        self.preambles.sort_unstable_by_key(|(id, _)| *id);
+    }
+
+    /// Whether {turn} still waits to run, prepared or not. The runner takes a
+    /// turn from {queue} under the state lock, so the answer holds as long as
+    /// the caller keeps that lock.
+    pub(super) fn turn_waits(&self, queue: &ActorQueue, turn: TurnId) -> bool {
+        queue.contains_turn(turn)
+            || self.operations.iter().any(|work| {
+                matches!(work, ActorOperation::Turn { ticket, .. } if ticket.turn_id() == turn)
+            })
     }
 
     pub(super) fn drain_work(&mut self) -> Vec<ActorOperation> {

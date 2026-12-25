@@ -97,6 +97,9 @@ pub(super) struct InstructionInbox {
     /// Of {policy}.
     pub generation: u64,
     pub initial: Option<PendingSubmission>,
+    /// The pending preambles the initial input took. They wait for the next
+    /// input again when that one is removed.
+    pub preambles: Vec<(MakimaId, String)>,
     pub operation: u64,
     pub batchable: bool,
     pub outlives_cancel: bool,
@@ -115,6 +118,7 @@ impl InstructionInbox {
             policy: None,
             generation: 0,
             initial: None,
+            preambles: Vec::new(),
             operation: 0,
             batchable: false,
             outlives_cancel: false,
@@ -295,6 +299,10 @@ impl TurnInbox for ActorTurnInbox {
             };
             if !self.is_managed_child() {
                 return;
+            }
+            if let Ok(node) = current.node_snapshot() {
+                let manager = current.manager();
+                manager.wait_for_restored_children(&node.children).await;
             }
             let mut skipped = Vec::new();
             while let Some((child_id, ticket)) = Self::unsettled_reporting_child(current, &skipped)

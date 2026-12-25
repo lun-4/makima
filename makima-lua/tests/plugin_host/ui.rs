@@ -48,6 +48,7 @@ fn host_list_picker_roundtrip_with_age() {
         items,
         config,
         reply_tx,
+        ..
     } = rx
         .recv_timeout(HANG_GUARD)
         .expect("OpenListPicker action never arrived")

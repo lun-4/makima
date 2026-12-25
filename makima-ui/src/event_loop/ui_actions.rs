@@ -1,5 +1,7 @@
 use makima_lua::ui_sink::UiSink;
-use makima_lua::{Handover, NoticeLevel, StorageState, UiAction, WorkerNotice};
+use makima_lua::{
+    Asker, BuiltinAction, Handover, NoticeLevel, StorageState, UiAction, WinEvent, WorkerNotice,
+};
 use makima_storage::store::StoreStatus;
 
 use crate::app::Notice;
@@ -95,25 +97,35 @@ impl UiSink for Tab<'_, '_> {
                 let _ = reply_tx.send(code);
             }
             UiAction::OpenListPicker {
+                asker,
                 id,
                 items,
                 config,
                 reply_tx,
             } => {
-                event_loop.sessions[idx]
-                    .app
-                    .lua_picker
-                    .open(id, items, config, reply_tx);
+                if let Some(tab) = event_loop.asking_tab(idx, asker) {
+                    let picker = &mut event_loop.sessions[tab].app.lua_picker;
+                    picker.open(id, items, config, reply_tx);
+                    picker.awaited = asker.is_some();
+                }
             }
             UiAction::OpenWin {
+                asker,
                 buf,
                 config,
                 focus,
                 event_tx,
                 cmd_rx,
             } => {
-                let app = &mut event_loop.sessions[idx].app;
+                let Some(tab) = event_loop.asking_tab(idx, asker) else {
+                    let _ = event_tx.try_send(WinEvent::Close);
+                    return;
+                };
+                let app = &mut event_loop.sessions[tab].app;
                 app.handle_open_win(buf, config, focus, event_tx, cmd_rx);
+                if focus && asker.is_some() {
+                    app.float_mgr.await_newest();
+                }
                 // An active (non-deferred) ask rings now; a deferred one rings
                 // on promotion. Draining here keeps the active path immediate.
                 if app.take_pending_bell() {
@@ -153,10 +165,21 @@ impl UiSink for Tab<'_, '_> {
                     runtime.app.input_box.forget(id);
                 }
             }
-            UiAction::Builtin { action, anchor } => {
-                let app = &mut event_loop.sessions[idx].app;
-                let actions = app.run_anchored_builtin(action, anchor);
-                event_loop.dispatch(idx, actions);
+            UiAction::Builtin {
+                asker,
+                action,
+                anchor,
+            } => {
+                if let Some(tab) = event_loop.asking_tab(idx, asker) {
+                    let app = &mut event_loop.sessions[tab].app;
+                    let actions = match action {
+                        BuiltinAction::PlanSubmit => {
+                            app.submit_plan(asker.map(|asker| asker.agent))
+                        }
+                        _ => app.run_anchored_builtin(action, anchor),
+                    };
+                    event_loop.dispatch(tab, actions);
+                }
             }
         }
     }
@@ -199,5 +222,19 @@ impl EventLoop<'_> {
             StoreStatus::Disconnected { since_ms }
         });
         worker.refusal = refusal;
+    }
+
+    /// The tab that {asker} waits in, or the one at {idx} when no agent asked.
+    /// `None` once the tab of the agent is closed or replaced: the user would
+    /// take what opens elsewhere for a request of another agent.
+    fn asking_tab(&self, idx: usize, asker: Option<Asker>) -> Option<usize> {
+        let Some(session) = asker.and_then(|asker| asker.session_id) else {
+            return Some(idx);
+        };
+        let tab = self.position(session);
+        if tab.is_none() {
+            tracing::debug!(%session, "plugin action dropped");
+        }
+        tab
     }
 }

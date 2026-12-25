@@ -248,6 +248,7 @@ fn an_agent_focused_by_a_plugin_brings_its_own_input() {
         event_loop.render_in(
             0,
             UiAction::Builtin {
+                asker: None,
                 action: BuiltinAction::HistoryPrev,
                 anchor: None,
             },

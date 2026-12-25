@@ -35,7 +35,7 @@ use makima_protocol::session::SessionReply;
 use makima_protocol::splash::SplashHide;
 use makima_protocol::state::{StateGetParams, StateSetParams, StateStored, StateValue};
 use makima_protocol::subscribe::{SessionParams, SubscribeParams};
-use makima_protocol::ui;
+use makima_protocol::ui::{self, Asker};
 use makima_protocol::window::{
     Size, WindowCommand, WindowCommandParams, WindowEvent, WindowEventParams, WindowId, WindowOpen,
     WindowResync, WindowUpdate,
@@ -807,12 +807,19 @@ impl Worker {
                 self.request(asked_by, &recall, PendingReply::Recalled(reply_tx))
             }
             UiAction::OpenWin {
+                asker,
                 buf,
                 config,
                 focus,
                 event_tx,
                 cmd_rx,
-            } => self.open_window(asked_by, buf, config, focus, event_tx, cmd_rx),
+            } => {
+                let asked_by = AskedBy {
+                    client: asked_by,
+                    agent: asker,
+                };
+                self.open_window(asked_by, buf, config, focus, event_tx, cmd_rx)
+            }
             UiAction::Notice { text, level } => self.act_everywhere(&ui::UiAction::Notice {
                 text,
                 level: level.into(),
@@ -826,8 +833,13 @@ impl Worker {
                     label: label.into(),
                 })
             }
-            UiAction::Builtin { action, anchor } => {
+            UiAction::Builtin {
+                asker,
+                action,
+                anchor,
+            } => {
                 let action = ui::UiAction::Builtin {
+                    asker,
                     action: action.into(),
                     anchor,
                 };
@@ -854,13 +866,14 @@ impl Worker {
                 PendingReply::View(reply_tx),
             ),
             UiAction::OpenListPicker {
+                asker,
                 id,
                 items,
                 config,
                 reply_tx,
             } => self.request(
                 asked_by,
-                &ui::UiAction::OpenListPicker(wire_picker(id, items, config)),
+                &ui::UiAction::OpenListPicker(wire_picker(asker, id, items, config)),
                 PendingReply::Picker(reply_tx),
             ),
             UiAction::Session { req, reply_tx } => self.request(
@@ -1105,14 +1118,14 @@ impl Worker {
     /// Every client draws the window, and {asked_by} sizes it.
     fn open_window(
         &mut self,
-        asked_by: Option<ClientId>,
+        asked_by: AskedBy,
         buf: Arc<SharedBuf>,
         config: FloatConfig,
         focus: bool,
         events: flume::Sender<WinEvent>,
         commands: flume::Receiver<WinCommand>,
     ) -> Result<(), CodecError> {
-        let Some(sized_by) = self.one_client(asked_by).map(|client| client.id) else {
+        let Some(sized_by) = self.one_client(asked_by.client).map(|client| client.id) else {
             return Ok(());
         };
         self.last_window += 1;
@@ -1126,6 +1139,7 @@ impl Worker {
         let (orders, ordered) = flume::unbounded();
         let mut feed = WindowFeed {
             win,
+            asker: asked_by.agent,
             buf,
             config,
             cursor: None,
@@ -1901,10 +1915,17 @@ impl Viewer {
     }
 }
 
+/// Who a plugin opens a window for.
+struct AskedBy {
+    client: Option<ClientId>,
+    agent: Option<Asker>,
+}
+
 /// Sends one window's buffer changes and commands to the clients that draw
 /// it. Ends once the window is closed from either side.
 struct WindowFeed {
     win: WindowId,
+    asker: Option<Asker>,
     buf: Arc<SharedBuf>,
     /// As the commands so far left it, for a client that comes later.
     config: FloatConfig,
@@ -1934,6 +1955,7 @@ impl WindowFeed {
         size: Option<Size>,
     ) -> Result<(), CodecError> {
         let open = WindowOpen {
+            asker: self.asker,
             win: self.win,
             config: self.config.clone().into(),
             focus,

@@ -77,6 +77,7 @@ impl From<ui::WinView> for WinView {
 }
 
 pub(in crate::wire) fn wire_picker(
+    asker: Option<ui::Asker>,
     picker: u64,
     items: Vec<PickerItemSpec>,
     config: PickerConfig,
@@ -90,6 +91,7 @@ pub(in crate::wire) fn wire_picker(
         timeout,
     } = config;
     ui::ListPicker {
+        asker,
         picker,
         items: items.into_iter().map(Into::into).collect(),
         title,
@@ -105,6 +107,7 @@ pub(in crate::wire) fn list_picker(
     picker: ui::ListPicker,
 ) -> (u64, Vec<PickerItemSpec>, PickerConfig) {
     let ui::ListPicker {
+        asker: _,
         picker,
         items,
         title,
@@ -257,7 +260,7 @@ mod tests {
             timeout: Some(Duration::from_millis(250)),
         };
         assert_eq!(
-            list_picker(wire_picker(PICKER, items.clone(), config.clone())),
+            list_picker(wire_picker(None, PICKER, items.clone(), config.clone())),
             (PICKER, items, config)
         );
     }

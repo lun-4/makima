@@ -1411,14 +1411,17 @@ fn host_roundtrip_bounded(
 #[test]
 fn session_picker_requested_autocmd_does_not_wedge_host() {
     let (_handle, guard) = makima_lua::test_support::spawn_host_for_tests(BUNDLE, &["sessions"]);
+    let actions = guard.host().ui_action_rx();
     // Firing the event must return promptly instead of suspending the dispatch.
     let guard = host_roundtrip_bounded(guard, |host| {
         host.load_source("fire", "makima.api.exec_autocmds('SessionPickerRequested')")
     });
-    // The host request loop must still serve work right after the fire.
+    let picker = SessionsPicker::load(&actions);
+    // The host request loop must still serve work while the picker waits.
     let _guard = host_roundtrip_bounded(guard, |host| {
         host.load_source("probe", "local still_alive = true")
     });
+    picker.close("esc");
 }
 
 /// The autocmd callback is its own deadline-free task, so it opens the
@@ -1496,6 +1499,7 @@ impl SessionsPicker {
             focus,
             event_tx,
             cmd_rx,
+            ..
         } = next_picker_action(actions)
         else {
             panic!("sessions command did not open a window");

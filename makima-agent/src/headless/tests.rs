@@ -37,9 +37,10 @@ use makima_storage::session_state::{
     MAX_INLINE_TURN_RESULT_BYTES, StoredDelivery, StoredDeliveryOp, StoredPayload,
     StoredStateRecord, StoredTurnOrigin,
 };
-use makima_storage::sessions::{SESSIONS_DIR, Session, offload_dir};
+use makima_storage::sessions::{SESSIONS_DIR, Session, SessionRecord, load_jsonl, offload_dir};
 use makima_storage::store::{MAX_RECORD_BYTES, install};
 use makima_storage::test_util::test_record;
+use serde_json::json;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
@@ -3375,6 +3376,70 @@ fn a_resend_replaces_the_saved_answer_across_restarts(cancelled: bool) {
     });
 }
 
+/// A turn that never ran sent no request and is not the agent's last work,
+/// whether it waited with a message or with a resend. Only a resend, which a
+/// plugin asks for, stays the latest ticket. The session file keeps all three.
+#[test_case(false, true ; "message_removed")]
+#[test_case(false, false ; "message_cancelled")]
+#[test_case(true, true ; "resend_removed")]
+#[test_case(true, false ; "resend_cancelled")]
+fn a_turn_that_never_ran_keeps_the_last_request(resend: bool, removed: bool) {
+    smol::block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
+        let session = answered_session(&storage);
+        let session_id = session.id;
+        let (handle, journal, requests) = reopen(&storage, session, scripted_registry()).await;
+        let actor = resident_root(&handle).await;
+        let checkpoints = actor.checkpoints();
+        let (executed, go_on) = checkpoints.pause(ActorCheckpoint::AfterWorkExecution);
+        let ran = bounded(handle.input_tx.admit(first_input())).await.unwrap();
+        bounded(executed.recv_async()).await.unwrap();
+        // A starting runner drains too, so this waits until it has worked.
+        let (drained, release) = checkpoints.pause(ActorCheckpoint::Drained);
+        go_on.send(()).unwrap();
+        bounded(ran.wait()).await;
+        bounded(drained.recv_async()).await.unwrap();
+        let last = |actor: &AgentActorHandle| {
+            let latest = actor.snapshot().latest.map(|outcome| outcome.turn_id());
+            let ticket = actor.latest_ticket().map(|ticket| ticket.turn_id());
+            [latest, ticket, actor.resendable_turn()]
+        };
+        let ran = ran.turn_id();
+        assert_eq!(last(&actor), [Some(ran); 3]);
+
+        let waiting = if resend {
+            resend_request(&actor, ran).unwrap()
+        } else {
+            bounded(handle.input_tx.admit(first_input())).await.unwrap()
+        };
+        if removed {
+            let [submission] = &actor.pending_submissions()[..] else {
+                panic!("only the new turn must wait");
+            };
+            assert!(actor.remove_submission(submission.id).is_some());
+        } else {
+            actor.cancel_turn(waiting.turn_id()).unwrap();
+        }
+        release.send(()).unwrap();
+        assert!(matches!(
+            bounded(waiting.wait()).await,
+            TurnOutcome::Cancelled { .. }
+        ));
+        let ticket = if resend { waiting.turn_id() } else { ran };
+        let expected = [ran, ticket, ran].map(Some);
+        assert_eq!(last(&actor), expected);
+        assert_eq!(requests.drain().count(), 1);
+        bounded(journal.flush()).await.unwrap();
+        bounded(handle.task.cancel()).await;
+
+        let session = Session::load(session_id, &storage).unwrap();
+        let (handle, ..) = reopen(&storage, session, scripted_registry()).await;
+        assert_eq!(last(&resident_root(&handle).await), expected);
+        bounded(handle.task.cancel()).await;
+    });
+}
+
 #[derive(Clone, Copy)]
 enum HistoryCut {
     Rewind,
@@ -3648,6 +3713,100 @@ fn a_resend_with_more_images_than_a_record_holds_is_saved() {
         for image in images {
             assert!(compress_image(image, limit).is_some(), "unreadable image");
         }
+    });
+}
+
+/// A restart finds notes in place of what was too large to save, and goes on
+/// from there: the calls keep their results, a resend repeats the request, and a
+/// rewind over the cut records survives the next restart.
+#[test]
+fn a_session_with_cut_records_goes_on_after_a_restart() {
+    smol::block_on(async {
+        const LIMIT: usize = 64 << 10;
+        const CALL: &str = "large-call";
+        const PATH: &str = "data.json";
+        let directory = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
+        let store = GateStore::new(storage.store().unwrap(), |_| Ok(()));
+        install(&storage, Arc::new(store.with_max_write_bytes(LIMIT)));
+        let session = answered_session(&storage);
+        let (session_id, root) = (session.id, session.root_agent_id().unwrap());
+        let load =
+            || Session::<Message, TokenUsage, ToolOutput>::load(session_id, &storage).unwrap();
+        let large = "\"x\"\n".repeat(LIMIT);
+        let call = Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(
+                CALL,
+                "write",
+                json!({ "path": PATH, "content": large }),
+            )],
+            ..Default::default()
+        };
+        let result = Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: CALL.into(),
+                content: large.clone(),
+                is_error: false,
+            }],
+            ..Default::default()
+        };
+        let writer = SessionWriter::open_session(&storage, &session).unwrap();
+        let messages = [
+            Message::user(large.clone()),
+            call,
+            result,
+            response(SECOND).message,
+        ];
+        let records = messages.map(|d| SessionRecord::Msg {
+            id: MakimaId::generate(),
+            agent: root,
+            d,
+        });
+        writer.append(records.into()).await.unwrap();
+
+        let opened = load();
+        let cut = opened.messages()[2..].to_vec();
+        let note = cut[0].first_text_content().unwrap().to_owned();
+        assert!(note.contains(&large.len().to_string()), "{note:?}");
+        let uses: Vec<_> = cut[1].tool_uses().collect();
+        assert_eq!(
+            uses,
+            [(CALL, "write", &json!({ "path": PATH, "content": note }))]
+        );
+        assert!(matches!(
+            &cut[2].content[..],
+            [ContentBlock::ToolResult { tool_use_id, content, .. }]
+                if tool_use_id == CALL && *content == note
+        ));
+
+        let (handle, journal, requests) = reopen(&storage, opened, scripted_registry()).await;
+        let actor = resident_root(&handle).await;
+        let turn = bounded(handle.input_tx.admit(first_input())).await.unwrap();
+        bounded(turn.wait()).await;
+        let sent = requests.try_recv().unwrap().messages;
+        assert_eq!(sent[2..6], cut);
+        let resent = resend_request(&actor, turn.turn_id()).unwrap();
+        assert!(matches!(
+            bounded(resent.wait()).await,
+            TurnOutcome::Completed { .. }
+        ));
+        assert_eq!(requests.try_recv().unwrap().messages, sent);
+
+        let guard = handle.manager.root().unwrap().begin_rewind().unwrap();
+        let prompts: Vec<_> = guard
+            .targets()
+            .iter()
+            .filter_map(|target| target.prompt.as_ref()?.user_text())
+            .collect();
+        assert_eq!(prompts, [FIRST, &note, FIRST_MESSAGE]);
+        let last = guard.targets()[2].id.clone();
+        bounded(guard.commit(last)).await.unwrap();
+        bounded(journal.flush()).await.unwrap();
+        assert_eq!(journal.persistence_error(), None);
+        bounded(handle.task.cancel()).await;
+        assert_eq!(load().messages()[2..6], cut);
     });
 }
 
@@ -4801,4 +4960,128 @@ fn blocked_mcp_names_are_not_advertised(blocked: &str, expected: &[&str]) {
         crate::mcp::test_support::stub_session(&[("srv.fetch_issue", "Fetch a GitHub issue")]);
     let filter = ToolFilter::All.excluding(&[blocked]);
     assert_eq!(advertised_tool_names(&base, &filter, Some(&mcp)), expected);
+}
+
+const CUT_OFF: &str = "a reply the token limit cut off";
+const REQUEST_TOKENS: u32 = 7;
+
+fn billed_response(text: &str, stop_reason: StopReason) -> StreamResponse {
+    StreamResponse {
+        usage: TokenUsage {
+            input: REQUEST_TOKENS,
+            ..Default::default()
+        },
+        stop_reason: Some(stop_reason),
+        ..response(text)
+    }
+}
+
+/// The saved session at each point where a crash can stop {turn} between its
+/// input and its result.
+fn crash_points(
+    storage: &StateDir,
+    session_id: MakimaId,
+    turn: TurnId,
+) -> Vec<Session<Message, TokenUsage, ToolOutput>> {
+    let records = storage
+        .store()
+        .unwrap()
+        .load_all(&session_id.to_string())
+        .unwrap();
+    let mut saved = String::new();
+    records
+        .iter()
+        .filter_map(|record| {
+            saved.push_str(&record.payload);
+            saved.push('\n');
+            let session: Session<Message, TokenUsage, ToolOutput> =
+                load_jsonl(saved.as_bytes(), &storage.path().to_string_lossy()).unwrap();
+            let state = session.latest_state().unwrap();
+            let scope = state.scopes.get(&session.root_agent_id())?;
+            (scope.admitted.contains_key(&turn) && !scope.turn_inputs.contains_key(&turn))
+                .then_some(session)
+        })
+        .collect()
+}
+
+/// A turn that a crash stops after any of its records ends with one whole
+/// answer. An answer that was saved is not asked for again, a reply that the
+/// token limit cut off goes on, and no request ends with a reply, which some
+/// models refuse. The last request can be sent again as before.
+#[test_case(false, false ; "answer")]
+#[test_case(true, false ; "cut_off_reply")]
+#[test_case(false, true ; "answer_to_a_resend")]
+#[test_case(true, true ; "cut_off_reply_to_a_resend")]
+fn a_crash_at_any_point_of_a_turn_keeps_its_answer(cut_off: bool, resent: bool) {
+    smol::block_on(async {
+        let answer = || billed_response(SAVED_OUTPUT, StopReason::EndTurn);
+        let directory = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
+        let (session_id, resendable) = resendable_session(&storage).await;
+        let load = |storage: &StateDir| {
+            Session::<Message, TokenUsage, ToolOutput>::load(session_id, storage).unwrap()
+        };
+        let cut = cut_off.then(|| billed_response(CUT_OFF, StopReason::MaxTokens));
+        let provider = MockProvider::replying(cut.into_iter().chain([answer()]).collect());
+        let (handle, journal) = reopen_on(
+            &storage,
+            load(&storage),
+            scripted_registry(),
+            provider,
+            false,
+        )
+        .await;
+        let turn = if resent {
+            resend_request(&resident_root(&handle).await, resendable).unwrap()
+        } else {
+            bounded(handle.input_tx.admit(first_input())).await.unwrap()
+        };
+        bounded(turn.wait()).await;
+        bounded(journal.flush()).await.unwrap();
+        bounded(handle.task.cancel()).await;
+        let turn = turn.turn_id();
+
+        let mut kept = 0;
+        for crashed in crash_points(&storage, session_id, turn) {
+            let directory = tempfile::tempdir().unwrap();
+            let storage = StateDir::from_path(directory.path().to_path_buf());
+            let mut expected = crashed.messages().to_vec();
+            let answered = expected.last() == Some(&answer().message);
+            if !answered {
+                expected.push(answer().message);
+            }
+            let spent = crashed.token_usage.input;
+            let recorder =
+                MockProvider::repeating(|| billed_response(SAVED_OUTPUT, StopReason::EndTurn));
+            let requests = recorder.requests.clone();
+            let (handle, journal) =
+                reopen_on(&storage, crashed, scripted_registry(), recorder, true).await;
+            let actor = resident_root(&handle).await;
+            let result = bounded(actor.turn_ticket(turn).unwrap().wait_result()).await;
+
+            assert!(matches!(result.outcome, TurnOutcome::Completed { .. }));
+            assert_eq!(result.text, SAVED_OUTPUT);
+            bounded(journal.flush()).await.unwrap();
+            assert_eq!(load(&storage).messages(), expected);
+            let sent: Vec<_> = requests.drain().map(|request| request.messages).collect();
+            assert_eq!(sent.len(), usize::from(!answered));
+            assert!(
+                sent.iter()
+                    .all(|request| request.last().unwrap().role == Role::User)
+            );
+            let asked = REQUEST_TOKENS * u32::try_from(sent.len()).unwrap();
+            assert_eq!(result.outcome.usage().input, asked);
+            assert_eq!(load(&storage).token_usage.input, spent + asked);
+
+            let resent = resend_request(&actor, turn).unwrap();
+            bounded(resent.wait()).await;
+            assert_eq!(
+                requests.try_recv().unwrap().messages,
+                expected[..expected.len() - 1]
+            );
+            bounded(handle.task.cancel()).await;
+            kept += usize::from(answered);
+        }
+        assert_ne!(kept, 0);
+    });
 }

@@ -101,6 +101,8 @@ pub enum LuaPickerAction {
 }
 
 pub struct LuaPicker {
+    /// An agent waits for the choice.
+    pub(crate) awaited: bool,
     picker: ListPicker<PickerEntry>,
     event_handle: LuaPort,
     id: Option<u64>,
@@ -113,6 +115,7 @@ pub struct LuaPicker {
 impl LuaPicker {
     pub fn new(event_handle: LuaPort) -> Self {
         Self {
+            awaited: false,
             picker: ListPicker::new().with_picker(PickerId::Lua),
             event_handle,
             id: None,

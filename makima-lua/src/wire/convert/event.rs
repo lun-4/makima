@@ -664,7 +664,7 @@ pub(in crate::wire) fn root_news(event: ActorEvent) -> Result<Option<RootNews>, 
             ..
         })
         | ActorEvent::Start { .. }
-        | ActorEvent::End(_)
+        | ActorEvent::End { .. }
         | ActorEvent::SubmissionConsumed(_)
         | ActorEvent::DeliveryContinuationFailed { .. }
         | ActorEvent::Config(_)
