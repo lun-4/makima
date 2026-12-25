@@ -45,12 +45,13 @@ use makima_protocol::{
     method::{
         ANSWERED, APPEARANCE, ASK_WITHDRAWN, COMMANDS_COMPLETE_UPDATE, COMMANDS_LIST,
         COMMANDS_NEWS, COMMANDS_RUN, FILES_COMPLETE, FILES_LIST, JOURNAL, JOURNAL_SAVED,
-        JOURNAL_START, MESSAGE_LABEL, MODELS_LIST, MODES_LIST, QUEUE_REMOVE, SESSION_ADMITTED,
-        SESSION_BACKGROUND, SESSION_CANCELLED, SESSION_CONFIG, SESSION_EVENT, SESSION_INPUT,
-        SESSION_STATE, SESSION_SYNC, STATE_GET, STATE_SET, SUBSCRIBE, TOOL_BUF, TOOL_HEADERS,
-        TOOL_REDRAWN, UNSUBSCRIBED,
+        JOURNAL_START, MESSAGE_LABEL, MODELS_LIST, MODES_LIST, QUEUE_REMOVE, REFERENCES_EXPAND,
+        SESSION_ADMITTED, SESSION_BACKGROUND, SESSION_CANCELLED, SESSION_CONFIG, SESSION_EVENT,
+        SESSION_INPUT, SESSION_STATE, SESSION_SYNC, STATE_GET, STATE_SET, SUBSCRIBE, TOOL_BUF,
+        TOOL_HEADERS, TOOL_REDRAWN, UNSUBSCRIBED,
     },
     queue::{FIELD_IN_USE, RAN_ALREADY},
+    reference::ExpandParams,
     subscribe::{SessionParams, SubscribeParams},
 };
 use serde::Serialize;
@@ -84,10 +85,10 @@ use crate::{
     wire::{
         Admission, AskOver, Attachment, Body, BufferNews, CancelMeta, CancelOf, CommandList,
         CommandNews, CommandOutcome, CommandReport, Completion, ConfigNews, Content, Entry,
-        Failure, Happened, Headers, History, HistoryOf, OPEN_THREAD, Page, PathCompletion,
-        PromptMeta, PromptOf, READ_THREAD, ReadOf, Redrawn, ReplayStart, RunOf, START, SavedUpTo,
-        Standing, Started, Stopped, Subscribed, ThreadOf, ThreadsAsk, UnqueueOf, Unqueued, Walked,
-        Workplace, WriterName,
+        Expansion, Failure, Happened, Headers, History, HistoryOf, OPEN_THREAD, Page,
+        PathCompletion, PromptMeta, PromptOf, READ_THREAD, ReadOf, Redrawn, ReplayStart, RunOf,
+        START, SavedUpTo, Standing, Started, Stopped, Subscribed, ThreadOf, ThreadsAsk, UnqueueOf,
+        Unqueued, Walked, Workplace, WriterName,
     },
 };
 
@@ -117,6 +118,10 @@ enum About {
     Asked,
     /// It is alive, which is all there is to know.
     Alive,
+    /// A message whose references plugins replace before it goes out.
+    Expand {
+        agent: String,
+    },
     Prompt {
         agent: String,
     },
@@ -881,6 +886,19 @@ impl Thread {
                 self.lost(turn, composer, failure.message);
             }
             (About::Asked, Ok(_)) => self.asks.synced(),
+            (About::Expand { agent }, answer) => {
+                let Some(message) = self.queue.answered(request) else {
+                    return;
+                };
+                let expanded = answer.and_then(|answer| {
+                    let expansion = read::<Expansion>(turn.out, REFERENCES_EXPAND, &answer);
+                    expansion.ok_or_else(|| Failure::here(NOT_HERE))
+                });
+                match expanded {
+                    Ok(Expansion { text }) => self.prompt(turn, agent, message, &text),
+                    Err(failure) => self.give_back(turn, composer, message, failure),
+                }
+            }
             (About::Prompt { .. }, Ok(_)) => self.queue.confirmed(request),
             (About::Prompt { agent }, Err(failure)) => match self.queue.answered(request) {
                 Some(message) => self.give_back(turn, composer, message, failure),
@@ -1185,62 +1203,70 @@ impl Thread {
         message: Message,
     ) {
         self.lives.sent(&agent);
-        let Message { text, pictures } = &message;
-        let pictures = pictures.iter().map(|picture| Content::Image {
-            data: &picture.data,
-            mime_type: &picture.media_type,
-        });
-        let written = (!text.is_empty()).then_some(Content::Text { text });
-        let content = pictures.chain(written).collect();
-        let named = Some(agent.as_str()).filter(|agent| !agent.is_empty());
-        let is_command = Commands::is_command(text);
-        let is_known = !is_command || self.commands.knows(text);
-        let request = if is_command {
-            let run = RunOf {
-                session_id: &self.id,
-                agent: named,
-                input: content,
+        let text = message.text.clone();
+        if Commands::is_command(&text) {
+            self.run_command(turn, agent, message);
+        } else if has_references(&text) {
+            let about = About::Expand {
+                agent: agent.clone(),
             };
-            let request = self.ask(
-                turn,
-                &Call::new(COMMANDS_RUN, &run),
-                About::Run { is_known },
-            );
-            // The answer comes when the command ends. The worker takes one after the other, so once
-            // it answers this it has the command.
-            let sync = Call::new(SESSION_SYNC, &self.session());
-            request.inspect(|request| {
-                self.ask(turn, &sync, About::Ran(*request));
-            })
+            let expand = ExpandParams { text: text.clone() };
+            let request = self.ask(turn, &Call::new(REFERENCES_EXPAND, &expand), about);
+            if let Some(request) = request {
+                self.queue.sends(request, agent, message, false);
+            }
         } else {
-            let prompt = PromptOf {
-                session_id: &self.id,
-                prompt: content,
-                meta: PromptMeta {
-                    agent: named.filter(|agent| self.journal.root() != Some(agent)),
-                    when: JOIN,
-                    origin: USER,
-                    draws: false,
-                },
-            };
-            let agent = agent.clone();
-            self.ask(
-                turn,
-                &Call::new(SESSION_PROMPT, &prompt),
-                About::Prompt { agent },
-            )
-        };
-        if composer.remember(text) {
+            self.prompt(turn, agent, message, &text);
+        }
+        if composer.remember(&text) {
             let push = HistoryOf::PushInputHistory {
-                entry: text,
+                entry: &text,
                 limit: MOST_RECALLED,
             };
             self.ask(turn, &Call::new(STATE_SET, &push), About::Alive);
             // Other clients add to it too.
             self.ask_history(turn);
         }
-        if let Some(request) = request {
-            self.queue.sends(request, agent, message, !is_known);
+    }
+
+    fn run_command(&mut self, turn: &mut Turn<'_>, agent: String, message: Message) {
+        let is_known = self.commands.knows(&message.text);
+        let run = RunOf {
+            session_id: &self.id,
+            agent: Some(agent.as_str()).filter(|agent| !agent.is_empty()),
+            input: content(&message.pictures, &message.text),
+        };
+        let run = Call::new(COMMANDS_RUN, &run);
+        let Some(request) = self.ask(turn, &run, About::Run { is_known }) else {
+            return;
+        };
+        // The answer comes when the command ends. The worker takes one after the other, so once it
+        // answers this it has the command.
+        let sync = Call::new(SESSION_SYNC, &self.session());
+        self.ask(turn, &sync, About::Ran(request));
+        self.queue.sends(request, agent, message, !is_known);
+    }
+
+    /// `text` is that of the message, with what plugins made of its references. The user gets the
+    /// message back as they wrote it.
+    fn prompt(&mut self, turn: &mut Turn<'_>, agent: String, message: Message, text: &str) {
+        let named = Some(agent.as_str()).filter(|agent| !agent.is_empty());
+        let prompt = PromptOf {
+            session_id: &self.id,
+            prompt: content(&message.pictures, text),
+            meta: PromptMeta {
+                agent: named.filter(|agent| self.journal.root() != Some(agent)),
+                when: JOIN,
+                origin: USER,
+                draws: false,
+            },
+        };
+        let prompt = Call::new(SESSION_PROMPT, &prompt);
+        let about = About::Prompt {
+            agent: agent.clone(),
+        };
+        if let Some(request) = self.ask(turn, &prompt, about) {
+            self.queue.sends(request, agent, message, false);
         }
     }
 
@@ -1389,6 +1415,21 @@ fn answer_picture(turn: &mut Turn<'_>, question: QuestionId, picture: Option<Sho
     let picture = picture.and_then(|picture| from_str(&json(&picture)).ok());
     let answer = picture.ok_or_else(|| NO_PICTURE.to_owned());
     turn.out.answer(question, answer);
+}
+
+/// Whether a plugin may have something for a part of the message: `@prefix:value`.
+fn has_references(text: &str) -> bool {
+    let mut words = text.split(char::is_whitespace);
+    words.any(|word| word.split_once('@').is_some_and(|(_, it)| it.contains(':')))
+}
+
+fn content<'a>(pictures: &'a [Picture], text: &'a str) -> Vec<Content<'a>> {
+    let pictures = pictures.iter().map(|picture| Content::Image {
+        data: &picture.data,
+        mime_type: &picture.media_type,
+    });
+    let written = (!text.is_empty()).then_some(Content::Text { text });
+    pictures.chain(written).collect()
 }
 
 /// Those of a message that came out of the queue, which has no names for them.
@@ -1716,6 +1757,7 @@ mod tests {
     const ROOT: &str = "root";
     const DESK: &str = "desk";
     const TEXT: &str = "hello";
+    const REFERENCE: &str = "use @skill:review";
     const IMAGE: u32 = 1;
     const PNG: &str = "image/png";
     const DATA: &str = "aW1n";
@@ -2127,6 +2169,56 @@ mod tests {
         let effects = compose(&mut replay, picture);
         assert_eq!(methods(&effects, WORKER), expected);
         assert_eq!(closes(&effects), expected.is_empty());
+    }
+
+    /// Also after the user left the thread.
+    #[test]
+    fn plugins_replace_the_references_of_a_message_before_it_goes_out() {
+        const EXPANDED: &str = "what the skill says";
+        let mut replay = ready();
+        write(&mut replay, REFERENCE);
+        let sent = compose(&mut replay, ComposeAction::Send);
+        let expand = &Replay::written(&sent, WORKER)[0];
+        assert_eq!(
+            (&expand["method"], &expand["params"]["text"]),
+            (&json!(REFERENCES_EXPAND), &json!(REFERENCE))
+        );
+        let thread = THREAD.to_owned();
+        assert!(!closes(&replay.give(Input::Act(Action::Leave { thread }))));
+        let id = expand["id"].as_u64().unwrap();
+        let effects = replay.says(WORKER, &answer(id, &json!({ "text": EXPANDED })));
+        assert!(!closes(&effects));
+        let prompt = &Replay::written(&effects, WORKER)[0];
+        assert_eq!(
+            (&prompt["method"], &prompt["params"]["prompt"][0]["text"]),
+            (&json!(SESSION_PROMPT), &json!(EXPANDED))
+        );
+    }
+
+    #[test]
+    fn a_message_with_a_reference_that_is_refused_comes_back() {
+        let mut replay = ready();
+        write(&mut replay, REFERENCE);
+        let sent = compose(&mut replay, ComposeAction::Send);
+        replay.give(Input::Drawn);
+        let expand = &Replay::written(&sent, WORKER)[0];
+        let error = json!({ "code": 1, "message": REASON });
+        let effects = replay.says(WORKER, &json!({ "id": expand["id"], "error": error }));
+        assert!(methods(&effects, WORKER).is_empty());
+        let effects = drawn(&mut replay, effects);
+        let has_it = |view: &View| {
+            matches!(view, View::Thread { part: ThreadPart::Draft(draft), .. }
+                if draft.field.text == REFERENCE)
+        };
+        assert!(Replay::views(&effects).iter().any(has_it));
+    }
+
+    #[test_case("use @skill:review now", true ; "of_a_plugin")]
+    #[test_case("use @skill:\"release review\"", true ; "in_quotes")]
+    #[test_case("read @src/main.rs : is it right", false ; "a_file")]
+    #[test_case("a@b", false ; "without_a_colon")]
+    fn only_references_are_replaced(text: &str, expected: bool) {
+        assert_eq!(has_references(text), expected);
     }
 
     #[test]

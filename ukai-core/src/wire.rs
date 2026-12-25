@@ -1205,6 +1205,14 @@ record! {
 }
 
 record! {
+    /// Of `makima_protocol::reference::Expansion`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Expansion {
+        pub(crate) text: String,
+    }
+}
+
+record! {
     /// Of `makima_protocol::files::FilesList`.
     #[derive(Debug, Eq, PartialEq)]
     pub(crate) struct Walked {
@@ -1691,6 +1699,7 @@ mod tests {
         },
         files, input,
         queue::{self, GoesIn, QueueEntry, QueueEntryId, QueueEntryKind},
+        reference,
         rpc::{RequestId, RpcError},
         session::SessionRequest,
         state::{StateGetParams, StateSetParams, StateValue},
@@ -2760,6 +2769,9 @@ mod tests {
         };
         let candidates = vec![candidate];
         assert_read(&written, PathCompletion { candidates });
+        let text = MESSAGE.to_owned();
+        let written = reference::Expansion { text: text.clone() };
+        assert_read(&written, Expansion { text });
         let entries = vec![NAME.to_owned()];
         let written = StateValue::InputHistory { entries };
         let entries = vec![NAME.to_owned()];
