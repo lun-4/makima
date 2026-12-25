@@ -74,6 +74,7 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind as CrosstermKeyEventKind, KeyModifiers, MouseEvent,
 };
 use makima_agent::actor::EffectiveAgentConfig;
+use makima_agent::journal::SessionJournalSnapshot;
 use makima_agent::mcp::MCP_SERVERS_NOT_READY;
 use makima_agent::permissions::PermissionManager;
 #[cfg(test)]
@@ -116,7 +117,7 @@ use makima_storage::StateDir;
 use makima_storage::input_history::InputHistory;
 use makima_storage::ordered_saves::OrderedSaves;
 use makima_storage::session_state::StoredAgentLifecycle;
-use makima_storage::store::StoreStatus;
+use makima_storage::store::{HistoryEntry, StoreStatus};
 
 use crate::theme::ThemesProvider;
 #[cfg(test)]
@@ -161,6 +162,7 @@ pub(crate) const RUN_ERROR_KEY: &str = "run_error";
 const AUTH_EXPIRED_MSG: &str =
     "Token expired. Run `makima auth login` in another terminal, then press Enter to retry.";
 pub(crate) const NOT_SENT_PREFIX: &str = "not sent, the text is still in the chat of ";
+pub(crate) const RECALLED_PREFIX: &str = "The prompt is in the input of ";
 const FLASH_NO_AGENT_CHAT: &str = "Agent chat is unavailable";
 const FLASH_NO_PLAN: &str = "No plan file";
 const FLASH_NO_PLAN_BODY: &str = "Plan file is empty or unreadable";
@@ -194,6 +196,9 @@ impl makima_providers::provider::Provider for DetachedProvider {
         Box::pin(async { std::future::pending().await })
     }
 }
+pub(crate) const INPUT_WAITING_ERR: &str = "the prompt in the input waits for its agent to wake";
+pub(crate) const HISTORY_LOADING_ERR: &str = "the input history is still loading";
+pub(crate) const UNKNOWN_PROMPT_ERR: &str = "no such prompt in the latest list";
 pub(crate) const NOTHING_TO_TRUST_MSG: &str = "nothing to trust in this folder";
 const TRUSTED_PREFIX: &str = "Trusted this folder: ";
 
@@ -1068,10 +1073,10 @@ impl App {
     }
 
     fn swap_input(&mut self, chat: Option<AgentId>) {
-        let mut input = self.parked_inputs.remove(&chat).unwrap_or_else(|| {
-            let saved = self.state.projection.draft(chat);
-            ParkedInput::new(saved.unwrap_or_default().to_owned())
-        });
+        let mut input = self
+            .parked_inputs
+            .remove(&chat)
+            .unwrap_or_else(|| saved_input(&self.state.projection, chat));
         self.input_box.swap(&mut input);
         std::mem::swap(&mut self.image_paste_rx, &mut input.image_pastes);
         self.parked_inputs.insert(self.loaded_chat, input);
@@ -2585,11 +2590,81 @@ impl App {
             BuiltinAction::ThinkingMenu => self.toggle_thinking_menu(anchor),
             BuiltinAction::PermissionMenu => self.toggle_permission_menu(anchor),
             BuiltinAction::ResumeAutoScroll => self.active_chat().enable_auto_scroll(),
+            BuiltinAction::HistoryPrev => return self.browse_history(InputBox::history_up),
+            BuiltinAction::HistoryNext => return self.browse_history(InputBox::history_down),
         }
         // A script may switch the chat and go on with its input, with no
         // `update` in between.
         self.sync_loaded_chat();
         vec![]
+    }
+
+    fn browse_history(&mut self, step: fn(&mut InputBox)) -> Vec<Action> {
+        if self.input_wake_pending() {
+            return vec![];
+        }
+        step(&mut self.input_box);
+        self.sync_recalled_input()
+    }
+
+    /// Puts the prompt with `id` in `listed` in the input of the chat of
+    /// `agent`, or of the chat in front without one, as the up arrow would.
+    pub(crate) fn recall_prompt(
+        &mut self,
+        agent: Option<AgentId>,
+        id: u64,
+        listed: &[HistoryEntry],
+    ) -> Result<Vec<Action>, &'static str> {
+        let agent = agent.or_else(|| self.selected_agent_id());
+        if agent.is_some_and(|agent| self.waking_agents.contains(&agent)) {
+            return Err(INPUT_WAITING_ERR);
+        }
+        self.input_box.poll_history();
+        if self.input_box.history_loading() {
+            return Err(HISTORY_LOADING_ERR);
+        }
+        if let Some(agent) = agent.filter(|agent| self.chat_key(*agent) != self.loaded_chat) {
+            self.recall_in_parked(agent, id, listed)?;
+            return Ok(vec![]);
+        }
+        if !self.input_box.recall(id, listed) {
+            return Err(UNKNOWN_PROMPT_ERR);
+        }
+        Ok(self.sync_recalled_input())
+    }
+
+    /// Nothing on screen shows the prompt then, so a notice names the chat. A
+    /// closed subagent gets none, because nothing can be sent from its chat.
+    fn recall_in_parked(
+        &mut self,
+        agent: AgentId,
+        id: u64,
+        listed: &[HistoryEntry],
+    ) -> Result<(), &'static str> {
+        let Some(name) = self.chat_of(agent).map(|chat| chat.name.clone()) else {
+            return Err(FLASH_NO_AGENT_CHAT);
+        };
+        let chat = self.chat_key(agent);
+        if chat.is_some() && self.agent_closed(agent) {
+            return Err(queue::NO_SUBAGENT_ERR);
+        }
+        let parked = self
+            .parked_inputs
+            .entry(chat)
+            .or_insert_with(|| saved_input(&self.state.projection, chat));
+        if !self
+            .input_box
+            .with_parked(parked, |input| input.recall(id, listed))
+        {
+            return Err(UNKNOWN_PROMPT_ERR);
+        }
+        self.notify(Notice::info(format!("{RECALLED_PREFIX}{name}")));
+        Ok(())
+    }
+
+    fn sync_recalled_input(&mut self) -> Vec<Action> {
+        let text = self.input_box.buffer.value();
+        self.handle_input_action(InputAction::PaletteSync(text))
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Vec<Action> {
@@ -3013,7 +3088,8 @@ impl App {
         if chat == self.loaded_chat {
             self.input_box.accept_submission(sub);
         } else if let Some(parked) = self.parked_inputs.get_mut(&chat) {
-            self.input_box.accept_parked(parked, sub);
+            self.input_box
+                .with_parked(parked, |input| input.accept_submission(sub));
         }
         self.persist_input();
     }
@@ -4737,6 +4813,11 @@ impl App {
         self.queue.set_run_id(run_id);
         self.record_run_start(run_id);
     }
+}
+
+/// The input of a chat that has not been in front yet.
+fn saved_input(saved: &SessionJournalSnapshot, chat: Option<AgentId>) -> ParkedInput {
+    ParkedInput::new(saved.draft(chat).unwrap_or_default().to_owned())
 }
 
 fn is_streaming_stop_key(key: KeyEvent) -> bool {

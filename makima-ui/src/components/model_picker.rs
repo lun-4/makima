@@ -34,6 +34,8 @@ const CONFIRM_HINTS: [(&str, KeyCode); 3] = [
     ("  Esc cancel", KeyCode::Esc),
     ("  Tab options", KeyCode::Tab),
 ];
+/// Rows of key hints below the options.
+const HINT_ROWS: usize = 2;
 
 fn footer_line() -> Line<'static> {
     let t = theme::current();
@@ -157,7 +159,9 @@ impl ModelPicker {
         capabilities: Arc<ModelCapabilityCache>,
     ) -> Self {
         Self {
-            picker: ListPicker::new().with_picker(PickerId::Model),
+            picker: ListPicker::new()
+                .with_picker(PickerId::Model)
+                .with_footer_room((ModelOption::ALL.len() + HINT_ROWS) as u16),
             models,
             available: Watch::default(),
             recents: Vec::new(),
@@ -641,7 +645,7 @@ impl ModelPicker {
                 let mut x = area.x;
                 for (spans, code) in line.spans.as_chunks::<2>().0.iter().zip(keys) {
                     let width = spans.iter().map(Span::width).sum::<usize>() as u16;
-                    add_hint(x, (lines.len() - 2) as u16, width, code);
+                    add_hint(x, (lines.len() - HINT_ROWS) as u16, width, code);
                     x = x.saturating_add(width);
                 }
             }
@@ -750,7 +754,11 @@ mod tests {
         ModelSelectionPatch, ModelSettings, ModelSettingsPatch, ModelTier, ProviderRegistry,
         ThinkingConfig, ThinkingSupport,
     };
-    use ratatui::{Terminal, backend::TestBackend, layout::Position};
+    use ratatui::{
+        Terminal,
+        backend::TestBackend,
+        layout::{Position, Rect},
+    };
     use std::sync::Arc;
     use test_case::test_case;
 
@@ -813,6 +821,38 @@ mod tests {
             })
             .unwrap();
         assert!(picker.scroll_line() < offset);
+    }
+
+    /// The highlight follows the filter, here from a model without options to
+    /// one with all of them.
+    #[test]
+    fn typing_a_filter_does_not_move_the_window() {
+        let models = (0..20)
+            .map(|i| ModelId::new(ZAI, format!("model-{i:02}")))
+            .chain([model_id(OTHER)])
+            .collect::<Vec<_>>();
+        let mut picker = picker(Arc::new(ArcSwapOption::from_pointee(Some(models))));
+        picker.open(
+            current(FIRST_GENERATED),
+            ModelCapabilities::NONE,
+            &ModelSelectionPatch::default(),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(140, 50)).unwrap();
+        let mut popup = |picker: &mut ModelPicker| {
+            let mut popup = Rect::default();
+            terminal
+                .draw(|frame| popup = picker.view(frame, frame.area()))
+                .unwrap();
+            popup
+        };
+        let opened = popup(&mut picker);
+        assert!((21..35).contains(&opened.height), "between the limits");
+        for letter in "opus".chars() {
+            picker.handle_key(key(KeyCode::Char(letter)));
+            assert_eq!(popup(&mut picker), opened);
+        }
+        assert_eq!(picker.highlighted_model(), Some(&model_id(OTHER)));
+        assert_eq!(picker.visible_options().len(), ModelOption::ALL.len());
     }
 
     #[test_case(80; "wide")]

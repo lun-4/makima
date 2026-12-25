@@ -21,8 +21,8 @@ use makima_domain::LockExt;
 use makima_storage::session_lock::HEARTBEAT_INTERVAL;
 use makima_storage::store::clock::epoch_ms;
 use makima_storage::store::{
-    AppendAck, CwdKey, JournalHead, LeaseToken, ListFilter, LockBeat, NewSession, RecordIn,
-    RecordPage, SessionSummary, Setting, Store, StoreError, StoreStatus, TrustedFolder,
+    AppendAck, CwdKey, HistoryEntry, JournalHead, LeaseToken, ListFilter, LockBeat, NewSession,
+    RecordIn, RecordPage, SessionSummary, Setting, Store, StoreError, StoreStatus, TrustedFolder,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -757,15 +757,19 @@ impl Store for RemoteStore {
         self.request(Request::RecentModels { limit })
     }
 
-    fn push_input_history(&self, entry: &str, cap: usize) -> Result<(), StoreError> {
+    fn push_input_history(&self, entry: &str, cap: usize) -> Result<u64, StoreError> {
         self.request(Request::PushInputHistory {
             entry: entry.to_owned(),
             cap,
         })
     }
 
-    fn input_history(&self, limit: usize) -> Result<Vec<String>, StoreError> {
+    fn input_history(&self, limit: usize) -> Result<Vec<HistoryEntry>, StoreError> {
         self.request(Request::InputHistory { limit })
+    }
+
+    fn remove_input_history(&self, id: u64) -> Result<bool, StoreError> {
+        self.request(Request::RemoveInputHistory { id })
     }
 
     fn trusted_folders(&self) -> Result<Vec<TrustedFolder>, StoreError> {

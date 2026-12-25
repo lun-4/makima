@@ -42,7 +42,7 @@ use makima_storage::StateDir;
 use makima_storage::defaults::DefaultsStore;
 use makima_storage::ordered_saves::OrderedSaves;
 use makima_storage::session_lock::{self, LockHeartbeat};
-use makima_storage::store::{Store, StoreStatus};
+use makima_storage::store::{HistoryEntry, Store, StoreStatus};
 use tracing::{info, warn};
 
 use crate::AppSession;
@@ -71,6 +71,7 @@ mod commands;
 mod config;
 mod deletion;
 mod input;
+mod input_history;
 mod lifecycle;
 mod lock;
 mod models;
@@ -295,6 +296,8 @@ pub(crate) struct EventLoop<'t> {
     /// Sessions opening off the loop, each with the targets that asked for
     /// it again meanwhile; they are answered when it lands.
     opening_sessions: HashMap<MakimaId, Vec<RuntimeTarget>>,
+    /// The stored prompts as a plugin last listed them, oldest first.
+    listed_prompts: Arc<Vec<HistoryEntry>>,
     toast_timers: ToastTimers,
     views: PublishedViews,
     /// Blocked MCP tools already reported as unknown to their server.
@@ -488,6 +491,7 @@ impl<'t> EventLoop<'t> {
             openings: Vec::new(),
             storage: (StoreStatus::Connected, None),
             opening_sessions: HashMap::new(),
+            listed_prompts: Arc::default(),
             toast_timers: ToastTimers::default(),
             views: PublishedViews::default(),
             reported_blocked_tools: HashSet::new(),
@@ -767,6 +771,14 @@ impl<'t> EventLoop<'t> {
             InternalEvent::FocusLoaded { id, reply, result } => {
                 self.complete_focus(id, reply, result)
             }
+            InternalEvent::PromptsListed { listed, reply_tx } => {
+                self.complete_prompt_list(listed, reply_tx);
+            }
+            InternalEvent::PromptRemoved {
+                id,
+                removed,
+                reply_tx,
+            } => self.complete_prompt_removal(id, removed, reply_tx),
             InternalEvent::StorageFlash(message) => {
                 self.focused_app().notify(Notice::error(message))
             }

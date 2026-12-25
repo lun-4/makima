@@ -2778,6 +2778,7 @@ mod btw;
 mod commands;
 mod image_paste;
 mod input_demand;
+mod input_history;
 mod mode;
 mod mouse;
 mod plan_form;

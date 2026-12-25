@@ -141,6 +141,15 @@ impl UiSink for EventLoop<'_> {
             UiAction::WinRestView { scroll_top } => {
                 self.focused_app().set_scroll_top(scroll_top);
             }
+            UiAction::ListInputHistory { reply_tx } => self.list_prompts(reply_tx),
+            UiAction::RecallInputHistory {
+                target,
+                id,
+                reply_tx,
+            } => {
+                let _ = reply_tx.send(self.recall_prompt(target.as_ref(), id));
+            }
+            UiAction::RemoveInputHistory { id, reply_tx } => self.remove_prompt(id, reply_tx),
             UiAction::Builtin { action, anchor } => {
                 let actions = self.focused_app().run_anchored_builtin(action, anchor);
                 self.dispatch(self.focused, actions);

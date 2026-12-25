@@ -38,6 +38,13 @@ from_lua_serde!(Timestamp);
 into_lua_serde!(Timestamp);
 
 impl Timestamp {
+    pub(crate) fn from_epoch(elapsed: Duration) -> Self {
+        Self {
+            secs: elapsed.as_secs(),
+            nanosecs: elapsed.subsec_nanos(),
+        }
+    }
+
     pub(crate) fn since_epoch(&self) -> LuaResult<Duration> {
         if u128::from(self.nanosecs) >= NANOS_PER_SEC {
             return Err(mlua::Error::runtime(TIMESTAMP_FIELD_ERR));
@@ -55,11 +62,7 @@ fn system_now() -> Duration {
 }
 
 fn now_timestamp() -> Timestamp {
-    let d = system_now();
-    Timestamp {
-        secs: d.as_secs(),
-        nanosecs: d.subsec_nanos(),
-    }
+    Timestamp::from_epoch(system_now())
 }
 
 /// Return the current wall-clock time as a timestamp table.
@@ -115,11 +118,7 @@ fn of_id(_lua: &Lua, id: String) -> LuaResult<Pair<Timestamp>> {
             .duration_since(UNIX_EPOCH)
             .map_err(|_| ID_WITHOUT_TIME_ERR)
     );
-    let timestamp = Timestamp {
-        secs: since_epoch.as_secs(),
-        nanosecs: since_epoch.subsec_nanos(),
-    };
-    Ok((Some(timestamp), None))
+    Ok((Some(Timestamp::from_epoch(since_epoch)), None))
 }
 
 /// Format {instant} as a live delta like `9s` or `4d 7h 23m 9s`.
