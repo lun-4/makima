@@ -252,6 +252,9 @@ fn append_symlink(
     path: &Path,
 ) -> Result<Appended, SendError> {
     let target = read_or_gone!(full, fs::read_link(full));
+    // As git keeps it, and as every other system reads it.
+    #[cfg(windows)]
+    let target = std::path::PathBuf::from(target.to_string_lossy().replace('\\', "/"));
     let mut header = header(EntryType::Symlink, LINK_MODE, 0);
     // `append_link` tidies up short targets, and git would see a changed link.
     let raw = target.as_os_str().as_encoded_bytes();

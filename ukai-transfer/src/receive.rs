@@ -5,6 +5,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
+    mem,
     path::{Component, Path, PathBuf},
 };
 
@@ -21,6 +22,8 @@ use crate::{
 const BUFFER_BYTES: usize = 64 << 10;
 /// No setuid, setgid or sticky bits.
 const PERMISSIONS: u32 = 0o777;
+#[cfg(windows)]
+const NEEDS_DEVELOPER_MODE: &str = "the project has symlinks, and Windows allows them only in Developer Mode. Turn it on in the settings of Windows on that machine and try again";
 
 #[derive(Debug, Error)]
 pub enum ReceiveError {
@@ -128,9 +131,32 @@ struct Unpacked {
     /// Every folder the archive made, with the mode it gets in the end. The project is the empty
     /// path.
     folders: BTreeMap<PathBuf, u32>,
+    /// Where each symlink goes, and what it says.
+    links: Vec<(PathBuf, PathBuf)>,
 }
 
 impl Unpacked {
+    /// After everything else, since Windows wants to know whether a link leads to a folder. One that
+    /// leads to another link waits for that.
+    fn make_links(&mut self, folder: &Path) -> Result<(), ReceiveError> {
+        let mut links = mem::take(&mut self.links);
+        while !links.is_empty() {
+            let (ready, waiting): (Vec<_>, Vec<_>) = links
+                .into_iter()
+                .partition(|(path, target)| leads_to(&folder.join(path), target).exists());
+            let (now, later) = match ready.is_empty() {
+                true => (waiting, ready),
+                false => (ready, waiting),
+            };
+            for (path, target) in now {
+                let full = folder.join(path);
+                symlink(&target, &full).map_err(|error| ReceiveError::write(&full, error))?;
+            }
+            links = later;
+        }
+        Ok(())
+    }
+
     /// Only now, since a folder may be closed to writing. Inner folders go first.
     fn set_folder_modes(&self, folder: &Path) -> Result<(), ReceiveError> {
         for (path, mode) in self.folders.iter().rev() {
@@ -206,12 +232,14 @@ fn unpack(
             }
             EntryType::Symlink => {
                 let target = entry.link_name().map_err(ReceiveError::Stream)?;
-                symlink(&target.ok_or_else(refused)?, &full).map_err(written)?;
+                let target = target.ok_or_else(refused)?.into_owned();
+                unpacked.links.push((path, target));
             }
             _ => return Err(refused()),
         }
     }
     io::copy(&mut archive.into_inner(), &mut io::sink()).map_err(ReceiveError::Stream)?;
+    unpacked.make_links(folder)?;
     Ok(unpacked)
 }
 
@@ -225,6 +253,21 @@ fn inside(path: &Path) -> Option<PathBuf> {
         })
         .collect::<Option<_>>()?;
     (!path.as_os_str().is_empty()).then_some(path)
+}
+
+fn leads_to(link: &Path, target: &Path) -> PathBuf {
+    let mut place = link.to_owned();
+    place.pop();
+    for component in target.components() {
+        match component {
+            Component::ParentDir => {
+                place.pop();
+            }
+            Component::CurDir => {}
+            other => place.push(other),
+        }
+    }
+    place
 }
 
 /// Everything at once, which is much faster than one file at a time.
@@ -280,10 +323,23 @@ fn symlink(target: &Path, at: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 fn symlink(target: &Path, at: &Path) -> io::Result<()> {
-    std::os::windows::fs::symlink_file(target, at)
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+
+    const NO_PRIVILEGE: i32 = 1314;
+    let is_folder = leads_to(at, target).is_dir();
+    // With the separators of this system, or it leads nowhere.
+    let target: PathBuf = target.components().collect();
+    let made = match is_folder {
+        true => symlink_dir(target, at),
+        false => symlink_file(target, at),
+    };
+    made.map_err(|error| match error.raw_os_error() {
+        Some(NO_PRIVILEGE) => io::Error::other(NEEDS_DEVELOPER_MODE),
+        _ => error,
+    })
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use tar::{Builder, Header};
     use tempfile::TempDir;
@@ -423,6 +479,23 @@ mod tests {
     }
 
     #[test]
+    fn a_link_to_a_folder_leads_there() {
+        let (_temp, root) = root();
+        let entries = [
+            dir(ROOT_ENTRY),
+            link(EntryType::Symlink, "first", "second"),
+            link(EntryType::Symlink, "second", "a/b"),
+            dir("a"),
+            dir("a/b"),
+            file("a/b/c"),
+        ];
+        let placed = receive(&committed(&entries), &root).unwrap().place(NAME);
+        let read = fs::read(placed.unwrap().join("first").join("c")).unwrap();
+        assert_eq!(read, CONTENTS);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_symlink_that_points_out_is_kept_as_it_is() {
         let (_temp, root) = root();
         let entries = [dir(ROOT_ENTRY), link(EntryType::Symlink, "out", "../..//x")];
@@ -431,6 +504,7 @@ mod tests {
         assert_eq!(target.as_os_str(), "../..//x");
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_copy_gets_no_setuid_bits() {
         use std::os::unix::fs::PermissionsExt;

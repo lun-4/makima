@@ -242,7 +242,7 @@ jobs:
             Remove-Item -LiteralPath $root -Recurse -Force
           }
       # One build for every test binary; the subset lives in .config/nextest.toml.
-      - run: cargo nextest run --profile ci-windows -p makima-agent -p makima-storage -p makima-lua -p makima-ui --lib --test integration
+      - run: cargo nextest run --profile ci-windows -p makima-agent -p makima-storage -p makima-lua -p makima-ui -p ukai-transfer --lib --test integration
       - run: just lint
       - run: just build
 
