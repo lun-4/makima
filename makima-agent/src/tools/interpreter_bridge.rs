@@ -1,17 +1,7 @@
 use serde_json::Value;
 
-use crate::agent::tool_dispatch;
-
-use super::{CallOrigin, ToolContext};
-
 pub const IMAGE_NOT_VISIBLE_NOTE: &str =
     "image pixels are not visible from here; call the view_image tool directly";
-
-pub async fn dispatch(ctx: &ToolContext, name: &str, input: &Value) -> Result<String, String> {
-    ctx.deadline.check()?;
-    let done = tool_dispatch::run(String::new(), name, input, ctx, CallOrigin::Nested).await;
-    flatten(&done)
-}
 
 /// The one place a `ToolDoneEvent` becomes text a caller can read.
 /// Both the interpreter and `makima.agent.call_tool` come through here,

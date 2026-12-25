@@ -1013,7 +1013,7 @@ fn an_edit_of_a_large_file_on_the_host_opens_through_the_server() {
     install(&state, Arc::new(harness.client()));
     let opened = StoredSession::load(session.id, &state).unwrap();
 
-    let shown = opened.tool_outputs()[EDIT].as_display_text();
+    let shown = opened.calls().output(EDIT).unwrap().as_display_text();
     assert!(
         shown.starts_with(SUMMARY) && shown.contains(&files.to_string()),
         "{shown:?}"

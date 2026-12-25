@@ -298,7 +298,7 @@ impl AgentManagerHandle {
             let terminal = self
                 .0
                 .journal
-                .stage_terminal(None, result.clone(), None, scope.generation)
+                .stage_terminal(None, result.clone(), None, scope.generation, Vec::new())
                 .map_err(|error| ManagerError::Persistence(error.to_string()))?;
             if let Some((parent, label, work)) = report {
                 let delivery = Arc::new(ChildDelivery {

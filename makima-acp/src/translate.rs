@@ -1,16 +1,20 @@
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use agent_client_protocol_schema::{
-    Content, ContentBlock, ContentChunk, Cost, Diff, ImageContent, SessionUpdate, StopReason,
+    Content, ContentBlock, ContentChunk, Cost, Diff, ImageContent, Meta, SessionUpdate, StopReason,
     TextContent, ToolCall, ToolCallContent, ToolCallId, ToolCallLocation, ToolCallStatus,
     ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
 };
 use makima_agent::DoneReason;
+use makima_agent::calls::{CallRef, saved_end};
 use makima_agent::tools::ToolRegistry;
 use makima_agent::types::{ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent};
 use makima_providers::{
     ContentBlock as MsgBlock, ImageMediaType, ImageSource, Message, Role as MsgRole,
 };
+use makima_storage::calls::{SavedCall, SavedCalls};
+use serde_json::Value;
 
 const MIN_FENCE_LEN: usize = 3;
 const WRITE_TOOL: &str = "write";
@@ -22,6 +26,10 @@ const MAX_DIFF_OLD_TEXT_BYTES: u64 = 256 * 1024;
 const THINKING_SEPARATOR: &str = "\n\n";
 /// Model pricing is quoted in US dollars, so that is the reported currency.
 const CURRENCY: &str = "USD";
+/// Where makima keeps its own fields in the `_meta` of a message.
+const META_NAMESPACE: &str = "makima";
+/// Names the call that made this one, for a client that shows calls in a tree.
+const META_PARENT: &str = "parentToolCallId";
 
 /// File-level tools report a location so the client can follow along. Directory
 /// scoped tools (glob, grep, list) and commands (bash) target no single file.
@@ -84,9 +92,23 @@ pub fn text_delta(text: &str) -> SessionUpdate {
 
 /// A message the client has not shown yet, as a replay sends it.
 pub fn user_message(text: String, images: Vec<ImageSource>) -> Vec<SessionUpdate> {
-    let mut updates = Vec::new();
-    replay_user(&Message::user_with_images(text, images), &mut updates);
-    updates
+    user_updates(&Message::user_with_images(text, images)).collect()
+}
+
+fn user_updates(msg: &Message) -> impl Iterator<Item = SessionUpdate> {
+    let text = msg
+        .user_text()
+        .map(|text| ContentBlock::Text(TextContent::new(text.to_string())));
+    let images = msg.content.iter().filter_map(|block| match block {
+        MsgBlock::Image { source } => Some(ContentBlock::Image(ImageContent::new(
+            source.data.to_string(),
+            mime_type(&source.media_type),
+        ))),
+        _ => None,
+    });
+    text.into_iter()
+        .chain(images)
+        .map(|content| SessionUpdate::UserMessageChunk(ContentChunk::new(content)))
 }
 
 /// A failed turn as a message of its own, apart from the reply after it.
@@ -104,15 +126,6 @@ pub fn thinking_block_end() -> SessionUpdate {
     thinking_delta(THINKING_SEPARATOR)
 }
 
-pub fn tool_pending(id: &str, name: &str) -> SessionUpdate {
-    let kind = tool_kind(name);
-    SessionUpdate::ToolCall(
-        ToolCall::new(ToolCallId::from(id.to_string()), name.to_string())
-            .kind(kind)
-            .status(ToolCallStatus::Pending),
-    )
-}
-
 pub fn local_operation_pending(id: &str, title: &str) -> SessionUpdate {
     SessionUpdate::ToolCall(
         ToolCall::new(ToolCallId::from(id.to_string()), title.to_string())
@@ -127,15 +140,11 @@ pub fn local_operation_started(id: &str) -> SessionUpdate {
     ))
 }
 
-pub fn tool_execution_start(id: &str) -> SessionUpdate {
-    local_operation_started(id)
-}
-
 pub fn permission_request(
-    id: &str,
+    call: &CallRef,
     title: String,
     tool: &str,
-    raw_input: Option<&serde_json::Value>,
+    raw_input: Option<&Value>,
     cwd: Option<&Path>,
     home: Option<&Path>,
 ) -> ToolCallUpdate {
@@ -156,12 +165,21 @@ pub fn permission_request(
         }
     }
 
-    ToolCallUpdate::new(ToolCallId::from(id.to_string()), fields)
+    ToolCallUpdate::new(ToolCallId::from(call.id.clone()), fields).meta(parent_meta(call))
+}
+
+/// Ends the {call} of a subagent, of which the client knows only that it asked
+/// for a permission. A client that does not know how to cancel a request takes
+/// the prompt away with it.
+pub fn permission_withdrawn(call: &CallRef) -> SessionUpdate {
+    let fields = ToolCallUpdateFields::new().status(ToolCallStatus::Failed);
+    let update = ToolCallUpdate::new(ToolCallId::from(call.id.clone()), fields);
+    SessionUpdate::ToolCallUpdate(update.meta(parent_meta(call)))
 }
 
 fn write_diff(
     tool: &str,
-    raw_input: &serde_json::Value,
+    raw_input: &Value,
     cwd: Option<&Path>,
     home: Option<&Path>,
 ) -> Option<Diff> {
@@ -196,28 +214,323 @@ pub fn local_operation_terminal(id: &str, error: Option<&str>) -> SessionUpdate 
     ))
 }
 
-pub fn tool_start(
-    event: &ToolStartEvent,
-    cwd: Option<&Path>,
-    home: Option<&Path>,
-) -> SessionUpdate {
-    let mut fields = ToolCallUpdateFields::new()
-        .status(ToolCallStatus::Pending)
-        .title(event.summary.clone());
+/// Who made {call}. Repeated on each message about it, because ACP does not
+/// merge `_meta`.
+fn parent_meta(call: &CallRef) -> Option<Meta> {
+    let parent = call.parent.as_ref()?;
+    let ours = serde_json::json!({ META_PARENT: parent });
+    Some(Meta::from_iter([(META_NAMESPACE.to_owned(), ours)]))
+}
 
-    if let Some(raw) = &event.raw_input {
-        fields = fields.raw_input(raw.clone());
+/// Tells the client about the calls of a session, whether they run or ran
+/// before, and whoever made them. A client learns of a call once, and gets
+/// updates to it from then on.
+#[derive(Default)]
+pub struct CallUpdates {
+    home: Option<PathBuf>,
+    known: HashSet<String>,
+}
+
+/// A call from the record of a session or from its history.
+struct PastCall<'a> {
+    call: CallRef,
+    tool: &'a str,
+    input: Option<&'a Value>,
+    saved: Option<&'a SavedCall<ToolOutput>>,
+}
+
+impl<'a> PastCall<'a> {
+    fn of_model(id: &str, tool: &'a str, input: &'a Value, calls: &'a PastCalls) -> Self {
+        Self {
+            call: CallRef::outermost(id),
+            tool,
+            input: Some(input),
+            saved: calls.get(id),
+        }
     }
 
-    let locations = tool_locations(&event.tool, event.raw_input.as_ref(), cwd, home);
-    if !locations.is_empty() {
-        fields = fields.locations(locations);
+    /// The calls that this one made.
+    fn children(&self, calls: &'a PastCalls) -> Vec<Self> {
+        let children = calls.children(&self.call.id);
+        children
+            .filter_map(|(id, saved)| {
+                let start = saved.start.as_ref()?;
+                Some(Self {
+                    call: self.call.child(id.to_owned()),
+                    tool: &start.tool,
+                    input: start.input.as_ref(),
+                    saved: Some(saved),
+                })
+            })
+            .collect()
     }
 
-    SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-        ToolCallId::from(event.id.clone()),
-        fields,
-    ))
+    /// What the call is called while it runs. The tool says so again, because
+    /// what it said then came after the hooks and is not saved.
+    async fn title(&self) -> String {
+        let registry = ToolRegistry::global();
+        let invocation = self
+            .input
+            .and_then(|input| registry.get(self.tool)?.try_parse(input));
+        if let Some(invocation) = invocation {
+            return invocation.start_header().await.text();
+        }
+        let start = self.saved.and_then(|saved| saved.start.as_ref());
+        match start {
+            Some(start) if !start.summary.is_empty() => start.summary.clone(),
+            _ => self.tool.to_owned(),
+        }
+    }
+}
+
+type PastCalls = SavedCalls<ToolOutput>;
+
+/// The titles of the calls in {messages} and of those under them, by id.
+async fn past_titles(messages: &[Message], calls: &PastCalls) -> HashMap<String, String> {
+    let blocks = messages.iter().flat_map(|message| &message.content);
+    let mut open: Vec<_> = blocks
+        .filter_map(|block| match block {
+            MsgBlock::ToolUse {
+                id, name, input, ..
+            } => Some(PastCall::of_model(id, name, input, calls)),
+            _ => None,
+        })
+        .collect();
+    let mut titles = HashMap::new();
+    while let Some(past) = open.pop() {
+        open.extend(past.children(calls));
+        let title = past.title().await;
+        titles.insert(past.call.id, title);
+    }
+    titles
+}
+
+impl CallUpdates {
+    pub fn new(home: Option<PathBuf>) -> Self {
+        Self {
+            home,
+            known: HashSet::new(),
+        }
+    }
+
+    pub fn home(&self) -> Option<&Path> {
+        self.home.as_deref()
+    }
+
+    /// Announces {call} if the client does not know it, and updates it if it
+    /// does.
+    fn update(
+        &mut self,
+        call: &CallRef,
+        tool: &str,
+        fields: ToolCallUpdateFields,
+    ) -> SessionUpdate {
+        let id = ToolCallId::from(call.id.clone());
+        if !self.known.insert(call.id.clone()) {
+            let update = ToolCallUpdate::new(id, fields).meta(parent_meta(call));
+            return SessionUpdate::ToolCallUpdate(update);
+        }
+        let mut announced = ToolCall::new(id, tool)
+            .kind(tool_kind(tool))
+            .meta(parent_meta(call));
+        announced.update(fields);
+        SessionUpdate::ToolCall(announced)
+    }
+
+    /// A call that is known runs again, so what it had shown goes.
+    pub fn pending(&mut self, call: &CallRef, tool: &str) -> SessionUpdate {
+        let fields = ToolCallUpdateFields::new()
+            .title(tool)
+            .kind(tool_kind(tool))
+            .status(ToolCallStatus::Pending)
+            .content(Vec::new());
+        self.update(call, tool, fields)
+    }
+
+    pub fn start(&mut self, event: &ToolStartEvent, cwd: Option<&Path>) -> SessionUpdate {
+        let (tool, input) = (&*event.tool, event.raw_input.as_ref());
+        let fields = self.start_fields(tool, &event.summary, input, cwd);
+        self.update(&event.call, tool, fields)
+    }
+
+    fn start_fields(
+        &self,
+        tool: &str,
+        title: &str,
+        input: Option<&Value>,
+        cwd: Option<&Path>,
+    ) -> ToolCallUpdateFields {
+        let locations = tool_locations(tool, input, cwd, self.home());
+        ToolCallUpdateFields::new()
+            .status(ToolCallStatus::Pending)
+            .title(title)
+            .raw_input(input.cloned())
+            .locations((!locations.is_empty()).then_some(locations))
+    }
+
+    /// `None` for a call that the client never heard of.
+    pub fn execution_start(&self, call: &CallRef) -> Option<SessionUpdate> {
+        let fields = ToolCallUpdateFields::new().status(ToolCallStatus::InProgress);
+        let update = ToolCallUpdate::new(ToolCallId::from(call.id.clone()), fields);
+        self.known
+            .contains(&call.id)
+            .then(|| SessionUpdate::ToolCallUpdate(update.meta(parent_meta(call))))
+    }
+
+    pub fn done(&mut self, event: &ToolDoneEvent, cwd: Option<&Path>) -> SessionUpdate {
+        let written = event.written_path().filter(|_| !event.is_error);
+        let fields = self.done_fields(&event.tool, &event.output, event.is_error, written, cwd);
+        self.update(&event.call, &event.tool, fields)
+    }
+
+    fn done_fields(
+        &self,
+        tool: &str,
+        output: &ToolOutput,
+        is_error: bool,
+        written_path: Option<&str>,
+        cwd: Option<&Path>,
+    ) -> ToolCallUpdateFields {
+        let status = if is_error {
+            ToolCallStatus::Failed
+        } else {
+            ToolCallStatus::Completed
+        };
+        let text = output.as_text();
+        let content = match output {
+            ToolOutput::Diff {
+                path,
+                before,
+                after,
+                ..
+            } => {
+                let old_text = (!before.is_empty()).then(|| before.clone());
+                let diff = Diff::new(path.as_str(), after.clone()).old_text(old_text);
+                vec![ToolCallContent::Diff(diff)]
+            }
+            _ if text.is_empty() => Vec::new(),
+            _ => vec![ToolCallContent::Content(Content::new(ContentBlock::Text(
+                TextContent::new(fenced(&text)),
+            )))],
+        };
+        let location = done_location(tool, written_path, cwd, self.home());
+        ToolCallUpdateFields::new()
+            .status(status)
+            .content(content)
+            .raw_output((!text.is_empty()).then_some(Value::String(text)))
+            .locations(location.map(|location| vec![location]))
+    }
+
+    /// The conversation so far, for a client that opens a session. A call that
+    /// has no result yet runs again, and shows its calls then.
+    pub async fn replay_history(
+        &mut self,
+        messages: &[Message],
+        calls: &PastCalls,
+        cwd: Option<&Path>,
+    ) -> Vec<SessionUpdate> {
+        let titles = past_titles(messages, calls).await;
+        let results: HashMap<&str, (bool, &str)> = messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                MsgBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    is_error,
+                } => Some((tool_use_id.as_str(), (*is_error, content.as_str()))),
+                _ => None,
+            })
+            .collect();
+        let mut replay = Replay {
+            updates: Vec::new(),
+            calls,
+            titles,
+            results,
+            cwd,
+            to: self,
+        };
+        for message in messages {
+            match message.role {
+                MsgRole::User => replay.user(message),
+                MsgRole::Assistant => replay.assistant(message),
+            }
+        }
+        replay.updates
+    }
+}
+
+struct Replay<'a> {
+    updates: Vec<SessionUpdate>,
+    calls: &'a PastCalls,
+    titles: HashMap<String, String>,
+    /// Whether each call of the history failed, and what the model read.
+    results: HashMap<&'a str, (bool, &'a str)>,
+    cwd: Option<&'a Path>,
+    to: &'a mut CallUpdates,
+}
+
+impl<'a> Replay<'a> {
+    fn user(&mut self, msg: &Message) {
+        if !msg.is_observation() {
+            self.updates.extend(user_updates(msg));
+        }
+    }
+
+    fn assistant(&mut self, msg: &'a Message) {
+        let mut prev_thinking = false;
+        for block in &msg.content {
+            match block {
+                MsgBlock::Text { text } => self.updates.push(text_delta(text)),
+                MsgBlock::Thinking { thinking, .. } => {
+                    if prev_thinking {
+                        self.updates.push(thinking_block_end());
+                    }
+                    self.updates.push(thinking_delta(thinking));
+                }
+                MsgBlock::ToolUse {
+                    id, name, input, ..
+                } => {
+                    let past = PastCall::of_model(id, name, input, self.calls);
+                    match self.results.get(id.as_str()).copied() {
+                        Some(told) => self.ended_call(past, Some(told)),
+                        None => self.open(&past),
+                    }
+                }
+                _ => {}
+            }
+            prev_thinking = matches!(block, MsgBlock::Thinking { .. });
+        }
+    }
+
+    fn open(&mut self, past: &PastCall<'a>) {
+        let title = self.titles.get(&past.call.id);
+        let title = title.map_or(past.tool, String::as_str);
+        let fields = self.to.start_fields(past.tool, title, past.input, self.cwd);
+        self.updates
+            .push(self.to.update(&past.call, past.tool, fields));
+    }
+
+    fn ended_call(&mut self, past: PastCall<'a>, told: Option<(bool, &str)>) {
+        self.open(&past);
+        for child in past.children(self.calls) {
+            self.ended_call(child, None);
+        }
+        let end = saved_end(past.saved, told);
+        let Some(output) = &end.output else {
+            return;
+        };
+        let written = end
+            .written_path
+            .as_deref()
+            .or_else(|| output.written_path())
+            .filter(|_| !end.is_error);
+        let fields = self
+            .to
+            .done_fields(past.tool, output, end.is_error, written, self.cwd);
+        self.updates
+            .push(self.to.update(&past.call, past.tool, fields));
+    }
 }
 
 /// File locations the tool call touches, per ACP "Following the Agent". The
@@ -225,7 +538,7 @@ pub fn tool_start(
 /// against the session's home and cwd.
 fn tool_locations(
     tool: &str,
-    raw_input: Option<&serde_json::Value>,
+    raw_input: Option<&Value>,
     cwd: Option<&Path>,
     home: Option<&Path>,
 ) -> Vec<ToolCallLocation> {
@@ -246,7 +559,7 @@ fn tool_locations(
 
 /// The target file: `path`, or its schema alias `file_path` when the model
 /// used that spelling.
-fn input_path(raw_input: &serde_json::Value) -> Option<&str> {
+fn input_path(raw_input: &Value) -> Option<&str> {
     raw_input
         .get("path")
         .or_else(|| raw_input.get("file_path"))?
@@ -276,7 +589,7 @@ fn resolve_path(raw: &str, cwd: Option<&Path>, home: Option<&Path>) -> Option<Pa
 
 /// The line a tool call focuses on, when its input says so. ACP `line` is
 /// 0-based (Zed uses it as a buffer row), but tool inputs are 1-based.
-fn input_line(tool: &str, raw_input: &serde_json::Value) -> Option<u32> {
+fn input_line(tool: &str, raw_input: &Value) -> Option<u32> {
     let key = match tool {
         "read" => "offset",
         "edit_lines" => "start",
@@ -288,12 +601,12 @@ fn input_line(tool: &str, raw_input: &serde_json::Value) -> Option<u32> {
     raw_input.get(key).and_then(as_line).map(|l| l - 1)
 }
 
-fn as_line(v: &serde_json::Value) -> Option<u32> {
+fn as_line(v: &Value) -> Option<u32> {
     as_number(v).filter(|&l| l >= 1)
 }
 
 /// raw_input is pre-validation, so models sometimes send numbers as strings.
-fn as_number(v: &serde_json::Value) -> Option<u32> {
+fn as_number(v: &Value) -> Option<u32> {
     let n = v
         .as_u64()
         .or_else(|| v.as_str().and_then(|s| s.parse().ok()))?;
@@ -325,81 +638,16 @@ fn prompt_path(path: &Path) -> PathBuf {
 /// locations instead of merging them, so re-reporting would drop the line the
 /// client is following. Paths are already absolute (the plugins abspath them),
 /// so resolve_path is a no-op here; it only guards against a relative slip.
-fn done_locations(
-    event: &ToolDoneEvent,
+fn done_location(
+    tool: &str,
+    written_path: Option<&str>,
     cwd: Option<&Path>,
     home: Option<&Path>,
-) -> Vec<ToolCallLocation> {
-    if event.is_error || FILE_TOOLS.contains(&&*event.tool) {
-        return Vec::new();
+) -> Option<ToolCallLocation> {
+    if FILE_TOOLS.contains(&tool) {
+        return None;
     }
-    let Some(path) = event.written_path() else {
-        return Vec::new();
-    };
-    let Some(resolved) = resolve_path(path, cwd, home) else {
-        return Vec::new();
-    };
-    vec![location(resolved, None)]
-}
-
-pub fn tool_output(id: &str, content: &str) -> SessionUpdate {
-    let fields = ToolCallUpdateFields::new().content(vec![ToolCallContent::Content(Content::new(
-        ContentBlock::Text(TextContent::new(fenced(content))),
-    ))]);
-    SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-        ToolCallId::from(id.to_string()),
-        fields,
-    ))
-}
-
-pub fn tool_done(event: &ToolDoneEvent, cwd: Option<&Path>, home: Option<&Path>) -> SessionUpdate {
-    let status = if event.is_error {
-        ToolCallStatus::Failed
-    } else {
-        ToolCallStatus::Completed
-    };
-
-    let content = match &event.output {
-        ToolOutput::Diff {
-            path,
-            before,
-            after,
-            ..
-        } => {
-            let diff = if before.is_empty() {
-                Diff::new(path.as_str(), after.clone())
-            } else {
-                Diff::new(path.as_str(), after.clone()).old_text(before.clone())
-            };
-            vec![ToolCallContent::Diff(diff)]
-        }
-        _ => {
-            let text = event.output.as_text();
-            if text.is_empty() {
-                vec![]
-            } else {
-                vec![ToolCallContent::Content(Content::new(ContentBlock::Text(
-                    TextContent::new(fenced(&text)),
-                )))]
-            }
-        }
-    };
-
-    let raw_text = event.output.as_text();
-    let mut fields = ToolCallUpdateFields::new().status(status).content(content);
-    if !raw_text.is_empty() {
-        fields = fields.raw_output(serde_json::Value::String(raw_text));
-    }
-
-    let locations = done_locations(event, cwd, home);
-    if !locations.is_empty() {
-        fields = fields.locations(locations);
-    }
-
-    SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-        ToolCallId::from(event.id.clone()),
-        fields,
-    ))
+    Some(location(resolve_path(written_path?, cwd, home)?, None))
 }
 
 pub fn map_done_reason(reason: DoneReason) -> StopReason {
@@ -430,110 +678,6 @@ pub fn context_update(used: u32, window: u32, cost_total: Option<f64>) -> Sessio
     SessionUpdate::UsageUpdate(update)
 }
 
-pub fn replay_history(
-    messages: &[Message],
-    cwd: Option<&Path>,
-    home: Option<&Path>,
-) -> Vec<SessionUpdate> {
-    let mut updates = Vec::new();
-    for msg in messages {
-        match msg.role {
-            MsgRole::User => replay_user(msg, &mut updates),
-            MsgRole::Assistant => replay_assistant(msg, &mut updates, cwd, home),
-        }
-    }
-    updates
-}
-
-fn replay_user(msg: &Message, updates: &mut Vec<SessionUpdate>) {
-    if msg.is_observation() {
-        return;
-    }
-    if let Some(text) = msg.user_text() {
-        updates.push(SessionUpdate::UserMessageChunk(ContentChunk::new(
-            ContentBlock::Text(TextContent::new(text.to_string())),
-        )));
-    }
-    for block in &msg.content {
-        match block {
-            MsgBlock::ToolResult {
-                tool_use_id,
-                content,
-                is_error,
-            } => updates.push(replay_tool_result(tool_use_id, content, *is_error)),
-            MsgBlock::Image { source } => {
-                updates.push(SessionUpdate::UserMessageChunk(ContentChunk::new(
-                    ContentBlock::Image(ImageContent::new(
-                        source.data.to_string(),
-                        mime_type(&source.media_type),
-                    )),
-                )));
-            }
-            _ => {}
-        }
-    }
-}
-
-fn replay_assistant(
-    msg: &Message,
-    updates: &mut Vec<SessionUpdate>,
-    cwd: Option<&Path>,
-    home: Option<&Path>,
-) {
-    let mut prev_thinking = false;
-    for block in &msg.content {
-        match block {
-            MsgBlock::Text { text } => updates.push(text_delta(text)),
-            MsgBlock::Thinking { thinking, .. } => {
-                if prev_thinking {
-                    updates.push(thinking_block_end());
-                }
-                updates.push(thinking_delta(thinking));
-            }
-            MsgBlock::ToolUse {
-                id, name, input, ..
-            } => {
-                updates.push(replay_tool_call(id, name, input, cwd, home));
-            }
-            _ => {}
-        }
-        prev_thinking = matches!(block, MsgBlock::Thinking { .. });
-    }
-}
-
-fn replay_tool_call(
-    id: &str,
-    name: &str,
-    input: &serde_json::Value,
-    cwd: Option<&Path>,
-    home: Option<&Path>,
-) -> SessionUpdate {
-    let call = ToolCall::new(ToolCallId::from(id.to_string()), name.to_string())
-        .kind(tool_kind(name))
-        .status(ToolCallStatus::Pending)
-        .raw_input(input.clone())
-        .locations(tool_locations(name, Some(input), cwd, home));
-    SessionUpdate::ToolCall(call)
-}
-
-fn replay_tool_result(id: &str, content: &str, is_error: bool) -> SessionUpdate {
-    let status = if is_error {
-        ToolCallStatus::Failed
-    } else {
-        ToolCallStatus::Completed
-    };
-    let mut fields = ToolCallUpdateFields::new().status(status);
-    if !content.is_empty() {
-        fields = fields.content(vec![ToolCallContent::Content(Content::new(
-            ContentBlock::Text(TextContent::new(fenced(content))),
-        ))]);
-    }
-    SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-        ToolCallId::from(id.to_string()),
-        fields,
-    ))
-}
-
 fn mime_type(media: &ImageMediaType) -> &'static str {
     match media {
         ImageMediaType::Png => "image/png",
@@ -547,7 +691,9 @@ fn mime_type(media: &ImageMediaType) -> &'static str {
 mod tests {
     use std::sync::Arc;
 
+    use makima_agent::calls::INTERRUPTED_TEXT;
     use makima_domain::ModelId;
+    use makima_storage::calls::{CallEnd, CallOp, CallStart};
     use serde_json::json;
     use test_case::test_case;
 
@@ -581,8 +727,17 @@ mod tests {
         }
     }
 
-    fn updates_json(messages: &[Message]) -> Vec<serde_json::Value> {
-        replay_history(messages, Some(Path::new(CWD)), Some(Path::new(HOME)))
+    fn updates() -> CallUpdates {
+        CallUpdates::new(Some(HOME.into()))
+    }
+
+    fn updates_json(messages: &[Message]) -> Vec<Value> {
+        replay_json(messages, &SavedCalls::default())
+    }
+
+    fn replay_json(messages: &[Message], calls: &SavedCalls<ToolOutput>) -> Vec<Value> {
+        let cwd = Some(Path::new(CWD));
+        smol::block_on(updates().replay_history(messages, calls, cwd))
             .iter()
             .map(|u| serde_json::to_value(u).unwrap())
             .collect()
@@ -686,21 +841,101 @@ mod tests {
         assert!(updates_json(&[obs]).is_empty());
     }
 
-    #[test]
-    fn replay_failed_tool_result_maps_to_failed_status() {
-        let msg = Message {
+    fn result(id: &str, content: &str, is_error: bool) -> Message {
+        Message {
             role: MsgRole::User,
             content: vec![MsgBlock::ToolResult {
-                tool_use_id: "tu-err".into(),
-                content: "boom".into(),
-                is_error: true,
+                tool_use_id: id.into(),
+                content: content.into(),
+                is_error,
             }],
-            display_text: None,
             ..Default::default()
-        };
-        let json = updates_json(&[msg]);
-        assert_eq!(json[0]["sessionUpdate"], "tool_call_update");
-        assert_eq!(json[0]["status"], "failed");
+        }
+    }
+
+    #[test]
+    fn replay_failed_tool_result_maps_to_failed_status() {
+        let call = assistant(vec![MsgBlock::tool_use("tu-err", "bash", json!({}))]);
+        let json = updates_json(&[call, result("tu-err", "boom", true)]);
+        assert_eq!(json[1]["sessionUpdate"], "tool_call_update");
+        assert_eq!(json[1]["status"], "failed");
+    }
+
+    const OUTER: &str = "tu-1";
+
+    fn opened(tool: &str, parent: Option<&str>) -> CallOp<ToolOutput> {
+        CallOp::Opened(CallStart {
+            parent: parent.map(str::to_owned),
+            tool: tool.into(),
+            summary: format!("{tool} it"),
+            ..CallStart::default()
+        })
+    }
+
+    /// A batch whose first call ended and whose second one was cut off, each
+    /// under the one before it.
+    fn nested_calls() -> PastCalls {
+        let mut calls = PastCalls::default();
+        calls.apply(OUTER, opened("batch", None));
+        calls.apply("read-1", opened("read", Some(OUTER)));
+        let output = ToolOutput::Plain("contents".into());
+        calls.apply("read-1", CallOp::Ended(CallEnd::of(output)));
+        calls.apply("bash-1", opened("bash", Some("read-1")));
+        calls
+    }
+
+    fn outer_call() -> Message {
+        assistant(vec![MsgBlock::tool_use(OUTER, "batch", json!({}))])
+    }
+
+    /// Calls stand between the start and the end of the one that made them.
+    #[test]
+    fn replay_nests_the_saved_calls() {
+        const RAN: &str = "ran both";
+        let messages = [outer_call(), result(OUTER, RAN, false)];
+        let mut calls = nested_calls();
+        calls.apply(
+            OUTER,
+            CallOp::Ended(CallEnd::of(ToolOutput::Plain(RAN.into()))),
+        );
+        let json = replay_json(&messages, &calls);
+        let told: Vec<_> = json
+            .iter()
+            .map(|update| {
+                let of = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+                let text = &update["content"][0]["content"]["text"];
+                [
+                    of(&update["toolCallId"]),
+                    of(&update["_meta"][META_NAMESPACE][META_PARENT]),
+                    of(&update["title"]),
+                    of(text).lines().nth(1).unwrap_or_default().to_owned(),
+                ]
+            })
+            .collect();
+        assert_eq!(
+            told,
+            [
+                [OUTER, "", "batch it", ""],
+                ["read-1", OUTER, "read it", ""],
+                ["bash-1", "read-1", "bash it", ""],
+                ["bash-1", "read-1", "", INTERRUPTED_TEXT],
+                ["read-1", OUTER, "", "contents"],
+                [OUTER, "", "", RAN],
+            ]
+        );
+    }
+
+    /// The client knows the call from the replay, so its second run updates it
+    /// and clears what it had shown.
+    #[test]
+    fn a_call_without_a_result_runs_again() {
+        let mut updates = updates();
+        let messages = [outer_call()];
+        let replayed = smol::block_on(updates.replay_history(&messages, &nested_calls(), None));
+        assert_eq!(replayed.len(), 1, "its calls are made again");
+        let rerun = serde_json::to_value(updates.pending(&OUTER.into(), "batch")).unwrap();
+        assert_eq!(rerun["sessionUpdate"], "tool_call_update");
+        assert_eq!(rerun["content"], json!([]));
     }
 
     #[test]
@@ -736,9 +971,9 @@ mod tests {
         assert_eq!(kind_of(input), expected);
     }
 
-    fn start_event(tool: &str, raw_input: Option<serde_json::Value>) -> ToolStartEvent {
+    fn start_event(tool: &str, raw_input: Option<Value>) -> ToolStartEvent {
         ToolStartEvent {
-            id: "t-1".into(),
+            call: "t-1".into(),
             tool: Arc::from(tool),
             summary: String::new(),
             render_header: None,
@@ -746,18 +981,12 @@ mod tests {
             input: None,
             raw_input,
             output: None,
+            children: None,
         }
     }
 
-    fn start_locations(
-        tool: &str,
-        raw_input: Option<serde_json::Value>,
-    ) -> Option<serde_json::Value> {
-        let update = tool_start(
-            &start_event(tool, raw_input),
-            Some(Path::new(CWD)),
-            Some(Path::new(HOME)),
-        );
+    fn start_locations(tool: &str, raw_input: Option<Value>) -> Option<Value> {
+        let update = updates().start(&start_event(tool, raw_input), Some(Path::new(CWD)));
         serde_json::to_value(update)
             .unwrap()
             .get("locations")
@@ -786,21 +1015,13 @@ mod tests {
     #[test_case("read", None, None ; "missing_input_no_locations")]
     #[test_case("read", Some(json!({"offset": 1, "limit": 0})), None ; "missing_path_no_locations")]
     #[test_case("read", Some(json!({"path": "", "offset": 1, "limit": 0})), None ; "empty_path_no_locations")]
-    fn tool_start_locations(
-        tool: &str,
-        input: Option<serde_json::Value>,
-        expected: Option<serde_json::Value>,
-    ) {
+    fn tool_start_locations(tool: &str, input: Option<Value>, expected: Option<Value>) {
         assert_eq!(start_locations(tool, input), expected);
     }
 
     #[test]
     fn tool_start_with_no_raw_input_has_no_locations_field() {
-        let update = tool_start(
-            &start_event("read", None),
-            Some(Path::new(CWD)),
-            Some(Path::new(HOME)),
-        );
+        let update = updates().start(&start_event("read", None), Some(Path::new(CWD)));
         let json = serde_json::to_value(update).unwrap();
         assert!(
             json.get("locations").is_none(),
@@ -810,10 +1031,9 @@ mod tests {
 
     #[test]
     fn relative_path_without_cwd_has_no_locations() {
-        let update = tool_start(
+        let update = updates().start(
             &start_event("read", Some(json!({"path": "src/lib.rs"}))),
             None,
-            Some(Path::new(HOME)),
         );
         let json = serde_json::to_value(update).unwrap();
         assert!(
@@ -829,18 +1049,20 @@ mod tests {
         written: Option<&str>,
     ) -> ToolDoneEvent {
         ToolDoneEvent {
-            id: "t-1".into(),
+            call: "t-1".into(),
             tool: Arc::from(tool),
             output,
             is_error,
             annotation: None,
             written_path: written.map(str::to_owned),
             run: None,
+            cut_short: false,
+            answers: Default::default(),
         }
     }
 
-    fn done_locations_of(event: &ToolDoneEvent) -> Option<serde_json::Value> {
-        let update = tool_done(event, Some(Path::new(CWD)), Some(Path::new(HOME)));
+    fn done_locations_of(event: &ToolDoneEvent) -> Option<Value> {
+        let update = updates().done(event, Some(Path::new(CWD)));
         serde_json::to_value(update)
             .unwrap()
             .get("locations")
@@ -969,13 +1191,9 @@ mod tests {
     const OLD_TEXT: &str = "fn main() {}\n";
     const NEW_TEXT: &str = "fn main() { run() }\n";
 
-    fn permission_json(
-        tool: &str,
-        raw_input: Option<&serde_json::Value>,
-        cwd: &Path,
-    ) -> serde_json::Value {
+    fn permission_json(tool: &str, raw_input: Option<&Value>, cwd: &Path) -> Value {
         let update = permission_request(
-            PERMISSION_ID,
+            &PERMISSION_ID.into(),
             PERMISSION_TITLE.to_string(),
             tool,
             raw_input,
@@ -985,7 +1203,7 @@ mod tests {
         serde_json::to_value(update).unwrap()
     }
 
-    fn write_permission_json(dir: &Path) -> serde_json::Value {
+    fn write_permission_json(dir: &Path) -> Value {
         permission_json(
             WRITE_TOOL,
             Some(&json!({"path": REL_PATH, "content": NEW_TEXT})),
@@ -995,11 +1213,7 @@ mod tests {
 
     #[test_case(WRITE_TOOL, json!({"path": REL_PATH, "content": NEW_TEXT}), true ; "write_input_gets_a_diff")]
     #[test_case(EDIT_TOOL, json!({"path": REL_PATH, "old_string": "a", "new_string": "b"}), false ; "edit_input_has_no_diff")]
-    fn permission_update_carries_file_context(
-        tool: &str,
-        raw_input: serde_json::Value,
-        has_diff: bool,
-    ) {
+    fn permission_update_carries_file_context(tool: &str, raw_input: Value, has_diff: bool) {
         let json = permission_json(tool, Some(&raw_input), Path::new(CWD));
         assert_eq!(json["toolCallId"], PERMISSION_ID);
         assert_eq!(json["title"], PERMISSION_TITLE);

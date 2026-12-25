@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
+use crate::call_rows::{CallRows, RunningCalls, running_calls};
 use crate::chat::{Chat, history_to_display_with_notes, history_to_display_with_target};
 use crate::components::DisplayRole;
 use crate::components::{Action, SessionReplacementKind, SessionReplacementRequest};
@@ -13,7 +14,7 @@ use makima_agent::journal::{SessionJournal, SessionJournalSnapshot};
 use makima_agent::{AgentId, AgentRef, HistorySnapshot};
 use makima_domain::id::MakimaId;
 use makima_providers::estimate_message_tokens;
-use makima_storage::session_state::StoredAgentLifecycle;
+use makima_storage::session_state::{StoredAgentLifecycle, StoredScopeState};
 use makima_storage::sessions::{ContextEntry, StoredPost, context_entries};
 
 use crate::AppSession;
@@ -30,7 +31,6 @@ pub(super) const DRAFT_SAVE_PAUSE: Duration = Duration::from_millis(300);
 /// How long typing without such a pause can stay unsaved.
 pub(super) const DRAFT_SAVE_LIMIT: Duration = Duration::from_millis(900);
 
-const DORMANT_AGENT_TEXT: &str = "Dormant";
 const CLOSED_AGENT_TEXT: &str = "Closed";
 const RETIRED_AGENT_TEXT: &str = "Retired";
 
@@ -162,6 +162,19 @@ impl App {
         }
     }
 
+    /// Read this before the projection, so that a call which ends in between is
+    /// in one of the two.
+    pub(super) fn running_calls(&self) -> RunningCalls {
+        running_calls(self.root_agent.as_ref())
+    }
+
+    fn call_rows<'a>(&'a self, running: &'a RunningCalls) -> CallRows<'a> {
+        CallRows {
+            saved: &self.state.projection.calls,
+            running,
+        }
+    }
+
     fn fork_notes(&self, agent: Option<AgentId>) -> HashMap<MakimaId, String> {
         agent
             .and_then(|agent| context_entries(self.state.projection.context_events(), agent).ok())
@@ -189,14 +202,16 @@ impl App {
         history: HistorySnapshot,
         draft: String,
     ) {
+        let running = self.running_calls();
         self.refresh_session_projection();
         self.finish_rewind_input(Some(agent.id()), draft);
         if let Some(&index) = self.agent_chat_index.get(&agent.id()) {
-            self.show_history(index, &history);
+            self.show_history(index, &history, &running);
         }
     }
 
     pub(crate) fn finish_root_rewind(&mut self, draft: String) {
+        let running = self.running_calls();
         self.refresh_session_projection();
         self.queue.unfocus_root();
         let history = self
@@ -205,12 +220,17 @@ impl App {
             .root_history()
             .cloned()
             .unwrap_or_default();
-        self.show_history(0, &history);
+        self.show_history(0, &history, &running);
         self.finish_rewind_input(None, draft);
     }
 
-    /// Redraws the chat at {index} from {history}.
-    pub(super) fn show_history(&mut self, index: usize, history: &HistorySnapshot) {
+    /// Redraws the chat at {index} from {history} and the {running} calls.
+    pub(super) fn show_history(
+        &mut self,
+        index: usize,
+        history: &HistorySnapshot,
+        running: &RunningCalls,
+    ) {
         let child = self.chats[index].agent_id.filter(|_| index != 0);
         let (notes, target) = match child {
             Some(id) => (
@@ -223,7 +243,7 @@ impl App {
         };
         let (display, items) = history_to_display_with_notes(
             &history.messages,
-            &self.state.projection.tool_outputs,
+            self.call_rows(running),
             &self.ui_config.tool_output_lines,
             &posts_for(&self.state.projection.posts, child),
             target,
@@ -248,6 +268,7 @@ impl App {
     }
 
     pub(crate) fn restore_display(&mut self) {
+        let running = self.running_calls();
         self.refresh_session_projection();
         let restoring = Arc::new(AtomicBool::new(true));
         self.restoring = restoring.clone();
@@ -260,7 +281,7 @@ impl App {
         let root_id = self.state.projection.root_agent_id();
         let context_size = root_id
             .and_then(|root| view.scopes.get(&Some(root)))
-            .and_then(|scope| scope.results.back())
+            .and_then(StoredScopeState::last_run)
             .map_or(
                 self.state.projection.seed_meta().context_size,
                 |(_, result)| result.outcome.context_size,
@@ -314,7 +335,7 @@ impl App {
                 .or_else(|| record.id.created_at());
             chat.restore_turn(last_turn, started_at);
             chat.context_size = scope
-                .and_then(|scope| scope.results.back())
+                .and_then(StoredScopeState::last_run)
                 .map_or(0, |(_, result)| result.outcome.context_size);
             if let Some(config) = scope.and_then(|scope| scope.config.as_ref()) {
                 chat.model_id = Some(config.model.clone());
@@ -347,7 +368,7 @@ impl App {
         let (messages, ids) = history_display_parts(self.state.projection.root_history());
         let (display, items) = history_to_display_with_notes(
             messages,
-            &self.state.projection.tool_outputs,
+            self.call_rows(&running),
             &self.ui_config.tool_output_lines,
             &posts_for(posts, None),
             self.chats[0].agent_id.and_then(|id| {
@@ -368,7 +389,7 @@ impl App {
             let notes = self.fork_notes(self.chats[index].agent_id);
             let (display, items) = history_to_display_with_notes(
                 messages,
-                &self.state.projection.tool_outputs,
+                self.call_rows(&running),
                 &self.ui_config.tool_output_lines,
                 &posts_for(posts, self.chats[index].agent_id),
                 self.chats[index].agent_id.and_then(|id| {
@@ -380,15 +401,19 @@ impl App {
             );
             self.chats[index].load_messages(display);
             self.fire_restore_items(items);
-            let status = self.chats[index]
+            let ended = match self.chats[index]
                 .agent_id
                 .and_then(|id| view.agents.get(&id))
-                .map_or(CLOSED_AGENT_TEXT, |record| match record.lifecycle {
-                    StoredAgentLifecycle::Open => DORMANT_AGENT_TEXT,
-                    StoredAgentLifecycle::Closed => CLOSED_AGENT_TEXT,
-                    StoredAgentLifecycle::Retired => RETIRED_AGENT_TEXT,
-                });
-            self.chats[index].mark_finished(DisplayRole::Done, status);
+                .map(|record| &record.lifecycle)
+            {
+                Some(StoredAgentLifecycle::Open) => None,
+                Some(StoredAgentLifecycle::Closed) | None => Some(CLOSED_AGENT_TEXT),
+                Some(StoredAgentLifecycle::Retired) => Some(RETIRED_AGENT_TEXT),
+            };
+            match ended {
+                Some(text) => self.chats[index].mark_finished(DisplayRole::Done, text),
+                None => self.chats[index].finish(),
+            }
         }
 
         let eh = &self.lua_event_handle;
@@ -456,6 +481,7 @@ impl App {
             .context_size
             .saturating_sub(previous_tokens)
             .saturating_add(estimate_message_tokens(&change.messages, limits));
+        let running = self.running_calls();
         self.refresh_session_projection();
         let target = self
             .root_agent
@@ -469,7 +495,10 @@ impl App {
             .map_or(&[][..], |history| history.ids.as_slice());
         let (display, items) = history_to_display_with_target(
             &change.messages,
-            &projection.tool_outputs,
+            CallRows {
+                saved: &projection.calls,
+                running: &running,
+            },
             &self.ui_config.tool_output_lines,
             &posts_for(&projection.posts, (index != 0).then_some(change.agent_id)),
             target,
@@ -505,7 +534,6 @@ mod tests {
     use makima_agent::{AgentId, HistorySnapshot, SubagentInfo, ToolOutput};
     use makima_domain::{Post, PostLevel};
     use makima_providers::{ContentBlock, Effort, Message, ModelSettings, Role, ThinkingConfig};
-    use std::sync::Arc;
 
     use crate::model_id;
 
@@ -515,9 +543,10 @@ mod tests {
     };
     use makima_storage::sessions::{StoredEffect, StoredRule};
 
-    use super::{CLOSED_AGENT_TEXT, DORMANT_AGENT_TEXT, DisplayRole, RETIRED_AGENT_TEXT};
+    use super::{CLOSED_AGENT_TEXT, DisplayRole, RETIRED_AGENT_TEXT};
 
     const TRANSCRIPT: &str = "configured-child";
+    const STORED_CHILD_TEXT: &str = "stored child history";
     const CONFIG_MODEL: &str = "provider/committed";
     const SPAWN_MODEL: &str = "provider/spawn";
 
@@ -606,8 +635,9 @@ mod tests {
             ..Default::default()
         });
         let mut snapshot = SessionJournal::from_session(&session).unwrap().snapshot();
-        Arc::make_mut(&mut snapshot.tool_outputs)
-            .insert(TOOL_ID.into(), Arc::new(ToolOutput::Plain(OUTPUT.into())));
+        snapshot
+            .calls
+            .insert_output(TOOL_ID, ToolOutput::Plain(OUTPUT.into()));
         snapshot.apply_to(&mut session).unwrap();
         app.set_session_fixture(&session);
         app.restore_display();
@@ -781,7 +811,7 @@ mod tests {
         assert!(!app.chats[index].is_finished());
     }
 
-    #[test_case::test_case(StoredAgentLifecycle::Open, DORMANT_AGENT_TEXT; "dormant")]
+    #[test_case::test_case(StoredAgentLifecycle::Open, STORED_CHILD_TEXT; "dormant")]
     #[test_case::test_case(StoredAgentLifecycle::Closed, CLOSED_AGENT_TEXT; "closed")]
     #[test_case::test_case(StoredAgentLifecycle::Retired, RETIRED_AGENT_TEXT; "retired")]
     fn restored_graph_tabs_use_durable_identity_and_parent(
@@ -789,7 +819,6 @@ mod tests {
         expected: &str,
     ) {
         const TRANSCRIPT: &str = "restored-child";
-        const CHILD_TEXT: &str = "stored child history";
         let mut app = super::super::tests::test_app();
         let root = app
             .session_projection()
@@ -812,7 +841,7 @@ mod tests {
         session.replace_journal_histories(
             &[(
                 child,
-                HistorySnapshot::new(vec![Message::user(CHILD_TEXT.into())]),
+                HistorySnapshot::new(vec![Message::user(STORED_CHILD_TEXT.into())]),
             )]
             .into(),
         );
@@ -822,6 +851,7 @@ mod tests {
         let index = app.agent_chat_index[&child];
         assert_eq!(app.chats[index].agent_id, Some(child));
         assert_eq!(app.chats[index].parent_agent_id, Some(root));
+        assert!(app.chats[index].is_finished());
         assert_eq!(app.chats[index].last_message_text(), expected);
         let info = SubagentInfo {
             agent_id: child,
@@ -836,13 +866,13 @@ mod tests {
         app.display_post(
             Some(&info),
             &Post {
-                text: CHILD_TEXT.into(),
+                text: STORED_CHILD_TEXT.into(),
                 level: Default::default(),
                 agent: None,
             },
         );
         assert!(app.chats[index].is_finished());
-        assert_eq!(app.chats[index].last_message_text(), CHILD_TEXT);
+        assert_eq!(app.chats[index].last_message_text(), STORED_CHILD_TEXT);
         assert!(app.session_projection().posts.is_empty());
         assert_eq!(app.agent_chat_index[&root], 0);
         assert!(app.queue.is_empty());

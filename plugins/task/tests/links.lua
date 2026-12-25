@@ -8,12 +8,19 @@ local WAITING_TEXT = "Waiting for the subagent…"
 local OTHER_AGENT_ID = "agent-unwatched"
 local ERROR_STYLE = "error"
 local HEREDOC_COMMAND = "cat > notes.txt <<EOF\nfirst\nEOF"
+local function tool_event(event, agent_id, data)
+  data.agent_id = agent_id
+  -- The host names the parent of the agent in each of its events.
+  data.parent_id = CALLER_ID
+  return { event = event, data = data }
+end
 local FEED_EVENTS = {
-  { event = "ToolStart", data = { agent_id = AGENT_ID, tool_id = "t1", tool = "read", summary = "a.rs" } },
-  { event = "ToolStart", data = { agent_id = AGENT_ID, tool_id = "t2", tool = "bash", summary = HEREDOC_COMMAND } },
-  { event = "ToolDone", data = { agent_id = AGENT_ID, tool_id = "t2", tool = "bash", is_error = true } },
-  { event = "ToolStart", data = { agent_id = OTHER_AGENT_ID, tool_id = "o1", tool = "bash", summary = "ls" } },
-  { event = "ToolStart", data = { agent_id = AGENT_ID, tool_id = "t3", tool = "grep", summary = "" } },
+  tool_event("ToolStart", AGENT_ID, { tool_id = "t1", tool = "read", summary = "a.rs" }),
+  tool_event("ToolStart", AGENT_ID, { tool_id = "t2", tool = "bash", summary = HEREDOC_COMMAND }),
+  tool_event("ToolStart", AGENT_ID, { tool_id = "n1", tool = "glob", summary = "*", parent_tool_id = "t2" }),
+  tool_event("ToolDone", AGENT_ID, { tool_id = "t2", tool = "bash", is_error = true }),
+  tool_event("ToolStart", OTHER_AGENT_ID, { tool_id = "o1", tool = "bash", summary = "ls" }),
+  tool_event("ToolStart", AGENT_ID, { tool_id = "t3", tool = "grep", summary = "" }),
 }
 local WAIT_RAISES = "raise"
 local WAIT_CANCELLED = "cancel"
@@ -21,7 +28,7 @@ local WAIT_OVERLAPS = "overlap"
 local WAIT_RAISED_ERR = "bad argument #2: timeout"
 local CANCEL_REASON = "user interrupt"
 local CANCELLED_LINE = { "Wait failed: " .. CANCEL_REASON, "error" }
-local LATE_EVENT = { event = "ToolStart", data = { agent_id = AGENT_ID, tool_id = "t4", tool = "read" } }
+local LATE_EVENT = tool_event("ToolStart", AGENT_ID, { tool_id = "t4", tool = "read" })
 local EXPECTED_FEED = {
   { WAITING_TEXT, "dim" },
   { "· cat > notes.txt <<EOF", ERROR_STYLE },
