@@ -11,6 +11,7 @@ local codec = require("providers.anthropic")
 local compat = require("providers.openai_compat")
 local conversations = require("providers.claude_agent_conversations")
 local convert = require("providers.claude_agent_convert")
+local thinking = require("providers.thinking")
 local usage = require("providers.usage")
 
 local M = {}
@@ -35,14 +36,33 @@ local CLAUDE_DEFAULT = "default"
 local TIERS = { { "opus", "strong" }, { "sonnet", "medium" }, { "haiku", "weak" } }
 local LOGIN_COMMAND = { "claude", "auth", "login" }
 
+-- {model} with the levels its requests are sent as.
+local function with_levels(model)
+  local out = table.clone(model)
+  out.thinking_levels = thinking.levels(conversations.dialect(model))
+  -- A typed budget goes out as a token count, which nothing caps.
+  out.thinking_levels.max_budget = nil
+  return out
+end
+
+-- Copies of {models} for the cache, whose readers work the levels out again.
+local function without_levels(models)
+  local out = {}
+  for i, model in ipairs(models) do
+    out[i] = table.clone(model)
+    out[i].thinking_levels = nil
+  end
+  return out
+end
+
 local function alias(id, tier)
-  return {
+  return with_levels({
     id = id,
     tier = tier,
     context_window = codec.CONTEXT_WINDOW,
     supports_thinking = true,
     supports_vision = true,
-  }
+  })
 end
 
 -- Claude Code's aliases, for when no discovery was ever cached.
@@ -90,10 +110,34 @@ end
 
 -- The models the last discovery cached at {path}, else `M.MODELS`. The host
 -- resolves a saved model, and checks its `/thinking` level, against these
--- before discovery answers.
+-- before discovery answers. The levels are worked out again, since another
+-- version may have written the file.
 function M.cached_models(path)
   local models = read_cache(path)
-  return models and #models > 0 and models or M.MODELS
+  if not models or #models == 0 then
+    return M.MODELS
+  end
+  for i, model in ipairs(models) do
+    models[i] = with_levels(model)
+  end
+  return models
+end
+
+local function efforts_of(row)
+  return (thinking.parse_levels(type(row.supportedEffortLevels) == "table" and row.supportedEffortLevels or {}))
+end
+
+-- What {row} says about the model's thinking, for `conversations.dialect`, or
+-- nil when it says nothing. Claude Code leaves the effort levels out for a model
+-- without any, which counts only when {reports_effort}: other rows have them.
+local function reported_thinking(row, reports_effort)
+  local efforts = efforts_of(row)
+  local reported = {
+    efforts = #efforts > 0 and efforts or nil,
+    no_effort = #efforts == 0 and reports_effort or nil,
+    always_thinks = row.supportsThinkingOff == false or nil,
+  }
+  return next(reported) and reported or nil
 end
 
 -- A descriptor for a model {row} of Claude Code's `initialize` answer, with
@@ -103,7 +147,8 @@ end
 -- it until the user picks another. Only aliases get a tier, so each tier's
 -- default is the newest model of its family. Without a reported window, the
 -- `[1m]` suffix decides.
-function M.describe(row, context_window)
+-- {reports_effort} says whether any row of the answer has effort levels.
+function M.describe(row, context_window, reports_effort)
   local value = row.value
   if type(value) ~= "string" or value == CLAUDE_DEFAULT then
     return nil
@@ -121,13 +166,14 @@ function M.describe(row, context_window)
   end
   local long = id:sub(-#LONG_CONTEXT_SUFFIX) == LONG_CONTEXT_SUFFIX
   local reported = type(context_window) == "number" and context_window > 0 and context_window or nil
-  return {
+  return with_levels({
     id = id,
     tier = not long and tier or nil,
     context_window = reported or (long and codec.LONG_CONTEXT_WINDOW or codec.CONTEXT_WINDOW),
     supports_thinking = row.supportsAdaptiveThinking ~= false,
     supports_vision = true,
-  }
+    provider_data = reported_thinking(row, reports_effort),
+  })
 end
 
 -- A descriptor for {info} when it reaches prepare undescribed, else nil.
@@ -277,8 +323,9 @@ local function offered_models(command, path, refresh)
   end
   local owner = windows_owner(init)
   local windows = refresh and {} or saved_windows(path, owner)
-  local offered, unmeasured, seen = {}, {}, {}
+  local offered, unmeasured, seen, reports_effort = {}, {}, {}, false
   for _, row in ipairs(type(init.models) == "table" and init.models or {}) do
+    reports_effort = reports_effort or #efforts_of(row) > 0
     local model = M.describe(row)
     if model and not seen[model.id] then
       seen[model.id] = true
@@ -297,7 +344,7 @@ local function offered_models(command, path, refresh)
   end
   local models = {}
   for i, model in ipairs(offered) do
-    models[i] = M.describe(model.row, windows[model.id])
+    models[i] = M.describe(model.row, windows[model.id], reports_effort)
   end
   return models
 end
@@ -398,7 +445,7 @@ function M.provider(cache, windows_cache)
     if #models == 0 then
       return M.cached_models(cache)
     end
-    write_cache(cache, models)
+    write_cache(cache, without_levels(models))
     return models
   end
 

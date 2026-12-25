@@ -7,7 +7,7 @@ use crate::app::shell::parse_shell_prefix;
 use crate::highlight;
 use crate::text_buffer::TextBuffer;
 use crate::text_buffer::layout::{Layout, Row};
-use crate::text_buffer::{ClearedInput, EditKind, EditResult, is_newline_key};
+use crate::text_buffer::{ClearedInput, CoveredDraft, EditKind, EditResult, is_newline_key};
 use crate::theme;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -89,6 +89,61 @@ impl Submission {
     }
 }
 
+fn submission(buffer: &TextBuffer, images: &[ImageSource]) -> Option<Submission> {
+    let text = buffer.value().trim().to_string();
+    if text.is_empty() && images.is_empty() {
+        return None;
+    }
+    Some(Submission {
+        text,
+        images: images.to_vec(),
+    })
+}
+
+fn draft_buffer(draft: String) -> TextBuffer {
+    let mut buffer = TextBuffer::new(draft);
+    buffer.move_to_end();
+    buffer
+}
+
+/// An image on its way from the clipboard or a file.
+pub(crate) type ImagePaste = flume::Receiver<Result<ImageSource, String>>;
+
+/// The input of a chat while another chat is in front.
+pub(crate) struct ParkedInput {
+    buffer: TextBuffer,
+    rest: ClearedInput,
+    pub(crate) image_pastes: Vec<ImagePaste>,
+}
+
+impl ParkedInput {
+    pub(crate) fn new(draft: String) -> Self {
+        Self {
+            buffer: draft_buffer(draft),
+            rest: ClearedInput::default(),
+            image_pastes: Vec::new(),
+        }
+    }
+
+    /// Like [`InputBox::set_draft`].
+    pub(crate) fn set_draft(&mut self, draft: String) {
+        self.buffer = draft_buffer(draft);
+        self.rest.history_index = None;
+        let covered = mem::take(&mut self.rest.draft);
+        self.rest.images.splice(0..0, covered.images);
+    }
+
+    fn clear(&mut self) {
+        self.set_draft(String::new());
+        self.rest.images.clear();
+    }
+
+    /// Like [`InputBox::unsaved_draft`]. An untouched recall is never parked.
+    pub(crate) fn unsaved_draft(&self, saved: &str) -> Option<String> {
+        (!self.buffer.holds(saved)).then(|| self.buffer.value())
+    }
+}
+
 pub struct InputBox {
     pub(crate) buffer: TextBuffer,
     /// How the buffer's lines break into rows at the last width drawn. Every
@@ -101,7 +156,7 @@ pub struct InputBox {
     /// The stored history while it loads off the UI thread.
     stored_history: Option<flume::Receiver<InputHistory>>,
     history_index: Option<usize>,
-    draft: String,
+    draft: CoveredDraft,
     scroll_y: u16,
     follow_cursor: bool,
     placeholder_hint: &'static str,
@@ -243,7 +298,7 @@ impl InputBox {
             history,
             stored_history: None,
             history_index: None,
-            draft: String::new(),
+            draft: CoveredDraft::default(),
             scroll_y: 0,
             follow_cursor: true,
             placeholder_hint: random_placeholder_hint(),
@@ -331,39 +386,87 @@ impl InputBox {
     }
 
     fn current_submission(&self) -> Option<Submission> {
-        let text = self.buffer.value().trim().to_string();
-        if text.is_empty() && self.pending_images.is_empty() {
-            return None;
-        }
-        Some(Submission {
-            text,
-            images: self.pending_images.clone(),
-        })
+        submission(&self.buffer, &self.pending_images)
     }
 
     pub(crate) fn accept_submission(&mut self, sub: &Submission) {
         if self.current_submission().as_ref() == Some(sub) {
-            self.record_and_discard(sub.text.clone());
+            let recalled = self.untouched_recall().is_some();
+            self.record(sub.text.clone());
+            if recalled {
+                self.pending_images.clear();
+                self.uncover_draft();
+            } else {
+                self.discard();
+            }
         } else if !sub.is_empty() {
             // It was cleared or changed while it waited for its agent to wake.
             self.buffer.forget_undo();
         }
     }
 
-    pub(crate) fn record_and_discard(&mut self, entry: String) {
-        if let Some(save) = self.history.push(entry) {
-            HISTORY_SAVES.queue(move || save.save());
+    /// Like [`Self::accept_submission`], for the input of a chat that is not
+    /// in front.
+    pub(crate) fn accept_parked(&mut self, parked: &mut ParkedInput, sub: &Submission) {
+        if submission(&parked.buffer, &parked.rest.images).as_ref() == Some(sub) {
+            self.record(sub.text.clone());
+            parked.clear();
+        } else {
+            parked.buffer.forget_undo();
         }
+    }
+
+    pub(crate) fn record_and_discard(&mut self, entry: String) {
+        self.record(entry);
         self.discard();
     }
 
-    pub(crate) fn holds_recalled_command(&self) -> bool {
+    fn record(&mut self, entry: String) {
+        if let Some(save) = self.history.push(entry) {
+            HISTORY_SAVES.queue(move || save.save());
+        }
+    }
+
+    /// The history entry on screen, until it is edited.
+    fn untouched_recall(&self) -> Option<&str> {
         self.history_index
             .and_then(|index| self.history.get(index))
-            .is_some_and(|entry| {
-                matches!(classify_input(entry), SlashClass::Command(_))
-                    && entry == self.buffer.value()
-            })
+            .filter(|entry| self.buffer.holds(entry))
+    }
+
+    pub(crate) fn holds_recalled_command(&self) -> bool {
+        self.untouched_recall()
+            .is_some_and(|entry| matches!(classify_input(entry), SlashClass::Command(_)))
+    }
+
+    /// The draft, unless it is `saved` already. An untouched recall is still in
+    /// the history, so the draft is what it covers.
+    pub(crate) fn unsaved_draft(&self, saved: &str) -> Option<String> {
+        if self.untouched_recall().is_some() {
+            let draft = &self.draft.buffer;
+            return (!draft.holds(saved)).then(|| draft.value());
+        }
+        (!self.buffer.holds(saved)).then(|| self.buffer.value())
+    }
+
+    /// Puts `draft` in place of what was typed or recalled.
+    pub(crate) fn set_draft(&mut self, draft: String) {
+        self.uncover_draft();
+        self.set_input(draft);
+        self.buffer.move_to_end();
+    }
+
+    /// Takes the input of another chat, and leaves the draft of this one.
+    pub(crate) fn swap(&mut self, parked: &mut ParkedInput) {
+        if self.untouched_recall().is_some() {
+            self.uncover_draft();
+        }
+        mem::swap(&mut self.buffer, &mut parked.buffer);
+        mem::swap(&mut self.pending_images, &mut parked.rest.images);
+        mem::swap(&mut self.history_index, &mut parked.rest.history_index);
+        mem::swap(&mut self.draft, &mut parked.rest.draft);
+        self.preferred_column = None;
+        self.follow_cursor = true;
     }
 
     #[cfg(test)]
@@ -389,7 +492,7 @@ impl InputBox {
     pub fn discard(&mut self) {
         self.pending_images.clear();
         self.history_index = None;
-        self.draft.clear();
+        self.draft = CoveredDraft::default();
         self.buffer.clear();
         self.scroll_y = 0;
     }
@@ -422,7 +525,7 @@ impl InputBox {
         }
         let new_index = match self.history_index {
             None => {
-                self.draft = self.buffer.value();
+                self.cover_draft();
                 self.history.len() - 1
             }
             Some(0) => return,
@@ -443,10 +546,33 @@ impl InputBox {
             let entry = self.history.get(i + 1).unwrap().to_string();
             self.set_input(entry);
         } else {
-            self.history_index = None;
-            let draft = mem::take(&mut self.draft);
-            self.set_input(draft);
+            self.uncover_draft();
+            self.buffer.forget_undo();
+            self.buffer.set_cursor(0, 0);
         }
+    }
+
+    /// Puts the typed draft aside with its images and undo steps. Images with
+    /// no text belong to no draft: they go with the prompt recalled for them.
+    fn cover_draft(&mut self) {
+        let images = if self.buffer.value().trim().is_empty() {
+            Vec::new()
+        } else {
+            mem::take(&mut self.pending_images)
+        };
+        let buffer = mem::take(&mut self.buffer);
+        self.draft = CoveredDraft { buffer, images };
+    }
+
+    /// Brings the typed draft back in place of the recalled prompt. Images
+    /// attached since then stay.
+    fn uncover_draft(&mut self) {
+        self.history_index = None;
+        self.preferred_column = None;
+        self.follow_cursor = true;
+        let draft = mem::take(&mut self.draft);
+        self.buffer = draft.buffer;
+        self.pending_images.splice(0..0, draft.images);
     }
 
     fn visual_cursor_y(&self, width: u16) -> u16 {
@@ -1378,6 +1504,47 @@ abcdef"
 
         assert!(matches!(action, InputAction::None));
         assert_eq!(input.buffer.value(), replaced);
+    }
+
+    /// The recalled prompt goes alone, and what was typed before it returns
+    /// as it was. An image without text was meant for the recalled prompt.
+    #[test_case("typed", 0, 1; "typed_draft")]
+    #[test_case("", 1, 0; "only_an_image")]
+    fn sending_a_recall_brings_the_typed_draft_back(typed: &str, sent: usize, kept: usize) {
+        const PROMPT: &str = "earlier prompt";
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        submit_text(&mut input, PROMPT);
+        input.handle_paste(typed);
+        input.handle_key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        let cursor = input.buffer.cursor_byte_offset();
+        input.attach_image(test_image());
+        input.history_up();
+
+        let sub = input.submit().unwrap();
+
+        assert_eq!(sub.text, PROMPT);
+        assert_eq!(sub.images.len(), sent);
+        assert_eq!(input.buffer.value(), typed);
+        assert_eq!(input.buffer.cursor_byte_offset(), cursor);
+        assert_eq!(input.take_pending_images().len(), kept);
+        input.handle_key(key::UNDO.to_key_event());
+        assert!(input.is_empty());
+        input.history_up();
+        assert_eq!(input.buffer.value(), PROMPT);
+    }
+
+    /// A rewind can return the very prompt that was just recalled.
+    #[test]
+    fn returned_prompt_is_not_taken_for_a_recall() {
+        const PROMPT: &str = "prompt";
+        let mut input = InputBox::new(InputHistory::default(), 20);
+        submit_text(&mut input, PROMPT);
+        input.history_up();
+        assert_eq!(input.unsaved_draft(""), None);
+
+        input.set_draft(PROMPT.into());
+
+        assert_eq!(input.unsaved_draft("").as_deref(), Some(PROMPT));
     }
 
     /// Up on the first row has nothing to move over, so Shift+Up must not fall

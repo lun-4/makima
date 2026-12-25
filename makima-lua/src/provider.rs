@@ -700,6 +700,7 @@ struct RequestModel {
     id: Arc<str>,
     max_output_tokens: Option<u32>,
     context_window: u32,
+    provider_data: Option<Arc<Value>>,
 }
 
 #[derive(Serialize)]
@@ -872,6 +873,7 @@ impl Provider for LuaProvider {
                 id: Arc::clone(&model.id.id),
                 max_output_tokens: model.max_output_tokens,
                 context_window: model.context_window,
+                provider_data: model.provider_data.clone(),
             },
             system: system.to_owned(),
             messages: messages.to_vec(),

@@ -5,6 +5,7 @@
 
 local compat = require("providers.openai_compat")
 local local_server = require("providers.local_server")
+local thinking = require("providers.thinking")
 
 local M = {}
 
@@ -131,7 +132,7 @@ M.def = {
     supports_thinking = true,
     pricing = local_server.PRICING_FREE,
   },
-  local_thinking = true,
+  thinking = thinking.dialects.tokens,
   list_models = M.list_models,
 }
 

@@ -258,7 +258,8 @@ mod tests {
         let lua = Lua::new();
         let model = model();
         let expected = ModelId::new(PROVIDER, MODEL);
-        let report = ModelReport::Resolved(model.clone().resolve(ModelSettings::default()));
+        let report =
+            ModelReport::Resolved(Box::new(model.clone().resolve(ModelSettings::default())));
         for value in [
             to_lua(&lua, &model).unwrap(),
             to_lua(&lua, &report).unwrap(),

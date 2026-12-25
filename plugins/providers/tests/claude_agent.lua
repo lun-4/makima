@@ -456,6 +456,7 @@ t.case("args_name_the_session_and_thinking", function()
   t.has(args({ model = "haiku", persist = true }), "--thinking=adaptive --thinking-display=summarized --model=haiku")
   t.has(args({ thinking = { kind = "off" } }), "--thinking=disabled --no-session-persistence")
   t.has(args({ thinking = { kind = "budget", tokens = 2048 } }), "--max-thinking-tokens=2048")
+  t.has(args({ thinking = { kind = "budget", tokens = 1 } }), "--max-thinking-tokens=1024")
   t.has(args({ session = { resume = SESSION } }), "--resume=" .. SESSION)
   t.has(
     args({ session = { fork = SESSION, at = "u1" } }),
@@ -1112,6 +1113,7 @@ t.case("aliases_are_named_by_the_model_they_resolve_to", function()
       tier = "strong",
       context_window = anthropic.CONTEXT_WINDOW,
       supports_thinking = true,
+      thinking_levels = claude_agent.MODELS[1].thinking_levels,
       supports_vision = true,
     }
   )
@@ -1123,6 +1125,127 @@ t.case("aliases_are_named_by_the_model_they_resolve_to", function()
   t.eq(long.tier, nil)
   t.eq(claude_agent.describe({ value = "haiku", supportsAdaptiveThinking = false }).supports_thinking, false)
   t.eq(claude_agent.describe({ value = "opus" }, 1000000).context_window, 1000000)
+end)
+
+-- The names a frontend offers for {model}.
+local function offered(model)
+  local names = {}
+  for i, level in ipairs(assert(makima.model.resolve_thinking(model)).levels) do
+    names[i] = level.name
+  end
+  return table.concat(names, " ")
+end
+
+t.case("each_model_has_the_levels_claude_code_reports_and_is_sent_them", function()
+  local all = { "low", "medium", "high", "xhigh", "max" }
+  for label, case in pairs({
+    without_xhigh = {
+      {
+        value = "claude-opus-4-6",
+        supportedEffortLevels = { "low", "medium", "high", "max" },
+        supportsThinkingOff = true,
+      },
+      "off adaptive low medium high max",
+      { off = "--thinking=disabled", xhigh = "--effort=high", max = "--effort=max" },
+    },
+    always_thinks = {
+      { value = "claude-opus-5-6", supportedEffortLevels = all, supportsThinkingOff = false },
+      "adaptive low medium high xhigh max",
+      { off = "--thinking=adaptive", xhigh = "--effort=xhigh" },
+    },
+    a_level_makima_does_not_know = {
+      { value = "claude-next", supportedEffortLevels = { "low", "beyond" } },
+      "off adaptive low",
+      { max = "--effort=low" },
+    },
+    unreported = {
+      { value = "claude-haiku-4-5" },
+      "off adaptive low medium high xhigh max",
+      { off = "--thinking=disabled", xhigh = "--effort=xhigh" },
+    },
+  }) do
+    local model = claude_agent.describe(case[1])
+    t.eq(offered(model), case[2], label)
+    for name, arg in pairs(case[3]) do
+      local fake = fake_claude({
+        function(f)
+          f:text_reply("m1", "done")
+        end,
+      })
+      with_fakes({ fake }, function()
+        local setting = name == "off" and { kind = "off" } or { kind = "effort", level = name }
+        assert(new_conversations():step(
+          request("c1", { user("one") }, {
+            model = { id = model.id, provider_data = model.provider_data },
+            thinking = setting,
+          }),
+          t.recorder(),
+          delivered
+        ))
+      end)
+      t.eq(has_arg(fake, arg), true, label .. " " .. name .. " " .. arg)
+    end
+  end
+end)
+
+t.case("a_model_without_effort_levels_offers_only_on_and_off", function()
+  local haiku = { value = "claude-haiku-4-5-20251001", supportsThinkingOff = true }
+  local opus = { value = "claude-opus-4-6", supportedEffortLevels = { "low", "high" }, supportsThinkingOff = true }
+  local path = makima.fs.joinpath(t.mktmpdir("claude_agent"), claude_agent.CACHE_FILE)
+  local function discovered(rows)
+    local models
+    with_fakes({ fake_claude({}, { models = rows }) }, function()
+      models = assert(claude_agent.provider(path).discover(t.provider_ctx({}), {}))
+    end)
+    t.same(claude_agent.provider(path).models, models)
+    return models
+  end
+  -- A release that reports no levels at all says nothing about this model.
+  t.eq(offered(discovered({ haiku })[1]), "off adaptive low medium high xhigh max")
+
+  local models = discovered({ haiku, opus })
+  t.eq(offered(models[1]), "off adaptive")
+  t.eq(offered(models[2]), "off adaptive low high")
+  for arg, setting in pairs({
+    ["--thinking=adaptive"] = { kind = "effort", level = "high" },
+    ["--max-thinking-tokens=2048"] = { kind = "budget", tokens = 2048 },
+  }) do
+    local fake = fake_claude({
+      function(f)
+        f:text_reply("m1", "done")
+      end,
+    })
+    with_fakes({ fake }, function()
+      local model = { id = models[1].id, provider_data = models[1].provider_data }
+      local sent = request("c1", { user("one") }, { model = model, thinking = setting })
+      assert(new_conversations():step(sent, t.recorder(), delivered))
+    end)
+    t.eq(has_arg(fake, arg), true, arg)
+    t.eq(table.concat(fake.argv, " "):find("--effort", 1, true), nil, arg)
+  end
+end)
+
+-- The host refuses a provider whose descriptors lack a level, so a cache another
+-- version wrote must not decide them.
+t.case("cached_models_have_their_levels_worked_out_again", function()
+  local path = makima.fs.joinpath(t.mktmpdir("claude_agent"), claude_agent.CACHE_FILE)
+  local cached = {
+    { id = "claude-opus-4-6", provider_data = { efforts = { "low", "beyond" } }, thinking_levels = { off = "off" } },
+    { id = "claude-sonnet-5", thinking_levels = { beyond = "beyond" } },
+  }
+  assert(makima.fs.atomic_write(path, assert(makima.json.encode(cached))))
+  local models = claude_agent.provider(path).models
+  t.eq(offered(models[1]), "off adaptive low")
+  t.same(models[2].thinking_levels, claude_agent.MODELS[1].thinking_levels)
+
+  local row = { value = "claude-opus-4-6", supportedEffortLevels = { "low", "max" }, supportsThinkingOff = false }
+  with_fakes({ fake_claude({}, { models = { row } }) }, function()
+    local spec = claude_agent.provider(path)
+    local discovered = assert(spec.discover(t.provider_ctx({}), {}))
+    t.eq(offered(discovered[1]), "adaptive low max")
+    t.same(claude_agent.provider(path).models, discovered)
+  end)
+  t.eq(assert(makima.fs.read(path)):find("thinking_levels", 1, true), nil)
 end)
 
 t.case("aliases_can_think_before_any_discovery", function()
@@ -1333,6 +1456,7 @@ t.case("an_id_discovery_no_longer_lists_is_described_at_prepare", function()
     id = "claude-opus-5-5",
     context_window = anthropic.CONTEXT_WINDOW,
     supports_thinking = true,
+    thinking_levels = claude_agent.MODELS[1].thinking_levels,
     supports_vision = true,
   })
   t.eq(claude_agent.undescribed({ id = "claude-opus-5-5[1m]" }).context_window, anthropic.LONG_CONTEXT_WINDOW)

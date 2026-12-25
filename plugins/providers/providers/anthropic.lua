@@ -41,8 +41,11 @@ local UNPARSED_ERROR_STATUS = 400
 local OPUS = "opus"
 local ADAPTIVE_SINCE = { 5, 0 }
 local ADAPTIVE_SINCE_OPUS = { 4, 7 }
+local ADAPTIVE_OPTIONAL_SINCE = { 4, 6 }
 local MAX_MINOR_DIGITS = 2
 local DISABLED = "disabled"
+-- The Claude 5 models that take `type = "disabled"`. The others answer 400.
+local TAKES_DISABLED = { opus = "5.0", sonnet = "5.0", haiku = "5.5" }
 local THINKING_BLOCKS = { thinking = true, redacted_thinking = true }
 local STOP_REASONS = { end_turn = "end_turn", tool_use = "tool_use", max_tokens = "max_tokens" }
 local DELTA_USAGE_FIELDS = {
@@ -187,45 +190,67 @@ function M.binds_thinking(model_id)
   return family ~= nil and at_least(version, BINDS_THINKING_SINCE)
 end
 
+local function strip_thinking(messages)
+  for _, message in ipairs(messages) do
+    local content = {}
+    for _, block in ipairs(message.content) do
+      if not THINKING_BLOCKS[block.type] then
+        content[#content + 1] = block
+      end
+    end
+    fill_empty(content)
+    message.content = content
+  end
+end
+
 -- Has the API leave out the thinking in {body} that a change before it
 -- outdated, where it would refuse the request. This needs `BINDING_BETA` and a
--- model that binds thinking. Such a model thinks adaptively without a
--- `thinking` field too, so naming that mode changes nothing else. A body that
--- turns thinking off stays as it is: the setting is an error there. Thinking
--- from before is still valid in it, and `M.resend_stale` answers a refusal.
+-- model that binds thinking. The setting is an error in a body that turns
+-- thinking off, which sends none back instead.
 function M.drop_stale_thinking(body)
-  body.thinking = body.thinking or { type = "adaptive" }
   if body.thinking.type == DISABLED then
-    return
+    strip_thinking(body.messages)
+  else
+    body.thinking.block_binding = { prefix_mismatch_behavior = "drop_block" }
   end
-  body.thinking.block_binding = { prefix_mismatch_behavior = "drop_block" }
 end
 
-local function apply_thinking(body, request)
-  local setting = request.thinking
-  local max = thinking.max_budget(request.model)
-  if M.requires_adaptive(request.model.id) then
-    if setting.kind == "off" then
-      return
+-- How {model} takes thinking: an effort when it only thinks adaptively, else a
+-- token budget. Claude before 4.6 also rejects `type = "adaptive"`, and Claude 5
+-- thinks when a request says nothing.
+function M.dialect(model)
+  local version, family = claude_version(model.id)
+  if M.requires_adaptive(model.id) then
+    if not at_least(version, ADAPTIVE_SINCE) then
+      return thinking.dialects.anthropic_adaptive
     end
+    local takes_disabled = table.concat(version, ".") == TAKES_DISABLED[family]
+    return takes_disabled and thinking.dialects.anthropic_default_on or thinking.dialects.anthropic_always_on
+  end
+  if version and not at_least(version, ADAPTIVE_OPTIONAL_SINCE) then
+    return thinking.dialects.anthropic_budget
+  end
+  return thinking.dialects.tokens
+end
+
+local function apply_thinking(body, request, dialect)
+  local sent = thinking.sends(request.thinking, dialect, thinking.max_budget(request.model))
+  if sent == "off" then
+    body.thinking = dialect.off and { type = DISABLED } or nil
+  elseif not dialect.budget then
     -- These models omit thinking text unless asked for the summary.
     body.thinking = { type = "adaptive", display = "summarized" }
-    local effort = thinking.effort(setting, thinking.dialects.anthropic_adaptive, max)
-    if effort then
-      body.output_config = { effort = effort }
-    end
-    return
-  end
-  local budget = thinking.budget(setting, max)
-  if budget == "adaptive" then
+    body.output_config = sent ~= "adaptive" and { effort = sent } or nil
+  elseif sent == "adaptive" then
     body.thinking = { type = "adaptive" }
-  elseif budget ~= "off" then
-    body.thinking = { type = "enabled", budget_tokens = budget }
+  else
+    body.thinking = { type = "enabled", budget_tokens = sent }
   end
 end
 
--- The body fields the Anthropic API and Bedrock share.
-function M.build_body(request)
+-- The body fields the Anthropic API and Bedrock share. {dialect} is how the
+-- model takes thinking, by default what its id says.
+function M.build_body(request, dialect)
   local system = {}
   system[#system + 1] = { type = "text", text = request.system or "", cache_control = EPHEMERAL }
   local body = {
@@ -234,7 +259,7 @@ function M.build_body(request)
     messages = M.convert_messages(request.messages),
     tools = M.convert_tools(request.tools),
   }
-  apply_thinking(body, request)
+  apply_thinking(body, request, dialect or M.dialect(request.model))
   return body
 end
 
@@ -269,8 +294,8 @@ function M.limits(model)
 end
 
 -- The Anthropic API body.
-function M.build_request(request)
-  local body = M.build_body(request)
+function M.build_request(request, dialect)
+  local body = M.build_body(request, dialect)
   body.model = M.strip_long_context(request.model.id)
   body.stream = true
   if request.fast then
@@ -413,19 +438,6 @@ function M.stream(response, emit)
     end
     return type(value) == "table" and value.type or "", value
   end, emit)
-end
-
-local function strip_thinking(messages)
-  for _, message in ipairs(messages) do
-    local content = {}
-    for _, block in ipairs(message.content) do
-      if not THINKING_BLOCKS[block.type] then
-        content[#content + 1] = block
-      end
-    end
-    fill_empty(content)
-    message.content = content
-  end
 end
 
 -- Runs {send}`()`, which sends {body}. When the API refuses stale thinking, runs

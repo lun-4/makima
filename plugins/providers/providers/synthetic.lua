@@ -93,9 +93,9 @@ M.def = {
       pricing = pricing(0.10, 0.50),
     },
   },
-  encode = function(body, request)
-    body.reasoning_effort =
-      thinking.effort(request.thinking, thinking.dialects.standard, thinking.max_budget(request.model))
+  thinking = thinking.dialects.standard,
+  encode = function(body, request, model)
+    body.reasoning_effort = compat.effort(M.def, request, model)
   end,
   fetch_usage = function(ctx, client)
     local body, err = client.get_json(ctx, QUOTA_URL)

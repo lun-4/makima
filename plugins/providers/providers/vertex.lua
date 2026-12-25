@@ -59,6 +59,7 @@ end
 M.def = {
   id = "vertex",
   display_name = "Google Vertex AI",
+  thinking = gemini.dialect,
   defaults = {
     context_window = 1000000,
     max_output_tokens = 65536,

@@ -128,6 +128,9 @@ pub struct SessionMeta {
     pub context_size: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_draft: Option<String>,
+    /// Drafts of the subagent chats. The main chat's is `input_draft`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub child_drafts: BTreeMap<AgentId, String>,
     #[serde(default, skip_serializing)]
     pub thinking: Option<StoredThinking>,
     #[serde(default, skip_serializing)]
@@ -140,6 +143,21 @@ pub struct SessionMeta {
     pub yolo: Option<bool>,
     #[serde(default, skip_serializing)]
     pub session_options: BTreeMap<String, String>,
+}
+
+impl SessionMeta {
+    /// `chat` is `None` for the main chat.
+    fn set_draft(&mut self, chat: Option<AgentId>, draft: Option<String>) {
+        match (chat, draft) {
+            (None, draft) => self.input_draft = draft,
+            (Some(agent), Some(draft)) => {
+                self.child_drafts.insert(agent, draft);
+            }
+            (Some(agent), None) => {
+                self.child_drafts.remove(&agent);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -418,7 +436,13 @@ pub enum SessionRecord<M, U, T> {
     #[serde(rename = "post")]
     Post { d: StoredPost },
     #[serde(rename = "draft")]
-    Draft { text: Option<String> },
+    Draft {
+        /// Whose chat it was typed in. Builds with one draft for all chats
+        /// wrote none, see `shared_draft` in the loader.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<AgentId>,
+        text: Option<String>,
+    },
     #[serde(rename = "title")]
     Title { title: String },
     #[serde(rename = "usage")]
@@ -917,6 +941,14 @@ fn root_record(id: AgentId, seq: u64) -> StoredAgentRecord {
     }
 }
 
+/// How drafts name the chat of `agent`: the main chat goes without an id.
+fn chat_key(revisions: &[(u64, StoredAgentRecord)], agent: AgentId) -> Option<AgentId> {
+    revisions
+        .iter()
+        .any(|(_, record)| record.id == agent && record.parent.is_some())
+        .then_some(agent)
+}
+
 fn latest_agents(revisions: &[(u64, StoredAgentRecord)]) -> BTreeMap<AgentId, StoredAgentRecord> {
     let mut ordered: Vec<_> = revisions.iter().collect();
     ordered.sort_by_key(|(seq, _)| *seq);
@@ -1101,6 +1133,9 @@ where
     let mut features = BTreeSet::new();
     let mut state = Vec::new();
     let mut agent_revisions = Vec::new();
+    // The chat of the draft written last. A build with one draft for all chats
+    // shows that one, so its records replace it and leave the others alone.
+    let mut shared_draft = None;
     let mut sequence_high_water = None;
     let mut history_epochs = BTreeMap::new();
     for line in lines {
@@ -1313,7 +1348,10 @@ where
                     forked_agents.insert(agent);
                     cleared_turns.extend(turns.into_iter().map(|turn| (Some(agent), turn)));
                     if let Some(draft) = input_draft {
-                        meta.input_draft = (!draft.is_empty()).then_some(draft);
+                        let draft = (!draft.is_empty()).then_some(draft);
+                        let chat = chat_key(&agent_revisions, agent);
+                        shared_draft = chat.filter(|_| draft.is_some());
+                        meta.set_draft(chat, draft);
                         if !legacy_queue.is_empty() {
                             let root = agent_revisions
                                 .iter()
@@ -1330,7 +1368,12 @@ where
                     tool_outputs.insert(out_id, Arc::new(d));
                 }
                 SessionRecord::Post { d } => posts.push(d),
-                SessionRecord::Draft { text } => meta.input_draft = text,
+                SessionRecord::Draft { agent, text } => {
+                    let chat =
+                        agent.map_or(shared_draft, |agent| chat_key(&agent_revisions, agent));
+                    shared_draft = chat.filter(|_| text.is_some());
+                    meta.set_draft(chat, text);
+                }
                 SessionRecord::Title { title: next_title } => {
                     title = next_title;
                     title_set = true;
@@ -1367,6 +1410,7 @@ where
                     history_epochs = m_history_epochs;
                     usage_by_model = m_usage_by_model;
                     meta = *m_meta;
+                    shared_draft = None;
                     legacy_config = m_legacy_config;
                     legacy_plan = m_legacy_plan;
                 }

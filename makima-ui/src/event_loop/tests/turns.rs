@@ -1,6 +1,7 @@
 use super::lock::reset_request;
 use super::*;
 use crate::BUNDLE;
+use crate::app::NOT_SENT_PREFIX;
 use crate::model_id;
 use makima_agent::SubmitWhen;
 use makima_agent::TurnAdmissionOptions;
@@ -503,6 +504,68 @@ fn select_rewind(event_loop: &mut EventLoop<'_>) -> InternalEvent {
     }
 }
 
+#[test_case(false; "wake_fails")]
+#[test_case(true; "send_fails")]
+fn message_an_agent_did_not_get_stays_in_its_chat(woken: bool) {
+    const CHILD_NAME: &str = "sleeping child";
+    const CHILD_TEXT: &str = "for the child";
+    const ROOT_TEXT: &str = "for the root";
+
+    with_event_loop(|event_loop| {
+        let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
+        let root = manager.lookup(root).unwrap();
+        let config = (*root.effective_config().unwrap().unwrap()).clone();
+        let child = smol::block_on(manager.spawn_child_trusted_with_config(
+            &root,
+            config,
+            AgentMetadata {
+                transcript_key: Some(CHILD_NAME.into()),
+                label: Some(CHILD_NAME.into()),
+                ..Default::default()
+            },
+            Vec::new(),
+            None,
+            |_| Ok::<Box<dyn ActorBackend>, String>(Box::new(ForwardedCommandBackend)),
+        ))
+        .unwrap();
+        event_loop.sync_orchestration();
+        select_child_chat(event_loop, child.id(), CHILD_NAME);
+        manager
+            .detach_incarnation(&child.incarnation().unwrap())
+            .unwrap();
+        event_loop.handle_input(Event::Paste(CHILD_TEXT.into()));
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        event_loop.handle_input(Event::Key(enter));
+
+        let child_chat = event_loop.sessions[0].app.active_chat;
+        event_loop.sessions[0].app.active_chat = 0;
+        event_loop.handle_input(Event::Paste(ROOT_TEXT.into()));
+        let mut completion = loop {
+            let completion = event_loop.internal_rx.recv_timeout(PUMP_TIMEOUT).unwrap();
+            if matches!(completion, InternalEvent::AgentWoken { .. }) {
+                break completion;
+            }
+        };
+        if let InternalEvent::AgentWoken { result, .. } = &mut completion {
+            assert!(result.is_err());
+            if woken {
+                *result = Ok(());
+            }
+        }
+        event_loop.handle_internal(completion);
+
+        let app = &mut event_loop.sessions[0].app;
+        let notice = app.last_notice().unwrap();
+        let named = format!("{NOT_SENT_PREFIX}{CHILD_NAME}: ");
+        assert!(notice.starts_with(&named), "{notice}");
+        assert_eq!(app.input_box.buffer.value(), ROOT_TEXT);
+        app.active_chat = child_chat;
+        event_loop.handle_input(Event::Paste("!".into()));
+        let app = &event_loop.sessions[0].app;
+        assert_eq!(app.input_box.buffer.value(), format!("{CHILD_TEXT}!"));
+    });
+}
+
 #[test_case(false; "child_stays_focused")]
 #[test_case(true; "root_focused_before_commit")]
 fn rewind_picker_targets_viewed_child_after_navigation(navigate: bool) {
@@ -575,23 +638,31 @@ fn rewind_picker_targets_viewed_child_after_navigation(navigate: bool) {
             let rt = &mut event_loop.sessions[0];
             let app = &mut rt.app;
             assert_eq!(app.main_chat().last_message_text(), REWIND_TARGET);
-            assert_eq!(app.state.projection.draft(), Some(CHILD_PROMPT));
+            assert_eq!(app.state.projection.draft(None), Some(REWIND_DRAFT));
+            assert_eq!(
+                app.state.projection.draft(Some(child.id())),
+                Some(CHILD_PROMPT)
+            );
             assert!(ticket.peek_result().is_none());
             assert!(child_ticket.peek_result().is_some());
             assert!(child_actor.pending_queue().is_empty());
-            assert_eq!(app.input_box.buffer.value(), CHILD_PROMPT);
+            let child_chat = app.agent_chat_index[&child.id()];
             assert!(
-                app.chats[app.agent_chat_index[&child.id()]]
+                app.chats[child_chat]
                     .last_message_text()
                     .contains(REWIND_NOTE)
             );
+            for (chat, input) in [(0, REWIND_DRAFT), (child_chat, CHILD_PROMPT)] {
+                app.active_chat = chat;
+                app.sync_focused_queue();
+                assert_eq!(app.input_box.buffer.value(), input);
+            }
             app.input_box.set_input(EDITED_PROMPT.into());
             app.persist_input();
-            app.active_chat = 0;
-            assert_eq!(app.input_box.buffer.value(), EDITED_PROMPT);
             smol::block_on(rt.checkpoint.drain()).unwrap();
             let reopened = AppSession::load(rt.id(), &event_loop.ctx.storage).unwrap();
-            assert_eq!(reopened.meta.input_draft.as_deref(), Some(EDITED_PROMPT));
+            assert_eq!(reopened.meta.input_draft.as_deref(), Some(REWIND_DRAFT));
+            assert_eq!(reopened.meta.child_drafts[&child.id()], EDITED_PROMPT);
             drop(root_idle);
         },
     );
@@ -637,7 +708,7 @@ fn rewind_persistence_failure_preserves_chat_draft_and_queue() {
             );
             assert_eq!(rt.app.main_chat().last_message_text(), REWIND_TARGET);
             assert_eq!(rt.app.input_box.buffer.value(), REWIND_DRAFT);
-            assert_eq!(rt.app.state.projection.draft(), Some(REWIND_DRAFT));
+            assert_eq!(rt.app.state.projection.draft(None), Some(REWIND_DRAFT));
             assert_eq!(rt.app.queue.focus(), Some(0));
             assert_eq!(rt.app.queue.text_messages(), [REWIND_QUEUED]);
             assert_eq!(actor.snapshot().queued, 1);

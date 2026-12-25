@@ -1,5 +1,5 @@
 local th = require("makima.test_helpers")
-local case, eq = th.case, th.eq
+local case, eq, same = th.case, th.eq, th.same
 
 local ROOT_ID = "root-agent"
 local CHILD_ID = "child-agent"
@@ -8,10 +8,47 @@ local PRINT_SAVES_NOTHING = "print saves no preferences"
 local SAVE_PENDING = "another process is saving; the default stays pending and is retried"
 local UNVERIFIED = "default saved, could not verify: another process is using it"
 local CLICK_HIGH = { { type = "click", row = 1, col = 12 } }
+local ENTER = { { type = "key", key = "enter" } }
+local STANDARD = {
+  off = "off",
+  adaptive = "high",
+  minimal = "low",
+  low = "low",
+  medium = "low",
+  high = "high",
+  xhigh = "high",
+  max = "high",
+}
+local ADAPTIVE = table.clone(STANDARD)
+ADAPTIVE.adaptive = "adaptive"
+local TOKENS = {
+  off = "off",
+  adaptive = "adaptive",
+  minimal = 3200,
+  low = 6400,
+  medium = 12800,
+  high = 19200,
+  xhigh = 25600,
+  max = 32000,
+}
+
+-- The text of {lines}, with the selected span in brackets.
+local function text_of(lines)
+  local out = {}
+  for i, line in ipairs(lines) do
+    out[i] = ""
+    for _, span in ipairs(line) do
+      out[i] ..= span[2] == "selected" and "[" .. span[1] .. "]" or span[1]
+    end
+  end
+  return out
+end
 
 -- Runs the selector against an agent: the root unless `target.child`, whose
 -- default save answers `target.save_err` and whose set_model commits
--- `target.commits` when given.
+-- `target.commits` when given. The agent holds `target.thinking` (`low` by
+-- default) on a model with `target.levels` (`STANDARD` by default, false when
+-- its provider declares none). `target.shown` gets the lines last drawn.
 local function selector(events, target)
   target = target or {}
   local originals = {
@@ -20,7 +57,6 @@ local function selector(events, target)
     open_win = makima.ui.open_win,
     register_command = makima.api.register_command,
     keymap = makima.keymap.set,
-    levels = makima.model.thinking_levels,
     default = makima.session.confirm_default_thinking,
     saves = makima.session.saves_defaults,
   }
@@ -30,9 +66,6 @@ local function selector(events, target)
     command = spec.handler
   end
   makima.keymap.set = function() end
-  makima.model.thinking_levels = function()
-    return { "off", "low", "high" }
-  end
   makima.session.saves_defaults = function()
     return target.save_err ~= PRINT_SAVES_NOTHING
   end
@@ -56,7 +89,9 @@ local function selector(events, target)
   end)
   makima.ui.buf = function()
     return {
-      set_lines = function() end,
+      set_lines = function(_, lines)
+        target.shown = text_of(lines)
+      end,
     }
   end
   local step = 0
@@ -77,7 +112,15 @@ local function selector(events, target)
       return target.child and CHILD_ID or ROOT_ID
     end,
     config = function()
-      return { model = { provider = "fixture", id = "model", thinking = "low", thinking_support = "yes" } }
+      return {
+        model = {
+          provider = "fixture",
+          id = "model",
+          thinking = target.thinking or "low",
+          thinking_support = "yes",
+          thinking_levels = target.levels == nil and STANDARD or target.levels or nil,
+        },
+      }
     end,
     set_model = function(_, _, patch, opts)
       committed = patch.thinking
@@ -96,7 +139,6 @@ local function selector(events, target)
   makima.ui.buf, makima.ui.open_win = originals.buf, originals.open_win
   makima.set_notify_handler(nil)
   makima.api.register_command, makima.keymap.set = originals.register_command, originals.keymap
-  makima.model.thinking_levels = originals.levels
   makima.session.confirm_default_thinking = originals.default
   makima.session.saves_defaults = originals.saves
   makima.agent.root = originals.root
@@ -164,6 +206,87 @@ end)
 case("keyboard_and_footer_submit_keep_current_selection", function()
   local committed = selector({ { type = "key", key = "right" }, { type = "key", key = "enter" } })
   eq(committed, "high")
+end)
+
+case("only_the_levels_of_the_model_are_offered", function()
+  for _, model in ipairs({
+    { levels = STANDARD, shown = { "off  [low]  high", "sent as low" } },
+    { levels = ADAPTIVE, shown = { "off  adaptive  [low]  high", "sent as low" } },
+    { levels = false, shown = { "off  adaptive  minimal  [low]  medium  high  xhigh  max" } },
+  }) do
+    local target = { levels = model.levels }
+    selector({}, target)
+    same(target.shown, model.shown)
+  end
+end)
+
+case("each_level_says_what_requests_carry", function()
+  local target = { levels = TOKENS }
+  selector({ { type = "key", key = "right" } }, target)
+  same(target.shown, { "off  adaptive  minimal  low  [medium]  high  xhigh  max", "sent as 12800 tokens" })
+end)
+
+case("a_level_the_model_lacks_shows_what_it_is_sent_as_and_is_kept", function()
+  local target = { thinking = "max" }
+  local committed, saved = selector(ENTER, target)
+  same(target.shown, { "off  low  [high]", "max is sent as high" })
+  eq(committed, "max")
+  eq(saved, "max")
+end)
+
+case("a_token_budget_is_on_no_level_and_is_kept", function()
+  local target = { thinking = 8192, levels = TOKENS }
+  eq(selector(ENTER, target), 8192)
+  same(target.shown, { "off  adaptive  minimal  low  medium  high  xhigh  max", "sent as 8192 tokens" })
+  eq(selector({ { type = "key", key = "right" }, ENTER[1] }, target), "off")
+  eq(selector({ { type = "key", key = "left" }, ENTER[1] }, target), "max")
+end)
+
+-- The names `/thinking` completes for a focused agent on a {model} that
+-- `makima.model.info` reports, or without a focused agent.
+local function completed(model)
+  local originals = {
+    focused = makima.ui.focused_agent,
+    view = makima.ui.agent_view,
+    info = makima.model.info,
+    register_command = makima.api.register_command,
+    keymap = makima.keymap.set,
+  }
+  local get_items
+  makima.ui.focused_agent = function()
+    return model and "ref", "no agent"
+  end
+  makima.ui.agent_view = function()
+    return { view = { model = { id = "fixture/model" } } }
+  end
+  makima.model.info = function(id)
+    eq(id, "fixture/model")
+    return model
+  end
+  makima.api.register_command = function(spec)
+    get_items = spec.arguments[1].completion.get_items
+  end
+  makima.keymap.set = function() end
+  local ok, items = pcall(function()
+    load_plugin()
+    return get_items()
+  end)
+  makima.ui.focused_agent, makima.ui.agent_view = originals.focused, originals.view
+  makima.model.info = originals.info
+  makima.api.register_command, makima.keymap.set = originals.register_command, originals.keymap
+  assert(ok, tostring(items))
+  local names = {}
+  for i, item in ipairs(items) do
+    names[i] = item.insertion
+  end
+  return names
+end
+
+case("completion_lists_the_levels_of_the_focused_model", function()
+  same(completed({ thinking_levels = STANDARD }), { "off", "low", "high" })
+  same(completed({ thinking_levels = ADAPTIVE }), { "off", "adaptive", "low", "high" })
+  same(completed({}), makima.model.thinking_levels())
+  same(completed(nil), makima.model.thinking_levels())
 end)
 
 case("the_default_saved_is_the_level_the_agent_committed", function()

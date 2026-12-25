@@ -49,6 +49,23 @@ function M.parse_model(entry)
   }
 end
 
+-- DeepSeek takes the toggle through its chat template, and TensorX
+-- advertises neither knob for it.
+local function takes_template_toggle(id)
+  return id:sub(1, #DEEPSEEK_PREFIX) == DEEPSEEK_PREFIX
+    and deepseek.uses_v4_thinking_protocol(id:sub(#DEEPSEEK_PREFIX + 1))
+end
+
+-- Nil for a model without a known knob, whose requests say nothing.
+function M.dialect(model)
+  local knobs = model.provider_data or {}
+  if knobs.reasoning_effort then
+    return thinking.dialects.tensorx
+  elseif knobs.thinking or takes_template_toggle(model.id) then
+    return thinking.dialects.toggle
+  end
+end
+
 function M.encode(body, request, model)
   local knobs = model.provider_data or {}
   local enabled = request.thinking.kind ~= "off"
@@ -56,14 +73,9 @@ function M.encode(body, request, model)
     body.thinking = enabled
   end
   if knobs.reasoning_effort then
-    body.reasoning_effort =
-      thinking.effort(request.thinking, thinking.dialects.tensorx, thinking.max_budget(request.model))
-  elseif not knobs.thinking and enabled and model.id:sub(1, #DEEPSEEK_PREFIX) == DEEPSEEK_PREFIX then
-    -- DeepSeek takes the toggle through its chat template, and TensorX
-    -- advertises neither knob for it.
-    if deepseek.uses_v4_thinking_protocol(model.id:sub(#DEEPSEEK_PREFIX + 1)) then
-      body.chat_template_kwargs = { thinking = true }
-    end
+    body.reasoning_effort = compat.effort(M.def, request, model)
+  elseif not knobs.thinking and enabled and takes_template_toggle(model.id) then
+    body.chat_template_kwargs = { thinking = true }
   end
 end
 
@@ -83,6 +95,7 @@ M.def = {
     end
     return compat.parse_listing(body, M.parse_model)
   end,
+  thinking = M.dialect,
   encode = M.encode,
 }
 
