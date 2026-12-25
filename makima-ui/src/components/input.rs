@@ -232,7 +232,11 @@ impl InputBox {
                     recall.prompt = prompt;
                 }
             }
-            Some(Some(Replaced::Cover(prompt, cover))) => self.cover_draft(prompt, cover),
+            Some(Some(Replaced::Cover {
+                prompt,
+                buffer,
+                own_images,
+            })) => self.cover_draft(prompt, buffer, own_images),
             None => {
                 if self.uncover_draft().is_none() {
                     return InputAction::None;
@@ -523,15 +527,15 @@ impl InputBox {
         };
         if let Some(newer) = self.history.newer(&recall.prompt) {
             self.show_entry(newer);
-        } else if let Some((prompt, cover)) = self.uncover_draft() {
+        } else if let Some(cover) = self.uncover_draft() {
             let draft = self.buffer.value();
-            self.buffer
-                .replace_undoable(&draft, Replaced::Cover(prompt, cover));
+            self.buffer.replace_undoable(&draft, cover);
         }
     }
 
     /// The first recall puts the draft aside, each further one is an undo step
-    /// of the text that covers it.
+    /// of the text that covers it. Images with no text belong to no draft: they
+    /// go with the prompt recalled for them.
     fn show_entry(&mut self, prompt: Arc<Prompt>) {
         self.follow_cursor = true;
         self.preferred_column = None;
@@ -541,18 +545,20 @@ impl InputBox {
                 .replace_undoable(prompt.text(), Replaced::Prompt(left));
         } else {
             let cover = TextBuffer::new(prompt.text().to_owned());
-            self.cover_draft(prompt, cover);
+            let own_images = if self.buffer.value().trim().is_empty() {
+                0
+            } else {
+                self.pending_images.len()
+            };
+            self.cover_draft(prompt, cover, own_images);
         }
     }
 
-    /// Puts the typed draft aside with its images and undo steps. Images with
-    /// no text belong to no draft: they go with the prompt recalled for them.
-    fn cover_draft(&mut self, prompt: Arc<Prompt>, cover: TextBuffer) {
-        let images = if self.buffer.value().trim().is_empty() {
-            Vec::new()
-        } else {
-            mem::take(&mut self.pending_images)
-        };
+    /// Puts the typed draft aside with its undo steps and the first
+    /// `own_images` of the images. The others stay with the prompt.
+    fn cover_draft(&mut self, prompt: Arc<Prompt>, cover: TextBuffer, own_images: usize) {
+        let own_images = own_images.min(self.pending_images.len());
+        let images = self.pending_images.drain(..own_images).collect();
         let draft = mem::replace(&mut self.buffer, cover);
         self.recalled = Some(Recall {
             prompt,
@@ -561,16 +567,21 @@ impl InputBox {
         });
     }
 
-    /// Brings the typed draft back, and returns the prompt and the text that
-    /// covered it. Images attached since the recall stay.
-    fn uncover_draft(&mut self) -> Option<(Arc<Prompt>, TextBuffer)> {
+    /// Brings the typed draft back, and returns what covered it. Images attached
+    /// since the recall stay.
+    fn uncover_draft(&mut self) -> Option<Replaced> {
         let recall = self.recalled.take()?;
+        let own_images = recall.images.len();
         self.follow_cursor = true;
         self.preferred_column = None;
         self.pending_images.splice(0..0, recall.images);
-        let cover = mem::replace(&mut self.buffer, recall.draft);
+        let buffer = mem::replace(&mut self.buffer, recall.draft);
         self.buffer.deselect();
-        Some((recall.prompt, cover))
+        Some(Replaced::Cover {
+            prompt: recall.prompt,
+            buffer,
+            own_images,
+        })
     }
 
     /// Whether the stored history has yet to load. Replacing entries before
@@ -2093,6 +2104,22 @@ abcdef"
         assert_eq!(undo(&mut input), "c");
         undo(&mut input);
         assert_drafted(&mut input, &images);
+    }
+
+    #[test]
+    fn an_image_attached_to_a_prompt_stays_with_it_through_down_and_undo() {
+        let mut input = drafted();
+        assert!(input.recall(3, &stored(&SENT)));
+        input.attach_image(image("for the prompt"));
+
+        input.history_down();
+        assert_eq!(undo(&mut input), "c");
+
+        assert_eq!(input.pending_images, [image("for the prompt")]);
+        input.handle_paste("!");
+        let sent = input.submit().unwrap();
+        assert_eq!(sent.text, "c!");
+        assert_eq!(sent.images, [image("for the prompt")]);
     }
 
     #[test_case(false ; "listed")]

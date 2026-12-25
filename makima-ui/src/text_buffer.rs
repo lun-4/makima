@@ -80,8 +80,13 @@ pub enum Replaced {
     },
     /// The prompt shown before another one.
     Prompt(Arc<Prompt>),
-    /// The prompt that covered the draft, with its edits and undo steps.
-    Cover(Arc<Prompt>, TextBuffer),
+    /// The prompt that covered the draft, with its edits and undo steps. The
+    /// first `own_images` of the images are those of the draft.
+    Cover {
+        prompt: Arc<Prompt>,
+        buffer: TextBuffer,
+        own_images: usize,
+    },
 }
 
 /// The text and cursor from before an edit.
