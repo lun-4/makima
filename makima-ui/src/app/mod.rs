@@ -4300,6 +4300,14 @@ impl App {
         self.active_input == Some(InputKind::Question) && self.float_mgr.below_is_input()
     }
 
+    /// Whether the next key goes to the question, and not to a window that
+    /// [`Self::dispatch_overlay`] asks before it.
+    pub(crate) fn question_has_keys(&self) -> bool {
+        let asked_before =
+            self.rewind_pending || self.rewind_picker.is_open() || self.help_modal.is_open();
+        !asked_before && self.question_active() && self.float_mgr.is_input_focused()
+    }
+
     pub(crate) fn any_input_active(&self) -> bool {
         self.permission_active() || self.question_active()
     }

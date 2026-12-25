@@ -1178,7 +1178,7 @@ async fn run_native_tool(
                 tool = %name,
                 source = %entry.source.as_log_field(),
                 elapsed_ms = elapsed.as_millis() as u64,
-                error = %message,
+                error = %loggable(&message, ctx),
                 "tool failed"
             );
             ToolDoneEvent {
@@ -1241,6 +1241,15 @@ fn run_tool_search(mcp: &McpSession, input: &Value, ctx: &ToolContext) -> ToolDo
     }
 }
 
+/// The error of a tool as the log may have it. It can hold all that the tool
+/// printed, and the output hook has not seen it yet.
+fn loggable<'a>(error: &'a str, ctx: &ToolContext) -> Cow<'a, str> {
+    if ctx.pending_output_limits.is_none() {
+        return error.into();
+    }
+    format!("{} bytes, left out for the output hook", error.len()).into()
+}
+
 async fn run_local_tool(
     local: &LocalToolFn,
     name: &str,
@@ -1256,7 +1265,7 @@ async fn run_local_tool(
     let (output, is_error) = match local(input.clone(), ctx.clone()).await {
         Ok(output) => (output, false),
         Err(e) => {
-            warn!(tool = %name, error = %e, "local tool failed");
+            warn!(tool = %name, error = %loggable(&e, ctx), "local tool failed");
             (e, true)
         }
     };

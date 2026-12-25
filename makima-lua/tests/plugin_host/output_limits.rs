@@ -3,7 +3,9 @@ use super::*;
 use makima_agent::Envelope;
 use makima_agent::test_util::poll_until;
 #[cfg(unix)]
-use makima_agent::tools::offload::OffloadBackend;
+use makima_agent::tools::{local_tool, offload::OffloadBackend};
+#[cfg(unix)]
+use std::{io, sync::Mutex};
 
 const ZERO_LINES_OPTION: &str = "max_output_lines";
 
@@ -1670,4 +1672,76 @@ fn bash_large_output_offloads_into_in_memory_store() {
     assert!(saved.starts_with(&store_dir), "{}", saved.display());
     assert!(!saved.exists(), "nothing may reach the disk");
     assert!(err.contains(&saved.display().to_string()), "{err}");
+}
+
+#[cfg(unix)]
+const FAILING_LOCAL_TOOL: &str = "failing_local_tool";
+#[cfg(unix)]
+const LOGGED_FAILURE: &str = "tool failed";
+/// What the failing tools say, in two parts so that no command contains it.
+#[cfg(unix)]
+const FAILURE: [&str; 2] = ["unfiltered-", "output"];
+
+#[cfg(unix)]
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+#[cfg(unix)]
+impl io::Write for LogBuffer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The log has the reason of a failure, but not when a hook may still take
+/// something out of it.
+#[cfg(unix)]
+#[test_case::test_case("bash", false ; "bash_without_a_hook")]
+#[test_case::test_case("bash", true ; "bash")]
+#[test_case::test_case(FAILING_LOCAL_TOOL, false ; "a_local_tool_without_a_hook")]
+#[test_case::test_case(FAILING_LOCAL_TOOL, true ; "a_local_tool")]
+fn the_log_of_a_failed_call_has_no_output_that_a_hook_filters(tool: &str, hooked: bool) {
+    let (reg, host) = builtins_host();
+    if hooked {
+        let layer = format!(
+            r#"makima.api.set_slot("tool.{tool}.output", function() return {{ text = "" }} end)"#
+        );
+        host.load_source(HOOK_PLUGIN, &layer).unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ctx, _session) = offload_ctx(&host, &disk_store(dir.path()));
+    ctx.registry = Arc::clone(&reg);
+    ctx.local_tools = Arc::new(HashMap::from([(
+        FAILING_LOCAL_TOOL.to_owned(),
+        local_tool(ToolAudience::MODEL, |_, _| {
+            Box::pin(async { Err(FAILURE.concat()) })
+        }),
+    )]));
+    ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
+    let log = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer({
+            let log = log.clone();
+            move || log.clone()
+        })
+        .finish();
+
+    let done = tracing::subscriber::with_default(subscriber, || {
+        block_on(run_as(
+            OFFLOAD_HOOK_ID.to_owned(),
+            tool,
+            &json!({ "command": format!("printf '%s%s' {}; exit 1", FAILURE.join(" ")) }),
+            &ctx,
+            CallOrigin::Model,
+        ))
+    });
+
+    assert!(done.is_error);
+    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(log.contains(LOGGED_FAILURE), "{log}");
+    assert_eq!(log.contains(&FAILURE.concat()), !hooked, "{log}");
 }
