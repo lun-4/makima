@@ -1675,6 +1675,23 @@ fn waiting_does_not_use_up_the_kill_grace() {
     );
 }
 
+/// A native call looks like a wait, so a loop of them is forgiven every round.
+/// The Lua thread still has to come back, however long one round takes.
+#[test]
+fn a_loop_of_long_native_calls_is_still_killed() {
+    const ROUND: Duration = Duration::from_secs(2);
+    let cell = TaskCell::new(cancelled_token(), None, None);
+    let start = Instant::now();
+    let killed_at = std::iter::successors(Some(start), |at| Some(*at + ROUND))
+        .find(|at| cell.kill_due(*at).is_some())
+        .unwrap();
+    assert!(
+        killed_at - start <= MAX_FORGIVEN_WAIT + KILL_GRACE + ROUND * 2,
+        "killed after {:?}",
+        killed_at - start
+    );
+}
+
 /// A healthy poke must leave nothing armed, or the first poke after esc
 /// kills instantly instead of granting the grace.
 #[test]
