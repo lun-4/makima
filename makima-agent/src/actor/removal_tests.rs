@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use makima_domain::ModelId;
 use makima_providers::Message;
+use makima_storage::session_state::StoredScopeState;
 use test_case::test_case;
 
 use super::{
@@ -20,7 +21,7 @@ use crate::actor::{
 use crate::agent::TurnAdmissionSnapshot;
 use crate::modes::ModeRegistry;
 use crate::session::writer::StoredSession;
-use crate::test_util::{GateCall, gated_writer};
+use crate::test_util::{GateCall, HANG_GUARD, gated_writer};
 use crate::tools::{RegisteredTool, ToolSource};
 use crate::{
     AgentInput, AgentManagerHandle, AgentMode, CancelToken, ModeDef, TurnCancellationReason,
@@ -579,6 +580,60 @@ async fn child_that_reports(
         .unwrap();
     child.configure_parent_delivery(true).unwrap();
     (manager, parent, child)
+}
+
+/// A crash must not bring back a turn that the user cancelled and that still winds
+/// down. Two cases are left as they were. A turn that has not taken its input
+/// would lose it, and a parent has to hear of the end of its task.
+#[test_case(|actor, _| { actor.cancel_local(0); }, true, false, true; "esc")]
+#[test_case(|actor, turn| actor.cancel_turn(turn).unwrap(), true, false, true; "the_turn")]
+#[test_case(|actor, _| actor.cancel_existing(), true, false, true; "all_work")]
+#[test_case(|actor, _| actor.cancel_correlation(CORRELATION, TurnCancellationReason::User), true, false, true; "a_correlation")]
+#[test_case(|actor, _| { actor.cancel_local(0); }, false, false, false; "before_its_input")]
+#[test_case(|actor, _| { actor.cancel_local(0); }, true, true, false; "of_a_subagent")]
+fn a_cancel_is_saved_while_the_turn_winds_down(
+    cancel: fn(&AgentActorHandle, TurnId),
+    takes_input: bool,
+    child: bool,
+    saved: bool,
+) {
+    smol::block_on(async {
+        let gate = Gate::new();
+        let backend = ScriptedBackend {
+            takes_input,
+            ..ScriptedBackend::gated(Arc::clone(&gate))
+        };
+        let state = Arc::clone(&backend.state);
+        let (manager, actor) = if child {
+            let (manager, _, child) = child_that_reports(backend).await;
+            (manager, child)
+        } else {
+            let (manager, root, _) = journaled_root(backend).await;
+            (manager, root)
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let session = StoredSession::new(ModelId::new("test", "test"), "/");
+        let (writer, _) = gated_writer(directory.path(), &session, |_| Ok(()));
+        let journal = manager.journal();
+        journal.bind_writer(writer).unwrap();
+        let turn = submit(&actor, RUNNING);
+        until(|| state.entered.load(Ordering::SeqCst) == 1).await;
+
+        cancel(&actor, turn.turn_id());
+
+        let scope = compact_scope(&journal, actor.agent_id());
+        assert_eq!(!scope.admitted.contains_key(&turn.turn_id()), saved);
+        let ends = |scope: &StoredScopeState| {
+            let ends = scope.results.iter().map(|(turn, _)| *turn);
+            ends.collect::<Vec<_>>()
+        };
+        assert_eq!(ends(&scope).len(), usize::from(saved));
+        gate.open();
+        assert!(cancelled_by_user(&turn.wait().await));
+        let scope = compact_scope(&journal, actor.agent_id());
+        assert_eq!(ends(&scope), [turn.turn_id()]);
+        manager.shutdown(HANG_GUARD).await;
+    });
 }
 
 /// The turns the parent got a report about.
