@@ -29,7 +29,7 @@ pub fn instruction_parent(id: &str) -> Option<&str> {
 #[derive(Clone, Copy, Default)]
 struct CachedHeight {
     at_width: u16,
-    height: u16,
+    height: u32,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -122,12 +122,9 @@ impl Segment {
     /// segment the viewport can reach fresh. A caller that re-wraps the lines
     /// itself has to use `drawn_height`, or it disagrees with the layout by
     /// however much the width moved.
-    pub fn height(&self, width: u16) -> u16 {
-        self.images
-            .iter()
-            .fold(self.text_height(width), |height, image| {
-                height.saturating_add(image.height())
-            })
+    pub fn height(&self, width: u16) -> u32 {
+        let images: u32 = self.images.iter().map(|i| u32::from(i.height())).sum();
+        self.text_height(width) + images
     }
 
     pub fn set_images(
@@ -155,7 +152,7 @@ impl Segment {
         }
     }
 
-    pub fn text_height(&self, width: u16) -> u16 {
+    pub fn text_height(&self, width: u16) -> u32 {
         if let Some(c) = self.cached_height.get()
             && (c.at_width == width || self.stale)
         {
@@ -171,17 +168,17 @@ impl Segment {
 
     /// Rows the lines really take at `width`, ignoring the cache. Same as
     /// `height` for any segment that is not stale.
-    pub fn drawn_height(&self, width: u16) -> u16 {
+    pub fn drawn_height(&self, width: u16) -> u32 {
         wrap::total_rows(&self.lines, width)
     }
 
     /// Maps a display row (after wrapping) back to the source line index.
-    pub fn source_line_at(&self, rel_row: u16, width: u16) -> Option<usize> {
+    pub fn source_line_at(&self, rel_row: u32, width: u16) -> Option<usize> {
         self.rows_from(rel_row, width).line()
     }
 
     /// The line drawn at a display row, and the bytes of it in one cell of that row.
-    pub fn grapheme_at(&self, row: u16, col: u16, width: u16) -> Option<(usize, Range<usize>)> {
+    pub fn grapheme_at(&self, row: u32, col: u16, width: u16) -> Option<(usize, Range<usize>)> {
         let walk = self.rows_from(row, width);
         let line = walk.line()?;
         let grapheme = wrap::grapheme_at(&self.lines[line], width, row - walk.row, col);
@@ -189,7 +186,7 @@ impl Segment {
     }
 
     /// A cursor parked on the source line that covers display row `start_row`.
-    pub fn rows_from(&self, start_row: u16, width: u16) -> RowWalk<'_> {
+    pub fn rows_from(&self, start_row: u32, width: u16) -> RowWalk<'_> {
         let mut walk = RowWalk {
             lines: &self.lines,
             measure: wrap::Measure::new(width),
@@ -329,7 +326,7 @@ pub struct RowWalk<'a> {
     measure: wrap::Measure,
     next_line: usize,
     /// Display row the line at `next_line` starts on.
-    row: u16,
+    row: u32,
 }
 
 impl<'a> RowWalk<'a> {
@@ -345,14 +342,12 @@ impl<'a> RowWalk<'a> {
     ///
     /// While a line is left one is always taken, so a loop over this moves and
     /// ends even at `max_rows` of zero.
-    pub fn next_chunk(&mut self, max_rows: u16) -> Option<(&'a [Line<'static>], Range<u16>)> {
+    pub fn next_chunk(&mut self, max_rows: u32) -> Option<(&'a [Line<'static>], Range<u32>)> {
         let (start, top) = (self.next_line, self.row);
         while let Some(line) = self.lines.get(self.next_line) {
             self.next_line += 1;
-            self.row = self.row.saturating_add(self.measure.rows(line));
-            // Rows are u16 everywhere above this, so nothing past the
-            // saturation point can be addressed, selected or copied anyway.
-            if self.row == u16::MAX || self.row - top >= max_rows {
+            self.row += self.measure.rows(line);
+            if self.row - top >= max_rows {
                 break;
             }
         }
@@ -360,9 +355,9 @@ impl<'a> RowWalk<'a> {
     }
 
     /// Backs up to the start of the line covering `target`, or off the end.
-    fn seek(&mut self, target: u16) {
+    fn seek(&mut self, target: u32) {
         while let Some(line) = self.lines.get(self.next_line) {
-            let end = self.row.saturating_add(self.measure.rows(line));
+            let end = self.row + self.measure.rows(line);
             if end > target {
                 break;
             }
@@ -411,14 +406,14 @@ impl SegmentCache {
     }
 
     pub fn total_height(&self, width: u16) -> u32 {
-        self.segments.iter().map(|s| s.height(width) as u32).sum()
+        self.segments.iter().map(|s| s.height(width)).sum()
     }
 
     pub fn segment_at_row(&self, doc_row: u32, width: u16) -> Option<(usize, &Segment, u32)> {
         let mut cumulative: u32 = 0;
         for (i, seg) in self.segments.iter().enumerate() {
             let seg_start = cumulative;
-            cumulative += seg.height(width) as u32;
+            cumulative += seg.height(width);
             if doc_row < cumulative {
                 return Some((i, seg, seg_start));
             }
@@ -428,22 +423,22 @@ impl SegmentCache {
 
     /// The segment holding `doc_row` and the row's offset inside it. Survives
     /// a reflow, which a bare document-line offset does not.
-    pub fn anchor_at(&self, doc_row: u32, width: u16) -> Option<(usize, u16)> {
+    pub fn anchor_at(&self, doc_row: u32, width: u16) -> Option<(usize, u32)> {
         let (i, _, start) = self.segment_at_row(doc_row, width)?;
-        Some((i, (doc_row - start).min(u16::MAX as u32) as u16))
+        Some((i, doc_row - start))
     }
 
     /// Where `anchor` sits now, clamped in case the reflow shrank the segment
     /// it points into.
-    pub fn anchor_offset(&self, (idx, rel): (usize, u16), width: u16) -> u32 {
+    pub fn anchor_offset(&self, (idx, rel): (usize, u32), width: u16) -> u32 {
         let before: u32 = self
             .segments
             .iter()
             .take(idx)
-            .map(|s| s.height(width) as u32)
+            .map(|s| s.height(width))
             .sum();
         let h = self.segments.get(idx).map_or(0, |s| s.height(width));
-        before + rel.min(h.saturating_sub(1)) as u32
+        before + rel.min(h.saturating_sub(1))
     }
 
     pub fn segments(&self) -> &[Segment] {

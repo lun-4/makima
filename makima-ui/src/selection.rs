@@ -315,7 +315,7 @@ pub enum LineBreaks {
     },
 }
 
-fn set_bit(bits: &mut Vec<u64>, row: u16) {
+fn set_bit(bits: &mut Vec<u64>, row: u32) {
     let idx = (row / 64) as usize;
     if idx >= bits.len() {
         bits.resize(idx + 1, 0u64);
@@ -323,21 +323,21 @@ fn set_bit(bits: &mut Vec<u64>, row: u16) {
     bits[idx] |= 1 << (row % 64);
 }
 
-fn get_bit(bits: &[u64], row: u16) -> bool {
+fn get_bit(bits: &[u64], row: u32) -> bool {
     bits.get((row / 64) as usize)
         .is_some_and(|word| word & (1 << (row % 64)) != 0)
 }
 
 impl LineBreaks {
-    pub fn from_heights(heights: impl Iterator<Item = u16>) -> Self {
+    pub fn from_heights(heights: impl Iterator<Item = u32>) -> Self {
         let mut line_starts = Vec::new();
-        let mut row: u16 = 0;
+        let mut row = 0;
         for h in heights {
             if h == 0 {
                 continue;
             }
             set_bit(&mut line_starts, row);
-            row = row.saturating_add(h);
+            row += h;
         }
         Self::Bitmap {
             line_starts,
@@ -351,7 +351,7 @@ impl LineBreaks {
         }
         let mut line_starts = Vec::new();
         let mut word_wraps = Vec::new();
-        let mut row: u16 = 0;
+        let mut row = 0;
         let quote_bar = theme::current().quote_bar();
         for line in lines {
             // Continuation rows belong to the line above, so they do not start
@@ -361,13 +361,14 @@ impl LineBreaks {
             if !is_bar_continuation(line, quote_bar) {
                 set_bit(&mut line_starts, row);
             }
+            let mut last_row = row;
             wrap::breaks(line, width, |kind| {
-                row = row.saturating_add(1);
+                last_row += 1;
                 if kind == Break::Word {
-                    set_bit(&mut word_wraps, row);
+                    set_bit(&mut word_wraps, last_row);
                 }
             });
-            row = row.saturating_add(1);
+            row = last_row + 1;
         }
         Self::Bitmap {
             line_starts,
@@ -375,14 +376,14 @@ impl LineBreaks {
         }
     }
 
-    pub fn is_line_start(&self, row: u16) -> bool {
+    pub fn is_line_start(&self, row: u32) -> bool {
         match self {
             Self::EveryRow => true,
             Self::Bitmap { line_starts, .. } => get_bit(line_starts, row),
         }
     }
 
-    pub fn needs_space(&self, row: u16) -> bool {
+    pub fn needs_space(&self, row: u32) -> bool {
         match self {
             Self::EveryRow => false,
             Self::Bitmap { word_wraps, .. } => get_bit(word_wraps, row),
@@ -517,7 +518,7 @@ pub(crate) fn strip_code_bar_prefix(cell: &Cell, out: &mut String, line_start: u
 #[derive(Default)]
 pub(crate) struct RowCarry {
     started: bool,
-    pending_newlines: u16,
+    pending_newlines: usize,
 }
 
 /// Trailing whitespace is trimmed per line. Consecutive blank lines are
@@ -541,7 +542,7 @@ pub(crate) fn append_rows(
     let row_end = rows.end.min(area.bottom());
     let quote_bar = theme::current().quote_bar();
     for row in row_start..row_end {
-        let rel_row = row - top;
+        let rel_row = u32::from(row - top);
         let is_new_line = breaks.is_line_start(rel_row);
 
         let (mut col_start, col_end) = col_range(ss, area.x, right, row);
@@ -936,9 +937,9 @@ mod tests {
     #[test_case(&[1, 1, 1], &[0, 1, 2]    ; "no_wrapping")]
     #[test_case(&[1, 3, 1], &[0, 1, 4]    ; "middle_line_wraps")]
     #[test_case(&[3, 3],    &[0, 3]        ; "all_lines_wrap")]
-    fn line_breaks_from_heights(heights: &[u16], expected_starts: &[u16]) {
+    fn line_breaks_from_heights(heights: &[u32], expected_starts: &[u32]) {
         let lb = LineBreaks::from_heights(heights.iter().copied());
-        for row in 0..heights.iter().sum::<u16>().max(1) {
+        for row in 0..heights.iter().sum::<u32>().max(1) {
             let should_be_start = expected_starts.contains(&row);
             assert_eq!(
                 lb.is_line_start(row),
@@ -1146,7 +1147,7 @@ mod tests {
 
     #[test_case("" => vec![0, 2] ; "continuation_fits_one_row")]
     #[test_case("abcdefghij" => vec![0, 3] ; "continuation_wraps_again")]
-    fn from_lines_skips_every_row_a_code_continuation_takes(tail: &str) -> Vec<u16> {
+    fn from_lines_skips_every_row_a_code_continuation_takes(tail: &str) -> Vec<u32> {
         const WIDTH: u16 = 6;
         let lines = vec![
             Line::from("first"),

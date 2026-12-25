@@ -1,9 +1,10 @@
 use crate::components::ModalScroll;
 use crate::components::Overlay;
 use crate::components::modal::Modal;
-use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u16};
+use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar};
 use crate::components::streaming_content::StreamingContent;
 use crate::theme;
+use crate::wrap;
 
 use crossterm::event::{KeyCode, KeyEvent};
 use makima_lua::{WindowKind, WindowSize};
@@ -106,7 +107,7 @@ impl BtwModal {
         self.scroll.scroll(delta);
     }
 
-    pub fn scroll_to_line(&mut self, line: u16) {
+    pub fn scroll_to_line(&mut self, line: u32) {
         self.scroll.scroll_to(line);
     }
 
@@ -114,11 +115,11 @@ impl BtwModal {
         self.scrollbar_hit
     }
 
-    pub fn content_len(&self) -> u16 {
+    pub fn content_len(&self) -> u32 {
         self.scroll.content_len()
     }
 
-    pub fn scroll_line(&self) -> u16 {
+    pub fn scroll_line(&self) -> u32 {
         self.scroll.offset()
     }
 
@@ -152,11 +153,7 @@ impl BtwModal {
         let md_lines = self.answer.render_lines(padded_width, theme_gen);
         lines.extend_from_slice(md_lines);
 
-        let total = saturating_u16(
-            Paragraph::new(lines.clone())
-                .wrap(Wrap { trim: false })
-                .line_count(padded_width),
-        );
+        let total = wrap::total_rows(&lines, padded_width);
         let modal = Modal {
             title: TITLE,
             size: &mut WindowSize::new(WindowKind::Dialog),
@@ -171,12 +168,13 @@ impl BtwModal {
         self.scroll.update_dimensions(total, viewport_h);
         let scroll = self.scroll.offset();
 
-        let paragraph = Paragraph::new(lines)
+        let (visible, skip) = wrap::window(&lines, padded.width, scroll, viewport_h);
+        let paragraph = Paragraph::new(visible.to_vec())
             .wrap(Wrap { trim: false })
-            .scroll((scroll, 0));
+            .scroll((skip, 0));
         frame.render_widget(paragraph, padded);
 
-        if total > viewport_h {
+        if total > u32::from(viewport_h) {
             self.scrollbar_hit = render_vertical_scrollbar(frame, inner, total, scroll);
         }
 
