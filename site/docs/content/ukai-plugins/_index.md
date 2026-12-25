@@ -226,7 +226,7 @@ return plugin.compose {
 makima ukai reload-plugins --watch
 ```
 
-This reloads whenever a file in the plugin folder changes. ukai knows which module requires which, and restarts only the entries that a change reaches. The new source starts before the old one stops. If the new one fails in `init`, the old one goes on, and `makima ukai plugins` says that the previous source still runs.
+This reloads whenever a file in the plugin folder changes. ukai knows which module requires which, and restarts only the entries that a change reaches. The new source starts before the old one stops. If the new one fails in `init`, the old one goes on, and `makima ukai plugins` says that the previous source still runs. The same goes while the source before that could not clean up and still holds a contract: the new one starts after `force-release`.
 
 ## When something goes wrong
 

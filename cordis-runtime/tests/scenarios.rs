@@ -339,6 +339,53 @@ fn a_replacement_that_fails_leaves_an_old_source_that_waits_its_place() {
     assert!(host.runtime.is_empty());
 }
 
+/// An earlier source that could not clean up holds the contract, not the one that serves.
+#[test_case(false, false ; "a_new_source_failed_beside_it")]
+#[test_case(true, false ; "the_source_before_failed_to_clean_up")]
+#[test_case(true, true ; "that_starts_after_it")]
+fn the_next_edit_after_a_failed_cleanup_waits_for_the_release(took_over: bool, exclusive: bool) {
+    let mut host = Host::new();
+    host.package("clock", &[], &["clock"])
+        .package("clock-2", &[], &["clock"])
+        .package("clock-3", &[], &["clock"]);
+    host.declarations.get_mut("clock-3").unwrap().exclusive = exclusive;
+    let serves = if took_over {
+        host.broken_inverse.insert("clock");
+        "clock-2"
+    } else {
+        host.broken_init.insert("clock-2");
+        host.broken_inverse.insert("clock-2");
+        "clock"
+    };
+    host.compose(&[plugin("clock")]);
+    host.compose(&[Entry::plugin("clock", "clock-2", 0)]);
+    assert_eq!(host.serving("clock", None), Some(serves));
+
+    host.compose(&[Entry::plugin("clock", "clock-3", 0)]);
+    assert_eq!(host.serving("clock", None), Some(serves));
+    let said = host.runtime.entries()[0].diagnostic.clone().unwrap();
+    assert!(said.contains("previous source still runs"), "{said}");
+
+    host.runtime.force_release("clock").unwrap();
+    host.settle();
+    assert_eq!(host.serving("clock", None), Some("clock-3"));
+    assert_eq!(host.runtime.entries()[0].diagnostic, None);
+}
+
+#[test]
+fn a_release_of_an_earlier_source_clears_what_it_said() {
+    let mut host = Host::new();
+    host.package("clock", &[], &["clock"])
+        .package("clock-2", &[], &["clock"]);
+    host.broken_inverse.insert("clock");
+    host.compose(&[plugin("clock")]);
+    host.compose(&[Entry::plugin("clock", "clock-2", 0)]);
+    assert!(host.runtime.entries()[0].diagnostic.is_some());
+    host.runtime.force_release("clock").unwrap();
+    assert_eq!(host.runtime.entries()[0].diagnostic, None);
+    assert_eq!(host.serving("clock", None), Some("clock-2"));
+}
+
 #[test_case(true, &[] ; "init_raises")]
 #[test_case(false, &["missing"] ; "provider_is_missing")]
 fn an_entry_that_never_ran_can_be_repaired_after_two_bad_edits(broken: bool, requires: &[&str]) {

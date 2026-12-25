@@ -373,28 +373,35 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
         let previous = self
             .serves(old)
             .then(|| Box::new(fiber.current.spec.clone()));
-        let overlap = !spec.exclusive && !fiber.current.spec.exclusive;
         let new = self.install(spec, previous)?;
-        match self.graph.request(Intent::Replace {
-            old,
-            new: new.instance,
-            overlap,
-        }) {
-            Ok(()) => {}
-            Err(
-                GraphError::ContractConflict { .. }
-                | GraphError::ContractQuarantined { .. }
-                | GraphError::Quarantined(_),
-            ) => {
-                self.retire(old)?;
-                self.waiting.insert(new.instance);
-            }
-            Err(error) => return Err(error.into()),
-        }
+        let instance = new.instance;
         if let Some(fiber) = self.fibers.get_mut(&path) {
             fiber.successor = Some(new);
         }
+        match self.graph.request(self.start_of(instance)) {
+            Ok(()) => return Ok(()),
+            Err(GraphError::ContractQuarantined { .. }) => {}
+            Err(GraphError::ContractConflict { .. } | GraphError::Quarantined(_)) => {
+                self.retire(old)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+        self.waiting.insert(instance);
         Ok(())
+    }
+
+    /// A successor takes over from what the entry runs, as long as that is to run at all.
+    fn start_of(&self, instance: InstanceId) -> Intent {
+        let handover = self.fibers.values().find_map(|fiber| {
+            let new = fiber.successor.as_ref()?;
+            let old = &fiber.current;
+            (new.instance == instance && self.is_wanted(old.instance)).then_some(Intent::Replace {
+                old: old.instance,
+                new: instance,
+                overlap: !new.spec.exclusive && !old.spec.exclusive,
+            })
+        });
+        handover.unwrap_or(Intent::Enable(instance))
     }
 
     /// Ends what runs in an entry before `spec` starts, with no way back to it.
@@ -933,23 +940,31 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
     fn enable_waiting(&mut self) -> Result<bool, RuntimeError> {
         let mut progressed = false;
         for instance in self.waiting.clone() {
-            match self.graph.request(Intent::Enable(instance)) {
-                Ok(()) => {
+            let start = self.start_of(instance);
+            match (self.graph.request(start), start) {
+                (Ok(()), _) => {
                     self.waiting.remove(&instance);
                     progressed = true;
                 }
-                Err(GraphError::ContractConflict { .. }) => {}
-                Err(error @ GraphError::ContractQuarantined { .. }) => {
+                (
+                    Err(GraphError::ContractConflict { .. } | GraphError::Quarantined(_)),
+                    Intent::Replace { old, .. },
+                ) => {
+                    self.retire(old)?;
+                    progressed = true;
+                }
+                (Err(GraphError::ContractConflict { .. }), _) => {}
+                (Err(error @ GraphError::ContractQuarantined { .. }), _) => {
                     self.blocked(instance, error.to_string());
                 }
-                Err(GraphError::UnknownInstance(_) | GraphError::Retired(_)) => {
+                (Err(GraphError::UnknownInstance(_) | GraphError::Retired(_)), _) => {
                     self.waiting.remove(&instance);
                 }
-                Err(GraphError::ShuttingDown) => {
+                (Err(GraphError::ShuttingDown), _) => {
                     self.waiting.clear();
                     return Ok(false);
                 }
-                Err(error) => return Err(error.into()),
+                (Err(error), _) => return Err(error.into()),
             }
         }
         Ok(progressed)
@@ -1017,14 +1032,13 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
         let fallback = fiber.wanted.fallback.as_deref().cloned();
         let idle = stuck == fiber.current.instance && fiber.successor.is_none();
         self.graph.request(Intent::ForceRelease(stuck))?;
-        if let Some(other) = self.others.get_mut(&stuck) {
-            other.last_error = None;
+        if let Some(last_error) = self.last_error(stuck) {
+            *last_error = None;
         }
         if let Some(fiber) = self.fibers.get_mut(entry)
             && idle
         {
             fiber.released = true;
-            fiber.last_error = None;
         }
         match fallback {
             Some(spec) if idle => self.supersede(entry, spec),
