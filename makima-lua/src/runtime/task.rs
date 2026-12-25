@@ -100,6 +100,7 @@ pub(crate) struct TaskCell {
     /// and dropped, so a handler parked in an await still gets to paint the
     /// cancelled state before the host stops waiting for it.
     pub(super) cancel_hooks: Vec<RegistryKey>,
+    pub(crate) cancel_hooks_fired: bool,
     /// Set by [`TaskScope::new`]; `enqueue_async_task` upgrades it so queued
     /// tasks share ownership of `bufs`. See [`BufsClaim`].
     pub(super) bufs_claim: Weak<BufsClaim>,
@@ -232,6 +233,7 @@ impl TaskCell {
             root_buf: None,
             inline_spawn: None,
             cancel_hooks: Vec::new(),
+            cancel_hooks_fired: false,
             bufs_claim: Weak::new(),
             owns_jobs: true,
             command_depth: 0,
@@ -359,7 +361,11 @@ pub(super) fn fire_cancel_hooks(lua: &Lua, handle: &TaskHandle, reason: KillReas
         KillReason::Cancelled => CANCELLED_MSG,
         KillReason::Deadline => HANDLER_TIMEOUT_MSG,
     };
-    let hooks = std::mem::take(&mut lock_cell(handle).cancel_hooks);
+    let hooks = {
+        let mut cell = lock_cell(handle);
+        cell.cancel_hooks_fired = true;
+        std::mem::take(&mut cell.cancel_hooks)
+    };
     for key in hooks {
         if let Err(e) = lua
             .registry_value::<Function>(&key)

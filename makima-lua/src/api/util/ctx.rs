@@ -952,8 +952,13 @@ impl UserData for LuaCtx {
                 .take()
                 .ok_or_else(|| mlua::Error::runtime("ctx:finish() already called"))?;
             // The host waits a while for a cancelled handler. What its calls
-            // bring until then makes a better reply than the first one.
-            if this.cancel.is_cancelled() {
+            // bring until then makes a better reply than that of a cancel hook.
+            // One from before the hooks says how the work ended, and is final.
+            let hooks_fired = this
+                .origin
+                .as_ref()
+                .is_some_and(|origin| lock_cell(origin).cancel_hooks_fired);
+            if this.cancel.is_cancelled() && hooks_fired {
                 slot.queued.drain();
                 this.finish = Some(slot.clone());
             }
