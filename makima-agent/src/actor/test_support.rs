@@ -4,8 +4,10 @@ use makima_domain::LockExt;
 
 use super::{
     ActorError, ActorInner, ActorLifecycle, AgentActorHandle, ChildDelivery, DeliveryRejection,
-    PendingSubmission, TurnProvenance, TurnResult, delivery, lifecycle_error,
+    PendingSubmission, SubmitWhen, TurnAdmissionOptions, TurnOrigin, TurnProvenance, TurnResult,
+    TurnTicket, delivery, lifecycle_error,
 };
+use crate::AgentInput;
 use crate::test_util::Checkpoints;
 use crate::types::{AgentId, DoneReason, TurnId, TurnOutcome};
 
@@ -140,6 +142,24 @@ impl AgentActorHandle {
             result,
         });
         delivery::admit_delivery_bound(&self.inner, report, Vec::new(), None)
+    }
+
+    /// Starts a turn after the latest one, as `/goal` starts its follow-ups.
+    pub fn follow_up(&self, text: &str) -> Result<TurnTicket, ActorError> {
+        let latest = self.snapshot().latest.ok_or(ActorError::StaleTurn)?;
+        let options = TurnAdmissionOptions {
+            when: SubmitWhen::After {
+                turn: latest.turn_id(),
+                tool_fence: None,
+            },
+            provenance: TurnProvenance {
+                origin: TurnOrigin::Plugin,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let input = AgentInput::new(text.into(), Vec::new());
+        self.submit(input, None, String::new(), options)
     }
 
     pub fn committed_message_count(&self) -> usize {

@@ -2447,7 +2447,7 @@ A failed reactivation admits no turn.
 
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
 - `{message}` (`string`) User message text.
-- `{opts}` (`table`) Required `when` ("idle", "join" or "queue"). `existing_only` (join only) joins compatible work or returns busy without starting a turn. `after_turn` (idle only) must match the latest turn that ran, including failure or cancellation. `images` is a list of `{ media_type, data }` images to send with the text, `data` in base64, each at most 20 MB before encoding.
+- `{opts}` (`table`) Required `when` ("idle", "join" or "queue"). `existing_only` (join only) joins compatible work or returns busy without starting a turn. `after_turn` (idle only) must match the latest turn that ran, including failure or cancellation, and lets later messages join the new turn, which a plain "idle" turn does not. The ticket then stands for those messages too: `wait` returns the answer to all of them, and `cancel` drops them. `images` is a list of `{ media_type, data }` images to send with the text, `data` in base64, each at most 20 MB before encoding.
 
 **Returns:** ([`AgentTurn?`](#makima-agent-AgentTurn), `string?`) Exact-turn ticket, or an admission error. Bounded inbox rejection does not cancel accepted work.
 
@@ -2829,7 +2829,7 @@ Reduce actor-ordered facts for your opt-in tool on a pinned TUI root with a live
 Agent:wake_with_tool({ctx}, {wake}, {message})
 ```
 
-Ask the TUI to admit an idle turn for a lifecycle-controlled attachment. The host first gives ordinary input and child delivery priority, then checks the exact settled turn, attachment, policy, and history fence. Busy or stale wakes are dropped, not queued. A successful return means only that the TUI received the request for consideration.
+Ask the TUI to admit an idle turn for a lifecycle-controlled attachment. The host first gives ordinary input and child delivery priority, then checks the exact settled turn, attachment, policy, and history fence. Busy or stale wakes are dropped, not queued. Messages the user sends join the turn, as they join a turn of their own. A successful return means only that the TUI received the request for consideration.
 
 **Parameters:**
 

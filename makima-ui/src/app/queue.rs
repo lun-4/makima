@@ -350,11 +350,13 @@ impl App {
         }
         let root = self.chats[0].agent_id == Some(target.id());
         // A prompt behind a pending `/compact` waits for it like any queued
-        // input, so the compaction keeps the displayed presentation.
+        // input, so the compaction keeps the displayed presentation. So does one
+        // behind a turn that is about to start, whose prompt is drawn first.
         let starting = root
             && self.status != Status::Streaming
             && !actor.input_held()
-            && !actor.compaction_pending();
+            && !actor.compaction_pending()
+            && actor.pending_queue().is_empty();
         let reserved = starting.then(|| actor.reserve_presentation(self.run_id));
         let images = input.images.clone();
         let options = TurnAdmissionOptions {
