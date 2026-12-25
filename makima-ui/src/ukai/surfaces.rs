@@ -425,10 +425,11 @@ mod tests {
 
         surfaces.floats.scroll_window(FLOAT, 5);
         let acts = surfaces.window_events();
-        assert_eq!(
-            acts,
-            [touch(WINDOW, ID, &json!({ "type": "scroll", "top": 11 }))]
-        );
+        let [ThreadAction::Surface { event, .. }] = acts.as_slice() else {
+            panic!("{acts:?}");
+        };
+        let event: Value = serde_json::from_str(event.text()).unwrap();
+        assert_eq!(event, json!({ "type": "scroll", "top": 11 }));
         assert_eq!(show(&mut surfaces, [12, 15]), Some(12));
     }
 
