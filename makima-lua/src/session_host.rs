@@ -33,6 +33,7 @@ use makima_agent::mcp::{UNKNOWN_TOOL_WARNING, unknown_tools_warning};
 use makima_agent::permissions::PermissionManager;
 use makima_agent::session::coordinator::ModelPreparer;
 use makima_agent::session::defaults::usable_model;
+use makima_agent::session::options::SessionOptionError;
 use makima_agent::session::{SessionHandle, SessionPersistence};
 use makima_agent::tools::{FileWriteLocks, ToolRegistry};
 use makima_agent::{AgentConfig, McpCommand, McpHandle, ModeId, mcp};
@@ -156,6 +157,18 @@ pub struct HostCtx {
 impl HostCtx {
     fn usable_model(&self, saved: Option<ModelId>) -> Option<Model> {
         usable_model(saved, &self.providers, &self.model_policy)
+    }
+
+    /// Why a session cannot start on a model that somebody chose for it.
+    fn check_model(&self, chosen: &ModelId) -> Result<(), String> {
+        let model = self
+            .providers
+            .model(chosen)
+            .map_err(|error| format!("cannot use {chosen}: {error}"))?;
+        if model.allowed_by(&self.model_policy) {
+            return Ok(());
+        }
+        Err(SessionOptionError::PolicyRejected(chosen.to_string().into()).to_string())
     }
 }
 

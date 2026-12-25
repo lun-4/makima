@@ -341,8 +341,18 @@ impl SessionHost {
             seed.id = id.unwrap_or(seed.id);
             return self.open_pending(ctx, SessionSource::New(seed), Some(provider), reason, None);
         }
-        let wanted = model.or_else(|| DefaultsStore::shared(&ctx.storage).current().model);
+        let is_chosen = model.is_some();
+        let wanted = match model {
+            Some(model) => {
+                ctx.check_model(&model).map_err(failed)?;
+                Some(model)
+            }
+            None => DefaultsStore::shared(&ctx.storage).current().model,
+        };
         let (mut seed, provider, warning) = self.blank_seed(ctx, wanted, beside);
+        if is_chosen && let Some(warning) = warning {
+            return Err(failed(warning));
+        }
         seed.id = id.unwrap_or(seed.id);
         let prepared = ctx
             .prepare_runtime(

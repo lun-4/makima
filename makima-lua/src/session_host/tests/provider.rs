@@ -6,7 +6,7 @@ use makima_agent::config_change::ConfigChangeError;
 use makima_agent::session::coordinator::ModelPreparer;
 use makima_agent::session::options::MODEL_OPTION_ID;
 use makima_agent::session::writer::StoredSession;
-use makima_domain::{LockExt, ModelSelectionPatch};
+use makima_domain::{LockExt, ModelPolicy, ModelSelectionPatch};
 use makima_protocol::session::{OpenParams, OpenReason, OpenSession};
 use makima_providers::provider::Provider;
 use makima_providers::{Model, ModelId, ModelInfo, PreparedProvider, ProviderRegistry};
@@ -380,4 +380,37 @@ fn discovery_refreshes_a_busy_session_once_it_is_released(idle_guard: bool) {
 
     let window = actor.effective_config().unwrap().model.context_window;
     assert_eq!(window, DISCOVERED_WINDOW);
+}
+
+/// A turn on another model costs money, and nobody asked for it.
+#[test_case("nobody", "", "nobody" ; "of_an_unknown_provider")]
+#[test_case(OTHER_PROVIDER, "openai/", "rejected by policy" ; "that_the_policy_excludes")]
+#[test_case(OTHER_PROVIDER, "", "logged out" ; "that_cannot_be_prepared")]
+fn a_new_session_starts_on_the_model_it_was_asked_for_or_not_at_all(
+    provider: &str,
+    excluded: &str,
+    reason: &str,
+) {
+    let fixture = Fixture::with(|ctx| {
+        ctx.prepare_provider = Arc::new(|_| Box::pin(async { Err("logged out".into()) }));
+        if !excluded.is_empty() {
+            ctx.model_policy = Arc::new(ModelPolicy::new(&[], &[format!("{excluded}*")]).unwrap());
+        }
+    });
+    let wanted = ModelId::new(provider, STORED_MODEL);
+    let opened = fixture.host.open(OpenParams {
+        session: OpenSession::New {
+            model: Some(wanted.clone()),
+            id: None,
+        },
+        reason: OpenReason::Tab,
+        in_place_of: None,
+        beside: None,
+        previous: None,
+    });
+    let refused = block_on_bounded(opened).unwrap_err().message;
+    assert!(
+        refused.contains(&wanted.to_string()) && refused.contains(reason),
+        "{refused}"
+    );
 }

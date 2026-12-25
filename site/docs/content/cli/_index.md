@@ -307,7 +307,7 @@ makima ukai thread start "@project:shop @node:desk run the tests and fix what fa
 
 If the machine has no copy of the project, the copy comes first, as with `project copy`: you are asked before a big one, and if the primary is offline you pick another copy with `--from`. You can send messages in the meantime, and they wait for the copy. If the copy fails, the next message tries again. If the daemon stops during the copy, the thread and its messages wait in its database, and the copy starts over once the daemon and the other machine are back.
 
-`list` shows the threads of all your machines and what they are doing. A machine that is away shows up as `offline`, with its threads as last heard; a lost connection takes about 15 seconds to notice. `stop` ends the process behind a thread, and the next message starts it again. `models` lists what the providers of a machine offer.
+`list` shows the threads of all your machines and what they are doing. A machine that is away shows up as `offline`, with its threads as last heard; a lost connection takes about 15 seconds to notice. `stop` ends the process behind a thread, and the next message starts it again. `models` lists what the providers of a machine offer. If the model that you name with `--model` cannot be used there, the thread does not start, and you see why.
 
 A thread that asks for approval waits, and `list` says `waits for you`. Run `makima ukai` without an action to open threads, answer them and do all of this on screen. The [ukai guide](/docs/ukai/) shows how.
 
