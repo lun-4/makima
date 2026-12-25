@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(unix)]
+use makima_agent::Envelope;
 use makima_agent::test_util::poll_until;
 
 const ZERO_LINES_OPTION: &str = "max_output_lines";
@@ -700,6 +702,122 @@ fn timed_out_bash_keeps_hooked_partial_output_offloaded() {
     let saved = only_offloaded(dir.path());
     assert!(saved.contains(BASH_TIMEOUT_REDACTED), "{saved}");
     assert!(!saved.contains(BASH_TIMEOUT_SENTINEL), "{saved}");
+}
+
+/// What a frontend that follows {events} shows of the bodies in the end.
+#[cfg(unix)]
+fn bodies_left(events: &flume::Receiver<Envelope>, shown: &mut HashMap<String, String>) {
+    for envelope in events.drain() {
+        match envelope.event {
+            AgentEvent::LiveToolBuf { call, body } => {
+                shown.insert(call.id, body.take().text());
+            }
+            AgentEvent::ToolSnapshot { call, snapshot, .. } => {
+                shown.insert(call.id, snapshot.text());
+            }
+            AgentEvent::ToolBodyCleared { call } => {
+                shown.remove(&call.id);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The lines of a running command are on the screen before a hook can see them.
+/// They must not stay there when the command ends before its hook did.
+#[cfg(unix)]
+#[test_case::test_case("bash", |command| json!({ "command": command }) ; "bash")]
+#[test_case::test_case("batch", |command| json!({ "tool_calls": [{ "tool": "bash", "parameters": { "command": command } }] }) ; "batch")]
+#[test_case::test_case("code_execution", |command| json!({ "code": format!("await bash(command={})", json!(command)) }) ; "code_execution")]
+fn a_cancelled_call_leaves_no_unfiltered_body(tool: &'static str, input: fn(&str) -> Value) {
+    let (reg, host) = builtins_host();
+    host.load_source(
+        "probe_filter",
+        &format!(
+            r#"makima.api.set_slot("tool.bash.output", function(prev, out, ctx)
+                out.text = out.text:gsub("{BASH_PARTIAL_PROBE}", "")
+                return prev(out, ctx)
+            end)"#
+        ),
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ctx, _session) = offload_ctx(&host, &disk_store(dir.path()));
+    ctx.registry = Arc::clone(&reg);
+    ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
+    let (trigger, token) = CancelToken::new();
+    ctx.cancel = token;
+    let (events_tx, events) = flume::unbounded();
+    ctx.event_tx = EventSender::new(events_tx);
+    let input = input(&format!("{BASH_PROBE_COMMAND}; kill -STOP $$"));
+    let call = smol::spawn(async move {
+        run_as(
+            OFFLOAD_HOOK_ID.to_owned(),
+            tool,
+            &input,
+            &ctx,
+            CallOrigin::Model,
+        )
+        .await
+    });
+    let mut bufs = HashMap::new();
+    let raw = |text: &String| text.contains(BASH_PARTIAL_PROBE);
+    poll_until_within(CANCEL_TEST_TIMEOUT, "bash must print", || {
+        for envelope in events.try_iter() {
+            if let AgentEvent::LiveToolBuf { call, body } = envelope.event {
+                bufs.insert(call.id, body);
+            }
+        }
+        bufs.values()
+            .any(|buf| raw(&buf.take().text()))
+            .then_some(())
+    });
+
+    trigger.cancel();
+    let done = block_on(call);
+
+    let mut shown = bufs
+        .iter()
+        .map(|(id, buf)| (id.clone(), buf.take().text()))
+        .collect();
+    bodies_left(&events, &mut shown);
+    assert!(!raw(&done.output.as_text()));
+    assert!(!shown.values().any(raw), "{shown:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hook_that_changes_nothing_leaves_the_body() {
+    let (reg, host) = builtins_host();
+    host.load_source(
+        "probe_pass",
+        r#"makima.api.set_slot("tool.bash.output", function(prev, out, ctx)
+            return prev(out, ctx)
+        end)"#,
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ctx, _session) = offload_ctx(&host, &disk_store(dir.path()));
+    ctx.registry = Arc::clone(&reg);
+    ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
+    let (events_tx, events) = flume::unbounded();
+    ctx.event_tx = EventSender::new(events_tx);
+
+    let done = block_on(run_as(
+        OFFLOAD_HOOK_ID.to_owned(),
+        "bash",
+        &json!({ "command": BASH_PROBE_COMMAND }),
+        &ctx,
+        CallOrigin::Model,
+    ));
+
+    let mut shown = HashMap::new();
+    bodies_left(&events, &mut shown);
+    assert!(done.output.as_text().contains(BASH_PARTIAL_PROBE));
+    assert!(
+        shown.values().any(|text| text.contains(BASH_PARTIAL_PROBE)),
+        "{shown:?}"
+    );
 }
 
 #[cfg(unix)]

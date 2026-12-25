@@ -242,6 +242,11 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
         .as_ref()
         .filter(|hook| hook.installed.wraps(name, HookStage::Output))
         .map(|_| Arc::new(Mutex::new(None)));
+    if execution_ctx.pending_output_limits.is_some()
+        && let Some(call) = &ctx.call
+    {
+        call.feed().await_hook();
+    }
     let mut done = run_inner(resolved, &input, &execution_ctx).await;
     let mcp_succeeded = is_mcp && !done.is_error;
     let finalization = execution_ctx
@@ -458,7 +463,12 @@ impl<'a> Hook<'a> {
             .fire(HookStage::Output, given.clone(), on_cancel, deadline)
             .await;
         let (answer, denied) = match verdict {
-            Verdict::Unchanged => return false,
+            Verdict::Unchanged => {
+                if let Some(call) = &self.ctx.call {
+                    call.feed().pass_hook();
+                }
+                return false;
+            }
             // Nothing left to stop, so the reason becomes what the model reads.
             Verdict::Denied(reason) => {
                 (json!({ OUTPUT_TEXT: reason, OUTPUT_IS_ERROR: true }), true)
