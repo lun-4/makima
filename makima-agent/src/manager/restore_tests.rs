@@ -3245,7 +3245,8 @@ fn restored_exact_and_latest_waits_pin_the_admission_before_activation(fail: boo
 
 /// After a restart an agent can go on with its turn before its child is back.
 /// It waits for that child all the same, and gets the report in that turn,
-/// also when the child cannot come back.
+/// also when the child cannot come back. The child runs in the only turn slot
+/// there is, which its parent lends to it.
 #[test_case(false; "activated")]
 #[test_case(true; "activation_failed")]
 fn a_restored_parent_waits_for_a_child_that_is_not_back_yet(fail: bool) {
@@ -3275,7 +3276,11 @@ fn a_restored_parent_waits_for_a_child_that_is_not_back_yet(fail: bool) {
                 ..Default::default()
             })
             .unwrap();
-        let manager = restore(&journal, AgentLimits::default()).unwrap();
+        let limits = AgentLimits {
+            max_concurrent_agent_turns: 1,
+            ..Default::default()
+        };
+        let manager = restore(&journal, limits).unwrap();
 
         let (waiting, waits) = flume::bounded(1);
         let (joined, reports) = flume::bounded(1);
