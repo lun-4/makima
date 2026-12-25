@@ -81,6 +81,7 @@ struct Stream {
 /// A core, with everything that ends with it.
 struct Session {
     host: Host,
+    began: Instant,
     now: Time,
     wake_at: Option<Instant>,
     news: Sender<News>,
@@ -96,6 +97,7 @@ impl Session {
         let (news, heard) = flume::bounded(QUEUED_NEWS);
         Ok(Self {
             host: Host::new(start)?,
+            began: Instant::now(),
             now: Time::default(),
             wake_at: None,
             news,
@@ -152,6 +154,8 @@ struct Shell<'a> {
     session: Option<Session>,
     /// When the last cores ended.
     ends: Vec<Instant>,
+    /// When the first of them ended after the last one that ran for long.
+    lost_since: Option<Time>,
     /// When it is tried again, if none runs.
     begin_at: Option<Instant>,
     is_awake: bool,
@@ -185,6 +189,7 @@ pub(crate) fn run(
         began: Instant::now(),
         session: None,
         ends: Vec::new(),
+        lost_since: None,
         begin_at: None,
         is_awake: false,
         open: BTreeSet::new(),
@@ -253,8 +258,12 @@ impl Shell<'_> {
     fn ended(&mut self, fault: &Fault) {
         tracing::error!(%fault, "a core ended");
         if let Some(mut session) = self.session.take() {
+            if session.began.elapsed() >= ENDS_WITHIN {
+                self.lost_since = None;
+            }
             self.executor.spawn(session.leave()).detach();
         }
+        let since = *self.lost_since.get_or_insert_with(|| Time(wall_ms()));
         self.ends.retain(|at| at.elapsed() < ENDS_WITHIN);
         self.ends.push(Instant::now());
         if matches!(fault, Fault::Ended(_)) && self.ends.len() < MOST_ENDS {
@@ -262,7 +271,7 @@ impl Shell<'_> {
         }
         self.begin_at = Some(Instant::now() + ENDS_WITHIN);
         self.listener.show(vec![View::Contact(Contact::Lost {
-            since: Time(wall_ms()),
+            since,
             reason: fault.to_string(),
         })]);
     }
@@ -495,12 +504,14 @@ fn wall_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
+    use std::{mem, sync::Mutex};
 
     use makima_domain::LockExt;
     use ukai_core_host::Screen;
 
     use super::*;
+
+    const EARLIER: Time = Time(1);
 
     #[derive(Default)]
     struct Shown(Mutex<Vec<View>>);
@@ -508,6 +519,17 @@ mod tests {
     impl Listener for Shown {
         fn show(&self, views: Vec<View>) {
             self.0.lock_unpoisoned().extend(views);
+        }
+    }
+
+    impl Shown {
+        /// Since when the only view says that there is no core. It is forgotten then.
+        fn take_since(&self) -> Time {
+            let views = mem::take(&mut *self.0.lock_unpoisoned());
+            match views.as_slice() {
+                [View::Contact(Contact::Lost { since, .. })] => *since,
+                _ => panic!("{views:?}"),
+            }
         }
     }
 
@@ -534,6 +556,7 @@ mod tests {
             began: Instant::now(),
             session: None,
             ends: Vec::new(),
+            lost_since: None,
             begin_at: None,
             is_awake: false,
             open: BTreeSet::new(),
@@ -541,15 +564,20 @@ mod tests {
         };
         let before = Instant::now();
         shell.ended(&Fault::NotBuilt);
-        let views = shown.0.lock_unpoisoned();
-        assert!(matches!(
-            views.as_slice(),
-            [View::Contact(Contact::Lost { .. })]
-        ));
+        assert!(shown.take_since() > EARLIER);
         assert!(shell.begin_at.is_some_and(|at| at >= before + ENDS_WITHIN));
         shell.begin_at = Some(before);
         let order = block_on(shell.next(&received)).unwrap();
         shell.follow(order);
         assert!(shell.session.is_some() && shell.begin_at.is_none());
+
+        // The time goes on from the first failure, until a core ran for long.
+        shell.lost_since = Some(EARLIER);
+        shell.ended(&Fault::NotBuilt);
+        assert_eq!(shown.take_since(), EARLIER);
+        shell.begin();
+        shell.session.as_mut().unwrap().began -= ENDS_WITHIN;
+        shell.ended(&Fault::NotBuilt);
+        assert!(shown.take_since() > EARLIER);
     }
 }
