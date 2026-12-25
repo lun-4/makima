@@ -4,8 +4,8 @@ use ed25519_dalek::SigningKey;
 use proptest::prelude::*;
 use test_case::test_case;
 use ukai_directory::{
-    Body, Choices, Copy, Directory, Entry, EntryError, Key, Location, Node, NodeId, Project,
-    SignedEntry, Stamp,
+    Body, Choices, Copy, Digest, Directory, Entry, EntryError, Key, Location, Node, NodeId,
+    Project, SignedEntry, Stamp,
 };
 
 const NOW: u64 = 1_000_000;
@@ -1208,4 +1208,29 @@ proptest! {
             }
         }
     }
+}
+
+/// A stolen device could keep everybody busy with it, also with its own revocation.
+#[test]
+fn a_revocation_with_many_declined_nodes_costs_no_more_than_reading_it() {
+    const MANY: u32 = 100_000;
+    let mut desk = Device::founder(1);
+    desk.introduce(2);
+    let declined = (0..MANY).map(|number| {
+        let mut bytes = [0; 32];
+        bytes[..4].copy_from_slice(&number.to_le_bytes());
+        NodeId::from_bytes(bytes)
+    });
+    let entry = Body::Revocation {
+        kept: Vec::new(),
+        declined: declined.collect(),
+    };
+    let mut stolen = Device::new(2);
+    stolen.write(Key::Revocation { node: id(3) }, entry, NOW);
+    let entries = stolen.directory.newer_than(&Digest::default());
+    for entry in entries {
+        desk.directory.accept(entry).unwrap();
+    }
+    desk.revoke(2, &Choices::default());
+    assert!(desk.directory.is_revoked(id(2)));
 }

@@ -89,9 +89,9 @@ struct Decline {
 }
 
 impl Decline {
-    /// It is part of a revocation too, and falls with that.
-    fn is_declined_by(&self, other: &Self) -> bool {
-        other.revocation == (self.by, self.revocation.0)
+    /// The revocation that it came with, and falls with.
+    fn part_of(&self) -> Edge {
+        (self.by, self.revocation.0)
     }
 }
 
@@ -119,7 +119,15 @@ pub(crate) fn counting(
     ways: &Ways,
     revocations: &Revocations<'_>,
 ) -> BTreeSet<Edge> {
+    // Anybody can make up authors, and nobody has to look at what they say.
+    let known = ways.reach([owner], &BTreeSet::new());
+    let revocations: Revocations<'_> = revocations
+        .iter()
+        .filter(|((author, _), _)| known.contains(author))
+        .map(|(edge, declined)| (*edge, *declined))
+        .collect();
     let authors: BTreeSet<NodeId> = revocations.keys().map(|(author, _)| *author).collect();
+    // Of what an author never revoked there is nothing to decline.
     let mut declines: BTreeSet<Decline> = revocations
         .iter()
         .flat_map(|((by, author), declined)| {
@@ -128,6 +136,7 @@ pub(crate) fn counting(
                 revocation: (*author, *target),
             })
         })
+        .filter(|decline| revocations.contains_key(&decline.revocation))
         .collect();
     loop {
         let standing = undisputed(&declines);
@@ -149,10 +158,15 @@ pub(crate) fn counting(
 fn undisputed(declines: &BTreeSet<Decline>) -> BTreeSet<Decline> {
     let mut hold = BTreeSet::new();
     let mut fall = BTreeSet::new();
+    let mut by_revocation: BTreeMap<Edge, Vec<&Decline>> = BTreeMap::new();
+    for one in declines {
+        by_revocation.entry(one.revocation).or_default().push(one);
+    }
     loop {
         let mut is_news = false;
         for one in declines {
-            let mut against = declines.iter().filter(|other| one.is_declined_by(other));
+            let against = by_revocation.get(&one.part_of());
+            let mut against = against.into_iter().flatten().copied();
             if against.clone().any(|other| hold.contains(other)) {
                 is_news |= fall.insert(*one);
             } else if against.all(|other| fall.contains(other)) {
