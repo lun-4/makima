@@ -22,6 +22,9 @@ use crate::orchestration::Discovery;
 pub const SHUTDOWN_LIMIT: Duration =
     RETIREMENT_TIMEOUT.saturating_add(AGENT_SHUTDOWN_TIMEOUT.saturating_mul(5));
 
+/// For a task that does not let go of its thread.
+const CANCEL_TIMEOUT: Duration = Duration::from_millis(500);
+
 pub(super) fn has_unsaved(writer: &SessionPersistence) -> bool {
     writer.status().unsaved_records > 0
 }
@@ -65,16 +68,27 @@ pub(super) fn drain_writers(writers: &[SessionPersistence], timeout: Duration) {
 }
 
 /// False when {tasks} did not finish within {timeout}, which cancels the rest.
-pub(super) fn join_all(tasks: Vec<smol::Task<()>>, timeout: Duration) -> bool {
+/// What they hold is gone then too: the executor drops a cancelled task when it
+/// gets to it, and the process may be over before.
+pub(super) fn join_all(mut tasks: Vec<smol::Task<()>>, timeout: Duration) -> bool {
     let joined = smol::block_on(bounded(
         async {
-            for task in tasks {
+            for task in &mut tasks {
                 task.await;
             }
             Ok(())
         },
         timeout,
     ));
+    if joined.is_err() {
+        let cancelled = async {
+            for task in tasks {
+                task.cancel().await;
+            }
+            Ok(())
+        };
+        let _ = smol::block_on(bounded(cancelled, CANCEL_TIMEOUT));
+    }
     joined.is_ok()
 }
 
