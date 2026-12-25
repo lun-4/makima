@@ -15,6 +15,7 @@ import type {
   ModelEntry,
   PickerResult,
   Size,
+  ThinkingSetting,
   ToastEntry,
   WinView,
   WindowConfig,
@@ -86,6 +87,7 @@ export function setupOf({ setup }: Followed) {
     config: setup.config as AgentConfig | null,
     modes: setup.modes as ModeInfo[],
     models: setup.models as ModelEntry[],
+    thinking: setup.thinking.map((choice) => ({ ...choice, setting: choice.setting as ThinkingSetting })),
   };
 }
 

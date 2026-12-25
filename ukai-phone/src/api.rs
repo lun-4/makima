@@ -17,8 +17,8 @@ pub use ukai_core_host::{
         Agent, Answers, Ask, Attached, Choice, Contact, Copying, Dialog, DialogField, DialogKind,
         DialogOption, Draft, Fate, Field, Item, Live, Machine, MachineChoice, Model, NewThread,
         Notice, Place, Placement, Project, ProjectCopy, Question, QuestionOption, Queued,
-        Revocation, Setup, StartQuestion, Status, Surface, Thread, ThreadLink, ThreadPart,
-        ThreadState, ToolState, Waiting,
+        Revocation, Setup, StartQuestion, Status, Surface, ThinkingChoice, Thread, ThreadLink,
+        ThreadPart, ThreadState, ToolState, Waiting,
     },
 };
 use ukai_core_host::{Input, Screen, Start, fresh_seed};
@@ -764,9 +764,17 @@ pub struct Attached {
 }
 
 #[uniffi::remote(Record)]
+pub struct ThinkingChoice {
+    pub setting: Raw,
+    pub label: String,
+    pub is_chosen: bool,
+}
+
+#[uniffi::remote(Record)]
 pub struct Setup {
     pub config: Option<Raw>,
     pub allows_everything: bool,
+    pub thinking: Vec<ThinkingChoice>,
     pub modes: Raw,
     pub models: Raw,
     pub tiers: Raw,

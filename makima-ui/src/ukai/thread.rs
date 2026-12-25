@@ -10,7 +10,7 @@ use crossterm::event::{
 };
 use makima_agent::permissions::PermissionAnswer;
 use makima_config::{ToolKey, UiConfig};
-use makima_providers::{ImageSource, ThinkingConfig};
+use makima_providers::ImageSource;
 use makima_storage::now_millis;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -615,10 +615,14 @@ impl Open {
                 (modes.collect(), text(&config["mode"]["id"]))
             }
             THINKING_MENU => {
-                let options = ThinkingConfig::options().iter();
-                let options =
-                    options.map(|name| choice((*name).to_owned(), None, (*name).to_owned()));
-                (options.collect(), text(&config["settings"]["thinking"]))
+                let options = self.setup.thinking.iter();
+                let now = options.clone().find(|option| option.is_chosen);
+                let now = now.map(|option| option.setting.text().to_owned());
+                let options = options.map(|option| {
+                    let setting = option.setting.text().to_owned();
+                    choice(option.label.clone(), None, setting)
+                });
+                (options.collect(), now.unwrap_or_default())
             }
             TASKS => {
                 let agents = self.agents.iter().enumerate();
@@ -718,7 +722,7 @@ impl Open {
             }
             MODE_MENU => self.configure(&json!({ "type": "mode", "id": value })),
             THINKING_MENU => {
-                let selection = json!({ "thinking": value });
+                let selection = json!({ "thinking": serde_json::from_str::<Value>(&value).ok() });
                 self.configure(
                     &json!({ "type": "model", "selection": selection, "save": "nothing" }),
                 );

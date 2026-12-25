@@ -318,11 +318,9 @@ function PluginPicker({ here, picker }: { here: Here; picker: ListPicker }) {
   );
 }
 
-const THINKING = ["off", "adaptive", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
-
 function Menu({ here, action, close }: { here: Here; action: BuiltinAction; close: () => void }) {
   const { thread, tell } = here;
-  const { config, modes, models } = setupOf(thread);
+  const { config, modes, models, thinking } = setupOf(thread);
   const configure = (change: ConfigureChange) => {
     close();
     tell({ configure: change });
@@ -349,11 +347,14 @@ function Menu({ here, action, close }: { here: Here; action: BuiltinAction; clos
       return <Pick title="Mode" options={options} pick={(id) => configure({ type: "mode", id })} close={close} />;
     }
     case "thinking_menu": {
-      const now = config?.settings.thinking;
-      const options = THINKING.map((name) => ({ key: name, label: name, chosen: name === now }));
+      const options = thinking.map(({ setting, label, is_chosen }) => ({
+        key: String(setting),
+        label,
+        chosen: is_chosen,
+      }));
       const pick = (key: string) => {
-        const thinking = THINKING.find((name) => name === key);
-        if (thinking) configure({ type: "model", selection: { thinking }, save: "nothing" });
+        const choice = thinking.find(({ setting }) => String(setting) === key);
+        if (choice) configure({ type: "model", selection: { thinking: choice.setting }, save: "nothing" });
       };
       return <Pick title="Thinking" options={options} pick={pick} close={close} />;
     }

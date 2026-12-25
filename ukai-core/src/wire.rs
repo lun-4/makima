@@ -4,6 +4,7 @@
 //! there, and what is read is declared here, for the own reader, [`ukai_json`]. Whatever is
 //! here has a test that the protocol's type is read or written the same.
 
+use makima_domain::{ThinkingConfig, ThinkingLevels};
 use std::{borrow::Cow, collections::BTreeMap, ops::Range};
 
 use serde::Serialize;
@@ -634,6 +635,13 @@ impl Setting {
     const ADAPTIVE: &str = "adaptive";
     const EFFORT: &str = "effort";
     const BUDGET: &str = "budget";
+
+    pub(crate) fn config(&self) -> ThinkingConfig {
+        match self {
+            Self::Tokens(tokens) => ThinkingConfig::Budget(*tokens),
+            Self::Word(word) => word.parse().unwrap_or_default(),
+        }
+    }
 
     /// Without any, a model does not think.
     pub(crate) fn of(thinking: Option<&Thinking>) -> Self {
@@ -1645,6 +1653,39 @@ record! {
         pub(crate) context_window: u32,
         /// Whether it can think: `no`, `yes` or `required`.
         pub(crate) thinking: Option<String>,
+        pub(crate) thinking_levels: Option<Levels>,
+    }
+}
+
+record! {
+    /// Of `makima_domain::ThinkingLevels`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Levels {
+        pub(crate) off: Setting,
+        pub(crate) adaptive: Setting,
+        pub(crate) minimal: Setting,
+        pub(crate) low: Setting,
+        pub(crate) medium: Setting,
+        pub(crate) high: Setting,
+        pub(crate) xhigh: Setting,
+        pub(crate) max: Setting,
+        pub(crate) max_budget: Option<u32>,
+    }
+}
+
+impl From<&Levels> for ThinkingLevels {
+    fn from(levels: &Levels) -> Self {
+        Self {
+            off: levels.off.config(),
+            adaptive: levels.adaptive.config(),
+            minimal: levels.minimal.config(),
+            low: levels.low.config(),
+            medium: levels.medium.config(),
+            high: levels.high.config(),
+            xhigh: levels.xhigh.config(),
+            max: levels.max.config(),
+            max_budget: levels.max_budget,
+        }
     }
 }
 

@@ -13,8 +13,8 @@ use test_case::test_case;
 use ukai_core_host::view::{
     self, Answers, Ask, Contact, Copying, Dialog, DialogField, DialogKind, DialogOption, Draft,
     Fate, Item, Machine, MachineChoice, Model, NewThread, Notice, Place, Placement, Project,
-    ProjectCopy, Queued, Revocation, StartQuestion, Status, Thread, ThreadLink, ThreadPart,
-    ThreadState, Waiting,
+    ProjectCopy, Queued, Revocation, Setup, StartQuestion, Status, ThinkingChoice, Thread,
+    ThreadLink, ThreadPart, ThreadState, Waiting,
 };
 use ukai_core_host::{
     Action, ComposeAction, DialogAction, NewThreadAction, PermissionChoice, QuestionId,
@@ -589,6 +589,39 @@ fn dialog(kind: DialogKind, options: &[&str]) -> Dialog {
         options: options.collect(),
         is_waiting: false,
     }
+}
+
+/// A budget in tokens has no name, and the first row would turn thinking off.
+#[test]
+fn enter_on_an_untouched_thinking_menu_keeps_the_setting() {
+    let mut screen = opened();
+    let choice = |setting: Value, label: &str, is_chosen| ThinkingChoice {
+        setting: serde_json::from_value(setting).unwrap(),
+        label: label.to_owned(),
+        is_chosen,
+    };
+    screen.part(ThreadPart::Setup(Setup {
+        thinking: vec![
+            choice(json!("off"), "off", false),
+            choice(json!(8192), "8192 (sent as high)", true),
+        ],
+        ..Setup::default()
+    }));
+    let menu = json!({ "action": "thinking_menu", "anchor": null });
+    screen.part(ThreadPart::Surface(view::Surface {
+        name: "menu".to_owned(),
+        id: 0,
+        state: Some(serde_json::from_value(menu).unwrap()),
+    }));
+    assert!(screen.text().contains("8192 (sent as high)"));
+    screen.told();
+    screen.key(KeyCode::Enter);
+    let change = json!({ "type": "model", "selection": { "thinking": 8192 }, "save": "nothing" });
+    let configured = screen.told().into_iter().find_map(|act| match act {
+        ThreadAction::Configure(change) => Some(serde_json::to_value(change).unwrap()),
+        _ => None,
+    });
+    assert_eq!(configured, Some(change));
 }
 
 fn in_dialog(act: DialogAction) -> ThreadAction {

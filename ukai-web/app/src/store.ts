@@ -79,7 +79,7 @@ export const OPENED: Followed = {
   status: { is_working: false, failure: null },
   waiting: { sending: [], queued: [] },
   draft: { field: { revision: 0, text: "", caret: 0 }, choices: [], pictures: [], is_held: false },
-  setup: { config: null, allows_everything: false, modes: [], models: [], tiers: [] },
+  setup: { config: null, allows_everything: false, thinking: [], modes: [], models: [], tiers: [] },
   dialog: null,
   surfaces: {},
 };

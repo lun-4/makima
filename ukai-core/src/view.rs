@@ -487,12 +487,23 @@ pub struct Setup {
     /// An `AgentConfig`.
     pub config: Option<Raw>,
     pub allows_everything: bool,
+    /// Of the model that it has, and the one that is chosen.
+    pub thinking: Vec<ThinkingChoice>,
     /// A list of `ModeInfo`.
     pub modes: Raw,
     /// A list of `ModelEntry`.
     pub models: Raw,
     /// What the user chose for a tier, as a list of `TierAssignment`.
     pub tiers: Raw,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ThinkingChoice {
+    /// For a `ModelSelection`: a word, or a budget in tokens.
+    pub setting: Raw,
+    /// Says too what the model gets, if that is something else.
+    pub label: String,
+    pub is_chosen: bool,
 }
 
 /// Something that the user reads, writes or chooses, one step after the other: a prompt to go back

@@ -262,7 +262,9 @@ export type Draft = { field: Field; choices: Array<Choice>; pictures: Array<Atta
 
 export type Attached = { id: number; name: string; is_read: boolean };
 
-export type Setup = { config: Raw | null; allows_everything: boolean; modes: Raw; models: Raw; tiers: Raw };
+export type Setup = { config: Raw | null; allows_everything: boolean; thinking: Array<ThinkingChoice>; modes: Raw; models: Raw; tiers: Raw };
+
+export type ThinkingChoice = { setting: Raw; label: string; is_chosen: boolean };
 
 export type Dialog = { id: number; kind: DialogKind; title: string; text: string; url: string | null; field: DialogField | null; options: Array<DialogOption>; is_waiting: boolean };
 

@@ -7,6 +7,7 @@
 
 use std::{collections::BTreeMap, mem};
 
+use makima_domain::{ThinkingConfig, ThinkingLevels, ThinkingRow};
 use makima_protocol::method::{MODELS_ASSIGN, SESSION_CONFIGURE, VIEWS};
 use serde::Serialize;
 use ukai_json::from_str;
@@ -16,7 +17,7 @@ use crate::{
     part::json,
     thread::journal::Journal,
     values::Raw,
-    view::{Setup, ThreadPart},
+    view::{Setup, ThinkingChoice, ThreadPart},
     wire::{AgentSetup, ConfigNews, Happening, ModelName, Models, Modes, SessionNews, Thinking},
 };
 
@@ -364,6 +365,8 @@ impl Setups {
         }
         self.is_changed = false;
         agent.clone_into(&mut self.told_agent);
+        let thinking = self.setup(agent).map(|setup| thinking_of(&setup));
+        let thinking = thinking.unwrap_or_default();
         let Models {
             models,
             limits,
@@ -379,6 +382,7 @@ impl Setups {
         });
         let setup = Setup {
             config: self.configs.get(agent).cloned(),
+            thinking,
             allows_everything: self.allows_everything,
             modes: self.modes.clone(),
             models: usable.clone(),
@@ -391,9 +395,30 @@ impl Setups {
     }
 }
 
+/// The settings that the model has, and the one that it holds.
+fn thinking_of(
+    AgentSetup {
+        model, settings, ..
+    }: &AgentSetup,
+) -> Vec<ThinkingChoice> {
+    let levels: Option<ThinkingLevels> = model.thinking_levels.as_ref().map(Into::into);
+    let held = settings.thinking.config();
+    let choices = ThinkingRow::choices(levels.as_ref(), held).into_iter();
+    let choices = choices.map(|(setting, label)| ThinkingChoice {
+        setting: from_str(&match setting {
+            ThinkingConfig::Budget(tokens) => json(&tokens),
+            named => json(&named.to_string()),
+        })
+        .unwrap_or_default(),
+        label,
+        is_chosen: setting == held,
+    });
+    choices.collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use makima_domain::{ModelId, ThinkingConfig};
+    use makima_domain::ModelId;
     use makima_protocol::{
         model::{AgentModels, ModelEntry, ModelList},
         view::{AgentStatus as Shown, ViewSnapshot},
