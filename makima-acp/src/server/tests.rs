@@ -45,7 +45,7 @@ use makima_providers::{
 use makima_storage::checkpoint::{ClaimingWriter, accept_all};
 use makima_storage::plans::{PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanSlot};
 use makima_storage::session_state::{StateChange, StoredStateRecord, StoredTurnOrigin};
-use makima_storage::sessions::Session;
+use makima_storage::sessions::{Session, journal_records};
 use smol::future::poll_once;
 use tempfile::TempDir;
 use test_case::test_case;
@@ -7195,6 +7195,52 @@ fn loading_a_long_session_releases_its_load_memory() {
         let handle = &srv.session.as_ref().unwrap().handle;
         assert_eq!(handle.opening_history().len(), 1);
         assert!(!handle.release_load_memory());
+        close_session(&mut srv).await;
+    });
+}
+
+/// The live session may hold the last readable copy of the conversation, so
+/// it stays when the client loads it again and its log cannot be read.
+#[test]
+fn unreadable_log_keeps_the_live_session() {
+    const UNKNOWN_CHANGE: &str = r#"{"t":"state","d":{"seq":9999,"agent":null,"generation":0,"change":{"kind":"from_later"}}}"#;
+    smol::block_on(async {
+        let tmp = TempDir::new().unwrap();
+        let providers = spec_providers();
+        let mut params = test_params(
+            providers.model(&model_id(OFFLINE_SPEC)).unwrap(),
+            tmp.path().to_path_buf(),
+        );
+        params.providers = providers;
+        let mut seed = StoredSession::new(model_id(OFFLINE_SPEC), &tmp.path().to_string_lossy());
+        seed.push_message(Message::user("kept".into()));
+        seed.save(&params.storage).unwrap();
+        let (out_tx, _out_rx) = flume::unbounded();
+        let mut srv = Server {
+            out_tx,
+            catalog: ModelCatalog::new(
+                Arc::clone(&params.providers),
+                Arc::clone(&params.model_policy),
+            ),
+            session: None,
+            elicitation: false,
+            supports_boolean: false,
+            lua_event_handle: params.lua_event_handle.clone(),
+            dispatch: None,
+        };
+        let request = serde_json::json!({ "params": { "sessionId": seed.id.to_string(), "cwd": tmp.path(), "mcpServers": [] } });
+        load_session(&mut srv, &request, &params).await.unwrap();
+        let journal = srv.session.as_ref().unwrap().handle.manager.journal();
+        journal.flush().await.unwrap();
+        let store = params.storage.store().unwrap();
+        let id = seed.id.to_string();
+        let lease = session_lock::held(&params.storage, &seed.id).unwrap();
+        let head = store.journal_head(&id).unwrap().unwrap();
+        let records = journal_records(UNKNOWN_CHANGE.as_bytes()).unwrap();
+        store.append(&lease, &id, head.next_ord, records).unwrap();
+
+        load_session(&mut srv, &request, &params).await.unwrap_err();
+        assert!(srv.session.is_some());
         close_session(&mut srv).await;
     });
 }

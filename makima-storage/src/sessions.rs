@@ -2857,6 +2857,18 @@ where
         Ok(session)
     }
 
+    /// Fails as the full load of a session from [`Self::load_header`] would,
+    /// for a caller that must know before it opens the session. Holds one page
+    /// of the log at a time, unless only a full load can tell. Blocks on the
+    /// store.
+    pub fn check(&self, dir: &StateDir) -> Result<(), SessionError> {
+        if !self.header_only || check::pages_load::<M, U, T>(&*dir.store()?, &self.id.to_string())?
+        {
+            return Ok(());
+        }
+        Self::load(self.id, dir).map(drop)
+    }
+
     /// Whether this came from [`Self::load_header`], without its history.
     pub fn is_header_only(&self) -> bool {
         self.header_only
@@ -2948,6 +2960,7 @@ mod usage_entries {
     }
 }
 
+mod check;
 mod header;
 pub(crate) mod legacy_models;
 #[cfg(test)]

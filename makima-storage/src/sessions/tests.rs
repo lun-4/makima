@@ -1,6 +1,6 @@
 use super::{
-    ARCHIVE_DIR, DEFAULT_TITLE, LOG_FORMAT_VERSION, SESSIONS_DIR, byte_chunks, initialize_session,
-    journal_records, load_jsonl, offload_dir, root_record, write_full_session,
+    ARCHIVE_DIR, DEFAULT_TITLE, LOG_FORMAT_VERSION, SESSIONS_DIR, byte_chunks, check,
+    initialize_session, journal_records, load_jsonl, offload_dir, root_record, write_full_session,
 };
 use super::{
     ContextEntry, ContextEvents, HistorySnapshot, Session, SessionError, SessionMeta,
@@ -2346,6 +2346,58 @@ fn moved(seq: u64, agent: AgentId, cwd: &str) -> StoredStateRecord {
             options: StoredOptions::default(),
         }),
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum CheckedLog {
+    Sound,
+    UnknownRecord,
+    RepeatedSequence,
+    RewoundToFirstPage,
+    RewoundToNothing,
+}
+
+/// The check decides whether a live session may be closed, so it must answer
+/// like the load that follows, and need that load only when a page alone
+/// cannot tell.
+#[test_case(CheckedLog::Sound, true, true; "sound")]
+#[test_case(CheckedLog::UnknownRecord, false, false; "unknown_record")]
+#[test_case(CheckedLog::RepeatedSequence, false, false; "repeated_sequence")]
+#[test_case(CheckedLog::RewoundToFirstPage, false, true; "rewound_to_first_page")]
+#[test_case(CheckedLog::RewoundToNothing, false, false; "rewound_to_nothing")]
+fn check_answers_like_a_full_load(log: CheckedLog, by_pages: bool, readable: bool) {
+    let (_tmp, dir) = state_dir();
+    let (session, root) = session_over_one_page(&dir);
+    let seq = session.next_state_seq();
+    let config = |seq| serde_json::json!({"t":"state", "d":moved(seq, root, MOVED)});
+    let filler = serde_json::json!({"t":"msg", "id":MakimaId::generate(), "agent":root,
+        "d":user_message(&"x".repeat(store::LOAD_PAGE_BYTES))});
+    let rewound = |target| {
+        serde_json::json!({"t":"fork", "agent":root, "target":target, "note_id":MakimaId::generate(),
+            "note":"rewound", "conversation":ConversationState::fresh(None)})
+    };
+    let last = match log {
+        CheckedLog::Sound => config(seq + 1),
+        CheckedLog::UnknownRecord => serde_json::json!({"t":"from_later"}),
+        CheckedLog::RepeatedSequence => config(seq),
+        CheckedLog::RewoundToFirstPage => rewound(session.last_message_id().unwrap()),
+        CheckedLog::RewoundToNothing => rewound(MakimaId::generate()),
+    };
+    let records = [config(seq), filler, last];
+    append_jsonl(&dir, session.id, &encode_records(&records).unwrap());
+
+    let pages =
+        check::pages_load::<Value, Value, Value>(&*dir.store().unwrap(), &session.id.to_string());
+    assert_eq!(pages.unwrap(), by_pages);
+    let checked = TestSession::load_header(session.id, &dir)
+        .unwrap()
+        .check(&dir);
+    let loaded = TestSession::load(session.id, &dir).map(drop);
+    assert_eq!(checked.is_ok(), readable);
+    assert_eq!(
+        checked.map_err(|error| error.to_string()),
+        loaded.map_err(|error| error.to_string())
+    );
 }
 
 #[test]
