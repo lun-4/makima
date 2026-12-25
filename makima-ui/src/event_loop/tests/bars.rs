@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use makima_agent::RetryInfo;
 use makima_config::project::GatedFile;
 use makima_config::{PluginFileConfig, PluginsConfig};
 use makima_lua::test_support::{PluginHostTestExt, poll_until};
@@ -15,12 +16,11 @@ use super::views::spawn_child_chat;
 use super::*;
 use crate::app::App;
 use crate::click::ClickTarget;
-use crate::components::RetryInfo;
 use crate::components::bar::{self, BarRows, CUT_MARK};
 use crate::theme::{self, Theme};
 
 const WIDE: u16 = 200;
-const HEIGHT: u16 = 24;
+pub(super) const HEIGHT: u16 = 24;
 /// The narrowest frame the guarantees are checked at.
 const NARROWEST: u16 = 10;
 const GIT_DIR: &str = ".git";

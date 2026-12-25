@@ -1,7 +1,7 @@
 use super::*;
-use crate::components::RetryInfo;
 use crate::components::keybindings::key;
 use crate::event_loop::views::{AGENT_VIEW_CHANGED, SESSION_VIEW_CHANGED};
+use makima_agent::RetryInfo;
 use makima_config::project::GatedFile;
 use makima_lua::BarSpanKind;
 use makima_lua::test_support::{PluginHostTestExt, RequestProbe, probed_event_handle};

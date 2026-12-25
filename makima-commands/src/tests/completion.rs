@@ -276,12 +276,8 @@ fn variadic_replace_provider_registers_and_repeats_for_each_slot() {
     paths.completion = CompletionPolicy::Replace;
     producer
         .replace(vec![
-            positional_registration(
-                "/paths",
-                Arc::from([paths]),
-                Arc::new(OutcomeBehavior(CommandOutcome::Completed)),
-            )
-            .with_argument_completion("paths", provider),
+            positional_registration("/paths", Arc::from([paths]), Arc::new(CompletedBehavior))
+                .with_argument_completion("paths", provider),
         ])
         .unwrap();
     let target = registry.bind_target(TargetCapabilities::NONE, Arc::new(Host));
@@ -344,7 +340,7 @@ fn completion_context_exposes_argument_semantics_and_legacy_input_stays_usable()
                     PositionalArgument::optional("path", ArgumentKind::Directory)
                         .with_completion(CompletionPolicy::Replace),
                 ]),
-                Arc::new(OutcomeBehavior(CommandOutcome::Completed)),
+                Arc::new(CompletedBehavior),
             )
             .with_argument_completion("path", probe.clone()),
         ])
@@ -627,7 +623,7 @@ fn raw_argument_takes_one_completion_provider_with_a_name(name: Option<&str>, ac
     let mut registration = registration_with(
         "/goal",
         &[],
-        Arc::new(OutcomeBehavior(CommandOutcome::Completed)),
+        Arc::new(CompletedBehavior),
         TargetCapabilities::NONE,
     );
     registration.spec.arguments = CommandArguments::Raw {

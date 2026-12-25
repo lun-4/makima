@@ -1,4 +1,5 @@
 use super::*;
+use makima_agent::test_util::TINY_PNG;
 
 const SYSTEM: &str = "deterministic child system";
 
@@ -107,6 +108,33 @@ fn turn_wait_timeout_keeps_the_ticket_recoverable(timeout: u64) {
             .reply
             .send(support::canned_reply(SECOND_REPLY))
             .unwrap();
+        fixture.finish().await;
+    });
+}
+
+#[test_case::test_case(r#"{ { media_type = "image/bmp", data = PNG } }"#, "unsupported image media_type"; "unsupported_media_type")]
+#[test_case::test_case(r#"{ { media_type = "image/png", data = "!!!not base64!!!" } }"#, "not valid base64"; "data_not_base64")]
+#[test_case::test_case(r#"{ { media_type = "image/png", data = string.rep("AAAA", 20 * 1024 * 1024 / 3 + 1) } }"#, "exceeds 20MB limit"; "too_large")]
+#[test_case::test_case(r#"{ media_type = "image/png", data = PNG }"#, "a list of images"; "one_image_instead_of_a_list")]
+fn send_admits_no_turn_with_a_bad_image(images: &str, expected: &str) {
+    smol::block_on(async {
+        let fixture = Fixture::start(
+            "bad_image",
+            &format!(
+                r#"
+            local PNG = "{TINY_PNG}"
+            local child = assert(makima.agent.spawn(ctx, {{ inherit_provider = true, silent = true, tools = {{}} }}))
+            local ok, turn, err = pcall(child.send, child, ctx, "what is this?", {{ when = "idle", images = {images} }})
+            if not ok then
+                turn, err = nil, tostring(turn)
+            end
+            assert(turn == nil and err:find("{expected}", 1, true), err)
+            local status = assert(child:status(ctx))
+            assert(status.queued == 0 and status.active_turn == nil)
+            assert(child:close(ctx))
+        "#
+            ),
+        );
         fixture.finish().await;
     });
 }

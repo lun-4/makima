@@ -394,6 +394,8 @@ fn fork_reuses_source_request_and_dispatches_pinned_bindings() {
             local child = assert(makima.agent.spawn(ctx, {{ inherit_provider = true, silent = true }}))
             local ok, err = pcall(child.fork, child, ctx, {{ durable = true }})
             assert(not ok and tostring(err):find("{UNKNOWN_FORK_OPTION}", 1, true), tostring(err))
+            ok, err = pcall(child.fork, child, ctx, {{ max_continuation_turns = 0 }})
+            assert(not ok and tostring(err):find("{DURABLE_FORK_CONTINUATION}", 1, true), tostring(err))
             assert(assert(assert(child:send(ctx, "{PROMPT} " .. child:id(), {{ when = "idle" }})):wait(ctx)).text == "{FIRST_REPLY}")
             local fork = assert(child:fork(ctx))
             assert(assert(assert(fork:send(ctx, "{HANDOFF}", {{ when = "idle" }})):wait(ctx)).text == "{SECOND_REPLY}")
@@ -462,7 +464,13 @@ fn fork_reuses_source_request_and_dispatches_pinned_bindings() {
             resumed.messages[..]
         );
         let manager = &fixture.manager;
-        assert!(manager.fork_seed(source_id, None).await.unwrap().exact);
+        assert!(
+            manager
+                .fork_seed(source_id, false, None)
+                .await
+                .unwrap()
+                .exact
+        );
         let root_id = fixture.root_target.target.id();
         let fork_id = manager
             .snapshot()
@@ -495,7 +503,13 @@ fn fork_reuses_source_request_and_dispatches_pinned_bindings() {
             })
             .collect();
         fixture.registry.replace_plugin(TOOL, entries).unwrap();
-        assert!(!manager.fork_seed(source_id, None).await.unwrap().exact);
+        assert!(
+            !manager
+                .fork_seed(source_id, false, None)
+                .await
+                .unwrap()
+                .exact
+        );
         idle_fork.reply.send(tool_call(STALE_CALL, TOOL)).unwrap();
         let stale = fixture.request().await;
         assert!(stale.mentions(&format!("{UNAVAILABLE_TOOL}: {TOOL}")));
@@ -1473,5 +1487,7 @@ const EMPTY_HISTORY: &str = AgentApiError::EmptyHistory.message();
 const SHOW_TEMPORARY_AGENT: &str = AgentApiError::ShowTemporaryAgent.message();
 
 const UNKNOWN_FORK_OPTION: &str = AgentApiError::UnknownForkOption.message();
+
+const DURABLE_FORK_CONTINUATION: &str = AgentApiError::DurableForkContinuation.message();
 
 const UNKNOWN_SPAWN_OPTION: &str = AgentApiError::UnknownSpawnOption.message();

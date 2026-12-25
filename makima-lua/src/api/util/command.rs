@@ -135,6 +135,8 @@ pub(crate) struct CommandEntry {
     pub description: Arc<str>,
     pub arguments: CommandArguments,
     pub tui_only: bool,
+    pub images: bool,
+    pub background: bool,
     pub wakes_agent: bool,
     pub argument_completions: Vec<Option<ArgumentCompletion>>,
 }
@@ -346,6 +348,8 @@ pub struct FloatConfig {
     /// Opt in to corner stacking: the UI offsets this window past the other
     /// stacked windows sharing its anchor. Open time only, so no patch field.
     pub stack: bool,
+    /// Open time only, like `stack`.
+    pub close_on_click_outside: bool,
 }
 
 impl Default for FloatConfig {
@@ -371,6 +375,7 @@ impl Default for FloatConfig {
             visible: true,
             needs_input: false,
             stack: false,
+            close_on_click_outside: false,
         }
     }
 }
@@ -453,6 +458,11 @@ pub enum WinEvent {
     Click {
         row: u32,
         col: u16,
+    },
+    /// The user moved the view, and {top} is its first row, counted as in a
+    /// click.
+    Scroll {
+        top: u32,
     },
     Close,
 }

@@ -7,6 +7,7 @@ use makima_lua::{
 };
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
@@ -103,6 +104,11 @@ impl FloatWindow {
         )
     }
 
+    /// A question form. The app decides when it shows and has the keys.
+    fn is_form(&self) -> bool {
+        self.config.split == Split::Below && self.config.needs_input
+    }
+
     fn rect(&mut self, area: Rect, stack_offset: u16) -> Rect {
         let Some(size) = &mut self.size else {
             return resolve_rect(&self.config, area, stack_offset);
@@ -122,6 +128,26 @@ impl FloatWindow {
         } else {
             self.scroll_offset =
                 (self.scroll_offset + delta.unsigned_abs() as usize).min(max_offset);
+        }
+    }
+
+    /// Takes in what the plugin wrote and asked for. False once the plugin has
+    /// closed the window.
+    fn sync(&mut self, dirty: &mut Dirty) -> bool {
+        if let Some(lines) = self.buf.read_if_dirty() {
+            self.cached_lines = lines;
+            self.bring_cursor_into_view(false);
+            *dirty = Dirty::YES;
+        }
+        loop {
+            match self.cmd_rx.try_recv() {
+                Ok(WinCommand::SetConfig(patch)) => self.config.apply_patch(patch),
+                Ok(WinCommand::SetCursor(row)) => self.set_cursor(row),
+                Ok(WinCommand::SetVisible(visible)) => self.visible = visible,
+                Ok(WinCommand::Close) | Err(flume::TryRecvError::Disconnected) => return false,
+                Err(flume::TryRecvError::Empty) => return true,
+            }
+            *dirty = Dirty::YES;
         }
     }
 
@@ -191,7 +217,8 @@ impl FloatManager {
 
     /// The one path windows take to leave the manager. Routing every removal
     /// here is what keeps the close event, the window list, and `focused_id`
-    /// from ever drifting apart.
+    /// from ever drifting apart. Focus never falls back to a question form:
+    /// one that waits its turn is hidden, and would take keys unseen.
     fn remove_windows(&mut self, should_remove: impl Fn(&FloatWindow) -> bool) {
         let focus_lost = self
             .focused_id
@@ -211,7 +238,7 @@ impl FloatManager {
                 .windows
                 .iter()
                 .rev()
-                .find(|w| w.config.split != Split::Panel)
+                .find(|w| w.config.split != Split::Panel && !w.is_form())
                 .map(|w| w.id);
             self.focused_rect = None;
         }
@@ -272,30 +299,8 @@ impl FloatManager {
         let mut dirty = Dirty::NO;
 
         for win in &mut self.windows {
-            if let Some(lines) = win.buf.read_if_dirty() {
-                win.cached_lines = lines;
-                win.bring_cursor_into_view(false);
-                dirty = Dirty::YES;
-            }
-
-            loop {
-                match win.cmd_rx.try_recv() {
-                    Ok(WinCommand::SetConfig(patch)) => {
-                        win.config.apply_patch(patch);
-                    }
-                    Ok(WinCommand::SetCursor(row)) => {
-                        win.set_cursor(row);
-                    }
-                    Ok(WinCommand::SetVisible(v)) => {
-                        win.visible = v;
-                    }
-                    Ok(WinCommand::Close) | Err(flume::TryRecvError::Disconnected) => {
-                        closed_ids.push(win.id);
-                        break;
-                    }
-                    Err(flume::TryRecvError::Empty) => break,
-                }
-                dirty = Dirty::YES;
+            if !win.sync(&mut dirty) {
+                closed_ids.push(win.id);
             }
         }
 
@@ -315,19 +320,13 @@ impl FloatManager {
     /// True when a below-split input window (the ask form) is live. Mirrors
     /// the `visible` gate so a hidden window does not count.
     pub fn below_is_input(&self) -> bool {
-        self.windows
-            .iter()
-            .any(|w| w.visible && w.config.split == Split::Below && w.config.needs_input)
+        self.windows.iter().any(|w| w.visible && w.is_form())
     }
 
     /// Promotes the below-split input window to focused (used on deferral
     /// promotion). No-op if none exists.
     pub fn focus_input_window(&mut self) {
-        if let Some(w) = self
-            .windows
-            .iter()
-            .find(|w| w.visible && w.config.split == Split::Below && w.config.needs_input)
-        {
+        if let Some(w) = self.windows.iter().find(|w| w.visible && w.is_form()) {
             self.focused_id = Some(w.id);
             self.focused_rect = None;
         }
@@ -384,6 +383,13 @@ impl FloatManager {
     /// Whether any window is focused, i.e. the manager owns the keyboard.
     pub fn is_focused(&self) -> bool {
         self.focused_id.is_some()
+    }
+
+    /// Whether a free-standing window, not a split, has the keys.
+    pub fn popup_focused(&self) -> bool {
+        self.windows
+            .iter()
+            .any(|w| Some(w.id) == self.focused_id && w.config.split == Split::None)
     }
 
     pub fn handle_key(&mut self, key_event: KeyEvent) -> bool {
@@ -481,9 +487,32 @@ impl FloatManager {
     }
 
     pub fn scroll_window(&mut self, id: u32, delta: i32) {
-        if let Some(win) = self.windows.iter_mut().find(|win| win.id == id) {
-            win.scroll_by(delta);
+        self.user_scroll(id, |win| win.scroll_by(delta));
+    }
+
+    /// Runs {scroll} for the user, and tells the plugin the new place. What the
+    /// plugin sent before counts first: it was meant for the old place, and
+    /// would undo the scroll.
+    fn user_scroll(&mut self, id: u32, scroll: impl FnOnce(&mut FloatWindow)) {
+        let Some(win) = self.windows.iter_mut().find(|win| win.id == id) else {
+            return;
+        };
+        let mut dirty = Dirty::NO;
+        if !win.sync(&mut dirty) {
+            self.remove_windows(|win| win.id == id);
+            return;
         }
+        let before = win.scroll_offset;
+        scroll(win);
+        if win.scroll_offset != before {
+            let top = saturating_u32(1 + win.layout().reserved_top + win.scroll_offset);
+            let _ = win.event_tx.try_send(WinEvent::Scroll { top });
+        }
+    }
+
+    /// A click outside the focused window {id}.
+    pub fn dismiss(&mut self, id: u32) {
+        self.remove_windows(|win| win.id == id && win.config.close_on_click_outside);
     }
 
     /// Delivers a click to the focused float, translating the pointer to a
@@ -556,11 +585,10 @@ impl FloatManager {
     }
 
     pub fn scroll_to_line(&mut self, id: u32, line: u32) {
-        let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else {
-            return;
-        };
-        let max_offset = win.layout().max_offset(win.viewport_h);
-        win.scroll_offset = (line as usize).min(max_offset);
+        self.user_scroll(id, |win| {
+            let max_offset = win.layout().max_offset(win.viewport_h);
+            win.scroll_offset = (line as usize).min(max_offset);
+        });
     }
 
     pub fn panel_reqs(&self) -> Vec<(usize, u16)> {
@@ -584,6 +612,7 @@ impl FloatManager {
 
     fn render_window(&mut self, frame: &mut Frame, idx: usize, popup: Rect) {
         let t = theme::current();
+        let base = Style::new().fg(t.foreground).bg(t.background);
         let win = &mut self.windows[idx];
 
         frame.render_widget(Clear, popup);
@@ -600,7 +629,7 @@ impl FloatManager {
                 .borders(Borders::ALL)
                 .border_type(bt)
                 .border_style(t.panel_border)
-                .style(ratatui::style::Style::new().bg(t.background));
+                .style(base);
 
             if !win.config.title.is_empty() {
                 let alignment = match win.config.title_pos {
@@ -616,14 +645,14 @@ impl FloatManager {
             if !win.config.footer.is_empty() {
                 b = b.title_bottom(hint_footer(&win.config.footer).right_aligned());
             }
-            if win.config.split == Split::Below && win.config.needs_input {
+            if win.is_form() {
                 // The active input window is the one surface that can be
                 // deferred, so advertise the Alt+M affordance on it.
                 b = b.title_bottom(hint_footer(&[(DEFER_INPUT.label, "defer")]).left_aligned());
             }
             b
         } else {
-            Block::default().style(ratatui::style::Style::new().bg(t.background))
+            Block::default().style(base)
         };
 
         let inner = block.inner(popup);
@@ -1252,6 +1281,39 @@ mod tests {
         assert_eq!(baked.spans[0].style, theme::style_by_name(expected_style));
     }
 
+    /// A window has the theme's background, so its text must not keep the
+    /// terminal's own colour, which can be just as dark.
+    #[test_case("", true ; "plain")]
+    #[test_case("error", false ; "style_with_a_colour")]
+    fn text_without_a_colour_takes_the_themes(style: &str, takes_foreground: bool) {
+        const TEXT: &str = "answer";
+        let buf = Arc::new(SharedBuf::new());
+        buf.append(SnapshotLine {
+            spans: vec![SnapshotSpan {
+                text: TEXT.into(),
+                style: SpanStyle::Named(style.into()),
+            }],
+        });
+        let mut mgr = FloatManager::new();
+        let (event_tx, cmd_rx, _events, _commands) = make_channels();
+        mgr.open(buf, FloatConfig::default(), true, event_tx, cmd_rx);
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+        terminal
+            .draw(|frame| {
+                mgr.view(frame, frame.area());
+            })
+            .unwrap();
+        let screen = terminal.backend().buffer();
+        let cell = screen
+            .content
+            .iter()
+            .find(|cell| cell.symbol() == &TEXT[..1])
+            .unwrap();
+        let theme = theme::current();
+        assert_eq!(cell.bg, theme.background);
+        assert_eq!(cell.fg == theme.foreground, takes_foreground);
+    }
+
     fn open_with_lines(
         mgr: &mut FloatManager,
         lines: &[&str],
@@ -1260,6 +1322,63 @@ mod tests {
         let buf = make_buf(lines);
         mgr.open(buf, make_config(), true, event_tx, cmd_rx);
         (event_rx, cmd_tx)
+    }
+
+    fn scrolls(events: &flume::Receiver<WinEvent>) -> Vec<u32> {
+        events
+            .drain()
+            .filter_map(|event| match event {
+                WinEvent::Scroll { top } => Some(top),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// {top} counts rows as a click does, so the pinned ones come first.
+    #[test]
+    fn a_plugin_hears_where_the_user_scrolled() {
+        const PINNED: usize = 2;
+        const ROWS: usize = 20;
+        const LAST: u32 = (ROWS - PINNED + 1 - VIEWPORT as usize + PINNED) as u32;
+        const VIEWPORT: u16 = 5;
+        let mut mgr = FloatManager::new();
+        let (events, _commands) = open_with_lines(&mut mgr, &["row"; ROWS]);
+        mgr.windows[0].config.reserved_top = PINNED;
+        mgr.windows[0].refresh_layout(VIEWPORT);
+
+        mgr.scroll_window(0, 1);
+        assert!(scrolls(&events).is_empty(), "already at the top");
+        mgr.scroll_window(0, -3);
+        mgr.scroll_to_line(0, 1);
+        mgr.scroll_to_line(0, u32::MAX);
+        assert_eq!(scrolls(&events), [6, 4, LAST]);
+    }
+
+    /// Commands wait for the next tick, so a plugin that follows its output
+    /// has often just moved the cursor when the user scrolls away.
+    #[test]
+    fn a_cursor_move_from_before_a_scroll_does_not_undo_it() {
+        const ROWS: usize = 20;
+        let mut mgr = FloatManager::new();
+        let (events, commands) = open_with_lines(&mut mgr, &["row"; ROWS]);
+        mgr.windows[0].refresh_layout(5);
+        commands.send(WinCommand::SetCursor(ROWS - 1)).unwrap();
+
+        mgr.scroll_window(0, 2);
+        let _ = mgr.tick();
+
+        assert_eq!(scrolls(&events), [14]);
+        assert_eq!(mgr.scroll_line(0), Some(13));
+    }
+
+    #[test]
+    fn scrolling_a_window_its_plugin_just_closed_removes_it() {
+        let mut mgr = FloatManager::new();
+        let (events, commands) = open_with_lines(&mut mgr, &["row"; 20]);
+        commands.send(WinCommand::Close).unwrap();
+        mgr.scroll_window(0, -1);
+        assert!(!mgr.is_open());
+        assert!(matches!(events.drain().last(), Some(WinEvent::Close)));
     }
 
     /// Opens a window of {kind} on {lines}, the first and the last pinned.

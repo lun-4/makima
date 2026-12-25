@@ -176,7 +176,7 @@ fn tool_name_validation(name: &str, expected: bool) {
         IMAGE_NOT_TABLE ; "image_not_a_table")]
 #[test_case(
         r#"{ llm_output = "c", image = { media_type = "image/bmp", data = "aGVsbG8=" } }"#,
-        "unsupported tool image media_type" ; "unsupported_media_type")]
+        "unsupported image media_type" ; "unsupported_media_type")]
 #[test_case(
         r#"{ llm_output = "c", image = { media_type = "image/png", data = "!!!not base64!!!" } }"#,
         "not valid base64" ; "data_not_base64")]

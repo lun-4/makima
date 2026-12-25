@@ -837,6 +837,39 @@ t.case("closing_a_conversation_stops_its_process_and_forgets_it", function()
   end)
 end)
 
+-- The host tells a cancel and the close that follows apart in either order,
+-- since neither waits for the other.
+for _, reasons in ipairs({ { "cancelled", "closed" }, { "closed", "cancelled" } }) do
+  t.case(table.concat(reasons, "_then_") .. "_stops_a_forks_process_but_not_its_sources", function()
+    local records = conversations.memory_records()
+    local source = fake_claude({
+      function(f)
+        f:text_reply("m1", "first")
+      end,
+    })
+    local fork = fake_claude({ partial_turn }, { session = FORKED_SESSION })
+    with_fakes({ source, fork }, function()
+      local convs = new_conversations(records)
+      local reply = assert(convs:step(request("c1", { user("one") }), t.recorder(), delivered))
+      local question = request("c2", { user("one"), reply.message, user("why?") })
+      question.invocation.previous = { id = "c1", relation = "branches", shared = 2 }
+      question.invocation.purpose = "temporary"
+      local call = droppable_call()
+      pcall(function()
+        convs:step(question, call.drop, call.deliver)
+      end)
+      for _, reason in ipairs(reasons) do
+        convs:finish("c2", reason)
+      end
+      t.eq(fork.killed, true)
+      t.eq(convs.active.c2, nil)
+      t.eq(records.saved.c2, nil)
+      t.eq(source.killed, false)
+      t.eq(records.saved.c1 ~= nil, true)
+    end)
+  end)
+end
+
 t.case("idle_and_waiting_processes_expire_without_another_step", function()
   local clock = { now = 0 }
   local idle = fake_claude({
