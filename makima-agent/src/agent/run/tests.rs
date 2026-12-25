@@ -3986,14 +3986,16 @@ impl Provider for SavedHistoryProbe {
 }
 
 /// A cut that no store can save is refused before a request goes out, and
-/// costs nothing. Images do not count, as the writer shrinks them to fit.
-#[test_case(false ; "text")]
-#[test_case(true ; "image")]
-fn a_resend_too_large_to_save_is_refused(image: bool) {
+/// costs nothing. A text counts with the escapes the writer counts. Images do
+/// not, as the writer shrinks them to fit.
+#[test_case("x", 1, false ; "text")]
+#[test_case("\"", 4, false ; "quotes")]
+#[test_case("x", 1, true ; "image")]
+fn a_resend_too_large_to_save_is_refused(unit: &str, escaped: usize, image: bool) {
     smol::block_on(async {
         let journal = Arc::new(SessionJournal::default());
         let owner = AgentId::generate();
-        let large = "x".repeat(MAX_RECORD_BYTES);
+        let large = unit.repeat(MAX_RECORD_BYTES / escaped);
         let question = if image {
             let source = ImageSource::new(ImageMediaType::Png, large.into());
             Message::user_with_images("question".into(), vec![source])
