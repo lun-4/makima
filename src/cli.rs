@@ -16,8 +16,13 @@ use crate::cmd::stats::StatsArgs;
 use crate::print::OutputFormat;
 use crate::storage_setup::{StorageServer, parse_storage_server, select_from_env};
 
+const STORE_FLAG: &str = "--storage-server";
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:7744";
 pub const DEFAULT_WEB: &str = "127.0.0.1:7745";
+
+fn flag_name(arg: &str) -> &str {
+    arg.split_once('=').map_or(arg, |(name, _)| name)
+}
 
 #[derive(Clone, ValueEnum, Default)]
 pub enum PromptVariant {
@@ -304,6 +309,16 @@ impl Cli {
         args
     }
 
+    /// Of [`Self::worker_args`], those that also hold for later workers of a session that a daemon
+    /// has by then. What allows more counts for one run, and the daemon has a store of its own.
+    pub fn lasting_args(&self) -> Vec<String> {
+        const NOT_LASTING: [&str; 3] = ["--yolo", "--trust", STORE_FLAG];
+        let args = self.worker_args().into_iter();
+        args.map(|arg| arg.to_string_lossy().into_owned())
+            .filter(|arg| !NOT_LASTING.contains(&flag_name(arg)))
+            .collect()
+    }
+
     /// The flags for the worker of the first tab alone: later tabs start on
     /// the saved model, with a session of their own.
     pub fn first_worker_args(&self) -> Vec<OsString> {
@@ -322,12 +337,10 @@ impl Cli {
     /// The flags of this run that say how a session works, by name. One that
     /// runs already does not hear of them.
     pub fn session_flags(&self) -> Vec<String> {
-        const STORE_FLAG: &str = "--storage-server";
         let model = self.model.as_ref().map(|_| "--model".to_owned());
         let others = self.worker_args().into_iter().map(|arg| {
             let arg = arg.to_string_lossy();
-            let name = arg.split_once('=').map_or(&*arg, |(name, _)| name);
-            name.to_owned()
+            flag_name(&arg).to_owned()
         });
         let mut flags: Vec<String> = model.into_iter().chain(others).collect();
         flags.retain(|flag| flag != STORE_FLAG);
@@ -996,6 +1009,15 @@ mod tests {
         assert_eq!(worker.model, None, "a later tab starts on the saved model");
         assert_eq!(worker.prompt, None);
         assert!(!worker.exit_on_done);
+    }
+
+    #[test_case(&["--disallowed-tools=bash,write", "--allowed-tools=read"], &["--allowed-tools=read", "--disallowed-tools=bash", "--disallowed-tools=write"] ; "tools")]
+    #[test_case(&["--no-project", "--no-plugins", "--no-commands"], &["--no-commands", "--no-plugins", "--no-project"] ; "what_is_not_loaded")]
+    #[test_case(&["--system-prompt=a=b", "--append-system-prompt=c"], &["--system-prompt=a=b", "--append-system-prompt=c"] ; "prompts")]
+    #[test_case(&["--yolo", "--trust", "--storage-server=off", "--model=openai/gpt-5"], &[] ; "not_what_counts_for_one_run")]
+    fn a_session_keeps_what_restricts_it(given: &[&str], expected: &[&str]) {
+        let cli = Cli::parse_from(["makima"].iter().chain(given));
+        assert_eq!(cli.lasting_args(), expected);
     }
 
     #[test_case(&["--model=openai/gpt-5"], &["--model=openai/gpt-5"]; "model")]

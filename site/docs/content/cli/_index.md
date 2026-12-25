@@ -271,6 +271,7 @@ What to know once the daemon has the session:
 - `--print` with stream-json input and ACP cannot open it while the daemon runs it. Write to it with `makima ukai thread send <ID> <MESSAGE>`.
 - While the daemon has it, no makima can delete it, and `/reload` asks you to close its tab first. `/new` in its tab leaves it to the daemon and starts a fresh session.
 - If the daemon stops, the session stops with it, and goes on when the daemon starts again. A tool call that was cut off is reported to the model as interrupted.
+- What you restricted stays: `--disallowed-tools`, `--allowed-tools`, `--no-project`, `--no-plugins`, `--no-commands`, `--system-prompt`, `--append-system-prompt` and the other flags of the session are kept with it, also over a restart of the daemon. Only `--yolo` and `--trust` count for this one run. Opened again without the flags and handed over with `/rc` once more, the session loses them.
 - In the folder of a [project](#machines-and-projects), or in one below it, the session belongs to that project from then on, with the sandbox that you may have given it.
 - When the daemon starts a session again, it does so with its own environment. API keys that only your shell has are missing there, so save them with `makima auth login`, or start the daemon with them.
 

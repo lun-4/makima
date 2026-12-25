@@ -31,6 +31,8 @@ pub struct Offer {
     pub state: StateDir,
     pub port: u16,
     pub token: String,
+    /// Of its command line, those that every worker of the session has to have.
+    pub flags: Vec<String>,
 }
 
 /// A session that the daemon would take. It may wait for long until it is handed over, and keeps no
@@ -41,6 +43,7 @@ pub struct Offered {
     session: String,
     port: u16,
     token: String,
+    flags: Vec<String>,
 }
 
 /// Why the daemon does not have the session, or may not.
@@ -77,6 +80,7 @@ impl Offer {
             session: session.to_owned(),
             port: self.port,
             token: self.token.clone(),
+            flags: self.flags.clone(),
         })
     }
 }
@@ -102,6 +106,7 @@ impl Offered {
                 token: self.token.clone(),
                 lease_token: lease.token.clone(),
                 lease_pid: lease.pid,
+                flags: self.flags.clone(),
             }),
         };
         client
@@ -221,6 +226,7 @@ mod tests {
             state,
             port: 1,
             token: TOKEN.to_owned(),
+            flags: Vec::new(),
         };
         let offered = offer.make(SESSION).unwrap();
         let _ = hung_up.recv();

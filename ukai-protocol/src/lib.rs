@@ -240,6 +240,8 @@ pub struct OfferedThread {
     /// connection by now.
     pub lease_token: String,
     pub lease_pid: u32,
+    /// What later workers of the session are started with too.
+    pub flags: Vec<String>,
 }
 
 /// Leaves the secrets out.

@@ -267,6 +267,7 @@ impl Thread {
             project,
             cwd,
             lease: _,
+            flags: _,
         } = self.owned.lock_unpoisoned().clone();
         let worker = self.worker.lock_unpoisoned().clone();
         let failed = |reason| ThreadState::Failed { reason };
@@ -382,6 +383,7 @@ impl Threads {
                 &cwd,
                 Some(&id.to_string()),
                 project.as_deref(),
+                &[],
                 Arc::clone(&activity),
             )
             .await?;
@@ -400,6 +402,7 @@ impl Threads {
             session_id: session_id.clone(),
             project,
             cwd: cwd.to_string_lossy().into_owned(),
+            flags: Vec::new(),
         };
         // On disk before anything runs, so that a daemon that dies finds it again.
         if let Err(error) = self.store(owned.clone()).await {
@@ -550,6 +553,7 @@ impl Threads {
             token,
             lease_token,
             lease_pid,
+            flags,
         } = offered;
         let project = projects::around(&self.0.state, Path::new(&cwd));
         let owned = OwnedSession {
@@ -557,6 +561,7 @@ impl Threads {
             project,
             cwd,
             lease: None,
+            flags,
         };
         let (thread, is_new) = {
             let mut threads = self.0.threads.lock_unpoisoned();
@@ -669,7 +674,7 @@ impl Threads {
     /// Asks a worker that is there for nothing else.
     async fn list_models(&self) -> Result<Vec<ModelEntry>, ThreadError> {
         let cwd = &self.0.workers.state;
-        let worker = self.launch(cwd, None, None, self.activity()).await?;
+        let worker = self.launch(cwd, None, None, &[], self.activity()).await?;
         let listed = if worker.needs_login {
             Err(ThreadError::NoProvider(self.machine()))
         } else {
@@ -747,6 +752,7 @@ impl Threads {
         cwd: &Path,
         session_id: Option<&str>,
         project: Option<&str>,
+        flags: &[String],
         activity: Arc<Activity>,
     ) -> Result<Worker, ThreadError> {
         if self.0.closing.load(Ordering::Acquire) {
@@ -757,7 +763,7 @@ impl Threads {
         }
         let workers = &self.0.workers;
         let plugins = &self.0.plugins;
-        let request = launch_request(workers, cwd, session_id, project);
+        let request = launch_request(workers, cwd, session_id, project, flags);
         let Served { entry, value: spec } = plugins
             .launch_spec(&request)
             .await
@@ -815,6 +821,7 @@ impl Threads {
                 &folder,
                 Some(&session_id),
                 owned.project.as_deref(),
+                &owned.flags,
                 activity,
             )
             .await?;
@@ -1038,10 +1045,12 @@ fn launch_request(
     cwd: &Path,
     session_id: Option<&str>,
     project: Option<&str>,
+    flags: &[String],
 ) -> LaunchRequest {
     let store = format!("--storage-server={}", workers.store.url);
     let argv = [workers.program.as_os_str(), store.as_ref()]
         .into_iter()
+        .chain(flags.iter().map(OsStr::new))
         .chain(["worker", "--owned"].map(OsStr::new))
         .map(|argument| argument.to_string_lossy().into_owned())
         .collect();

@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use makima_domain::LockExt;
+use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 #[cfg(unix)]
 use tracing::warn;
@@ -26,6 +28,7 @@ const MIGRATIONS: &[Migration] = &[
     Migration::new(initial_schema),
     Migration::new(threads_of_the_fleet),
     Migration::new(what_outlives_a_crash),
+    Migration::new(flags_of_threads),
 ];
 const NODE_KEY: &str = "node_key";
 /// The user's composition has a say in what is allowed, or may have.
@@ -98,6 +101,11 @@ fn what_outlives_a_crash(tx: &Transaction) -> rusqlite::Result<()> {
     )
 }
 
+/// In JSON, as a list of texts. Nobody knows those of a thread from before.
+fn flags_of_threads(tx: &Transaction) -> rusqlite::Result<()> {
+    tx.execute_batch("ALTER TABLE owned_sessions ADD COLUMN flags TEXT NOT NULL DEFAULT '[]';")
+}
+
 /// A session whose worker belongs to the daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnedSession {
@@ -108,6 +116,8 @@ pub struct OwnedSession {
     /// What the worker holds. A restarted daemon claims with it instead of
     /// waiting for the lease to go stale.
     pub lease: Option<LeaseToken>,
+    /// What the user started the session with, for every worker of it.
+    pub flags: Vec<String>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -235,15 +245,19 @@ impl UkaiStore {
     /// Records a session as the daemon's, or updates its lease.
     pub fn own_session(&self, session: &OwnedSession) -> Result<(), StoreError> {
         let lease = session.lease.as_ref();
+        let flags = json!(session.flags).to_string();
         self.write(|tx| {
             tx.execute(
-                "INSERT OR REPLACE INTO owned_sessions VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT OR REPLACE INTO owned_sessions
+                   (session_id, project, cwd, lease_token, lease_pid, flags)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
                     session.session_id,
                     session.project,
                     session.cwd,
                     lease.map(|lease| &lease.token),
                     lease.map(|lease| lease.pid),
+                    flags,
                 ],
             )
             .map(drop)
@@ -277,7 +291,7 @@ impl UkaiStore {
 
     pub fn owned_sessions(&self) -> Result<Vec<OwnedSession>, StoreError> {
         self.rows(
-            "SELECT session_id, project, cwd, lease_token, lease_pid FROM owned_sessions
+            "SELECT session_id, project, cwd, lease_token, lease_pid, flags FROM owned_sessions
              ORDER BY session_id",
             |row| {
                 let session_id: String = row.get(0)?;
@@ -289,11 +303,17 @@ impl UkaiStore {
                     }),
                     _ => None,
                 };
+                // A worker without the flags may do more than the user allowed, so this has to be read.
+                let flags: String = row.get(5)?;
+                let flags = serde_json::from_str(&flags).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(5, Type::Text, Box::new(error))
+                })?;
                 Ok(OwnedSession {
                     session_id,
                     project: row.get(1)?,
                     cwd: row.get(2)?,
                     lease,
+                    flags,
                 })
             },
         )
@@ -561,7 +581,30 @@ mod tests {
                 token: token.into(),
                 pid: 7,
             }),
+            flags: vec!["--append-system-prompt=\"a, b\"\n".into()],
         }
+    }
+
+    #[test]
+    fn a_thread_from_before_there_were_flags_is_still_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("ukai");
+        fs::create_dir(&root).unwrap();
+        let mut conn = Connection::open(root.join(UKAI_DB_FILE)).unwrap();
+        migrate(&mut conn, &MIGRATIONS[..3]).unwrap();
+        conn.execute(
+            "INSERT INTO owned_sessions VALUES (?1, NULL, '/w', NULL, NULL)",
+            [SESSION],
+        )
+        .unwrap();
+        drop(conn);
+        let known = UkaiStore::open(&root).unwrap().owned_sessions().unwrap();
+        let expected = OwnedSession {
+            project: None,
+            flags: Vec::new(),
+            ..owned(None)
+        };
+        assert_eq!(known, [expected]);
     }
 
     #[test]

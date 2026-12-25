@@ -767,6 +767,7 @@ fn an_adoption_does_not_wait_for_long_for_a_worker_that_starts() {
         project: None,
         cwd: cwd.clone(),
         lease: None,
+        flags: Vec::new(),
     };
     let ukai = UkaiStore::open(&desk.root.path().join("ukai")).unwrap();
     ukai.own_session(&known).unwrap();
@@ -789,6 +790,7 @@ fn an_adoption_does_not_wait_for_long_for_a_worker_that_starts() {
             token: String::new(),
             lease_token: String::new(),
             lease_pid: 1,
+            flags: Vec::new(),
         }),
     };
     let mut worker = desk.client();
@@ -867,6 +869,7 @@ fn only_the_owner_hands_a_session_over() {
             token: String::new(),
             lease_token: String::new(),
             lease_pid: 0,
+            flags: Vec::new(),
         }),
     };
     let hello = |token: String| Hello {

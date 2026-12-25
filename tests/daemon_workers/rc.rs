@@ -578,6 +578,54 @@ fn a_lost_handover_starts_no_tool(step: &'static str) {
     host.stop();
 }
 
+/// The worker of the makima keeps what it was started with. Those after it, which the daemon starts,
+/// have to be held to the same.
+#[test]
+fn a_handed_over_session_keeps_its_restrictions_in_every_later_worker() {
+    const RULE: &str = "only ever, read";
+    let home = Home::new();
+    let mut host = Host::start(&home.place);
+    let added = format!("--append-system-prompt={RULE}");
+    let flags = ["--disallowed-tools=bash,write", added.as_str(), "--yolo"];
+    let tab = Tab::open_with(&home, &home.place.project(), &flags);
+    let session = tab.session.clone();
+    tab.rc();
+    tab.wait_told("done", HANDED_OVER);
+    tab.leave();
+    let rests = |host: &Host| {
+        poll_until("the worker to rest", || {
+            host.pass(IDLE_LIMIT);
+            host.info(&session).state == ThreadState::Resting
+        });
+    };
+    rests(&host);
+    for _ in 0..2 {
+        host.prompt(&session, PROMPT);
+        let turn = home.provider.next_turn();
+        let asked: Value = serde_json::from_str(&turn.request).unwrap();
+        let tools = asked["tools"].as_array().unwrap().iter();
+        let tools: Vec<_> = tools
+            .filter_map(|tool| tool["function"]["name"].as_str())
+            .collect();
+        assert!(tools.contains(&"read"), "{tools:?}");
+        for forbidden in ["bash", "write"] {
+            assert!(
+                !tools.contains(&forbidden),
+                "{forbidden} is back: {tools:?}"
+            );
+        }
+        assert!(turn.request.contains(RULE), "the added prompt is gone");
+        let argv = fs::read(format!("/proc/{}/cmdline", host.pid(&session))).unwrap();
+        let argv = String::from_utf8(argv).unwrap();
+        assert!(!argv.contains("--yolo"), "it counts for one run: {argv}");
+        turn.finish(ANSWER);
+        host.wait_idle(&session);
+        host.stop();
+        host = Host::start(&home.place);
+    }
+    host.stop();
+}
+
 /// Its project may have a sandbox of its own.
 #[test]
 fn a_session_from_below_a_project_belongs_to_it() {

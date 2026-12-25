@@ -172,6 +172,7 @@ struct Door {
     state: StateDir,
     /// Known once the worker listens, which is before any client is there.
     address: OnceLock<WorkerAddress>,
+    flags: Vec<String>,
 }
 
 struct Taker(Offered);
@@ -183,6 +184,7 @@ impl DaemonDoor for Door {
             state: self.state.clone(),
             port: address.port,
             token: address.token.0.clone(),
+            flags: self.flags.clone(),
         };
         let offered = offer.make(session).map_err(|error| error.to_string())?;
         Ok(Box::new(Taker(offered)))
@@ -296,6 +298,7 @@ fn serve(cli: &Cli, launch: Launch, launcher: &LauncherEnd) -> Result<()> {
     let door = Arc::new(Door {
         state: storage,
         address: OnceLock::new(),
+        flags: cli.lasting_args(),
     });
     let (leaving, leaving_with) = (launcher.leaving.clone(), launcher.leaving.clone());
     sessions.link_daemon(DaemonLink {
