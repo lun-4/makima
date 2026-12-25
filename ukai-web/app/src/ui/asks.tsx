@@ -19,7 +19,7 @@ const CHOICES: Record<Extract<PermissionChoice, string>, [label: string, look: s
 };
 
 function Permission({ here, ask }: { here: Here; ask: Of<"permission"> }) {
-  const { id, from, tool, scope, choices } = ask;
+  const { id, from, tool, scopes, choices } = ask;
   const [guidance, setGuidance] = useState("");
   const give = (choice: PermissionChoice) => here.tell({ permit: { ask: id, choice } });
   return (
@@ -27,7 +27,15 @@ function Permission({ here, ask }: { here: Here; ask: Of<"permission"> }) {
       <p>
         <strong>{tool}</strong> wants to run{from ? ` for ${from}` : ""}:
       </p>
-      <pre className="scopes">{scope}</pre>
+      <div className="scopes">
+        {scopes.map((scope, index) => (
+          <pre key={index}>
+            {scope.split("\n").map((line, at) => (
+              <div key={at}>{line || " "}</div>
+            ))}
+          </pre>
+        ))}
+      </div>
       <div className="choices">
         {choices.map((choice) => {
           if (typeof choice !== "string") return null;

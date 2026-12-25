@@ -100,7 +100,11 @@ object Sample {
         "build" -> listOf(
             Ask.Permission(
                 "p1", null, "bash",
-                "pnpm --filter checkout test -- --run offline.spec.ts && git add -A apps/checkout && git commit -m \"Keep the basket while the network is away\"",
+                listOf(
+                    "pnpm --filter checkout test -- --run offline.spec.ts",
+                    "git add -A apps/checkout",
+                    "git commit -m \"Keep the basket while the network is away\"",
+                ),
                 listOf(
                     PermissionChoice.AllowOnce, PermissionChoice.AllowThread, PermissionChoice.AllowProject,
                     PermissionChoice.AllowAlways, PermissionChoice.Deny,

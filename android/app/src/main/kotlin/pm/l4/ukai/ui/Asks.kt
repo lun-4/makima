@@ -33,13 +33,16 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.ParagraphStyle
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextIndent
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import net.ln4.ukai.core.Answers
 import net.ln4.ukai.core.Ask
 import net.ln4.ukai.core.PermissionChoice
@@ -80,6 +83,13 @@ fun AskPanel(ask: Ask, more: Int, thread: OpenThread, tallest: Dp, modifier: Mod
     }
 }
 
+/** The rest of a long line is indented, so that it does not pass for the next one. */
+private fun linesOf(scope: String) = buildAnnotatedString {
+    scope.split('\n').forEach { line ->
+        withStyle(ParagraphStyle(textIndent = TextIndent(restLine = 14.sp))) { append(line) }
+    }
+}
+
 @Composable
 private fun Permission(ask: Ask.Permission, tallest: Dp, listens: Boolean, answer: (PermissionChoice) -> Unit) {
     val colors = Look.colors
@@ -95,8 +105,7 @@ private fun Permission(ask: Ask.Permission, tallest: Dp, listens: Boolean, answe
         },
     )
     // Wrapped and never cut: nobody should allow what they cannot see.
-    Text(
-        ask.scope,
+    Column(
         Modifier
             .fillMaxWidth()
             .background(colors.background, BLOCK)
@@ -104,8 +113,10 @@ private fun Permission(ask: Ask.Permission, tallest: Dp, listens: Boolean, answe
             .heightIn(max = tallest)
             .verticalScroll(rememberScrollState())
             .padding(14.dp),
-        style = Look.mono,
-    )
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        ask.scopes.forEach { Text(linesOf(it), style = Look.mono) }
+    }
     AnimatedVisibility(isUnfolded) {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(WIDER, style = Look.small, color = colors.dim)

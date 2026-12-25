@@ -13,7 +13,7 @@
       {"jsonrpc": "2.0", "method": "_makima/session/event", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "event": {"type": "tool_start", "id": "call_1", "tool": "bash", "summary": "echo one; echo two", "raw_input": {"command": "echo one; echo two"}}, "work": {"agent": "CiM7WjYTqWDzhkpJRaNin", "kind": {"type": "turn", "operation": 1, "turn": "CiM7WjdgVi2FZwx1Na9Wg"}, "presentation": 1}}},
       {"jsonrpc": "2.0", "id": "ask-2", "method": "session/request_permission", "params": {"sessionId": "CiM7Wiw1Z99zn1uHHFCRj", "toolCall": {"toolCallId": "call_1", "title": "bash echo one echo two"}, "options": [{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}, {"optionId": "allow_always", "name": "Allow for the rest of this session", "kind": "allow_always"}, {"optionId": "reject_once", "name": "Reject once", "kind": "reject_once"}, {"optionId": "reject_always", "name": "Reject from now on", "kind": "reject_always"}], "_meta": {"ask": {"agent_id": "CiM7WjYTqWDzhkpJRaNin", "ask_id": "CiM7Wjmrbk8ZCWNJAB3wB"}, "tool": "bash", "scopes": ["echo one", "echo two"]}}}
     ]},
-    {"see": {"thread": {"asks": [{"kind": "permission", "tool": "bash", "scope": "echo one\necho two"}]}}},
+    {"see": {"thread": {"asks": [{"kind": "permission", "tool": "bash", "scopes": ["echo one", "echo two"]}]}}},
     {"user": "answer", "permission": "allow_once"},
     {"on": "thread", "expect": {"id": "ask-2", "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}, "_meta": {"answer": {"type": "allow_once"}}}}},
     {"see": {"thread": {"asks": []}}},

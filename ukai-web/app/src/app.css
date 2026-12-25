@@ -654,7 +654,25 @@ p.works::after {
 .scopes {
   max-height: 9rem;
   overflow: auto;
+}
+
+.scopes pre {
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.scopes pre + pre {
+  margin-top: 0.6rem;
+}
+
+/* One bar for each line, so that the rest of a long one does not pass for the next. */
+.scopes pre > div {
+  padding-left: 0.6rem;
+  border-left: 2px solid var(--line);
+}
+
+.scopes pre > div + div {
+  margin-top: 0.2rem;
 }
 
 fieldset {

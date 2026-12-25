@@ -402,8 +402,9 @@ pub enum Ask {
         /// The agent that asks, unless it is the main one.
         from: Option<String>,
         tool: String,
-        /// What it wants to run.
-        scope: String,
+        /// What it wants to run, each command or path by itself. One can have
+        /// several lines.
+        scopes: Vec<String>,
         choices: Vec<PermissionChoice>,
     },
     Question {
@@ -625,7 +626,7 @@ mod tests {
                 id: text(),
                 from: None,
                 tool: text(),
-                scope: text(),
+                scopes: vec![text()],
                 choices: vec![PermissionChoice::DenyWithGuidance { guidance: text() }],
             }]),
             ThreadPart::Answers(Answers::Early),

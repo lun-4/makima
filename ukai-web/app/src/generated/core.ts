@@ -244,7 +244,7 @@ export type ToolState =
 export type Live = { is_anew: boolean; text: string; thinking: string; writer: string | null; coming: Array<string>; retry: string | null };
 
 export type Ask =
-  | { permission: { id: string; from: string | null; tool: string; scope: string; choices: Array<PermissionChoice> } }
+  | { permission: { id: string; from: string | null; tool: string; scopes: Array<string>; choices: Array<PermissionChoice> } }
   | { question: { id: string; from: string | null; questions: Array<Question> } }
   | { other: { id: string; from: string | null; text: string } };
 

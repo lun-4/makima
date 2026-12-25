@@ -700,7 +700,7 @@ pub enum Ask {
         id: String,
         from: Option<String>,
         tool: String,
-        scope: String,
+        scopes: Vec<String>,
         choices: Vec<PermissionChoice>,
     },
     Question {

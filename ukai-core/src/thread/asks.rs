@@ -115,17 +115,17 @@ fn permission(PermissionAsk { call, meta }: PermissionAsk) -> Ask {
         id: key(&meta.ask),
         from: name(meta.subagent),
         tool: meta.tool,
-        scope: unhidden(&if meta.scopes.is_empty() {
-            call.title
+        scopes: if meta.scopes.is_empty() {
+            vec![unhidden(&call.title)]
         } else {
-            meta.scopes.join("\n")
-        }),
+            meta.scopes.iter().map(|scope| unhidden(scope)).collect()
+        },
         choices: CHOICES.to_vec(),
     }
 }
 
 /// Writes out what takes no room on screen or turns the order of the letters around it, so that the
-/// user reads what will run.
+/// user reads what will run. What starts a new line stays.
 fn unhidden(text: &str) -> String {
     let is_hidden = |letter: char| {
         matches!(
@@ -137,7 +137,7 @@ fn unhidden(text: &str) -> String {
                 | '\u{2060}'..='\u{206f}'
                 | '\u{feff}'
                 | '\u{e0000}'..='\u{e007f}'
-        )
+        ) || (letter.is_control() && !matches!(letter, '\n' | '\t'))
     };
     let mut shown = String::with_capacity(text.len());
     for letter in text.chars() {
@@ -404,17 +404,19 @@ mod tests {
         from_str(&over.to_string()).unwrap()
     }
 
-    #[test_case(&["echo one", "echo two"], "echo one\necho two" ; "its_scopes")]
-    #[test_case(&["rm \u{202e}a\u{200b}b"], "rm <U+202E>a<U+200B>b" ; "what_would_be_hidden")]
-    #[test_case(&[], "bash echo" ; "its_title")]
-    fn a_permission_shows_what_wants_to_run(scopes: &[&str], expected: &str) {
+    #[test_case(&["echo one", "if true\n\tls\nfi"], &["echo one", "if true\n\tls\nfi"] ; "its_scopes")]
+    #[test_case(&["rm \u{202e}a\u{200b}b"], &["rm <U+202E>a<U+200B>b"] ; "what_would_be_hidden")]
+    #[test_case(&["ls\r\u{1b}[8m"], &["ls<U+000D><U+001B>[8m"] ; "what_would_control_a_terminal")]
+    #[test_case(&[], &["bash echo"] ; "its_title")]
+    fn a_permission_shows_what_wants_to_run(scopes: &[&str], expected: &[&str]) {
         let Ask::Permission {
-            from, tool, scope, ..
+            from, tool, scopes, ..
         } = permission(1, scopes)
         else {
             panic!("it is no permission");
         };
-        assert_eq!((tool.as_str(), scope.as_str()), ("bash", expected));
+        assert_eq!(tool, "bash");
+        assert_eq!(scopes, expected);
         assert_eq!(from.as_deref(), Some("a look"));
     }
 

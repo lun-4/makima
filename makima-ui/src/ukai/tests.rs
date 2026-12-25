@@ -522,11 +522,15 @@ fn nothing_stays_on_screen_of_a_core_that_ended() {
 }
 
 fn permission() -> Ask {
+    permission_for(&["rm -r *"])
+}
+
+fn permission_for(scopes: &[&str]) -> Ask {
     Ask::Permission {
         id: "ask".to_owned(),
         from: None,
         tool: "bash".to_owned(),
-        scope: "rm -r *".to_owned(),
+        scopes: scopes.iter().map(|scope| (*scope).to_owned()).collect(),
         choices: Vec::new(),
     }
 }
@@ -545,6 +549,21 @@ fn a_permission_is_given(keys: &str, choice: PermissionChoice) {
     screen.keys(keys);
     let ask = "ask".to_owned();
     assert_eq!(screen.told(), [ThreadAction::Permit { ask, choice }]);
+}
+
+/// A command that could pass for two would be allowed for the first alone.
+#[test]
+fn a_command_of_several_lines_is_one_command() {
+    let mut screen = opened();
+    let asked = permission_for(&["if true\nrm -r build\nfi", "ls"]);
+    screen.part(ThreadPart::Asks(vec![asked]));
+    let shown = screen.text();
+    assert!(shown.contains("rm -r build"), "{shown}");
+    assert!(
+        !shown.contains("+ rm") && !shown.contains("+ fi"),
+        "{shown}"
+    );
+    assert!(shown.contains("+ ls"), "{shown}");
 }
 
 /// The letter was meant for the word.

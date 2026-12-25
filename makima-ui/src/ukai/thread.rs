@@ -205,13 +205,12 @@ fn id_of(ask: &Ask) -> &str {
 fn asking(ask: &Ask) -> Asking {
     match ask {
         Ask::Permission {
-            from, tool, scope, ..
+            from, tool, scopes, ..
         } => {
             let tool =
                 ToolKey::parse(tool).unwrap_or_else(|_| ToolKey::Native(tool.as_str().into()));
-            let scopes = scope.lines().map(str::to_owned).collect();
             Asking::Permission {
-                prompt: PermissionPrompt::of_ukai(tool, scopes),
+                prompt: PermissionPrompt::of_ukai(tool, scopes.clone()),
                 asker: from.clone().map(|name| Asker {
                     name,
                     named_by_model: true,

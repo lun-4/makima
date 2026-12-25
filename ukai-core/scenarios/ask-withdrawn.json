@@ -5,7 +5,7 @@
     {"include": "parts/lists.json"},
     {"include": "parts/open.json"},
     {"on": "thread", "say": {"jsonrpc": "2.0", "id": "ask-8", "method": "session/request_permission", "params": {"sessionId": "CiM7Wiw1Z99zn1uHHFCRj", "toolCall": {"toolCallId": "call_3", "title": "bash echo never"}, "options": [{"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"}, {"optionId": "allow_always", "name": "Allow for the rest of this session", "kind": "allow_always"}, {"optionId": "reject_once", "name": "Reject once", "kind": "reject_once"}, {"optionId": "reject_always", "name": "Reject from now on", "kind": "reject_always"}], "_meta": {"ask": {"agent_id": "CiM7WjYTqWDzhkpJRaNin", "ask_id": "CiM7WkMpuNg8x43VYTtDu"}, "tool": "bash", "scopes": ["echo never"]}}}},
-    {"see": {"thread": {"asks": [{"scope": "echo never"}]}}},
+    {"see": {"thread": {"asks": [{"scopes": ["echo never"]}]}}},
     {"on": "thread", "say": {"jsonrpc": "2.0", "method": "_makima/ask/withdrawn", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "ask": {"agent_id": "CiM7WjYTqWDzhkpJRaNin", "ask_id": "CiM7WkMpuNg8x43VYTtDu"}}}},
     {"see": {"thread": {"asks": []}}},
     {"see": {"notices": []}}
