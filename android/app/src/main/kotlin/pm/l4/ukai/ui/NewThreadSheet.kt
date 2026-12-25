@@ -81,7 +81,7 @@ private fun Form(form: NewThreadForm, world: World) {
         BasicTextField(
             form.writing.value,
             form.writing::type,
-            Modifier.fillMaxWidth().focusRequester(focus).semantics { contentDescription = HINT },
+            Modifier.fillMaxWidth().focusRequester(focus).semantics { if (form.writing.value.text.isEmpty()) contentDescription = HINT },
             textStyle = Look.body.copy(color = colors.text, fontSize = Look.title.fontSize),
             cursorBrush = SolidColor(colors.needs),
             maxLines = 8,

@@ -274,7 +274,8 @@ fun Field(
     BasicTextField(
         value,
         onValueChange,
-        modifier.semantics { contentDescription = hint },
+        // A screen reader takes it for all there is, so it must not stand in for what was typed.
+        modifier.semantics { if (value.text.isEmpty()) contentDescription = hint },
         readOnly = readOnly,
         textStyle = style.copy(color = colors.text),
         cursorBrush = SolidColor(colors.needs),
