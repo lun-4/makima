@@ -55,19 +55,8 @@ const MODEL_LIST_SITES: &[(&str, &[(&str, &str)])] = &[
             ),
         ],
     ),
-    (
-        "ArcSwapOption<Vec<ModelId>>",
-        &[
-            (
-                "makima-ui/src/app/mod.rs",
-                "the picker's projection for the target it was opened on",
-            ),
-            (
-                "makima-ui/src/components/model_picker.rs",
-                "the picker's projection for the target it was opened on",
-            ),
-        ],
-    ),
+    // The list of the model picker comes from the worker.
+    ("ArcSwapOption<Vec<ModelId>>", &[]),
 ];
 const FORBIDDEN_FRONTEND_CALLS: &[&str] = &["create_producer", "register_commands"];
 const FORBIDDEN_FRONTEND_IDENTIFIERS: &[&str] = &[
