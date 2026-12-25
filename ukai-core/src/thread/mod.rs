@@ -43,6 +43,7 @@ use std::{collections::BTreeMap, mem, time::Duration};
 
 use makima_protocol::{
     acp::{SESSION_CANCEL, SESSION_PROMPT},
+    hello::PROTOCOL_VERSION,
     method::{
         ANSWERED, APPEARANCE, ASIDE_NEWS, ASK_WITHDRAWN, COMMANDS_COMPLETE_UPDATE, COMMANDS_LIST,
         COMMANDS_NEWS, COMMANDS_RUN, FILES_COMPLETE, FILES_LIST, JOURNAL, JOURNAL_SAVED,
@@ -88,7 +89,7 @@ use crate::{
     wire::{
         Admission, AskOver, Attachment, Body, BufferNews, CancelMeta, CancelOf, CommandList,
         CommandNews, CommandOutcome, CommandReport, Completion, ConfigNews, Content, Entry,
-        Expansion, Failure, Happened, Headers, History, HistoryOf, OPEN_THREAD, Page,
+        Expansion, Failure, Happened, Headers, History, HistoryOf, OPEN_THREAD, OpenOf, Page,
         PathCompletion, PromptMeta, PromptOf, READ_THREAD, ReadOf, Redrawn, References,
         ReplayStart, RunOf, START, SavedUpTo, ShellNews, ShellReport, Standing, Started, Stopped,
         Subscribed, ThreadOf, ThreadsAsk, UnqueueOf, Unqueued, Walked, Workplace, WriterName,
@@ -578,9 +579,10 @@ impl Thread {
         match heard {
             Heard::Welcome(_) => {
                 let machine = turn.known.thread(&self.id).map(|it| it.machine.clone());
-                let of = ThreadOf {
+                let of = OpenOf {
                     machine: &machine.unwrap_or_default(),
                     thread: &self.id,
+                    worker_protocol: PROTOCOL_VERSION,
                 };
                 self.ask(turn, &Call::new(OPEN_THREAD, &of), About::Open);
             }

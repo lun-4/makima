@@ -185,8 +185,10 @@ requests! {
         -> Records, Slow;
     // What a message says about where it goes.
     "_ukai/threads/route" => RouteMessage { message: Box<Message> } -> Route, Slow;
-    // Makes the connection a channel, see above.
-    "_ukai/thread/open" => OpenThread { machine: String, thread: String } -> (), Slow;
+    // Makes the connection a channel, see above. The machine of the thread refuses a client that
+    // speaks another version of the worker protocol.
+    "_ukai/thread/open" => OpenThread { machine: String, thread: String, worker_protocol: u32 }
+        -> (), Slow;
     // Of this machine without `machine`.
     "_ukai/models/list" => ListModels { machine: Option<String>, refresh: bool }
         -> Vec<ModelInfo>, Slow;

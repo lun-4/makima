@@ -313,7 +313,8 @@ impl Network {
             return;
         };
         let dial = dialing.dials.remove(at);
-        match reason {
+        let mismatch = dial.peer.and_then(|peer| peer.mismatch);
+        match mismatch.or(reason) {
             Some(reason) => dialing.said = Some(reason),
             None => dialing.silent.push(dial.machine),
         }
