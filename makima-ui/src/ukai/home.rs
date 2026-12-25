@@ -34,7 +34,7 @@ use ukai_protocol::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::animation::SPINNER_FRAME;
-use crate::app::INPUT_DEFER;
+use crate::app::{INPUT_DEFER, pasted_lines};
 use crate::clipboard::{ClipboardState, CopyResult};
 use crate::components::keybindings::key;
 use crate::components::list_picker::PickerAction;
@@ -1190,6 +1190,10 @@ impl Home {
     }
 
     pub(super) fn handle(&mut self, event: Event) -> Option<Go> {
+        let event = match event {
+            Event::Paste(text) => Event::Paste(pasted_lines(&text)),
+            event => event,
+        };
         if matches!(event, Event::Key(_) | Event::Paste(_)) {
             self.duck();
         }

@@ -529,6 +529,11 @@ struct SavedPlan {
     entry: Option<PlanEntry>,
 }
 
+/// Many terminals paste the end of a line as a carriage return.
+pub(crate) fn pasted_lines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 impl App {
     pub(crate) fn handle_actor_event(&mut self, event: makima_agent::actor::ActorEvent) {
         let makima_agent::actor::ActorEvent::Delivery(event) = event else {
@@ -1242,8 +1247,7 @@ impl App {
             }
             Msg::Paste(text) => {
                 self.last_input = Some(Instant::now());
-                let text = text.replace("\r\n", "\n").replace('\r', "\n");
-                self.route_paste(&text);
+                self.route_paste(&pasted_lines(&text));
                 vec![]
             }
             Msg::Mouse(event) => {
