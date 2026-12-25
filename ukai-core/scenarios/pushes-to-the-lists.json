@@ -1,0 +1,12 @@
+{
+  "about": "only the connection that tells the news takes pushes, so none is lost on one for a thread or a question",
+  "behaviour": ["lists-8"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"on": "main", "expect": {"method": "_ukai/hello", "params": {"ignores_pushes": false}}},
+    {"include": "parts/open.json"},
+    {"on": "thread", "expect": {"method": "_ukai/hello", "params": {"ignores_pushes": true}}},
+    {"user": "stop_thread", "thread": "CiM7Wiw1Z99zn1uHHFCRj"},
+    {"on": "stop", "expect": {"method": "_ukai/hello", "params": {"ignores_pushes": true}}}
+  ]
+}

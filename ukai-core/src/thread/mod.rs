@@ -77,7 +77,7 @@ use self::{
 };
 use crate::{
     action::{ComposeAction, ThreadAction},
-    connection::{Call, Connection, Heard, NOT_HERE, Question},
+    connection::{Call, Connection, Heard, NOT_HERE, Pushes, Question},
     input::{Screen, Start},
     known::{Known, NOT_CONNECTED},
     part::{Part, Turn, json, read},
@@ -366,7 +366,7 @@ impl Thread {
             let journal = Box::default();
             self.step = Step::Reading { ask, journal };
         } else {
-            self.connection = Some(Connection::open(turn, via));
+            self.connection = Some(Connection::open(turn, via, Pushes::Ignored));
             self.step = Step::Opening;
         }
     }

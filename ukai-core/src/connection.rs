@@ -81,6 +81,13 @@ pub(crate) struct Question {
     pub(crate) params: Raw,
 }
 
+/// What becomes of the pushes that come over a connection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Pushes {
+    Shown,
+    Ignored,
+}
+
 /// A client's connection to a daemon: JSON-RPC 2.0, one message per line. `P` is what an answer is
 /// about. Everything that comes is handed out in the order it came.
 pub(crate) struct Connection<P> {
@@ -93,7 +100,7 @@ pub(crate) struct Connection<P> {
 
 impl<P> Connection<P> {
     /// Says hello. Ask nothing before the welcome.
-    pub(crate) fn open(turn: &mut Turn<'_>, via: Via) -> Self {
+    pub(crate) fn open(turn: &mut Turn<'_>, via: Via, pushes: Pushes) -> Self {
         let stream = turn.out.open(via);
         if matches!(via, Via::Link(_)) {
             turn.out.write(stream, CLIENT);
@@ -102,6 +109,7 @@ impl<P> Connection<P> {
             protocol_version: PROTOCOL_VERSION,
             token: turn.known.token().to_owned(),
             client: turn.known.name().to_owned(),
+            ignores_pushes: pushes == Pushes::Ignored,
         };
         let mut connection = Self {
             stream,

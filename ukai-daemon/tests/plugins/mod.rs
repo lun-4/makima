@@ -539,7 +539,7 @@ fn a_migration_is_pushed() {
     let running = machine
         .start_with(Arc::clone(&store) as Arc<_>, Duration::from_millis(1))
         .unwrap();
-    let mut client = machine.client();
+    let mut client = machine.screen();
     let newer = SqliteStore::open(machine.state().path()).unwrap();
     newer.pretend_newer_schema().unwrap();
     let push = loop {

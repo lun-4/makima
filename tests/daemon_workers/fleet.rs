@@ -8,7 +8,7 @@ use makima_protocol::rpc::Message as Rpc;
 use makima_protocol::rpc::RequestId;
 use serde::de::DeserializeOwned;
 use test_case::test_case;
-use ukai_client::{Client as Ukai, ClientError};
+use ukai_client::{Client as Ukai, ClientError, DaemonFile};
 use ukai_net::test_support::TestRelay;
 use ukai_protocol::{
     Ask, CONFIRM_CODE, CopyInfo, CopyPlan, Enrolled, Event, Hello, Invitation, Message, ModelInfo,
@@ -148,6 +148,20 @@ impl Machine {
 fn connect(place: &Place, name: &str) -> Ukai {
     let mut client = Ukai::connect(&place.state(), name).unwrap();
     client.wait_forever().unwrap();
+    client
+}
+
+/// A client that shows pushes.
+pub(super) fn screen(place: &Place) -> Ukai {
+    let DaemonFile { port, token, .. } = ukai_client::find(&place.state()).unwrap();
+    let hello = Hello {
+        protocol_version: UKAI_VERSION,
+        token,
+        client: PHONE.to_owned(),
+        ignores_pushes: false,
+    };
+    let client = Ukai::connect_with(port, &hello).unwrap();
+    client.wait_at_most(HANG_GUARD).unwrap();
     client
 }
 
@@ -805,7 +819,7 @@ fn fan_out() {
     });
     // Nobody follows the thread, so the clients of both machines are pushed to.
     for machine in [&mut desk, &mut laptop] {
-        let Push { title, thread, .. } = next_push(&mut machine.cli);
+        let Push { title, thread, .. } = next_push(&mut screen(&machine.home.place));
         assert!(title.contains("permission"), "{title}");
         assert_eq!(thread.unwrap().thread, id);
     }
@@ -851,7 +865,7 @@ pub(super) fn a_question() -> Value {
     }] })
 }
 
-fn next_push(client: &mut Ukai) -> Push {
+pub(super) fn next_push(client: &mut Ukai) -> Push {
     loop {
         if let Event::Push(push) = client.next_event().unwrap() {
             return push;
@@ -859,11 +873,12 @@ fn next_push(client: &mut Ukai) -> Push {
     }
 }
 
-/// The newest push of a thread waits for the next client.
+/// The newest push of a thread waits for the next client that shows it, whoever else connects.
 #[test]
 fn a_push_waits_for_a_client() {
     let home = Home::new();
     let host = Host::start(&home.place);
+    let mut command = connect(&home.place, "test");
     let (session, turn) = host.asking(&home);
     turn.finish(ANSWER);
     host.wait_idle(&session);
@@ -873,7 +888,11 @@ fn a_push_waits_for_a_client() {
     host.wait_for(&session, "the permission", |state| {
         matches!(state, ThreadState::Running { working: true, .. })
     });
-    let mut client = connect(&home.place, PHONE);
+    command
+        .request::<Vec<Info>>(&Request::ListThreads {})
+        .unwrap();
+    drop(connect(&home.place, "test"));
+    let mut client = screen(&home.place);
     // The one about the end of the first turn may still be there.
     let push = loop {
         let push = next_push(&mut client);
@@ -1132,6 +1151,7 @@ fn revoke_ends_open_channels() {
         protocol_version: UKAI_VERSION,
         token,
         client: TABLET.to_owned(),
+        ignores_pushes: true,
     };
     let mut device = Ukai::connect_with(port, &hello).unwrap();
     assert_eq!(

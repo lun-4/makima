@@ -201,41 +201,53 @@ struct Shared {
 
 #[derive(Default)]
 pub(crate) struct Clients {
-    outboxes: Mutex<Vec<flume::Sender<String>>>,
+    listeners: Mutex<Vec<Listener>>,
     /// Told to every client that attaches from now on.
     standing: Mutex<Option<Event>>,
     plugins: OnceLock<Plugins>,
-    /// The newest per thread, while there is no client.
+    /// The newest per thread, while no client shows them.
     kept: Mutex<Vec<Push>>,
     /// Connections of devices with a token. Dropping the sender ends one.
     devices: Mutex<Vec<(NodeId, flume::Sender<()>)>>,
 }
 
+/// A client that hears events.
+struct Listener {
+    outbox: flume::Sender<String>,
+    ignores_pushes: bool,
+}
+
 impl Clients {
-    fn attach(&self, outbox: &flume::Sender<String>) {
-        let mut outboxes = self.outboxes.lock_unpoisoned();
+    fn attach(&self, outbox: &flume::Sender<String>, ignores_pushes: bool) {
+        let mut listeners = self.listeners.lock_unpoisoned();
         if let Some(event) = &*self.standing.lock_unpoisoned() {
             send_event(outbox, event);
         }
-        for push in self.kept.lock_unpoisoned().drain(..) {
-            send_event(outbox, &Event::Push(push));
+        if !ignores_pushes {
+            for push in self.kept.lock_unpoisoned().drain(..) {
+                send_event(outbox, &Event::Push(push));
+            }
         }
-        outboxes.push(outbox.clone());
+        listeners.push(Listener {
+            outbox: outbox.clone(),
+            ignores_pushes,
+        });
     }
 
     /// For a connection that carries something else from now on.
     fn detach(&self, outbox: &flume::Sender<String>) {
-        self.outboxes
+        self.listeners
             .lock_unpoisoned()
-            .retain(|other| !other.same_channel(outbox));
+            .retain(|listener| !listener.outbox.same_channel(outbox));
     }
 
-    /// Tells every client, or else the next one.
+    /// Tells every client that shows pushes, or else the next one.
     pub(crate) fn push(&self, push: Push) {
-        let mut outboxes = self.outboxes.lock_unpoisoned();
+        let mut listeners = self.listeners.lock_unpoisoned();
         let event = Event::Push(push.clone());
-        outboxes.retain(|outbox| send_event(outbox, &event));
-        if !outboxes.is_empty() {
+        listeners
+            .retain(|listener| listener.ignores_pushes || send_event(&listener.outbox, &event));
+        if listeners.iter().any(|listener| !listener.ignores_pushes) {
             return;
         }
         let mut kept = self.kept.lock_unpoisoned();
@@ -281,17 +293,17 @@ impl Clients {
         if *event == Event::DirectoryChanged {
             self.tell_plugins(News::Directory);
         }
-        self.outboxes
+        self.listeners
             .lock_unpoisoned()
-            .retain(|outbox| send_event(outbox, event));
+            .retain(|listener| send_event(&listener.outbox, event));
     }
 
     fn announce(&self, event: Event) {
         if let Event::RestartNeeded { message } = &event {
             self.tell_plugins(News::Warning(message.clone()));
         }
-        let mut outboxes = self.outboxes.lock_unpoisoned();
-        outboxes.retain(|outbox| send_event(outbox, &event));
+        let mut listeners = self.listeners.lock_unpoisoned();
+        listeners.retain(|listener| send_event(&listener.outbox, &event));
         *self.standing.lock_unpoisoned() = Some(event);
     }
 }
@@ -648,11 +660,11 @@ async fn attend(
     let known = shared.clone();
     let (greeting, guest) = smol::unblock(move || greet(&hello, door, &known)).await;
     outgoing.send(greeting.into_bytes()).await?;
-    let Some(Guest { name, device }) = guest else {
+    let Some(guest) = guest else {
         return outgoing.finish().await;
     };
     let revoked = async {
-        match &device {
+        match &guest.device {
             Some(revoked) => {
                 let _ = revoked.recv_async().await;
                 Ok(())
@@ -661,7 +673,7 @@ async fn attend(
         }
     };
     revoked
-        .or(converse(incoming, outgoing, &name, &shared))
+        .or(converse(incoming, outgoing, &guest, &shared))
         .await
 }
 
@@ -669,11 +681,11 @@ async fn attend(
 async fn converse(
     mut incoming: Incoming,
     mut outgoing: Outgoing,
-    client: &str,
+    guest: &Guest,
     shared: &Shared,
 ) -> io::Result<()> {
     let (outbox, queue) = flume::bounded::<String>(MAX_QUEUED);
-    shared.clients.attach(&outbox);
+    shared.clients.attach(&outbox, guest.ignores_pushes);
     // Only the list keeps it, so a client that is dropped from there for not reading is hung up on.
     let listed = outbox.downgrade();
     drop(outbox);
@@ -688,7 +700,7 @@ async fn converse(
             while let Some(line) = incoming.next_line(MAX_MESSAGE_BYTES).await? {
                 let answer = match asks_for_channel(&line) {
                     Some((id, machine, thread)) => {
-                        match shared.fleet.open(&machine, &thread, client).await {
+                        match shared.fleet.open(&machine, &thread, &guest.name).await {
                             Ok(pipe) => return Ok(Some((id, pipe))),
                             Err(error) => Some(respond(Some(id), Err(error))),
                         }
@@ -755,6 +767,7 @@ fn parse(request: &RpcRequest) -> Result<Request, serde_json::Error> {
 /// Who said hello.
 struct Guest {
     name: String,
+    ignores_pushes: bool,
     /// Of one that has a token of its own. Closes when that is revoked.
     device: Option<flume::Receiver<()>>,
 }
@@ -838,6 +851,7 @@ fn greet(line: &str, door: Door, shared: &Shared) -> (String, Option<Guest>) {
     };
     let guest = Guest {
         name: hello.client,
+        ignores_pushes: hello.ignores_pushes,
         device,
     };
     (respond(id, Ok(json!(welcome))), Some(guest))
@@ -1042,8 +1056,9 @@ impl<R: Asks<T>, T: Serialize> Written<T> for R {}
 mod tests {
     use std::cell::Cell;
 
+    use serde_json::{from_value, json};
     use ukai_directory::NodeId;
-    use ukai_protocol::StartedThread;
+    use ukai_protocol::{Hello, StartedThread};
 
     use super::{
         AdoptionError, Clients, KEPT_PUSHES, Push, RequestError, RpcError, ThreadError,
@@ -1078,21 +1093,35 @@ mod tests {
         assert!(!connection.unwrap().is_disconnected());
     }
 
+    fn attach(clients: &Clients, ignores_pushes: bool) -> flume::Receiver<String> {
+        let (outbox, events) = flume::unbounded();
+        clients.attach(&outbox, ignores_pushes);
+        events
+    }
+
     #[test]
-    fn the_newest_push_of_a_thread_waits_for_the_next_client() {
+    fn the_newest_push_of_a_thread_waits_for_the_next_client_that_shows_it() {
         let clients = Clients::default();
         clients.push(push("first", "a"));
+        let command = attach(&clients, true);
         clients.push(push("second", "a"));
         clients.push(push("third", "b"));
-        let attach = || {
-            let (outbox, events) = flume::unbounded();
-            clients.attach(&outbox);
-            events.drain().collect::<Vec<String>>()
-        };
-        let events = attach();
-        assert_eq!(events.len(), 2);
-        assert!(events[0].contains("second") && events[1].contains("third"));
-        assert!(attach().is_empty());
+        let screen = attach(&clients, false);
+        clients.push(push("fourth", "b"));
+        let shown: Vec<String> = screen.drain().collect();
+        assert_eq!(shown.len(), 3);
+        for (event, title) in shown.iter().zip(["second", "third", "fourth"]) {
+            assert!(event.contains(title), "{event}");
+        }
+        assert!(command.is_empty());
+        assert!(attach(&clients, false).is_empty());
+    }
+
+    /// Clients from before `ignores_pushes` do not say it.
+    #[test]
+    fn a_client_that_says_nothing_about_pushes_gets_them() {
+        let hello = json!({ "protocol_version": 1, "token": "", "client": "phone" });
+        assert!(!from_value::<Hello>(hello).unwrap().ignores_pushes);
     }
 
     #[test]
@@ -1101,9 +1130,7 @@ mod tests {
         for thread in 0..=KEPT_PUSHES {
             clients.push(push("done", &format!("thread {thread}")));
         }
-        let (outbox, events) = flume::unbounded();
-        clients.attach(&outbox);
-        let events: Vec<String> = events.drain().collect();
+        let events: Vec<String> = attach(&clients, false).drain().collect();
         assert_eq!(events.len(), KEPT_PUSHES);
         assert!(events[0].contains("thread 1\""));
     }

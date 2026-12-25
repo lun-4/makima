@@ -739,7 +739,7 @@ contract! {
 contract! {
     /// Tells the user something, also on a phone.
     here Notify = "notify" for NotifyHost [] {
-        /// Without a client, the newest one per thread waits for the next that connects.
+        /// Without a client that shows it, the newest one per thread waits for the next.
         sync push(push: Push) -> ();
         /// Calls `handler` with warnings of the daemon, such as that it has to be restarted.
         register subscribe(handler: Listener<Warning>);
