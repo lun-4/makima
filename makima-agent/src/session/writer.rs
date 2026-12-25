@@ -309,6 +309,13 @@ impl SessionWriter {
         self.enqueue(Payload::Settle, None).await.map(drop)
     }
 
+    /// Answers whether a handle to this writer is left, without being one.
+    #[cfg(debug_assertions)]
+    pub fn liveness(&self) -> impl Fn() -> bool + use<> {
+        let handle = Arc::downgrade(&self.0);
+        move || handle.strong_count() > 0
+    }
+
     #[cfg(debug_assertions)]
     pub fn append_owned(&self, records: Vec<Record>, guard: SessionPublicationGuard) -> Receipt {
         self.enqueue(Payload::Records(records), Some(guard))

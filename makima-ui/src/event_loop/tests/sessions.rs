@@ -1169,6 +1169,29 @@ fn typing_is_saved_at_once_when_left(leave: fn(&mut EventLoop<'_>) -> Option<Ses
     });
 }
 
+/// A reload hands its tabs over as snapshots and drops the old plugin host.
+/// The views published last lead back to the old session, whose agents hold
+/// handles of that host, and nothing of the two may keep the other.
+#[test]
+fn reload_ends_the_old_session() {
+    let mut harness = RuntimeHarness::new();
+    let runtime = harness.runtime(harness.session_with_message());
+    let mut terminal = test_tty();
+    let mut event_loop = event_loop_on(&mut harness, runtime, &mut terminal);
+    event_loop.publish_views();
+    let old = &event_loop.sessions[0];
+    let writer_lives = old.checkpoint.liveness();
+    let journal = Arc::downgrade(&old.handles.manager_and_root().0.journal());
+    event_loop.sessions[0].app.exit_request = ExitRequest::Reload;
+
+    let report = event_loop.shutdown();
+    assert_eq!(report.tabs.len(), 1);
+    drop((report, harness));
+
+    assert_eq!(journal.strong_count(), 0);
+    assert!(!writer_lives());
+}
+
 /// The last keys before a reload are in no log yet.
 #[test]
 fn reload_keeps_the_draft_of_every_chat() {

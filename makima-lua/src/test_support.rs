@@ -43,7 +43,7 @@ use crate::api::options::PluginOpts;
 use crate::api::timer::next_deadline;
 use crate::api::ui::bar::{BarEntry, BarReader, BarWriter};
 use crate::api::ui::toast::{ToastEntry, ToastEvent, ToastReader, ToastWriter};
-use crate::api::ui::view::FrontendViewStore;
+use crate::api::ui::view::ViewPublisher;
 use crate::api::util::command::{HintEntries, HintReader, HintWriter};
 use crate::orchestration::TrustedTarget;
 use crate::plugin_permissions::PluginPermissions;
@@ -666,7 +666,7 @@ pub(crate) fn hostless_handle(
         modes: Arc::new(ModeRegistry::builtin()),
         tools: Arc::new(ToolRegistry::new()),
         session_options: SessionOptionCatalog::default(),
-        views: FrontendViewStore::default(),
+        views: ViewPublisher::default(),
         command_generations: Arc::default(),
     }
 }

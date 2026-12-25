@@ -127,6 +127,7 @@ These invariants cover the actor, manager and agent frontends as they are curren
 79. Frontends read the shared journal projection and call agent-layer operations. They never write session records or keep a competing session copy. Each session fact has one write path in the agent layer. Event observers do not derive or persist session facts from presentation events.
 80. Isolated questions never enter the actor queue or conversation history. They can run alongside an active turn.
 81. Held input never continues automatically, including during recovery or a mailbox wake. An accepted user submission releases the hold. Cancellation can discard held input.
+82. The plugin host owns the views that the TUI publishes for plugins. The views hold references to agents, and agents hold event handles of the host, so an event handle only writes to the views. A handle that owned them would keep a session alive after `/reload` dropped its host.
 
 ## Lock order
 
