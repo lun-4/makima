@@ -1011,6 +1011,50 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
         Ok(self.graph.request(Intent::Reload(instance))?)
     }
 
+    /// Tries again what an entry and its children are to run, where that failed. Whatever runs as it
+    /// is asked for goes on.
+    pub fn retry(&mut self, entry: &str) -> Result<(), RuntimeError> {
+        let Some(fiber) = self.fibers.get(entry) else {
+            return Ok(());
+        };
+        if fiber.released || fiber.successor.is_some() {
+            return Ok(());
+        }
+        let current = &fiber.current;
+        let is_older = !current.spec.same_activation(&fiber.wanted);
+        if is_older && self.graph.state(current.instance) != Ok(LifecycleState::Quarantined) {
+            self.replace(fiber.wanted.clone())?;
+        }
+        let own = self.fiber(entry)?.current.instance;
+        let children = self
+            .others
+            .iter()
+            .filter(|(_, other)| other.is_child() && other.entry == entry)
+            .map(|(instance, _)| *instance);
+        let failed: Vec<InstanceId> = children
+            .chain([own])
+            .filter(|instance| self.graph.state(*instance) == Ok(LifecycleState::Failed))
+            .collect();
+        for instance in failed {
+            match self.graph.request(Intent::Reload(instance)) {
+                Ok(()) => {}
+                Err(
+                    GraphError::ContractConflict { .. } | GraphError::ContractQuarantined { .. },
+                ) => {
+                    self.waiting.insert(instance);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::retry`] for every entry.
+    pub fn retry_failed(&mut self) -> Result<(), RuntimeError> {
+        let entries: Vec<String> = self.fibers.keys().cloned().collect();
+        entries.iter().try_for_each(|entry| self.retry(entry))
+    }
+
     /// Clears a quarantined entry. It stays idle until its source or the composition changes, and
     /// the entry it displaced serves again, if that may run in its place.
     pub fn force_release(&mut self, entry: &str) -> Result<(), RuntimeError> {

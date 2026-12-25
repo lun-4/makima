@@ -974,6 +974,69 @@ fn a_name_moves_between_a_child_and_its_entry() {
     }
 }
 
+/// It may be a whole entry, a child, or a new source that could not take over.
+#[test_case("BODY" ; "its_entry")]
+#[test_case("context:child(plugin.define { name = 'inner', init = function(context) BODY end })" ; "a_child")]
+fn whoever_lost_a_name_starts_once_it_is_free(place: &str) {
+    let watch = "log:watch(context.owner, { name = 'greets', seen = function() end })";
+    let subject = noting(&place.replace("BODY", watch));
+    let first = noting(watch).replace("'subject'", "'first'");
+    let mut fixture = Fixture::new(sources(&[
+        ("@test/subject", &subject),
+        ("@test/first", &first),
+    ]));
+    fixture.compose(&[journal(), plugin("first")]);
+    let both = [journal(), plugin("first"), plugin("subject")];
+    fixture.compose(&both);
+    let why = diagnostic(&fixture, "subject").unwrap();
+    assert!(why.contains("is registered already"), "{why}");
+
+    fixture.compose(&[journal(), plugin("subject")]);
+
+    assert_eq!(diagnostic(&fixture, "subject"), None);
+    let handlers = fixture.host.handlers(WATCHERS, &[]);
+    assert_eq!(handlers.len(), 1);
+    assert!(handlers[0].entry.starts_with("subject"));
+}
+
+#[test]
+fn a_new_source_that_lost_a_name_takes_over_once_it_is_free() {
+    let watch = "log:watch(context.owner, { name = 'greets', seen = function() end })";
+    let first = noting(watch).replace("'subject'", "'first'");
+    let tree = |subject: &str| sources(&[("@test/subject", subject), ("@test/first", &first)]);
+    let mut fixture = Fixture::new(tree(&noting("log:note('older')")));
+    let both = [journal(), plugin("first"), plugin("subject")];
+    fixture.compose(&both);
+    edit(&mut fixture, &both, tree(&noting(watch)));
+    let why = diagnostic(&fixture, "subject").unwrap();
+    assert!(why.contains("previous source still runs"), "{why}");
+
+    fixture.compose(&[journal(), plugin("subject")]);
+
+    assert_eq!(diagnostic(&fixture, "subject"), None);
+    assert_eq!(fixture.host.handlers(WATCHERS, &[])[0].entry, "subject");
+}
+
+/// What it failed on may have been outside of the composition.
+#[test]
+fn an_entry_that_failed_is_tried_again_on_request() {
+    let mut fixture = Fixture::new(sources(&[("@test/subject", &noting("log:note('here')"))]));
+    let narrow = |allowed: &str| narrowed("test/journal", "lines", allowed);
+    fixture.compose(&[journal(), narrow("elsewhere")]);
+    assert!(diagnostic(&fixture, "subject").is_some());
+    fixture.compose(&[journal(), narrow("here")]);
+    assert!(fixture.lines().is_empty());
+
+    fixture.host.retry_failed().unwrap();
+    fixture.settle();
+
+    assert_eq!(fixture.lines(), ["here"]);
+    assert_eq!(diagnostic(&fixture, "subject"), None);
+    fixture.host.retry_failed().unwrap();
+    fixture.settle();
+    assert!(fixture.lines().is_empty(), "what runs is left alone");
+}
+
 /// A run learns from its call alone who it is, what it may do, and that nobody needs it any more.
 #[test]
 fn a_handler_gets_the_call_that_it_runs_in() {

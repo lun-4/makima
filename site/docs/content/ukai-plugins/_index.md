@@ -228,6 +228,8 @@ makima ukai reload-plugins --watch
 
 This reloads whenever a file in the plugin folder changes. ukai knows which module requires which, and restarts only the entries that a change reaches. The new source starts before the old one stops. If the new one fails in `init`, the old one goes on, and `makima ukai plugins` says that the previous source still runs. The same goes while the source before that could not clean up and still holds a contract: the new one starts after `force-release`.
 
+A plugin that failed is tried again with the next change, with each `makima ukai reload-plugins`, and once a name that another plugin had is free.
+
 ## When something goes wrong
 
 A plugin that never returns is interrupted after a second. One that waits is given up after ten seconds if a new thread or a copy needs its answer, and after two and a half minutes if it runs a command or handles an event. Running threads do not notice. Only what needs the plugin's answer fails, for example a new thread when the spawner hangs.

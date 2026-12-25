@@ -367,7 +367,9 @@ impl Driver {
         if defaults && read(&self.options.config.join(COMPOSITION_FILE)) != Ok(None) {
             return Err(STILL_THERE.to_owned());
         }
-        self.apply(defaults)
+        self.apply(defaults)?;
+        // Without a changed text, only this tries what failed again.
+        self.host.retry_failed().map_err(|error| error.to_string())
     }
 
     /// Polls a call beside everything else, and never longer than `limit`.

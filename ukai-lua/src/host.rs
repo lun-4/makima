@@ -268,6 +268,10 @@ struct State {
     definitions: BTreeMap<(String, u64), Definition>,
     children: BTreeMap<InstanceId, (Definition, Bounds)>,
     registrations: BTreeMap<(ActivationId, EffectId), Registration>,
+    /// Entries that could not have a name of a registry, as another one had it.
+    losers: BTreeMap<String, (&'static str, String)>,
+    /// Those of them whose name is free now.
+    lucky: BTreeSet<String>,
     activations: BTreeMap<u64, (ActivationId, Activation)>,
     effects: BTreeMap<(ActivationId, EffectId), Function>,
     spawned: Vec<(ActivationId, EffectId, Function)>,
@@ -294,6 +298,17 @@ impl State {
             .get_mut(&raw)
             .map(|(id, activation)| (*id, activation))
             .ok_or_else(|| mlua::Error::runtime(ACTIVATION_ENDED))
+    }
+
+    fn let_go(&mut self, key: (ActivationId, EffectId)) {
+        let Some(gone) = self.registrations.remove(&key) else {
+            return;
+        };
+        let name = gone.fields.get(NAME_FIELD);
+        let lucky = self.losers.extract_if(.., |entry, (registry, lost)| {
+            *registry == gone.registry && Some(&*lost) == name && *entry != gone.entry
+        });
+        self.lucky.extend(lucky.map(|(entry, _)| entry));
     }
 
     /// An activation that published everything and still counts as loading.
@@ -444,6 +459,8 @@ impl Host {
             definitions: BTreeMap::new(),
             children: BTreeMap::new(),
             registrations: BTreeMap::new(),
+            losers: BTreeMap::new(),
+            lucky: BTreeSet::new(),
             activations: BTreeMap::new(),
             effects: BTreeMap::new(),
             spawned: Vec::new(),
@@ -585,10 +602,30 @@ impl Host {
             let Some(step) = step else {
                 self.start_spawned();
                 self.forget_ended();
+                if self.retry_lucky()? {
+                    continue;
+                }
                 return Ok(());
             };
             self.run(step, now)?;
         }
+    }
+
+    /// Starts what lost a name that is free now. False if there is nothing like that yet.
+    fn retry_lucky(&self) -> Result<bool, RuntimeError> {
+        let mut state = lock(&self.state);
+        if state.lucky.is_empty() || state.runtime.is_moving() {
+            return Ok(false);
+        }
+        for entry in std::mem::take(&mut state.lucky) {
+            state.runtime.retry(&entry)?;
+        }
+        Ok(true)
+    }
+
+    /// Tries everything again that failed, whatever the reason was.
+    pub fn retry_failed(&mut self) -> Result<(), RuntimeError> {
+        lock(&self.state).runtime.retry_failed()
     }
 
     /// When [`Self::settle`] has to run again even if no task finishes.
@@ -1594,13 +1631,14 @@ fn register(
                 && other.fields.get(NAME_FIELD) == fields.get(NAME_FIELD)
                 && other.entry != entry
         });
-    if taken {
-        return Err(mlua::Error::runtime(format!(
-            "'{}' is registered already",
-            fields.get(NAME_FIELD).map_or("", String::as_str)
-        )));
-    }
     let (owner, _) = state.activation(owner)?;
+    if taken {
+        let name = fields.get(NAME_FIELD).cloned().unwrap_or_default();
+        let refusal = format!("'{name}' is registered already");
+        let loser = state.runtime.owner(owner).unwrap_or_default().to_owned();
+        state.losers.insert(loser, (registry, name));
+        return Err(mlua::Error::runtime(refusal));
+    }
     let effect = state
         .runtime
         .add_effect(owner, EffectKind::Inverse)
@@ -1609,7 +1647,7 @@ fn register(
     let registered = Weak::clone(shared);
     let inverse = lua.create_function(move |_, ()| {
         let state = upgrade(&registered)?;
-        lock(&state).registrations.remove(&key);
+        lock(&state).let_go(key);
         Ok(())
     })?;
     state.effects.insert(key, inverse);
@@ -1617,6 +1655,8 @@ fn register(
         registry,
         contract: contract.to_owned(),
         caller,
+        entry,
+        label,
         fields,
         value,
         failure: None,
@@ -1624,5 +1664,3 @@ fn register(
     state.registrations.insert(key, registration);
     Ok(())
 }
-        entry,
-        label,
