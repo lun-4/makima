@@ -98,7 +98,7 @@ If the machine has no copy yet, the project is copied first, and the thread open
 
 If the thread cannot take a message that waited, for example because its worker does not start, the message stays and the thread shows the reason. Your next message or opening the thread tries again, in order. If the system kills the daemon in the very moment it hands a message over, the agent may get that message twice. It never gets lost.
 
-`Ctrl+R` in the list of models asks the providers again. Otherwise the list may be an hour old.
+`Ctrl+R` in the list of models asks the providers again. Otherwise the list may be a minute old, but a login or a logout shows at once.
 
 A thread stays on its machine and in its project for good. The row at the top says which.
 

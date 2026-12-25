@@ -6,12 +6,13 @@
 use std::{
     collections::BTreeMap,
     ffi::OsStr,
+    fs,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use event_listener::{Event, EventListener};
@@ -27,6 +28,7 @@ use makima_protocol::{
     },
 };
 use makima_storage::{
+    auth::AUTH_DIR,
     halt::halt_at,
     sessions::{OFFLOAD_DIR, SESSIONS_DIR},
     store::{LeaseToken, OwnedSession},
@@ -53,7 +55,7 @@ use crate::{
 /// How long a worker stays without a client and without work.
 pub const IDLE_LIMIT: Duration = Duration::from_secs(15 * 60);
 /// How long a list of models is good for.
-pub const MODELS_LIFETIME: Duration = Duration::from_secs(60 * 60);
+pub const MODELS_LIFETIME: Duration = Duration::from_secs(60);
 /// How long a thread that was not continued waits for the next try at most. It starts with the time
 /// between two looks for idle workers.
 const LONGEST_RETRY: Duration = Duration::from_secs(10 * 60);
@@ -225,6 +227,7 @@ type Happened = flume::Sender<(String, Happening)>;
 struct Models {
     entries: Vec<ModelEntry>,
     listed_ms: u64,
+    logins: Option<SystemTime>,
 }
 
 /// Holds the gate of a thread until the last clone is gone.
@@ -662,12 +665,15 @@ impl Threads {
         Ok(())
     }
 
-    /// The models of this machine's providers, listed again when `refresh` asks for it or the last
-    /// time is an hour ago.
+    /// The models of this machine's providers, listed again when `refresh` asks for it, somebody
+    /// logged in or out since, or the last time is a minute ago: a check of a login may have failed
+    /// then, or a key be there now.
     pub async fn models(&self, refresh: bool) -> Result<Vec<ModelEntry>, ThreadError> {
         let mut models = self.0.models.lock().await;
         let now = (self.0.state.now)();
+        let logins = self.logins_changed().await;
         if let Some(known) = models.as_ref().filter(|_| !refresh)
+            && known.logins == logins
             && u128::from(now.saturating_sub(known.listed_ms)) < MODELS_LIFETIME.as_millis()
         {
             return Ok(known.entries.clone());
@@ -683,10 +689,22 @@ impl Threads {
                 *models = Some(Models {
                     entries: entries.clone(),
                     listed_ms: now,
+                    logins,
                 });
                 Ok(entries)
             }
         }
+    }
+
+    /// When a login was last saved or removed: each replaces a file in that folder.
+    async fn logins_changed(&self) -> Option<SystemTime> {
+        let folder = self.0.workers.state.join(AUTH_DIR);
+        smol::unblock(move || {
+            fs::metadata(folder)
+                .and_then(|folder| folder.modified())
+                .ok()
+        })
+        .await
     }
 
     /// Asks a worker that is there for nothing else.

@@ -43,6 +43,7 @@ use makima_agent::RESTART_TOOL_INTERRUPTION;
 use makima_domain::id::MakimaId;
 use makima_protocol::hello::{PROTOCOL_VERSION, UNSUPPORTED_PROTOCOL_VERSION, WRONG_TOKEN};
 use makima_protocol::method::{HELLO, JOURNAL, QUESTION, SUBSCRIBE};
+use makima_storage::auth::AUTH_DIR;
 use makima_storage::session_lock::{self, STALE_AFTER};
 use makima_storage::store::sqlite::DB_FILE;
 use makima_storage::store::{LeaseToken, SqliteStore, Store, StoreError, UkaiStore};
@@ -1571,16 +1572,27 @@ fn models() {
     );
 
     let providers = home.place.config().join("providers.toml");
-    let renamed = fs::read_to_string(&providers)
-        .unwrap()
-        .replace("slow", "fast");
-    fs::write(providers, renamed).unwrap();
+    let before = fs::read_to_string(&providers).unwrap();
+    fs::write(&providers, before.replace("slow", "fast")).unwrap();
     home.set_init("");
     let listed = list(false).unwrap();
     assert!(
         listed
             .iter()
             .any(|entry| entry.model.to_string() == "mock/fast")
+    );
+
+    fs::write(&providers, &before).unwrap();
+    assert_eq!(list(false).unwrap(), listed, "they were listed just now");
+    let logins = home.place.state().path().join(AUTH_DIR);
+    fs::create_dir_all(&logins).unwrap();
+    fs::write(logins.join("mock.json"), "{}").unwrap();
+    let listed = list(false).unwrap();
+    assert!(
+        listed
+            .iter()
+            .any(|entry| entry.model.to_string() == "mock/slow"),
+        "somebody logged in: {listed:?}"
     );
     assert!(
         host.threads.list().is_empty(),
