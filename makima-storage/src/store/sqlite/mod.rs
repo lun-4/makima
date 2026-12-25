@@ -208,6 +208,11 @@ impl SqliteStore {
     pub fn open_with_clock(root: &Path, clock: Clock) -> Result<Self, StoreError> {
         fs::create_dir_all(root)?;
         let path = root.join(DB_FILE);
+        ukai::create_private_file(&path)?;
+        // Everything that was ever said is in there, and what tools printed.
+        if let Err(error) = ukai::keep_files_private(&path) {
+            warn!(%error, "other users may read the sessions");
+        }
         let mut write = connection::open(&path, Role::Write)?;
         migrations::migrate(&mut write, migrations::MIGRATIONS)?;
         let store = Self {

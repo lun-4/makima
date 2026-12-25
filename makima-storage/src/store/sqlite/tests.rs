@@ -170,6 +170,24 @@ fn non_live_sessions_are_hidden(phase: &str) {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn nobody_else_reads_the_sessions() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mode = |name: &str| {
+        let metadata = fs::metadata(dir.path().join(name)).unwrap();
+        metadata.permissions().mode() & 0o777
+    };
+    let store = SqliteStore::open(dir.path()).unwrap();
+    assert_eq!(mode(DB_FILE), 0o600);
+    assert_eq!(mode(&format!("{DB_FILE}-wal")), 0o600);
+    drop(store);
+    fs::set_permissions(dir.path().join(DB_FILE), fs::Permissions::from_mode(0o644)).unwrap();
+    let _store = SqliteStore::open(dir.path()).unwrap();
+    assert_eq!(mode(DB_FILE), 0o600);
+}
+
 #[test]
 fn rewriting_session_is_hidden_until_its_head_is_read() {
     let dir = tempfile::tempdir().unwrap();

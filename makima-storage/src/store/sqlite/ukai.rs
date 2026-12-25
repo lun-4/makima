@@ -1,11 +1,9 @@
 //! `ukai.db`: what a ukai daemon keeps apart from the sessions, in a directory of its own. Every
 //! write is on disk before it returns, because peers and workers act on the answer.
 
-use std::fs::{self, OpenOptions};
-use std::io::ErrorKind;
+use std::fs::{self, Metadata, OpenOptions};
+use std::io::{self, ErrorKind};
 use std::path::Path;
-#[cfg(unix)]
-use std::path::PathBuf;
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -530,7 +528,7 @@ fn create_private_dir(root: &Path) -> Result<(), StoreError> {
 }
 
 /// SQLite gives its WAL files the mode of the database.
-fn create_private_file(path: &Path) -> Result<(), StoreError> {
+pub(super) fn create_private_file(path: &Path) -> Result<(), StoreError> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -547,42 +545,50 @@ fn create_private_file(path: &Path) -> Result<(), StoreError> {
 
 /// Takes away what others may do with the folder and the files of the database. A restored backup
 /// may have come back readable for everybody, and the node's key is in there.
-#[cfg(unix)]
 fn keep_private(root: &Path) -> Result<(), StoreError> {
-    use std::os::unix::fs::PermissionsExt;
-    const OTHERS: u32 = 0o077;
-    let files = ["", "-wal", "-shm"].map(|suffix| root.join(format!("{UKAI_DB_FILE}{suffix}")));
-    for path in [root].into_iter().chain(files.iter().map(PathBuf::as_path)) {
-        // The folder may be elsewhere. A link in it leads to something that is not ukai's to change.
-        let metadata = match path == root {
-            true => fs::metadata(path),
-            false => fs::symlink_metadata(path),
-        };
-        let mode = match metadata {
-            Ok(metadata) if metadata.is_symlink() => {
-                warn!(path = %path.display(), "this is a link, and who may read what it leads to stays as it is");
-                continue;
-            }
-            Ok(metadata) => metadata.permissions().mode(),
-            Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        };
-        if mode & OTHERS == 0 {
-            continue;
-        }
-        warn!(path = %path.display(), "others could read what only you may, closing it");
-        fs::set_permissions(path, fs::Permissions::from_mode(mode & !OTHERS)).map_err(|error| {
-            StoreError::Io(format!(
-                "{} is open to other users, and that cannot be changed: {error}",
-                path.display()
-            ))
-        })?;
+    // The folder may be elsewhere.
+    close_to_others(root, fs::metadata(root))?;
+    keep_files_private(&root.join(UKAI_DB_FILE))
+}
+
+pub(super) fn keep_files_private(database: &Path) -> Result<(), StoreError> {
+    for suffix in ["", "-wal", "-shm"] {
+        let mut path = database.as_os_str().to_owned();
+        path.push(suffix);
+        let path = Path::new(&path);
+        close_to_others(path, fs::symlink_metadata(path))?;
     }
     Ok(())
 }
 
+#[cfg(unix)]
+fn close_to_others(path: &Path, metadata: io::Result<Metadata>) -> Result<(), StoreError> {
+    use std::os::unix::fs::PermissionsExt;
+    const OTHERS: u32 = 0o077;
+    let mode = match metadata {
+        // It leads to something that is not ours to change.
+        Ok(metadata) if metadata.is_symlink() => {
+            warn!(path = %path.display(), "this is a link, and who may read what it leads to stays as it is");
+            return Ok(());
+        }
+        Ok(metadata) => metadata.permissions().mode(),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if mode & OTHERS == 0 {
+        return Ok(());
+    }
+    warn!(path = %path.display(), "others could read what only you may, closing it");
+    fs::set_permissions(path, fs::Permissions::from_mode(mode & !OTHERS)).map_err(|error| {
+        StoreError::Io(format!(
+            "{} is open to other users, and that cannot be changed: {error}",
+            path.display()
+        ))
+    })
+}
+
 #[cfg(not(unix))]
-fn keep_private(_root: &Path) -> Result<(), StoreError> {
+fn close_to_others(_path: &Path, _metadata: io::Result<Metadata>) -> Result<(), StoreError> {
     Ok(())
 }
 
