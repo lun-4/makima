@@ -190,8 +190,8 @@ impl AgentManagerHandle {
             .map_err(|error| ManagerError::InvalidGraph(error.to_string()))
     }
 
-    /// Settles the root's started turns as interrupted and holds the input
-    /// of those that never started, so it waits for the user.
+    /// Settles the root's started turns as interrupted. Input that none of them
+    /// took is held, so it waits for the user.
     pub fn suppress_root_continuations(&self) -> Result<usize, ManagerError> {
         let root = self.root_id()?;
         self.settle_pending_continuations(root, true, |turn| {
@@ -356,6 +356,19 @@ impl AgentManagerHandle {
                     Ok::<_, ManagerError>((parent, label, work))
                 })
                 .transpose()?;
+            let messages = if hold_unstarted {
+                scope.hold_joined_input(&turn)
+            } else {
+                Vec::new()
+            };
+            let messages = messages
+                .into_iter()
+                .map(|change| JournalChange {
+                    agent: Some(agent_id),
+                    generation: scope.generation,
+                    change,
+                })
+                .collect();
             let terminal = self
                 .0
                 .journal
@@ -364,7 +377,7 @@ impl AgentManagerHandle {
                     result.clone(),
                     self.0.result_store.lock_unpoisoned().clone(),
                     scope.generation,
-                    Vec::new(),
+                    messages,
                 )
                 .map_err(|error| ManagerError::Persistence(error.to_string()))?;
             if let Some((parent, label, work)) = report {

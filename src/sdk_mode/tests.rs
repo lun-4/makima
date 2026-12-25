@@ -7,7 +7,7 @@ use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 use super::*;
 use makima_agent::MovedBy;
 use makima_agent::TurnOutcome;
-use makima_agent::actor::{ActorLifecycle, ActorStatus};
+use makima_agent::actor::{ActorCheckpoint, ActorLifecycle, ActorStatus};
 use makima_agent::actor::{ConfigChange, ConfigPatch};
 use makima_agent::manager::{AgentResidency, GraphLifecycle};
 use makima_agent::session::coordinator::{SessionCheckpoint, SessionCheckpointKind};
@@ -58,6 +58,7 @@ use test_case::test_case;
 const TURN_COST: f64 = 0.25;
 const COMPACTION_COST: f64 = 0.5;
 const SDK_UNAUTHORIZED_STATUS: u16 = 401;
+const PROVIDER_GONE: &str = "provider gone";
 const SDK_AUTH_RESULT_TIMEOUT: &str = "SDK did not report a result after HTTP 401";
 const SDK_ERROR_RESULT_SUBTYPE: &str = "error_during_execution";
 const SDK_NESTED_TOOL: &str = "sdk_nested_task";
@@ -1280,7 +1281,8 @@ fn idle_params() -> InteractiveParams {
     }
 }
 
-/// Parks every request until the test releases it, then answers.
+/// Parks every request until the test releases it, then answers. Fails once
+/// the test drops the release.
 struct GatedProvider {
     entered: Sender<()>,
     release: Receiver<()>,
@@ -1301,7 +1303,12 @@ impl Provider for GatedProvider {
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
             self.entered.send_async(()).await.unwrap();
-            self.release.recv_async().await.unwrap();
+            self.release
+                .recv_async()
+                .await
+                .map_err(|_| AgentError::Config {
+                    message: PROVIDER_GONE.into(),
+                })?;
             let text = SDK_GATED_REPLY.to_owned();
             events
                 .send(ProviderEvent::TextDelta { text: text.clone() })
@@ -1388,6 +1395,17 @@ fn sdk_session(
     entering: Receiver<()>,
     release: Sender<()>,
 ) -> PendingSdkSession {
+    let session = idle_sdk_session(params, provider, entering, release);
+    session.admit();
+    session
+}
+
+fn idle_sdk_session(
+    params: InteractiveParams,
+    provider: Arc<dyn Provider>,
+    entering: Receiver<()>,
+    release: Sender<()>,
+) -> PendingSdkSession {
     let handle = headless::spawn_interactive_with_binding(
         params,
         Box::new(move |model| Box::pin(async move { Ok(PreparedProvider { model, provider }) })),
@@ -1415,7 +1433,7 @@ fn sdk_session(
         terminal_run_id: None,
     }
     .spawn(handle.events.subscribe());
-    let session = PendingSdkSession {
+    PendingSdkSession {
         handle,
         coordinator,
         shared,
@@ -1423,9 +1441,160 @@ fn sdk_session(
         out_rx,
         entering,
         release,
+    }
+}
+
+/// The turn that handles the report of a subagent has no user message of its
+/// own. A message that joins it gets the one result of that turn, and the next
+/// message gets its own.
+#[test_case(false ; "completed")]
+#[test_case(true ; "interrupted")]
+fn a_message_that_joins_the_turn_of_a_report_gets_its_result(interrupt: bool) {
+    const REPORT: &str = "report of the subagent";
+    let (entered, entering) = flume::bounded(1);
+    let (release, released) = flume::unbounded();
+    let provider = Arc::new(GatedProvider {
+        entered,
+        release: released,
+    });
+    let session = idle_sdk_session(idle_params(), provider, entering, release);
+    let root = smol::block_on(session.handle.initialized_root()).unwrap();
+    let actor = root.actor().unwrap();
+    actor.receive_report(REPORT).unwrap();
+    session.entering.recv_timeout(HANG_GUARD).unwrap();
+    let turn = actor.latest_ticket().unwrap().turn_id();
+
+    let message = AgentInput::new(SDK_ROOT_PROMPT.into(), Vec::new());
+    let admitted = smol::block_on(admit_sdk_turn(&session.shared, &session.handle, message));
+    assert_eq!(admitted, Ok(true));
+    assert_eq!(actor.latest_ticket().unwrap().turn_id(), turn);
+    let requests = if interrupt {
+        cancel_sdk_work(&session.shared);
+        0
+    } else {
+        session.release.send(()).unwrap();
+        session.entering.recv_timeout(HANG_GUARD).unwrap();
+        session.release.send(()).unwrap();
+        2
     };
+    let result = session.next_result();
+    assert_eq!(result["is_error"], interrupt);
+    assert_eq!(result["num_turns"], requests);
+    assert!(session.shared.lock_unpoisoned().work.is_empty());
+
     session.admit();
-    session
+    session.release.send(()).unwrap();
+    let next = session.next_result();
+    assert_eq!(next["is_error"], false);
+    assert_eq!(next["num_turns"], 1);
+}
+
+/// Two messages join the turn of a report and wait when the provider answers
+/// or fails. Together they get the one result of the turn, and a failure
+/// leaves them in the history.
+#[test_case(false ; "answered")]
+#[test_case(true ; "provider_fails")]
+fn messages_that_join_the_turn_of_a_report_share_one_result(fails: bool) {
+    const REPORT: &str = "report of the subagent";
+    const MESSAGES: [&str; 2] = ["first message", "second message"];
+    let (entered, entering) = flume::bounded(1);
+    let (release, released) = flume::unbounded();
+    let provider = Arc::new(GatedProvider {
+        entered,
+        release: released,
+    });
+    let mut session = idle_sdk_session(idle_params(), provider, entering, release);
+    let root = smol::block_on(session.handle.initialized_root()).unwrap();
+    let actor = root.actor().unwrap();
+    actor.receive_report(REPORT).unwrap();
+    session.entering.recv_timeout(HANG_GUARD).unwrap();
+    let turn = actor.latest_ticket().unwrap();
+    for message in MESSAGES {
+        let message = AgentInput::new(message.into(), Vec::new());
+        let admitted = smol::block_on(admit_sdk_turn(&session.shared, &session.handle, message));
+        assert_eq!(admitted, Ok(true));
+        assert_eq!(actor.latest_ticket().unwrap().turn_id(), turn.turn_id());
+    }
+    if fails {
+        session.release = flume::unbounded().0;
+    } else {
+        session.release.send(()).unwrap();
+        session.entering.recv_timeout(HANG_GUARD).unwrap();
+        session.release.send(()).unwrap();
+    }
+    let result = session.next_result();
+    assert_eq!(result["is_error"], fails);
+    let history = actor.committed_history();
+    let kept: Vec<_> = history
+        .iter()
+        .filter_map(|message| message.display_text.as_deref())
+        .collect();
+    assert_eq!(kept, MESSAGES);
+
+    session.admit();
+    if !fails {
+        session.release.send(()).unwrap();
+    }
+    let next = session.next_result();
+    assert_eq!(next["is_error"], fails);
+    assert_eq!(next["num_turns"], u32::from(!fails));
+}
+
+/// A turn that handles a report has nothing to say before it starts. Cancelled
+/// by then, it gives one result to a message that joined it, and is not
+/// mentioned to a client that sent none.
+#[test_case(true ; "message_joined")]
+#[test_case(false ; "no_message")]
+fn a_report_turn_cancelled_before_it_starts_has_a_result_only_for_a_message(joined: bool) {
+    const REPORT: &str = "report of the subagent";
+    let (entered, entering) = flume::bounded(1);
+    let (release, released) = flume::unbounded();
+    let provider = Arc::new(GatedProvider {
+        entered,
+        release: released,
+    });
+    let session = idle_sdk_session(idle_params(), provider, entering, release);
+    let root = smol::block_on(session.handle.initialized_root()).unwrap();
+    let actor = root.actor().unwrap();
+    let (popped, start) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
+    actor.receive_report(REPORT).unwrap();
+    popped.recv_timeout(HANG_GUARD).unwrap();
+    let turn = actor.latest_ticket().unwrap();
+    if joined {
+        let message = AgentInput::new(SDK_ROOT_PROMPT.into(), Vec::new());
+        let admitted = smol::block_on(admit_sdk_turn(&session.shared, &session.handle, message));
+        assert_eq!(admitted, Ok(true));
+        assert_eq!(actor.latest_ticket().unwrap().turn_id(), turn.turn_id());
+        cancel_sdk_work(&session.shared);
+    } else {
+        actor.cancel_turn(turn.turn_id()).unwrap();
+    }
+    start.send(()).unwrap();
+    let outcome = smol::block_on(turn.wait());
+    assert!(matches!(outcome, TurnOutcome::Cancelled { .. }));
+
+    // The report was not taken, so it starts another turn.
+    session.entering.recv_timeout(HANG_GUARD).unwrap();
+    session.release.send(()).unwrap();
+    if joined {
+        let result = session.next_result();
+        assert_eq!(result["is_error"], true);
+        assert_eq!(result["num_turns"], 0);
+    }
+    let mut lines = Vec::new();
+    while lines
+        .last()
+        .is_none_or(|line: &Value| line["type"] != "result")
+    {
+        let line = session.out_rx.recv_timeout(HANG_GUARD).unwrap();
+        lines.push(serde_json::from_str(&line).unwrap());
+    }
+    let [answer, result] = &lines[..] else {
+        panic!("the other turn has one answer and one result: {lines:?}");
+    };
+    assert_eq!(answer["type"], "assistant");
+    assert_eq!(result["is_error"], false);
+    assert_eq!(result["num_turns"], 1);
 }
 
 impl PendingSdkSession {
