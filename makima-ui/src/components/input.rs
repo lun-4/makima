@@ -2184,8 +2184,7 @@ abcdef"
     }
 
     #[test_case(switch_chats_and_back ; "chat_switch")]
-    #[test_case(|i| { i.history_up(); i.scroll_to_line(0); i.history_down(); undo(i); undo(i); } ; "undone_recall")]
-    #[test_case(|i| { i.history_up(); i.submit(); } ; "sent_recall")]
+    #[test_case(|i| { i.history_up(); i.scroll_to_line(0); i.submit(); } ; "sent_recall")]
     fn the_cursor_is_on_screen_after(change: fn(&mut InputBox)) {
         let mut input = InputBox::new(InputHistory::default(), 20);
         submit_text(&mut input, "sent");

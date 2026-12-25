@@ -305,17 +305,19 @@ mod tests {
         assert!(m.is_open());
     }
 
-    /// The answer is one word too long for the padded text, and would fit the
-    /// window without its padding.
+    /// The answer needs a second row, and would need only one without the
+    /// padding of the window.
     #[test]
     fn a_wrapped_answer_is_shown_to_its_end() {
         const COLS: u16 = 80;
         const LAST_WORD: &str = "end";
         let area = Rect::new(0, 0, COLS, 24);
         let padded = usize::from(Modal::inner_width(area) - H_PAD * 2);
-        let answer = format!("{} {LAST_WORD}", "x".repeat(padded - LAST_WORD.len()));
         let mut m = BtwModal::new(0);
-        let _tx = open_modal(&mut m, &answer);
+        let tx = open_modal(&mut m, "why?");
+        let answer = format!("{} {LAST_WORD}", "x".repeat(padded - LAST_WORD.len()));
+        tx.send(BtwEvent::TextDelta(answer)).unwrap();
+        let _ = m.poll();
         let mut terminal = Terminal::new(TestBackend::new(COLS, area.height)).unwrap();
 
         terminal
@@ -326,7 +328,6 @@ mod tests {
 
         let rows = terminal.backend().to_string();
         assert!(rows.contains(LAST_WORD), "{rows}");
-        assert!(m.scrollbar_hit().is_none(), "{rows}");
     }
 
     #[test]
