@@ -37,6 +37,8 @@ const BOOM_TOOL: &str = "boom";
 const BOOM_ERR: &str = "stub tool exploded";
 const PARTIAL_TOOL: &str = "partial";
 const PARTIAL_ERR: &str = "half the output [cancelled by user after 3s, output above is partial]";
+const CUT_TOOL: &str = "cut";
+const STUCK_TOOL: &str = "stuck";
 const SPIN_TOOL: &str = "spin";
 /// How long a `parkjob` child sits in an await that ignores the token, like a
 /// child tool mid-request. It only has to outlast the cancel that follows its
@@ -84,6 +86,17 @@ makima.agent.call_tool = function(ctx, name, input, opts)
     makima.notify("@STARTED@" .. name)
     makima.fn.jobwait(assert(makima.fn.jobstart("sleep @PARK_SECS@")))
     return nil, "@PARTIAL_ERR@"
+  elseif name == "cut" then
+    -- Comes back once the cancel reaches it, as bash does.
+    makima.notify("@STARTED@" .. name)
+    return nil, makima.async.await(1, function(done)
+      makima.async.on_cancel(function()
+        done("@PARTIAL_ERR@")
+      end)
+    end)
+  elseif name == "stuck" then
+    makima.notify("@STARTED@" .. name)
+    makima.async.await(1, function() end)
   elseif name == "spin" then
     -- Never yields, so nothing but the watchdog can end it.
     makima.notify("@STARTED@" .. name)
@@ -316,6 +329,31 @@ fn cancel_mid_flight_reports_every_call_as_it_ended() {
         .result
         .recv_timeout(BATCH_RESULT_TIMEOUT)
         .expect("batch must settle instead of hanging on its cancelled children");
+    assert_eq!(settled, Err(expected));
+}
+
+/// The host stops waiting for a call that ignores the cancel. What the other
+/// calls brought until then must not go with it.
+#[test]
+fn a_call_that_never_ends_does_not_take_the_output_of_the_others() {
+    let batch = start_batch(json!([
+        { "tool": CUT_TOOL, "parameters": {} },
+        { "tool": STUCK_TOOL, "parameters": {} },
+    ]));
+    batch.wait_for(&[CUT_TOOL, STUCK_TOOL]);
+
+    batch.trigger.cancel();
+
+    let expected = format!(
+        "{}{}{}",
+        section(CUT_TOOL, &format!("{ERROR_PREFIX}{PARTIAL_ERR}")),
+        section(STUCK_TOOL, &format!("{ERROR_PREFIX}{CANCELLED_ERROR}")),
+        summary_mixed(0, 2, 2)
+    );
+    let settled = batch
+        .result
+        .recv_timeout(BATCH_RESULT_TIMEOUT)
+        .expect("the host must give up on a call that never ends");
     assert_eq!(settled, Err(expected));
 }
 

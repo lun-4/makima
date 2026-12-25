@@ -187,10 +187,14 @@ function Batch:run_child(c, ctx)
   -- The sweep may have settled this child mid-call. How the call ended is
   -- worth more than the sweep's bare reason: it brings the partial output, or
   -- a success that must not read as work that was never done.
+  local swept = c.swept
   if err then
     self:settle(c, STATUS.ERROR, err)
   else
     self:settle(c, STATUS.SUCCESS, text)
+  end
+  if swept then
+    ctx:finish(self:reply())
   end
 end
 
@@ -218,6 +222,7 @@ function Batch:run(ctx)
   end
   -- The finish covers the case where the host gives up on the whole handler:
   -- the model still gets per-child results rather than a bare "cancelled".
+  -- Each child that comes back later replaces it with a fuller one.
   -- The reason is the model's only clue why the children stopped: a
   -- deadline must not read as an Esc it can never retry its way out of.
   makima.async.on_cancel(function(reason)

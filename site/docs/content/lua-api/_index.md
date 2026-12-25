@@ -1946,6 +1946,9 @@ tools (like `read`, `bash`, `glob`) from Lua without going through the LLM.
 The call shows up under yours, with its own status and output. Say what such
 calls are to your tool with `children` in `register_tool`.
 
+Cancelling your tool cancels the call too. You still get its result, with the
+output so far, but you cannot start another call.
+
 **Parameters:**
 
 - `{ctx}` ([`LuaCtx`](#LuaCtx)) Agent context.
@@ -3232,7 +3235,9 @@ after the wait is too late to reach the screen.
 The callback receives the reason (`"cancelled"` or `"timeout"`) and may
 still call `ctx:finish`; the host prefers that reply over the generic
 cancelled/timeout error. Mark it `is_error = true` and end it with a
-marker, so the model knows the output it gets is cut short.
+marker, so the model knows the output it gets is cut short. After a
+cancel the host waits up to 5 seconds for your handler to return. Until
+then, each further `ctx:finish` replaces the reply before it.
 
 The callback runs outside your coroutine, so it must not yield. It
 fires at most once, immediately if the task is already cancelled. An
