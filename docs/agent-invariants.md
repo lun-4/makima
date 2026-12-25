@@ -128,6 +128,7 @@ These invariants cover the actor, manager and agent frontends as they are curren
 80. Isolated questions never enter the actor queue or conversation history. They can run alongside an active turn.
 81. Held input never continues automatically, including during recovery or a mailbox wake. An accepted user submission releases the hold. Cancellation can discard held input. A parent does not wait for a child's held turn, also when the hold arrives during the wait. It still waits for every other turn of that child.
 82. The plugin host owns the views that the TUI publishes for plugins. The views hold references to agents, and agents hold event handles of the host, so an event handle only writes to the views. A handle that owned them would keep a session alive after `/reload` dropped its host.
+83. What the plugin host keeps of a tool call or another task after its end does not lead to the agent, its turn or its journal. The host keeps the last tool calls so that their output answers clicks, which is longer than a session may live. The state that a plugin's agent keeps for its turns never holds the actor, because the actor holds that state.
 
 ## Lock order
 
