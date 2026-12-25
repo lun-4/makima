@@ -267,12 +267,7 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
             ..
         }) => {
             let storage = StateDir::resolve().context("resolve state directory")?;
-            ukai::membership(
-                action,
-                &storage,
-                &mut io::stdin().lock(),
-                &mut io::stdout().lock(),
-            )?;
+            ukai::on_stdio(|input, out| ukai::membership(action, &storage, input, out))?;
         }
         Some(Command::Daemon {
             listen,
@@ -312,12 +307,7 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
             action: Some(action),
         }) => {
             let storage = StateDir::resolve().context("resolve state directory")?;
-            ukai::run(
-                action,
-                &storage,
-                &mut io::stdin().lock(),
-                &mut io::stdout().lock(),
-            )?;
+            ukai::on_stdio(|input, out| ukai::run(action, &storage, input, out))?;
         }
         Some(Command::Storage { action }) => {
             let storage = StateDir::resolve().context("resolve state directory")?;

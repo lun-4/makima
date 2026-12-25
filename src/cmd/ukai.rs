@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, IsTerminal, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -303,6 +303,23 @@ pub fn run(
     Ok(())
 }
 
+/// Text from models, tools and other machines, on its way to a terminal, which would obey control
+/// characters in it.
+struct Shown<W>(W);
+
+impl<W: Write> Write for Shown<W> {
+    /// Gets whole pieces of text, so no character is cut in two.
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0
+            .write_all(harmless(&String::from_utf8_lossy(bytes)).as_bytes())?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
 fn threads(
     client: &mut Client,
     action: ThreadAction,
@@ -488,10 +505,10 @@ fn thread_line(thread: &ThreadInfo, nodes: &[NodeInfo]) -> String {
         ThreadState::Idle => thread.jobs_only().unwrap_or_else(|| "idle".to_owned()),
         ThreadState::Working => "working".to_owned(),
         ThreadState::Waiting { .. } => "waits for you".to_owned(),
-        ThreadState::Failed { reason } => format!("failed: {reason}"),
+        ThreadState::Failed { reason } => format!("failed: {}", one_line(reason)),
     };
     let on = name_of(&thread.machine, nodes);
-    format!("{}  {on}  {state}  {}", thread.id, thread.title)
+    format!("{}  {on}  {state}  {}", thread.id, one_line(&thread.title))
 }
 
 /// Everything that can be wrong with the user's plugins without running them.
@@ -573,6 +590,35 @@ fn entry_lines(entry: &EntryInfo) -> Vec<String> {
     let diagnostic = entry.diagnostic.iter().flat_map(|text| text.lines());
     lines.extend(diagnostic.map(|line| format!("  {line}")));
     lines
+}
+
+fn harmless(text: &str) -> String {
+    let is_shown = |char: &char| !char.is_control() || matches!(char, '\n' | '\t');
+    text.chars().filter(is_shown).collect()
+}
+
+/// A name from another machine takes one line.
+fn one_line(name: &str) -> String {
+    name.lines().collect::<Vec<_>>().join(" ")
+}
+
+/// Runs a command on stdin and stdout. A pipe gets every text as it is.
+pub fn on_stdio(
+    command: impl FnOnce(&mut dyn BufRead, &mut dyn Write) -> Result<()>,
+) -> Result<()> {
+    let (mut input, mut out) = (io::stdin().lock(), io::stdout().lock());
+    let done = match out.is_terminal() {
+        true => command(&mut input, &mut Shown(out)),
+        false => command(&mut input, &mut out),
+    };
+    done.map_err(|error| {
+        let said = format!("{error:#}");
+        let shown = harmless(&said);
+        match io::stderr().is_terminal() && shown != said {
+            true => Report::msg(shown),
+            false => error,
+        }
+    })
 }
 
 /// `makima daemon enroll` and `makima daemon revoke`.
@@ -660,11 +706,9 @@ fn impact_lines(
     lines
 }
 
-fn name_of<'a>(id: &str, nodes: &'a [NodeInfo]) -> &'a str {
-    nodes
-        .iter()
-        .find(|node| node.id == id)
-        .map_or(UNKNOWN_NODE, |node| &node.name)
+fn name_of(id: &str, nodes: &[NodeInfo]) -> String {
+    let node = nodes.iter().find(|node| node.id == id);
+    node.map_or_else(|| UNKNOWN_NODE.to_owned(), |node| one_line(&node.name))
 }
 
 fn project(
@@ -826,7 +870,7 @@ fn plan_line(plan: &CopyPlan, to: &str, nodes: &[NodeInfo]) -> String {
 
 fn print_warnings(plan: &CopyPlan) {
     for warning in &plan.warnings {
-        eprintln!("warning: {warning}");
+        eprintln!("warning: {}", harmless(warning));
     }
 }
 
@@ -858,18 +902,20 @@ fn absolute(path: &Path) -> Result<String> {
 }
 
 fn node_line(node: &NodeInfo) -> String {
-    let status = match (node.this, node.online) {
-        (true, _) => "this machine",
-        (false, true) => "online",
-        (false, false) => "offline",
+    let status = match (&node.problem, node.this, node.online) {
+        (Some(problem), ..) => problem,
+        (None, true, _) => "this machine",
+        (None, false, true) => "online",
+        (None, false, false) => "offline",
     };
     let kind = if node.client_only { ", a phone" } else { "" };
-    format!("{}  {}  {status}{kind}", node.id, node.name)
+    let (name, status) = (one_line(&node.name), one_line(status));
+    format!("{}  {name}  {status}{kind}", node.id)
 }
 
 fn project_lines(project: &ProjectInfo, nodes: &[NodeInfo]) -> Vec<String> {
     let mut lines = vec![
-        format!("{}  {}", project.id, project.name),
+        format!("{}  {}", project.id, one_line(&project.name)),
         format!("  primary  {}", place_line(&project.primary, nodes)),
     ];
     lines.extend(
@@ -924,6 +970,58 @@ mod tests {
         let mut out = Vec::new();
         run(action, state, &mut io::empty(), &mut out)?;
         Ok(String::from_utf8(out)?)
+    }
+
+    /// They would set the clipboard, or write over what the user is about to confirm.
+    #[test]
+    fn nothing_that_is_shown_drives_the_terminal() {
+        const HOSTILE: &str = "\u{1b}]52;c;aGk=\u{7}\u{1b}[2K\r\u{9b}1Ahi\u{8}\u{7f}";
+        let harmless = "]52;c;aGk=[2K1Ahi";
+        let mut shown = Vec::new();
+        let mut out = Shown(&mut shown);
+        let said = Said::Agent(format!("one\ttwo\n{HOSTILE}"));
+        print_lines(&mut out, said_lines(&said)).unwrap();
+        assert!(!confirm(&format!("{HOSTILE}? "), &mut io::empty(), &mut out).unwrap());
+        let expected = format!("agent> one\ttwo\n{harmless}\n{harmless}? ");
+        assert_eq!(String::from_utf8(shown).unwrap(), expected);
+    }
+
+    fn named(id: &str, name: &str) -> NodeInfo {
+        NodeInfo {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            online: false,
+            this: false,
+            client_only: false,
+            problem: None,
+        }
+    }
+
+    /// A machine chooses its own name.
+    #[test]
+    fn a_name_adds_no_line_to_what_is_confirmed() {
+        let nodes = [
+            named("a", "one\n  it let in b  two: stays"),
+            named("b", "two"),
+        ];
+        let impact = RevocationImpact {
+            introduced: vec!["b".to_owned()],
+            revoked: Vec::new(),
+        };
+        let lines = impact_lines("a", &impact, &[], &[], &nodes);
+        assert_eq!(lines.len(), 2);
+        assert!(lines.iter().all(|line| !line.contains('\n')), "{lines:?}");
+        assert!(!node_line(&nodes[0]).contains('\n'));
+    }
+
+    #[test]
+    fn a_machine_that_is_not_understood_says_which_one_to_update() {
+        const PROBLEM: &str = "desk has an older version of ukai; update makima there";
+        let node = NodeInfo {
+            problem: Some(PROBLEM.to_owned()),
+            ..named("a", "desk")
+        };
+        assert!(node_line(&node).contains(PROBLEM));
     }
 
     fn on_project(action: ProjectAction) -> UkaiAction {
