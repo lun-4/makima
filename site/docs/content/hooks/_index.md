@@ -41,6 +41,13 @@ A call an input layer stopped never reaches the output slot: the reason came
 from a layer, so there is nothing left to filter. A name that resolves to no
 tool fires neither slot.
 
+An MCP tool has the name that the model sees: `tool.github__search.output` for the
+tool `search` of the server `github`. The slot fires for every call of the tool,
+also for one that says `github.search`. Your layer reads `github__search` in
+`ctx.tool` either way, so a comparison with `github.search` never matches.
+`tool.github.search.output` is another spelling of the same slot. Set only one of
+the two, or both layers run for each call.
+
 Layers take `function(prev, value, ctx)` and answer in one of three ways:
 
 - return a table: it replaces the value for the rest of the call
@@ -369,8 +376,9 @@ assert(helper:set_pre_tool_call_hook(ctx, function(call, hook_ctx)
 end))
 ```
 
-The hook gets `call = { tool, tool_id, input, origin }` and a tool handler ctx,
-and answers in one of four ways:
+The hook gets `call = { tool, tool_id, input, origin }` and a tool handler ctx.
+`call.tool` is `server__tool` for an MCP tool, as in a slot name. It answers in one
+of four ways:
 
 | Answer | What happens |
 | --- | --- |

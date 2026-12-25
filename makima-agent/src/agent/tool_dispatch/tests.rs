@@ -61,7 +61,10 @@ const SPENT_BUDGET: Duration = Duration::from_nanos(1);
 const TEST_ID: &str = "t1";
 const PROBE_WIRE: &str = "srv__probe";
 const PROBE_QUALIFIED: &str = "srv.probe";
+/// How a GPT model can write it.
+const PROBE_PREFIXED: &str = "functions.srv.probe";
 const OTHER_WIRE: &str = "srv__other";
+const MCP_ANSWER: &str = "from the server";
 const OTHER_QUALIFIED: &str = "srv.other";
 const SHADOWED_NAME: &str = "batch";
 const CLIENT_NAME: &str = "client_probe";
@@ -895,6 +898,69 @@ fn pre_tool_hook_sees_doom_loop_repeats(answer: fn(&Value) -> PreToolVerdict, ex
     });
 }
 
+/// The name goes into the history too, where the repeat check, a resumed session
+/// and the next request read it.
+#[test]
+fn the_model_repeats_itself_in_any_spelling() {
+    use makima_providers::{ContentBlock, Message, Role, StopReason, StreamResponse, TokenUsage};
+
+    const CALLS: [(&str, &str); DOOM_LOOP_THRESHOLD] = [
+        ("call_1", PROBE_QUALIFIED),
+        ("call_2", PROBE_WIRE),
+        ("call_3", PROBE_QUALIFIED),
+    ];
+    smol::block_on(async {
+        let ctx = mcp_ctx(&stub_session_with_result(
+            &[(PROBE_QUALIFIED, "")],
+            MCP_ANSWER,
+        ));
+        let (event_tx, _events) = flume::unbounded();
+        let response = StreamResponse {
+            message: Message {
+                role: Role::Assistant,
+                content: CALLS
+                    .iter()
+                    .map(|(id, name)| ContentBlock::tool_use(*id, *name, json!({})))
+                    .collect(),
+                ..Default::default()
+            },
+            usage: TokenUsage::default(),
+            stop_reason: Some(StopReason::ToolUse),
+        };
+        let mut history = History::new(Vec::new());
+
+        process_tool_calls(
+            response,
+            &mut RecentCalls::new(),
+            ActorHistory::new(&mut history),
+            &crate::EventSender::new(event_tx),
+            &ctx,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let [asked, answered] = history.as_slice() else {
+            panic!("expected the calls and their results");
+        };
+        let names: Vec<_> = asked.tool_uses().map(|(_, name, _)| name).collect();
+        assert_eq!(names, [PROBE_WIRE; CALLS.len()]);
+        let repeats: Vec<_> = answered
+            .content
+            .iter()
+            .filter_map(|block| match block {
+                ContentBlock::ToolResult {
+                    tool_use_id,
+                    content,
+                    ..
+                } if *content == doom_loop_message() => Some(tool_use_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(repeats, [CALLS[2].0]);
+    });
+}
+
 fn mcp_route_ctx() -> ToolContext {
     mcp_ctx(&stub_mcp(&[PROBE_QUALIFIED]))
 }
@@ -903,11 +969,37 @@ fn host_route_ctx() -> ToolContext {
     local_ctx(CLIENT_NAME, |_| Ok(String::new()))
 }
 
+/// A guard names the tool it is for, so it has to get that name for every call
+/// of the tool, however the model wrote it.
+#[test_case(PROBE_WIRE      ; "as_offered")]
+#[test_case(PROBE_QUALIFIED ; "with_a_dot")]
+#[test_case(PROBE_PREFIXED  ; "with_a_dot_and_a_prefix")]
+fn hooks_get_one_name_for_every_spelling_of_an_mcp_tool(spelling: &str) {
+    smol::block_on(async {
+        let (mut ctx, slot) = hooked_ctx(mcp_route_ctx());
+        let pre = ScriptedPreToolHook::install(&mut ctx, pre_hook_allows);
+
+        for origin in [CallOrigin::Model, CallOrigin::Nested, CallOrigin::Plugin] {
+            run_as(
+                TEST_ID.into(),
+                spelling,
+                &call_input(HOOK_PLAIN),
+                &ctx,
+                origin,
+            )
+            .await;
+        }
+
+        let judged: Vec<_> = pre.seen().into_iter().map(|(tool, _)| tool).collect();
+        assert_eq!(judged, [PROBE_WIRE; 3]);
+        let hooked: Vec<_> = slot.seen().into_iter().map(|seen| seen.tool).collect();
+        assert_eq!(hooked, [PROBE_WIRE; 6], "both stages of each call");
+    });
+}
+
 /// Hooking in dispatch is what reaches a route makima did not write the code
 /// behind, and each one has to answer for what that lends. Only a declared
 /// capability narrows the price; everything else prices at the maximum.
-/// The name stays the one the model called, not whatever dispatch routes
-/// it to.
 #[test_case(build_ctx,      HOOK_TOOL_NAME,        Some(HOOK_PERMISSION), Authority::Capability(HOOK_PERMISSION) ; "a_checked_tool_lends_its_capability")]
 #[test_case(build_ctx,      HOOK_TOOL_NAME,        None,                  Authority::Unbounded                   ; "a_tool_declaring_nothing_declares_no_limit")]
 #[test_case(mcp_route_ctx,  TOOL_SEARCH_TOOL_NAME, None,                  Authority::Unbounded                   ; "search_declares_nothing_either")]
@@ -925,7 +1017,7 @@ fn a_route_lends_the_authority_it_declares(
 
         let firing = hook.at(HookStage::Input).expect("the input stage fired");
         assert_eq!(firing.authority, expected);
-        assert_eq!(firing.tool, name, "hooked under the name the model called");
+        assert_eq!(firing.tool, name);
     });
 }
 
@@ -2026,12 +2118,14 @@ fn mcp_hook_cannot_offload_a_failed_execution() {
     });
 }
 
-#[test]
-fn denied_mcp_call_does_not_load_definition() {
+#[test_case(PROBE_WIRE      ; "as_offered")]
+#[test_case(PROBE_QUALIFIED ; "with_a_dot")]
+#[test_case(PROBE_PREFIXED  ; "with_a_dot_and_a_prefix")]
+fn denied_mcp_call_does_not_load_definition(spelling: &str) {
     smol::block_on(async {
         let mcp = stub_mcp(&[PROBE_QUALIFIED]);
         let ctx = with_mcp(denying_ctx(ToolKey::parse(PROBE_QUALIFIED).unwrap()), &mcp);
-        let done = dispatch(&ctx, PROBE_WIRE, &serde_json::json!({})).await;
+        let done = dispatch(&ctx, spelling, &serde_json::json!({})).await;
         assert!(done.is_error);
         assert!(
             done.output.as_text().starts_with(PERMISSION_DENIED_PREFIX),
@@ -2451,6 +2545,31 @@ fn mode_toolset_blocks_dispatch_and_catalog() {
     });
 }
 
+/// Whoever writes a mode can name an MCP tool as a permission rule does or as
+/// the model does, and a call may use either name too.
+#[test_case(PROBE_WIRE      ; "as_offered")]
+#[test_case(PROBE_QUALIFIED ; "with_a_dot")]
+fn a_mode_lists_an_mcp_tool_in_either_spelling(listed: &str) {
+    smol::block_on(async {
+        let mcp = stub_session_with_result(&[(PROBE_QUALIFIED, ""), (OTHER_QUALIFIED, "")], "ok");
+        let mut ctx = mcp_ctx(&mcp);
+        let mut mode = (*ctx.mode_def.as_ref().unwrap()).as_ref().clone();
+        mode.tools = Some(vec![listed.into()]);
+        ctx.mode_def = Some(Arc::new(mode));
+
+        assert_eq!(callable_names(&ctx), [PROBE_WIRE]);
+        for (spelling, is_error) in [
+            (PROBE_WIRE, false),
+            (PROBE_QUALIFIED, false),
+            (OTHER_WIRE, true),
+            (OTHER_QUALIFIED, true),
+        ] {
+            let done = dispatch(&ctx, spelling, &json!({})).await;
+            assert_eq!(done.is_error, is_error, "{}", done.output.as_text());
+        }
+    });
+}
+
 #[test]
 fn dispatch_uses_pinned_mode_toolset_after_registry_changes() {
     smol::block_on(async {
@@ -2486,6 +2605,60 @@ fn missing_pinned_mode_def_denies_dispatch() {
             done.output.as_text(),
             format!("{UNAVAILABLE_TOOL_PREFIX}: {PROBE_WIRE}")
         );
+    });
+}
+
+/// A plugin tool can have the name that an MCP tool is offered under, and then
+/// only the plugin's is offered. The MCP tool must not be in reach under its
+/// other name, or a caller that may not use the plugin's tool gets around that.
+#[test_case(ToolAudience::all(), false ; "the_plugin_tool_runs")]
+#[test_case(ToolAudience::MAIN,  true  ; "a_sandbox_gets_neither")]
+fn a_shadowed_mcp_tool_is_shadowed_in_every_spelling(audience: ToolAudience, is_error: bool) {
+    smol::block_on(async {
+        let mcp = stub_session_with_result(&[(PROBE_QUALIFIED, "")], MCP_ANSWER);
+        let mut ctx = mcp_ctx(&mcp);
+        ctx.registry = registered(mock_tool(PROBE_WIRE, audience));
+        ctx.audience = ToolAudience::INTERPRETER;
+
+        for spelling in [PROBE_WIRE, PROBE_QUALIFIED, PROBE_PREFIXED] {
+            let done = dispatch(&ctx, spelling, &json!({})).await;
+            assert_eq!(done.is_error, is_error, "{}", done.output.as_text());
+            assert_eq!(done.tool.as_ref(), PROBE_WIRE);
+            assert_ne!(done.output.as_text(), MCP_ANSWER);
+        }
+    });
+}
+
+/// The dotted name in the list of a mode means the tool of the server. A plugin
+/// tool that took its name is another tool, which the user did not list.
+#[test_case(PROBE_QUALIFIED, true ; "mcp_tool_listed")]
+#[test_case(PROBE_WIRE, false     ; "plugin_tool_listed")]
+fn a_mode_that_lists_an_mcp_tool_does_not_allow_a_plugin_tool(listed: &str, is_error: bool) {
+    smol::block_on(async {
+        let mcp = stub_session_with_result(&[(PROBE_QUALIFIED, "")], MCP_ANSWER);
+        let mut ctx = mcp_ctx(&mcp);
+        ctx.registry = registered(mock_tool(PROBE_WIRE, ToolAudience::all()));
+        let mut mode = (*ctx.mode_def.as_ref().unwrap()).as_ref().clone();
+        mode.tools = Some(vec![listed.into()]);
+        ctx.mode_def = Some(Arc::new(mode));
+        pin(&mut ctx);
+
+        assert_eq!(callable_names(&ctx).is_empty(), is_error);
+        for spelling in [PROBE_WIRE, PROBE_QUALIFIED] {
+            let done = dispatch(&ctx, spelling, &json!({})).await;
+            assert_eq!(done.is_error, is_error, "{}", done.output.as_text());
+        }
+    });
+}
+
+/// `functions.` is what GPT models put before a name, and a server can be
+/// called that.
+#[test]
+fn a_server_named_like_the_codex_prefix_answers() {
+    smol::block_on(async {
+        let mcp = stub_session_with_result(&[("functions.probe", "")], MCP_ANSWER);
+        let done = dispatch(&mcp_ctx(&mcp), "functions__probe", &json!({})).await;
+        assert_eq!(done.output.as_text(), MCP_ANSWER);
     });
 }
 
@@ -2973,6 +3146,35 @@ fn prompt_answering_ctx(
     ctx.execution_agent_id = Some(AgentId::generate());
     ctx.deadline = Deadline::after(HELD_BUDGET);
     (ctx, answers, events)
+}
+
+/// The user answers for a tool and not for a spelling of its name.
+#[test_case(PROBE_WIRE, PROBE_QUALIFIED ; "then_with_a_dot")]
+#[test_case(PROBE_QUALIFIED, PROBE_WIRE ; "then_as_offered")]
+fn a_remembered_answer_holds_for_every_spelling(asked: &str, repeated: &str) {
+    smol::block_on(async {
+        let mcp = stub_session_with_result(&[(PROBE_QUALIFIED, "")], MCP_ANSWER);
+        let (ctx, answers, events) = prompt_answering_ctx(with_mcp(prompting_ctx(), &mcp));
+        let input = json!({});
+        let mut first = Box::pin(dispatch(&ctx, asked, &input));
+        let ask = open_prompt(&mut first, &events).await;
+        answers
+            .answer(ask, PermissionAnswer::AllowSession.encode())
+            .unwrap();
+        assert_eq!(first.await.output.as_text(), MCP_ANSWER);
+
+        let runs = async { Some(dispatch(&ctx, repeated, &input).await.output.as_text()) };
+        let asks_again = async {
+            while let Ok(envelope) = events.recv_async().await {
+                if matches!(envelope.event, AgentEvent::PermissionRequest { .. }) {
+                    return None;
+                }
+            }
+            None
+        };
+        let second = futures_lite::future::or(runs, asks_again).await;
+        assert_eq!(second.as_deref(), Some(MCP_ANSWER));
+    });
 }
 
 const ABORT_FIELD: &str = "abort";
