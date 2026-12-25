@@ -14,6 +14,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **enrol-6** Once let in, it connects by itself.
 - **enrol-7** The directory is carried between machines: the newest entry of each author about each thing. Stored. Also with a machine of another version, which is good for nothing else.
 - **enrol-8** To forget deletes the key and everything known, and dials nobody.
+- **enrol-9** Tabs of a browser are one device. What one tab forgets, the others forget, and none writes the key back. When it becomes another device, they go on as that one. *New.*
 
 ## Link
 
@@ -123,6 +124,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **stop-1** A stop takes the waiting messages out first, then cancels, without waiting for the answers. The worker throws away what waits. **ASK LUNA (5).** *A does this. W and T lose the messages.*
 - **stop-2** They come back in the order they waited. One that went in already is stopped with its turn, without a word. *A may turn the order around when the link breaks: it goes through a `HashMap`. New.*
 - **stop-3** Nothing is stopped without a link.
+- **stop-4** A message whose references are still being replaced was not sent yet. A stop takes it back, behind those that waited. *New.*
 
 ## Drafts, history
 
@@ -222,7 +224,8 @@ Every step is one of these. Time passes only with `wait`.
 | `{"hello": ..}` | the answer to each `_ukai/hello` from now on. At first that is `parts/welcome.json` |
 | `{"dial": node, "relay": r}`, `{"only_dial": node}`, `{"no_dial": true}` | what is being dialed |
 | `{"link": node, "up": s}` or `"fails": reason` | the dial is answered. `s` is the stream on which nodes greet each other |
-| `{"stored": slot, "is": ..}` | another tab saved this |
+| `{"stored": slot, "is": ..}` | another tab saved this, or deleted the slot with `null` |
+| `{"slot_is_empty": slot}` | nothing is stored there |
 | `{"image": name, "is": "read"}` or `"failed"` | a picture that was still being read |
 | `{"keys": n}` | the client has used so many keys |
 

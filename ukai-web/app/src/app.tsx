@@ -20,6 +20,10 @@ const ERROR_MS = 15_000;
 
 const behind = decodeURIComponent(location.hash.slice(1));
 if (location.hash) history.replaceState(null, "", location.pathname + location.search);
+// Whoever pastes an address into a page that is open already only changes this part of it.
+addEventListener("hashchange", () => {
+  if (location.hash) location.reload();
+});
 
 for (const [name, color] of Object.entries({ background: look.background, foreground: look.foreground })) {
   document.documentElement.style.setProperty(`--${name}`, `rgb(${color.join(" ")})`);

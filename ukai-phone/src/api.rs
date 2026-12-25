@@ -81,6 +81,9 @@ pub trait Store: Send + Sync {
 #[uniffi::export(with_foreign)]
 pub trait Listener: Send + Sync {
     fn show(&self, views: Vec<View>);
+    /// The core ended by a mistake. What it showed of threads and forms counts for nothing, and the
+    /// next one shows all of it from the beginning.
+    fn begin_anew(&self);
 }
 
 /// One for the whole app.

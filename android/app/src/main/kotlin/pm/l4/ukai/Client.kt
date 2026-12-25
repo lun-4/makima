@@ -86,6 +86,12 @@ class Client(
         isWatching = isConnected
     }
 
+    override fun beginAnew() = onMain {
+        form = null
+        known = known.copy(warning = null)
+        open.values.forEach(OpenThread::beginAnew)
+    }
+
     private fun take(view: View) {
         when (view) {
             is View.Contact -> contact = view.v1

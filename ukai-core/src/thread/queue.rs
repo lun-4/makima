@@ -8,8 +8,9 @@
 //! ```
 //!
 //! `Stop` takes out what waits and then cancels the turn, without waiting for the answers: what stays
-//! in the queue ends with it. What comes back keeps the order it waited in, whichever answer comes
-//! first.
+//! in the queue ends with it. A message whose references are still being replaced comes back too, as
+//! it would begin a turn after the stop. What comes back keeps the order it waited in, whichever
+//! answer comes first.
 
 use std::{collections::BTreeMap, mem};
 
@@ -26,11 +27,19 @@ use crate::{
 
 const NEXT_STEP: &str = "next_step";
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum Way {
+    /// Plugins replace its references first, so the agent cannot have it yet.
+    Expanding,
+    Sent,
+    /// Only the answer tells whether the worker knows this command, so its text is kept until then.
+    Doubtful,
+}
+
 struct Sent {
     agent: String,
     message: Message,
-    /// Only the answer tells whether the worker knows this command, so its text is kept until then.
-    is_doubtful: bool,
+    way: Way,
     is_confirmed: bool,
 }
 
@@ -137,17 +146,11 @@ impl Queueing {
 }
 
 impl Queue {
-    pub(crate) fn sends(
-        &mut self,
-        request: i64,
-        agent: String,
-        message: Message,
-        is_doubtful: bool,
-    ) {
+    pub(crate) fn sends(&mut self, request: i64, agent: String, message: Message, way: Way) {
         let sent = Sent {
             agent,
             message,
-            is_doubtful,
+            way,
             is_confirmed: false,
         };
         self.sent.insert(request, sent);
@@ -157,7 +160,7 @@ impl Queue {
     pub(crate) fn confirmed(&mut self, request: i64) {
         if let Some(sent) = self.sent.get_mut(&request) {
             sent.is_confirmed = true;
-            if !sent.is_doubtful {
+            if sent.way != Way::Doubtful {
                 self.sent.remove(&request);
             }
         }
@@ -212,6 +215,18 @@ impl Queue {
         self.removing.push(removing.collect());
     }
 
+    /// As [`Self::takes_back`] for all that a stop takes back. What was not sent yet waited behind
+    /// the others, and nobody has to be asked for it. Gives what comes back at once.
+    pub(crate) fn stops(&mut self, agent: &str, asked: Vec<(i64, Waits)>) -> Vec<Message> {
+        self.takes_back(asked);
+        let place = self.removing.len() - 1;
+        let is_it = |_: &i64, sent: &mut Sent| sent.way == Way::Expanding && sent.agent == agent;
+        let unsent = self.sent.extract_if(.., is_it);
+        let unsent = unsent.map(|(_, sent)| Removing::Removed(sent.message));
+        self.removing[place].extend(unsent);
+        self.settled(place)
+    }
+
     /// The answer to one of them, with its pictures if it was still there. Gives what comes back once
     /// nothing before or behind it is on its way.
     pub(crate) fn removed(&mut self, request: i64, pictures: Option<Vec<Picture>>) -> Vec<Message> {
@@ -231,7 +246,12 @@ impl Queue {
                 _ => Removing::Gone,
             };
         }
-        if all.iter().any(|it| matches!(it, Removing::Asked { .. })) {
+        self.settled(place)
+    }
+
+    fn settled(&mut self, place: usize) -> Vec<Message> {
+        let is_asked = |it: &Removing| matches!(it, Removing::Asked { .. });
+        if self.removing[place].iter().any(is_asked) {
             return Vec::new();
         }
         back(self.removing.remove(place)).collect()
@@ -337,6 +357,29 @@ mod tests {
         assert!(queue.is_settled());
     }
 
+    #[test]
+    fn a_stop_takes_back_what_was_not_sent_yet_behind_what_waits() {
+        const THIRD: &str = "third";
+        let mut queue = Queue::default();
+        for (request, agent, text, way) in [
+            (1, ROOT, SECOND, Way::Expanding),
+            (2, "child", THIRD, Way::Expanding),
+            (3, ROOT, THIRD, Way::Sent),
+        ] {
+            queue.sends(request, agent.to_owned(), message(text), way);
+        }
+        let waits = Waits {
+            text: FIRST.to_owned(),
+            pictures: 0,
+        };
+        assert_eq!(queue.stops(ROOT, vec![(4, waits)]), []);
+        assert_eq!(queue.answered(1), None);
+        let expected = [message(FIRST), message(SECOND)];
+        assert_eq!(queue.removed(4, Some(Vec::new())), expected);
+        assert!(queue.answered(2).is_some() && queue.answered(3).is_some());
+        assert!(queue.stops(ROOT, Vec::new()).is_empty() && queue.is_settled());
+    }
+
     #[test_case(1, SECOND, true ; "with_a_picture")]
     #[test_case(2, FIRST, false ; "without_one")]
     fn a_lost_link_gives_back_all_but_what_went_in(gone: i64, text: &str, lacks_pictures: bool) {
@@ -350,17 +393,17 @@ mod tests {
         assert_eq!(queue.lost(), expected);
     }
 
-    #[test_case(false, false, &[FIRST], true ; "a_message_on_its_way")]
-    #[test_case(false, true, &[], false ; "one_that_arrived")]
-    #[test_case(true, true, &[], false ; "a_command_that_arrived")]
+    #[test_case(Way::Sent, false, &[FIRST], true ; "a_message_on_its_way")]
+    #[test_case(Way::Sent, true, &[], false ; "one_that_arrived")]
+    #[test_case(Way::Doubtful, true, &[], false ; "a_command_that_arrived")]
     fn a_lost_link_gives_back(
-        is_doubtful: bool,
+        way: Way,
         is_confirmed: bool,
         expected: &[&str],
         may_have_arrived: bool,
     ) {
         let mut queue = Queue::default();
-        queue.sends(1, ROOT.to_owned(), message(FIRST), is_doubtful);
+        queue.sends(1, ROOT.to_owned(), message(FIRST), way);
         if is_confirmed {
             queue.confirmed(1);
         }
@@ -376,8 +419,8 @@ mod tests {
     #[test]
     fn a_command_that_may_be_unknown_can_come_back_until_it_is_answered() {
         let mut queue = Queue::default();
-        for (request, is_doubtful) in [(1, true), (2, false)] {
-            queue.sends(request, ROOT.to_owned(), message(FIRST), is_doubtful);
+        for (request, way) in [(1, Way::Doubtful), (2, Way::Sent)] {
+            queue.sends(request, ROOT.to_owned(), message(FIRST), way);
             queue.confirmed(request);
         }
         assert_eq!(queue.answered(1), Some(message(FIRST)));
@@ -393,7 +436,7 @@ mod tests {
             { "id": { "hologram": 6 }, "type": "hologram" },
         ] });
         queue.stands(from_str(&standing.to_string()).unwrap());
-        queue.sends(1, "child".to_owned(), message(SECOND), false);
+        queue.sends(1, "child".to_owned(), message(SECOND), Way::Sent);
         let mut parts = Vec::new();
         queue.show(ROOT, &mut parts);
         let Some(ThreadPart::Waiting(waiting)) = parts.pop() else {

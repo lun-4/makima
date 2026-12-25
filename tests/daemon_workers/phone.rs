@@ -65,6 +65,8 @@ impl Shows for Teller {
     fn show(&self, views: Vec<View>) {
         let _ = self.0.send(views);
     }
+
+    fn begin_anew(&self) {}
 }
 
 /// A thread on the screen of the app.

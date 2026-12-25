@@ -66,6 +66,8 @@ export class Shell {
   readonly #links = new Map<LinkId, Promise<Link>>();
   #joined: Joined | undefined;
   readonly #questions = new Map<QuestionId, Question>();
+  /** Those that had something when this page last heard of them. */
+  readonly #slots = new Set(saved().map(([slot]) => slot));
   #lastQuestion = 0;
   #timer: ReturnType<typeof setTimeout> | undefined;
 
@@ -119,13 +121,21 @@ export class Shell {
 
   /** The user or the network is back. A page that was put away heard nothing of other tabs. */
   wake(): void {
-    for (const [slot, text] of saved()) this.give({ stored: { slot, text } });
+    const now = new Map(saved());
+    for (const key of new Set([...this.#slots, ...now.keys()])) this.hear({ key, newValue: now.get(key) ?? null });
     this.give("awake");
   }
 
-  /** Another tab wrote what they share. */
+  /** Another tab wrote what they share, or deleted it. */
   hear({ key, newValue }: Pick<StorageEvent, "key" | "newValue">): void {
-    if (key?.startsWith(SLOTS)) this.give({ stored: { slot: key, text: newValue } });
+    if (!key?.startsWith(SLOTS)) return;
+    this.#has(key, newValue);
+    this.give({ stored: { slot: key, text: newValue } });
+  }
+
+  #has(slot: string, text: string | null): void {
+    if (text === null) this.#slots.delete(slot);
+    else this.#slots.add(slot);
   }
 
   act(action: Action): void {
@@ -231,6 +241,7 @@ export class Shell {
     try {
       if (text === null) localStorage.removeItem(slot);
       else localStorage.setItem(slot, text);
+      this.#has(slot, text);
     } catch (error) {
       problem = textOf(error);
     }

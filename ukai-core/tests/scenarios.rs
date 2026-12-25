@@ -145,7 +145,12 @@ impl Player {
         } else if let Some(image) = fields.get("image") {
             self.client.read_image(text(image), step["is"] == "read")?;
         } else if let Some(slot) = fields.get("stored") {
-            self.client.store(text(slot), step["is"].to_string());
+            let is = &step["is"];
+            self.client
+                .store(text(slot), (!is.is_null()).then(|| is.to_string()));
+        } else if let Some(slot) = fields.get("slot_is_empty") {
+            let is_there = self.client.has_stored(text(slot));
+            ensure(!is_there, || format!("{slot} is not empty"))?;
         } else if let Some(state) = fields.get("daemon") {
             if state == "gone" {
                 self.client.cut_all(step["why"].as_str().unwrap_or("gone"));

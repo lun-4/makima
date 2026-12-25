@@ -67,6 +67,8 @@ const NOT_RUNNING: &str = "the core of ukai does not run";
 /// What happens once, in this order. All else is in the [`World`].
 #[derive(Debug)]
 pub(super) enum Happened {
+    /// The core ended by a mistake, and the next one shows threads from the beginning.
+    Anew,
     Notice(Notice),
     /// This thread is to be on screen.
     Go(String),
@@ -343,6 +345,7 @@ impl Shell {
             });
             self.happened.extend(answers);
         }
+        self.happened.push(Happened::Anew);
         self.world = Arc::default();
         self.ends.retain(|at| at.elapsed() < ENDS_WITHIN);
         self.ends.push(Instant::now());
@@ -491,6 +494,11 @@ impl Shell {
         let mut shell = Self::with(state, Core::Played(Vec::new()));
         shell.world = world.into();
         shell
+    }
+
+    #[cfg(test)]
+    pub(super) fn break_core(&mut self) {
+        self.ended(&Fault::Ended(String::new()));
     }
 
     #[cfg(test)]
