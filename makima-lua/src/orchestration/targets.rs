@@ -1,6 +1,6 @@
 use makima_agent::actor::ActorIdentity;
 use makima_agent::config_change::ConfigChangeError;
-use makima_agent::manager::{AgentIncarnation, AgentResidency};
+use makima_agent::manager::{AgentIncarnation, AgentResidency, ManagerError};
 use makima_agent::session::coordinator::ConfigMutation;
 use makima_agent::{
     AgentActorHandle, AgentReactivator, AgentRef,
@@ -178,6 +178,29 @@ impl AgentOrchestration {
             .iter()
             .map(|entry| entry.target.clone())
             .collect()
+    }
+
+    /// Lets go of the sessions that have stopped, which none does for a while:
+    /// an agent that is only not live may be about to wake.
+    pub fn forget_stopped(&self) {
+        let stopped = |target: &TrustedTarget| {
+            matches!(
+                target.target.validate_live(),
+                Err(ManagerError::GraphShutdown)
+            )
+        };
+        let _stopped = {
+            let mut targets = self.targets.lock_unpoisoned();
+            let children: Vec<_> = targets
+                .children
+                .extract_if(.., |entry| stopped(&entry.target))
+                .collect();
+            let roots: Vec<_> = targets
+                .roots
+                .extract_if(.., |entry| stopped(&entry.target))
+                .collect();
+            (roots, children)
+        };
     }
 
     pub fn select(&self, selected: Option<AgentRef>) {
@@ -637,6 +660,10 @@ mod tests {
         end_session(agents);
         services.select(None);
     }; "the_user_switches_chats")]
+    #[test_case(2, |services, agents| {
+        end_session(agents);
+        services.forget_stopped();
+    }; "its_session_stopped")]
     fn an_entry_drops_after_the_lock_when(entries: usize, act: fn(&AgentOrchestration, &Agents)) {
         let agents = agents();
         let services = Arc::new(AgentOrchestration::default());
