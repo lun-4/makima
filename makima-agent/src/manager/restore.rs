@@ -228,6 +228,8 @@ impl AgentManagerHandle {
     /// Waits until recovery has reactivated those of {children} that report
     /// to their parent and have an unfinished turn, or has failed that turn.
     /// Until then such a child has no ticket that its parent could wait for.
+    /// Held input does not count: it waits for the user, and recovery does not
+    /// fail it when the child cannot come back.
     pub(crate) async fn wait_for_restored_children(&self, children: &[AgentId]) {
         for (child, turn) in self.restoring_children(children) {
             let target = self.reference(child);
@@ -272,7 +274,9 @@ impl AgentManagerHandle {
                     .is_some_and(|spec| spec.auto_deliver && !spec.silent)
             })
             .filter_map(|child| {
-                let (turn, _) = view.scopes.get(&Some(*child))?.admitted.last_key_value()?;
+                let scope = view.scopes.get(&Some(*child))?;
+                let mut admitted = scope.admitted.iter();
+                let (turn, _) = admitted.rfind(|(_, origin)| !scope.holds_input(origin))?;
                 Some((*child, *turn))
             })
             .collect()

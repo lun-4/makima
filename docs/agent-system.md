@@ -135,7 +135,7 @@ Nothing in a saved reply says why it ended, so three rules make the one at the e
 
 Makima versions before these rules wrote the cut-off reply and its prompt as two records, one right after the other. If such a version died between the two, its reply counts as the answer. This is the cheap mistake: the user sees a reply that breaks off and can send a message or `/resend`, while the other choice would repeat every finished answer in older files.
 
-Recovery reactivates parents before their children. A dormant child has no ticket, so `join_children` first waits until recovery has reactivated each reporting child with an unfinished turn or has failed that turn.
+Recovery reactivates parents before their children. A dormant child has no ticket, so `join_children` first waits until recovery has reactivated each reporting child with an unfinished turn or has failed that turn. A turn that only holds input for the user does not count. Recovery never fails it, so a parent would wait forever for a child that cannot come back.
 
 ### Legacy import identity
 

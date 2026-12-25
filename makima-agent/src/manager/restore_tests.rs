@@ -3243,45 +3243,58 @@ fn restored_exact_and_latest_waits_pin_the_admission_before_activation(fail: boo
     });
 }
 
-/// After a restart an agent can go on with its turn before its child is back.
-/// It waits for that child all the same, and gets the report in that turn,
-/// also when the child cannot come back. The child runs in the only turn slot
-/// there is, which its parent lends to it.
-#[test_case(false; "activated")]
-#[test_case(true; "activation_failed")]
-fn a_restored_parent_waits_for_a_child_that_is_not_back_yet(fail: bool) {
-    smol::block_on(async {
-        let [root, mut parent, ..] = records();
-        parent.spec = Some(reporting_spec());
-        let child = StoredAgentRecord {
-            depth: parent.depth + 1,
-            spec: Some(reporting_spec()),
-            ..test_record(AgentId::generate(), Some(parent.id))
-        };
-        let records = [root, parent.clone(), child.clone()];
-        let journal = journal(&records);
-        let turns = [parent.id, child.id].map(|agent| (agent, TurnId::generate()));
-        journal
-            .commit(JournalCommit {
-                changes: turns
-                    .map(|(agent, turn)| JournalChange {
-                        agent: Some(agent),
-                        generation: 0,
-                        change: StateChange::Admitted {
-                            turn,
-                            origin: StoredTurnOrigin::Plugin,
-                        },
-                    })
-                    .into(),
-                ..Default::default()
-            })
-            .unwrap();
-        let limits = AgentLimits {
-            max_concurrent_agent_turns: 1,
+fn record_change(journal: &SessionJournal, agent: AgentId, change: StateChange) {
+    let change = JournalChange {
+        agent: Some(agent),
+        generation: 0,
+        change,
+    };
+    journal
+        .commit(JournalCommit {
+            changes: vec![change],
             ..Default::default()
-        };
-        let manager = restore(&journal, limits).unwrap();
+        })
+        .unwrap();
+}
 
+fn admit(journal: &SessionJournal, agent: AgentId, origin: StoredTurnOrigin) -> TurnId {
+    let turn = TurnId::generate();
+    record_change(journal, agent, StateChange::Admitted { turn, origin });
+    turn
+}
+
+fn child_of(parent: &StoredAgentRecord, spec: StoredAgentSpec) -> StoredAgentRecord {
+    StoredAgentRecord {
+        depth: parent.depth + 1,
+        spec: Some(spec),
+        ..test_record(AgentId::generate(), Some(parent.id))
+    }
+}
+
+fn reporting(backend: MockBackend) -> ResidentAgent {
+    ResidentAgent {
+        backend: Box::new(backend),
+        initialize: Some(Box::new(|initialization: ResidentInitialization| {
+            Box::pin(async move {
+                initialization
+                    .configure_parent_delivery(true)
+                    .map_err(|error| ReactivationError::Initialization(error.to_string()))
+            })
+        })),
+        ..resident()
+    }
+}
+
+/// A restored parent whose turn has only the wait for its children left.
+struct JoiningParent {
+    /// Whether the turn had to wait at all.
+    waits: flume::Receiver<bool>,
+    /// How many reports it got.
+    reports: flume::Receiver<usize>,
+}
+
+impl JoiningParent {
+    async fn start(manager: &AgentManagerHandle, id: AgentId) -> Self {
         let (waiting, waits) = flume::bounded(1);
         let (joined, reports) = flume::bounded(1);
         let backend = MockBackend::STRICT.with_turn(move |_, context, _, _| {
@@ -3291,10 +3304,11 @@ fn a_restored_parent_waits_for_a_child_that_is_not_back_yet(fail: bool) {
                 inbox.instructions_submitted();
                 {
                     let mut join = inbox.join_children();
-                    waiting
-                        .send(poll_once(join.as_mut()).await.is_none())
-                        .unwrap();
-                    join.await;
+                    let waits = poll_once(join.as_mut()).await.is_none();
+                    waiting.send(waits).unwrap();
+                    if waits {
+                        join.await;
+                    }
                 }
                 joined.send(inbox.drain_completions().len()).unwrap();
                 BackendResult::EnteredRun(TurnOutcome::completed(
@@ -3306,22 +3320,52 @@ fn a_restored_parent_waits_for_a_child_that_is_not_back_yet(fail: bool) {
                 ))
             })
         });
-        let reporting = |backend: MockBackend| ResidentAgent {
-            backend: Box::new(backend),
-            initialize: Some(Box::new(|initialization: ResidentInitialization| {
-                Box::pin(async move {
-                    initialization
-                        .configure_parent_delivery(true)
-                        .map_err(|error| ReactivationError::Initialization(error.to_string()))
-                })
-            })),
-            ..resident()
-        };
         manager
-            .ensure_resident_with(parent.id, |_| async { Ok(reporting(backend)) })
+            .ensure_resident_with(id, |_| async { Ok(reporting(backend)) })
             .await
             .unwrap();
-        assert!(waits.recv_async().await.unwrap());
+        Self { waits, reports }
+    }
+
+    async fn reports(&self) -> usize {
+        or(async { self.reports.recv_async().await.unwrap() }, async {
+            smol::Timer::after(HANG_GUARD).await;
+            panic!("the parent still waits for its children");
+        })
+        .await
+    }
+}
+
+/// After a restart an agent can go on with its turn before its child is back.
+/// It waits for that child all the same, and gets the report in that turn,
+/// also when the child cannot come back. The child runs in the only turn slot
+/// there is, which its parent lends to it.
+#[test_case(false, false; "activated")]
+#[test_case(true, false; "activation_failed")]
+#[test_case(true, true; "activation_failed_with_held_input_behind_the_turn")]
+fn a_restored_parent_waits_for_a_child_that_is_not_back_yet(fail: bool, held: bool) {
+    smol::block_on(async {
+        let [root, mut parent, ..] = records();
+        parent.spec = Some(reporting_spec());
+        let child = child_of(&parent, reporting_spec());
+        let journal = journal(&[root, parent.clone(), child.clone()]);
+        admit(&journal, parent.id, StoredTurnOrigin::Plugin);
+        admit(&journal, child.id, StoredTurnOrigin::Plugin);
+        if held {
+            admit(&journal, child.id, StoredTurnOrigin::User);
+            let hold = StateChange::InputHold {
+                held: true,
+                every_origin: false,
+            };
+            record_change(&journal, child.id, hold);
+        }
+        let limits = AgentLimits {
+            max_concurrent_agent_turns: 1,
+            ..Default::default()
+        };
+        let manager = restore(&journal, limits).unwrap();
+        let waiting = JoiningParent::start(&manager, parent.id).await;
+        assert!(waiting.waits.recv_async().await.unwrap());
 
         let activated = manager
             .ensure_resident_with(child.id, |_| async {
@@ -3340,7 +3384,70 @@ fn a_restored_parent_waits_for_a_child_that_is_not_back_yet(fail: bool) {
                 .await
                 .unwrap();
         }
-        assert_eq!(reports.recv_async().await.unwrap(), 1);
+        assert_eq!(waiting.reports().await, 1);
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+    });
+}
+
+/// Held input waits for the user, so nothing brings a report for it. A parent
+/// that waited for it would hang when the child cannot come back.
+#[test_case(StoredTurnOrigin::User, false; "from_the_user")]
+#[test_case(StoredTurnOrigin::Plugin, true; "from_every_origin")]
+fn a_restored_parent_does_not_wait_for_held_input(origin: StoredTurnOrigin, every_origin: bool) {
+    smol::block_on(async {
+        let [root, mut parent, ..] = records();
+        parent.spec = Some(reporting_spec());
+        let child = child_of(&parent, reporting_spec());
+        let journal = journal(&[root, parent.clone(), child.clone()]);
+        admit(&journal, parent.id, StoredTurnOrigin::Plugin);
+        admit(&journal, child.id, origin);
+        let hold = StateChange::InputHold {
+            held: true,
+            every_origin,
+        };
+        record_change(&journal, child.id, hold);
+        let manager = restore(&journal, AgentLimits::default()).unwrap();
+        let waiting = JoiningParent::start(&manager, parent.id).await;
+        assert_eq!(waiting.reports().await, 0);
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+    });
+}
+
+/// A restored parent waits for each child that reports to it, one after the
+/// other, and for no child that never will.
+#[test]
+fn a_restored_parent_waits_for_all_its_reporting_children() {
+    smol::block_on(async {
+        let [root, mut parent, ..] = records();
+        parent.spec = Some(reporting_spec());
+        let silent = StoredAgentSpec {
+            silent: true,
+            ..reporting_spec()
+        };
+        let undelivered = StoredAgentSpec {
+            auto_deliver: false,
+            ..reporting_spec()
+        };
+        let children = [silent, undelivered, reporting_spec(), reporting_spec()]
+            .map(|spec| child_of(&parent, spec));
+        let journal = journal(&[&[root, parent.clone()], &children[..]].concat());
+        admit(&journal, parent.id, StoredTurnOrigin::Plugin);
+        let turns = children
+            .each_ref()
+            .map(|child| admit(&journal, child.id, StoredTurnOrigin::Plugin));
+        let manager = restore(&journal, AgentLimits::default()).unwrap();
+        let waiting = JoiningParent::start(&manager, parent.id).await;
+        assert!(waiting.waits.recv_async().await.unwrap());
+
+        for (child, turn) in children.iter().zip(turns).skip(2) {
+            assert!(waiting.reports.is_empty());
+            let restored = manager
+                .ensure_resident_with(child.id, |_| async { Ok(reporting(completing_backend())) })
+                .await
+                .unwrap();
+            restored.turn_ticket(turn).unwrap().wait().await;
+        }
+        assert_eq!(waiting.reports().await, 2);
         assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }

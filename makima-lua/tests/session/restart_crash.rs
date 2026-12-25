@@ -26,6 +26,7 @@ use makima_storage::{
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    path::Path,
     pin::pin,
     sync::{
         Arc,
@@ -1112,25 +1113,17 @@ register({{
     assert!(requests.is_empty());
 }
 
-/// A subagent has answered and waits for its own subagent when makima stops.
-/// Whatever record was the last one saved, it goes on waiting after the
-/// restart, answers once more with the report it waited for, and its parent
-/// gets that answer once.
-#[test]
-fn a_subagent_waits_for_its_own_subagent_across_a_crash() {
-    const EARLY_ANSWER: &str = "answer before the report";
-    const FULL_ANSWER: &str = "answer with the report";
-    const REPORT: &str = "child_result";
-    let tmp = tempfile::tempdir().unwrap();
-    let state = StateDir::from_path(tmp.path().into());
-    let mut session = TestSession::new(support::default_model().id, tmp.path().to_str().unwrap());
+/// A host with the real `task` plugin whose root never finishes its turn.
+fn open_task_host(tmp: &Path) -> (RestartHost, flume::Receiver<Request>) {
+    let state = StateDir::from_path(tmp.into());
+    let mut session = TestSession::new(support::default_model().id, tmp.to_str().unwrap());
     session.save(&state).unwrap();
     let fs = Arc::new(InMemoryFs::new());
-    let plugins = tmp.path().join("plugins");
+    let plugins = tmp.join("plugins");
     fs.seed(
         &plugins.join(format!("{PLUGIN}.lua")),
         SOURCE
-            .replace("__IDS_PATH__", &json!(tmp.path().join(IDS)).to_string())
+            .replace("__IDS_PATH__", &json!(tmp.join(IDS)).to_string())
             .into_bytes(),
     );
     fs.seed(
@@ -1138,8 +1131,8 @@ fn a_subagent_waits_for_its_own_subagent_across_a_crash() {
         TASK_SOURCE.as_bytes().to_vec(),
     );
     let (send, requests) = flume::unbounded();
-    let mut host = RestartHost::open_with_root_turn(
-        tmp.path(),
+    let host = RestartHost::open_with_root_turn(
+        tmp,
         session.id,
         fs,
         vec![TASK_PLUGIN.into(), PLUGIN.into()],
@@ -1150,18 +1143,36 @@ fn a_subagent_waits_for_its_own_subagent_across_a_crash() {
         }),
         Arc::new(|_| Box::pin(std::future::pending())),
     );
+    (host, requests)
+}
+
+fn spawn_task_child() -> StreamResponse {
+    support::canned_tool_use(
+        TASK_SPAWN,
+        json!({
+            "description": "disk restart child",
+            "prompt": TASK_CHILD,
+            "subagent_type": "general",
+        }),
+    )
+}
+
+/// A subagent has answered and waits for its own subagent when makima stops.
+/// Whatever record was the last one saved, it goes on waiting after the
+/// restart, answers once more with the report it waited for, and its parent
+/// gets that answer once.
+#[test]
+fn a_subagent_waits_for_its_own_subagent_across_a_crash() {
+    const EARLY_ANSWER: &str = "answer before the report";
+    const FULL_ANSWER: &str = "answer with the report";
+    const REPORT: &str = "child_result";
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut host, requests) = open_task_host(tmp.path());
     let answer = |request: Request| {
         let from_parent = contains(&request, TASK_PARENT);
         assert_eq!(request.messages.last().unwrap().role, Role::User);
         let reply = match (from_parent, contains(&request, TASK_SPAWN)) {
-            (true, false) => support::canned_tool_use(
-                TASK_SPAWN,
-                json!({
-                    "description": "disk restart child",
-                    "prompt": TASK_CHILD,
-                    "subagent_type": "general",
-                }),
-            ),
+            (true, false) => spawn_task_child(),
             (true, true) if contains(&request, REPORT) => support::canned_reply(FULL_ANSWER),
             (true, true) => support::canned_reply(EARLY_ANSWER),
             (false, _) => support::canned_reply(REPLY),
@@ -1238,6 +1249,95 @@ fn a_subagent_waits_for_its_own_subagent_across_a_crash() {
             [((parent, turn), StoredPayload::Inline(FULL_ANSWER.into()))]
         );
     }
+}
+
+/// A subagent has answered and waits for its own subagent, which cannot come
+/// back after the restart because its model is gone. The turn ends all the
+/// same, also when that subagent holds input for the user.
+#[test_case(false; "nothing_held")]
+#[test_case(true; "held_input")]
+fn a_subagent_does_not_wait_for_one_that_cannot_come_back(held: bool) {
+    const GONE_MODEL: &str = "gone/model";
+    let tmp = tempfile::tempdir().unwrap();
+    let (host, requests) = open_task_host(tmp.path());
+    command(&host, "reporting_parent");
+    let saved = ids(&host);
+    let parent: AgentId = saved["parent"].as_str().unwrap().parse().unwrap();
+    let turn: TurnId = saved["turns"][0]["turn"].as_str().unwrap().parse().unwrap();
+    request(&requests, "parent before its child")
+        .reply
+        .send(spawn_task_child())
+        .unwrap();
+    let requested = [(); 2].map(|()| request(&requests, "parent and child"));
+    let (answering, child_running): (Vec<_>, Vec<_>) = requested
+        .into_iter()
+        .partition(|request| contains(request, TASK_PARENT));
+    for request in answering {
+        request.reply.send(support::canned_reply(REPLY)).unwrap();
+    }
+    let journal = host.manager.journal();
+    smol::block_on(bounded_at(
+        "saved answer of the parent",
+        poll_until(RESTORED_REQUEST_TIMEOUT, || {
+            let history = journal.projection().histories[&parent].clone();
+            let last = history.messages.last()?.first_text_content()?;
+            (last == REPLY).then_some(())
+        }),
+    ))
+    .unwrap();
+
+    let view = journal.snapshot().fold().unwrap();
+    let child = view
+        .agents
+        .values()
+        .find(|record| record.parent == Some(parent))
+        .unwrap()
+        .id;
+    let scope = &view.scopes[&Some(child)];
+    let mut config = scope.config.clone().unwrap();
+    config.model = GONE_MODEL.parse().unwrap();
+    let hold = [
+        StateChange::Admitted {
+            turn: TurnId::generate(),
+            origin: StoredTurnOrigin::User,
+        },
+        StateChange::InputHold {
+            held: true,
+            every_origin: false,
+        },
+    ];
+    let changes = [StateChange::Config(config)]
+        .into_iter()
+        .chain(hold.into_iter().filter(|_| held));
+    journal
+        .commit(JournalCommit {
+            changes: changes
+                .map(|change| JournalChange {
+                    agent: Some(child),
+                    generation: scope.generation,
+                    change,
+                })
+                .collect(),
+            ..Default::default()
+        })
+        .unwrap();
+    let host = host.crash_restart_host(tmp.path());
+    drop(child_running);
+
+    let result = smol::block_on(bounded_at("parent turn", async {
+        let mut settled = pin!(restored_result(&host, parent, turn));
+        loop {
+            let next = futures_lite::future::or(async { Err(settled.as_mut().await) }, async {
+                Ok(requests.recv_async().await.unwrap())
+            });
+            match next.await {
+                Ok(request) => request.reply.send(support::canned_reply(REPLY)).unwrap(),
+                Err(result) => break result,
+            }
+        }
+    }));
+    assert!(matches!(result.outcome, TurnOutcome::Completed { .. }));
+    assert_eq!(result.text, REPLY);
 }
 
 #[test_case(false; "pending")]
