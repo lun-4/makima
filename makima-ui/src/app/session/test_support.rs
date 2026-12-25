@@ -77,7 +77,7 @@ impl App {
                 session.adopt_subagent_history(record.transcript_key, history);
             }
         }
-        session.replace_context_events(snapshot.context_events().to_vec());
+        session.replace_context_events(snapshot.context_events().clone());
         session.meta.input_draft = snapshot.draft(None).map(str::to_owned);
         session
     }

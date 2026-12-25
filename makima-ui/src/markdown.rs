@@ -1,4 +1,6 @@
 use std::borrow::Cow;
+#[cfg(test)]
+use std::cell::Cell;
 
 use crate::theme;
 use crate::theme::Theme;
@@ -9,6 +11,12 @@ use ratatui::text::{Line, Span};
 
 pub const TRUNCATION_PREFIX: &str = "...";
 const MIN_TRUNCATABLE_LINES: usize = 2;
+
+#[cfg(test)]
+thread_local! {
+    /// How many texts this thread painted.
+    pub(crate) static PAINTED: Cell<usize> = const { Cell::new(0) };
+}
 
 /// Add `over`'s modifiers on top of `base`, keeping `base`'s colors.
 fn apply_modifiers(base: Style, over: Style) -> Style {
@@ -212,6 +220,8 @@ pub(crate) fn paint_semantic(
     text_style: Style,
     prefix_style: Style,
 ) -> Vec<Line<'static>> {
+    #[cfg(test)]
+    PAINTED.set(PAINTED.get() + 1);
     let t = theme::current();
     let mut lines: Vec<Line<'static>> = semantic
         .iter()

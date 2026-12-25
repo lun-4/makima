@@ -30,8 +30,10 @@ pub(crate) struct MessageLabels {
     /// `None` keeps the default: no policy, or it errored or returned nil.
     resolved: HashMap<LabelKey, Option<Arc<str>>>,
     pending: Vec<PendingLabel>,
-    /// Moves whenever a label on screen may have changed.
+    /// Moves whenever a label of any agent may have changed.
     version: u64,
+    /// Moves whenever a label of one agent may have changed.
+    agent_versions: HashMap<AgentId, u64>,
 }
 
 impl MessageLabels {
@@ -43,11 +45,13 @@ impl MessageLabels {
             resolved: HashMap::new(),
             pending: Vec::new(),
             version: 0,
+            agent_versions: HashMap::new(),
         }
     }
 
-    pub(crate) fn version(&self) -> u64 {
-        self.version
+    /// Moves whenever a label of {agent} may have changed.
+    pub(crate) fn version(&self, agent: AgentId) -> u64 {
+        self.version + self.agent_versions.get(&agent).copied().unwrap_or_default()
     }
 
     pub(crate) fn is_pending(&self) -> bool {
@@ -58,19 +62,30 @@ impl MessageLabels {
         &self.configs
     }
 
-    /// Re-projects message configs when the journal moved since the
-    /// last look.
+    /// Moves the message configs on when the journal moved since the last
+    /// look.
     pub(crate) fn observe(&mut self, projection: &Arc<SessionJournalSnapshot>) {
-        if self
-            .projection
-            .as_ref()
-            .is_some_and(|seen| seen.id == projection.id && seen.revision == projection.revision)
-        {
-            return;
+        let changed = match &self.projection {
+            Some(seen)
+                if seen.epoch == projection.epoch && seen.revision == projection.revision =>
+            {
+                return;
+            }
+            Some(seen) => self.configs.update(seen, projection),
+            None => {
+                self.configs = MessageConfigs::project(projection);
+                None
+            }
+        };
+        match changed {
+            Some(agents) => {
+                for agent in agents {
+                    *self.agent_versions.entry(agent).or_default() += 1;
+                }
+            }
+            None => self.version += 1,
         }
-        self.configs = MessageConfigs::project(projection);
         self.projection = Some(Arc::clone(projection));
-        self.version += 1;
     }
 
     /// Takes every reply that arrived; true when one did.
