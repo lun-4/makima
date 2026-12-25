@@ -104,6 +104,17 @@ impl Out {
             text,
             is_error,
             thread: None,
+            is_kept: false,
+        });
+    }
+
+    /// Gives a text back that is nowhere else.
+    pub(crate) fn keep(&mut self, text: String) {
+        self.notices.push(Notice {
+            text,
+            is_error: true,
+            thread: None,
+            is_kept: true,
         });
     }
 
@@ -113,6 +124,7 @@ impl Out {
             text,
             is_error: false,
             thread,
+            is_kept: false,
         });
     }
 

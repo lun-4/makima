@@ -52,7 +52,7 @@ use super::shell::{
 };
 use super::surfaces::{
     self, BARS, EDITOR, EditorState, MENU, MenuState, News, ONLY, Surfaces, TOASTS, Wish, close,
-    run_keymap, touch,
+    discard, run_keymap, touch,
 };
 use super::talk::Talk;
 
@@ -748,7 +748,7 @@ impl Open {
         if let Some(problem) = problem.filter(|_| is_refused) {
             let title = format!(" {file_name}: {problem} ");
             self.wants.push(Want::Keep { title, text });
-            self.act(close(EDITOR, id));
+            self.act(discard(id));
         }
     }
 
@@ -756,7 +756,7 @@ impl Open {
         match (what, text) {
             (Edited::Message { .. }, Ok(text)) => self.rewrite(text.trim_end()),
             (Edited::Message { .. }, Err(_)) => {}
-            (Edited::File { id, .. }, Err(_)) => self.act(close(EDITOR, id)),
+            (Edited::File { id, .. }, Err(_)) => self.act(discard(id)),
             (Edited::File { id, revision }, Ok(text)) => {
                 let written =
                     json!({ "type": "write", "revision": revision, "text": text, "caret": 0 });

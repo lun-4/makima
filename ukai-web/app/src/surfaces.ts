@@ -36,6 +36,7 @@ export type EditorState = {
   is_saving: boolean;
   is_unsaved: boolean;
   is_refused: boolean;
+  asks_to_discard: boolean;
   problem: string | null;
   earlier: { name: string; text: string }[];
 };
@@ -57,7 +58,7 @@ type Events = {
   window: WindowEvent;
   picker: PickerResult | { type: "change"; index: number };
   menu: { type: "close" };
-  editor: ({ type: "write" } & Written) | { type: "save" } | { type: "close" };
+  editor: ({ type: "write" } & Written) | { type: "save" } | { type: "close" } | { type: "discard" };
   view: WinView | null;
   toasts: { type: "dismissed"; id: number };
   bars: { type: "click"; handle: number };

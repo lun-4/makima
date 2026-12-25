@@ -5,8 +5,8 @@ use std::{collections::BTreeMap, mem};
 use serde::Serialize;
 use serde_json::{Map, Value, json, to_value};
 use ukai_core::view::{
-    Agent, Answers, Contact, Dialog, Field, Item, Machine, NewThread, Notice, Place, Project,
-    StartQuestion, Status, Thread, ThreadLink, ThreadPart, View, Waiting,
+    Agent, Answers, Choice, Contact, Dialog, Field, Item, Machine, NewThread, Notice, Place,
+    Project, StartQuestion, Status, Surface, Thread, ThreadLink, ThreadPart, View, Waiting,
 };
 
 /// What the user has typed. The core only knows it once it was told.
@@ -41,6 +41,9 @@ pub struct SeenThread {
     pub dialog: Option<Dialog>,
     pub typed: Typed,
     pictures: usize,
+    choices: Vec<Choice>,
+    setup: Value,
+    surfaces: BTreeMap<String, Value>,
 }
 
 impl SeenThread {
@@ -60,6 +63,9 @@ impl SeenThread {
             dialog: None,
             typed: Typed::default(),
             pictures: 0,
+            choices: Vec::new(),
+            setup: Value::Null,
+            surfaces: BTreeMap::new(),
         }
     }
 
@@ -104,9 +110,16 @@ impl SeenThread {
             ThreadPart::Draft(draft) => {
                 self.pictures = draft.pictures.len();
                 self.typed.show(draft.field);
+                self.choices = draft.choices;
             }
             ThreadPart::Dialog(dialog) => self.dialog = dialog,
-            ThreadPart::Setup(_) | ThreadPart::Surface(_) => {}
+            ThreadPart::Setup(setup) => self.setup = json!(setup),
+            ThreadPart::Surface(Surface { name, state, .. }) => {
+                match state {
+                    Some(state) => self.surfaces.insert(name, json!(state)),
+                    None => self.surfaces.remove(&name),
+                };
+            }
         }
     }
 
@@ -126,6 +139,9 @@ impl SeenThread {
             "answers": self.answers,
             "waiting": waiting.collect::<Vec<_>>(),
             "draft": { "text": self.typed.text, "pictures": self.pictures },
+            "choices": self.choices.iter().map(|choice| &choice.label).collect::<Vec<_>>(),
+            "setup": self.setup,
+            "surfaces": self.surfaces,
             "dialog": self.dialog,
             "agents": agents.collect::<Vec<_>>(),
         })

@@ -372,6 +372,11 @@ impl Client {
                 self.inputs.push_back(Input::Awake);
                 Ok(())
             }
+            "asleep" => {
+                self.inputs.push_back(Input::Asleep);
+                Ok(())
+            }
+            "touch" => self.touch(step),
             "restart" => {
                 self.restart();
                 Ok(())
@@ -445,6 +450,15 @@ impl Client {
             }
             other => Err(format!("no user can {other}")),
         }
+    }
+
+    /// Something that a plugin shows. Of what there is only one, it needs no `id`.
+    fn touch(&mut self, step: &Value) -> Played {
+        self.in_thread(ThreadAction::Surface {
+            name: text(&step["surface"]).to_owned(),
+            id: step["id"].as_u64().unwrap_or_default(),
+            event: raw(step["event"].clone()),
+        })
     }
 
     fn ask_about(&mut self, method: &str, thread: &str) -> Played {

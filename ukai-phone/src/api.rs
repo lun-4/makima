@@ -446,6 +446,7 @@ pub struct Notice {
     pub text: String,
     pub is_error: bool,
     pub thread: Option<String>,
+    pub is_kept: bool,
 }
 
 #[uniffi::remote(Enum)]

@@ -313,8 +313,8 @@ impl Home {
                     }
                 }
                 Happened::Notice(notice) => {
-                    // More than a line is something to read, or a text that is nowhere else.
-                    if notice.text.trim_end().contains('\n') {
+                    // More than a line is something to read.
+                    if notice.is_kept || notice.text.trim_end().contains('\n') {
                         let lines = notice.text.lines().map(str::to_owned).collect();
                         let text = Some(notice.text.clone());
                         self.held.push_back(Above::note(NOTICE_TITLE, lines, text));

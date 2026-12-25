@@ -327,6 +327,7 @@ impl Thread {
             text,
             is_error,
             thread,
+            is_kept: false,
         });
     }
 

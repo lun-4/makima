@@ -397,9 +397,10 @@ function Menu({ here, action, close }: { here: Here; action: BuiltinAction; clos
 
 /** Opens what a worker would open in `$EDITOR`. */
 function Editor({ here, id, editor }: { here: Here; id: number; editor: EditorState }) {
-  const { file_name, field, is_saving, is_unsaved, problem, earlier } = editor;
+  const { file_name, field, is_saving, is_unsaved, asks_to_discard, problem, earlier } = editor;
   const close = () => here.tell(touch("editor", id, { type: "close" }));
   const save = () => here.tell(touch("editor", id, { type: "save" }));
+  const discard = () => here.tell(touch("editor", id, { type: "discard" }));
   // The browser asks before it closes or reloads the page.
   const wouldLose = is_unsaved || earlier.length > 0;
   useEffect(() => {
@@ -436,6 +437,14 @@ function Editor({ here, id, editor }: { here: Here; id: number; editor: EditorSt
           <pre>{text}</pre>
         </details>
       ))}
+      {asks_to_discard && (
+        <p className="problem" role="alert">
+          What you wrote is not saved.{" "}
+          <button type="button" className="bad" onClick={discard}>
+            Throw it away
+          </button>
+        </p>
+      )}
       <Decide close={close} yes={is_saving ? "Saving…" : "Save"} go={save} disabled={is_saving} />
     </Dialog>
   );

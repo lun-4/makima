@@ -279,7 +279,7 @@ class FakeCore(private val listener: Listener, private val scene: String) : Core
             tell(ThreadPart.Draft(Draft(written, emptyList(), emptyList(), false)))
         }
 
-        private fun notice(text: String, isError: Boolean = false) = show(View.Notice(Notice(text, isError, null)))
+        private fun notice(text: String, isError: Boolean = false) = show(View.Notice(Notice(text, isError, null, false)))
 
         private fun unqueue(id: String): String? {
             val gone = queued.find { it.id == id }

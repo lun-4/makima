@@ -49,6 +49,11 @@ pub(super) fn close(name: &str, id: u64) -> ThreadAction {
     touch(name, id, &json!({ "type": "close" }))
 }
 
+/// The user is done with the editor, and nothing of it is only here.
+pub(super) fn discard(id: u64) -> ThreadAction {
+    touch(EDITOR, id, &json!({ "type": "discard" }))
+}
+
 struct Window {
     lines: Arc<SharedBuf>,
     commands: flume::Sender<WinCommand>,

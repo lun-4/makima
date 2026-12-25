@@ -137,11 +137,12 @@ function Contact() {
 
 function Notice({ notice, open }: { notice: Told; open: ((thread: string) => void) | undefined }) {
   const { store } = useShell();
-  const { id, text, is_error, thread } = notice;
+  const { id, text, is_error, is_kept, thread } = notice;
   useEffect(() => {
+    if (is_kept) return;
     const timer = setTimeout(() => store.hush(id), is_error ? ERROR_MS : NOTICE_MS);
     return () => clearTimeout(timer);
-  }, [store, id, is_error]);
+  }, [store, id, is_error, is_kept]);
   return (
     <div className={is_error ? "said bad" : "said"} role={is_error ? "alert" : "status"}>
       <span className="pre">{text}</span>

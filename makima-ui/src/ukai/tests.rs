@@ -430,7 +430,7 @@ fn a_file_is_saved_also_if_the_link_broke_while_it_was_edited() {
     assert!(!screen.text().contains("before"));
 
     screen.part(file(true, "after", Some(REASON)));
-    assert_eq!(screen.told(), [event(json!({ "type": "close" }))]);
+    assert_eq!(screen.told(), [event(json!({ "type": "discard" }))]);
     let shown = screen.text();
     assert!(shown.contains(REASON) && shown.contains("after"), "{shown}");
 }
@@ -1228,6 +1228,7 @@ fn a_notice_is_told() {
         text: REASON.to_owned(),
         is_error: true,
         thread: None,
+        is_kept: false,
     }));
     assert!(screen.text().contains(REASON));
 }

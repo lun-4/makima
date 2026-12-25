@@ -150,7 +150,7 @@ export type Contact =
   | { lost: { since: Time; reason: string } }
   | { refused: { reason: string } };
 
-export type Notice = { text: string; is_error: boolean; thread: string | null };
+export type Notice = { text: string; is_error: boolean; thread: string | null; is_kept: boolean };
 
 export type Place =
   | { thread: { thread: string } }

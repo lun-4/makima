@@ -247,6 +247,7 @@ private fun NoticeView(notice: Notice?, opened: String?, hush: () -> Unit, modif
     LaunchedEffect(notice) {
         if (notice == null) return@LaunchedEffect
         shown = notice
+        if (notice.isKept) return@LaunchedEffect
         delay(if (notice.isError) TROUBLE_MS else NOTICE_MS)
         hush()
     }

@@ -610,6 +610,13 @@ fn ui_bridge() {
     page.wait_until("document.activeElement === document.querySelector('.editor')");
     page.eval("document.querySelector('.editor').select()");
     page.write("after");
+    // Closed by mistake, nothing is lost.
+    page.press("Escape");
+    page.wait_for_text("Throw it away");
+    assert_eq!(
+        page.eval("document.querySelector('.editor').value"),
+        "after"
+    );
     page.picture("editor-phone");
     page.click("Save");
     poll_until("the file to be saved", || {

@@ -193,8 +193,8 @@ class ClientTest {
 
     @Test
     fun every_notice_is_seen_and_none_twice() {
-        val first = Notice("a.png is too large", true, null)
-        val second = Notice("build: done", false, THREAD)
+        val first = Notice("a.png is too large", true, null, false)
+        val second = Notice("build: done", false, THREAD, false)
         show(View.Notice(first), View.Notice(second), View.Notice(first))
         assertEquals(first, client.notice)
         client.hush(first)

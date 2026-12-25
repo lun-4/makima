@@ -12,7 +12,7 @@
 //! | `picker` | its own | a `ListPicker` | `change`, `choice`, `delete` with an `index`, and `close` |
 //! | `menu` | 0 | `action`, a `BuiltinAction` or one of [`Screen::own_menus`](crate::Screen::own_menus), its `anchor`, and the `name` of a theme | `close` |
 //! | `splash` | 0 | a `BufferSnapshot`, while there is one | `show` with `width`, `height` and `elapsed_secs`, and `hide` |
-//! | `editor` | another one for each file | `path`, `file_name`, `field`, `is_saving`, `is_unsaved`, `is_refused`, `problem`, `earlier` | `write` with a [`Written`], `save`, `close` |
+//! | `editor` | another one for each file | `path`, `file_name`, `field`, `is_saving`, `is_unsaved`, `is_refused`, `asks_to_discard`, `problem`, `earlier` | `write` with a [`Written`], `save`, `close`, `discard` |
 //! | `view` | another one for each wish | `type`: `save`, `restore` with `scroll_top`, or `follow` | once it is done: the `WinView` for `save`, else anything |
 //! | `toasts` | 0 | a list of `ToastEntry` | `dismissed` with an `id` |
 //! | `bars` | 0 | `items`, a list of `BarEntry`, and `provider_stale` | `click` with a `handle` |
@@ -33,6 +33,9 @@
 //!  |   \-- link lost, and it opens again with the same content --> Open, with what was written
 //!  +--- it was refused
 //! ```
+//!
+//! `close` ends it only if nothing is lost with it, as a tap beside it or Escape is easily a mistake.
+//! Otherwise it asks, and `discard` is the answer.
 //!
 //! A screen that has the text in a program of its own writes it once, when the user is done. If
 //! another file took the place of that one meanwhile, the text is kept in `earlier`.
@@ -205,6 +208,8 @@ struct Editor {
     is_saving: bool,
     /// The worker did not take the text, so it is only here.
     is_refused: bool,
+    /// The user closed it, and would lose what is written.
+    asks_to_discard: bool,
     problem: Option<String>,
     /// What the user wrote into other files, or into this one before it changed.
     earlier: Vec<Unsaved>,
@@ -283,6 +288,7 @@ struct EditorState<'a> {
     is_saving: bool,
     is_unsaved: bool,
     is_refused: bool,
+    asks_to_discard: bool,
     problem: Option<&'a str>,
     earlier: &'a [Unsaved],
 }
@@ -413,6 +419,7 @@ tagged! {
         "write" => Write { revision: u32, text: String, caret: u32 },
         "save" => Save,
         "close" => Close,
+        "discard" => Discard,
     }
 }
 
@@ -990,6 +997,7 @@ impl Surfaces {
             request: Some(request),
             is_saving: false,
             is_refused: false,
+            asks_to_discard: false,
             problem: None,
             earlier: Vec::new(),
             file,
@@ -1053,14 +1061,19 @@ impl Surfaces {
                     caret,
                 });
                 // The screen has the text itself.
-                self.is_changed |= editor.is_unsaved() != was_unsaved;
+                let was_asked = mem::take(&mut editor.asks_to_discard);
+                self.is_changed |= was_asked || editor.is_unsaved() != was_unsaved;
             }
             Edited::Save if !editor.is_saving && editor.is_unsaved() => {
                 editor.is_saving = true;
                 self.save();
             }
             Edited::Save if editor.is_saving => {}
-            Edited::Save | Edited::Close => self.end_edit(out),
+            Edited::Close if editor.is_unsaved() || !editor.earlier.is_empty() => {
+                editor.asks_to_discard = true;
+                self.is_changed = true;
+            }
+            Edited::Save | Edited::Close | Edited::Discard => self.end_edit(out),
             Edited::Write { .. } | Edited::Unknown => {}
         }
     }
@@ -1072,6 +1085,7 @@ impl Surfaces {
         if let Some(editor) = editor {
             self.is_changed = true;
             editor.is_refused = false;
+            editor.asks_to_discard = false;
             editor.problem = (!is_linked).then(|| WAITS.to_owned());
             let params = SaveParams {
                 edit: &editor.file.edit,
@@ -1255,6 +1269,7 @@ impl Surfaces {
                 is_saving: editor.is_saving,
                 is_unsaved: editor.is_unsaved(),
                 is_refused: editor.is_refused,
+                asks_to_discard: editor.asks_to_discard,
                 problem: editor.problem.as_deref(),
                 earlier: &editor.earlier,
             };
@@ -1305,7 +1320,7 @@ fn cannot(what: &str) -> String {
 
 fn tell_unsaved(out: &mut Out, unsaved: &[Unsaved]) {
     for Unsaved { name, text } in unsaved {
-        out.notice(format!("{name} was not saved:\n{text}"), true);
+        out.keep(format!("{name} was not saved:\n{text}"));
     }
 }
 
@@ -1740,6 +1755,34 @@ mod tests {
         assert!(worker.names().is_empty() && worker.notices().is_empty());
     }
 
+    #[test_case("after", true ; "with_a_text_that_is_not_saved")]
+    #[test_case("before", false ; "with_nothing_to_lose")]
+    fn an_editor_closes(text: &str, is_asked: bool) {
+        let mut worker = Worker::new(true);
+        let request = worker.asks(UI_ACTION, &file(EDIT, NOTE, "before"));
+        worker.write(text);
+        worker.todos();
+        let id = worker.surfaces.last_editor;
+        let over = [reply(request, &json!({ "exit_code": 0 }))];
+        worker.user(EDITOR, id, &json!({ "type": "close" }));
+        if !is_asked {
+            assert_eq!(worker.todos(), over);
+            return assert!(worker.names().is_empty());
+        }
+        let shown = worker.editor();
+        assert_eq!(
+            (&shown["field"]["text"], &shown["asks_to_discard"]),
+            (&json!(text), &json!(true))
+        );
+        assert!(worker.todos().is_empty());
+        // Whoever goes on writing does not want that.
+        worker.write("more");
+        assert_eq!(worker.editor()["asks_to_discard"], false);
+        worker.user(EDITOR, id, &json!({ "type": "discard" }));
+        assert_eq!(worker.todos(), over);
+        assert!(worker.names().is_empty() && worker.notices().is_empty());
+    }
+
     #[test]
     fn a_save_that_is_refused_leaves_the_text() {
         let mut worker = Worker::new(true);
@@ -1801,7 +1844,7 @@ mod tests {
         worker.user(
             EDITOR,
             worker.surfaces.last_editor,
-            &json!({ "type": "close" }),
+            &json!({ "type": "discard" }),
         );
         assert_eq!(worker.notices().len(), earlier.len());
     }

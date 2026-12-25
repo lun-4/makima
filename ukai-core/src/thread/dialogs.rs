@@ -779,6 +779,7 @@ impl Dialogs {
             text: failure.message,
             is_error: true,
             thread: None,
+            is_kept: false,
         };
         let answer = match answer {
             Ok(answer) => answer,

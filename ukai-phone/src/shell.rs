@@ -264,6 +264,7 @@ impl Shell<'_> {
             text,
             is_error: true,
             thread: None,
+            is_kept: false,
         })]);
         true
     }

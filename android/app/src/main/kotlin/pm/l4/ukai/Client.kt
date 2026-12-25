@@ -163,7 +163,7 @@ class Client(
         scope.launch {
             trying {
                 core.ask(method, params)
-                tell(Notice(done, false, null))
+                tell(Notice(done, false, null, false))
             }
         }
     }
@@ -173,7 +173,7 @@ class Client(
     } catch (gone: CancellationException) {
         throw gone
     } catch (error: Exception) {
-        tell(Notice(textOf(error), true, null))
+        tell(Notice(textOf(error), true, null, false))
     }
 
     private fun onMain(work: () -> Unit) {

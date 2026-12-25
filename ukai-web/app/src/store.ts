@@ -114,7 +114,7 @@ export class Store {
   }
 
   say(text: string, isError = false): void {
-    this.draw([{ notice: { text, is_error: isError, thread: null } }]);
+    this.draw([{ notice: { text, is_error: isError, thread: null, is_kept: false } }]);
   }
 
   hush(id: number): void {

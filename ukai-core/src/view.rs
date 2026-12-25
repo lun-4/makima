@@ -73,6 +73,8 @@ pub struct Notice {
     pub is_error: bool,
     /// The thread it is about, if that is not on screen.
     pub thread: Option<String>,
+    /// It has a text of the user that is nowhere else, so it stays until the user closes it.
+    pub is_kept: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
