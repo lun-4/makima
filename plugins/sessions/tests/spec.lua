@@ -341,6 +341,7 @@ local function picker(events, query, opts)
     run = makima.async.run,
     live = makima.session.live,
     list = makima.session.list,
+    list_all = makima.session.list_all,
     focus = makima.session.focus,
     title = makima.session.set_title,
     delete = makima.session.delete,
@@ -393,6 +394,9 @@ local function picker(events, query, opts)
   end
   makima.session.live = session_live
   makima.session.list = session_list
+  makima.session.list_all = function()
+    return opts.all_rows or {}
+  end
   makima.session.focus = function(id)
     focused = id
     return true
@@ -460,6 +464,7 @@ local function picker(events, query, opts)
   makima.api.register_command, makima.api.create_autocmd = originals.command, originals.autocmd
   makima.keymap.set, makima.async.run = originals.keymap, originals.run
   makima.session.live, makima.session.list, makima.session.focus = originals.live, originals.list, originals.focus
+  makima.session.list_all = originals.list_all
   makima.session.set_title, makima.session.delete = originals.title, originals.delete
   makima.time.now, makima.match.completion = originals.now, originals.completion
   assert(ok, tostring(err))
@@ -516,6 +521,63 @@ case("click_opens_the_session_under_the_pointer", function()
   })
   eq(focused, "two")
   eq(closed, true)
+end)
+
+local function thread(overrides)
+  local s = stored_row({ status = "idle", machine = "c1fd", machine_name = "desk" })
+  for k, v in pairs(overrides) do
+    s[k] = v
+  end
+  return s
+end
+
+local function text_of(lines, title)
+  return all_text({ lines[row_with(lines, title)] })
+end
+
+case("in_ukai_the_list_has_every_thread_and_says_where_it_is", function()
+  local opts = {
+    live = { thread({ id = "one", title = "first", focused = true }) },
+    rows = { thread({ id = "one", title = "first" }) },
+    all_rows = {
+      thread({ id = "one", title = "first" }),
+      thread({
+        id = "two",
+        title = "second",
+        machine_name = "attic",
+        project_name = "web",
+        status = "needs_input",
+        updated_at = NOW - 1,
+      }),
+      thread({ id = "three", title = "third", machine_name = "attic", updated_at = NOW - 2 }),
+    },
+  }
+  local seen
+  local down, enter = { type = "key", key = "down" }, { type = "key", key = "enter" }
+  local _, _, _, deleted = picker({
+    function(lines)
+      seen = lines
+      return down
+    end,
+    { type = "key", key = "ctrl+d" },
+    { type = "key", key = "ctrl+c" },
+  }, nil, opts)
+  eq(deleted, nil, "a deletion asks first")
+  assert(text_of(seen, "second"):find("web · attic", 1, true), text_of(seen, "second"))
+  assert(text_of(seen, "second"):find("◆", 1, true), "it may wait for the user on another machine")
+  assert(not all_text(seen):find("messages", 1, true), "nobody knows how many a thread has")
+
+  eq((picker({ down, down, enter }, nil, opts)), "three")
+end)
+
+case("a_long_place_is_cut_and_leaves_the_title_its_room", function()
+  local place = string.rep("p", 60)
+  local columns = sh.layout(60, { "0s" }, { place }, true)
+  local text, padding = sh.row_right_columns(9, 60, place, columns)
+  eq(makima.ui.display_width(text), columns.count_width)
+  assert(columns.count_width <= 20, "the title has the most of it")
+  local title = { { "    title", "item" } }
+  eq(sh.spans_width(sh.row_spans(title, text, "dim", padding, "0s", "dim", columns)), 60)
 end)
 
 case("a_page_is_as_long_as_the_list_on_screen", function()

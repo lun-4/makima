@@ -120,7 +120,7 @@ pub(crate) fn begin(known: &Known, here: &Thread, ask: ThreadsAsk) -> Step {
     let find = |id: &str| known.thread(id).ok_or_else(|| refusal(NO_THREAD));
     let is_near = |it: &&Thread| it.machine == here.machine && it.project == here.project;
     match ask {
-        ThreadsAsk::List => Step::Reply(rows(here, known.threads.iter().filter(is_near))),
+        ThreadsAsk::List => Step::Reply(rows(known, here, known.threads.iter().filter(is_near))),
         // A plugin may well delete all of these but its own.
         ThreadsAsk::Live => {
             let runs = |it: &&Thread| {
@@ -128,11 +128,12 @@ pub(crate) fn begin(known: &Known, here: &Thread, ask: ThreadsAsk) -> Step {
                 it.id == here.id || !rests
             };
             Step::Reply(rows(
+                known,
                 here,
                 known.threads.iter().filter(is_near).filter(runs),
             ))
         }
-        ThreadsAsk::ListAll => Step::Reply(rows(here, known.threads.iter())),
+        ThreadsAsk::ListAll => Step::Reply(rows(known, here, known.threads.iter())),
         ThreadsAsk::New { prompt, is_focused } => {
             let thread = &NewThread {
                 machine: Some(here.machine.clone()),
@@ -201,8 +202,8 @@ pub(crate) fn end(
     }
 }
 
-fn rows<'a>(here: &Thread, threads: impl Iterator<Item = &'a Thread>) -> Reply {
-    let rows: Vec<ThreadRow<'_>> = threads.map(|thread| row(here, thread)).collect();
+fn rows<'a>(known: &'a Known, here: &Thread, threads: impl Iterator<Item = &'a Thread>) -> Reply {
+    let rows: Vec<ThreadRow<'_>> = threads.map(|thread| row(known, here, thread)).collect();
     Reply::Answer(json(&rows))
 }
 
@@ -214,7 +215,7 @@ fn status<'a>(thread: &Thread) -> &'a str {
     }
 }
 
-fn row<'a>(here: &Thread, thread: &'a Thread) -> ThreadRow<'a> {
+fn row<'a>(known: &'a Known, here: &Thread, thread: &'a Thread) -> ThreadRow<'a> {
     ThreadRow {
         id: &thread.id,
         title: &thread.title,
@@ -222,6 +223,11 @@ fn row<'a>(here: &Thread, thread: &'a Thread) -> ThreadRow<'a> {
         updated_at: thread.updated_at.0 / SECOND_MS,
         cwd: &thread.cwd,
         machine: &thread.machine,
+        machine_name: known.machine_name(&thread.machine),
+        project_name: thread
+            .project
+            .as_deref()
+            .and_then(|id| known.project_name(id)),
         focused: thread.id == here.id,
         // Whoever has it on screen shares it.
         open_elsewhere: false,

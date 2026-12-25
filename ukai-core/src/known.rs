@@ -104,6 +104,11 @@ impl Known {
         node.map(|node| node.name.as_str())
     }
 
+    pub(crate) fn project_name(&self, id: &str) -> Option<&str> {
+        let project = self.projects.iter().find(|project| project.id == id);
+        project.map(|project| project.name.as_str())
+    }
+
     pub(crate) fn thread(&self, id: &str) -> Option<&Thread> {
         self.threads.iter().find(|thread| thread.id == id)
     }

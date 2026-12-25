@@ -2,7 +2,8 @@
 -- live or stored. Live ones get a colored icon, and row order is frozen
 -- while the picker is open so rows never jump around under the cursor
 -- while background agents keep working. A session open in another terminal
--- is greyed out and cannot be opened from here.
+-- is greyed out and cannot be opened from here. In ukai the list has the
+-- threads of every project and machine.
 
 local HeldKey = require("makima.held_key")
 local TextInput = require("makima.text_input")
@@ -154,7 +155,7 @@ local function render()
   local reference = makima.time.now()
   record_age_bucket(reference)
   board.age_visible = false
-  local rights, statuses, counts = {}, {}, {}
+  local rights, statuses = {}, {}
   for i, s in ipairs(board.items) do
     if not s.focused and not s.open_elsewhere then
       board.age_visible = true
@@ -162,9 +163,9 @@ local function render()
     local selected = s.id == board.sel_id
     rights[i] = { Helpers.right(s, selected, reference) }
     statuses[i] = rights[i][1]
-    counts[i] = Helpers.format_count(s.message_count)
   end
-  local columns = Helpers.layout(inner, statuses, counts)
+  local cells, has_places = Helpers.middle(board.items)
+  local columns = Helpers.layout(inner, statuses, cells, has_places)
   local input = board.rename and board.rename.input or board.input
   local prefix = board.rename and RENAME_PREFIX or FILTER_PREFIX
   board.input_render = input:render(prefix, dispw(prefix), inner)
@@ -218,8 +219,7 @@ local function render()
         title_spans[#title_spans + 1] = span
       end
     end
-    local count_text, pad =
-      Helpers.row_right_columns(Helpers.spans_width(title_spans), inner, s.message_count, row_columns)
+    local count_text, pad = Helpers.row_right_columns(Helpers.spans_width(title_spans), inner, cells[i], row_columns)
     local count_style = selected and "selected" or "dim"
     local line = Helpers.row_spans(title_spans, count_text, count_style, pad, right, right_style, row_columns)
     lines[#lines + 1] = line
@@ -253,6 +253,8 @@ local function refresh()
     render()
     return
   end
+  -- The own thread is always among them.
+  board.has_threads = Helpers.is_thread(live[1])
   local all = Helpers.merge(live, board.stored or {})
   board.counts = { needs_input = 0, working = 0 }
   for _, s in ipairs(all) do
@@ -528,7 +530,8 @@ local function open_picker(filter)
   refresh()
   local this_board = board
   makima.async.run(function()
-    local stored, err = makima.session.list()
+    local list = this_board.has_threads and makima.session.list_all or makima.session.list
+    local stored, err = list()
     if board ~= this_board then
       return
     end

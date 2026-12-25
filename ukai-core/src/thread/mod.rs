@@ -2522,7 +2522,7 @@ mod tests {
         assert_eq!(reply["id"], "x");
         let row = |id: &str| {
             json!({ "id": id, "title": TITLE, "status": "needs_input", "updated_at": 5,
-                "cwd": "/home", "machine": DESK, "focused": id == THREAD,
+                "cwd": "/home", "machine": DESK, "machine_name": "desk", "focused": id == THREAD,
                 "open_elsewhere": false })
         };
         assert_eq!(reply["result"], json!([row(THREAD), row(OTHER)]));
