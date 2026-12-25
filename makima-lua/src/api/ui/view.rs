@@ -63,6 +63,8 @@ pub struct AgentView {
     pub agent: String,
     pub name: String,
     pub subagent: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
     pub finished: bool,
     pub status: AgentStatus,
     pub model: ModelView,
@@ -117,8 +119,6 @@ pub struct SessionView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub total_cost: Option<f64>,
     pub chat_count: usize,
-    pub running_tasks: usize,
-    pub tasks_key: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_prefix: Option<InputPrefix>,
     pub restoring: bool,
@@ -171,7 +171,7 @@ impl FrontendViewStore {
 /// agent has no chat.
 ///
 /// @param agent AgentRef The agent, from `agent:ref()`, `makima.agent.root` or an entry of `agent_views`.
-/// @return (table|nil, string|nil) A `{view, agent}` entry, where `agent` is the agent's `AgentRef`, or nil and an error. `view` has `session_id`, `agent` (the agent id), `name`, `subagent`, `finished`, `status` ("idle" or "streaming"), `model` (`{ id, switch_queued }`), `thinking`, `thinking_supported?`, `fast`, `workflow`, `mode` (`{ id, label }`), `context` (`{ size, window }`), `cost?`, `retry?` (`{ message, attempt, deadline_ms }`, the deadline in unix milliseconds), `auto_scroll` and `closed`.
+/// @return (table|nil, string|nil) A `{view, agent}` entry, where `agent` is the agent's `AgentRef`, or nil and an error. `view` has `session_id`, `agent` (the agent id), `name`, `subagent`, `parent?` (the id of the agent that spawned it), `finished`, `status` ("idle" or "streaming"), `model` (`{ id, switch_queued }`), `thinking`, `thinking_supported?`, `fast`, `workflow`, `mode` (`{ id, label }`), `context` (`{ size, window }`), `cost?`, `retry?` (`{ message, attempt, deadline_ms }`, the deadline in unix milliseconds), `auto_scroll` and `closed`.
 /// @example
 /// local entry = makima.ui.agent_view(agent:ref())
 /// if entry then
@@ -220,11 +220,11 @@ fn agent_views(lua: &Lua, session_id: Option<String>) -> LuaResult<Pair<Vec<Agen
 }
 
 /// The view of a session: its title, focus, permissions, storage state,
-/// working directory and branch, costs and tasks, as the interactive
-/// frontend shows them.
+/// working directory, branch and cost, as the interactive frontend shows
+/// them.
 ///
 /// @param session_id string? The session. Omit for the focused one.
-/// @return (table|nil, string|nil) The view, or nil and an error without an interactive UI or for an unknown session. It has `session_id`, `focused`, `title`, `displayed_agent?` (the agent whose chat is on screen, including a task picker preview), `active_agent?`, `yolo`, `restricted`, `storage` (`{ connected, since_ms?, refusal? }`), `save_error?`, `cwd`, `branch?`, `total_cost?`, `chat_count`, `running_tasks`, `tasks_key`, `input_prefix?` ("bash" while the input starts with `!`), `restoring` and `closed`.
+/// @return (table|nil, string|nil) The view, or nil and an error without an interactive UI or for an unknown session. It has `session_id`, `focused`, `title`, `displayed_agent?` (the agent whose chat is on screen, including a task picker preview), `active_agent?`, `yolo`, `restricted`, `storage` (`{ connected, since_ms?, refusal? }`), `save_error?`, `cwd`, `branch?`, `total_cost?`, `chat_count`, `input_prefix?` ("bash" while the input starts with `!`), `restoring` and `closed`.
 /// @example
 /// local session = makima.ui.session_view()
 /// if session and session.branch then

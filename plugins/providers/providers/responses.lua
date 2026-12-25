@@ -8,6 +8,7 @@ local thinking = require("providers.thinking")
 
 local M = {}
 
+local TOOL_ID_PREFIX = "call_"
 local SUMMARY = "auto"
 -- The request field a server names when it refuses reasoning summaries.
 local SUMMARY_PARAM = "reasoning.summary"
@@ -200,6 +201,9 @@ function M.stream(response, emit)
   local function start(call)
     if call.name ~= "" and not call.started then
       call.started = true
+      if call.id == "" then
+        call.id = codec.tool_id(TOOL_ID_PREFIX)
+      end
       emit({ type = "tool_use_start", id = call.id, name = call.name })
     end
   end

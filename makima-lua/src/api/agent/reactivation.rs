@@ -169,7 +169,7 @@ pub(super) async fn prepare(
         mode: config.mode.clone(),
     };
     let commit = Arc::new(Mutex::new(None));
-    let mut template = context.to_tool_context();
+    let mut template = context.for_template();
     template.apply_effective_config(&config);
     template.execution_agent_id = Some(record.id);
     template.audience = audience;

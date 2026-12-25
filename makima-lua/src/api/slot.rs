@@ -7,12 +7,15 @@ use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
 use makima_agent::tools::HookStage;
+use makima_agent::tools::hook::{OUTPUT_TEXT, stale_fields};
 use makima_lua_macro::{lua_fn, lua_table};
 use mlua::{Function, Lua, MultiValue, Result as LuaResult, Value};
 use serde::Serialize;
+use serde_json::Value as JsonValue;
 
 use crate::agent_errors::AgentApiError;
 use crate::api::registry::PluginRegistry;
+use crate::api::util::convert::{json_to_lua, lua_to_json_within};
 use crate::api::util::dispatch::{DepthGuard, call_swallowing};
 use crate::api::util::lua_serde::to_lua;
 use crate::api::util::pair::{Pair, err_pair, try_pair};
@@ -22,6 +25,9 @@ use crate::api::util::pair::{Pair, err_pair, try_pair};
 pub(crate) const HOST_PREFIX: &str = "tool.";
 
 const SEAM: &str = "slot";
+const BAD_ANSWER: &str =
+    "it must return a table, nil, or nil plus a reason, and the table of an output needs a text";
+const BAD_PREV: &str = "gave prev a value that no layer can read: it must be a table, and that of an output needs a text";
 
 #[derive(Clone)]
 pub(crate) struct SlotLayer {
@@ -140,9 +146,11 @@ impl LayeredTools {
 /// the layer already returned, throws instead of running the rest of the
 /// chain again: the states make double execution impossible by shape.
 enum PrevState {
-    Armed,
+    /// With the arguments of the layer.
+    Armed(MultiValue),
     Running,
-    Done(LuaResult<MultiValue>),
+    /// With what a host slot had come to when `prev` returned.
+    Done(LuaResult<MultiValue>, Option<JsonValue>),
     Expired,
 }
 
@@ -197,28 +205,131 @@ fn identity_default(lua: &Lua) -> LuaResult<Function> {
     lua.create_function(|_, args: MultiValue| Ok(args))
 }
 
+/// What a chain that the host fires asks of its layers. A plugin's own slot has
+/// no such rules, because just its owner knows what the values mean.
+struct HostSlot {
+    stage: HookStage,
+    /// What the chain started from. It has the nulls that Lua cannot hold.
+    original: JsonValue,
+}
+
+impl HostSlot {
+    fn read(&self, lua: &Lua, value: Option<&Value>) -> Option<JsonValue> {
+        lua_to_json_within(lua, value?, &self.original).ok()
+    }
+
+    /// Whether a layer that returned {values} replaced the value or stopped the
+    /// call. Any other layer leaves the value as it stands.
+    fn is_answer(&self, lua: &Lua, values: &MultiValue) -> bool {
+        let Some(value) = self.read(lua, values.front()) else {
+            return false;
+        };
+        match value {
+            JsonValue::Null => matches!(values.get(1), Some(Value::String(_))),
+            value => self.is_value(&value),
+        }
+    }
+
+    fn is_value(&self, value: &JsonValue) -> bool {
+        is_table(value) && (self.stage != HookStage::Output || value[OUTPUT_TEXT].is_string())
+    }
+
+    /// Whether the layers below can do their work on {args}, from a layer that
+    /// got {given}.
+    fn can_pass(&self, lua: &Lua, args: &MultiValue, given: Option<&JsonValue>) -> bool {
+        self.read(lua, args.front())
+            .is_some_and(|value| self.is_value(&value) || Some(&value) == given)
+    }
+
+    /// Drops from the value in {values} what a layer changed the text of but
+    /// left as {before} has it.
+    fn drop_stale(&self, lua: &Lua, before: &JsonValue, values: &mut MultiValue) -> LuaResult<()> {
+        if self.stage != HookStage::Output {
+            return Ok(());
+        }
+        let Some(mut after) = self.read(lua, values.front()) else {
+            return Ok(());
+        };
+        let stale: Vec<_> = stale_fields(before, &after).collect();
+        for field in &stale {
+            after[*field].take();
+        }
+        if !stale.is_empty()
+            && let Some(value) = values.front_mut()
+        {
+            *value = json_to_lua(lua, &after)?;
+        }
+        Ok(())
+    }
+}
+
+/// {values} as they were when the value was {read}, whatever a layer did to the
+/// table in place since.
+fn restored(lua: &Lua, mut values: MultiValue, read: Option<&JsonValue>) -> LuaResult<MultiValue> {
+    if let Some(read) = read.filter(|read| is_table(read))
+        && let Some(value) = values.front_mut()
+    {
+        *value = json_to_lua(lua, read)?;
+    }
+    Ok(values)
+}
+
+fn is_table(value: &JsonValue) -> bool {
+    value.is_object() || value.is_array()
+}
+
 /// Everything a chain needs except its position in it. Bundled because
 /// `create_async_function` wants an owned copy per call, and the alternative is
-/// cloning three captures by hand at every hop. It holds no `Lua`: `prev` is a
+/// cloning four captures by hand at every hop. It holds no `Lua`: `prev` is a
 /// closure in the VM, which would then keep the VM it lives in alive.
 #[derive(Clone)]
 struct Chain {
     name: Arc<str>,
     default: Function,
     layers: Arc<[SlotLayer]>,
+    host: Option<Arc<HostSlot>>,
 }
 
-fn make_prev(lua: &Lua, chain: &Chain, rest: usize, state: &PrevCell) -> LuaResult<Function> {
+/// {given} is the value that the layer itself got.
+///
+/// In a host slot the layers below always get a value, or what they take out of
+/// an output would stay in it. The one of the layer itself stands in for a
+/// missing one, and an unreadable one stops the call, like a layer that denies.
+fn make_prev(
+    lua: &Lua,
+    chain: &Chain,
+    rest: usize,
+    state: &PrevCell,
+    given: Option<Arc<JsonValue>>,
+) -> LuaResult<Function> {
     let owned = chain.clone();
     let state = Arc::clone(state);
     lua.create_async_function(move |lua, args: MultiValue| {
         let chain = owned.clone();
         let state = Arc::clone(&state);
+        let given = given.clone();
         async move {
             match take_state(&state, PrevState::Running) {
-                PrevState::Armed => {
-                    let r = invoke_chain(lua, chain, rest, args).await;
-                    set_state(&state, PrevState::Done(r.clone()));
+                PrevState::Armed(own) => {
+                    let host = chain.host.clone();
+                    let mut args = args;
+                    if let Some(host) = &host {
+                        if args.front().is_none_or(Value::is_nil) {
+                            args = own;
+                        }
+                        if !host.can_pass(&lua, &args, given.as_deref()) {
+                            let refusal = refusal(&lua, &chain, &chain.layers[rest])?;
+                            set_state(&state, PrevState::Done(Ok(refusal.clone()), None));
+                            return Ok(refusal);
+                        }
+                        if let Some(given) = &given {
+                            host.drop_stale(&lua, given, &mut args)?;
+                        }
+                    }
+                    let r = invoke_chain(lua.clone(), chain, rest, args).await;
+                    let left = host.zip(r.as_ref().ok());
+                    let left = left.and_then(|(host, values)| host.read(&lua, values.front()));
+                    set_state(&state, PrevState::Done(r.clone(), left));
                     r
                 }
                 prior => {
@@ -235,6 +346,15 @@ fn make_prev(lua: &Lua, chain: &Chain, rest: usize, state: &PrevCell) -> LuaResu
             }
         }
     })
+}
+
+/// What {layer} gets from a `prev` that it gave a bad value.
+fn refusal(lua: &Lua, chain: &Chain, layer: &SlotLayer) -> LuaResult<MultiValue> {
+    let (slot, plugin) = (&chain.name, &layer.plugin);
+    tracing::warn!(slot = &**slot, plugin = &**plugin, "slot layer {BAD_PREV}");
+    let reason = format!("{slot}: the layer of plugin '{plugin}' {BAD_PREV}");
+    let reason = Value::String(lua.create_string(reason)?);
+    Ok(MultiValue::from_vec(vec![Value::Nil, reason]))
 }
 
 /// Runs the chain so everything below a layer executes exactly once.
@@ -254,6 +374,10 @@ fn make_prev(lua: &Lua, chain: &Chain, rest: usize, state: &PrevCell) -> LuaResu
 /// - called `prev`: the rest already ran, so return the stored outcome
 ///   rather than re-running it
 ///
+/// A layer of a host slot that returns nothing leaves the value as it stands,
+/// like one that failed. A layer that just looks on can therefore not undo what
+/// the others did.
+///
 /// Errors from the default propagate unwrapped: the default is the owner's
 /// own function, same as any local call.
 fn invoke_chain(
@@ -266,17 +390,47 @@ fn invoke_chain(
         let Some(layer) = idx.checked_sub(1).map(|i| chain.layers[i].clone()) else {
             return chain.default.call_async(args).await;
         };
-        let state: PrevCell = Arc::new(Mutex::new(PrevState::Armed));
-        let prev = make_prev(&lua, &chain, idx - 1, &state)?;
-        let mut layer_args = args.clone();
+        let state: PrevCell = Arc::new(Mutex::new(PrevState::Armed(args.clone())));
+        let host = chain.host.clone();
+        let given = host.as_ref().and_then(|host| host.read(&lua, args.front()));
+        let given = given.map(Arc::new);
+        let prev = make_prev(&lua, &chain, idx - 1, &state, given.clone())?;
+        let mut layer_args = args;
         layer_args.push_front(Value::Function(prev));
         let result =
             call_swallowing::<MultiValue>(&layer.func, layer_args, &chain.name, &layer.plugin)
                 .await;
-        match (result, take_state(&state, PrevState::Expired)) {
-            (Some(r), _) => Ok(r),
-            (None, PrevState::Done(r)) => r,
-            (None, PrevState::Armed) => invoke_chain(lua, chain, idx - 1, args).await,
+        let answer = result.filter(|values| {
+            let answers = host
+                .as_ref()
+                .is_none_or(|host| host.is_answer(&lua, values));
+            if !answers && !values.iter().all(Value::is_nil) {
+                tracing::warn!(
+                    slot = &*chain.name,
+                    plugin = &*layer.plugin,
+                    "slot layer ignored: {BAD_ANSWER}"
+                );
+            }
+            answers
+        });
+        match (answer, take_state(&state, PrevState::Expired)) {
+            (Some(mut values), state) => {
+                let left = match &state {
+                    PrevState::Done(_, left) => left.as_ref(),
+                    _ => None,
+                };
+                if let Some(host) = host {
+                    for before in given.as_deref().into_iter().chain(left) {
+                        host.drop_stale(&lua, before, &mut values)?;
+                    }
+                }
+                Ok(values)
+            }
+            (None, PrevState::Done(values, left)) => restored(&lua, values?, left.as_ref()),
+            (None, PrevState::Armed(args)) => {
+                let args = restored(&lua, args, given.as_deref())?;
+                invoke_chain(lua, chain, idx - 1, args).await
+            }
             (None, PrevState::Running | PrevState::Expired) => Err(mlua::Error::runtime(format!(
                 "prev for slot '{}' left in inconsistent state",
                 chain.name
@@ -292,6 +446,7 @@ async fn run_chain(
     name: Arc<str>,
     default: Function,
     layers: Arc<[SlotLayer]>,
+    host: Option<HostSlot>,
     args: MultiValue,
 ) -> LuaResult<MultiValue> {
     let _guard = DepthGuard::enter(lua, SEAM, &name).map_err(|_| {
@@ -304,6 +459,7 @@ async fn run_chain(
         name,
         default,
         layers,
+        host: host.map(Arc::new),
     };
     invoke_chain(lua.clone(), chain, depth, args).await
 }
@@ -322,7 +478,8 @@ pub(crate) fn host_slot_target(slot: &str) -> Option<(&str, HookStage)> {
 }
 
 /// Fires a host-owned slot: same layer contract as a declared one, with an
-/// identity default nobody can replace. `allow_layer` says which plugins'
+/// identity default nobody can replace, and the rules of [`HostSlot`] for the
+/// {value} that {args} start with. `allow_layer` says which plugins'
 /// layers may see it, and living in the caller keeps slots ignorant of tools
 /// and permissions.
 ///
@@ -332,6 +489,7 @@ pub(crate) fn host_slot_target(slot: &str) -> Option<(&str, HookStage)> {
 pub(crate) async fn run_host_chain(
     lua: &Lua,
     name: &str,
+    value: &JsonValue,
     args: MultiValue,
     allow_layer: &dyn Fn(&str) -> bool,
 ) -> LuaResult<Option<MultiValue>> {
@@ -346,9 +504,20 @@ pub(crate) async fn run_host_chain(
     if layers.is_empty() {
         return Ok(None);
     }
-    run_chain(lua, Arc::from(name), identity_default(lua)?, layers, args)
-        .await
-        .map(Some)
+    let host = host_slot_target(name).map(|(_, stage)| HostSlot {
+        stage,
+        original: value.clone(),
+    });
+    run_chain(
+        lua,
+        Arc::from(name),
+        identity_default(lua)?,
+        layers,
+        host,
+        args,
+    )
+    .await
+    .map(Some)
 }
 
 /// The callable closes over `name` only and reads the store on every call,
@@ -362,7 +531,7 @@ fn make_callable(lua: &Lua, plugin: Option<Arc<str>>, name: String) -> LuaResult
             let (default, layers) = slot_snapshot(&lua, plugin.as_deref(), &name)
                 .and_then(|(default, layers)| Some((default?, layers)))
                 .ok_or_else(|| mlua::Error::runtime(format!("slot '{name}' is not declared")))?;
-            run_chain(&lua, name, default, layers, args).await
+            run_chain(&lua, name, default, layers, None, args).await
         }
     })
 }
@@ -443,10 +612,10 @@ fn declare_slot(
 /// first and sees the value before the others do.
 ///
 /// Makima fires two slots per tool itself: `tool.<name>.input` before
-/// permissions look at the call, and `tool.<name>.output` on the text it
+/// permissions look at the call, and `tool.<name>.output` on what it
 /// produced. Both take `function(prev, value, ctx)` and answer with a
-/// table to replace the value, nothing to leave it alone, or
-/// `nil, reason` to stop the call. Wrapping one costs the capability the
+/// table to replace the value, nothing to leave it as the other layers have
+/// it, or `nil, reason` to stop the call. Wrapping one costs the capability the
 /// tool declares, and a tool declaring none costs every permission. See
 /// [Hooks](/docs/hooks/).
 ///

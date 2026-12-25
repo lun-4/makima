@@ -35,14 +35,14 @@ The `model` value is a `provider/model-id` spec, same format as `makima --model`
 
 ## What works
 
-- Sessions persist. Loading a session sends its saved conversation to the editor. A thread you opened but never prompted is not saved, so it loads empty. A session that never existed or was deleted does not load. A session that is open in another terminal cannot be loaded.
+- Sessions persist. Loading a session sends its saved conversation to the editor, with the titles, file locations and diffs of its tool calls. A thread you opened but never prompted is not saved, so it loads empty. A session that never existed or was deleted does not load. A session that is open in another terminal cannot be loaded.
 - Session options include Model, Thinking, YOLO, Fast, Workflow, and available plugin options such as Bash auto mode. New and loaded sessions return the complete ordered option list. Option updates also contain the complete list. Thinking lists the levels the current model has, plus the one you chose when the model lacks it, so its values change with the model.
 - `session/new` starts on the saved default model (unless `makima acp -m` named one) and the saved thinking level; see [Default model](/docs/quick-start/#default-model-optional). Changing the main agent's model or thinking saves them for the next session.
 - Model switching uses the editor's model selector. It lists the providers you are logged in to; [`makima auth status`](/docs/cli/#makima-auth) shows the rest. Every new session checks your logins again. A check that takes longer than half a second, and models that providers such as OpenRouter discover in the background, arrive as an option update. A model change and any required Fast disablement appear as one update.
 - Modes switch between build mode and plan mode. Build mode has full tool access. Plan mode limits writes to the plan file.
-- Tool permission prompts appear in the editor. The user can allow or reject the operation once or always.
+- Tool permission prompts appear in the editor. The user can allow or reject the operation once or always. When a call stops waiting for the answer, for example because its agent closed, Makima cancels the request with `$/cancel_request`.
 - The `question` tool becomes an ACP elicitation form. Its last field is optional and takes feedback on the form as a whole. If the client does not support elicitation, Makima removes the tool and the model asks in plain text.
-- Tool progress streams during execution, including sub-agents and batched calls.
+- Tool calls appear as they start, run and end. So do the calls that `batch` and `code_execution` make. Each message about such a call names the one that made it in `_meta.makima.parentToolCallId`, for a client that shows calls as a tree. A script gets all of what such a call returns, and the editor gets it cut to `agent.max_output_lines` and `agent.max_output_bytes`. The calls of subagents are not sent, except to ask for a permission.
 - Prompts can include images and editor-attached files.
 - The first prompt waits for the session's MCP servers, so the model has their tools from the start. `session/cancel` ends the wait. See [MCP startup](/docs/mcp/#startup).
 - `session/load` replays the conversation. A message that still waited when Makima stopped follows once its turn starts. If that turn cannot run, the editor gets the reason as a message.

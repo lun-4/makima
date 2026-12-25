@@ -4,8 +4,8 @@
 use crate::support::BUNDLE;
 use std::sync::Arc;
 
-use makima_agent::agent::tool_dispatch;
 use makima_agent::tools::hook::{HookCall, HookStage, ToolHook, Verdict};
+use makima_agent::tools::test_support::run_as;
 use makima_agent::tools::test_support::stub_ctx;
 use makima_agent::tools::{
     BoxFuture, CallOrigin, FILE_TRUNCATED_MARKER, ToolContext, ToolOutputMode, ToolRegistry,
@@ -115,7 +115,7 @@ fn model_ctx(registry: &Arc<ToolRegistry>) -> ToolContext {
 }
 
 fn dispatch_done(ctx: &ToolContext, name: &str, input: Value) -> ToolDoneEvent {
-    smol::block_on(tool_dispatch::run(
+    smol::block_on(run_as(
         DISPATCH_ID.to_owned(),
         name,
         &input,
