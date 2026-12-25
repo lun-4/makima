@@ -3,7 +3,7 @@
 use std::mem;
 
 use makima_domain::id::AgentId;
-use makima_lua::{Unanswered, WORKER_GONE};
+use makima_lua::{DroppedPrompt, Unanswered, WORKER_GONE};
 use makima_providers::ImageSource;
 
 use super::composer::{MAYBE_SENT, with_images};
@@ -13,6 +13,9 @@ use crate::components::input::Submission;
 const WORKER_BUSY: &str = "The session worker is busy. This goes on once it has answered.";
 const WORKER_BUSY_KEY: &str = "worker_busy";
 const NOT_SENT: &str = "This was not sent";
+const DROPPED: &str =
+    "The agent was stopped or went back, and did not get what is in the input again";
+const DROPPED_KEY: &str = "dropped_prompt";
 
 /// A message that left the input box, for which there is no answer yet.
 pub(crate) struct Sent {
@@ -49,9 +52,10 @@ impl LateAnswers {
 /// What is typed, behind a message that was not sent.
 fn before(text: String, mut images: Vec<ImageSource>, typed: Submission) -> Submission {
     images.extend(typed.images);
-    let text = match typed.text.is_empty() {
-        true => text,
-        false => format!("{text}\n{}", typed.text),
+    let text = match (text.is_empty(), typed.text.is_empty()) {
+        (_, true) => text,
+        (true, false) => typed.text,
+        (false, false) => format!("{text}\n{}", typed.text),
     };
     Submission { text, images }
 }
@@ -202,7 +206,28 @@ impl App {
             false => error.to_owned(),
         }));
     }
-}
+    /// Puts what {agent} dropped before it took it behind what is typed in its
+    /// chat.
+    pub(crate) fn take_back_dropped(&mut self, dropped: DroppedPrompt) {
+        let DroppedPrompt {
+            agent,
+            text,
+            images,
+        } = dropped;
+        let chat = self.chat_key(agent);
+        let behind =
+            |typed: Submission| before(typed.text, typed.images, Submission { text, images });
+        if chat == self.loaded_chat {
+            let typed = self.input_box.typed();
+            self.show_typed(behind(typed));
+        } else {
+            self.change_parked(chat, |input| {
+                let typed = input.typed();
+                input.replace(behind(typed));
+            });
+        }
+        self.notify(Notice::info(DROPPED).key(DROPPED_KEY));
+    }}
 
 #[cfg(test)]
 mod tests {

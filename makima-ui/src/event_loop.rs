@@ -615,6 +615,7 @@ impl<'t> EventLoop<'t> {
             | Wake::Ask(index, _)
             | Wake::Approval(index, _)
             | Wake::Command(index, _)
+            | Wake::Dropped(index, _)
             | Wake::Resumed(index)
             | Wake::Actor(index, _)
             | Wake::Shell(index, _)
@@ -642,6 +643,7 @@ impl<'t> EventLoop<'t> {
             // The loop reads the projection and the views before it draws.
             Wake::Changed(_) => {}
             Wake::Command(i, event) => self.handle_command(i, event),
+            Wake::Dropped(i, prompt) => self.sessions[i].app.take_back_dropped(prompt),
             Wake::Resumed(i) => {
                 let app = &mut self.sessions[i].app;
                 app.doubt_draft();

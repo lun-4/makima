@@ -180,6 +180,21 @@ fn cancel_clears_queue() {
     assert!(app.queue.is_empty());
 }
 
+/// Nobody else has its text.
+#[test]
+fn a_message_that_a_cancel_dropped_is_in_the_input_again() {
+    let mut app = streaming_app();
+    bind_root(&mut app, parked_root());
+    app.submit_prompt(queued_msg("queued"));
+    app.input_box.set_input("typed since".into());
+    cancel_app(&mut app);
+    let session = app.queue.session().cloned().unwrap();
+    app.hear_command(&session, |app| {
+        app.input_box.buffer.value().contains("queued")
+    });
+    assert_eq!(app.input_box.buffer.value(), "typed since\nqueued");
+}
+
 #[test]
 fn submit_prompt_queues_while_streaming() {
     let mut app = streaming_app();

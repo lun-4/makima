@@ -8,8 +8,8 @@ use makima_agent::actor::ActorEvent;
 use makima_agent::{AgentId, Envelope};
 use makima_lua::session_host::Refusal;
 use makima_lua::{
-    ApprovalNews, AskNews, CommandEvent, Configured, PlanContent, RewindResult, SessionNews,
-    UiAction,
+    ApprovalNews, AskNews, CommandEvent, Configured, DroppedPrompt, PlanContent, RewindResult,
+    SessionNews, UiAction,
 };
 use makima_providers::provider::BoxFuture;
 
@@ -61,6 +61,7 @@ pub(super) enum Wake {
     Ask(usize, AskNews),
     Approval(usize, ApprovalNews),
     Command(usize, CommandEvent),
+    Dropped(usize, DroppedPrompt),
     /// See [`SessionNews::Resumed`].
     Resumed(usize),
     Actor(usize, ActorEvent),
@@ -77,6 +78,7 @@ impl Wake {
             SessionNews::Ask(news) => Self::Ask(index, news),
             SessionNews::Approval(news) => Self::Approval(index, news),
             SessionNews::Command(event) => Self::Command(index, event),
+            SessionNews::Dropped(prompt) => Self::Dropped(index, prompt),
             SessionNews::Resumed => Self::Resumed(index),
         }
     }

@@ -5,7 +5,9 @@ use std::mem;
 
 use makima_agent::manager::AgentIncarnation;
 use makima_agent::{AgentId, ImageSource, McpPromptRef};
-use makima_protocol::acp::{CancelMeta, CancelParams, PromptWhen, SESSION_CANCEL, SESSION_PROMPT};
+use makima_protocol::acp::{
+    CancelMeta, CancelParams, PromptResult, PromptWhen, SESSION_CANCEL, SESSION_PROMPT,
+};
 use makima_protocol::aside::{AsideCancel, AsideNews, AsideNewsParams, AsideParams};
 use makima_protocol::command::{
     CommandNews, CommandOutcome, CommandRunParams, CompleteParams, CompletionUpdate,
@@ -64,8 +66,18 @@ pub enum CommandEvent {
     Frontend(RequestId, FrontendRequest),
 }
 
+/// A prompt of this client that its agent took in and then threw away while it
+/// waited, for a stop or a rewind. It is nowhere in the conversation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DroppedPrompt {
+    pub agent: AgentId,
+    pub text: String,
+    pub images: Vec<ImageSource>,
+}
+
 /// An answer that nobody waits for on its own.
 pub(super) enum Settled {
+    Dropped(DroppedPrompt),
     Command(Result<CommandOutcome, String>),
     Replay(Result<SubscribeResult, RpcError>),
     Approval(ApprovalNews),
@@ -82,7 +94,7 @@ pub(super) struct SessionCall {
 enum Expects {
     Nothing,
     Answer(Reply<Value>),
-    Admission(Reply<Admission>),
+    Admission(DroppedPrompt, Reply<Admission>),
     Cancelled(AgentId, Reply<u64>),
     Aside {
         aside: u64,
@@ -120,8 +132,13 @@ impl SessionCall {
         prompt: Prompt,
         reply: Reply<Admission>,
     ) -> Result<Self, CodecError> {
+        let kept = DroppedPrompt {
+            agent: prompt.agent,
+            text: prompt.text.clone(),
+            images: prompt.images.clone(),
+        };
         let params = wire_prompt(session_id, prompt);
-        Self::new::<SESSION_PROMPT>(&params, Expects::Admission(reply))
+        Self::new::<SESSION_PROMPT>(&params, Expects::Admission(kept, reply))
     }
 
     pub(super) fn cancel(
@@ -206,6 +223,8 @@ impl SessionCall {
 pub(super) struct OpenCalls {
     answers: HashMap<RequestId, Reply<Value>>,
     admissions: HashMap<RequestId, Reply<Admission>>,
+    /// Until their turns are over.
+    prompts: HashMap<RequestId, DroppedPrompt>,
     cancels: Vec<(AgentId, Reply<u64>)>,
     asides: HashMap<u64, flume::Sender<AsideNews>>,
     logins: HashMap<u64, flume::Sender<LoginNews>>,
@@ -275,7 +294,8 @@ impl OpenCalls {
             Expects::Answer(reply) => {
                 self.answers.insert(id.clone(), reply);
             }
-            Expects::Admission(reply) => {
+            Expects::Admission(prompt, reply) => {
+                self.prompts.insert(id.clone(), prompt);
                 self.admissions.insert(id.clone(), reply);
             }
             Expects::Aside { aside, news, taken } => {
@@ -403,7 +423,8 @@ impl OpenCalls {
         }
     }
 
-    /// The end of a turn says nothing that its events did not.
+    /// The end of a turn says nothing that its events did not, unless its
+    /// prompt was thrown away.
     pub(super) fn answered(&mut self, response: Response) -> Option<Settled> {
         let id = response.id.clone()?;
         if self.replays.remove(&id) {
@@ -417,12 +438,22 @@ impl OpenCalls {
             let result = response.into_result().map_err(|error| error.message);
             return Some(Settled::Approval(ApprovalNews { approval, result }));
         }
+        if let Some(prompt) = self.prompts.remove(&id) {
+            let result = response.into_result::<PromptResult>();
+            if let Some(reply) = self.admissions.remove(&id)
+                && let Err(error) = result
+            {
+                let _ = reply.send(Err(error.message));
+                return None;
+            }
+            let is_dropped = result
+                .ok()
+                .and_then(|result| result.meta)
+                .is_some_and(|meta| meta.dropped);
+            return is_dropped.then_some(Settled::Dropped(prompt));
+        }
         if let Some(reply) = self.answers.remove(&id) {
             let _ = reply.send(response.into_result().map_err(|error| error.message));
-        } else if let Some(reply) = self.admissions.remove(&id)
-            && let Err(error) = response.into_result::<Value>()
-        {
-            let _ = reply.send(Err(error.message));
         }
         None
     }

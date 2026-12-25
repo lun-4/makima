@@ -91,7 +91,7 @@ pub use port::LuaPort;
 pub use session::{
     CapabilitiesAnswer, LoginTalk, Removed, RewindOffer, SessionClient, SessionNews, WORKER_GONE,
 };
-pub use session_call::{ApprovalNews, CommandEvent, Prompt};
+pub use session_call::{ApprovalNews, CommandEvent, DroppedPrompt, Prompt};
 use socket::{Dialer, Way, WireLimits, WorkerServer};
 pub use socket::{Passage, WorkerAddress};
 pub use splash::SplashFeed;

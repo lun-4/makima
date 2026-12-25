@@ -109,10 +109,10 @@ pub use wire::files::{FileFeed, WalkStatus};
 pub use wire::passed_on;
 pub use wire::{
     ApprovalNews, AskAnswer, AskNews, Asked, AskedFor, BodySink, CapabilitiesAnswer, CommandEvent,
-    EditorCopy, Frontend, FrontendSession, HostEnd, Late, Leaving, LoginTalk, LuaPort, McpReader,
-    Passage, Prompt, Removed, RestoreBatch, RewindOffer, ServedWorker, SessionClient, SessionNews,
-    ShownConfig, ShownModel, SplashFeed, Surfaces, ToolClickRequest, Unanswered, WORKER_GONE,
-    WorkerAddress, activation, question, unsaved_edits,
+    DroppedPrompt, EditorCopy, Frontend, FrontendSession, HostEnd, Late, Leaving, LoginTalk,
+    LuaPort, McpReader, Passage, Prompt, Removed, RestoreBatch, RewindOffer, ServedWorker,
+    SessionClient, SessionNews, ShownConfig, ShownModel, SplashFeed, Surfaces, ToolClickRequest,
+    Unanswered, WORKER_GONE, WorkerAddress, activation, question, unsaved_edits,
 };
 
 pub use api::completion::{

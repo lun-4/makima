@@ -98,7 +98,8 @@ use super::input::{Answer, InputWoken, SessionInput, Shared};
 use super::patience::{PATIENCE, Unanswered, wait};
 use super::port::{CallQueue, PortMessage};
 use super::session_call::{
-    ApprovalNews, CommandEvent, LostCalls, OpenCalls, Outgoing, Prompt, Reply, SessionCall, Settled,
+    ApprovalNews, CommandEvent, DroppedPrompt, LostCalls, OpenCalls, Outgoing, Prompt, Reply,
+    SessionCall, Settled,
 };
 use super::shown::{ShownBuffer, advance};
 use super::{encode_error, encode_result};
@@ -975,6 +976,7 @@ pub enum SessionNews {
     Ask(AskNews),
     Approval(ApprovalNews),
     Command(CommandEvent),
+    Dropped(DroppedPrompt),
     /// The connection was lost and is back. The projection is complete, but
     /// events in between were missed, so what was drawn from them is void.
     Resumed,
@@ -1134,6 +1136,10 @@ impl SessionReceiver {
             }
             Some(Settled::Approval(news)) => {
                 let _ = self.events.send(SessionNews::Approval(news));
+                return;
+            }
+            Some(Settled::Dropped(prompt)) => {
+                let _ = self.events.send(SessionNews::Dropped(prompt));
                 return;
             }
             None => return,

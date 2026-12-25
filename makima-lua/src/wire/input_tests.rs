@@ -236,6 +236,7 @@ impl Fixture {
             SessionNews::Ask(_) => panic!("nobody asked anything"),
             SessionNews::Approval(_) => panic!("nobody approved anything"),
             SessionNews::Command(_) => panic!("nobody ran a command"),
+            SessionNews::Dropped(_) => panic!("nothing was dropped"),
             SessionNews::Resumed => panic!("the connection was never lost"),
         }
     }
