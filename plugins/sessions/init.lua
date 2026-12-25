@@ -18,6 +18,7 @@ local EMPTY_HINT = "  No sessions yet. Press Ctrl+N to start one."
 local NO_MATCHES_HINT = "  No matches"
 local LOADING_HINT = "  Loading sessions…"
 local OPEN_ELSEWHERE_MSG = "session is open in another terminal"
+local PICKER_REQUESTED = "SessionPickerRequested"
 local STATUS_POLL_MS = 100
 local NANOS_PER_MS = 1000000
 local NANOS_PER_SEC = 1000000000
@@ -602,6 +603,13 @@ local function open(query)
   until filter == nil
 end
 
+-- The picker is for the tab on screen, whichever that is by the time it opens
+-- or relaunches. A window goes to the tab of the agent it was opened for, so
+-- the event opens it, which runs for no agent.
+local function request(query)
+  makima.api.exec_autocmds(PICKER_REQUESTED, { data = { query = query } })
+end
+
 -- A background agent flipping state deserves a heads-up even with the picker
 -- closed, so the flash names the session and where to find it. The open
 -- board refreshes on the next tick of its recv loop.
@@ -632,16 +640,18 @@ makima.api.register_command({
   },
   tui_only = true,
   handler = function(opts)
-    open(opts.values.query)
+    request(opts.values.query)
   end,
 })
 
-makima.api.create_autocmd("SessionPickerRequested", {
-  callback = function()
-    open()
+makima.api.create_autocmd(PICKER_REQUESTED, {
+  callback = function(ev)
+    open(ev.data.query)
   end,
 })
-makima.keymap.set("n", "<C-p>", open, { desc = "Browse sessions" })
+makima.keymap.set("n", "<C-p>", function()
+  request()
+end, { desc = "Browse sessions" })
 
 makima.api.register_command({
   name = "/rename",

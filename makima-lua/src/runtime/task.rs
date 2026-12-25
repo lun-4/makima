@@ -11,7 +11,7 @@ use crate::api::registry::release_keys;
 use crate::api::ui::buf::BufferStore;
 use crate::api::util::command::ArgumentValues;
 use crate::api::util::lua_serde::into_lua_serde;
-use crate::orchestration::TrustedTarget;
+use crate::orchestration::{PinnedCommandTarget, TrustedTarget};
 use event_listener::Event;
 use makima_agent::cancel::{CancelToken, CancelTrigger, PublicationRegistration};
 use makima_agent::tools::{Deadline, ToolLive};
@@ -109,6 +109,9 @@ pub(crate) struct TaskCell {
     /// The agent a keymap or event callback was pinned to, so nested
     /// `run_command` calls address it rather than current focus.
     pub(crate) pinned_target: Option<TrustedTarget>,
+    /// The agent this task runs for. It grants no authority, so it is also set
+    /// where the task gets none, and stays when the agent is gone.
+    pub(crate) caller: Option<AgentRef>,
 }
 
 impl TaskCell {
@@ -231,6 +234,7 @@ impl TaskCell {
             command_depth: 0,
             command_invocation: None,
             pinned_target: None,
+            caller: None,
         }
     }
 
@@ -460,9 +464,12 @@ pub(super) async fn run_awaited<F: Future>(
     gate: &Rc<InflightGate>,
     cancel: CancelToken,
     deadline: Instant,
+    caller: Option<AgentRef>,
     fut: F,
 ) -> Result<F::Output, &'static str> {
-    let scope = TaskScope::new(lua, TaskCell::new(cancel, Some(deadline), None));
+    let mut cell = TaskCell::new(cancel, Some(deadline), None);
+    cell.caller = caller;
+    let scope = TaskScope::new(lua, cell);
     let handle = Arc::clone(scope.handle());
     covered(
         Some(GateGuard::new(gate)),
@@ -483,6 +490,13 @@ pub(crate) async fn run_command_scoped<F: Future>(
     {
         let mut cell = lock_cell(scope.handle());
         cell.command_depth = invocation.depth as u8;
+        cell.caller = invocation
+            .admission_context::<PinnedCommandTarget>()
+            .map(|pinned| pinned.target.clone())
+            .or_else(|| {
+                let trusted = invocation.admission_context::<TrustedTarget>()?;
+                Some(trusted.target.clone())
+            });
         cell.command_invocation = Some(CommandTaskInvocation { invocation });
         cell.pinned_target = target;
     }
@@ -793,6 +807,18 @@ pub(crate) fn pinned_target(lua: &Lua) -> Option<crate::orchestration::TrustedTa
         .and_then(|handle| lock_cell(&handle).pinned_target.clone())
 }
 
+/// The agent the running task works for: the one whose turn it serves, or the
+/// one its command, keymap or event was for. `None` for code that no agent
+/// asked for, such as a timer. The agent may be gone by now.
+pub(crate) fn calling_agent(lua: &Lua) -> Option<AgentRef> {
+    current_managed_turn(lua)
+        .map(|turn| turn.manager().reference(turn.agent_id()))
+        .or_else(|| {
+            let handle = lua.app_data_ref::<TaskHandle>()?;
+            lock_cell(&handle).caller.clone()
+        })
+}
+
 pub(crate) fn command_invocation(lua: &Lua) -> Option<CommandTaskInvocation> {
     lua.app_data_ref::<TaskHandle>()
         .and_then(|handle| lock_cell(&handle).command_invocation.clone())
@@ -882,6 +908,9 @@ pub(crate) fn enqueue_async_task(lua: &Lua, work_fn: RegistryKey) -> Result<(), 
         pinned_target: handle
             .as_ref()
             .and_then(|handle| lock_cell(handle).pinned_target.clone()),
+        caller: handle
+            .as_ref()
+            .and_then(|handle| lock_cell(handle).caller.clone()),
         call: TaskCall::Plain,
     };
 
@@ -949,6 +978,7 @@ impl PermissionScopesContext {
 
 /// Queues an event callback {work} as its own task, owned by {plugin} and
 /// cancelled with {cancel}, with a trusted ctx for {target} when there is one.
+/// {caller} is the agent of the event, which can be gone.
 pub(crate) fn enqueue_callback(
     lua: &Lua,
     work: Function,
@@ -956,6 +986,7 @@ pub(crate) fn enqueue_callback(
     event: &str,
     cancel: CancelToken,
     target: Option<TrustedTarget>,
+    caller: Option<AgentRef>,
 ) -> mlua::Result<()> {
     let depth = event_depth(lua) + 1;
     let incarnation = target.as_ref().map(|target| {
@@ -978,6 +1009,7 @@ pub(crate) fn enqueue_callback(
         command_depth: 0,
         command_invocation: None,
         pinned_target: target,
+        caller,
         call: TaskCall::Event {
             plugin,
             event: Arc::from(event),
@@ -1016,6 +1048,7 @@ pub(crate) fn enqueue_close_callback(
         command_depth: 0,
         command_invocation: None,
         pinned_target: None,
+        caller: None,
         call: TaskCall::Close {
             plugin,
             generation,

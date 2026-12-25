@@ -46,6 +46,7 @@ impl ToolHook for SlotHook {
                 authority: call.authority,
                 cancel: call.cancel.clone(),
                 deadline: call.deadline,
+                caller: call.agent.clone(),
                 value,
                 // The `ctx` table a layer receives.
                 call: json!({

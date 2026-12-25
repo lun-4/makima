@@ -526,6 +526,11 @@ impl<'a> Hook<'a> {
             tool: self.tool,
             tool_id,
             session_id: self.ctx.session_id.as_ref().map(SessionRef::as_str),
+            agent: self
+                .ctx
+                .managed_turn
+                .as_ref()
+                .map(|turn| turn.manager().reference(turn.agent_id())),
             origin: self.origin,
             output_mode: self.ctx.output_mode,
             authority: self.authority,

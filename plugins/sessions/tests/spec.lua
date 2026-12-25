@@ -337,6 +337,7 @@ local function picker(events, query, opts)
     open_win = makima.ui.open_win,
     command = makima.api.register_command,
     autocmd = makima.api.create_autocmd,
+    exec = makima.api.exec_autocmds,
     keymap = makima.keymap.set,
     run = makima.async.run,
     live = makima.session.live,
@@ -374,6 +375,9 @@ local function picker(events, query, opts)
   end
   makima.api.create_autocmd = function(name, spec)
     autocmds[name] = spec.callback
+  end
+  makima.api.exec_autocmds = function(name, event)
+    autocmds[name](event)
   end
   makima.keymap.set = function() end
   makima.async.run = function(fn)
@@ -458,6 +462,7 @@ local function picker(events, query, opts)
   makima.ui.buf, makima.ui.open_win = originals.buf, originals.open_win
   makima.set_notify_handler(nil)
   makima.api.register_command, makima.api.create_autocmd = originals.command, originals.autocmd
+  makima.api.exec_autocmds = originals.exec
   makima.keymap.set, makima.async.run = originals.keymap, originals.run
   makima.session.live, makima.session.list, makima.session.focus = originals.live, originals.list, originals.focus
   makima.session.set_title, makima.session.delete = originals.title, originals.delete
