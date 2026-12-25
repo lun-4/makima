@@ -257,6 +257,38 @@ fn bash_that_cannot_start_tells_the_model_why() {
     );
 }
 
+#[cfg(unix)]
+const CD_DIR: &str = "src";
+#[cfg(unix)]
+const CD_SPACED_DIR: &str = "my dir";
+
+/// Each directory holds one file named like itself, so `ls` tells where it ran.
+#[cfg(unix)]
+#[test_case::test_case("cd src && ls", CD_DIR ; "plain_word")]
+#[test_case::test_case("cd \"my dir\" && ls", CD_SPACED_DIR ; "quoted_word")]
+#[test_case::test_case("cd src; true && ls", CD_DIR ; "semicolon")]
+#[test_case::test_case("cd src\ntrue && ls", CD_DIR ; "own_line")]
+#[test_case::test_case("cd \"$(pwd)/src\" && ls", CD_DIR ; "substitution")]
+#[test_case::test_case("cd $PWD/src && ls", CD_DIR ; "variable")]
+#[test_case::test_case("cd my\\ dir && ls", CD_SPACED_DIR ; "escaped_space")]
+#[test_case::test_case("cd -- src/ && ls", CD_DIR ; "end_of_options")]
+fn bash_runs_a_leading_cd(command: &str, expected: &str) {
+    let (reg, _host) = builtins_host();
+    let root = tempfile::tempdir().unwrap();
+    for dir in [CD_DIR, CD_SPACED_DIR] {
+        let dir_path = root.path().join(dir);
+        std::fs::create_dir(&dir_path).unwrap();
+        std::fs::write(dir_path.join(dir), "").unwrap();
+    }
+    let mut ctx = makima_agent::tools::test_support::stub_ctx(&AgentMode::Build);
+    ctx.config.rtk = false;
+    ctx.cwd = root.path().into();
+
+    let result = exec_with_ctx(&reg, "bash", json!({ "command": command }), &ctx);
+
+    assert_eq!(result.as_deref(), Ok(expected));
+}
+
 /// rtk only saves tokens, so a command must not fail because rtk was never
 /// installed, or went away after it answered the version probe.
 #[cfg(unix)]
