@@ -2,11 +2,11 @@
 // text, and what the user does with them goes back as events.
 
 import { type KeyboardEvent, type MouseEvent, useEffect, useLayoutEffect, useRef } from "react";
-import type { BarSpan, KeyCode, KeyEvent } from "../generated/makima.ts";
-import type { Thread, Window } from "../thread.ts";
-import { useStore } from "./store.ts";
-import { useSeconds } from "./parts.tsx";
+import type { BarSpan, KeyCode, KeyEvent, ToastEntry, WindowEvent } from "../generated/makima.ts";
+import { ONLY, type WindowState, surface, surfaces, touch } from "../surfaces.ts";
+import { secondsSince, useSeconds } from "./parts.tsx";
 import { Styled, css } from "./text.tsx";
+import type { Here } from "./thread.tsx";
 
 const CODES: Record<string, KeyCode> = {
   Enter: "enter",
@@ -80,40 +80,44 @@ function named(label: string): KeyEvent | undefined {
   });
 }
 
-function PluginWindow({ thread, window, top }: { thread: Thread; window: Window; top: boolean }) {
-  const { win, config, buffer, size, cursor } = window;
+function PluginWindow(props: { here: Here; win: number; window: WindowState; top: boolean }) {
+  const { win, top } = props;
+  const { tell } = props.here;
+  const { config, buffer, size, cursor } = props.window;
   const room = useRef<HTMLDivElement>(null);
   const grid = useRef<HTMLDivElement>(null);
   const cell = useRef<HTMLSpanElement>(null);
   const typed = useRef<HTMLInputElement>(null);
   const { width, height } = config;
 
+  const report = (event: WindowEvent) => tell(touch("window", win, event));
+
   // How many cells fit, as a terminal would tell. The worker listens to the client whose window it is.
   useLayoutEffect(() => {
-    const tell = () => {
+    const measure = () => {
       const [around, one] = [room.current?.getBoundingClientRect(), cell.current?.getBoundingClientRect()];
       if (!around || !one || !one.width) return;
       const most = { width: Math.floor(around.width / (one.width / 10)) - 2, height: Math.floor((around.height * 0.8) / one.height) - 2 };
       const wanted = (of: typeof width, all: number) => ("abs" in of ? of.abs : Math.floor((all * of.percent) / 100));
-      thread.windowEvent(win, {
+      report({
         type: "resize",
         width: Math.max(1, Math.min(most.width, wanted(width, most.width))),
         height: Math.max(1, Math.min(most.height, wanted(height, most.height))),
       });
     };
-    tell();
-    addEventListener("resize", tell);
-    return () => removeEventListener("resize", tell);
-  }, [thread, win, JSON.stringify([width, height])]);
+    measure();
+    addEventListener("resize", measure);
+    return () => removeEventListener("resize", measure);
+  }, [tell, win, JSON.stringify([width, height])]);
 
   useEffect(() => {
     if (top) grid.current?.focus();
   }, [top]);
   useEffect(() => {
-    if (cursor !== undefined) grid.current?.children[cursor - 1]?.scrollIntoView({ block: "nearest" });
+    if (cursor !== null) grid.current?.children[cursor - 1]?.scrollIntoView({ block: "nearest" });
   }, [cursor]);
 
-  const send = (key: KeyEvent | undefined) => key && thread.windowEvent(win, { type: "key", key });
+  const send = (key: KeyEvent | undefined) => key && report({ type: "key", key });
   const press = (event: KeyboardEvent) => {
     const key = keyOf(event);
     if (!key) return;
@@ -128,7 +132,7 @@ function PluginWindow({ thread, window, top }: { thread: Thread; window: Window;
     const one = cell.current?.getBoundingClientRect().width;
     if (!at || !one) return;
     const col = Math.floor((event.clientX - at.getBoundingClientRect().left) / (one / 10));
-    thread.windowEvent(win, { type: "click", row: Number(at.getAttribute("data-row")), col });
+    report({ type: "click", row: Number(at.getAttribute("data-row")), col });
   };
   return (
     <div className="shade window-room" ref={room}>
@@ -139,7 +143,7 @@ function PluginWindow({ thread, window, top }: { thread: Thread; window: Window;
         onKeyDown={press}
         onPaste={(event) => {
           event.preventDefault();
-          thread.windowEvent(win, { type: "paste", text: event.clipboardData.getData("text/plain") });
+          report({ type: "paste", text: event.clipboardData.getData("text/plain") });
         }}
       >
         <header>
@@ -148,7 +152,7 @@ function PluginWindow({ thread, window, top }: { thread: Thread; window: Window;
             type="button"
             className="quiet"
             aria-label="Close"
-            onClick={() => thread.windowEvent(win, { type: "close" })}
+            onClick={() => report({ type: "close" })}
           >
             ✕
           </button>
@@ -158,9 +162,9 @@ function PluginWindow({ thread, window, top }: { thread: Thread; window: Window;
           className="grid"
           tabIndex={0}
           onClick={click}
-          style={size && { width: `calc(${size.width}ch + 2px)` }}
+          style={size ? { width: `calc(${size.width}ch + 2px)` } : undefined}
         >
-          {buffer.lines.map((line, index) => (
+          {buffer?.lines.map((line, index) => (
             <div
               key={index}
               data-row={index + 1}
@@ -209,12 +213,11 @@ function PluginWindow({ thread, window, top }: { thread: Thread; window: Window;
   );
 }
 
-export function Windows({ thread }: { thread: Thread }) {
-  useStore(thread);
-  const shown = thread.windows.filter((window) => window.config.visible);
-  const sorted = shown.toSorted((one, other) => one.config.zindex - other.config.zindex);
-  return sorted.map((window, index) => (
-    <PluginWindow key={window.win} thread={thread} window={window} top={index === sorted.length - 1} />
+export function Windows({ here }: { here: Here }) {
+  const shown = surfaces(here.thread, "window").filter(([, { config }]) => config.visible);
+  const sorted = shown.toSorted(([, one], [, other]) => one.config.zindex - other.config.zindex);
+  return sorted.map(([win, window], index) => (
+    <PluginWindow key={win} here={here} win={win} window={window} top={index === sorted.length - 1} />
   ));
 }
 
@@ -223,17 +226,12 @@ function Span({ span: { kind, style } }: { span: BarSpan }) {
   if (kind === "spinner") text = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[Math.floor(Date.now() / 1000) % 10] ?? "";
   else if ("text" in kind) text = kind.text;
   else if ("countdown_to" in kind) text = `${Math.max(0, Math.ceil((kind.countdown_to - Date.now()) / 1000))}`;
-  else text = `${Math.max(0, Math.floor((Date.now() - kind.elapsed_since) / 1000))}s`;
+  else text = `${secondsSince(kind.elapsed_since)}s`;
   return <span style={css(style)}>{text}</span>;
 }
 
-export function Bar({ thread, row }: { thread: Thread; row: "top" | "bottom" }) {
-  const agent = thread.agent;
-  const items = thread.bars.filter(({ item: { bar, scope } }) => {
-    if (bar !== row) return false;
-    if (scope === "global") return true;
-    return "session" in scope ? scope.session === thread.id : scope.agent === agent;
-  });
+export function Bar({ here, row }: { here: Here; row: "top" | "bottom" }) {
+  const items = surface(here.thread, "bars")?.items.filter(({ item }) => item.bar === row) ?? [];
   useSeconds(items.some(({ item }) => item.content.some(({ kind }) => typeof kind === "string" || !("text" in kind))));
   const side = (of: "left" | "right") =>
     items
@@ -242,7 +240,7 @@ export function Bar({ thread, row }: { thread: Thread; row: "top" | "bottom" }) 
       .map(({ handle, clickable, item }) => {
         const content = item.content.map((span, index) => <Span key={index} span={span} />);
         return clickable ? (
-          <button key={handle} type="button" className="quiet" onClick={() => thread.clickBar(handle)}>
+          <button key={handle} type="button" className="quiet" onClick={() => here.tell(touch("bars", ONLY, { type: "click", handle }))}>
             {content}
           </button>
         ) : (
@@ -258,13 +256,7 @@ export function Bar({ thread, row }: { thread: Thread; row: "top" | "bottom" }) 
   );
 }
 
-function Toast({ thread, toast }: { thread: Thread; toast: Thread["toasts"][number] }) {
-  const { id, epoch, spec } = toast;
-  useEffect(() => {
-    if (spec.timeout_ms === undefined) return;
-    const timer = setTimeout(() => thread.toastEvent(id, epoch), spec.timeout_ms);
-    return () => clearTimeout(timer);
-  }, [thread, id, epoch, spec.timeout_ms]);
+function Toast({ here, toast: { id, spec } }: { here: Here; toast: ToastEntry }) {
   return (
     <div className={`toast ${spec.level}`} role="status">
       <div>
@@ -274,7 +266,12 @@ function Toast({ thread, toast }: { thread: Thread; toast: Thread["toasts"][numb
         </div>
       </div>
       {spec.dismissible && (
-        <button type="button" className="quiet" aria-label="Dismiss" onClick={() => thread.toastEvent(id)}>
+        <button
+          type="button"
+          className="quiet"
+          aria-label="Dismiss"
+          onClick={() => here.tell(touch("toasts", ONLY, { type: "dismissed", id }))}
+        >
           ✕
         </button>
       )}
@@ -282,9 +279,6 @@ function Toast({ thread, toast }: { thread: Thread; toast: Thread["toasts"][numb
   );
 }
 
-export function Toasts({ thread }: { thread: Thread }) {
-  const own = thread.toasts.filter(
-    ({ spec: { scope } }) => scope === "global" || scope.session === thread.id,
-  );
-  return own.map((toast) => <Toast key={toast.id} thread={thread} toast={toast} />);
+export function Toasts({ here }: { here: Here }) {
+  return surface(here.thread, "toasts")?.map((toast) => <Toast key={toast.id} here={here} toast={toast} />);
 }

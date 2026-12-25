@@ -40,10 +40,13 @@ const SOCKET_PATH: &str = "/socket";
 const HOME: &str = "/index.html";
 /// How long an address with a login code works.
 pub const LOGIN_LIFETIME: Duration = Duration::from_secs(120);
-/// `trusted-types` without a policy makes every way to put text into the page as HTML throw.
-pub const CONTENT_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
-    img-src blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; \
+/// `trusted-types` without a policy makes every way to put text into the page as HTML throw, and
+/// `wasm-unsafe-eval` lets the page compile `ukai-core.wasm`, but evaluate no text.
+pub const CONTENT_POLICY: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; \
+    style-src 'self'; img-src blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; \
     frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'";
+/// Tells the page that a daemon sent it and takes its streams. `ukai-web/app/src/shell.ts` reads it.
+pub const SERVER: &str = "ukai-daemon";
 pub const WRONG_HOST: &str = "this server only answers to its own address";
 pub const WRONG_ORIGIN: &str = "only the web client itself may connect";
 
@@ -251,7 +254,7 @@ async fn respond(
     let encoding =
         encoding.map_or_else(String::new, |name| format!("content-encoding: {name}\r\n"));
     let head = format!(
-        "HTTP/1.1 {status}\r\ncontent-type: {kind}\r\n{encoding}content-length: {}\r\n\
+        "HTTP/1.1 {status}\r\nserver: {SERVER}\r\ncontent-type: {kind}\r\n{encoding}content-length: {}\r\n\
          content-security-policy: {CONTENT_POLICY}\r\nx-content-type-options: nosniff\r\n\
          referrer-policy: no-referrer\r\ncross-origin-opener-policy: same-origin\r\n\
          cross-origin-resource-policy: same-origin\r\ncache-control: no-store\r\n\

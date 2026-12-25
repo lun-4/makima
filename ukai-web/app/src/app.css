@@ -657,12 +657,6 @@ p.works::after {
   white-space: pre-wrap;
 }
 
-.answered {
-  padding: 0.35rem 0.75rem;
-  color: var(--dim);
-  text-align: center;
-}
-
 fieldset {
   display: flex;
   flex-direction: column;
@@ -959,16 +953,24 @@ legend {
   border-color: var(--wait);
 }
 
-.said {
+.notices {
   position: fixed;
   z-index: 12;
   bottom: 5rem;
   left: 50%;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  align-items: center;
   width: max-content;
   max-width: calc(100vw - 1.5rem);
   max-height: 50dvh;
   overflow-y: auto;
   transform: translateX(-50%);
+}
+
+.said {
+  max-width: 100%;
 }
 
 @media (width < 50rem) {

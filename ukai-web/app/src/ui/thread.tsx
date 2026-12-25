@@ -1,37 +1,48 @@
-import { type ReactNode, memo, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { plain } from "../buffer.ts";
-import type { BufferSnapshot, PickerItem } from "../generated/makima.ts";
-import type { ProjectInfo } from "../generated/ukai.ts";
-import type { Item, Picture, Result } from "../journal.ts";
-import { useStore } from "./store.ts";
-import { fileOf, type Thread, type Tool } from "../thread.ts";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { Item, Project, Queued, ThreadAction } from "../generated/core.ts";
+import type { BufferSnapshot, BuiltinAction, ConfigureChange, KeyEvent, ListPicker } from "../generated/makima.ts";
+import { pictureOf } from "../pictures.ts";
+import type { Shell } from "../shell.ts";
+import { type Followed, OPENED } from "../store.ts";
+import { type EditorState, ONLY, setupOf, styledOf, surface, surfaces, touch } from "../surfaces.ts";
 import { Asks } from "./asks.tsx";
 import { Composer } from "./composer.tsx";
-import { Dialog, Pick, type Question, useSeconds } from "./parts.tsx";
+import { TextField } from "./field.tsx";
+import { Decide, Dialog, Pick, type Question, secondsSince, useSeconds } from "./parts.tsx";
 import { Markdown, Styled } from "./text.tsx";
+import { useNames, useShell, useView } from "./use.ts";
 import { Bar, Toasts, Windows, keyOf, nameOf } from "./windows.tsx";
 
 /** With Ctrl: the browser's own ways to copy, paste and undo. */
 const OF_THE_BROWSER = "acvxz";
-/** How many entries are drawn at first. A long thread has thousands. */
-const SHOWN = 200;
 const NEAR_END = 80;
+const SHOWN_LINES = 12;
+const SHOWN_CHARS = 4000;
 
-function Image({ picture: { type, data } }: { picture: Picture }) {
+type Tell = (act: ThreadAction) => void;
+/** The thread on screen, and how to do something in it. */
+export type Here = { id: string; thread: Followed; tell: Tell };
+type Of<Kind extends string> = Extract<Item, Record<Kind, unknown>>[Kind];
+
+function Image({ thread, item, picture }: { thread: string; item: number; picture: number }) {
+  const shell = useShell();
   const [url, setUrl] = useState<string>();
   useEffect(() => {
-    // Only pixels: an SVG could hold a script.
-    if (!/^image\/(png|jpeg|gif|webp)$/.test(type)) return;
     let made: string | undefined;
-    try {
-      const bytes = Uint8Array.from(atob(data), (char) => char.charCodeAt(0));
-      made = URL.createObjectURL(new Blob([bytes], { type }));
+    let isGone = false;
+    const show = async () => {
+      const { type, data } = await shell.picture(thread, item, picture);
+      const blob = pictureOf(type, data);
+      if (!blob || isGone) return;
+      made = URL.createObjectURL(blob);
       setUrl(made);
-    } catch {
-      return;
-    }
-    return () => URL.revokeObjectURL(made ?? "");
-  }, [type, data]);
+    };
+    show().catch(() => {});
+    return () => {
+      isGone = true;
+      if (made) URL.revokeObjectURL(made);
+    };
+  }, [shell, thread, item, picture]);
   return url ? <img src={url} alt="attached" /> : <span className="dim">[image]</span>;
 }
 
@@ -48,101 +59,95 @@ function Buffer({ buffer, click }: { buffer: BufferSnapshot; click?: (line: numb
   );
 }
 
-function summary(input: unknown): string {
-  if (typeof input !== "object" || !input) return "";
-  const first = Object.values(input).find((value) => typeof value === "string");
-  return typeof first === "string" ? (first.split("\n")[0] ?? "") : "";
-}
+const MARKS = { running: "◌", done: "●", failed: "✖" };
+const LOOKS = { running: "tool runs", done: "tool", failed: "tool failed" };
 
-function ToolCall(props: {
-  thread: Thread;
-  item: Extract<Item, { kind: "tool" }>;
-  tool: Tool;
-  result: Result | undefined;
+const ToolCall = memo(function ToolCall(props: {
+  item: Of<"tool">;
+  body: Followed["bodies"][string] | undefined;
+  tell: Tell;
+  canClick: boolean;
 }) {
-  const { thread, item, tool, result } = props;
+  const { item, body, tell, canClick } = props;
+  const { call, state, lines } = item;
   const box = useRef<HTMLDivElement>(null);
-  const done = result !== undefined;
-  const { lost, readOnly } = thread;
-  // What a finished call shows is drawn by the worker, so only what comes into view is asked for.
+  // The worker draws what a call shows, so only what comes into view is asked for. What the user
+  // unfolded in it is kept for as long as it is looked at, so it stays that way out of view.
   useEffect(() => {
     const seen = box.current;
-    if (!done || !seen || readOnly || lost) return;
+    if (!seen) return;
+    const look = (is_seen: boolean) => tell({ look: { call, is_seen } });
     const watch = new IntersectionObserver(
       ([entry]) => {
-        if (entry?.isIntersecting) thread.want(item.id);
+        if (!entry?.isIntersecting) return;
+        watch.disconnect();
+        look(true);
       },
       { rootMargin: "400px" },
     );
     watch.observe(seen);
-    return () => watch.disconnect();
-  }, [thread, item.id, done, readOnly, lost]);
-  const body = done ? tool.body : (tool.live ?? tool.body);
-  const text = done ? result.content : tool.output;
-  const mark = done ? (result.is_error ? "✖" : "●") : "◌";
+    return () => {
+      watch.disconnect();
+      look(false);
+    };
+  }, [call, tell]);
+  const buffer = body && styledOf(body);
+  const text = body ? body.text : lines.join("\n");
+  const click = (line: number | null) => tell({ click: { call, line } });
   return (
-    <div ref={box} className={result?.is_error ? "tool failed" : done ? "tool" : "tool runs"}>
-      <button
-        type="button"
-        className="quiet head"
-        disabled={!done || readOnly}
-        onClick={() => thread.clickTool(item.id, "header")}
-      >
-        <span className="mark">{mark}</span> <strong>{item.name}</strong>{" "}
-        <span>{tool.header ?? summary(item.input)}</span>
-        {tool.annotation && <span className="dim"> {tool.annotation}</span>}
+    <div ref={box} className={LOOKS[state]}>
+      <button type="button" className="quiet head" disabled={!canClick} onClick={() => click(null)}>
+        <span className="mark">{MARKS[state]}</span> <strong>{item.name}</strong> <span>{item.header}</span>
       </button>
-      {body && body.lines.some((line) => plain(line)) ? (
-        <Buffer
-          buffer={body}
-          {...(done && !readOnly && { click: (line: number) => thread.clickTool(item.id, { body: line }) })}
-        />
+      {buffer ? (
+        <Buffer buffer={buffer} {...(canClick && { click })} />
       ) : (
         text && <pre className="output">{clip(text)}</pre>
       )}
     </div>
   );
-}
+});
 
 function clip(text: string): string {
   const lines = text.split("\n");
-  const most = 12;
-  const shown = lines.slice(0, most).join("\n").slice(0, 4000);
-  return lines.length > most ? `${shown}\n… ${lines.length - most} more lines` : shown;
+  const shown = lines.slice(0, SHOWN_LINES).join("\n").slice(0, SHOWN_CHARS);
+  return lines.length > SHOWN_LINES ? `${shown}\n… ${lines.length - SHOWN_LINES} more lines` : shown;
 }
 
-function Writer({ name }: { name: string | undefined }) {
+function Writer({ name }: { name: string | null }) {
   return name ? <div className="writer">{name}</div> : null;
 }
 
-const Entry = memo(function Entry({ item, writer }: { item: Exclude<Item, { kind: "tool" }>; writer?: string | undefined }) {
-  switch (item.kind) {
-    case "user":
-      return (
-        <div className="user">
-          {item.pictures.map((picture, index) => (
-            <Image key={index} picture={picture} />
-          ))}
-          <div className="pre">{item.text}</div>
-        </div>
-      );
-    case "agent":
-      return (
-        <>
-          <Writer name={writer} />
-          <Markdown text={item.text} />
-        </>
-      );
-    case "thinking":
-      return (
-        <details className="thinking">
-          <summary>{writer ?? "Thinking"}</summary>
-          <Markdown text={item.text} />
-        </details>
-      );
-    case "note":
-      return <p className="note pre">{item.text}</p>;
+const Entry = memo(function Entry(props: { thread: string; at: number; item: Exclude<Item, { tool: unknown }> }) {
+  const { thread, at, item } = props;
+  if ("user" in item) {
+    return (
+      <div className="user">
+        {Array.from({ length: item.user.pictures }, (_, picture) => (
+          <Image key={picture} thread={thread} item={at} picture={picture} />
+        ))}
+        <div className="pre">{item.user.text}</div>
+      </div>
+    );
   }
+  if ("agent" in item) {
+    return (
+      <>
+        <Writer name={item.agent.writer} />
+        <Markdown text={item.agent.text} />
+      </>
+    );
+  }
+  if ("thinking" in item) {
+    return (
+      <details className="thinking">
+        <summary>{item.thinking.writer ?? "Thinking"}</summary>
+        <Markdown text={item.thinking.text} />
+      </details>
+    );
+  }
+  const { text, is_error } = item.note;
+  return <p className={is_error ? "problem pre" : "note pre"}>{text}</p>;
 });
 
 function isNearEnd(box: HTMLElement): boolean {
@@ -158,18 +163,37 @@ function lineOf(box: HTMLElement): number {
   return Number.parseFloat(getComputedStyle(box).lineHeight) || 20;
 }
 
-function Conversation({ thread, children }: { thread: Thread; children: ReactNode }) {
-  const [most, setMost] = useState(SHOWN);
+/** Lets plugins read where the conversation is scrolled to, and move it. */
+function useWishes({ thread, tell }: Here, scroller: { current: HTMLElement | null }, follows: { current: boolean }): void {
+  const wishes = thread.surfaces["view"];
+  useEffect(() => {
+    const box = scroller.current;
+    if (!box) return;
+    const line = lineOf(box);
+    const lines = (pixels: number) => Math.min(0xffff, Math.max(0, Math.round(pixels / line)));
+    for (const [id, wish] of surfaces(thread, "view")) {
+      if (wish.type !== "save") {
+        const top = wish.type === "follow" ? box.scrollHeight : wish.scroll_top * line;
+        box.scrollTop = Math.min(box.scrollHeight, top);
+        follows.current = isNearEnd(box);
+      }
+      const view = {
+        scroll_top: lines(box.scrollTop),
+        line_count: lines(box.scrollHeight),
+        height: lines(box.clientHeight),
+        auto_scroll: follows.current,
+      };
+      tell(touch("view", id, view));
+    }
+  }, [wishes, tell]);
+}
+
+function Conversation({ here }: { here: Here }) {
+  const { id, thread, tell } = here;
   const scroller = useRef<HTMLDivElement>(null);
   const follows = useRef(true);
   const sizes = useRef("");
-  const agent = thread.agent;
-  const items = thread.journal.items(agent);
-  const live = agent ? thread.live.get(agent) : undefined;
-  const failure = agent && thread.failures.get(agent);
-  const shown = items.slice(-most);
-  const known = new Set(items.flatMap((item) => (item.kind === "tool" ? [item.id] : [])));
-  const coming = [...(live?.coming ?? [])].filter(([id]) => !known.has(id));
+  const { first, items, bodies, live, status, asks, link } = thread;
 
   useLayoutEffect(() => {
     const box = scroller.current;
@@ -187,32 +211,7 @@ function Conversation({ thread, children }: { thread: Thread; children: ReactNod
     if (box.firstElementChild) watch.observe(box.firstElementChild);
     return () => watch.disconnect();
   }, []);
-  useEffect(() => {
-    const lines = (pixels: number, line: number) => Math.min(0xffff, Math.max(0, Math.round(pixels / line)));
-    const view: Thread["view"] = {
-      save: () => {
-        const box = scroller.current;
-        if (!box) return { scroll_top: 0, line_count: 0, height: 0, auto_scroll: true };
-        const line = lineOf(box);
-        return {
-          scroll_top: lines(box.scrollTop, line),
-          line_count: lines(box.scrollHeight, line),
-          height: lines(box.clientHeight, line),
-          auto_scroll: follows.current,
-        };
-      },
-      restore: (top) => {
-        const box = scroller.current;
-        if (!box) return;
-        box.scrollTop = Math.min(box.scrollHeight, top * lineOf(box));
-        follows.current = isNearEnd(box);
-      },
-    };
-    thread.view = view;
-    return () => {
-      if (thread.view === view) thread.view = undefined;
-    };
-  }, [thread]);
+  useWishes(here, scroller, follows);
 
   return (
     <div
@@ -225,98 +224,94 @@ function Conversation({ thread, children }: { thread: Thread; children: ReactNod
       }}
     >
       <div className="column" aria-live="polite">
-        {items.length > most && (
-          <button type="button" className="quiet" onClick={() => setMost(most + SHOWN)}>
+        {first > 0 && (
+          <button type="button" className="quiet" onClick={() => tell("earlier")}>
             Show earlier messages
           </button>
         )}
-        {shown.map((item) =>
-          item.kind === "tool" ? (
-            <ToolCall
-              key={item.key}
-              thread={thread}
-              item={item}
-              tool={thread.tool(item.id)}
-              result={thread.journal.results.get(item.id)}
-            />
-          ) : (
-            <Entry
-              key={item.key}
-              item={item}
-              writer={
-                item.kind === "agent"
-                  ? thread.writer("assistant", item.generation)
-                  : item.kind === "thinking"
-                    ? thread.writer("thinking", item.generation)
-                    : undefined
-              }
-            />
-          ),
-        )}
-        {live?.thinking && !live.text && (
+        {items.map((item, index) => {
+          const at = first + index;
+          if (!("tool" in item)) return <Entry key={at} thread={id} at={at} item={item} />;
+          const { call } = item.tool;
+          return (
+            <ToolCall key={call} item={item.tool} body={bodies[call]} tell={tell} canClick={link !== "read_only"} />
+          );
+        })}
+        {live.thinking && !live.text && (
           <div className="thinking">
             <Markdown text={live.thinking} />
           </div>
         )}
-        {live?.text && agent && (
+        {live.text && (
           <>
-            <Writer name={thread.writer("assistant", thread.journal.generation(agent))} />
+            <Writer name={live.writer} />
             <Markdown text={live.text} />
           </>
         )}
-        {coming.map(([id, name]) => (
-          <div key={id} className="tool runs">
-            <span className="mark">◌</span> <strong>{name}</strong>
+        {live.coming.map((name, index) => (
+          <div key={index} className="tool runs">
+            <span className="mark">{MARKS.running}</span> <strong>{name}</strong>
           </div>
         ))}
-        {live?.retry && <p className="note">{live.retry}</p>}
-        {thread.works && !thread.asks.length && <p className="works">Working</p>}
-        {failure && (
+        {live.retry && <p className="note">{live.retry}</p>}
+        {status.is_working && !asks.length && <p className="works">Working</p>}
+        {status.failure && (
           <p className="problem pre" role="alert">
-            {failure}
+            {status.failure}
           </p>
         )}
-        {children}
       </div>
     </div>
   );
 }
 
+function Waiting({ queued: { id, text, pictures, goes_in }, tell }: { queued: Queued; tell: Tell }) {
+  const about = [goes_in, pictures > 0 && `images: ${pictures}`].filter(Boolean).join(", ");
+  return (
+    <li>
+      <div>
+        <span className="pre">{text}</span>
+        <span className="dim">{about}</span>
+      </div>
+      <button type="button" aria-label={`Edit: ${text}`} onClick={() => tell({ edit_queued: { id } })}>
+        Edit
+      </button>
+      <button
+        type="button"
+        className="bad"
+        aria-label={`Delete: ${text}`}
+        onClick={() => tell({ delete_queued: { id } })}
+      >
+        Delete
+      </button>
+    </li>
+  );
+}
+
 /** Right above the field, where the conversation does not move it away. */
-function Queue({ thread }: { thread: Thread }) {
-  const { queue } = thread;
-  if (!queue.length) return null;
+function Queue({ here: { thread, tell } }: { here: Here }) {
+  const { sending, queued } = thread.waiting;
+  if (!sending.length && !queued.length) return null;
   return (
     <ul className="queue" aria-label="Waiting">
-      {queue.map(({ entry, text, waits }) => (
-        <li key={JSON.stringify(entry.id)}>
+      {queued.map((entry) => (
+        <Waiting key={entry.id} queued={entry} tell={tell} />
+      ))}
+      {sending.map((text, index) => (
+        <li key={index}>
           <div>
             <span className="pre">{text}</span>
-            <span className="dim">
-              {[waits, entry.type === "message" && entry.images && `images: ${entry.images}`].filter(Boolean).join(", ")}
-            </span>
+            <span className="dim">on its way</span>
           </div>
-          <button type="button" aria-label={`Edit: ${text}`} onClick={() => void thread.editQueued(entry.id)}>
-            Edit
-          </button>
-          <button type="button" className="bad" aria-label={`Delete: ${text}`} onClick={() => void thread.deleteQueued(entry.id)}>
-            Delete
-          </button>
         </li>
       ))}
     </ul>
   );
 }
 
-function PluginPicker({ thread, menu }: { thread: Thread; menu: Extract<Thread["menu"], { kind: "picker" }> }) {
-  const { picker, items, title, cursor, notify_initial, timeout_ms } = menu.picker;
-  useEffect(() => {
-    if (notify_initial) thread.highlight(picker, cursor ?? 0);
-    if (timeout_ms === undefined) return;
-    const timer = setTimeout(() => thread.closeMenu(), timeout_ms);
-    return () => clearTimeout(timer);
-  }, [thread, picker, notify_initial, cursor, timeout_ms]);
-  const options = items.map((item: PickerItem, index) => ({
+function PluginPicker({ here, picker }: { here: Here; picker: ListPicker }) {
+  const tell = (event: Parameters<typeof touch<"picker">>[2]) => here.tell(touch("picker", picker.picker, event));
+  const options = picker.items.map((item, index) => ({
     key: String(index),
     label: item.label,
     ...(item.detail && { detail: item.detail }),
@@ -324,30 +319,29 @@ function PluginPicker({ thread, menu }: { thread: Thread; menu: Extract<Thread["
   }));
   return (
     <Pick
-      title={title?.trim() || "Choose"}
+      title={picker.title?.trim() || "Choose"}
       options={options}
-      first={cursor ?? 0}
-      moved={(key) => thread.highlight(picker, Number(key))}
-      pick={(key) => thread.closeMenu({ type: "choice", index: Number(key) })}
-      close={() => thread.closeMenu()}
+      first={picker.cursor ?? 0}
+      moved={(key) => tell({ type: "change", index: Number(key) })}
+      pick={(key) => tell({ type: "choice", index: Number(key) })}
+      close={() => tell({ type: "close" })}
     />
   );
 }
 
-function Menu({ thread }: { thread: Thread }) {
-  const { menu } = thread;
-  if (!menu) return null;
-  if (menu.kind === "picker") return <PluginPicker key={menu.picker.picker} thread={thread} menu={menu} />;
-  const close = () => thread.closeMenu();
-  const config = thread.agent ? thread.configs.get(thread.agent) : undefined;
-  const configure = (change: Parameters<Thread["configure"]>[0]) => {
+const THINKING = ["off", "adaptive", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
+function Menu({ here, action, close }: { here: Here; action: BuiltinAction; close: () => void }) {
+  const { thread, tell } = here;
+  const { config, modes, models } = setupOf(thread);
+  const configure = (change: ConfigureChange) => {
     close();
-    void thread.configure(change);
+    tell({ configure: change });
   };
-  switch (menu.kind) {
-    case "models": {
+  switch (action) {
+    case "model_picker": {
       const now = config?.model.id;
-      const options = thread.models.map(({ model, provider_name, tier }) => ({
+      const options = models.map(({ model, provider_name, tier }) => ({
         key: `${model.provider}/${model.id}`,
         label: model.id,
         section: provider_name,
@@ -361,22 +355,21 @@ function Menu({ thread }: { thread: Thread }) {
       };
       return <Pick title="Model" options={options} pick={pick} close={close} />;
     }
-    case "modes": {
-      const options = thread.modes.map(({ id, label }) => ({ key: id, label, chosen: id === config?.mode.id }));
+    case "mode_menu": {
+      const options = modes.map(({ id, label }) => ({ key: id, label, chosen: id === config?.mode.id }));
       return <Pick title="Mode" options={options} pick={(id) => configure({ type: "mode", id })} close={close} />;
     }
-    case "thinking": {
+    case "thinking_menu": {
       const now = config?.settings.thinking;
-      const all = ["off", "adaptive", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
-      const options = all.map((name) => ({ key: name, label: name, chosen: name === now }));
+      const options = THINKING.map((name) => ({ key: name, label: name, chosen: name === now }));
       const pick = (key: string) => {
-        const thinking = all.find((name) => name === key);
+        const thinking = THINKING.find((name) => name === key);
         if (thinking) configure({ type: "model", selection: { thinking }, save: "nothing" });
       };
       return <Pick title="Thinking" options={options} pick={pick} close={close} />;
     }
-    case "permissions": {
-      const yolo = thread.state?.yolo ?? false;
+    case "permission_menu": {
+      const yolo = thread.setup.allows_everything;
       const options = [
         { key: "ask", label: "Ask before a tool runs", chosen: !yolo },
         { key: "yolo", label: "Allow everything", detail: "in this thread", chosen: yolo },
@@ -384,61 +377,62 @@ function Menu({ thread }: { thread: Thread }) {
       const pick = (key: string) => configure({ type: "yolo", enabled: key === "yolo" });
       return <Pick title="Permissions" options={options} pick={pick} close={close} />;
     }
-    case "keys": {
-      const options = thread.keymaps.map(({ id, key, desc, plugin }) => ({
+    case "help": {
+      const options = (surface(thread, "keymaps") ?? []).map(({ id, key, desc, plugin }) => ({
         key: String(id),
         label: desc || nameOf(key),
         detail: desc ? nameOf(key) : plugin,
       }));
       const pick = (id: string) => {
         close();
-        thread.runKeymap(Number(id));
+        tell(touch("keymaps", ONLY, { type: "run", id: Number(id) }));
       };
       return <Pick title="Keys of plugins" options={options} pick={pick} close={close} />;
     }
-    case "agents": {
-      const { journal } = thread;
-      const options = journal.agents().map((agent) => ({
-        key: agent,
-        label: agent === journal.root ? "Main" : (journal.labels.get(agent) ?? agent),
-        chosen: agent === thread.agent,
+    case "tasks": {
+      const options = thread.agents.map(({ id, name }, index) => ({
+        key: id,
+        label: index ? name || id : "Main",
+        chosen: id === thread.shown,
       }));
       const pick = (agent: string) => {
-        thread.shown = agent === journal.root ? undefined : agent;
         close();
+        tell({ agent: { agent } });
       };
       return <Pick title="Agents" options={options} pick={pick} close={close} />;
     }
+    default:
+      return null;
   }
 }
 
 /** Opens what a worker would open in `$EDITOR`. */
-function Editor({ thread }: { thread: Thread }) {
-  const { editor } = thread;
+function Editor({ here, id, editor }: { here: Here; id: number; editor: EditorState }) {
+  const { file_name, field, is_saving, is_unsaved, problem, earlier } = editor;
+  const close = () => here.tell(touch("editor", id, { type: "close" }));
+  const save = () => here.tell(touch("editor", id, { type: "save" }));
   // The browser asks before it closes or reloads the page.
+  const wouldLose = is_unsaved || earlier.length > 0;
   useEffect(() => {
-    const ask = (event: BeforeUnloadEvent) => {
-      if (thread.hasUnsaved) event.preventDefault();
-    };
+    if (!wouldLose) return;
+    const ask = (event: BeforeUnloadEvent) => event.preventDefault();
     addEventListener("beforeunload", ask);
     return () => removeEventListener("beforeunload", ask);
-  }, [thread]);
-  if (!editor) return null;
-  const { file, text, isDone, problem, earlier } = editor;
+  }, [wouldLose]);
   return (
-    <Dialog title={fileOf(file)} close={() => thread.closeEditor()} wide>
-      <textarea
+    <Dialog title={editor.path ?? file_name} close={close} wide>
+      <TextField
+        field={field}
+        write={(written) => here.tell(touch("editor", id, { type: "write", ...written }))}
         className="editor"
         data-first
         spellCheck={false}
-        value={text}
-        readOnly={isDone}
-        aria-label={file.file_name}
-        onChange={(event) => thread.write(event.target.value)}
+        readOnly={is_saving}
+        aria-label={file_name}
         onKeyDown={(event) => {
           if (event.key === "s" && (event.ctrlKey || event.metaKey)) {
             event.preventDefault();
-            if (!isDone) thread.saveEditor();
+            save();
           }
         }}
       />
@@ -453,68 +447,62 @@ function Editor({ thread }: { thread: Thread }) {
           <pre>{text}</pre>
         </details>
       ))}
-      <footer>
-        <button type="button" onClick={() => thread.closeEditor()}>
-          Cancel
-        </button>
-        <button type="button" className="good" disabled={isDone} onClick={() => thread.saveEditor()}>
-          {isDone ? "Saving…" : "Save"}
-        </button>
-      </footer>
+      <Decide close={close} yes={is_saving ? "Saving…" : "Save"} go={save} disabled={is_saving} />
     </Dialog>
   );
 }
 
 /** What is known of the link, and what to do about a folder that is gone. */
-function Trouble({ thread, ask }: { thread: Thread; ask: (question: Question) => void }) {
-  const { lost, readOnly, daemon, info } = thread;
+function Trouble({ here: { id, thread }, ask }: { here: Here; ask: (question: Question) => void }) {
+  const { link } = thread;
+  const info = useView(({ threads }) => threads.find((other) => other.id === id));
+  const project = useView(({ projects }) => projects.find((other) => other.id === info?.project));
+  const lost = typeof link === "object" ? link.lost : undefined;
   useSeconds(lost !== undefined);
   if (lost) {
-    const seconds = Math.floor((Date.now() - lost.since) / 1000);
     return (
       <p className="trouble" role="alert">
-        Not connected for {seconds} s: {lost.reason}. The thread goes on by itself, and this page
-        catches up.
+        {info
+          ? `Not connected for ${secondsSince(lost.since)} s: ${lost.reason}. The thread goes on by itself, and this page catches up.`
+          : lost.reason}
       </p>
     );
   }
-  if (!readOnly || !info) return null;
-  const project = daemon.project(info.project);
+  if (link !== "read_only" || !info) return null;
   return (
     <div className="trouble" role="alert">
       <p>
         The folder {info.cwd} is gone, so nothing can run here. You can still read everything.
       </p>
-      {project && <Remedy thread={thread} project={project} ask={ask} />}
+      {project && <Remedy machine={info.machine} project={project} ask={ask} />}
     </div>
   );
 }
 
-export function relocation(thread: Thread["daemon"], project: ProjectInfo): Question {
-  const { id, name, primary } = project;
+export function relocation(shell: Shell, machine: string, { id, name, path }: Project): Question {
   return {
     title: `Where is ${name} now?`,
-    text: [`Its folder on ${thread.machine(primary.machine)}:`],
-    input: primary.path,
+    text: [`Its folder on ${machine}:`],
+    input: path,
     yes: "Relocate",
-    then: (path) => void thread.tell("_ukai/projects/relocate", { project: id, path }, `${name} is at ${path}`),
+    then: (path) => void shell.do("_ukai/projects/relocate", { project: id, path }, `${name} is at ${path}`),
   };
 }
 
-function Remedy(props: { thread: Thread; project: ProjectInfo; ask: (question: Question) => void }) {
-  const { daemon, info } = props.thread;
-  const { id, primary, copies } = props.project;
-  if (!info) return null;
-  if (primary.machine === info.machine) {
+function Remedy(props: { machine: string; project: Project; ask: (question: Question) => void }) {
+  const { machine: to, project, ask } = props;
+  const shell = useShell();
+  const name = useNames();
+  if (project.machine === to) {
     return (
-      <button type="button" onClick={() => props.ask(relocation(daemon, props.project))}>
+      <button type="button" onClick={() => ask(relocation(shell, name(to), project))}>
         Relocate the project
       </button>
     );
   }
-  if (!copies.some((copy) => copy.place.machine === info.machine)) return null;
+  if (!project.copies.some((copy) => copy.machine === to)) return null;
   const again = () =>
-    daemon.tell("_ukai/transfer/start", { project: id, to: info.machine, from: null }, "Copying the project again");
+    shell.do("_ukai/transfer/start", { project: project.id, to, from: null }, "Copying the project again");
   return (
     <button type="button" onClick={() => void again()}>
       Copy the project again
@@ -523,8 +511,8 @@ function Remedy(props: { thread: Thread; project: ProjectInfo; ask: (question: Q
 }
 
 /** What plugins say about their keys, for example while one of them has a mode of its own. */
-function Hints({ thread }: { thread: Thread }) {
-  const spans = thread.hints.flatMap((entry) => entry.spans);
+function Hints({ thread }: { thread: Followed }) {
+  const spans = surface(thread, "hints")?.flatMap((entry) => entry.spans) ?? [];
   if (!spans.length) return null;
   return (
     <p className="hints">
@@ -533,74 +521,123 @@ function Hints({ thread }: { thread: Thread }) {
   );
 }
 
+/** The same key, whichever of its two ways a capital letter is written in. The core knows this too,
+ * but the browser has to hear at once whether the key is taken. */
+function sameKey({ code, ctrl, alt, shift }: KeyEvent): string {
+  const letter = typeof code === "object" && "char" in code ? code.char : undefined;
+  const small = letter?.toLowerCase();
+  const held = shift || (letter !== undefined && letter !== small);
+  return JSON.stringify([small ?? code, Boolean(ctrl), Boolean(alt), Boolean(held)]);
+}
+
 /** A plugin's key works wherever the focus is, but a letter that is typed stays a letter. */
-function useKeymaps(thread: Thread): void {
+function useKeymaps({ thread, tell }: Here, isCovered: boolean): void {
+  const keymaps = surface(thread, "keymaps");
+  const isOff = isCovered || thread.link !== "ready";
   useEffect(() => {
+    if (!keymaps || isOff) return;
     const press = (event: globalThis.KeyboardEvent) => {
       const key = keyOf(event);
       if (!key || event.defaultPrevented || event.isComposing) return;
-      if (thread.windows.length || thread.menu || thread.editor || thread.readOnly || thread.lost) return;
       const types = event.target instanceof HTMLTextAreaElement || event.target instanceof HTMLInputElement;
       if (key.ctrl && !key.alt && OF_THE_BROWSER.includes(event.key)) return;
       const isPlain = !key.ctrl && !key.alt && !(typeof key.code === "object" && "f" in key.code);
-      if ((types && isPlain) || !thread.press(key)) return;
+      const wanted = sameKey(key);
+      const found = keymaps.find((entry) => sameKey(entry.key) === wanted);
+      if ((types && isPlain) || !found) return;
+      tell(touch("keymaps", ONLY, { type: "run", id: found.id }));
       event.preventDefault();
       event.stopPropagation();
     };
     // Before the input gets it.
     addEventListener("keydown", press, true);
     return () => removeEventListener("keydown", press, true);
-  }, [thread]);
+  }, [keymaps, isOff, tell]);
 }
 
-export function ThreadView(props: {
-  thread: Thread;
-  back: () => void;
-  ask: (question: Question) => void;
-}) {
-  const thread = useStore(props.thread);
-  useKeymaps(props.thread);
-  const { daemon, journal, info } = thread;
-  const title = journal.title || info?.title || "Thread";
-  const project = daemon.project(info?.project)?.name;
-  const place = [project, info && daemon.machine(info.machine)].filter(Boolean).join(" on ");
-  const agents = journal.agents().length;
+/** What lies above the thread: one thing of a plugin, or a menu that the user opened. */
+function Above({ here, own, close }: { here: Here; own: BuiltinAction | undefined; close: () => void }) {
+  const { thread, tell } = here;
+  const menu = surface(thread, "menu");
+  return (
+    <>
+      <Windows here={here} />
+      {surfaces(thread, "picker").map(([id, picker]) => (
+        <PluginPicker key={id} here={here} picker={picker} />
+      ))}
+      {menu && <Menu here={here} action={menu.action} close={() => tell(touch("menu", ONLY, { type: "close" }))} />}
+      {own && <Menu here={here} action={own} close={close} />}
+      {surfaces(thread, "editor").map(([id, editor]) => (
+        <Editor key={id} here={here} id={id} editor={editor} />
+      ))}
+    </>
+  );
+}
+
+function useTitle(title: string): void {
+  useEffect(() => {
+    document.title = title ? `${title} · ukai` : "ukai";
+    return () => {
+      document.title = "ukai";
+    };
+  }, [title]);
+}
+
+/** Follows the thread for as long as it is on screen. */
+export function ThreadView({ id, back, ask }: { id: string; back: () => void; ask: (question: Question) => void }) {
+  const shell = useShell();
+  const name = useNames();
+  const thread = useView(({ opened }) => opened[id]) ?? OPENED;
+  const info = useView(({ threads }) => threads.find((other) => other.id === id));
+  const project = useView(({ projects }) => projects.find((other) => other.id === info?.project)?.name);
+  const [own, setOwn] = useState<BuiltinAction>();
+  const tell = useCallback((act: ThreadAction) => shell.tell(id, act), [shell, id]);
+  const here = { id, thread, tell };
+  useEffect(() => {
+    shell.act({ open: { thread: id } });
+    return () => shell.leave(id);
+  }, [shell, id]);
+  const covers = (["window", "picker", "menu", "editor"] as const).flatMap((name) => surfaces<typeof name>(thread, name));
+  useKeymaps(here, own !== undefined || covers.length > 0);
+  const title = thread.title || info?.title || "Thread";
+  useTitle(surface(thread, "title") || title);
+  const { agents, shown, link } = thread;
+  const at = agents.findIndex((agent) => agent.id === shown);
+  const isReadOnly = link === "read_only";
   return (
     <section className="thread" aria-label={title}>
       <header className="top">
-        <button type="button" className="quiet back" aria-label="Back to the threads" onClick={props.back}>
+        <button type="button" className="quiet back" aria-label="Back to the threads" onClick={back}>
           ‹
         </button>
         <div className="title">
           <h1>{title}</h1>
-          <span className="dim">{place}</span>
+          <span className="dim">{[project, info && name(info.machine)].filter(Boolean).join(" on ")}</span>
         </div>
-        {agents > 1 && (
-          <button type="button" className="quiet" onClick={() => thread.builtin("tasks")}>
-            {thread.shown ? (journal.labels.get(thread.shown) ?? "Agent") : `${agents} agents`}
+        {agents.length > 1 && (
+          <button type="button" className="quiet" onClick={() => setOwn("tasks")}>
+            {at > 0 ? agents[at]?.name || "Agent" : `${agents.length} agents`}
           </button>
         )}
-        {thread.keymaps.length > 0 && !thread.readOnly && (
-          <button type="button" className="quiet" onClick={() => thread.builtin("help")}>
+        {surface(thread, "keymaps") && (
+          <button type="button" className="quiet" onClick={() => setOwn("help")}>
             Keys
           </button>
         )}
       </header>
-      <Bar thread={thread} row="top" />
-      <Trouble thread={thread} ask={props.ask} />
+      <Bar here={here} row="top" />
+      <Trouble here={here} ask={ask} />
       <div className="toasts">
-        <Toasts thread={thread} />
+        <Toasts here={here} />
       </div>
-      {!thread.ready && !thread.lost && <p className="note">Opening the thread…</p>}
-      <Conversation thread={thread}>{null}</Conversation>
-      <Asks thread={thread} />
-      {!thread.readOnly && <Queue thread={thread} />}
-      {!thread.readOnly && <Hints thread={thread} />}
-      {!thread.readOnly && <Composer thread={thread} />}
-      <Bar thread={thread} row="bottom" />
-      <Windows thread={thread} />
-      <Menu thread={thread} />
-      {thread.editor && <Editor thread={thread} />}
+      {link === "opening" && !thread.items.length && <p className="note">Opening the thread…</p>}
+      <Conversation key={shown} here={here} />
+      <Asks here={here} />
+      {!isReadOnly && <Queue here={here} />}
+      <Hints thread={thread} />
+      {!isReadOnly && <Composer here={here} />}
+      <Bar here={here} row="bottom" />
+      <Above here={here} own={own} close={() => setOwn(undefined)} />
     </section>
   );
 }

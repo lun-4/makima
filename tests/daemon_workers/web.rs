@@ -5,7 +5,7 @@ use std::net::TcpStream;
 
 use makima_protocol::method::BAR;
 use qrcode::{Color, EcLevel, QrCode};
-use ukai_daemon::{CONTENT_POLICY, REVOKED, Relay, WRONG_HOST, WRONG_ORIGIN};
+use ukai_daemon::{CONTENT_POLICY, REVOKED, Relay, SERVER, WRONG_HOST, WRONG_ORIGIN};
 
 use super::super::browser::{Browser, Page, Screen};
 use test_case::test_case;
@@ -193,7 +193,7 @@ fn a_refused_login_is_tried_again_and_a_failed_turn_says_why() {
     let browser = Browser::start();
     let page = desk.browse(&browser, Screen::Desktop);
     page.click(PROMPT);
-    page.wait_for_text("Login needed");
+    page.wait_for_text("refused the login");
     page.click("Try again");
     desk.home.provider.next_turn().finish(ANSWER);
     page.wait_for_text(ANSWER);
@@ -460,6 +460,7 @@ fn the_web_server_answers_nobody_else() {
     assert!(page.starts_with("HTTP/1.1 200"), "{page}");
     for header in [
         &format!("content-security-policy: {CONTENT_POLICY}"),
+        &format!("server: {SERVER}"),
         "referrer-policy: no-referrer",
         "x-content-type-options: nosniff",
     ] {

@@ -74,23 +74,6 @@ const RECORD: &[&str] = &["SessionRecord", "Message", "TokenUsage"];
 const IMAGE_BY_HAND: &str = r#"export type ImageMediaType = "image/png" | "image/jpeg" | "image/gif" | "image/webp";
 export type ImageSource = { type: "base64"; media_type: ImageMediaType; data: string };
 "#;
-/// What nodes say to each other when they meet, for a phone that is one.
-const PEER_SOURCES: &[&str] = &[
-    "ukai-daemon/src/mesh.rs",
-    "ukai-net/src/ticket.rs",
-    "ukai-directory/src/clock.rs",
-    "ukai-directory/src/directory.rs",
-    "ukai-directory/src/entry.rs",
-    "ukai-plugins/src/contracts.rs",
-];
-const PEER: &[&str] = &[
-    "Peer",
-    "Entry",
-    "PEER_PROTOCOL_VERSION",
-    "TICKET_PREFIX",
-    "TICKET_SECRET_CHARS",
-    "REVOKED",
-];
 /// What goes between `ukai-core.wasm` and its shell, from [`CORE`] on.
 const CORE_SOURCES: &[&str] = &[
     "ukai-core/src/input.rs",
@@ -157,10 +140,6 @@ pub fn ukai_protocol() -> Result<String> {
 pub fn records() -> Result<String> {
     let preamble = format!("{BY_HAND}{IMAGE_BY_HAND}{}", aliases());
     reachable(RECORD_SOURCES, RECORD, &preamble, Side::Reader)
-}
-
-pub fn peer() -> Result<String> {
-    reachable(PEER_SOURCES, PEER, "", Side::Writer)
 }
 
 pub fn core() -> Result<String> {

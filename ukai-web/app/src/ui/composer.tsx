@@ -1,278 +1,137 @@
 import { type ClipboardEvent, type DragEvent, type KeyboardEvent, useEffect, useRef, useState } from "react";
-import { Draft } from "../draft.ts";
-import { fileIn } from "../mentions.ts";
-import { type Choice, type Thread, ranked } from "../thread.ts";
-import { Completions } from "./parts.tsx";
+import type { Attached, ComposeAction } from "../generated/core.ts";
+import { PICTURES } from "../pictures.ts";
+import type { Here } from "./thread.tsx";
+import { TextField, isTouch } from "./field.tsx";
+import { Completions, useChoices } from "./parts.tsx";
+import { useShell } from "./use.ts";
 
-const MOST_CHOICES = 50;
-
-/** On a phone, Enter begins a new line and a button sends. */
-export function isTouch(): boolean {
-  return matchMedia("(pointer: coarse)").matches;
+function Preview({ picture: { id, name }, remove }: { picture: Attached; remove: () => void }) {
+  const file = useShell().pictures.file(id);
+  const [url, setUrl] = useState<string>();
+  useEffect(() => {
+    if (!file) return;
+    const made = URL.createObjectURL(file);
+    setUrl(made);
+    return () => URL.revokeObjectURL(made);
+  }, [file]);
+  return (
+    <button type="button" aria-label={`Remove ${name}`} onClick={remove}>
+      {url ? <img src={url} alt={name} /> : name}
+    </button>
+  );
 }
 
-export function Composer({ thread }: { thread: Thread }) {
-  const { draft } = thread;
-  const [text, setShown] = useState(draft.text);
-  const setText = (value: string) => {
-    draft.text = value;
-    setShown(value);
-  };
-  const { pictures, held, reading } = draft;
-  const waits = held !== undefined;
-  const [choices, setChoices] = useState<Choice[]>([]);
-  const [at, setAt] = useState(0);
-  /** Where the text that a choice replaces begins. */
-  const [from, setFrom] = useState(0);
-  /** Which earlier message is in the field. It is a new one once it is changed. */
-  const [recall, setRecall] = useState<number>();
-  const input = useRef<HTMLTextAreaElement>(null);
-  const files = useRef<HTMLInputElement>(null);
-  const asked = useRef(0);
+export function Composer({ here }: { here: Here }) {
+  const { id, thread, tell } = here;
+  const { pictures: files } = useShell();
+  const { field, choices, pictures, is_held } = thread.draft;
+  const picker = useRef<HTMLInputElement>(null);
+  const compose = (act: ComposeAction) => tell({ compose: act });
+  const take = (choice: number) => compose({ take: { choice } });
+  const { shown, at, press } = useChoices(choices, take);
+  const reading = pictures.filter((picture) => !picture.is_read).length;
+  const { is_working } = thread.status;
 
-  useEffect(() => {
-    const box = input.current;
-    if (!box) return;
-    box.style.height = "auto";
-    box.style.height = `${box.scrollHeight + box.offsetHeight - box.clientHeight}px`;
-  }, [text]);
+  useEffect(() => files.follow(id, pictures), [files, id, pictures]);
 
-  // It may have waited for an image, so the field is emptied when it goes and not when Enter is hit.
-  useEffect(() => {
-    if (!draft.sent && !draft.taken) return;
-    setShown(draft.text);
-    setChoices([]);
-    asked.current += 1;
-    if (draft.taken) input.current?.focus();
-  }, [draft, draft.sent, draft.taken]);
-
-  // What a command may be called with comes from the worker, bit by bit.
-  const { items } = thread.completion;
-  const isRecalled = recall !== undefined && text === thread.history[recall];
-  const command = /^\/(\S+)\s(.*)$/s.exec(text);
-  const offered = isRecalled
-    ? []
-    : command
-    ? items.slice(0, MOST_CHOICES).map(({ label, insertion, description, descend }) => ({
-        label,
-        insert: insertion,
-        ...(description && { detail: description }),
-        ...(descend && { descend }),
-      }))
-    : choices;
-
-  const look = (value: string, caret: number) => {
-    const question = ++asked.current;
-    setAt(0);
-    const before = value.slice(0, caret);
-    const slash = /^\/(\S*)$/.exec(before);
-    if (slash) {
-      const names = thread.commands.map(({ name }) => name.replace(/^\//, ""));
-      const byName = new Map(thread.commands.map((info) => [info.name.replace(/^\//, ""), info]));
-      setFrom(0);
-      setChoices(
-        ranked(names, slash[1] ?? "", MOST_CHOICES).map((name) => ({
-          label: `/${name}`,
-          insert: `/${name} `,
-          detail: byName.get(name)?.description ?? "",
-        })),
-      );
-      return;
-    }
-    const run = /^\/(\S+)\s(.*)$/s.exec(before);
-    const known = run && thread.commands.find(({ name }) => name.replace(/^\//, "") === run[1]);
-    if (run && known) {
-      setFrom(before.length - (before.split(" ").at(-1)?.length ?? 0));
-      thread.completeCommand(known.name, run[2] ?? "");
-      setChoices([]);
-      return;
-    }
-    const file = fileIn(before);
-    if (file) {
-      setFrom(file.at);
-      thread.complete(file.path, (found) => question === asked.current && setChoices(found));
-      return;
-    }
-    setChoices([]);
-  };
-
-  const change = (value: string, caret: number) => {
-    setText(value);
-    look(value, caret);
-  };
-
-  const moveTo = (caret: number) =>
-    requestAnimationFrame(() => {
-      input.current?.focus();
-      input.current?.setSelectionRange(caret, caret);
-    });
-  const take = (choice: Choice) => {
-    const caret = input.current?.selectionStart ?? text.length;
-    const insert = choice.descend || choice.insert.endsWith(" ") ? choice.insert : `${choice.insert} `;
-    const value = text.slice(0, from) + insert + text.slice(caret);
-    const end = from + insert.length;
-    change(value, end);
-    if (!choice.descend && !choice.insert.startsWith("/")) setChoices([]);
-    moveTo(end);
-  };
-
-  useEffect(() => {
-    thread.insert = (added) => {
-      const caret = input.current?.selectionStart ?? text.length;
-      const before = text.slice(0, caret);
-      const start = /\S$/.test(before) ? `${before} ${added}` : before + added;
-      change(start + text.slice(caret), start.length);
-      moveTo(start.length);
+  const key = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    const { value, selectionStart } = event.currentTarget;
+    const isPlain = !(event.shiftKey || event.ctrlKey || event.altKey || event.metaKey);
+    /** Whether something was done with it. */
+    const isUsed = (): boolean => {
+      if (is_held) {
+        if (event.key === "Escape") compose("unhold");
+        return true;
+      }
+      // A command that is whole goes out, whatever its arguments could be.
+      const isWhole = /^\/\S+\s/.test(value) || shown[at]?.label === value.trim();
+      if (!event.shiftKey && !(event.key === "Enter" && isWhole) && press(event.key)) return true;
+      if (event.key === "Enter" && !event.shiftKey && !isTouch()) {
+        compose("send");
+        return true;
+      }
+      if (event.key === "Escape" && is_working) {
+        tell("stop");
+        return true;
+      }
+      // Within a message of many lines, the arrows move between those first.
+      const is_older = event.key === "ArrowUp";
+      if (!isPlain || !(is_older || event.key === "ArrowDown")) return false;
+      const rest = is_older ? value.slice(0, selectionStart) : value.slice(selectionStart);
+      if (rest.includes("\n")) return false;
+      compose({ recall: { is_older } });
+      return true;
     };
-    return () => {
-      thread.insert = undefined;
-    };
-  });
-
-  /** Goes through earlier messages, from an empty field or from another one of them. */
-  const recalls = (event: KeyboardEvent): boolean => {
-    const step = event.key === "ArrowUp" ? -1 : event.key === "ArrowDown" ? 1 : 0;
-    const isHeld = event.shiftKey || event.ctrlKey || event.altKey || event.metaKey;
-    if (!step || isHeld || (text && !isRecalled)) return false;
-    // Within a message of many lines, the arrows move between those first.
-    const caret = input.current?.selectionStart ?? 0;
-    if ((step < 0 ? text.slice(0, caret) : text.slice(caret)).includes("\n")) return false;
-    const next = (isRecalled ? recall : thread.history.length) + step;
-    if (next < 0 || next > thread.history.length) return false;
-    const earlier = thread.history[next] ?? "";
-    setRecall(next);
-    setText(earlier);
-    setChoices([]);
-    moveTo(earlier.length);
-    return true;
-  };
-
-  const attach = (added: Iterable<File>) => {
-    const config = thread.agent && thread.configs.get(thread.agent);
-    if (config && !config.model.vision) {
-      thread.daemon.say("This model takes no images.", true);
-      return;
-    }
-    void draft.add(added);
-  };
-
-  const send = () => {
-    if (!thread.lost) draft.send(text.trim());
-  };
-
-  const key = (event: KeyboardEvent) => {
-    if (event.nativeEvent.isComposing) return;
-    if (waits) {
-      event.preventDefault();
-      if (event.key === "Escape") draft.release();
-      return;
-    }
-    if (recalls(event)) {
-      event.preventDefault();
-      return;
-    }
-    if (offered.length && !event.shiftKey) {
-      const step = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
-      if (step) {
-        event.preventDefault();
-        setAt((at + step + offered.length) % offered.length);
-        return;
-      }
-      const choice = offered[Math.min(at, offered.length - 1)];
-      const isWhole = choice && text === choice.insert.trimEnd();
-      if (choice && (event.key === "Tab" || (event.key === "Enter" && !isWhole && !command))) {
-        event.preventDefault();
-        take(choice);
-        return;
-      }
-      if (event.key === "Escape") {
-        event.preventDefault();
-        setChoices([]);
-        return;
-      }
-    }
-    if (event.key === "Enter" && !event.shiftKey && !isTouch()) {
-      event.preventDefault();
-      send();
-    } else if (event.key === "Escape" && thread.works) {
-      event.preventDefault();
-      thread.cancel();
-    }
+    if (!event.nativeEvent.isComposing && isUsed()) event.preventDefault();
   };
   const paste = (event: ClipboardEvent) => {
     const added = [...event.clipboardData.files];
     if (!added.length) return;
     event.preventDefault();
-    attach(added);
+    files.attach(id, added);
   };
   const drop = (event: DragEvent) => {
     event.preventDefault();
-    attach(event.dataTransfer.files);
+    files.attach(id, event.dataTransfer.files);
   };
 
   return (
     <div className="composer" onDrop={drop} onDragOver={(event) => event.preventDefault()}>
-      <Completions choices={offered} at={at} take={take} />
+      <Completions choices={shown} at={at} take={take} />
       {pictures.length > 0 && (
         <div className="pictures">
           {pictures.map((picture) => (
-            <button
-              key={picture.id}
-              type="button"
-              aria-label={`Remove ${picture.name}`}
-              onClick={() => draft.remove(picture)}
-            >
-              <img src={picture.url} alt={picture.name} />
-            </button>
+            <Preview key={picture.id} picture={picture} remove={() => compose({ detach: { id: picture.id } })} />
           ))}
         </div>
       )}
-      {(reading > 0 || waits) && (
+      {(reading > 0 || is_held) && (
         <p className="reading" role="status">
-          Reading {reading === 1 ? "an image" : `${reading} images`}…{waits && " The message goes out after that."}
-          {waits && (
-            <button type="button" className="quiet" onClick={() => draft.release()}>
+          Reading {reading === 1 ? "an image" : `${reading} images`}…{is_held && " The message goes out after that."}
+          {is_held && (
+            <button type="button" className="quiet" onClick={() => compose("unhold")}>
               Go on writing
             </button>
           )}
         </p>
       )}
       <div className="line">
-        <button type="button" aria-label="Attach an image" onClick={() => files.current?.click()}>
+        <button type="button" aria-label="Attach an image" onClick={() => picker.current?.click()}>
           +
         </button>
         <input
-          ref={files}
+          ref={picker}
           type="file"
           hidden
           multiple
-          accept={Draft.types.join(",")}
+          accept={PICTURES.join(",")}
           onChange={(event) => {
-            attach([...(event.target.files ?? [])]);
+            files.attach(id, [...(event.target.files ?? [])]);
             event.target.value = "";
           }}
         />
-        <textarea
-          ref={input}
+        <TextField
+          field={field}
+          write={(write) => compose({ write })}
+          grows
           rows={1}
-          value={text}
-          readOnly={waits}
-          placeholder={thread.works ? "Say something meanwhile" : "Message, / for commands, @ for files"}
+          readOnly={is_held}
+          placeholder={is_working ? "Say something meanwhile" : "Message, / for commands, @ for files"}
           aria-label="Message"
-          onChange={(event) => change(event.target.value, event.target.selectionStart)}
           onKeyDown={key}
           onPaste={paste}
         />
-        {thread.works && (
-          <button type="button" className="bad" aria-label="Stop the turn" onClick={() => thread.cancel()}>
+        {is_working && (
+          <button type="button" className="bad" aria-label="Stop the turn" onClick={() => tell("stop")}>
             Stop
           </button>
         )}
         <button
           type="button"
           className="good"
-          disabled={waits || (!text.trim() && !pictures.length && !reading) || thread.lost !== undefined}
-          onClick={send}
+          disabled={is_held || thread.link !== "ready"}
+          onClick={() => compose("send")}
         >
           Send
         </button>

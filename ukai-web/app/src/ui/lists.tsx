@@ -1,82 +1,71 @@
 import { useEffect, useState } from "react";
-import type { Daemon } from "../daemon.ts";
-import type {
-  CommandInfo,
-  CopyInfo,
-  Invitation,
-  NodeInfo,
-  ProjectInfo,
-  ThreadInfo,
-} from "../generated/ukai.ts";
-import { Dialog, Pick, QrCode, type Question, age } from "./parts.tsx";
-import { Fates } from "../revocation.ts";
+import type { Project, ProjectCopy, Thread } from "../generated/core.ts";
+import type { CommandInfo, Invitation } from "../generated/ukai.ts";
+import { Decide, Dialog, Pick, QrCode, type Question, age } from "./parts.tsx";
 import { relocation } from "./thread.tsx";
+import { useNames, useShell, useView } from "./use.ts";
 
 type Ask = (question: Question) => void;
 
-export function stateOf(thread: ThreadInfo): [text: string, look: string] {
-  const { state } = thread;
-  if (!thread.online) return ["offline", "away"];
-  if (thread.folder_missing) return ["its folder is gone", "bad"];
-  switch (state.state) {
-    case "copying":
-      return [`copying ${state.total ? Math.floor((state.bytes * 100) / state.total) : 0}%`, "works"];
-    case "waiting":
-      return [state.on === "permission" ? "asks permission" : "asks a question", "waits"];
-    case "failed":
-      return [`failed: ${state.reason}`, "bad"];
-    case "working":
-      return ["working", "works"];
-    case "idle":
-      if (!thread.jobs) return ["idle", ""];
-      return [thread.jobs === 1 ? "1 job running" : `${thread.jobs} jobs running`, ""];
-    default:
-      return [state.state, ""];
-  }
+const STATES = {
+  resting: ["resting", ""],
+  idle: ["idle", ""],
+  working: ["working", "works"],
+  waits_for_permission: ["asks permission", "waits"],
+  waits_for_answer: ["asks a question", "waits"],
+} as const;
+
+function percent(bytes: number, total: number): string {
+  return `copying ${total ? Math.min(100, Math.floor((bytes * 100) / total)) : 0}%`;
 }
 
-export function Threads(props: {
-  daemon: Daemon;
-  open: (id: string) => void;
-  shown: string | undefined;
-  ask: Ask;
-}) {
-  const { daemon, ask } = props;
-  if (!daemon.threads.length) return <p className="empty">No threads yet.</p>;
-  const stop = (thread: ThreadInfo) =>
+function stateOf({ is_online, is_read_only, state, jobs }: Thread): readonly [text: string, look: string] {
+  if (!is_online) return ["offline", "away"];
+  if (is_read_only) return ["its folder is gone", "bad"];
+  if (typeof state === "object") {
+    if ("failed" in state) return [`failed: ${state.failed.reason}`, "bad"];
+    return [percent(state.copying.bytes, state.copying.total), "works"];
+  }
+  if (state === "idle" && jobs) return [jobs === 1 ? "1 job running" : `${jobs} jobs running`, ""];
+  return STATES[state];
+}
+
+export function Threads({ open, shown, ask }: { open: (id: string) => void; shown: string | undefined; ask: Ask }) {
+  const shell = useShell();
+  const name = useNames();
+  const threads = useView(({ threads }) => threads);
+  const projects = useView(({ projects }) => projects);
+  if (!threads.length) return <p className="empty">No threads yet.</p>;
+  const stop = ({ machine, id, title }: Thread) =>
     ask({
       title: "Stop the thread?",
-      text: [thread.title, "What it does now is cut off, jobs in the background too. The next message goes on from there."],
+      text: [title, "What it does now is cut off, jobs in the background too. The next message goes on from there."],
       yes: "Stop",
-      then: () =>
-        void daemon.tell("_ukai/threads/stop", { machine: thread.machine, thread: thread.id }, "Stopped"),
+      then: () => void shell.do("_ukai/threads/stop", { machine, thread: id }, "Stopped"),
     });
-  const remove = (thread: ThreadInfo) =>
+  const remove = ({ machine, id, title }: Thread) =>
     ask({
       title: "Delete the thread?",
-      text: [thread.title, "Everything that was said in it is gone for good. The files it worked on stay."],
+      text: [title, "Everything that was said in it is gone for good. The files it worked on stay."],
       yes: "Delete",
       bad: true,
-      then: () =>
-        void daemon.tell("_ukai/threads/delete", { machine: thread.machine, thread: thread.id }, "Deleted"),
+      then: () => void shell.do("_ukai/threads/delete", { machine, thread: id }, "Deleted"),
     });
   return (
     <ul className="rows">
-      {daemon.threads.map((thread) => {
+      {threads.map((thread) => {
         const [state, look] = stateOf(thread);
-        const project = daemon.project(thread.project)?.name;
-        const runs = ["idle", "working", "waiting"].includes(thread.state.state);
+        const project = projects.find(({ id }) => id === thread.project)?.name;
+        const runs = typeof thread.state === "string" && thread.state !== "resting";
         return (
-          <li key={thread.id} className={[look, thread.id === props.shown && "at"].filter(Boolean).join(" ")}>
-            <button type="button" className="row-main" disabled={!thread.online} onClick={() => props.open(thread.id)}>
+          <li key={thread.id} className={[look, thread.id === shown && "at"].filter(Boolean).join(" ")}>
+            <button type="button" className="row-main" onClick={() => open(thread.id)}>
               <span className="name">{thread.title.trim() || "(nothing said yet)"}</span>
-              <span className="dim">
-                {[project, daemon.machine(thread.machine)].filter(Boolean).join(" · ")}
-              </span>
+              <span className="dim">{[project, name(thread.machine)].filter(Boolean).join(" · ")}</span>
               <span className="state">{state}</span>
               <span className="dim age">{age(thread.updated_at)}</span>
             </button>
-            {thread.online && (
+            {thread.is_online && (
               <span className="actions">
                 {runs && (
                   <button type="button" className="quiet" onClick={() => stop(thread)}>
@@ -99,65 +88,60 @@ function date(ms: number): string {
   return new Date(ms).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
 }
 
-export function Projects(props: {
-  daemon: Daemon;
-  ask: Ask;
-  copyTo: (project: ProjectInfo) => void;
-  start: (project: string) => void;
-}) {
-  const { daemon, ask } = props;
+export function Projects(props: { ask: Ask; copyTo: (project: Project) => void; start: (project: string) => void }) {
+  const { ask } = props;
+  const shell = useShell();
+  const nameOf = useNames();
+  const projects = useView(({ projects }) => projects);
+  const answering = useView(({ machines }) => machines.find((machine) => machine.answers)?.name);
   const add = () =>
     ask({
       title: "Add a project",
-      text: [`A folder on ${daemon.machine(daemon.welcome?.node ?? "")}:`],
+      text: [`A folder on ${answering ?? "the machine that answers"}:`],
       input: "",
       yes: "Add",
-      then: (path) => void daemon.tell("_ukai/projects/add", { path, name: null }, `${path} is a project now`),
+      then: (path) => void shell.do("_ukai/projects/add", { path, name: null }, `${path} is a project now`),
     });
-  const promote = (project: ProjectInfo, copy: CopyInfo) => {
-    const { machine, path } = copy.place;
-    const name = daemon.machine(machine);
+  const promote = (project: Project, { machine, path }: ProjectCopy) => {
+    const name = nameOf(machine);
     ask({
       title: "Make it the primary?",
       text: [
         `${name}:${path}`,
-        `New threads and copies of ${project.name} start from there. The folder on ${daemon.machine(project.primary.machine)} becomes a copy and stays as it is.`,
+        `New threads and copies of ${project.name} start from there. The folder on ${nameOf(project.machine)} becomes a copy and stays as it is.`,
       ],
       yes: "Make primary",
-      then: () => void daemon.tell("_ukai/projects/make_primary", { project: project.id, machine }),
+      then: () => void shell.do("_ukai/projects/make_primary", { project: project.id, machine }),
     });
   };
-  const remove = (project: ProjectInfo, copy: CopyInfo) => {
-    const { machine, path } = copy.place;
+  const remove = (project: Project, { machine, path, is_made_by_ukai }: ProjectCopy) =>
     ask({
       title: "Remove the copy?",
       text: [
-        `${daemon.machine(machine)}:${path}`,
-        copy.created_by_ukai
+        `${nameOf(machine)}:${path}`,
+        is_made_by_ukai
           ? "This folder and everything in it is deleted."
           : "ukai did not make this folder, so it stays.",
       ],
       yes: "Remove",
       bad: true,
-      then: () => void daemon.tell("_ukai/projects/remove_copy", { project: project.id, machine, path }),
+      then: () => void shell.do("_ukai/projects/remove_copy", { project: project.id, machine, path }),
     });
-  };
-  const forget = (project: ProjectInfo) =>
+  const forget = (project: Project) =>
     ask({
       title: "Forget the project?",
       text: [project.name, "Every folder stays where it is, on all machines."],
       yes: "Forget",
       bad: true,
-      then: () => void daemon.tell("_ukai/projects/remove", { project: project.id }),
+      then: () => void shell.do("_ukai/projects/remove", { project: project.id }),
     });
   return (
     <div className="cards">
-      {daemon.projects.map((project) => {
-        const { primary, copies, missing } = project;
+      {projects.map((project) => {
+        const { machine: primary, path, copies, copying, missing } = project;
         const gone = (machine: string) => missing.includes(machine);
-        const coming = [...daemon.copies.values()].filter((copy) => copy.project === project.id);
         const again = (to: string) =>
-          void daemon.tell("_ukai/transfer/start", { project: project.id, to, from: null });
+          void shell.do("_ukai/transfer/start", { project: project.id, to, from: null });
         return (
           <article key={project.id} className="card">
             <header>
@@ -176,23 +160,23 @@ export function Projects(props: {
             </header>
             <div className="place">
               <span>
-                <strong>{daemon.machine(primary.machine)}</strong> primary
+                <strong>{nameOf(primary)}</strong> primary
               </span>
-              <span className="path dim">{primary.path}</span>
-              {gone(primary.machine) && <span className="bad-text">its folder is gone</span>}
+              <span className="path dim">{path}</span>
+              {gone(primary) && <span className="bad-text">its folder is gone</span>}
               <span className="actions">
-                <button type="button" className="quiet" onClick={() => ask(relocation(daemon, project))}>
+                <button type="button" className="quiet" onClick={() => ask(relocation(shell, nameOf(primary), project))}>
                   Relocate
                 </button>
               </span>
             </div>
             {copies.map((copy) => {
-              const { machine, path } = copy.place;
+              const { machine, path } = copy;
               return (
                 <div key={machine} className="place">
                   <span>
-                    <strong>{daemon.machine(machine)}</strong> copied {date(copy.copied_at_ms)} from{" "}
-                    {daemon.machine(copy.from)}
+                    <strong>{nameOf(machine)}</strong> copied {date(copy.copied_at)} from{" "}
+                    {nameOf(copy.from)}
                   </span>
                   <span className="path dim">{path}</span>
                   {gone(machine) && <span className="bad-text">its folder is gone</span>}
@@ -212,17 +196,17 @@ export function Projects(props: {
                 </div>
               );
             })}
-            {coming.map(({ machine, text }) => (
+            {copying.map(({ machine, bytes, total }) => (
               <div key={machine} className="place">
                 <span>
-                  <strong>{daemon.machine(machine)}</strong> {text}
+                  <strong>{nameOf(machine)}</strong> {percent(bytes, total)}
                 </span>
               </div>
             ))}
           </article>
         );
       })}
-      {!daemon.projects.length && <p className="empty">No projects yet.</p>}
+      {!projects.length && <p className="empty">No projects yet.</p>}
       <button type="button" onClick={add}>
         Add a folder
       </button>
@@ -231,17 +215,18 @@ export function Projects(props: {
 }
 
 /** Shows what lets a device in, until one that was not {@link known} is there. */
-function AddDevice(props: { daemon: Daemon; invitation: Invitation; known: string[]; close: () => void }) {
-  const { daemon, invitation, known, close } = props;
-  const newcomer = daemon.nodes.find((node) => !known.includes(node.id));
+function AddDevice(props: { invitation: Invitation; known: string[]; close: () => void }) {
+  const { invitation, known, close } = props;
+  const shell = useShell();
+  const newcomer = useView(({ machines }) => machines.find((machine) => !known.includes(machine.id)));
   useEffect(() => {
     if (!newcomer) return;
-    daemon.say(`${newcomer.name} is one of your devices now`);
+    shell.store.say(`${newcomer.name} is one of your devices now`);
     close();
   }, [newcomer?.id]);
   const command = `makima daemon enroll ${invitation.ticket}`;
   const copy = () =>
-    void navigator.clipboard.writeText(command).then(() => daemon.say("Copied"), daemon.complain);
+    void navigator.clipboard.writeText(command).then(() => shell.store.say("Copied"), shell.complain);
   return (
     <Dialog title="Add a device" close={close}>
       <div className="invitation">
@@ -265,66 +250,68 @@ function AddDevice(props: { daemon: Daemon; invitation: Invitation; known: strin
   );
 }
 
-export function Machines({ daemon, ask }: { daemon: Daemon; ask: Ask }) {
+/** What else changes when a machine is shut out. The core asks again after each choice. */
+export function Revoking() {
+  const shell = useShell();
+  const revocation = useView(({ revocation }) => revocation);
+  if (!revocation) return null;
+  const { name, fates, is_asking } = revocation;
+  const close = () => shell.act({ revoke: "close" });
+  return (
+    <Dialog title={`Revoke ${name}?`} close={close}>
+      <p>It is shut out of all your machines for good. What it has open ends at once.</p>
+      {fates.length > 0 && (
+        <>
+          <p>
+            What came in through it goes with it, and what was revoked by those that go stays out, unless you say
+            something else.
+          </p>
+          <div className="checks">
+            {fates.map(({ key, label, is_kept }) => (
+              <label key={key} className="check">
+                <input
+                  type="checkbox"
+                  checked={is_kept}
+                  onChange={({ target }) => shell.act({ revoke: { choose: { key, is_kept: target.checked } } })}
+                />
+                {label}
+              </label>
+            ))}
+          </div>
+        </>
+      )}
+      <Decide close={close} yes="Revoke" go={() => shell.act({ revoke: "confirm" })} bad disabled={is_asking} />
+    </Dialog>
+  );
+}
+
+export function Machines({ ask }: { ask: Ask }) {
+  const shell = useShell();
+  const machines = useView(({ machines }) => machines);
+  const own = useView(({ name }) => name);
   const [commands, setCommands] = useState<CommandInfo[]>();
   const [invited, setInvited] = useState<{ invitation: Invitation; known: string[] }>();
   const [inviting, setInviting] = useState(false);
-  const revoke = async (node: NodeInfo) => {
-    // A machine that was shut out before may have no name here.
-    const fates = new Fates((id) => `${daemon.machine(id)} (${id.slice(0, 8)})`);
-    // Whoever stays takes others along, and what those had revoked is no question any more.
-    const checks = (checked: string[]) =>
-      fates.next(checked, (keep_nodes, decline_revocations) =>
-        daemon.ask("_ukai/nodes/impact", { node: node.id, keep_nodes, decline_revocations }),
-      );
-    try {
-      const first = await checks([]);
-      const letsIn = fates.introduces;
-      ask({
-        title: `Revoke ${node.name}?`,
-        text: [
-          "It is shut out of all your machines for good. What it has open ends at once.",
-          ...(letsIn ? ["What came in through it goes with it, unless you keep it."] : []),
-          ...(first.length ? ["What was revoked by those that go stays out, unless you let it back in."] : []),
-        ],
-        checks: first,
-        recheck: checks,
-        yes: "Revoke",
-        bad: true,
-        then: (_, checked) => {
-          const keep_nodes = fates.kept(checked);
-          const decline_revocations = fates.declined(checked);
-          void daemon.tell(
-            "_ukai/nodes/revoke",
-            { node: node.id, keep_nodes, decline_revocations },
-            `${node.name} is shut out`,
-          );
-        },
-      });
-    } catch (error) {
-      daemon.complain(error);
-    }
-  };
   const add = async () => {
-    const known = daemon.nodes.map((node) => node.id);
+    const known = machines.map((machine) => machine.id);
     setInviting(true);
     try {
-      const invitation = await daemon.ask("_ukai/nodes/invite", {});
+      const invitation = await shell.ask("_ukai/nodes/invite", {});
       if (!invitation.qr) throw new Error("the daemon has an older version of ukai: update makima there");
       setInvited({ invitation, known });
     } catch (error) {
-      daemon.complain(error);
+      shell.complain(error);
     } finally {
       setInviting(false);
     }
   };
   const listCommands = async () => {
     try {
-      const found = await daemon.ask("_ukai/commands/list", {});
+      const found = await shell.ask("_ukai/commands/list", {});
       if (found.length) setCommands(found);
-      else daemon.say("No plugin of the daemon has a command.");
+      else shell.store.say("No plugin of the daemon has a command.");
     } catch (error) {
-      daemon.complain(error);
+      shell.complain(error);
     }
   };
   const run = (name: string) => {
@@ -337,9 +324,9 @@ export function Machines({ daemon, ask }: { daemon: Daemon; ask: Ask }) {
       optional: true,
       yes: "Run",
       then: (text) =>
-        void daemon
+        void shell
           .ask("_ukai/commands/run", { name, arguments: text })
-          .then((shown) => daemon.say(shown || "Done"), daemon.complain),
+          .then((shown) => shell.store.say(shown || "Done"), shell.complain),
     });
   };
   const forget = () =>
@@ -348,25 +335,29 @@ export function Machines({ daemon, ask }: { daemon: Daemon; ask: Ask }) {
       text: ["This browser needs a new address or ticket after that. To shut a lost phone out, revoke it on another device."],
       yes: "Forget",
       bad: true,
-      then: () => daemon.forget(),
+      then: () => shell.act("forget"),
     });
   return (
     <div className="cards">
       <ul className="rows">
-        {daemon.nodes.map((node) => (
-          <li key={node.id} className={node.online ? "" : "away"}>
+        {machines.map(({ id, name, is_online, is_client, answers }) => (
+          <li key={id} className={is_online ? "" : "away"}>
             <span className="row-main">
-              <span className="name">{node.name}</span>
-              <span className="dim path">{node.id.slice(0, 16)}</span>
+              <span className="name">{name}</span>
+              <span className="dim path">{id.slice(0, 16)}</span>
               <span className="state">
-                {[node.client_only && "phone", node.this ? "answers here" : node.online ? "online" : "offline"]
+                {[is_client && "phone", answers ? "answers here" : is_online ? "online" : "offline"]
                   .filter(Boolean)
                   .join(", ")}
               </span>
             </span>
-            {!node.this && (
+            {!answers && (
               <span className="actions">
-                <button type="button" className="quiet" onClick={() => void revoke(node)}>
+                <button
+                  type="button"
+                  className="quiet"
+                  onClick={() => shell.act({ revoke: { open: { machine: id } } })}
+                >
                   Revoke
                 </button>
               </span>
@@ -374,7 +365,7 @@ export function Machines({ daemon, ask }: { daemon: Daemon; ask: Ask }) {
           </li>
         ))}
       </ul>
-      {invited && <AddDevice {...invited} daemon={daemon} close={() => setInvited(undefined)} />}
+      {invited && <AddDevice {...invited} close={() => setInvited(undefined)} />}
       <div className="choices">
         <button type="button" disabled={inviting} onClick={() => void add()}>
           Add a device
@@ -388,7 +379,11 @@ export function Machines({ daemon, ask }: { daemon: Daemon; ask: Ask }) {
       </div>
       <label className="line">
         Others see this browser as
-        <input defaultValue={daemon.name} onBlur={(event) => daemon.rename(event.target.value)} />
+        <input
+          key={own}
+          defaultValue={own}
+          onBlur={({ target }) => shell.act({ rename: { name: target.value } })}
+        />
       </label>
       {commands && (
         <Pick
