@@ -891,6 +891,8 @@ impl EventLoop<'_> {
             return app.notify(Notice::warn(REPLACEMENT_IN_PROGRESS));
         }
         app.replacement_pending = true;
+        let (manager, _) = self.sessions[idx].handles.manager_and_root();
+        manager.end_cancelled_calls();
         if matches!(request.kind, SessionReplacementKind::Reset { .. }) {
             let runtime = self.sessions[idx].handles.identity();
             let storage = self.ctx.storage.clone();
