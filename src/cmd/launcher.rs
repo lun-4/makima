@@ -221,7 +221,7 @@ async fn greet(
     let (Some(mut stdin), Some(stdout)) = (stdin, stdout) else {
         return Err(Greeting::Silent(eyre!("it has no pipes")));
     };
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = BufReader::new(stdout).split(b'\n');
     loop {
         let line = or(
             async {
@@ -238,7 +238,7 @@ async fn greet(
         .await
         .map_err(Greeting::Silent)?;
         // A plugin may print while it loads.
-        let Ok(message) = serde_json::from_str::<FromWorker>(&line) else {
+        let Ok(message) = serde_json::from_slice::<FromWorker>(&line) else {
             continue;
         };
         match message {
@@ -305,8 +305,9 @@ fn attach(ready: Ready, process: Arc<Process>) -> Result<TabWorker> {
 }
 
 async fn keep_last_lines(output: impl AsyncRead + Unpin, kept: Arc<Mutex<VecDeque<String>>>) {
-    let mut lines = BufReader::new(output).lines();
+    let mut lines = BufReader::new(output).split(b'\n');
     while let Some(Ok(line)) = lines.next().await {
+        let line = String::from_utf8_lossy(&line).trim_end().to_owned();
         warn!(line, "a session worker printed");
         let mut kept = kept.lock_unpoisoned();
         if kept.len() == KEPT_LINES {
@@ -386,5 +387,33 @@ impl WorkerProcess for Process {
         let _ = self.kill.try_send(());
         let _ = self.gone.recv_timeout(KILL_TIMEOUT);
         false
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    const REASON: &str = "no model";
+    const LAST: &str = "the last line";
+
+    /// It ended the reading, and the worker's next words went nowhere.
+    #[test]
+    fn a_line_that_is_no_text_ends_nothing() {
+        let failed = FromWorker::Failed((&eyre!(REASON)).into());
+        let mut child = Command::new("sh")
+            .args(["-c", r#"printf '\377\n%s\n' "$SAID""#])
+            .env("SAID", serde_json::to_string(&failed).unwrap())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let greeting = smol::block_on(greet(child.stdin.take(), child.stdout.take(), None));
+        assert!(matches!(greeting, Err(Greeting::Refused(error)) if error.to_string() == REASON));
+
+        let printed = [b"\xff\n", LAST.as_bytes(), b"\n"].concat();
+        let kept = Arc::default();
+        smol::block_on(keep_last_lines(printed.as_slice(), Arc::clone(&kept)));
+        assert_eq!(kept.lock_unpoisoned().back().unwrap(), LAST);
     }
 }

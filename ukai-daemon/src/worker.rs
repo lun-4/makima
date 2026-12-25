@@ -398,9 +398,9 @@ fn command(spec: &LaunchSpec, store_token: &str) -> Command {
 
 /// Waits until the worker tells where it listens.
 async fn listening(stdout: impl AsyncRead + Unpin) -> io::Result<Listening> {
-    let mut lines = BufReader::new(stdout).lines();
+    let mut lines = BufReader::new(stdout).split(b'\n');
     while let Some(line) = lines.next().await {
-        match serde_json::from_str(&line?) {
+        match serde_json::from_slice(&line?) {
             Ok(Launched::Ready(listening)) => return Ok(listening),
             Ok(Launched::Failed { chain }) => return Err(io::Error::other(chain.join(": "))),
             // A plugin may print while it loads.
@@ -764,6 +764,10 @@ mod tests {
         let kept = Arc::default();
         smol::block_on(keep_last_lines(&b"\xff\nlast\n"[..], 1, Arc::clone(&kept)));
         assert_eq!(*kept.lock_unpoisoned(), ["\u{fffd}", "last"]);
+        let ready = br#"{"type":"ready","port":7,"token":"","needs_login":false}"#;
+        let said = [&b"\xff\n"[..], ready, b"\n"].concat();
+        let listening = smol::block_on(listening(said.as_slice())).unwrap();
+        assert_eq!(listening.port, 7);
     }
 
     /// The task that reads has not heard of it yet: here there is none.
