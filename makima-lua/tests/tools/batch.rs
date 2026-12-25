@@ -27,6 +27,8 @@ const CANCELLED_ERROR: &str = "cancelled";
 const TIMEOUT_ERROR: &str = "timeout";
 const SUMMARY_ALL_OK_FMT: &str = "All {} tools executed successfully.";
 const SUMMARY_MIXED_FMT: &str = "Executed {}/{} successfully. {} failed.";
+const CANCELLED_BY_USER: &str = "cancelled by user";
+const TIMED_OUT: &str = "timed out";
 
 const BATCH_TOOL: &str = "batch";
 const PROBE_TOOL: &str = "probe";
@@ -205,6 +207,10 @@ fn summary_all_ok(total: usize) -> String {
     SUMMARY_ALL_OK_FMT.replacen("{}", &total.to_string(), 1)
 }
 
+fn cut_short(how: &str, finished: usize, total: usize) -> String {
+    format!("[batch {how}, {finished} of {total} calls had finished]")
+}
+
 fn summary_mixed(ok: usize, total: usize, failed: usize) -> String {
     SUMMARY_MIXED_FMT
         .replacen("{}", &ok.to_string(), 1)
@@ -252,7 +258,7 @@ fn runaway_child_under_cancel_still_terminates() {
     let expected = format!(
         "{}{}",
         section(SPIN_TOOL, &format!("{ERROR_PREFIX}{CANCELLED_ERROR}")),
-        summary_mixed(0, 1, 1)
+        cut_short(CANCELLED_BY_USER, 0, 1)
     );
     assert_eq!(outcome, Err(expected));
 }
@@ -323,12 +329,30 @@ fn cancel_mid_flight_reports_every_call_as_it_ended() {
         section(PARKJOB_TOOL, PARKJOB_OUTPUT),
         section(PARTIAL_TOOL, &format!("{ERROR_PREFIX}{PARTIAL_ERR}")),
         section(BOOM_TOOL, &format!("{ERROR_PREFIX}{BOOM_ERR}")),
-        summary_mixed(2, 4, 2)
+        cut_short(CANCELLED_BY_USER, 3, 4)
     );
     let settled = batch
         .result
         .recv_timeout(BATCH_RESULT_TIMEOUT)
         .expect("batch must settle instead of hanging on its cancelled children");
+    assert_eq!(settled, Err(expected));
+}
+
+/// Every call can end well after the cancel. The batch still says that the user
+/// wanted it to stop.
+#[test]
+fn a_cancelled_batch_never_reads_as_a_success() {
+    let batch = start_batch(json!([{ "tool": PARKJOB_TOOL, "parameters": {} }]));
+    batch.wait_for(&[PARKJOB_TOOL]);
+
+    batch.trigger.cancel();
+
+    let expected = format!(
+        "{}{}",
+        section(PARKJOB_TOOL, PARKJOB_OUTPUT),
+        cut_short(CANCELLED_BY_USER, 1, 1)
+    );
+    let settled = batch.result.recv_timeout(BATCH_RESULT_TIMEOUT).unwrap();
     assert_eq!(settled, Err(expected));
 }
 
@@ -348,7 +372,7 @@ fn a_call_that_never_ends_does_not_take_the_output_of_the_others() {
         "{}{}{}",
         section(CUT_TOOL, &format!("{ERROR_PREFIX}{PARTIAL_ERR}")),
         section(STUCK_TOOL, &format!("{ERROR_PREFIX}{CANCELLED_ERROR}")),
-        summary_mixed(0, 2, 2)
+        cut_short(CANCELLED_BY_USER, 0, 2)
     );
     let settled = batch
         .result
@@ -373,7 +397,7 @@ fn a_deadline_names_itself_as_the_reason() {
         "{}{}{}",
         section(OK_TOOL, "ok:a"),
         section(PARKJOB_TOOL, &format!("{ERROR_PREFIX}{TIMEOUT_ERROR}")),
-        summary_mixed(1, 2, 1)
+        cut_short(TIMED_OUT, 1, 2)
     );
     assert_eq!(out, Err(expected));
 }
@@ -398,7 +422,7 @@ fn cancelled_batch_dispatches_nothing_and_keeps_born_terminal_errors() {
         "{}{}{}",
         section(BATCH_TOOL, &format!("{ERROR_PREFIX}{NESTED_ERROR}")),
         section(OK_TOOL, &format!("{ERROR_PREFIX}{CANCELLED_ERROR}")),
-        summary_mixed(0, 2, 2)
+        cut_short(CANCELLED_BY_USER, 0, 2)
     );
     assert_eq!(out, expected);
     assert!(
