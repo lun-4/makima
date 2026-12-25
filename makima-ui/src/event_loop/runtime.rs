@@ -556,6 +556,17 @@ impl SessionRuntime {
         self.handles.release_runner();
     }
 
+    /// The restore ends when Lua has drawn every old tool call again and the
+    /// results it sent are in the chats, long after the first frame.
+    pub(super) fn poll_restore_end(&self) {
+        if !self.restore_pending
+            && !self.app.restoring.load(Ordering::Relaxed)
+            && self.handles.events.is_empty()
+        {
+            self.handles.release_load_memory();
+        }
+    }
+
     /// New work cancels an `exit_on_done` exit still waiting on its drain.
     pub(super) fn reset_run_notifications(&mut self) {
         if self.notifications.waiting_for_drain() {

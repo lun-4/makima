@@ -12,6 +12,7 @@ use makima_agent::agent::compaction::{
 };
 use makima_agent::journal::{JournalChange, JournalCommit};
 use makima_agent::manager::{AgentResidency, GraphLifecycle};
+use makima_agent::memory::LONG_SESSION_BYTES;
 use makima_agent::session::options::MODEL_OPTION_ID;
 use makima_agent::session::recovery::{OpenModel, open_session};
 use makima_agent::session::writer::SessionWriter;
@@ -7154,6 +7155,46 @@ fn load_uses_explicit_model_over_folded_root_model_and_options() {
         let config = view.scopes[&Some(root_id)].config.as_ref().unwrap();
         assert_eq!(config.model, model_id(OFFLINE_SPEC));
         assert_eq!(config.options.values[MODEL_OPTION_ID], OFFLINE_SPEC);
+        close_session(&mut srv).await;
+    });
+}
+
+#[test]
+fn loading_a_long_session_releases_its_load_memory() {
+    smol::block_on(async {
+        let tmp = TempDir::new().unwrap();
+        let providers = spec_providers();
+        let mut params = test_params(
+            providers.model(&model_id(OFFLINE_SPEC)).unwrap(),
+            tmp.path().to_path_buf(),
+        );
+        params.providers = providers;
+        let mut seed = StoredSession::new(model_id(OFFLINE_SPEC), &tmp.path().to_string_lossy());
+        seed.push_message(Message::user("x".repeat(LONG_SESSION_BYTES)));
+        seed.save(&params.storage).unwrap();
+        let (out_tx, _out_rx) = flume::unbounded();
+        let mut srv = Server {
+            out_tx,
+            catalog: ModelCatalog::new(
+                Arc::clone(&params.providers),
+                Arc::clone(&params.model_policy),
+            ),
+            session: None,
+            elicitation: false,
+            supports_boolean: false,
+            lua_event_handle: params.lua_event_handle.clone(),
+            dispatch: None,
+        };
+        load_session(
+            &mut srv,
+            &serde_json::json!({ "params": { "sessionId": seed.id.to_string(), "cwd": tmp.path(), "mcpServers": [] } }),
+            &params,
+        )
+        .await
+        .unwrap();
+        let handle = &srv.session.as_ref().unwrap().handle;
+        assert_eq!(handle.opening_history().len(), 1);
+        assert!(!handle.release_load_memory());
         close_session(&mut srv).await;
     });
 }

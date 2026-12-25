@@ -1177,6 +1177,7 @@ fn install_session(
             .notify_state_restored(session.command_root.target.clone());
     }
     session.handle.activate();
+    session.handle.release_load_memory();
     option_snapshot
 }
 

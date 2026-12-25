@@ -650,6 +650,7 @@ impl SdkRuntime {
                 .discover(params.model.id.provider.to_string(), |_| {}),
         );
         self.handle.activate();
+        self.handle.release_load_memory();
     }
 
     fn dispatch(&self) -> UserDispatch {

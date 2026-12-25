@@ -295,6 +295,8 @@ pub struct Session<M, U, T> {
     rewrites: u64,
     checkpoint_required: Arc<AtomicBool>,
     header_only: bool,
+    /// Size of the records that were loaded to make this session.
+    pub loaded_bytes: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1543,6 +1545,7 @@ where
         rewrites: 0,
         checkpoint_required: Arc::new(AtomicBool::new(true)),
         header_only: false,
+        loaded_bytes: 0,
     };
     if version == LEGACY_LOG_FORMAT_VERSION {
         session.legacy_config = Some(LegacyConfig::from_meta(&session.meta));
@@ -2056,6 +2059,7 @@ where
             rewrites: 0,
             checkpoint_required: Arc::new(AtomicBool::new(false)),
             header_only: false,
+            loaded_bytes: 0,
         }
     }
 
@@ -2834,6 +2838,7 @@ where
             &format!("{DB_SESSION_PREFIX}{id}"),
         )?;
         session.title = normalize_title(&session.title);
+        session.loaded_bytes = records.iter().map(|record| record.payload.len()).sum();
         Ok(session)
     }
 

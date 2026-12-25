@@ -810,6 +810,7 @@ impl<'t> EventLoop<'t> {
             runtime_dirty |= session_dirty;
             rt.view_dirty |= runtime_dirty == Dirty::YES;
             rt.poll_view_flags();
+            rt.poll_restore_end();
             dirty |= runtime_dirty;
             if !actions.is_empty() {
                 login_actions.push((i, actions));
