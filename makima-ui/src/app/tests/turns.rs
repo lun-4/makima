@@ -368,7 +368,12 @@ fn buffered_mixed_fifo_presentations_preserve_prior_bubbles_and_cancel_fence(can
     if cancel {
         assert_eq!(
             shown_from(&mut app, before),
-            ["input a", "earlier deferred input", "input b", CANCEL_MSG]
+            [
+                "input a",
+                "earlier deferred input",
+                "input b",
+                CANCELLED_TEXT
+            ]
         );
         assert_eq!(app.status, Status::Idle);
         assert_eq!(app.run_id, SECOND_RUN + 1);
@@ -389,7 +394,7 @@ fn shown_from(app: &mut App, start: usize) -> Vec<String> {
 
 /// The cancelled run reports a message that had joined it only after the
 /// cancel, when the next prompt may be on screen already.
-#[test_case(false, &[FIRST, JOINED, CANCEL_MSG, NEXT]; "above_the_notice")]
+#[test_case(false, &[FIRST, JOINED, CANCELLED_TEXT, NEXT]; "above_the_notice")]
 #[test_case(true, &[]; "not_twice_after_a_reload")]
 fn a_message_that_joined_a_cancelled_run_is_shown(reloaded: bool, expected: &[&str]) {
     const RUN_ID: u64 = 7;

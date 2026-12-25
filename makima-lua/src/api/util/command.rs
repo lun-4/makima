@@ -633,6 +633,8 @@ pub enum UiAction {
     WinRestView {
         scroll_top: u32,
     },
+    /// Switches the focused session to this agent's chat.
+    FocusAgent(makima_agent::AgentId),
     /// Answers with the stored prompts, oldest first.
     ListInputHistory {
         reply_tx: flume::Sender<Result<Arc<Vec<HistoryEntry>>, String>>,

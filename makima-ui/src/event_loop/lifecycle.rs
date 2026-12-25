@@ -583,12 +583,15 @@ impl EventLoop<'_> {
             self.set_focused(open);
             return Ok(());
         }
-        let draft = self.sessions[idx].app.input_box.buffer.value().to_owned();
+        let draft = self.sessions[idx].app.input_box.take_draft();
         let old = install_runtime(&mut self.sessions[idx], runtime);
         self.finish_replacement(idx, old, kind.as_ref(), implementation)?;
         let app = &mut self.sessions[idx].app;
-        if !draft.is_empty() && app.input_box.buffer.value().is_empty() {
-            app.input_box.set_input(draft);
+        if !draft.is_empty() && app.input_box.is_empty() {
+            app.input_box.set_input(draft.text);
+            for image in draft.images {
+                app.input_box.attach_image(image);
+            }
             app.notify(Notice::info(DRAFT_CARRIED));
         }
         if kind.is_none() {

@@ -30,7 +30,6 @@ pub(super) const DRAFT_SAVE_PAUSE: Duration = Duration::from_millis(300);
 /// How long typing without such a pause can stay unsaved.
 pub(super) const DRAFT_SAVE_LIMIT: Duration = Duration::from_millis(900);
 
-const DORMANT_AGENT_TEXT: &str = "Dormant";
 const CLOSED_AGENT_TEXT: &str = "Closed";
 const RETIRED_AGENT_TEXT: &str = "Retired";
 
@@ -380,15 +379,19 @@ impl App {
             );
             self.chats[index].load_messages(display);
             self.fire_restore_items(items);
-            let status = self.chats[index]
+            let ended = match self.chats[index]
                 .agent_id
                 .and_then(|id| view.agents.get(&id))
-                .map_or(CLOSED_AGENT_TEXT, |record| match record.lifecycle {
-                    StoredAgentLifecycle::Open => DORMANT_AGENT_TEXT,
-                    StoredAgentLifecycle::Closed => CLOSED_AGENT_TEXT,
-                    StoredAgentLifecycle::Retired => RETIRED_AGENT_TEXT,
-                });
-            self.chats[index].mark_finished(DisplayRole::Done, status);
+                .map(|record| &record.lifecycle)
+            {
+                Some(StoredAgentLifecycle::Open) => None,
+                Some(StoredAgentLifecycle::Closed) | None => Some(CLOSED_AGENT_TEXT),
+                Some(StoredAgentLifecycle::Retired) => Some(RETIRED_AGENT_TEXT),
+            };
+            match ended {
+                Some(text) => self.chats[index].mark_finished(DisplayRole::Done, text),
+                None => self.chats[index].finish(),
+            }
         }
 
         let eh = &self.lua_event_handle;
@@ -515,9 +518,10 @@ mod tests {
     };
     use makima_storage::sessions::{StoredEffect, StoredRule};
 
-    use super::{CLOSED_AGENT_TEXT, DORMANT_AGENT_TEXT, DisplayRole, RETIRED_AGENT_TEXT};
+    use super::{CLOSED_AGENT_TEXT, DisplayRole, RETIRED_AGENT_TEXT};
 
     const TRANSCRIPT: &str = "configured-child";
+    const STORED_CHILD_TEXT: &str = "stored child history";
     const CONFIG_MODEL: &str = "provider/committed";
     const SPAWN_MODEL: &str = "provider/spawn";
 
@@ -781,7 +785,7 @@ mod tests {
         assert!(!app.chats[index].is_finished());
     }
 
-    #[test_case::test_case(StoredAgentLifecycle::Open, DORMANT_AGENT_TEXT; "dormant")]
+    #[test_case::test_case(StoredAgentLifecycle::Open, STORED_CHILD_TEXT; "dormant")]
     #[test_case::test_case(StoredAgentLifecycle::Closed, CLOSED_AGENT_TEXT; "closed")]
     #[test_case::test_case(StoredAgentLifecycle::Retired, RETIRED_AGENT_TEXT; "retired")]
     fn restored_graph_tabs_use_durable_identity_and_parent(
@@ -789,7 +793,6 @@ mod tests {
         expected: &str,
     ) {
         const TRANSCRIPT: &str = "restored-child";
-        const CHILD_TEXT: &str = "stored child history";
         let mut app = super::super::tests::test_app();
         let root = app
             .session_projection()
@@ -812,7 +815,7 @@ mod tests {
         session.replace_journal_histories(
             &[(
                 child,
-                HistorySnapshot::new(vec![Message::user(CHILD_TEXT.into())]),
+                HistorySnapshot::new(vec![Message::user(STORED_CHILD_TEXT.into())]),
             )]
             .into(),
         );
@@ -822,6 +825,7 @@ mod tests {
         let index = app.agent_chat_index[&child];
         assert_eq!(app.chats[index].agent_id, Some(child));
         assert_eq!(app.chats[index].parent_agent_id, Some(root));
+        assert!(app.chats[index].is_finished());
         assert_eq!(app.chats[index].last_message_text(), expected);
         let info = SubagentInfo {
             agent_id: child,
@@ -836,13 +840,13 @@ mod tests {
         app.display_post(
             Some(&info),
             &Post {
-                text: CHILD_TEXT.into(),
+                text: STORED_CHILD_TEXT.into(),
                 level: Default::default(),
                 agent: None,
             },
         );
         assert!(app.chats[index].is_finished());
-        assert_eq!(app.chats[index].last_message_text(), CHILD_TEXT);
+        assert_eq!(app.chats[index].last_message_text(), STORED_CHILD_TEXT);
         assert!(app.session_projection().posts.is_empty());
         assert_eq!(app.agent_chat_index[&root], 0);
         assert!(app.queue.is_empty());

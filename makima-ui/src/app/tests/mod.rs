@@ -2,9 +2,7 @@ use super::rewind::{
     PLANNING_LABEL, PLANNING_WARNING, REWIND_WARNING, RewindEntry, rewind_entries,
 };
 use super::*;
-use crate::chat::{
-    CANCELLED_TEXT, COMPACTED_TEXT, COMPACTING_TEXT, COMPACTION_CANCELLED, DONE_TEXT,
-};
+use crate::chat::{CANCELLED_TEXT, COMPACTED_TEXT, COMPACTING_TEXT, COMPACTION_CANCELLED};
 use crate::click::{ClickTarget, PickerId, ScrollOwner, Surface};
 use crate::components::btw_modal::BtwEvent;
 use crate::components::command::ParsedCommand;
@@ -2708,7 +2706,6 @@ fn bash_perm_demand() -> InputDemand {
             ask: AnswerRouter::default().register(AgentId::generate()).key(),
             tool: makima_config::ToolKey::native(PERM_TOOL),
             scopes: vec![PERM_SCOPE.into()],
-            is_subagent: false,
         }),
     }
 }
