@@ -397,6 +397,38 @@ mod tests {
         assert!(with_text == original, "a text within the limit was changed");
     }
 
+    /// Texts over the limit leave room for the images beside them, but at most
+    /// half of it. An image larger than any text is never taken for one.
+    #[test_case(1, 2 ; "an_image_that_fits_beside_them_is_kept")]
+    #[test_case(2, 1 ; "images_do_not_take_all_the_room")]
+    fn texts_and_images_share_the_limit(images: usize, kept: usize) {
+        const TEXTS: usize = 5;
+        let source = noise_image(BIG_SIDE, BIG_SIDE);
+        let unit = source.data.len() / 10;
+        let long = "x".repeat(6 * unit);
+        let mut content = vec![image(&source); images];
+        content.extend(vec![json!({ "type": "text", "text": long }); TEXTS]);
+        let mut fitted = records(&[message(&content)]);
+        let limit = 23 * unit;
+
+        let values = fit(&mut fitted, limit);
+
+        assert!(size(&fitted) <= limit);
+        let (saved, texts) = values[0]["d"]["content"]
+            .as_array()
+            .unwrap()
+            .split_at(images);
+        assert_eq!(
+            texts.iter().filter(|block| block["text"] == long).count(),
+            kept
+        );
+        for block in saved {
+            let saved = as_image(&block["source"]).unwrap();
+            assert!(compress_image(&saved, limit).is_some(), "unreadable image");
+            assert_eq!(saved == source, images == 1);
+        }
+    }
+
     /// A record can be cut more than once: here when its small texts alone are
     /// over the limit, and by a store that refuses it.
     #[test]
