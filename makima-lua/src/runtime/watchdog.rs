@@ -14,7 +14,7 @@ pub(super) const INTERRUPT_CANCELLED_MSG: &str = "plugin interrupted: task cance
 /// Only sets how fast the one-shot interrupt is re-armed after it fires, so
 /// the kill still lands within a poll of [`KILL_GRACE`]. The thread ticks even
 /// when no Lua runs, so prefer the slowest interval the grace can hide.
-const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(50);
+pub(super) const WATCHDOG_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 pub(super) type InterruptFn = unsafe extern "C-unwind" fn(*mut ffi::lua_State, c_int);
 

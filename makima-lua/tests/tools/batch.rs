@@ -27,15 +27,20 @@ const CANCELLED_ERROR: &str = "cancelled";
 const TIMEOUT_ERROR: &str = "timeout";
 const SUMMARY_ALL_OK_FMT: &str = "All {} tools executed successfully.";
 const SUMMARY_MIXED_FMT: &str = "Executed {}/{} successfully. {} failed.";
+const CANCELLED_BY_USER: &str = "cancelled by user";
+const TIMED_OUT: &str = "timed out";
 
 const BATCH_TOOL: &str = "batch";
 const PROBE_TOOL: &str = "probe";
 const OK_TOOL: &str = "ok";
 const PARKJOB_TOOL: &str = "parkjob";
+const PARKJOB_OUTPUT: &str = "parkjob_done";
 const BOOM_TOOL: &str = "boom";
 const BOOM_ERR: &str = "stub tool exploded";
 const PARTIAL_TOOL: &str = "partial";
 const PARTIAL_ERR: &str = "half the output [cancelled by user after 3s, output above is partial]";
+const CUT_TOOL: &str = "cut";
+const STUCK_TOOL: &str = "stuck";
 const SPIN_TOOL: &str = "spin";
 /// How long a `parkjob` child sits in an await that ignores the token, like a
 /// child tool mid-request. It only has to outlast the cancel that follows its
@@ -77,12 +82,23 @@ makima.agent.call_tool = function(ctx, name, input, opts)
     -- waiting on a request.
     makima.notify("@STARTED@" .. name)
     makima.fn.jobwait(assert(makima.fn.jobstart("sleep @PARK_SECS@")))
-    return "parkjob_done"
+    return "@PARKJOB_OUTPUT@"
   elseif name == "partial" then
     -- Parks past the sweep, then comes back with more than "cancelled".
     makima.notify("@STARTED@" .. name)
     makima.fn.jobwait(assert(makima.fn.jobstart("sleep @PARK_SECS@")))
     return nil, "@PARTIAL_ERR@"
+  elseif name == "cut" then
+    -- Comes back once the cancel reaches it, as bash does.
+    makima.notify("@STARTED@" .. name)
+    return nil, makima.async.await(1, function(done)
+      makima.async.on_cancel(function()
+        done("@PARTIAL_ERR@")
+      end)
+    end)
+  elseif name == "stuck" then
+    makima.notify("@STARTED@" .. name)
+    makima.async.await(1, function() end)
   elseif name == "spin" then
     -- Never yields, so nothing but the watchdog can end it.
     makima.notify("@STARTED@" .. name)
@@ -114,6 +130,7 @@ fn load_batch_host() -> (Arc<ToolRegistry>, PluginHost) {
     let prelude = STUB_PRELUDE
         .replace("@BOOM_ERR@", BOOM_ERR)
         .replace("@STARTED@", STARTED)
+        .replace("@PARKJOB_OUTPUT@", PARKJOB_OUTPUT)
         .replace("@PARTIAL_ERR@", PARTIAL_ERR)
         .replace("@PARK_SECS@", &PARK_SECS.to_string());
     host.load_source("batch_policy", &format!("{prelude}\n{BATCH_PLUGIN_SRC}"))
@@ -190,6 +207,10 @@ fn summary_all_ok(total: usize) -> String {
     SUMMARY_ALL_OK_FMT.replacen("{}", &total.to_string(), 1)
 }
 
+fn cut_short(how: &str, finished: usize, total: usize) -> String {
+    format!("[batch {how}, {finished} of {total} calls had finished]")
+}
+
 fn summary_mixed(ok: usize, total: usize, failed: usize) -> String {
     SUMMARY_MIXED_FMT
         .replacen("{}", &ok.to_string(), 1)
@@ -237,7 +258,7 @@ fn runaway_child_under_cancel_still_terminates() {
     let expected = format!(
         "{}{}",
         section(SPIN_TOOL, &format!("{ERROR_PREFIX}{CANCELLED_ERROR}")),
-        summary_mixed(0, 1, 1)
+        cut_short(CANCELLED_BY_USER, 0, 1)
     );
     assert_eq!(outcome, Err(expected));
 }
@@ -287,12 +308,11 @@ fn start_batch(tool_calls: Value) -> RunningBatch {
     }
 }
 
-/// The token reaches neither `call_tool` nor `gather`, so only the cancel hook
-/// can settle a child that is parked in a request. Children that already
-/// finished keep their own status and output, and a child whose own call lands
-/// after the sweep with more than "cancelled" trades the placeholder for it.
+/// Children that already finished keep their own status and output. One whose
+/// call ends after the sweep trades the placeholder for how it ended: the model
+/// must not read "cancelled" about work that was done.
 #[test]
-fn cancel_mid_flight_settles_parked_children_and_spares_finished_ones() {
+fn cancel_mid_flight_reports_every_call_as_it_ended() {
     let batch = start_batch(json!([
         { "tool": OK_TOOL, "parameters": { "tag": "a" } },
         { "tool": PARKJOB_TOOL, "parameters": {} },
@@ -306,15 +326,58 @@ fn cancel_mid_flight_settles_parked_children_and_spares_finished_ones() {
     let expected = format!(
         "{}{}{}{}{}",
         section(OK_TOOL, "ok:a"),
-        section(PARKJOB_TOOL, &format!("{ERROR_PREFIX}{CANCELLED_ERROR}")),
+        section(PARKJOB_TOOL, PARKJOB_OUTPUT),
         section(PARTIAL_TOOL, &format!("{ERROR_PREFIX}{PARTIAL_ERR}")),
         section(BOOM_TOOL, &format!("{ERROR_PREFIX}{BOOM_ERR}")),
-        summary_mixed(1, 4, 3)
+        cut_short(CANCELLED_BY_USER, 3, 4)
     );
     let settled = batch
         .result
         .recv_timeout(BATCH_RESULT_TIMEOUT)
         .expect("batch must settle instead of hanging on its cancelled children");
+    assert_eq!(settled, Err(expected));
+}
+
+/// Every call can end well after the cancel. The batch still says that the user
+/// wanted it to stop.
+#[test]
+fn a_cancelled_batch_never_reads_as_a_success() {
+    let batch = start_batch(json!([{ "tool": PARKJOB_TOOL, "parameters": {} }]));
+    batch.wait_for(&[PARKJOB_TOOL]);
+
+    batch.trigger.cancel();
+
+    let expected = format!(
+        "{}{}",
+        section(PARKJOB_TOOL, PARKJOB_OUTPUT),
+        cut_short(CANCELLED_BY_USER, 1, 1)
+    );
+    let settled = batch.result.recv_timeout(BATCH_RESULT_TIMEOUT).unwrap();
+    assert_eq!(settled, Err(expected));
+}
+
+/// The host stops waiting for a call that ignores the cancel. What the other
+/// calls brought until then must not go with it.
+#[test]
+fn a_call_that_never_ends_does_not_take_the_output_of_the_others() {
+    let batch = start_batch(json!([
+        { "tool": CUT_TOOL, "parameters": {} },
+        { "tool": STUCK_TOOL, "parameters": {} },
+    ]));
+    batch.wait_for(&[CUT_TOOL, STUCK_TOOL]);
+
+    batch.trigger.cancel();
+
+    let expected = format!(
+        "{}{}{}",
+        section(CUT_TOOL, &format!("{ERROR_PREFIX}{PARTIAL_ERR}")),
+        section(STUCK_TOOL, &format!("{ERROR_PREFIX}{CANCELLED_ERROR}")),
+        cut_short(CANCELLED_BY_USER, 0, 2)
+    );
+    let settled = batch
+        .result
+        .recv_timeout(BATCH_RESULT_TIMEOUT)
+        .expect("the host must give up on a call that never ends");
     assert_eq!(settled, Err(expected));
 }
 
@@ -334,7 +397,7 @@ fn a_deadline_names_itself_as_the_reason() {
         "{}{}{}",
         section(OK_TOOL, "ok:a"),
         section(PARKJOB_TOOL, &format!("{ERROR_PREFIX}{TIMEOUT_ERROR}")),
-        summary_mixed(1, 2, 1)
+        cut_short(TIMED_OUT, 1, 2)
     );
     assert_eq!(out, Err(expected));
 }
@@ -359,7 +422,7 @@ fn cancelled_batch_dispatches_nothing_and_keeps_born_terminal_errors() {
         "{}{}{}",
         section(BATCH_TOOL, &format!("{ERROR_PREFIX}{NESTED_ERROR}")),
         section(OK_TOOL, &format!("{ERROR_PREFIX}{CANCELLED_ERROR}")),
-        summary_mixed(0, 2, 2)
+        cut_short(CANCELLED_BY_USER, 0, 2)
     );
     assert_eq!(out, expected);
     assert!(

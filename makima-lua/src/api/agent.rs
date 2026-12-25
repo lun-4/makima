@@ -493,6 +493,9 @@ async fn callable_tools(
 /// The call shows up under yours, with its own status and output. Say what such
 /// calls are to your tool with `children` in `register_tool`.
 ///
+/// Cancelling your tool cancels the call too. You still get its result, with the
+/// output so far, but you cannot start another call.
+///
 /// @param ctx LuaCtx Agent context.
 /// @param name string Tool name, e.g. `"bash"`, `"read"`.
 /// @param input table|any Tool input (JSON-serializable). Must match the tool's `input_schema`.
@@ -552,7 +555,7 @@ async fn call_tool(
     let _guard = CallGuard::new(call);
     drop(ctx);
     let done = tool_dispatch::run(&name, &input_json, &tctx).await;
-    try_pair!(invocation.validate(&lua));
+    try_pair!(invocation.validate_result(&lua));
     Ok(pair(interpreter_bridge::flatten(&done)))
 }
 

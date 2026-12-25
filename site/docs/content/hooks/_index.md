@@ -139,8 +139,9 @@ and it comes in two more fields:
 
 Both can hold what you just took out of `text`. So a field that a layer leaves as
 it was, next to a `text` it changed, is dropped, and so is one that it leaves
-out. This is enough to keep a key out of the conversation, the session file and
-the screen:
+out. This is enough to keep a key out of the conversation and the session file,
+and off the screen once the tool has ended. While the tool runs, the user sees
+what it prints as it is:
 
 ```lua
 makima.api.set_slot("tool.read.output", function(prev, out, ctx)
@@ -246,7 +247,8 @@ can leave it.
 
 **No output gets past its layers.** If the chain itself gives no answer, the call
 fails and the output is held back, since a layer could have taken a key out of
-it. An input goes on as it was.
+it. The same goes for a call that began under a layer whose plugin was unloaded
+before the call ended. An input goes on as it was.
 
 **History keeps the call the model wrote.** The tool header, the permission
 prompt, and the tool result show what ran. If a rewrite changes what the call
