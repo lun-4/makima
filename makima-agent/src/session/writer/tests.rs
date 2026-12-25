@@ -4,7 +4,7 @@ use super::{
 };
 use crate::calls::{CallSaver, ModelCall};
 use crate::cancel::CancelToken;
-use crate::journal::{JournalChange, JournalCommit, SessionJournal};
+use crate::journal::{JournalChange, JournalCommit, NESTED_CALL_DELAY, SessionJournal};
 use crate::test_util::{GateCall, GateStore, HANG_GUARD, gated_writer, poll_until, stored_records};
 use crate::{CallScope, EventSender, ToolDoneEvent, ToolOutput};
 use futures_lite::future::{or, poll_once};
@@ -1974,6 +1974,7 @@ fn the_calls_of_a_script_are_saved_in_few_writes() {
             &run,
         ));
         let mut writes = 0;
+        let start = Instant::now();
         for _ in 0..CALLS {
             let spec = ModelCall::stub(SCRIPT, SCRIPT).spec;
             let call = CallScope::nested(Some(&script), spec, &EventSender::unheard(), &run);
@@ -1989,7 +1990,9 @@ fn the_calls_of_a_script_are_saved_in_few_writes() {
         };
         poll_until(HANG_GUARD, saved).await.expect(NEVER_DURABLE);
         writes += appends.len();
-        assert!(writes < CALLS / 10, "{writes} writes for {CALLS} calls");
+        // One for each delay, and those of the start and the end of the script.
+        let most = start.elapsed().div_duration_f64(NESTED_CALL_DELAY) as usize + 2;
+        assert!(writes <= most, "{writes} writes, expected {most} at most");
     });
 }
 
