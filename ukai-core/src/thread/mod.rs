@@ -1199,7 +1199,16 @@ impl Thread {
                 answer_picture(turn, question, picture);
             }
             ThreadAction::Compose(act) => self.compose(turn, composer, act),
-            ThreadAction::Stop => self.stop(turn),
+            ThreadAction::Stop => {
+                if let Some(agent) = self.agent() {
+                    self.stop(turn, &agent);
+                }
+            }
+            ThreadAction::StopAsker { ask } => {
+                if let Some(agent) = self.asks.asker(&ask).map(str::to_owned) {
+                    self.stop(turn, &agent);
+                }
+            }
             ThreadAction::Background => {
                 if self.is_ready() {
                     let call = Call::new(SESSION_BACKGROUND, &self.session());
@@ -1532,10 +1541,10 @@ impl Thread {
     }
 
     /// Whatever waits would end with the turn, and nobody would have it.
-    fn stop(&mut self, turn: &mut Turn<'_>) {
-        let Some(agent) = self.agent().filter(|_| self.is_ready()) else {
+    fn stop(&mut self, turn: &mut Turn<'_>, agent: &str) {
+        if !self.is_ready() {
             return;
-        };
+        }
         let is_beside = |of: &String| *of == agent;
         let shells = self.shells.iter().filter(|(_, of)| is_beside(of));
         let shells: Vec<String> = shells.map(|(id, _)| id.clone()).collect();
@@ -1553,8 +1562,8 @@ impl Thread {
             self.end_shell(&id, SHELL_STOPPED.to_owned(), true);
         }
         let mut asked = Vec::new();
-        for (id, waits) in self.queue.messages(&agent) {
-            let request = self.remove(turn, &agent, &id, About::Stop);
+        for (id, waits) in self.queue.messages(agent) {
+            let request = self.remove(turn, agent, &id, About::Stop);
             asked.extend(request.map(|request| (request, waits)));
         }
         if !asked.is_empty() {
@@ -1563,8 +1572,8 @@ impl Thread {
         let cancel = CancelOf {
             session_id: &self.id,
             meta: CancelMeta {
-                agent: Some(&agent),
-                displayed: self.queue.presentation(&agent),
+                agent: Some(agent),
+                displayed: self.queue.presentation(agent),
             },
         };
         self.notify(turn, &Call::new(SESSION_CANCEL, &cancel));
@@ -2019,8 +2028,8 @@ impl Part for Threads {
 #[cfg(test)]
 mod tests {
     use makima_protocol::method::{
-        EDITOR_SAVE, REWIND_COMMIT, SESSION_CONFIG, SESSION_CONFIGURE, SESSION_INPUT, UI_ACTION,
-        VIEWS, WIN_EVENT, WIN_OPEN,
+        AUTH_REQUIRED, EDITOR_SAVE, REWIND_COMMIT, SESSION_CANCEL, SESSION_CONFIG,
+        SESSION_CONFIGURE, SESSION_INPUT, UI_ACTION, VIEWS, WIN_EVENT, WIN_OPEN,
     };
     use serde_json::{Value, json};
     use test_case::test_case;
@@ -2039,6 +2048,7 @@ mod tests {
     const THREAD: &str = "a thread";
     const OTHER: &str = "another thread";
     const ROOT: &str = "root";
+    const CHILD: &str = "child";
     const DESK: &str = "desk";
     const TEXT: &str = "hello";
     const REFERENCE: &str = "use @skill:review";
@@ -2154,6 +2164,26 @@ mod tests {
 
     fn closes(effects: &[Effect]) -> bool {
         effects.contains(&Effect::Close { stream: WORKER })
+    }
+
+    #[test_case(ROOT ; "on_screen")]
+    #[test_case(CHILD ; "that_is_not_on_screen")]
+    fn a_stop_at_an_ask_is_for_the_agent_that_asks(agent: &str) {
+        let mut replay = ready();
+        let params = json!({ "ask": { "agent_id": agent, "ask_id": "a" } });
+        replay.says(
+            WORKER,
+            &json!({ "id": "x", "method": AUTH_REQUIRED, "params": params }),
+        );
+        let stop = |ask: String| act(ThreadAction::StopAsker { ask });
+        assert!(methods(&replay.give(stop(format!("{agent} b"))), WORKER).is_empty());
+        let effects = replay.give(stop(format!("{agent} a")));
+        let written = Replay::written(&effects, WORKER);
+        let cancelled: Vec<_> = written
+            .iter()
+            .map(|it| (&it["method"], &it["params"]["_meta"]["agent"]))
+            .collect();
+        assert_eq!(cancelled, [(&json!(SESSION_CANCEL), &json!(agent))]);
     }
 
     #[test]

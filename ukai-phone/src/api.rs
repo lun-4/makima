@@ -309,6 +309,9 @@ pub enum ThreadAction {
     },
     Compose(ComposeAction),
     Stop,
+    StopAsker {
+        ask: String,
+    },
     Background,
     DeleteQueued {
         id: String,

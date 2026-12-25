@@ -389,7 +389,8 @@ pub enum Ask {
         questions: Vec<Question>,
     },
     /// The user has to do something elsewhere, and then says so with
-    /// [`ThreadAction::Done`](crate::ThreadAction::Done).
+    /// [`ThreadAction::Done`](crate::ThreadAction::Done), or gives up with
+    /// [`ThreadAction::StopAsker`](crate::ThreadAction::StopAsker).
     Other {
         id: String,
         from: Option<String>,

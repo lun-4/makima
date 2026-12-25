@@ -230,6 +230,45 @@ fn two_tabs_keep_the_drafts_of_both() {
     desk.stop();
 }
 
+/// The arrows go through the rows on screen first, and then to earlier messages.
+#[test]
+fn a_long_message_is_gone_through_row_by_row() {
+    const EARLIER: &str = "alpha";
+    const MOST_ROWS: usize = 20;
+    let long = "word ".repeat(120);
+    let is = |text: &str, and: &str| {
+        let text = json!(text);
+        format!(
+            "((it) => it.value === {text} && {and})(document.querySelector('.composer textarea'))"
+        )
+    };
+    let mut desk = Machine::new();
+    start_threads(&mut desk, &[EARLIER]);
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Desktop);
+    page.click(EARLIER);
+    page.wait_until("document.querySelector('.composer') !== null");
+    page.wait_for_text(ANSWER);
+    page.click("Message");
+    page.write(&long);
+    page.press("ArrowUp");
+    page.wait_until(&is(&long, "it.selectionStart < it.value.length"));
+    for _ in 0..MOST_ROWS {
+        page.press("ArrowUp");
+    }
+    page.wait_until(&is(EARLIER, "true"));
+    page.press("ArrowDown");
+    let is_at_end = is(&long, "it.selectionStart === it.value.length");
+    page.wait_until(&is_at_end);
+    page.press("ArrowUp");
+    page.wait_until(&is(&long, "it.selectionStart < it.value.length"));
+    page.press("ArrowDown");
+    page.wait_until(&is_at_end);
+    assert_quiet(&page);
+    drop(browser);
+    desk.stop();
+}
+
 /// The page has no file for a picture that came out of the queue.
 #[test]
 fn a_picture_that_comes_back_is_shown() {

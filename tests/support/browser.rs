@@ -334,6 +334,9 @@ impl Page {
             event["text"] = json!(key);
         } else if key == "Enter" {
             event["text"] = json!("\r");
+        } else {
+            // Without a text, only this one does what the browser does by itself.
+            event["type"] = json!("rawKeyDown");
         }
         self.call("Input.dispatchKeyEvent", &event);
         event["type"] = json!("keyUp");

@@ -231,7 +231,7 @@ class FakeCore(private val listener: Listener, private val scene: String) : Core
                     delay(ANSWER_MS)
                     tell(ThreadPart.Body(action.call, Sample.body(action.call), null))
                 }
-                is ThreadAction.Stop -> stop()
+                is ThreadAction.Stop, is ThreadAction.StopAsker -> stop()
                 is ThreadAction.DeleteQueued -> unqueue(action.id)
                 is ThreadAction.EditQueued ->
                     if (written.text.isEmpty()) unqueue(action.id)?.let(::write) else notice("Send or clear what you are writing first")
