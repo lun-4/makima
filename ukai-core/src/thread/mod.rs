@@ -280,7 +280,10 @@ impl Thread {
     /// Whether the user would miss something if the link ended now.
     fn is_busy(&self, composer: Option<&Composer>) -> bool {
         let is_held = composer.is_some_and(Composer::is_held);
-        self.is_ready() && (is_held || !self.queue.is_settled() || self.surfaces.is_saving())
+        // The worker ends a command with the link of whoever runs it.
+        let is_running = !self.shells.is_empty();
+        self.is_ready()
+            && (is_held || is_running || !self.queue.is_settled() || self.surfaces.is_saving())
     }
 
     /// The agent on screen, once one is known.
@@ -616,8 +619,8 @@ impl Thread {
                 }
             }
             Heard::Notice { method, params } => {
-                // Whoever left only waits until the worker has everything.
-                if !self.is_left || method == SESSION_ADMITTED {
+                // Whoever left only waits until the worker has everything, and its commands are over.
+                if !self.is_left || [SESSION_ADMITTED, SHELL_NEWS].contains(&method.as_str()) {
                     self.hear_notice(turn, composer, &method, &params);
                 }
             }
@@ -1311,14 +1314,14 @@ impl Thread {
                 self.do_dialogs(turn, composer);
             }
             ThreadAction::Dialog { id, act } => {
-                self.dialogs.act(turn.out, id, act);
-                self.do_dialogs(turn, composer);
-            }
                 if let Some(reason) = self.barred()
                     && self.dialogs.needs_the_worker(id, &act)
                 {
                     return turn.out.notice(reason.to_owned(), true);
                 }
+                self.dialogs.act(turn.out, id, act);
+                self.do_dialogs(turn, composer);
+            }
             ThreadAction::Tier {
                 model,
                 tier,
@@ -1561,9 +1564,6 @@ impl Thread {
     /// `text` is that of the message, with what plugins made of its references. The user gets the
     /// message back as they wrote it.
     fn prompt(&mut self, turn: &mut Turn<'_>, agent: String, message: Message, text: &str) {
-        let named = Some(agent.as_str()).filter(|agent| !agent.is_empty());
-        let prompt = PromptOf {
-            session_id: &self.id,
         if self.queue.is_dormant(&agent) {
             let (woken, text) = (agent.clone(), text.to_owned());
             let about = About::Woken { agent: woken, text };
@@ -1584,6 +1584,9 @@ impl Thread {
     }
 
     fn prompt_awake(&mut self, turn: &mut Turn<'_>, agent: String, message: Message, text: &str) {
+        let named = Some(agent.as_str()).filter(|agent| !agent.is_empty());
+        let prompt = PromptOf {
+            session_id: &self.id,
             prompt: content(&message.pictures, text),
             meta: PromptMeta {
                 agent: named.filter(|agent| self.journal.root() != Some(agent)),
@@ -1787,14 +1790,14 @@ struct ShellOf<'a> {
 }
 
 #[derive(Serialize)]
-struct OfShell<'a> {
-    session_id: &'a str,
-#[derive(Serialize)]
 struct AgentOf<'a> {
     session_id: &'a str,
     agent: &'a str,
 }
 
+#[derive(Serialize)]
+struct OfShell<'a> {
+    session_id: &'a str,
     id: &'a str,
 }
 
@@ -1979,10 +1982,10 @@ impl Threads {
             for (id, thread) in &mut self.open {
                 if let Some(composer) = self.composers.get_mut(id) {
                     thread.look_around(turn, composer);
+                    thread.look_up(turn.now);
                 }
             }
         }
-                    thread.look_up(turn.now);
     }
 
     pub(crate) fn awake(&mut self, turn: &mut Turn<'_>) {
@@ -2296,9 +2299,6 @@ mod tests {
         assert_eq!(cancelled, [(&json!(SESSION_CANCEL), &json!(agent))]);
     }
 
-    #[test]
-    fn a_worker_that_only_looks_alive_is_given_up() {
-        let mut replay = ready();
     /// The parts of each step in which an agent finishes its plan.
     fn with_a_plan(replay: &mut Replay) -> Vec<Vec<ThreadPart>> {
         let id = json!({ "provider": "mock", "id": "slow" });
@@ -2367,6 +2367,9 @@ mod tests {
         assert!(!dialog(&parts(&effects)).is_some_and(|dialog| dialog.is_waiting));
     }
 
+    #[test]
+    fn a_worker_that_only_looks_alive_is_given_up() {
+        let mut replay = ready();
         let effects = replay.give(Input::Awake);
         assert_eq!(methods(&effects, WORKER), [SESSION_SYNC]);
         replay.says(MAIN, &json!({ "id": 5, "result": [] }));
