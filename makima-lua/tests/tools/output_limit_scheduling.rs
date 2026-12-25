@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use makima_agent::cancel::CancelToken;
 use makima_agent::tools::hook::{
-    HookCall, HookStage, OUTPUT_TEXT, OUTPUT_TRAILER, ToolHook, Verdict,
+    HookCall, HookStage, Layers, OUTPUT_TEXT, OUTPUT_TRAILER, ToolHook, Verdict,
 };
 use makima_agent::tools::offload::{OFFLOAD_FOOTER_PREFIX, OffloadBackend, OffloadStore};
 use makima_agent::tools::registry::BoxFuture;
@@ -33,6 +33,7 @@ const REDACTED_TRAILER: &str = "[redacted cancellation token]";
 const SIBLING_REPLY: &str = "sibling completed";
 const STORE_DIR: &str = "/output-limit-test";
 const DISPATCH_ID: &str = "output-limit-dispatch";
+const HOOK_PLUGIN: &str = "output_hook";
 const CANCELLED_ERROR: &str = "cancelled";
 const TIMEOUT_ERROR: &str = "timeout exceeded";
 
@@ -80,8 +81,11 @@ makima.api.register_tool({
 struct OutputHook(flume::Sender<String>);
 
 impl ToolHook for OutputHook {
-    fn wraps(&self, tool: &str, stage: HookStage) -> bool {
-        tool == "limited" && stage == HookStage::Output
+    fn layers(&self, tool: &str, stage: HookStage) -> Layers {
+        (tool == "limited" && stage == HookStage::Output)
+            .then(|| Arc::from(HOOK_PLUGIN))
+            .into_iter()
+            .collect()
     }
 
     fn run<'a>(

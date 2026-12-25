@@ -69,6 +69,7 @@ const TEST_PLUGIN: &str = "test";
 pub(super) const HOOK_TOOL_NAME: &str = "hook_probe";
 const HOOK_FIELD: &str = "command";
 const HOOK_PLAIN: &str = "ls";
+const HOOK_PLUGIN: &str = "recording_hook";
 const HOOK_REWRITTEN_FROM: &str = "grep -r x .";
 const HOOK_REWRITTEN_TO: &str = "rg x";
 const HOOK_DENIED: &str = "sudo rm -rf /";
@@ -621,8 +622,9 @@ impl RecordingHook {
 }
 
 impl ToolHook for RecordingHook {
-    fn wraps(&self, _tool: &str, stage: HookStage) -> bool {
-        self.wrapped.contains(&stage)
+    fn layers(&self, _tool: &str, stage: HookStage) -> Layers {
+        let wrapped = self.wrapped.iter().filter(|wrapped| **wrapped == stage);
+        wrapped.map(|_| Arc::from(HOOK_PLUGIN)).collect()
     }
 
     fn run<'a>(

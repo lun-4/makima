@@ -416,14 +416,18 @@ const OFFLOAD_REDACTED: &str = "redacted";
 const OFFLOAD_DENIED: &str = "output denied";
 
 const OFFLOAD_HOOK_ID: &str = "offload-hook-test";
+const HOOK_PLUGIN: &str = "output_hook";
 
 struct OffloadOutputHook {
     deny: bool,
 }
 
 impl ToolHook for OffloadOutputHook {
-    fn wraps(&self, _tool: &str, stage: HookStage) -> bool {
-        stage == HookStage::Output
+    fn layers(&self, _tool: &str, stage: HookStage) -> Layers {
+        (stage == HookStage::Output)
+            .then(|| Arc::from(HOOK_PLUGIN))
+            .into_iter()
+            .collect()
     }
 
     fn run<'a>(
@@ -494,8 +498,11 @@ struct GatedOffloadOutputHook {
 }
 
 impl ToolHook for GatedOffloadOutputHook {
-    fn wraps(&self, _: &str, stage: HookStage) -> bool {
-        stage == HookStage::Output
+    fn layers(&self, _: &str, stage: HookStage) -> Layers {
+        (stage == HookStage::Output)
+            .then(|| Arc::from(HOOK_PLUGIN))
+            .into_iter()
+            .collect()
     }
 
     fn run<'a>(
@@ -1006,6 +1013,7 @@ const CODE_EXECUTION_CANCEL_WATCHDOG: Duration = Duration::from_secs(30);
 struct BlockedInterpreterChild {
     entered: flume::Sender<()>,
     release: flume::Receiver<()>,
+    output: &'static str,
 }
 
 impl Tool for BlockedInterpreterChild {
@@ -1039,7 +1047,9 @@ impl ToolInvocation for BlockedInterpreterChild {
         Box::pin(async move {
             let _ = self.entered.send(());
             let _ = self.release.recv_async().await;
-            ToolExecResult::from(Ok::<_, String>(ToolOutput::Plain(String::new().into())))
+            ToolExecResult::from(Ok::<_, String>(ToolOutput::Plain(
+                self.output.to_owned().into(),
+            )))
         })
     }
 }
@@ -1062,6 +1072,7 @@ fn code_execution_cancel_deferred_output_offloads() {
         Arc::new(BlockedInterpreterChild {
             entered: entered_tx,
             release: release_rx,
+            output: "",
         }),
         ToolSource::Lua {
             plugin: Arc::from("cancellation_fixture"),
@@ -1118,6 +1129,65 @@ fn code_execution_cancel_deferred_output_offloads() {
         1
     );
     drop(host);
+}
+
+const TWO_SECRETS: &str = "alpha-key and beta-key";
+const FILTERS: [&str; 2] = ["alpha", "beta"];
+
+fn load_filter(host: &PluginHost, key: &str) {
+    let layer = format!(
+        r#"makima.api.set_slot("tool.{CODE_EXECUTION_BLOCKED_TOOL}.output", function(prev, out, ctx)
+            out.text = out.text:gsub("{key}%-key", "{key} hidden")
+            return prev(out, ctx)
+        end)"#
+    );
+    host.load_source(key, &layer).unwrap();
+}
+
+/// A call that starts under a layer is filtered by it or held back, also when
+/// the layer goes away while the tool runs.
+#[test_case::test_case(|_| (), "alpha hidden and beta hidden" ; "both_stay")]
+#[test_case::test_case(|host| load_filter(host, FILTERS[0]), "alpha hidden and beta hidden" ; "one_reloads")]
+#[test_case::test_case(|host| host.unload(FILTERS[0]).unwrap(), OUTPUT_HELD_BACK ; "one_goes")]
+#[test_case::test_case(|host| FILTERS.iter().for_each(|key| host.unload(key).unwrap()), OUTPUT_HELD_BACK ; "both_go")]
+fn output_never_passes_a_layer_that_is_gone(meanwhile: fn(&PluginHost), expected: &str) {
+    let (reg, host) = builtins_host();
+    FILTERS.iter().for_each(|key| load_filter(&host, key));
+    let (entered_tx, entered) = flume::bounded(1);
+    let (release, release_rx) = flume::bounded(1);
+    reg.register(
+        Arc::new(BlockedInterpreterChild {
+            entered: entered_tx,
+            release: release_rx,
+            output: TWO_SECRETS,
+        }),
+        ToolSource::Lua {
+            plugin: Arc::from("two_secrets"),
+        },
+    )
+    .unwrap();
+    let mut ctx = fresh_ctx();
+    ctx.registry = Arc::clone(&reg);
+    ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
+    let call = smol::spawn(async move {
+        run_as(
+            OFFLOAD_HOOK_ID.to_owned(),
+            CODE_EXECUTION_BLOCKED_TOOL,
+            &json!({}),
+            &ctx,
+            CallOrigin::Nested,
+        )
+        .await
+    });
+    entered.recv_timeout(CANCEL_TEST_TIMEOUT).unwrap();
+
+    meanwhile(&host);
+    release.send(()).unwrap();
+
+    let done = block_on(call);
+    let output = done.output.as_text();
+    assert!(output.starts_with(expected), "{output}");
+    assert_eq!(done.is_error, expected == OUTPUT_HELD_BACK, "{output}");
 }
 
 const DEFERRED_CALLBACK_BODY: &str = "first\nsecond\nthird\nfourth";

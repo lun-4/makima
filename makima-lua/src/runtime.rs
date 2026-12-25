@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use makima_agent::AgentId;
 use makima_agent::cancel::CancelToken;
 use makima_agent::prompt::{PromptId, Slot};
-use makima_agent::tools::hook::{Authority, HookStage};
+use makima_agent::tools::hook::{Authority, HookStage, Layers};
 use mlua::RegistryKey;
 
 use serde_json::Value;
@@ -117,6 +117,8 @@ pub(crate) struct HookRun {
     /// does not outlive the call it filters.
     pub cancel: CancelToken,
     pub deadline: Instant,
+    /// Plugins that must still have a layer on {slot}.
+    pub promised: Layers,
     pub value: Value,
     pub call: Value,
 }

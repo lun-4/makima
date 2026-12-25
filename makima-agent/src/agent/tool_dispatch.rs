@@ -19,7 +19,7 @@ use crate::calls::{
 };
 use crate::mcp::{McpSession, TOOL_SEARCH_TOOL_NAME};
 use crate::tools::hook::{
-    Authority, HOOK_FAILED_REJECTION, HookCall, HookStage, OUTPUT_IS_ERROR, OUTPUT_TEXT,
+    Authority, HOOK_FAILED_REJECTION, HookCall, HookStage, Layers, OUTPUT_IS_ERROR, OUTPUT_TEXT,
     OUTPUT_TRAILER, PreToolCall, PreToolVerdict, Verdict,
 };
 use crate::tools::hook_output;
@@ -239,7 +239,7 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
     execution_ctx.tool_claim = None;
     execution_ctx.pending_output_limits = hook
         .as_ref()
-        .filter(|hook| hook.installed.wraps(name, HookStage::Output))
+        .filter(|hook| !hook.promised.is_empty())
         .map(|_| Arc::new(Mutex::new(None)));
     let mut done = run_inner(resolved, &input, &execution_ctx).await;
     let mcp_succeeded = is_mcp && !done.is_error;
@@ -264,6 +264,7 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
         ctx: &output_ctx,
         tool: hook.tool,
         authority: hook.authority,
+        promised: Arc::clone(&hook.promised),
     });
     let mut pending = finalization.and_then(|metadata| metadata.limits);
     if let Some(opts) = pending.as_mut()
@@ -377,15 +378,19 @@ struct Hook<'a> {
     ctx: &'a ToolContext,
     tool: &'a str,
     authority: Authority,
+    /// The layers on the output when the call began.
+    promised: Layers,
 }
 
 impl<'a> Hook<'a> {
     fn of(ctx: &'a ToolContext, resolved: &Resolved<'a>) -> Option<Self> {
+        let installed = ctx.registry.hook()?;
         Some(Self {
-            installed: ctx.registry.hook()?,
             ctx,
             tool: resolved.name,
             authority: resolved.route.authority()?,
+            promised: installed.layers(resolved.name, HookStage::Output),
+            installed,
         })
     }
 
@@ -406,7 +411,7 @@ impl<'a> Hook<'a> {
         deadline: Option<Instant>,
         limits: Option<&mut OutputLimitOptions>,
     ) -> bool {
-        if !self.installed.wraps(self.tool, HookStage::Output) {
+        if self.promised.is_empty() && !self.installed.wraps(self.tool, HookStage::Output) {
             return false;
         }
         // The hook can drop the diff that says so.
@@ -486,6 +491,10 @@ impl<'a> Hook<'a> {
             authority: self.authority,
             cancel: &self.ctx.cancel,
             deadline: deadline.map_or_else(|| self.window(), |at| at.min(self.window())),
+            promised: match stage {
+                HookStage::Input => &[],
+                HookStage::Output => &self.promised,
+            },
         };
         let run = self.installed.run(stage, value, &call);
         let verdict = self
