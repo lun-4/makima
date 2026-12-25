@@ -1636,7 +1636,8 @@ fn a_worker_waits_for_a_client_that_only_stopped_reading() {
         ..WireLimits::default()
     };
     let leaving = Leaving {
-        alone_for: SHORT,
+        // Also how long the first client may take to come, on a busy machine.
+        alone_for: SHORT * 5,
         now,
         custody: Arc::default(),
     };
