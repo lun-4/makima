@@ -44,7 +44,7 @@ fn positional_schema_validation_is_atomic() {
             PositionalArgument::required("value", ArgumentKind::String),
             PositionalArgument::required("value", ArgumentKind::Integer),
         ]),
-        Arc::new(OutcomeBehavior(CommandOutcome::Completed)),
+        Arc::new(CompletedBehavior),
     );
 
     assert!(matches!(
@@ -98,7 +98,7 @@ fn producer_replacement_is_atomic_on_validation_failure() {
             PositionalArgument::optional("first", ArgumentKind::String),
             PositionalArgument::required("second", ArgumentKind::String),
         ]),
-        Arc::new(OutcomeBehavior(CommandOutcome::Completed)),
+        Arc::new(CompletedBehavior),
     );
 
     assert!(matches!(
@@ -144,7 +144,7 @@ fn winner_selection_is_deterministic_and_shared_with_projection() {
         .replace(vec![registration_with(
             "/alias-owner",
             &["/shared"],
-            Arc::new(OutcomeBehavior(CommandOutcome::Completed)),
+            Arc::new(CompletedBehavior),
             TargetCapabilities::NONE,
         )])
         .unwrap();

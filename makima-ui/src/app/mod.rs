@@ -3,7 +3,6 @@
 //! `run_id` invalidates in-flight agent events. Only `record_run_start` and
 //! the cancel fence write it. Everything else only reads it.
 
-mod btw;
 mod image_paste;
 pub(crate) mod mode;
 mod mouse;
@@ -34,7 +33,6 @@ use crate::command_runtime::{CommandRuntime, PreparedCommandTarget};
 use crate::model_capabilities::ModelCapabilityCache;
 
 use crate::components::bar;
-use crate::components::btw_modal::BtwModal;
 #[cfg(test)]
 use crate::components::command::ParsedCommand;
 use crate::components::command::{CommandAction, CommandPalette, ConfirmedCommand};
@@ -61,7 +59,7 @@ use crate::components::theme_picker::{ThemePicker, ThemePickerAction};
 use crate::components::tool_display;
 use crate::components::truncate;
 use crate::components::{
-    Action, DisplayMessage, DisplayRole, ExitRequest, Overlay, RetryInfo, Status, is_ctrl,
+    Action, DisplayMessage, DisplayRole, ExitRequest, Overlay, Status, is_ctrl,
 };
 use crate::git_branch::GitBranch;
 use crate::image;
@@ -87,15 +85,15 @@ use makima_agent::tools::ToolFilter;
 use makima_agent::{
     ActorWorkKind, AgentConfig, AgentEvent, AgentId, AgentInput, AgentMode, AgentRef,
     CompactionStatus, Envelope, GraphLifecycle, HistorySnapshot, ImageMediaType, ImageSource,
-    McpConfigErrors, McpPromptRef, McpSnapshotReader, Post, SharedBuf, SharedMessages,
+    McpConfigErrors, McpPromptRef, McpSnapshotReader, Post, RetryInfo, SharedBuf, SharedMessages,
     SubagentInfo, ToolDoneEvent,
 };
 #[cfg(test)]
 use makima_commands::CommandOutcome;
 use makima_commands::{
-    AgentTurn, BuiltinOperation, CommandAttachment, CommandContent, CommandError,
-    HostContextRequest, HostContextResponse, HostRequest, HostResponse, SlashClass, TargetHandle,
-    classify_input,
+    AgentTurn, BackgroundCommand, BuiltinOperation, CommandAttachment, CommandContent,
+    CommandError, HostContextRequest, HostContextResponse, HostRequest, HostResponse,
+    InvocationTargetId, SlashClass, TargetHandle, classify_input,
 };
 use makima_config::project::{self, GatedFile, TrustQuestion};
 use makima_config::{ToolKey, UiConfig};
@@ -418,6 +416,8 @@ pub struct App {
     pub(crate) input_box: InputBox,
     pub(super) command_palette: CommandPalette,
     pub(crate) command_runtime: Arc<CommandRuntime>,
+    /// Dropped with the session, which stops them.
+    background_commands: Vec<smol::Task<()>>,
     pub(crate) command_target: TargetHandle,
     pub(super) rewind_picker: ListPicker<rewind::RewindEntry>,
     pub(crate) rewind_guard: Option<RewindGuard>,
@@ -438,8 +438,7 @@ pub struct App {
     pub(super) login_picker: LoginPicker,
     pub(super) mcp_picker: McpPicker,
     pub(super) help_modal: HelpModal,
-    pub(super) btw_modal: BtwModal,
-    pub(super) float_mgr: FloatManager,
+    pub(crate) float_mgr: FloatManager,
     pub(super) search_modal: SearchModal,
     pub(super) file_picker: FilePickerModal,
     pub(super) file_completion: FileCompletionMenu,
@@ -641,7 +640,6 @@ impl App {
         tool_display::init_assistant_label(&agent_config.identity_name);
         let mut state = SessionState::from_session(&session)?;
         state.adopt(&config);
-        let typewriter = ui_config.typewriter_ms_per_char;
         let mut input_box = InputBox::new(InputHistory::default(), ui_config.max_input_lines);
         let (history_tx, stored_history) = flume::bounded(1);
         let (recents_tx, stored_recents) = flume::bounded(1);
@@ -700,8 +698,8 @@ impl App {
             login_picker,
             mcp_picker: McpPicker::new(mcp_reader, mcp_config_errors),
             help_modal: HelpModal::new(),
-            btw_modal: BtwModal::new(typewriter),
             float_mgr: FloatManager::new(),
+            background_commands: Vec::new(),
             search_modal: SearchModal::new(),
             file_picker: FilePickerModal::new(),
             file_completion: FileCompletionMenu::new(),
@@ -1335,8 +1333,7 @@ impl App {
         if self.status != Status::Streaming && self.plan_form_active() {
             return Some(Notification::PlanReady);
         }
-        self.question_active()
-            .then_some(Notification::QuestionRequested)
+        (self.question_active() || self.question_waits()).then_some(Notification::QuestionRequested)
     }
 
     pub fn tick_error_expiry(&mut self) -> Dirty {
@@ -1534,10 +1531,6 @@ impl App {
                 .help_modal
                 .is_open()
                 .then(|| self.help_modal.content_len()),
-            ScrollOwner::Btw => self
-                .btw_modal
-                .is_open()
-                .then(|| self.btw_modal.content_len()),
             ScrollOwner::Float(id) => self.float_mgr.content_len(id),
         }
     }
@@ -1558,7 +1551,6 @@ impl App {
                 PickerId::File => self.file_picker.scroll_line(),
             },
             ScrollOwner::Help => self.help_modal.scroll_line(),
-            ScrollOwner::Btw => self.btw_modal.scroll_line(),
             ScrollOwner::Float(id) => self.float_mgr.scroll_line(id).unwrap_or(0),
         }
     }
@@ -1580,7 +1572,6 @@ impl App {
                 PickerId::File => self.file_picker.scroll_to_line(line),
             },
             ScrollOwner::Help => self.help_modal.scroll_to_line(line),
-            ScrollOwner::Btw => self.btw_modal.scroll_to_line(line),
             ScrollOwner::Float(id) => self.float_mgr.scroll_to_line(id, line),
         }
     }
@@ -1940,7 +1931,6 @@ impl App {
             Surface::Picker(PickerId::Search) => self.search_modal.scroll(delta),
             Surface::Picker(PickerId::File) => self.file_picker.scroll(delta),
             Surface::Help => self.help_modal.scroll(delta),
-            Surface::Btw => self.btw_modal.scroll(delta),
             Surface::Permission => self.permission_prompt.scroll(delta),
             Surface::Float(id) => self.float_mgr.scroll_window(id, delta),
             _ => {}
@@ -2282,10 +2272,6 @@ impl App {
 
         if self.help_modal.is_open() {
             self.help_modal.handle_key(key);
-            return Some(vec![]);
-        }
-        if self.btw_modal.is_open() {
-            self.btw_modal.handle_key(key);
             return Some(vec![]);
         }
         if self.float_mgr.is_focused() && self.float_mgr.handle_key(key) {
@@ -3810,9 +3796,9 @@ impl App {
             .open(buf, config, open_focus, event_tx, cmd_rx);
         if is_input_demand && !defer {
             self.transition_plan(PlanTrigger::InteractivePrompt);
-            if self.ui_config.bell.ask {
-                self.pending_bell = true;
-            }
+        }
+        if is_input_demand && (!defer || self.question_waits()) && self.ui_config.bell.ask {
+            self.pending_bell = true;
         }
         !defer
     }
@@ -3972,8 +3958,8 @@ impl App {
                     CommandOutcome::AgentTurn(turn) => {
                         actions.extend(self.submit_command_turn(turn, admission.as_deref()))
                     }
-                    CommandOutcome::IsolatedTurn(turn) => {
-                        actions.extend(self.submit_isolated_turn(turn, admission.as_deref()))
+                    CommandOutcome::Background(command) => {
+                        self.run_background_command(self.command_target.id(), admission, command)
                     }
                     CommandOutcome::FrontendFeedback(feedback) => {
                         self.present_frontend_feedback(feedback)
@@ -4107,20 +4093,6 @@ impl App {
                 self.login_picker.open();
                 vec![]
             }
-            BuiltinOperation::QuickQuestion {
-                question,
-                attachments,
-            } => {
-                let images = attachments
-                    .iter()
-                    .filter_map(|attachment| {
-                        ImageMediaType::from_mime(&attachment.media_type).map(|media_type| {
-                            ImageSource::new(media_type, Arc::clone(&attachment.data))
-                        })
-                    })
-                    .collect();
-                vec![Action::Btw(question.to_string(), images)]
-            }
             BuiltinOperation::ToggleYolo => self.toggle_coordinator_option(
                 makima_agent::session::options::YOLO_OPTION_ID,
                 self.permissions.is_yolo(),
@@ -4132,30 +4104,19 @@ impl App {
         Ok((HostResponse::Completed, actions))
     }
 
-    pub(crate) fn submit_isolated_turn(
+    /// Runs {command} beside the session's other work, and at most as long as
+    /// the session.
+    pub(crate) fn run_background_command(
         &mut self,
-        turn: makima_commands::IsolatedTurn,
-        admission: Option<&PinnedCommandTarget>,
-    ) -> Vec<Action> {
-        let Some(admission) = admission else {
-            self.notify(Notice::error(CommandError::StaleTarget.to_string()));
-            return vec![];
-        };
-        if let Err(error) = admission.validate() {
-            self.notify(Notice::error(error));
-            return vec![];
-        }
-        let images = turn
-            .content
-            .attachments
-            .iter()
-            .filter_map(|attachment| {
-                ImageMediaType::from_mime(&attachment.media_type)
-                    .map(|media_type| ImageSource::new(media_type, Arc::clone(&attachment.data)))
-            })
-            .collect();
-        self.start_btw_on(&admission.target, turn.content.text.to_string(), images);
-        vec![]
+        target: InvocationTargetId,
+        admission: Option<Box<PinnedCommandTarget>>,
+        command: BackgroundCommand,
+    ) {
+        self.background_commands.retain(|task| !task.is_finished());
+        self.background_commands.push(
+            self.command_runtime
+                .run_background(target, admission, command),
+        );
     }
 
     pub(crate) fn present_frontend_feedback(
@@ -4236,10 +4197,9 @@ impl App {
         self.notify(Notice::info(format!("cd {}", path.display())));
     }
 
-    fn overlays(&self) -> [&dyn Overlay; 13] {
+    fn overlays(&self) -> [&dyn Overlay; 12] {
         [
             &self.help_modal,
-            &self.btw_modal,
             &self.float_mgr,
             &self.search_modal,
             &self.file_picker,
@@ -4254,10 +4214,9 @@ impl App {
         ]
     }
 
-    fn overlays_mut(&mut self) -> [&mut dyn Overlay; 13] {
+    fn overlays_mut(&mut self) -> [&mut dyn Overlay; 12] {
         [
             &mut self.help_modal,
-            &mut self.btw_modal,
             &mut self.float_mgr,
             &mut self.search_modal,
             &mut self.file_picker,
@@ -4345,6 +4304,19 @@ impl App {
         self.permission_active() || self.question_active()
     }
 
+    /// A question never takes the keys from a popup the user is in: Esc or
+    /// Enter meant for the popup would dismiss or answer it.
+    fn waits_for_popup(&self, kind: InputKind) -> bool {
+        kind == InputKind::Question && self.float_mgr.popup_focused()
+    }
+
+    /// A question shows as soon as the focused popup closes.
+    pub(crate) fn question_waits(&self) -> bool {
+        self.input_queue
+            .iter()
+            .any(|demand| !demand.hold_until_submit && self.waits_for_popup(demand.kind))
+    }
+
     /// Time until the deferral window (2s after the last keystroke) elapses.
     pub(crate) fn defer_remaining(&self) -> Duration {
         self.last_input
@@ -4357,7 +4329,11 @@ impl App {
     /// active immediately. For a Permission the prompt is opened here on the
     /// active path; for a Question the caller owns opening the float.
     pub(crate) fn begin_input_demand(&mut self, demand: InputDemand) -> bool {
-        if self.is_busy() || self.any_input_active() || !self.input_queue.is_empty() {
+        if self.is_busy()
+            || self.any_input_active()
+            || !self.input_queue.is_empty()
+            || self.waits_for_popup(demand.kind)
+        {
             self.input_queue.push_back(demand);
             return true;
         }
@@ -4374,6 +4350,9 @@ impl App {
     /// promotion (the event loop drains it).
     pub(crate) fn promote_deferred_if_ready(&mut self) -> Dirty {
         self.reconcile_active();
+        if self.question_active() && !self.float_mgr.is_focused() {
+            self.float_mgr.focus_input_window();
+        }
         if self.any_input_active() {
             return Dirty::NO;
         }
@@ -4395,7 +4374,8 @@ impl App {
             let ready = if hold_until_submit {
                 released
             } else {
-                !self.is_busy() || (blocked_by_modal && !self.has_blocking_modal())
+                !self.waits_for_popup(kind)
+                    && (!self.is_busy() || (blocked_by_modal && !self.has_blocking_modal()))
             };
             if !ready {
                 return Dirty::NO;
@@ -4527,7 +4507,10 @@ impl App {
     /// True when the agent is parked on user input. Drives the `needs_input`
     /// session status.
     pub(crate) fn awaiting_input(&self) -> bool {
-        self.permission_active() || !self.pending_auth.is_empty() || self.question_active()
+        self.permission_active()
+            || !self.pending_auth.is_empty()
+            || self.question_active()
+            || self.question_waits()
     }
 
     /// True when a plugin window or list that an agent opened has the keys.
@@ -4586,7 +4569,6 @@ impl App {
             | self.tick_edge_scroll()
             | self.tick_error_expiry()
             | self.poll_image_paste()
-            | self.btw_modal.poll()
             | self.git_branch.poll()
             | self.mcp_picker.refresh()
             | self.model_picker.refresh()
@@ -4668,9 +4650,13 @@ impl App {
             self.command_palette.cadence(),
             Cadence::any(self.chats.iter().map(Chat::cadence)),
             Cadence::when(self.message_labels.is_pending(), Cadence::PENDING),
-            // Wake precisely at the 2s idle mark to promote a queued demand.
+            // Wake precisely at the 2s idle mark to promote a queued demand,
+            // unless its head waits for the user rather than the clock.
             Cadence::when(
-                !self.input_queue.is_empty() && !self.any_input_active(),
+                !self.any_input_active()
+                    && self.input_queue.front().is_some_and(|demand| {
+                        !demand.hold_until_submit && !self.waits_for_popup(demand.kind)
+                    }),
                 Cadence::after(self.defer_remaining()),
             ),
         ])
@@ -4693,7 +4679,7 @@ impl App {
             self.permission_prompt.handle_paste(text);
             return;
         }
-        if self.help_modal.is_open() || self.btw_modal.is_open() {
+        if self.help_modal.is_open() {
             return;
         }
         if self.float_mgr.is_focused() {

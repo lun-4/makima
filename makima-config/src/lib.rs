@@ -101,6 +101,7 @@ pub const DEFAULT_BUILTINS: &[&str] = &[
     "bars",
     "bash",
     "batch",
+    "btw",
     "code_execution",
     "compaction",
     "edit",
@@ -1183,7 +1184,7 @@ pub struct AgentConfig {
     #[config(default = DEFAULT_MAX_TURN_OUTPUT, min = MIN_MAX_TURN_OUTPUT, desc = "Output tokens one turn asks for, raised where an effort level needs the room and capped by the model's own limit")]
     pub max_turn_output: u32,
 
-    #[config(default = DEFAULT_MAX_CONCURRENT_AGENT_TURNS, min = MIN_AGENT_LIMIT, desc = "Max agent turns running concurrently. When all are in use, the waiting agent closest to the main agent goes next")]
+    #[config(default = DEFAULT_MAX_CONCURRENT_AGENT_TURNS, min = MIN_AGENT_LIMIT, desc = "Max agent turns running concurrently. When all are in use, the waiting agent closest to the main agent goes next. One temporary agent started by a command, such as `/btw`, may run beside them")]
     pub max_concurrent_agent_turns: usize,
 
     #[config(default = DEFAULT_MAX_AGENT_DEPTH, min = MIN_AGENT_LIMIT, desc = "Max nesting depth for durable child agents; temporary helpers nest within the live temporary cap instead")]

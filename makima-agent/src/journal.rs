@@ -54,7 +54,7 @@ mod records;
 pub use records::{JournalRecord, JournalRecords};
 
 /// Longest that a crash can take the record of a call inside another with it.
-const NESTED_CALL_DELAY: Duration = Duration::from_millis(100);
+pub(crate) const NESTED_CALL_DELAY: Duration = Duration::from_millis(100);
 const CONVERSION_RETRY_DELAYS: [Duration; 2] =
     [Duration::from_millis(100), Duration::from_millis(200)];
 const CONVERSION_FAILED: &str = "turn result could not be saved: ";

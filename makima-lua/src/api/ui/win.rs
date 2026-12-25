@@ -82,6 +82,9 @@ enum RecvEvent {
         row: u32,
         col: u16,
     },
+    Scroll {
+        top: u32,
+    },
     Close,
     Timeout,
 }
@@ -93,6 +96,7 @@ impl From<WinEvent> for RecvEvent {
             WinEvent::Resize { width, height } => Self::Resize { width, height },
             WinEvent::Paste { text } => Self::Paste { text },
             WinEvent::Click { row, col } => Self::Click { row, col },
+            WinEvent::Scroll { top } => Self::Scroll { top },
             WinEvent::Close => Self::Close,
         }
     }
@@ -113,6 +117,7 @@ const recv__doc: FnDoc = FnDoc {
         - `{type=\"resize\", width, height}` -- the content area has a new size, because the window was drawn for the first time, the terminal was resized, or the window grew or shrank. `win.width` and `win.height` have the new size from then on.\n\
         - `{type=\"paste\", text}` -- bracketed paste.\n\
         - `{type=\"click\", row, col}` -- mouse click in the content; row is 1-based, 0 means the border/title/footer or an empty row below the content.\n\
+        - `{type=\"scroll\", top}` -- the user scrolled the view with the mouse; top is its first row, counted as in a click. A later `set_cursor` to a row out of view scrolls again, so a window that redraws should keep this place.\n\
         - `{type=\"close\"}` -- window was closed externally.\n\
         - `{type=\"timeout\"}` -- no event arrived within {timeout_ms}.",
     params: &[ParamDoc {
@@ -515,5 +520,19 @@ mod tests {
         assert_eq!(table.get::<String>("type").unwrap(), "click");
         assert_eq!(table.get::<u16>("row").unwrap(), 3);
         assert_eq!(table.get::<u16>("col").unwrap(), 4);
+    }
+
+    #[test]
+    fn scroll_event_table_has_the_top_row() {
+        let lua = mlua::Lua::new();
+        let table: mlua::Table = lua
+            .unpack(
+                RecvEvent::from(WinEvent::Scroll { top: 7 })
+                    .into_lua(&lua)
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_eq!(table.get::<String>("type").unwrap(), "scroll");
+        assert_eq!(table.get::<u16>("top").unwrap(), 7);
     }
 }

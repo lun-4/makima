@@ -1,5 +1,7 @@
 use super::bar::{entry, show_bar};
 use super::*;
+use crate::app::Notification;
+use crate::app::view::QUESTION_WAITS;
 use crate::components::ToolStatus;
 use makima_agent::CallRef;
 use makima_lua::BarScope;
@@ -289,55 +291,58 @@ fn question_float_deferred_then_promoted() {
     assert!(event_rx.try_recv().is_ok(), "promoted float receives keys");
 }
 
-#[test]
-fn question_deferred_behind_focused_popup_waits_for_idle() {
+/// How many keys a window got since the last call.
+fn keys_in(events: &flume::Receiver<makima_lua::WinEvent>) -> usize {
+    events
+        .drain()
+        .filter(|event| matches!(event, makima_lua::WinEvent::Key { .. }))
+        .count()
+}
+
+/// The keys belong to the window the user is in, so Esc or Enter meant for it
+/// must not dismiss or answer a question that arrives meanwhile.
+#[test_case(None ; "arrives_while_idle")]
+#[test_case(Some(Duration::ZERO) ; "arrives_while_typing")]
+fn a_question_waits_until_the_focused_popup_closes(since_input: Option<Duration>) {
     let mut app = test_app();
-    // A focused centered popup (e.g. the sessions board): modal, owns focus.
-    let popup_buf = Arc::new(makima_agent::SharedBuf::new());
-    let popup_config = makima_lua::FloatConfig {
-        split: makima_lua::Split::None,
-        height: makima_lua::Dimension::Abs(4),
-        ..makima_lua::FloatConfig::default()
-    };
-    let (popup_tx, _popup_rx) = flume::bounded::<makima_lua::WinEvent>(8);
-    let (_popup_cmd_tx, popup_cmd_rx) = flume::bounded::<makima_lua::WinCommand>(8);
-    app.float_mgr
-        .open(popup_buf, popup_config, true, popup_tx, popup_cmd_rx);
-    assert!(app.float_mgr.is_focused(), "popup is focused");
-    assert!(
-        app.has_blocking_modal(),
-        "focused popup is a blocking modal"
-    );
+    app.ui_config.bell.ask = true;
+    let (popup_events, popup) = open_popup(&mut app);
+    app.last_input = since_input.map(|age| Instant::now() - age);
 
-    // Question arrives while the user is busy: it is queued behind the modal.
-    app.last_input = Some(Instant::now());
-    let (active, _event_rx, _cmd_tx) = open_question_win(&mut app, true);
-    assert!(!active, "queued while busy behind a modal");
-    assert!(
-        app.float_mgr.is_focused(),
-        "the in-use popup keeps its focus, not defocused"
-    );
-    assert!(
-        app.has_blocking_modal(),
-        "modal still present while deferred"
-    );
-    assert!(!app.question_active(), "question is not active yet");
-    assert_eq!(app.input_queue.len(), 1);
-
-    // Still busy (under 2s): promotion must NOT fire via the modal-close clause,
-    // because the modal is still open. It waits for idle.
-    let _ = app.tick();
-    assert!(
-        !app.question_active(),
-        "no immediate promotion while busy behind an open modal"
-    );
-    assert_eq!(app.input_queue.len(), 1);
-
-    // Idle: now it promotes (popup still open, but the user is idle).
+    let (active, form_events, _form) = open_question_win(&mut app, true);
+    assert!(!active);
+    assert!(app.take_pending_bell(), "the user may be away");
     app.last_input = Some(Instant::now() - IDLE_AGE);
     let _ = app.tick();
-    assert!(app.question_active(), "promotes after idle");
-    assert_eq!(app.input_queue.len(), 0);
+    assert!(!app.question_active(), "idle time does not end the wait");
+    assert!(rendered(&mut app).contains(QUESTION_WAITS));
+    assert!(app.awaiting_input());
+    assert_eq!(app.attention(), Some(Notification::QuestionRequested));
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    assert_eq!(keys_in(&popup_events), 1);
+    assert_eq!(keys_in(&form_events), 0);
+
+    popup.send(makima_lua::WinCommand::Close).unwrap();
+    let _ = app.tick();
+    assert!(app.question_active());
+    assert!(!rendered(&mut app).contains(QUESTION_WAITS));
+    app.update(Msg::Key(key(KeyCode::Enter)));
+    assert_eq!(keys_in(&form_events), 1);
+}
+
+/// Neither ends with the clock, and a due deadline would spin the event loop.
+#[test_case(false ; "behind_a_popup")]
+#[test_case(true ; "held_with_alt_m")]
+fn a_question_that_waits_for_the_user_sets_no_deadline(held: bool) {
+    let mut app = test_app();
+    let _popup = (!held).then(|| open_popup(&mut app));
+    let _form = open_question_win(&mut app, true);
+    if held {
+        app.update(Msg::Key(alt_m()));
+    }
+    app.last_input = Some(Instant::now() - IDLE_AGE);
+    assert_eq!(app.input_queue.len(), 1);
+    assert_ne!(app.cadence().frame(), Some(Duration::ZERO));
 }
 
 #[test]
@@ -645,6 +650,57 @@ fn alt_m_defers_active_question_until_submit() {
         app.float_mgr.is_focused(),
         "focus restored on question promotion"
     );
+}
+
+/// Opens a focused centered popup and returns what its plugin holds.
+fn open_popup(
+    app: &mut App,
+) -> (
+    flume::Receiver<makima_lua::WinEvent>,
+    flume::Sender<makima_lua::WinCommand>,
+) {
+    let (event_tx, event_rx) = flume::bounded(8);
+    let (cmd_tx, cmd_rx) = flume::bounded(8);
+    let buf = Arc::new(makima_agent::SharedBuf::new());
+    let config = makima_lua::FloatConfig::default();
+    assert!(app.handle_open_win(buf, config, true, event_tx, cmd_rx));
+    (event_rx, cmd_tx)
+}
+
+/// Enter in a form submits its first option, so a form nobody sees must never
+/// get the keys.
+#[test]
+fn closing_a_popup_never_focuses_a_held_question() {
+    let mut app = test_app();
+    let (active, form_events, _form) = open_question_win(&mut app, true);
+    assert!(active);
+    app.update(Msg::Key(alt_m()));
+    let (_popup_events, popup) = open_popup(&mut app);
+    assert!(app.float_mgr.is_focused());
+
+    popup.send(makima_lua::WinCommand::Close).unwrap();
+    let _ = app.tick();
+    app.update(Msg::Key(key(KeyCode::Char('h'))));
+
+    assert!(form_events.is_empty(), "the hidden form got a key");
+    assert_eq!(app.input_box.buffer.value(), "h");
+    assert!(app.held_input_pending(), "the question is still held");
+}
+
+#[test]
+fn closing_a_popup_gives_the_keys_back_to_the_active_question() {
+    let mut app = test_app();
+    let (active, form_events, _form) = open_question_win(&mut app, true);
+    assert!(active);
+    let (_popup_events, popup) = open_popup(&mut app);
+    app.update(Msg::Key(key(KeyCode::Char('h'))));
+    assert!(form_events.is_empty(), "the popup has the keys");
+
+    popup.send(makima_lua::WinCommand::Close).unwrap();
+    let _ = app.tick();
+    app.update(Msg::Key(key(KeyCode::Char('h'))));
+
+    assert_eq!(form_events.len(), 1);
 }
 
 #[test]

@@ -4,7 +4,6 @@ use super::rewind::{
 use super::*;
 use crate::chat::{CANCELLED_TEXT, COMPACTED_TEXT, COMPACTING_TEXT, COMPACTION_CANCELLED};
 use crate::click::{ClickTarget, PickerId, ScrollOwner, Surface};
-use crate::components::btw_modal::BtwEvent;
 use crate::components::command::ParsedCommand;
 use crate::components::file_completion::DIRECTORY_SUFFIX;
 use crate::components::file_picker::EMPTY_DIR_MSG;
@@ -1177,7 +1176,7 @@ pub(crate) fn settle_command_matcher(app: &mut App) {
     app.command_palette.settle_matcher();
 }
 
-fn settle_command_palette(app: &mut App) {
+pub(crate) fn settle_command_palette(app: &mut App) {
     wait_for(
         || {
             let _ = app.tick();
@@ -1401,7 +1400,6 @@ enum ScrollbarFixture {
     Input,
     Search,
     Help,
-    Btw,
     Split,
     Float,
     Transcript,
@@ -1444,20 +1442,6 @@ fn scrollbar_fixture(fixture: ScrollbarFixture) -> (App, ScrollOwner) {
         ScrollbarFixture::Help => {
             app.help_modal.toggle();
             ScrollOwner::Help
-        }
-        ScrollbarFixture::Btw => {
-            app.btw_modal = crate::components::btw_modal::BtwModal::new(0);
-            let (tx, rx) = flume::bounded(2);
-            app.btw_modal.open("scroll regression", rx);
-            tx.send(BtwEvent::TextDelta(
-                (0..SCROLLBAR_ROWS)
-                    .map(|i| format!("answer row {i}\n\n"))
-                    .collect(),
-            ))
-            .unwrap();
-            tx.send(BtwEvent::Done).unwrap();
-            let _ = app.btw_modal.poll();
-            ScrollOwner::Btw
         }
         ScrollbarFixture::Split | ScrollbarFixture::Float => {
             open_scrollbar_window(
@@ -1505,8 +1489,10 @@ fn open_scrollbar_window(app: &mut App, split: makima_lua::Split) {
         ..makima_lua::FloatConfig::default()
     };
     let (event_tx, _event_rx) = flume::bounded(8);
-    let (_cmd_tx, cmd_rx) = flume::bounded(8);
+    let (cmd_tx, cmd_rx) = flume::bounded(8);
     app.float_mgr.open(buf, config, false, event_tx, cmd_rx);
+    // A window goes once its plugin lets go of it.
+    std::mem::forget(cmd_tx);
 }
 
 fn scrollbar_mouse_frame(app: &mut App, kind: MouseEventKind, x: u16, y: u16) {
@@ -2261,7 +2247,6 @@ enum BlockingSurface {
     Permission,
     Question,
     Help,
-    Btw,
     Float,
 }
 
@@ -2817,7 +2802,6 @@ fn alt_m() -> KeyEvent {
 
 mod at_completion;
 mod bar;
-mod btw;
 mod commands;
 mod image_paste;
 mod input_demand;

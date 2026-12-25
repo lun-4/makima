@@ -12,7 +12,7 @@ use crate::arguments::{
     StaticPositionalArgument,
 };
 use crate::completion::CommandCompletion;
-use crate::dispatch::{CommandAttachment, CommandBehavior};
+use crate::dispatch::CommandBehavior;
 
 pub type CommandFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
@@ -97,7 +97,6 @@ pub enum BuiltinId {
     Mcp,
     Login,
     Cd,
-    Btw,
     Yolo,
     Fast,
     Workflow,
@@ -121,23 +120,13 @@ pub enum BuiltinOperation {
     ToggleHelp,
     FocusQueue,
     OpenModelPicker,
-    SetModel {
-        model: ModelId,
-    },
+    SetModel { model: ModelId },
     SelectModel(ModelSelectionPatch),
     OpenThemePicker,
-    SetTheme {
-        name: Arc<str>,
-    },
+    SetTheme { name: Arc<str> },
     OpenMcpPicker,
     OpenLoginPicker,
-    ChangeDirectory {
-        path: PathBuf,
-    },
-    QuickQuestion {
-        question: Arc<str>,
-        attachments: Arc<[CommandAttachment]>,
-    },
+    ChangeDirectory { path: PathBuf },
     ToggleYolo,
     ToggleFast,
     ToggleWorkflow,
@@ -362,7 +351,6 @@ const MODEL: TargetCapabilities =
     TargetCapabilities::from_capability(TargetCapability::ModelSelection);
 const CWD: TargetCapabilities =
     TargetCapabilities::from_capability(TargetCapability::WorkingDirectory);
-const AGENT: TargetCapabilities = TargetCapabilities::from_capability(TargetCapability::AgentTurns);
 const PERMISSIONS: TargetCapabilities =
     TargetCapabilities::from_capability(TargetCapability::PermissionToggles);
 const CONFIG: TargetCapabilities =
@@ -518,15 +506,6 @@ pub const BUILTIN_COMMANDS: &[BuiltinDefinition] = &[
         typed CD_ARGUMENTS,
         CD_COMPLETIONS,
         CWD,
-    ),
-    builtin!(
-        Btw,
-        "/btw",
-        &[],
-        "Ask a quick question (tools are never run, no history pollution)",
-        raw true,
-        "question",
-        AGENT,
     ),
     builtin!(
         Yolo,

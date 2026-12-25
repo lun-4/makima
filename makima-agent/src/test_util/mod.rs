@@ -25,6 +25,9 @@ use std::{ffi::CString, os::unix::ffi::OsStrExt};
 /// Bounds a wait only a stuck test exceeds; generous so a loaded runner cannot
 /// trip it.
 pub const HANG_GUARD: Duration = Duration::from_secs(30);
+/// A 1x1 PNG in base64. A request leaves out images that do not decode.
+pub const TINY_PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYIIA";
 const UNEXPECTED_OPERATION: &str = "unexpected work in MockBackend";
 #[cfg(unix)]
 const FIFO_MODE: libc::mode_t = 0o600;

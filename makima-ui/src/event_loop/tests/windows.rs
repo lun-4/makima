@@ -4,14 +4,14 @@
 use arc_swap::ArcSwapOption;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use makima_agent::{McpServerInfo, McpServerStatus, McpSnapshot, McpSnapshotReader};
-use makima_lua::test_support::PluginHostTestExt;
+use makima_commands::CommandOutcome;
 use makima_lua::{PickerConfig, PickerItemSpec};
 use makima_providers::login::{ChoiceOption, InteractionRequest};
 use ratatui::layout::Rect;
 use strum::IntoEnumIterator;
 use test_case::test_case;
 
-use super::bars::{draw_sized, load_builtins, row};
+use super::bars::{draw_sized, load_builtins, publish, row};
 use super::input_history::{run_until, send_elsewhere};
 use super::views::spawn_child_chat;
 use super::*;
@@ -21,7 +21,7 @@ use crate::components::mcp_picker::McpPicker;
 use crate::components::model_picker::ModelPicker;
 use crate::components::{TEST_MODEL_PROVIDER, key};
 
-const PLUGINS: [&str; 4] = ["history", "sessions", "thinking", "usage"];
+const PLUGINS: [&str; 5] = ["btw", "history", "sessions", "thinking", "usage"];
 const ENTRY: &str = "entry";
 const ENTRIES: usize = 4;
 const NO_SUCH_ENTRY: &str = "qqqq";
@@ -228,7 +228,7 @@ fn with_windows(test: impl FnOnce(&mut EventLoop<'_>, &PluginHost, &flume::Recei
         |event_loop, host| {
             host.event_handle()
                 .install_orchestration_services(event_loop.orchestration.clone());
-            host.wait_for_worker_barrier_for_test();
+            publish(event_loop, host);
             let plugin_actions = host.ui_action_rx();
             event_loop.sessions[0].app.wait_for_stored_state();
             test(event_loop, host, &plugin_actions);
@@ -312,8 +312,8 @@ fn dialogs_fit_their_content() {
         (
             QUESTION,
             |event_loop| {
-                let (_, answer) = flume::unbounded();
-                event_loop.sessions[0].app.btw_modal.open(QUESTION, answer);
+                slash(event_loop, "/btw why");
+                start_background_command(event_loop);
             },
             Some(5),
         ),
@@ -349,7 +349,24 @@ fn dialogs_fit_their_content() {
     });
 }
 
-fn slash(event_loop: &mut EventLoop<'_>, command: &str) {
+/// The outcomes of commands that ran before can still be in the queue.
+pub(super) fn start_background_command(event_loop: &mut EventLoop<'_>) {
+    let runtime = Arc::clone(&event_loop.ctx.command_runtime);
+    let mut started = false;
+    while !started {
+        let event = runtime.recv_for_test().expect("a background command");
+        started = matches!(
+            event,
+            CommandEvent::Outcome {
+                outcome: CommandOutcome::Background(_),
+                ..
+            }
+        );
+        event_loop.handle_command(event);
+    }
+}
+
+pub(super) fn slash(event_loop: &mut EventLoop<'_>, command: &str) {
     event_loop.sync_orchestration();
     let runtime = Arc::clone(&event_loop.ctx.command_runtime);
     runtime.dispatch_input(&event_loop.sessions[0].app.command_target, command.into());

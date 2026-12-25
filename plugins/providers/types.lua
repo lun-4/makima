@@ -85,7 +85,7 @@ export type Invocation = {
   conversation_id: string,
   operation_id: string,
   attempt: number,
-  purpose: "agent" | "compaction" | "isolated",
+  purpose: "agent" | "compaction" | "temporary",
   agent_id: string?,
   cwd: string?,
 }
