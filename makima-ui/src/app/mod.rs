@@ -4498,8 +4498,9 @@ impl App {
         self.permission_active() || !self.pending_auth.is_empty() || self.question_active()
     }
 
-    pub(crate) fn plugin_window_has_keys(&self) -> bool {
-        self.float_mgr.is_focused() || self.lua_picker.is_open()
+    /// True when a plugin window or list that an agent opened has the keys.
+    pub(crate) fn plugin_window_awaited(&self) -> bool {
+        self.float_mgr.is_awaited() || (self.lua_picker.is_open() && self.lua_picker.awaited)
     }
 
     pub fn has_modal_overlay(&self) -> bool {

@@ -16,6 +16,7 @@ use super::input_history::send_elsewhere;
 use super::*;
 use crate::app::{App, Mode, RESTORE_IN_PROGRESS};
 use crate::components::key;
+use crate::input::InputReader;
 
 const PROMPTS: [&str; 2] = ["delete the first?", "delete the second?"];
 const ANSWER: &str = "Go ahead";
@@ -161,6 +162,33 @@ fn serve_until(
         }
         pump_until(event_loop, |_| true);
     }
+}
+
+/// Runs turns of the real loop, without the paint, until {done} holds after
+/// one. {actions} is what the plugins ask of it.
+fn turn_until(
+    event_loop: &mut EventLoop<'_>,
+    actions: &flume::Receiver<UiAction>,
+    mut done: impl FnMut(&mut EventLoop<'_>) -> bool,
+) {
+    event_loop.ui_action_rx = actions.clone();
+    let (_keyboard, input) = flume::unbounded();
+    event_loop.input = InputReader::from_receiver(input);
+    let deadline = Instant::now() + PUMP_TIMEOUT;
+    loop {
+        event_loop.sync_orchestration();
+        let _ = event_loop.tick();
+        let _ = event_loop.drain_channels().unwrap();
+        if done(event_loop) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "it never happened");
+        std::thread::yield_now();
+    }
+}
+
+fn lists_sessions(event_loop: &mut EventLoop<'_>, tab: usize) -> bool {
+    shows(&mut event_loop.sessions[tab].app, "current")
 }
 
 fn press(event_loop: &mut EventLoop<'_>, code: KeyCode, modifiers: KeyModifiers) {
@@ -513,6 +541,71 @@ fn the_effects_of_an_action_are_for_the_tab_it_ran_in() {
             event_loop.render(action);
             let notice = event_loop.sessions[0].app.last_notice();
             assert_eq!(notice, Some(RESTORE_IN_PROGRESS));
+        },
+    );
+}
+
+fn pick_the_next_tab(event_loop: &mut EventLoop<'_>) {
+    press(event_loop, KeyCode::Down, KeyModifiers::NONE);
+    press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
+}
+
+fn open_a_new_tab(event_loop: &mut EventLoop<'_>) {
+    press(event_loop, KeyCode::Char('n'), KeyModifiers::CONTROL);
+}
+
+/// The list still has the keys of the tab it was opened in when the other tab
+/// comes to the front.
+#[test_case(pick_the_next_tab ; "another_tab")]
+#[test_case(open_a_new_tab ; "new_tab")]
+fn leaving_a_tab_with_the_session_list_does_not_mark_it(leave: fn(&mut EventLoop<'_>)) {
+    with_tabs(
+        2,
+        &["sessions"],
+        |_| {},
+        |event_loop, _, actions| {
+            press(event_loop, KeyCode::Char('p'), KeyModifiers::CONTROL);
+            turn_until(event_loop, actions, |event_loop| {
+                lists_sessions(event_loop, 0)
+            });
+            leave(event_loop);
+            turn_until(event_loop, actions, |event_loop| {
+                assert!(event_loop.sessions[0].last_status != SessionStatus::NeedsInput);
+                event_loop.focused != 0 && !something_is_open(&mut event_loop.sessions[0].app)
+            });
+        },
+    );
+}
+
+/// The window gets the keys when the one that had them closes.
+#[test]
+fn a_window_that_did_not_ask_for_the_keys_does_not_mark_its_tab() {
+    const SIDE_WINDOW: &str = r#"
+        makima.keymap.set("n", "<C-y>", function()
+            makima.ui.open_win(makima.ui.buf(), { split = "right", width = 20, focus = false }):recv()
+        end)
+    "#;
+    with_tabs(
+        2,
+        &["sessions"],
+        |_| {},
+        |event_loop, host, actions| {
+            host.load_source(LATE_PLUGIN, SIDE_WINDOW).unwrap();
+            press(event_loop, KeyCode::Char('y'), KeyModifiers::CONTROL);
+            event_loop.render(actions.recv_timeout(PUMP_TIMEOUT).unwrap());
+            assert!(!something_is_open(&mut event_loop.sessions[0].app));
+            press(event_loop, KeyCode::Char('p'), KeyModifiers::CONTROL);
+            turn_until(event_loop, actions, |event_loop| {
+                lists_sessions(event_loop, 0)
+            });
+
+            pick_the_next_tab(event_loop);
+            turn_until(event_loop, actions, |event_loop| {
+                event_loop.focused == 1 && !lists_sessions(event_loop, 0)
+            });
+
+            assert!(something_is_open(&mut event_loop.sessions[0].app));
+            assert_eq!(status(event_loop, 0), STATUS_IDLE);
         },
     );
 }

@@ -109,10 +109,9 @@ impl UiSink for EventLoop<'_> {
                 reply_tx,
             } => {
                 if let Some(index) = self.action_tab(target.as_ref()) {
-                    self.sessions[index]
-                        .app
-                        .lua_picker
-                        .open(id, items, config, reply_tx);
+                    let picker = &mut self.sessions[index].app.lua_picker;
+                    picker.open(id, items, config, reply_tx);
+                    picker.awaited = target.is_some();
                 }
             }
             UiAction::OpenWin {
@@ -129,6 +128,9 @@ impl UiSink for EventLoop<'_> {
                 };
                 let app = &mut self.sessions[index].app;
                 app.handle_open_win(buf, config, focus, event_tx, cmd_rx);
+                if focus && target.is_some() {
+                    app.float_mgr.await_newest();
+                }
                 // An active (non-deferred) ask rings now; a deferred one rings
                 // on promotion. Draining here keeps the active path immediate.
                 if app.take_pending_bell() {

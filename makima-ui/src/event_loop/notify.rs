@@ -109,10 +109,10 @@ impl RunNotificationState {
 }
 
 impl SessionStatus {
-    /// What the user is told. A plugin window that has the keys of a tab in
-    /// the background waits for a user who cannot see it.
+    /// What the user is told. An agent that waits in a plugin window of a tab
+    /// in the background waits for a user who cannot see it.
     pub(super) fn shown(app: &App, focused: bool) -> Self {
-        if !focused && app.plugin_window_has_keys() {
+        if !focused && app.plugin_window_awaited() {
             Self::NeedsInput
         } else {
             Self::of(app)
