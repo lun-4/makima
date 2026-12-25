@@ -283,8 +283,8 @@ maximum instead. See [plugin permissions](/docs/lua-api/#plugin-permissions).
 
 A layer may wait within a window. Chains are async, so a layer can read a file or run a job before returning a verdict. Each stage gets the call's remaining deadline, capped at 60 seconds. A layer still running when the window closes is dropped and the result becomes a deadline error.
 
-**Cancelling ends an input layer at once, and gives output layers 2 seconds.** When
-you press Esc, a call whose input layers still run never starts. A call that ran has
+**After a cancel, no call waits for its input layers, and output layers get 2 seconds.**
+When you press Esc, a call whose input layers still run never starts. A call that ran has
 a partial output, and its output layers get to filter that, whether they had begun
 or not. What they leave is what the model reads and the session saves. What a layer
 waits for in that time, such as a job, goes on too.
@@ -295,6 +295,11 @@ and the calls in it share them. If a layer needs longer, the output is
 away. Its request waits for the layers, since it holds the results of the calls. To
 not wait, press Esc twice again. That holds the output back at once, and so does
 closing the session. In SDK mode and ACP, a second cancel does not shorten the time.
+
+A layer that waits for a job when its time is over may go on for up to 5 seconds, for
+example to reset a flag. What it returns no longer counts, and a loop without a pause
+is ended. `makima.async.sleep` and `semaphore:acquire` throw instead of waiting then.
+The safe place to clean up is `makima.async.on_cancel`.
 
 **A broken input layer is skipped.** If it throws, or returns something that is no
 answer, the chain continues as if it had passed the value along, and the mistake
@@ -408,7 +413,7 @@ The two differ in what happens when something breaks:
 | A layer or hook throws | input: skipped, the call goes on (fail open). Output: held back (fail closed) | the call is rejected (fail closed) |
 | Bad answer, plugin host gone | input: left alone. Output: held back | the call is rejected |
 | Timeout | the call ends with a deadline error, and no output is shown | the call is rejected |
-| Cancel | input: ends at once. Output: 2 seconds to finish, then held back | the call is rejected |
+| Cancel | input: the call ends at once. Output: 2 seconds to finish, then held back | the call is rejected |
 
 An input layer is an opinion about a call, so a broken one should not stop your
 work. An output layer can be what keeps a key from the model, and an agent hook is

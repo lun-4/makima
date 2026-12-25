@@ -70,6 +70,9 @@ pub(crate) struct TaskCell {
     /// sees a doomed task and cleared at every yield.
     pub(super) kill_at: Cell<Option<Instant>>,
     kill_grace: Duration,
+    /// The grace counts from the cancel, and not anew for each slice, since many
+    /// tasks end with that cancel and each could loop.
+    shares_grace: bool,
     /// When the watchdog last found the task doomed.
     poked_at: Cell<Option<Instant>>,
     /// When the watchdog first poked the task since it was last polled.
@@ -224,6 +227,7 @@ impl TaskCell {
             defer_close: Vec::new(),
             kill_at: Cell::new(None),
             kill_grace: KILL_GRACE,
+            shares_grace: false,
             poked_at: Cell::new(None),
             held_since: Cell::new(None),
             forgiven: Cell::default(),
@@ -249,6 +253,11 @@ impl TaskCell {
 
     pub(super) fn with_kill_grace(mut self, kill_grace: Duration) -> Self {
         self.kill_grace = kill_grace;
+        self
+    }
+
+    pub(super) fn with_shared_grace(mut self, shares_grace: bool) -> Self {
+        self.shares_grace = shares_grace;
         self
     }
 
@@ -295,10 +304,19 @@ impl TaskCell {
             // next is the cleanup the grace exists for.
             stamp => {
                 self.forgiven.take();
-                self.kill_at.set(Some(now + self.kill_grace));
+                self.kill_at.set(Some(self.grace_end(now)));
                 stamp.is_some().then_some(reason)
             }
         }
+    }
+
+    /// When a slice that begins {now} has to end. After a shared grace there is
+    /// still a tick of the watchdog left, for the short cleanup behind a wait.
+    fn grace_end(&self, now: Instant) -> Instant {
+        let shared = self.cancel.cancelled_at().filter(|_| self.shares_grace);
+        shared.map_or(now + self.kill_grace, |at| {
+            (at + self.kill_grace).max(now + WATCHDOG_POLL_INTERVAL)
+        })
     }
 
     /// Whether the task has run for a whole grace without a pause, cancelled or
@@ -515,9 +533,10 @@ pub(super) async fn run_awaited<F: Future>(
     cancel: CancelToken,
     deadline: Instant,
     caller: Option<AgentRef>,
+    shares_grace: bool,
     fut: F,
 ) -> Result<F::Output, &'static str> {
-    let mut cell = TaskCell::new(cancel, Some(deadline), None);
+    let mut cell = TaskCell::new(cancel, Some(deadline), None).with_shared_grace(shares_grace);
     cell.caller = caller;
     let scope = TaskScope::new(lua, cell);
     let handle = Arc::clone(scope.handle());

@@ -74,6 +74,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::poll_fn;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1725,6 +1726,57 @@ fn a_loop_of_long_native_calls_is_still_killed() {
         "killed after {:?}",
         killed_at - start
     );
+}
+
+/// Many tasks can end with one cancel. When each of them loops, all together use
+/// up one grace, and each has only a tick or two left after that.
+#[test]
+fn tasks_that_share_a_grace_do_not_add_up() {
+    const TASKS: u32 = 10;
+    let start = Instant::now();
+    let (trigger, token) = CancelToken::new();
+    trigger.cancel_at(start);
+
+    let ended = (0..TASKS).fold(start, |began, _| {
+        let cell = TaskCell::new(token.clone(), None, None).with_shared_grace(true);
+        let soon = began + WATCHDOG_POLL_INTERVAL;
+        assert_eq!(
+            poke_running(&cell, began, soon),
+            None,
+            "no time to clean up"
+        );
+        std::iter::successors(Some(soon), |at| Some(*at + WATCHDOG_POLL_INTERVAL))
+            .find(|at| cell.kill_due(*at).is_some())
+            .unwrap()
+    });
+
+    let took = ended - start;
+    assert!(took >= KILL_GRACE, "ended after {took:?}");
+    assert!(
+        took <= KILL_GRACE + WATCHDOG_POLL_INTERVAL * 2 * TASKS,
+        "ended after {took:?}"
+    );
+}
+
+/// Other tasks wait for one that runs on and on, but not for one that pauses.
+#[test]
+fn only_a_task_that_never_pauses_holds_the_thread() {
+    let lua = Lua::new();
+    let (_trigger, scope) = live_scope(&lua);
+    let start = Instant::now();
+    let holds = |after| lock_cell(scope.handle()).holds_thread(start + after);
+    let mut runs = pin!(scope.scope_future(async {
+        assert!(!holds(Duration::ZERO));
+        assert!(!holds(KILL_GRACE / 2));
+        smol::future::yield_now().await;
+        assert!(!holds(KILL_GRACE));
+        assert!(holds(KILL_GRACE * 2));
+    }));
+
+    smol::block_on(async {
+        assert!(poll_once(&mut runs).await.is_none());
+        runs.await;
+    });
 }
 
 /// A healthy poke must leave nothing armed, or the first poke after esc

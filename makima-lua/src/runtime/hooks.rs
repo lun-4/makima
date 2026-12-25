@@ -3,14 +3,16 @@ use super::gate::{GateGuard, InflightGate, covered};
 use super::plugins::PluginMap;
 use super::task::{TaskCell, TaskScope, run_awaited, run_scoped};
 use super::tool_call::strip_traceback;
-use super::{CANCELLED_MSG, HookRun, PreToolHookRun};
+use super::{HookRun, PreToolHookRun};
 use crate::api::slot::{HostAnswer, run_host_chain};
 use crate::api::util::convert::{json_to_lua, lua_to_json_within};
 use crate::api::util::lua_serde::{LuaJson, from_lua_serde, to_lua};
 use crate::hook::no_verdict;
 use crate::plugin_permissions::PluginPermissions;
 use makima_agent::agent::compaction::{CompactionCall, CompactionError, CompactionReplacement};
-use makima_agent::tools::hook::{Authority, HOOK_FAILED_REJECTION, PreToolVerdict, Verdict};
+use makima_agent::tools::hook::{
+    Authority, HOOK_FAILED_REJECTION, HookStage, PreToolVerdict, Verdict,
+};
 use mlua::{Lua, MultiValue, Value as LuaValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -106,21 +108,21 @@ pub(super) async fn run_hook(
         call,
     } = run;
     let slot = slot.as_str();
+    if cancel.is_cancelled() {
+        return no_verdict(stage, slot);
+    }
+    let args = match (json_to_lua(lua, &value), json_to_lua(lua, &call)) {
+        (Ok(value), Ok(call)) => MultiValue::from_vec(vec![value, call]),
+        _ => return no_verdict(stage, slot),
+    };
     let allow_layer = layer_delegation(plugins, authority, slot);
-    let chain = async {
-        let args = vec![json_to_lua(lua, &value)?, json_to_lua(lua, &call)?];
-        let args = MultiValue::from_vec(args);
-        run_host_chain(lua, slot, &value, args, &promised, &allow_layer).await
-    };
-    // Looked at before the chain, so one that nobody waits for neither starts nor
-    // goes on after a wait. Each that loops would hold up all others on this
-    // thread until the watchdog ends it.
-    let gone = async {
-        cancel.cancelled().await;
-        Err(mlua::Error::runtime(CANCELLED_MSG))
-    };
-    let chain = futures_lite::future::or(gone, chain);
-    let returned = match run_awaited(lua, gate, cancel.clone(), deadline, caller, chain).await {
+    let chain = run_host_chain(lua, slot, &value, args, &promised, &allow_layer);
+    // A chain that waits when its time is over goes on, so that it can clean up.
+    // The output hooks of all cancelled calls end together, and each could loop.
+    let shares_grace = stage == HookStage::Output;
+    let token = cancel.clone();
+    let answer = run_awaited(lua, gate, token, deadline, caller, shares_grace, chain).await;
+    let returned = match answer {
         _ if cancel.is_cancelled() => return no_verdict(stage, slot),
         Ok(Ok(HostAnswer::Values(values))) => values,
         Ok(Ok(HostAnswer::Untouched)) => return Verdict::Unchanged,

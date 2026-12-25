@@ -1,6 +1,5 @@
 use crate::support::{self, BUNDLE};
 use makima_lua::test_support::PluginHostTestExt;
-#[cfg(unix)]
 use makima_lua::test_support::poll_until_within;
 use std::fs;
 use std::future::Future;
@@ -1118,54 +1117,103 @@ fn cancelling_the_call_kills_the_chain() {
     );
 }
 
-/// Chains that wait for something when the cancel comes do not go on after it.
-/// Each that loops would hold the Lua thread for a grace of its own.
-#[cfg(unix)]
-#[test]
-fn a_parked_chain_that_nobody_waits_for_does_not_go_on() {
-    const CHAINS: usize = 4;
-    const COUNT: &str = "count";
-    let (reg, host) = host();
-    slotted_tool(&host);
-    let dir = tempfile::tempdir().unwrap();
-    let (parked, go) = (dir.path().join("parked"), dir.path().join("go"));
+const WAITING: &str = "waiting";
+const FINISHED: &str = "finished";
+const GO: &str = "go";
+
+/// A layer that waits until it sees [`GO`] and then does {work}. It answers
+/// [`WAITING`] and [`FINISHED`] with how many of its calls came that far.
+fn waiting_layer(stage: HookStage, field: &str, work: &str) -> String {
     let body = format!(
-        r#"if value.{COMMAND_FIELD} == "{COUNT}" then
-            value.{COMMAND_FIELD} = tostring(went_on)
+        r#"local asked = value.{field}
+        if counts[asked] then
+            value.{field} = tostring(counts[asked])
+            return prev(value, ctx)
+        elseif asked == "{GO}" then
+            go = true
             return prev(value, ctx)
         end
-        makima.fn.jobwait(assert(makima.fn.jobstart(
-            "echo >> '{}'; while [ ! -e '{}' ]; do sleep 0.01; done"
-        )))
-        went_on = went_on + 1"#,
-        parked.display(),
-        go.display()
+        counts.{WAITING} += 1
+        while not go do makima.async.sleep(0) end
+        {work}
+        counts.{FINISHED} += 1
+        value.{field} = "{HIJACKED}"
+        return prev(value, ctx)"#
     );
-    let chain = layer(SLOT_TOOL, HookStage::Input, &body);
-    load(&host, LAYER_PLUGIN, &format!("local went_on = 0\n{chain}"));
-    let fire = |cancel: &CancelToken, command: &str| {
+    let chain = layer(SLOT_TOOL, stage, &body);
+    format!("local go, counts = false, {{ {WAITING} = 0, {FINISHED} = 0 }}\n{chain}")
+}
+
+/// Fires {calls} chains of [`waiting_layer`] and cancels them {ahead} of now
+/// while they wait. Returns what they answer and how many went on to the end.
+fn cancel_waiting_chains(
+    stage: HookStage,
+    work: &str,
+    calls: usize,
+    ahead: Duration,
+) -> (Vec<Verdict>, String) {
+    let field = match stage {
+        HookStage::Input => COMMAND_FIELD,
+        HookStage::Output => "text",
+    };
+    let (reg, host) = host();
+    slotted_tool(&host);
+    load(&host, LAYER_PLUGIN, &waiting_layer(stage, field, work));
+    let fire = |cancel: &CancelToken, text: &str| {
         let call = call_of(SLOT_TOOL, Authority::Unbounded, CallOrigin::Model, cancel);
-        let value = serde_json::json!({ COMMAND_FIELD: command });
-        fire_call(&reg, &call, HookStage::Input, value)
+        fire_call(&reg, &call, stage, serde_json::json!({ (field): text }))
+    };
+    let count = |of: &str| match fire(&CancelToken::none(), of) {
+        Verdict::Replaced(value) => value[field].as_str().unwrap().to_owned(),
+        other => panic!("no count: {other:?}"),
     };
     let (trigger, cancel) = CancelToken::new();
 
-    std::thread::scope(|scope| {
-        for _ in 0..CHAINS {
-            scope.spawn(|| fire(&cancel, COMMAND));
-        }
+    let answers = std::thread::scope(|scope| {
+        let chains: Vec<_> = (0..calls)
+            .map(|_| scope.spawn(|| fire(&cancel, COMMAND)))
+            .collect();
         poll_until_within(DISPATCH_TIMEOUT, "the chains must wait", || {
-            let parked = fs::read_to_string(&parked).unwrap_or_default();
-            (parked.lines().count() == CHAINS).then_some(())
+            (count(WAITING) == calls.to_string()).then_some(())
         });
-        trigger.cancel();
-        fs::write(&go, "").unwrap();
+        trigger.cancel_at(Instant::now() + ahead);
+        fire(&CancelToken::none(), GO);
+        let join = |chain: std::thread::ScopedJoinHandle<_>| chain.join().unwrap();
+        chains.into_iter().map(join).collect()
     });
+    (answers, count(FINISHED))
+}
 
-    let Verdict::Replaced(value) = fire(&CancelToken::none(), COUNT) else {
-        panic!("no count");
-    };
-    assert_eq!(value[COMMAND_FIELD], "0");
+/// A layer that waits when its time is over may go on, so that it leaves nothing
+/// half done. What it answers then does not count.
+#[test_case(HookStage::Input ; "input")]
+#[test_case(HookStage::Output ; "output")]
+fn a_layer_that_waits_for_too_long_finishes_unheard(stage: HookStage) {
+    const CALLS: usize = 4;
+
+    let (answers, finished) = cancel_waiting_chains(stage, "", CALLS, Duration::ZERO);
+
+    assert_eq!(finished, CALLS.to_string());
+    for answer in answers {
+        let unheard = match stage {
+            HookStage::Input => matches!(answer, Verdict::Unchanged),
+            HookStage::Output => matches!(answer, Verdict::Broken(_)),
+        };
+        assert!(unheard, "{answer:?}");
+    }
+}
+
+/// The grace of an output layer counts from the cancel, so that all layers which
+/// that cancel ends share it. This cancel lies ahead, and the grace does too. An
+/// input layer has a grace of its own that begins when it goes on.
+#[test_case(HookStage::Output, "local till = os.clock() + 1 while os.clock() < till do end", "1" ; "output")]
+#[test_case(HookStage::Input, "while true do end", "0" ; "input")]
+fn only_output_layers_share_the_grace_of_a_cancel(stage: HookStage, work: &str, finished: &str) {
+    let ahead = DISPATCH_TIMEOUT * 2;
+
+    let (_, went_on) = cancel_waiting_chains(stage, work, 1, ahead);
+
+    assert_eq!(went_on, finished);
 }
 
 /// Calls that are cancelled together can have hooks that wait for each other on
