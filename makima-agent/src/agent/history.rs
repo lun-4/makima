@@ -424,14 +424,27 @@ impl History {
             });
         }
         let last = messages.pop();
-        let count = messages.len();
-        Arc::make_mut(&mut self.snapshot.messages).extend(messages);
-        Arc::make_mut(&mut self.snapshot.ids).extend((0..count).map(|_| MakimaId::generate()));
+        self.extend_unpublished(messages);
         if let Some(last) = last {
             self.push_with_changes(last, changes);
         } else if let Err(error) = self.publish_with_epoch(false, changes) {
             warn!(%error, %turn, "turn input could not be journaled");
         }
+    }
+
+    /// Adds {messages} that the next push saves together with its own.
+    fn extend_unpublished(&mut self, messages: Vec<Message>) {
+        let ids = messages.iter().map(|_| MakimaId::generate());
+        Arc::make_mut(&mut self.snapshot.ids).extend(ids);
+        Arc::make_mut(&mut self.snapshot.messages).extend(messages);
+    }
+
+    /// Saves a {reply} the turn does not end with in one commit with the
+    /// {prompt} for the next one. A reply at the end of a saved history is
+    /// therefore always the last one of its turn.
+    pub(crate) fn push_unfinished_reply(&mut self, reply: Message, prompt: Message) {
+        self.extend_unpublished(vec![reply]);
+        self.push(prompt);
     }
 
     pub fn len(&self) -> usize {

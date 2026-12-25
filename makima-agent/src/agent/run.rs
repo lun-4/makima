@@ -1192,12 +1192,7 @@ impl<'h> Agent<'h> {
                 .saturating_sub(sent_inputs)
                 .saturating_add(next.overhead_tokens());
         } else {
-            if response.message.first_text_content().is_some() {
-                self.history
-                    .push_observation(response.message)
-                    .map_err(|error| AgentError::Config {
-                        message: error.to_string(),
-                    })?;
+            let reply = if response.message.first_text_content().is_some() {
                 // The provider measured the request, not the reply it sent
                 // back, so the reply is estimated with whatever follows. A
                 // stream that reported no usage measured nothing.
@@ -1209,9 +1204,12 @@ impl<'h> Agent<'h> {
                             request,
                             context_size: self.context_size,
                         });
+                response.message
             } else if self.recover_stalled_turn().await? {
                 return Ok(TurnProgress::Continue);
-            }
+            } else {
+                Message::empty_marker()
+            };
 
             // A compaction's helper keeps a truncated reply. Its strategy reads
             // the stop reason and decides, as a fork of a full window has no
@@ -1224,14 +1222,14 @@ impl<'h> Agent<'h> {
                     self.num_turns,
                     "response truncated (max_tokens), re-prompting"
                 );
-                self.history
-                    .push(Message::synthetic(CONTINUE_PROMPT.into()))
-                    .await
-                    .map_err(|error| AgentError::Config {
-                        message: error.to_string(),
-                    })?;
+                self.push_unfinished_reply(reply, CONTINUE_PROMPT).await;
                 return Ok(TurnProgress::Continue);
             }
+            self.history
+                .push_observation(reply)
+                .map_err(|error| AgentError::Config {
+                    message: error.to_string(),
+                })?;
         }
 
         if has_tools {
@@ -1325,17 +1323,17 @@ impl<'h> Agent<'h> {
         }
     }
 
-    /// The turn came back without text, so [`Message::empty_marker`] takes its
-    /// place in history. Returns true when the model was nudged to try again.
+    async fn push_unfinished_reply(&mut self, reply: Message, prompt: &str) {
+        let prompt = Message::synthetic(prompt.into());
+        let mut history = self.history.input_batch().await;
+        history.push_unfinished_reply(reply, prompt);
+    }
+
+    /// The turn came back without text. Returns true when the model was nudged
+    /// to try again, with [`Message::empty_marker`] in place of its reply.
     async fn recover_stalled_turn(&mut self) -> Result<bool, AgentError> {
         let nudges = self.history.recent_nudges();
-        let nudge = nudges < MAX_NUDGES && self.history.has_recent_tool_results(RECENT_TOOL_WINDOW);
-        self.history
-            .push_observation(Message::empty_marker())
-            .map_err(|error| AgentError::Config {
-                message: error.to_string(),
-            })?;
-        if !nudge {
+        if nudges >= MAX_NUDGES || !self.history.has_recent_tool_results(RECENT_TOOL_WINDOW) {
             return Ok(false);
         }
 
@@ -1343,13 +1341,9 @@ impl<'h> Agent<'h> {
             nudges = nudges + 1,
             "empty response after tool calls, nudging model to continue"
         );
+        self.push_unfinished_reply(Message::empty_marker(), NUDGE_PROMPT)
+            .await;
         self.event_tx.send(AgentEvent::Nudge)?;
-        self.history
-            .push(Message::synthetic(NUDGE_PROMPT.into()))
-            .await
-            .map_err(|error| AgentError::Config {
-                message: error.to_string(),
-            })?;
         Ok(true)
     }
 

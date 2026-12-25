@@ -38,6 +38,7 @@ use crate::test_util::stored_records;
 use crate::{ActorWorkIdentity, ActorWorkKind, Envelope};
 use makima_providers::ThinkingConfig;
 use makima_storage::StateDir;
+use makima_storage::sessions::load_jsonl;
 
 const TEST_CWD: &str = "/tmp";
 const TEST_PLAN_PATH: &str = "/tmp/plan.md";
@@ -4244,5 +4245,58 @@ fn a_resend_compacts_what_its_model_cannot_take(last: LastTurn, kept: usize) {
             outcome.request_end(),
             Some(history.snapshot().ids[request.len() - 1])
         );
+    });
+}
+
+/// A crash must not leave a reply that the turn goes on from at the end of
+/// the saved history, where it would pass for the answer. So the reply and
+/// the prompt for the next one share a record, also when they take the place
+/// of the answer that a resend drops.
+#[test_case(vec![text_response(StopReason::MaxTokens)], false ; "cut_off_reply")]
+#[test_case(vec![tool_call_response("glob", "t1"), empty_response()], false ; "empty_reply_after_tools")]
+#[test_case(vec![text_response(StopReason::MaxTokens)], true ; "cut_off_reply_to_a_resend")]
+fn a_reply_the_turn_goes_on_from_is_never_saved_alone(
+    mut replies: Vec<StreamResponse>,
+    resent: bool,
+) {
+    smol::block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(dir.path().to_path_buf());
+        let mut session = StoredSession::new(default_model().id, TEST_CWD);
+        let root = AgentId::generate();
+        session.bind_root_id(root).unwrap();
+        let writer = SessionWriter::open_session(&storage, &session).unwrap();
+        let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
+        journal.bind_writer(writer).unwrap();
+        let mut history = History::new(Vec::new()).with_journal(root, Arc::clone(&journal));
+        let mut finished = Vec::new();
+        let input = if resent {
+            let end = run_last_turn(&mut history, LastTurn::Completed).await;
+            finished.extend(history.snapshot().ids.last().copied());
+            resend(end)
+        } else {
+            default_input()
+        };
+        replies.push(text_response(StopReason::EndTurn));
+        let (mut agent, _events) = make_agent(MockProvider::replying(replies), &mut history);
+        let outcome = run_admitted(&mut agent, TurnId::generate(), input).await;
+        drop(agent);
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        finished.extend(history.snapshot().ids.last().copied());
+
+        journal.flush().await.unwrap();
+        let records = stored_records(&*storage.store().unwrap(), &session, 0);
+        let mut saved = String::new();
+        for record in records {
+            saved.push_str(&format!("{record}\n"));
+            let crashed: StoredSession =
+                load_jsonl(saved.as_bytes(), &storage.path().to_string_lossy()).unwrap();
+            if let Some(last) = crashed.messages().last()
+                && last.role == Role::Assistant
+                && !last.has_tool_calls()
+            {
+                assert!(finished.contains(&crashed.last_message_id().unwrap()));
+            }
+        }
     });
 }
