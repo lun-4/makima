@@ -5592,6 +5592,28 @@ fn temporary_agents_bypass_retention_quota() {
     });
 }
 
+/// Whoever waits for a chance to hold the tools would never get to wait.
+#[test]
+fn a_failed_try_to_hold_the_tools_does_not_wake_who_made_it() {
+    let (manager, _, current, gate) = active_root(AgentLimits::default());
+    smol::block_on(async {
+        let (finish_tool, tool_finished) = flume::bounded::<()>(1);
+        manager
+            .retain_tool_completion(current.agent_id(), async move {
+                let _ = tool_finished.recv_async().await;
+            })
+            .unwrap();
+        let mut changed = Box::pin(manager.tools_changed());
+        assert_eq!(manager.hold_tools().err(), Some(Vec::new()));
+        assert!(poll_once(&mut changed).await.is_none(), "it woke itself");
+
+        finish_tool.send(()).unwrap();
+        yield_until(|| manager.hold_tools().is_ok()).await;
+        gate.release(1);
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+    });
+}
+
 /// A closed agent detaches in the background, here behind a tool call that has
 /// not finished. Retiring it right away waits for that instead of failing.
 #[test]

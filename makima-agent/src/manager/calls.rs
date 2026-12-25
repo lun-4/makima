@@ -57,9 +57,13 @@ impl AgentManagerHandle {
     /// until its agent has the result. Otherwise says what is.
     pub fn hold_tools(&self) -> Result<ToolHold, Vec<String>> {
         let gate = self.tool_gate();
-        let Some(hold) = gate.try_hold() else {
+        // Before the hold too: letting go of it wakes everybody who listens to `tools_changed`, so
+        // that whoever tries again on that would do nothing else.
+        if !self.tool_completions_finished(None) {
             return Err(gate.under_way());
-        };
+        }
+        let hold = gate.try_hold().ok_or_else(|| gate.under_way())?;
+        // A call may have come and gone between the two.
         match self.tool_completions_finished(None) {
             true => Ok(hold),
             false => Err(Vec::new()),
