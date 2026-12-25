@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds the app: Rust for arm64 and x86_64, its Kotlin side, tests and APKs, which land in
-# android/dist/. Needs `just web-core`, rustup with both Android targets and, in the environment, JAVA_HOME,
-# ANDROID_HOME and ANDROID_NDK_HOME. A file named in UKAI_ANDROID_ENV can set them.
+# android/dist/. Needs what `just web-core` needs, rustup with both Android targets and, in the
+# environment, JAVA_HOME, ANDROID_HOME and ANDROID_NDK_HOME. A file named in UKAI_ANDROID_ENV can set
+# them.
 #
 # Usage: android/build.sh [--bindings-only] [gradle tasks...]
 set -euo pipefail
@@ -10,6 +11,11 @@ MIN_SDK=28
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 [ -z "${UKAI_ANDROID_ENV:-}" ] || source "$UKAI_ANDROID_ENV"
 : "${JAVA_HOME:?}" "${ANDROID_HOME:?}" "${ANDROID_NDK_HOME:?}"
+
+(cd "$root" && just web-core) || {
+  echo "android/build.sh needs ukai-core.wasm, and \`just web-core\` did not build it" >&2
+  exit 1
+}
 
 out=$root/target/android
 rust_out=${CARGO_TARGET_DIR:-$root/target}

@@ -33,4 +33,5 @@ uniffi = { workspace = true }
 jni = { workspace = true }
 
 [dev-dependencies]
+makima-domain = { workspace = true }
 makima-protocol = { workspace = true }

@@ -2,8 +2,9 @@
 //! asks of a shell. Whatever waits is a task on the same thread, and tells what came of it as
 //! [`News`].
 //!
-//! A core that ends is begun anew from what was saved, with the threads that were open. What is told
-//! of links and streams of the one before goes nowhere, since each core has [`News`] of its own.
+//! A core that ends is begun anew from what was saved, with the threads that were open. One that
+//! ends too often rests first. What is told of links and streams of the one before goes nowhere, since
+//! each core has [`News`] of its own.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -36,7 +37,7 @@ const ENDS_WITHIN: Duration = Duration::from_secs(60);
 /// The next chunk of a stream waits until the core had the last one.
 const QUEUED_NEWS: usize = 1;
 pub(crate) const NO_CORE: &str =
-    "The core of the app does not run. Close the app and open it again.";
+    "The core of the app does not run now. It is started again within a minute.";
 
 pub(crate) enum Order {
     Input(Input),
@@ -52,6 +53,8 @@ pub(crate) enum Order {
         reply: Sender<Option<String>>,
     },
     News(News),
+    /// After a rest, as no core runs.
+    Begin,
 }
 
 struct Save {
@@ -112,10 +115,7 @@ impl Session {
             }
         };
         let tick = async {
-            match self.wake_at {
-                Some(at) => Timer::at(at).await,
-                None => pending().await,
-            };
+            at(self.wake_at).await;
             News::Input(Input::Tick)
         };
         heard.or(tick).await
@@ -152,6 +152,8 @@ struct Shell<'a> {
     session: Option<Session>,
     /// When the last cores ended.
     ends: Vec<Instant>,
+    /// When it is tried again, if none runs.
+    begin_at: Option<Instant>,
     is_awake: bool,
     open: BTreeSet<String>,
     last_question: u32,
@@ -183,6 +185,7 @@ pub(crate) fn run(
         began: Instant::now(),
         session: None,
         ends: Vec::new(),
+        begin_at: None,
         is_awake: false,
         open: BTreeSet::new(),
         last_question: 0,
@@ -224,13 +227,17 @@ impl Shell<'_> {
         let news = async {
             match &self.session {
                 Some(session) => Some(Order::News(session.next().await)),
-                None => pending().await,
+                None => {
+                    at(self.begin_at).await;
+                    Some(Order::Begin)
+                }
             }
         };
         order.or(news).await
     }
 
     fn begin(&mut self) {
+        self.begin_at = None;
         match Session::new(&self.start) {
             Ok(session) => self.session = Some(session),
             Err(fault) => return self.ended(&fault),
@@ -253,6 +260,7 @@ impl Shell<'_> {
         if matches!(fault, Fault::Ended(_)) && self.ends.len() < MOST_ENDS {
             return self.begin();
         }
+        self.begin_at = Some(Instant::now() + ENDS_WITHIN);
         self.listener.show(vec![View::Contact(Contact::Lost {
             since: Time(wall_ms()),
             reason: fault.to_string(),
@@ -304,6 +312,7 @@ impl Shell<'_> {
             }
             Order::News(News::Input(input)) => self.give(input),
             Order::News(News::Up(link, made)) => self.up(link, made),
+            Order::Begin => self.begin(),
         }
     }
 
@@ -465,6 +474,14 @@ impl Shell<'_> {
     }
 }
 
+/// Without a time, never.
+async fn at(time: Option<Instant>) {
+    match time {
+        Some(time) => Timer::at(time).await,
+        None => pending().await,
+    };
+}
+
 fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
@@ -474,4 +491,65 @@ fn wall_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, millis)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use makima_domain::LockExt;
+    use ukai_core_host::Screen;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Shown(Mutex<Vec<View>>);
+
+    impl Listener for Shown {
+        fn show(&self, views: Vec<View>) {
+            self.0.lock_unpoisoned().extend(views);
+        }
+    }
+
+    #[test]
+    fn a_core_that_cannot_run_is_tried_again_after_a_rest() {
+        let executor = LocalExecutor::new();
+        let shown = Arc::new(Shown::default());
+        let (_orders, received) = flume::unbounded();
+        let mut shell = Shell {
+            executor: &executor,
+            listener: shown.clone(),
+            saves: flume::unbounded().0,
+            start: Start {
+                stored: BTreeMap::new(),
+                text: String::new(),
+                is_served: false,
+                screen: Screen {
+                    name: String::new(),
+                    needs_relay: false,
+                    is_rich: false,
+                    appearance: Raw::default(),
+                },
+            },
+            began: Instant::now(),
+            session: None,
+            ends: Vec::new(),
+            begin_at: None,
+            is_awake: false,
+            open: BTreeSet::new(),
+            last_question: 0,
+        };
+        let before = Instant::now();
+        shell.ended(&Fault::NotBuilt);
+        let views = shown.0.lock_unpoisoned();
+        assert!(matches!(
+            views.as_slice(),
+            [View::Contact(Contact::Lost { .. })]
+        ));
+        assert!(shell.begin_at.is_some_and(|at| at >= before + ENDS_WITHIN));
+        shell.begin_at = Some(before);
+        let order = block_on(shell.next(&received)).unwrap();
+        shell.follow(order);
+        assert!(shell.session.is_some() && shell.begin_at.is_none());
+    }
 }

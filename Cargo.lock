@@ -9575,6 +9575,7 @@ dependencies = [
  "flume 0.11.1",
  "futures-lite",
  "jni 0.21.1",
+ "makima-domain",
  "makima-protocol",
  "serde_json",
  "smol",
