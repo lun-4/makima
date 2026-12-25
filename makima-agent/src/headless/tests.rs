@@ -4393,6 +4393,62 @@ fn a_message_reaches_the_next_request_of_the_turn_of_a_child_report() {
     });
 }
 
+/// A turn is cancelled while it starts, so either side can come first. A
+/// message that joined it sees one end in every case.
+#[test]
+fn a_joined_turn_ends_once_however_a_cancel_races_its_start() {
+    const ROUNDS: usize = 64;
+    const REPORT: &str = "report of the subagent";
+    const MESSAGE: &str = "typed before the turn started";
+    smol::block_on(async {
+        let (provider, _requests) = recording();
+        let mut params = interactive_params(MakimaId::generate(), Vec::new());
+        params.session_id = None;
+        let handle = spawn_nonpersistent_with_binding(
+            params,
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
+            None,
+        );
+        let root = bounded(handle.initialized_root()).await.unwrap();
+        let actor = root.actor().unwrap();
+        for round in 0..ROUNDS {
+            let (popped, start) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
+            actor.receive_report(REPORT).unwrap();
+            bounded(popped.recv_async()).await.unwrap();
+            let input = AgentInput::new(MESSAGE.into(), Vec::new());
+            let turn = bounded(handle.input_tx.admit(input)).await.unwrap();
+            assert_eq!(actor.latest_ticket().unwrap().turn_id(), turn.turn_id());
+
+            let ready = Arc::new(Barrier::new(2));
+            let cancel = thread::spawn({
+                let (actor, turn, ready) = (actor.clone(), turn.turn_id(), Arc::clone(&ready));
+                move || {
+                    ready.wait();
+                    let _ = actor.cancel_turn(turn);
+                }
+            });
+            ready.wait();
+            start.send(()).unwrap();
+            cancel.join().unwrap();
+            bounded(turn.wait()).await;
+            bounded(handle.manager.wait_settled()).await;
+
+            let ends = handle
+                .event_rx
+                .try_iter()
+                .filter(|envelope| {
+                    matches!(&envelope.event, AgentEvent::TurnOutcome(outcome)
+                        if outcome.turn_id() == turn.turn_id())
+                })
+                .count();
+            assert_eq!(ends, 1, "round {round}: {:?}", turn.peek());
+        }
+        bounded(handle.task.cancel()).await;
+    });
+}
+
 /// A follow-up that joins while the model streams is still waiting when
 /// the compaction after the tool round fails the turn; it goes to the
 /// history after that round, once, and the next turn sends it to the

@@ -2364,6 +2364,7 @@ impl AgentActorHandle {
                     inbox.correlations.push(correlation.clone());
                 }
                 inbox.ticket.note_joined(&options.provenance.origin);
+                inbox.ticket.await_end();
                 inbox.pending.push_back(inbox::InstructionEntry {
                     journal_id,
                     presentation,
