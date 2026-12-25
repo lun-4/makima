@@ -42,8 +42,9 @@ pub trait TurnInbox: Send + Sync {
         false
     }
     /// Resolves once no child that reports to this agent has unsettled work,
-    /// yielding the turn permit while it waits. Roots resolve immediately,
-    /// since their idle continuations already reach the user.
+    /// except input held for the user, yielding the turn permit while it waits.
+    /// Roots resolve immediately, since their idle continuations already reach
+    /// the user.
     fn join_children(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async {})
     }
@@ -146,7 +147,7 @@ impl ActorTurnInbox {
         })
     }
 
-    fn unsettled_reporting_child(
+    fn unheld_reporting_child(
         current: &CurrentManagedTurn,
         skipped: &[AgentId],
     ) -> Option<(AgentId, TurnTicket)> {
@@ -162,7 +163,7 @@ impl ActorTurnInbox {
                 if !actor.reports_to_parent() {
                     return None;
                 }
-                Some((child_id, actor.unsettled_ticket()?))
+                Some((child_id, actor.unheld_ticket()?))
             })
     }
 
@@ -295,11 +296,10 @@ impl TurnInbox for ActorTurnInbox {
                 manager.wait_for_restored_children(&node.children).await;
             }
             let mut skipped = Vec::new();
-            while let Some((child_id, ticket)) = Self::unsettled_reporting_child(current, &skipped)
-            {
+            while let Some((child_id, ticket)) = Self::unheld_reporting_child(current, &skipped) {
                 let waited = match current
                     .lease()
-                    .observe_descendant(current, child_id, ticket, None)
+                    .observe_unheld_descendant(current, child_id, ticket)
                 {
                     Ok(wait) => wait.wait().await.is_ok(),
                     Err(_) => false,
