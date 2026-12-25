@@ -604,7 +604,9 @@ pub(crate) fn open_in_editor(
 
     teardown();
 
+    stop.leave_interrupts_to_editor(true);
     let result = smol::block_on(run_editor(&args, path, stop));
+    stop.leave_interrupts_to_editor(false);
 
     resume(terminal, stop);
 

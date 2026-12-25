@@ -50,6 +50,7 @@ const CURSOR_REPLY: &[u8] = b"\x1b[1;1R";
 const TEXT_REPLY: &str = "ok";
 const RELOAD: &[u8] = b"/reload\r";
 const ALT_O: &[u8] = b"\x1bo";
+const CTRL_C: &[u8] = b"\x03";
 const CTRL_Z: &[u8] = b"\x1a";
 /// Longer than [`HANG_GUARD`]; `sleep infinity` is not portable.
 const LONG_SECS: u32 = 600;
@@ -168,6 +169,25 @@ fn an_open_editor_can_save_before_the_tui_ends() {
     command.wait_for_end();
     world.assert_session_saved_and_free();
     makima.terminal.assert_restored();
+}
+
+/// The editor leaves the terminal in its normal mode, so Ctrl+C is a signal,
+/// also for makima.
+#[test]
+fn ctrl_c_in_an_editor_ends_only_the_editor() {
+    let world = World::new();
+    let mut makima = world.start(Start::Plain);
+    let _command = world.running_command();
+    makima.terminal.write(ALT_O);
+    let editor = world.running_editor();
+    makima.terminal.wait_for(LEAVE_ALTERNATE_SCREEN);
+
+    makima.terminal.write(CTRL_C);
+
+    editor.wait_for_end();
+    makima.terminal.wait_for(ENTER_ALTERNATE_SCREEN);
+    makima.signal(libc::SIGTERM);
+    assert_eq!(makima.exit_code(), 128 + libc::SIGTERM);
 }
 
 /// Suspended by the user, or stopped from outside, which leaves the terminal

@@ -64,6 +64,8 @@ impl StopRequest {
     }
 
     pub(crate) fn check_terminal(&self) {}
+
+    pub(crate) fn leave_interrupts_to_editor(&self, _editing: bool) {}
 }
 
 #[cfg(unix)]
@@ -76,7 +78,7 @@ mod unix {
     use std::os::unix::net::UnixStream;
     use std::ptr;
     use std::sync::Arc;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -102,6 +104,9 @@ mod unix {
     const SHUTDOWN_LIMIT_ENV: &str = "MAKIMA_SHUTDOWN_LIMIT_SECS";
     /// For a hangup that does not wake `poll`, and a deferral that ends.
     const CHECK_INTERVAL: Duration = Duration::from_secs(1);
+    /// The thread that gets a Ctrl+C can be so slow to handle it that the editor
+    /// it ended is gone by then.
+    const LATE_INTERRUPT: Duration = Duration::from_secs(2);
     /// A log that takes no writes must not hold up a forced exit.
     const LOG_TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -110,6 +115,10 @@ mod unix {
         terminal: Vec<RawFd>,
         nowhere: Nowhere,
         release: Option<Release>,
+        start: Instant,
+        /// Until when Ctrl+C is meant for an editor, in milliseconds after
+        /// `start`.
+        editing_until: AtomicU64,
         news: UnixStream,
         limit: Duration,
     }
@@ -128,6 +137,12 @@ mod unix {
         pub(super) const TERMINAL_GONE: u8 = 1;
         pub(super) const TOO_LATE: u8 = 2;
         pub(super) const EXITING: u8 = 3;
+    }
+
+    impl Watched {
+        fn now(&self) -> u64 {
+            self.start.elapsed().as_millis() as u64
+        }
     }
 
     /// Whether a signal insists on a request made {since} ago. A closing window
@@ -159,6 +174,8 @@ mod unix {
                     _writer: writer,
                     output: OpenOptions::new().write(true).open(NULL_DEVICE)?,
                 },
+                start: Instant::now(),
+                editing_until: AtomicU64::new(0),
                 news,
                 limit: limit
                     .and_then(|secs| secs.parse().ok())
@@ -174,11 +191,14 @@ mod unix {
             signals.set_nonblocking(true)?;
             let sender = Arc::new(sender);
             for signal in STOP_SIGNALS.into_iter().filter(|&s| !is_ignored(s)) {
-                let sender = Arc::clone(&sender);
-                // SAFETY: writes to a socket, which a signal handler may do.
+                let (sender, request) = (Arc::clone(&sender), request.clone());
+                // SAFETY: loads atomics, reads the clock and writes to a socket,
+                // which a signal handler may do.
                 unsafe {
                     register(signal, move || {
-                        let _ = (&*sender).write(&[signal as u8]);
+                        if signal != libc::SIGINT || !request.is_editing() {
+                            let _ = (&*sender).write(&[signal as u8]);
+                        }
                     })?;
                 }
             }
@@ -209,6 +229,24 @@ mod unix {
                 let (owner, own) = unsafe { (libc::tcgetpgrp(fd), libc::getpgrp()) };
                 owner >= 0 && owner != own
             })
+        }
+
+        /// While an editor has the terminal, Ctrl+C in it reaches this process
+        /// too unless the editor made it a key.
+        pub(crate) fn leave_interrupts_to_editor(&self, editing: bool) {
+            if let Some(watched) = &self.0.watched {
+                let until = if editing {
+                    u64::MAX
+                } else {
+                    watched.now() + LATE_INTERRUPT.as_millis() as u64
+                };
+                watched.editing_until.store(until, Ordering::Release);
+            }
+        }
+
+        fn is_editing(&self) -> bool {
+            let watched = self.0.watched.as_ref();
+            watched.is_some_and(|it| it.now() < it.editing_until.load(Ordering::Acquire))
         }
 
         pub(crate) fn requested_within(&self, limit: Duration) -> bool {
