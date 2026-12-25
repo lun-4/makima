@@ -44,7 +44,7 @@ const UNKNOWN: &str = "from_the_future";
 const NODE: &str = "node";
 const SCENARIOS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/scenarios");
 /// How many kinds of records the core reads.
-const KINDS: usize = 10;
+const KINDS: usize = 12;
 const ID: &str = "CiM7WjYTqWDzhkpJRaNin";
 const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/thread/journals.ts");
 const NEEDS_NODE: &str = "this test reads journals with TypeScript, and needs node 22.18 or newer";

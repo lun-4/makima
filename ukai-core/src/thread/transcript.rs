@@ -13,7 +13,7 @@ use crate::{
     out::Out,
     part::json,
     values::Raw,
-    wire::{Maybe, ModelSpent, TokensUsed, Told},
+    wire::{Maybe, ModelSpent, TokensUsed, Told, cost_of},
 };
 
 const UNREADABLE: &str = "a record does not decode";
@@ -149,10 +149,7 @@ impl Transcript {
                 output: spent.output,
                 cache_creation: spent.cache_creation,
                 cache_read: spent.cache_read,
-                cost: spent
-                    .cost
-                    .as_ref()
-                    .and_then(|cost| cost.text().parse().ok()),
+                cost: spent.cost(),
             },
         });
         let mut models: Vec<ModelUsage> = models.collect();
@@ -161,8 +158,7 @@ impl Transcript {
             let by_name = || (&one.provider, &one.id).cmp(&(&other.provider, &other.id));
             most_first.then_with(by_name)
         });
-        let costs = models.iter().filter_map(|model| model.spent.cost);
-        let cost = costs.reduce(|sum, cost| sum + cost);
+        let cost = cost_of(&self.models);
         let TokensUsed {
             input,
             output,

@@ -413,6 +413,11 @@ tagged! {
         "post" => Post { posted = "d": Posted },
         "state" => State { state = "d": StateRecord },
         "out" => Out { call = "id": String },
+        "usage" => Usage { models = "usage_by_model": Vec<ModelSpent> = default },
+        "meta" => Meta {
+            context_size: Option<u32>,
+            models = "usage_by_model": Vec<ModelSpent> = default,
+        },
         "title" => Title { title: String },
     }
 }
@@ -470,8 +475,20 @@ record! {
         pub(crate) cache_creation: u64 = default,
         pub(crate) cache_read: u64 = default,
         /// A number.
-        pub(crate) cost: Option<Raw>,
+        cost: Option<Raw>,
     }
+}
+
+impl ModelSpent {
+    /// Absent if nobody knows the price.
+    pub(crate) fn cost(&self) -> Option<f64> {
+        self.cost.as_ref()?.text().parse().ok()
+    }
+}
+
+pub(crate) fn cost_of(models: &[ModelSpent]) -> Option<f64> {
+    let costs = models.iter().filter_map(ModelSpent::cost);
+    costs.reduce(|sum, cost| sum + cost)
 }
 
 record! {
@@ -696,6 +713,7 @@ record! {
     #[derive(Clone, Debug, Eq, PartialEq)]
     pub(crate) struct TurnOutcome {
         pub(crate) turn_id: String,
+        pub(crate) context_size: Option<u32>,
         /// Only of a turn that failed.
         pub(crate) failure: Option<TurnFailure>,
     }
@@ -789,8 +807,6 @@ tagged! {
         "turn_complete" => AnswerDone {
             context_size: Option<u32>,
             context_window: u32 = default,
-            // A number.
-            cost: Option<Raw>,
         },
         "turn_outcome" => TurnDone { outcome: TurnOutcome },
         "compaction_started" => Compacting,
@@ -798,8 +814,6 @@ tagged! {
             status: String,
             error: Option<String>,
             context_size: Option<u32>,
-            // A number.
-            cost: Option<Raw>,
         },
         "retry" => Retry { attempt: u32, message: String },
         "control_error" => Refused { message: String },
@@ -2453,7 +2467,7 @@ mod tests {
     #[test_case(SessionEvent::BackgroundDone(finished()), Happening::JobDone { id: CALL.to_owned(), is_error: true, annotation: Some(MESSAGE.to_owned()), run: Some(ToolRun { duration_us: 7 }) } ; "a_job_that_ends")]
     #[test_case(SessionEvent::BackgroundLost { id: CALL.to_owned(), tool: NAME.to_owned(), reason: MESSAGE.to_owned() }, Happening::JobLost { id: CALL.to_owned(), reason: MESSAGE.to_owned() } ; "a_job_that_is_lost")]
     #[test_case(SessionEvent::CompactionStarted { strategy: NAME.to_owned(), context_size: 1, context_window: 2 }, Happening::Compacting ; "a_compaction")]
-    #[test_case(SessionEvent::CompactionDone { status: CompactionStatus::Failed, context_size: None, summary: None, error: Some(MESSAGE.to_owned()), cost: None, reported: true }, Happening::Compacted { status: "failed".to_owned(), error: Some(MESSAGE.to_owned()), context_size: None, cost: None } ; "a_compaction_that_ends")]
+    #[test_case(SessionEvent::CompactionDone { status: CompactionStatus::Failed, context_size: None, summary: None, error: Some(MESSAGE.to_owned()), cost: None, reported: true }, Happening::Compacted { status: "failed".to_owned(), error: Some(MESSAGE.to_owned()), context_size: None } ; "a_compaction_that_ends")]
     #[test_case(SessionEvent::Retry { attempt: 2, message: MESSAGE.to_owned(), delay_ms: 1 }, Happening::Retry { attempt: 2, message: MESSAGE.to_owned() } ; "a_retry")]
     #[test_case(SessionEvent::ControlError { message: MESSAGE.to_owned() }, Happening::Refused { message: MESSAGE.to_owned() } ; "a_refusal")]
     #[test_case(SessionEvent::QueueSettled, Happening::Unknown ; "nothing_to_show")]

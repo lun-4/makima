@@ -39,9 +39,9 @@ pub(crate) struct Setups {
     /// Those that an agent may use, by agent, once it was on screen.
     usable: BTreeMap<String, Raw>,
     /// Of the main agent, in tokens.
-    context: Context,
-    /// Of all agents since the thread was opened.
-    cost: f64,
+    window: u32,
+    /// While its turn runs, and more than the journal says.
+    size: Option<u32>,
     /// What the screen has is not all of this.
     is_changed: bool,
     told_agent: String,
@@ -75,7 +75,7 @@ struct NamedModel<'a> {
     id: &'a str,
 }
 
-#[derive(Clone, Copy, Default, Serialize)]
+#[derive(Serialize)]
 struct Context {
     size: u32,
     window: u32,
@@ -168,8 +168,8 @@ impl Setups {
                 tiers: None,
             },
             usable: BTreeMap::new(),
-            context: Context::default(),
-            cost: 0.0,
+            window: 0,
+            size: None,
             is_changed: true,
             told_agent: String::new(),
             told_views: String::new(),
@@ -187,7 +187,7 @@ impl Setups {
         if journal.root() == Some(&agent)
             && let Ok(AgentSetup { model, .. }) = from_str(config.text())
         {
-            self.context.window = model.context_window;
+            self.window = model.context_window;
         }
         self.configs.insert(agent, config);
     }
@@ -214,24 +214,19 @@ impl Setups {
 
     /// `SESSION_EVENT`, by `agent`.
     pub(crate) fn happened(&mut self, journal: &Journal, agent: &str, happening: &Happening) {
-        let (size, window, cost) = match happening {
+        if journal.root() != Some(agent) {
+            return;
+        }
+        match happening {
             Happening::AnswerDone {
                 context_size,
                 context_window,
-                cost,
-            } => (context_size, Some(*context_window), cost),
-            Happening::Compacted {
-                context_size, cost, ..
-            } => (context_size, None, cost),
-            _ => return,
-        };
-        let cost = cost
-            .as_ref()
-            .and_then(|cost| cost.text().parse::<f64>().ok());
-        self.cost += cost.unwrap_or_default();
-        if journal.root() == Some(agent) {
-            self.context.size = size.unwrap_or(self.context.size);
-            self.context.window = window.unwrap_or(self.context.window);
+            } => {
+                self.size = context_size.or(self.size);
+                self.window = *context_window;
+            }
+            Happening::Compacted { context_size, .. } => self.size = context_size.or(self.size),
+            _ => {}
         }
     }
 
@@ -256,6 +251,8 @@ impl Setups {
     /// The link is gone, and the next worker knows nothing of this client.
     pub(crate) fn lost(&mut self) {
         self.told_views.clear();
+        // The journal may have more by the time it is back.
+        self.size = None;
     }
 
     /// What the user changes, in the shape of `makima_protocol::config::ConfigureChange`.
@@ -327,8 +324,11 @@ impl Setups {
                 id: &mode.id,
                 label: mode.label.as_ref().unwrap_or(&mode.id),
             },
-            context: self.context,
-            cost: (self.cost > 0.0).then_some(self.cost),
+            context: Context {
+                size: self.size.unwrap_or(journal.context_size()),
+                window: self.window,
+            },
+            cost: journal.cost(),
             auto_scroll: true,
             closed: false,
         };
@@ -495,16 +495,17 @@ mod tests {
 
     #[test]
     fn plugins_hear_only_what_is_new_and_all_of_it_on_a_new_link() {
-        let (mut setups, journal) = (setups(true, &json!("off")), journal());
+        let (mut setups, mut journal) = (setups(true, &json!("off")), journal());
         assert!(setups.views(SESSION, &journal, false).is_some());
         assert_eq!(setups.views(SESSION, &journal, false), None);
-        let done = |cost: f64| {
-            known(
-                &json!({ "type": "turn_complete", "context_size": 5, "context_window": 200, "cost": cost }),
-            )
-        };
-        setups.happened(&journal, AGENT, &done(0.25));
-        setups.happened(&journal, OTHER, &done(0.5));
+        let done = known(
+            &json!({ "type": "turn_complete", "context_size": 5, "context_window": 200, "cost": 0.25 }),
+        );
+        setups.happened(&journal, AGENT, &done);
+        journal.read(
+            &mut Out::default(),
+            &spent("usage", &[0.25, 0.5]).to_string(),
+        );
         assert!(setups.views(SESSION, &journal, false).is_some());
         let agent = views(&setups).agents.remove(0);
         assert_eq!((agent.context.size, agent.context.window), (5, 200));
@@ -515,6 +516,35 @@ mod tests {
         assert_eq!(session.save_error.as_deref(), Some(TITLE));
         setups.lost();
         assert!(setups.views(SESSION, &journal, false).is_some());
+    }
+
+    fn spent(kind: &str, costs: &[f64]) -> Value {
+        let models = costs.iter().enumerate().map(|(index, cost)| {
+            json!({ "provider": "mock", "id": index.to_string(), "input": 1, "output": 1, "cost": cost })
+        });
+        json!({ "t": kind, "token_usage": {}, "usage_by_model": models.collect::<Vec<_>>(),
+            "context_size": 7, "title": TITLE })
+    }
+
+    /// No event says again what was before.
+    #[test]
+    fn a_thread_that_is_opened_again_has_what_it_cost() {
+        let (mut setups, mut journal) = (setups(true, &json!("off")), journal());
+        let mut reads = |record: &Value| {
+            journal.read(&mut Out::default(), &record.to_string());
+            setups.views(SESSION, &journal, false);
+            let agent = views(&setups).agents.remove(0);
+            (agent.context.size, agent.cost)
+        };
+        assert_eq!(reads(&spent("meta", &[0.25])), (7, Some(0.25)));
+        assert_eq!(reads(&spent("usage", &[0.25, 0.5])).1, Some(0.75));
+        let turn = |agent: &str, size: u32| {
+            let outcome = json!({ "turn_id": "turn", "context_size": size });
+            let change = json!({ "kind": "turn", "result": { "outcome": outcome } });
+            json!({ "t": "state", "d": { "agent": agent, "generation": 0, "change": change } })
+        };
+        assert_eq!(reads(&turn(AGENT, 9)).0, 9);
+        assert_eq!(reads(&turn(OTHER, 11)).0, 9);
     }
 
     #[test]

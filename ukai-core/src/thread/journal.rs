@@ -19,7 +19,7 @@ use crate::{
     view::Agent,
     wire::{
         AgentRecord, Block, Change as StateChange, JobCall, JobResult, Maybe, Message, ModeName,
-        ModelName, Picture, PlanEntry, Record, Thinking, TurnOutcome,
+        ModelName, Picture, PlanEntry, Record, Thinking, TurnOutcome, cost_of,
     },
 };
 
@@ -212,6 +212,10 @@ pub(crate) struct Journal {
     jobs: BTreeMap<String, Job>,
     /// The plan of each agent, which is a [`PlanEntry`].
     plans: BTreeMap<String, Raw>,
+    /// Of all agents, if the prices are known.
+    cost: Option<f64>,
+    /// Of the main agent when its last turn ended, in tokens.
+    context_size: u32,
 }
 
 impl Journal {
@@ -222,6 +226,14 @@ impl Journal {
     /// Absent until the thread has one of its own.
     pub(crate) fn title(&self) -> Option<&str> {
         self.title.as_deref()
+    }
+
+    pub(crate) fn cost(&self) -> Option<f64> {
+        self.cost
+    }
+
+    pub(crate) fn context_size(&self) -> u32 {
+        self.context_size
     }
 
     /// Every agent that said something, the main one first.
@@ -465,6 +477,14 @@ impl Journal {
                 change.calls.push(call);
             }
             Record::Title { title } => self.title = Some(title),
+            Record::Usage { models } => self.cost = cost_of(&models),
+            Record::Meta {
+                context_size,
+                models,
+            } => {
+                self.cost = cost_of(&models);
+                self.context_size = context_size.unwrap_or_default();
+            }
             Record::Unknown => {}
         }
     }
@@ -473,6 +493,9 @@ impl Journal {
         match now {
             StateChange::Turn { result } => {
                 let outcome = result.outcome;
+                if self.root.as_ref() == Some(&agent) {
+                    self.context_size = outcome.context_size.unwrap_or(self.context_size);
+                }
                 let conversation = self.of(&agent);
                 conversation.failure = outcome.reason().map(str::to_owned);
                 conversation.outcome = Some(outcome.clone());
