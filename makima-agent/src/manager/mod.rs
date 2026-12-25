@@ -23,9 +23,11 @@ use crate::test_util::Checkpoints;
 pub use test_support::ManagerCheckpoint;
 mod activation;
 mod calls;
+mod limiter;
 mod managed;
 mod types;
 mod work;
+use limiter::TurnLimiter;
 pub(crate) use managed::{
     LeaseInner, PromptWaitInner, enter_managed_compaction, enter_managed_turn, manage_execution,
 };
@@ -55,7 +57,7 @@ use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::task::Poll;
 use std::time::Duration;
 
-use async_lock::{RwLock, Semaphore};
+use async_lock::RwLock;
 use event_listener::{Event, EventListener};
 use makima_providers::{Message, ModelId, TokenUsage, provider::BoxFuture};
 use tracing::warn;
@@ -457,7 +459,7 @@ pub(crate) struct ManagerInner {
     activation_completion: Arc<RwLock<()>>,
     cleanup_tasks: Mutex<Vec<RetainedTask>>,
     tool_completions: Mutex<Vec<(AgentId, RetainedTask)>>,
-    limiter: Arc<Semaphore>,
+    limiter: Arc<TurnLimiter>,
     watchers: Mutex<WatcherRegistry>,
     next_watcher: AtomicU64,
     shutdown: AtomicBool,
@@ -503,7 +505,7 @@ impl AgentManagerHandle {
             generation: NEXT_MANAGER_GENERATION.fetch_add(1, Ordering::Relaxed),
             tool_attachments: AtomicBool::new(false),
             plugin_session: Mutex::new(None),
-            limiter: Arc::new(Semaphore::new(limits.max_concurrent_agent_turns)),
+            limiter: Arc::new(TurnLimiter::new(limits.max_concurrent_agent_turns)),
             limits,
             work: WorkLedger::new(limits),
             restored_delivery_work: Mutex::new(HashMap::new()),
