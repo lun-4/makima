@@ -952,6 +952,49 @@ impl OffloadBackend for SlowBackend {
     }
 }
 
+/// Esc on a batch cancels the calls in it, and what they printed until then is
+/// part of its reply.
+#[cfg(unix)]
+#[test]
+fn cancelled_batch_keeps_the_partial_output_of_its_bash() {
+    let (reg, host) = builtins_host();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ctx, _session) = offload_ctx(&host, &disk_store(dir.path()));
+    ctx.registry = Arc::clone(&reg);
+    ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
+    let (trigger, token) = makima_agent::CancelToken::new();
+    ctx.cancel = token;
+    let command =
+        format!("printf '%*s\\n' {BASH_CANCEL_OUTPUT_BYTES} '' | tr ' ' q; kill -STOP $$");
+    let input = json!({ "tool_calls": [
+        { "tool": "bash", "parameters": { "command": command } },
+    ] });
+    let batch = smol::spawn(async move {
+        run_as(
+            BASH_CANCEL_ID.to_owned(),
+            "batch",
+            &input,
+            &ctx,
+            CallOrigin::Model,
+        )
+        .await
+    });
+    // bash opens its log when Lua has more output than a reply may hold.
+    poll_until_within(CANCEL_TEST_TIMEOUT, "bash must print", || {
+        std::fs::read_dir(dir.path()).unwrap().next().map(drop)
+    });
+
+    trigger.cancel();
+
+    let output = block_on(batch).output.as_text().to_string();
+    assert!(output.contains("qqqq"), "{output}");
+    let marker = output
+        .lines()
+        .find(|line| line.starts_with(BASH_PARTIAL_MARKER_HEAD))
+        .unwrap_or_else(|| panic!("no partial marker: {output}"));
+    assert_partial_marker(marker);
+}
+
 const CODE_EXECUTION_BLOCKED_TOOL: &str = "blocked_interpreter_child";
 
 const CODE_EXECUTION_CANCEL_BODY: &str = "first\nsecond\nthird\nfourth";

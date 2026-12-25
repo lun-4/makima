@@ -552,7 +552,7 @@ async fn call_tool(
     let _guard = CallGuard::new(call);
     drop(ctx);
     let done = tool_dispatch::run(&name, &input_json, &tctx).await;
-    try_pair!(invocation.validate(&lua));
+    try_pair!(invocation.validate_result(&lua));
     Ok(pair(interpreter_bridge::flatten(&done)))
 }
 
