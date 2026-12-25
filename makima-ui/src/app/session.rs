@@ -803,7 +803,6 @@ mod tests {
             prompt: None,
             model: None,
             opts: None,
-            cancel: None,
         };
         assert_eq!(app.resolve_or_create_chat(&info), index);
         assert_eq!(app.chats.len(), chat_count);
@@ -861,7 +860,6 @@ mod tests {
             prompt: None,
             model: None,
             opts: None,
-            cancel: None,
         };
         app.display_post(
             Some(&info),

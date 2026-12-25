@@ -340,6 +340,12 @@ impl SessionPersistence {
         Self(writer)
     }
 
+    /// See [`SessionWriter::liveness`].
+    #[cfg(debug_assertions)]
+    pub fn liveness(&self) -> impl Fn() -> bool + use<> {
+        self.0.liveness()
+    }
+
     pub async fn drain(&self) -> Result<(), OpenSessionError> {
         Ok(self.0.drain().await?)
     }

@@ -1,7 +1,9 @@
 use super::*;
 use makima_agent::ModeId;
 use makima_agent::session::recovery::{OpenSessionError, continuation_notice};
+use makima_commands::{CommandOutcome, InputDispatch};
 use makima_domain::{ModelSelectionPatch, ModelSettingsPatch};
+use makima_lua::test_support::PluginHostTestExt;
 use makima_providers::PreparedProvider;
 use makima_storage::session_state::{StoredCall, StoredCallOp};
 use makima_storage::sessions::{SessionError, journal_records};
@@ -1168,6 +1170,136 @@ fn typing_is_saved_at_once_when_left(leave: fn(&mut EventLoop<'_>) -> Option<Ses
         assert_eq!(saved.meta.input_draft.as_deref(), Some(DRAFT));
         closed.into_iter().for_each(release_runtime);
     });
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Subagent {
+    None,
+    Finished,
+    AtWork,
+}
+
+/// Lets a plugin of {host} spawn a subagent of the first tab, and waits until
+/// it is as far as {subagent} says.
+fn run_subagent(event_loop: &mut EventLoop<'_>, host: &PluginHost, subagent: Subagent) {
+    const COMMAND: &str = "/run-subagent";
+    let wait = match subagent {
+        Subagent::None => return,
+        Subagent::Finished => "assert(ticket:wait(ctx))",
+        Subagent::AtWork => "",
+    };
+    host.event_handle()
+        .install_orchestration_services(event_loop.orchestration.clone());
+    host.load_source(
+        "runs_a_subagent",
+        &format!(
+            r#"
+            makima.api.register_command({{
+                name = "{COMMAND}", tui_only = false,
+                handler = function(_, ctx)
+                    local child = assert(makima.agent.spawn(ctx, {{ inherit_provider = true }}))
+                    local ticket = assert(child:send(ctx, "{STARTUP_PROMPT}", {{ when = "idle" }}))
+                    {wait}
+                end,
+            }})
+            "#
+        ),
+    )
+    .unwrap();
+    event_loop.sync_orchestration();
+    let dispatched = smol::block_on(
+        event_loop
+            .ctx
+            .command_runtime
+            .registry
+            .dispatch_input(&event_loop.sessions[0].app.command_target, COMMAND.into()),
+    );
+    assert!(
+        matches!(
+            dispatched,
+            InputDispatch::Dispatched(CommandOutcome::Completed)
+        ),
+        "{dispatched:?}"
+    );
+    let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
+    let actor = manager.actor(subagent_of(&manager, root)).unwrap();
+    let there = smol::block_on(poll_until(HANG_GUARD, || {
+        let working = actor.snapshot().active_turn.is_some();
+        (working == (subagent == Subagent::AtWork)).then_some(())
+    }));
+    assert!(there.is_some());
+}
+
+/// The plugin that spawned the subagent has dropped its handle, so only the
+/// manager still leads to it.
+#[test]
+fn cancel_reaches_a_subagent_no_plugin_holds() {
+    let harness = RuntimeHarness::new();
+    run_event_loop_with_host(
+        harness,
+        |harness| harness.runtime(harness.session()),
+        |event_loop, host| {
+            run_subagent(event_loop, host, Subagent::AtWork);
+            host.collect_garbage_for_test().unwrap();
+            let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
+            let child = subagent_of(&manager, root);
+
+            manager.cancel_agent(child).unwrap();
+
+            let outcome = smol::block_on(poll_until(HANG_GUARD, || {
+                manager.actor(child).unwrap().snapshot().latest
+            }));
+            assert!(matches!(outcome, Some(TurnOutcome::Cancelled { .. })));
+        },
+    );
+}
+
+fn subagent_of(manager: &makima_agent::AgentManagerHandle, root: AgentId) -> AgentId {
+    let nodes = manager.snapshot();
+    let child = nodes.iter().find(|node| node.parent_id == Some(root));
+    child.unwrap().agent_id
+}
+
+/// A reload hands its tabs over as snapshots and drops the old plugin host.
+/// The views published last lead back to the old session, whose agents hold
+/// handles of that host, and nothing of the two may keep the other. Its tasks
+/// end on the executor, some after the host is gone.
+#[test_case(Subagent::None; "without_subagent")]
+#[test_case(Subagent::Finished; "with_a_finished_subagent")]
+#[test_case(Subagent::AtWork; "with_a_subagent_at_work")]
+fn reload_ends_the_old_session(subagent: Subagent) {
+    let mut harness = RuntimeHarness::new();
+    let _requests = (subagent == Subagent::Finished).then(|| answer_every_request(&mut harness));
+    let runtime = harness.runtime(harness.session_with_message());
+    let mut terminal = test_tty();
+    let mut event_loop = event_loop_on(&mut harness, runtime, &mut terminal);
+    run_subagent(&mut event_loop, &harness._host, subagent);
+    event_loop.publish_views();
+    let old = &event_loop.sessions[0];
+    let writer_lives = old.checkpoint.liveness();
+    let journal = Arc::downgrade(&old.handles.manager_and_root().0.journal());
+    event_loop.sessions[0].app.exit_request = ExitRequest::Reload;
+
+    let report = event_loop.shutdown();
+    assert_eq!(report.tabs.len(), 1);
+    drop((report, harness));
+
+    let ended = smol::block_on(poll_until(HANG_GUARD, || {
+        (journal.strong_count() == 0 && !writer_lives()).then_some(())
+    }));
+    assert!(ended.is_some(), "{} still hold it", journal.strong_count());
+}
+
+fn answer_every_request(harness: &mut RuntimeHarness) -> flume::Receiver<ModelId> {
+    let ctx = harness.ctx.as_mut().unwrap();
+    let (requests, received) = flume::unbounded();
+    let provider = AnsweringProvider {
+        requests,
+        usage: TokenUsage::default(),
+    };
+    let model = ctx.model_slot.load().model.clone();
+    ctx.model_slot = ProviderSlot::new(model, Arc::new(provider)).0;
+    received
 }
 
 /// The last keys before a reload are in no log yet.

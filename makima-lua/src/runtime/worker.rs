@@ -355,6 +355,9 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                         ),
                     )
                     .await;
+                    // Other threads drop registry keys without the VM. That only
+                    // notes them down, and their values end here.
+                    rt.lua.expire_registry_values();
                     let msg = match next {
                         Ok(Some(m)) => m,
                         Ok(None) => {
@@ -757,7 +760,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             let func = handle
                                 .as_ref()
                                 .and_then(resolve_root_buf)
-                                .and_then(|root| crate::api::ui::buf::click_fn(&root));
+                                .and_then(|root| crate::api::ui::buf::click_fn(&rt.lua, &root));
                             let (Some(handle), Some(func)) = (handle, func) else {
                                 // No handle, or a buf without a click handler
                                 // (some plugins wire clicks only in restore):
@@ -1146,6 +1149,11 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
             // pending call that is dropped may leave some that holds the VM.
             drop(ex);
             drop(rt);
+            drop((gate, callbacks, mutable_gate, tool_calls));
+            // The VM is closed. What was sent since the last drain would stay
+            // queued as long as a handle lives, and an event holds its agent.
+            for _ in rx.drain() {}
+            for _ in prio_rx.drain() {}
         })
         .map_err(|e| PluginError::Io {
             path: PathBuf::from("lua-thread"),

@@ -362,6 +362,41 @@ fn shutdown_releases_the_lease_of_a_runtime_still_retiring() {
     }
 }
 
+/// The plugin host keeps the orchestration beyond the shutdown. So the session
+/// only ends here if the task that stops it ran to its end. The coordinator can
+/// hold it for a moment after it has answered.
+#[test]
+fn shutdown_waits_until_a_replaced_session_has_ended() {
+    let (unstick, stuck) = flume::bounded::<()>(0);
+    let mut harness = RuntimeHarness::new();
+    let old = runtime_with_stuck_drain(&harness, stuck);
+    let prepared = harness.prepare();
+    let storage = harness.ctx().storage.clone();
+    let id = old.id();
+    let journal = Arc::downgrade(&old.handles.manager_and_root().0.journal());
+    let mut terminal = test_tty();
+    let mut event_loop = event_loop_on(&mut harness, old, &mut terminal);
+    let _host_keeps = Arc::clone(&event_loop.orchestration);
+    event_loop.sync_orchestration();
+    event_loop.replace_prepared_runtime(0, prepared).unwrap();
+    let (manager, root) = event_loop.sessions[0].handles.manager_and_root();
+    let on_screen = manager.reference(root);
+    drop(manager);
+    let unsticks = std::thread::spawn(move || {
+        let shutting_down = || on_screen.validate_live().is_err().then_some(());
+        let seen = smol::block_on(poll_until(HANG_GUARD, shutting_down));
+        drop(unstick);
+        seen
+    });
+
+    event_loop.shutdown();
+
+    assert!(session_lock::held(&storage, &id).is_none());
+    assert!(unsticks.join().unwrap().is_some());
+    let ended = || (journal.strong_count() == 0).then_some(());
+    assert!(smol::block_on(poll_until(HANG_GUARD, ended)).is_some());
+}
+
 /// Shutdown keeps each held lease beating until the writers drained and the
 /// saves flushed, and a writer that never drains takes no time from the
 /// saves: this one lands only after the lease beat twice.

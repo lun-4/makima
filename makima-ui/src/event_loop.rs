@@ -994,6 +994,7 @@ impl<'t> EventLoop<'t> {
 
     /// Runs {work}, which stops a runtime and releases its lease, off the
     /// loop; shutdown waits for it instead of exiting with the lease held.
+    /// The runtime was live until then, so the tabs still had it registered.
     /// A retired {writer} that still holds unsaved records keeps retrying
     /// them, and shutdown reports them.
     fn retire_in_background(
@@ -1004,6 +1005,13 @@ impl<'t> EventLoop<'t> {
         self.retiring.retain(|(task, writer)| {
             !task.is_finished() || writer.as_ref().is_some_and(has_unsaved)
         });
+        let orchestration = Arc::clone(&self.orchestration);
+        // It may hold a whole runtime, which is too big to nest by value.
+        let work = Box::pin(work);
+        let work = async move {
+            work.await;
+            orchestration.forget_stopped();
+        };
         self.retiring.push((smol::spawn(work), writer));
     }
 
