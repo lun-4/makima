@@ -1318,6 +1318,8 @@ impl SessionJournal {
         let mut state = self.lock();
         state.held = false;
         Self::emit_unwritten(&mut state);
+        drop(state);
+        self.conversion_changed.notify(usize::MAX);
     }
 
     pub fn bind_writer(&self, writer: SessionWriter) -> Result<(), JournalError> {

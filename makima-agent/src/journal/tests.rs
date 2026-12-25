@@ -1,6 +1,6 @@
 use super::{
-    Draft, JournalChange, JournalCommit, JournalError, SessionJournal, SessionJournalSnapshot,
-    restored_preview_bytes,
+    Draft, JournalChange, JournalCommit, JournalError, JournalMessage, SessionJournal,
+    SessionJournalSnapshot, restored_preview_bytes,
 };
 use crate::actor::{
     ChildDelivery, DeliveryRejection, MAX_PENDING_DELIVERIES, TurnProvenance, TurnResult,
@@ -307,6 +307,43 @@ fn unsaved_session_keeps_the_draft_of_every_chat(reopened: bool) {
     let projection = reopened.projection();
     assert_eq!(projection.draft(None).map(Draft::text), Some(FIRST));
     assert_eq!(projection.draft(Some(child)).map(Draft::text), Some(SECOND));
+}
+
+/// The writer answers whoever subscribes at the same moment as the session
+/// stops being held.
+#[test]
+fn whoever_subscribes_to_a_held_session_gets_what_is_held() {
+    const TRIES: usize = 200;
+    let dir = tempfile::tempdir().unwrap();
+    let storage = StateDir::from_path(dir.path().to_path_buf());
+    smol::block_on(async {
+        for _ in 0..TRIES {
+            let mut session = StoredSession::new(ModelId::new("test", "test"), "/test");
+            session.bind_root_id(AgentId::generate()).unwrap();
+            let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
+            journal.hold(Vec::new());
+            let writer = SessionWriter::open_session(&storage, &session).unwrap();
+            journal.bind_writer(writer).unwrap();
+            journal.set_draft(MakimaId::generate(), None, Some(FIRST.into()), None);
+            let mut replayed = String::new();
+            let mut subscribing = Box::pin(journal.subscribe(None, &(), |message| {
+                if let JournalMessage::Stored { record, .. } = message {
+                    replayed += &record;
+                }
+            }));
+            let early = poll_once(&mut subscribing).await;
+
+            journal.save_held();
+
+            let mut live = match early {
+                Some(live) => live.unwrap(),
+                None => subscribing.as_mut().await.unwrap(),
+            };
+            drop(subscribing);
+            assert!(replayed.contains(FIRST), "{replayed}");
+            assert!(matches!(live.next().await, JournalMessage::Saved { .. }));
+        }
+    });
 }
 
 /// Drafts wait in the journal until it has a writer, the last one of each

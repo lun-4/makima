@@ -101,12 +101,13 @@ struct FeedStart {
 impl JournalFeed {
     /// Answers the ord after the last saved record once all records installed
     /// before this call are saved. `None` while an atomic write is under way:
-    /// its record may be stored already without being installed. With the
+    /// its record may be stored already without being installed. Also while the
+    /// session is held, whose records the writer does not have. With the
     /// number of those records that still wait here.
     fn mark(&self) -> Option<(Receipt, u64)> {
         let _publication = self.journal.try_publication_read()?;
         let state = self.journal.lock();
-        if SessionJournal::revision_pending(&state) {
+        if state.held || SessionJournal::revision_pending(&state) {
             return None;
         }
         let waiting = self.records.len() as u64;
@@ -274,7 +275,7 @@ impl SessionJournal {
 
     async fn watch(self: &Arc<Self>) -> (JournalFeed, FeedStart) {
         let publication = self.publication_read().await;
-        let (records, snapshot, marked) = loop {
+        let (records, snapshot, held, marked) = loop {
             let progress = self.listen_for_progress();
             {
                 let mut state = self.lock();
@@ -286,7 +287,7 @@ impl SessionJournal {
                         let mark = writer.mark();
                         (writer, mark)
                     });
-                    break (records, Arc::clone(&state.ready), marked);
+                    break (records, Arc::clone(&state.ready), state.held, marked);
                 }
             }
             progress.await;
@@ -297,8 +298,10 @@ impl SessionJournal {
             Some((writer, mark)) => self.saved(mark).await.map(|ack| (writer, ack.next_ord)),
             None => None,
         };
-        let is_unsaved = persistent && marked.is_none();
-        let stored = marked.filter(|(_, next_ord)| *next_ord > 0);
+        let is_unsaved = persistent && (held || marked.is_none());
+        // The mark of a session that was held may be answered only when the store
+        // has it, and not yet what was held.
+        let stored = marked.filter(|(_, next_ord)| !held && *next_ord > 0);
         let feed = JournalFeed {
             journal: Arc::clone(self),
             records,
