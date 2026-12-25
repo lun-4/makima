@@ -984,13 +984,13 @@ fn generic_terminal_waits_for_writer_receipt_before_end() {
         assert!(
             !events
                 .try_iter()
-                .any(|event| matches!(event, crate::ActorEvent::End(_)))
+                .any(|event| matches!(event, crate::ActorEvent::End { .. }))
         );
         drop(release);
         ticket.wait_result().await;
         while !matches!(
             events.recv_async().await.unwrap(),
-            crate::ActorEvent::End(_)
+            crate::ActorEvent::End { .. }
         ) {}
         manager.shutdown(HANG_GUARD).await;
     });
@@ -1953,7 +1953,7 @@ fn root_cancelled_before_managed_admission_has_no_start_and_resolves_end() {
             .iter()
             .any(|event| matches!(event, crate::ActorEvent::Start { .. }))
     );
-    assert_eq!(retained.iter().filter(|event| matches!(event, crate::ActorEvent::End(result) if result.outcome.turn_id() == turn_id)).count(), 1);
+    assert_eq!(retained.iter().filter(|event| matches!(event, crate::ActorEvent::End { result, .. } if result.outcome.turn_id() == turn_id)).count(), 1);
     assert!(entered_rx.is_empty());
 }
 
@@ -2744,7 +2744,7 @@ fn idle_guard_allows_idle_live_child(abort: bool, explicit: bool) {
                     );
                     executed.push(child_ticket.turn_id());
                 }
-                crate::ActorEvent::End(result) => ended.push(result.outcome.turn_id()),
+                crate::ActorEvent::End { result, .. } => ended.push(result.outcome.turn_id()),
                 crate::ActorEvent::Idle { .. }
                     if ended.len() == expected.len() && !executed.is_empty() =>
                 {
@@ -5155,7 +5155,7 @@ fn suspend_preserves_active_and_queued_root_and_child_admissions(
             !events
                 .events
                 .try_iter()
-                .any(|(_, event)| matches!(event, crate::ActorEvent::End(_)))
+                .any(|(_, event)| matches!(event, crate::ActorEvent::End { .. }))
         );
         let mut session = Session::new(ModelId::new("test", "model"), ".");
         session.bind_root_id(root.id()).unwrap();
@@ -5641,7 +5641,7 @@ fn closing_active_child_retains_identity_quota_after_runner_finishes() {
         let outcome = ticket.wait().await;
         yield_until(|| manager.runner_finished(child.id()).unwrap()).await;
         assert!(
-            matches!(events.try_recv().unwrap(), crate::ActorEvent::End(result) if result.outcome == outcome)
+            matches!(events.try_recv().unwrap(), crate::ActorEvent::End { result, .. } if result.outcome == outcome)
         );
         assert!(matches!(
             events.try_recv().unwrap(),
@@ -6406,7 +6406,7 @@ fn managed_delivery_wait_capacity_one_drains_into_active_parent_once() {
                     );
                     executed.push(event.delivery.result.outcome.turn_id());
                 }
-                crate::ActorEvent::End(result) => {
+                crate::ActorEvent::End { result, .. } => {
                     let turn_id = result.outcome.turn_id();
                     end_ids.push(turn_id);
                     if turn_id == user.turn_id() {
@@ -6569,12 +6569,8 @@ fn moved_call_retires_only_its_suspension(stop: bool) {
         };
         let other = observe();
         let call = crate::CallScope::new(
-            "call".into(),
-            "task_wait".into(),
-            String::new(),
-            None,
+            crate::calls::ModelCall::stub("call", "task_wait"),
             &CancelToken::none(),
-            None,
         );
         let mut wait = Box::pin(observe().wait_for_call(&call));
         rx.recv_async().await.unwrap(); // The child holds the only permit.

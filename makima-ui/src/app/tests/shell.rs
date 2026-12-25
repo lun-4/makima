@@ -31,7 +31,7 @@ fn agent_error_preserves_shell_and_child_tools() {
         command: "true".into(),
     });
     app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
-        id: "agent-tool".into(),
+        call: "agent-tool".into(),
         tool: "read".into(),
         summary: "reading".into(),
         annotation: None,
@@ -39,10 +39,11 @@ fn agent_error_preserves_shell_and_child_tools() {
         raw_input: None,
         output: None,
         render_header: None,
+        children: None,
     }))));
     app.update(subagent_msg(
         AgentEvent::ToolStart(Box::new(ToolStartEvent {
-            id: "child-tool".into(),
+            call: "child-tool".into(),
             tool: "read".into(),
             summary: "reading".into(),
             annotation: None,
@@ -50,6 +51,7 @@ fn agent_error_preserves_shell_and_child_tools() {
             raw_input: None,
             output: None,
             render_header: None,
+            children: None,
         })),
         "task1",
         Some("research"),
@@ -82,7 +84,7 @@ fn parent_done_preserves_shell_and_same_id_child_tool() {
     });
     app.update(subagent_msg(
         AgentEvent::ToolStart(Box::new(ToolStartEvent {
-            id: id.clone(),
+            call: id.clone().into(),
             tool: "read".into(),
             summary: "reading".into(),
             annotation: None,
@@ -90,6 +92,7 @@ fn parent_done_preserves_shell_and_same_id_child_tool() {
             raw_input: None,
             output: None,
             render_header: None,
+            children: None,
         })),
         "task1",
         Some("research"),

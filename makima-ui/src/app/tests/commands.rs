@@ -185,12 +185,12 @@ fn completion_notice_navigates_to_child(
             .unwrap();
         app.update(mouse_event(
             MouseEventKind::Down(MouseButton::Left),
-            area.x,
+            area.x + 1,
             action_row,
         ));
         app.update(mouse_event(
             MouseEventKind::Up(MouseButton::Left),
-            area.x,
+            area.x + 1,
             action_row,
         ));
     } else {

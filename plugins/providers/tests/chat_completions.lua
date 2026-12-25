@@ -133,6 +133,21 @@ t.case("stream_tool_calls_by_wire_index", function()
   t.eq(result.stop_reason, "tool_use")
 end)
 
+t.case("announced_id_stays_when_the_server_names_another_later", function()
+  local emit, events = t.recorder()
+  local result = assert(chat.stream(
+    sse({
+      { choices = { { delta = { tool_calls = { { index = 0, ["function"] = { name = "bash" } } } } } } },
+      {
+        choices = { { delta = { tool_calls = { { index = 0, id = "late", ["function"] = { arguments = "{}" } } } } } },
+      },
+      { choices = { { finish_reason = "tool_calls", delta = {} } } },
+    }),
+    emit
+  ))
+  t.eq(result.message.content[1].id, events[1].id)
+end)
+
 t.case("unnamed_tool_call_gets_minted_id", function()
   local result = assert(
     chat.stream(

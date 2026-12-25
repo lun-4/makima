@@ -1,5 +1,7 @@
 use super::bar::{entry, show_bar};
 use super::*;
+use crate::components::ToolStatus;
+use makima_agent::CallRef;
 use makima_lua::BarScope;
 use test_case::test_case;
 
@@ -13,6 +15,7 @@ const MAIN_NAMED: &str = "agent ";
 const MODEL_NAMED: &str = "agent named by the model: ";
 const BOTTOM_BAR_HANDLE: u32 = 1;
 const BOTTOM_BAR_TEXT: &str = "BOTTOMBAR";
+const STALE_RUN: u64 = 99;
 
 #[test]
 fn permission_deferred_while_typing() {
@@ -795,7 +798,7 @@ fn a_running_tool_hints_the_background_key_until_it_moves() {
     );
 
     app.update(agent_msg(AgentEvent::ToolMoved {
-        id: "call_hint".into(),
+        call: "call_hint".into(),
         tool: "bash".into(),
         summary: "call_hint".into(),
     }));
@@ -809,7 +812,7 @@ fn a_running_tool_hints_the_background_key_until_it_moves() {
 fn a_moved_call_appears_in_tasks_until_it_finishes() {
     let mut app = test_app();
     app.update(agent_msg(AgentEvent::ToolMoved {
-        id: "call_moved".into(),
+        call: "call_moved".into(),
         tool: "bash".into(),
         summary: "cargo test".into(),
     }));
@@ -822,17 +825,17 @@ fn a_moved_call_appears_in_tasks_until_it_finishes() {
     assert_eq!(entry.name, "cargo test");
     assert_eq!(entry.finished, Some(false), "a running call spins");
 
-    app.update(agent_msg(AgentEvent::BackgroundDone(Box::new(
-        ToolDoneEvent {
-            id: "call_moved".into(),
-            tool: "bash".into(),
-            output: ToolOutput::Plain("done".into()),
-            is_error: false,
-            annotation: None,
-            written_path: None,
-            run: None,
-        },
-    ))));
+    app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
+        call: "call_moved".into(),
+        tool: "bash".into(),
+        output: ToolOutput::Plain("done".into()),
+        is_error: false,
+        annotation: None,
+        written_path: None,
+        run: None,
+        cut_short: false,
+        answers: Answers::Background,
+    }))));
 
     let entry = app
         .task_entries()
@@ -846,15 +849,15 @@ fn a_moved_call_appears_in_tasks_until_it_finishes() {
 fn a_lost_background_call_reads_as_failed() {
     let mut app = test_app();
     app.update(agent_msg(AgentEvent::ToolMoved {
-        id: "call_lost".into(),
+        call: "call_lost".into(),
         tool: "bash".into(),
         summary: "cargo test".into(),
     }));
-    app.update(agent_msg(AgentEvent::BackgroundLost {
-        id: "call_lost".into(),
-        tool: "bash".into(),
-        reason: "worker died".into(),
-    }));
+    let lost = ToolDoneEvent {
+        answers: Answers::Background,
+        ..ToolDoneEvent::failed("call_lost", "bash".into(), "worker died")
+    };
+    app.update(agent_msg(AgentEvent::ToolDone(Box::new(lost))));
 
     let entry = app
         .task_entries()
@@ -880,7 +883,7 @@ fn background_calls_nest_under_their_agent() {
         info.parent_agent_id = Some(root);
         app.update(Msg::Agent(Box::new(Envelope {
             event: AgentEvent::ToolMoved {
-                id: format!("call_{index}"),
+                call: format!("call_{index}").into(),
                 tool: "bash".into(),
                 summary: command.into(),
             },
@@ -911,7 +914,7 @@ fn background_calls_nest_under_their_agent() {
 fn selecting_a_background_task_row_renders_its_chat() {
     let mut app = test_app();
     app.update(agent_msg(AgentEvent::ToolMoved {
-        id: "call_moved".into(),
+        call: "call_moved".into(),
         tool: "bash".into(),
         summary: "cargo test".into(),
     }));
@@ -925,4 +928,147 @@ fn selecting_a_background_task_row_renders_its_chat() {
         .expect("the moved call is listed");
     app.task_picker.select(index);
     assert_eq!(app.resolve_render_chat(), 0);
+}
+
+/// Where the prompt of a call is when the call stops waiting for the answer.
+#[derive(Clone, Copy)]
+enum Prompt {
+    Open,
+    /// Until the user stops typing.
+    Queued,
+    /// By the user, until the next submit.
+    PutOff,
+}
+
+/// The run that asked can be gone by then, as after a cancel.
+#[test_case(Prompt::Open, 1 ; "open")]
+#[test_case(Prompt::Queued, 1 ; "queued")]
+#[test_case(Prompt::PutOff, 1 ; "put_off")]
+#[test_case(Prompt::Open, STALE_RUN ; "open_of_an_old_run")]
+#[test_case(Prompt::Queued, STALE_RUN ; "queued_of_an_old_run")]
+fn a_withdrawn_prompt_goes_and_the_next_one_stays(prompt: Prompt, run: u64) {
+    let mut app = streaming_app();
+    if matches!(prompt, Prompt::Queued) {
+        app.last_input = Some(Instant::now());
+    }
+    let (gone, stays) = (bash_perm_demand(), bash_perm_demand());
+    let ask_of = |demand: &InputDemand| demand.perm.as_ref().unwrap().ask.clone();
+    let (gone_ask, stays_ask) = (ask_of(&gone), ask_of(&stays));
+    app.begin_input_demand(gone);
+    if matches!(prompt, Prompt::PutOff) {
+        assert!(app.defer_active_input());
+    }
+    app.begin_input_demand(stays);
+
+    let withdrawn = AgentEvent::PermissionWithdrawn {
+        call: "call".into(),
+        ask: gone_ask,
+    };
+    app.update(agent_msg_with_run_id(withdrawn, run));
+    app.last_input = None;
+    let _ = app.tick();
+    assert!(app.input_queue.is_empty());
+    assert!(app.permission_active());
+    assert_eq!(app.permission_prompt.answer_key(), Some(&stays_ask));
+}
+
+/// What the turn that made a call does after the call moved.
+#[derive(Clone, Copy)]
+enum TurnEnds {
+    Done,
+    Failed,
+    Cancelled,
+}
+
+/// The color of a row is all that tells its state, so a call that runs on after
+/// its turn, and the calls under it, must not look failed. Their own end counts.
+#[test_case(TurnEnds::Done, false ; "done_then_ok")]
+#[test_case(TurnEnds::Done, true ; "done_then_failed")]
+#[test_case(TurnEnds::Failed, false ; "failed_turn")]
+#[test_case(TurnEnds::Cancelled, false ; "cancelled_then_ok")]
+#[test_case(TurnEnds::Cancelled, true ; "cancelled_then_failed")]
+fn a_moved_call_runs_until_its_own_end(turn: TurnEnds, fails: bool) {
+    const CALL: &str = "call";
+    const LEFT: &str = "left_behind";
+    let nested = || CallRef::outermost(CALL).child("nested".to_owned());
+    let (mut app, _rx) = running_root_app();
+    app.update(agent_msg(tool_start(LEFT, "bash")));
+    app.update(agent_msg(tool_start(CALL, "batch")));
+    let AgentEvent::ToolStart(start) = tool_start("nested", "bash") else {
+        unreachable!()
+    };
+    app.update(agent_msg(AgentEvent::ToolStart(Box::new(ToolStartEvent {
+        call: nested(),
+        ..*start
+    }))));
+    app.update(agent_msg(AgentEvent::ToolMoved {
+        call: CALL.into(),
+        tool: "batch".into(),
+        summary: "x".into(),
+    }));
+    match turn {
+        TurnEnds::Done => {
+            app.update(done_event());
+        }
+        TurnEnds::Failed => {
+            app.update(agent_msg(AgentEvent::ControlError {
+                message: "down".into(),
+            }));
+        }
+        TurnEnds::Cancelled => cancel_app(&mut app),
+    }
+    let status = |app: &App, id: &str| {
+        let chat = &app.chats[0];
+        let mut rows = (0..chat.message_count()).filter_map(|index| chat.message_at(index));
+        rows.find_map(|row| find_status(row, id)).unwrap()
+    };
+    assert_eq!(status(&app, LEFT), ToolStatus::Error);
+    assert_eq!(status(&app, CALL), ToolStatus::InProgress);
+    assert_eq!(status(&app, "nested"), ToolStatus::InProgress);
+
+    for call in [nested(), CALL.into()] {
+        let answers = if call.is_nested() {
+            Answers::Parent
+        } else {
+            Answers::Background
+        };
+        app.update(agent_msg(AgentEvent::ToolDone(Box::new(ToolDoneEvent {
+            is_error: fails,
+            answers,
+            ..ToolDoneEvent::failed(call, "bash".into(), "said")
+        }))));
+    }
+    let ended = if fails {
+        ToolStatus::Error
+    } else {
+        ToolStatus::Success
+    };
+    assert_eq!(status(&app, CALL), ended);
+    assert_eq!(status(&app, "nested"), ended);
+}
+
+fn find_status(row: &DisplayMessage, id: &str) -> Option<ToolStatus> {
+    match &row.role {
+        DisplayRole::Tool(tool) if tool.id == id => Some(tool.status),
+        _ => row.calls.iter().find_map(|call| find_status(call, id)),
+    }
+}
+
+/// Closing an agent cancels its background calls as well.
+#[test]
+fn a_closed_agent_ends_the_rows_of_its_background_calls() {
+    let mut app = streaming_app();
+    app.update(subagent_msg(tool_start("call", "bash"), "task", None));
+    app.update(subagent_msg(
+        AgentEvent::ToolMoved {
+            call: "call".into(),
+            tool: "bash".into(),
+            summary: "x".into(),
+        },
+        "task",
+        None,
+    ));
+    assert_eq!(app.chats[1].in_progress_count(), 1);
+    app.update(subagent_msg(AgentEvent::SubagentClosed, "task", None));
+    assert_eq!(app.chats[1].in_progress_count(), 0);
 }

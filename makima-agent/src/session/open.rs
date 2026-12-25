@@ -23,6 +23,7 @@ use tracing::warn;
 
 use super::defaults;
 use crate::actor::PreparedTransactionSnapshot;
+use crate::calls::CallScope;
 use crate::cancel::SessionCancellation;
 use crate::command::SessionCommandHost;
 use crate::headless::{
@@ -169,6 +170,11 @@ impl SessionHandle {
     /// drawn the session, since drawing leaves as much behind.
     pub fn release_load_memory(&self) -> bool {
         memory::release_after_load(self.loaded_bytes.swap(0, Ordering::Relaxed))
+    }
+
+    /// See [`AgentManagerHandle::running_calls`].
+    pub fn running_calls(&self) -> Vec<(AgentId, Arc<CallScope>)> {
+        self.manager.running_calls()
     }
 
     pub fn runner_start_is_pending(&self) -> bool {

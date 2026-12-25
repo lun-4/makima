@@ -28,7 +28,7 @@ use crate::api::slot::{LayeredTools, SlotStore};
 use crate::api::store::Store;
 use crate::api::timer::TimerStore;
 use crate::api::tool::{
-    LocalCallbacks, LuaTool, MutablePathSpec, PermissionScopeSpec, resolve_rules,
+    LocalDescribe, LuaTool, MutablePathSpec, PermissionScopeSpec, resolve_rules,
 };
 use crate::api::ui::HintStore;
 use crate::api::ui::bar::{self, BarStore, BarWriter};
@@ -153,8 +153,8 @@ pub(super) struct LuaRuntime {
     /// Held for its Drop (joins the poker thread). Field order doesn't
     /// matter: the thread keeps its own `Lua` clone alive.
     _watchdog: Watchdog,
-    /// Held for its Drop, which releases the VM clones the callbacks capture.
-    _local_callbacks: LocalCallbacks,
+    /// Held for its Drop, which releases the VM clone it captures.
+    _local_describe: LocalDescribe,
     pub(super) lua: Lua,
     plugin_rules: Arc<PluginRuleStore>,
     pub(super) plugins: PluginMap,
@@ -299,27 +299,16 @@ impl LuaRuntime {
         completion::install(&lua);
 
         let plugins: PluginMap = Rc::new(RefCell::new(HashMap::new()));
-        let local_callbacks = {
-            let (describe_lua, describe_plugins) = (lua.clone(), Rc::clone(&plugins));
-            let (handles_lua, handles_plugins) = (lua.clone(), Rc::clone(&plugins));
-            LocalCallbacks::install(
-                move |plugin, tool, dctx| {
-                    run_describe(&describe_lua, &describe_plugins, plugin, tool, dctx)
-                },
-                move |tool| {
-                    let plugins = handles_plugins.borrow();
-                    let tk = plugins.values().find_map(|owner| owner.tools.get(tool))?;
-                    let to_fn = |key: Option<&RegistryKey>| {
-                        key.and_then(|k| handles_lua.registry_value::<Function>(k).ok())
-                    };
-                    Some((to_fn(tk.header.as_ref()), to_fn(tk.restore.as_ref())))
-                },
-            )
+        let local_describe = {
+            let (lua, plugins) = (lua.clone(), Rc::clone(&plugins));
+            LocalDescribe::install(move |plugin, tool, dctx| {
+                run_describe(&lua, &plugins, plugin, tool, dctx)
+            })
         };
 
         Ok(Self {
             _watchdog: watchdog,
-            _local_callbacks: local_callbacks,
+            _local_describe: local_describe,
             lua,
             plugin_rules,
             plugins,
@@ -860,6 +849,7 @@ impl LuaRuntime {
                     enabled_by_default: t.enabled_by_default,
                     audience: t.audience,
                     resumable: t.resumable,
+                    children: t.children,
                     kind: t.kind.clone(),
                     tx: self.tx.clone(),
                     plugin: Arc::clone(name),

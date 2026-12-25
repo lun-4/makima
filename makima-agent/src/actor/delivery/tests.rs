@@ -16,7 +16,7 @@ use crate::actor::{
     ActorBackend, ActorEvent, ActorHistory, BackendResult, MAX_PENDING_DELIVERIES,
     MAX_PENDING_PREVIEW_BYTES, TurnContext, TurnProvenance, TurnResult, WorkKind,
 };
-use crate::calls::CallScope;
+use crate::calls::{CallScope, ModelCall};
 use crate::test_util::{HANG_GUARD, MockBackend, poll_until};
 use crate::{
     AgentActorHandle, AgentId, AgentInput, CancelToken, History, TurnCancellationReason, TurnId,
@@ -1513,14 +1513,11 @@ fn bounded_admission_and_internal_observation() {
 
 /// Queues a call result whose message ends with {text}.
 fn queue_call_result(actor: &AgentActorHandle, text: String) {
-    let call = CallScope::new(
-        CALL.into(),
-        CALL.into(),
-        CALL.into(),
-        Some(actor.agent_id()),
-        &CancelToken::none(),
-        None,
-    );
+    let call = ModelCall {
+        agent: Some(actor.agent_id()),
+        ..ModelCall::stub(CALL, CALL)
+    };
+    let call = CallScope::new(call, &CancelToken::none());
     let result = StoredCallResult {
         status: StoredCallStatus::Finished,
         text,

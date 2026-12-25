@@ -336,6 +336,32 @@ pub struct StoredTurnResult {
     pub background_calls: Vec<StoredCall>,
 }
 
+/// Whether a turn ran, from what its result keeps. A turn that ran has a
+/// duration of at least 1 ms. Without one, a cancelled turn had not started,
+/// unless a restart interrupted it. A failure counts as a run: a restart also
+/// fails turns that did run.
+pub fn turn_ran(duration_ms: u64, cancelled: Option<&StoredCancellationReason>) -> bool {
+    duration_ms > 0
+        || matches!(
+            cancelled,
+            None | Some(StoredCancellationReason::Interrupted)
+        )
+}
+
+impl StoredTurnResult {
+    fn ran(&self) -> bool {
+        let cancelled = match &self.outcome.status {
+            StoredTurnStatus::Cancelled { reason } => Some(reason),
+            _ => None,
+        };
+        turn_ran(self.duration_ms, cancelled)
+    }
+}
+
+fn last_run(results: &VecDeque<(TurnId, StoredTurnResult)>) -> Option<&(TurnId, StoredTurnResult)> {
+    results.iter().rfind(|(_, result)| result.ran())
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredTurnOutcome {
     pub agent_id: AgentId,
@@ -596,6 +622,23 @@ pub struct StoredScopeState {
 }
 
 impl StoredScopeState {
+    /// The last turn that ran, and its result.
+    pub fn last_run(&self) -> Option<&(TurnId, StoredTurnResult)> {
+        last_run(&self.results)
+    }
+
+    /// The turn admitted last of those that others know of: that ran, or that
+    /// they sent. A cancelled wait can end before an earlier turn does.
+    pub fn last_known_turn(&self) -> Option<TurnId> {
+        self.results
+            .iter()
+            .filter(|(_, result)| {
+                result.ran() || result.provenance.origin != StoredTurnOrigin::User
+            })
+            .map(|(turn, _)| *turn)
+            .max()
+    }
+
     pub fn holds_input(&self, origin: &StoredTurnOrigin) -> bool {
         self.input_held && (self.hold_every_origin || *origin == StoredTurnOrigin::User)
     }
@@ -831,8 +874,8 @@ impl SessionStateReducer {
             .map(|(_, result)| result)
     }
 
-    pub fn last_result(&self, agent: AgentId) -> Option<&(TurnId, StoredTurnResult)> {
-        self.scopes.get(&Some(agent))?.results.back()
+    pub fn last_run(&self, agent: AgentId) -> Option<&(TurnId, StoredTurnResult)> {
+        last_run(&self.scopes.get(&Some(agent))?.results)
     }
 
     pub fn apply_agent(
@@ -876,7 +919,11 @@ impl SessionStateReducer {
                 scope.hold_every_origin = *held && *every_origin;
             }
             StateChange::Preamble { id, message } => {
-                Arc::make_mut(&mut scope.preambles).push((*id, message.clone()));
+                // A removed message returns the preambles it took, which are
+                // older than those recorded in the meantime.
+                let preambles = Arc::make_mut(&mut scope.preambles);
+                let at = preambles.partition_point(|(other, _)| other < id);
+                preambles.insert(at, (*id, message.clone()));
             }
             StateChange::Admitted { turn, origin } => {
                 if !scope.results.iter().any(|(id, _)| id == turn) {
