@@ -108,6 +108,4 @@ impl Passage for Way {
                 error.to_string()
             })
     }
-
-    fn lost(&self, _reason: Option<&str>) {}
 }

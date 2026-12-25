@@ -307,9 +307,6 @@ pub trait Passage: Send + Sync {
     /// Blocks until there is a connection on which the worker said hello
     /// already, or tells why there is none.
     fn open(&self) -> Result<(io::BufReader<StdStream>, StdStream), String>;
-    /// The connection was lost, or not made again yet, for this reason. `None`
-    /// once the client has everything again.
-    fn lost(&self, reason: Option<&str>);
 }
 
 pub(super) enum Way {
@@ -342,11 +339,8 @@ impl Dialer {
 
     /// A passage may be closed for hours, so its client goes on trying, and
     /// meanwhile nobody waits for an answer.
-    pub(super) fn passage(&self) -> Option<&Arc<dyn Passage>> {
-        match &self.way {
-            Way::Address { .. } => None,
-            Way::Passage(passage) => Some(passage),
-        }
+    pub(super) fn is_passage(&self) -> bool {
+        matches!(self.way, Way::Passage(_))
     }
 
     pub(super) async fn dial(&self) -> Result<Peer, DialError> {
