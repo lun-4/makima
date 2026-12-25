@@ -612,6 +612,9 @@ pub struct StoredScopeState {
     pub admitted: BTreeMap<TurnId, StoredTurnOrigin>,
     pub turn_inputs: BTreeMap<TurnId, Value>,
     pub joined_inputs: BTreeMap<TurnId, BTreeMap<MakimaId, StoredJoinedInput>>,
+    /// The turns in {turn_inputs} whose first message was removed, with the
+    /// joined message that took its place.
+    pub promoted_inputs: BTreeMap<TurnId, MakimaId>,
     pub results: VecDeque<(TurnId, StoredTurnResult)>,
     pub deliveries: BTreeMap<(AgentId, TurnId), StoredDeliveryOp>,
     pub compacts: BTreeMap<MakimaId, Option<String>>,
@@ -648,7 +651,12 @@ impl StoredScopeState {
     /// say who sent them, so this is for the main agent only: the parent of a
     /// subagent hears that the turn failed and can send its message again.
     pub fn hold_joined_input(&self, turn: &TurnId) -> Vec<StateChange> {
-        let mut messages = self.joined_inputs.get(turn).into_iter().flatten();
+        let promoted = self.promoted_inputs.get(turn);
+        let joined = self.joined_inputs.get(turn).into_iter().flatten();
+        let mut messages = promoted
+            .zip(self.turn_inputs.get(turn))
+            .into_iter()
+            .chain(joined.map(|(id, joined)| (id, &joined.input)));
         let Some((&first, input)) = messages.next() else {
             return Vec::new();
         };
@@ -660,7 +668,7 @@ impl StoredScopeState {
             },
             StateChange::TurnInput {
                 turn,
-                input: Some(input.input.clone()),
+                input: Some(input.clone()),
                 promoted: None,
                 preambles: Vec::new(),
                 after_message: None,
@@ -670,7 +678,9 @@ impl StoredScopeState {
         let joined = messages.map(|(&id, input)| StateChange::JoinedInput {
             turn,
             id,
-            input: Some(input.clone()),
+            input: Some(StoredJoinedInput {
+                input: input.clone(),
+            }),
         });
         let hold = StateChange::InputHold {
             held: true,
@@ -725,6 +735,7 @@ struct ReducedScope {
     admitted: OrdMap<TurnId, Arc<StoredTurnOrigin>>,
     turn_inputs: OrdMap<TurnId, Arc<Value>>,
     joined_inputs: OrdMap<TurnId, Arc<BTreeMap<MakimaId, Arc<StoredJoinedInput>>>>,
+    promoted_inputs: OrdMap<TurnId, MakimaId>,
     results: Arc<VecDeque<(TurnId, StoredTurnResult)>>,
     deliveries: OrdMap<(AgentId, TurnId), Arc<StoredDeliveryOp>>,
     delivery_sequences: OrdMap<(AgentId, TurnId), u64>,
@@ -784,6 +795,11 @@ impl ReducedScope {
                             .collect(),
                     )
                 })
+                .collect(),
+            promoted_inputs: self
+                .promoted_inputs
+                .iter()
+                .map(|(turn, id)| (*turn, *id))
                 .collect(),
             results: self.results.as_ref().clone(),
             deliveries: self
@@ -980,6 +996,7 @@ impl SessionStateReducer {
                 }
                 if let Some(id) = promoted {
                     scope.remove_joined_input(turn, id);
+                    scope.promoted_inputs.insert(*turn, *id);
                 }
                 if let Some(input) = input {
                     if !scope.results.iter().any(|(id, _)| id == turn) {
@@ -992,6 +1009,7 @@ impl SessionStateReducer {
                     }
                 } else {
                     scope.turn_inputs.remove(turn);
+                    scope.promoted_inputs.remove(turn);
                 }
             }
             StateChange::JoinedInput { turn, id, input } => {
@@ -1041,6 +1059,7 @@ impl SessionStateReducer {
             StateChange::Turn { turn, result } => {
                 scope.admitted.remove(turn);
                 scope.turn_inputs.remove(turn);
+                scope.promoted_inputs.remove(turn);
                 scope.joined_inputs.remove(turn);
                 let results = Arc::make_mut(&mut scope.results);
                 results.retain(|(id, _)| id != turn);
