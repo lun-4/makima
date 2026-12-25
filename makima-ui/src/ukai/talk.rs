@@ -400,6 +400,17 @@ mod tests {
         assert_eq!(tool.status, ToolStatus::Success);
     }
 
+    /// Nobody sends a body again that did not change.
+    #[test_case(12, 8, vec![user("eight"), user("nine")], 3 ; "earlier_items_came")]
+    #[test_case(12, 10, vec![user("other")], 1 ; "something_above_changed")]
+    #[test_case(12, 10, vec![user("other"), call(ToolState::Done, "two")], 1 ; "it_changed_with_what_is_above")]
+    fn a_call_keeps_what_it_shows_when(total: u32, at: u32, items: Vec<Item>, place: usize) {
+        let mut talk = talk();
+        talk.body("call", Some(r#"{"version":1,"lines":[{"spans":[]}]}"#));
+        talk.show(total, at, items);
+        assert!(talk.panel.messages[place].render_snapshot.is_some());
+    }
+
     #[test]
     fn live_text_goes_on_until_it_is_void() {
         let live = |is_anew, text: &str| Live {

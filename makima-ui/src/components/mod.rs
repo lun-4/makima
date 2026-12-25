@@ -409,6 +409,13 @@ pub enum DisplayRole {
 }
 
 impl DisplayRole {
+    pub(crate) fn tool_id(&self) -> Option<&str> {
+        match self {
+            Self::Tool(tool) => Some(&tool.id),
+            _ => None,
+        }
+    }
+
     pub fn tool_name(&self) -> Option<&str> {
         match self {
             DisplayRole::Tool(t) => Some(&t.name),

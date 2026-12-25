@@ -332,13 +332,20 @@ impl MessagesPanel {
     }
 
     /// Puts {msgs} in place of everything from {from} on. What the user
-    /// unfolded stays so.
+    /// unfolded stays so, and calls that are among them keep their bodies.
     pub(crate) fn rewrite(&mut self, from: usize, msgs: Vec<DisplayMessage>) {
+        let mut before = HashMap::new();
         if from < self.messages.len() {
-            self.messages.truncate(from);
+            let replaced = self.messages.split_off(from).into_iter();
+            before.extend(replaced.filter_map(|msg| Some((msg.role.tool_id()?.to_owned(), msg))));
             self.cache.clear();
         }
-        for msg in msgs {
+        for mut msg in msgs {
+            if let Some(known) = msg.role.tool_id().and_then(|id| before.remove(id)) {
+                msg.render_snapshot = known.render_snapshot;
+                msg.render_header = known.render_header;
+                msg.snapshot_theme_gen = known.snapshot_theme_gen;
+            }
             self.push(msg);
         }
     }
