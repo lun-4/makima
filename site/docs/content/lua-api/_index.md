@@ -1274,7 +1274,8 @@ permissions look at the call, and `tool.<name>.output` on what it
 produced. Both take `function(prev, value, ctx)` and answer with a
 table to replace the value, nothing to leave it as the other layers have
 it, or `nil, reason` to stop the call. Wrapping one costs the capability the
-tool declares, and a tool declaring none costs every permission. See
+tool declares, and a tool declaring none costs every permission. An MCP tool
+is named as the model sees it, `tool.<server>__<tool>.output`. See
 [Hooks](/docs/hooks/).
 
 **Parameters:**
@@ -2618,7 +2619,8 @@ agent: a new call replaces it and `nil` removes it. It lives in memory and
 is cleared when the plugin that set it unloads or reloads, or when the
 agent closes or is reactivated. Forks do not copy it.
 The hook is called as `hook(call, ctx)` with `call = { tool, tool_id,
-input, origin }` (`origin` is `"model"`, `"nested"` or `"plugin"`, see
+input, origin }` (`tool` is `server__tool` for an MCP tool, and `origin` is
+`"model"`, `"nested"` or `"plugin"`, see
 [Hooks](/docs/hooks/#tool-slots)) and a tool handler ctx. It answers `nil` to run the call, `{ reject = text }` to return
 `text` as the tool's error, `{ input = table }` to run it with that input,
 or `{ abort = reason }` to reject it, reject every call of the turn that
