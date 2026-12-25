@@ -104,7 +104,7 @@ frost_light      = "#8fbcbb"
 mode_plan        = "#88c0d0"
 
 [ui]
-assistant_prefix   = { fg = "cyan" }
+assistant_prefix   = { fg = "purple" }
 tool_bg            = { bg = "background_2" }
 tool_prefix        = { fg = "foreground", modifiers = ["bold"] }
 strikethrough      = { fg = "comment", modifiers = ["crossed_out"] }

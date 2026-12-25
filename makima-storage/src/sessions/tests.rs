@@ -3,13 +3,14 @@ use super::{
     journal_records, load_jsonl, offload_dir, root_record, write_full_session,
 };
 use super::{
-    HistorySnapshot, Session, SessionError, SessionMeta, SessionRecord, StorageError,
-    context_entries, encode_records,
+    ContextEntry, ContextEvents, HistorySnapshot, Session, SessionError, SessionMeta,
+    SessionRecord, StorageError, context_entries, encode_records,
 };
 use super::{LEGACY_CHILD_UNRESTORABLE, LEGACY_PLAN_SLOT, StoredMode};
 use super::{Post, StoredPost};
 use super::{Prefs, read_prefs, write_prefs};
 use crate::StateDir;
+use crate::calls::{CallEnd, CallOp, CallStart, SavedCalls};
 use crate::plans::{PLAN_STATE_KEY, PlanSlot};
 use crate::session_lock;
 use crate::session_state::{
@@ -52,9 +53,6 @@ const TEST_PROVIDER: &str = "p";
 const POST_TEXT: &str = "reviewer has findings";
 const POST_AGENT: &str = "session-reviewer";
 const POST_APPEND_COUNT: usize = 64;
-const POST_DESCENDANT: &str = "post-descendant";
-const MESSAGE_DESCENDANT: &str = "message-descendant";
-const LIVE_CHILD: &str = "live-child";
 const ORPHAN_CHILD: &str = "orphan-child";
 /// A pid no live process on this machine has.
 const FAKE_LOCK_PID: u32 = u32::MAX - 1;
@@ -95,7 +93,13 @@ fn fork_restores_historical_context_and_redo_after_reload(compact: bool) {
         session.meta.conversation = Some(ConversationState::fresh(None));
     }
     session.save(&dir).unwrap();
-    let historical_events = session.context_events().to_vec();
+    let historical_events = session.context_events().clone();
+    let keeps_history = |events: &ContextEvents| {
+        events
+            .iter()
+            .take(historical_events.len())
+            .eq(&historical_events)
+    };
     let previous = session.meta.conversation.clone();
     session.fork(Some(first_id), NOTE.into()).unwrap();
     assert!(!session.meta.compacted);
@@ -105,9 +109,9 @@ fn fork_restores_historical_context_and_redo_after_reload(compact: bool) {
     assert_eq!(session.messages()[1]["kind"], "observation");
     session.push_message(user_message("new branch"));
     session.save(&dir).unwrap();
-    assert!(session.context_events().starts_with(&historical_events));
+    assert!(keeps_history(session.context_events()));
     let mut loaded = TestSession::load(session.id, &dir).unwrap();
-    assert!(loaded.context_events().starts_with(&historical_events));
+    assert!(keeps_history(loaded.context_events()));
     assert_eq!(loaded.messages(), session.messages());
     assert_eq!(
         loaded.chat_message_ids(None),
@@ -198,6 +202,44 @@ fn replay_fork_metadata_and_note_id(later_history: bool) {
     );
 }
 
+/// Adds a call that ended with {output}.
+fn open_call(session: &mut TestSession, id: &str, output: Value) {
+    session.apply_call(id, CallOp::Opened(CallStart::default()));
+    session.apply_call(id, CallOp::Ended(CallEnd::of(output)));
+}
+
+/// A cut that keeps the note of a rewind keeps it as a note, while a copy
+/// under a new id is an ordinary message.
+#[test]
+fn a_compaction_keeps_the_notes_whose_ids_it_keeps() {
+    const NOTE: &str = "rewound; files may differ";
+    let agent = AgentId::generate();
+    let [prompt, note, copy] = [(); 3].map(|_| MakimaId::generate());
+    let message = serde_json::json!({"role": "user"});
+    let events = [
+        serde_json::json!({"t": "msg", "agent": agent, "id": prompt, "d": message}),
+        serde_json::json!({"t": "fork", "agent": agent, "target": prompt, "note_id": note, "note": NOTE}),
+        serde_json::json!({"t": "compaction", "agent": agent, "ids": [prompt, note, copy],
+            "messages": [message, message, message]}),
+    ]
+    .map(Arc::new);
+    let expected = |id| ContextEntry::Message {
+        id,
+        d: message.clone(),
+    };
+    assert_eq!(
+        context_entries(&events, agent).unwrap(),
+        [
+            expected(prompt),
+            ContextEntry::Note {
+                id: note,
+                note: NOTE.into()
+            },
+            expected(copy)
+        ]
+    );
+}
+
 #[test]
 fn fork_retains_prior_notes_and_does_not_rewind_children() {
     const FIRST_NOTE: &str = "first rewind";
@@ -210,13 +252,13 @@ fn fork_retains_prior_notes_and_does_not_rewind_children() {
     session.set_subagent_messages("child".into(), vec![user_message("child work")]);
     let child_ids = session.chat_message_ids(Some("child"));
     let child_messages = session.subagent_messages()["child"].clone();
-    let events = session.context_events().to_vec();
+    let events = session.context_events().clone();
     let child_target = child_ids[0];
     assert!(
         matches!(session.fork(Some(child_target), FIRST_NOTE.into()),
         Err(SessionError::InvalidForkTarget { target }) if target == child_target)
     );
-    assert_eq!(session.context_events(), events);
+    assert_eq!(session.context_events(), &events);
     session.fork(Some(first_id), FIRST_NOTE.into()).unwrap();
     let first_note = session.last_message_id().unwrap();
     session.fork(Some(first_note), SECOND_NOTE.into()).unwrap();
@@ -286,7 +328,9 @@ fn replay_child_fork(target_root: bool) {
     }
     let loaded = loaded.unwrap();
     assert_eq!(loaded.messages(), session.messages());
-    assert_eq!(loaded.meta.input_draft.as_deref(), Some(CHILD_DRAFT));
+    let child_drafts = [(child, CHILD_DRAFT.to_owned())].into();
+    assert_eq!(loaded.meta.input_draft.as_deref(), Some(PENDING_DRAFT));
+    assert_eq!(loaded.meta.child_drafts, child_drafts);
     assert_eq!(loaded.meta.conversation, session.meta.conversation);
     let history = loaded.subagent_history_snapshot(CHILD).unwrap();
     assert_eq!(history.ids.as_slice(), [first_id, note_id]);
@@ -294,6 +338,69 @@ fn replay_child_fork(target_root: bool) {
     assert_eq!(history.messages[1]["content"][0]["text"], NOTE);
     assert_eq!(history.conversation, Some(conversation));
     assert!(!history.compacted);
+    let mut rewritten = loaded;
+    rewritten.save(&dir).unwrap();
+    let rewritten = TestSession::load(session.id, &dir).unwrap();
+    assert_eq!(rewritten.meta.input_draft.as_deref(), Some(PENDING_DRAFT));
+    assert_eq!(rewritten.meta.child_drafts, child_drafts);
+}
+
+enum DraftFrom {
+    Root,
+    Child,
+    /// A rewind of the child, which older builds log the same way.
+    ChildRewind,
+    /// A build with one draft for all chats.
+    OlderBuild,
+}
+
+#[test_case(&[(DraftFrom::Root, "r"), (DraftFrom::Child, "c"), (DraftFrom::Root, "")], "", "c"; "sent_in_the_main_chat")]
+#[test_case(&[(DraftFrom::Root, "r"), (DraftFrom::Child, "c"), (DraftFrom::Child, "")], "r", ""; "sent_in_the_child_chat")]
+#[test_case(&[(DraftFrom::ChildRewind, "c"), (DraftFrom::OlderBuild, "")], "", ""; "older_build_sent_a_rewound_prompt")]
+#[test_case(&[(DraftFrom::ChildRewind, "c"), (DraftFrom::OlderBuild, ""), (DraftFrom::OlderBuild, "r")], "r", ""; "older_build_typed_after_sending")]
+#[test_case(&[(DraftFrom::Root, "r"), (DraftFrom::Child, "c"), (DraftFrom::OlderBuild, "")], "r", ""; "older_build_sent_the_draft_it_showed")]
+#[test_case(&[(DraftFrom::Root, "r"), (DraftFrom::Child, "c"), (DraftFrom::OlderBuild, "c2")], "r", "c2"; "older_build_edited_the_draft_it_showed")]
+#[test_case(&[(DraftFrom::OlderBuild, "r"), (DraftFrom::Child, "c"), (DraftFrom::Root, "r2")], "r2", "c"; "older_log_continued_by_this_build")]
+fn drafts_are_replayed_as_their_build_meant_them(
+    drafts: &[(DraftFrom, &str)],
+    main: &str,
+    child_draft: &str,
+) {
+    let (_tmp, dir) = state_dir();
+    let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
+    session.push_message(user_message("root prompt"));
+    let child = register_child(&mut session, POST_AGENT);
+    session.save(&dir).unwrap();
+    let root = session.root_agent_id();
+    let records: Vec<_> = drafts
+        .iter()
+        .map(|(from, text)| {
+            let text = (!text.is_empty()).then(|| (*text).to_owned());
+            let agent = match from {
+                DraftFrom::Root => root,
+                DraftFrom::Child => Some(child),
+                DraftFrom::OlderBuild => None,
+                DraftFrom::ChildRewind => {
+                    return SessionRecord::<Value, Value, Value>::Fork {
+                        agent: child,
+                        target: None,
+                        note_id: MakimaId::generate(),
+                        note: String::new(),
+                        conversation: ConversationState::fresh(None),
+                        input_draft: text,
+                        cleared_turns: Vec::new(),
+                    };
+                }
+            };
+            SessionRecord::Draft { agent, text }
+        })
+        .collect();
+    append_jsonl(&dir, session.id, &encode_records(&records).unwrap());
+
+    let meta = TestSession::load(session.id, &dir).unwrap().meta;
+    let child_drafts = meta.child_drafts.get(&child);
+    assert_eq!(meta.input_draft.as_deref().unwrap_or_default(), main);
+    assert_eq!(child_drafts.map_or("", String::as_str), child_draft);
 }
 
 #[test]
@@ -323,12 +430,12 @@ fn invalid_fork_target_leaves_context_and_log_unchanged() {
     let mut session = TestSession::new(ModelId::new("p", "model"), "/project");
     session.push_message(user_message("first"));
     let messages = session.messages().to_vec();
-    let events = session.context_events().to_vec();
+    let events = session.context_events().clone();
     let target = MakimaId::generate();
     assert!(matches!(session.fork(Some(target), String::new()),
         Err(SessionError::InvalidForkTarget { target: found }) if found == target));
     assert_eq!(session.messages(), messages);
-    assert_eq!(session.context_events(), events);
+    assert_eq!(session.context_events(), &events);
 }
 
 #[test]
@@ -508,7 +615,7 @@ fn authoritative_replacement_removes_discarded_collections_and_fences_identical_
         current.next_state_seq(),
         Some(Value::Bool(true)),
     ));
-    current.insert_tool_output(POST_AGENT.into(), Value::Bool(true));
+    open_call(&mut current, POST_AGENT, Value::Bool(true));
     current.set_subagent_messages(POST_AGENT.into(), vec![user_message(PENDING_DRAFT)]);
     current.push_post(stored_post(None, None));
     let high_water = current.sequence_high_water();
@@ -516,7 +623,7 @@ fn authoritative_replacement_removes_discarded_collections_and_fences_identical_
     current.replace_authoritative(replacement).unwrap();
     assert!(current.revision() > revision);
     assert!(!current.agents().contains_key(&child));
-    assert!(current.tool_outputs().is_empty());
+    assert!(current.calls().is_empty());
     assert!(current.subagent_messages().is_empty());
     assert!(current.posts().is_empty());
     assert_eq!(current.sequence_high_water(), high_water);
@@ -601,7 +708,6 @@ fn authoritative_replacement_keeps_removed_child_epoch_tombstones() {
     assert!(session.adopt_subagent_history(POST_AGENT.into(), &stale));
     session.replace_authoritative(replacement).unwrap();
     assert!(!session.adopt_subagent_history(POST_AGENT.into(), &stale));
-    session.prune_orphans(|_| Vec::new());
     session.replace_authoritative(session.clone()).unwrap();
     assert!(!session.adopt_subagent_history(POST_AGENT.into(), &stale));
     assert!(session.subagent_messages().is_empty());
@@ -1515,7 +1621,7 @@ fn publish_jsonl(dir: &StateDir, bytes: &[u8]) {
     };
     with_lease(dir, &id, |store, lease| {
         store
-            .publish_session(lease, session, journal_records(bytes).unwrap())
+            .publish_session(lease, session, 0, journal_records(bytes).unwrap())
             .unwrap();
     });
 }
@@ -1549,34 +1655,6 @@ fn initialize(dir: &StateDir, session: &TestSession) {
     with_lease(dir, &session.id.to_string(), |store, lease| {
         initialize_session(store, lease, session, |_| Ok(())).unwrap();
     });
-}
-
-#[test]
-fn prune_orphans_drops_unreachable_tool_state() {
-    fn ids(m: &Value) -> Vec<String> {
-        vec![m.as_str().unwrap().to_owned()]
-    }
-    let mut session: TestSession = Session::new(ModelId::new("p", "model"), "/p");
-    session.push_message("task-live".into());
-    let live = register_child(&mut session, "task-live");
-    let stale = register_child(&mut session, "task-stale");
-    session.set_subagent_messages("task-live".into(), vec!["sub-tool".into()]);
-    session.set_subagent_messages("task-stale".into(), vec!["stale-sub-tool".into()]);
-    for id in ["task-live", "sub-tool", "stale-sub-tool", "orphan"] {
-        session.insert_tool_output(id.into(), Value::Null);
-    }
-
-    session.prune_orphans(ids);
-
-    assert_eq!(
-        session.subagent_messages().keys().collect::<Vec<_>>(),
-        ["task-live"]
-    );
-    assert!(session.agents().contains_key(&live));
-    assert!(session.agents().contains_key(&stale));
-    let mut outputs: Vec<_> = session.tool_outputs().keys().cloned().collect();
-    outputs.sort();
-    assert_eq!(outputs, ["sub-tool", "task-live"]);
 }
 
 #[test]
@@ -1737,10 +1815,7 @@ fn roundtrip_jsonl_incremental() {
 
     session.push_message(assistant_message("reply"));
     session.push_message(user_message("second"));
-    session.tool_outputs.insert(
-        "tool-1".into(),
-        Arc::new(serde_json::json!({"result": "ok"})),
-    );
+    open_call(&mut session, "tool-1", serde_json::json!({"result": "ok"}));
     register_child(&mut session, "sub-1");
     session.set_subagent_messages("sub-1".into(), vec![user_message("sub-prompt")]);
     session.save(&dir).unwrap();
@@ -1755,8 +1830,7 @@ fn roundtrip_jsonl_incremental() {
 
     let loaded = TestSession::load(session.id, &dir).unwrap();
     assert_eq!(loaded.messages().len(), 3);
-    assert_eq!(loaded.tool_outputs().len(), 1);
-    assert!(loaded.tool_outputs().contains_key("tool-1"));
+    assert_eq!(loaded.calls(), session.calls());
     assert_eq!(loaded.subagent_messages["sub-1"].len(), 2);
     assert_eq!(loaded.subagent_messages["sub-2"].len(), 1);
 }
@@ -1771,93 +1845,6 @@ fn stored_post(agent: Option<AgentId>, subject: Option<AgentId>) -> StoredPost {
             agent: subject.map(|id| id.to_string()),
         },
     }
-}
-
-#[test_case(false; "in_memory")]
-#[test_case(true; "reloaded")]
-fn durable_post_references_retain_transcript_keys(reload: bool) {
-    const CHILD_KEY: &str = "post-child-transcript";
-    const DESCENDANT_KEY: &str = "post-descendant-transcript";
-    const ORPHAN_KEY: &str = "post-orphan-transcript";
-    let mut session = TestSession::new(ModelId::new("p", "m"), "/project");
-    let root = AgentId::generate();
-    session.bind_root_id(root).unwrap();
-    let mut ids = Vec::new();
-    for key in [CHILD_KEY, DESCENDANT_KEY, ORPHAN_KEY] {
-        let mut record = root_record(
-            AgentId::generate(),
-            session.agent_revisions().last().unwrap().0 + 1,
-        );
-        record.parent = Some(root);
-        record.depth = 1;
-        record.transcript_key = key.into();
-        ids.push(record.id);
-        session.push_agent_revision(record.created_seq, record);
-        session.set_subagent_messages(key.into(), vec![user_message(key)]);
-    }
-    let kept = stored_post(Some(root), Some(ids[0]));
-    let nested = stored_post(Some(ids[0]), Some(ids[1]));
-    session.push_post(kept.clone());
-    session.push_post(nested.clone());
-    session.push_post(stored_post(Some(ids[2]), Some(ids[2])));
-    let (_tmp, dir) = state_dir();
-    if reload {
-        session.save(&dir).unwrap();
-        session = TestSession::load(session.id, &dir).unwrap();
-    }
-    assert_eq!(session.subagent_messages().len(), ids.len());
-    session.prune_orphans(|_| Vec::new());
-    assert_eq!(
-        session.subagent_messages()[CHILD_KEY].as_slice(),
-        [user_message(CHILD_KEY)]
-    );
-    assert_eq!(
-        session.subagent_messages()[DESCENDANT_KEY].as_slice(),
-        [user_message(DESCENDANT_KEY)]
-    );
-    assert!(!session.subagent_messages().contains_key(ORPHAN_KEY));
-    assert_eq!(session.posts(), [kept, nested]);
-}
-
-#[test]
-fn prune_orphans_retains_live_children_and_recursive_message_and_post_references() {
-    fn ids(message: &Value) -> Vec<String> {
-        message
-            .as_str()
-            .map(|id| vec![id.to_owned()])
-            .unwrap_or_default()
-    }
-    let mut session = TestSession::new(ModelId::new("p", "m"), "/project");
-    session.push_message(Value::String(POST_AGENT.into()));
-    for (id, references) in [
-        (POST_AGENT, vec![Value::String(MESSAGE_DESCENDANT.into())]),
-        (MESSAGE_DESCENDANT, vec![Value::String(POST_AGENT.into())]),
-        (POST_DESCENDANT, Vec::new()),
-        (LIVE_CHILD, Vec::new()),
-        (ORPHAN_CHILD, Vec::new()),
-    ] {
-        register_child(&mut session, id);
-        session.set_subagent_messages(id.into(), references);
-        session.insert_tool_output(id.into(), Value::Null);
-    }
-    let kept = stored_post(
-        session.child_agent(MESSAGE_DESCENDANT),
-        session.child_agent(POST_DESCENDANT),
-    );
-    let orphan = session.child_agent(ORPHAN_CHILD);
-    session.push_post(kept.clone());
-    session.push_post(stored_post(orphan, orphan));
-    session.prune_orphans_preserving(ids, &[LIVE_CHILD.into()]);
-    for id in [POST_AGENT, MESSAGE_DESCENDANT, POST_DESCENDANT, LIVE_CHILD] {
-        assert!(session.subagent_messages().contains_key(id));
-        assert!(session.tool_outputs().contains_key(id));
-    }
-    assert!(!session.subagent_messages().contains_key(ORPHAN_CHILD));
-    assert!(!session.tool_outputs().contains_key(ORPHAN_CHILD));
-    assert_eq!(session.posts(), [kept]);
-    let revision = session.revision();
-    session.prune_orphans_preserving(ids, &[LIVE_CHILD.into()]);
-    assert_eq!(session.revision(), revision);
 }
 
 #[test]
@@ -1887,6 +1874,7 @@ fn compacted_history_metadata_round_trips_and_survives_draft_update() {
     session.save(&dir).unwrap();
 
     let draft = SessionRecord::<Value, Value, Value>::Draft {
+        agent: None,
         text: Some(PENDING_DRAFT.into()),
     };
     append_jsonl(&dir, session.id, &encode_records(&[draft]).unwrap());
@@ -1922,7 +1910,7 @@ fn rewind_compact() {
     session.save(&dir).unwrap();
 
     session.truncate_messages(5);
-    session.tool_outputs.clear();
+    session.calls = SavedCalls::default();
     session.subagent_messages.remove("sub-1");
     session.save(&dir).unwrap();
 
@@ -2300,7 +2288,7 @@ fn list_counts_msg_records_and_ignores_other_tags() {
     s.push_message(user_message("two"));
     register_child(&mut s, "sub");
     s.set_subagent_messages("sub".into(), vec![user_message("hidden")]);
-    s.insert_tool_output("t1".into(), Value::String("output".into()));
+    open_call(&mut s, "t1", Value::String("output".into()));
     s.save(&dir).unwrap();
 
     let list = TestSession::list("/project", &dir).unwrap();
@@ -2633,6 +2621,7 @@ fn ui_records_restore_independent_fields_and_refresh_session_listing(clear: bool
     let before = TestSession::list(CWD, &dir).unwrap();
     let mut updates: Vec<SessionRecord<Value, Value, Value>> = vec![
         SessionRecord::Draft {
+            agent: None,
             text: Some(DRAFT.into()),
         },
         SessionRecord::Title {
@@ -2640,7 +2629,10 @@ fn ui_records_restore_independent_fields_and_refresh_session_listing(clear: bool
         },
     ];
     if clear {
-        updates.push(SessionRecord::Draft { text: None });
+        updates.push(SessionRecord::Draft {
+            agent: None,
+            text: None,
+        });
     }
     append_jsonl(&dir, session.id, &encode_records(&updates).unwrap());
     let restored = TestSession::load(session.id, &dir).unwrap();
@@ -2731,7 +2723,7 @@ fn normalized_epoch_state(session: &TestSession) -> Vec<StoredStateRecord> {
 #[track_caller]
 fn assert_same_session(loaded: &TestSession, expected: &TestSession) {
     assert_eq!(loaded.messages(), expected.messages(), "messages");
-    assert_eq!(loaded.tool_outputs(), expected.tool_outputs(), "outputs");
+    assert_eq!(loaded.calls(), expected.calls(), "calls");
     assert_eq!(
         loaded.subagent_messages(),
         expected.subagent_messages(),

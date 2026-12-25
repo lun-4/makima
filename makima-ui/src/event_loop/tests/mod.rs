@@ -56,10 +56,12 @@ use makima_storage::sessions::{SESSIONS_DIR, SessionError, SessionRecord};
 
 mod bars;
 mod btw;
+mod calls;
 mod config;
 mod discovery;
 mod focus;
 mod input;
+mod input_history;
 mod lock;
 mod models;
 mod notify;
@@ -70,6 +72,7 @@ mod targets;
 mod turns;
 mod usage;
 mod views;
+mod windows;
 use futures_lite::future::poll_once;
 use makima_agent::actor::{
     ActorError, ActorHistory, ConfigPatch, TurnContext, TurnOrigin, TurnProvenance,
@@ -87,7 +90,7 @@ use makima_providers::{
 };
 use makima_storage::defaults::SavedDefaults;
 use makima_storage::model::read_model;
-use makima_storage::session_state::{StateChange, StoredStateRecord, StoredTurnOrigin};
+use makima_storage::session_state::{ParentLink, StateChange, StoredStateRecord, StoredTurnOrigin};
 use makima_storage::sessions::{HistorySnapshot, read_prefs};
 
 /// Test entry points that leave a runtime running, as the event loop does
@@ -427,9 +430,8 @@ fn with_event_loop_runtime_providers(
     runtime: impl FnOnce(&mut RuntimeHarness) -> SessionRuntime,
     test: impl FnOnce(&mut EventLoop<'_>),
 ) {
-    let catalog = ModelCatalog::offline(Arc::clone(providers), &ModelPolicy::default());
     run_event_loop(
-        RuntimeHarness::with(PermissionsConfig::default(), Arc::clone(providers), catalog),
+        RuntimeHarness::with(PermissionsConfig::default(), Arc::clone(providers)),
         runtime,
         test,
     );
@@ -439,14 +441,21 @@ pub(super) fn with_event_loop(test: impl FnOnce(&mut EventLoop<'_>)) {
     with_event_loop_runtime(|harness| harness.runtime(harness.session()), test);
 }
 
+/// Like `with_event_loop`, on a session the store has.
+fn with_saved_event_loop(test: impl FnOnce(&mut EventLoop<'_>)) {
+    with_event_loop_runtime(
+        |harness| harness.runtime(harness.session_with_message()),
+        test,
+    );
+}
+
 /// Like `with_event_loop`, with {providers} as the registry.
 pub(super) fn with_event_loop_providers(
     providers: Arc<ProviderRegistry>,
     test: impl FnOnce(&mut EventLoop<'_>),
 ) {
-    let catalog = ModelCatalog::offline(Arc::clone(&providers), &ModelPolicy::default());
     run_event_loop(
-        RuntimeHarness::with(PermissionsConfig::default(), providers, catalog),
+        RuntimeHarness::with(PermissionsConfig::default(), providers),
         |harness| harness.runtime(harness.session()),
         test,
     );
@@ -520,7 +529,7 @@ fn event_loop_on<'t>(
         terminal_focused: true,
         notifier: None,
         orchestration: {
-            let orchestration = Arc::new(AgentOrchestration::new(ctx.catalog.models()));
+            let orchestration = Arc::new(AgentOrchestration::default());
             ctx.catalog.attach(&orchestration);
             orchestration
         },
@@ -546,6 +555,7 @@ fn event_loop_on<'t>(
         openings: Vec::new(),
         storage: (StoreStatus::Connected, None),
         opening_sessions: HashMap::new(),
+        listed_prompts: Arc::default(),
         toast_timers: ToastTimers::default(),
         views: PublishedViews::default(),
         reported_blocked_tools: Default::default(),
@@ -602,40 +612,27 @@ impl RuntimeHarness {
             "openai",
             "ollama",
         ]));
-        Self::with_dir(
-            temp_dir,
-            permissions_config,
-            providers,
-            ModelCatalog::default(),
-        )
+        Self::with_dir(temp_dir, permissions_config, providers)
     }
 
-    fn with(
-        permissions_config: PermissionsConfig,
-        providers: Arc<ProviderRegistry>,
-        catalog: ModelCatalog,
-    ) -> Self {
-        Self::with_dir(
-            tempfile::tempdir().unwrap(),
-            permissions_config,
-            providers,
-            catalog,
-        )
+    fn with(permissions_config: PermissionsConfig, providers: Arc<ProviderRegistry>) -> Self {
+        Self::with_dir(tempfile::tempdir().unwrap(), permissions_config, providers)
     }
 
     fn with_dir(
         temp_dir: TempDir,
         permissions_config: PermissionsConfig,
         providers: Arc<ProviderRegistry>,
-        catalog: ModelCatalog,
     ) -> Self {
+        let model_policy = Arc::new(ModelPolicy::default());
+        let catalog = ModelCatalog::new(Arc::clone(&providers), Arc::clone(&model_policy));
         let storage = StateDir::from_path(temp_dir.path().to_path_buf());
         let command_registry = makima_commands::CommandRegistry::new();
         let command_runtime = Arc::new(CommandRuntime::new_for_test(
             &[],
             command_registry,
             Arc::new(ModelArgSource::new(
-                catalog.models(),
+                catalog.clone(),
                 crate::model_capabilities::test_support::seeded(&[], &[]),
             )),
             Arc::new(ThemeArgSource::new(
@@ -679,7 +676,7 @@ impl RuntimeHarness {
             mcp_config_errors: McpConfigErrors::new(temp_dir.path().to_path_buf()),
             model_slot,
             catalog,
-            model_policy: Arc::new(ModelPolicy::default()),
+            model_policy,
             session_defaults: SessionDefaults::default(),
             project_config: ProjectConfig::for_project(temp_dir.path()),
             system_prompt: SystemPromptOverride::default(),
@@ -707,8 +704,18 @@ impl RuntimeHarness {
         AppSession::new(self.ctx().model_slot.load().model.id.clone(), cwd.as_ref())
     }
 
+    /// A new session that is saved as it opens, having a message.
+    fn session_with_message(&self) -> AppSession {
+        let mut session = self.session();
+        session.push_message(Message::user(STARTUP_PROMPT.into()));
+        session
+    }
+
+    /// A runtime opened on a session the store has.
     fn prepare(&self) -> PreparedSessionRuntime {
-        self.ctx().prepare_runtime(self.session()).unwrap()
+        let mut session = self.session();
+        session.save(&self.ctx().storage).unwrap();
+        self.ctx().prepare_runtime(session).unwrap()
     }
 
     fn set_startup_yolo(&self) {

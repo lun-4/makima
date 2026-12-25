@@ -41,6 +41,8 @@ local MODEL_FIELDS = {
   "max_request_image_bytes",
 }
 local PRICING_FIELDS = { "input", "output", "cache_write", "cache_read" }
+local CHAT_DIALECT = { supported = { "minimal", "low", "medium", "high" }, adaptive = "medium", off = thinking.OFF }
+local RESPONSES_DIALECT = thinking.dialects.standard
 local THINKING_MODES = { "off", "adaptive", table.unpack(thinking.LEVELS) }
 local BAD_THINKING_FIELDS = "%s/%s: thinking_fields must be a table, with a table under each key and only these keys: "
   .. table.concat(THINKING_MODES, ", ")
@@ -78,7 +80,7 @@ pricing_output = 1.5
 
 Model fields: `id` (required), `tier` (`weak`, `medium`, `strong` or `compaction`, default `medium`), `context_window`, `max_output_tokens`, `supports_tool_examples`, `supports_thinking`, `requires_thinking` (for APIs that refuse thinking off; raises it to minimal effort, compaction included), `thinking_fields` (how the model spells each thinking mode, see below), `supports_vision` (false turns off image input and `view_image`), `max_image_edge`, `max_image_bytes`, `max_images` and `max_request_image_bytes` (the images one request may carry, see below), and `pricing_input`, `pricing_output`, `pricing_cache_write`, `pricing_cache_read`, `pricing_fast_input`, `pricing_fast_output` in USD per 1M tokens.
 
-`max_image_edge` is the longest side of an image in pixels (1568 when you leave it out), `max_image_bytes` its size in bytes before base64 (3145728, or 3 MiB) and `max_images` the number of images in one request (100). `max_request_image_bytes` is the size of all images in one request together, counted in base64 as they are sent (no limit). Set it when a server limits the size of the whole request, and leave room for the text. Makima scales a larger image down and leaves out the oldest images when there are too many. Only the request changes: the session keeps every image as it came, so a switch to another model starts from the original again. A local server that takes one small image at a time looks like this:
+`max_image_edge` is the longest side of an image in pixels (1568 when you leave it out), `max_image_bytes` its size in bytes before base64 (3145728, or 3 MiB) and `max_images` the number of images in one request (100). `max_request_image_bytes` is the size of all images in one request together, counted in base64 as they are sent (no limit). Set it when a server limits the size of the whole request, and leave room for the text. With the `anthropic` protocol, a Claude model you do not describe gets the context window, the number of images (600 with a 1M window) and the size of all images (110 MB) that Anthropic's API allows. Makima scales a larger image down and leaves out the oldest images when there are too many. Only the request changes: the session keeps every image as it came, so a switch to another model starts from the original again. A local server that takes one small image at a time looks like this:
 
 ```toml
 [[my-proxy.models]]
@@ -100,7 +102,7 @@ low = { reasoning_effort = "low" }
 high = { reasoning_effort = "xhigh" }
 ```
 
-`off` is used when thinking is off and `adaptive` when it is on without a chosen level. The other keys are effort levels: `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. A level you did not declare becomes the closest declared one below it, or the lowest one, and a token budget picks the level it corresponds to. Without any levels, effort and budgets use `adaptive`. A mode with no table to use sends no thinking fields at all, so declare `off` if the model thinks by default. An unknown key, or a value that is not a table, is an error when the model is used. The other protocols ignore `thinking_fields` and log a warning.
+`off` is used when thinking is off and `adaptive` when it is on without a chosen level. The other keys are effort levels: `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. A level you did not declare becomes the closest declared one below it, or the lowest one, and a token budget picks the level it corresponds to. Without any levels, effort and budgets use `adaptive`. `/thinking` offers `off`, `adaptive` and the levels you declared. A mode with no table to use sends no thinking fields at all, so declare `off` if the model thinks by default. An unknown key, or a value that is not a table, is an error when the model is used. The other protocols ignore `thinking_fields` and log a warning.
 
 A section never takes over a built-in provider's id. A section that fails to register is logged and left out, and a file that does not parse stops Makima at startup with exit code 2.]==]
 
@@ -114,24 +116,26 @@ local function thinking_fields(model)
   return model.provider_data and model.provider_data.thinking_fields
 end
 
+local function chat_dialect(model)
+  local fields = thinking_fields(model)
+  return type(fields) == "table" and thinking.fields_dialect(fields) or CHAT_DIALECT
+end
+
 local function chat_stream(client, model, ctx, request, emit)
   local body = chat.build_request(request, { max_tokens_field = "max_tokens", include_stream_usage = true })
   local max = thinking.max_budget(request.model)
   local fields = thinking_fields(model)
   if fields then
     thinking.merge(body, thinking.fragment(request.thinking, fields, max) or {})
-  elseif request.thinking.kind == "off" then
-    body.thinking = { type = "disabled" }
-    body.reasoning_effort = thinking.OFF
   else
-    body.reasoning_effort = thinking.effort(request.thinking, thinking.dialects.standard, max)
+    body.thinking = request.thinking.kind == "off" and { type = "disabled" } or nil
+    body.reasoning_effort = thinking.effort(request.thinking, CHAT_DIALECT, max)
   end
   return http.post_stream(ctx, client.base .. CHAT_PATH, client.headers(), body, chat.stream, emit)
 end
 
 local function responses_stream(client, _, ctx, request, emit)
-  local reasoning =
-    responses.reasoning(request.thinking, thinking.dialects.standard, thinking.max_budget(request.model))
+  local reasoning = responses.reasoning(request.thinking, RESPONSES_DIALECT, thinking.max_budget(request.model))
   local body = responses.build_request(request, reasoning)
   return responses.post_stream(ctx, client.base .. RESPONSES_PATH, client.headers(), body, emit)
 end
@@ -139,10 +143,11 @@ end
 local OPENAI_DEFAULTS = { context_window = 200000, max_output_tokens = 100000 }
 local OPENAI_LIST_MODELS = compat.list_models({})
 
-local function openai_protocol(stream)
+local function openai_protocol(stream, dialect)
   return {
     base_url = openai.def.base_url,
     defaults = OPENAI_DEFAULTS,
+    thinking = dialect,
     stream = stream,
     list_models = OPENAI_LIST_MODELS,
   }
@@ -151,18 +156,34 @@ end
 -- A protocol served by the route to built-in provider {id}.
 local function routed_protocol(id, defaults)
   local route = routes.ROUTES[id]
-  return { base_url = route.def.base_url, defaults = defaults, stream = route.stream, list_models = route.list_models }
+  return {
+    base_url = route.def.base_url,
+    defaults = defaults,
+    thinking = route.def.thinking,
+    stream = route.stream,
+    list_models = route.list_models,
+  }
+end
+
+-- The limits of descriptor {model} on the Anthropic protocol, where they depend
+-- on the model.
+local function claude_defaults(model)
+  local window, images, image_bytes = anthropic.limits(model)
+  local known = compat.describe(routes.ROUTES.anthropic.def, { id = model.id })
+  return {
+    context_window = window,
+    max_images = images,
+    max_request_image_bytes = image_bytes,
+    max_output_tokens = known.max_output_tokens,
+  }
 end
 
 -- Each protocol's default base URL, limits for models nothing describes,
--- stream and listing.
+-- thinking dialect (see `openai_compat.lua`), stream and listing.
 M.PROTOCOLS = {
-  openai = openai_protocol(chat_stream),
-  ["openai-responses"] = openai_protocol(responses_stream),
-  anthropic = routed_protocol(
-    "anthropic",
-    { context_window = anthropic.CONTEXT_WINDOW, max_output_tokens = anthropic.MAX_OUTPUT_TOKENS }
-  ),
+  openai = openai_protocol(chat_stream, chat_dialect),
+  ["openai-responses"] = openai_protocol(responses_stream, RESPONSES_DIALECT),
+  anthropic = routed_protocol("anthropic", claude_defaults),
   google = routed_protocol("google", { context_window = 1000000, max_output_tokens = 65536 }),
 }
 
@@ -250,14 +271,25 @@ function M.merge(declared, rows)
 end
 
 -- {info} with the declared fields over it and the protocol's limits under
--- it. Thinking counts as supported unless something says otherwise.
+-- it, plus its thinking levels. Thinking counts as supported unless something
+-- says otherwise.
 function M.describe(protocol, section, info)
-  local out = table.clone(protocol.defaults)
+  local given, defaults = over(info, declared_models(section)), protocol.defaults
+  local out = type(defaults) == "function" and defaults(given) or table.clone(defaults)
   out.supports_thinking = true
-  for key, value in pairs(over(info, declared_models(section))) do
+  for key, value in pairs(given) do
     out[key] = value
   end
+  out.thinking_levels = compat.thinking_levels(protocol, out)
   return out
+end
+
+-- Gives each of {rows} the levels `prepare` reports for it.
+local function with_levels(protocol, section, rows)
+  for _, row in ipairs(rows) do
+    row.thinking_levels = M.describe(protocol, section, row).thinking_levels
+  end
+  return rows
 end
 
 local function client(ctx, id, protocol, section)
@@ -283,7 +315,7 @@ function M.provider(id, section)
   local spec = {
     id = id,
     display_name = display_name,
-    models = declared_models(section),
+    models = with_levels(protocol, section, declared_models(section)),
     auth = compat.api_key_auth(def),
     auth_status = compat.auth_status(def),
   }
@@ -292,13 +324,13 @@ function M.provider(id, section)
     local declared = declared_models(config)
     local api = config.discover_models and client(ctx, id, protocol, config)
     if not api then
-      return declared
+      return with_levels(protocol, config, declared)
     end
     local rows, err = protocol.list_models(ctx, api)
     if not rows then
       return nil, err
     end
-    return M.merge(declared, rows)
+    return with_levels(protocol, config, M.merge(declared, rows))
   end
 
   function spec.prepare(ctx, info, config)
@@ -315,7 +347,11 @@ function M.provider(id, section)
     end
     return {
       stream = function(call_ctx, request, emit)
-        return protocol.stream(api, model, call_ctx, request, emit)
+        -- `providers.toml` may have changed since: the request has the model's
+        -- current `thinking_fields`, or none.
+        local current = table.clone(model)
+        current.provider_data = request.model.provider_data
+        return protocol.stream(api, current, call_ctx, request, emit)
       end,
     },
       model

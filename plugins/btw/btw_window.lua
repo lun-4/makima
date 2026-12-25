@@ -6,9 +6,6 @@ local text_lines = require("makima.lines")
 local tool_text = require("makima.tool_text")
 
 local TITLE = " /btw "
-local WIDTH = "65%"
-local MAX_HEIGHT_RATIO = 0.8
-local BORDER_ROWS = 2
 -- A question of one row, an empty row and the spinner.
 local FIRST_ROWS = 3
 local PADDING = "  "
@@ -36,9 +33,9 @@ end
 function AnswerWindow.open(question)
   local buf = makima.ui.buf()
   local win = makima.ui.open_win(buf, {
+    kind = "dialog",
+    content_rows = FIRST_ROWS,
     title = TITLE,
-    width = WIDTH,
-    height = FIRST_ROWS + BORDER_ROWS,
     footer = { { "Esc", "close" } },
     close_on_click_outside = true,
   })
@@ -76,8 +73,6 @@ function AnswerWindow:draw()
       add(spans)
     end
   end
-  local max_height = math.floor(makima.ui.terminal_size().rows * MAX_HEIGHT_RATIO)
-  self.win:set_config({ height = math.min(#rows + BORDER_ROWS, max_height) })
   self.buf:set_lines(rows)
   self.end_top = math.max(#rows - self.height + 1, 1)
   self:scroll_to(self.top or self.end_top)

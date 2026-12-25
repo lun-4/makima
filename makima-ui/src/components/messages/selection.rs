@@ -2,13 +2,14 @@ use std::borrow::Cow;
 use std::mem;
 use std::ops::Range;
 
-use super::segment::{Segment, SegmentCache};
+use super::segment::{RowName, Segment, SegmentCache};
 use super::{
     DisplayMessage, IMAGE_PLACEHOLDER, is_image_only, message_prefix, message_style,
     visible_message_text,
 };
+use crate::components::scrollbar::saturating_u16;
 use crate::markdown::{render_message, shares_line_with_prefix};
-use crate::selection::{self, LineBreaks, ScreenSelection, Selection};
+use crate::selection::{self, DocPos, LineBreaks, ScreenSelection, Selection};
 use crate::wrap::total_rows;
 
 use makima_markdown::{Position, Selection as MarkdownSelection, starts_with_text};
@@ -19,14 +20,16 @@ use ratatui::widgets::{Paragraph, Widget, Wrap};
 /// Rows re-rendered per pass of the copy path. A `Cell` is 40 bytes, so at a
 /// usual terminal width this holds the scratch buffer near a megabyte however
 /// tall the selected segment is.
-const COPY_CHUNK_ROWS: u16 = 256;
+const COPY_CHUNK_ROWS: u32 = 256;
 const PART_SEPARATOR: &str = "\n\n";
 
 /// A segment the selection touches, with the selected rows counted from its top.
 struct Selected<'a> {
     segment: &'a Segment,
-    columns: ScreenSelection,
-    rows: Range<u16>,
+    /// The first and last selected cell, both included.
+    from: DocPos,
+    to: DocPos,
+    rows: Range<u32>,
 }
 
 fn selected_segments<'a>(
@@ -39,7 +42,7 @@ fn selected_segments<'a>(
     let mut doc_row: u32 = 0;
     cache.segments().iter().filter_map(move |segment| {
         let seg_start = doc_row;
-        let seg_end = doc_row + u32::from(segment.height(width));
+        let seg_end = doc_row + segment.height(width);
         doc_row = seg_end;
 
         if seg_end <= doc_start.row || seg_start > doc_end.row {
@@ -47,33 +50,35 @@ fn selected_segments<'a>(
         }
 
         let drawn = segment.drawn_height(width);
-        let rel_start = (doc_start.row.saturating_sub(seg_start) as u16).min(drawn);
+        let rel_start = doc_start.row.saturating_sub(seg_start).min(drawn);
         let rel_end = if doc_end.row + 1 >= seg_end {
             drawn
         } else {
-            ((doc_end.row + 1 - seg_start) as u16).min(drawn)
+            (doc_end.row + 1 - seg_start).min(drawn)
         };
 
+        let left = msg_area.x.saturating_add(segment.indent);
         let start_col = if seg_start > doc_start.row {
             0
         } else {
-            doc_start.col.saturating_sub(msg_area.x)
+            doc_start.col.saturating_sub(left)
         };
         let end_col = if seg_end < doc_end.row + 1 {
-            width.saturating_sub(1)
+            segment.text_width(width).saturating_sub(1)
         } else {
-            doc_end.col.saturating_sub(msg_area.x)
+            doc_end.col.saturating_sub(left)
         };
 
-        let columns = ScreenSelection {
-            start_row: rel_start,
-            start_col,
-            end_row: rel_end.saturating_sub(1),
-            end_col,
-        };
         Some(Selected {
             segment,
-            columns,
+            from: DocPos {
+                row: rel_start,
+                col: start_col,
+            },
+            to: DocPos {
+                row: rel_end.saturating_sub(1),
+                col: end_col,
+            },
             rows: rel_start..rel_end,
         })
     })
@@ -222,10 +227,10 @@ impl Selected<'_> {
         width: u16,
     ) -> Option<SelectedMessage<'a>> {
         let segment = self.segment;
-        if segment.tool_id.is_some() {
+        let Some(RowName::Message(index)) = segment.name else {
             return None;
-        }
-        let message = messages.get(segment.msg_index?)?;
+        };
+        let message = messages.get(index)?;
         let style = message_style(&message.role);
         if !style.use_markdown || message.result_preview.is_some() {
             return None;
@@ -268,9 +273,8 @@ impl Selected<'_> {
             Some(line) => Position { line, offset },
             None => Position { line: 0, offset: 0 },
         };
-        let columns = &self.columns;
-        let (from_line, from) = segment.grapheme_at(columns.start_row, columns.start_col, width)?;
-        let (to_line, to) = segment.grapheme_at(columns.end_row, columns.end_col, width)?;
+        let (from_line, from) = segment.grapheme_at(self.from.row, self.from.col, width)?;
+        let (to_line, to) = segment.grapheme_at(self.to.row, self.to.col, width)?;
         Some(SelectedMessage {
             prefix: prefix.to_owned(),
             text,
@@ -284,14 +288,34 @@ impl Selected<'_> {
         })
     }
 
+    /// The selection as seen from a buffer that holds only the rows of `chunk`.
+    /// It takes whole rows where it goes on past either end.
+    fn columns_in(&self, chunk: &Range<u32>, width: u16) -> ScreenSelection {
+        let last_row = self.to.row.min(chunk.end - 1);
+        ScreenSelection {
+            start_row: saturating_u16(self.from.row.saturating_sub(chunk.start)),
+            start_col: if self.from.row < chunk.start {
+                0
+            } else {
+                self.from.col
+            },
+            end_row: saturating_u16(last_row.saturating_sub(chunk.start)),
+            end_col: if self.to.row >= chunk.end {
+                width.saturating_sub(1)
+            } else {
+                self.to.col
+            },
+        }
+    }
+
     fn drawn_lines(&self, lines: Range<usize>, width: u16) -> String {
         let all = self.segment.lines();
         let start = total_rows(&all[..lines.start], width);
-        let end = start.saturating_add(total_rows(&all[lines], width));
+        let end = start + total_rows(&all[lines], width);
         self.drawn(start.max(self.rows.start)..end.min(self.rows.end), width)
     }
 
-    fn drawn(&self, rows: Range<u16>, width: u16) -> String {
+    fn drawn(&self, rows: Range<u32>, width: u16) -> String {
         let mut out = String::new();
         self.append_drawn(rows, width, &mut out);
         out
@@ -299,22 +323,22 @@ impl Selected<'_> {
 
     /// Only the selected rows are re-rendered, a chunk at a time. The cursor measures
     /// the segment once for all the chunks it hands out.
-    fn append_drawn(&self, rows: Range<u16>, width: u16, out: &mut String) {
+    fn append_drawn(&self, rows: Range<u32>, width: u16, out: &mut String) {
         let mut carry = selection::RowCarry::default();
+        let text_width = self.segment.text_width(width);
         let mut walk = self.segment.rows_from(rows.start, width);
         while let Some((lines, chunk)) = walk.next_chunk(COPY_CHUNK_ROWS) {
             if chunk.start >= rows.end {
                 break;
             }
-            // The buffer sits at the rows it draws, so `columns` keeps talking in
-            // segment rows across every chunk.
-            let area = Rect::new(0, chunk.start, width, chunk.end - chunk.start);
+            let area = Rect::new(0, 0, text_width, saturating_u16(chunk.end - chunk.start));
+            let in_chunk = |row: u32| saturating_u16(row.saturating_sub(chunk.start));
             // A double width grapheme landing on the last column makes ratatui
             // write one past the area it wrapped to, so the scratch buffer
             // holds a spare column for that write. `area` keeps the real width,
             // which is what decides the wrap and the columns copied.
             let mut tmp = Buffer::empty(Rect {
-                width: width.saturating_add(1),
+                width: text_width.saturating_add(1),
                 ..area
             });
             Paragraph::new(lines.to_vec())
@@ -327,10 +351,10 @@ impl Selected<'_> {
             selection::append_rows(
                 &tmp,
                 area,
-                &self.columns,
-                rows.clone(),
+                &self.columns_in(&chunk, text_width),
+                in_chunk(rows.start)..in_chunk(rows.end),
                 out,
-                &LineBreaks::from_lines(lines, width),
+                &LineBreaks::from_lines(lines, text_width),
                 &mut carry,
             );
         }
@@ -339,9 +363,10 @@ impl Selected<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::segment::Segment;
+    use super::super::segment::{RowName, Segment};
     use super::super::{DisplayMessage, MessagesPanel, build_message_lines};
     use super::{COPY_CHUNK_ROWS, SegmentCache, extract_markdown, extract_selection_text};
+    use crate::components::scrollbar::saturating_u16;
     use crate::components::{DisplayRole, IMAGE_PLACEHOLDER};
     use crate::markdown::text_to_lines;
     use crate::selection::{Selection, SelectionZone};
@@ -359,12 +384,13 @@ mod tests {
     /// What dragging the mouse over one whole segment copies.
     fn copy_whole_segment(lines: Vec<Line<'static>>, width: u16) -> String {
         let mut cache = SegmentCache::new();
-        cache.push(Segment::with_lines(lines, None));
+        cache.push(Segment::drawn(None, lines));
         let last_row = cache
             .get(0)
             .expect("segment")
             .height(width)
             .saturating_sub(1);
+        let last_row = saturating_u16(last_row);
         let area = Rect::new(0, 0, width, last_row.saturating_add(1));
 
         let mut sel = Selection::start(0, 0, area, SelectionZone::Messages, 0);
@@ -450,6 +476,31 @@ mod tests {
         );
     }
 
+    /// Only the first and last row are cut to the selected columns, however many
+    /// chunks lie between them.
+    #[test_case(10, 20; "inside_the_first_chunk")]
+    #[test_case(COPY_CHUNK_ROWS - 1, COPY_CHUNK_ROWS; "over_a_chunk_boundary")]
+    #[test_case(COPY_CHUNK_ROWS + 1, 3 * COPY_CHUNK_ROWS + 1; "over_whole_chunks")]
+    #[test_case(u16::MAX as u32 + 5, u16::MAX as u32 + 7; "past_u16_rows")]
+    fn a_partial_selection_keeps_its_columns(first: u32, last: u32) {
+        const WIDTH: u16 = 20;
+        let mut cache = SegmentCache::new();
+        let lines = (0..last + 10).map(|_| Line::from("abcdef")).collect();
+        cache.push(Segment::drawn(None, lines));
+        let height = saturating_u16(last - first + 1);
+        let area = Rect::new(0, 0, WIDTH, height);
+        let mut sel = Selection::start(0, 2, area, SelectionZone::Messages, first);
+        sel.update(height - 1, 3, first);
+
+        let mut expected = vec!["abcdef"; usize::from(height)];
+        expected[0] = "cdef";
+        expected[usize::from(height) - 1] = "abcd";
+        assert_eq!(
+            extract_selection_text(&cache, WIDTH, &sel, area),
+            expected.join("\n")
+        );
+    }
+
     const TOOL: &str = "tool output";
     const IMAGE_DATA: &str = "dGVzdA==";
 
@@ -464,9 +515,11 @@ mod tests {
         fn new(messages: Vec<DisplayMessage>, layout_width: u16, width: u16) -> Self {
             let mut cache = SegmentCache::new();
             for (i, message) in messages.iter().enumerate() {
-                cache.push_spacer_if_needed();
+                if i > 0 {
+                    cache.push(Segment::spacer(i));
+                }
                 let lines = build_message_lines(message, layout_width);
-                let mut segment = Segment::with_lines(lines, Some(i));
+                let mut segment = Segment::drawn(Some(RowName::Message(i)), lines);
                 segment.layout_width = layout_width;
                 cache.push(segment);
             }
@@ -572,10 +625,9 @@ mod tests {
         let _guard = theme::theme_test_guard();
         let messages = vec![message(DisplayRole::Assistant, "bot> ", "- a")];
         let mut transcript = Transcript::new(messages, 40, 40);
-        transcript.cache.push_spacer_if_needed();
-        transcript
-            .cache
-            .push(Segment::with_lines(vec![Line::from(TOOL)], None));
+        transcript.cache.push(Segment::spacer(1));
+        let tool = Segment::drawn(Some(RowName::Call(TOOL.into())), vec![Line::from(TOOL)]);
+        transcript.cache.push(tool);
         assert_eq!(transcript.copy_all(), format!("bot>\n\n- a\n\n{TOOL}"));
         assert_eq!(transcript.copy((3, 0), (3, 39)), TOOL);
     }

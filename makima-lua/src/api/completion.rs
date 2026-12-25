@@ -1258,6 +1258,7 @@ mod tests {
                     tui_only: false,
                     images: false,
                     background: false,
+                    wakes_agent: false,
                     argument_completions: vec![Some(
                         crate::api::util::command::ArgumentCompletion {
                             completion: key,

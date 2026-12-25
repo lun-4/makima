@@ -18,17 +18,19 @@ use makima_commands::{
     CommandError, CommandFuture, FrontendFeedback, TargetCapabilities, TargetCapability,
 };
 use makima_config::ProjectConfig;
-use makima_domain::ModelPolicy;
 use makima_lua::PluginHost;
 use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
 use makima_providers::ModelId;
+use makima_providers::ModelTiers;
 use makima_providers::PreparedProvider;
 use makima_providers::ProviderRegistry;
 use makima_providers::model::Model;
 use makima_providers::{
     ContentBlock, FastSupport, Invocation, Message, ModelInfo, ModelSettings, ProviderEvent,
     RequestDelivery, Role, StopReason, StreamResponse, TokenUsage,
-    provider::{BoxFuture, ModelBatch, Provider},
+    login::AuthState,
+    provider::{BoxFuture, Provider},
+    test_util::{FakeAuth, unchecked_registry},
 };
 use makima_storage::sessions::{SESSIONS_DIR, offload_dir};
 use serde_json::json;
@@ -68,6 +70,7 @@ const COMMAND_CHILD_PROMPT: &str = "print command child request";
 const DISCOVERY_PROVIDER: &str = "print-discovery";
 const DISCOVERY_MODEL_ID: &str = "print-discovery-root";
 const DISCOVERED_WINDOW: u32 = 777_000;
+const STUCK_PROVIDER: &str = "print-stuck";
 const MODELS_COMMAND: &str = "/print_models";
 
 fn print_model() -> ModelId {
@@ -382,6 +385,7 @@ fn input(message: &str) -> AgentInput {
         images: Vec::new(),
         preamble: Vec::new(),
         prompt: None,
+        resend: None,
     }
 }
 
@@ -953,24 +957,11 @@ fn print_root_starts_on_its_discovered_provider() {
         &lua_handle,
         &registry,
         |catalog, active| {
-            catalog.discover_from(
-                async move |mut on_ready| {
-                    *models.lock().unwrap() = vec![ModelInfo {
-                        context_window: Some(DISCOVERED_WINDOW),
-                        ..ModelInfo::id_only(DISCOVERY_MODEL_ID.into())
-                    }];
-                    providers
-                        .fetch_all(&ModelPolicy::default(), false, |_| {})
-                        .await;
-                    on_ready(ModelBatch {
-                        provider: Some(DISCOVERY_PROVIDER.into()),
-                        models: vec![discovered],
-                        warnings: Vec::new(),
-                    });
-                },
-                active,
-                |_| {},
-            )
+            *models.lock().unwrap() = vec![ModelInfo {
+                context_window: Some(DISCOVERED_WINDOW),
+                ..ModelInfo::id_only(DISCOVERY_MODEL_ID.into())
+            }];
+            catalog.discover(active, |_| {})
         },
     )
     .unwrap();
@@ -984,6 +975,45 @@ fn print_root_starts_on_its_discovered_provider() {
             InputDispatch::Dispatched(CommandOutcome::Completed)
         ));
         assert_eq!(notices.recv_timeout(HANG_GUARD).unwrap(), "true");
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn print_starts_past_a_check_that_never_finishes() {
+    makima_storage::paths::init_shared_for_test();
+    let stuck = FakeAuth::new(AuthState::Configured);
+    stuck.hold();
+    let model = print_model();
+    let info = |id: &str| vec![ModelInfo::id_only(id.into())];
+    let mut params = print_params(&std::env::temp_dir(), None);
+    params.providers = Arc::new(unchecked_registry(
+        vec![
+            (STUCK_PROVIDER, stuck, info(DISCOVERY_MODEL_ID)),
+            (
+                &*model.provider,
+                FakeAuth::new(AuthState::Configured),
+                info(&model.id),
+            ),
+        ],
+        ModelTiers::default(),
+    ));
+    let (requests, _) = flume::unbounded();
+    let session = start_print_session(
+        params,
+        provided(Arc::new(RecordingPrintProvider {
+            requests,
+            nested: None,
+        })),
+        Default::default(),
+        &EventHandle::disconnected_for_test(),
+        &CommandRegistry::new(),
+        |_, _| Discovery::idle(),
+    )
+    .unwrap();
+    with_print_session(session, |session| {
+        assert_eq!(session.root.template.listed_models(), [model]);
         Ok(())
     })
     .unwrap();

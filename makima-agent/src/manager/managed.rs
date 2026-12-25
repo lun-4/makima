@@ -1,10 +1,10 @@
+use super::limiter::{TurnLimiter, TurnPermit};
 use super::manager_error::ManagerError;
 #[cfg(debug_assertions)]
 use super::test_support::ManagerCheckpoint;
 use super::types::{CurrentManagedTurn, GraphLifecycle, PromptWaitError, TurnPermitLease};
 use super::{AgentManagerHandle, ManagerInner, NEXT_TURN_NONCE, types};
 use crate::{ActorLifecycle, ActorStatus, AgentId, ReasonedCancelTrigger, TurnId};
-use async_lock::{Semaphore, SemaphoreGuardArc};
 use event_listener::Event;
 use futures_lite::future::or;
 use makima_domain::LockExt;
@@ -18,22 +18,24 @@ use std::task::{Context, Poll};
 /// Where an execution takes its permit from.
 #[derive(Clone)]
 pub(super) struct Capacity {
-    pub(super) turns: Arc<Semaphore>,
+    pub(super) turns: Arc<TurnLimiter>,
     /// Tried first, so that a user's question to a busy session is answered.
-    pub(super) aside: Option<Arc<Semaphore>>,
+    pub(super) aside: Option<Arc<TurnLimiter>>,
+    pub(super) depth: usize,
 }
 
 impl Capacity {
-    async fn acquire(self) -> SemaphoreGuardArc {
+    async fn acquire(self) -> TurnPermit {
+        let turn = self.turns.acquire(self.depth);
         match self.aside {
-            Some(aside) => or(aside.acquire_arc(), self.turns.acquire_arc()).await,
-            None => self.turns.acquire_arc().await,
+            Some(aside) => or(aside.acquire(self.depth), turn).await,
+            None => turn.await,
         }
     }
 }
 
 pub(super) struct LeaseState {
-    pub(super) permit: Option<SemaphoreGuardArc>,
+    pub(super) permit: Option<TurnPermit>,
     pub(super) owns_permit: bool,
     pub(super) suspensions: usize,
     pub(super) suspensions_sealed: bool,
@@ -224,7 +226,7 @@ pub(crate) struct ManagedExecutionFuture<'a> {
     pub(super) backend: Pin<Box<dyn Future<Output = crate::BackendResult> + Send + 'a>>,
     pub(super) guard: Option<ManagedTurnGuard>,
     pub(super) lease: Arc<LeaseInner>,
-    pub(super) acquire: Option<Pin<Box<dyn Future<Output = SemaphoreGuardArc> + Send + 'static>>>,
+    pub(super) acquire: Option<Pin<Box<dyn Future<Output = TurnPermit> + Send>>>,
     pub(super) cancellation:
         Pin<Box<dyn Future<Output = crate::TurnCancellationReason> + Send + 'static>>,
     pub(super) cancellation_observed: bool,
@@ -383,15 +385,18 @@ pub(super) async fn enter_managed(
     };
     #[cfg(debug_assertions)]
     inner.checkpoints.hit(ManagerCheckpoint::ManagedAcquire);
-    let started_by_no_turn = inner
-        .graph
-        .lock_unpoisoned()
-        .nodes
-        .get(&agent_id)
-        .is_some_and(|node| node.temporary.is_some() && node.turn_owner.is_none());
-    let capacity = Capacity {
-        turns: Arc::clone(&inner.limiter),
-        aside: started_by_no_turn.then(|| Arc::clone(&inner.aside_limiter)),
+    let capacity = {
+        let graph = inner.graph.lock_unpoisoned();
+        let node = graph
+            .nodes
+            .get(&agent_id)
+            .ok_or(crate::TurnCancellationReason::Closed)?;
+        let started_by_no_turn = node.temporary.is_some() && node.turn_owner.is_none();
+        Capacity {
+            turns: Arc::clone(&inner.limiter),
+            aside: started_by_no_turn.then(|| Arc::clone(&inner.aside_limiter)),
+            depth: node.depth,
+        }
     };
     let permit = cancel.race(capacity.clone().acquire()).await?;
     if inner.shutdown.load(Ordering::Acquire) {

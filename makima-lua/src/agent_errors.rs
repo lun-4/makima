@@ -22,6 +22,7 @@ pub enum AgentApiError {
     DelegatedForeignSession,
     DelegatedSessionLifecycle,
     DelegatedFocus,
+    DelegatedInputHistory,
     SelfTurnWait,
     NoFocusedAgent,
     TurnWaitTimeout,
@@ -80,6 +81,7 @@ impl AgentApiError {
                 "delegated tool handlers cannot create, focus or delete sessions"
             }
             Self::DelegatedFocus => "delegated tool handlers cannot read UI focus",
+            Self::DelegatedInputHistory => "delegated tool handlers cannot use the input history",
             Self::SelfTurnWait => "cannot wait for a turn on the calling agent",
             Self::NoFocusedAgent => "no agent has UI focus",
             Self::TurnWaitTimeout => "agent turn wait timed out",

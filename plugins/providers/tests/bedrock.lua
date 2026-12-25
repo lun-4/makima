@@ -1,12 +1,14 @@
 local bedrock = require("providers.bedrock")
 local http = require("providers.http")
 local sigv4 = require("providers.sigv4")
+local stale = require("tests.support.stale_thinking")
 local t = require("makima.test_helpers")
 
 local REGION = "us-east-1"
 local HOST = "bedrock-runtime.us-east-1.amazonaws.com"
 local BEDROCK_MODEL = "anthropic.claude-3-5-sonnet-20241022-v2:0"
 local MODEL_URL = "https://" .. HOST .. "/model/anthropic.claude-3-5-sonnet-20241022-v2%3A0/invoke-with-response-stream"
+local INFERENCE_PROFILE = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile"
 local CONTAINER_URL = "http://169.254.170.23/v1/credentials"
 local NOW = 1704067200
 local NOW_STAMP = "20240101T000000Z"
@@ -213,7 +215,7 @@ t.case("body_and_url_differ_from_the_direct_api", function()
   end)
   t.eq(url, "https://" .. HOST .. "/model/claude-opus-4-8/invoke-with-response-stream")
   t.eq(body.anthropic_version, "bedrock-2023-05-31")
-  t.same(body.anthropic_beta, { "tool-examples-2025-10-29", "context-1m-2025-08-07" })
+  t.same(body.anthropic_beta, { "tool-examples-2025-10-29" })
   t.eq(body.model, nil)
   t.eq(body.stream, nil)
   t.eq(body.speed, nil)
@@ -234,6 +236,58 @@ t.case("model_and_endpoint_overrides", function()
   t.eq(url, "http://localhost:8080/model/claude-sonnet-4-5/invoke-with-response-stream")
 end)
 
+t.case("the_body_is_built_for_the_model_called", function()
+  local function body(chosen, override)
+    local result
+    t.with_env({ ANTHROPIC_MODEL = override }, function()
+      local call = request(chosen)
+      call.thinking = { kind = "effort", level = "high" }
+      result = select(2, bedrock.build_request(call, REGION))
+      t.eq(call.model.id, chosen)
+    end)
+    return result
+  end
+  local adaptive = { type = "adaptive", display = "summarized" }
+  for _, override in ipairs({ "us.anthropic.claude-opus-4-8", INFERENCE_PROFILE .. "/us.anthropic.claude-opus-4-8" }) do
+    t.same(body("claude-sonnet-4-5", override).thinking, adaptive, override)
+  end
+  t.eq(body("claude-opus-4-8", "us.anthropic.claude-sonnet-4-5-20250929-v1:0").thinking.type, "enabled")
+  -- This ARN names no model, so the chosen one says what it can do.
+  t.same(body("claude-opus-4-8", INFERENCE_PROFILE .. "/abc123").thinking, adaptive)
+end)
+
+t.case("the_api_drops_stale_thinking_where_bedrock_takes_the_beta", function()
+  local function sent(override, region, base)
+    local body
+    t.with_env({ ANTHROPIC_MODEL = override, ANTHROPIC_BEDROCK_BASE_URL = base }, function()
+      body = select(2, bedrock.build_request(request("claude-opus-5-6", { { input_examples = {} } }), region or REGION))
+    end)
+    return body
+  end
+  local adaptive = { type = "adaptive", display = "summarized" }
+  local dropping = table.clone(adaptive)
+  dropping.block_binding = { prefix_mismatch_behavior = "drop_block" }
+  for id, thinking in pairs({
+    ["global.anthropic.claude-opus-5-6"] = dropping,
+    [INFERENCE_PROFILE .. "/us.anthropic.claude-haiku-5-5"] = { type = "disabled" },
+  }) do
+    local body = sent(id)
+    t.same(body.anthropic_beta, { "tool-examples-2025-10-29", "thinking-binding-controls-2026-08-01" }, id)
+    t.same(body.thinking, thinking, id)
+  end
+  -- An older model refuses the setting, and the second id names no model.
+  for _, case in ipairs({
+    { "us.anthropic.claude-opus-4-6-v1", thinking = false },
+    { INFERENCE_PROFILE .. "/abc123", thinking = adaptive },
+    { "us.anthropic.claude-opus-5-6", "us-gov-west-1", thinking = adaptive },
+    { "us.anthropic.claude-opus-5-6", REGION, "http://localhost:8080", thinking = adaptive },
+  }) do
+    local body = sent(table.unpack(case))
+    t.same(body.anthropic_beta, { "tool-examples-2025-10-29" }, case[1])
+    t.same(body.thinking or false, case.thinking, case[1])
+  end
+end)
+
 t.case("amz_timestamp", function()
   t.eq(bedrock.amz_timestamp(NOW), NOW_STAMP)
   t.eq(bedrock.amz_timestamp(NOW + 3723), "20240101T010203Z")
@@ -251,6 +305,16 @@ local function streamed(env, responses)
   t.eq(result.message.content[1].text, "ok")
   return ctx.requests
 end
+
+t.case("stale_thinking_is_resent_without_it_and_signed_again", function()
+  local env = { AWS_REGION = REGION, ANTHROPIC_MODEL = INFERENCE_PROFILE .. "/abc123" }
+  env.AWS_ACCESS_KEY_ID, env.AWS_SECRET_ACCESS_KEY = "AKID", "SECRET"
+  local ctx = t.provider_ctx({ stale.refusal(), eventstream_text("ok") })
+  t.with_env(env, function()
+    stale.check_resend(ctx, assert(bedrock.instance(ctx)), request("claude-opus-5-6"))
+  end)
+  assert(ctx.requests[1].headers.Authorization ~= ctx.requests[2].headers.Authorization)
+end)
 
 t.case("signs_the_exact_bytes_sent", function()
   local env = { AWS_REGION = REGION, ANTHROPIC_MODEL = BEDROCK_MODEL }

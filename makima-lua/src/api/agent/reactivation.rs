@@ -81,14 +81,19 @@ pub(super) async fn prepare(
     };
     if !catalog_contains_model() {
         let mut warnings = Vec::new();
-        context
-            .providers
-            .fetch_all(&context.model_policy, true, |batch| {
-                if batch.provider.as_deref() == Some(model.id.provider.as_ref()) {
-                    warnings.extend(batch.warnings);
-                }
-            })
-            .await;
+        let (answered, own_answer) = flume::bounded(1);
+        let refresh = context.providers.fetch_all(true, |batch| {
+            if batch.provider == model.id.provider && batch.answered {
+                warnings = batch.warnings;
+                let _ = answered.try_send(());
+            }
+        });
+        // The other providers' answers do not matter here, and one of their
+        // checks may take a minute.
+        futures_lite::future::or(refresh, async {
+            let _ = own_answer.recv_async().await;
+        })
+        .await;
         if !catalog_contains_model() {
             return Err(if warnings.is_empty() {
                 ReactivationError::ModelUnavailable {
@@ -164,7 +169,7 @@ pub(super) async fn prepare(
         mode: config.mode.clone(),
     };
     let commit = Arc::new(Mutex::new(None));
-    let mut template = context.to_tool_context();
+    let mut template = context.for_template();
     template.apply_effective_config(&config);
     template.execution_agent_id = Some(record.id);
     template.audience = audience;

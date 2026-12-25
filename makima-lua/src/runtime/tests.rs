@@ -27,26 +27,35 @@ use super::tool_call::{compute_mutable_path, dispatch_async, run_tool_call};
 use super::watchdog::{
     INTERRUPT_CANCELLED_MSG, INTERRUPT_SHUTDOWN_MSG, Watchdog, store_interrupt, watchdog_interrupt,
 };
-use super::worker::{SpawnConfig, spawn, splash_frame};
+use super::worker::{LuaThread, SpawnConfig, spawn, splash_frame};
 use super::*;
 use crate::agent_errors::AgentApiError;
 use crate::api::autocmd::{AutocmdEntry, AutocmdStore, next_autocmd_id};
+#[cfg(unix)]
+use crate::api::r#fn::JobCommand;
 use crate::api::r#fn::{JobCallbacks, JobOwner, JobSpawn};
 use crate::api::tool::ToolCallReply;
-use crate::api::ui::buf::{BufHandle, BufferStore};
+use crate::api::ui::buf::{BufHandle, BufferStore, click_fn};
 use crate::api::util::command::CommandHandlerMap;
 use crate::api::util::ctx::LuaCtx;
 use crate::bundle::Bundle;
 use crate::coalesced_latest::CoalescedLatest;
 use crate::plugin_permissions::PluginPermissions;
 use crate::splash::SplashPull;
-use crate::test_support::block_on_bounded;
+#[cfg(unix)]
+use crate::test_support::poll_until;
+use crate::test_support::{HANG_GUARD, block_on_bounded};
+use flume::Sender;
+use futures::future::LocalBoxFuture;
 use futures_lite::future::{pending, poll_once};
 use include_dir::Dir;
 use makima_agent::cancel::{CancelToken, CancelTrigger};
 use makima_agent::tools::hook::{HOOK_FAILED_REJECTION, PreToolVerdict};
 use makima_agent::tools::{Deadline, ToolRegistry};
-use makima_agent::{AgentId, SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle};
+use makima_agent::{
+    AgentId, CallFeed, CallOrigin, CallScope, EventSender, SharedBuf, SnapshotLine, SnapshotSpan,
+    SpanStyle, ToolDoneEvent,
+};
 use makima_commands::{
     CommandArguments, CommandBehavior, CommandCompletion, CommandDocs, CommandError, CommandFuture,
     CommandInvocation, CommandOutcome, CommandRegistry, CommandSpec, CompletionContext,
@@ -54,12 +63,14 @@ use makima_commands::{
 };
 use makima_config::Shell;
 use makima_domain::LockExt;
-use mlua::{FromLua, Function, Lua, MultiValue, RegistryKey, Table, Value as LuaValue};
+use mlua::{FromLua, Function, Lua, MultiValue, RegistryKey, Table, Value as LuaValue, WeakLua};
+#[cfg(unix)]
+use rustix::process::{Pid, test_kill_process_group};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::poll_fn;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -188,6 +199,52 @@ fn presentation_worker_keeps_caller_cancellation_after_handler_retirement() {
     assert!(task.cancel.is_cancelled());
 }
 
+/// The end of a call cancels it, and can come before the coloring of its body
+/// has begun. A call that is stopped leaves nothing to color.
+#[test_case(true ; "finished")]
+#[test_case(false ; "stopped")]
+fn queued_work_of_a_finished_call_still_runs(finished: bool) {
+    const CALL: &str = "call";
+    let lua = enqueue_test_lua();
+    let (_trigger, cancel) = CancelToken::new();
+    let call = CallScope::stub(
+        CALL,
+        CALL,
+        CallOrigin::Model,
+        &EventSender::unheard(),
+        &cancel,
+    );
+    let live = Some(Arc::clone(call.feed()));
+    let parent = TaskScope::new(&lua, TaskCell::new(call.cancel().clone(), None, live));
+    let ran = Arc::new(AtomicBool::new(false));
+    let runs = Arc::clone(&ran);
+    let work = lua
+        .create_function(move |_, ()| {
+            runs.store(true, Ordering::Release);
+            Ok(())
+        })
+        .unwrap();
+    enqueue_async_task(&lua, lua.create_registry_value(work).unwrap()).unwrap();
+    let task = lua.app_data_ref::<SpawnQueue>().unwrap().rx.recv().unwrap();
+    drop(parent);
+    if finished {
+        call.settle(ToolDoneEvent::error(CALL, CALL));
+    }
+    call.end();
+    assert!(task.cancel.is_cancelled());
+
+    let ex = Rc::new(smol::LocalExecutor::new());
+    let gate = Rc::new(InflightGate::new(lua.clone()));
+    let callbacks = Rc::new(InflightGate::new(lua.clone()));
+    smol::block_on(ex.run(async {
+        spawn_async_task(&lua, &ex, &gate, &callbacks, task);
+        while !ex.is_empty() {
+            smol::future::yield_now().await;
+        }
+    }));
+    assert_eq!(ran.load(Ordering::Acquire), finished);
+}
+
 #[test]
 fn queued_worker_cannot_mutate_after_parent_settlement() {
     let lua = enqueue_test_lua();
@@ -299,6 +356,137 @@ fn parked_read_worker_rejects_write_after_parent_returns() {
     assert_eq!(std::fs::read_to_string(&path).unwrap(), BEFORE);
 }
 
+fn empty_runtime(registry: Arc<ToolRegistry>, state_dir: &Path) -> LuaThread {
+    spawn(
+        registry,
+        SpawnConfig {
+            command_registry: CommandRegistry::new(),
+            modes: Arc::new(makima_agent::ModeRegistry::builtin()),
+            session_options: Default::default(),
+            bundle: Bundle::new(&EMPTY_BUNDLE),
+            jit: false,
+            plugin_rules: Arc::default(),
+            state_dir: Some(state_dir.to_path_buf()),
+            fs: Arc::new(crate::api::fs::InMemoryFs::new()),
+            session_provider_preparer: None,
+            orchestration_services: Default::default(),
+        },
+    )
+    .unwrap()
+}
+
+fn load_plugin(runtime: &LuaThread, name: &str, source: String) {
+    let (reply, loaded) = flume::bounded(1);
+    let request = Request::LoadSource {
+        name: Arc::from(name),
+        source,
+        plugin_dir: None,
+        permissions: PluginPermissions::trusted(),
+        opts: Default::default(),
+        reply,
+    };
+    runtime.lanes.tx.send(request).unwrap();
+    loaded.recv().unwrap().unwrap();
+}
+
+/// Runs {call} as a provider call nobody cancels, like an auth check, and
+/// stops the runtime once {call} has sent a value and is pending. Returns that
+/// value and a handle that tells whether the VM is gone.
+fn shut_down_under_a_pending_call<T: Send + 'static>(
+    source: &str,
+    call: impl FnOnce(Lua, Sender<T>) -> LocalBoxFuture<'static, ()> + Send + 'static,
+) -> (T, WeakLua) {
+    let directory = tempfile::tempdir().unwrap();
+    let mut runtime = empty_runtime(Arc::new(ToolRegistry::new()), directory.path());
+    load_plugin(&runtime, "pending_call", source.to_owned());
+    let (vm, vm_rx) = flume::bounded(1);
+    let (ready, ready_rx) = flume::bounded(1);
+    runtime
+        .lanes
+        .tx
+        .send(Request::Provider {
+            cancel: CancelToken::none(),
+            job: Box::new(move |lua| {
+                vm.send(lua.weak()).unwrap();
+                Box::pin(async move {
+                    call(lua, ready).await;
+                    pending::<()>().await;
+                })
+            }),
+        })
+        .unwrap();
+    let sent = ready_rx.recv_timeout(HANG_GUARD).unwrap();
+    runtime.shutdown.store(true, Ordering::Release);
+    runtime.lanes.prio_tx.send(Request::Shutdown).unwrap();
+    runtime.join.take().unwrap().join().unwrap();
+    (sent, vm_rx.recv().unwrap())
+}
+
+/// The global here keeps the VM for good, so its jobs never drop with it.
+#[cfg(unix)]
+#[test]
+fn shutdown_kills_processes_even_when_the_vm_stays() {
+    let (pid, vm) = shut_down_under_a_pending_call("", |lua, ready| {
+        Box::pin(async move {
+            let held = lua.clone();
+            let hold = lua.create_function(move |_, ()| Ok(held.used_memory()));
+            lua.globals().raw_set("hold", hold.unwrap()).unwrap();
+            let owner = JobOwner::Plugin(Arc::from("provider"));
+            let command = JobCommand::Argv(vec!["sleep".into(), "600".into()]);
+            let (spawn, callbacks) = (JobSpawn::default(), JobCallbacks::default());
+            let started = with_jobs(&lua, |store| {
+                store.start(owner, command, spawn, callbacks, Shell::Auto)
+            });
+            ready.send(started.unwrap().pid).unwrap();
+        })
+    });
+    let group = Pid::from_raw(pid.cast_signed()).unwrap();
+    poll_until("the end of the process", || {
+        test_kill_process_group(group).is_err().then_some(())
+    });
+    assert!(vm.try_upgrade().is_some());
+}
+
+/// The watchdog's interrupt stops the coroutine before it can drop its future,
+/// which holds the VM, so both stay as garbage for the last collection.
+#[test]
+fn shutdown_frees_a_vm_whose_parked_coroutine_was_interrupted() {
+    let ((), vm) = shut_down_under_a_pending_call("", |lua, ready| {
+        Box::pin(async move {
+            let park = lua
+                .create_async_function(|lua, ()| async move {
+                    pending::<()>().await;
+                    Ok(lua.used_memory())
+                })
+                .unwrap();
+            let arm_interrupt = async {
+                lua.exec_raw_lua(|raw| store_interrupt(raw.state(), Some(watchdog_interrupt)));
+                ready.send(()).unwrap();
+                pending().await
+            };
+            let _ = futures_lite::future::or(park.call_async::<usize>(()), arm_interrupt).await;
+        })
+    });
+    assert!(vm.try_upgrade().is_none());
+}
+
+#[test]
+fn a_kept_slot_continuation_does_not_hold_the_vm() {
+    const SOURCE: &str = r#"
+        makima.api.declare_slot("kept", function() end)
+        makima.api.set_slot("kept", function(prev) kept = prev end)
+    "#;
+    let ((), vm) = shut_down_under_a_pending_call(SOURCE, |lua, ready| {
+        Box::pin(async move {
+            crate::api::slot::invoke_slot_from_host(&lua, "kept", MultiValue::new())
+                .await
+                .unwrap();
+            ready.send(()).unwrap();
+        })
+    });
+    assert!(vm.try_upgrade().is_none());
+}
+
 #[test]
 fn host_shutdown_waits_for_started_blocking_mutation() {
     const PLUGIN: &str = "shutdown_mutation";
@@ -308,22 +496,7 @@ fn host_shutdown_waits_for_started_blocking_mutation() {
     let path = directory.path().join("target.txt");
     std::fs::write(&path, BEFORE).unwrap();
     let registry = Arc::new(ToolRegistry::new());
-    let mut runtime = spawn(
-        registry.clone(),
-        SpawnConfig {
-            command_registry: CommandRegistry::new(),
-            modes: Arc::new(makima_agent::ModeRegistry::builtin()),
-            session_options: Default::default(),
-            bundle: Bundle::new(&EMPTY_BUNDLE),
-            jit: false,
-            plugin_rules: Arc::default(),
-            state_dir: Some(directory.path().to_path_buf()),
-            fs: Arc::new(crate::api::fs::InMemoryFs::new()),
-            session_provider_preparer: None,
-            orchestration_services: Default::default(),
-        },
-    )
-    .unwrap();
+    let mut runtime = empty_runtime(registry.clone(), directory.path());
     let (entered, started) = flume::bounded(1);
     let (release, parked) = flume::bounded::<()>(1);
     let active = Arc::new(Mutex::new(None::<TaskHandle>));
@@ -362,21 +535,18 @@ fn host_shutdown_waits_for_started_blocking_mutation() {
         })
         .unwrap();
     ready.recv().unwrap();
-    let (loaded, load_result) = flume::bounded(1);
-    runtime.lanes.tx.send(Request::LoadSource {
-            name: Arc::from(PLUGIN),
-            source: format!(r#"
+    load_plugin(
+        &runtime,
+        PLUGIN,
+        format!(
+            r#"
                 makima.api.register_tool({{
                     name = "{PLUGIN}", description = "shutdown settlement", schema = {{ type = "object", properties = {{}} }},
                     handler = function() test_mutation(); return "finished" end,
                 }})
-            "#),
-            plugin_dir: None,
-            permissions: PluginPermissions::trusted(),
-            opts: Default::default(),
-            reply: loaded,
-        }).unwrap();
-    load_result.recv().unwrap().unwrap();
+            "#
+        ),
+    );
     let tool = registry.get(PLUGIN).unwrap();
     let invocation = tool.tool.parse(&Value::Object(Default::default())).unwrap();
     let ctx = makima_agent::tools::test_support::stub_ctx(&makima_agent::AgentMode::Build);
@@ -724,7 +894,7 @@ fn make_buf_handle(text: &str) -> BufHandle {
             style: SpanStyle::Default,
         }],
     });
-    BufHandle::foreign(buf)
+    BufHandle { buf }
 }
 
 fn test_lua() -> Lua {
@@ -870,28 +1040,22 @@ fn task_scope_clears_only_its_jobs_on_drop() {
 }
 
 #[test]
-fn task_scope_drop_clears_buf_handler_slots() {
+fn task_scope_drop_clears_click_handlers() {
     let lua = Lua::new();
     let scope = TaskScope::new(&lua, task_cell(None));
     let handle = with_task_bufs(&lua, |store| store.create());
-    let shared = Arc::clone(&handle.buf);
     lua.globals()
         .set("buf", lua.create_userdata(handle.clone()).unwrap())
         .unwrap();
-    lua.load(r#"buf:on("click", function() end); buf:on("change", function() hit = true end)"#)
+    lua.load(r#"buf:on("click", function() end)"#)
         .exec()
         .unwrap();
-    shared.append(SnapshotLine { spans: vec![] });
-    assert!(lua.globals().get::<bool>("hit").unwrap());
-    assert!(handle.click_fn().is_some());
+    assert!(click_fn(&handle.buf).is_some());
     drop(scope);
-    lua.globals().set("hit", false).unwrap();
-    shared.append(SnapshotLine { spans: vec![] });
-    assert!(!lua.globals().get::<bool>("hit").unwrap());
-    assert!(handle.click_fn().is_none());
+    assert!(click_fn(&handle.buf).is_none());
 }
 
-fn task_cell(live: Option<LiveCtx>) -> TaskCell {
+fn task_cell(live: Option<Arc<CallFeed>>) -> TaskCell {
     TaskCell::new(CancelToken::none(), None, live)
 }
 
@@ -899,11 +1063,11 @@ fn task_cell(live: Option<LiveCtx>) -> TaskCell {
 fn with_live_ctx_follows_task_live_field() {
     let lua = Lua::new();
 
-    let (tx, _rx) = flume::unbounded();
-    let with_live = task_cell(Some(LiveCtx {
-        event_tx: makima_agent::EventSender::new(tx),
-        tool_use_id: "tool_abc".into(),
-    }));
+    let with_live = task_cell(Some(Arc::new(CallFeed::of_ended(
+        "tool_abc",
+        "tool".into(),
+        EventSender::unheard(),
+    ))));
 
     let scope = TaskScope::new(&lua, task_cell(None));
     assert!(with_live_ctx(&lua, |_| ()).is_none());
@@ -911,7 +1075,7 @@ fn with_live_ctx_follows_task_live_field() {
 
     let _scope = TaskScope::new(&lua, with_live);
     assert_eq!(
-        with_live_ctx(&lua, |ctx| ctx.tool_use_id.clone()).unwrap(),
+        with_live_ctx(&lua, |live| live.call().id.clone()).unwrap(),
         "tool_abc"
     );
 }
@@ -1089,6 +1253,7 @@ fn command_registration_propagates_completion_callback_clone_errors() {
     let commands = HashMap::from([(
         Arc::from("/complete"),
         crate::api::util::command::CommandEntry {
+            wakes_agent: false,
             generation: 0,
             handler: enqueue_dummy(&lua),
             description: Arc::from("complete"),
@@ -1147,6 +1312,7 @@ fn lua_completion_retains_session_across_requests_until_terminal_event() {
                 required_capabilities: TargetCapabilities::default(),
             },
             behavior: Arc::new(LuaCommandBehavior {
+                wakes_agent: false,
                 plugin: Arc::from("test-plugin"),
                 command: Arc::from("/complete"),
                 generation: 0,
@@ -1208,6 +1374,7 @@ fn lua_command_handler_generation_rejects_stale_requests() {
     commands.insert(
         command.clone(),
         crate::api::util::command::CommandEntry {
+            wakes_agent: false,
             generation: 2,
             handler: new,
             description: Arc::from("new"),
@@ -1241,6 +1408,7 @@ fn lua_command_rejects_attachments_before_handler_dispatch() {
                 required_capabilities: TargetCapabilities::default(),
             },
             behavior: Arc::new(LuaCommandBehavior {
+                wakes_agent: false,
                 plugin: Arc::from("test-plugin"),
                 command: Arc::from("/lua-command"),
                 generation: 0,
@@ -1344,28 +1512,21 @@ fn enqueue_async_task_uses_fresh_deadline_regardless_of_parent() {
 }
 
 #[test]
-fn scope_drop_defers_watcher_clear_until_owned_tasks_release() {
-    use crate::api::ui::buf::HandlerSlot;
-
+fn scope_drop_defers_click_clear_until_owned_tasks_release() {
     let lua = enqueue_test_lua();
     let scope = set_active(&lua, TaskCell::new(CancelToken::none(), None, None));
     let handle = Arc::clone(scope.handle());
 
     let buf = Arc::new(SharedBuf::new());
-    let fired = Arc::new(AtomicBool::new(false));
-    let f = Arc::clone(&fired);
-    buf.set_on_change(move || f.store(true, Ordering::Release));
-    lock_cell(&handle)
-        .bufs
-        .track(HandlerSlot::Change(Arc::clone(&buf)));
+    buf.set_click(Arc::new(()));
+    lock_cell(&handle).bufs.track_click(Arc::clone(&buf));
 
     enqueue_async_task(&lua, enqueue_dummy(&lua)).unwrap();
     drop(scope);
 
-    buf.set_lines(Vec::new());
     assert!(
-        fired.load(Ordering::Acquire),
-        "watcher must survive scope drop while an owned async task is pending"
+        buf.click().is_some(),
+        "handler must survive scope drop while an owned async task is pending"
     );
 
     let task = lua
@@ -1375,11 +1536,9 @@ fn scope_drop_defers_watcher_clear_until_owned_tasks_release() {
         .try_recv()
         .unwrap();
     drop(task);
-    fired.store(false, Ordering::Release);
-    buf.set_lines(Vec::new());
     assert!(
-        !fired.load(Ordering::Acquire),
-        "dropping the last owned task must clear the deferred watcher"
+        buf.click().is_none(),
+        "dropping the last owned task must clear the deferred handler"
     );
 }
 
@@ -2396,7 +2555,7 @@ fn defer_queue_cancels_only_the_doomed_plugins_timers() {
     );
 }
 
-fn with_live_ctx<R>(lua: &Lua, f: impl FnOnce(&LiveCtx) -> R) -> Option<R> {
+fn with_live_ctx<R>(lua: &Lua, f: impl FnOnce(&CallFeed) -> R) -> Option<R> {
     let handle = lua.app_data_ref::<TaskHandle>()?;
-    lock_cell(&handle).live.as_ref().map(f)
+    lock_cell(&handle).live.as_deref().map(f)
 }

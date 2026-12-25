@@ -3,8 +3,6 @@ local helpers = require("usage_helpers")
 local BAR_ID = "usage"
 local REFRESH_SECONDS = 30
 local MODAL_TICK_MS = 500
-local MODAL_WIDTH = "60%"
-local MODAL_HEIGHT = "70%"
 
 local active = false
 local modal = nil
@@ -65,7 +63,9 @@ local function close_modal(expected_generation)
   local win = modal.win
   modal = nil
   generation = generation + 1
-  win:close()
+  if win then
+    win:close()
+  end
 end
 
 local function render(current)
@@ -73,13 +73,8 @@ local function render(current)
     return
   end
   local lines = helpers.lines(quota_state(), current.session)
-  local size = makima.ui.terminal_size()
-  local height = helpers.modal_height(#lines, size.rows)
-  if height ~= current.height then
-    current.height = height
-    current.win:set_config({ height = helpers.modal_window_height(height) })
-  end
-  local visible, scroll = helpers.viewport(lines, current.scroll, current.height)
+  current.win:set_config({ content_rows = #lines })
+  local visible, scroll = helpers.viewport(lines, current.scroll, current.win.height)
   current.scroll = scroll
   current.line_count = #lines
   current.buf:set_lines(visible)
@@ -120,29 +115,27 @@ local function open(_, ctx)
   end
 
   generation = generation + 1
-  local buf = makima.ui.buf()
-  local win = makima.ui.open_win(buf, {
-    title = " Usage ",
-    width = MODAL_WIDTH,
-    height = MODAL_HEIGHT,
-    border = "rounded",
-    focus = true,
-    footer = { { "Ctrl+R", "refresh" }, { "q", "close" } },
-  })
   local current = {
     session_id = session_id,
     generation = generation,
-    buf = buf,
-    win = win,
-    height = win.height,
+    buf = makima.ui.buf(),
     scroll = 0,
     line_count = 0,
     dirty = true,
   }
   modal = current
+  -- Read first, so the window opens with room for the rows of the session.
   if not update_session(current) then
     return
   end
+  local win = makima.ui.open_win(current.buf, {
+    kind = "dialog",
+    content_rows = #helpers.lines(quota_state(), current.session),
+    title = " Usage ",
+    focus = true,
+    footer = { { "Ctrl+R", "refresh" }, { "q", "close" } },
+  })
+  current.win = win
   render(current)
   refresh_modal(current, true)
 
@@ -151,7 +144,6 @@ local function open(_, ctx)
     if not ev or ev.type == "close" then
       close_modal(current.generation)
     elseif ev.type == "resize" then
-      current.height = ev.height
       current.dirty = true
     elseif ev.type == "key" then
       if helpers.is_close_key(ev.key) then
@@ -159,7 +151,7 @@ local function open(_, ctx)
       elseif ev.key == "ctrl+r" then
         refresh_modal(current, true)
       else
-        local scroll = helpers.scroll(current.scroll, ev.key, current.line_count, current.height)
+        local scroll = helpers.scroll(current.scroll, ev.key, current.line_count, current.win.height)
         current.dirty = current.dirty or scroll ~= current.scroll
         current.scroll = scroll
       end

@@ -13,7 +13,6 @@ local function on_screen(events, fn)
   local originals = {
     buf = makima.ui.buf,
     open_win = makima.ui.open_win,
-    terminal_size = makima.ui.terminal_size,
     session_views = makima.ui.session_views,
   }
   local screen = { rows = {}, offset = 0 }
@@ -28,9 +27,6 @@ local function on_screen(events, fn)
     end
     return table.concat(texts, "\n")
   end
-  makima.ui.terminal_size = function()
-    return { cols = 80, rows = 20 }
-  end
   makima.ui.session_views = function()
     return {}
   end
@@ -42,13 +38,10 @@ local function on_screen(events, fn)
     }
   end
   makima.ui.open_win = function(_, opts)
-    screen.window_height = opts.height
+    screen.opened = opts
     return {
       width = WIDTH,
       height = HEIGHT,
-      set_config = function(_, config)
-        screen.window_height = config.height
-      end,
       set_cursor = function(_, row)
         screen.offset = math.max(math.min(screen.offset, row - 1), row - HEIGHT)
       end,
@@ -87,21 +80,12 @@ local AnswerWindow = require("btw_window")
 
 case("the_window_shows_the_question_over_a_spinner_then_the_answer", function()
   on_screen({}, function(screen)
-    local opened_height
-    local open_win = makima.ui.open_win
-    makima.ui.open_win = function(...)
-      local win = open_win(...)
-      opened_height = screen.window_height
-      return win
-    end
     local window = AnswerWindow.open(QUESTION)
     eq(screen.shown(), "  Q: why?\n\n  *")
-    eq(opened_height, screen.window_height, "no other height shows first")
+    eq(screen.opened.kind, "dialog", "the host sizes it")
+    eq(screen.opened.content_rows, #screen.rows, "no other height shows first")
     window:show("because")
     eq(screen.shown(), "  Q: why?\n\n  because")
-    eq(screen.window_height, #screen.rows + 2)
-    window:show(numbered(30))
-    eq(screen.window_height, 16, "at most 80% of the terminal")
   end)
 end)
 

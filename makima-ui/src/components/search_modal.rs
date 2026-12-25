@@ -5,11 +5,13 @@ use crate::components::Overlay;
 use crate::components::coherent_completion::Published;
 use crate::components::keybindings::key;
 use crate::components::list_view::{ListViewport, SearchLine, match_row, no_matches_line};
-use crate::components::modal::{Modal, ModalSize};
-use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u16};
+use crate::components::messages::{RowName, ScrollPlace};
+use crate::components::modal::Modal;
+use crate::components::scrollbar::{ScrollbarHit, render_vertical_scrollbar, saturating_u32};
 use crate::text_buffer::TextBuffer;
 use crate::theme;
 use crossterm::event::{KeyCode, KeyEvent};
+use makima_lua::{WindowKind, WindowSize};
 use nucleo_matcher::pattern::{Atom, AtomKind, CaseMatching, Normalization};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use ratatui::Frame;
@@ -22,7 +24,7 @@ const SEARCH_ROW: u16 = 1;
 const SEARCH_PREFIX: &str = "/ ";
 
 struct SearchMatch {
-    segment_index: usize,
+    row: RowName,
     score: u16,
     display_indices: Vec<u32>,
     display_line: String,
@@ -31,16 +33,17 @@ struct SearchMatch {
 pub enum SearchAction {
     Consumed,
     Navigate,
-    Select(usize),
-    Close(Option<(u16, bool)>),
+    Select(RowName),
+    Close(Option<ScrollPlace>),
 }
 
 pub struct SearchModal {
     search: TextBuffer,
     publication: Published<String, Vec<SearchMatch>>,
     viewport: ListViewport,
+    size: WindowSize,
     open: bool,
-    saved_scroll: Option<(u16, bool)>,
+    opened_at: Option<ScrollPlace>,
     scrollbar_hit: Option<ScrollbarHit>,
     row_hits: Vec<(Rect, usize)>,
     popup: Rect,
@@ -54,8 +57,9 @@ impl SearchModal {
             search: TextBuffer::new(String::new()),
             publication: Published::default(),
             viewport: ListViewport::default(),
+            size: WindowSize::new(WindowKind::List),
             open: false,
-            saved_scroll: None,
+            opened_at: None,
             scrollbar_hit: None,
             row_hits: Vec::new(),
             popup: Rect::default(),
@@ -68,10 +72,10 @@ impl SearchModal {
         self.publication.value().map_or(&[], Vec::as_slice)
     }
 
-    pub fn open(&mut self, scroll_top: u16, auto_scroll: bool) {
+    pub fn open(&mut self, place: ScrollPlace) {
         self.reset();
         self.open = true;
-        self.saved_scroll = Some((scroll_top, auto_scroll));
+        self.opened_at = Some(place);
     }
 
     pub fn close(&mut self) {
@@ -83,7 +87,8 @@ impl SearchModal {
         self.search.clear();
         self.publication.commit_sync(String::new(), Vec::new());
         self.viewport.reset();
-        self.saved_scroll = None;
+        self.size = WindowSize::new(WindowKind::List);
+        self.opened_at = None;
         self.input_area = Rect::default();
         self.row_hits.clear();
         self.scrollbar_hit = None;
@@ -99,12 +104,12 @@ impl SearchModal {
 
     pub fn handle_key(&mut self, key: KeyEvent) -> SearchAction {
         match key.code {
-            KeyCode::Esc => SearchAction::Close(self.saved_scroll.take()),
+            KeyCode::Esc => SearchAction::Close(self.opened_at.take()),
             KeyCode::Enter => {
                 if let Some(m) = self.matches().get(self.viewport.selected) {
-                    SearchAction::Select(m.segment_index)
+                    SearchAction::Select(m.row.clone())
                 } else {
-                    SearchAction::Close(self.saved_scroll.take())
+                    SearchAction::Close(self.opened_at.take())
                 }
             }
             KeyCode::Up => {
@@ -133,7 +138,7 @@ impl SearchModal {
 
     /// `corpus` is called only once there is something to match, so an empty
     /// query never pays to materialize the transcript.
-    pub fn update_matches(&mut self, corpus: impl FnOnce() -> Vec<String>) {
+    pub fn update_matches(&mut self, corpus: impl FnOnce() -> Vec<(RowName, String)>) {
         let query = self.search.value();
         let matches = if query.trim().is_empty() {
             Vec::new()
@@ -144,11 +149,7 @@ impl SearchModal {
         self.viewport.reset();
     }
 
-    fn build_matches<S: AsRef<str>>(
-        &mut self,
-        query: &str,
-        segment_texts: &[S],
-    ) -> Vec<SearchMatch> {
+    fn build_matches(&mut self, query: &str, corpus: &[(RowName, String)]) -> Vec<SearchMatch> {
         if query.trim().is_empty() {
             return Vec::new();
         }
@@ -165,8 +166,7 @@ impl SearchModal {
 
         let mut buf = Vec::new();
         let mut indices = Vec::new();
-        for (idx, item) in segment_texts.iter().enumerate() {
-            let text = item.as_ref();
+        for (row, text) in corpus {
             if text.is_empty() {
                 continue;
             }
@@ -176,7 +176,7 @@ impl SearchModal {
             if let Some(score) = atom.indices(haystack, &mut self.matcher, &mut indices) {
                 let (display_line, display_indices) = pick_display_line(text, &indices);
                 matches.push(SearchMatch {
-                    segment_index: idx,
+                    row: row.clone(),
                     score,
                     display_indices,
                     display_line,
@@ -188,10 +188,8 @@ impl SearchModal {
         matches
     }
 
-    pub fn current_segment_index(&self) -> Option<usize> {
-        self.matches()
-            .get(self.viewport.selected)
-            .map(|m| m.segment_index)
+    pub fn current_row(&self) -> Option<&RowName> {
+        self.matches().get(self.viewport.selected).map(|m| &m.row)
     }
 
     pub fn scroll(&mut self, delta: i32) {
@@ -208,7 +206,7 @@ impl SearchModal {
         self.viewport.select(index, len, len)
     }
 
-    pub fn scroll_to_line(&mut self, line: u16) {
+    pub fn scroll_to_line(&mut self, line: u32) {
         let len = self.matches().len();
         self.viewport.scroll_to(line, len);
     }
@@ -240,12 +238,12 @@ impl SearchModal {
         hits
     }
 
-    pub fn content_len(&self) -> u16 {
-        saturating_u16(self.matches().len())
+    pub fn content_len(&self) -> u32 {
+        saturating_u32(self.matches().len())
     }
 
-    pub fn scroll_line(&self) -> u16 {
-        saturating_u16(self.viewport.offset)
+    pub fn scroll_line(&self) -> u32 {
+        saturating_u32(self.viewport.offset)
     }
 
     pub fn view(&mut self, frame: &mut Frame, area: Rect) -> Rect {
@@ -260,15 +258,18 @@ impl SearchModal {
         let content_rows = if self.matches().is_empty() && !self.search.value().is_empty() {
             1
         } else {
-            saturating_u16(self.matches().len())
+            saturating_u32(self.matches().len())
         };
 
         let modal = Modal {
             title: MODAL_TITLE,
-            size: ModalSize::SEARCH,
+            size: &mut self.size,
         };
-        let content_rows = content_rows.min(area.height.saturating_sub(SEARCH_ROW + 2));
-        let (popup, inner) = modal.render(frame, area, content_rows + SEARCH_ROW);
+        let (popup, inner) = modal.render(
+            frame,
+            area,
+            content_rows.saturating_add(u32::from(SEARCH_ROW)),
+        );
         self.popup = popup;
         let viewport_h = inner.height.saturating_sub(SEARCH_ROW) as usize;
         self.viewport.height = viewport_h;
@@ -280,13 +281,13 @@ impl SearchModal {
         self.input_area = search_area;
         search_line().render(frame, search_area, &self.search);
 
-        let total = saturating_u16(self.matches().len());
-        if total > viewport_h as u16 {
+        let total = self.matches().len();
+        if total > viewport_h {
             self.scrollbar_hit = render_vertical_scrollbar(
                 frame,
                 list_area,
-                total,
-                saturating_u16(self.viewport.offset),
+                saturating_u32(total),
+                saturating_u32(self.viewport.offset),
             );
         }
 
@@ -370,12 +371,12 @@ mod tests {
     #[test_case(u16::MAX as usize + 2; "over_maximum")]
     fn large_search_saturates_rendered_ranges(count: usize) {
         let mut modal = SearchModal::new();
-        modal.open(0, true);
+        modal.open(ScrollPlace::default());
         let query = "item".to_string();
         modal.search = TextBuffer::new(query.clone());
         let matches = (0..count)
-            .map(|segment_index| SearchMatch {
-                segment_index,
+            .map(|index| SearchMatch {
+                row: RowName::Message(index),
                 score: 0,
                 display_indices: Vec::new(),
                 display_line: String::new(),
@@ -384,7 +385,7 @@ mod tests {
         let generation = modal.publication.begin(query.clone());
         modal.publication.commit(generation, query, matches);
         modal.viewport.offset = count - 1;
-        assert_eq!(modal.scroll_line(), saturating_u16(count - 1));
+        assert_eq!(modal.scroll_line() as usize, count - 1);
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
         terminal
@@ -392,14 +393,32 @@ mod tests {
                 modal.view(frame, frame.area());
             })
             .unwrap();
-        assert_eq!(modal.content_len(), u16::MAX);
+        assert_eq!(modal.content_len() as usize, count);
         assert!(modal.scrollbar_hit.is_some());
-        modal.scroll_to_line(u16::MAX);
-        assert_eq!(
-            modal.viewport.offset,
-            usize::from(u16::MAX).min(count - modal.viewport.height)
-        );
+        modal.scroll_to_line(u32::MAX);
+        assert_eq!(modal.viewport.offset, count - modal.viewport.height);
         assert_eq!(modal.matches().len(), count);
+    }
+
+    #[test]
+    fn the_height_of_one_search_does_not_reach_the_next() {
+        let mut modal = modal_with_query("hit", &["hit"; 100]);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 50)).unwrap();
+        let mut height = |modal: &mut SearchModal| {
+            let mut popup = Rect::default();
+            terminal
+                .draw(|frame| popup = modal.view(frame, frame.area()))
+                .unwrap();
+            popup.height
+        };
+        assert_eq!(height(&mut modal), 35);
+        modal.search.clear();
+        modal.update_matches(Vec::new);
+        assert_eq!(height(&mut modal), 35);
+        modal.close();
+        modal.open(ScrollPlace::default());
+        assert_eq!(height(&mut modal), 20);
     }
 
     #[test_case(0, 0; "prefix")]
@@ -439,9 +458,10 @@ mod tests {
 
     fn modal_with_query(query: &str, texts: &[&str]) -> SearchModal {
         let mut modal = SearchModal::new();
-        modal.open(0, true);
+        modal.open(ScrollPlace::default());
         modal.search = TextBuffer::new(query.into());
-        modal.update_matches(|| texts.iter().map(|t| (*t).to_owned()).collect());
+        let row = |(index, text): (usize, &&str)| (RowName::Message(index), (*text).to_owned());
+        modal.update_matches(|| texts.iter().enumerate().map(row).collect());
         modal
     }
 
@@ -455,9 +475,9 @@ mod tests {
                 .iter()
                 .all(|m| !m.display_indices.is_empty())
         );
-        let seg: Vec<usize> = modal.matches().iter().map(|m| m.segment_index).collect();
-        assert!(seg.contains(&0));
-        assert!(seg.contains(&2));
+        let rows: Vec<_> = modal.matches().iter().map(|m| &m.row).collect();
+        assert!(rows.contains(&&RowName::Message(0)));
+        assert!(rows.contains(&&RowName::Message(2)));
     }
 
     #[test]
@@ -489,10 +509,10 @@ mod tests {
     fn enter_selects_current_match() {
         let mut modal = modal_with_query("hello", &["hello world", "foo bar", "say hello"]);
         modal.handle_key(key_event(KeyCode::Down));
-        let expected_seg = modal.matches()[1].segment_index;
+        let expected = modal.matches()[1].row.clone();
 
         match modal.handle_key(key_event(KeyCode::Enter)) {
-            SearchAction::Select(idx) => assert_eq!(idx, expected_seg),
+            SearchAction::Select(row) => assert_eq!(row, expected),
             other => panic!("expected Select, got {:?}", std::mem::discriminant(&other)),
         }
     }
@@ -535,6 +555,6 @@ mod tests {
     fn search_role_prefix_matches(query: &str, texts: &[&str], expected_idx: usize) {
         let modal = modal_with_query(query, texts);
         assert_eq!(modal.matches().len(), 1);
-        assert_eq!(modal.matches()[0].segment_index, expected_idx);
+        assert_eq!(modal.matches()[0].row, RowName::Message(expected_idx));
     }
 }

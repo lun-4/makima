@@ -94,6 +94,8 @@ struct CommandSpecFields {
     images: bool,
     #[serde(default)]
     background: bool,
+    #[serde(default)]
+    wakes_agent: bool,
 }
 
 /// The `register_command` spec: data fields, the handler, and the typed
@@ -447,6 +449,11 @@ impl CompletionSpec {
 ///                          Those two run one such command at a time and refuse
 ///                          another. The TUI has no such limit, and waits for
 ///                          no handler either way. Print waits for every one.
+///   wakes_agent (boolean)   Optional, false by default. If true, the TUI wakes a
+///                            dormant agent on screen first, so that `ctx`
+///                            targets it. Without it the handler gets no `ctx`
+///                            there. Waking can fail, and then the handler
+///                            does not run.
 ///   arguments   (array)    Optional. A dense typed positional schema. Each
 ///                            descriptor has a unique non-empty `name` and a
 ///                            `type` of `string`, `integer`, `enum`, `file`,
@@ -789,6 +796,7 @@ pub(super) fn register_command_from_lua(
         tui_only,
         images: fields.images,
         background: fields.background,
+        wakes_agent: fields.wakes_agent,
         argument_completions,
     };
 

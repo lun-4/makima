@@ -2,22 +2,27 @@ use makima_agent::SubmitWhen;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures_lite::future::poll_once;
-use makima_agent::actor::ActorLifecycle;
-use makima_agent::cancel::CancelToken;
-use makima_agent::permissions::{PermissionAnswer, PermissionManager};
+use makima_agent::actor::{ActorEvent, ActorLifecycle};
+use makima_agent::calls::{CallRef, MovedBy};
+use makima_agent::cancel::{CancelToken, ReasonedCancelToken};
+use makima_agent::mcp::test_support::gated_session;
+use makima_agent::mcp::{McpSession, wire_tool_name};
+use makima_agent::permissions::{PermissionAnswer, PermissionError, PermissionManager};
 use makima_agent::session::AnswerRouter;
-use makima_agent::tools::test_support::stub_ctx;
+use makima_agent::tools::test_support::{stub_call, stub_ctx};
 use makima_agent::{
-    AgentId, AgentParams, DoneReason, TurnCompleteEvent, TurnId, TurnOutcome, TurnResult,
-    TurnTicket,
+    AgentId, AgentParams, DoneReason, ToolDoneEvent, TurnCompleteEvent, TurnId, TurnOutcome,
+    TurnResult, TurnTicket,
 };
 use makima_config::{PermissionsConfig, ProjectConfig};
 use makima_domain::ModelId;
 use makima_domain::id::SessionRef;
+use makima_providers::login::AuthState;
 use makima_providers::provider::{BoxFuture, Provider};
+use makima_providers::test_util::{FakeAuth, unchecked_registry};
 use makima_providers::{
-    AgentError, ContentBlock, Invocation, Message, Model, ModelSettings, ProviderEvent,
-    RequestDelivery, Role, StopReason, StreamResponse, ThinkingConfig, TokenUsage,
+    AgentError, ContentBlock, Invocation, Message, Model, ModelInfo, ModelSettings, ModelTiers,
+    ProviderEvent, RequestDelivery, Role, StopReason, StreamResponse, ThinkingConfig, TokenUsage,
 };
 use makima_storage::session_state::StoredCall;
 use mlua::UserDataRef;
@@ -33,29 +38,29 @@ use makima_agent::actor::{
     ActorBackend, ActorHistory, AgentContextSnapshot, BackendResult, EffectiveAgentConfig,
     TurnContext, WorkKind,
 };
-use makima_agent::agent::PromptSlotSource;
 use makima_agent::agent::compaction::{CompactionCall, CompactionOutcome};
 use makima_agent::agent::compaction::{
     CompactionError, CompactionReplacement, CompactionStrategy, ContinueMessage,
     DEFAULT_REPLACE_REASON,
 };
+use makima_agent::agent::request_inputs::RequestAssembly;
+use makima_agent::agent::{PromptSlotSource, ResolvedPromptInputs, TurnAdmissionSnapshot};
 use makima_agent::cancel::CancelMap;
-use makima_agent::tools::{
-    Deadline, FileReadTracker, LocalTools, RequestTools, ToolAudience, ToolLive,
-};
+use makima_agent::tools::{Deadline, FileReadTracker, LocalTools, RequestTools, ToolAudience};
 use makima_agent::{
-    Agent, AgentActorHandle, AgentEvent, AgentInput, AgentMode, AgentRunParams, Envelope,
+    Agent, AgentActorHandle, AgentEvent, AgentInput, AgentMode, AgentRunParams, CallFeed, Envelope,
     EventSender, History, RunSettings, SubagentCancel, SubagentInfo, TurnCancellationReason,
 };
 use mlua::{Function, Lua, Table, Value as LuaValue};
 use serde_json::Value as JsonValue;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use crate::test_support::{HANG_GUARD, block_on_bounded, bounded};
 /// Never reached in a test, so only `ctx:set_deadline` narrows it.
 const PROMPT_CALL_BUDGET: Duration = Duration::from_secs(600);
+const PROMPT_CALL: &str = "probe";
 const PROMPT_PROBE: &str = r#"
         return function()
             assert(ctx:set_deadline(1))
@@ -63,8 +68,9 @@ const PROMPT_PROBE: &str = r#"
         end
     "#;
 
-#[test]
-fn set_deadline_is_paused_by_permission_prompt() {
+#[test_case::test_case(false; "answered")]
+#[test_case::test_case(true; "withdrawn_by_a_move")]
+fn set_deadline_is_paused_by_permission_prompt(moves: bool) {
     let lua = Lua::new();
     let (event_tx, events) = flume::unbounded();
     let answers = AnswerRouter::default();
@@ -78,6 +84,9 @@ fn set_deadline_is_paused_by_permission_prompt() {
     tctx.event_tx = EventSender::new(event_tx);
     tctx.answers = Some(answers.clone());
     tctx.execution_agent_id = Some(AgentId::generate());
+    let outermost = stub_call(PROMPT_CALL, &tctx.event_tx);
+    tctx.call = Some(Arc::clone(&outermost));
+    tctx.call = Some(tool_dispatch::nested_call(&tctx, PROMPT_CALL, &json!({})));
     tctx.deadline = Deadline::after(PROMPT_CALL_BUDGET);
     let mut cell = TaskCell::new(CancelToken::none(), None, None);
     *cell.deadline.get_mut() = tctx.deadline.clone();
@@ -107,10 +116,16 @@ fn set_deadline_is_paused_by_permission_prompt() {
         assert!(task_deadline.instant() < tctx.deadline.instant());
         assert!(task_deadline.is_paused());
 
-        answers
-            .answer(ask, PermissionAnswer::AllowOnce.encode())
-            .unwrap();
-        assert_eq!(call.await.unwrap(), (Some(true), None));
+        let expected = if moves {
+            outermost.move_home(MovedBy::User).unwrap();
+            (None, Some(PermissionError::Moved.to_string()))
+        } else {
+            answers
+                .answer(ask, PermissionAnswer::AllowOnce.encode())
+                .unwrap();
+            (Some(true), None)
+        };
+        assert_eq!(call.await.unwrap(), expected);
         assert!(!task_deadline.is_paused());
     });
 }
@@ -290,29 +305,9 @@ fn lua_compaction_uses_common_backend(configured: bool) {
         });
         let (_, cancel_reason) = makima_agent::ReasonedCancelToken::new();
         let context = TurnContext {
-            agent_id: params.agent_id,
-            turn_id: None,
-            output: Default::default(),
-            provenance: Default::default(),
-            cancel: CancelToken::none(),
             cancel_reason,
-            work: makima_agent::ActorWorkIdentity::new(
-                params.agent_id,
-                makima_agent::ActorWorkKind::Turn {
-                    operation_id: 0,
-                    turn_id: makima_agent::TurnId::generate(),
-                },
-                0,
-            ),
-            generation: 0,
             policy,
-            interrupt: None,
-            inbox: None,
-            managed_turn: None,
-            admission: None,
-            compactions: None,
-            measurement: None,
-            request_inputs: None,
+            ..turn_context(params.agent_id)
         };
         let mut history = History::new(vec![
             Message::user("original child prompt".into()),
@@ -404,12 +399,14 @@ fn canned_state() -> (
 /// A provider whose turns answer with one canned reply.
 pub(super) struct StreamOnceProvider {
     replies: Mutex<Vec<StreamResponse>>,
+    tools: Mutex<Vec<Value>>,
 }
 
 impl StreamOnceProvider {
     pub(super) fn new_replies(replies: Vec<StreamResponse>) -> Self {
         Self {
             replies: Mutex::new(replies),
+            tools: Mutex::default(),
         }
     }
 }
@@ -420,7 +417,7 @@ impl Provider for StreamOnceProvider {
         _model: &'a Model,
         _messages: &'a [Message],
         _system: &'a str,
-        _tools: &'a Value,
+        tools: &'a Value,
         _event_tx: &'a flume::Sender<ProviderEvent>,
         _opts: ModelSettings,
         _session_id: Option<&'a SessionRef>,
@@ -428,6 +425,7 @@ impl Provider for StreamOnceProvider {
         _delivery: RequestDelivery,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
+            self.tools.lock().unwrap().push(tools.clone());
             let mut replies = self.replies.lock().unwrap();
             assert!(!replies.is_empty(), "no more canned replies");
             Ok(replies.remove(0))
@@ -458,7 +456,7 @@ pub(super) fn session_with_provider_for_agent(
     BackendFixture,
     flume::Receiver<Envelope>,
 ) {
-    session_fixture(provider, None, None, agent_id)
+    session_fixture(provider, None, None, agent_id, None)
 }
 
 fn session_with_provider_and_parent(
@@ -471,7 +469,13 @@ fn session_with_provider_and_parent(
     BackendFixture,
     flume::Receiver<Envelope>,
 ) {
-    session_fixture(provider, relay_gate, parent_raw_tx, AgentId::generate())
+    session_fixture(
+        provider,
+        relay_gate,
+        parent_raw_tx,
+        AgentId::generate(),
+        None,
+    )
 }
 
 fn session_fixture(
@@ -479,6 +483,7 @@ fn session_fixture(
     relay_gate: Option<flume::Receiver<()>>,
     parent_raw_tx: Option<flume::Sender<Envelope>>,
     agent_id: AgentId,
+    mcp: Option<McpSession>,
 ) -> (
     Arc<AgentActorHandle>,
     Arc<LuaActorState>,
@@ -535,7 +540,7 @@ fn session_fixture(
             thinking: ThinkingConfig::Off,
             fast: false,
         },
-        mcp: None,
+        mcp,
         chip_event_tx: EventSender::new(chip_raw_tx),
         ui_id: ui_id.clone(),
         parent_event_tx: EventSender::with_identity(
@@ -629,12 +634,42 @@ fn admit(actor: &AgentActorHandle, message: &str) -> TurnTicket {
                 images: Vec::new(),
                 preamble: Vec::new(),
                 prompt: None,
+                resend: None,
             },
             None,
             String::new(),
             SubmitWhen::Queue.into(),
         )
         .unwrap()
+}
+
+fn turn_context(agent_id: AgentId) -> TurnContext {
+    let turn_id = TurnId::generate();
+    TurnContext {
+        agent_id,
+        turn_id: None,
+        output: Default::default(),
+        provenance: Default::default(),
+        cancel: CancelToken::none(),
+        cancel_reason: ReasonedCancelToken::none(),
+        work: makima_agent::ActorWorkIdentity::new(
+            agent_id,
+            makima_agent::ActorWorkKind::Turn {
+                operation_id: 0,
+                turn_id,
+            },
+            0,
+        ),
+        generation: 0,
+        policy: None,
+        interrupt: None,
+        inbox: None,
+        managed_turn: None,
+        admission: None,
+        compactions: None,
+        measurement: None,
+        request_inputs: None,
+    }
 }
 
 struct MissingPolicyBackend(LuaActorBackend);
@@ -795,6 +830,7 @@ fn close_rejects_new_admission_and_closes_actor() {
                     images: Vec::new(),
                     preamble: Vec::new(),
                     prompt: None,
+                    resend: None,
                 },
                 None,
                 String::new(),
@@ -933,6 +969,7 @@ fn normal_close_follows_completed_child_events_through_relay() {
                         images: Vec::new(),
                         preamble: Vec::new(),
                         prompt: None,
+                        resend: None,
                     },
                     None,
                     String::new(),
@@ -1149,6 +1186,130 @@ fn status_stays_running_while_turn_is_active_or_queued() {
         "a second admission waits behind the running turn"
     );
     drop(sess);
+}
+
+const MCP_TOOL: &str = "stub.tool";
+
+/// A subagent whose one MCP server connects once the closure runs, and the
+/// admission of {input}, made before that.
+fn admitted_before_mcp(
+    provider: Arc<dyn Provider>,
+    input: &AgentInput,
+) -> (
+    BackendFixture,
+    Arc<EffectiveAgentConfig>,
+    TurnAdmissionSnapshot,
+    impl FnOnce() + use<>,
+    flume::Receiver<Envelope>,
+) {
+    let (mcp, publish, _commands) = gated_session(&[(MCP_TOOL, "")]);
+    let (actor, state, session, events) =
+        session_fixture(provider, None, None, AgentId::generate(), Some(mcp));
+    let config = actor.effective_config().unwrap();
+    let prepare = LuaActorBackend::new(state, None, None)
+        .admission_preparation()
+        .unwrap();
+    let mut admission = prepare(input, Some(&config));
+    // The servers are all that is left to wait for.
+    Arc::make_mut(admission.prompt_inputs.as_mut().unwrap()).ready = Some(ResolvedPromptInputs {
+        slots: Arc::default(),
+        slots_error: None,
+    });
+    (session, config, admission, publish, events)
+}
+
+fn has_mcp_tool(tools: &Value) -> bool {
+    let wire_name = wire_tool_name(MCP_TOOL);
+    tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|tool| tool["name"] == wire_name)
+}
+
+#[test]
+fn a_subagent_waits_for_the_mcp_tools() {
+    block_on_bounded(async {
+        let provider = Arc::new(StreamOnceProvider::new_replies(vec![canned_reply("done")]));
+        let input = AgentInput::new("go".into(), Vec::new());
+        let (session, config, admission, publish, _events) =
+            admitted_before_mcp(provider.clone(), &input);
+        let mut context = turn_context(session.actor.agent_id());
+        context.policy = Some(config);
+        context.admission = Some(admission);
+        let mut history = History::new(Vec::new());
+        let mut backend = LuaActorBackend::new(Arc::clone(&session.state), None, None);
+        let mut turn = backend.run_turn(
+            ActorHistory::new(&mut history),
+            context,
+            input,
+            WorkKind::Turn,
+        );
+        assert!(poll_once(&mut turn).await.is_none());
+        assert!(provider.tools.lock().unwrap().is_empty());
+        publish();
+        assert!(matches!(
+            turn.await,
+            BackendResult::EnteredRun(TurnOutcome::Completed { .. })
+        ));
+        let requests = provider.tools.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(has_mcp_tool(&requests[0]), "{requests:?}");
+    });
+}
+
+#[test]
+fn a_fork_of_a_subagent_waits_for_the_mcp_tools() {
+    block_on_bounded(async {
+        let provider = Arc::new(StreamOnceProvider::new_replies(Vec::new()));
+        let input = AgentInput::new(String::new(), Vec::new());
+        let (session, policy, admission, publish, _events) = admitted_before_mcp(provider, &input);
+        let mut assembly = Box::pin(session.state.assemble(RequestAssembly {
+            agent_id: session.actor.agent_id(),
+            policy,
+            admission,
+            managed_turn: None,
+            manager: None,
+        }));
+        assert!(poll_once(&mut assembly).await.is_none());
+        publish();
+        let request = assembly.await.unwrap();
+        assert!(has_mcp_tool(&request.schemas), "{}", request.schemas);
+    });
+}
+
+#[test]
+fn a_subagent_keeps_the_input_of_a_cancelled_wait() {
+    const FIRST: &str = "go";
+    const JOINED: &str = "and this";
+    block_on_bounded(async {
+        let (mcp, _publish, _commands) = gated_session(&[]);
+        let provider = Arc::new(StreamOnceProvider::new_replies(Vec::new()));
+        let (actor, state, session, _events) =
+            session_fixture(provider.clone(), None, None, AgentId::generate(), Some(mcp));
+        let events = actor.subscribe_events();
+        let submit = |message: &str| {
+            actor
+                .submit(
+                    AgentInput::new(message.into(), Vec::new()),
+                    None,
+                    String::new(),
+                    SubmitWhen::Join.into(),
+                )
+                .unwrap()
+        };
+        let ticket = submit(FIRST);
+        while !matches!(events.recv_async().await.unwrap(), ActorEvent::Start { .. }) {}
+        assert_eq!(submit(JOINED).turn_id(), ticket.turn_id());
+        actor.cancel_turn(ticket.turn_id()).unwrap();
+        assert!(matches!(ticket.wait().await, TurnOutcome::Cancelled { .. }));
+        let history = state.relay_snapshot.lock().unwrap().clone();
+        let shown: Vec<_> = history.messages.iter().map(Message::user_text).collect();
+        assert_eq!(shown, [Some(FIRST), Some(JOINED), None]);
+        assert!(provider.tools.lock().unwrap().is_empty());
+        drop(session);
+        actor.shutdown();
+    });
 }
 
 #[test]
@@ -1386,7 +1547,7 @@ impl Provider for FailOnceProvider {
 }
 
 #[test]
-fn relay_session_events_reports_live_usage_and_done_total() {
+fn relay_session_events_count_the_usage_of_an_agent_on_its_call() {
     let (sub_tx, sub_rx) = flume::unbounded();
     let (parent_raw_tx, parent_rx) = flume::unbounded();
     let subagent_info = Arc::new(OnceLock::new());
@@ -1402,7 +1563,11 @@ fn relay_session_events_reports_live_usage_and_done_total() {
             cancel: None,
         })
         .unwrap();
-    let (live_tx, live_rx) = flume::unbounded();
+    let call = Arc::new(CallFeed::of_ended(
+        PARENT_ID,
+        PARENT_ID.into(),
+        EventSender::unheard(),
+    ));
     let outcome = TurnOutcome::completed(
         AgentId::generate(),
         TurnId::generate(),
@@ -1432,27 +1597,16 @@ fn relay_session_events_reports_live_usage_and_done_total() {
         sub_rx,
         EventSender::new(parent_raw_tx),
         subagent_info,
-        Some(live_tx),
+        Some(Arc::clone(&call)),
         false,
         None,
     ));
 
-    let live = live_rx
-        .drain()
-        .map(|event| match event {
-            ToolLive::Usage(usage) => usage,
-            _ => panic!("relay must only publish usage"),
-        })
-        .collect::<Vec<_>>();
-    let expected = [
-        tokens(100, 20).format_sum_cost(Some(0.25)),
-        tokens(100, 20).format_sum_cost(Some(1.25)),
-        tokens(50, 10).format_sum_cost(Some(1.75)),
-    ];
-    assert_eq!(live, expected);
+    let total = tokens(50, 10).format_sum_cost(Some(1.75));
+    assert_eq!(call.view().usage, Some(total));
 
     let forwarded = parent_rx.drain().collect::<Vec<_>>();
-    assert_eq!(forwarded.len(), expected.len() + 1);
+    assert_eq!(forwarded.len(), 4);
     assert!(forwarded.iter().all(|envelope| {
         envelope
             .subagent
@@ -1463,6 +1617,61 @@ fn relay_session_events_reports_live_usage_and_done_total() {
         &forwarded.last().unwrap().event,
         AgentEvent::TurnOutcome(forwarded_outcome) if forwarded_outcome == &outcome
     ));
+}
+
+/// Closing an agent cancels its background calls, so their end, and that of the
+/// calls under them, comes when the agent has left. So does the news that a
+/// prompt needs no answer. Nothing else gets through.
+#[test]
+fn relay_lets_the_background_calls_of_a_detached_agent_end() {
+    const MOVED: &str = "moved";
+    const OTHER: &str = "other";
+    const ASKS: &str = "asks";
+    let (sub_tx, sub_rx) = flume::unbounded();
+    let (parent_raw_tx, parent_rx) = flume::unbounded();
+    let moved = CallRef::outermost(MOVED);
+    let done =
+        |call: CallRef| AgentEvent::ToolDone(Box::new(ToolDoneEvent::error(call, String::new())));
+    for event in [
+        AgentEvent::ToolMoved {
+            call: moved.clone(),
+            tool: MOVED.into(),
+            summary: String::new(),
+        },
+        done(OTHER.into()),
+        done(moved.child("child".into())),
+        done(moved),
+        AgentEvent::PermissionWithdrawn {
+            call: ASKS.into(),
+            ask: AnswerRouter::default().register(AgentId::generate()).key(),
+        },
+        turn(tokens(1, 1), 0.0),
+    ] {
+        sub_tx.send(envelope(event)).unwrap();
+    }
+    drop(sub_tx);
+
+    // A state that is gone reads as a detached agent.
+    let gone = Some(Weak::new());
+    smol::block_on(relay_session_events_scoped(
+        sub_rx,
+        EventSender::new(parent_raw_tx),
+        Arc::default(),
+        None,
+        false,
+        gone,
+    ));
+
+    let ended: Vec<_> = parent_rx
+        .drain()
+        .filter_map(|envelope| match envelope.event {
+            AgentEvent::ToolDone(done) => Some(done.call.id),
+            AgentEvent::PermissionWithdrawn { call, .. } => Some(call.id),
+            AgentEvent::ToolMoved { .. } => None,
+            other => panic!("unexpected event: {other:?}"),
+        })
+        .collect();
+    assert_eq!(ended, ["child", MOVED, ASKS]);
 }
 
 #[test]
@@ -1522,4 +1731,33 @@ fn relay_session_events_preserves_nested_subagent_identity_and_history() {
         AgentEvent::SubagentHistory { .. }
     ));
     assert_eq!(forwarded.subagent.unwrap().agent_id, grandchild_id);
+}
+
+/// Two providers whose checks failed have a model for every tier the search
+/// climbs through, and the notice names each of them once.
+#[test]
+fn tier_notice_names_a_passed_over_provider_once() {
+    let tiered = |tier: ModelTier| ModelInfo {
+        tier: Some(tier),
+        ..ModelInfo::id_only(tier.to_string())
+    };
+    let both = || vec![tiered(ModelTier::Weak), tiered(ModelTier::Medium)];
+    let failed = || FakeAuth::new(AuthState::Failed);
+    let providers = unchecked_registry(
+        vec![
+            ("own", failed(), vec![tiered(ModelTier::Strong)]),
+            ("first", failed(), both()),
+            ("second", failed(), both()),
+        ],
+        ModelTiers::default(),
+    );
+    let own = providers.model(&ModelId::new("own", "strong")).unwrap();
+    let policy = ModelPolicy::default();
+    let (model, notice) =
+        smol::block_on(model_for_tier(&providers, &policy, &own, ModelTier::Weak));
+    assert_eq!(model.id, own.id);
+    let notice = notice.unwrap();
+    for provider in ["first:", "second:"] {
+        assert_eq!(notice.matches(provider).count(), 1, "{notice}");
+    }
 }

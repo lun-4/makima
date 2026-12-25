@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tracing::warn;
 
+use crate::calls::{self, CallOp, SavedCalls};
 use crate::plans::{PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanSlot};
 use crate::session_state::{
     ParentLink, SessionStateView, StateChange, StateFoldError, StoredAgentConfig,
@@ -23,6 +24,7 @@ use crate::store::{
     AppendAck, CwdKey, JournalHead, LeaseToken, ListFilter, NewSession, RecordIn, Store,
     StoreError, WRITE_BATCH_BYTES, settings,
 };
+use imbl::Vector;
 use makima_domain::conversation::ConversationState;
 use makima_domain::id::{AgentId, MakimaId, TurnId};
 use makima_domain::title::normalize_title;
@@ -31,7 +33,7 @@ use serde::{Deserialize, Serialize};
 
 use makima_domain::{ModelId, Post, StoredThinking, StoredTokenUsage};
 
-use crate::{StateDir, StorageError, now_epoch, session_lock};
+use crate::{StateDir, StorageError, client_sessions, now_epoch, session_lock};
 
 pub(crate) const LOG_FORMAT_VERSION: u32 = 4;
 /// The oldest log format this build reads.
@@ -108,6 +110,9 @@ pub enum SessionError {
          they must be recorded as root input before the log is rewritten"
     )]
     LegacyQueueNotAdopted { session_id: MakimaId },
+    /// Nothing is published yet, so the next attempt stages everything again.
+    #[error("the records staged for new session {session_id} were lost or replaced")]
+    PublicationConflict { session_id: MakimaId },
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -124,6 +129,9 @@ pub struct SessionMeta {
     pub context_size: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_draft: Option<String>,
+    /// Drafts of the subagent chats. The main chat's is `input_draft`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub child_drafts: BTreeMap<AgentId, String>,
     #[serde(default, skip_serializing)]
     pub thinking: Option<StoredThinking>,
     #[serde(default, skip_serializing)]
@@ -136,6 +144,21 @@ pub struct SessionMeta {
     pub yolo: Option<bool>,
     #[serde(default, skip_serializing)]
     pub session_options: BTreeMap<String, String>,
+}
+
+impl SessionMeta {
+    /// `chat` is `None` for the main chat.
+    fn set_draft(&mut self, chat: Option<AgentId>, draft: Option<String>) {
+        match (chat, draft) {
+            (None, draft) => self.input_draft = draft,
+            (Some(agent), Some(draft)) => {
+                self.child_drafts.insert(agent, draft);
+            }
+            (Some(agent), None) => {
+                self.child_drafts.remove(&agent);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -239,10 +262,10 @@ pub struct Session<M, U, T> {
     pub model: ModelId,
     messages: Arc<Vec<M>>,
     message_ids: Vec<MakimaId>,
-    context_events: Vec<serde_json::Value>,
+    context_events: ContextEvents,
     history_error: Option<String>,
     pub token_usage: U,
-    tool_outputs: HashMap<String, Arc<T>>,
+    calls: SavedCalls<T>,
     subagent_messages: HashMap<String, Arc<Vec<M>>>,
     subagent_history_epochs: HashMap<String, u64>,
     posts: Vec<StoredPost>,
@@ -409,12 +432,21 @@ pub enum SessionRecord<M, U, T> {
         compacted: bool,
         conversation: Option<ConversationState>,
     },
+    /// The output of a call, from before calls had records of their own.
     #[serde(rename = "out")]
     Out { id: String, d: T },
+    #[serde(rename = "call")]
+    Call { id: String, d: CallOp<T> },
     #[serde(rename = "post")]
     Post { d: StoredPost },
     #[serde(rename = "draft")]
-    Draft { text: Option<String> },
+    Draft {
+        /// Whose chat it was typed in. Builds with one draft for all chats
+        /// wrote none, see `shared_draft` in the loader.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<AgentId>,
+        text: Option<String>,
+    },
     #[serde(rename = "title")]
     Title { title: String },
     #[serde(rename = "usage")]
@@ -495,7 +527,16 @@ pub fn initialize_session<M: Serialize, U: Serialize, T: Serialize>(
     records.iter_mut().try_for_each(fit)?;
     Ok(match head {
         Some(head) => rewrite_legacy(store, lease, &id, head, records)?,
-        None => publish_new_session(store, lease, new_session(session)?, records)?,
+        None => {
+            publish_new_session(store, lease, new_session(session)?, records).map_err(|error| {
+                match error {
+                    StoreError::AppendConflict { .. } => SessionError::PublicationConflict {
+                        session_id: session.id,
+                    },
+                    error => error.into(),
+                }
+            })?
+        }
     })
 }
 
@@ -516,7 +557,7 @@ pub fn publish_new_session(
         store.publish_stage(lease, &head.id, staged, chunk)?;
         staged += len;
     }
-    store.publish_session(lease, head, last)
+    store.publish_session(lease, head, staged, last)
 }
 
 /// Stages the rewrite in calls of at most `WRITE_BATCH_BYTES` of payload,
@@ -573,7 +614,7 @@ fn new_session<M, U, T>(session: &Session<M, U, T>) -> Result<NewSession, Sessio
 }
 
 /// The `t` tag of an encoded record, which `append_record` writes first.
-fn record_kind(line: &str) -> &str {
+pub(crate) fn record_kind(line: &str) -> &str {
     line.strip_prefix(RECORD_TAG_PREFIX)
         .and_then(|rest| rest.split_once('"'))
         .map_or("", |(kind, _)| kind)
@@ -624,6 +665,11 @@ pub fn encode_records<R: Serialize>(records: &[R]) -> Result<Vec<u8>, SessionErr
     Ok(bytes)
 }
 
+/// The conversation records of a session in log order. Clones share the
+/// events and the list nodes, so an append beside a held clone costs the same
+/// in a session of any length.
+pub type ContextEvents = Vector<Arc<serde_json::Value>>;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ContextEntry {
     Message { id: MakimaId, d: serde_json::Value },
@@ -650,8 +696,8 @@ impl ContextEntry {
 }
 
 /// Replays an agent's events, retaining the historical line at each message for redo.
-pub fn context_entries(
-    events: &[serde_json::Value],
+pub fn context_entries<'a>(
+    events: impl IntoIterator<Item = &'a Arc<serde_json::Value>>,
     agent: AgentId,
 ) -> Result<Vec<ContextEntry>, SessionError> {
     let agent = serde_json::json!(agent);
@@ -700,7 +746,14 @@ pub fn context_entries(
                     serde_json::from_value(event["ids"].clone()).map_err(StorageError::from)?;
                 if let Some(messages) = event["messages"].as_array() {
                     for (id, d) in ids.into_iter().zip(messages) {
-                        nodes.push((head, ContextEntry::Message { id, d: d.clone() }));
+                        // The note of a rewind stays one while its id does.
+                        let entry = lines
+                            .get(&id)
+                            .map(|line| &nodes[*line].1)
+                            .filter(|entry| matches!(entry, ContextEntry::Note { .. }))
+                            .cloned()
+                            .unwrap_or_else(|| ContextEntry::Message { id, d: d.clone() });
+                        nodes.push((head, entry));
                         head = Some(nodes.len() - 1);
                         lines.insert(id, nodes.len() - 1);
                     }
@@ -719,7 +772,7 @@ pub fn context_entries(
     Ok(entries)
 }
 
-pub fn context_message_ids(events: &[serde_json::Value], agent: AgentId) -> Vec<MakimaId> {
+pub fn context_message_ids(events: &ContextEvents, agent: AgentId) -> Vec<MakimaId> {
     context_entries(events, agent)
         .map(|entries| entries.iter().map(ContextEntry::id).collect())
         .unwrap_or_default()
@@ -804,14 +857,21 @@ where
             append_record(&mut buf, event)?;
         }
     }
-    for (id, output) in &session.tool_outputs {
-        append_record(
-            &mut buf,
-            &SessionRecord::<&M, &U, &T>::Out {
-                id: id.clone(),
-                d: output,
-            },
-        )?;
+    for (id, call) in session.calls.iter() {
+        if call.start.is_none()
+            && let Some(output) = call.output()
+        {
+            let id = id.to_owned();
+            append_record(
+                &mut buf,
+                &SessionRecord::<&M, &U, &T>::Out { id, d: output },
+            )?;
+            continue;
+        }
+        for d in calls::ops(call) {
+            let id = id.to_owned();
+            append_record(&mut buf, &SessionRecord::<&M, &U, &T>::Call { id, d })?;
+        }
     }
     for post in &session.posts {
         append_record(
@@ -899,6 +959,14 @@ fn root_record(id: AgentId, seq: u64) -> StoredAgentRecord {
     }
 }
 
+/// How drafts name the chat of `agent`: the main chat goes without an id.
+fn chat_key(revisions: &[(u64, StoredAgentRecord)], agent: AgentId) -> Option<AgentId> {
+    revisions
+        .iter()
+        .any(|(_, record)| record.id == agent && record.parent.is_some())
+        .then_some(agent)
+}
+
 fn latest_agents(revisions: &[(u64, StoredAgentRecord)]) -> BTreeMap<AgentId, StoredAgentRecord> {
     let mut ordered: Vec<_> = revisions.iter().collect();
     ordered.sort_by_key(|(seq, _)| *seq);
@@ -953,15 +1021,15 @@ fn decode_log_record(mut record: serde_json::Value) -> serde_json::Value {
     record
 }
 
-pub fn append_context_events(events: &mut Vec<serde_json::Value>, event: serde_json::Value) {
+pub fn append_context_events(events: &mut ContextEvents, event: serde_json::Value) {
     match event["t"].as_str() {
-        Some("msg" | "compaction" | "history" | "fork") => events.push(event),
+        Some("msg" | "compaction" | "history" | "fork") => events.push_back(Arc::new(event)),
         Some("input") => {
             if let Some(messages) = event["messages"].as_array() {
                 for message in messages {
-                    events.push(serde_json::json!({
+                    events.push_back(Arc::new(serde_json::json!({
                         "t": "msg", "agent": event["d"]["agent"], "id": message[0], "d": message[1],
-                    }));
+                    })));
                 }
             }
         }
@@ -1059,12 +1127,12 @@ where
     let mut created_at = 0u64;
     let mut messages: Vec<M> = Vec::new();
     let mut message_ids = Vec::new();
-    let mut context_events = Vec::new();
+    let mut context_events = ContextEvents::new();
     let mut cleared_turns = HashSet::new();
     let mut forked_agents = BTreeSet::new();
     let mut agent_messages: BTreeMap<AgentId, Vec<M>> = BTreeMap::new();
     let mut agent_message_ids: BTreeMap<AgentId, Vec<MakimaId>> = BTreeMap::new();
-    let mut tool_outputs = HashMap::new();
+    let mut calls = SavedCalls::default();
     let mut legacy_children = LegacyChildren::default();
     let mut legacy_queue = Vec::new();
     let mut legacy_child_messages = Vec::new();
@@ -1083,6 +1151,9 @@ where
     let mut features = BTreeSet::new();
     let mut state = Vec::new();
     let mut agent_revisions = Vec::new();
+    // The chat of the draft written last. A build with one draft for all chats
+    // shows that one, so its records replace it and leave the others alone.
+    let mut shared_draft = None;
     let mut sequence_high_water = None;
     let mut history_epochs = BTreeMap::new();
     for line in lines {
@@ -1295,7 +1366,10 @@ where
                     forked_agents.insert(agent);
                     cleared_turns.extend(turns.into_iter().map(|turn| (Some(agent), turn)));
                     if let Some(draft) = input_draft {
-                        meta.input_draft = (!draft.is_empty()).then_some(draft);
+                        let draft = (!draft.is_empty()).then_some(draft);
+                        let chat = chat_key(&agent_revisions, agent);
+                        shared_draft = chat.filter(|_| draft.is_some());
+                        meta.set_draft(chat, draft);
                         if !legacy_queue.is_empty() {
                             let root = agent_revisions
                                 .iter()
@@ -1308,11 +1382,15 @@ where
                         }
                     }
                 }
-                SessionRecord::Out { id: out_id, d } => {
-                    tool_outputs.insert(out_id, Arc::new(d));
-                }
+                SessionRecord::Out { id, d } => calls.insert_output(&id, d),
+                SessionRecord::Call { id, d } => calls.apply(&id, d),
                 SessionRecord::Post { d } => posts.push(d),
-                SessionRecord::Draft { text } => meta.input_draft = text,
+                SessionRecord::Draft { agent, text } => {
+                    let chat =
+                        agent.map_or(shared_draft, |agent| chat_key(&agent_revisions, agent));
+                    shared_draft = chat.filter(|_| text.is_some());
+                    meta.set_draft(chat, text);
+                }
                 SessionRecord::Title { title: next_title } => {
                     title = next_title;
                     title_set = true;
@@ -1349,6 +1427,7 @@ where
                     history_epochs = m_history_epochs;
                     usage_by_model = m_usage_by_model;
                     meta = *m_meta;
+                    shared_draft = None;
                     legacy_config = m_legacy_config;
                     legacy_plan = m_legacy_plan;
                 }
@@ -1443,7 +1522,7 @@ where
         context_events,
         history_error: None,
         token_usage,
-        tool_outputs,
+        calls,
         subagent_messages: child_messages
             .into_iter()
             .map(|(key, messages)| (key, Arc::new(messages)))
@@ -1487,7 +1566,7 @@ where
         let old_root = root;
         let root = migrated_root;
         let mut root_index = 0;
-        for event in &mut session.context_events {
+        for event in session.context_events.iter_mut().map(Arc::make_mut) {
             if event["agent"] == serde_json::json!(old_root) {
                 event["agent"] = serde_json::json!(root);
             }
@@ -1587,11 +1666,11 @@ impl<M, U, T> Session<M, U, T> {
         context_message_ids(&self.context_events, agent)
     }
 
-    pub fn context_events(&self) -> &[serde_json::Value] {
+    pub fn context_events(&self) -> &ContextEvents {
         &self.context_events
     }
 
-    pub fn replace_context_events(&mut self, events: Vec<serde_json::Value>) {
+    pub fn replace_context_events(&mut self, events: ContextEvents) {
         self.context_events = events;
     }
 
@@ -1794,9 +1873,9 @@ impl<M, U, T> Session<M, U, T> {
         let mut projected: HashMap<String, Vec<M>> = HashMap::new();
         for (message, data) in messages {
             let agent = agents[message.sub.as_str()];
-            self.context_events.push(serde_json::json!({
+            self.context_events.push_back(Arc::new(serde_json::json!({
                 "t": "msg", "agent": agent, "id": MakimaId::generate(), "d": data,
-            }));
+            })));
             projected
                 .entry(message.sub)
                 .or_default()
@@ -1809,10 +1888,10 @@ impl<M, U, T> Session<M, U, T> {
         );
         for (key, conversation) in subagent_conversations {
             if let Some(agent) = agents.get(key.as_str()) {
-                self.context_events.push(serde_json::json!({
+                self.context_events.push_back(Arc::new(serde_json::json!({
                     "t": "history", "agent": agent, "compacted": false,
                     "conversation": ConversationState::new(conversation),
-                }));
+                })));
             }
         }
         for LegacyPost {
@@ -1952,10 +2031,10 @@ where
             model,
             messages: Arc::default(),
             message_ids: Vec::new(),
-            context_events: Vec::new(),
+            context_events: ContextEvents::new(),
             history_error: None,
             token_usage: U::default(),
-            tool_outputs: HashMap::new(),
+            calls: SavedCalls::default(),
             subagent_messages: HashMap::new(),
             subagent_history_epochs: HashMap::new(),
             posts: Vec::new(),
@@ -1990,9 +2069,9 @@ where
     fn rebind_message_agent(&mut self, id: AgentId) {
         let previous = self.message_agent();
         let previous_value = serde_json::json!(previous);
-        for event in &mut self.context_events {
+        for event in self.context_events.iter_mut() {
             if event["agent"] == previous_value {
-                event["agent"] = serde_json::json!(id);
+                Arc::make_mut(event)["agent"] = serde_json::json!(id);
             }
         }
         for stored in &mut self.posts {
@@ -2252,8 +2331,8 @@ where
         }
     }
 
-    pub fn tool_outputs(&self) -> &HashMap<String, Arc<T>> {
-        &self.tool_outputs
+    pub fn calls(&self) -> &SavedCalls<T> {
+        &self.calls
     }
 
     pub fn subagent_messages(&self) -> &HashMap<String, Arc<Vec<M>>> {
@@ -2306,12 +2385,12 @@ where
             for value in &next[previous.len()..] {
                 let id = MakimaId::generate();
                 self.message_ids.push(id);
-                self.context_events.push(serde_json::json!({"t":"msg", "id": id, "agent":self.message_agent(), "d":value}));
+                self.context_events.push_back(Arc::new(serde_json::json!({"t":"msg", "id": id, "agent":self.message_agent(), "d":value})));
             }
         } else {
             let covered = self.last_message_id();
             self.message_ids = next.iter().map(|_| MakimaId::generate()).collect();
-            self.context_events.push(serde_json::json!({"t":"compaction", "agent":self.message_agent(), "messages": next, "ids": self.message_ids, "covered": covered}));
+            self.context_events.push_back(Arc::new(serde_json::json!({"t":"compaction", "agent":self.message_agent(), "messages": next, "ids": self.message_ids, "covered": covered})));
         }
     }
 
@@ -2327,7 +2406,7 @@ where
             cleared_turns: Vec::new(),
         })
         .map_err(StorageError::from)?;
-        self.context_events.push(event);
+        self.context_events.push_back(Arc::new(event));
         let rebuilt =
             context_entries(&self.context_events, self.message_agent()).and_then(|entries| {
                 let ids = entries.iter().map(ContextEntry::id).collect();
@@ -2341,7 +2420,7 @@ where
         let (ids, messages) = match rebuilt {
             Ok(context) => context,
             Err(error) => {
-                self.context_events.pop();
+                self.context_events.pop_back();
                 return Err(error);
             }
         };
@@ -2356,9 +2435,9 @@ where
     pub fn push_message(&mut self, msg: M) {
         let id = MakimaId::generate();
         match serde_json::to_value(&msg) {
-            Ok(d) => self
-                .context_events
-                .push(serde_json::json!({"t":"msg", "id":id, "agent":self.message_agent(), "d":d})),
+            Ok(d) => self.context_events.push_back(Arc::new(
+                serde_json::json!({"t":"msg", "id":id, "agent":self.message_agent(), "d":d}),
+            )),
             Err(error) => self.history_error = Some(error.to_string()),
         }
         self.message_ids.push(id);
@@ -2400,19 +2479,14 @@ where
         self.touch();
     }
 
-    /// A change under an existing id is not expressible as an append, so it
-    /// voids the cursors; a new id is a pure append.
-    pub fn insert_tool_output(&mut self, id: String, output: T) {
-        if self.tool_outputs.insert(id, Arc::new(output)).is_some() {
-            self.rewrite();
-        } else {
-            self.touch();
-        }
+    pub fn apply_call(&mut self, id: &str, op: CallOp<T>) {
+        self.calls.apply(id, op);
+        self.touch();
     }
 
-    /// Applies the journal's tool outputs to the in-memory projection.
-    pub fn replace_tool_outputs(&mut self, outputs: HashMap<String, Arc<T>>) {
-        self.tool_outputs = outputs;
+    /// Applies the journal's calls to the in-memory projection.
+    pub fn replace_calls(&mut self, calls: SavedCalls<T>) {
+        self.calls = calls;
     }
 
     pub fn subagent_history_snapshot(&self, id: &str) -> Option<HistorySnapshot<M>> {
@@ -2536,13 +2610,14 @@ where
         };
         match result {
             Ok(records) => {
-                self.context_events.extend(records);
+                self.context_events
+                    .extend(records.into_iter().map(Arc::new));
                 match serde_json::to_value(SessionRecord::<M, U, T>::History {
                     agent,
                     compacted: snapshot.compacted,
                     conversation: snapshot.conversation.clone(),
                 }) {
-                    Ok(record) => self.context_events.push(record),
+                    Ok(record) => self.context_events.push_back(Arc::new(record)),
                     Err(error) => self.history_error = Some(error.to_string()),
                 }
             }
@@ -2624,94 +2699,6 @@ where
         self.touch();
     }
 
-    /// Removes state unreachable from the main history, its posts, or live
-    /// children. Child messages and posts can retain further descendants.
-    /// Call only for explicit history edits, not compaction.
-    pub fn prune_orphans(&mut self, tool_ids: impl Fn(&M) -> Vec<String>) {
-        self.prune_orphans_preserving(tool_ids, &[]);
-    }
-
-    pub fn prune_orphans_preserving(
-        &mut self,
-        tool_ids: impl Fn(&M) -> Vec<String>,
-        live_ids: &[String],
-    ) {
-        let previous_counts = (
-            self.subagent_messages.len(),
-            self.subagent_history_epochs.len(),
-            self.posts.len(),
-            self.tool_outputs.len(),
-        );
-        let root = self.message_agent();
-        let mut post_agents: HashMap<Option<&str>, Vec<&str>> = HashMap::new();
-        for stored in &self.posts {
-            let chat = match stored.agent {
-                None => None,
-                Some(agent) if agent == root => None,
-                Some(agent) => {
-                    let Some(record) = self.agents.get(&agent) else {
-                        continue;
-                    };
-                    Some(record.transcript_key.as_str())
-                }
-            };
-            if let Some(subject) = stored.post.agent.as_deref() {
-                let transcript_key = subject
-                    .parse::<AgentId>()
-                    .ok()
-                    .and_then(|id| self.agents.get(&id))
-                    .map_or(subject, |record| record.transcript_key.as_str());
-                post_agents.entry(chat).or_default().push(transcript_key);
-            }
-        }
-        let mut pending: Vec<String> = self
-            .messages
-            .iter()
-            .flat_map(&tool_ids)
-            .chain(live_ids.iter().cloned())
-            .chain(
-                post_agents
-                    .get(&None)
-                    .into_iter()
-                    .flatten()
-                    .map(|id| (*id).to_owned()),
-            )
-            .collect();
-        let mut reachable = HashSet::new();
-        while let Some(id) = pending.pop() {
-            if !reachable.insert(id.clone()) {
-                continue;
-            }
-            if let Some(messages) = self.subagent_messages.get(&id) {
-                pending.extend(messages.iter().flat_map(&tool_ids));
-            }
-            if let Some(agents) = post_agents.get(&Some(id.as_str())) {
-                pending.extend(agents.iter().map(|id| (*id).to_owned()));
-            }
-        }
-        self.subagent_messages
-            .retain(|id, _| reachable.contains(id));
-        self.posts.retain(|stored| {
-            let agent = stored.agent.unwrap_or(root);
-            agent == root
-                || self
-                    .agents
-                    .get(&agent)
-                    .is_some_and(|record| reachable.contains(&record.transcript_key))
-        });
-        self.tool_outputs.retain(|id, _| reachable.contains(id));
-        if previous_counts
-            != (
-                self.subagent_messages.len(),
-                self.subagent_history_epochs.len(),
-                self.posts.len(),
-                self.tool_outputs.len(),
-            )
-        {
-            self.rewrite();
-        }
-    }
-
     /// Writes a complete fixture, replacing what the store holds for this
     /// session. Runtime persistence uses the agent's session writer.
     #[cfg(debug_assertions)]
@@ -2727,7 +2714,7 @@ where
                 store.delete_session(&id, Some(lease))?;
                 store.claim(&id, lease.pid, Some(lease))?;
             }
-            store.publish_session(lease, head, records).map(drop)
+            store.publish_session(lease, head, 0, records).map(drop)
         };
         match session_lock::held(dir, &self.id) {
             Some(lease) => replace(&lease)?,
@@ -2796,7 +2783,11 @@ where
     pub fn delete(id: MakimaId, dir: &StateDir) -> Result<(), SessionError> {
         dir.store()?
             .delete_session(&id.to_string(), session_lock::held(dir, &id).as_ref())
-            .map_err(session_error)
+            .map_err(session_error)?;
+        if let Err(error) = client_sessions::forget(dir, id) {
+            warn!(%id, %error, "a client that kept the deleted session will find it empty");
+        }
+        Ok(())
     }
 }
 
@@ -2843,6 +2834,6 @@ mod usage_entries {
     }
 }
 
-mod legacy_models;
+pub(crate) mod legacy_models;
 #[cfg(test)]
 mod tests;

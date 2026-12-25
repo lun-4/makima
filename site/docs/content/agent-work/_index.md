@@ -31,7 +31,13 @@ Instruction changes on disk do not silently replace the session's recorded conte
 
 ### Session storage
 
-The session log is append-only. It keeps every saved message, including cut-off branches and the original messages from before compaction, until the session is deleted. Saved TUI, SDK, and ACP sessions also retain tool outputs, posts, and usage, including recorded cost.
+A new session is saved as soon as you send its first message. A draft or a mode change alone does not save it, so a tab you never used leaves nothing behind. Things you cannot enter again do save it: the output of a `!` command, a post, a subagent, or state that a plugin keeps.
+
+The session log is append-only. It keeps every saved message, including cut-off branches and the original messages from before compaction, until the session is deleted. Saved TUI, SDK, and ACP sessions also retain tool calls, posts, and usage, including recorded cost.
+
+A tool call is saved when it starts and when it ends, and so is each call that `batch` or `code_execution` makes. Those are written together, at most a tenth of a second later. If Makima stops in between, the calls that ended keep their output, and the others show as `interrupted`. The model never sees the saved calls inside another one, just the text that the outer one returned. A script can make thousands of calls, so [`agent.max_nested_output_bytes`](/docs/configuration/) limits what a session saves of the calls under one call of the model. Past the limit, a call is saved without its input and output.
+
+An older version of Makima refuses to open a session that has such records.
 
 If a write fails, the terminal UI shows an unsaved warning. Makima keeps the records in memory and retries while agents keep working. If any records remain unsaved at quit, Makima warns before exiting. Unsaved records may be lost on exit or crash.
 
@@ -42,11 +48,23 @@ In the terminal UI, `Esc Esc` opens the rewind picker in any idle agent's chat, 
 - Current context lists user turns in the viewed agent's current conversation. Selecting a prompt rewinds the conversation to just before that prompt and returns the prompt to the input box.
 - Rewound lists the viewed agent's prompts outside its current context, including prompts from cut-off branches and from before compaction. Selecting one returns to that branch of the conversation.
 
+Rewinding the main agent to its first prompt leaves its chat without messages, but the session keeps them. It stays in `/sessions` under its title. Open it to send a new prompt, or to go back to a branch under Rewound.
+
 Selecting a prompt appends a fork to the session log and drops the viewed agent's pending messages. Only that agent's conversation and pending input change. Other agents keep their conversations and queues, and any running work continues. Pending child reports remain eligible for delivery. Makima does not redeliver reports the parent has already consumed. Mode, plan, configuration, rules, recorded context, plugin state, and files stay unchanged.
 
 The viewed chat marks the fork and shows a system note with the current mode, a warning that files may differ from the conversation, and a list of existing subagents. The model also receives the note. The [`task_list` tool](/docs/tools/#task_list) can show the current task list later.
 
 After plan approval with clear context, the root picker also offers Back to planning session. This action switches sessions without rewinding either conversation. It suspends the implementation session as a quit would and opens the planning session. Files changed during implementation stay changed. See [Restart](#restart) for what happens when the implementation session is reopened.
+
+## Resend
+
+In the terminal UI, `/resend` or `Alt+R` sends the viewed agent's last model request again, with the model, thinking level and fast mode the agent has now. It adds no message, so the model gets the conversation exactly as that request sent it. It works after a reply you did not like and after one you cancelled. To change the prompt first, use [Rewind](#rewind).
+
+The new answer takes the place of the old one, in the conversation and in the chat. If the provider refuses the request or the answer breaks off with an error, the old answer comes back. If you cancel the resend, the cancelled attempt takes its place. The session log keeps the old answer, and the session cost counts both.
+
+A turn with tool calls sends a request after each round of calls, and a resend repeats only the last request. Calls that finished stay in the conversation and do not run again. If you cancelled while calls were running, that round is dropped and the request before it goes out again. What those calls already changed stays changed.
+
+The agent must be idle with an empty queue, so [held messages](#messages-and-turns) block a resend until you send or cancel them. After the next turn, a rewind or a compaction, the earlier request cannot be sent again. It survives a restart, and a dormant subagent wakes up for it. When you change the model and there is a request to send again, a short notice points to `/resend`. A conversation that is too long for the new model is compacted first.
 
 ## Messages and turns
 
@@ -64,7 +82,7 @@ In the TUI, a failed turn or compaction holds the agent's queued user messages. 
 
 ## Focused controls
 
-Main and subagent views share input, queue, status, and controls. The subagent label identifies the viewed agent. The draft, attachments, and input history remain shared across view changes.
+Main and subagent views share input, queue, status, and controls. The breadcrumb in the top bar shows the path from the main agent to the viewed one, and a click on a name opens that agent's chat. Each view keeps its own draft and attachments, so you can look at another agent halfway through a message. The session saves the text of every draft within about a second of typing, but not the attachments. The input history is shared.
 
 Model, mode, plan, compact, rewind, shell commands, reference expansion, and file completion target the viewed agent. Each new child inherits its parent's working directory. Later directory changes affect only the target agent and take effect in queue order. Commands and pickers keep their original target when the view changes. A closed target returns an error rather than redirecting work to the main agent. Agent restrictions still apply.
 
@@ -90,7 +108,7 @@ A failed continuation keeps reports it has not consumed, without retrying automa
 
 ## Background calls
 
-A running tool call can move to the background. The user moves it with `Ctrl+B`. The `bash` tool moves its own call with `background = true`, or at its timeout when [`background_on_timeout`](/docs/configuration/) is on. The turn continues with a receipt, and the result arrives later as a message to the agent that made the call. The result of a subagent's call does not go to its parent.
+A running tool call can move to the background. The user moves it with `Ctrl+B`. The `bash` tool moves its own call with `background = true`, or at its timeout when [`background_on_timeout`](/docs/configuration/) is on. The turn continues with a receipt, and the result arrives later as a message to the agent that made the call. The result of a subagent's call does not go to its parent. A call that waits for a permission at that moment fails, also one inside a `batch` that moves, and its prompt goes away.
 
 A busy agent receives the result before its next model request. An idle agent receives it in a new turn, in the TUI, SDK mode and ACP. `--print`, SDK mode and ACP wait for background calls before they exit, up to a limit, as [Headless](/docs/headless/#waiting-for-background-calls) describes. Results arrive in the order the calls ended. One model request takes up to 8 waiting results and reports, or fewer when they are long. The rest follow with later requests, and no limit discards a result.
 

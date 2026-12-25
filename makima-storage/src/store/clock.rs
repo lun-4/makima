@@ -26,12 +26,17 @@ pub fn from_epoch_ms(ms: u64) -> SystemTime {
 /// still counts as fresh, but a far-future beat goes stale like any other so
 /// a skewed lease cannot block a session forever.
 pub fn is_fresh(at: SystemTime, now: SystemTime) -> bool {
+    is_within(at, now, STALE_AFTER)
+}
+
+/// Whether `at` is at most `window` away from `now`, on either side.
+pub fn is_within(at: SystemTime, now: SystemTime, window: Duration) -> bool {
     let skew = if at > now {
         at.duration_since(now).unwrap_or_default()
     } else {
         now.duration_since(at).unwrap_or_default()
     };
-    skew <= STALE_AFTER
+    skew <= window
 }
 
 #[cfg(test)]

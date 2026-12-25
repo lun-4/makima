@@ -1,3 +1,5 @@
+use std::mem;
+
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -9,17 +11,39 @@ use ratatui_image::{
     sliced::{SignedPosition, SlicedImage, SlicedProtocol},
 };
 
+use super::mark::{GUTTER, Mark};
+use crate::components::scrollbar::saturating_u16;
 use crate::terminal_image::InlineImage;
+use crate::wrap;
 
 pub(super) struct RenderCursor {
-    skip: u16,
+    skip: u32,
     y: u16,
     bottom: u16,
+    /// Where text goes. The gutter is the columns to its left.
     viewport: Rect,
 }
 
+/// How a segment is drawn, besides its lines.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Decor {
+    pub mark: Option<Mark>,
+    pub style: Option<Style>,
+    pub highlight: bool,
+    /// Columns the segment starts right of the viewport's edge.
+    pub indent: u16,
+}
+
+fn indented(viewport: Rect, indent: u16) -> Rect {
+    Rect {
+        x: viewport.x.saturating_add(indent),
+        width: viewport.width.saturating_sub(indent),
+        ..viewport
+    }
+}
+
 impl RenderCursor {
-    pub fn new(scroll_top: u16, viewport: Rect) -> Self {
+    pub fn new(scroll_top: u32, viewport: Rect) -> Self {
         Self {
             skip: scroll_top,
             y: viewport.y,
@@ -32,6 +56,21 @@ impl RenderCursor {
         self.y >= self.bottom
     }
 
+    /// The rows to leave out at the top of an item of `height` rows, or `None`
+    /// when the whole item is scrolled past.
+    fn skip_into(&mut self, height: u32) -> Option<u32> {
+        if self.skip >= height {
+            self.skip -= height;
+            return None;
+        }
+        Some(mem::take(&mut self.skip))
+    }
+
+    /// How many of an item's `rows` fit below what is already drawn.
+    fn visible_rows(&self, rows: u32) -> u16 {
+        saturating_u16(rows).min(self.bottom.saturating_sub(self.y))
+    }
+
     /// `visible` is false while an overlay covers the transcript. The encoded
     /// protocol is kept either way: releasing it here would re-decode and
     /// re-transmit every image each time a permission prompt opens and closes.
@@ -40,31 +79,34 @@ impl RenderCursor {
         image: &mut InlineImage,
         picker: Option<&Picker>,
         visible: bool,
+        indent: u16,
         frame: &mut Frame,
     ) {
         if self.past_bottom() {
             return;
         }
+        let viewport = indented(self.viewport, indent);
         // Ask for the pixels before measuring: an image with no fallback row is
         // zero rows tall until its protocol lands, and the check below reads
         // zero rows as scrolled past, so it would never get around to asking.
         if let Some(picker) = picker.filter(|_| visible) {
-            image.prepare(picker, self.viewport.width);
+            image.prepare(picker, viewport.width);
         }
         let height = image.height();
-        if self.skip >= height {
-            self.skip -= height;
-            return;
-        }
-        let Some(protocol) = image.protocol(self.viewport.width) else {
+        let Some(protocol) = image.protocol(viewport.width) else {
             let fallback = image.fallback().map(Line::from);
-            self.render(fallback.as_slice(), height, None, false, frame);
+            let decor = Decor {
+                indent,
+                ..Decor::default()
+            };
+            self.render(fallback.as_slice(), height.into(), decor, frame);
             return;
         };
-        let visible_rows = height
-            .saturating_sub(self.skip)
-            .min(self.bottom.saturating_sub(self.y));
-        let area = Rect::new(self.viewport.x, self.y, self.viewport.width, visible_rows);
+        let Some(skip) = self.skip_into(height.into()) else {
+            return;
+        };
+        let visible_rows = self.visible_rows(u32::from(height) - skip);
+        let area = Rect::new(viewport.x, self.y, viewport.width, visible_rows);
         if let SlicedProtocol::Sliced(rows) = protocol {
             // Not `SlicedImage::new`: upstream renders `.skip(skip).take(len - drop)`
             // rows into `area`, which is `skip` rows too many when an image is
@@ -72,7 +114,7 @@ impl RenderCursor {
             // into the segments below. Placing each row ourselves cannot overdraw.
             for (offset, row) in rows
                 .iter()
-                .skip(self.skip as usize)
+                .skip(skip as usize)
                 .take(visible_rows as usize)
                 .enumerate()
             {
@@ -82,43 +124,58 @@ impl RenderCursor {
                 );
             }
         } else {
-            let position = SignedPosition::from((0, -(self.skip as i16)));
+            let position = SignedPosition::from((0, -(skip as i16)));
             frame.render_widget(SlicedImage::new(protocol, position), area);
         }
-        self.skip = 0;
         self.y += visible_rows;
     }
 
-    pub fn render(
-        &mut self,
-        lines: &[Line<'static>],
-        h: u16,
-        style: Option<Style>,
-        highlight: bool,
-        frame: &mut Frame,
-    ) {
-        if self.skip >= h {
-            self.skip -= h;
+    pub fn render(&mut self, lines: &[Line<'static>], h: u32, decor: Decor, frame: &mut Frame) {
+        let Some(skip) = self.skip_into(h) else {
+            return;
+        };
+        if self.past_bottom() {
             return;
         }
-        if self.y >= self.bottom {
-            return;
-        }
-        let visible_h = h
-            .saturating_sub(self.skip)
-            .min(self.bottom.saturating_sub(self.y));
-        let seg_area = Rect::new(self.viewport.x, self.y, self.viewport.width, visible_h);
-        let mut p = Paragraph::new(lines.to_vec()).wrap(Wrap { trim: false });
-        let mut base = style.unwrap_or_default();
-        if highlight {
+        let visible_h = self.visible_rows(h - skip);
+        let viewport = indented(self.viewport, decor.indent);
+        let seg_area = Rect::new(viewport.x, self.y, viewport.width, visible_h);
+        let gutter = Rect {
+            x: viewport.x.saturating_sub(GUTTER),
+            width: GUTTER,
+            ..seg_area
+        };
+        let left_of_text = Rect {
+            x: self.viewport.x.saturating_sub(GUTTER),
+            width: GUTTER + decor.indent,
+            ..seg_area
+        };
+        let (visible, scroll) = wrap::window(lines, viewport.width, skip, visible_h);
+        let mut lines = visible.to_vec();
+        let mut base = decor.style.unwrap_or_default();
+        if decor.highlight {
             base = base.add_modifier(Modifier::REVERSED);
         }
-        p = p.style(base);
-        if self.skip > 0 {
-            p = p.scroll((self.skip, 0));
-            self.skip = 0;
+        frame.buffer_mut().set_style(left_of_text, base);
+        if let Some(mark) = decor.mark {
+            // Every line takes a row, so with all of `skip` left to scroll the
+            // window starts at the first line.
+            if u32::from(scroll) == skip
+                && let Some(line) = lines.first_mut()
+            {
+                mark.paint_label(line);
+            }
+            if skip == 0 {
+                frame.render_widget(mark.gutter(), gutter);
+            }
         }
-        frame.render_widget(p, seg_area);
+        frame.render_widget(
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .style(base)
+                .scroll((scroll, 0)),
+            seg_area,
+        );
         self.y += visible_h;
     }
 }
@@ -176,15 +233,16 @@ mod tests {
                     &mut image,
                     Some(&picker),
                     true,
+                    0,
                     frame,
                 );
             })?
             .buffer
             .clone();
-        let mut cursor = RenderCursor::new(TOP_SKIP, VIEWPORT);
+        let mut cursor = RenderCursor::new(u32::from(TOP_SKIP), VIEWPORT);
         terminal.draw(|frame| {
             let before = frame.buffer_mut().clone();
-            cursor.render_image(&mut image, Some(&picker), true, frame);
+            cursor.render_image(&mut image, Some(&picker), true, 0, frame);
             let after = frame.buffer_mut();
             for y in before.area.y..before.area.bottom() {
                 for x in before.area.x..before.area.right() {

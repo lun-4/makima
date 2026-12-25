@@ -11,7 +11,7 @@ use arc_swap::ArcSwap;
 use makima_agent::actor::{ActorEvent, ActorIdentity, ConfigCommit, ToolLifecycleTrigger};
 use makima_agent::session::coordinator::{SessionCoordinatorError, SessionCoordinatorHandle};
 use makima_agent::session::{PreparedSession, SessionPersistence};
-use makima_agent::{AgentRef, CancelToken, CancelTrigger, McpHandle};
+use makima_agent::{AgentId, AgentRef, CancelToken, CancelTrigger, McpHandle};
 use makima_domain::StoredThinking;
 use makima_domain::id::MakimaId;
 use makima_lua::UiReply;
@@ -229,7 +229,7 @@ impl PreparedSessionRuntime {
             Ok(session) => session,
             Err(error) => {
                 // A session created here that failed to publish, as during
-                // a store outage, must not land empty once the store is back.
+                // a store outage, must not land once the store is back.
                 if created {
                     checkpoint.abandon();
                 }
@@ -436,8 +436,23 @@ impl SessionRuntime {
     }
 
     pub(super) fn selected_live_agent(&self) -> Option<AgentRef> {
-        self.selected_graph_agent()
+        self.live_agent(self.app.selected_agent_id()?)
+    }
+
+    pub(super) fn live_agent(&self, agent: AgentId) -> Option<AgentRef> {
+        let (manager, _) = self.handles.manager_and_root();
+        manager
+            .lookup(agent)
+            .ok()
             .filter(|target| target.validate_live().is_ok())
+    }
+
+    /// Saves what was typed since the last save. A session that lost its lock
+    /// has nothing to save to.
+    pub(super) fn save_drafts(&mut self) {
+        if !self.lock_lost {
+            self.app.persist_input();
+        }
     }
 
     pub(super) fn cancel_background_work(&mut self) {

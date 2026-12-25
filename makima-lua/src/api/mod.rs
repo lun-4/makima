@@ -10,6 +10,7 @@ pub(crate) mod r#fn;
 pub(crate) mod fs;
 pub(crate) mod host;
 pub(crate) mod image;
+pub(crate) mod input_history;
 pub(crate) mod interpreter;
 pub(crate) mod json;
 pub(crate) mod keymap;
@@ -106,6 +107,10 @@ pub(crate) fn create_makima_global(
     makima.set(
         "session",
         session::create_session_table(lua, ui_action_tx.clone())?,
+    )?;
+    makima.set(
+        "input_history",
+        input_history::create_input_history_table(lua, ui_action_tx.clone())?,
     )?;
     makima.set(
         "state",

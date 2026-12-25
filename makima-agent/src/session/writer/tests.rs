@@ -1,17 +1,21 @@
 use super::{
-    ABANDONED, CLOSED, DELETED, INITIAL_BACKOFF, MAX_INITIALIZE_ATTEMPTS, OUTCOME_UNKNOWN, Record,
-    STALLED, SessionWriter, StoredSession, Target, WriterStatus, forget,
+    ABANDONED, CLOSED, DELETED, INITIAL_BACKOFF, MAX_INITIALIZE_ATTEMPTS, OUTCOME_UNKNOWN,
+    PANICKED, Record, STALLED, SessionWriter, StoredSession, Target, WriterStatus, forget,
 };
-use crate::ToolOutput;
+use crate::calls::{CallSaver, ModelCall};
+use crate::cancel::CancelToken;
 use crate::journal::{JournalChange, JournalCommit, SessionJournal};
 use crate::test_util::{GateCall, GateStore, HANG_GUARD, gated_writer, poll_until, stored_records};
-use futures_lite::future::or;
+use crate::{CallScope, EventSender, ToolDoneEvent, ToolOutput};
+use futures_lite::future::{or, poll_once};
+use makima_config::AgentConfig;
 use makima_domain::conversation::ConversationState;
 use makima_domain::id::{AgentId, MakimaId};
 use makima_domain::{ModelId, Post, PostLevel, StoredTokenUsage};
 use makima_providers::test_util::noise_image;
 use makima_providers::{ContentBlock, ImageSource, Message, TokenUsage, compress_image};
 use makima_storage::StateDir;
+use makima_storage::checkpoint::CheckpointError;
 use makima_storage::session_lock::{self, LockBeat, STALE_AFTER};
 use makima_storage::session_state::StateChange;
 use makima_storage::sessions::{LegacyPlan, SESSIONS_DIR, SessionMeta, StoredPost, load_jsonl};
@@ -30,7 +34,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tempfile::TempDir;
 use test_case::test_case;
@@ -66,6 +70,16 @@ fn output(id: &str) -> Record {
 
 fn session() -> StoredSession {
     StoredSession::new(ModelId::new(MODEL, MODEL), CWD)
+}
+
+/// A session the store under `root` has, so an empty append initializes its
+/// writer.
+fn stored_session(root: &Path) -> StoredSession {
+    let mut session = session();
+    session
+        .save(&StateDir::from_path(root.to_path_buf()))
+        .unwrap();
+    session
 }
 
 fn state() -> (TempDir, StateDir) {
@@ -137,7 +151,7 @@ fn failed_atomic_append_is_not_retried(recovery: bool) {
     smol::block_on(async {
         const FOLLOWING: &str = "following";
         let (tmp, dir) = state();
-        let session = session();
+        let session = stored_session(tmp.path());
         let lease = session_lock::claim(&dir, &session.id).unwrap().unwrap();
         let (gate, appends) = failing_appends(1, injected());
         let (writer, store) = gated_writer(tmp.path(), &session, gate);
@@ -174,7 +188,7 @@ fn atomic_append_committed_before_transient_error_acks(recovery: bool) {
     smol::block_on(async {
         const FOLLOWING: &str = "following";
         let (tmp, dir) = state();
-        let session = session();
+        let session = stored_session(tmp.path());
         let lease = session_lock::claim(&dir, &session.id).unwrap().unwrap();
         let armed = Arc::new(AtomicBool::new(false));
         let fail_once = Arc::clone(&armed);
@@ -217,7 +231,7 @@ fn atomic_write_of_unknown_outcome_fails_after_bounded_attempts() {
         const FOLLOWING: &str = "following";
         const NEVER_FAILED: &str = "the atomic write of unknown outcome never failed";
         let tmp = tempfile::tempdir().unwrap();
-        let session = session();
+        let session = stored_session(tmp.path());
         let broken = Arc::new(AtomicBool::new(false));
         let (gate_broken, after_broken) = (Arc::clone(&broken), Arc::clone(&broken));
         let inner: Arc<dyn Store> = Arc::new(SqliteStore::open(tmp.path()).unwrap());
@@ -252,6 +266,81 @@ fn atomic_write_of_unknown_outcome_fails_after_bounded_attempts() {
         assert_eq!(records[1]["id"], FOLLOWING);
         assert_eq!(records[1]["seq"], records[0]["seq"].as_u64().unwrap() + 1);
         assert_eq!(writer.status().unsaved_records, 0);
+    });
+}
+
+/// The error a drain of `writer` is answered with while the store fails.
+async fn drain_error(writer: &SessionWriter) -> CheckpointError {
+    const NEVER_ANSWERED: &str = "the drain was never answered";
+    or(writer.drain(), async {
+        smol::Timer::after(HANG_GUARD).await;
+        panic!("{NEVER_ANSWERED}");
+    })
+    .await
+    .unwrap_err()
+}
+
+/// The write already failed, or is being retried, when the drain arrives, so
+/// the drain is not answered along with it.
+#[test_case(false; "plain")]
+#[test_case(true; "atomic")]
+fn drain_behind_a_retried_write_reports_the_failure(atomic: bool) {
+    smol::block_on(async {
+        const NEVER_SENT: &str = "the write never reached the store";
+        let tmp = tempfile::tempdir().unwrap();
+        let (gate, appends) = failing_appends(usize::MAX, StoreError::Disconnected);
+        let (writer, _store) = gated_writer(tmp.path(), &session(), gate);
+        writer.append(Vec::new()).await.unwrap();
+        let _receipt = match atomic {
+            true => writer.append_fork(fork()),
+            false => writer.append(vec![output("unsaved")]),
+        };
+        poll_until(HANG_GUARD, || {
+            (appends.load(Ordering::SeqCst) > 0).then_some(())
+        })
+        .await
+        .expect(NEVER_SENT);
+
+        let error = drain_error(&writer).await.to_string();
+
+        assert!(
+            error.contains(&StoreError::Disconnected.to_string()),
+            "{error}"
+        );
+        assert_eq!(writer.status().unsaved_records, 1, "the record is kept");
+        writer.close().await.unwrap();
+    });
+}
+
+/// After an atomic write of unknown outcome the writer reads the journal head
+/// until the store answers. A drain that waits for it reports the failure.
+#[test]
+fn drain_while_the_journal_head_is_unreadable_reports_the_failure() {
+    smol::block_on(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let broken = Arc::new(AtomicBool::new(false));
+        let gate_broken = Arc::clone(&broken);
+        let (writer, _store) =
+            gated_writer(
+                tmp.path(),
+                &stored_session(tmp.path()),
+                move |call| match call {
+                    GateCall::Head | GateCall::Append(_) if gate_broken.load(Ordering::SeqCst) => {
+                        Err(injected())
+                    }
+                    _ => Ok(()),
+                },
+            );
+        writer.append(Vec::new()).await.unwrap();
+        broken.store(true, Ordering::SeqCst);
+        let error = writer.append_fork(fork()).await.unwrap_err();
+        assert!(error.message.contains(OUTCOME_UNKNOWN), "{error:?}");
+
+        let error = drain_error(&writer).await.to_string();
+
+        assert!(error.contains(INJECTED), "{error}");
+        broken.store(false, Ordering::SeqCst);
+        writer.append(vec![output("after")]).await.unwrap();
     });
 }
 
@@ -353,13 +442,13 @@ fn plain_appends_retry_past_attempt_limit(error: StoreError) {
         const FAILED_APPENDS: usize = MAX_INITIALIZE_ATTEMPTS as usize * 2;
         const QUEUED: &str = "queued while failing";
         let tmp = tempfile::tempdir().unwrap();
-        let session = session();
+        let session = stored_session(tmp.path());
         let (gate, appends) = failing_appends(FAILED_APPENDS, error);
         let (writer, store) = gated_writer(tmp.path(), &session, gate);
         writer.append(Vec::new()).await.unwrap();
 
         assert!(writer.append(vec![output(QUEUED)]).await.is_err());
-        writer.append(Vec::new()).await.unwrap();
+        writer.settle().await.unwrap();
 
         assert_eq!(appends.load(Ordering::SeqCst), FAILED_APPENDS + 1);
         let records = stored_records(&*store, &session, 0);
@@ -376,7 +465,7 @@ fn plain_appends_retry_past_attempt_limit(error: StoreError) {
 fn oversized_append_fails_without_retrying() {
     smol::block_on(async {
         let tmp = tempfile::tempdir().unwrap();
-        let session = session();
+        let session = stored_session(tmp.path());
         let too_large = StoreError::TooLarge {
             bytes: OVERSIZED_BYTES,
             limit: OVERSIZED_BYTES - 1,
@@ -402,7 +491,7 @@ fn writer_retries_remote_timeout(committed: bool) {
         const TIMEOUTS: usize = MAX_INITIALIZE_ATTEMPTS as usize + 1;
         const PLAIN: &str = "plain";
         let tmp = tempfile::tempdir().unwrap();
-        let session = session();
+        let session = stored_session(tmp.path());
         let appends = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&appends);
         let timeout = move || {
@@ -425,7 +514,7 @@ fn writer_retries_remote_timeout(committed: bool) {
 
         writer.append_fork(fork()).await.unwrap();
         assert!(writer.append(vec![output(PLAIN)]).await.is_err());
-        writer.append(Vec::new()).await.unwrap();
+        writer.settle().await.unwrap();
 
         assert_eq!(appends.load(Ordering::SeqCst), 2 * (TIMEOUTS + 1));
         let records = stored_records(&*store, &session, published);
@@ -448,7 +537,11 @@ fn reconnect_ends_backoff_and_clears_not_saved_notice(initialized: bool) {
     smol::block_on(async {
         const QUEUED: &str = "queued while disconnected";
         let tmp = tempfile::tempdir().unwrap();
-        let session = session();
+        let session = if initialized {
+            stored_session(tmp.path())
+        } else {
+            session()
+        };
         let sqlite: Arc<dyn Store> = Arc::new(SqliteStore::open(tmp.path()).unwrap());
         let fault = Arc::new(FaultStore::new(sqlite));
         let mut disconnected = false;
@@ -506,8 +599,12 @@ fn reconnect_ends_backoff_and_clears_not_saved_notice(initialized: bool) {
 #[test_case(true; "lost_after_initialization")]
 fn bound_publication_guard_fences_plain_appends(initialized: bool) {
     smol::block_on(async {
-        let (_tmp, dir) = state();
-        let session = session();
+        let (tmp, dir) = state();
+        let session = if initialized {
+            stored_session(tmp.path())
+        } else {
+            session()
+        };
         let lease = session_lock::claim(&dir, &session.id).unwrap().unwrap();
         let writer = SessionWriter::open_session(&dir, &session).unwrap();
         writer.bind_publication_guard(Some(lease.publication_guard()));
@@ -566,6 +663,28 @@ fn two_spellings_of_one_root_share_a_writer(spelling: RootSpelling) {
     let reopened = SessionWriter::open_session(&dir, &session).unwrap();
     assert!(!Arc::ptr_eq(&writer.0, &reopened.0));
     forget(&dir, session.id).unwrap();
+}
+
+#[test]
+fn new_session_reaches_the_store_with_its_first_records() {
+    smol::block_on(async {
+        const FIRST: &str = "first";
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let (writer, store) = gated_writer(tmp.path(), &session, move |_| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+
+        writer.append(Vec::new()).await.unwrap();
+        writer.settle().await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        writer.append(vec![output(FIRST)]).await.unwrap();
+        assert_eq!(outputs(&stored_records(&*store, &session, 0)).len(), 1);
+    });
 }
 
 #[test]
@@ -646,11 +765,66 @@ fn initialization_stops_retrying_after_max_attempts() {
     });
 }
 
+/// A session too large for one call is staged first. When its staged records
+/// are gone by the time it is published, the next attempt stages them again.
+#[test_case(1, None; "lost_once")]
+#[test_case(usize::MAX, Some(ABANDONED); "lost_every_time")]
+fn publication_without_its_staged_records_is_attempted_again(
+    losses: usize,
+    gives_up: Option<&str>,
+) {
+    smol::block_on(async {
+        let (tmp, dir) = state();
+        let mut session = session();
+        for _ in 0..QUEUED_BIG_APPENDS {
+            session.push_message(Message::user("x".repeat(BIG_OUTPUT_BYTES)));
+        }
+        let lease = session_lock::claim(&dir, &session.id).unwrap().unwrap();
+        let inner: Arc<dyn Store> = Arc::new(SqliteStore::open(tmp.path()).unwrap());
+        let publications = Arc::new(AtomicUsize::new(0));
+        let (staging, token, counted) = (
+            Arc::clone(&inner),
+            lease.lease().clone(),
+            Arc::clone(&publications),
+        );
+        let gate = move |call: GateCall<'_>| {
+            if let GateCall::Publish(_) = call
+                && counted.fetch_add(1, Ordering::SeqCst) < losses
+            {
+                staging.publish_stage(&token, &token.session_id, 0, Vec::new())?;
+            }
+            Ok(())
+        };
+        let store = Arc::new(GateStore::new(inner, gate));
+        let writer = SessionWriter::with_store(Arc::clone(&store) as Arc<dyn Store>, &session);
+        writer.bind_publication_guard(Some(lease.publication_guard()));
+
+        assert!(writer.append(vec![output("first")]).await.is_err());
+        let settled = writer.settle().await;
+
+        if let Some(reason) = gives_up {
+            assert!(settled.unwrap_err().message.contains(reason));
+            assert_eq!(
+                publications.load(Ordering::SeqCst),
+                MAX_INITIALIZE_ATTEMPTS as usize
+            );
+            return;
+        }
+        settled.unwrap();
+        assert_eq!(publications.load(Ordering::SeqCst), losses + 1);
+        let records = stored_records(&*store, &session, 0);
+        let messages = records.iter().filter(|record| record["t"] == "msg");
+        assert_eq!(messages.count(), QUEUED_BIG_APPENDS);
+        assert_eq!(outputs(&records).len(), 1);
+        assert!(writer.status().error.is_none());
+    });
+}
+
 #[test]
 fn coalesced_appends_split_at_batch_budget() {
     smol::block_on(async {
         let tmp = tempfile::tempdir().unwrap();
-        let session = session();
+        let session = stored_session(tmp.path());
         let (entered, writing) = flume::unbounded();
         let (release, gate) = flume::bounded(1);
         let (sizes_tx, sizes) = flume::unbounded();
@@ -721,7 +895,7 @@ fn one_append_over_batch_budget_goes_in_chunks() {
     smol::block_on(async {
         const PREFIX: &str = "big";
         let tmp = tempfile::tempdir().unwrap();
-        let session = session();
+        let session = stored_session(tmp.path());
         let (sizes_tx, sizes) = flume::unbounded();
         let (writer, store) = gated_writer(tmp.path(), &session, move |call| {
             if let GateCall::Append(records) = call {
@@ -760,7 +934,7 @@ fn atomic_write_over_store_limit_fails_without_abandoning() {
     smol::block_on(async {
         const FOLLOWING: &str = "following";
         let (tmp, dir) = state();
-        let session = session();
+        let session = stored_session(tmp.path());
         let lease = session_lock::claim(&dir, &session.id).unwrap().unwrap();
         let too_large = StoreError::TooLarge {
             bytes: WRITE_BATCH_BYTES + 1,
@@ -931,7 +1105,7 @@ fn atomic_outcome_is_read_from_the_records_it_wrote(committed: bool) {
         const FOLLOWING: &str = "following";
         const FORK: &str = "fork";
         let (tmp, dir) = state();
-        let session = session();
+        let session = stored_session(tmp.path());
         let lease = session_lock::claim(&dir, &session.id).unwrap().unwrap();
         let inner: Arc<dyn Store> = Arc::new(SqliteStore::open(tmp.path()).unwrap());
         let armed = Arc::new(AtomicBool::new(false));
@@ -984,6 +1158,64 @@ fn atomic_outcome_is_read_from_the_records_it_wrote(committed: bool) {
     });
 }
 
+/// Once a close is acknowledged, a request is refused at once even while the
+/// actor is still winding down, instead of waiting for a reply forever.
+#[test]
+fn request_after_a_close_is_refused_before_the_actor_is_gone() {
+    smol::block_on(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = Target {
+            store: Arc::new(SqliteStore::open(tmp.path()).unwrap()),
+            state: None,
+            session: session(),
+        };
+        let (writer, mut actor) = SessionWriter::unstarted(HANG_GUARD, INITIAL_BACKOFF, &target);
+        let closed = writer.close();
+        assert!(!actor.receive().await);
+        closed.await.unwrap();
+
+        let refused = poll_once(writer.append(vec![output("late")])).await;
+
+        let error = refused.expect("answered at once").unwrap_err();
+        assert!(error.message.contains(CLOSED), "{error:?}");
+        assert_eq!(writer.status().unsaved_records, 0);
+    });
+}
+
+/// A store call that panics takes the actor down with it. What was queued
+/// behind the call is answered, and the writer reports why it stopped.
+#[test]
+fn requests_queued_behind_a_panicking_store_call_are_answered() {
+    smol::block_on(async {
+        const NEVER_ANSWERED: &str = "a request behind the panic was never answered";
+        let tmp = tempfile::tempdir().unwrap();
+        let (entered, entering) = flume::bounded(1);
+        let (release, released) = flume::bounded::<()>(1);
+        let (writer, _store) = gated_writer(tmp.path(), &session(), move |call| {
+            if let GateCall::Append(_) = call {
+                entered.send(()).unwrap();
+                released.recv().unwrap();
+                panic!("{INJECTED}");
+            }
+            Ok(())
+        });
+        let writing = writer.append(vec![output("writing")]);
+        entering.recv_async().await.unwrap();
+        let queued = writer.append(vec![output("queued")]);
+        release.send(()).unwrap();
+
+        for receipt in [writing, queued, writer.close()] {
+            let answer = or(receipt, async {
+                smol::Timer::after(HANG_GUARD).await;
+                panic!("{NEVER_ANSWERED}")
+            });
+            assert!(answer.await.unwrap_err().message.contains(CLOSED));
+        }
+        let error = writer.status().error.expect("the stop is reported");
+        assert!(error.message.contains(PANICKED), "{error:?}");
+    });
+}
+
 /// Another makima deletes a session while its owner stalls past staleness,
 /// taking the stale lease over first. The owner's next beat is lost, and
 /// its writer drops what it could not save instead of retrying forever.
@@ -997,7 +1229,7 @@ fn session_deleted_while_its_owner_stalled_is_lost_and_dropped() {
         let (gate, appends) = failing_appends(0, injected());
         let store: Arc<dyn Store> = Arc::new(GateStore::new(Arc::clone(&sqlite) as _, gate));
         install(&dir, Arc::clone(&store));
-        let session = session();
+        let session = stored_session(tmp.path());
         let id = session.id.to_string();
         let mut owner = session_lock::claim(&dir, &session.id).unwrap().unwrap();
         let writer = SessionWriter::open_leased(&dir, &session, &mut owner).unwrap();
@@ -1028,7 +1260,7 @@ fn close_ends_backoff(error: StoreError) {
     smol::block_on(async {
         const NEVER_CLOSED: &str = "the close waited out the backoff";
         let tmp = tempfile::tempdir().unwrap();
-        let session = session();
+        let session = stored_session(tmp.path());
         let inner: Arc<dyn Store> = Arc::new(SqliteStore::open(tmp.path()).unwrap());
         let (gate, _appends) = failing_appends(usize::MAX, error);
         let writer = SessionWriter::spawn(
@@ -1057,7 +1289,7 @@ fn close_ends_backoff(error: StoreError) {
 fn stalled_write_is_flagged_until_it_completes() {
     smol::block_on(async {
         let tmp = tempfile::tempdir().unwrap();
-        let session = session();
+        let session = stored_session(tmp.path());
         let (entered, writing) = flume::unbounded();
         let (release, gate) = flume::bounded(1);
         let inner: Arc<dyn Store> = Arc::new(SqliteStore::open(tmp.path()).unwrap());
@@ -1105,6 +1337,7 @@ fn typed_root_child_compaction_posts_and_draft_reload() {
         let mut session = session();
         let root = AgentId::generate();
         session.bind_root_id(root).unwrap();
+        session.save(&dir).unwrap();
         let child = AgentId::generate();
         let writer = SessionWriter::open_session(&dir, &session).unwrap();
         writer.append(Vec::new()).await.unwrap();
@@ -1251,6 +1484,7 @@ fn publish_legacy(dir: &StateDir, session: &mut StoredSession) {
                 log_version: LEGACY_VERSION,
                 created_at: session.created_at,
             },
+            0,
             records,
         )
         .unwrap();
@@ -1284,7 +1518,7 @@ fn first_writer_open_upgrades_v2_once() {
     smol::block_on(writer.append(vec![output(AFTER_MIGRATION)])).unwrap();
     assert!(store.load_all(&id).unwrap().starts_with(&migrated));
     let loaded = StoredSession::load(session.id, &dir).unwrap();
-    assert!(loaded.tool_outputs().contains_key(AFTER_MIGRATION));
+    assert!(loaded.calls().contains(AFTER_MIGRATION));
     forget(&dir, session.id).unwrap();
 }
 
@@ -1299,16 +1533,16 @@ fn appended_records_survive_close_and_reopen() {
     forget(&dir, session.id).unwrap();
 
     let reopened = StoredSession::load(session.id, &dir).unwrap();
-    assert!(reopened.tool_outputs().contains_key(FIRST));
+    assert!(reopened.calls().contains(FIRST));
     let writer = SessionWriter::open_session(&dir, &reopened).unwrap();
     let second_ack = smol::block_on(writer.append(vec![output(SECOND)])).unwrap();
     assert_eq!(second_ack.next_seq, first_ack.next_seq + 1);
     forget(&dir, session.id).unwrap();
 
     let reopened = StoredSession::load(session.id, &dir).unwrap();
-    assert_eq!(reopened.tool_outputs().len(), 2);
-    assert!(reopened.tool_outputs().contains_key(FIRST));
-    assert!(reopened.tool_outputs().contains_key(SECOND));
+    assert_eq!(reopened.calls().len(), 2);
+    assert!(reopened.calls().contains(FIRST));
+    assert!(reopened.calls().contains(SECOND));
 }
 
 #[test]
@@ -1361,25 +1595,26 @@ fn lease_handoff_reopens_journal_and_preserves_record_order() {
             assert_eq!(record["seq"], first_ack.next_seq - 1 + offset as u64);
         }
         let loaded = StoredSession::load(id, &dir).unwrap();
-        assert_eq!(loaded.tool_outputs().len(), records.len());
+        assert_eq!(loaded.calls().len(), records.len());
     });
 }
 
 #[test]
 fn explicitly_forgotten_session_can_be_recreated() {
+    const ID: &str = "recreated";
     let (_tmp, dir) = state();
     let session = session();
     smol::block_on(
         SessionWriter::open_session(&dir, &session)
             .unwrap()
-            .append(Vec::new()),
+            .append(vec![output(ID)]),
     )
     .unwrap();
     super::delete(&dir, session.id).unwrap();
     smol::block_on(
         SessionWriter::open_session(&dir, &session)
             .unwrap()
-            .append(Vec::new()),
+            .append(vec![output(ID)]),
     )
     .unwrap();
     assert_eq!(
@@ -1493,6 +1728,124 @@ fn enqueue_order_does_not_depend_on_receipt_poll_order() {
     });
 }
 
+/// What can end the wait of a record that is in no hurry.
+#[derive(Clone, Copy)]
+enum Wake {
+    Record,
+    Atomic,
+    Drain,
+    Settle,
+    /// Its own due time.
+    Due,
+    /// The last handle goes, as when a session closes.
+    Dropped,
+}
+
+/// It is written in one go with what is queued behind it, in the order of the
+/// queue, and nothing leaves it behind.
+#[test_case(Wake::Record, 1 ; "another_record")]
+#[test_case(Wake::Atomic, 2 ; "an_atomic_write_after_it")]
+#[test_case(Wake::Drain, 1 ; "a_drain")]
+#[test_case(Wake::Settle, 1 ; "a_settle")]
+#[test_case(Wake::Due, 1 ; "its_due_time")]
+#[test_case(Wake::Dropped, 1 ; "the_last_handle")]
+fn records_that_can_wait_are_written_together(wake: Wake, writes: usize) {
+    smol::block_on(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session();
+        let (appended, appends) = flume::unbounded();
+        let (writer, store) = gated_writer(tmp.path(), &session, move |call| {
+            if let GateCall::Append(records) = call {
+                let _ = appended.send(records.len());
+            }
+            Ok(())
+        });
+        writer.append(Vec::new()).await.unwrap();
+        let due = match wake {
+            Wake::Due => Instant::now() + INITIAL_BACKOFF,
+            _ => Instant::now() + 2 * HANG_GUARD,
+        };
+        let first = writer.append_by(vec![output("first")], due);
+        let early = appends.recv_timeout(INITIAL_BACKOFF);
+        assert!(early.is_err() || matches!(wake, Wake::Due), "{early:?}");
+        let second = writer.append_by(vec![output("second")], due);
+        match wake {
+            Wake::Record => drop(writer.append(vec![output("third")])),
+            Wake::Atomic => drop(writer.append_fork(fork())),
+            Wake::Drain => drop(writer.append(Vec::new())),
+            Wake::Settle => writer.settle().await.unwrap(),
+            Wake::Due => {}
+            Wake::Dropped => drop(writer),
+        }
+        let saved = async {
+            first.await.unwrap();
+            second.await.unwrap();
+        };
+        or(saved, async {
+            smol::Timer::after(HANG_GUARD).await;
+            panic!("{NEVER_DURABLE}");
+        })
+        .await;
+        let records = stored_records(&*store, &session, 0);
+        let ids: Vec<_> = outputs(&records).iter().map(|out| &out["id"]).collect();
+        assert!(ids.starts_with(&[&json!("first"), &json!("second")]));
+        if !matches!(wake, Wake::Due) {
+            let written = || (appends.len() == writes).then_some(());
+            poll_until(HANG_GUARD, written).await.expect(NEVER_DURABLE);
+        }
+    });
+}
+
+/// A script that makes many calls, one after the other, does not write to the
+/// disk for each of them. The end of the script takes all of them along.
+#[test]
+fn the_calls_of_a_script_are_saved_in_few_writes() {
+    const CALLS: usize = 500;
+    const SCRIPT: &str = "script";
+    smol::block_on(async {
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session();
+        let (appended, appends) = flume::unbounded();
+        let (writer, store) = gated_writer(tmp.path(), &session, move |call| {
+            if let GateCall::Append(_) = call {
+                let _ = appended.send(());
+            }
+            Ok(())
+        });
+        let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
+        journal.bind_writer(writer).unwrap();
+        let run = CancelToken::none();
+        let script = Arc::new(CallScope::new(
+            ModelCall {
+                saver: Some(CallSaver::new(
+                    Arc::clone(&journal),
+                    None,
+                    &AgentConfig::default(),
+                )),
+                ..ModelCall::stub(SCRIPT, SCRIPT)
+            },
+            &run,
+        ));
+        let mut writes = 0;
+        for _ in 0..CALLS {
+            let spec = ModelCall::stub(SCRIPT, SCRIPT).spec;
+            let call = CallScope::nested(Some(&script), spec, &EventSender::unheard(), &run);
+            call.settle(ToolDoneEvent::error(call.feed().call().clone(), "done"));
+            // The next call takes a moment, in which the writer can write.
+            writes += usize::from(appends.recv_timeout(INITIAL_BACKOFF).is_ok());
+        }
+        script.settle(ToolDoneEvent::error(SCRIPT, "done"));
+        let saved = || {
+            let records = stored_records(&*store, &session, 0);
+            let calls = records.iter().filter(|record| record["t"] == "call");
+            (calls.count() == 2 * (CALLS + 1)).then_some(())
+        };
+        poll_until(HANG_GUARD, saved).await.expect(NEVER_DURABLE);
+        writes += appends.len();
+        assert!(writes < CALLS / 10, "{writes} writes for {CALLS} calls");
+    });
+}
+
 /// Every record kind written through the writer loads back from the store
 /// exactly as the same lines load from a JSONL log.
 #[test]
@@ -1525,6 +1878,7 @@ fn journal_round_trip_all_record_kinds() {
                     title: "round trip".into(),
                 },
                 Record::Draft {
+                    agent: None,
                     text: Some("draft".into()),
                 },
                 Record::Usage {
@@ -1605,8 +1959,12 @@ fn journal_round_trip_all_record_kinds() {
         );
         assert_eq!(loaded.context_events(), expected.context_events());
         assert_eq!(
-            loaded.tool_outputs().keys().collect::<Vec<_>>(),
-            expected.tool_outputs().keys().collect::<Vec<_>>()
+            loaded.calls().iter().map(|(id, _)| id).collect::<Vec<_>>(),
+            expected
+                .calls()
+                .iter()
+                .map(|(id, _)| id)
+                .collect::<Vec<_>>()
         );
         assert_eq!(loaded.posts(), expected.posts());
         assert_eq!(loaded.agents(), expected.agents());

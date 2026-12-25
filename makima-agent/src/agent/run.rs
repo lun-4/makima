@@ -28,11 +28,13 @@ use super::request_inputs::{
 use super::streaming::{Conversation, StreamError, end_conversation_detached, stream_with_retry};
 use super::tool_dispatch::{self, RecentCalls};
 use super::turn_types::{AgentParams, AgentRunParams, TurnAdmissionSnapshot};
-use crate::actor::{ActorHistory, CompactionSettler, HistoryBatch, TurnContext, TurnInbox};
+use crate::actor::{
+    ActorError, ActorHistory, CompactionSettler, HistoryBatch, TurnContext, TurnInbox,
+};
 use crate::cancel::{CancelToken, ReasonedCancelToken};
 use crate::context::RootContext;
 use crate::manager::TemporaryUsage;
-use crate::mcp::McpSession;
+use crate::mcp::{MCP_SERVERS_NOT_READY, McpSession};
 use crate::permissions::PermissionManager;
 use crate::session::AnswerRouter;
 use crate::tools::offload::OffloadStore;
@@ -49,6 +51,7 @@ use makima_config::ToolOutputLines;
 use makima_domain::ModelPolicy;
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_storage::session_state::{ContextMeasurement, HistoryTip};
+use makima_storage::store::MAX_RECORD_BYTES;
 
 const MAX_REAUTH_ATTEMPTS: u32 = 2;
 pub const NO_ADMITTED_CWD_ERR: &str = "turn has no admitted working directory";
@@ -60,9 +63,14 @@ const INSTRUCTION_BUDGET_EXHAUSTED: &str =
 const REQUIRED_OUTPUT_BUDGET_EXHAUSTED: &str =
     "turn budget exhausted before required output was reported";
 const LATE_REPORTS_NOTE: &str = "[system: work you started finished after your last answer; its results follow. Reply with your complete final answer, updated with these results.]";
+const RESEND_TOO_LARGE: &str = "This conversation has too much text to save a new answer in place of the old one. Send a message instead.";
+/// Room for the first message of a new answer in the record of a resend.
+const RESEND_ANSWER_BYTES: usize = 1 << 20;
 type CompletionCheck = Arc<dyn Fn() -> Result<Option<String>, String> + Send + Sync>;
 type CompletionExhausted = Arc<dyn Fn() -> String + Send + Sync>;
 const NUDGE_PROMPT: &str = "You just executed tool calls but returned an empty response. Please process the tool results above and continue with the task.";
+const CONTINUE_PROMPT: &str =
+    "Your previous response was cut off at the output token limit. Continue from where it stopped.";
 /// A model that stalls once often stalls again on the retry, so it gets
 /// plenty of chances before the turn ends empty handed.
 const MAX_NUDGES: u32 = 20;
@@ -134,6 +142,8 @@ pub struct Agent<'h> {
     /// Where an assembly without a managed turn finds the agent's attachments.
     attachment_manager: Option<AgentManagerHandle>,
     admission: Option<TurnAdmissionSnapshot>,
+    /// Why the turn ends before its first request.
+    setup_error: Option<AgentError>,
     completion_check: Option<CompletionCheck>,
     completion_exhausted: Option<CompletionExhausted>,
     defer_outcome: bool,
@@ -150,6 +160,12 @@ pub struct Agent<'h> {
     /// The final reply crossed the threshold; a request that still follows
     /// in this turn compacts first.
     compaction_pending: bool,
+    /// The last message of the last request, or of the next one once the
+    /// history holds all that one sends.
+    request_end: Option<MakimaId>,
+    /// The next request repeats an earlier one that is not answered yet, so
+    /// what waits for this turn comes with the one after it.
+    repeat_request: bool,
 }
 
 impl<'h> Agent<'h> {
@@ -290,6 +306,7 @@ impl<'h> Agent<'h> {
             managed_turn: params.managed_turn,
             attachment_manager: None,
             admission: None,
+            setup_error: None,
             completion_check: None,
             completion_exhausted: None,
             defer_outcome: false,
@@ -300,6 +317,8 @@ impl<'h> Agent<'h> {
             measurement: None,
             measured: None,
             compaction_pending: false,
+            request_end: None,
+            repeat_request: false,
         }
     }
 
@@ -396,6 +415,18 @@ impl<'h> Agent<'h> {
         self
     }
 
+    /// Ends the turn with {error} before its first request, and so without
+    /// tools. Its input still goes to the history.
+    pub fn with_setup_error(mut self, error: Option<AgentError>) -> Self {
+        if error.is_some()
+            && let Some(admission) = &mut self.admission
+        {
+            admission.bindings = Arc::default();
+        }
+        self.setup_error = error;
+        self
+    }
+
     /// Leaves terminal event delivery to the actor finalizer after it seals the result.
     pub fn with_deferred_outcome(mut self) -> Self {
         self.defer_outcome = true;
@@ -412,38 +443,60 @@ impl<'h> Agent<'h> {
         self.tool_abort = ToolAbort::default();
         self.measured = None;
         self.compaction_pending = false;
+        let resend = input.resend;
+        self.request_end = resend;
+        self.repeat_request = resend.is_some();
         self.bind_admission();
 
         // A call still waiting for its result is answered first, before
         // anything that can fail and before the new input, so whatever
         // happens next no user message ever separates a call from its result.
-        let prepared = match self.resume_pending_calls().await {
+        let mut ready = match self.resume_pending_calls().await {
             Ok(()) => self.prepare_turn().await,
             Err(error) => Err(error),
         };
+        if ready.is_ok()
+            && let Some(end) = resend
+        {
+            ready = self.rewind_to_request(end).await;
+        }
+        if ready.is_ok() {
+            ready = match self.compact_before_turn().await {
+                Ok(()) => self.check_replacement_size(),
+                failed => failed,
+            };
+        }
         let mut keep_accepted = false;
-        let loop_result = match prepared {
-            Ok(()) => match self.compact_before_turn().await {
-                Ok(()) => {
-                    self.rollback_len = self.history.len();
-                    self.take_input(turn_id, input).await;
-                    self.run_loop().await
-                }
-                // Input a turn accepted is never lost: when its compaction
-                // fails or is cancelled, or anything before it, the input
-                // goes to its history first.
-                Err(error) => {
-                    self.take_input(turn_id, input).await;
-                    keep_accepted = true;
-                    Err(error)
-                }
-            },
+        let loop_result = match ready {
+            Ok(()) => {
+                // The message a resend repeats counts as its input.
+                let repeated = usize::from(resend.is_some());
+                self.rollback_len = self.history.len().saturating_sub(repeated);
+                self.take_input(turn_id, input).await;
+                self.run_loop().await
+            }
+            // The journal keeps the input of a resend that a suspension
+            // stops here, and what joined it, so it runs whole after the
+            // restart.
+            Err(error) if resend.is_some() && self.is_suspended() => Err(error),
+            // Input a turn accepted is never lost: when its compaction
+            // fails or is cancelled, or anything before it, the input
+            // goes to its history first.
             Err(error) => {
                 self.take_input(turn_id, input).await;
                 keep_accepted = true;
                 Err(error)
             }
         };
+        // A cancelled resend is an attempt that takes the place of the old
+        // answer. One that ends any other way before its request is answered
+        // gives that answer back.
+        if self.history.holds_replaced()
+            && (self.is_suspended() || !matches!(loop_result, Err(AgentError::Cancelled)))
+        {
+            self.restore_replaced().await;
+            self.request_end = resend;
+        }
         if keep_accepted || matches!(loop_result, Err(AgentError::Compaction { .. })) {
             // What joined it and was not sent yet goes there too, and
             // admission closes in the same step so nothing joins after.
@@ -477,6 +530,7 @@ impl<'h> Agent<'h> {
                 context_size,
                 context_window,
                 measured_tip: measured.map(|measured| measured.measured()),
+                request_end: self.request_end,
             },
             Err(AgentError::Cancelled) => {
                 if !self.is_suspended() {
@@ -505,6 +559,7 @@ impl<'h> Agent<'h> {
                     list_cost: totals.list_cost,
                     context_size,
                     context_window,
+                    request_end: self.request_end,
                 }
             }
             Err(error) => TurnOutcome::Failed {
@@ -517,10 +572,61 @@ impl<'h> Agent<'h> {
                 list_cost: totals.list_cost,
                 context_size,
                 context_window,
+                request_end: self.request_end,
             },
         };
         self.emit_outcome(&outcome);
         outcome
+    }
+
+    /// The history holds all the next request sends.
+    fn mark_request(&mut self) {
+        self.request_end = self.history.snapshot().ids.last().copied();
+    }
+
+    /// Drops what followed the request a resend repeats: its answer, and
+    /// what a cancel appended. Fails when a compaction took the request away
+    /// while the resend waited for its turn.
+    async fn rewind_to_request(&mut self, end: MakimaId) -> Result<(), AgentError> {
+        if !self.history.snapshot().ids.contains(&end) {
+            return Err(AgentError::Config {
+                message: ActorError::RequestGone.to_string(),
+            });
+        }
+        let ended = self.history.input_batch().await.rewind_to(end);
+        self.rollback_len = self.history.len().saturating_sub(1);
+        self.show_rewound(ended);
+        Ok(())
+    }
+
+    /// A resend saves the transcript in one record, together with the first
+    /// message of the new attempt.
+    fn check_replacement_size(&self) -> Result<(), AgentError> {
+        if self.history.replacement_text_bytes() + RESEND_ANSWER_BYTES <= MAX_RECORD_BYTES {
+            return Ok(());
+        }
+        Err(AgentError::Config {
+            message: RESEND_TOO_LARGE.into(),
+        })
+    }
+
+    /// Takes back what [`Self::rewind_to_request`] dropped.
+    async fn restore_replaced(&mut self) {
+        let ended = self.history.input_batch().await.restore_replaced();
+        self.show_rewound(ended);
+    }
+
+    fn show_rewound(&mut self, ended: Option<Arc<str>>) {
+        if let Some(ended) = ended {
+            end_conversation_detached(&self.provider, ended, ConversationEnd::Rewound);
+        }
+        if let Ok(context_size) = self.current_context(self.measurement) {
+            self.context_size = context_size;
+        }
+        self.event_tx.try_send(AgentEvent::HistoryRewound {
+            history: self.history.snapshot().clone(),
+            context_size: self.context_size,
+        });
     }
 
     /// Journals the turn's input after any compaction it waited for, so the
@@ -531,22 +637,20 @@ impl<'h> Agent<'h> {
             images,
             preamble,
             prompt: _,
+            resend,
         } = input;
+        let connecting_mcp_servers = self.turn_bindings.connecting_mcp_servers();
         let mut initial = self.history.input_batch().await;
         let mut messages = preamble;
-        if let Some(mailbox) = &self.mailbox {
+        if resend.is_none()
+            && let Some(mailbox) = &self.mailbox
+        {
             messages.extend(mailbox.drain());
         }
         if !message.trim().is_empty() || !images.is_empty() {
             let mut user_message = Message::user_with_images(message.clone(), images);
-            if let Some(count) = self
-                .admission
-                .as_ref()
-                .and_then(|snapshot| snapshot.mcp_startup_notice)
-            {
-                let notice = format!(
-                    "[system: {count} MCP servers are not ready; MCP tools are unavailable for this turn]"
-                );
+            if let Some(count) = connecting_mcp_servers {
+                let notice = format!("[system: {count} {MCP_SERVERS_NOT_READY}]");
                 user_message.content.push(ContentBlock::Text {
                     text: notice.clone(),
                 });
@@ -560,6 +664,9 @@ impl<'h> Agent<'h> {
         }
         initial.append_turn_input(turn_id, messages);
         drop(initial);
+        if resend.is_none() {
+            self.mark_request();
+        }
         // Observers read this event as "the turn has taken its input", so the
         // preamble has to be in the history they read before it goes out.
         if let Some(submission) = self
@@ -570,7 +677,7 @@ impl<'h> Agent<'h> {
             let _ = self.event_tx.send(AgentEvent::QueueItemConsumed {
                 text: submission.text,
                 images: submission.images,
-                mcp_startup_notice: submission.mcp_startup_notice,
+                mcp_startup_notice: connecting_mcp_servers,
                 already_displayed: submission.already_displayed,
             });
         }
@@ -610,9 +717,12 @@ impl<'h> Agent<'h> {
             context_size = self.context_size,
             "compacting before the turn"
         );
-        self.do_compact(None, None, None, CompactionMode::Standalone)
-            .await
-            .map(drop)
+        let mode = if self.repeat_request {
+            CompactionMode::InTurn
+        } else {
+            CompactionMode::Standalone
+        };
+        self.do_compact(None, None, None, mode).await.map(drop)
     }
 
     fn bind_admission(&mut self) {
@@ -636,8 +746,15 @@ impl<'h> Agent<'h> {
     }
 
     /// Prepares the provider before the pre-turn check, so the check uses
-    /// the window of the model the turn sends to.
+    /// the window of the model the turn sends to. Fails for a turn that its
+    /// setup or a cancel has stopped already.
     async fn prepare_turn(&mut self) -> Result<(), AgentError> {
+        if self.cancel.is_cancelled() {
+            return Err(AgentError::Cancelled);
+        }
+        if let Some(error) = self.setup_error.take() {
+            return Err(error);
+        }
         if self.prepare_model().await? {
             self.event_tx.send(AgentEvent::ModelSwitched {
                 model: self.model.id.clone(),
@@ -920,7 +1037,10 @@ impl<'h> Agent<'h> {
             return Err(AgentError::Cancelled);
         }
         self.compact_if_pending().await?;
-        self.consume_turn_inbox().await?;
+        if !self.repeat_request {
+            self.consume_turn_inbox().await?;
+        }
+        self.mark_request();
         self.pending_instruction_request = false;
         self.reconcile_request_tools().await;
         let mut inputs = self.assemble_request_inputs()?;
@@ -932,6 +1052,7 @@ impl<'h> Agent<'h> {
         let owed = self.temporary_usage().map(TemporaryUsage::owe);
         let delivery = RequestDeliveryTracker::new();
         let system = std::mem::take(&mut inputs.system);
+        let call_ids = self.history.call_ids();
         let result = {
             let managed = self.managed_turn.as_ref();
             let request_tools = &mut inputs;
@@ -952,6 +1073,7 @@ impl<'h> Agent<'h> {
                 &messages,
                 &system,
                 move || request_tools.publish(managed),
+                &call_ids,
                 &self.event_tx,
                 &self.cancel,
                 self.opts,
@@ -991,6 +1113,7 @@ impl<'h> Agent<'h> {
         let response = match result {
             Ok(r) => {
                 self.reauth_attempts = 0;
+                self.repeat_request = false;
                 r
             }
             Err(StreamError::Cancelled { streamed }) => {
@@ -1050,9 +1173,14 @@ impl<'h> Agent<'h> {
             let history_len_before = self.history.len();
             self.process_tool_calls(response, attachments).await?;
             self.check_tool_abort()?;
-            // A plugin's note can land between tool rounds; the model gets it
-            // with the results instead of waiting for the next turn.
-            self.land_mailbox().await;
+            // No request carries a round that a cancel cut short, so a
+            // resend drops it with the rest of what the cancel left.
+            if !self.cancel.is_cancelled() {
+                // A plugin's note can land between tool rounds; the model gets
+                // it with the results instead of waiting for the next turn.
+                self.land_mailbox().await;
+                self.mark_request();
+            }
             self.context_size += estimate_message_tokens(
                 &self.history.as_slice()[history_len_before..],
                 &self.model.image_limits,
@@ -1087,8 +1215,9 @@ impl<'h> Agent<'h> {
                 return Ok(TurnProgress::Continue);
             }
 
-            // A compaction's helper keeps a truncated reply: continuing would
-            // resend it as assistant prefill, which some providers reject.
+            // A compaction's helper keeps a truncated reply. Its strategy reads
+            // the stop reason and decides, as a fork of a full window has no
+            // room to go on.
             if stop_reason == Some(StopReason::MaxTokens)
                 && self.num_turns <= self.config.max_continuation_turns
                 && !self.serves_compaction()
@@ -1097,6 +1226,12 @@ impl<'h> Agent<'h> {
                     self.num_turns,
                     "response truncated (max_tokens), re-prompting"
                 );
+                self.history
+                    .push(Message::synthetic(CONTINUE_PROMPT.into()))
+                    .await
+                    .map_err(|error| AgentError::Config {
+                        message: error.to_string(),
+                    })?;
                 return Ok(TurnProgress::Continue);
             }
         }
@@ -1278,7 +1413,6 @@ impl<'h> Agent<'h> {
             interactive_reauth: self.interactive_reauth,
             session_id: self.session_id.clone(),
             cwd,
-            tool_use_id: None,
             call: None,
             // Nobody sees a temporary agent's prompts: a call that needs one
             // is denied instead of waiting forever.
@@ -1310,7 +1444,6 @@ impl<'h> Agent<'h> {
             local_tools: Arc::clone(&self.local_tools),
             local_tool_capture: self.local_tool_capture.clone(),
             turn_bindings: Arc::clone(&self.turn_bindings),
-            live_sink: None,
             model_policy: Arc::clone(&self.model_policy),
             providers: Arc::clone(&self.providers),
             file_write_locks: Arc::clone(&self.file_write_locks),
@@ -1495,6 +1628,7 @@ impl<'h> Agent<'h> {
                 self.compaction_pending = false;
                 self.context_size = context_size;
                 self.rollback_len = self.history.len();
+                self.mark_request();
                 Ok(true)
             }
             CompactionOutcome::Failed { message } => Err(AgentError::Compaction { message }),
@@ -1547,7 +1681,6 @@ impl<'h> Agent<'h> {
                     crate::PresentedInput {
                         input,
                         already_displayed: presentation.already_displayed,
-                        mcp_startup_notice: presentation.mcp_startup_notice,
                     },
                     presentation.journal_id.map(|id| (presentation.turn_id, id)),
                 )
@@ -1562,6 +1695,9 @@ impl<'h> Agent<'h> {
                 }
             },
         )?;
+        if consumed {
+            self.mark_request();
+        }
         compacted?;
         Ok(consumed)
     }
@@ -1617,7 +1753,6 @@ impl<'h> Agent<'h> {
                             crate::PresentedInput {
                                 input,
                                 already_displayed: true,
-                                mcp_startup_notice: None,
                             },
                             None,
                         )
@@ -1686,7 +1821,7 @@ fn consume_presented_inputs(
             .send(AgentEvent::QueueItemConsumed {
                 text: input.message.clone(),
                 images: input.images.clone(),
-                mcp_startup_notice: presented.mcp_startup_notice,
+                mcp_startup_notice: None,
                 already_displayed: presented.already_displayed,
             })
             .is_err();
@@ -1698,27 +1833,14 @@ fn consume_presented_inputs(
             "<user-interrupt>\n{INTERRUPT_NOTE}\n\n{}\n</user-interrupt>",
             input.message
         );
-        let mut message = Message {
+        messages.push(Message {
             display_text: Some(if input.message.is_empty() && !input.images.is_empty() {
                 IMAGE_PLACEHOLDER.into()
             } else {
                 input.message
             }),
             ..Message::user_with_images(wrapped, input.images)
-        };
-        if let Some(count) = presented.mcp_startup_notice {
-            let notice = format!(
-                "[system: {count} MCP servers are not ready; MCP tools are unavailable for this turn]"
-            );
-            message.content.push(ContentBlock::Text {
-                text: notice.clone(),
-            });
-            if let Some(display) = &mut message.display_text {
-                display.push('\n');
-                display.push_str(&notice);
-            }
-        }
-        messages.push(message);
+        });
         if let Some((turn, id)) = joined {
             history.append_joined_input(turn, id, messages);
         } else {

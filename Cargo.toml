@@ -27,6 +27,7 @@ makima-providers = { workspace = true }
 makima-storage = { workspace = true }
 makima-store-remote = { workspace = true }
 makima-lua = { workspace = true }
+makima-markdown = { workspace = true }
 makima-plugins = { workspace = true }
 clap = { workspace = true }
 color-eyre = { workspace = true }
@@ -37,6 +38,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 smol = { workspace = true }
 futures-lite = { workspace = true }
+jiff = { workspace = true }
 tempfile = { workspace = true }
 isahc = { workspace = true }
 thiserror = { workspace = true }
@@ -140,7 +142,7 @@ unicode-width = "0.2"
 similar = { version = "2", features = ["inline", "unicode"] }
 jsonrepair = { version = "0.1", default-features = false, features = ["serde"] }
 jsonschema = { version = "0.33", default-features = false }
-jiff = { version = "0.2", default-features = false, features = ["std", "tz-system"] }
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 keyring = "4"
 arboard = { version = "3", default-features = false, features = ["image-data", "wayland-data-control"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
@@ -216,7 +218,7 @@ serde-saphyr = { version = "2", default-features = false }
 serde-value = "0.7"
 serde_path_to_error = "0.1"
 shell-words = "1"
-agent-client-protocol-schema = { version = "0.13", features = ["unstable_boolean_config", "unstable_elicitation"] }
+agent-client-protocol-schema = { version = "0.13", features = ["unstable_boolean_config", "unstable_cancel_request", "unstable_elicitation"] }
 
 wait-timeout = "0.2"
 

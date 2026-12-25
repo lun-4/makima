@@ -161,6 +161,15 @@ pub struct TrustedFolder {
     pub files: Vec<String>,
 }
 
+/// A prompt the user sent. `sent_at_ms` is `None` for one out of the history
+/// file of an older makima, which kept no times.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HistoryEntry {
+    pub id: u64,
+    pub text: String,
+    pub sent_at_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
 pub enum StoreError {
     #[error("makima.db: {0}")]
@@ -205,13 +214,16 @@ impl From<std::io::Error> for StoreError {
 }
 
 pub trait Store: Send + Sync {
-    /// Creates the session from the records [`Self::publish_stage`] staged
-    /// for it, followed by `records`, in one step. Publishing an existing
-    /// session with identical records is a no-op.
+    /// Creates the session from the `staged` records [`Self::publish_stage`]
+    /// staged for it, followed by `records`, in one step. Fewer staged records
+    /// are a conflict, and any others, which an owner that never published
+    /// left behind, are dropped. Publishing an existing session with identical
+    /// records is a no-op.
     fn publish_session(
         &self,
         lease: &LeaseToken,
         head: NewSession,
+        staged: u64,
         records: Vec<RecordIn>,
     ) -> Result<AppendAck, StoreError>;
     /// Stages `records` of a session not yet published at `base_ord`,
@@ -275,7 +287,8 @@ pub trait Store: Send + Sync {
     fn delete_session(&self, session_id: &str, own: Option<&LeaseToken>) -> Result<(), StoreError>;
 
     /// `None` while a fresh lease of another owner holds the session. With
-    /// `previous`, a won lease keeps its token.
+    /// `previous`, a won lease keeps its token. Taking an unpublished session
+    /// over from another owner drops that owner's plugin state.
     fn claim(
         &self,
         session_id: &str,
@@ -299,9 +312,12 @@ pub trait Store: Send + Sync {
     fn push_recent_model(&self, model: &str, max: usize) -> Result<Vec<String>, StoreError>;
     fn recent_models(&self, limit: usize) -> Result<Vec<String>, StoreError>;
     /// Skips an entry equal to the newest one and keeps the newest `cap`.
-    fn push_input_history(&self, entry: &str, cap: usize) -> Result<(), StoreError>;
+    /// Answers the entry's id, which is the newest one's when it was skipped.
+    fn push_input_history(&self, entry: &str, cap: usize) -> Result<u64, StoreError>;
     /// The newest `limit` entries, oldest first.
-    fn input_history(&self, limit: usize) -> Result<Vec<String>, StoreError>;
+    fn input_history(&self, limit: usize) -> Result<Vec<HistoryEntry>, StoreError>;
+    /// Whether an entry had `id`. No later entry gets the id again.
+    fn remove_input_history(&self, id: u64) -> Result<bool, StoreError>;
     /// Sorted by path.
     fn trusted_folders(&self) -> Result<Vec<TrustedFolder>, StoreError>;
     /// Trusts `path` for `files` plus whatever it already covered.

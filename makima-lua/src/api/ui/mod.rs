@@ -15,6 +15,7 @@ use mlua::{FromLua, Function, Lua, Result as LuaResult, Table, UserDataRef, Valu
 use serde::de::{self, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use strum::VariantNames;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use makima_agent::types::InlineStyle;
 use makima_agent::{POST_LEVELS, Post, PostLevel, SnapshotLine, SnapshotSpan, SpanStyle};
@@ -34,6 +35,7 @@ use crate::api::util::pair::{Pair, err_pair, try_pair};
 use crate::api::util::picker::{
     PickerCallbackEntry, PickerCallbacks, PickerItems, PickerOpts, PickerResult,
 };
+use crate::api::util::window::{WindowKind, WindowSize};
 use crate::docs::{FnDoc, ParamDoc};
 pub(crate) mod bar;
 pub(crate) mod blit;
@@ -119,6 +121,8 @@ pub(crate) fn publish_hint_snapshot(lua: &Lua) {
 /// default.
 #[derive(Default, Deserialize)]
 pub(crate) struct WinOpts {
+    kind: Option<WindowKind>,
+    content_rows: Option<usize>,
     width: Option<DimensionArg>,
     height: Option<DimensionArg>,
     row: Option<i16>,
@@ -155,6 +159,8 @@ impl WinOpts {
     fn into_config(self) -> FloatConfig {
         let defaults = FloatConfig::default();
         FloatConfig {
+            kind: self.kind,
+            content_rows: self.content_rows.unwrap_or(defaults.content_rows),
             width: self
                 .width
                 .and_then(|DimensionArg(d)| d)
@@ -199,6 +205,7 @@ impl WinOpts {
 
     pub(crate) fn into_patch(self) -> FloatConfigPatch {
         FloatConfigPatch {
+            content_rows: self.content_rows,
             width: self.width.and_then(|DimensionArg(d)| d),
             height: self.height.and_then(|DimensionArg(d)| d),
             anchor: self.anchor.as_deref().map(Anchor::parse),
@@ -208,6 +215,7 @@ impl WinOpts {
             footer: self.footer.filter(|footer| !footer.is_empty()),
             zindex: self.zindex,
             cursor_line: self.cursor_line,
+            reserved_bottom: self.reserved_bottom,
             reserved_top: self.reserved_top,
             split: self.split.as_deref().map(Split::parse),
             order: self.order,
@@ -522,7 +530,6 @@ fn tty_size() -> Option<(u16, u16)> {
 /// local w = makima.ui.display_width("hello")
 #[lua_fn]
 fn display_width(_lua: &Lua, text: String) -> LuaResult<usize> {
-    use unicode_width::UnicodeWidthStr;
     Ok(text.width())
 }
 
@@ -536,24 +543,35 @@ fn display_width(_lua: &Lua, text: String) -> LuaResult<usize> {
 /// -- t.head == "hello", t.tail == " world"
 #[lua_fn]
 fn truncate_text(lua: &Lua, text: String, max_width: usize) -> LuaResult<LuaValue> {
-    use unicode_width::UnicodeWidthChar;
-    let mut width = 0;
-    let mut idx = 0;
-    for (i, c) in text.char_indices() {
-        let w = UnicodeWidthChar::width(c).unwrap_or(0);
-        if width + w > max_width {
-            break;
-        }
-        width += w;
-        idx = i + c.len_utf8();
-    }
+    let head = text_head(&text, max_width);
     to_lua(
         lua,
         &TruncatedText {
-            head: &text[..idx],
-            tail: &text[idx..],
+            head,
+            tail: &text[head.len()..],
         },
     )
+}
+
+/// Longest prefix of `s` that fits in `max_width` display columns. Char
+/// widths can add up to less than the string's width (an emoji with a
+/// presentation selector), so the cut is measured as a string too.
+fn text_head(s: &str, max_width: usize) -> &str {
+    let mut width = 0;
+    let mut head = s;
+    for (index, ch) in s.char_indices() {
+        width += ch.width().unwrap_or(0);
+        if width > max_width {
+            head = &s[..index];
+            break;
+        }
+    }
+    while head.width() > max_width
+        && let Some((last, _)) = head.char_indices().next_back()
+    {
+        head = &head[..last];
+    }
+    head
 }
 
 /// Sets the terminal emulator's window title. Pass an empty string to
@@ -589,8 +607,11 @@ fn set_window_title(
 /// `"plan_toggle"`, `"plan_editor"`, `"plan_submit"`, `"edit_input"`,
 /// `"pop_queue"`, `"prev_chat"`, `"next_chat"`, `"model_picker"`,
 /// `"show_all_thinking"`, `"collapse_all_thinking"`, `"mode_menu"`,
-/// `"thinking_menu"`, `"permission_menu"`, `"resume_auto_scroll"`. The
-/// thinking actions affect the focused chat's transcript.
+/// `"thinking_menu"`, `"permission_menu"`, `"resume_auto_scroll"`,
+/// `"history_prev"`, `"history_next"`. The thinking actions affect the
+/// focused chat's transcript. The history actions replace the input with the
+/// prompt sent before or after the one it shows, like the up and down arrows
+/// from the first and last line.
 ///
 /// The menu actions open the menu next to `opts.anchor`, one of your
 /// `makima.ui.bar` items. When that item is not on screen, or you name
@@ -784,8 +805,15 @@ async fn open_list_picker(
 /// Returns a Win handle you can use to receive events, update layout,
 /// and close the window when you are done.
 ///
+/// A window to browse, pick or read something should name its `kind`. The
+/// host then sizes it to its buffer and centers it by the same rule as the
+/// built-in windows, also when the buffer or the terminal changes. `width`,
+/// `height`, `row`, `col` and `anchor` have no effect on it.
+///
 /// @param buf Buf Buffer to display.
 /// @param opts table Float configuration. Fields:
+///   - kind (string?): what the floating window is. "list": rows to browse or pick from, at least 40% and at most 70% of the terminal height, and never shorter than it was since it opened, so typing a filter does not move it. "dialog": anything else, as tall as its content and at most 70%. Both are 65% of the terminal width. Any other name is an error.
+///   - content_rows (integer): with `kind`, rows to make room for while the buffer has fewer, for example because it is filled after the window opens. Default 0.
 ///   - width (integer|string): window width. Integer for absolute columns; "N%" for percent of terminal width. Default "60%".
 ///   - height (integer|string): window height. Integer for absolute rows; "N%" for percent of terminal height. Default "70%".
 ///   - row (integer?): row offset from the anchor corner. Negative values move up.
@@ -797,8 +825,8 @@ async fn open_list_picker(
 ///   - footer (table): key-hint pairs shown in the bottom border. Each entry is {key, label}.
 ///   - zindex (integer): stacking order. Default 50.
 ///   - cursor_line (boolean): highlight the focused row. Default false.
-///   - reserved_top (integer): rows reserved at the top of the content area. Default 0.
-///   - reserved_bottom (integer): rows reserved at the bottom of the content area. Default 0.
+///   - reserved_top (integer): how many of the first rows stay at the top while the others scroll. Default 0.
+///   - reserved_bottom (integer): how many of the last rows stay at the bottom while the others scroll. In a window too short for all reserved rows, one row is left to scroll, the bottom goes before the top, and of a part that is cut the last rows stay. Default 0.
 ///   - split (string): dock the window to an edge instead of floating. One of "above", "below", "left", "right", "panel", or "" (floating, default).
 ///   - order (integer): paint order among split windows at the same edge. Default 50.
 ///   - focus (boolean): whether the window takes keyboard focus on open. Default true.
@@ -811,8 +839,7 @@ async fn open_list_picker(
 /// buf:line("Pick an option:")
 /// local win = makima.ui.open_win(buf, {
 ///   title = "Menu",
-///   width = "50%",
-///   height = 10,
+///   kind = "list",
 ///   cursor_line = true,
 ///   footer = { { "q", "quit" }, { "Enter", "select" } },
 /// })
@@ -829,18 +856,18 @@ fn open_win(
     let visible = config.visible;
 
     let (term_cols, term_rows) = crossterm::terminal::size().unwrap_or(DEFAULT_TERMINAL_SIZE);
-    let border_chrome = match config.border {
-        Border::None => 0,
-        _ => 2,
+    let (width, height) = match config.kind {
+        Some(kind) => WindowSize::new(kind).fit(
+            term_cols,
+            term_rows,
+            config.content_height(buf_handle.buf.len()),
+        ),
+        None => (
+            config.width.resolve(term_cols),
+            config.height.resolve(term_rows),
+        ),
     };
-    let est_w = config
-        .width
-        .resolve(term_cols)
-        .saturating_sub(border_chrome);
-    let est_h = config
-        .height
-        .resolve(term_rows)
-        .saturating_sub(border_chrome);
+    let border = config.border.thickness();
 
     // Unbounded on both sides: a full channel would silently drop keys or,
     // worse, a Close command, leaving a zombie modal. Producers are human- or
@@ -857,7 +884,13 @@ fn open_win(
         cmd_rx,
     });
 
-    Ok(WinHandle::new(event_rx, cmd_tx, est_w, est_h, visible))
+    Ok(WinHandle::new(
+        event_rx,
+        cmd_tx,
+        width.saturating_sub(border),
+        height.saturating_sub(border),
+        visible,
+    ))
 }
 
 #[allow(non_upper_case_globals)]
@@ -890,6 +923,29 @@ pub(crate) const set_status_hint__doc: FnDoc = FnDoc {
 #[lua_fn]
 fn focused_agent(lua: &Lua) -> LuaResult<Pair<LuaAgentRef>> {
     Ok((Some(try_pair!(focused_agent_ref(lua))), None))
+}
+
+/// Switches the focused session to {agent}'s chat, closing the task switcher
+/// if it is open. The user sees a warning when the session shows no chat for
+/// that agent.
+///
+/// @param agent AgentRef The agent, from `agent:ref()` or an entry of `agent_views`.
+/// @return (boolean|nil, string|nil) `true` once asked, or nil and an error.
+/// @example
+/// for _, entry in ipairs(makima.ui.agent_views() or {}) do
+///   if entry.view.status == "streaming" then
+///     makima.ui.focus_agent(entry.agent)
+///     break
+///   end
+/// end
+#[lua_fn]
+fn focus_agent(
+    _lua: &Lua,
+    #[ctx] tx: flume::Sender<UiAction>,
+    agent: UserDataRef<LuaAgentRef>,
+) -> LuaResult<Pair<bool>> {
+    try_pair!(ui_send(Some(&tx), UiAction::FocusAgent(agent.agent_id())));
+    Ok((Some(true), None))
 }
 
 /// Show {text} as a row in the chat of the agent {ctx} is pinned to. A post
@@ -966,7 +1022,7 @@ lua_table! {
         buf, theme_color, format_time, highlight, markdown, humantime, terminal_size,
         display_width, truncate_text, focused_agent, post, toast(plugin),
         agent_view, agent_views, session_view, session_views,
-        manual action, manual open_editor, manual open_list_picker, manual open_win,
+        manual action, manual focus_agent, manual open_editor, manual open_list_picker, manual open_win,
         manual set_status_hint,
         manual set_window_title, manual set_assistant_label, manual set_thinking_label,
     ]
@@ -985,6 +1041,7 @@ pub(crate) fn create_ui_table(
     if let Some(tx) = ui_action_tx {
         set_window_title__register(&t, lua, tx.clone())?;
         action__register(&t, lua, tx.clone(), Arc::clone(&plugin))?;
+        focus_agent__register(&t, lua, tx.clone())?;
         open_editor__register(&t, lua, tx.clone())?;
         open_list_picker__register(&t, lua, tx.clone())?;
         open_win__register(&t, lua, tx)?;

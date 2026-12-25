@@ -72,7 +72,7 @@ An actor commit publishes its identity, generation, and full configuration to fr
 |---|---|
 | Agent identity, ancestry, lifecycle, spawn specification and usage | Ordered agent revisions. Reservations, resident actors and runner tasks are rebuilt. |
 | Transcripts and observations | `Msg` records with stable message and agent IDs. Compactions and forks are separate records. |
-| Tool outputs and posts | `Out` and `Post` records. Posts refer to messages by ID. |
+| Tool calls and posts | `Call` and `Post` records. Posts refer to messages by ID. Older sessions have `Out` records, with just the output of a call. |
 | Turn admissions, outcomes and deliveries | Journal records. Recovery continues unfinished turns by default. Terminal delivery records prevent duplicate observations after restart and compaction. |
 | Background calls and their undelivered results | Journal records. Recovery marks a call without a result as interrupted. Its agent receives the result or the notice in its next turn, but neither starts one. |
 | Queued compact requests | `CompactQueued` and `CompactSettled` records. Recovery queues unsettled requests again in queue order with continued turns, or settles them when continuation is off. A completed compaction settles its request in the same commit as its `Compaction` record, whether it ran alone or was pulled into a running turn, so it never runs twice. A request whose compaction did not complete is settled when its run or turn ends, unless the agent is suspending; after a crash before then, it runs again. A compaction rolled back after settling its request is queued again when the agent is suspending. Cancelling or removing a request settles it under the same lock that removes it, so a later suspension cannot keep it. Two windows are accepted limits. A compaction already taken off the queue and cancelled by the user is settled only when its run ends, so quitting before then keeps it and it runs once more after restart. A compaction rolled back while suspending writes the rollback and the requeue separately, so a crash between the two writes loses that one request. |
@@ -81,7 +81,7 @@ An actor commit publishes its identity, generation, and full configuration to fr
 | Plugin options | All current values belong to Config history. Resume applies values whose current definitions declare persistence. |
 | Permission grants and explicit YOLO intent | Session-scoped `Rules` records. Invocation-only YOLO, config/project/plugin rules and cwd-derived boundary checks are rebuilt. Allow-once answers and pending prompts are discarded. |
 | Plan path, written status, approved content and staged implementation selection | The session-scoped `plan/state` slot records per-agent entries. Legacy metadata migrates into this slot. Approval that clears context creates an implementation session with a durable parent link. |
-| Title, draft and billed usage | Journal records and the shared projection. Draft attachments and pending compaction requests are not retained. |
+| Title, drafts and billed usage | Journal records and the shared projection. Every chat has its own draft: a `Draft` record names the agent. A record without an agent ID comes from a build with one draft for all chats, and replaces the draft that was written last. Draft attachments and pending compaction requests are not retained. |
 | Held input and pending `!` results | Journal state retains input holds and shell preambles per agent. See [Messages and turns](#shared-ordinary-message-submission). |
 | Provider sessions, MCP transports, running tool calls and session locks | Rebuilt or interrupted. No live resource handle is deserialized. |
 | Plugin registrations, callbacks, timers and VM tables | Rebuilt when plugins load. `makima.state` stores registered, versioned JSON values in agent or session scope. VM tables, callbacks, timers and registrations are not stored. |
@@ -95,19 +95,21 @@ Prepared configuration and history changes reserve an actor operation and a jour
 
 ## Session journal and recovery
 
-`SessionJournal` owns session facts and orders their records in one sequence. The actor owns mutable conversation history. The journal retains the records that rebuild it and the latest values of other session state. `SessionJournal::projection()` returns an `Arc<SessionJournalSnapshot>` shared by readers. It includes committed transcripts, including those of dormant agents, before the writer flushes.
+`SessionJournal` owns session facts and orders their records in one sequence. The actor owns mutable conversation history. The journal retains the records that rebuild it and the latest values of other session state. `SessionJournal::projection()` returns an `Arc<SessionJournalSnapshot>` shared by readers. It includes committed transcripts, including those of dormant agents, before the writer flushes. Readers keep a projection while the journal commits the next one, so the lists in it that grow with the session are persistent (`JournalRecords`, `ContextEvents`, `SavedCalls`): a save shares the earlier records with the projections in use and copies only the nodes it changes and the path to them.
 
-Each fact has one write path. The journal derives the title from the first root user text while the title is still the default and records explicit renames. It folds usage once and projects live session cost. Shared tool dispatch records `Out` once per tool-use ID. Posts refer to the target agent's last committed message; `StoredPost.agent` identifies the target, with no agent ID for root posts. The journal also records draft changes, input holds, and shell preambles.
+Each fact has one write path. The journal derives the title from the first root user text while the title is still the default and records explicit renames. It folds usage once and projects live session cost. Shared tool dispatch records each [tool call](#tool-calls) when it starts and when it ends. Posts refer to the target agent's last committed message; `StoredPost.agent` identifies the target, with no agent ID for root posts. The journal also records draft changes, input holds, and shell preambles.
 
 ### Session writer
 
 One `SessionWriter` in `makima-agent` serves each open saved session. The journal submits typed records to it. Frontends never append session records directly. The writer assigns sequence numbers in arrival order, appends batches to `sessions/<id>.jsonl`, and fsyncs once per batch. Turn completion, rewind, configuration changes, and spawns wait for durability. Streaming and presentation updates can enqueue without waiting. The writer holds no state mutex during I/O. Failed writes retain records for retry and return errors to waiting callers. See [Session storage](../site/docs/content/agent-work/_index.md#session-storage) for the TUI warning.
 
-Compaction and rewind leave prior records intact. The reader ignores a torn final line, which the writer truncates before appending. Opening a v2 log migrates it to v3 once and archives the original. There is no downgrade path. The v3 header starts with an empty feature set. Unknown versions, unsupported features, and complete records with unsupported schemas fail loading. Later incompatible schema additions require a named feature gate.
+Compaction and rewind leave prior records intact. The reader ignores a torn final line, which the writer truncates before appending. Opening a v2 log migrates it to v3 once and archives the original. There is no downgrade path. The v3 header starts with an empty feature set. Unknown versions, unsupported features, and complete records with unsupported schemas fail loading. A new kind of record needs no feature gate, because a build that does not know it refuses to load the session and changes nothing. The PR that adds it says that older builds cannot open such sessions. A named feature is required for a change that older builds would read without noticing.
 
 ### Opening and continuing a session
 
 TUI, SDK, ACP, and print use `makima_agent::session::{open, prepare}`. `prepare` builds a private runtime with one manager and root. For saved sessions, it claims the lease, loads under that lease, and selects the model. An explicit model wins. Otherwise it uses the saved model if available and allowed, or warns and uses the startup model. Print uses an in-memory journal.
+
+A session the store does not have is not saved before `SessionJournalSnapshot::has_content` holds. Until then its lease is held but its journal keeps the records, and the writer publishes the session with the first ones it gets. `/reload` hands such a tab over as its journal snapshot. ACP remembers the ids it gave to clients (`makima_storage::client_sessions`), so `session/load` answers with an empty session for one that was never prompted, and still with an error for an id that is unknown or deleted. SDK mode has no such list: `-c` fails for a session that was never prompted, and `--session-id` starts it.
 
 `PreparedSession::publish` installs the prepared state and returns a `SessionHandle`. `SessionHandle::activate` releases recovered runners after the frontend installs its routing and presentation. The TUI uses the phases separately for tab replacement. `reuse` transfers saved session resources for same-session replacement, and `close` shuts down the runtime.
 
@@ -131,11 +133,25 @@ History epochs are opaque identities with an order within one history namespace.
 
 ### Rewind
 
-`AgentRef::begin_rewind` acquires the selected agent's idle guard. Any idle agent can be rewound. The guard prevents new work from starting on that agent while the picker is open. Dropping the guard without committing makes no log change. Selecting a prompt appends a `Fork` with a stable context target and a stored note, then installs the rebuilt conversation for that agent. The picker returns the selected prompt to the draft and drops the selected agent's pending messages. The fork does not change other agents, files, non-conversation state, or child-report delivery dispositions.
+`AgentRef::begin_rewind` acquires the selected agent's idle guard. Any idle agent can be rewound. The guard prevents new work from starting on that agent while the picker is open. Dropping the guard without committing makes no log change. Selecting a prompt appends a `Fork` with a stable context target and a stored note, then installs the rebuilt conversation for that agent. The picker returns the selected prompt to the selected agent's draft and drops that agent's pending messages. The fork does not change other agents, files, non-conversation state, or child-report delivery dispositions.
 
-Context replay applies the agent's `Msg`, `Compaction`, and `Fork` records in log order. A fork selects the context prefix ending at its target, then adds its note. An earlier branch or pre-compaction context remains selectable because the log retains those events.
+Context replay applies the agent's `Msg`, `Compaction`, and `Fork` records in log order. A fork selects the context prefix ending at its target, then adds its note. An earlier branch or pre-compaction context remains selectable because the log retains those events. For the same reason the note counts as content (`SessionJournalSnapshot::has_content`), so a session rewound to its first prompt is kept and offered for resume like any other.
 
 Clear-context plan approval creates a separate implementation session with a durable `ParentLink`. The root picker can follow that link as a separate navigation action. It suspends the implementation session and opens the planning session without appending a fork to either log.
+
+### Resend
+
+`SubmitWhen::Resend { turn }` admits a turn that sends the last request of `turn` again under the current configuration. Every `TurnOutcome` names its last request with `request_end`, the ID of the last message that request carried. Message IDs are unique, survive a restart, and leave the active history on a rewind or compaction. The request can therefore be repeated exactly while its last message is in the active history and no later turn has started. A turn that stopped between requests names the request it would have sent next, so a resend never drops input the turn accepted. The same goes for a tool round that finished before the turn was cancelled. A round that the cancel cut short is dropped, and plugin notes from `makima.session.notify` that arrived during it stay in the mailbox for the next turn with a message.
+
+After a restart the request comes from the last stored turn result. A turn that the restart ended without continuing it has no `request_end`, so there is nothing to resend until the next turn. A dormant agent offers its request too, and the TUI wakes it first.
+
+A resend saves the remaining transcript in one record. The session writer shrinks the images of a record that is over the limit of the store. The run refuses the resend before its request when the text alone is over it.
+
+The run cuts the history, not the admission. It does so once the model is prepared, and at first only in memory (`History::rewind_to`). The journal and the published history keep the old answer until the first message of the new attempt is added. That message, the cut, and the end of the journaled turn input are then saved in one commit, whose `Compaction` record keeps the IDs of the remaining messages. A compaction that runs before the request waits for the same commit.
+
+Until that commit, `History::restore_replaced` takes the cut back. A request that fails, with or without part of an answer, therefore leaves the old answer in the context, and the resend can be tried again. A cancelled request is an attempt of its own: what it streamed and the cancel marker take the place of the old answer. A turn that a crash or a quit interrupts still has its input with the marker (`AgentInput::resend`), so it repeats the same request when it continues.
+
+Both the cut and its return start a new provider conversation, as a rewind does. `AgentEvent::HistoryRewound` carries the history that a frontend then shows in the chat.
 
 ## The actor
 
@@ -172,7 +188,7 @@ TUI input, child input, Lua `Agent:send` with `when = "join"`, and print, SDK, a
 
 The actor orders submissions with configuration, working-directory changes, controls, and explicit turns. Those operations prevent later messages from joining earlier work across the operation. Every backend consumes pending inputs before an eligible model request, preserving separate messages, images, preambles, and presentation metadata. Admission and finish share actor-state synchronization so an input joins the open turn or receives a new ticket.
 
-`SubmitWhen::Queue` queues a distinct turn. `SubmitWhen::Idle` and `SubmitWhen::After` reject a busy actor. Compact requests and history edits use the FIFO but never become turns.
+`SubmitWhen::Queue` queues a distinct turn. `SubmitWhen::Idle`, `SubmitWhen::After`, and [`SubmitWhen::Resend`](#resend) reject a busy actor. Compact requests and history edits use the FIFO but never become turns.
 
 If the profile enables input hold and user input is pending after a failed turn or compaction, the actor records `StateChange::InputHold`. Held input does not continue on wake or recovery. The next accepted user submission releases the hold and queues a separate turn behind the held work. Cancellation can discard held input. `AgentRef::run_shell` runs in the selected agent's working directory. The `!` form records a `StateChange::Preamble` for that agent's next accepted user submission. Previously held turns and mailbox wakes do not consume it. `!!` records no preamble.
 
@@ -205,6 +221,27 @@ Actor operations have different semantics:
 The reusable cancellation cut spans active removal and queue draining under the actor state/queue linearization. Work admitted after the cut survives. The first installed terminal lifecycle and cancellation reason wins; repeated close/shutdown calls are no-ops.
 
 Ordinary completion, failure, and user cancellation do not close an actor.
+
+### Tool calls
+
+A tool call is one thing, whoever makes it: the model, a `batch`, or a `code_execution` script. Every dispatched call has a `CallScope`:
+
+```
+CallScope  batch             origin: Model
+|-- CallScope  bash          origin: Nested
+`-- CallScope  my_script     origin: Nested
+    `-- CallScope  read      origin: Nested
+```
+
+- **Identity.** An id is unique in the session. A model call keeps the id of the provider, unless the session has it already, and then gets a suffix (`call_0-2`). Events, records, history, hooks and frontends all use this id.
+- **Origin.** `Model`, `Nested`, or `Plugin` for a call that a plugin makes with no call around it. Loading MCP tools, tool claims and a move to the background need `Model`. A `Plugin` call is not saved, and shows only what needs an answer.
+- **Feed.** `CallFeed` holds what there is to see of a call, and is the only sender of its events. A frontend reads what runs from `AgentManagerHandle::running_calls`, and the rest from the journal.
+- **End.** `CallScope::settle` is the only way to an outcome. The first outcome of a run wins. It also decides who the result answers: the turn, the agent (from the background), or the call that made this one. A call settles the ones it made that are still open. `CallScope::end` only cancels, for code that holds the actor's lock, which `settle` takes. The tool that made a call gets all of its text. The record and the events get it cut to the output limits of the model, with the size of the whole text as the annotation.
+- **Record.** `SessionRecord::Call` opens and ends a call. Opening an id again replaces the call and all it made, because it runs again. A call that was opened, never ended and does not run is shown as interrupted. Input and summary are those from before the input hooks, so a value that a hook injects is not saved. The record of a nested call waits up to 100 ms for others (`SessionWriter::append_by`), because each write costs several pages of the database. Any other request to the writer, such as the end of the outermost call, a drain or a settle, takes the waiting ones along.
+
+A tool that calls other tools declares `children` in `register_tool`. With `"result"`, the calls are what it has to show. With `"steps"`, they are how it got there. The host never asks for the name of the tool.
+
+Each frontend draws the tree in its own way. The TUI indents the calls under the one that made them, and folds steps into a line. ACP names the parent in `_meta`, and SDK mode in `parent_id`.
 
 ### Background calls
 
@@ -276,13 +313,13 @@ The manager enforces these per-outer-session limits:
 
 | Configuration key | Default | Meaning |
 |---|---:|---|
-| `agent.max_concurrent_agent_turns` | 8 | Managed turns executing across the graph |
+| `agent.max_concurrent_agent_turns` | 16 | Managed turns executing across the graph |
 | `agent.max_agent_depth` | 4 | Maximum child-edge depth; root depth is 0 |
 | `agent.max_children_per_agent` | 16 | Direct children with outstanding work |
 | `agent.max_active_agents` | 64 | Agents with outstanding work, including the root when active |
 | `agent.max_retained_agents` | 1024 | Non-retired durable identities; imported legacy agents are exempt |
 
-Every value must be at least one. The work ledger reserves active-agent and direct-child capacity atomically at admission and retains it through queued, running, background-call, delivery, and cleanup work. Reporting descendant work also retains capacity for its reporting ancestors. Idle resident and dormant agents consume neither limit. Retired identities release retained capacity. `max_live_agents` is an input alias for `max_active_agents`; new configuration uses the latter name. The manager's `max_concurrent_agent_turns` limiter is the only cross-agent turn limit. One temporary agent that no turn started runs beside it, so `/btw` answers while every permit is taken. Any further one waits for a permit like other agents.
+Every value must be at least one. The work ledger reserves active-agent and direct-child capacity atomically at admission and retains it through queued, running, background-call, delivery, and cleanup work. Reporting descendant work also retains capacity for its reporting ancestors. Idle resident and dormant agents consume neither limit. Retired identities release retained capacity. `max_live_agents` is an input alias for `max_active_agents`; new configuration uses the latter name. The manager's `max_concurrent_agent_turns` limiter is the only cross-agent turn limit. When every permit is in use, a freed one goes to the waiting agent with the lowest depth, and among agents of one depth to the one that waited longest. A running turn is never interrupted for it. One temporary agent that no turn started runs beside the permits, so `/btw` answers while every one is taken. Any further one waits for a permit like other agents.
 
 ### Managed turn authority
 
@@ -337,7 +374,7 @@ Dropping ordinary `AgentRef` or actor-handle clones does not cancel work.
 
 The TUI renders the shared session projection and reads in-flight history and queue state from the actors. It keeps no writable session copy or separate queue. It uses `ActorWorkIdentity` for runtime routing and `run_id` only for presentation and cancellation fences.
 
-Child routing uses durable `AgentId`. The bundled task plugin returns that id as `task_id` and an exact `turn_id` for each admitted turn. Restorable dormant children can reactivate; imported legacy children without a complete spawn specification remain display-only. Tool-use ids remain history correlation. The UI is a flat list of agents, not a graph navigator.
+Child routing uses durable `AgentId`. The bundled task plugin returns that id as `task_id` and an exact `turn_id` for each admitted turn. Restorable dormant children can reactivate; imported legacy children without a complete spawn specification remain display-only. A message wakes the agent of its chat first, and so does a command or key registered with `wakes_agent`. Once that agent is awake they run on it, also when another chat is in front by then. Tool-use ids remain history correlation. The UI is a flat list of agents, not a graph navigator.
 
 The TUI coordinates tab replacement and teardown and schedules session lease heartbeats. `ProviderSlot` projects the committed provider for discovery and usage. The replacement runtime stays inactive until the TUI installs the new tab and its routes.
 
@@ -347,6 +384,7 @@ The TUI coordinates tab replacement and teardown and schedules session lease hea
 
 - Spawn creates a child through the manager and returns an `Agent` handle.
 - `Agent:send` requires `opts.when`: `idle` admits only when no work is active, preparing, or queued; `join` joins compatible work or starts a turn; `queue` admits a distinct queued turn.
+- `Agent:resend` sends the last request of the turn it names again. `Agent:status` reports that turn as `resend_turn` while a [resend](#resend) is possible.
 - Accepted sends return an exact `AgentTurn`. `Agent:turn(id)` and `Agent:latest_turn()` resolve retained results without following future turns.
 - `Agent:close` permanently closes the managed subtree.
 - Interactive child cancellation uses reusable actor cancellation and keeps the agent available for later turns.
@@ -394,6 +432,8 @@ Live execution resources, pending permission prompts, shell processes, and plugi
 | Actor execution state machine | `makima-agent/src/actor/runner.rs` |
 | Tickets and exact waits | `makima-agent/src/actor/tickets.rs` |
 | Tool calls of an agent, their move to the background and `task_stop` | `makima-agent/src/actor/calls.rs`, `makima-agent/src/calls/call_scope.rs`, `makima-agent/src/manager/calls.rs` |
+| What there is to see of a tool call, and its saved record | `makima-agent/src/calls/call_feed.rs`, `makima-agent/src/calls/call_saver.rs`, `makima-storage/src/calls.rs` |
+| Rows, updates and messages of tool calls in the frontends | `makima-ui/src/call_rows.rs`, `makima-acp/src/translate.rs`, `src/sdk_mode/mod.rs` |
 | Delivery queue of child reports and background results | `makima-agent/src/actor/delivery.rs` |
 | Backend and work types | `makima-agent/src/actor/types.rs` |
 | Manager graph and permit machinery | `makima-agent/src/manager/mod.rs` |

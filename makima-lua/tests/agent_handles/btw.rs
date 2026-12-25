@@ -344,25 +344,25 @@ fn btw_answers_during_a_running_turn() {
 #[test_case(2, Ok(ANSWER); "answers after two rejected replies")]
 #[test_case(3, Err(TOOLS_REJECTED); "gives up at the third reply with calls")]
 fn btw_rejects_tool_calls(replies_with_calls: usize, expected: Result<&str, &str>) {
-    const CALLS: [&str; 2] = [FIRST_CALL, SECOND_CALL];
+    let calls: Vec<_> = (0..replies_with_calls)
+        .map(|reply| [FIRST_CALL, SECOND_CALL].map(|call| format!("{call}-of-{reply}")))
+        .collect();
+    fn ids(calls: &[String; 2]) -> [&str; 2] {
+        calls.each_ref().map(String::as_str)
+    }
     smol::block_on(async {
         let session = Session::open().await;
         let reply = smol::spawn(session.ask(&[]).await);
-        for _ in 0..replies_with_calls {
+        for calls in &calls {
             let request = session.request("btw request").await;
-            request.reply.send(tool_calls(&CALLS)).unwrap();
+            request.reply.send(tool_calls(&ids(calls))).unwrap();
         }
         if expected.is_ok() {
             let request = session.request("request after rejections").await;
-            let refusals = tool_results(&CALLS, TOOLS_UNAVAILABLE, true);
-            assert_eq!(
-                request
-                    .messages
-                    .iter()
-                    .filter(|message| message.content.starts_with(&refusals.content))
-                    .count(),
-                replies_with_calls
-            );
+            for calls in &calls {
+                let refusals = tool_results(&ids(calls), TOOLS_UNAVAILABLE, true);
+                assert!(request.messages.contains(&refusals), "{calls:?}");
+            }
             request.reply.send(support::canned_reply(ANSWER)).unwrap();
         }
         assert_eq!(

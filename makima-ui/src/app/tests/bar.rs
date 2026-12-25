@@ -2,6 +2,8 @@ use super::*;
 use crate::components::menu::MenuKind;
 use crate::components::split_layout::MIN_CHAT_ROWS;
 use makima_agent::SpanStyle;
+use makima_agent::actor::{ConfigChange, ConfigPatch};
+use makima_domain::ThinkingLevels;
 use makima_lua::test_support::{
     BarWriterHandle, RequestProbe, bar_writer_pair, probed_event_handle,
 };
@@ -30,6 +32,29 @@ const SHORT_HEIGHT: u16 = MIN_CHAT_ROWS;
 /// Fills the bottom bar from edge to edge.
 const FILL_WIDTH: usize = FRAME_WIDTH as usize;
 const FILL_CELL: &str = "=";
+const CURRENT_MARK: &str = "\u{2022}";
+/// One column short of [`FILL_WIDTH`].
+const SHY_WIDTH: u16 = FRAME_WIDTH - 1;
+const SEPARATOR: &str = " > ";
+/// The targets of [`segments`].
+const FIRST_SEGMENT: ClickTarget = ClickTarget::BarSpan {
+    handle: CLICKABLE,
+    span: 0,
+};
+const LAST_SEGMENT: ClickTarget = ClickTarget::BarSpan {
+    handle: CLICKABLE,
+    span: 2,
+};
+
+fn span(text: &str) -> BarSpan {
+    BarSpan {
+        kind: BarSpanKind::Text(text.into()),
+        style: SpanStyle::Default,
+        bold: false,
+        dim: false,
+        id: None,
+    }
+}
 
 pub(super) fn entry(handle: u32, content: &str, scope: BarScope) -> BarEntry {
     BarEntry {
@@ -41,14 +66,14 @@ pub(super) fn entry(handle: u32, content: &str, scope: BarScope) -> BarEntry {
             bar: BarRow::Bottom,
             side: BarSide::Left,
             order: i64::from(handle),
-            content: vec![BarSpan {
-                kind: BarSpanKind::Text(content.into()),
-                style: SpanStyle::Default,
-            }],
+            content: vec![span(content)],
+            shorter: Vec::new(),
             priority: 0,
             truncate: None,
             min_width: 0,
+            joined: false,
             pinned: false,
+            over_tasks: false,
             scope,
             provider_scoped: false,
         },
@@ -180,8 +205,128 @@ fn bar_item_click_dispatches_callback() {
     ]);
 
     click_target(&mut app, ClickTarget::BarItem(CLICKABLE));
-    assert_eq!(probe.try_recv_bar_click(), Some(CLICKABLE));
+    assert_eq!(probe.try_recv_bar_click(), Some((CLICKABLE, None)));
     assert_eq!(app.hits.rect_of(ClickTarget::BarItem(PLAIN)), None);
+}
+
+/// A top bar item of two segments, `GLOBAL > ROOTONLY`, at the left edge.
+fn segments(over_tasks: bool) -> BarEntry {
+    let segment = |text: &str| BarSpan {
+        id: Some(text.into()),
+        ..span(text)
+    };
+    let mut entry = clickable(CLICKABLE, "", BarScope::Global);
+    entry.item.bar = BarRow::Top;
+    entry.item.over_tasks = over_tasks;
+    entry.item.content = vec![segment(GLOBAL_TEXT), span(SEPARATOR), segment(ROOT_TEXT)];
+    entry
+}
+
+/// How soon the app owes a frame. Its whole cadence also covers the command
+/// matcher, which can still be running after a tick and owes none.
+fn owed_frame(app: &App) -> Option<Duration> {
+    app.cadence().paint()
+}
+
+fn click_top_row(app: &mut App, x: u16) {
+    render_app(app, FRAME_WIDTH, FRAME_HEIGHT);
+    for kind in [MouseEventKind::Down, MouseEventKind::Up] {
+        app.update(mouse_event(kind(MouseButton::Left), x, 0));
+    }
+}
+
+#[test_case(FIRST_SEGMENT, GLOBAL_TEXT ; "first")]
+#[test_case(LAST_SEGMENT, ROOT_TEXT ; "last")]
+fn segment_click_names_the_segment(target: ClickTarget, id: &str) {
+    let (mut app, probe) = probed_bar_app(vec![segments(false)]);
+    click_target(&mut app, target);
+    assert_eq!(
+        probe.try_recv_bar_click(),
+        Some((CLICKABLE, Some(id.into())))
+    );
+}
+
+/// A click goes to what the frame shows, though a newer snapshot has already
+/// put another segment in its place.
+#[test]
+fn segment_click_goes_to_the_segment_drawn() {
+    let (mut app, probe) = probed_bar_app(Vec::new());
+    let writer = show_bar(&mut app, vec![segments(false)]);
+    render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
+    let mut replaced = segments(false);
+    replaced.item.content[0].id = Some(TASK_TEXT.into());
+    writer.publish(vec![replaced]);
+    assert_eq!(app.tick(), Dirty::YES, "{OWED}");
+
+    for kind in [MouseEventKind::Down, MouseEventKind::Up] {
+        app.update(mouse_event(kind(MouseButton::Left), 0, 0));
+    }
+    assert_eq!(
+        probe.try_recv_bar_click(),
+        Some((CLICKABLE, Some(GLOBAL_TEXT.into())))
+    );
+}
+
+/// A frame drawn between the press and the release can renumber the
+/// segments. The click counts only if the same one is still under the
+/// pointer.
+#[test_case(GLOBAL_TEXT, true ; "same_segment")]
+#[test_case(TASK_TEXT, false ; "another_segment")]
+fn segment_click_survives_a_redraw(released_on: &str, clicks: bool) {
+    let (mut app, probe) = probed_bar_app(Vec::new());
+    let writer = show_bar(&mut app, vec![segments(false)]);
+    render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
+    app.update(mouse_event(MouseEventKind::Down(MouseButton::Left), 1, 0));
+
+    let mut redrawn = segments(false);
+    redrawn.item.content[0].id = Some(released_on.into());
+    redrawn.item.content.insert(0, span(" "));
+    writer.publish(vec![redrawn]);
+    assert_eq!(app.tick(), Dirty::YES, "{OWED}");
+    render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
+    app.update(mouse_event(MouseEventKind::Up(MouseButton::Left), 1, 0));
+
+    let expected = clicks.then(|| (CLICKABLE, Some(released_on.to_owned())));
+    assert_eq!(probe.try_recv_bar_click(), expected);
+}
+
+#[test]
+fn over_tasks_item_stays_live_beside_the_switcher() {
+    let (mut app, probe) = probed_bar_app(vec![segments(true)]);
+    app.open_tasks();
+
+    click_target(&mut app, LAST_SEGMENT);
+    assert_eq!(
+        probe.try_recv_bar_click(),
+        Some((CLICKABLE, Some(ROOT_TEXT.into())))
+    );
+    click_top_row(&mut app, GLOBAL_TEXT.len() as u16);
+    assert_eq!(probe.try_recv_bar_click(), None);
+    assert!(
+        app.task_picker.is_open(),
+        "a press between the segments does not dismiss the switcher"
+    );
+}
+
+#[test]
+fn other_items_still_dismiss_the_switcher() {
+    let (mut app, probe) = probed_bar_app(vec![segments(false)]);
+    app.open_tasks();
+    click_top_row(&mut app, 0);
+    assert_eq!(probe.try_recv_bar_click(), None);
+    assert!(!app.task_picker.is_open());
+}
+
+#[test]
+fn switching_to_an_agent_settles_the_switcher() {
+    let mut app = app_with_subagent();
+    let root = app.chats[0].agent_id.expect("root chat has an agent");
+    app.active_chat = 1;
+    app.open_tasks();
+
+    app.open_agent_chat(root);
+    assert!(!app.task_picker.is_open());
+    assert_eq!((app.resolve_render_chat(), app.active_chat), (0, 0));
 }
 
 #[test]
@@ -240,12 +385,16 @@ fn spinner_claims_cadence_only_when_visible() {
         vec![spinner(BarScope::Agent(AgentId::generate()))],
     );
     render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
-    assert_eq!(app.cadence(), Cadence::IDLE, "another chat's spinner");
+    assert_eq!(
+        owed_frame(&app),
+        Cadence::IDLE.paint(),
+        "another chat's spinner"
+    );
 
     writer.publish(vec![spinner(BarScope::Agent(root))]);
     assert_eq!(app.tick(), Dirty::YES, "{OWED}");
     render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
-    assert_eq!(app.cadence(), Cadence::SPINNER);
+    assert_eq!(owed_frame(&app), Cadence::SPINNER.paint());
 
     let mut provider_scoped = spinner(BarScope::Global);
     provider_scoped.item.provider_scoped = true;
@@ -253,10 +402,14 @@ fn spinner_claims_cadence_only_when_visible() {
     assert_eq!(app.tick(), Dirty::YES, "{OWED}");
     app.suppress_provider_items.store(true, Ordering::Release);
     render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
-    assert_eq!(app.cadence(), Cadence::IDLE, "a suppressed spinner");
+    assert_eq!(
+        owed_frame(&app),
+        Cadence::IDLE.paint(),
+        "a suppressed spinner"
+    );
     app.suppress_provider_items.store(false, Ordering::Release);
     render_app(&mut app, FRAME_WIDTH, FRAME_HEIGHT);
-    assert_eq!(app.cadence(), Cadence::SPINNER);
+    assert_eq!(owed_frame(&app), Cadence::SPINNER.paint());
 }
 
 /// A spinner the frame leaves out, hidden by the fit or in a top bar
@@ -274,7 +427,20 @@ fn hidden_spinner_requests_no_frames(bar: BarRow, height: u16) {
     render_app(&mut app, FRAME_WIDTH, height);
     assert_eq!(app.bar_item_rect(PLAIN), None, "the spinner is left out");
     assert!(app.bar_item_rect(CLICKABLE).is_some(), "the fill shows");
-    assert_eq!(app.cadence(), Cadence::IDLE);
+    assert_eq!(owed_frame(&app), Cadence::IDLE.paint());
+}
+
+/// A spinner in the `shorter` contents turns while the bar shows them.
+#[test_case(FRAME_WIDTH, Cadence::IDLE ; "content_fits")]
+#[test_case(SHY_WIDTH, Cadence::SPINNER ; "shorter_shown")]
+fn spinner_in_shorter_contents_turns_only_when_shown(width: u16, expected: Cadence) {
+    let mut app = app_without_splash();
+    let mut busy = entry(PLAIN, &FILL_CELL.repeat(FILL_WIDTH), BarScope::Global);
+    busy.item.shorter = vec![spinner(BarScope::Global).item.content];
+    show_bar(&mut app, vec![busy]);
+
+    render_app(&mut app, width, FRAME_HEIGHT);
+    assert_eq!(owed_frame(&app), expected.paint());
 }
 
 #[test]
@@ -282,7 +448,7 @@ fn idle_bar_requests_no_frames() {
     let mut app = app_without_splash();
     show_bar(&mut app, vec![entry(PLAIN, GLOBAL_TEXT, BarScope::Global)]);
     assert!(bottom_row(&mut app).contains(GLOBAL_TEXT));
-    assert_eq!(app.cadence(), Cadence::IDLE);
+    assert_eq!(owed_frame(&app), Cadence::IDLE.paint());
     assert_eq!(app.tick(), Dirty::NO, "{QUIET}");
 }
 
@@ -302,6 +468,90 @@ fn bar_action_opens_anchored_menu(action: BuiltinAction, kind: MenuKind) {
     );
 }
 
+/// Names low and high, has no adaptive mode and cannot turn thinking off.
+fn low_and_high() -> ThinkingLevels {
+    let low = ThinkingConfig::Effort(Effort::Low);
+    let high = ThinkingConfig::Effort(Effort::High);
+    ThinkingLevels {
+        off: ThinkingConfig::Adaptive,
+        adaptive: high,
+        minimal: low,
+        low,
+        medium: low,
+        high,
+        xhigh: high,
+        max: high,
+        max_budget: None,
+    }
+}
+
+/// Takes low as a token count, and nothing else.
+fn low_as_tokens() -> ThinkingLevels {
+    ThinkingLevels {
+        low: ThinkingConfig::Budget(6_400),
+        max: ThinkingConfig::Budget(32_000),
+        ..ThinkingLevels::default()
+    }
+}
+
+/// The thinking menu of a root that holds {held} on a model with {levels},
+/// and what the screen shows.
+fn thinking_menu(levels: ThinkingLevels, held: ThinkingConfig) -> (App, String) {
+    let mut model = test_model();
+    model.thinking_levels = Some(levels);
+    let mut app = app_without_splash();
+    commit_root_model(&app, model);
+    commit_config(
+        &root_actor(&app),
+        ConfigChange::Patch(ConfigPatch {
+            thinking: Some(held),
+            ..Default::default()
+        }),
+    );
+    app.run_anchored_builtin(BuiltinAction::ThinkingMenu, None);
+    let screen = rendered_rows(&mut app, FRAME_WIDTH, FRAME_HEIGHT).join("\n");
+    (app, screen)
+}
+
+fn chosen_thinking(actions: &[Action]) -> Option<ThinkingConfig> {
+    match actions {
+        [Action::SelectModel { selection, .. }] => selection.settings.thinking,
+        _ => None,
+    }
+}
+
+#[test_case(low_and_high(), ThinkingConfig::Effort(Effort::High), "high" ; "a_level_of_the_model")]
+#[test_case(low_and_high(), ThinkingConfig::Effort(Effort::Max), "max (sent as high)" ; "a_level_the_model_lacks")]
+#[test_case(low_and_high(), ThinkingConfig::Off, "off (sent as adaptive)" ; "off_on_a_model_that_must_think")]
+#[test_case(low_as_tokens(), ThinkingConfig::Effort(Effort::Low), "low (6400 tokens)" ; "a_level_sent_as_tokens")]
+#[test_case(low_as_tokens(), ThinkingConfig::Budget(8_192), "8192" ; "a_token_budget")]
+fn enter_on_an_untouched_thinking_menu_keeps_the_setting(
+    levels: ThinkingLevels,
+    held: ThinkingConfig,
+    label: &str,
+) {
+    let (mut app, screen) = thinking_menu(levels, held);
+    assert!(
+        screen.contains(&format!("{CURRENT_MARK} {label}")),
+        "{screen}"
+    );
+    assert!(!screen.contains("medium"), "{screen}");
+    let actions = app.update(Msg::Key(key(KeyCode::Enter)));
+    assert_eq!(chosen_thinking(&actions), Some(held), "{screen}");
+}
+
+#[test]
+fn a_thinking_menu_row_sets_the_level_it_names() {
+    let held = ThinkingConfig::Effort(Effort::Max);
+    let (mut app, screen) = thinking_menu(low_and_high(), held);
+    let actions = click_target(&mut app, ClickTarget::MenuRow(1));
+    assert_eq!(
+        chosen_thinking(&actions),
+        Some(ThinkingConfig::Effort(Effort::High)),
+        "{screen}"
+    );
+}
+
 #[test_case(BuiltinAction::ModeMenu ; "mode")]
 #[test_case(BuiltinAction::ThinkingMenu ; "thinking")]
 #[test_case(BuiltinAction::PermissionMenu ; "permission")]
@@ -313,7 +563,7 @@ fn second_press_on_anchor_closes_menu(action: BuiltinAction) {
     assert_eq!(probe.try_recv_bar_click(), None, "the press only closes");
 
     click_target(&mut app, ClickTarget::BarItem(CLICKABLE));
-    assert_eq!(probe.try_recv_bar_click(), Some(CLICKABLE));
+    assert_eq!(probe.try_recv_bar_click(), Some((CLICKABLE, None)));
 }
 
 #[test_case(None ; "no_anchor")]

@@ -185,12 +185,12 @@ fn completion_notice_navigates_to_child(
             .unwrap();
         app.update(mouse_event(
             MouseEventKind::Down(MouseButton::Left),
-            area.x,
+            area.x + 1,
             action_row,
         ));
         app.update(mouse_event(
             MouseEventKind::Up(MouseButton::Left),
-            area.x,
+            area.x + 1,
             action_row,
         ));
     } else {
@@ -780,7 +780,7 @@ fn task_picker_nested_siblings_sort_on_open_and_stay_stable_during_refresh() {
     add_picker_agent(&mut app, parent, root, "parent");
     add_picker_agent(&mut app, older, parent, "older");
     add_picker_agent(&mut app, newer, parent, "newer");
-    app.chats[app.agent_chat_index[&newer]].mark_finished(DisplayRole::Assistant, DONE_TEXT);
+    app.chats[app.agent_chat_index[&newer]].finish();
     app.open_tasks();
     assert_eq!(app.task_picker.item(2).unwrap().name, "older");
     app.task_picker
@@ -789,7 +789,7 @@ fn task_picker_nested_siblings_sort_on_open_and_stay_stable_during_refresh() {
     assert_eq!(app.task_picker.selected_item().unwrap().name, "newer");
     assert_eq!(app.task_picker.item(3).unwrap().name, "new leaf");
 
-    app.chats[app.agent_chat_index[&older]].mark_finished(DisplayRole::Assistant, DONE_TEXT);
+    app.chats[app.agent_chat_index[&older]].finish();
     app.sync_task_picker();
     assert_eq!(app.task_picker.item(2).unwrap().name, "older");
     app.task_picker.close();
@@ -1400,17 +1400,16 @@ fn mcp_command_opens_picker() {
     assert!(app.mcp_picker.is_open());
 }
 
-#[test]
-fn mcp_toggle_dispatches_action() {
-    let mut app = test_app();
-    app.mcp_picker = McpPicker::new(
+/// The picker of a session with one server, `test-srv`.
+fn picker_with_server(status: McpServerStatus) -> McpPicker {
+    McpPicker::new(
         McpSnapshotReader::from_snapshot(McpSnapshot {
             infos: vec![McpServerInfo {
                 name: "test-srv".into(),
                 transport_kind: "stdio",
                 tool_count: 2,
                 prompt_count: 0,
-                status: McpServerStatus::Running,
+                status,
                 config_path: PathBuf::from("/tmp/config.toml"),
                 url: None,
                 oauth: None,
@@ -1420,7 +1419,24 @@ fn mcp_toggle_dispatches_action() {
             generation: 0,
         }),
         McpConfigErrors::new(PathBuf::new()),
-    );
+    )
+}
+
+#[test_case("/test-srv:hello", McpServerStatus::Connecting, "/test-srv:hello is not available: the MCP server 'test-srv' is still connecting"; "still_connecting")]
+#[test_case("/test-srv:hello", McpServerStatus::Failed("no such file".into()), "/test-srv:hello is not available: the MCP server 'test-srv' did not start: no such file"; "failed")]
+#[test_case("/other:hello", McpServerStatus::Connecting, "unknown command /other:hello"; "not_an_mcp_server")]
+fn a_prompt_that_is_not_there_yet_says_why(typed: &str, status: McpServerStatus, notice: &str) {
+    let mut app = test_app();
+    app.mcp_picker = picker_with_server(status);
+    type_and_submit(&mut app, typed);
+    app.execute_pending_commands();
+    assert_eq!(app.last_notice(), Some(notice));
+}
+
+#[test]
+fn mcp_toggle_dispatches_action() {
+    let mut app = test_app();
+    app.mcp_picker = picker_with_server(McpServerStatus::Running);
     app.execute_command(cmd("/mcp"), 0);
 
     let actions = app.update(Msg::Key(key(KeyCode::Enter)));

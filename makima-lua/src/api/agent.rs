@@ -4,7 +4,7 @@
 use makima_providers::PreparedProvider;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod activation;
 mod actor;
@@ -17,7 +17,7 @@ mod structured_output;
 use self::activation::{InvocationGuard, ensure_agent_resident};
 pub(crate) use self::activation::{reactivate_agent, wake_restored_children};
 use self::actor::{LuaActorBackend, LuaActorState, RestoredSession, SessionBlueprint};
-use self::relay::{LiveCallbacks, dispatch_racing_live, relay_session_events_scoped};
+use self::relay::relay_session_events_scoped;
 use self::spawn::build_fork;
 use self::spawn::{
     ChildSettings, SessionOptions, SessionTools, agent_params, build_session, definition_name,
@@ -44,31 +44,37 @@ use makima_agent::tools::interpreter_bridge;
 use makima_agent::tools::registry::ToolRegistry;
 use makima_agent::tools::{
     Deadline, DescriptionContext, PermissionScopes, ToolAudience, ToolContext, ToolFilter,
-    ToolLive, ToolOutputMode,
+    ToolOutputMode,
 };
-use makima_agent::{AgentActorHandle, AgentEvent, AgentId, AgentRef, Envelope, Post, SubagentInfo};
+use makima_agent::{
+    AgentActorHandle, AgentEvent, AgentId, AgentRef, CallGuard, Envelope, Post, SubagentInfo,
+};
 use makima_config::ToolKey;
+use makima_domain::ModelPolicy;
+use makima_domain::id::SessionRef;
 use makima_lua_macro::{lua_fn, lua_table};
 use makima_providers::model::ModelTier;
 use makima_providers::provider;
-use makima_providers::{Model, ModelError, ModelId};
-use mlua::{FromLua, Function, Lua, Result as LuaResult, Value as LuaValue};
+use makima_providers::{Model, ModelError, ModelId, ProviderRegistry};
+use mlua::{Function, Lua, Result as LuaResult, Value as LuaValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use tracing::info;
 
 use crate::agent_errors::AgentApiError;
 use crate::api::tool::ToolAudiences;
+use crate::api::top::warn_session;
 use crate::api::util::convert::{json_to_lua, lua_to_json, lua_tool_result};
 use crate::api::util::ctx::{AgentContext, LuaCtx};
-use crate::api::util::lua_serde::{
-    LuaJson, error_text, from_lua, from_lua_data, into_lua_serde, table_expected, to_lua,
-};
-use crate::api::util::pair::{Pair, err_pair, try_pair};
+use crate::api::util::lua_serde::{LuaJson, error_text, from_lua, into_lua_serde, to_lua};
+use crate::api::util::pair::{Pair, err_pair, pair, try_pair};
 use crate::api::util::selection::ModelAddress;
 use crate::orchestration::{OrchestrationServices, TrustedContext};
 use crate::runtime::{TaskHandle, lock_cell};
 
+/// How long a subagent's tier waits for the auth checks that decide it.
+const TIER_CHECK_BOUND: Duration = Duration::from_secs(5);
+const TIER_NOTICE_KEY: &str = "model_tier";
 const RECORDED_INSTRUCTIONS_UNAVAILABLE: &str =
     "recorded instructions are unavailable for this invocation";
 const MANAGED_POLICY_MISSING_ERR: &str = "managed agent turn is missing its admitted configuration";
@@ -79,10 +85,6 @@ const OUTPUT_MODE_ERR: &str = "output_mode must be 'full' or 'compact'";
 const UNNAMED_AGENT_LABEL: &str = "agent";
 const LOCAL_TOOLS_NOT_RESTORABLE: &str = "agent uses plugin-local tools";
 const TOOLS_NOT_ARRAY: &str = "tools must be an array";
-const CALL_TOOL_OPTS_TYPE: &str = "call_tool options";
-const ON_LIVE_BUF_KEY: &str = "on_live_buf";
-const ON_ANNOTATION_KEY: &str = "on_annotation";
-const ON_USAGE_KEY: &str = "on_usage";
 
 #[derive(Deserialize)]
 struct SystemPromptOpts {
@@ -119,42 +121,10 @@ struct CallableTool {
     schema: Option<LuaJson>,
 }
 
-#[derive(Deserialize)]
-struct CallToolFields {
-    timeout: Option<u64>,
-    output_mode: Option<String>,
-}
-
-/// `makima.agent.call_tool` options; the live callbacks are read by hand.
-#[derive(Default)]
+#[derive(Default, Deserialize)]
 struct CallToolOpts {
     timeout: Option<u64>,
     output_mode: Option<String>,
-    on_live_buf: Option<Function>,
-    on_annotation: Option<Function>,
-    on_usage: Option<Function>,
-}
-
-impl FromLua for CallToolOpts {
-    fn from_lua(value: LuaValue, _: &Lua) -> LuaResult<Self> {
-        let LuaValue::Table(opts) = &value else {
-            return Err(table_expected(&value, CALL_TOOL_OPTS_TYPE));
-        };
-        let on_live_buf = opts.get(ON_LIVE_BUF_KEY)?;
-        let on_annotation = opts.get(ON_ANNOTATION_KEY)?;
-        let on_usage = opts.get(ON_USAGE_KEY)?;
-        let CallToolFields {
-            timeout,
-            output_mode,
-        } = from_lua_data(value)?;
-        Ok(Self {
-            timeout,
-            output_mode,
-            on_live_buf,
-            on_annotation,
-            on_usage,
-        })
-    }
 }
 
 #[derive(Deserialize)]
@@ -213,33 +183,50 @@ fn session_model_preparer(
     }
 }
 
-fn resolve_model_from_ctx(ctx: &AgentContext, tier: Option<ModelTier>) -> Result<Model, String> {
-    let Some(requested) = tier else {
-        return Ok(Model::clone(&ctx.model));
-    };
-    let effective = requested.capped_at(ctx.model.tier);
-    if effective == ctx.model.tier {
-        return Ok(Model::clone(&ctx.model));
+/// The model for {tier}, or for the next tier that has one, but never above
+/// {own}, the agent's model, which is the last resort. The second value tells
+/// the user why the model is not the one that comes first.
+async fn model_for_tier(
+    providers: &ProviderRegistry,
+    policy: &ModelPolicy,
+    own: &Model,
+    tier: ModelTier,
+) -> (Model, Option<String>) {
+    let deadline = Instant::now() + TIER_CHECK_BOUND;
+    let mut passed_over = Vec::new();
+    let mut found = None;
+    for step in tier.up_to(own.tier) {
+        let search = providers
+            .search_tier(&own.id.provider, step, policy, deadline)
+            .await;
+        found = search.model;
+        for reason in search.passed_over {
+            if !passed_over.contains(&reason) {
+                passed_over.push(reason);
+            }
+        }
+        if found.is_some() {
+            break;
+        }
     }
-    let slug = &ctx.model.id.provider;
-    ctx.providers
-        .id_for_tier(slug, effective)
-        .or_else(|| ctx.providers.id_for_tier_any(effective))
-        .filter(|id| ctx.model_policy.allows(id))
-        .and_then(|id| ctx.providers.model(&id).ok())
-        .map(Ok)
-        .unwrap_or_else(|| {
-            ctx.providers
-                .model_for_tier(slug, effective, &ctx.model_policy)
-                .map_err(|e| e.to_string())
-        })
+    let model = found
+        .and_then(|id| providers.model(&id).ok())
+        .unwrap_or_else(|| own.clone());
+    let passed_over = passed_over.join("; ");
+    if tier < own.tier && model.tier != tier {
+        info!(%tier, model = %model.id, used = %model.tier, passed_over, "no model for the tier");
+    }
+    let notice = (!passed_over.is_empty())
+        .then(|| format!("Using {} for the {tier} tier: {passed_over}", model.id));
+    (model, notice)
 }
 
 fn allowed_model(ctx: &AgentContext, model: &ModelId) -> Result<Model, ModelError> {
-    if !ctx.model_policy.allows(model) {
+    let resolved = ctx.providers.model(model)?;
+    if !resolved.allowed_by(&ctx.model_policy) {
         return Err(ModelError::NotAllowed(model.clone()));
     }
-    ctx.providers.model(model)
+    Ok(resolved)
 }
 
 /// `makima.agent.resolve_model` options.
@@ -274,7 +261,12 @@ fn resolve_ctx<'a>(lua: &Lua, ctx: &'a LuaCtx) -> Result<&'a AgentContext, Strin
 /// @param ctx LuaCtx Agent context.
 /// @param opts table? Optional fields:
 ///   `tier` (string?) - target tier, one of `"weak"`, `"medium"`, `"strong"`.
-///     Clamped to the parent tier so you cannot escalate.
+///     Clamped to the parent tier so you cannot escalate. The model the user
+///     assigned to the tier is tried first, then the agent's own provider,
+///     then the other providers you are logged in to. When none has the tier, the
+///     next one up is tried, and at last you get the agent's own model. The
+///     user gets a notice when an assigned model, or a provider whose login
+///     check failed, had to be passed over.
 ///   `model` (table|string?) - an exact model: any table carrying `provider`
 ///     and `id`, or its `"provider/model-id"` text. Takes precedence over `tier`.
 /// @return (table?, string?) The model on success, or `(nil, err)` on failure.
@@ -294,10 +286,24 @@ async fn resolve_model(
         Some(opts) => try_pair!(from_lua(opts).map_err(|error| error_text(&error))),
         None => ResolveModelOptions::default(),
     };
-    let model = match opts.model {
-        Some(model) => try_pair!(allowed_model(agent, &model.0)),
-        None => try_pair!(resolve_model_from_ctx(agent, opts.tier)),
+    if let Some(model) = opts.model {
+        let model = try_pair!(allowed_model(agent, &model.0));
+        return Ok((Some(to_lua(&lua, &model)?), None));
+    }
+    let own = Arc::clone(&agent.model);
+    let Some(tier) = opts.tier else {
+        return Ok((Some(to_lua(&lua, &*own)?), None));
     };
+    let (providers, policy) = (
+        Arc::clone(&agent.providers),
+        Arc::clone(&agent.model_policy),
+    );
+    let session = agent.session_id.as_ref().map(SessionRef::id);
+    drop(ctx);
+    let (model, notice) = model_for_tier(&providers, &policy, &own, tier).await;
+    if let Some(notice) = notice {
+        warn_session(&lua, session, TIER_NOTICE_KEY, notice);
+    }
     Ok((Some(to_lua(&lua, &model)?), None))
 }
 
@@ -468,7 +474,7 @@ async fn callable_tools(
 ) -> LuaResult<Pair<Vec<CallableTool>>> {
     compaction_guard(&ctx, None)?;
     let agent = try_pair!(dispatch_ctx(&lua, &ctx, "callable_tools"));
-    let tools = tool_dispatch::callable(&agent.to_tool_context())
+    let tools = tool_dispatch::callable(agent)
         .into_iter()
         .map(|tool| CallableTool {
             name: tool.name,
@@ -484,8 +490,8 @@ async fn callable_tools(
 /// Run a tool by name and wait for the result. This is how you call built-in
 /// tools (like `read`, `bash`, `glob`) from Lua without going through the LLM.
 ///
-/// Live events (streaming output, annotations, cumulative usage) are delivered
-/// through optional callbacks while the tool runs.
+/// The call shows up under yours, with its own status and output. Say what such
+/// calls are to your tool with `children` in `register_tool`.
 ///
 /// @param ctx LuaCtx Agent context.
 /// @param name string Tool name, e.g. `"bash"`, `"read"`.
@@ -496,15 +502,7 @@ async fn callable_tools(
 ///     "compact" applies model output limits and automatic RTK rewriting.
 ///     Hooks receive the mode in both cases so presentation filters can skip
 ///     full results. Permissions and redaction still apply in both modes.
-///   `on_live_buf` (function?) - called with a `BufHandle` for each live buffer
-///     the tool publishes. Must not yield.
-///   `on_annotation` (function?) - called with an annotation string for each
-///     annotation event. Must not yield.
-///   `on_usage` (function?) - called with a formatted cumulative token usage
-///     string. Must not yield.
-/// @return (string?, string?, any) Tool output text, or `(nil, err)` on
-///   failure. The third value is the tool's `state` (see `register_tool`),
-///   for callers that hand it back to the tool's `restore` later.
+/// @return (string?, string?) Tool output text, or `(nil, err)` on failure.
 /// @example
 /// local out, err = makima.agent.call_tool(ctx, "bash", {
 ///   command = "ls -la",
@@ -519,81 +517,72 @@ async fn call_tool(
     name: String,
     input: LuaValue,
     opts: Option<LuaValue>,
-) -> LuaResult<(Option<String>, Option<String>, LuaValue)> {
+) -> LuaResult<Pair<String>> {
     compaction_guard(&ctx, None)?;
-    if let Err(error) = ctx.validate_origin(&lua) {
-        return Ok((None, Some(error), LuaValue::Nil));
-    }
-    let invocation = match InvocationGuard::capture(&lua) {
-        Ok(invocation) => invocation,
-        Err(error) => return Ok((None, Some(error), LuaValue::Nil)),
-    };
+    try_pair!(ctx.validate_origin(&lua));
+    let invocation = try_pair!(InvocationGuard::capture(&lua));
     let input_json = lua_to_json(&lua, &input)?;
-    let agent = match dispatch_ctx(&lua, &ctx, "call_tool") {
-        Ok(a) => a,
-        Err(e) => return Ok((None, Some(e.to_string()), LuaValue::Nil)),
-    };
-    let mut tctx = agent.to_tool_context();
-    tctx.output_mode = ToolOutputMode::Full;
+    let agent = try_pair!(dispatch_ctx(&lua, &ctx, "call_tool"));
     let CallToolOpts {
         timeout,
         output_mode,
-        on_live_buf: on_buf,
-        on_annotation: on_ann,
-        on_usage,
-    } = opts
-        .map(|opts| CallToolOpts::from_lua(opts, &lua))
-        .transpose()?
-        .unwrap_or_default();
-    if let Some(mode) = output_mode {
-        let Some(mode) = ToolOutputMode::parse(&mode) else {
-            return Ok((None, Some(OUTPUT_MODE_ERR.to_owned()), LuaValue::Nil));
-        };
-        tctx.output_mode = mode;
+    } = opts.map(from_lua).transpose()?.unwrap_or_default();
+    let output_mode = match output_mode.as_deref().map(ToolOutputMode::parse) {
+        None => ToolOutputMode::Full,
+        Some(Some(mode)) => mode,
+        Some(None) => return Ok(err_pair(OUTPUT_MODE_ERR)),
+    };
+    let deadline = match timeout {
+        Some(secs) => {
+            let timeout = Deadline::after(Duration::from_secs(secs));
+            agent.deadline.min(&timeout)
+        }
+        None => agent.deadline.clone(),
+    };
+    if let Err(error) = deadline.check() {
+        let agent = ToolContext::clone(agent);
+        drop(ctx);
+        tool_dispatch::refuse_call(&agent, &name, &input_json, &error).await;
+        return Ok(err_pair(error));
     }
-    if let Some(secs) = timeout {
-        tctx.deadline = tctx
-            .deadline
-            .min(&Deadline::after(Duration::from_secs(secs)));
-    }
-    let mut rx = None;
-    if on_buf.is_some() || on_ann.is_some() || on_usage.is_some() {
-        let (tx, r) = flume::unbounded();
-        tctx.live_sink = Some(tx);
-        rx = Some(r);
-    }
+    let call = tool_dispatch::nested_call(agent, &name, &input_json);
+    let mut tctx = agent.for_child(Arc::clone(&call));
+    tctx.output_mode = output_mode;
+    tctx.deadline = deadline;
+    let _guard = CallGuard::new(call);
     drop(ctx);
-    if let Err(e) = tctx.deadline.check() {
-        return Ok((None, Some(e.to_string()), LuaValue::Nil));
-    }
-    let cbs = LiveCallbacks {
-        tool: &name,
-        authority: Some((&lua, &invocation)),
-        on_buf,
-        on_ann,
-        on_usage,
-    };
-    let done = dispatch_racing_live(&tctx, &name, &input_json, rx, &cbs).await;
-    if let Err(error) = invocation.validate(&lua) {
-        return Ok((None, Some(error), LuaValue::Nil));
-    }
-    // Same fallback the UI applies on tool completion, so a batch child's
-    // header carries the annotation its standalone run would get.
-    let annotation = done
-        .annotation
-        .clone()
-        .or_else(|| (!done.is_error).then(|| done.output.annotation()).flatten());
-    if let Some(a) = annotation {
-        cbs.deliver(ToolLive::Annotation(a)).await;
-    }
-    let state = match done.output.state() {
-        Some(v) => json_to_lua(&lua, v)?,
-        None => LuaValue::Nil,
-    };
-    match interpreter_bridge::flatten(&done) {
-        Ok(text) => Ok((Some(text), None, state)),
-        Err(err) => Ok((None, Some(err), state)),
-    }
+    let done = tool_dispatch::run(&name, &input_json, &tctx).await;
+    try_pair!(invocation.validate(&lua));
+    Ok(pair(interpreter_bridge::flatten(&done)))
+}
+
+/// Records a call that your tool decides not to make, so that whoever looks at
+/// it sees what was asked for and why it did not happen. It shows up under yours
+/// as a call that failed with {reason}. Nothing runs.
+///
+/// @param ctx LuaCtx Agent context.
+/// @param name string Tool name, as for `call_tool`.
+/// @param input table|any The input the call would have had.
+/// @param reason string Why the call is not made.
+/// @return (boolean?, string?) `true`, or `(nil, err)` on failure.
+/// @example
+/// if #calls > MAX_CALLS then
+///   makima.agent.refuse_call(ctx, call.tool, call.input, "too many calls")
+/// end
+#[lua_fn]
+async fn refuse_call(
+    lua: Lua,
+    ctx: mlua::UserDataRef<LuaCtx>,
+    name: String,
+    input: LuaValue,
+    reason: String,
+) -> LuaResult<Pair<bool>> {
+    compaction_guard(&ctx, None)?;
+    let agent = ToolContext::clone(try_pair!(dispatch_ctx(&lua, &ctx, "refuse_call")));
+    let input = lua_to_json(&lua, &input)?;
+    drop(ctx);
+    tool_dispatch::refuse_call(&agent, &name, &input, &reason).await;
+    Ok((Some(true), None))
 }
 
 /// Run the normal interactive permission prompt for a tool call, without
@@ -640,8 +629,8 @@ async fn permission_prompt(
     // Clone the ToolContext and drop the ctx borrow before awaiting: the
     // prompt wait must not hold the LuaCtx userdata's shared lock, or a
     // cancel hook firing meanwhile would deadlock on `ctx:finish`. A plain
-    // clone (not `to_tool_context`, which clears it) keeps `tool_use_id` so
-    // the TUI/ACP binds the prompt to the outer tool call.
+    // clone (not `for_child`) keeps the call, so the TUI/ACP binds the prompt
+    // to it.
     let tctx: ToolContext = (**agent).clone();
     drop(ctx);
     let tool_key = ToolKey::native(&tool);
@@ -659,15 +648,7 @@ async fn permission_prompt(
         })
         .min(&tctx.deadline);
     let result = deadline
-        .paused_while(tctx.permissions.enforce(
-            &tool_key,
-            &perm_scopes,
-            &tctx.event_tx,
-            tctx.answer_scope(),
-            tctx.tool_use_id.as_deref().unwrap_or(""),
-            &tctx.cancel,
-            tctx.restrict_write_to().as_deref(),
-        ))
+        .paused_while(tctx.permissions.enforce(&tool_key, &perm_scopes, &tctx))
         .await;
     try_pair!(invocation.validate(&lua));
     match result {
@@ -752,7 +733,8 @@ lua_table! {
     /// agent:close(ctx)
     /// ```
     "makima.agent" => pub(crate) fn create_agent_table(), DOCS [
-        resolve_model, system_prompt, tools, callable_tools, call_tool, permission_prompt,
+        resolve_model, system_prompt, tools, callable_tools, call_tool, refuse_call,
+        permission_prompt,
         root, list, get, spawn,
     ]
 }

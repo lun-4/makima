@@ -106,6 +106,7 @@ pub(crate) struct LuaCommandBehavior {
     pub(crate) generation: u64,
     pub(crate) images: bool,
     pub(crate) background: bool,
+    pub(crate) wakes_agent: bool,
     pub(crate) tx: flume::Sender<Request>,
 }
 
@@ -139,6 +140,10 @@ impl LuaCommandBehavior {
 }
 
 impl CommandBehavior for LuaCommandBehavior {
+    fn wakes_agent(&self) -> bool {
+        self.wakes_agent
+    }
+
     fn execute(
         &self,
         invocation: CommandInvocation,
@@ -462,6 +467,7 @@ pub(super) fn command_registrations(
                     generation: entry.generation,
                     images: entry.images,
                     background: entry.background,
+                    wakes_agent: entry.wakes_agent,
                     tx: tx.clone(),
                 }),
                 argument_completions,

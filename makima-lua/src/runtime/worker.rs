@@ -793,7 +793,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             })
                             .detach();
                         }
-                        Request::ClickRegion { id } => {
+                        Request::ClickRegion { id, span } => {
                             if let Some((func, plugin)) = bar::click_callback(&rt.lua, id) {
                                 let owner = crate::orchestration::plugin_authority(&rt.lua, plugin.clone());
                                 let handle = TaskCell::new(CancelToken::none(), None, None)
@@ -804,7 +804,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                                     let slot = Some(g.acquire().await);
                                     let run = async {
                                         bind_plugin_owner(&lua, plugin, owner)?;
-                                        func.call_async::<()>(()).await
+                                        func.call_async::<()>(span).await
                                     };
                                     let call = covered(slot, ScopedFuture::new(lua.clone(), handle, run));
                                     if let Err(e) = call.await {
@@ -1144,6 +1144,12 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
             // queued requests. Drain them so queued command work is dropped.
             for _ in rx.drain() {}
             for _ in prio_rx.drain() {}
+            // Nobody cancels an auth check, so a provider call can still be
+            // pending. Its processes end here, whatever else keeps the VM.
+            with_jobs(&rt.lua, |store| store.kill_all());
+            // Dropping `rt` collects the VM's garbage for the last time, and a
+            // pending call that is dropped may leave some that holds the VM.
+            drop(ex);
             drop(rt);
         })
         .map_err(|e| PluginError::Io {

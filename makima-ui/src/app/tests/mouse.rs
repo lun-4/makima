@@ -120,10 +120,11 @@ fn click_on_scrolled_palette_runs_command_under_pointer() {
 #[test_case(ScrollbarFixture::Split; "passive_split_pinned")]
 #[test_case(ScrollbarFixture::Float; "passive_float_pinned")]
 #[test_case(ScrollbarFixture::Transcript; "transcript")]
+#[test_case(ScrollbarFixture::LongTranscript; "transcript_over_u16_rows")]
 fn scrollbar_drag_survives_each_render(fixture: ScrollbarFixture) {
     let (mut app, owner) = scrollbar_fixture(fixture);
     let selection = scrollbar_selection(&app);
-    app.scroll_owner_to(owner, u16::MAX);
+    app.scroll_owner_to(owner, u32::MAX);
     render_app(&mut app, RENDER_AREA.width, RENDER_AREA.height);
     let bottom = app.scroll_line(owner);
     assert!(bottom > 0);
@@ -202,9 +203,10 @@ fn scrollbar_drag_survives_each_render(fixture: ScrollbarFixture) {
 #[test_case(ScrollbarFixture::Split; "passive_split")]
 #[test_case(ScrollbarFixture::Float; "passive_float")]
 #[test_case(ScrollbarFixture::Transcript; "transcript")]
+#[test_case(ScrollbarFixture::LongTranscript; "transcript_over_u16_rows")]
 fn scrollbar_track_jumps_and_release_uses_final_coordinates(fixture: ScrollbarFixture) {
     let (mut app, owner) = scrollbar_fixture(fixture);
-    app.scroll_owner_to(owner, u16::MAX);
+    app.scroll_owner_to(owner, u32::MAX);
     render_app(&mut app, RENDER_AREA.width, RENDER_AREA.height);
     let bottom = app.scroll_line(owner);
     let selection = scrollbar_selection(&app);
@@ -321,7 +323,6 @@ fn rendered_upper_surface_blocks_covered_picker_and_wheel(surface: u8) {
             app.permission_prompt.open(
                 makima_config::ToolKey::native(PERM_TOOL),
                 vec![PERM_SCOPE.into()],
-                false,
             );
             app.active_input = Some(InputKind::Permission);
         }
@@ -468,10 +469,23 @@ fn wheel_scrolls_exposed_transcript_without_changing_modal(surface: u8) {
 fn wheel_scrolls_exposed_lower_surface_without_click_activation(fixture: ScrollbarFixture) {
     let (mut app, owner) = scrollbar_fixture(fixture);
     app.scroll_owner_to(owner, 0);
-    app.help_modal.toggle();
+    let (event_tx, _event_rx) = flume::bounded(8);
+    let (_cmd_tx, cmd_rx) = flume::bounded(8);
+    app.float_mgr.open(
+        Arc::new(makima_agent::SharedBuf::new()),
+        makima_lua::FloatConfig {
+            kind: Some(makima_lua::WindowKind::Dialog),
+            ..makima_lua::FloatConfig::default()
+        },
+        true,
+        event_tx,
+        cmd_rx,
+    );
     render_app(&mut app, RENDER_AREA.width, RENDER_AREA.height);
-    let help = app.hits.modal().unwrap();
-    assert_eq!(help.0, Surface::Help);
+    let dialog = app.hits.modal().unwrap();
+    let Surface::Float(dialog_id) = dialog.0 else {
+        panic!("the dialog is in front, not {:?}", dialog.0);
+    };
     let pos = if owner == ScrollOwner::Input {
         let area = app.zones.find(SelectionZone::Input).unwrap().area;
         (area.y..area.bottom())
@@ -487,8 +501,8 @@ fn wheel_scrolls_exposed_lower_surface_without_click_activation(fixture: Scrollb
             .flat_map(|y| (0..RENDER_AREA.width).map(move |x| ratatui::layout::Position::new(x, y)))
             .find(|&pos| app.hits.scroll_surface_at(pos) == Some(lower))
     }
-    .expect("lower surface remains exposed beside help");
-    let help_offset = app.help_modal.scroll_line();
+    .expect("lower surface remains exposed around the dialog");
+    let dialog_offset = app.scroll_line(ScrollOwner::Float(dialog_id));
     let before = app.scroll_line(owner);
     let selection = scrollbar_selection(&app);
     assert!(app.hits.target_at(pos).is_none());
@@ -502,8 +516,11 @@ fn wheel_scrolls_exposed_lower_surface_without_click_activation(fixture: Scrollb
     );
     render_app(&mut app, RENDER_AREA.width, RENDER_AREA.height);
     assert!(app.scroll_line(owner) > before);
-    assert_eq!(app.help_modal.scroll_line(), help_offset);
-    assert_eq!(app.hits.modal(), Some(help));
+    assert_eq!(
+        app.scroll_line(ScrollOwner::Float(dialog_id)),
+        dialog_offset
+    );
+    assert_eq!(app.hits.modal(), Some(dialog));
     assert_eq!(scrollbar_selection(&app), selection);
 }
 
@@ -593,7 +610,6 @@ fn click_permission_hint_answers() {
     app.permission_prompt.open(
         makima_config::ToolKey::native("bash"),
         vec!["execute".into()],
-        false,
     );
     app.active_input = Some(crate::app::InputKind::Permission);
     render_app(&mut app, 100, 40);
@@ -1312,7 +1328,7 @@ fn scroll_preserves_dragging_and_updates_cursor() {
     );
 
     let (start, end) = app.selection_state.as_ref().unwrap().sel().normalized();
-    let anchor_row = scroll_before as u32 + DRAG_ROW as u32;
+    let anchor_row = scroll_before + DRAG_ROW as u32;
     assert_eq!(start.row, anchor_row, "anchor keeps its doc row");
     assert_eq!(
         end.row,
@@ -1541,7 +1557,7 @@ fn copy_typed_completion_destination_policy(
 
 #[test_case(42, false ; "restores_scroll_position")]
 #[test_case(0,  true  ; "restores_auto_scroll")]
-fn search_escape_restores_scroll(scroll_top: u16, auto_scroll: bool) {
+fn search_escape_restores_scroll(scroll_top: u32, auto_scroll: bool) {
     let mut app = test_app();
     app.active_chat().restore_scroll(scroll_top, auto_scroll);
 

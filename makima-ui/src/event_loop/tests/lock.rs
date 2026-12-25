@@ -1,9 +1,11 @@
 use super::*;
 use crate::app::{Msg, REPLACEMENT_IN_PROGRESS};
+use crate::components::input::Submission;
 use crate::event_loop::lifecycle::{DRAFT_CARRIED, OPEN_PANICKED, Opening, RUNTIME_GONE_ERR};
 use crate::event_loop::lock::{SESSION_DELETED_MSG, mark_runtime_lock_lost};
 use crate::event_loop::unsaved_notice;
 use crate::model_id;
+use makima_agent::{ImageMediaType, ImageSource};
 use makima_storage::plugin_session::PluginSession;
 use makima_storage::store::fault::FaultStore;
 use makima_storage::store::sqlite::DB_FILE;
@@ -422,7 +424,7 @@ fn shutdown_retains_held_lock_through_storage_drain() {
     const FINAL_MESSAGE: &str = "final checkpoint";
 
     let mut harness = RuntimeHarness::new();
-    let mut runtime = harness.runtime(harness.session());
+    let mut runtime = harness.runtime(harness.session_with_message());
     let id = runtime.id();
     runtime.app.input_box.set_input(FINAL_MESSAGE.into());
     let LockSettlement::Held(lease) =
@@ -787,13 +789,12 @@ fn retired_writer_with_unsaved_records_stays_until_shutdown() {
     const UNSAVED: &str = "never saved";
     const RETIREMENT_NEVER_ENDED: &str = "the retirement task never finished";
     with_event_loop(|event_loop| {
-        let stored =
-            AppSession::load(event_loop.sessions[0].id(), &event_loop.ctx.storage).unwrap();
+        let session = event_loop.sessions[0].app.session_fixture();
         let store = GateStore::new(event_loop.ctx.storage.store().unwrap(), |call| match call {
             GateCall::Append(_) => Err(StoreError::Io(UNSAVED.into())),
             _ => Ok(()),
         });
-        let writer = SessionWriter::with_store(Arc::new(store), &stored);
+        let writer = SessionWriter::with_store(Arc::new(store), &session);
         assert!(
             smol::block_on(writer.append(vec![SessionRecord::Title {
                 title: UNSAVED.into(),
@@ -848,8 +849,8 @@ fn parked_tab_keeps_unsaved_records_through_an_outage(reconnects: bool) {
         let (fault, beaten) = installed.get().unwrap();
         let storage = event_loop.ctx.storage.clone();
         let id = event_loop.sessions[0].id();
-        let stored = AppSession::load(id, &storage).unwrap();
-        let writer = SessionWriter::open_session(&storage, &stored).unwrap();
+        let session = event_loop.sessions[0].app.session_fixture();
+        let writer = SessionWriter::open_session(&storage, &session).unwrap();
         let spare = event_loop
             .ctx
             .spawn_runtime(event_loop.blank_seed(None).0, None)
@@ -1113,8 +1114,7 @@ fn replacement_by_a_session_open_in_another_tab_focuses_it() {
             .spawn_runtime(event_loop.blank_seed(None).0, None)
             .unwrap();
         let idx = event_loop.push_runtime(spare);
-        let shown = event_loop.sessions[0].id();
-        let session = AppSession::load(shown, &event_loop.ctx.storage).unwrap();
+        let session = event_loop.sessions[0].app.session_fixture();
         event_loop.set_focused(idx);
         event_loop.sessions[idx].app.replacement_pending = true;
         let (reply_tx, reply_rx) = flume::bounded(1);
@@ -1262,7 +1262,7 @@ fn second_open_of_a_session_in_flight_focuses_it() {
     });
 }
 
-fn reset_request(event_loop: &EventLoop<'_>) -> SessionReplacementRequest {
+pub(super) fn reset_request(event_loop: &EventLoop<'_>) -> SessionReplacementRequest {
     SessionReplacementRequest {
         session: AppSession::new(
             event_loop.ctx.model_slot.load().model.id.clone(),
@@ -1275,15 +1275,14 @@ fn reset_request(event_loop: &EventLoop<'_>) -> SessionReplacementRequest {
     }
 }
 
-/// A second reset while the first one opens is refused, so no empty
-/// session is published and left behind.
+/// A second reset while the first one opens is refused, and no empty session
+/// is left behind.
 #[test]
 fn double_reset_leaves_no_orphan_session() {
     with_event_loop(|event_loop| {
         let storage = event_loop.ctx.storage.clone();
         let cwd = event_loop.ctx.workspace_cwd.clone();
         let ended = event_loop.sessions[0].id();
-        let before = AppSession::list(&cwd, &storage).unwrap().len();
         let (entered, release) = hold_next_claim(&storage);
         event_loop.request_replacement(0, reset_request(event_loop));
         event_loop.request_replacement(0, reset_request(event_loop));
@@ -1297,7 +1296,7 @@ fn double_reset_leaves_no_orphan_session() {
             event_loop.sessions[0].id() != ended
         });
         event_loop.join_retiring(Instant::now() + RETIREMENT_TIMEOUT);
-        assert_eq!(AppSession::list(&cwd, &storage).unwrap().len(), before + 1);
+        assert!(AppSession::list(&cwd, &storage).unwrap().is_empty());
     });
 }
 
@@ -1329,6 +1328,72 @@ fn prompt_typed_during_a_replacement_moves_to_the_new_session() {
         let app = &event_loop.sessions[0].app;
         assert_eq!(app.input_box.buffer.value(), DRAFT);
         assert_eq!(app.last_notice(), Some(DRAFT_CARRIED));
+    });
+}
+
+const SENT_BEFORE: &str = "a prompt sent before";
+const TYPED: &str = "typed, not sent";
+
+/// Puts {draft} in the input of the first tab, under the last sent prompt
+/// when {recalled}, and replaces the session.
+fn replace_over_draft(event_loop: &mut EventLoop<'_>, draft: Submission, recalled: bool) {
+    let ended = event_loop.sessions[0].id();
+    let input = &mut event_loop.sessions[0].app.input_box;
+    input.record_and_discard(SENT_BEFORE.into());
+    input.set_input(draft.text);
+    draft
+        .images
+        .into_iter()
+        .for_each(|image| input.attach_image(image));
+    if recalled {
+        input.history_up();
+        assert_eq!(input.buffer.value(), SENT_BEFORE);
+    }
+    event_loop.request_replacement(0, reset_request(event_loop));
+    pump_until(event_loop, |event_loop| {
+        event_loop.sessions[0].id() != ended
+    });
+}
+
+/// The history still has the prompt. The draft under it is what the old
+/// session saves, and what moves to the new one.
+#[test_case(TYPED ; "over_a_draft")]
+#[test_case("" ; "over_an_empty_input")]
+fn a_recalled_prompt_does_not_move_to_the_new_session(typed: &str) {
+    with_event_loop(|event_loop| {
+        let (old, _) = event_loop.sessions[0].handles.manager_and_root();
+        let draft = Submission {
+            text: typed.into(),
+            images: Vec::new(),
+        };
+
+        replace_over_draft(event_loop, draft, true);
+
+        let app = &event_loop.sessions[0].app;
+        assert_eq!(app.input_box.buffer.value(), typed);
+        assert_eq!(app.last_notice() == Some(DRAFT_CARRIED), !typed.is_empty());
+        let saved = old.journal().projection();
+        assert_eq!(saved.draft(None).unwrap_or_default(), typed);
+    });
+}
+
+/// No session saves the images of a draft, so one left behind is lost.
+#[test_case(TYPED, false ; "with_text")]
+#[test_case("", false ; "without_text")]
+#[test_case(TYPED, true ; "under_a_recalled_prompt")]
+#[test_case("", true ; "attached_for_a_recalled_prompt")]
+fn the_images_of_a_draft_move_to_the_new_session(typed: &str, recalled: bool) {
+    with_event_loop(|event_loop| {
+        let draft = Submission {
+            text: typed.into(),
+            images: vec![ImageSource::new(ImageMediaType::Png, "image".into())],
+        };
+
+        replace_over_draft(event_loop, draft.clone(), recalled);
+
+        let app = &event_loop.sessions[0].app;
+        assert_eq!(app.last_notice(), Some(DRAFT_CARRIED));
+        assert!(app.input_box.current_submission() == Some(draft));
     });
 }
 
@@ -1408,6 +1473,10 @@ fn open_held_implementation(
         &event_loop.ctx.workspace_cwd,
     );
     session.meta.input_draft = Some(IMPLEMENTATION_PROMPT.into());
+    session.set_parent(Some(ParentLink {
+        session: event_loop.sessions[idx].id(),
+        message: None,
+    }));
     let (reply_tx, reply_rx) = flume::bounded(1);
     let target = RuntimeTarget::Replace {
         runtime: event_loop.sessions[idx].handles.identity(),

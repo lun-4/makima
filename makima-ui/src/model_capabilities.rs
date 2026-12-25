@@ -49,7 +49,7 @@ impl ModelCapabilityCache {
     pub(crate) fn get(self: &Arc<Self>, model: &ModelId) -> Option<ModelCapabilities> {
         let mut state = self.state.lock_unpoisoned();
         if let Some(capabilities) = state.resolved.get(model) {
-            return Some(*capabilities);
+            return Some(capabilities.clone());
         }
         if state.pending.insert(model.clone()) {
             let epoch = state.epoch;
@@ -69,7 +69,7 @@ impl ModelCapabilityCache {
         let epoch = {
             let state = self.state.lock_unpoisoned();
             if let Some(capabilities) = state.resolved.get(model) {
-                return *capabilities;
+                return capabilities.clone();
             }
             state.epoch
         };
@@ -77,7 +77,7 @@ impl ModelCapabilityCache {
         let model = model.clone();
         smol::unblock(move || {
             let capabilities = (cache.resolve)(&model);
-            cache.store(model, epoch, capabilities);
+            cache.store(model, epoch, capabilities.clone());
             capabilities
         })
         .await
@@ -123,7 +123,7 @@ fn provider_adjusted(id: &ModelId, providers: &ProviderRegistry) -> ModelCapabil
 
 #[cfg(test)]
 pub(crate) mod test_support {
-    use makima_domain::LockExt;
+    use makima_domain::{Effort, LockExt, ThinkingConfig, ThinkingLevels};
     use std::sync::Arc;
 
     use makima_providers::{ModelCapabilities, ThinkingSupport};
@@ -133,12 +133,23 @@ pub(crate) mod test_support {
 
     pub(crate) const THINKING_ONLY: ModelCapabilities = ModelCapabilities {
         thinking: ThinkingSupport::Yes,
-        fast: false,
+        ..ModelCapabilities::NONE
     };
     pub(crate) const ALL_OPTIONS: ModelCapabilities = ModelCapabilities {
-        thinking: ThinkingSupport::Yes,
         fast: true,
+        ..THINKING_ONLY
     };
+
+    /// Thinks at high or not at all.
+    pub(crate) fn high_only() -> ModelCapabilities {
+        ModelCapabilities {
+            thinking_levels: Some(ThinkingLevels {
+                high: ThinkingConfig::Effort(Effort::High),
+                ..ThinkingLevels::default()
+            }),
+            ..THINKING_ONLY
+        }
+    }
 
     /// A cache holding `resolved`, with `pending` resolving forever, so
     /// tests never wait on a blocking thread.
@@ -149,7 +160,7 @@ pub(crate) mod test_support {
         let cache = ModelCapabilityCache::new(|_| ModelCapabilities::NONE, || {});
         let mut state = cache.state.lock_unpoisoned();
         for (spec, capabilities) in resolved {
-            state.resolved.insert(model_id(spec), *capabilities);
+            state.resolved.insert(model_id(spec), capabilities.clone());
         }
         state
             .pending
@@ -167,7 +178,7 @@ mod tests {
     use makima_providers::{ModelCapabilities, ModelId, ThinkingSupport};
 
     use super::ModelCapabilityCache;
-    use super::test_support::THINKING_ONLY;
+    use super::test_support::{ALL_OPTIONS, THINKING_ONLY};
 
     const PROVIDER: &str = "test";
     const MODEL: &str = "model";
@@ -231,9 +242,9 @@ mod tests {
         assert_eq!(gate.cache.get(&model), None);
         let fresh = ModelCapabilities {
             thinking: ThinkingSupport::Required,
-            fast: true,
+            ..ALL_OPTIONS
         };
-        gate.next_resolution().send(fresh).unwrap();
+        gate.next_resolution().send(fresh.clone()).unwrap();
         gate.notified.recv_timeout(RESOLVE_TIMEOUT).unwrap();
         assert_eq!(gate.cache.get(&model), Some(fresh));
     }

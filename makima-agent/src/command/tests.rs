@@ -104,9 +104,11 @@ impl makima_commands::CommandHost for RecordingCommandHost {
             }
             HostRequest::Context(request) => Box::pin(async move {
                 let response = match request {
-                    HostContextRequest::Models => {
-                        HostContextResponse::Models(Arc::from([ModelId::new("openai", "gpt-5")]))
-                    }
+                    HostContextRequest::Models => HostContextResponse::Models {
+                        listed: Arc::from([ModelId::new("openai", "gpt-5")]),
+                        uncertain: Arc::default(),
+                        unlisted: Arc::default(),
+                    },
                     HostContextRequest::ThemeNames => {
                         HostContextResponse::Values(Arc::from([Arc::from("dark")]))
                     }
@@ -724,4 +726,33 @@ fn find_project_ancestor_dirs_stops_at_git() {
         !dir_strs.contains(&tmp.path().to_string_lossy().into_owned()),
         "should not traverse past .git"
     );
+}
+
+#[test_case("big-5-long", Ok("p/big-5-long") ; "a_whole_unlisted_id_beats_a_longer_one")]
+#[test_case("5-5-long", Ok("p/big-5-5-long") ; "part_of_an_unlisted_id")]
+#[test_case("5-5", Ok("p/big-5-5") ; "a_listed_model_comes_first")]
+#[test_case("same-long", Err("ambiguous model: same-long") ; "one_unlisted_id_of_two_providers")]
+#[test_case("other", Err("no model matches: other") ; "neither")]
+fn an_unlisted_id_still_names_its_model(argument: &str, expected: Result<&str, &str>) {
+    let ids = |specs: &[&str]| -> Vec<ModelId> {
+        specs
+            .iter()
+            .map(|spec| ModelId::parse(spec).unwrap())
+            .collect()
+    };
+    let listed = ids(&["p/big-5", "p/big-5-5", "q/big-5"]);
+    let unlisted = ids(&[
+        "p/big-5-long",
+        "p/big-5-5-long",
+        "p/same-long",
+        "q/same-long",
+    ]);
+    let resolved = resolve_model(argument, &listed, &unlisted, &[])
+        .map(|model| model.to_string())
+        .map_err(|error| error.to_string());
+    match (resolved, expected) {
+        (Ok(model), Ok(expected)) => assert_eq!(model, expected),
+        (Err(error), Err(expected)) => assert!(error.contains(expected), "{error}"),
+        (resolved, _) => panic!("{argument}: {resolved:?}"),
+    }
 }

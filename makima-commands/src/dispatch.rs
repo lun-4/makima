@@ -441,6 +441,12 @@ pub trait CommandBehavior: Send + Sync + 'static {
         &self,
         invocation: CommandInvocation,
     ) -> CommandFuture<Result<CommandOutcome, CommandError>>;
+
+    /// Whether the frontend wakes a dormant agent before it runs the command
+    /// on it.
+    fn wakes_agent(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone)]

@@ -9,9 +9,9 @@ const MIDDLE_SCROLL_STEP: Duration = Duration::from_millis(100);
 
 const MIDDLE_SCROLL_CADENCE: Duration = Duration::from_millis(25);
 
-const MIDDLE_SCROLL_START: u16 = 60;
+const MIDDLE_SCROLL_START: u32 = 60;
 
-const MIDDLE_SCROLL_LINES: u16 = 12;
+const MIDDLE_SCROLL_LINES: u32 = 12;
 
 const MIDDLE_SCROLL_WIDTH: u16 = 80;
 
@@ -19,7 +19,6 @@ const MIDDLE_SCROLL_HEIGHT: u16 = 60;
 
 fn middle_scroll_app() -> App {
     let mut app = crate::app::tests::test_app();
-    crate::app::tests::settle_command_matcher(&mut app);
     app.main_chat()
         .push_user_message("transcript row\n".repeat(200));
     let mut terminal =

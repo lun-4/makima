@@ -8,6 +8,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::future::Future;
 use std::io::{self, BufRead, Write};
+use std::iter;
 use std::mem;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -18,6 +19,7 @@ use event_listener::Event;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
 use flume::{Receiver, Sender};
+use makima_agent::calls::CallRef;
 use makima_agent::cancel::{CancelScope, CancelToken, CancelTrigger, SessionCancellation};
 #[cfg(test)]
 use makima_agent::command::CustomCommand;
@@ -39,6 +41,7 @@ use makima_agent::session::{
     AnswerKey, AnswerRouter, Durability, FrontendServices, OpenRequest, PrepareOptions, ResetSeed,
     SessionEvent, SessionHandle, SessionSubscription, prepare,
 };
+use makima_agent::tools::ToolRegistry;
 use makima_agent::turn_result::{TurnEnd, TurnResult, add_event_cost};
 use makima_agent::{
     AgentEvent, AgentInput, AgentManagerHandle, AgentMode, Envelope, ModeId, ToolOutput, TurnId,
@@ -54,8 +57,8 @@ use makima_commands::{
 };
 use makima_domain::id::{MakimaId, SessionRef};
 use makima_lua::orchestration::{
-    BoundHeadless, Discovery, HeadlessServices, ModelCatalog, PinnedCommandHost,
-    PinnedCommandTarget, TrustedTarget,
+    ACTIVE_DISCOVERY_BOUND, AUTH_CHECK_BOUND, BoundHeadless, Discovery, HeadlessServices,
+    ModelCatalog, PinnedCommandHost, PinnedCommandTarget, TrustedTarget,
 };
 #[cfg(test)]
 use makima_lua::session_snapshot::HeadlessObserver;
@@ -73,12 +76,13 @@ use crate::headless::{HeadlessParams, start_mcp};
 
 mod wire;
 use wire::{
-    AssistantMessage, AssistantPayload, ControlRequestInner, ControlRequestPayload,
-    ControlResponseInner, ControlResponsePayload, InboundControlCancelRequest,
-    InboundControlRequest, InboundControlRequestType, InboundControlResponse, InboundMessage,
-    InboundMessageType, InboundUser, ResultPayload, StreamEventPayload, StreamSynth, SystemPayload,
-    UserMessage, UserPayload, WireInner, WireMessage, content_images, content_text,
-    makima_to_claude_tool_name, map_tool_names_in_content, wire_uuid,
+    AssistantMessage, AssistantPayload, ControlCancelRequestPayload, ControlRequestInner,
+    ControlRequestPayload, ControlResponseInner, ControlResponsePayload,
+    InboundControlCancelRequest, InboundControlRequest, InboundControlRequestType,
+    InboundControlResponse, InboundMessage, InboundMessageType, InboundUser, ResultPayload,
+    StreamEventPayload, StreamSynth, SystemPayload, ToolCallPayload, ToolCallStatus, UserMessage,
+    UserPayload, WireInner, WireMessage, content_images, content_text, makima_to_claude_tool_name,
+    map_tool_names_in_content, wire_uuid,
 };
 
 const WORK_ACTIVE: &str = "a command is already running";
@@ -480,7 +484,8 @@ impl SdkRuntime {
         // An explicit mode supersedes ambient YOLO but must not seed the policy checked on resume.
         permissions_config.yolo = cli.permission_mode.is_none() && yolo;
         let providers = &params.providers;
-        let catalog = ModelCatalog::offline(Arc::clone(providers), &params.model_policy);
+        let catalog = ModelCatalog::new(Arc::clone(providers), Arc::clone(&params.model_policy));
+        catalog.check_auth(AUTH_CHECK_BOUND).await;
         let mut services = SdkServices {
             lua: HeadlessServices::new("SDK", &catalog, params.lua_handle.clone())
                 .ignore_stream_closed(),
@@ -522,7 +527,7 @@ impl SdkRuntime {
                     skip_startup_if_children_continue: false,
                 },
                 options: params.session_options.clone(),
-                model_options: catalog.snapshot(),
+                model_options: catalog.listed(),
                 prepare: headless::default_preparation(Arc::clone(providers)),
                 services: &mut services,
             },
@@ -627,7 +632,6 @@ impl SdkRuntime {
             answers: self.handle.answers.clone(),
             include_partial_messages: params.cli.include_partial_messages,
             synth: StreamSynth::new(),
-            tool_inputs: HashMap::new(),
             result_text: String::new(),
             cost: None,
             outside_turns_cost: None,
@@ -642,11 +646,10 @@ impl SdkRuntime {
                 self.commands.target.clone(),
             ),
         ]);
-        *self.discovery.lock_unpoisoned() = Some(self.catalog.discover(
-            Arc::clone(&params.model_policy),
-            params.model.id.provider.to_string(),
-            |_| {},
-        ));
+        *self.discovery.lock_unpoisoned() = Some(
+            self.catalog
+                .discover(params.model.id.provider.to_string(), |_| {}),
+        );
         self.handle.activate();
     }
 
@@ -1630,8 +1633,9 @@ fn handle_control_request(
             }
         }
         InboundControlRequestType::SetModel => {
+            let requested = cr.request.extra.get("model");
             let current = coordinator.read().model();
-            match resolve_set_model(cr.request.extra.get("model"), current, &catalog.snapshot()) {
+            match smol::block_on(requested_model(requested, current, catalog)) {
                 Some(model) => match smol::block_on(coordinator.set_model(model.into())) {
                     Ok(_) => writer.emit_control_response(&cr.request_id, ok, None),
                     Err(error) => {
@@ -1648,6 +1652,36 @@ fn handle_control_request(
             None,
             Some(format!("unsupported: {subtype}")),
         ),
+    }
+}
+
+/// The model a `set_model` request names. A bare id is looked up on the
+/// provider in use first, whatever its auth check says, then in the list. One
+/// nobody lists may belong to a provider whose auth check is still running,
+/// so it is looked up again once that lands. The wait holds the input loop,
+/// hence only then.
+async fn requested_model(
+    model_val: Option<&Value>,
+    current: Option<ModelId>,
+    catalog: &ModelCatalog,
+) -> Option<ModelId> {
+    // Taken before the first lookup, or a check landing in between is missed.
+    let pending = catalog.pending_checks(ACTIVE_DISCOVERY_BOUND);
+    let in_use: Vec<_> = current
+        .iter()
+        .flat_map(|model| iter::once(model.clone()).chain(catalog.models_of(&model.provider)))
+        .collect();
+    let resolve = || {
+        let named_in = |known: &[ModelId]| resolve_set_model(model_val, current.clone(), known);
+        named_in(&in_use).or_else(|| named_in(&catalog.listed()))
+    };
+    let resolved = resolve();
+    match pending {
+        Some(landed) if resolved.is_none() && model_val.is_some_and(Value::is_string) => {
+            landed.await;
+            resolve()
+        }
+        _ => resolved,
     }
 }
 
@@ -1692,7 +1726,6 @@ struct EventPump {
     answers: AnswerRouter,
     include_partial_messages: bool,
     synth: StreamSynth,
-    tool_inputs: HashMap<String, (String, Value)>,
     result_text: String,
     /// Summed as the turns land: rates move mid-prompt, and only a turn knows
     /// the rate it paid.
@@ -1814,7 +1847,6 @@ impl EventPump {
 
     fn reset_turn(&mut self) {
         self.synth.reset();
-        self.tool_inputs.clear();
         self.result_text.clear();
         self.cost = None;
     }
@@ -1882,6 +1914,9 @@ impl EventPump {
             &envelope.event,
         );
 
+        if let Some(call) = tool_call(&envelope.event, parent_tool_use_id.as_deref()) {
+            self.writer.emit(WireInner::ToolCall(call))?;
+        }
         match &envelope.event {
             AgentEvent::TextDelta { text } => {
                 if stream_partial {
@@ -1903,7 +1938,7 @@ impl EventPump {
                     self.emit_stream(events)?;
                 }
             }
-            AgentEvent::ToolStart(ts) => {
+            AgentEvent::ToolStart(ts) if !ts.call.is_nested() => {
                 let name = ts.tool.to_string();
                 let input = ts.raw_input.clone().unwrap_or(Value::Null);
 
@@ -1911,13 +1946,12 @@ impl EventPump {
                     let model = self.model_id();
                     let events = self.synth.tool_use(
                         &model,
-                        &ts.id,
+                        &ts.call.id,
                         makima_to_claude_tool_name(&name),
                         &serde_json::to_string(&input)?,
                     );
                     self.emit_stream(events)?;
                 }
-                self.tool_inputs.insert(ts.id.clone(), (name, input));
             }
             AgentEvent::Retry {
                 attempt,
@@ -1964,19 +1998,19 @@ impl EventPump {
                     parent_tool_use_id,
                 }))?;
             }
-            AgentEvent::PermissionRequest { ask, id, tool, .. } => {
+            AgentEvent::PermissionRequest {
+                call,
+                ask,
+                called,
+                input,
+                ..
+            } => {
                 if self.permissions.is_yolo() {
                     let _ = self
                         .answers
                         .answer(ask.clone(), PermissionAnswer::AllowSession.encode());
                     return Ok(());
                 }
-
-                let (tool_name, input) = self
-                    .tool_inputs
-                    .get(id)
-                    .cloned()
-                    .unwrap_or_else(|| (tool.to_string(), Value::Null));
 
                 let req_id = wire_uuid();
                 {
@@ -1994,11 +2028,21 @@ impl EventPump {
                         request_id: req_id,
                         request: ControlRequestInner {
                             subtype: "can_use_tool",
-                            tool_name: Some(makima_to_claude_tool_name(&tool_name).into()),
-                            input: Some(input),
-                            tool_use_id: Some(id.clone()),
+                            tool_name: Some(makima_to_claude_tool_name(called).into()),
+                            input: Some(Value::clone(input)),
+                            tool_use_id: Some(call.id.clone()),
                         },
                     }))?;
+            }
+            AgentEvent::PermissionWithdrawn { ask, .. } => {
+                let mut shared = self.shared.lock_unpoisoned();
+                let asked = shared.pending.extract_if(|_, pending| pending == ask);
+                let withdrawn: Vec<_> = asked.map(|(request_id, _)| request_id).collect();
+                drop(shared);
+                for request_id in withdrawn {
+                    let cancel = ControlCancelRequestPayload { request_id };
+                    self.writer.emit(WireInner::ControlCancelRequest(cancel))?;
+                }
             }
             AgentEvent::TurnOutcome(outcome) => {
                 self.shared
@@ -2033,6 +2077,44 @@ impl EventPump {
         }
         Ok(())
     }
+}
+
+/// What {event} says of a call. {parent_tool_use_id} is the call that spawned
+/// the agent it belongs to.
+fn tool_call(event: &AgentEvent, parent_tool_use_id: Option<&str>) -> Option<ToolCallPayload> {
+    let of = |call: &CallRef, tool: &str, status| ToolCallPayload {
+        id: call.id.clone(),
+        parent_id: call.parent.clone(),
+        tool: tool.to_owned(),
+        kind: ToolRegistry::global()
+            .get(tool)
+            .and_then(|entry| entry.tool.tool_kind().map(str::to_owned)),
+        status,
+        input: None,
+        output: None,
+        duration_ms: None,
+        parent_tool_use_id: parent_tool_use_id.map(str::to_owned),
+    };
+    Some(match event {
+        AgentEvent::ToolPending { call, name } => of(call, name, ToolCallStatus::Pending),
+        AgentEvent::ToolStart(start) => ToolCallPayload {
+            input: start.raw_input.clone(),
+            ..of(&start.call, &start.tool, ToolCallStatus::Started)
+        },
+        AgentEvent::ToolDone(done) => {
+            let status = if done.is_error {
+                ToolCallStatus::Failed
+            } else {
+                ToolCallStatus::Completed
+            };
+            ToolCallPayload {
+                output: Some(done.output.as_text()),
+                duration_ms: done.run.as_ref().map(|run| run.duration.as_millis()),
+                ..of(&done.call, &done.tool, status)
+            }
+        }
+        _ => return None,
+    })
 }
 
 #[cfg(test)]

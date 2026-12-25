@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use makima_config::providers::{ProviderDef, ProvidersConfig};
 use makima_lua_macro::{lua_fn, lua_table};
 use makima_providers::login::{AuthMethod, AuthSpec, ConfigField, LoginAlias};
-use makima_providers::{ModelDefaults, ModelInfo, ProviderDocs};
+use makima_providers::{ApiPrice, ModelDefaults, ModelInfo, ProviderDocs};
 use mlua::{FromLua, Function, Lua, Result as LuaResult, Value};
 use serde::de::{Deserializer, Error, Visitor};
 use serde::{Deserialize, Serialize};
@@ -41,6 +41,7 @@ pub(crate) struct ProviderSpec {
     pub(crate) display_name: Arc<str>,
     pub(crate) models: Vec<ModelInfo>,
     pub(crate) defaults: ModelDefaults,
+    pub(crate) api_prices: Vec<ApiPrice>,
     pub(crate) prepare: Function,
     pub(crate) discover: Option<Function>,
     pub(crate) auth: AuthSpec,
@@ -125,6 +126,8 @@ struct SpecFields {
     models: Vec<ModelInfo>,
     #[serde(default)]
     defaults: ModelDefaults,
+    #[serde(default)]
+    api_prices: Vec<ApiPrice>,
     #[serde(default, rename = "prepare")]
     _prepare: Callback,
     #[serde(default, rename = "discover")]
@@ -249,20 +252,29 @@ fn spec_error(message: impl fmt::Display) -> mlua::Error {
 ///   `id` (string) Required. The provider part of `provider/model` specs,
 ///   made of ASCII letters, digits, `-`, `_` and `.`, not starting with `.`.
 ///   `display_name` (string) Required.
-///   `models` (table) Model descriptors: `id` plus optional
-///   `context_window`, `max_output_tokens`, `pricing`, `pricing_schedule`
+///   `models` (table) Model descriptors: `id` plus optional `unlisted_ids`
+///   (other ids for the model, which no list shows but a user may still name
+///   or allow; excluding `id` excludes them too), `context_window`, `max_output_tokens`, `pricing`, `pricing_schedule`
 ///   (`{ windows = { { start, end } }, weekdays_only?, multiplier }`, whole
 ///   UTC hours that scale `pricing` by `multiplier`), `supports_thinking`,
-///   `requires_thinking`, `supports_vision`, `max_image_edge` (the longest
-///   side of an image, in pixels), `max_image_bytes` (its size before
-///   base64), `max_images` (images in one request),
-///   `max_request_image_bytes` (all images of one request together, in base64
-///   as they are sent), `supports_fast`, `supports_tool_examples`, `tier`,
-///   `free` (offered at no charge, marked in the model picker) and
-///   `provider_data`. The first descriptor with a
-///   tier is that tier's default. `supports_fast` may be `"pending"` while
-///   the provider cannot tell before its discovery answers: a saved or typed
-///   `/fast` then waits for the model prepared after discovery.
+///   `requires_thinking`, `thinking_levels`, `supports_vision`,
+///   `max_image_edge` (the longest side of an image, in pixels),
+///   `max_image_bytes` (its size before base64), `max_images` (images in one
+///   request), `max_request_image_bytes` (all images of one request together,
+///   in base64 as they are sent), `supports_fast`, `supports_tool_examples`,
+///   `tier`, `free` (offered at no charge, marked in the model picker) and
+///   `provider_data`. The first descriptor with a tier is that tier's default.
+///   `supports_fast` may be `"pending"` while the provider cannot tell before
+///   its discovery answers: a saved or typed `/fast` then waits for the model
+///   prepared after discovery.
+///   `thinking_levels` says what `stream` sends for each thinking setting:
+///   `off`, `adaptive`, `minimal`, `low`, `medium`, `high`, `xhigh` and
+///   `max`, every one required, each `"off"`, `"adaptive"` (the request
+///   leaves the level to the model), a level or a token count. Its
+///   `max_budget` caps a token budget the user types, or is what the budget
+///   is ranked against where levels go out by name; without it a budget goes
+///   out as typed. Frontends offer the settings that go out as themselves or
+///   as a token count, and every setting without `thinking_levels`.
 ///   `defaults` (table) Optional. `max_image_edge`, `max_image_bytes`,
 ///   `max_images` and `max_request_image_bytes` for every model whose
 ///   descriptor leaves them out. What neither declares is 1568 pixels, 3 MiB,
@@ -273,6 +285,13 @@ fn spec_error(message: impl fmt::Display) -> mlua::Error {
 ///   `max_request_image_bytes` several images leave at once, so that the next
 ///   ones do not change the start of the request, which is what a provider
 ///   caches.
+///   `api_prices` (table) Optional. `{ id, pricing }` rows with what the
+///   models would cost over their vendor's API, for a provider that is paid
+///   in another way, such as a subscription. A row also prices every longer id
+///   its `id` starts, and the longest one wins, so models that the provider no
+///   longer lists keep a price. Makima only estimates with these, as `makima
+///   stats` does for usage without a recorded cost. They never become the
+///   cost of a turn, and a model's own `pricing` goes first.
 ///   `prepare` (function) Required. `prepare(ctx, model, config)` returns an
 ///   instance for one model descriptor, optionally followed by an adjusted
 ///   descriptor with the same id, or nil plus an error. `config` is the
@@ -295,9 +314,12 @@ fn spec_error(message: impl fmt::Display) -> mlua::Error {
 ///   in the login picker, after the providers without one.
 ///   `auth_status` (function) Optional. `auth_status(ctx, config)` returns
 ///   `{ state, detail? }`, where `state` is `saved`, `env`, `configured`,
-///   `missing` or `failed` (the check could not tell, shown as an error and
-///   treated as missing). It must work without credentials. Without it, the
-///   provider counts as logged in while its credentials file exists.
+///   `missing` (known to be logged out) or `failed` (the check could not
+///   tell; `detail` says why, for the log and the user). It must work without
+///   credentials. The provider's models are listed only while the state is
+///   `saved`, `env` or `configured`, so it must not report `missing` when a
+///   request would work. Without it, the provider counts as logged in while its credentials
+///   file exists, or always when it has no login method.
 ///   `logout` (function) Optional. `logout(ctx)`. Without it, logout
 ///   deletes the credentials file.
 ///   `docs` (table) Optional. What the providers reference page says
@@ -320,7 +342,8 @@ fn spec_error(message: impl fmt::Display) -> mlua::Error {
 /// number, or a function read at prepare and after each `reload_auth` or
 /// `refresh_auth`, for a pool those can change) and
 /// `request_delivery_marker`. `request` has `model`
-/// (`id`, `max_output_tokens`, `context_window`), `system`, `messages`,
+/// (`id`, `max_output_tokens`, `context_window` and the descriptor's
+/// `provider_data` as discovery last gave it), `system`, `messages`,
 /// `tools`, `thinking`, `fast`, `session_id` and `invocation`
 /// (`conversation_id`, `operation_id`, `attempt`, `purpose`, `agent_id`,
 /// `previous`, `cwd`). `cwd` is the agent's working directory. `purpose` is
@@ -329,8 +352,8 @@ fn spec_error(message: impl fmt::Display) -> mlua::Error {
 /// otherwise. A temporary agent's conversation ends with it and is never
 /// resumed. `previous` is `{ id, relation, shared }` on every request of
 /// a conversation started from another: `relation` is `continues` (after a
-/// cancel or rewind) or `branches` (a fork or compaction summary), and the
-/// first `shared` messages equal those of the last request
+/// cancel, rewind or resend) or `branches` (a fork or compaction summary), and
+/// the first `shared` messages equal those of the last request
 /// sent under `id`. `max_output_tokens` is what the model declares. `reason`
 /// is `cancelled`, `closed`, `compacted` or `rewound`; the host never uses an
 /// ended conversation id again, but a successor may name a `cancelled` or
@@ -481,6 +504,7 @@ fn register_provider(
         display_name: fields.display_name.into(),
         models: fields.models,
         defaults: fields.defaults,
+        api_prices: fields.api_prices,
         prepare,
         discover,
         auth,

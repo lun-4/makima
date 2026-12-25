@@ -443,6 +443,15 @@ impl Runner {
                 return;
             }
             admission.ticket.mark_started();
+            // A resend that never gets to its request leaves the last one as
+            // it was.
+            if admission
+                .input
+                .as_ref()
+                .is_none_or(|input| input.resend.is_none())
+            {
+                state.last_request = None;
+            }
             state.emit(super::ActorEvent::Start {
                 agent_id,
                 turn_id,

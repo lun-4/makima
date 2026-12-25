@@ -370,7 +370,7 @@ fn post_and_completion_keep_same_navigation_after_reload(missing: bool) {
                 MouseEventKind::Down(MouseButton::Left),
                 MouseEventKind::Up(MouseButton::Left),
             ] {
-                app.update(mouse_event(kind, area.x, row));
+                app.update(mouse_event(kind, area.x + 1, row));
             }
             assert_eq!(
                 app.active_chat,
@@ -461,7 +461,7 @@ fn restored_notice_keeps_durable_target(nested: bool, missing: bool) {
         MouseEventKind::Down(MouseButton::Left),
         MouseEventKind::Up(MouseButton::Left),
     ] {
-        app.update(mouse_event(kind, area.x, row));
+        app.update(mouse_event(kind, area.x + 1, row));
     }
     if !missing {
         assert_eq!(app.active_chat, app.agent_chat_index[&agent_id]);
@@ -596,12 +596,12 @@ fn restore_snapshots_update_only_the_chat_with_the_tool_row() {
     let header = BufferSnapshot::plain_text(HEADER.into());
     for event in [
         AgentEvent::ToolSnapshot {
-            id: SUB_TOOL_ID.into(),
+            call: SUB_TOOL_ID.into(),
             snapshot: body.clone(),
             theme_gen: Some(THEME_GEN),
         },
         AgentEvent::ToolHeaderSnapshot {
-            id: SUB_TOOL_ID.into(),
+            call: SUB_TOOL_ID.into(),
             snapshot: header.clone(),
             theme_gen: Some(THEME_GEN),
             agent: None,
@@ -655,7 +655,7 @@ fn restored_task_keyboard_submission_never_reaches_main(missing_identity: bool) 
     assert!(app.queue.root_text_messages().is_empty());
     assert!(matches!(
         app.submit_prompt(queued_msg(INPUT)),
-        SubmitOutcome::Rejected(error) if error == crate::app::queue::NO_SUBAGENT_ERR
+        SubmitOutcome::Rejected(error) if error == crate::app::queue::CLOSED_AGENT_ERR
     ));
     const SHELL_INPUT: &str = "!pwd";
     app.input_box.set_input(SHELL_INPUT.into());
@@ -752,57 +752,6 @@ fn picker_escape_restores_chat() {
 }
 
 #[test]
-fn session_has_content_covers_each_branch() {
-    let mut session = AppSession::new(test_model().id, "/tmp/test");
-    assert!(!session_has_content(
-        &SessionJournal::from_session(&session).unwrap().projection()
-    ));
-
-    session.meta.input_draft = Some("draft".into());
-    assert!(session_has_content(
-        &SessionJournal::from_session(&session).unwrap().projection()
-    ));
-    session.meta.input_draft = None;
-
-    session.meta.mode = Some(StoredMode::Plan);
-    assert!(session_has_content(
-        &SessionJournal::from_session(&session).unwrap().projection()
-    ));
-    session.meta.mode = Some(StoredMode::Build);
-    session.push_state(makima_storage::session_state::StoredStateRecord {
-        seq: 0,
-        agent: None,
-        generation: 0,
-        change: makima_storage::session_state::StateChange::Plugin {
-            key: makima_storage::plans::PLAN_STATE_KEY.into(),
-            version: makima_storage::plans::PLAN_STATE_VERSION,
-            value: Some(serde_json::json!({})),
-        },
-    });
-    assert!(session_has_content(
-        &SessionJournal::from_session(&session).unwrap().projection()
-    ));
-    session.push_state(makima_storage::session_state::StoredStateRecord {
-        seq: 1,
-        agent: None,
-        generation: 0,
-        change: makima_storage::session_state::StateChange::Plugin {
-            key: makima_storage::plans::PLAN_STATE_KEY.into(),
-            version: makima_storage::plans::PLAN_STATE_VERSION,
-            value: None,
-        },
-    });
-    assert!(!session_has_content(
-        &SessionJournal::from_session(&session).unwrap().projection()
-    ));
-
-    session.push_message(Message::user("hello".into()));
-    assert!(session_has_content(
-        &SessionJournal::from_session(&session).unwrap().projection()
-    ));
-}
-
-#[test]
 fn observation_history_does_not_set_the_session_title() {
     let mut app = test_app();
     let root = bind_test_session_root(&mut app);
@@ -818,13 +767,13 @@ fn observation_history_does_not_set_the_session_title() {
 fn restore_resumed_session_keeps_recovered_draft_inactive() {
     const DRAFT: &str = "q1\n\nq2";
     let mut app = test_app();
-    app.journal().unwrap().set_draft(Some(DRAFT.into()));
+    app.journal().unwrap().set_draft(None, Some(DRAFT.into()));
 
     app.restore_resumed_session();
     assert!(app.queue.is_empty());
     assert_eq!(app.input_box.buffer.value(), DRAFT);
 
-    assert_eq!(app.session_projection().draft(), Some(DRAFT));
+    assert_eq!(app.session_projection().draft(None), Some(DRAFT));
 }
 
 #[test]
@@ -839,6 +788,47 @@ fn startup_session_picker_emits_plugin_request() {
         probe.try_recv_autocmd(),
         Some(("SessionPickerRequested".to_owned(), serde_json::json!({})))
     );
+}
+
+/// Only the text of the action opens the chat, wherever it wraps to.
+#[test_case(80, "[View child", 0, true ; "first_character")]
+#[test_case(80, "[View child", -1, false ; "gutter")]
+#[test_case(80, "transcript]", 10, true ; "last_character")]
+#[test_case(80, "transcript]", 11, false ; "after_the_text")]
+#[test_case(24, "transcript]", 0, true ; "wrapped_first_character")]
+#[test_case(24, "transcript]", 10, true ; "wrapped_last_character")]
+#[test_case(24, "transcript]", 11, false ; "after_the_wrapped_text")]
+fn a_click_on_the_action_of_a_result_opens_its_chat(
+    width: u16,
+    text: &str,
+    offset: i16,
+    opens: bool,
+) {
+    const PREVIEW: &str = "what the child found\n[View child transcript]";
+    let mut app = app_without_splash();
+    let agent_id = AgentId::generate();
+    let index = app.resolve_or_create_chat(&subagent_info_for_agent(agent_id, TASK_ID, TASK_ID));
+    app.chats[0].push(DisplayMessage {
+        result_agent: Some(agent_id),
+        result_preview: Some(PREVIEW.into()),
+        ..DisplayMessage::new(DisplayRole::Assistant, PREVIEW.into())
+    });
+    let rows = rendered_rows(&mut app, width, 40);
+    let (row, column) = rows
+        .iter()
+        .enumerate()
+        .find_map(|(row, line)| {
+            let (before, _) = line.split_once(text)?;
+            Some((row as u16, before.chars().count() as u16))
+        })
+        .unwrap_or_else(|| panic!("no {text:?} in {rows:#?}"));
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        app.update(mouse_event(kind, column.strict_add_signed(offset), row));
+    }
+    assert_eq!(app.active_chat, if opens { index } else { 0 });
 }
 
 #[test]
@@ -875,12 +865,12 @@ fn history_replacement_preserves_live_child_navigation() {
         .unwrap();
     app.update(mouse_event(
         MouseEventKind::Down(MouseButton::Left),
-        area.x,
+        area.x + 1,
         row,
     ));
     app.update(mouse_event(
         MouseEventKind::Up(MouseButton::Left),
-        area.x,
+        area.x + 1,
         row,
     ));
     assert_eq!(app.active_chat, index);

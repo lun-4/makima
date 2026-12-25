@@ -21,15 +21,37 @@ export type PricingSchedule = {
   multiplier: number,
 }
 
+export type Effort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+
+-- What a request carries for a thinking setting: "adaptive" leaves the level
+-- to the model, a number is a token count.
+export type SentThinking = "off" | "adaptive" | Effort | number
+
+-- `max_budget` caps a typed token budget, or ranks it among named levels.
+export type ThinkingLevels = {
+  off: SentThinking,
+  adaptive: SentThinking,
+  minimal: SentThinking,
+  low: SentThinking,
+  medium: SentThinking,
+  high: SentThinking,
+  xhigh: SentThinking,
+  max: SentThinking,
+  max_budget: number?,
+}
+
 -- Absent fields stay unknown.
 export type ModelDescriptor = {
   id: string,
+  -- Other ids for the model, which no list shows but a user may still name.
+  unlisted_ids: { string }?,
   context_window: number?,
   max_output_tokens: number?,
   pricing: Pricing?,
   pricing_schedule: PricingSchedule?,
   supports_thinking: boolean?,
   requires_thinking: boolean?,
+  thinking_levels: ThinkingLevels?,
   supports_vision: boolean?,
   max_image_edge: number?,
   max_image_bytes: number?,
@@ -53,8 +75,6 @@ export type ContentBlock =
 
 export type Message = { role: "user" | "assistant", content: { ContentBlock } }
 
-export type Effort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-
 export type Thinking =
   { kind: "off" }
   | { kind: "adaptive" }
@@ -72,13 +92,15 @@ export type Invocation = {
 
 -- `tools` holds `{ name, description, input_schema, input_examples? }`.
 -- `model.max_output_tokens` is the declared cap; `output_tokens` trims it to
--- this request's turn budget.
+-- this request's turn budget. `model.provider_data` is the descriptor's, which
+-- discovery may have changed since `prepare`.
 export type Request = {
   model: {
     id: string,
     output_tokens: number?,
     max_output_tokens: number?,
     context_window: number,
+    provider_data: Json?,
   },
   system: string,
   messages: { Message },
@@ -225,6 +247,9 @@ export type Provider = {
     max_images: number?,
     max_request_image_bytes: number?,
   }?,
+  -- What its models would cost over their vendor's API, by id or the start of
+  -- one, for a provider that is paid in another way. Only estimates use it.
+  api_prices: { { id: string, pricing: Pricing } }?,
   auth: { AuthMethod }?,
   aliases: { { id: string, label: string, method: string } }?,
   config: { ConfigField }?,

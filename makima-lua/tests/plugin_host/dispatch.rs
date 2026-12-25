@@ -17,6 +17,12 @@ const QUESTION_ANSWERS: &str = r#"{"answers":[["a"],["x","y"]]}"#;
 
 const QUESTION_ANSWER_TEXT: &str = "Q1: a\nQ2: x, y";
 
+const QUESTION_ANSWERS_WITH_FEEDBACK: &str =
+    r#"{"answers":[["a"],["x","y"]],"feedback":"Do not start yet"}"#;
+
+const QUESTION_FEEDBACK_TEXT: &str =
+    "Q1: a\nQ2: x, y\n\nThe user sent this message along with the answers:\nDo not start yet";
+
 const QUESTION_DISMISSAL: &str = r#"{"dismissed":true}"#;
 
 const QUESTION_DISMISSED_TEXT: &str = "(question dismissed by user)";
@@ -214,6 +220,7 @@ fn call_tool_resolves_lua_tool_and_reports_unknown() {
 }
 
 #[test_case::test_case(QUESTION_ANSWERS, QUESTION_ANSWER_TEXT; "answered")]
+#[test_case::test_case(QUESTION_ANSWERS_WITH_FEEDBACK, QUESTION_FEEDBACK_TEXT; "answered_with_feedback")]
 #[test_case::test_case(QUESTION_DISMISSAL, QUESTION_DISMISSED_TEXT; "dismissed")]
 fn question_tool_uses_the_host_reply(payload: &str, expected: &str) {
     let (reg, _host) = builtins_host();
@@ -500,28 +507,61 @@ fn a_model_sees_a_viewed_image_at_the_side_it_declares(declared: Option<u32>, se
     assert_eq!(load_from_memory(&bytes).unwrap().width(), seen);
 }
 
+/// The collector drops the call in the middle of a sweep, where nothing may
+/// touch the VM, so its caller has to give it its end.
 #[test]
-fn interpreter_bridge_flattens_image_with_visibility_note() {
+fn a_nested_call_that_lua_drops_ends_with_its_caller() {
+    const CALLER: &str = "drops_its_call";
+    const CALLED: &str = "never_returns";
     let reg = fresh_registry();
     let host = PluginHost::new(BUNDLE, Arc::clone(&reg)).unwrap();
-    load_img_tool(&host);
-
-    let mut ctx = makima_agent::tools::test_support::stub_ctx(&makima_agent::AgentMode::Build);
-    ctx.registry = Arc::clone(&reg);
-    ctx.turn_bindings = Arc::new(TurnToolBindings::capture(
-        &ctx.registry,
-        &ctx.local_tools,
-        ctx.mcp.as_ref(),
-    ));
-    let out = smol::block_on(makima_agent::tools::interpreter_bridge::dispatch(
-        &ctx,
-        "img_probe",
-        &serde_json::json!({}),
-    ))
-    .unwrap();
-    assert!(out.starts_with("[image: test 1x1]"), "got: {out}");
-    assert!(
-        out.contains(makima_agent::tools::interpreter_bridge::IMAGE_NOT_VISIBLE_NOTE),
-        "got: {out}"
+    let src = format!(
+        r#"
+        makima.api.register_tool({{
+            name = "{CALLED}",
+            description = "waits for a job that outlives the test",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function()
+                makima.fn.jobwait(makima.fn.jobstart("sleep 30"))
+            end,
+        }})
+        makima.api.register_tool({{
+            name = "{CALLER}",
+            description = "starts a call and forgets it",
+            schema = {MINIMAL_SCHEMA},
+            audiences = {{ "main" }},
+            handler = function(_, ctx)
+                coroutine.resume(coroutine.create(function()
+                    makima.agent.call_tool(ctx, "{CALLED}", {{}})
+                end))
+                return "forgot it"
+            end,
+        }})"#
     );
+    host.load_source("drops_its_call_plugin", &src).unwrap();
+    let (tx, events) = flume::unbounded();
+    let events_tx = EventSender::new(tx);
+    let mut ctx = stub_ctx_with(&AgentMode::Build, Some(&events_tx), None);
+    ctx.registry = Arc::clone(&reg);
+    ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
+
+    let done = smol::block_on(run_as(
+        CALLER.into(),
+        CALLER,
+        &serde_json::json!({}),
+        &ctx,
+        CallOrigin::Model,
+    ));
+    assert_eq!(done.output.as_text(), "forgot it");
+    host.collect_garbage_for_test().unwrap();
+
+    let ended: Vec<_> = events
+        .drain()
+        .filter_map(|envelope| match envelope.event {
+            AgentEvent::ToolDone(done) => Some((done.tool.to_string(), done.is_error)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ended, [(CALLED.into(), true), (CALLER.into(), false)]);
 }

@@ -32,8 +32,8 @@ pub use agent::{
     find_subdirectory_instructions, is_instruction_file, remove_orphaned_tool_results,
 };
 pub use calls::{
-    CallGuard, CallHome, CallScope, ChildGuard, MailboxError, MoveError, MovedBy,
-    PreparedSessionMailbox, SessionMailbox,
+    Answers, CallFeed, CallGuard, CallHome, CallOrigin, CallRef, CallScope, CallSpec, ChildGuard,
+    MailboxError, MoveError, MovedBy, PreparedSessionMailbox, SessionMailbox,
 };
 pub use cancel::{
     CancelMap, CancelScope, CancelToken, CancelTrigger, ReasonedCancelToken, ReasonedCancelTrigger,
@@ -122,7 +122,6 @@ impl AgentMode {
 pub struct PresentedInput {
     pub input: AgentInput,
     pub already_displayed: bool,
-    pub mcp_startup_notice: Option<usize>,
 }
 
 pub enum ExtractedCommand {
@@ -169,6 +168,10 @@ pub struct AgentInput {
     pub images: Vec<ImageSource>,
     pub preamble: Vec<Message>,
     pub prompt: Option<Box<McpPromptRef>>,
+    /// Sends the request that ended with this message again instead of
+    /// adding one. Admission fills it in for a resend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resend: Option<MakimaId>,
 }
 
 impl AgentInput {
@@ -178,6 +181,7 @@ impl AgentInput {
             images,
             preamble: Vec::new(),
             prompt: None,
+            resend: None,
         }
     }
 }

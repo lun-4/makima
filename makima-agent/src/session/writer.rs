@@ -33,10 +33,10 @@ use std::{
     path::PathBuf,
     pin::{Pin, pin},
     process, slice,
-    sync::{Arc, LazyLock, Mutex, Weak},
+    sync::{Arc, LazyLock, Mutex, MutexGuard, Weak},
     task::{Context, Poll},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tracing::warn;
 
@@ -59,6 +59,7 @@ const OUTCOME_UNKNOWN: &str = "its outcome is unknown";
 const STALL_WARNING_AFTER: Duration = Duration::from_secs(10);
 const CLOSED: &str = "session writer closed";
 const ABANDONED: &str = "restart makima to retry";
+const PANICKED: &str = "session writer stopped unexpectedly";
 const STALLED: &str = "the store has not confirmed a write";
 const SEQUENCE_EXHAUSTED: &str = "session sequence exhausted";
 const DELETED: &str = "the session was deleted";
@@ -104,6 +105,9 @@ struct Request {
     payload: Payload,
     guard: Option<SessionPublicationGuard>,
     reply: Reply,
+    /// How long the request can wait for others to be written with. `None` for
+    /// one that cannot, which also ends the wait of those before it.
+    due: Option<Instant>,
 }
 
 enum Payload {
@@ -223,6 +227,16 @@ impl SessionWriter {
     }
 
     fn spawn(stall_after: Duration, initial_backoff: Duration, target: Target) -> Self {
+        let (writer, actor) = Self::unstarted(stall_after, initial_backoff, &target);
+        thread::spawn(move || smol::block_on(actor.run(target.session)));
+        writer
+    }
+
+    fn unstarted(
+        stall_after: Duration,
+        initial_backoff: Duration,
+        target: &Target,
+    ) -> (Self, Actor) {
         let session_id = target.session.id;
         let (tx, rx) = flume::unbounded();
         let status = Arc::new(Mutex::new(WriterStatus::default()));
@@ -232,7 +246,7 @@ impl SessionWriter {
             stall_after,
             initial_backoff,
             store: Arc::clone(&target.store),
-            state: target.state,
+            state: target.state.clone(),
             rx,
             status: Arc::clone(&status),
             journals: Arc::clone(&journals),
@@ -241,14 +255,14 @@ impl SessionWriter {
             next_seq: 0,
             head_unknown: false,
         };
-        thread::spawn(move || smol::block_on(actor.run(target.session)));
-        Self(Arc::new(WriterHandle {
+        let writer = Self(Arc::new(WriterHandle {
             session_id,
             tx,
             status,
             journals,
             publication_guard: Mutex::new(None),
-        }))
+        }));
+        (writer, actor)
     }
 
     pub fn bind_publication_guard(&self, guard: Option<SessionPublicationGuard>) {
@@ -258,6 +272,12 @@ impl SessionWriter {
     /// Enqueues immediately, even when the returned receipt is not polled.
     pub fn append(&self, records: Vec<Record>) -> Receipt {
         self.enqueue(Payload::Records(records), None)
+    }
+
+    /// Like [`Self::append`] for records that can wait for company until {due}.
+    /// Whatever is queued behind them takes them along.
+    pub(crate) fn append_by(&self, records: Vec<Record>, due: Instant) -> Receipt {
+        self.enqueue_by(Payload::Records(records), None, Some(due))
     }
 
     pub(crate) fn append_fork(&self, record: Record) -> Receipt {
@@ -294,6 +314,15 @@ impl SessionWriter {
     }
 
     fn enqueue(&self, payload: Payload, guard: Option<SessionPublicationGuard>) -> Receipt {
+        self.enqueue_by(payload, guard, None)
+    }
+
+    fn enqueue_by(
+        &self,
+        payload: Payload,
+        guard: Option<SessionPublicationGuard>,
+        due: Option<Instant>,
+    ) -> Receipt {
         let guard = guard.or_else(|| self.0.publication_guard.lock_unpoisoned().clone());
         let (reply, response) = flume::bounded(1);
         let count = payload.count();
@@ -303,6 +332,7 @@ impl SessionWriter {
             payload,
             guard,
             reply,
+            due,
         });
         if sent.is_err() {
             status.unsaved_records -= count;
@@ -518,6 +548,9 @@ struct Actor {
 
 impl Actor {
     async fn run(mut self, session: StoredSession) {
+        if !session.checkpoint_required() && !self.wait_for_records().await {
+            return;
+        }
         if !self.initialize(session).await {
             return;
         }
@@ -536,6 +569,26 @@ impl Actor {
         }
     }
 
+    /// Answers requests that write nothing until one does, so a new session
+    /// reaches the store with its first records. False once the writer closed.
+    async fn wait_for_records(&mut self) -> bool {
+        while self.receive().await {
+            if self
+                .pending
+                .iter()
+                .any(|request| request.payload.is_atomic() || request.payload.count() > 0)
+            {
+                return true;
+            }
+            for request in self.pending.drain(..) {
+                let _ = request.reply.send(Ok(AppendAck {
+                    next_seq: self.next_seq,
+                }));
+            }
+        }
+        false
+    }
+
     /// Waits for work and takes everything queued. False once the writer
     /// closed or every handle is gone.
     async fn receive(&mut self) -> bool {
@@ -546,7 +599,30 @@ impl Actor {
             }
         }
         self.pending.extend(self.rx.try_iter());
+        while let Some(due) = self.can_wait_until()
+            && let Some(request) = self.request_before(due).await
+        {
+            self.pending.push_back(request);
+            self.pending.extend(self.rx.try_iter());
+        }
         !self.close_if_requested()
+    }
+
+    /// When the first of the queued requests is due. `None` when one of them
+    /// cannot wait, as that is less than any time.
+    fn can_wait_until(&self) -> Option<Instant> {
+        let due = self.pending.iter().map(|request| request.due);
+        due.min().flatten()
+    }
+
+    /// The next request, if one comes before {due}.
+    async fn request_before(&self, due: Instant) -> Option<Request> {
+        let request = async { self.rx.recv_async().await.ok() };
+        smol::future::or(request, async {
+            smol::Timer::at(due).await;
+            None
+        })
+        .await
     }
 
     /// A close discards whatever is still queued, wherever it sits.
@@ -559,15 +635,23 @@ impl Actor {
             return false;
         };
         let close = self.pending.remove(index).expect("close request");
-        self.pending.clear();
-        let mut status = self.status.lock_unpoisoned();
-        drop(self.rx.drain());
-        status.unsaved_records = 0;
-        drop(status);
+        self.disconnect().unsaved_records = 0;
         let _ = close.reply.send(Ok(AppendAck {
             next_seq: self.next_seq,
         }));
         true
+    }
+
+    /// Drops every queued request and refuses new ones. Both happen under the
+    /// lock `enqueue` sends under: flume keeps what is sent between a drain and
+    /// a disconnect, and nobody would ever answer it.
+    fn disconnect(&mut self) -> MutexGuard<'_, WriterStatus> {
+        self.pending.clear();
+        let rx = mem::replace(&mut self.rx, flume::bounded(0).1);
+        let status = self.status.lock_unpoisoned();
+        drop(rx.drain());
+        drop(rx);
+        status
     }
 
     /// Publishes the session, or upgrades its legacy journal, and learns the
@@ -625,17 +709,10 @@ impl Actor {
             }
             let error = writer_error(self.session_id, error);
             self.report(Some(error.clone()));
-            self.fail_atomic(&error);
-            for request in self
-                .pending
-                .iter_mut()
-                .filter(|request| !matches!(request.payload, Payload::Settle))
-            {
-                let _ = request.reply.try_send(Err(error.clone()));
-                let (reply, receiver) = flume::bounded(1);
-                drop(receiver);
-                request.reply = reply;
+            if !self.answer_waiting(&error) {
+                return false;
             }
+            self.fail_atomic(&error);
             if !self.pending.is_empty() {
                 warn!(session_id = %self.session_id, %error, "session initialization failed; retrying retained records");
                 ordinary_error = Some(error);
@@ -654,6 +731,7 @@ impl Actor {
             payload,
             guard,
             reply,
+            ..
         } = self.pending.pop_front()?;
         if let Payload::Settle = payload {
             let _ = reply.send(Ok(AppendAck {
@@ -850,6 +928,9 @@ impl Actor {
             self.report(Some(error.clone()));
             warn!(session_id = %self.session_id, %error, retained = batch.count, "session has unsaved records; retrying");
             let unreachable = kind == Failure::Unreachable;
+            if !self.answer_waiting(&error) {
+                return Written::Ended(false);
+            }
             if !batch.atomic {
                 for reply in mem::take(&mut batch.replies) {
                     let _ = reply.send(Err(error.clone()));
@@ -903,6 +984,9 @@ impl Actor {
             let unreachable = failure(&SessionError::Store(error.clone())) == Failure::Unreachable;
             let error = writer_error(self.session_id, error);
             self.report(Some(error.clone()));
+            if !self.answer_waiting(&error) {
+                return false;
+            }
             self.fail_atomic(&error);
             self.back_off(backoff, status_changed, unreachable).await;
             backoff = (backoff * 2).min(MAX_BACKOFF);
@@ -925,6 +1009,26 @@ impl Actor {
                 next_seq: self.next_seq,
             }));
         }
+    }
+
+    /// Answers the plain requests that arrived before a store call failed with
+    /// its {error}, as the retry may never land; their records stay queued.
+    /// Runs before the failed requests get their replies, so whoever drains in
+    /// answer to one learns how the next attempt ends. False once the writer
+    /// closed.
+    fn answer_waiting(&mut self, error: &WriterError) -> bool {
+        self.pending.extend(self.rx.try_iter());
+        if self.close_if_requested() {
+            return false;
+        }
+        for request in &mut self.pending {
+            if request.payload.is_atomic() || matches!(request.payload, Payload::Settle) {
+                continue;
+            }
+            let _ = request.reply.try_send(Err(error.clone()));
+            request.reply = flume::bounded(1).0;
+        }
+        true
     }
 
     /// While plain records wait for a retry, atomic writes queued behind them
@@ -1089,6 +1193,16 @@ impl Actor {
         warn!(session_id = %self.session_id, after = ?stall_after, "session write stalled");
         self.report(Some(error));
         work.await
+    }
+}
+
+/// A panicking store call unwinds the actor, whose handles outlive it.
+impl Drop for Actor {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.abandon(PANICKED);
+        }
+        drop(self.disconnect());
     }
 }
 

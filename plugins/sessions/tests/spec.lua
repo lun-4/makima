@@ -437,12 +437,12 @@ local function picker(events, query, opts)
       close = function()
         closed = true
       end,
-      recv = function(_, timeout)
+      recv = function(win, timeout)
         timeouts[#timeouts + 1] = timeout
         step = step + 1
         local event = events[step]
         if type(event) == "function" then
-          return event(lines)
+          return event(lines, win)
         end
         if type(event) == "table" and event.advance_ms then
           advance_clock(event.advance_ms)
@@ -518,6 +518,29 @@ case("click_opens_the_session_under_the_pointer", function()
   eq(closed, true)
 end)
 
+case("a_page_is_as_long_as_the_list_on_screen", function()
+  local rows = {}
+  for i = 1, 40 do
+    rows[i] = stored_row({ id = "s" .. i, title = "row " .. i, updated_at = NOW - i })
+  end
+  local events = { { type = "key", key = "pagedown" }, { type = "key", key = "enter" } }
+  eq((picker(events, nil, { rows = rows })), "s18")
+end)
+
+case("rows_are_laid_out_again_for_a_new_width", function()
+  local function width_of(lines)
+    return makima.ui.display_width(all_text({ lines[row_with(lines, "second")] }))
+  end
+  local before
+  local function resize(lines, win)
+    before = width_of(lines)
+    win.width = 40
+    return { type = "resize" }
+  end
+  local _, _, _, _, probe = picker({ resize })
+  eq(before - width_of(probe.snapshots[#probe.snapshots]), 40)
+end)
+
 case("typing_a_filter_keeps_or_clamps_the_selection", function()
   local kept = picker({
     { type = "key", key = "down" },
@@ -589,6 +612,38 @@ case("deleting_the_focused_session_reopens_the_picker_without_it", function()
   assert(last:find("fi", 1, true), "the reopened picker keeps the filter")
   assert(not last:find("first", 1, true), "the deleted session is gone")
   assert(not last:find("second", 1, true), "the filter still applies")
+end)
+
+-- Presses ctrl+d {gaps} ms apart and answers which sessions are left.
+local function sessions_left_after(gaps, focused)
+  local rows = {}
+  for i, id in ipairs({ "one", "two", "three", "four" }) do
+    rows[i] = stored_row({ id = id, title = id, updated_at = NOW - i })
+  end
+  local presses = {}
+  for i, gap in ipairs(gaps) do
+    presses[i] = { type = "key", key = "ctrl+d", advance_ms = gap }
+  end
+  local live = focused and { live_row({ id = "one", title = "one" }) } or {}
+  picker(presses, nil, { live = live, rows = rows })
+  local left = {}
+  for i, row in ipairs(rows) do
+    left[i] = row.id
+  end
+  return table.concat(left, ",")
+end
+
+case("held_delete_key_deletes_one_session", function()
+  for _, focused in ipairs({ false, true }) do
+    eq(sessions_left_after({ 0, 500, 30, 30, 30, 30, 30 }, focused), "two,three,four")
+    eq(sessions_left_after({ 0, 200, 500, 30, 30, 30, 1000 }, focused), "two,three,four")
+  end
+end)
+
+case("second_session_delete_is_as_quick_as_the_first", function()
+  for _, focused in ipairs({ false, true }) do
+    eq(sessions_left_after({ 0, 150, 150, 150 }, focused), "three,four")
+  end
 end)
 
 case("right_preserves_current_and_open_labels", function()

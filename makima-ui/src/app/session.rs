@@ -2,61 +2,43 @@ use std::collections::HashMap;
 use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
+use crate::call_rows::{CallRows, RunningCalls, running_calls};
 use crate::chat::{Chat, history_to_display_with_notes, history_to_display_with_target};
 use crate::components::DisplayRole;
 use crate::components::{Action, SessionReplacementKind, SessionReplacementRequest};
 use crate::repaint::Dirty;
 use makima_agent::actor::HistoryChange;
 use makima_agent::journal::{SessionJournal, SessionJournalSnapshot};
-use makima_agent::{AgentId, AgentRef, HistorySnapshot, ModeId};
+use makima_agent::{AgentId, AgentRef, HistorySnapshot};
 use makima_domain::id::MakimaId;
 use makima_providers::estimate_message_tokens;
 use makima_storage::session_state::StoredAgentLifecycle;
-use makima_storage::sessions::{ContextEntry, StoredMode, StoredPost, context_entries};
+use makima_storage::sessions::{ContextEntry, StoredPost, context_entries};
 
 use crate::AppSession;
 use makima_providers::ModelSettings;
 
-use super::{App, Notice};
+use super::shell::keep_shell_rows;
+use super::{App, Mode, Notice};
 
 #[cfg(test)]
 mod test_support;
 
-const DORMANT_AGENT_TEXT: &str = "Dormant";
+/// How long typing has to stop before the draft is saved.
+pub(super) const DRAFT_SAVE_PAUSE: Duration = Duration::from_millis(300);
+/// How long typing without such a pause can stay unsaved.
+pub(super) const DRAFT_SAVE_LIMIT: Duration = Duration::from_millis(900);
+
 const CLOSED_AGENT_TEXT: &str = "Closed";
 const RETIRED_AGENT_TEXT: &str = "Retired";
 
-pub(crate) fn session_has_content(session: &SessionJournalSnapshot) -> bool {
-    session
-        .root_history()
-        .is_some_and(|history| !history.messages.is_empty())
-        || !session.posts.is_empty()
-        || session.draft().is_some()
-        || session
-            .histories
-            .values()
-            .any(|history| !history.messages.is_empty())
-        || session.fold().is_ok_and(|view| {
-            view.agents.values().any(|record| record.parent.is_some())
-                || view
-                    .scopes
-                    .values()
-                    .any(|scope| scope.plugins.values().any(|stored| stored.value.is_some()))
-                || session
-                    .root_agent_id()
-                    .and_then(|root| view.scopes.get(&Some(root)))
-                    .and_then(|scope| scope.config.as_ref())
-                    .map_or_else(
-                        || {
-                            matches!(
-                                session.seed_meta().mode,
-                                Some(StoredMode::Plan | StoredMode::Custom(_))
-                            )
-                        },
-                        |config| config.mode.id != ModeId::Build.key(),
-                    )
-        })
+/// Typing that is not saved yet.
+pub(super) struct UnsavedTyping {
+    since: Instant,
+    last_edit: Instant,
+    text_version: (u64, u64),
 }
 
 impl App {
@@ -88,8 +70,12 @@ impl App {
         true
     }
 
-    pub(crate) fn has_content(&self) -> bool {
-        session_has_content(&self.state.projection)
+    /// Whether the session is still as a new one starts: no content, no
+    /// draft, and the default mode.
+    pub(crate) fn is_blank(&self) -> bool {
+        !self.state.projection.has_content()
+            && self.state.projection.draft(None).is_none()
+            && self.root_mode() == Mode::Build
     }
 
     pub(crate) fn sync_writer_warning(&mut self) -> Dirty {
@@ -103,18 +89,62 @@ impl App {
         Dirty::YES
     }
 
+    /// Saves the drafts once typing pauses, or has gone on for a while. Every
+    /// save writes a whole draft to the log, so not every key gets one.
+    pub(crate) fn persist_typing(&mut self, now: Instant) {
+        let Some(journal) = self.journal() else {
+            return;
+        };
+        if self.unsaved_drafts(&journal.projection()).next().is_none() {
+            self.unsaved_typing = None;
+            return;
+        }
+        let buffer = &self.input_box.buffer;
+        let text_version = (buffer.generation(), buffer.version());
+        let typing = self.unsaved_typing.get_or_insert(UnsavedTyping {
+            since: now,
+            last_edit: now,
+            text_version,
+        });
+        if typing.text_version != text_version {
+            typing.text_version = text_version;
+            typing.last_edit = now;
+        }
+        if now.duration_since(typing.last_edit) >= DRAFT_SAVE_PAUSE
+            || now.duration_since(typing.since) >= DRAFT_SAVE_LIMIT
+        {
+            self.persist_input();
+        }
+    }
+
+    /// Saves every draft that changed, at once.
     pub(crate) fn persist_input(&mut self) {
+        // The rewind saves its prompt as the draft before the input shows it.
         if self.restore_in_progress || self.rewind_pending {
             return;
         }
-        let lines = self.input_box.buffer.lines();
-        let draft = self.state.projection.draft().unwrap_or("");
-        if !draft.split('\n').eq(lines.iter().map(String::as_str))
-            && let Some(journal) = self.journal()
-        {
-            let draft = lines.join("\n");
-            journal.set_draft((!draft.is_empty()).then_some(draft));
+        if let Some(journal) = self.journal() {
+            for (chat, draft) in self.unsaved_drafts(&journal.projection()) {
+                journal.set_draft(chat, Some(draft));
+            }
         }
+        self.unsaved_typing = None;
+    }
+
+    fn unsaved_drafts<'a>(
+        &'a self,
+        saved: &'a SessionJournalSnapshot,
+    ) -> impl Iterator<Item = (Option<AgentId>, String)> + 'a {
+        let saved = |chat| saved.draft(chat).unwrap_or_default();
+        let typed = self.input_box.unsaved_draft(saved(self.loaded_chat));
+        let parked = self
+            .parked_inputs
+            .iter()
+            .filter_map(move |(chat, input)| Some((*chat, input.unsaved_draft(saved(*chat))?)));
+        typed
+            .map(|draft| (self.loaded_chat, draft))
+            .into_iter()
+            .chain(parked)
     }
 
     pub(super) fn session_cost(&self) -> Option<f64> {
@@ -129,6 +159,19 @@ impl App {
         if let Some(journal) = self.journal() {
             journal.set_title(title);
             self.refresh_session_projection();
+        }
+    }
+
+    /// Read this before the projection, so that a call which ends in between is
+    /// in one of the two.
+    pub(super) fn running_calls(&self) -> RunningCalls {
+        running_calls(self.root_agent.as_ref())
+    }
+
+    fn call_rows<'a>(&'a self, running: &'a RunningCalls) -> CallRows<'a> {
+        CallRows {
+            saved: &self.state.projection.calls,
+            running,
         }
     }
 
@@ -159,52 +202,73 @@ impl App {
         history: HistorySnapshot,
         draft: String,
     ) {
+        let running = self.running_calls();
         self.refresh_session_projection();
-        self.finish_rewind_input(draft);
-        let id = agent.id();
-        let Some(&index) = self.agent_chat_index.get(&id) else {
-            return;
+        self.finish_rewind_input(Some(agent.id()), draft);
+        if let Some(&index) = self.agent_chat_index.get(&agent.id()) {
+            self.show_history(index, &history, &running);
+        }
+    }
+
+    pub(crate) fn finish_root_rewind(&mut self, draft: String) {
+        let running = self.running_calls();
+        self.refresh_session_projection();
+        self.queue.unfocus_root();
+        let history = self
+            .state
+            .projection
+            .root_history()
+            .cloned()
+            .unwrap_or_default();
+        self.show_history(0, &history, &running);
+        self.finish_rewind_input(None, draft);
+    }
+
+    /// Redraws the chat at {index} from {history} and the {running} calls.
+    pub(super) fn show_history(
+        &mut self,
+        index: usize,
+        history: &HistorySnapshot,
+        running: &RunningCalls,
+    ) {
+        let child = self.chats[index].agent_id.filter(|_| index != 0);
+        let (notes, target) = match child {
+            Some(id) => (
+                self.fork_notes(child),
+                self.root_agent
+                    .as_ref()
+                    .map(|root| root.manager().reference(id)),
+            ),
+            None => (self.root_fork_notes(), self.root_agent.clone()),
         };
-        let notes = self.fork_notes(Some(id));
         let (display, items) = history_to_display_with_notes(
             &history.messages,
-            &self.state.projection.tool_outputs,
+            self.call_rows(running),
             &self.ui_config.tool_output_lines,
-            &posts_for(&self.state.projection.posts, Some(id)),
-            Some(agent),
+            &posts_for(&self.state.projection.posts, child),
+            target,
             (&history.ids, &notes),
         );
+        let display = keep_shell_rows(self.chats[index].messages(), display);
         self.chats[index].load_messages(display);
         self.chats[index].retry_info = None;
         self.fire_restore_items(items);
     }
 
-    pub(crate) fn finish_root_rewind(&mut self, draft: String) {
-        self.refresh_session_projection();
-        self.queue.unfocus_root();
-        let notes = self.root_fork_notes();
-        let (messages, ids) = history_display_parts(self.state.projection.root_history());
-        let (display, items) = history_to_display_with_notes(
-            messages,
-            &self.state.projection.tool_outputs,
-            &self.ui_config.tool_output_lines,
-            &posts_for(&self.state.projection.posts, None),
-            self.root_agent.clone(),
-            (ids, &notes),
-        );
-        self.chats[0].load_messages(display);
-        self.fire_restore_items(items);
-        self.finish_rewind_input(draft);
-    }
-
-    fn finish_rewind_input(&mut self, draft: String) {
-        self.refresh_at_ref_labels(&draft);
-        self.input_box.set_input(draft);
-        self.input_box.buffer.move_to_end();
+    /// Another chat may have come to the front while the rewind was saved.
+    fn finish_rewind_input(&mut self, chat: Option<AgentId>, draft: String) {
+        if chat == self.loaded_chat {
+            self.refresh_at_ref_labels(&draft);
+            self.input_box.set_draft(draft);
+        } else if let Some(input) = self.parked_inputs.get_mut(&chat) {
+            self.input_box
+                .with_parked(input, |input| input.set_draft(draft));
+        }
         self.pending_dirty |= Dirty::YES;
     }
 
     pub(crate) fn restore_display(&mut self) {
+        let running = self.running_calls();
         self.refresh_session_projection();
         let restoring = Arc::new(AtomicBool::new(true));
         self.restoring = restoring.clone();
@@ -229,10 +293,9 @@ impl App {
         if let Some(id) = main.agent_id {
             self.agent_chat_index.insert(id, 0);
         }
-        if let Some(draft) = self.state.projection.draft().map(str::to_owned) {
+        if let Some(draft) = self.state.projection.draft(None).map(str::to_owned) {
             self.refresh_at_ref_labels(&draft);
-            self.input_box.set_input(draft);
-            self.input_box.buffer.move_to_end();
+            self.input_box.set_draft(draft);
         }
 
         let mut children: Vec<_> = view
@@ -305,7 +368,7 @@ impl App {
         let (messages, ids) = history_display_parts(self.state.projection.root_history());
         let (display, items) = history_to_display_with_notes(
             messages,
-            &self.state.projection.tool_outputs,
+            self.call_rows(&running),
             &self.ui_config.tool_output_lines,
             &posts_for(posts, None),
             self.chats[0].agent_id.and_then(|id| {
@@ -326,7 +389,7 @@ impl App {
             let notes = self.fork_notes(self.chats[index].agent_id);
             let (display, items) = history_to_display_with_notes(
                 messages,
-                &self.state.projection.tool_outputs,
+                self.call_rows(&running),
                 &self.ui_config.tool_output_lines,
                 &posts_for(posts, self.chats[index].agent_id),
                 self.chats[index].agent_id.and_then(|id| {
@@ -338,15 +401,19 @@ impl App {
             );
             self.chats[index].load_messages(display);
             self.fire_restore_items(items);
-            let status = self.chats[index]
+            let ended = match self.chats[index]
                 .agent_id
                 .and_then(|id| view.agents.get(&id))
-                .map_or(CLOSED_AGENT_TEXT, |record| match record.lifecycle {
-                    StoredAgentLifecycle::Open => DORMANT_AGENT_TEXT,
-                    StoredAgentLifecycle::Closed => CLOSED_AGENT_TEXT,
-                    StoredAgentLifecycle::Retired => RETIRED_AGENT_TEXT,
-                });
-            self.chats[index].mark_finished(DisplayRole::Done, status);
+                .map(|record| &record.lifecycle)
+            {
+                Some(StoredAgentLifecycle::Open) => None,
+                Some(StoredAgentLifecycle::Closed) | None => Some(CLOSED_AGENT_TEXT),
+                Some(StoredAgentLifecycle::Retired) => Some(RETIRED_AGENT_TEXT),
+            };
+            match ended {
+                Some(text) => self.chats[index].mark_finished(DisplayRole::Done, text),
+                None => self.chats[index].finish(),
+            }
         }
 
         let eh = &self.lua_event_handle;
@@ -414,6 +481,7 @@ impl App {
             .context_size
             .saturating_sub(previous_tokens)
             .saturating_add(estimate_message_tokens(&change.messages, limits));
+        let running = self.running_calls();
         self.refresh_session_projection();
         let target = self
             .root_agent
@@ -427,7 +495,10 @@ impl App {
             .map_or(&[][..], |history| history.ids.as_slice());
         let (display, items) = history_to_display_with_target(
             &change.messages,
-            &projection.tool_outputs,
+            CallRows {
+                saved: &projection.calls,
+                running: &running,
+            },
             &self.ui_config.tool_output_lines,
             &posts_for(&projection.posts, (index != 0).then_some(change.agent_id)),
             target,
@@ -463,7 +534,6 @@ mod tests {
     use makima_agent::{AgentId, HistorySnapshot, SubagentInfo, ToolOutput};
     use makima_domain::{Post, PostLevel};
     use makima_providers::{ContentBlock, Effort, Message, ModelSettings, Role, ThinkingConfig};
-    use std::sync::Arc;
 
     use crate::model_id;
 
@@ -473,11 +543,10 @@ mod tests {
     };
     use makima_storage::sessions::{StoredEffect, StoredRule};
 
-    use super::{
-        CLOSED_AGENT_TEXT, DORMANT_AGENT_TEXT, DisplayRole, RETIRED_AGENT_TEXT, session_has_content,
-    };
+    use super::{CLOSED_AGENT_TEXT, DisplayRole, RETIRED_AGENT_TEXT};
 
     const TRANSCRIPT: &str = "configured-child";
+    const STORED_CHILD_TEXT: &str = "stored child history";
     const CONFIG_MODEL: &str = "provider/committed";
     const SPAWN_MODEL: &str = "provider/spawn";
 
@@ -566,8 +635,9 @@ mod tests {
             ..Default::default()
         });
         let mut snapshot = SessionJournal::from_session(&session).unwrap().snapshot();
-        Arc::make_mut(&mut snapshot.tool_outputs)
-            .insert(TOOL_ID.into(), Arc::new(ToolOutput::Plain(OUTPUT.into())));
+        snapshot
+            .calls
+            .insert_output(TOOL_ID, ToolOutput::Plain(OUTPUT.into()));
         snapshot.apply_to(&mut session).unwrap();
         app.set_session_fixture(&session);
         app.restore_display();
@@ -622,7 +692,7 @@ mod tests {
         let before = app.session_projection().state.to_vec();
         app.persist_input();
         assert!(app.refresh_session_projection());
-        assert_eq!(app.session_projection().draft(), Some(TRANSCRIPT));
+        assert_eq!(app.session_projection().draft(None), Some(TRANSCRIPT));
         assert_eq!(app.session_projection().state.to_vec(), before);
         assert_eq!(
             app.root_config().thinking,
@@ -701,60 +771,6 @@ mod tests {
     }
 
     #[test]
-    fn content_check_ignores_blank_root_but_keeps_folded_mode_and_children() {
-        let mut session = crate::AppSession::new(model_id(CONFIG_MODEL), "/tmp");
-        session.meta.mode = None;
-        assert!(!session_has_content(
-            &SessionJournal::from_session(&session).unwrap().projection()
-        ));
-        let root = AgentId::generate();
-        session.bind_root_id(root).unwrap();
-        let mut config = stored_config();
-        session.push_state(StoredStateRecord {
-            seq: 1,
-            agent: Some(root),
-            generation: 0,
-            change: StateChange::Config(config.clone()),
-        });
-        assert!(!session_has_content(
-            &SessionJournal::from_session(&session).unwrap().projection()
-        ));
-        config.mode.id = "plan".into();
-        session.push_state(StoredStateRecord {
-            seq: 2,
-            agent: Some(root),
-            generation: 0,
-            change: StateChange::Config(config.clone()),
-        });
-        assert!(session_has_content(
-            &SessionJournal::from_session(&session).unwrap().projection()
-        ));
-        config.mode.id = "build".into();
-        session.push_state(StoredStateRecord {
-            seq: 3,
-            agent: Some(root),
-            generation: 0,
-            change: StateChange::Config(config),
-        });
-        session.meta.mode = Some(super::StoredMode::Plan);
-        assert!(!session_has_content(
-            &SessionJournal::from_session(&session).unwrap().projection()
-        ));
-        let seq = session.next_state_seq();
-        let mut child = session.agents()[&root].clone();
-        child.id = AgentId::generate();
-        child.parent = Some(root);
-        child.depth = 1;
-        child.transcript_key = TRANSCRIPT.into();
-        child.created_seq = seq;
-        child.updated_seq = seq;
-        session.push_agent_revision(seq, child);
-        assert!(session_has_content(
-            &SessionJournal::from_session(&session).unwrap().projection()
-        ));
-    }
-
-    #[test]
     fn reactivated_agent_reuses_restored_transcript_tab() {
         const TRANSCRIPT: &str = "reactivated-child";
         let mut app = super::super::tests::test_app();
@@ -795,7 +811,7 @@ mod tests {
         assert!(!app.chats[index].is_finished());
     }
 
-    #[test_case::test_case(StoredAgentLifecycle::Open, DORMANT_AGENT_TEXT; "dormant")]
+    #[test_case::test_case(StoredAgentLifecycle::Open, STORED_CHILD_TEXT; "dormant")]
     #[test_case::test_case(StoredAgentLifecycle::Closed, CLOSED_AGENT_TEXT; "closed")]
     #[test_case::test_case(StoredAgentLifecycle::Retired, RETIRED_AGENT_TEXT; "retired")]
     fn restored_graph_tabs_use_durable_identity_and_parent(
@@ -803,7 +819,6 @@ mod tests {
         expected: &str,
     ) {
         const TRANSCRIPT: &str = "restored-child";
-        const CHILD_TEXT: &str = "stored child history";
         let mut app = super::super::tests::test_app();
         let root = app
             .session_projection()
@@ -826,7 +841,7 @@ mod tests {
         session.replace_journal_histories(
             &[(
                 child,
-                HistorySnapshot::new(vec![Message::user(CHILD_TEXT.into())]),
+                HistorySnapshot::new(vec![Message::user(STORED_CHILD_TEXT.into())]),
             )]
             .into(),
         );
@@ -836,6 +851,7 @@ mod tests {
         let index = app.agent_chat_index[&child];
         assert_eq!(app.chats[index].agent_id, Some(child));
         assert_eq!(app.chats[index].parent_agent_id, Some(root));
+        assert!(app.chats[index].is_finished());
         assert_eq!(app.chats[index].last_message_text(), expected);
         let info = SubagentInfo {
             agent_id: child,
@@ -850,13 +866,13 @@ mod tests {
         app.display_post(
             Some(&info),
             &Post {
-                text: CHILD_TEXT.into(),
+                text: STORED_CHILD_TEXT.into(),
                 level: Default::default(),
                 agent: None,
             },
         );
         assert!(app.chats[index].is_finished());
-        assert_eq!(app.chats[index].last_message_text(), CHILD_TEXT);
+        assert_eq!(app.chats[index].last_message_text(), STORED_CHILD_TEXT);
         assert!(app.session_projection().posts.is_empty());
         assert_eq!(app.agent_chat_index[&root], 0);
         assert!(app.queue.is_empty());

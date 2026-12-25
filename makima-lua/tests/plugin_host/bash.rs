@@ -49,17 +49,14 @@ const BACKGROUND_PROBE_OUTPUT: &str = "XY";
 
 const BACKGROUND_SLEEP_COMMAND: &str = "sleep 2; printf '%s%s\\n' X Y";
 
-fn background_bash_ctx(command: &str) -> (ToolContext, Arc<CallScope>) {
+fn background_bash_ctx() -> (ToolContext, Arc<CallScope>) {
     let mut ctx = makima_agent::tools::test_support::stub_ctx(&AgentMode::Build);
     ctx.config.rtk = false;
-    let scope = Arc::new(CallScope::new(
-        BACKGROUND_CALL_ID.into(),
-        Arc::from("bash"),
-        command.into(),
-        Some(AgentId::generate()),
-        &CancelToken::none(),
-        None,
-    ));
+    let call = ModelCall {
+        agent: Some(AgentId::generate()),
+        ..ModelCall::stub(BACKGROUND_CALL_ID, "bash")
+    };
+    let scope = Arc::new(CallScope::new(call, &CancelToken::none()));
     ctx.call = Some(Arc::clone(&scope));
     (ctx, scope)
 }
@@ -67,7 +64,7 @@ fn background_bash_ctx(command: &str) -> (ToolContext, Arc<CallScope>) {
 #[test]
 fn bash_background_moves_the_call_and_still_returns_its_output() {
     let (reg, _host) = builtins_host();
-    let (ctx, scope) = background_bash_ctx(BACKGROUND_PROBE_COMMAND);
+    let (ctx, scope) = background_bash_ctx();
     let output = exec_with_ctx(
         &reg,
         "bash",
@@ -88,7 +85,7 @@ fn bash_background_on_timeout_moves_the_call_instead_of_killing_it() {
         json_obj(json!({ "background_on_timeout": true })),
     );
     let (reg, _host) = builtins_host_with(&config);
-    let (ctx, scope) = background_bash_ctx(BACKGROUND_SLEEP_COMMAND);
+    let (ctx, scope) = background_bash_ctx();
     let reg = Arc::clone(&reg);
     let (tx, rx) = flume::bounded(1);
     let worker = std::thread::spawn(move || {
