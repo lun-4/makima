@@ -751,9 +751,15 @@ async fn load_session(
             Some(session) => session,
             None => {
                 let storage = params.storage.clone();
-                smol::unblock(move || StoredSession::load(id, &storage))
-                    .await
-                    .map_err(|error| session_open_error(id, OpenSessionError::Load(error)))?
+                smol::unblock(move || {
+                    let header = StoredSession::load_header(id, &storage)?;
+                    // Closing the live session first would leave the client
+                    // with none when the log cannot be read.
+                    header.check(&storage)?;
+                    Ok(header)
+                })
+                .await
+                .map_err(|error| session_open_error(id, OpenSessionError::Load(error)))?
             }
         };
         let state = seed
@@ -1166,6 +1172,7 @@ async fn install_session(
         option_projection_task,
     });
     bound.start(&session.handle);
+    session.handle.release_load_memory();
     option_snapshot
 }
 

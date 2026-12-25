@@ -134,8 +134,13 @@ struct Shared {
     dropped: AtomicBool,
     /// Messages of this turn that were taken out of the queue.
     taken_out: Mutex<Vec<SubmissionId>>,
+    /// Messages that a stop threw out of this turn, which goes on.
+    dropped_alone: Mutex<Vec<SubmissionId>>,
     /// Input that did not come from the user joined this turn.
     joined_by_others: AtomicBool,
+    /// A message joined this turn while it was live, so its sender waits for
+    /// the end of a turn that it did not start.
+    end_awaited: AtomicBool,
     event: Event,
 }
 
@@ -218,10 +223,23 @@ impl TurnTicket {
         self.shared.taken_out.lock_unpoisoned().push(message);
     }
 
-    /// Whether [`Self::was_dropped`] holds for {message}. One that was taken
-    /// out before belongs to whoever did that.
+    pub(super) fn drop_message(&self, message: SubmissionId) {
+        self.shared.dropped_alone.lock_unpoisoned().push(message);
+        self.shared.event.notify(usize::MAX);
+    }
+
+    /// Whether [`Self::was_dropped`] holds for {message}, with its turn or
+    /// alone. One that was taken out before belongs to whoever did that.
     pub fn has_dropped(&self, message: SubmissionId) -> bool {
-        self.was_dropped() && !self.shared.taken_out.lock_unpoisoned().contains(&message)
+        self.dropped_alone(message)
+            || (self.was_dropped() && !self.shared.taken_out.lock_unpoisoned().contains(&message))
+    }
+
+    fn dropped_alone(&self, message: SubmissionId) -> bool {
+        self.shared
+            .dropped_alone
+            .lock_unpoisoned()
+            .contains(&message)
     }
 
     pub(crate) fn mark_started(&self) {
@@ -242,6 +260,14 @@ impl TurnTicket {
         if *origin != TurnOrigin::User {
             self.shared.joined_by_others.store(true, Ordering::Release);
         }
+    }
+
+    pub(crate) fn await_end(&self) {
+        self.shared.end_awaited.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn end_awaited(&self) -> bool {
+        self.shared.end_awaited.load(Ordering::Acquire)
     }
 
     /// Whether only the user knows of this turn: it never ran, and nobody
@@ -289,13 +315,30 @@ impl TurnTicket {
     /// Waits exactly for this turn's outcome. Returns immediately when it is
     /// already resolved; wakes the moment the actor retains it. Cannot strand.
     pub async fn wait(&self) -> TurnOutcome {
+        self.wait_until(|| self.peek()).await
+    }
+
+    /// What [`Self::wait`] gives, or `None` once a stop threw {message} out of
+    /// the turn, which then ends without an answer to it.
+    pub async fn wait_for(&self, message: SubmissionId) -> Option<TurnOutcome> {
+        self.wait_until(|| {
+            if self.dropped_alone(message) {
+                Some(None)
+            } else {
+                self.peek().map(Some)
+            }
+        })
+        .await
+    }
+
+    async fn wait_until<T>(&self, ready: impl Fn() -> Option<T>) -> T {
         loop {
-            if let Some(outcome) = self.peek() {
-                return outcome;
+            if let Some(value) = ready() {
+                return value;
             }
             let listener = self.shared.event.listen();
-            if let Some(outcome) = self.peek() {
-                return outcome;
+            if let Some(value) = ready() {
+                return value;
             }
             listener.await;
         }

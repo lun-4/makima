@@ -17,10 +17,9 @@ use futures_lite::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use makima_config::StorageConfig;
 use makima_config::env::ClientEnv;
 use makima_config::project::{TrustAnswer, TrustQuestion};
-use makima_domain::id::MakimaId;
 use makima_domain::{LockExt, ModelPolicy};
 use makima_lua::session_host::SHUTDOWN_LIMIT;
-use makima_lua::{Frontend, Handover, WorkerAddress};
+use makima_lua::{Frontend, Handover, OpenSession, WorkerAddress};
 use makima_protocol::launch::Listening;
 use makima_providers::ModelId;
 use makima_ui::{Launcher, TabWorker, WorkerProcess, WorkerSetup};
@@ -54,7 +53,7 @@ pub(super) struct ProcessLauncher {
 /// The first worker, with what only that one decides.
 pub(super) struct FirstWorker {
     pub(super) worker: TabWorker,
-    pub(super) resumed: Option<MakimaId>,
+    pub(super) resumed: Option<OpenSession>,
     pub(super) cwd: PathBuf,
     pub(super) storage: StorageConfig,
     pub(super) env: ClientEnv,
@@ -97,7 +96,7 @@ impl ProcessLauncher {
             command.arg("--ask-trust");
         }
         let (ready, process) = self.start(command, ask_trust)?;
-        let (resumed, cwd, storage) = (ready.resumed, ready.cwd.clone(), ready.storage);
+        let (resumed, cwd, storage) = (ready.resumed.clone(), ready.cwd.clone(), ready.storage);
         let env = ready.env.clone();
         self.cwd.lock_unpoisoned().clone_from(&cwd);
         Ok(FirstWorker {

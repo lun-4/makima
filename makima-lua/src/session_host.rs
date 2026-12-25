@@ -485,6 +485,19 @@ impl SessionHost {
         let served = self.0.served.lock_unpoisoned();
         if let Some(session) = served.get(id).and_then(|served| served.session.as_ref()) {
             session.activate();
+            // The clients of a daemon draw a call when they need it, so no
+            // restore ends.
+            if self.custody().is_some_and(|custody| custody.is_daemons()) {
+                session.release_load_memory();
+            }
+        }
+    }
+
+    /// A client has drawn all of {id}.
+    pub(crate) fn drawn(&self, id: &str) {
+        let served = self.0.served.lock_unpoisoned();
+        if let Some(session) = served.get(id).and_then(|served| served.session.as_ref()) {
+            session.release_load_memory();
         }
     }
 

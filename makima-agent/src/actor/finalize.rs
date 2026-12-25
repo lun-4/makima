@@ -199,11 +199,6 @@ pub(super) fn retire_and_publish(
     settle_runner: bool,
     history_ready: bool,
 ) {
-    let presentation = admission
-        .event_sender
-        .as_ref()
-        .filter(|_| deliver)
-        .map(|sender| sender.with_identity_of(sender.identity().or(Some(admission.work))));
     if let TurnOutcome::Completed {
         measured_tip: Some(measured),
         context_size,
@@ -229,6 +224,17 @@ pub(super) fn retire_and_publish(
         inner
             .checkpoints
             .hit(ActorCheckpoint::AfterFinalizationRetire);
+        // A turn that no message started has no sender of its own. Retiring it
+        // closed its inbox, so nothing joins after this check.
+        let presentation = admission
+            .event_sender
+            .as_ref()
+            .or_else(|| {
+                let session = inner.context_event_sender.as_ref();
+                session.filter(|_| admission.ticket.end_awaited())
+            })
+            .filter(|_| deliver)
+            .map(|sender| sender.with_identity_of(sender.identity().or(Some(admission.work))));
         let terminal = ticket
             .as_ref()
             .and_then(|ticket| {

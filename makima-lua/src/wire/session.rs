@@ -796,6 +796,12 @@ impl<T> CallBufs<T> {
     fn observe(&mut self, agent: Option<AgentId>, event: &AgentEvent) {
         match event {
             AgentEvent::ToolDone(done) => self.finish((agent, done.call.id.clone())),
+            // What the tool drew and still draws is not for anybody any more.
+            AgentEvent::ToolBodyCleared { call } => {
+                let key = (agent, call.id.clone());
+                self.bufs.remove(&key);
+                self.warm.retain(|warm| *warm != key);
+            }
             AgentEvent::ToolMoved { call, .. } => {
                 for buf in self.bufs.values_mut() {
                     buf.moved |= buf.root == call.root;

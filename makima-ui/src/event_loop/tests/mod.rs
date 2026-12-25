@@ -70,7 +70,7 @@ use makima_providers::provider::Provider;
 use makima_providers::{Model, ProviderRegistry};
 use makima_storage::StorageError;
 use makima_storage::session_lock;
-use makima_storage::sessions::{SESSIONS_DIR, SessionError, SessionRecord};
+use makima_storage::sessions::{SESSIONS_DIR, SessionRecord};
 use makima_storage::store::StoreStatus;
 
 use crate::command_runtime::CommandRuntime;

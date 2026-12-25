@@ -599,6 +599,43 @@ impl ActorInner {
         .map_err(|error| ActorError::WorkAdmission(error.to_string()))
     }
 
+    /// Drops the user's messages from a turn which a cancel leaves waiting. The
+    /// log has to say so, or a restart would bring them back. Other agents
+    /// have a ticket for theirs, which the turn goes on to answer.
+    fn drop_user_input(&self, state: &mut ActorState, turn: TurnId) {
+        let generation = state.policy_generation;
+        let Some(inbox) = state.instructions.get_mut(&turn) else {
+            return;
+        };
+        let (dropped, kept): (VecDeque<_>, _) = inbox
+            .pending
+            .drain(..)
+            .partition(|entry| entry.provenance.origin == TurnOrigin::User);
+        inbox.pending = kept;
+        for entry in &dropped {
+            inbox.ticket.drop_message(entry.presentation.id);
+        }
+        if inbox.pending.is_empty() {
+            inbox.correlations.clear();
+        }
+        let dropped = dropped
+            .into_iter()
+            .filter_map(|entry| entry.journal_id)
+            .map(|id| JournalChange {
+                agent: Some(self.agent_id),
+                generation,
+                change: StateChange::JoinedInput {
+                    turn,
+                    id,
+                    input: None,
+                },
+            })
+            .collect();
+        if let Err(error) = self.commit_changes(dropped) {
+            warn!(%error, agent_id = %self.agent_id, %turn, "cancelled messages could not be journaled");
+        }
+    }
+
     /// A compaction that settled its request and was then rolled back leaves
     /// no pending request. While suspending the request is queued again so it
     /// runs after restart; otherwise it stays discarded like a failed one.
@@ -1130,14 +1167,12 @@ fn materialize(
             identity,
             ..
         } => {
-            if !state.delivery_runs.contains_key(&ticket.turn_id()) {
-                state
-                    .instructions
-                    .entry(ticket.turn_id())
-                    .or_insert_with(|| {
-                        inbox::InstructionInbox::new((*ticket).clone(), identity.presentation_id)
-                    });
-            }
+            state
+                .instructions
+                .entry(ticket.turn_id())
+                .or_insert_with(|| {
+                    inbox::InstructionInbox::new((*ticket).clone(), identity.presentation_id)
+                });
             if state
                 .instructions
                 .get(&ticket.turn_id())
@@ -1757,24 +1792,42 @@ impl AgentActorHandle {
         self.inner.agent_id
     }
 
-    /// Any admitted turn whose ticket has not resolved, including one retired
-    /// but still publishing its delivery.
-    pub(crate) fn unsettled_ticket(&self) -> Option<TurnTicket> {
-        let active = self
-            .inner
-            .tickets
-            .lock_unpoisoned()
-            .values()
-            .find(|ticket| ticket.peek().is_none())
-            .cloned();
-        active.or_else(|| {
-            self.inner
-                .retained_tickets
-                .lock_unpoisoned()
-                .values()
-                .find(|ticket| ticket.peek().is_none())
-                .cloned()
-        })
+    /// Any admitted turn that settles without the user: its ticket has not
+    /// resolved, and no input hold keeps it waiting. This includes a turn
+    /// retired but still publishing its delivery.
+    pub(crate) fn unheld_ticket(&self) -> Option<TurnTicket> {
+        let unsettled = |tickets: &Mutex<HashMap<TurnId, TurnTicket>>| {
+            let tickets = tickets.lock_unpoisoned();
+            let unsettled = tickets.values().filter(|ticket| ticket.peek().is_none());
+            unsettled.cloned().collect::<Vec<_>>()
+        };
+        // A turn that ends moves from the first map to the second.
+        let mut tickets = unsettled(&self.inner.tickets);
+        tickets.extend(unsettled(&self.inner.retained_tickets));
+        let state = self.inner.state.lock_unpoisoned();
+        tickets
+            .into_iter()
+            .find(|ticket| !state.holds_turn(&self.inner.queue, ticket))
+    }
+
+    /// Resolves once {ticket} has settled or an input hold keeps its turn
+    /// waiting for the user.
+    pub(crate) async fn settled_or_held(&self, ticket: &TurnTicket) {
+        let held = async {
+            loop {
+                let changed = self.inner.policy_changed.listen();
+                if self
+                    .inner
+                    .state
+                    .lock_unpoisoned()
+                    .holds_turn(&self.inner.queue, ticket)
+                {
+                    return;
+                }
+                changed.await;
+            }
+        };
+        futures_lite::future::or(async { drop(ticket.wait().await) }, held).await;
     }
 
     /// Whether settled turns are published to the recorded parent's inbox.
@@ -2291,6 +2344,7 @@ impl AgentActorHandle {
                     (accepts(inbox) && inbox.submit_operation == last).then_some(*id)
                 })
             })
+            .filter(|id| !state.is_cancelling(*id))
     }
 
     fn join_or_admit(
@@ -2399,6 +2453,7 @@ impl AgentActorHandle {
                 }
                 inbox.ticket.note_joined(&options.provenance.origin);
                 let message = presentation.id;
+                inbox.ticket.await_end();
                 inbox.pending.push_back(inbox::InstructionEntry {
                     journal_id,
                     presentation,

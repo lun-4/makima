@@ -2,13 +2,15 @@
 //! nothing behind.
 
 use std::fs;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use makima_agent::actor::ConfigChange;
+use makima_agent::memory::LONG_SESSION_BYTES;
 use makima_agent::permissions::{PermissionAnswer, PermissionCheck};
 use makima_agent::plan_state::content_sha256;
 use makima_agent::session::OpenSessionError;
 use makima_agent::session::writer::StoredSession;
+use makima_agent::test_util::{GateCall, GateStore};
 use makima_agent::{AgentId, AgentMode, ModeDef, ModeId, SessionMailbox, TurnId};
 use makima_config::{DEFAULT_COMPACTION_STRATEGY, ToolKey};
 use makima_domain::id::MakimaId;
@@ -18,22 +20,27 @@ use makima_protocol::session::SESSION_REFUSED_CODE as REFUSED_CODE;
 use makima_protocol::session::{OpenParams, OpenReason, OpenSession};
 use makima_providers::model::FastSupport;
 use makima_providers::{ContentBlock, Message, ModelId, Role};
+use makima_storage::StateDir;
 use makima_storage::StorageError;
 use makima_storage::plans::{
     ApprovedPlan, PLAN_STATE_KEY, PLAN_STATE_VERSION, PlanEntry, PlanSlot,
 };
 use makima_storage::session_lock::ResumeBlock;
 use makima_storage::session_state::{StateChange, StoredStateRecord, StoredTurnOrigin};
-use makima_storage::sessions::{HistorySnapshot, SessionError};
+use makima_storage::sessions::{HistorySnapshot, SessionError, journal_records};
 use makima_storage::store::fault::FaultStore;
 use makima_storage::store::{RecordIn, StoreError, StoreStatus, install};
 use serde_json::json;
 use test_case::test_case;
 
 use super::super::lock::claim_lock;
-use super::super::open::{OPEN_PANICKED, Refusal, load_failure, reopen};
+use super::super::open::{LOAD_SESSION_FAILED, OPEN_PANICKED, Refusal, load_failure, reopen};
 use super::super::runtime::{ProviderSource, SessionRuntime, publish_claimed};
-use super::{Fixture, PROVIDER, STARTUP_MODEL, prepared, push_root_config, release, root_config};
+use super::handover::{NoDaemon, link};
+use super::{
+    Fixture, PROVIDER, STARTUP_MODEL, claim_as_another_process, prepared, push_root_config,
+    release, root_config,
+};
 use crate::provider_usage::ProviderSlot;
 use crate::session_control::reserve_config_change;
 use crate::test_support::block_on_bounded;
@@ -312,7 +319,11 @@ fn why_a_session_did_not_open_crosses_as_it_always_did(error: OpenSessionError, 
         (sent.code, sent.message.as_str()),
         (code, refusal.message.as_str())
     );
-    assert_eq!(Refusal::from(sent), refusal);
+    let known_here = Refusal {
+        unreadable: false,
+        ..refusal
+    };
+    assert_eq!(Refusal::from(sent), known_here);
 }
 
 #[test]
@@ -682,4 +693,129 @@ fn only_a_session_that_somebody_counts_on_is_saved_at_once(is_named: bool) {
     let writer = fixture.live(id, |runtime| runtime.checkpoint.clone());
     block_on_bounded(writer.settle()).unwrap();
     assert_eq!(StoredSession::load(id, &fixture.storage).is_ok(), is_named);
+}
+
+/// Records a change that only a later makima knows, so the log of {id} cannot
+/// be loaded.
+fn append_unreadable_record(storage: &StateDir, id: MakimaId) {
+    const UNKNOWN_CHANGE: &str = r#"{"t":"state","d":{"seq":99,"agent":null,"generation":0,"change":{"kind":"from_later"}}}"#;
+    let store = storage.store().unwrap();
+    let lease = claim_lock(storage, &id).unwrap();
+    let id = id.to_string();
+    let head = store.journal_head(&id).unwrap().unwrap();
+    let records = journal_records(UNKNOWN_CHANGE.as_bytes()).unwrap();
+    store
+        .append(lease.lease(), &id, head.next_ord, records)
+        .unwrap();
+    lease.release().unwrap();
+}
+
+fn open_as(
+    fixture: &Fixture,
+    session: OpenSession,
+    reason: OpenReason,
+) -> Result<MakimaId, Refusal> {
+    let opened = fixture.host.open(OpenParams {
+        session,
+        reason,
+        in_place_of: None,
+        beside: None,
+        previous: None,
+    });
+    block_on_bounded(opened).map(|opened| opened.session_id)
+}
+
+#[test_case(OpenReason::Tab; "a_tab")]
+#[test_case(OpenReason::Planning; "the_planning_session")]
+fn unreadable_session_says_that_it_failed_to_load(reason: OpenReason) {
+    let fixture = Fixture::new();
+    let id = fixture.saved_blank().id;
+    append_unreadable_record(&fixture.storage, id);
+    let refusal = open_as(&fixture, OpenSession::Stored { id }, reason).unwrap_err();
+    assert!(
+        refusal.message.starts_with(LOAD_SESSION_FAILED),
+        "{refusal:?}"
+    );
+}
+
+/// `-l` must not lock the user out when this build cannot read the last
+/// session. Asking for a session by its id reports the reason.
+#[test_case(true; "last_session")]
+#[test_case(false; "session_by_id")]
+fn startup_on_an_unreadable_session(last: bool) {
+    let fixture = Fixture::new();
+    let id = fixture.saved_blank().id;
+    append_unreadable_record(&fixture.storage, id);
+    let session = if last {
+        OpenSession::Latest { id }
+    } else {
+        OpenSession::Stored { id }
+    };
+    let opened = open_as(&fixture, session, OpenReason::Startup);
+    if last {
+        assert_ne!(opened.unwrap(), id);
+    } else {
+        assert!(opened.unwrap_err().unreadable);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Refused {
+    OpenElsewhere,
+    StoreGone,
+}
+
+/// Only a log that cannot be read is worth a new session. For any other
+/// reason the last one is still there, and the user has to know why it did
+/// not open.
+#[test_case(Refused::OpenElsewhere; "open_elsewhere")]
+#[test_case(Refused::StoreGone; "store_gone")]
+fn last_session_that_is_refused_starts_no_other(refused: Refused) {
+    let fixture = Fixture::new();
+    let id = fixture.saved_blank().id;
+    let inner = fixture.storage.store().unwrap();
+    let fault = Arc::new(FaultStore::new(Arc::clone(&inner)));
+    match refused {
+        Refused::OpenElsewhere => drop(claim_as_another_process(&fixture.storage, id)),
+        Refused::StoreGone => fault.fail_reads(Some(StoreError::Disconnected)),
+    }
+    let claimed = Arc::new(Mutex::new(Vec::new()));
+    let claims = Arc::clone(&claimed);
+    let gate = GateStore::new(fault, move |call| {
+        if let GateCall::Claim(id) = call {
+            claims.lock_unpoisoned().push(id.to_owned());
+        }
+        Ok(())
+    });
+    install(&fixture.storage, Arc::new(gate));
+    let opened = open_as(&fixture, OpenSession::Latest { id }, OpenReason::Startup);
+    install(&fixture.storage, inner);
+    let refusal = opened.unwrap_err();
+    match refused {
+        Refused::OpenElsewhere => assert!(refusal.busy, "{refusal:?}"),
+        Refused::StoreGone => assert!(refusal.disconnected, "{refusal:?}"),
+    }
+    assert_eq!(*claimed.lock_unpoisoned(), [id.to_string()]);
+}
+
+/// The clients of a daemon do not say when they have drawn a session.
+#[test_case(true; "in_the_daemon")]
+#[test_case(false; "in_a_terminal")]
+fn a_worker_of_the_daemon_gives_load_memory_back_at_once(is_daemons: bool) {
+    let fixture = Fixture::new();
+    let mut session = fixture.blank();
+    session.push_message(Message::user("x".repeat(LONG_SESSION_BYTES)));
+    session.save(&fixture.storage).unwrap();
+    let custody = link(&fixture, Arc::new(NoDaemon), |_| {});
+    if is_daemons {
+        custody.owner_came();
+    }
+    let opened = open_as(
+        &fixture,
+        OpenSession::Stored { id: session.id },
+        OpenReason::Startup,
+    );
+    fixture.host.activate(&opened.unwrap().to_string());
+    let left = fixture.live(session.id, |runtime| runtime.session.release_load_memory());
+    assert_eq!(left, !is_daemons);
 }

@@ -146,8 +146,16 @@ impl AgentActorHandle {
         state.stop_tools("cancelled");
         state.cancel_prepared_where(|turn| turn.is_some());
         let turn_id = Self::mark_cancelled(state);
-        let deliveries: HashSet<_> = state.delivery_runs.keys().copied().collect();
+        let deliveries: HashSet<_> = state
+            .delivery_runs
+            .keys()
+            .copied()
+            .filter(|id| Some(*id) != turn_id)
+            .collect();
         state.cut_inboxes(|id| !deliveries.contains(&id));
+        for id in &deliveries {
+            self.inner.drop_user_input(state, *id);
+        }
         state.cancellation_generation = state.cancellation_generation.wrapping_add(1);
         let deferred = state.drain_work_except(|work| match work {
             ActorOperation::Turn { ticket, .. } => deliveries.contains(&ticket.turn_id()),

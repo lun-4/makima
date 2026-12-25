@@ -484,6 +484,20 @@ impl TurnPermitLease {
             .register_turn_wait(current, self, child_id, ticket, timeout)
     }
 
+    /// Like [`Self::observe_descendant`], but the wait also ends when an input
+    /// hold keeps the turn waiting for the user.
+    pub(crate) fn observe_unheld_descendant(
+        &self,
+        current: &CurrentManagedTurn,
+        child_id: AgentId,
+        ticket: TurnTicket,
+    ) -> Result<ManagedWait<()>, super::ManagerError> {
+        current
+            .token
+            .manager
+            .register_unheld_turn_wait(current, self, child_id, ticket)
+    }
+
     /// Wait for a descendant's compaction, lending this lease's permit while
     /// it runs.
     pub fn observe_compaction(

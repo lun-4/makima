@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use makima_agent::cancel::CancelToken;
 use makima_agent::prompt::{PromptId, Slot};
-use makima_agent::tools::hook::{Authority, HookStage};
+use makima_agent::tools::hook::{Authority, HookStage, Layers};
 use makima_agent::{AgentId, AgentRef};
 use mlua::RegistryKey;
 
@@ -72,6 +72,12 @@ pub const WARM_TOOL_CAP: usize = 32;
 pub(crate) fn next_command_generation() -> u64 {
     NEXT_COMMAND_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
+/// Once the watchdog has left this much waiting out of one
+/// [`KILL_GRACE`](luau_host::KILL_GRACE), it counts all time again. It cannot
+/// tell a native call that waits from one that works, so without an end a loop
+/// of slow ones would hold the Lua thread for minutes. The host waits as long
+/// for a cancelled handler that parks.
+const MAX_FORGIVEN_WAIT: Duration = async_task::CANCEL_ABANDON_AFTER;
 pub(crate) const ASYNC_RUN_DEFAULT_DEADLINE: Duration = Duration::from_secs(60);
 /// Upper bound for `makima.timer.set` seconds values: `f64::MAX` seconds
 /// would panic in `Duration::from_secs_f64`.
@@ -115,6 +121,8 @@ pub(crate) struct HookRun {
     /// does not outlive the call it filters.
     pub cancel: CancelToken,
     pub deadline: Instant,
+    /// Plugins that must still have a layer on {slot}.
+    pub promised: Layers,
     pub caller: Option<AgentRef>,
     pub value: Value,
     pub call: Value,

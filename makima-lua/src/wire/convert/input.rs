@@ -261,15 +261,14 @@ pub(in crate::wire) async fn prompt_result(
     ticket: &TurnTicket,
     message: SubmissionId,
 ) -> Result<PromptResult, RpcError> {
-    let outcome = ticket.wait().await;
-    let stop_reason = match outcome {
-        TurnOutcome::Completed { reason, .. } => match reason {
+    let stop_reason = match ticket.wait_for(message).await {
+        None | Some(TurnOutcome::Cancelled { .. }) => StopReason::Cancelled,
+        Some(TurnOutcome::Completed { reason, .. }) => match reason {
             DoneReason::EndTurn | DoneReason::Compact => StopReason::EndTurn,
             DoneReason::MaxTokens => StopReason::MaxTokens,
             DoneReason::MaxTurns => StopReason::MaxTurnRequests,
         },
-        TurnOutcome::Cancelled { .. } => StopReason::Cancelled,
-        TurnOutcome::Failed { failure, .. } => {
+        Some(TurnOutcome::Failed { failure, .. }) => {
             return Err(RpcError::new(INTERNAL_ERROR, failure.user_message));
         }
     };

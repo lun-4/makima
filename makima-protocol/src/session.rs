@@ -49,6 +49,11 @@ pub enum OpenSession {
     Stored {
         id: MakimaId,
     },
+    /// The last session, as [`Self::Stored`], or a new one when its log cannot
+    /// be read.
+    Latest {
+        id: MakimaId,
+    },
     /// One that a client had open before it was worth saving. It goes on from
     /// `records`, unless the store has it by now.
     Unsaved {

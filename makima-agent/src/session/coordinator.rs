@@ -915,6 +915,14 @@ impl SessionCoordinatorHandle {
         })
     }
 
+    /// One try at the option lease for a change that waits its turn. A closed
+    /// session is an error here even while its lease is held, since Busy sends
+    /// the change back to waiting for a release it can no longer see.
+    fn try_lease(&self) -> Result<SessionOptionsReservation, ConfigChangeError> {
+        self.ensure_live()?;
+        Ok(self.reserve_options()?)
+    }
+
     pub fn reserve_transaction(
         &self,
         publication: CheckpointPublication,
@@ -1012,12 +1020,10 @@ impl SessionCoordinatorHandle {
             .lock_unpoisoned()
             .clone()
             .filter(|binding| binding.agent.actor().is_ok());
-        Ok(match binding {
-            Some(binding) => {
-                reserve_in_turn(&binding.agent, || Ok(self.reserve_options()?)).await?
-            }
-            None => self.reserve_options()?,
-        })
+        match binding {
+            Some(binding) => reserve_in_turn(&binding.agent, || self.try_lease()).await,
+            None => self.try_lease(),
+        }
     }
 
     async fn send_set_option(
@@ -1242,7 +1248,7 @@ impl SessionCoordinatorHandle {
             Arc::new(validate);
         let reservation = reserve_in_turn_for_actor(actor.clone(), || {
             validate()?;
-            Ok(self.reserve_options()?)
+            self.try_lease()
         })
         .await?;
         validate()?;

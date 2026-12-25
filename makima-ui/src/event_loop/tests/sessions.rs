@@ -5,6 +5,7 @@ use makima_domain::{ModelSelectionPatch, ModelSettingsPatch};
 use makima_lua::{CloseReason, OpenParams, OpenReason, OpenSession};
 use makima_providers::PreparedProvider;
 use makima_storage::session_state::{StoredCall, StoredCallOp};
+use makima_storage::sessions::SessionError;
 use makima_storage::store::fault::FaultStore;
 use makima_storage::store::install;
 use test_case::test_case;

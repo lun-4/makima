@@ -447,6 +447,11 @@ impl HostBridge {
                     branches: &self.branches,
                     handover: self.handover.clone(),
                 };
+                for session in &sessions {
+                    if !session.view.restoring {
+                        self.sessions.drawn(&session.view.session_id);
+                    }
+                }
                 self.views.publish(host, sessions, &self.calls, &facts);
                 self.select_agent();
             }

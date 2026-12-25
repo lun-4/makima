@@ -896,6 +896,7 @@ export type SessionEnd =
 export type OpenSession =
   | { type: "new"; model?: ModelId; id?: MakimaId }
   | { type: "stored"; id: MakimaId }
+  | { type: "latest"; id: MakimaId }
   | { type: "unsaved"; id: MakimaId; records: Array<string> }
   | { type: "linked"; id: MakimaId };
 

@@ -55,6 +55,7 @@ pub mod command;
 pub mod config_change;
 pub mod context;
 pub mod diff;
+pub mod memory;
 pub mod permissions;
 pub mod plan_state;
 pub mod prompt;

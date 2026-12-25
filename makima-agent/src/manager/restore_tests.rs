@@ -44,13 +44,13 @@ use super::{
 };
 use crate::SubmitWhen;
 use crate::{
-    ActorBackend, ActorLifecycle, AgentId, AgentInput, AgentMode, BackendResult, DoneReason,
-    History, HistorySnapshot, ModeDef, ModeId, ModeRegistry, ReasonedCancelToken, RunSettings,
-    TurnCancellationReason, TurnContext, TurnId, TurnOutcome, WorkKind,
+    ActorBackend, ActorLifecycle, ActorStatus, AgentId, AgentInput, AgentMode, BackendResult,
+    DoneReason, History, HistorySnapshot, ModeDef, ModeId, ModeRegistry, ReasonedCancelToken,
+    RunSettings, TurnCancellationReason, TurnContext, TurnId, TurnOutcome, WorkKind,
     actor::{
         ActiveCancel, ActorCheckpoint, ActorHistory, AgentActorHandle, ChildDelivery,
         EffectiveAgentConfig, TurnAdmissionOptions, TurnOrigin, TurnProvenance, TurnResult,
-        graph_quiescence_barrier,
+        TurnTicket, graph_quiescence_barrier,
     },
     agent::{PromptSlotSource, TurnSetup},
     journal::{
@@ -3646,6 +3646,48 @@ fn admit(journal: &SessionJournal, agent: AgentId, origin: StoredTurnOrigin) -> 
     turn
 }
 
+fn admit_held(
+    journal: &SessionJournal,
+    agent: AgentId,
+    origin: StoredTurnOrigin,
+    every_origin: bool,
+) -> TurnId {
+    let turn = admit(journal, agent, origin);
+    let hold = StateChange::InputHold {
+        held: true,
+        every_origin,
+    };
+    commit_changes(journal, agent, [hold]);
+    turn
+}
+
+fn queue_from(actor: &AgentActorHandle, origin: TurnOrigin) -> TurnTicket {
+    let options = TurnAdmissionOptions {
+        when: SubmitWhen::Queue,
+        provenance: TurnProvenance {
+            origin,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let input = AgentInput::new(String::new(), Vec::new());
+    actor.submit(input, None, String::new(), options).unwrap()
+}
+
+/// Brings {id} back as a child that reports to its parent.
+async fn activate(
+    manager: &AgentManagerHandle,
+    id: AgentId,
+    backend: impl ActorBackend + 'static,
+) -> AgentActorHandle {
+    manager
+        .ensure_resident_with(id, |_| async { Ok(reporting(backend)) })
+        .await
+        .unwrap()
+        .actor()
+        .unwrap()
+}
+
 fn child_of(parent: &StoredAgentRecord, spec: StoredAgentSpec) -> StoredAgentRecord {
     StoredAgentRecord {
         depth: parent.depth + 1,
@@ -3654,7 +3696,7 @@ fn child_of(parent: &StoredAgentRecord, spec: StoredAgentSpec) -> StoredAgentRec
     }
 }
 
-fn reporting(backend: MockBackend) -> ResidentAgent {
+fn reporting(backend: impl ActorBackend + 'static) -> ResidentAgent {
     ResidentAgent {
         backend: Box::new(backend),
         initialize: Some(Box::new(|initialization: ResidentInitialization| {
@@ -3678,8 +3720,8 @@ struct JoiningParent {
 
 impl JoiningParent {
     async fn start(manager: &AgentManagerHandle, id: AgentId) -> Self {
-        let (waiting, waits) = flume::bounded(1);
-        let (joined, reports) = flume::bounded(1);
+        let (waiting, waits) = flume::unbounded();
+        let (joined, reports) = flume::unbounded();
         let backend = MockBackend::STRICT.with_turn(move |_, context, _, _| {
             let (waiting, joined) = (waiting.clone(), joined.clone());
             Box::pin(async move {
@@ -3773,25 +3815,200 @@ fn a_restored_parent_waits_for_a_child_that_is_not_back_yet(fail: bool, held: bo
 }
 
 /// Held input waits for the user, so nothing brings a report for it. A parent
-/// that waited for it would hang when the child cannot come back.
-#[test_case(StoredTurnOrigin::User, false; "from_the_user")]
-#[test_case(StoredTurnOrigin::Plugin, true; "from_every_origin")]
-fn a_restored_parent_does_not_wait_for_held_input(origin: StoredTurnOrigin, every_origin: bool) {
+/// that waited for it would hang, whether or not the child is back.
+#[test_case(StoredTurnOrigin::User, false, false; "from_the_user")]
+#[test_case(StoredTurnOrigin::Plugin, true, false; "from_every_origin")]
+#[test_case(StoredTurnOrigin::User, false, true; "from_the_user_of_a_child_that_is_back")]
+#[test_case(StoredTurnOrigin::Plugin, true, true; "from_every_origin_of_a_child_that_is_back")]
+fn a_restored_parent_does_not_wait_for_held_input(
+    origin: StoredTurnOrigin,
+    every_origin: bool,
+    back: bool,
+) {
     smol::block_on(async {
         let [root, mut parent, ..] = records();
         parent.spec = Some(reporting_spec());
         let child = child_of(&parent, reporting_spec());
         let journal = journal(&[root, parent.clone(), child.clone()]);
         admit(&journal, parent.id, StoredTurnOrigin::Plugin);
-        admit(&journal, child.id, origin);
-        let hold = StateChange::InputHold {
-            held: true,
-            every_origin,
-        };
-        commit_changes(&journal, child.id, [hold]);
+        admit_held(&journal, child.id, origin, every_origin);
         let manager = restore(&journal, AgentLimits::default()).unwrap();
+        if back {
+            activate(&manager, child.id, completing_backend()).await;
+        }
         let waiting = JoiningParent::start(&manager, parent.id).await;
         assert_eq!(waiting.reports().await, 0);
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+    });
+}
+
+/// Fails each turn and compaction once {fail} says so, and then holds what the
+/// user has queued behind it.
+struct FailingWork {
+    fail: flume::Receiver<()>,
+}
+
+impl ActorBackend for FailingWork {
+    fn hold_input_after_failure(&self) -> bool {
+        true
+    }
+
+    fn run_turn<'a>(
+        &'a mut self,
+        _: ActorHistory<'a>,
+        _: TurnContext,
+        _: AgentInput,
+        _: WorkKind,
+    ) -> BoxFuture<'a, BackendResult> {
+        Box::pin(async {
+            self.fail.recv_async().await.unwrap();
+            BackendResult::SetupFailed(None)
+        })
+    }
+
+    fn run_compact<'a>(
+        &'a mut self,
+        _: ActorHistory<'a>,
+        _: TurnContext,
+        _: Option<&'a str>,
+    ) -> BoxFuture<'a, BackendResult> {
+        Box::pin(async {
+            self.fail.recv_async().await.unwrap();
+            BackendResult::compacted(CompactionOutcome::failed(INITIALIZATION_ERROR))
+        })
+    }
+}
+
+/// The hold can also arrive while the parent waits. Behind a compaction the
+/// message that is held later is the only turn the parent can wait for, so the
+/// hold has to end that very wait.
+#[test_case(false, 1; "after_a_failed_turn")]
+#[test_case(true, 0; "after_a_failed_compaction")]
+fn a_hold_ends_the_wait_of_a_parent(compact: bool, reports: usize) {
+    smol::block_on(async {
+        let [root, mut parent, ..] = records();
+        parent.spec = Some(reporting_spec());
+        let child = child_of(&parent, reporting_spec());
+        let journal = journal(&[root, parent.clone(), child.clone()]);
+        admit(&journal, parent.id, StoredTurnOrigin::Plugin);
+        let manager = restore(&journal, AgentLimits::default()).unwrap();
+        let (fail, failed) = flume::bounded(1);
+        let actor = activate(&manager, child.id, FailingWork { fail: failed }).await;
+        if compact {
+            actor.push_compact(0, None).unwrap();
+        } else {
+            queue_from(&actor, TurnOrigin::Plugin);
+        }
+        let held = queue_from(&actor, TurnOrigin::User);
+        let waiting = JoiningParent::start(&manager, parent.id).await;
+        assert!(waiting.waits.recv_async().await.unwrap());
+
+        fail.send(()).unwrap();
+        assert_eq!(waiting.reports().await, reports);
+        assert!(actor.input_held());
+        assert!(held.peek().is_none());
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+    });
+}
+
+/// After a failure, a hold keeps back only turns of the user that have not
+/// started. The parent still waits for one that runs, and for one of a plugin
+/// that waits behind a compaction. The failure here is a refused admission.
+#[test_case(TurnOrigin::Plugin, false; "running_turn_of_a_plugin")]
+#[test_case(TurnOrigin::User, false; "running_turn_of_the_user")]
+#[test_case(TurnOrigin::Plugin, true; "queued_turn_of_a_plugin")]
+fn a_parent_waits_for_the_other_turn_of_a_child_that_holds_input(
+    origin: TurnOrigin,
+    compact: bool,
+) {
+    smol::block_on(async {
+        let [root, mut parent, ..] = records();
+        parent.spec = Some(reporting_spec());
+        let child = child_of(&parent, reporting_spec());
+        let journal = journal(&[root, parent.clone(), child.clone()]);
+        admit(&journal, parent.id, StoredTurnOrigin::Plugin);
+        let manager = restore(&journal, AgentLimits::default()).unwrap();
+        let (fail, failed) = flume::unbounded();
+        let actor = activate(&manager, child.id, FailingWork { fail: failed }).await;
+        if compact {
+            actor.push_compact(0, None).unwrap();
+        }
+        let other = queue_from(&actor, origin);
+        poll_until(HANG_GUARD, || {
+            (actor.status() != ActorStatus::Idle).then_some(())
+        })
+        .await
+        .unwrap();
+        let held = queue_from(&actor, TurnOrigin::User);
+        let refused = TurnAdmissionOptions {
+            when: SubmitWhen::Queue,
+            policy_constraint: Some(Arc::new(|_| Err(INITIALIZATION_ERROR.into()))),
+            ..Default::default()
+        };
+        let input = AgentInput::new(String::new(), Vec::new());
+        let refused = actor.submit(input, None, String::new(), refused).unwrap();
+        refused.wait().await;
+        assert!(actor.input_held());
+        let waiting = JoiningParent::start(&manager, parent.id).await;
+        assert!(waiting.waits.recv_async().await.unwrap());
+        assert!(waiting.reports.is_empty());
+
+        for _ in 0..1 + usize::from(compact) {
+            fail.send(()).unwrap();
+        }
+        assert_eq!(waiting.reports().await, 2);
+        assert!(other.peek().is_some());
+        assert!(actor.input_held());
+        assert!(held.peek().is_none());
+        assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
+    });
+}
+
+/// The next message of the user releases the held one, and both report once: in
+/// the turn of the parent while that still waits for another child, and in a
+/// later turn when it has ended.
+#[test_case(true; "while_the_parent_waits_for_another_child")]
+#[test_case(false; "after_the_parent_has_ended")]
+fn released_input_reports_once(parent_waits: bool) {
+    smol::block_on(async {
+        let [root, mut parent, ..] = records();
+        parent.spec = Some(reporting_spec());
+        let [child, other] = [(); 2].map(|()| child_of(&parent, reporting_spec()));
+        let journal = journal(&[root, parent.clone(), child.clone(), other.clone()]);
+        admit(&journal, parent.id, StoredTurnOrigin::Plugin);
+        let held = admit_held(&journal, child.id, StoredTurnOrigin::User, false);
+        let manager = restore(&journal, AgentLimits::default()).unwrap();
+        let actor = activate(&manager, child.id, completing_backend()).await;
+        let (fail, failed) = flume::bounded(1);
+        let other = activate(&manager, other.id, FailingWork { fail: failed }).await;
+        let mut reporting = vec![held];
+        if parent_waits {
+            reporting.push(queue_from(&other, TurnOrigin::Plugin).turn_id());
+        }
+        let waiting = JoiningParent::start(&manager, parent.id).await;
+        assert_eq!(waiting.waits.recv_async().await.unwrap(), parent_waits);
+        if !parent_waits {
+            assert_eq!(waiting.reports().await, 0);
+            let actor = manager.actor(parent.id).unwrap();
+            actor.latest_ticket().unwrap().wait().await;
+        }
+
+        reporting.push(queue_from(&actor, TurnOrigin::User).turn_id());
+        fail.send(()).unwrap();
+        let mut reports = waiting.reports().await;
+        if parent_waits {
+            assert_eq!(reports, reporting.len());
+        }
+        while reports < reporting.len() {
+            reports += waiting.reports().await;
+        }
+        manager.wait_settled().await;
+        assert_eq!(reports, reporting.len());
+        assert!(waiting.reports.is_empty());
+        let view = journal.snapshot().fold().unwrap();
+        let deliveries = &view.scopes[&Some(parent.id)].deliveries;
+        assert_eq!(deliveries.len(), reporting.len());
+        assert!(deliveries.keys().all(|(_, turn)| reporting.contains(turn)));
         assert!(manager.shutdown(HANG_GUARD).await.timed_out.is_empty());
     });
 }

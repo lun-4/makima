@@ -4429,6 +4429,351 @@ impl Provider for ToolRoundProvider {
     }
 }
 
+/// The report of a subagent starts a turn of the main agent. What the user
+/// types while that turn works reaches its next request, after the results of
+/// its tools.
+#[test]
+fn a_message_reaches_the_next_request_of_the_turn_of_a_child_report() {
+    const REPORT: &str = "report of the subagent";
+    const MESSAGE: &str = "typed while the report is handled";
+    smol::block_on(async {
+        let (streaming_tx, streaming) = flume::unbounded();
+        let (release_stream, stream_released) = flume::unbounded();
+        let (sent_tx, sent) = flume::unbounded();
+        let provider: Arc<dyn Provider> = Arc::new(ToolRoundProvider {
+            streaming: streaming_tx,
+            release: stream_released,
+            sent: sent_tx,
+            calls: AtomicUsize::new(0),
+        });
+        let mut params = interactive_params(MakimaId::generate(), Vec::new());
+        params.session_id = None;
+        params.config.auto_compact = false;
+        let handle = spawn_nonpersistent_with_binding(
+            params,
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
+            None,
+        );
+        let root = bounded(handle.initialized_root()).await.unwrap();
+        let actor = root.actor().unwrap();
+        actor.receive_report(REPORT).unwrap();
+        bounded(streaming.recv_async()).await.unwrap();
+        let turn = actor.latest_ticket().unwrap();
+
+        let input = AgentInput::new(MESSAGE.into(), Vec::new());
+        let ticket = bounded(handle.input_tx.admit(input)).await.unwrap();
+        assert_eq!(ticket.turn_id(), turn.turn_id());
+        release_stream.send(()).unwrap();
+
+        let request = bounded(sent.recv_async()).await.unwrap();
+        let [report, _, tool_result, message] = &request[..] else {
+            panic!("{request:?}");
+        };
+        assert!(report.is_observation());
+        assert!(report.first_text_content().unwrap().contains(REPORT));
+        assert!(matches!(
+            tool_result.content[..],
+            [ContentBlock::ToolResult { .. }]
+        ));
+        assert_eq!(message.display_text.as_deref(), Some(MESSAGE));
+        assert!(matches!(
+            bounded(turn.wait()).await,
+            TurnOutcome::Completed { .. }
+        ));
+        bounded(actor.runtime_barrier()).await.unwrap();
+        assert!(sent.is_empty(), "one turn answers both");
+        bounded(handle.task.cancel()).await;
+    });
+}
+
+/// A stop of the whole session keeps what the user said to the turn it ends, and
+/// nobody goes on before the user writes again.
+#[test_case(true; "turn_of_a_report")]
+#[test_case(false; "turn_of_a_user")]
+fn a_stop_keeps_the_message_that_joined_the_turn(report: bool) {
+    const REPORT: &str = "report of the subagent";
+    const MESSAGE: &str = "typed before the stop";
+    smol::block_on(async {
+        let (streaming_tx, streaming) = flume::unbounded();
+        let (_release_stream, stream_released) = flume::unbounded();
+        let (sent_tx, requests) = flume::unbounded();
+        let provider: Arc<dyn Provider> = Arc::new(RefusingProvider {
+            streaming: streaming_tx,
+            release: stream_released,
+            sent: sent_tx,
+            calls: AtomicUsize::new(0),
+        });
+        let mut params = interactive_params(MakimaId::generate(), Vec::new());
+        params.session_id = None;
+        let handle = spawn_nonpersistent_with_binding(
+            params,
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
+            None,
+        );
+        let root = bounded(handle.initialized_root()).await.unwrap();
+        let actor = root.actor().unwrap();
+        if report {
+            actor.receive_report(REPORT).unwrap();
+        } else {
+            bounded(handle.input_tx.admit(first_input())).await.unwrap();
+        }
+        bounded(streaming.recv_async()).await.unwrap();
+        let input = AgentInput::new(MESSAGE.into(), Vec::new());
+        let turn = bounded(handle.input_tx.admit(input)).await.unwrap();
+        assert_eq!(turn.turn_id(), actor.latest_ticket().unwrap().turn_id());
+
+        handle.manager.stop_turns();
+
+        assert!(matches!(
+            bounded(turn.wait()).await,
+            TurnOutcome::Cancelled { .. }
+        ));
+        assert!(
+            bounded(actor.runtime_barrier())
+                .await
+                .unwrap()
+                .is_quiescent()
+        );
+        assert_eq!(kept(&actor.committed_history(), &[MESSAGE]), [MESSAGE]);
+        assert!(requests.is_empty(), "nobody goes on");
+        bounded(handle.task.cancel()).await;
+    });
+}
+
+/// The main agent finishes while its subagents work, also in the turn of a
+/// report that a message joined.
+#[test]
+fn a_joined_report_turn_of_the_main_agent_does_not_wait_for_running_subagents() {
+    const REPORT: &str = "report of the subagent";
+    const WORK: &str = "work that goes on";
+    const MESSAGE: &str = "typed while the report is handled";
+    smol::block_on(async {
+        let (streaming_tx, streaming) = flume::unbounded();
+        let (release_stream, stream_released) = flume::unbounded();
+        let (sent_tx, sent) = flume::unbounded();
+        let provider: Arc<dyn Provider> = Arc::new(ToolRoundProvider {
+            streaming: streaming_tx,
+            release: stream_released,
+            sent: sent_tx,
+            calls: AtomicUsize::new(0),
+        });
+        let mut params = interactive_params(MakimaId::generate(), Vec::new());
+        params.session_id = None;
+        params.config.auto_compact = false;
+        let handle = spawn_nonpersistent_with_binding(
+            params,
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
+            None,
+        );
+        let root = bounded(handle.initialized_root()).await.unwrap();
+        let actor = root.actor().unwrap();
+        let config = actor.effective_config().unwrap().as_ref().clone();
+        let child = bounded(handle.manager.spawn_child_trusted_with_config(
+            &root,
+            config,
+            Default::default(),
+            Vec::new(),
+            None,
+            |_| {
+                let working = MockBackend::STRICT
+                    .with_turn(|_, _, _, _| Box::pin(future::pending::<BackendResult>()));
+                Ok::<_, String>(Box::new(working) as Box<dyn ActorBackend>)
+            },
+        ))
+        .await
+        .unwrap();
+        let child = child.actor().unwrap();
+        child.configure_parent_delivery(true).unwrap();
+        let work = AgentInput::new(WORK.into(), Vec::new());
+        let working = child
+            .submit(work, None, WORK.into(), Default::default())
+            .unwrap();
+
+        actor.receive_report(REPORT).unwrap();
+        bounded(streaming.recv_async()).await.unwrap();
+        let input = AgentInput::new(MESSAGE.into(), Vec::new());
+        let turn = bounded(handle.input_tx.admit(input)).await.unwrap();
+        assert_eq!(turn.turn_id(), actor.latest_ticket().unwrap().turn_id());
+        release_stream.send(()).unwrap();
+
+        assert!(matches!(
+            bounded(turn.wait()).await,
+            TurnOutcome::Completed { .. }
+        ));
+        assert!(working.peek().is_none());
+        assert_eq!(sent.len(), 1);
+        bounded(handle.task.cancel()).await;
+    });
+}
+
+/// Refuses the first request once released, then answers plainly.
+struct RefusingProvider {
+    streaming: flume::Sender<()>,
+    release: Receiver<()>,
+    sent: flume::Sender<Vec<Message>>,
+    calls: AtomicUsize,
+}
+
+impl Provider for RefusingProvider {
+    fn stream_message<'a>(
+        &'a self,
+        _: &'a Model,
+        messages: &'a [Message],
+        _: &'a str,
+        _: &'a Value,
+        _: &'a flume::Sender<ProviderEvent>,
+        _: ModelSettings,
+        _: Option<&'a SessionRef>,
+        _: &'a Invocation,
+        _: RequestDelivery,
+    ) -> BoxFuture<'a, Result<StreamResponse, crate::AgentError>> {
+        Box::pin(async move {
+            if self.calls.fetch_add(1, Ordering::SeqCst) > 0 {
+                self.sent.send(messages.to_vec()).unwrap();
+                return Ok(response(SAVED_OUTPUT));
+            }
+            self.streaming.send_async(()).await.unwrap();
+            self.release.recv_async().await.unwrap();
+            Err(crate::AgentError::Config {
+                message: HEADLESS_PROVIDER_ERROR.into(),
+            })
+        })
+    }
+}
+
+/// The provider fails while a message waits for the next request. There is no
+/// such request, so the message goes to the history and the transcript, and
+/// the next turn sends it.
+#[test_case(true; "turn_of_a_report")]
+#[test_case(false; "turn_of_a_user")]
+fn a_message_that_waits_when_the_provider_fails_reaches_the_next_request(report: bool) {
+    const REPORT: &str = "report of the subagent";
+    const MESSAGE: &str = "typed while the request streams";
+    smol::block_on(async {
+        let (streaming_tx, streaming) = flume::unbounded();
+        let (release_stream, stream_released) = flume::unbounded();
+        let (sent_tx, requests) = flume::unbounded();
+        let provider: Arc<dyn Provider> = Arc::new(RefusingProvider {
+            streaming: streaming_tx,
+            release: stream_released,
+            sent: sent_tx,
+            calls: AtomicUsize::new(0),
+        });
+        let mut params = interactive_params(MakimaId::generate(), Vec::new());
+        params.session_id = None;
+        let handle = spawn_nonpersistent_with_binding(
+            params,
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
+            None,
+        );
+        let root = bounded(handle.initialized_root()).await.unwrap();
+        let actor = root.actor().unwrap();
+        if report {
+            actor.receive_report(REPORT).unwrap();
+        } else {
+            bounded(handle.input_tx.admit(first_input())).await.unwrap();
+        }
+        bounded(streaming.recv_async()).await.unwrap();
+        let input = AgentInput::new(MESSAGE.into(), Vec::new());
+        let turn = actor
+            .submit(input, None, MESSAGE.into(), Default::default())
+            .unwrap();
+        assert_eq!(turn.turn_id(), actor.latest_ticket().unwrap().turn_id());
+        release_stream.send(()).unwrap();
+        assert!(matches!(
+            bounded(turn.wait()).await,
+            TurnOutcome::Failed { .. }
+        ));
+
+        assert_eq!(kept(&actor.committed_history(), &[MESSAGE]), [MESSAGE]);
+        assert!(actor.pending_submissions().is_empty());
+        let shown: Vec<_> = sent(&handle.events)
+            .filter_map(|envelope| match envelope.event {
+                AgentEvent::QueueItemConsumed {
+                    text,
+                    already_displayed: false,
+                    ..
+                } => Some(text == MESSAGE),
+                AgentEvent::TurnOutcome(_) => Some(false),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(shown, [true, false], "shown once, before the turn ends");
+
+        let next = AgentInput::new(NEXT_PROMPT.into(), Vec::new());
+        let next = bounded(handle.input_tx.admit(next)).await.unwrap();
+        let request = bounded(requests.recv_async()).await.unwrap();
+        assert_eq!(
+            kept(&request, &[MESSAGE, NEXT_PROMPT]),
+            [MESSAGE, NEXT_PROMPT]
+        );
+        bounded(next.wait()).await;
+        bounded(handle.task.cancel()).await;
+    });
+}
+
+/// A turn is cancelled while it starts, so either side can come first. A
+/// message that joined it sees one end in every case.
+#[test]
+fn a_joined_turn_ends_once_however_a_cancel_races_its_start() {
+    const ROUNDS: usize = 64;
+    const REPORT: &str = "report of the subagent";
+    const MESSAGE: &str = "typed before the turn started";
+    smol::block_on(async {
+        let (provider, _requests) = recording();
+        let mut params = interactive_params(MakimaId::generate(), Vec::new());
+        params.session_id = None;
+        let handle = spawn_nonpersistent_with_binding(
+            params,
+            Box::new(move |model| {
+                Box::pin(async move { Ok(PreparedProvider { model, provider }) })
+            }),
+            None,
+        );
+        let root = bounded(handle.initialized_root()).await.unwrap();
+        let actor = root.actor().unwrap();
+        for round in 0..ROUNDS {
+            let (popped, start) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
+            actor.receive_report(REPORT).unwrap();
+            bounded(popped.recv_async()).await.unwrap();
+            let input = AgentInput::new(MESSAGE.into(), Vec::new());
+            let turn = bounded(handle.input_tx.admit(input)).await.unwrap();
+            assert_eq!(actor.latest_ticket().unwrap().turn_id(), turn.turn_id());
+
+            let ready = Arc::new(Barrier::new(2));
+            let cancel = thread::spawn({
+                let (actor, turn, ready) = (actor.clone(), turn.turn_id(), Arc::clone(&ready));
+                move || {
+                    ready.wait();
+                    let _ = actor.cancel_turn(turn);
+                }
+            });
+            ready.wait();
+            start.send(()).unwrap();
+            cancel.join().unwrap();
+            bounded(turn.wait()).await;
+            bounded(handle.manager.wait_settled()).await;
+
+            let ends = sent(&handle.events)
+                .filter(|envelope| {
+                    matches!(&envelope.event, AgentEvent::TurnOutcome(outcome)
+                        if outcome.turn_id() == turn.turn_id())
+                })
+                .count();
+            assert_eq!(ends, 1, "round {round}: {:?}", turn.peek());
+        }
+        bounded(handle.task.cancel()).await;
+    });
+}
+
 /// A follow-up that joins while the model streams is still waiting when
 /// the compaction after the tool round fails the turn; it goes to the
 /// history after that round, once, and the next turn sends it to the

@@ -14,8 +14,8 @@ use makima_storage::{
     StateDir, calls::CallEnd, calls::CallOp, checkpoint::CheckpointClaim,
     checkpoint::CheckpointPublication, plans::PLAN_STATE_KEY, plans::PLAN_STATE_VERSION,
     plans::PlanEntry, plans::PlanSlot, session_state::StoredAgentConfig, session_state::StoredCall,
-    session_state::StoredTurnOrigin, sessions::encode_records, sessions::journal_records,
-    sessions::load_jsonl, store::CwdKey, store::NewSession,
+    session_state::StoredJoinedInput, session_state::StoredTurnOrigin, sessions::encode_records,
+    sessions::journal_records, sessions::load_jsonl, store::CwdKey, store::NewSession,
 };
 use serde_json::json;
 use tempfile::TempDir;
@@ -652,6 +652,51 @@ fn disabled_continuation_holds_unstarted_input_on_its_agent(continue_turns: bool
             !continue_turns
         );
     }
+}
+
+/// The turns had started, and a message waited in each for the next request.
+/// The parent of the subagent hears that the turn failed, so it can send its
+/// message again. A held copy would make the subagent work twice.
+#[test]
+fn disabled_continuation_holds_joined_messages_of_the_main_agent_once() {
+    const JOINED: &str = "message that joined";
+    let (mut session, root, child, root_turn, child_turn) = fixture();
+    for (agent, turn) in [(root, root_turn), (child, child_turn)] {
+        let input = AgentInput::new(JOINED.into(), Vec::new());
+        session.push_state(StoredStateRecord {
+            seq: session.next_state_seq(),
+            agent: Some(agent),
+            generation: 0,
+            change: StateChange::JoinedInput {
+                turn,
+                id: MakimaId::generate(),
+                input: Some(StoredJoinedInput {
+                    input: serde_json::to_value(input).unwrap(),
+                }),
+            },
+        });
+    }
+    let first = RecoveryCandidate::prepare_with_continuation(session, false).unwrap();
+    let view = first.session().latest_state().unwrap();
+    for (agent, turn) in [(root, root_turn), (child, child_turn)] {
+        let scope = &view.scopes[&Some(agent)];
+        assert!(scope.results.iter().any(|(id, _)| *id == turn));
+        assert!(scope.joined_inputs.is_empty());
+        if agent == child {
+            assert!(scope.admitted.is_empty());
+            continue;
+        }
+        let held: Vec<_> = scope.admitted.iter().collect();
+        let [(held, origin)] = held[..] else {
+            panic!("{held:?}");
+        };
+        assert!(scope.holds_input(origin));
+        assert_eq!(scope.turn_inputs[held]["message"], JOINED);
+    }
+
+    let session = first.session().clone();
+    let second = RecoveryCandidate::prepare_with_continuation(session, false).unwrap();
+    assert!(second.records.is_empty(), "a held message stays as it is");
 }
 
 #[test]

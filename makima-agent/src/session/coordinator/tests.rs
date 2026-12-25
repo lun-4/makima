@@ -24,6 +24,8 @@ use makima_storage::model::read_model;
 use makima_storage::sessions::read_prefs;
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
+use std::sync::mpsc;
+use std::thread;
 use test_case::test_case;
 
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
@@ -3238,6 +3240,88 @@ fn queued_model_change_fails_when_the_target_closes() {
         assert!(change.await.is_err());
         assert!(installed.lock_unpoisoned().is_empty());
     });
+}
+
+#[derive(Clone, Copy)]
+enum WaitingChange {
+    DiscoveredModels,
+    YoloSet,
+    YoloCommand,
+}
+
+impl WaitingChange {
+    async fn run(
+        self,
+        coordinator: &SessionCoordinatorHandle,
+        agent: &AgentRef,
+    ) -> Result<(), ConfigChangeError> {
+        match self {
+            Self::DiscoveredModels => coordinator.update_model_values(Vec::new).await.map(drop),
+            Self::YoloSet => {
+                let set = coordinator.set_option(YOLO_OPTION_ID, ENABLED_VALUE);
+                set.await.map(drop)
+            }
+            Self::YoloCommand => {
+                let toggle = coordinator.toggle_yolo_for_actor_with_claim(
+                    agent.actor()?,
+                    || Ok(()),
+                    CheckpointPublication::default(),
+                    publication_claim(),
+                );
+                toggle.await.map(drop)
+            }
+        }
+    }
+}
+
+/// The holder of the lease can be a task that needs the very thread the
+/// waiting change is polled on. Here it is the test, which goes on only once
+/// the poll returns.
+#[test_case(WaitingChange::DiscoveredModels, false; "discovered_models")]
+#[test_case(WaitingChange::YoloSet, false; "yolo_set")]
+#[test_case(WaitingChange::YoloCommand, false; "yolo_command")]
+#[test_case(WaitingChange::DiscoveredModels, true; "discovered_models_of_a_reopened_session")]
+#[test_case(WaitingChange::YoloSet, true; "yolo_set_of_a_reopened_session")]
+#[test_case(WaitingChange::YoloCommand, true; "yolo_command_of_a_reopened_session")]
+fn a_waiting_change_gives_its_thread_back_when_the_session_closes(
+    change: WaitingChange,
+    reopened: bool,
+) {
+    let (running, ended) = mpsc::channel::<()>();
+    let executor = thread::spawn(move || {
+        let _running = running;
+        smol::block_on(async {
+            let id = MakimaId::generate();
+            let coordinator =
+                SessionCoordinatorHandle::register(params(id, writer(false))).unwrap();
+            let agent = bind(&coordinator, Arc::default());
+            let lease = coordinator.reserve_options().unwrap();
+            let ahead = QueuedChange::enqueue(agent.actor().unwrap());
+            let mut waiting = std::pin::pin!(change.run(&coordinator, &agent));
+            assert!(
+                futures_lite::future::poll_once(&mut waiting)
+                    .await
+                    .is_none()
+            );
+
+            coordinator.retire();
+            let _successor = reopened
+                .then(|| SessionCoordinatorHandle::register(params(id, writer(false))).unwrap());
+            drop(ahead);
+
+            assert_eq!(
+                futures_lite::future::poll_once(&mut waiting).await,
+                Some(Err(SessionCoordinatorError::StaleSession(id).into()))
+            );
+            drop(lease);
+        });
+    });
+    assert_ne!(
+        ended.recv_timeout(HANG_GUARD),
+        Err(mpsc::RecvTimeoutError::Timeout),
+        "the waiting change kept its thread"
+    );
+    executor.join().unwrap();
 }
 
 #[test]

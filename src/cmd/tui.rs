@@ -10,6 +10,7 @@ use makima_agent::model_tiers;
 use makima_agent::tools::ToolRegistry;
 use makima_config::StorageConfig;
 use makima_domain::id::MakimaId;
+use makima_lua::OpenSession;
 use makima_storage::StateDir;
 use makima_storage::store::CwdKey;
 use makima_ui::{
@@ -149,7 +150,7 @@ fn attach_first(
     Ok(attached.map(|DaemonThread { worker, cwd }| FirstWorker {
         env: worker.setup.env.clone(),
         worker,
-        resumed: Some(id),
+        resumed: Some(OpenSession::Stored { id }),
         // The folder of a project may have moved since.
         cwd: Some(cwd)
             .filter(|cwd| cwd.is_dir())
@@ -196,7 +197,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
 
     let mut session_picker = session_picker_requested(&cli);
     let mut sessions = match resumed {
-        Some(id) => StartupSessions::Resume(worker, id),
+        Some(session) => StartupSessions::Resume(worker, session),
         None => StartupSessions::New(worker),
     };
     loop {

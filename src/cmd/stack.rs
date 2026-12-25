@@ -11,11 +11,12 @@ use makima_config::project::{self, ProjectDecision, TrustAnswer};
 use makima_config::{Config, ProjectConfig, load_env_files};
 use makima_domain::id::MakimaId;
 use makima_domain::{ModelPolicy, Timeouts};
-use makima_lua::PluginHost;
 use makima_lua::ui_sink::{HeadlessUi, HostUi};
+use makima_lua::{OpenSession, PluginHost};
 use makima_providers::model::Model;
 use makima_providers::{ModelId, ModelTiers, ProviderRegistry};
 use makima_storage::StateDir;
+use makima_storage::sessions::SessionError;
 use makima_ui::AppSession;
 
 use super::load_config;
@@ -159,17 +160,18 @@ pub(super) fn initial_workspace(
     cli: &Cli,
     launch_cwd: PathBuf,
     storage: &StateDir,
-) -> Result<(PathBuf, Option<MakimaId>)> {
+) -> Result<(PathBuf, Option<OpenSession>)> {
     if cli.print || cli.is_sdk_mode() || session_picker_requested(cli) {
         return Ok((launch_cwd, None));
     }
-    let session = if let Some(raw) = cli.continue_session.as_ref().and_then(|id| id.as_deref()) {
+    let by_id = cli.continue_session.as_ref().and_then(|id| id.as_deref());
+    let session = if let Some(raw) = by_id {
         let id: MakimaId = raw
             .parse()
             .map_err(|e| color_eyre::eyre::eyre!("invalid session id {raw:?}: {e}"))?;
-        Some(AppSession::load(id, storage)?)
+        Some(AppSession::load_header(id, storage)?)
     } else if cli.last_session {
-        match AppSession::latest(&launch_cwd.to_string_lossy(), storage) {
+        match latest_header(&launch_cwd, storage) {
             Ok(session) => session,
             Err(error) => {
                 tracing::warn!(%error, "failed to load latest session, starting new");
@@ -183,8 +185,8 @@ pub(super) fn initial_workspace(
         return Ok((launch_cwd, None));
     };
     // The directory decides which config and plugins load, so it has to be known
-    // before there is a worker to ask. Loading folds the durable root config into
-    // `cwd`; the worker loads the session again under its lease.
+    // before there is a worker to ask. The history loads once, when the worker
+    // opens the session under its lease.
     let cwd = PathBuf::from(&session.cwd);
     if !cwd.is_absolute() {
         bail!(
@@ -193,7 +195,25 @@ pub(super) fn initial_workspace(
             cwd.display()
         );
     }
-    Ok((cwd, Some(session.id)))
+    let id = session.id;
+    let open = match by_id {
+        Some(_) => OpenSession::Stored { id },
+        None => OpenSession::Latest { id },
+    };
+    Ok((cwd, Some(open)))
+}
+
+fn latest_header(cwd: &Path, storage: &StateDir) -> Result<Option<AppSession>, SessionError> {
+    let Some(id) = AppSession::latest_id(&cwd.to_string_lossy(), storage)? else {
+        return Ok(None);
+    };
+    let header = AppSession::load_header(id, storage)?;
+    // A session that moved is still found where it was started. Startup enters
+    // its directory before the open can refuse the log.
+    if Path::new(&header.cwd) != cwd {
+        header.check(storage)?;
+    }
+    Ok(Some(header))
 }
 
 /// A bare `-c` (no ID) asks for the session picker; a valued flag
@@ -253,8 +273,12 @@ mod tests {
     use makima_config::{ProviderConfig, RawConfig};
     use makima_providers::login::AuthState;
     use makima_providers::test_util::{FakeAuth, unchecked_registry};
-    use makima_providers::{ModelInfo, ModelTier};
-    use makima_storage::session_state::{StoredAgentConfig, StoredModeSnapshot};
+    use makima_providers::{Message, ModelInfo, ModelTier};
+    use makima_storage::session_state::{
+        StateChange, StoredAgentConfig, StoredModeSnapshot, StoredStateRecord,
+    };
+    use makima_storage::sessions::journal_records;
+    use serde_json::json;
     use std::fs;
     use test_case::test_case;
 
@@ -264,6 +288,9 @@ mod tests {
     const HEADER_MODEL: &str = "openai/gpt-4.1";
     const FOLDED_MODEL: &str = "anthropic/claude-opus-4-6";
     const LOAD_NOTICE: &str = "loaded";
+    /// Stands for the id of the saved session in a test's arguments.
+    const SESSION_ID_ARG: &str = "<id>";
+    const PROMPT: &str = "asked before";
     /// Notifies once every built-in plugin, the toasts plugin included, has
     /// loaded, while the stack is still being built.
     const NOTIFY_ON_LOAD: &str = r#"
@@ -530,7 +557,7 @@ mod tests {
         session.save(&storage).unwrap();
         let cli = Cli::parse_from(["makima", "-c", &session.id.to_string(), "-m", STARTUP_MODEL]);
         let (cwd, loaded) = initial_workspace(&cli, launch, &storage).unwrap();
-        assert_eq!(loaded, Some(session.id));
+        assert_eq!(loaded, Some(OpenSession::Stored { id: session.id }));
         assert_eq!(cwd, saved);
         let mut prompted = false;
         let Startup { stack, trust, .. } = build_startup_stack(
@@ -564,6 +591,85 @@ mod tests {
             stack.plugin_host.plugin_rules(),
         );
         assert_eq!(permissions.project_is_trusted(), trusted);
+    }
+
+    #[test_case(&["-l"], true; "last_session")]
+    #[test_case(&["-c", SESSION_ID_ARG], false; "session_by_id")]
+    #[test_case(&["-l", "-c", SESSION_ID_ARG], false; "id_wins_over_last")]
+    fn only_the_last_session_may_give_way_to_a_new_one(args: &[&str], last: bool) {
+        use clap::Parser;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(tmp.path().join("state"));
+        let cwd = tmp.path().to_path_buf();
+        let mut session = AppSession::new(
+            ModelId::parse(HEADER_MODEL).unwrap(),
+            &cwd.to_string_lossy(),
+        );
+        session.push_message(Message::user(PROMPT.into()));
+        session.save(&storage).unwrap();
+        let id = session.id.to_string();
+        let args = args
+            .iter()
+            .map(|arg| if *arg == SESSION_ID_ARG { &id } else { *arg });
+        let cli = Cli::parse_from(["makima"].into_iter().chain(args));
+        // Only `-l` may start a new session in place of an unreadable one.
+        let id = session.id;
+        let expected = match last {
+            true => OpenSession::Latest { id },
+            false => OpenSession::Stored { id },
+        };
+        let (_, resumed) = initial_workspace(&cli, cwd, &storage).unwrap();
+        assert_eq!(resumed, Some(expected));
+    }
+
+    /// `/cd` moves a session, but `-l` finds it where it was started. Startup
+    /// may enter the other directory only for a session that will open there.
+    #[test_case(true, false, true; "readable")]
+    #[test_case(false, false, false; "unreadable")]
+    #[test_case(false, true, false; "unreadable_and_directory_deleted")]
+    fn last_session_that_moved(readable: bool, deleted: bool, resumes: bool) {
+        use clap::Parser;
+
+        const UNKNOWN_RECORD: &str = r#"{"t":"from_later"}"#;
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(tmp.path().join("state"));
+        let launch = tmp.path().join("work");
+        let sub = launch.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let mut session = AppSession::new(
+            ModelId::parse(HEADER_MODEL).unwrap(),
+            &launch.to_string_lossy(),
+        );
+        session
+            .resolve_legacy_config(stored_config(HEADER_MODEL, &launch.to_string_lossy()))
+            .unwrap();
+        session.save(&storage).unwrap();
+        let moved = json!({"t": "state", "d": StoredStateRecord {
+            seq: session.next_state_seq(),
+            agent: session.root_agent_id(),
+            generation: 0,
+            change: StateChange::Config(stored_config(HEADER_MODEL, &sub.to_string_lossy())),
+        }});
+        let mut lines = moved.to_string();
+        if !readable {
+            lines = format!("{lines}\n{UNKNOWN_RECORD}");
+        }
+        let store = storage.store().unwrap();
+        let id = session.id.to_string();
+        let lease = store.claim(&id, std::process::id(), None).unwrap().unwrap();
+        let head = store.journal_head(&id).unwrap().unwrap();
+        let records = journal_records(lines.as_bytes()).unwrap();
+        store.append(&lease, &id, head.next_ord, records).unwrap();
+        store.release(&lease).unwrap();
+        if deleted {
+            fs::remove_dir(&sub).unwrap();
+        }
+
+        let cli = Cli::parse_from(["makima", "-l"]);
+        let (cwd, resumed) = initial_workspace(&cli, launch.clone(), &storage).unwrap();
+        assert_eq!(resumed.is_some(), resumes);
+        assert_eq!(cwd, if resumes { sub } else { launch });
     }
 
     /// Negative control for the test above: without `--no-plugins`, the

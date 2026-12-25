@@ -1,4 +1,7 @@
 use super::*;
+use makima_agent::tools::BATCH_TOOL_NAME;
+use makima_agent::{CallRef, SnapshotLine};
+use makima_domain::calls::ChildCalls;
 use test_case::test_case;
 
 const FIRST: &str = "first";
@@ -863,6 +866,38 @@ fn search_reaches_output_that_lands_while_the_modal_is_open(status: Status) {
         app.search_modal.current_row().is_some(),
         "search must see the message that arrived after the modal opened"
     );
+}
+
+/// The word that a hook held the output back comes after the cancel, when the
+/// run it is about is over.
+#[test_case(false; "outermost")]
+#[test_case(true; "in_a_batch")]
+fn a_body_that_is_cleared_after_the_cancel_leaves_the_screen(nested: bool) {
+    let mut app = streaming_app();
+    let run = app.run_id;
+    let outer = CallRef::outermost("outer");
+    let call = if nested {
+        let batch = tool_start_with(&outer, BATCH_TOOL_NAME, Some(ChildCalls::Result));
+        app.update(agent_msg_with_run_id(batch, run));
+        outer.child("inner".into())
+    } else {
+        outer
+    };
+    let (body, events) = secret_drawn_by(&call);
+    for event in events {
+        app.update(agent_msg_with_run_id(event, run));
+    }
+    let _ = app.tick_at(Instant::now());
+    assert!(rendered(&mut app).contains(DRAWN_SECRET));
+
+    cancel_app(&mut app);
+    let cleared = AgentEvent::ToolBodyCleared { call };
+    app.update(agent_msg_with_run_id(cleared, run));
+    body.append(SnapshotLine::plain(DRAWN_SECRET.into()));
+    let _ = app.tick_at(Instant::now());
+
+    let screen = rendered(&mut app);
+    assert!(!screen.contains(DRAWN_SECRET), "{screen}");
 }
 
 #[test_case(done(); "stale_done")]

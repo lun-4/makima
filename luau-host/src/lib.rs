@@ -10,7 +10,7 @@ use mlua::{Compiler, Lua, Table, Value};
 
 pub use watchdog::{
     INTERRUPT_DEADLINE_MSG, INTERRUPT_SHUTDOWN_MSG, InterruptCheck, InterruptFn, KILL_GRACE,
-    Watchdog, store_interrupt, watchdog_interrupt,
+    WATCHDOG_POLL_INTERVAL, Watchdog, store_interrupt, watchdog_interrupt,
 };
 
 const OPT_LEVEL_JIT: u8 = 2;

@@ -241,9 +241,9 @@ impl EventLoop<'_> {
         let internal_tx = self.internal_tx.clone();
         let start = Arc::clone(&self.start_worker);
         let stored = match params.session {
-            OpenSession::Stored { id } | OpenSession::Unsaved { id, .. } => {
-                self.daemon.clone().zip(Some(id))
-            }
+            OpenSession::Stored { id }
+            | OpenSession::Latest { id }
+            | OpenSession::Unsaved { id, .. } => self.daemon.clone().zip(Some(id)),
             OpenSession::New { .. } | OpenSession::Linked { .. } => None,
         };
         let ui_config = self.sessions[self.focused].ctx.ui_config.clone();
@@ -281,6 +281,7 @@ impl EventLoop<'_> {
         let session = match &params.session {
             OpenSession::New { .. } => None,
             OpenSession::Stored { id }
+            | OpenSession::Latest { id }
             | OpenSession::Unsaved { id, .. }
             | OpenSession::Linked { id } => Some(*id),
         };

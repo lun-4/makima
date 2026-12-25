@@ -16,7 +16,7 @@ use crate::session_host::{
 };
 use crate::test_support::{HANG_GUARD, block_on_bounded};
 
-struct NoDaemon;
+pub(super) struct NoDaemon;
 
 impl DaemonDoor for NoDaemon {
     fn knock(&self, _: &str) -> Result<Box<dyn Successor>, String> {
@@ -56,7 +56,7 @@ fn linked() -> (Fixture, Arc<Custody>) {
     (fixture, custody)
 }
 
-fn link(
+pub(super) fn link(
     fixture: &Fixture,
     door: Arc<dyn DaemonDoor>,
     leave: impl Fn(&'static str) + Send + Sync + 'static,

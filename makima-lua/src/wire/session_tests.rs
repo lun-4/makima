@@ -472,6 +472,27 @@ fn the_last_lines_arrive_before_the_result_and_clicks_show_after(wire: bool) {
     open.until_shows(&shown, TEXT);
 }
 
+/// What a hook held back does not come later either.
+#[test_case(false; "direct")]
+#[test_case(true; "loopback")]
+fn nothing_follows_a_body_that_was_cleared(wire: bool) {
+    let fixture = Fixture::new(wire);
+    let open = fixture.open(SESSION);
+    let (ours, shown) = open.live_buffer(CALL);
+    let before = shown.read().to_vec();
+    open.send(AgentEvent::ToolBodyCleared {
+        call: CallRef::outermost(CALL),
+    });
+    assert!(matches!(
+        open.next().event,
+        AgentEvent::ToolBodyCleared { .. }
+    ));
+    ours.append(SnapshotLine::plain(TEXT.into()));
+    open.finish(CALL);
+    assert_eq!(*shown.read(), before);
+    assert_eq!(Arc::strong_count(&ours), 1, "the worker let go of it");
+}
+
 #[test]
 fn only_warm_buffers_are_followed() {
     let fixture = Fixture::new(false);

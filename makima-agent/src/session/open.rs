@@ -1,6 +1,7 @@
 use makima_providers::PreparedProvider;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use makima_config::SessionDefaults;
@@ -32,6 +33,7 @@ use crate::headless::{
 };
 use crate::journal::{JournalChange, JournalCommit, SessionJournalSnapshot};
 use crate::mcp::McpHandle;
+use crate::memory;
 use crate::permissions::{PermissionManager, PermissionSnapshot};
 use crate::session::checkpoint::stored_agent_config;
 use crate::session::coordinator::{
@@ -151,6 +153,7 @@ pub struct SessionHandle {
     interrupted_calls: usize,
     opening_history: Arc<Vec<Message>>,
     opening_cost: Option<f64>,
+    loaded_bytes: AtomicUsize,
     cwd: PathBuf,
 }
 
@@ -159,6 +162,13 @@ impl SessionHandle {
         if let Some(start) = self.start.lock_unpoisoned().take() {
             let _ = start.try_send(());
         }
+    }
+
+    /// Gives back what loading a long session left behind, on the first call
+    /// only, and answers whether it did. For the frontend to call once it has
+    /// drawn the session, since drawing leaves as much behind.
+    pub fn release_load_memory(&self) -> bool {
+        memory::release_after_load(self.loaded_bytes.swap(0, Ordering::Relaxed))
     }
 
     pub fn runner_start_is_pending(&self) -> bool {
@@ -464,6 +474,7 @@ pub async fn prepare(
     let mut publication = None;
     let mut history = None;
     let mut opening_cost = None;
+    let mut loaded_bytes = 0;
     let mut skip_startup = false;
     let mut effective_config = None;
     let mut permissions = None;
@@ -500,6 +511,7 @@ pub async fn prepare(
         params.model = opening.model.clone();
         let (mut stored, mut lease) = opening.into_claimed();
         let guard = lease.publication_guard();
+        loaded_bytes = stored.loaded_bytes;
         let root = stored.root_or_new();
         stored.bind_root_id(root)?;
         adopt_legacy_queue(&mut stored, root)?;
@@ -804,6 +816,7 @@ pub async fn prepare(
         interrupted_calls,
         opening_history,
         opening_cost,
+        loaded_bytes: AtomicUsize::new(loaded_bytes),
         cwd,
     };
     services

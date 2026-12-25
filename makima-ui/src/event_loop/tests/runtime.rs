@@ -3,10 +3,12 @@ use crate::BUNDLE;
 use crate::components::keybindings::key;
 use crate::repaint::Cadence;
 use makima_agent::journal::Draft;
+use makima_agent::memory::LONG_SESSION_BYTES;
 use makima_agent::plan_state::content_sha256;
 use makima_agent::{BufferSnapshot, SubmitWhen};
 use makima_lua::test_support::PluginHostTestExt;
 use makima_providers::{ImageMediaType, ImageSource};
+use std::sync::atomic::AtomicBool;
 use test_case::test_case;
 
 fn reopen_app(
@@ -21,6 +23,40 @@ fn reopen_app(
             harness.runtime(session)
         },
         test,
+    );
+}
+
+/// The first frame comes long before the end of a restore, and memory that the
+/// worker gives back before the end would only fill up again.
+#[test_case(true; "lua_still_draws")]
+#[test_case(false; "ended")]
+fn load_memory_is_released_once_when_the_restore_ended(still_draws: bool) {
+    const MESSAGES: usize = 8;
+    let restoring = Arc::new(AtomicBool::new(true));
+    with_event_loop_runtime(
+        |harness| {
+            let mut session = harness.session();
+            for _ in 0..MESSAGES {
+                session.push_message(Message::user("x".repeat(LONG_SESSION_BYTES / MESSAGES)));
+            }
+            session.save(&harness.ctx().storage).unwrap();
+            let mut runtime = harness.runtime(session);
+            // In place of the flag that Lua clears at a time of its own.
+            runtime.app.restoring = Arc::clone(&restoring);
+            runtime
+        },
+        |event_loop| {
+            event_loop.sessions[0].poll_restoring();
+            event_loop.publish_views();
+            restoring.store(still_draws, Ordering::Relaxed);
+            event_loop.sessions[0].poll_restoring();
+            event_loop.publish_views();
+            let session = Arc::clone(&event_loop.sessions[0].handles.live.session);
+            let synced = event_loop.sessions[0].app.lua_event_handle.sync();
+            synced.unwrap().recv_timeout(HANG_GUARD).unwrap();
+            assert_eq!(session.release_load_memory(), still_draws);
+            assert!(!session.release_load_memory());
+        },
     );
 }
 

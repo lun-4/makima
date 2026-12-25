@@ -24,6 +24,7 @@ use makima_storage::session_lock::{self, ResumeBlock};
 use makima_storage::sessions::{SessionSummary, full_records, load_values};
 use makima_storage::store::{LeaseToken, StoreError, StoreStatus};
 use serde_json::Value;
+use tracing::warn;
 
 use super::handover::TOO_LATE;
 use super::lock::SessionLockState;
@@ -44,6 +45,7 @@ const RELOAD_ACTION: &str = "reload the open sessions";
 const NEW_SESSION_ACTION: &str = "start a new session";
 const NEW_TAB_ACTION: &str = "open a new tab";
 const OPEN_SESSION_ACTION: &str = "open the session";
+pub(super) const LOAD_SESSION_FAILED: &str = "Failed to load session";
 const SET_TITLE_ACTION: &str = "rename the session";
 
 pub(super) fn disconnected_message(action: &str) -> String {
@@ -58,6 +60,8 @@ pub struct Refusal {
     pub disconnected: bool,
     /// Somebody else holds the lease of the session.
     pub busy: bool,
+    /// The log of the session cannot be loaded. Only the host itself knows.
+    pub(super) unreadable: bool,
 }
 
 impl Refusal {
@@ -67,6 +71,7 @@ impl Refusal {
             message: disconnected_message(action),
             disconnected: true,
             busy: false,
+            unreadable: false,
         }
     }
 }
@@ -77,6 +82,7 @@ impl From<String> for Refusal {
             message,
             disconnected: false,
             busy: false,
+            unreadable: false,
         }
     }
 }
@@ -105,6 +111,7 @@ impl From<RpcError> for Refusal {
         Self {
             disconnected: error.code == STORE_DISCONNECTED_CODE,
             busy: error.code == SESSION_BUSY_CODE,
+            unreadable: false,
             message: error.message,
         }
     }
@@ -145,17 +152,21 @@ pub(super) fn load_failure(
         error,
         OpenSessionError::Busy(_) | OpenSessionError::ExistingBlocked(ResumeBlock::OpenElsewhere)
     );
+    let unreadable = matches!(error, OpenSessionError::Load(_));
     let refusal = match error {
         OpenSessionError::Busy(_) if reason == OpenReason::Tab => {
             ResumeBlock::OpenElsewhere.to_string().into()
         }
-        OpenSessionError::Load(error) if reason == OpenReason::Tab => {
-            format!("Failed to load session: {error}").into()
+        OpenSessionError::Load(error)
+            if matches!(reason, OpenReason::Tab | OpenReason::Planning) =>
+        {
+            format!("{LOAD_SESSION_FAILED}: {error}").into()
         }
         error => open_failure(storage, OPEN_SESSION_ACTION, error.to_string()),
     };
     Refusal {
         busy: busy && !refusal.disconnected,
+        unreadable: unreadable && !refusal.disconnected,
         ..refusal
     }
 }
@@ -318,6 +329,16 @@ impl SessionHost {
                 });
                 let source = SessionSource::Existing(id);
                 self.open_stored(ctx, source, reason, in_place_of, previous)
+            }
+            OpenSession::Latest { id } => {
+                let source = SessionSource::Existing(id);
+                match self.open_stored(ctx, source, reason, in_place_of, None) {
+                    Err(refusal) if refusal.unreadable => {
+                        warn!(session_id = %id, error = %refusal.message, "failed to load latest session, starting new");
+                        self.open_new(ctx, None, None, reason, beside)
+                    }
+                    opened => opened,
+                }
             }
             OpenSession::Unsaved { id, records } => {
                 let source = SessionSource::ExistingOrNew(unsaved_session(id, &records)?);

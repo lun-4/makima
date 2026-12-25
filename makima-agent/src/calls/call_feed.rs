@@ -132,15 +132,25 @@ pub(crate) struct StartedCall {
     pub(crate) output: Option<ToolOutput>,
 }
 
+/// Whether others get to see what a tool draws.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BodyAccess {
+    Open,
+    /// An output hook has yet to see what the call returns. The body is shown
+    /// while the tool runs, and goes when the call ends before that.
+    AwaitsHook,
+    /// For good. A tool can still draw after it returned, to add colors, but it
+    /// would draw what it returned and not what a hook made of that.
+    Cleared,
+}
+
 pub struct CallFeed {
     call: CallRef,
     /// `None` when the call is nobody's business, like one a plugin makes on
     /// its own.
     events: Option<EventSender>,
     view: Mutex<CallView>,
-    /// Set for good. A tool can still draw after it returned, to add colors, but
-    /// it would draw what it returned and not what a hook made of that.
-    body_cleared: Mutex<bool>,
+    body_access: Mutex<BodyAccess>,
 }
 
 /// What announces {call}. The model's own calls are announced while its reply
@@ -158,7 +168,7 @@ impl CallFeed {
             call,
             events,
             view: Mutex::new(view),
-            body_cleared: Mutex::new(false),
+            body_access: Mutex::new(BodyAccess::Open),
         }
     }
 
@@ -234,9 +244,26 @@ impl CallFeed {
         });
     }
 
+    /// From here on an output hook has to see what the call returns.
+    pub(crate) fn await_hook(&self) {
+        self.move_access(BodyAccess::Open, BodyAccess::AwaitsHook);
+    }
+
+    /// The output hook left the output as it was, so the body can stay.
+    pub(crate) fn pass_hook(&self) {
+        self.move_access(BodyAccess::AwaitsHook, BodyAccess::Open);
+    }
+
+    fn move_access(&self, from: BodyAccess, to: BodyAccess) {
+        let mut access = self.body_access.lock_unpoisoned();
+        if *access == from {
+            *access = to;
+        }
+    }
+
     pub fn show_body(&self, body: Arc<SharedBuf>) {
-        let cleared = self.body_cleared.lock_unpoisoned();
-        if *cleared {
+        let access = self.body_access.lock_unpoisoned();
+        if *access == BodyAccess::Cleared {
             return;
         }
         self.go_on("live_buf", |view| {
@@ -257,8 +284,8 @@ impl CallFeed {
 
     /// {theme_gen} names the theme that colored the {snapshot}.
     pub fn show_snapshot(&self, snapshot: BufferSnapshot, theme_gen: Option<u64>) {
-        let cleared = self.body_cleared.lock_unpoisoned();
-        if *cleared {
+        let access = self.body_access.lock_unpoisoned();
+        if *access == BodyAccess::Cleared {
             return;
         }
         self.send(
@@ -273,8 +300,8 @@ impl CallFeed {
 
     /// What the tool drew does not show the output anymore.
     pub(crate) fn clear_body(&self) {
-        let mut cleared = self.body_cleared.lock_unpoisoned();
-        *cleared = true;
+        let mut access = self.body_access.lock_unpoisoned();
+        *access = BodyAccess::Cleared;
         self.change(|view| view.body = None);
         self.send(
             "body_cleared",
@@ -343,6 +370,10 @@ impl CallFeed {
     }
 
     pub(crate) fn end(&self, done: ToolDoneEvent) {
+        let unseen = *self.body_access.lock_unpoisoned() == BodyAccess::AwaitsHook;
+        if unseen {
+            self.clear_body();
+        }
         self.change(|view| view.status = CallStatus::Ended);
         self.send("done", AgentEvent::ToolDone(Box::new(done)));
     }

@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 /// Wall clock a cancelled handler gets before the host stops waiting for
 /// it. The watchdog alone never ends a task that parks in an await: it
 /// runs no Lua to interrupt and renews its grace at every yield.
-const CANCEL_ABANDON_AFTER: Duration = Duration::from_secs(5);
+pub(super) const CANCEL_ABANDON_AFTER: Duration = Duration::from_secs(5);
 
 pub(crate) struct PendingAsyncTask {
     pub work_fn: RegistryKey,

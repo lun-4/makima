@@ -17,8 +17,7 @@ use makima_agent::tools::schema::{ParamSchema, to_json_schema, try_from_json, va
 use makima_agent::tools::{
     BoxFuture, Deadline, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult, ParseError,
     PermissionScopes, TIMEOUT_CLEANUP_FINALIZATION_TIMEOUT, ToolAudience, ToolContext,
-    ToolExecResult, ToolFilter, ToolInvocation, ToolOutputMode, is_tool_enabled,
-    timeout_annotation,
+    ToolExecResult, ToolFilter, ToolInvocation, is_tool_enabled, timeout_annotation,
 };
 use makima_agent::{TextOutput, ToolOutput};
 use makima_config::{Effect, Permission};
@@ -59,8 +58,6 @@ use self::rules::{register_permission_rule__doc, register_permission_rule__regis
 const TOOL_NAME_MAX: usize = 64;
 const TOOL_HANDLER_RETURN_ERR: &str =
     "tool handler must return string or {output=string, is_error?=bool}";
-const OUTPUT_TIMEOUT_ERR: &str = "timeout exceeded";
-const OUTPUT_CANCELLED_ERR: &str = "cancelled";
 const TIMEOUT_PARSE_ERR: &str = "register_tool: 'timeout' must be a positive number, 0, or false";
 const TOOL_SPEC_TYPE: &str = "tool spec";
 const HANDLER_REQUIRED_ERR: &str = "register_tool: missing 'handler'";
@@ -581,46 +578,15 @@ impl ToolInvocation for LuaToolInvocation {
                             (runtime, invocation) => runtime.or(invocation),
                         }
                     };
-                    let limiting =
-                        reply.has_output_limits() && ctx.output_mode == ToolOutputMode::Compact;
+                    // A partial reply is made after the cancel, and still gets
+                    // the time to save its output.
                     let already_cancelled = ctx.cancel.is_cancelled();
-                    let finalization_deadline = if limiting && already_cancelled {
-                        Some(Instant::now() + TIMEOUT_CLEANUP_FINALIZATION_TIMEOUT)
-                    } else {
-                        reply.deadline.filter(|_| limiting)
-                    };
-                    if !limiting {
-                        reply = reply.finalize(ctx).await;
-                    } else {
-                        let finalize = reply.finalize(ctx);
-                        let finalize = async {
-                            match finalization_deadline {
-                                Some(deadline) if deadline <= Instant::now() => {
-                                    ToolCallReply::err(OUTPUT_TIMEOUT_ERR)
-                                }
-                                Some(deadline) => {
-                                    futures_lite::future::race(finalize, async {
-                                        smol::Timer::at(deadline).await;
-                                        ToolCallReply::err(OUTPUT_TIMEOUT_ERR)
-                                    })
-                                    .await
-                                }
-                                None => finalize.await,
-                            }
-                        };
-                        if already_cancelled {
-                            reply = finalize.await;
-                        } else {
-                            let finalized = ctx.cancel.race(finalize).await;
-                            reply = match finalized {
-                                _ if ctx.cancel.is_cancelled() => {
-                                    ToolCallReply::err(OUTPUT_CANCELLED_ERR)
-                                }
-                                Ok(reply) => reply,
-                                Err(reason) => ToolCallReply::err(reason),
-                            };
-                        }
+                    if already_cancelled {
+                        reply.deadline =
+                            Some(Instant::now() + TIMEOUT_CLEANUP_FINALIZATION_TIMEOUT);
                     }
+                    let cancel = (!already_cancelled).then_some(&ctx.cancel);
+                    reply = reply.finalize(ctx, cancel).await;
                     if let Some(call) = &ctx.call {
                         if let Some(live_buf) = reply.live_buf {
                             call.feed().show_body(Arc::clone(&live_buf));

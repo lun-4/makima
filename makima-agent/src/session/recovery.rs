@@ -331,6 +331,7 @@ pub fn seed_fork(
     seed.meta.child_drafts.clear();
     seed.meta.child_draft_images.clear();
     seed.adopt_history(&history);
+    seed.loaded_bytes = source.loaded_bytes;
     seed.set_parent(Some(fork_parent(source)));
     let root = AgentId::generate();
     seed.bind_root_id(root)?;
@@ -737,17 +738,27 @@ impl RecoveryCandidate {
                     }
                 }
 
-                seq = seq
-                    .checked_add(1)
-                    .ok_or_else(|| failure(SEQUENCE_EXHAUSTED.into()))?;
-                let record = StoredStateRecord {
-                    seq,
-                    agent: Some(agent),
-                    generation: scope.generation,
-                    change: StateChange::Turn { turn, result },
+                let messages = if child.is_none() {
+                    scope.hold_joined_input(&turn)
+                } else {
+                    Vec::new()
                 };
-                session.push_state(record.clone());
-                commit.push(SessionRecord::State { d: record });
+                for change in [StateChange::Turn { turn, result }]
+                    .into_iter()
+                    .chain(messages)
+                {
+                    seq = seq
+                        .checked_add(1)
+                        .ok_or_else(|| failure(SEQUENCE_EXHAUSTED.into()))?;
+                    let record = StoredStateRecord {
+                        seq,
+                        agent: Some(agent),
+                        generation: scope.generation,
+                        change,
+                    };
+                    session.push_state(record.clone());
+                    commit.push(SessionRecord::State { d: record });
+                }
                 records.extend(SessionRecord::group(commit));
             }
             if hold {

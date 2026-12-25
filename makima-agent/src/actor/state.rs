@@ -190,6 +190,7 @@ impl ActorState {
         self.input_held = held;
         inner.queue.set_holds_every_turn(every_origin);
         inner.queue.notify();
+        inner.policy_changed.notify(usize::MAX);
     }
 
     pub(super) fn hold_queued_input(&mut self, inner: &ActorInner, failed: Option<TurnId>) {
@@ -474,6 +475,14 @@ impl ActorState {
             .then_some(turn)
     }
 
+    /// Whether a cancel has reached the turn being processed. Its inbox can
+    /// still be open then, for the input it had accepted before.
+    pub(super) fn is_cancelling(&self, turn: TurnId) -> bool {
+        self.processing.as_ref().is_some_and(|processing| {
+            processing.turn_id == Some(turn) && processing.cancellation_reason.is_some()
+        })
+    }
+
     /// The one way a cancel or close drops turn inboxes: it drops those `cut`
     /// selects but never the inbox of the turn that has not taken its input
     /// yet, which writes what joined it to its history together with its
@@ -504,6 +513,13 @@ impl ActorState {
             || self.operations.iter().any(|work| {
                 matches!(work, ActorOperation::Turn { ticket, .. } if ticket.turn_id() == turn)
             })
+    }
+
+    /// Whether the input hold keeps the turn of {ticket} waiting for the user.
+    pub(super) fn holds_turn(&self, queue: &ActorQueue, ticket: &TurnTicket) -> bool {
+        self.input_held
+            && queue.holds(&ticket.provenance().origin)
+            && self.turn_waits(queue, ticket.turn_id())
     }
 
     pub(super) fn drain_work(&mut self) -> Vec<ActorOperation> {

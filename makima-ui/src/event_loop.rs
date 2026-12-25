@@ -113,7 +113,7 @@ impl ShutdownReport {
 /// The sessions the TUI starts with, one per tab.
 pub enum StartupSessions {
     New(TabWorker),
-    Resume(TabWorker, MakimaId),
+    Resume(TabWorker, OpenSession),
     Reload(Reloaded),
 }
 
@@ -185,7 +185,7 @@ impl From<EventLoopParams> for Start {
                 },
                 worker,
             ),
-            StartupSessions::Resume(worker, id) => one(OpenSession::Stored { id }, worker),
+            StartupSessions::Resume(worker, session) => one(session, worker),
             StartupSessions::Reload(Reloaded { tabs, focused }) => {
                 let tabs = tabs.into_iter();
                 let tabs = tabs.map(|(shown, ctx, greeting)| (reopen(&shown), ctx, greeting));

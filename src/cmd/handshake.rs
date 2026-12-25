@@ -10,7 +10,7 @@ use color_eyre::eyre::eyre;
 use makima_config::env::ClientEnv;
 use makima_config::project::{TrustAnswer, TrustQuestion};
 use makima_config::{AgentConfig, StorageConfig, UiConfig};
-use makima_domain::id::MakimaId;
+use makima_lua::OpenSession;
 use makima_protocol::launch::Listening;
 use serde::{Deserialize, Serialize};
 
@@ -32,7 +32,7 @@ pub(super) struct Ready {
     pub(super) listening: Listening,
     /// That of the session to resume, if there is one.
     pub(super) cwd: PathBuf,
-    pub(super) resumed: Option<MakimaId>,
+    pub(super) resumed: Option<OpenSession>,
     pub(super) agent: AgentConfig,
     pub(super) ui: UiConfig,
     pub(super) storage: StorageConfig,

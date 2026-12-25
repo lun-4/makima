@@ -130,7 +130,9 @@ pub(super) fn answer_guest(
         SESSION_OPEN => {
             let params = from_value::<OpenParams>(params.clone()).ok()?;
             let is_open = match params.session {
-                OpenSession::Stored { id } | OpenSession::Unsaved { id, .. } => {
+                OpenSession::Stored { id }
+                | OpenSession::Latest { id }
+                | OpenSession::Unsaved { id, .. } => {
                     params.in_place_of.is_none() && host.source(&id.to_string()).is_some()
                 }
                 OpenSession::New { .. } | OpenSession::Linked { .. } => false,

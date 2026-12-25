@@ -1,7 +1,7 @@
 use super::*;
 use crate::BUNDLE;
-use makima_agent::SnapshotLine;
 use makima_agent::tools::TASK_SPAWN_TOOL_NAME;
+use makima_agent::{CallRef, SnapshotLine};
 use test_case::test_case;
 
 const MAIN_CHAT_NAME: &str = "Main";
@@ -1274,6 +1274,44 @@ fn woken_agent_gets_the_message_of_its_own_chat(text: &str) {
     app.active_chat = 1;
     app.update(Msg::Key(kb::UNDO.to_key_event()));
     assert!(app.input_box.is_empty());
+}
+
+/// A closed agent gets no more events, and what its last call drew stays to be
+/// read. Not what a hook held back.
+/// The main chat has a call with the same id, which keeps its body.
+#[test]
+fn a_closed_subagent_shows_no_body_that_was_cleared() {
+    let (mut app, _input_rx) = app_with_subagent_actor(TASK_ID);
+    let (_main_body, events) = secret_drawn_by(&CallRef::outermost("call"));
+    for event in events {
+        app.update(agent_msg_with_run_id(event, app.run_id));
+    }
+    let agent_id = app.chats[app.active_chat].agent_id.unwrap();
+    let info = subagent_info_for_agent(agent_id, TASK_ID, "research");
+    let msg = |event| {
+        Msg::Agent(Box::new(Envelope {
+            event,
+            subagent: Some(info.clone()),
+            identity: Some(work_identity(1)),
+        }))
+    };
+    let call = CallRef::outermost("call");
+    let (_body, events) = secret_drawn_by(&call);
+    for event in events {
+        app.update(msg(event));
+    }
+    let _ = app.tick_at(Instant::now());
+    assert!(rendered(&mut app).contains(DRAWN_SECRET));
+
+    close_input_child(&mut app, &info);
+    app.update(msg(AgentEvent::SubagentClosed));
+    app.update(msg(AgentEvent::ToolBodyCleared { call }));
+
+    let screen = rendered(&mut app);
+    assert!(!screen.contains(DRAWN_SECRET), "{screen}");
+    app.active_chat = 0;
+    let _ = app.tick_at(Instant::now());
+    assert!(rendered(&mut app).contains(DRAWN_SECRET));
 }
 
 #[test]

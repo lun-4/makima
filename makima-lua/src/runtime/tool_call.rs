@@ -10,7 +10,7 @@ use crate::api::r#fn::{DeliverySlice, JobOwner, deliver_job_event};
 use crate::api::tool::{ToolCallReply, ToolKeys};
 use crate::api::ui::buf::BufHandle;
 use crate::api::util::convert::json_to_lua;
-use crate::api::util::ctx::LuaCtx;
+use crate::api::util::ctx::{FinishSlot, LuaCtx};
 use crate::api::util::lua_serde::into_lua_serde;
 use makima_agent::cancel::CancelToken;
 use makima_agent::tools::HeaderResult;
@@ -415,7 +415,10 @@ pub(super) async fn run_tool_call(
     }
 
     let (finish_tx, finish_rx) = flume::bounded::<ToolCallReply>(1);
-    ctx.finish_tx = Some(finish_tx);
+    ctx.finish = Some(FinishSlot {
+        tx: finish_tx,
+        queued: finish_rx.clone(),
+    });
     let cancel = ctx.cancel.clone();
 
     let input_lua = match json_to_lua(&lua, &input) {

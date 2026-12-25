@@ -291,12 +291,7 @@ impl Runner {
         let (active, plain, reasoned) = ActiveCancel::new(Some(correlation.clone()));
         {
             let mut state = self.inner.state.lock_unpoisoned();
-            if state
-                .delivery_runs
-                .get(&turn_id)
-                .is_some_and(|batch| batch.iter().all(|id| !state.deliveries.contains_key(id)))
-            {
-                state.delivery_runs.remove(&turn_id);
+            if super::delivery::abandon(&mut state, turn_id) {
                 drop(state);
                 self.settle_turn(
                     &admission,
@@ -408,12 +403,7 @@ impl Runner {
                 return;
             }
 
-            if state
-                .delivery_runs
-                .get(&turn_id)
-                .is_some_and(|batch| batch.iter().all(|id| !state.deliveries.contains_key(id)))
-            {
-                state.delivery_runs.remove(&turn_id);
+            if super::delivery::abandon(&mut state, turn_id) {
                 drop(state);
                 self.settle_turn(
                     &admission,
