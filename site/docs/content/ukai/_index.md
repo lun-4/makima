@@ -104,13 +104,28 @@ A thread stays on its machine and in its project for good. The row at the top sa
 
 ## In a thread
 
-A thread looks like a session of `makima`, with the commands, permissions and plugin windows you know. Plugins and keymaps are those of the machine it runs on, and so are the files behind `@`. Some things only a session has: `!` for shell commands, `Ctrl+F` to search, `/btw`, and going back to an earlier prompt.
+A thread looks like a session of `makima`, with the commands, permissions and plugin windows you know. Plugins and keymaps are those of the machine it runs on, and so are the files behind `@`. `!` runs a shell command there, `/btw` asks something beside the conversation, and `/login` logs that machine in.
 
 | Key | |
 |---|---|
 | `Alt+Q` | Back to the threads. Whatever the thread does goes on |
+| `Esc` twice | Go back to an earlier prompt, when the agent rests |
+| `Ctrl+T` | Show the plan, or hide it |
+| `Ctrl+O` | Edit the plan |
+| `Ctrl+F` | Search in the thread |
 | `Shift` + mouse wheel | Moves a plugin window sideways that is wider than your terminal |
 | `Ctrl+C` | As always: clears the input, cancels the turn, and with nothing left to do goes back to the threads |
+
+The web client and the Android app can do the same. **Go back** and **Plan** are buttons in the browser, and in the menu of the thread in the app. To search, use the search of the browser. The app has none.
+
+A few things are different from a session:
+
+- **A plan starts with the context it was written in.** A session can also clear the context first. A thread cannot, because that begins a new session, and a thread is one session for good. Start a new thread and give it the plan instead.
+- **The output of `!` is gone once you leave the thread.** The agent still knows it, unless you wrote `!!`.
+- **The splash stands still**, because each of its frames would have to cross the network.
+- **The list of models** has no recent ones on top. Thinking has a menu of its own.
+- **`/theme` is for the TUI.** The other two have their own look.
+- **`/trust` has nothing to do.** A thread has no question about trust.
 
 Several of your machines can look at one thread. A permission or a question shows up on all of them, and the first answer counts. The others see who gave it, as in `answered on laptop`.
 
@@ -207,7 +222,7 @@ There is also an app for Android. It is an experiment, and you [build it yoursel
 
 ## Good to know
 
-- `ui` settings in `init.lua` do not count here, because this TUI runs no plugins of its own. The theme is the one you picked last with `/theme` in `makima`.
+- `ui` settings in `init.lua` do not count here, because this TUI runs no plugins of its own. The theme is the one you picked last with `/theme`, here or in `makima`.
 - "no provider configured on desk" means that nobody logged in there yet: run `makima auth login` on that machine.
 - Hand a running `makima` session to the daemon with [`/rc`](/docs/cli/#hand-a-session-to-the-daemon-with-rc), and it shows up as a thread. On the machine that runs a thread, `makima -c <ID>`, `makima -l` and the session picker open it in the makima TUI too.
 - Everything here also works from [scripts](/docs/cli/#threads-on-any-machine).
