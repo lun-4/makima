@@ -473,8 +473,8 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
     let mut focused = 0;
     let mut warnings = startup_warnings;
     let mut teardown = Teardown::default();
-    stop.defer();
     loop {
+        stop.defer();
         if let Some(code) = stop.exit_code() {
             return leave(stack, teardown, code);
         }
@@ -551,12 +551,19 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
                 ToolRegistry::global().clear_lua();
                 let load_env =
                     should_load_project_env(was_trusted, trust.project_config.is_trusted());
+                // The new host may take long to load, and no session is open
+                // meanwhile. One that is still being saved defers on its own.
+                let old_stop = stop.clone();
+                let end_old = move || {
+                    drop(stack);
+                    old_stop.end_deferral();
+                };
                 if load_env {
                     teardown.join();
-                    drop(stack);
+                    end_old();
                     load_env_files(&trust.project_config);
                 } else {
-                    teardown.defer(move || drop(stack));
+                    teardown.defer(end_old);
                 }
                 let (new_stack, new_warnings) =
                     build_stack(&cli, &cwd, &storage, &tiers, &trust, Some(last_good))?;

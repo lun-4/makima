@@ -1038,9 +1038,8 @@ impl<'t> EventLoop<'t> {
     }
 
     /// Waits for the runtimes still retiring, then cancels the rest, which
-    /// drops and so releases the leases they hold, and tells which records
-    /// their writers could not save.
-    fn join_retiring(&mut self, deadline: Instant) -> Vec<String> {
+    /// drops and so releases the leases they hold. Returns their writers.
+    fn join_retiring(&mut self, deadline: Instant) -> Vec<SessionPersistence> {
         let (tasks, writers): (Vec<_>, Vec<_>) = mem::take(&mut self.retiring).into_iter().unzip();
         let joined = smol::block_on(bounded_session_op(
             async {
@@ -1054,11 +1053,21 @@ impl<'t> EventLoop<'t> {
         if let Err(error) = joined {
             warn!(%error, "retiring sessions did not stop before shutdown");
         }
-        writers
-            .iter()
-            .flatten()
-            .filter_map(unsaved_notice)
-            .collect()
+        writers.into_iter().flatten().collect()
+    }
+
+    /// Keeps a stop request waiting while {writer} still retries its records:
+    /// after a `/reload` nothing else would.
+    fn defer_until_saved(&self, writer: SessionPersistence) {
+        let stop = self.stop.clone();
+        stop.defer();
+        smol::spawn(async move {
+            if let Err(error) = writer.settle().await {
+                warn!(%error, "session writer stopped with unsaved records");
+            }
+            stop.end_deferral();
+        })
+        .detach();
     }
 
     fn save_drafts(&mut self) {
@@ -1131,7 +1140,7 @@ impl<'t> EventLoop<'t> {
         crate::agent::join_all(agent_tasks, AGENT_SHUTDOWN_TIMEOUT);
         let retirement_deadline = Instant::now() + RETIREMENT_TIMEOUT;
         self.settle_openings(retirement_deadline);
-        let mut unsaved = self.join_retiring(retirement_deadline);
+        writers.extend(self.join_retiring(retirement_deadline));
         // Dropping the handles is the teardown: the coordinator's loop ends
         // when its channel closes and unregisters on the way out, and `Close`
         // persists nothing. Awaiting it would buy nothing and could hang exit
@@ -1143,7 +1152,11 @@ impl<'t> EventLoop<'t> {
         }
         let mcp_shutdown_ms = lap();
         drain_writers(&writers);
-        unsaved.extend(writers.iter().filter_map(unsaved_notice));
+        writers.retain(has_unsaved);
+        let unsaved = writers.iter().filter_map(unsaved_notice).collect();
+        for writer in writers {
+            self.defer_until_saved(writer);
+        }
         if !OrderedSaves::flush_all(AGENT_SHUTDOWN_TIMEOUT) {
             warn!("settings and input history saves did not finish before shutdown");
         }

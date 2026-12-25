@@ -380,7 +380,7 @@ Child routing uses durable `AgentId`. The bundled task plugin returns that id as
 
 `makima_ui::StopRequest` ends the TUI from outside. A thread of its own waits for SIGHUP, SIGINT, SIGTERM and for a terminal that is gone, since the main thread may be in an editor, a plugin load or a shutdown. The event loop looks for the request on every turn, and a request ends its wait. It then shuts down as on a normal exit.
 
-A request waits for that shutdown only while somebody defers it: the UI, from its start on. Without a deferral no session needs saving, as during startup, so the process ends at once. It also ends at once on a second signal, or when the shutdown has not ended within 60 s.
+A request waits for that shutdown only while somebody defers it: the UI from its start until it has closed and the old plugin host is gone, and each session writer that still retries records after a shutdown. Without a deferral no session needs saving, as during startup and while `/reload` loads the new host, so the process ends at once. It also ends at once on a second signal, or when the shutdown has not ended within 60 s.
 
 The watching thread must be able to end the process whatever the others do. It only makes system calls that do not wait, and uses atomics: no log, no standard output, no lock. A second thread wakes those who wait for the request and writes the log. The terminal is restored with what was prepared at startup. When the terminal is gone, the standard descriptors are first led nowhere: `eprintln!` would panic on them, and crossterm would read their end of input for ever.
 

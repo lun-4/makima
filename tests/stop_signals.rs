@@ -48,6 +48,7 @@ const SHOW_CURSOR: &str = "\u{1b}[?25h";
 const CURSOR_QUERY: &[u8] = b"\x1b[6n";
 const CURSOR_REPLY: &[u8] = b"\x1b[1;1R";
 const TEXT_REPLY: &str = "ok";
+const RELOAD: &[u8] = b"/reload\r";
 const ALT_O: &[u8] = b"\x1bo";
 const CTRL_Z: &[u8] = b"\x1a";
 /// Longer than [`HANG_GUARD`]; `sleep infinity` is not portable.
@@ -60,6 +61,7 @@ const SURVIVED: i32 = 7;
 const TERMINAL_GONE_LOG: &str = "terminal is gone, shutting down";
 const SIGNAL_LOG: &str = "signal received, shutting down";
 const FORCED_LOG: &str = "exiting without a shutdown";
+const LATE_LOG: &str = "shutdown did not end in time";
 const LIMIT_ENV: &str = "MAKIMA_SHUTDOWN_LIMIT_SECS";
 const SHORT_LIMIT: &str = "1";
 /// How often a signal is sent until the process ends. Only one that comes a
@@ -232,6 +234,35 @@ fn the_folder_trust_question_ends(start: Start, end: End, signal: i32) {
         makima.terminal.assert_cooked();
         makima.terminal.wait_for(SHOW_CURSOR);
     }
+}
+
+/// The old host saved and closed every session, and the new one hangs.
+#[test]
+fn a_reload_that_hangs_ends_at_once() {
+    let world = World::new();
+    let mut makima = world.start(Start::Plain);
+    let command = world.running_command();
+    let loading = Pipe::new(world.home.path().join("loading"));
+    fs::write(
+        world.config().join("init.lua"),
+        format!(
+            "makima.fn.jobstart({{ \"sh\", \"-c\", \"{}\" }}, {{ owner = \"plugin\" }})\nwhile true do end",
+            loading.greeting("")
+        ),
+    )
+    .unwrap();
+
+    makima.terminal.write(RELOAD);
+    loading.wait_for_start(Signalled::Process);
+    makima.signal(libc::SIGINT);
+
+    assert_eq!(makima.exit_code(), 128 + libc::SIGINT);
+    let log = world.log();
+    assert!(log.contains(FORCED_LOG), "{log}");
+    assert!(!log.contains(LATE_LOG), "{log}");
+    command.wait_for_end();
+    world.assert_session_saved_and_free();
+    makima.terminal.assert_restored();
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -463,6 +494,11 @@ impl Pipe {
         // SAFETY: `name` is a valid C string.
         check(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }).unwrap();
         Self(path)
+    }
+
+    /// A shell command for [`Self::wait_for_start`].
+    fn greeting(&self, survived: &str) -> String {
+        format!("echo $$ $PPID {survived} > {}", self.0.display())
     }
 
     fn wait_for_start(&self, signalled: Signalled) -> Running {
