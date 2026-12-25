@@ -19,12 +19,9 @@ pub const TODOWRITE_TOOL_NAME: &str = "todo_write";
 pub const VIEW_IMAGE_TOOL_NAME: &str = "view_image";
 pub const WRITE_TOOL_NAME: &str = "write";
 
-/// The tools the system prompt calls the most efficient.
-pub const EFFICIENT_TOOLS: [&str; 3] = [
-    BATCH_TOOL_NAME,
-    CODE_EXECUTION_TOOL_NAME,
-    TASK_SPAWN_TOOL_NAME,
-];
+/// The tools the system prompt calls the most efficient, besides those that a
+/// plugin adds to the `efficient_tools` slot itself.
+pub const EFFICIENT_TOOLS: [&str; 2] = [BATCH_TOOL_NAME, TASK_SPAWN_TOOL_NAME];
 
 /// GPT models sometimes emit `functions.<name>`, a Codex training habit; the
 /// batch plugin mirrors the rule in Lua.

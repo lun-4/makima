@@ -160,6 +160,31 @@ impl crate::tools::Tool for ForkProbe {
     }
 }
 
+#[test_case(None ; "default")]
+#[test_case(Some("other") ; "replaced")]
+fn appended_text_is_a_section_of_its_own(replaced: Option<&str>) {
+    const APPENDED: &str = "Answer in French.";
+    let compose = |append: Option<&str>| {
+        SystemPrompt {
+            override_text: replaced.map(Into::into),
+            append_text: append.map(Into::into),
+            modes: Arc::new(ModeRegistry::builtin()),
+        }
+        .compose(
+            Path::new("/project"),
+            "makima",
+            &AgentMode::Build,
+            None,
+            &Instructions::default(),
+            &ResolvedSlots::default(),
+        )
+    };
+    assert_eq!(
+        compose(Some(APPENDED)),
+        format!("{}\n\n{APPENDED}", compose(None))
+    );
+}
+
 #[test]
 fn fork_seed_uses_recorded_context_until_explicit_reload() {
     use crate::prompt::{PromptId, Slot, SlotEntry};

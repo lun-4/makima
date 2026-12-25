@@ -651,7 +651,7 @@ impl SystemPrompt {
             str::to_owned,
         );
         if let Some(append) = &self.append_text {
-            system.push('\n');
+            system.push_str("\n\n");
             system.push_str(append);
         }
         system
