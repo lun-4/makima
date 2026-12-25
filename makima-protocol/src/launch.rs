@@ -10,13 +10,22 @@ use crate::hello::WorkerToken;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Launched {
-    Ready(Listening),
+    Ready(Started),
     /// Why it did not start, the outermost cause first.
     Failed {
         chain: Vec<String>,
     },
     #[serde(other)]
     Other,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Started {
+    #[serde(flatten)]
+    pub listening: Listening,
+    /// What the user should know of the start, as that the folder is not trusted.
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

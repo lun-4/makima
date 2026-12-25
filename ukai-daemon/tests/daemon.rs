@@ -31,8 +31,8 @@ use test_case::test_case;
 use ukai_daemon::{
     ADOPTION_TIMEOUT, Address, BAD_SECRET, BUSY, Client, ClientError, Daemon, DaemonFile,
     LaunchRequest, LaunchSpec, NOT_ENROLLED, NativeSpawner, Network, NoDaemon, OWNER_ONLY, Options,
-    PluginLimits, PluginOptions, REVOKED, Relay, Spawner, StartError, TICKET_LIFETIME, Web,
-    WorkerOptions, find,
+    PATIENCE, PluginLimits, PluginOptions, REVOKED, Relay, Spawner, StartError, TICKET_LIFETIME,
+    Web, WorkerOptions, find,
 };
 use ukai_directory::{Body, Directory, Key, Node, NodeId, SignedEntry};
 use ukai_net::{Link, Net};
@@ -181,6 +181,7 @@ impl Machine {
             env: BTreeMap::new(),
             spawner: Arc::clone(&self.spawner),
             idle_poll: NEVER,
+            patience: PATIENCE,
         }
     }
 
@@ -682,9 +683,9 @@ fn revocations_pass_between_versions(version: u32, says: &str) {
     say(&link, &json!({ "type": "digest", "digest": [unknown] }));
     while hear(&link)["type"] != "entries" {}
     assert!(sees_online(&mut at_desk, &id, false));
-    let asked = Request::PromptThread {
     let known = nodes(&mut at_desk).into_iter().find(|node| node.id == id);
     assert_eq!(known.unwrap().problem.as_deref(), Some(says));
+    let asked = Request::PromptThread {
         machine: id.clone(),
         thread: SESSION.to_owned(),
         text: "hi".to_owned(),
@@ -771,6 +772,8 @@ fn an_adoption_does_not_wait_for_long_for_a_worker_that_starts() {
         lease: None,
         flags: Vec::new(),
         is_stopped: false,
+        cut_off_ms: None,
+        is_given_up: false,
     };
     let ukai = UkaiStore::open(&desk.root.path().join("ukai")).unwrap();
     ukai.own_session(&known).unwrap();
@@ -823,6 +826,8 @@ fn a_client_that_leaves_does_not_end_a_try_to_deliver() {
         lease: None,
         flags: Vec::new(),
         is_stopped: false,
+        cut_off_ms: None,
+        is_given_up: false,
     };
     let waits = json!({ "project": null, "cwd": cwd, "model": null, "from": null, "since": 0, "prompts": ["hi"] });
     let ukai = UkaiStore::open(&desk.root.path().join("ukai")).unwrap();

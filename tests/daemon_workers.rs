@@ -54,8 +54,8 @@ use tempfile::TempDir;
 use test_case::test_case;
 use ukai_daemon::{
     Attachment, Daemon, IDLE_LIMIT, LaunchRequest, LaunchSpec, MODELS_LIFETIME, NO_PROVIDER,
-    NativeSpawner, Network, NetworkAccess, NewThread, Options, PluginOptions, Relay, Spawner,
-    ThreadError, ThreadInfo, ThreadState, Threads, Web, WorkerOptions,
+    NativeSpawner, Network, NetworkAccess, NewThread, Options, PATIENCE, PluginOptions, Relay,
+    STUCK, Spawner, ThreadError, ThreadInfo, ThreadState, Threads, Web, WorkerOptions,
 };
 
 const PROGRAM: &str = env!("CARGO_BIN_EXE_makima");
@@ -533,6 +533,18 @@ impl Host {
         relay: Relay,
         phone_page: Option<String>,
     ) -> Self {
+        Self::start_patient(store, place, network, relay, phone_page, PATIENCE)
+    }
+
+    /// Takes a worker for stuck that leaves a request unanswered for longer than `patience`.
+    fn start_patient(
+        store: Arc<SqliteStore>,
+        place: &Place,
+        network: NetworkAccess,
+        relay: Relay,
+        phone_page: Option<String>,
+        patience: Duration,
+    ) -> Self {
         let state = place.state();
         // Another daemon of this process may start a worker right now, and until that runs its program
         // it holds what the one before this had open.
@@ -574,6 +586,7 @@ impl Host {
                     network,
                 }),
                 idle_poll: OFTEN,
+                patience,
             },
             plugins: place.plugins(),
             web: Web {
@@ -1376,6 +1389,89 @@ fn a_thread_that_is_not_continued_can_be_stopped() {
     assert!(stop.output().unwrap().status.success());
     host.wait_resting(&session);
     assert_eq!(home.place.lease(&session), None);
+    host.stop();
+}
+
+/// A worker that hangs is ended. Until then it holds up nobody but its own thread, and that not for
+/// good.
+#[test_case(false ; "that_nobody_needs")]
+#[test_case(true ; "that_a_client_wants")]
+fn a_stuck_worker_does_not_hold_up_the_others(is_used: bool) {
+    let home = Home::new();
+    let store = Arc::new(SqliteStore::open(home.place.state().path()).unwrap());
+    let impatient = Duration::from_secs(2);
+    let host = Host::start_patient(
+        store,
+        &home.place,
+        NetworkAccess::Host,
+        Relay::Off,
+        None,
+        impatient,
+    );
+    // The daemon goes through them in this order.
+    let mut threads = [host.thread(&home), host.thread(&home)];
+    threads.sort();
+    let [stuck, other] = &threads;
+    for session in &threads {
+        host.wait_idle(session);
+    }
+    let pid = host.pid(stuck);
+    signal(pid, libc::SIGSTOP);
+    if is_used {
+        let refused = smol::block_on(host.threads.prompt(stuck, PROMPT.to_owned())).unwrap_err();
+        assert!(refused.to_string().contains(STUCK), "{refused}");
+        let mut stop = home.command();
+        stop.args(["ukai", "thread", "stop", stuck]);
+        assert!(stop.output().unwrap().status.success());
+    } else {
+        host.pass(IDLE_LIMIT);
+        host.wait_resting(other);
+    }
+    host.wait_resting(stuck);
+    assert!(!is_running(pid));
+
+    host.prompt(stuck, "and now?");
+    home.provider.next_turn().finish(ANSWER);
+    host.wait_idle(stuck);
+    host.stop();
+}
+
+/// Its user never said yes to a turn on another one.
+#[test]
+fn a_thread_does_not_start_on_another_model_than_the_chosen_one() {
+    let home = Home::new();
+    let host = Host::start(&home.place);
+    let mut start = home.command();
+    start.args(["ukai", "thread", "start", "--model", "mokc/slow", PROMPT]);
+    let started = start.output().unwrap();
+    let told = String::from_utf8(started.stderr).unwrap();
+    assert!(
+        !started.status.success() && told.contains("mokc/slow"),
+        "{told}"
+    );
+    assert!(host.threads.list().is_empty() && !home.provider.has_turn());
+    host.stop();
+}
+
+/// Nobody could be asked, so whoever looks at the thread is told what it goes without.
+#[test]
+fn a_thread_says_that_its_folder_is_not_trusted() {
+    const SAYS: &str = "makima trust add";
+    let home = Home::new();
+    let config = home.place.project().join(".makima");
+    fs::create_dir(&config).unwrap();
+    fs::write(config.join("mcp.toml"), "").unwrap();
+    let host = Host::start(&home.place);
+    let session = host.thread(&home);
+    let told = |phone: &Client| {
+        phone.wait_for("what it goes without", |message| {
+            message.to_string().contains(SAYS)
+        });
+    };
+    told(&host.attach(&session));
+    host.pass(IDLE_LIMIT);
+    host.wait_resting(&session);
+    told(&host.attach(&session));
     host.stop();
 }
 

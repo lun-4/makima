@@ -30,12 +30,15 @@ const MIGRATIONS: &[Migration] = &[
     Migration::new(what_outlives_a_crash),
     Migration::new(flags_of_threads),
     Migration::new(stopped_threads),
+    Migration::new(cut_off_threads),
 ];
 const NODE_KEY: &str = "node_key";
 /// The user's composition has a say in what is allowed, or may have.
 const GUARDED: &str = "guarded";
 /// The directory says whom this node came in through.
 const ANCHORED: &str = "anchored";
+/// The last daemon stopped its workers itself.
+const ENDED_IN_ORDER: &str = "ended in order";
 const NODE_KEY_BYTES: usize = 32;
 
 const INITIAL_SCHEMA: &str = "
@@ -111,6 +114,13 @@ fn stopped_threads(tx: &Transaction) -> rusqlite::Result<()> {
     tx.execute_batch("ALTER TABLE owned_sessions ADD COLUMN stopped INTEGER NOT NULL DEFAULT 0;")
 }
 
+fn cut_off_threads(tx: &Transaction) -> rusqlite::Result<()> {
+    tx.execute_batch(
+        "ALTER TABLE owned_sessions ADD COLUMN cut_off_ms INTEGER;
+         ALTER TABLE owned_sessions ADD COLUMN given_up INTEGER NOT NULL DEFAULT 0;",
+    )
+}
+
 /// A session whose worker belongs to the daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnedSession {
@@ -126,6 +136,11 @@ pub struct OwnedSession {
     /// The user stopped it, and no worker started since. What was cut off is
     /// not to go on.
     pub is_stopped: bool,
+    /// When a turn was last cut off and nobody meant it, in milliseconds since
+    /// 1970.
+    pub cut_off_ms: Option<u64>,
+    /// That was the second time so soon. It waits for the user.
+    pub is_given_up: bool,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -257,8 +272,8 @@ impl UkaiStore {
         self.write(|tx| {
             tx.execute(
                 "INSERT OR REPLACE INTO owned_sessions
-                   (session_id, project, cwd, lease_token, lease_pid, flags, stopped)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                   (session_id, project, cwd, lease_token, lease_pid, flags, stopped, cut_off_ms, given_up)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     session.session_id,
                     session.project,
@@ -267,6 +282,8 @@ impl UkaiStore {
                     lease.map(|lease| lease.pid),
                     flags,
                     session.is_stopped,
+                    session.cut_off_ms,
+                    session.is_given_up,
                 ],
             )
             .map(drop)
@@ -300,7 +317,8 @@ impl UkaiStore {
 
     pub fn owned_sessions(&self) -> Result<Vec<OwnedSession>, StoreError> {
         self.rows(
-            "SELECT session_id, project, cwd, lease_token, lease_pid, flags, stopped FROM owned_sessions
+            "SELECT session_id, project, cwd, lease_token, lease_pid, flags, stopped, cut_off_ms, given_up
+             FROM owned_sessions
              ORDER BY session_id",
             |row| {
                 let session_id: String = row.get(0)?;
@@ -324,6 +342,8 @@ impl UkaiStore {
                     lease,
                     flags,
                     is_stopped: row.get(6)?,
+                    cut_off_ms: row.get(7)?,
+                    is_given_up: row.get(8)?,
                 })
             },
         )
@@ -407,13 +427,7 @@ impl UkaiStore {
     /// Remembers whether the user's composition decides what is allowed, for a daemon that starts
     /// and cannot find it.
     pub fn set_guarded(&self, guarded: bool) -> Result<(), StoreError> {
-        self.write(|tx| {
-            match guarded {
-                true => tx.execute("INSERT OR IGNORE INTO facts VALUES (?1)", [GUARDED]),
-                false => tx.execute("DELETE FROM facts WHERE name = ?1", [GUARDED]),
-            }
-            .map(drop)
-        })
+        self.set_fact(GUARDED, guarded)
     }
 
     pub fn guarded(&self) -> Result<bool, StoreError> {
@@ -425,18 +439,30 @@ impl UkaiStore {
     }
 
     pub fn set_anchored(&self) -> Result<(), StoreError> {
-        self.write(|tx| {
-            tx.execute("INSERT OR IGNORE INTO facts VALUES (?1)", [ANCHORED])
-                .map(drop)
-        })
+        self.set_fact(ANCHORED, true)
     }
 
     /// As a directory from before there were anchors.
     #[cfg(any(test, feature = "test-support"))]
     pub fn forget_anchored(&self) -> Result<(), StoreError> {
+        self.set_fact(ANCHORED, false)
+    }
+
+    pub fn ended_in_order(&self) -> Result<bool, StoreError> {
+        self.is_fact(ENDED_IN_ORDER)
+    }
+
+    pub fn set_ended_in_order(&self, ended: bool) -> Result<(), StoreError> {
+        self.set_fact(ENDED_IN_ORDER, ended)
+    }
+
+    fn set_fact(&self, name: &str, holds: bool) -> Result<(), StoreError> {
         self.write(|tx| {
-            tx.execute("DELETE FROM facts WHERE name = ?1", [ANCHORED])
-                .map(drop)
+            match holds {
+                true => tx.execute("INSERT OR IGNORE INTO facts VALUES (?1)", [name]),
+                false => tx.execute("DELETE FROM facts WHERE name = ?1", [name]),
+            }
+            .map(drop)
         })
     }
 
@@ -593,6 +619,8 @@ mod tests {
             }),
             flags: vec!["--append-system-prompt=\"a, b\"\n".into()],
             is_stopped: true,
+            cut_off_ms: Some(1),
+            is_given_up: true,
         }
     }
 
@@ -614,6 +642,8 @@ mod tests {
             project: None,
             flags: Vec::new(),
             is_stopped: false,
+            cut_off_ms: None,
+            is_given_up: false,
             ..owned(None)
         };
         assert_eq!(known, [expected]);

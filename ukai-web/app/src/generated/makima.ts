@@ -448,9 +448,11 @@ export type KeymapTarget = { session_id: string; agent: AgentId };
 export type KeymapPress = { id: number; target?: KeymapTarget };
 
 export type Launched =
-  | ({ type: "ready" } & Listening)
+  | ({ type: "ready" } & Started)
   | { type: "failed"; chain: Array<string> }
   | { type: "other" };
+
+export type Started = { warnings: Array<string> } & Listening;
 
 export type Listening = { port: number; token: WorkerToken; needs_login: boolean };
 

@@ -142,7 +142,7 @@ requests! {
     "_ukai/nodes/list" => ListNodes {} -> Vec<NodeInfo>;
     // Lets in one device, a machine or a phone.
     "_ukai/nodes/invite" => Invite {} -> Invitation;
-    "_ukai/nodes/enroll" => Enroll { ticket: String } -> Enrolled, ChangesDirectory;
+    "_ukai/nodes/enroll" => Enroll { ticket: String } -> Enrolled, Slow, ChangesDirectory;
     // What a revocation with the same choices would do.
     "_ukai/nodes/impact" => RevocationImpactOf {
         node: String,
@@ -161,7 +161,7 @@ requests! {
     "_ukai/projects/make_primary" => MakePrimary { project: String, machine: String }
         -> ProjectInfo, ChangesDirectory;
     "_ukai/projects/relocate" => RelocatePrimary { project: String, path: String }
-        -> ProjectInfo, ChangesDirectory;
+        -> ProjectInfo, Slow, ChangesDirectory;
     "_ukai/projects/remove_copy" => RemoveCopy {
         project: String,
         machine: String,

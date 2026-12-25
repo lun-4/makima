@@ -186,6 +186,17 @@ impl State {
         Ok(self.store.owned_sessions()?)
     }
 
+    /// Whether the last daemon ended in order. From here on this one did not, until [`Self::ends`].
+    pub(crate) fn begins(&self) -> Result<bool, StateError> {
+        let was_orderly = self.store.ended_in_order()?;
+        self.store.set_ended_in_order(false)?;
+        Ok(was_orderly)
+    }
+
+    pub(crate) fn ends(&self) -> Result<(), StateError> {
+        Ok(self.store.set_ended_in_order(true)?)
+    }
+
     /// Records a session as the daemon's, or its new lease.
     pub(crate) fn own_session(&self, session: &OwnedSession) -> Result<(), StateError> {
         Ok(self.store.own_session(session)?)

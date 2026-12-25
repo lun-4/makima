@@ -23,8 +23,8 @@ use smol::channel;
 use tracing::error;
 use ukai_client::Failure;
 use ukai_daemon::{
-    Client, ClientError, Daemon, NativeSpawner, Network, Options, PluginOptions, Relay, Web,
-    WorkerOptions,
+    Client, ClientError, Daemon, NativeSpawner, Network, Options, PATIENCE, PluginOptions, Relay,
+    Web, WorkerOptions,
 };
 use ukai_plugins::{Sources, check_config};
 use ukai_protocol::{
@@ -168,6 +168,7 @@ fn worker_options(state: &StateDir, serving: &Serving) -> Result<WorkerOptions> 
         env: BTreeMap::new(),
         spawner: Arc::new(NativeSpawner),
         idle_poll: IDLE_POLL,
+        patience: PATIENCE,
     })
 }
 

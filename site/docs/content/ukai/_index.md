@@ -125,7 +125,7 @@ A few things are different from a session:
 - **The splash stands still**, because each of its frames would have to cross the network.
 - **The list of models** has no recent ones on top. Thinking has a menu of its own.
 - **`/theme` is for the TUI.** The other two have their own look.
-- **`/trust` has nothing to do.** A thread has no question about trust.
+- **A thread cannot ask whether you trust its folder.** If nobody said so on its machine yet, the thread runs without the project's own `.makima/` settings, MCP servers and `.env`, and says so when it starts. Run `makima trust add` in the folder on that machine, then stop the thread and write to it.
 
 Several of your machines can look at one thread. A permission or a question shows up on all of them, and the first answer counts. The others see who gave it, as in `answered on laptop`.
 
@@ -216,8 +216,8 @@ There is also an app for Android. It is an experiment, and you [build it yoursel
 - **A thread never moves.** To go on elsewhere, start another one there.
 - **A machine that is off is off.** You see its threads in the list as they were, but you cannot read them until it is back.
 - **Nobody shares.** There are no accounts and no read-only access: whoever is in, is you.
-- **Versions should match.** Machines with very different versions of makima refuse to work together, and say which one to update. They still tell each other which devices are yours, so a device that you revoke is out everywhere.
-- **A thread that crashes goes on once.** If the process of a thread dies in the middle of a turn, another one goes on with the turn within half a minute. If that happens again within an hour, the thread stays failed until you open it or send a message, and you get the notice "A thread failed".
+- **Versions should match.** Machines with very different versions of makima refuse to work together, and say which one to update. The list of machines says so too. They still tell each other which devices are yours, so a device that you revoke is out everywhere.
+- **A thread that crashes goes on once.** If the process of a thread dies in the middle of a turn, another one goes on with the turn within half a minute. If that happens again within an hour, the thread stays failed until you open it or send a message, and you get the notice "A thread failed". The same goes for a daemon that dies, and a restart does not forget the first time. If you stop the daemon yourself, that does not count.
 - **A killed thread may leave something running.** If the system kills the process of a thread, for example because memory ran out, on Linux the command of a running tool ends with it. What that command had started may go on, and on macOS so does the command. In every other case all of it ends.
 - **A sleeping phone hears nothing.** The page shows what waits for you once you open it. It sends no push notifications.
 

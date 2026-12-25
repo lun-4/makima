@@ -6,6 +6,7 @@ use ukai_daemon::{Client as Ukai, ClientError, RECOVERY_PAUSE};
 use ukai_protocol::{EntryInfo, EntryState, PluginsInfo, ProjectInfo, Request};
 
 use super::fleet::{next_push, screen};
+use super::rc::DaemonProcess;
 use super::*;
 
 const MARK: &str = "SPAWNED_BY";
@@ -611,6 +612,93 @@ fn a_turn_goes_on_after_one_crash_and_the_user_hears_of_the_next() {
     let turn = home.provider.next_turn();
     host.wait_working(&session);
     crash_again(turn);
+    host.stop();
+}
+
+/// Waits for the news that a crashed turn does not go on by itself.
+fn wait_given_up(client: &mut Ukai) {
+    while !next_push(client).title.contains("failed") {}
+}
+
+/// Nor does the next daemon go on with it. A client does.
+#[test]
+fn a_turn_that_was_given_up_stays_so_under_the_next_daemon() {
+    let home = Home::new();
+    let host = Host::start(&home.place);
+    let mut client = screen(&home.place);
+    let (session, turn) = host.asking(&home);
+    host.crash(&session, &turn);
+    let turn = home.provider.next_turn();
+    host.wait_working(&session);
+    host.crash(&session, &turn);
+    wait_given_up(&mut client);
+    drop(client);
+    host.stop();
+
+    let host = Host::start(&home.place);
+    host.wait_for(&session, "why it rests", |state| {
+        matches!(state, ThreadState::Failed { .. })
+    });
+    // By the end of this one the daemon looked at all of them.
+    let (other, turn) = host.asking(&home);
+    turn.finish(ANSWER);
+    host.wait_idle(&other);
+    assert!(!home.provider.has_turn());
+    assert!(matches!(
+        host.info(&session).state,
+        ThreadState::Failed { .. }
+    ));
+
+    let _phone = host.attach(&session);
+    home.provider.next_turn().finish(ANSWER);
+    host.wait_idle(&session);
+    host.stop();
+}
+
+/// A restart in between does not make the second crash the first one.
+#[test]
+fn crashes_count_across_daemons() {
+    let home = Home::new();
+    let host = Host::start(&home.place);
+    let (session, turn) = host.asking(&home);
+    host.crash(&session, &turn);
+    let turn = home.provider.next_turn();
+    host.wait_working(&session);
+    host.stop();
+    turn.assert_cancelled();
+
+    let host = Host::start(&home.place);
+    let mut client = screen(&home.place);
+    // An orderly end of the daemon is no crash.
+    let turn = home.provider.next_turn();
+    host.wait_working(&session);
+    host.crash(&session, &turn);
+    wait_given_up(&mut client);
+    assert!(!home.provider.has_turn());
+    host.stop();
+}
+
+/// What a turn does may be what ends the whole daemon, and a supervisor starts it again and again.
+#[test]
+fn a_turn_that_ends_its_daemon_twice_is_given_up() {
+    let home = Home::new();
+    let doomed = Doomed::start(&home.place);
+    let session = doomed.session.clone();
+    let turn = home.provider.next_turn();
+    doomed.kill();
+    turn.assert_cancelled();
+    let mut second = DaemonProcess::start(&home.place, None);
+    let turn = home.provider.next_turn();
+    second.kill();
+    turn.assert_cancelled();
+
+    let host = Host::start(&home.place);
+    host.wait_for(&session, "why it rests", |state| {
+        matches!(state, ThreadState::Failed { .. })
+    });
+    let _phone = host.attach(&session);
+    home.provider.next_turn().finish(ANSWER);
+    host.wait_idle(&session);
     host.stop();
 }
 

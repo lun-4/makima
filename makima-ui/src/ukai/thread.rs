@@ -73,7 +73,7 @@ const EXIT_COMMAND: &str = "/exit";
 const THEME_COMMAND: &str = "/theme ";
 const THEME_APPLIED: &str = "Theme applied";
 const AGAIN_TO_REWIND: &str = "Press esc again to rewind...";
-const NOTHING_TO_TRUST: &str = "There is nothing to trust here";
+const TRUST_THERE: &str = "A thread cannot ask that. Run `makima trust add` in its folder on its machine, then stop the thread and write to it";
 const SLASH: char = '/';
 /// Between a message that came back and what the user wrote.
 const BETWEEN: &str = "\n\n";
@@ -426,7 +426,7 @@ impl Open {
             EXIT => self.wants.push(Want::Leave),
             RELOAD => self.wants.push(Want::Reopen),
             // The daemon started its worker, and asked nobody.
-            TRUST => self.wants.push(Want::Say(NOTHING_TO_TRUST.to_owned())),
+            TRUST => self.wants.push(Want::Say(TRUST_THERE.to_owned())),
             _ => return false,
         }
         true

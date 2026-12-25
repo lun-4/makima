@@ -31,7 +31,7 @@ use makima_protocol::{
     frontend::{ClientNotice, SessionRestored},
     hello::{ClientId, ClientsParams, HelloParams, HelloResult, PROTOCOL_VERSION, WorkerToken},
     input::{AdmissionOutcome, TitleParams},
-    launch::{Launched, Listening},
+    launch::{Launched, Listening, Started},
     method::{
         ANSWERED, ASK_WITHDRAWN, CLIENTS, HELLO, Method, NOTIFY, QUESTION, RequestMethod,
         SESSION_ACTIVATE, SESSION_ADMITTED, SESSION_CONFIGURE, SESSION_FLUSH, SESSION_INPUT,
@@ -59,12 +59,16 @@ use crate::{
     process::{Stranger, detach},
 };
 
+/// For [`WorkerOptions::patience`](crate::WorkerOptions::patience). A worker gives its own agents,
+/// writers and plugins less than this to end.
+pub const PATIENCE: Duration = Duration::from_secs(30);
+/// Opening a session and following it reads all of it.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(120);
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 /// Shorter than an adopted worker waits for the daemon's answer.
 const ADOPT_TIMEOUT: Duration = Duration::from_secs(5);
+pub const STUCK: &str = "the session worker does not answer";
 const ENDED: &str = "it ended";
-/// A worker gives its own agents, writers and plugins less than this to end.
-const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long agents may take to end their turns when the user stops a thread.
 const TURNS_LIMIT: Duration = Duration::from_secs(10);
 const KILL_TIMEOUT: Duration = Duration::from_secs(2);
@@ -81,6 +85,8 @@ pub enum WorkerError {
     NotStarted(String),
     #[error("the session worker is gone")]
     Gone,
+    #[error("{STUCK}")]
+    Stuck,
     #[error("the prompt was not taken: {0}")]
     PromptRefused(String),
     #[error("{0}")]
@@ -94,7 +100,11 @@ pub enum WorkerError {
 pub(crate) struct Worker {
     pub(crate) pid: u32,
     pub(crate) needs_login: bool,
+    /// What it said about its start, as what it goes without.
+    pub(crate) warnings: Vec<String>,
     listening: Listening,
+    /// As [`WorkerOptions::patience`](crate::WorkerOptions::patience).
+    patience: Duration,
     /// The worker takes its end for ours, until it knows its owner. `None` for one that a makima
     /// started.
     _stdin: Option<ChildStdin>,
@@ -130,6 +140,7 @@ impl Worker {
     pub(crate) async fn launch(
         spec: &LaunchSpec,
         store_token: &str,
+        patience: Duration,
         activity: Arc<Activity>,
     ) -> Result<Self, WorkerError> {
         let not_started = |error: String| WorkerError::NotStarted(error);
@@ -148,8 +159,8 @@ impl Worker {
         };
         let printed = Arc::new(Mutex::new(VecDeque::new()));
         smol::spawn(keep_last_lines(stderr, pid, Arc::clone(&printed))).detach();
-        let listening = match within(START_TIMEOUT, listening(stdout)).await {
-            Ok(listening) => listening,
+        let started = match within(START_TIMEOUT, started(stdout)).await {
+            Ok(started) => started,
             Err(error) => {
                 let printed = Vec::from(printed.lock_unpoisoned().clone()).join("\n");
                 return Err(not_started(
@@ -157,13 +168,19 @@ impl Worker {
                 ));
             }
         };
+        let Started {
+            listening,
+            warnings,
+        } = started;
         let (stream, _) = within(START_TIMEOUT, dial(&listening, DAEMON_NAME, true)).await?;
         tracing::info!(pid, port = listening.port, "session worker started");
         let (kill, gone, status) = watch(child, pid, Arc::clone(&activity));
         Ok(Self {
             pid,
             needs_login: listening.needs_login,
+            warnings,
             listening,
+            patience,
             _stdin: Some(stdin),
             kill,
             gone,
@@ -177,6 +194,7 @@ impl Worker {
     pub(crate) async fn adopt(
         pid: u32,
         listening: Listening,
+        patience: Duration,
         activity: Arc<Activity>,
     ) -> Result<Self, WorkerError> {
         let process = Stranger::find(pid)?;
@@ -187,7 +205,9 @@ impl Worker {
         Ok(Self {
             pid,
             needs_login: listening.needs_login,
+            warnings: Vec::new(),
             listening,
+            patience,
             _stdin: None,
             kill,
             gone,
@@ -221,7 +241,8 @@ impl Worker {
     }
 
     pub(crate) async fn open(&self, params: &OpenParams) -> Result<OpenedSession, WorkerError> {
-        self.control.request::<SESSION_OPEN>(params).await
+        let opened = self.control.request::<SESSION_OPEN>(params);
+        within(OPEN_TIMEOUT, opened).await
     }
 
     /// The session came out of the store, and what was cut off in it goes on: the worker wakes the
@@ -241,7 +262,7 @@ impl Worker {
             log_version: None,
             held: false,
         };
-        self.control.request::<SUBSCRIBE>(&subscribe).await?;
+        within(OPEN_TIMEOUT, self.control.request::<SUBSCRIBE>(&subscribe)).await?;
         self.control
             .notify::<SESSION_ACTIVATE>(&named(session_id))?;
         self.settle(session_id).await
@@ -262,7 +283,8 @@ impl Worker {
                 path: folder.to_string_lossy().into_owned(),
             },
         };
-        self.control.request::<SESSION_CONFIGURE>(&params).await?;
+        let changed = self.control.request::<SESSION_CONFIGURE>(&params);
+        within(OPEN_TIMEOUT, changed).await?;
         Ok(())
     }
 
@@ -292,9 +314,9 @@ impl Worker {
 
     /// Returns once everything that happened in the session so far is known here.
     pub(crate) async fn settle(&self, session_id: &str) -> Result<(), WorkerError> {
-        self.control
-            .request::<SESSION_SYNC>(&named(session_id))
-            .await
+        let known = named(session_id);
+        let settled = self.control.request::<SESSION_SYNC>(&known);
+        within(self.patience, settled).await
     }
 
     /// Returns once an agent has the prompt.
@@ -304,7 +326,7 @@ impl Worker {
             prompt: vec![ContentBlock::Text { text }],
             meta: PromptMeta::default(),
         };
-        match self.control.prompt(&params).await? {
+        match within(self.patience, self.control.prompt(&params)).await? {
             AdmissionOutcome::Admitted(_) => self.settle(session_id).await,
             AdmissionOutcome::Refused(reason) => Err(WorkerError::PromptRefused(reason)),
         }
@@ -339,6 +361,16 @@ impl Worker {
         self.control.notify::<NOTIFY>(&notice)
     }
 
+    /// Has clients show what its start and the open of the session had to say.
+    pub(crate) fn tell_warnings(&self, session_id: &str, of_session: &[String]) {
+        for text in self.warnings.iter().chain(of_session) {
+            tracing::warn!(session_id, text, "a thread started with a warning");
+            if let Err(error) = self.warn(session_id, text) {
+                tracing::debug!(%error, "a worker was not warned");
+            }
+        }
+    }
+
     pub(crate) async fn rename(&self, session_id: &str, title: String) -> Result<(), WorkerError> {
         let renamed = TitleParams {
             session_id: session_id.to_owned(),
@@ -362,9 +394,7 @@ impl Worker {
     /// Has the worker save its sessions and exit, and kills it when it does not.
     pub(crate) async fn stop(&self) -> Vec<String> {
         self.stopping.store(true, Ordering::Release);
-        let saved = within(EXIT_TIMEOUT, async {
-            self.control.request::<SHUTDOWN>(&()).await
-        });
+        let saved = within(self.patience, self.control.request::<SHUTDOWN>(&()));
         let unsaved = match saved.await {
             Ok(ShutdownResult { unsaved, .. }) => unsaved,
             Err(error) => {
@@ -380,17 +410,21 @@ impl Worker {
             self.ended().await;
             true
         };
-        if over.or(after(EXIT_TIMEOUT)).await {
+        if over.or(after(self.patience)).await {
             return unsaved;
         }
         tracing::error!(pid = self.pid, "a session worker was stuck and is killed");
+        self.kill().await;
+        unsaved
+    }
+
+    pub(crate) async fn kill(&self) {
         let _ = self.kill.try_send(());
         self.ended()
             .or(async {
                 after(KILL_TIMEOUT).await;
             })
             .await;
-        unsaved
     }
 }
 
@@ -406,13 +440,13 @@ async fn after(limit: Duration) -> bool {
     false
 }
 
-async fn within<T, E: From<io::Error>>(
+async fn within<T>(
     limit: Duration,
-    work: impl Future<Output = Result<T, E>>,
-) -> Result<T, E> {
+    work: impl Future<Output = Result<T, WorkerError>>,
+) -> Result<T, WorkerError> {
     work.or(async {
         Timer::after(limit).await;
-        Err(io::Error::from(io::ErrorKind::TimedOut).into())
+        Err(WorkerError::Stuck)
     })
     .await
 }
@@ -435,17 +469,17 @@ fn command(spec: &LaunchSpec, store_token: &str) -> Command {
 }
 
 /// Waits until the worker tells where it listens.
-async fn listening(stdout: impl AsyncRead + Unpin) -> io::Result<Listening> {
+async fn started(stdout: impl AsyncRead + Unpin) -> Result<Started, WorkerError> {
     let mut lines = BufReader::new(stdout).split(b'\n');
     while let Some(line) = lines.next().await {
         match serde_json::from_slice(&line?) {
-            Ok(Launched::Ready(listening)) => return Ok(listening),
-            Ok(Launched::Failed { chain }) => return Err(io::Error::other(chain.join(": "))),
+            Ok(Launched::Ready(started)) => return Ok(started),
+            Ok(Launched::Failed { chain }) => return Err(io::Error::other(chain.join(": ")).into()),
             // A plugin may print while it loads.
             Ok(Launched::Other) | Err(_) => {}
         }
     }
-    Err(io::Error::other("it ended before it was ready"))
+    Err(io::Error::other("it ended before it was ready").into())
 }
 
 async fn keep_last_lines(
@@ -805,8 +839,8 @@ mod tests {
         assert_eq!(*kept.lock_unpoisoned(), ["\u{fffd}", "last"]);
         let ready = br#"{"type":"ready","port":7,"token":"","needs_login":false}"#;
         let said = [&b"\xff\n"[..], ready, b"\n"].concat();
-        let listening = smol::block_on(listening(said.as_slice())).unwrap();
-        assert_eq!(listening.port, 7);
+        let started = smol::block_on(started(said.as_slice())).unwrap();
+        assert_eq!(started.listening.port, 7);
     }
 
     /// The task that reads has not heard of it yet: here there is none.

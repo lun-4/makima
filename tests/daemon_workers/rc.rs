@@ -99,7 +99,7 @@ impl DaemonProcess {
         Self(process)
     }
 
-    fn kill(&mut self) {
+    pub(super) fn kill(&mut self) {
         self.0.kill().unwrap();
         self.0.wait().unwrap();
     }

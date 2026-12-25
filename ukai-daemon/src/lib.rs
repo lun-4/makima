@@ -35,7 +35,7 @@ pub use self::{
         SHUTTING_DOWN, ThreadError, ThreadInfo, ThreadState, Threads, WorkerOptions,
     },
     web::{CONTENT_POLICY, LOGIN_LIFETIME, SERVER, WRONG_HOST, WRONG_ORIGIN},
-    worker::WorkerError,
+    worker::{PATIENCE, STUCK, WorkerError},
 };
 pub use starting::{INTERRUPTED, STILL_COPYING, TOO_MANY_PROMPTS};
 pub use ukai_client::{Client, ClientError, DaemonFile, NO_DAEMON, NoDaemon, find};

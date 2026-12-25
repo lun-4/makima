@@ -8,9 +8,11 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
+    time::Duration,
 };
 
 use event_listener::Event;
+use futures_lite::FutureExt;
 use makima_domain::{
     LockExt, ModelId,
     id::{MakimaId, MakimaIdParseError},
@@ -18,18 +20,21 @@ use makima_domain::{
 use makima_protocol::rpc::RpcError;
 use makima_storage::store::{LeaseToken, StoreError};
 use serde::{Deserialize, Serialize};
+use smol::Timer;
 use thiserror::Error;
 use ukai_client::Failure;
 use ukai_protocol::{CopyInfo, CopyPlan, FAILED_CODE, NewThread, ThreadState, TransferState};
 
 use crate::{
     copies::{Copies, CopyError},
+    mesh::MeshError,
     projects,
     state::{State, StateError},
     threads::{self, ThreadError, Threads},
-    mesh::MeshError,
 };
 
+/// How long a thread that is there is kept from whoever opens it while its messages go out.
+const DELIVERY_LIMIT: Duration = Duration::from_secs(10);
 /// Messages that wait for a copy.
 const MAX_PROMPTS: usize = 64;
 pub const TOO_MANY_PROMPTS: &str = "too many messages wait for the copy of the project already";
@@ -661,6 +666,19 @@ impl Starter {
     /// Waits for a thread whose copy is there and whose worker starts. Refuses one that nobody can
     /// follow yet. To look at a thread is also a reason to try its messages again.
     pub(crate) async fn started(self: &Arc<Self>, id: &str) -> Result<(), StartError> {
+        // The messages may take as long as the disk is full, and nobody has to wait for that to look.
+        let is_late = async {
+            loop {
+                Timer::after(DELIVERY_LIMIT).await;
+                if self.has_begun(id) {
+                    return Ok(());
+                }
+            }
+        };
+        self.settled(id).or(is_late).await
+    }
+
+    async fn settled(self: &Arc<Self>, id: &str) -> Result<(), StartError> {
         let pending = self.pending.lock_unpoisoned().get(id).cloned();
         if let Some(pending) = pending
             && self.has_begun(id)
