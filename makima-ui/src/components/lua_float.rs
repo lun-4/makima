@@ -457,7 +457,7 @@ impl FloatManager {
 
     /// Delivers a click to the focused float, translating the pointer to a
     /// 1-based content row. `row = 0` means the click landed on chrome or
-    /// outside the content.
+    /// outside the content, such as an empty row below a short list.
     pub fn click_at(&mut self, id: u32, pos: Position) {
         if self.focused_id != Some(id) {
             return;
@@ -465,11 +465,16 @@ impl FloatManager {
         let Some(win) = self.windows.iter_mut().find(|w| w.id == id) else {
             return;
         };
-        let (row, col) = if !win.last_content.contains(pos) {
+        let Layout {
+            reserved_top: top,
+            scrollable,
+            ..
+        } = win.layout();
+        let scrolled_row = win.scroll_offset + usize::from(pos.y.saturating_sub(win.scroll_area.y));
+        let below_content = win.scroll_area.contains(pos) && scrolled_row >= scrollable;
+        let (row, col) = if !win.last_content.contains(pos) || below_content {
             (0, 1)
         } else {
-            let top = win.layout().reserved_top;
-            let scrollable = win.layout().scrollable;
             let row = if win.pinned_top.is_some_and(|rect| rect.contains(pos)) {
                 1 + usize::from(pos.y.saturating_sub(win.pinned_top.unwrap_or_default().y))
             } else if win.pinned_bot.is_some_and(|rect| rect.contains(pos)) {
@@ -477,7 +482,7 @@ impl FloatManager {
                     + scrollable
                     + usize::from(pos.y.saturating_sub(win.pinned_bot.unwrap_or_default().y))
             } else {
-                1 + top + win.scroll_offset + usize::from(pos.y.saturating_sub(win.scroll_area.y))
+                1 + top + scrolled_row
             };
             let max_row = win.cached_lines.len().max(1).min(usize::from(u16::MAX));
             let col = 1 + pos.x.saturating_sub(win.last_content.x);
@@ -1242,6 +1247,42 @@ mod tests {
         let buf = make_buf(lines);
         mgr.open(buf, make_config(), true, event_tx, cmd_rx);
         (event_rx, cmd_tx)
+    }
+
+    /// Four lines in 18 rows, the first pinned at the top and the last at the
+    /// bottom.
+    #[test_case(1 => 1 ; "pinned_top")]
+    #[test_case(2 => 2 ; "first_row")]
+    #[test_case(3 => 3 ; "last_row")]
+    #[test_case(4 => 0 ; "empty_row_below_the_last")]
+    #[test_case(17 => 0 ; "last_empty_row")]
+    #[test_case(18 => 4 ; "pinned_bottom")]
+    #[test_case(19 => 0 ; "border")]
+    fn a_click_hits_only_rows_that_are_there(y: u16) -> u16 {
+        let mut mgr = FloatManager::new();
+        let (event_tx, cmd_rx, events, _commands) = make_channels();
+        let config = FloatConfig {
+            height: Dimension::Abs(20),
+            row: Some(0),
+            reserved_top: 1,
+            reserved_bottom: 1,
+            ..FloatConfig::default()
+        };
+        mgr.open(make_buf(&["row"; 4]), config, true, event_tx, cmd_rx);
+        let mut terminal = Terminal::new(TestBackend::new(100, 50)).unwrap();
+        terminal
+            .draw(|frame| {
+                mgr.view(frame, frame.area());
+            })
+            .unwrap();
+        mgr.click_at(0, Position::new(30, y));
+        events
+            .drain()
+            .find_map(|event| match event {
+                WinEvent::Click { row, .. } => Some(row),
+                _ => None,
+            })
+            .unwrap()
     }
 
     #[test_case(true ; "visible")]

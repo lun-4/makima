@@ -8728,7 +8728,7 @@ Event tables by type:
 - `{type="key", key}` -- keypress. Key is a string like "q", "j", or "esc".
 - `{type="resize", width, height}` -- terminal was resized.
 - `{type="paste", text}` -- bracketed paste.
-- `{type="click", row, col}` -- mouse click in the content; row is 1-based, 0 means the border/title/footer.
+- `{type="click", row, col}` -- mouse click in the content; row is 1-based, 0 means the border/title/footer or an empty row below the content.
 - `{type="close"}` -- window was closed externally.
 - `{type="timeout"}` -- no event arrived within {timeout_ms}.
 

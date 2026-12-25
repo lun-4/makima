@@ -76,7 +76,8 @@ enum RecvEvent {
     Paste {
         text: String,
     },
-    /// `row` is 1-based; 0 means the border, title or footer.
+    /// `row` is 1-based; 0 means the border, title or footer, or an empty row
+    /// below the content.
     Click {
         row: u16,
         col: u16,
@@ -111,7 +112,7 @@ const recv__doc: FnDoc = FnDoc {
         - `{type=\"key\", key}` -- keypress. Key is a string like \"q\", \"j\", or \"esc\".\n\
         - `{type=\"resize\", width, height}` -- terminal was resized.\n\
         - `{type=\"paste\", text}` -- bracketed paste.\n\
-        - `{type=\"click\", row, col}` -- mouse click in the content; row is 1-based, 0 means the border/title/footer.\n\
+        - `{type=\"click\", row, col}` -- mouse click in the content; row is 1-based, 0 means the border/title/footer or an empty row below the content.\n\
         - `{type=\"close\"}` -- window was closed externally.\n\
         - `{type=\"timeout\"}` -- no event arrived within {timeout_ms}.",
     params: &[ParamDoc {
