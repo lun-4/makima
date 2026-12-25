@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    slice,
     time::{Duration, Instant},
 };
 
@@ -310,6 +311,32 @@ fn a_replacement_whose_init_raises_keeps_the_previous_source() {
         }]
     );
     assert!(host.compose(&next).is_empty(), "retried a known failure");
+}
+
+/// The old source may be without its provider for a moment, or for good.
+#[test]
+fn a_replacement_that_fails_leaves_an_old_source_that_waits_its_place() {
+    let mut host = Host::new();
+    host.package("power", &[], &["power"])
+        .package("quartz", &[], &["quartz"])
+        .package("clock", &["power"], &["clock"])
+        .package("clock-2", &["quartz"], &["clock"])
+        .package("clock-3", &[], &["clock"]);
+    host.broken_init.insert("clock-2");
+    host.compose(&[plugin("power"), plugin("clock")]);
+    let edited = Entry::plugin("clock", "clock-2", 0);
+    host.compose(&[plugin("power"), edited.clone()]);
+    assert_eq!(host.serving("clock", None), Some("clock"));
+    host.compose(slice::from_ref(&edited));
+    assert_eq!(host.serving("clock", None), None);
+    host.compose(&[plugin("quartz"), edited.clone()]);
+
+    host.compose(&[plugin("quartz"), plugin("power"), edited]);
+    assert_eq!(host.serving("clock", None), Some("clock"));
+    host.compose(&[Entry::plugin("clock", "clock-3", 0)]);
+    assert_eq!(host.serving("clock", None), Some("clock-3"));
+    host.compose(&[]);
+    assert!(host.runtime.is_empty());
 }
 
 #[test_case(true, &[] ; "init_raises")]

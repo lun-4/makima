@@ -411,11 +411,14 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
     }
 
     fn serves(&self, instance: InstanceId) -> bool {
-        self.graph.state(instance) == Ok(LifecycleState::Active)
-            && self
-                .graph
-                .intent(instance)
-                .is_ok_and(|intent| intent.enabled && !intent.retired)
+        self.graph.state(instance) == Ok(LifecycleState::Active) && self.is_wanted(instance)
+    }
+
+    /// Whether it runs whenever what it requires is there.
+    fn is_wanted(&self, instance: InstanceId) -> bool {
+        self.graph
+            .intent(instance)
+            .is_ok_and(|intent| intent.enabled && !intent.retired)
     }
 
     fn install(
@@ -888,7 +891,7 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
         });
     }
 
-    /// Gives up on a replacement that failed: the old instance still serves, or its source runs
+    /// Gives up on a replacement that failed: the old instance keeps its place, or its source runs
     /// again.
     fn settle_failed(&mut self, entry: &str, instance: InstanceId) -> Result<(), RuntimeError> {
         let failed = matches!(
@@ -908,7 +911,7 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
             return Ok(());
         };
         let old = fiber.current.instance;
-        if self.serves(old) {
+        if self.is_wanted(old) {
             self.others.insert(instance, Other::leaving(entry));
             return self.retire(instance);
         }
