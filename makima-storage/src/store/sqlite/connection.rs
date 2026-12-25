@@ -1,10 +1,12 @@
 use std::path::Path;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, ErrorCode};
 
 pub const DB_FILE: &str = "makima.db";
 pub(super) const BUSY_TIMEOUT_MS: u64 = 5000;
+const WAL_RETRY: Duration = Duration::from_millis(5);
 const CACHE_SIZE_KIB: i64 = 6000;
 const JOURNAL_SIZE_LIMIT_BYTES: i64 = 64 << 20;
 /// Records average kilobytes and reach megabytes: bigger pages mean fewer
@@ -52,7 +54,24 @@ pub(super) fn open(path: &Path, role: Role) -> rusqlite::Result<Connection> {
 pub(super) fn prepare_file(conn: &Connection) -> rusqlite::Result<()> {
     conn.pragma_update(None, "page_size", PAGE_SIZE_BYTES)?;
     conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
-    conn.pragma_update(None, "journal_mode", "WAL")
+    switch_to_wal(conn)
+}
+
+/// The busy timeout does not cover all of this: of several that open a new file
+/// at once, one may hear right away that it is busy.
+fn switch_to_wal(conn: &Connection) -> rusqlite::Result<()> {
+    let give_up_at = Instant::now() + Duration::from_millis(BUSY_TIMEOUT_MS);
+    loop {
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Err(error)
+                if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+                    && Instant::now() < give_up_at =>
+            {
+                thread::sleep(WAL_RETRY);
+            }
+            switched => return switched,
+        }
+    }
 }
 
 /// A durable commit fsyncs the WAL, and with it every commit before it.
