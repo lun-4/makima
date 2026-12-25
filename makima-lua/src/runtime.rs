@@ -38,7 +38,7 @@ pub(crate) use self::task::{
     delegated_tool, deny_delegated_registration, enqueue_async_task, enqueue_callback,
     enqueue_close_callback, event_depth, in_delegated_tool, job_task_id, lock_cell, pinned_target,
     register_cancel_hook, register_defer_close, register_defer_close_while, same_invocation,
-    validate_plugin_effect, with_jobs, with_task_bufs,
+    tool_call_agent, validate_plugin_effect, with_jobs, with_task_bufs,
 };
 pub(crate) use self::tool_call::strip_traceback;
 pub(crate) use self::worker::{LuaThread, SpawnConfig, spawn};

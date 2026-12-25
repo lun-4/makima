@@ -610,6 +610,43 @@ fn a_window_that_did_not_ask_for_the_keys_does_not_mark_its_tab() {
     );
 }
 
+/// What the handler of a tool can put between itself and the window.
+#[test_case("makima.api.exec_autocmds('Open')" ; "its_own_event")]
+#[test_case("makima.api.exec_autocmds('Relay')" ; "an_event_that_fires_another")]
+#[test_case("makima.notify('open')" ; "a_notify_handler")]
+fn a_detour_of_a_tool_opens_in_the_tab_of_its_agent(detour: &str) {
+    let source = format!(
+        r#"
+        local function open() {WINDOW} end
+        makima.api.create_autocmd("Open", {{ callback = open }})
+        makima.api.create_autocmd("Relay", {{ callback = function()
+            makima.api.exec_autocmds("Open")
+        end }})
+        makima.set_notify_handler(function() makima.async.run(open) end)
+        makima.api.register_tool({{
+            name = "{LATE_TOOL}", description = "opens late", kind = "read",
+            schema = {{ type = "object", properties = {{}} }},
+            handler = function() {detour} return "" end,
+        }})
+        "#
+    );
+    with_agents(
+        2,
+        &[],
+        LATE_TOOL,
+        no_input,
+        |event_loop, host, actions, _| {
+            host.load_source(LATE_PLUGIN, &source).unwrap();
+            event_loop.set_focused(1);
+            event_loop.submit_text(0, PROMPTS[0].into()).unwrap();
+            serve_until(event_loop, actions, |event_loop| {
+                !tabs_that(event_loop, something_is_open).is_empty()
+            });
+            assert_eq!(tabs_that(event_loop, something_is_open), [0]);
+        },
+    );
+}
+
 fn close_tab(event_loop: &mut EventLoop<'_>) {
     event_loop.set_focused(1);
     release_runtime(event_loop.remove_runtime(0));

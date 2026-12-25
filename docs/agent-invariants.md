@@ -10,7 +10,7 @@ These invariants cover the actor, manager and agent frontends as they are curren
 4. Delegated managed operations require a manager-issued capability for the exact active `(manager generation, AgentId, TurnId, nonce)`.
 5. A retained capability becomes invalid as soon as its managed turn guard ends. Lua invocation scope must validate the current task's authority, not creation-time context cached in a handle.
 6. TUI routing keys descendants by durable `AgentId`, including dormant restorable children. Tool-use ids may correlate output but may collide. Resolving a task id must still validate current manager provenance and authority.
-7. A missing, closed, or foreign target is an error. Never fall back from the executing agent to the focused agent, the root, or a sole headless session. A plugin window, list picker or built-in UI action carries the agent that asked. The TUI opens it in the tab of that agent, or nowhere once the tab is closed or replaced. Only a call made for no agent, such as a timer, uses the tab on screen.
+7. A missing, closed, or foreign target is an error. Never fall back from the executing agent to the focused agent, the root, or a sole headless session. A plugin window, list picker or built-in UI action carries the agent that the calling code runs for, as the introduction of `makima.ui` in the [Lua API reference](../site/docs/content/lua-api/_index.md#makima-ui) defines it. That is a name and grants no authority. The TUI opens it in the tab of that agent, or nowhere once the tab is closed or replaced. Code that runs for no agent uses the tab on screen.
 
 ## Turn terminalization
 

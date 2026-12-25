@@ -815,6 +815,15 @@ pub(crate) fn calling_agent(lua: &Lua) -> Option<AgentRef> {
         })
 }
 
+/// [`calling_agent`] for what runs inside a tool call of that agent, and the
+/// events it fires. A command or a key runs for an agent too, but the user is
+/// there and can mean something else than that agent.
+pub(crate) fn tool_call_agent(lua: &Lua) -> Option<AgentRef> {
+    (in_delegated_tool(lua) || current_managed_turn(lua).is_some())
+        .then(|| calling_agent(lua))
+        .flatten()
+}
+
 pub(crate) fn command_invocation(lua: &Lua) -> Option<CommandTaskInvocation> {
     lua.app_data_ref::<TaskHandle>()
         .and_then(|handle| lock_cell(&handle).command_invocation.clone())

@@ -8079,16 +8079,27 @@ content, open floating or split windows to display them, highlight
 code, render markdown, and show status hints.
 
 `open_win`, `open_list_picker` and `action` act in the tab of the agent
-that asked: the one that made the tool call, for a tool and for the hooks
-around it, or the one a command, keymap or agent event is for. If another
-tab is on screen, what opens waits in its own tab, and a window or list
-with the focus there marks that tab as needing input. If the tab is closed
-or replaced first, nothing opens: `win:recv()` returns a `close` event, and
-`open_list_picker` returns `{ type = "close" }`.
+that the calling code runs for:
 
-Code that runs for no agent acts in the tab on screen: a timer, a
-`makima.defer_fn` callback, the `restore` of a tool, a click on a bar item,
-a list picker callback, or an event without `ctx`.
+- the agent that made the call, for a tool handler, its `start` callback,
+  and the slot layers and pre-tool-call hook around it
+- the agent of the chat in front, if it is awake, for a command and a keymap
+- the agent of its `ctx`, for an event or state callback and a compaction
+  strategy
+- the same agent, for what these start with `makima.async.run`, for the
+  `makima.set_notify_handler` handler that takes their notice, and for an
+  event that a tool fires with `makima.api.exec_autocmds`
+
+If another tab is on screen, what opens waits in its own tab. A window that
+opens with the focus, or a list, marks that tab as needing input. If the
+tab is closed or replaced first, nothing opens: `win:recv()` returns a
+`close` event, `open_list_picker` returns `{ type = "close" }`, and `action`
+still returns `true`.
+
+All other code acts in the tab on screen, such as a timer, a
+`makima.defer_fn` callback, the `restore` of a tool, a click, the callback
+of a list picker or toast, and an event without `ctx`, also one that a
+plugin fires outside a tool.
 
 ```lua
 local buf = makima.ui.buf()
