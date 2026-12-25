@@ -1872,6 +1872,59 @@ fn a_deletion_that_fails_keeps_the_waiting_messages() {
     machine.stop();
 }
 
+/// A full disk is no reason to let an agent go on that does something wrong.
+#[test]
+fn a_thread_stops_though_that_cannot_be_recorded() {
+    let mut desk = Machine::new();
+    let (thread, turn) = desk.host.asking(&desk.home);
+    let pid = desk.host.pid(&thread);
+    let store = UkaiStore::open(&desk.home.place.ukai()).unwrap();
+    store.fail_owning_sessions(true).unwrap();
+    let stop = Request::StopThread {
+        machine: desk.node.clone(),
+        thread: thread.clone(),
+    };
+    let told = desk.try_ask::<Value>(&stop).unwrap_err().to_string();
+    turn.assert_cancelled();
+    assert!(!is_running(pid));
+    for part in ["was stopped", "could not be recorded", "may go on"] {
+        assert!(told.contains(part), "{told}");
+    }
+
+    store.fail_owning_sessions(false).unwrap();
+    // This daemon knows it all the same.
+    desk.host.prompt(&thread, "and now?");
+    let next = desk.home.provider.next_turn();
+    assert!(next.request.contains("and now?"), "it went on by itself");
+    next.finish(ANSWER);
+    desk.host.wait_idle(&thread);
+    desk.stop();
+}
+
+/// Nor to let one go on that was to be deleted.
+#[test]
+fn a_thread_that_cannot_be_deleted_stops() {
+    let mut desk = Machine::new();
+    let (thread, turn) = desk.host.asking(&desk.home);
+    let pid = desk.host.pid(&thread);
+    let store = UkaiStore::open(&desk.home.place.ukai()).unwrap();
+    store.fail_owning_sessions(true).unwrap();
+    store.set_waiting_thread(&thread, Some("{}")).unwrap();
+    store.fail_forgetting_waiting_threads(true).unwrap();
+    let delete = Request::DeleteThread {
+        machine: desk.node.clone(),
+        thread: thread.clone(),
+    };
+    assert!(desk.try_ask::<Value>(&delete).is_err());
+    turn.assert_cancelled();
+    assert!(!is_running(pid));
+
+    store.fail_forgetting_waiting_threads(false).unwrap();
+    desk.ask::<Value>(&delete);
+    assert!(desk.threads().is_empty());
+    desk.stop();
+}
+
 /// `ukai.db` cannot be written for a while.
 #[test]
 fn a_deletion_that_is_tried_again_leaves_no_messages_behind() {

@@ -83,6 +83,10 @@ pub enum ThreadError {
     ShuttingDown,
     #[error("the thread was stopped, but its end was not saved: {0}")]
     NotSaved(String),
+    #[error(
+        "the thread was stopped, but that could not be recorded: {0}. Its turn may go on after the next start of the daemon"
+    )]
+    NotMarked(StateError),
     #[error("the ukai daemon runs this session already")]
     RunsAlready,
     #[error("{BUSY}")]
@@ -716,6 +720,8 @@ impl Threads {
     ) -> Result<(), ThreadError> {
         let thread = self.find(session_id)?;
         let _gate = thread.gate.lock().await;
+        // Also when it cannot be deleted, nobody wants its turn to go on.
+        self.mark_stopped(&thread).await;
         // One that lost its connection may still be on its way out, and has the same lease.
         let worker = thread.worker.lock_unpoisoned().clone();
         if let Some(worker) = worker {
@@ -742,22 +748,35 @@ impl Threads {
             return Ok(());
         }
         // On record before the worker is gone: it leaves its turns to be continued.
-        let owned = OwnedSession {
-            is_stopped: true,
-            ..thread.owned.lock_unpoisoned().clone()
-        };
-        self.store(owned).await?;
-        thread.owned.lock_unpoisoned().is_stopped = true;
+        let is_marked = self.mark_stopped(&thread).await;
         let unsaved = match running {
             Some(worker) => worker.stop().await,
             None => Vec::new(),
         };
-        self.rest(&thread).await;
+        let rested = self.rest(&thread).await;
         thread.worker.lock_unpoisoned().take();
-        let lost = (!unsaved.is_empty()).then(|| ThreadError::NotSaved(unsaved.join("; ")));
-        *thread.failure.lock_unpoisoned() = lost.as_ref().map(ToString::to_string);
+        let problem = match rested {
+            _ if !unsaved.is_empty() => Some(ThreadError::NotSaved(unsaved.join("; "))),
+            Err(error) if !is_marked => Some(ThreadError::NotMarked(error)),
+            _ => None,
+        };
+        *thread.failure.lock_unpoisoned() = problem.as_ref().map(ToString::to_string);
         self.0.changed.notify(usize::MAX);
-        lost.map_or(Ok(()), Err)
+        problem.map_or(Ok(()), Err)
+    }
+
+    /// No later worker goes on with what this one leaves. Whether that is on record too: without it,
+    /// only this daemon knows.
+    async fn mark_stopped(&self, thread: &Thread) -> bool {
+        let owned = {
+            let mut owned = thread.owned.lock_unpoisoned();
+            owned.is_stopped = true;
+            owned.clone()
+        };
+        let stored = self.store(owned).await;
+        stored
+            .inspect_err(|error| tracing::error!(%error, "it is not recorded that a thread stops"))
+            .is_ok()
     }
 
     /// Starts a worker in `cwd`, for a stored session or a new one.
@@ -889,15 +908,14 @@ impl Threads {
     }
 
     /// Forgets the lease: no worker has the session, and none is to continue it by itself.
-    async fn rest(&self, thread: &Thread) {
+    async fn rest(&self, thread: &Thread) -> Result<(), StateError> {
         let owned = OwnedSession {
             lease: None,
             ..thread.owned.lock_unpoisoned().clone()
         };
         thread.owned.lock_unpoisoned().lease = None;
-        if let Err(error) = self.store(owned).await {
-            tracing::error!(%error, "the end of a worker is not recorded");
-        }
+        let stored = self.store(owned).await;
+        stored.inspect_err(|error| tracing::error!(%error, "the end of a worker is not recorded"))
     }
 
     /// Starts a worker for a thread that was in the middle of something, and tries again until there
@@ -920,7 +938,8 @@ impl Threads {
                 tracing::error!(%error, session, "a thread was not continued");
                 if error.is_held_elsewhere() {
                     // Another makima has it, so it is no longer ours to continue.
-                    return self.rest(thread).await;
+                    let _ = self.rest(thread).await;
+                    return;
                 }
             }
             Timer::after(pause).await;
@@ -950,7 +969,8 @@ impl Threads {
             // Told below, also when this worker crashed too.
             thread.activity.take_cut_off();
             if error.is_held_elsewhere() {
-                return self.rest(thread).await;
+                let _ = self.rest(thread).await;
+                return;
             }
         }
         thread.activity.happened(Happening::Failed);
@@ -1000,7 +1020,7 @@ impl Threads {
             "nobody needs the worker, stopping it"
         );
         worker.stop().await;
-        self.rest(thread).await;
+        let _ = self.rest(thread).await;
         thread.worker.lock_unpoisoned().take();
         self.0.changed.notify(usize::MAX);
     }
@@ -1022,7 +1042,7 @@ impl Threads {
                     let working = thread.activity.is_working();
                     worker.stop().await;
                     if !working {
-                        threads.rest(&thread).await;
+                        let _ = threads.rest(&thread).await;
                     }
                     thread.worker.lock_unpoisoned().take();
                 })
