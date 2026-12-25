@@ -9,7 +9,7 @@ import { type Program, Shell, loadProgram, textOf } from "./shell.ts";
 import type { Told } from "./store.ts";
 import { Machines, Projects, Revoking, Threads } from "./ui/lists.tsx";
 import { New } from "./ui/new.tsx";
-import { Confirm, Pick, type Question, secondsSince, size, useSeconds } from "./ui/parts.tsx";
+import { Confirm, Passed, Pick, type Question, size } from "./ui/parts.tsx";
 import { ThreadView } from "./ui/thread.tsx";
 import { ShellContext, useNames, useShell, useView } from "./ui/use.ts";
 
@@ -125,12 +125,11 @@ function Contact() {
   const { isServed } = useShell();
   const contact = useView(({ contact }) => contact);
   const lost = typeof contact === "object" && "lost" in contact ? contact.lost : undefined;
-  useSeconds(lost !== undefined);
   if (!lost) return null;
   return (
     <p className="trouble" role="alert">
-      No connection to your {isServed ? "daemon" : "machines"} for {secondsSince(lost.since)} s: {lost.reason}. Trying
-      again.
+      No connection to your {isServed ? "daemon" : "machines"}
+      <Passed since={lost.since} />: {lost.reason}. Trying again.
     </p>
   );
 }

@@ -27,6 +27,12 @@ export function size(bytes: number): string {
   return unit ? `${value.toFixed(1)} ${units[unit]}` : `${bytes} B`;
 }
 
+/** How long ago that was. A screen reader is not told each second. */
+export function Passed({ since }: { since: number }) {
+  useSeconds(true);
+  return <span aria-hidden="true"> for {secondsSince(since)} s</span>;
+}
+
 /** Something above everything else. Escape and a tap beside it close it. */
 export function Dialog(props: {
   title: string;

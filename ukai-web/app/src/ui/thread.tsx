@@ -9,7 +9,7 @@ import { Asks } from "./asks.tsx";
 import { Composer } from "./composer.tsx";
 import { CoreDialog } from "./dialog.tsx";
 import { TextField } from "./field.tsx";
-import { Decide, Dialog, Pick, type Question, secondsSince, useSeconds } from "./parts.tsx";
+import { Decide, Dialog, Passed, Pick, type Question } from "./parts.tsx";
 import { Markdown, Styled } from "./text.tsx";
 import { useNames, usePicture, useShell, useView } from "./use.ts";
 import { Bar, Toasts, Windows, keyOf, nameOf } from "./windows.tsx";
@@ -457,13 +457,17 @@ function Trouble({ here: { id, thread }, ask }: { here: Here; ask: (question: Qu
   const info = useView(({ threads }) => threads.find((other) => other.id === id));
   const project = useView(({ projects }) => projects.find((other) => other.id === info?.project));
   const lost = typeof link === "object" ? link.lost : undefined;
-  useSeconds(lost !== undefined);
   if (lost) {
     return (
       <p className="trouble" role="alert">
-        {info
-          ? `Not connected for ${secondsSince(lost.since)} s: ${lost.reason}. The thread goes on by itself, and this page catches up.`
-          : lost.reason}
+        {info ? (
+          <>
+            Not connected
+            <Passed since={lost.since} />: {lost.reason}. The thread goes on by itself, and this page catches up.
+          </>
+        ) : (
+          lost.reason
+        )}
       </p>
     );
   }

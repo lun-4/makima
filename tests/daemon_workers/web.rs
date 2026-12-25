@@ -801,6 +801,8 @@ fn a_browser_is_let_in_once_and_stays_until_it_is_logged_out() {
     drop(cli);
     host.stop();
     page.wait_for_text("No connection to your daemon");
+    // An alert that changes is read out again, so it has the seconds beside it.
+    page.wait_until("document.querySelector('[role=alert] [aria-hidden=true]')?.textContent.endsWith(' s') ?? false");
     let host = Host::start(&home.place);
     let mut desk = Machine::on(home, host);
     page.wait_until_gone("No connection to your daemon");
