@@ -230,6 +230,9 @@ impl Deref for OptionsState {
 pub(crate) enum OptionsCheckpoint {
     /// A committed snapshot is published, before subscribers wake.
     Published,
+    /// The coordinator ends and has answered every operation in its queue,
+    /// before the queue is gone.
+    QueueEmptied,
 }
 
 pub struct SessionOptions {
