@@ -43,11 +43,18 @@ impl StopRequest {
 
     /// Makes a request wait for as long as the result lives. While nobody
     /// defers, no session needs saving, so a request ends the process at once,
-    /// also from a plugin load that hangs.
+    /// as during startup.
     #[must_use]
     pub fn defer(&self) -> Deferral {
         self.0.deferrals.fetch_add(1, Ordering::AcqRel);
         Deferral(self.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn request_for_test(&self) {
+        const ANY_SIGNAL: i32 = 15;
+        self.0.signal.store(ANY_SIGNAL, Ordering::Release);
+        let _ = self.0.requested.set_blocking(());
     }
 
     pub fn is_deferred(&self) -> bool {
@@ -105,8 +112,9 @@ mod unix {
     /// `timeout` and some supervisors signal the process and then its group, so
     /// one request can arrive twice. Only a later signal is a second request.
     const REPEAT_AFTER: Duration = Duration::from_secs(1);
-    /// Above the sum of the limits of a normal shutdown, about 45 s, so it only
-    /// ends one that hangs where no limit holds.
+    /// The sum of the limits of a normal shutdown, so it only ends one that hangs
+    /// where no limit holds: 3 s for what was sent, 25 s until the workers have
+    /// saved, 3 s for settings, and 29 s until they are over.
     const SHUTDOWN_LIMIT: Duration = Duration::from_secs(60);
     /// Another limit in seconds, for tests.
     const SHUTDOWN_LIMIT_ENV: &str = "MAKIMA_SHUTDOWN_LIMIT_SECS";

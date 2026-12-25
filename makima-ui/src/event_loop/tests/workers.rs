@@ -74,6 +74,19 @@ fn leaving_waits_a_moment_for_what_was_sent() {
     });
 }
 
+#[test]
+fn a_stop_waits_the_same_moment_for_what_was_sent() {
+    const REST_OF_THE_MOMENT: Duration = Duration::from_millis(100);
+    with_event_loop(|event_loop| {
+        let _reply = send_late(event_loop, 0);
+        let until = Instant::now() + REST_OF_THE_MOMENT;
+        event_loop.leaving_by = Some(until);
+        event_loop.stop.request_for_test();
+        event_loop.run_until_exit().unwrap();
+        assert!(Instant::now() >= until);
+    });
+}
+
 /// The tab goes, and what was sent from it is in the other one.
 #[test]
 fn a_closed_tab_tells_what_it_did_not_send() {

@@ -105,7 +105,9 @@ Several other Claude Code flags are accepted and ignored so existing scripts kee
 
 Closing the terminal window, or ending Makima with `kill`, is a normal exit: running commands and MCP servers stop, your draft is saved (in a session that has a message), and the session can be opened again at once. This holds for `SIGHUP`, `SIGINT` and `SIGTERM`, and for a terminal that goes away while `SIGHUP` is ignored. The exit code is 128 plus the number of the signal, so 143 after `SIGTERM`. An editor that Makima opened gets `SIGTERM` and three seconds to save. While it is open, `SIGINT` is left to it: neither Ctrl+C there nor `kill -INT` ends Makima.
 
-The shutdown takes 60 seconds at most, and usually far less than one. If you cannot wait, send `SIGINT` or `SIGTERM` again after a second. Makima then ends at once, and commands that still run are left behind.
+The shutdown takes 60 seconds at most, and usually far less than one. If you cannot wait, send `SIGINT` or `SIGTERM` again after a second. The TUI then ends at once. Its sessions run in processes of their own, which notice that and end too, so give them a moment before you open one again.
+
+`makima ukai` ends the same way, and its threads go on. So does a session that the ukai daemon has since `/rc`.
 
 This is about the TUI on Linux and macOS. On Windows, closing the console ends Makima without a shutdown. Headless runs end at once on a signal on every system.
 
