@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::{fs, io};
 
-use futures::future::select_all;
+use futures::future::{FutureExt, select_all};
 use futures::stream::StreamExt;
 use makima_agent::journal::{Cursor, Pace};
 use makima_agent::{AgentId, AgentRef, SharedBuf, SnapshotLine};
@@ -105,6 +105,7 @@ pub(super) struct Worker {
     windows: HashMap<WindowId, OpenWindow>,
     title: Option<String>,
     feeds: Tasks<Fed>,
+    window_feeds: Tasks<()>,
     /// As no client has them yet.
     surfaces: Vec<Box<dyn Pushed>>,
     bridge: HostBridge,
@@ -378,6 +379,7 @@ impl Worker {
             windows: HashMap::new(),
             title: None,
             feeds: Tasks::new(),
+            window_feeds: Tasks::new(),
             surfaces: pushed,
             usage: UsageService::new(events.clone(), provider_stale),
             bridge: HostBridge::new(events, sessions, own_theme),
@@ -512,6 +514,7 @@ impl Worker {
             connections,
             clients,
             feeds,
+            window_feeds,
             ask_feeds,
             usage,
             disk,
@@ -567,7 +570,7 @@ impl Worker {
                 },
                 or(
                     or(async { Wake::Fed(next_done(feeds).await) }, async {
-                        next_done(ask_feeds).await;
+                        or(next_done(window_feeds), next_done(ask_feeds)).await;
                         Wake::Fed(Fed::Done)
                     }),
                     or(
@@ -751,6 +754,8 @@ impl Worker {
             return self.on_action(Some(client), *action);
         }
         let action = serve_action(action, &mut self.usage);
+        // A window that closed before would take the first keys of a picker.
+        while next_done(&mut self.window_feeds).now_or_never().is_some() {}
         // An action can name what was published before it: a menu its bar
         // item.
         for client in &mut self.clients {
@@ -1134,9 +1139,8 @@ impl Worker {
                 shown,
             },
         );
-        self.feeds.push(Box::pin(async move {
+        self.window_feeds.push(Box::pin(async move {
             logged(feed.run().await, "a window update did not encode");
-            Fed::Done
         }));
         Ok(())
     }

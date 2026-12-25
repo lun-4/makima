@@ -28,7 +28,9 @@ use makima_protocol::hello::{
     HELLO_REQUIRED_CODE, MAX_HELLO_BYTES, PROTOCOL_VERSION, UNSUPPORTED_PROTOCOL_VERSION_CODE,
     WRONG_TOKEN_CODE, WorkerToken,
 };
-use makima_protocol::method::{HELLO, SESSION_OPEN, SUBSCRIBE, SYNC, UI_ACTION};
+use makima_protocol::method::{
+    HELLO, SESSION_OPEN, SUBSCRIBE, SYNC, UI_ACTION, WIN_COMMAND, WIN_OPEN,
+};
 use makima_protocol::rpc::{INVALID_PARAMS, INVALID_REQUEST, Notification, PARSE_ERROR};
 use makima_protocol::session::{CloseReason, OpenParams, OpenReason, OpenSession};
 use makima_providers::ModelTier;
@@ -1505,6 +1507,37 @@ fn every_client_draws_a_window_and_one_sizes_it() {
     assert_eq!(next_size(), SMALL, "the next client takes over");
     drop(phone);
     assert!(events.recv_timeout(HANG_GUARD).is_err(), "nobody draws it");
+}
+
+/// A plugin closes its window and opens a picker. In the other order the window
+/// that is still there would take the first keys for the picker.
+#[test]
+fn a_window_closes_before_what_comes_after_it() {
+    const WINDOWS: usize = 50;
+    let served = Served::new();
+    let mut raw = Raw::welcomed(&served.address());
+    let (reply_tx, _reply) = flume::unbounded();
+    for _ in 0..WINDOWS {
+        let (event_tx, _events) = flume::unbounded();
+        let (commands, cmd_rx) = flume::unbounded();
+        let open = UiAction::OpenWin {
+            buf: Arc::new(SharedBuf::new()),
+            config: FloatConfig::default(),
+            focus: true,
+            event_tx,
+            cmd_rx,
+        };
+        served.host.send(open).unwrap();
+        while raw.next().unwrap()["method"] != WIN_OPEN {}
+        commands.send(WinCommand::Close).unwrap();
+        let reply_tx = reply_tx.clone();
+        served
+            .host
+            .send(UiAction::WinSaveView { reply_tx })
+            .unwrap();
+        let next = [(); 2].map(|()| raw.next().unwrap()["method"].clone());
+        assert_eq!(next, [WIN_COMMAND, UI_ACTION]);
+    }
 }
 
 #[test]
