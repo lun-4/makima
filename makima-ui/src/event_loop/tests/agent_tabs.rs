@@ -449,6 +449,79 @@ fn an_enter_right_after_a_switch_does_not_answer(switch: fn(&mut EventLoop<'_>) 
     );
 }
 
+/// As if the user went on typing in the first tab, for as long as the test runs.
+fn keep_typing(event_loop: &mut EventLoop<'_>) {
+    event_loop.sessions[0].app.last_input = Some(Instant::now() + STOPPED);
+}
+
+/// Opens the session list over a question that waits for the user to stop
+/// typing, and has {close} close it.
+fn close_the_session_list_over_a_held_question(
+    event_loop: &mut EventLoop<'_>,
+    actions: &flume::Receiver<UiAction>,
+    close: fn(&mut EventLoop<'_>),
+) -> Question {
+    press(event_loop, KeyCode::Char('n'), KeyModifiers::NONE);
+    keep_typing(event_loop);
+    let question = ask(event_loop);
+    press(event_loop, KeyCode::Char('p'), KeyModifiers::CONTROL);
+    turn_until(event_loop, actions, |event_loop| {
+        lists_sessions(event_loop, 0)
+    });
+    close(event_loop);
+    keep_typing(event_loop);
+    turn_until(event_loop, actions, |event_loop| {
+        !lists_sessions(event_loop, 0)
+    });
+    assert!(!event_loop.sessions[0].app.question_active());
+    question
+}
+
+#[test]
+fn a_held_question_does_not_take_the_keys_of_a_closed_session_list() {
+    with_tabs(
+        1,
+        &["sessions"],
+        |_| {},
+        |event_loop, _, actions| {
+            let question =
+                close_the_session_list_over_a_held_question(event_loop, actions, |event_loop| {
+                    press(event_loop, KeyCode::Esc, KeyModifiers::NONE);
+                });
+            press(event_loop, KeyCode::Char('o'), KeyModifiers::NONE);
+            assert!(question.keys().is_empty());
+            assert_eq!(event_loop.sessions[0].app.input_box.buffer.value(), "no");
+
+            event_loop.sessions[0].app.forget_last_input();
+            let _ = event_loop.tick();
+            press(event_loop, KeyCode::Down, KeyModifiers::NONE);
+            assert_eq!(question.keys(), ["down"], "the pause gave it the keys");
+        },
+    );
+}
+
+#[test]
+fn a_held_question_gets_no_enter_after_a_round_trip_through_the_session_list() {
+    with_tabs(
+        2,
+        &["sessions"],
+        |_| {},
+        |event_loop, _, actions| {
+            let question =
+                close_the_session_list_over_a_held_question(event_loop, actions, pick_the_next_tab);
+            assert_eq!(event_loop.focused, 1);
+            press(event_loop, KeyCode::Char('p'), KeyModifiers::CONTROL);
+            turn_until(event_loop, actions, |event_loop| {
+                lists_sessions(event_loop, 1)
+            });
+            pick_the_next_tab(event_loop);
+            turn_until(event_loop, actions, |event_loop| event_loop.focused == 0);
+            press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(question.keys().is_empty());
+        },
+    );
+}
+
 #[test_case(KeyCode::Down, KeyModifiers::NONE, "down" ; "arrow")]
 #[test_case(KeyCode::Char('2'), KeyModifiers::NONE, "2" ; "number")]
 #[test_case(KeyCode::Esc, KeyModifiers::NONE, "esc" ; "escape")]
