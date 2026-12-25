@@ -72,7 +72,7 @@ local function write(todos)
 end
 
 local function end_turn()
-  autocmds.TurnEnd({ data = { session_id = SESSION } })
+  autocmds.TurnEnd({ data = { session_id = SESSION, started = true } })
 end
 
 case("first_write_pops_the_panel_and_later_writes_update_it_in_place", function()
@@ -111,6 +111,22 @@ case("turn_end_hides_the_panel_and_clears_the_hint", function()
   end_turn()
   eq(panel.visible, false)
   eq(hint, nil)
+end)
+
+case("a_queued_message_deleted_before_it_ran_keeps_the_panel", function()
+  end_turn()
+  write(TODOS)
+  autocmds.TurnEnd({ data = { session_id = SESSION, num_turns = 0, started = false } })
+  eq(panel.visible, true)
+  write(UPDATED)
+  same(panel.lines[3], { { "[x] ship", "todo_cancelled" } })
+end)
+
+case("a_turn_that_ended_before_its_first_answer_hides_the_panel", function()
+  end_turn()
+  write(TODOS)
+  autocmds.TurnEnd({ data = { session_id = SESSION, num_turns = 0, started = true } })
+  eq(panel.visible, false)
 end)
 
 case("first_write_of_a_new_turn_reshows_the_hidden_panel", function()

@@ -92,6 +92,9 @@ pub(super) struct InstructionInbox {
     pub submit_operation: Option<u64>,
     pub policy: Option<Arc<EffectiveAgentConfig>>,
     pub initial: Option<PendingSubmission>,
+    /// The pending preambles the initial input took. They wait for the next
+    /// input again when that one is removed.
+    pub preambles: Vec<(MakimaId, String)>,
     pub operation: u64,
     pub batchable: bool,
     pub correlations: Vec<String>,
@@ -108,6 +111,7 @@ impl InstructionInbox {
             submit_operation: None,
             policy: None,
             initial: None,
+            preambles: Vec::new(),
             operation: 0,
             batchable: false,
             correlations: Vec::new(),

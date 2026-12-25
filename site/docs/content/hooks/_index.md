@@ -35,7 +35,7 @@ passes through, so builtins, MCP tools, and ACP client tools behave alike:
 | Slot | Fires | Gets |
 | --- | --- | --- |
 | `tool.<name>.input` | before the input is parsed or checked against your permission rules | the call the model wrote |
-| `tool.<name>.output` | on the result of a call that ran, including a failure or a permission refusal | `{ text, is_error, trailer? }` |
+| `tool.<name>.output` | on the result of a call that ran, including a failure or a permission refusal | `{ text, is_error, trailer?, output?, state? }` |
 
 A call an input layer stopped never reaches the output slot: the reason came
 from a layer, so there is nothing left to filter. A name that resolves to no
@@ -44,8 +44,12 @@ tool fires neither slot.
 Layers take `function(prev, value, ctx)` and answer in one of three ways:
 
 - return a table: it replaces the value for the rest of the call
-- return nothing: the value is left alone
+- return nothing: the value stays as the other layers have it. If the layer
+  called `prev`, that is what `prev` returned
 - return `nil, reason`: the call is stopped and the model reads `reason`
+
+So a layer that only looks on, to log or to count, needs no `return`, and it
+cannot undo what another layer did.
 
 Stopping means something different per stage. On `input` the tool never runs and
 `reason` becomes the tool result, marked as an error. On `output` the work is
@@ -53,10 +57,15 @@ already done, so `reason` only replaces the text the model reads.
 
 `ctx` carries `tool`, `tool_id`, `session_id`, `origin`, and `output_mode`.
 Origin is `"model"` for a call the model made and `"nested"` for one made on its
-behalf by `batch`, `code_execution`, or a plugin calling
-`makima.agent.call_tool`. Nested calls have no id of their own, so their
-`tool_id` is empty. A subagent runs its own model, so its calls arrive as
-`"model"` under the subagent's `session_id`.
+behalf by `batch`, `code_execution`, or a tool calling
+`makima.agent.call_tool`. It is `"plugin"` when a plugin calls that with no tool
+call around it, as a compaction strategy does. Every call has a `tool_id` of its own, unique in the
+session. A subagent runs its own model, so its calls arrive as `"model"` under
+the subagent's `session_id`.
+
+A layer sees the calls of its own tool, whoever made them. A `read` inside a
+`batch` passes the slots of `read`, and the text of the whole batch then passes
+those of `batch`.
 
 `output_mode` is `"compact"` for text the model reads and `"full"` for a nested
 call that processes the complete result. Output layers run in both modes. Check
@@ -116,7 +125,63 @@ makima.api.set_slot("tool.bash.output", function(prev, out, ctx)
 end)
 ```
 
-A replacement table has to carry `text`. Without it the output is left alone and the reason is logged. Set `is_error` to turn a success into a failure, or a failure into a success.
+A replacement table has to carry `text`. One without it counts as no answer, and is logged. Set `is_error` to turn a success into a failure, or a failure into a success.
+
+### Redacting output
+
+What a layer returns is the whole result. Some tools have more to say than text,
+and it comes in two more fields:
+
+| Field | Holds |
+| --- | --- |
+| `output` | the parts of a result that has fields of its own. For now that is a diff: `{ type = "diff", path, before, after }` |
+| `state` | what the tool saves with the session, to draw its output again later |
+
+Both can hold what you just took out of `text`. So a field that a layer leaves as
+it was, next to a `text` it changed, is dropped, and so is one that it leaves
+out. This is enough to keep a key out of the conversation, the session file and
+the screen:
+
+```lua
+makima.api.set_slot("tool.read.output", function(prev, out, ctx)
+  out.text = out.text:gsub("sk%-%w+", "[redacted]")
+  return prev(out, ctx)
+end)
+```
+
+The call is then shown from its `text`, without the view that its tool drew. To
+keep the diff of an `edit`, redact its sides as well. The `text` of a diff is only
+its summary, so a layer that changes nothing but `text` never sees the key:
+
+```lua
+local function clean(text)
+  return (text:gsub("sk%-%w+", "[redacted]"))
+end
+
+makima.api.set_slot("tool.edit.output", function(prev, out, ctx)
+  if out.output then
+    out.output.before = clean(out.output.before)
+    out.output.after = clean(out.output.after)
+  end
+  return prev(out, ctx)
+end)
+```
+
+An `output` that is no longer a valid diff fails the call, with an error that
+names the slot. Two things are not a layer's to change: the instruction files
+that a `read` loads, which are not part of `text`, and the pixels of an image.
+
+To hold back the whole result, pixels included, return `nil` and a reason, as an
+input layer does to [block a command](#blocking-a-command). The reason takes the
+place of the result, and the call fails.
+
+An output slot sees neither the input nor a tool at work. What the model wrote
+into a call stays in the conversation, and what a tool draws while it runs is on
+the screen until it ends. `edit` and `write` draw their diff from the input when a
+session is opened again, so a diff that a layer took out is back on the screen
+then.
+
+### Outputs with limits
 
 Tools with staged output limits pass the full body and trailer in `text`, and the original trailer separately in the optional string field `trailer`. An unchanged verdict preserves the trailer. A replacement protects a trailer only if it includes a matching `trailer` string and the same separate terminal suffix in `text`. If the field is absent, null, or mismatched, the whole replacement becomes the saved body. Metadata cannot add or restore text. Generated notices use the trusted label `output`.
 
@@ -135,12 +200,7 @@ Body-only redaction can retain the original `trailer` field unchanged when the o
 
 MCP output slots receive the complete text before output limiting or saving. A successful replacement is the text saved when it exceeds the limits. A denial or a replacement marked `is_error` creates no artifact. Changing a permission or transport error into success does not make that result eligible for saving. Builtin tools retain their own output-limiting behavior.
 
-An output slot fires only when the text is the whole output. Tools the UI renders
-from fields, like `read` or `edit`, are excluded, because prose edited underneath
-would disagree with the display. So are tools whose result carries structured
-state saved with the session, like `batch` or `question`. That state is what gets
-re-rendered on restore, so a value redacted in the text would come back after a
-restart.
+Limits apply to `text`, after the layers ran. A diff is not limited.
 
 ## Rules
 
@@ -177,6 +237,16 @@ layers that only work in one order.
 
 **`prev` is single use.** Calling it twice throws. Everything below a layer runs
 once per call.
+
+**The layers below always get a value.** `prev()` without one passes on the value
+the layer got, with what it changed in it. A value that nobody can read stops the
+call instead, with a reason that names the plugin: one that is no table, an
+output without `text`, or a text that is not valid UTF-8, as `text:sub(1, 1000)`
+can leave it.
+
+**No output gets past its layers.** If the chain itself gives no answer, the call
+fails and the output is held back, since a layer could have taken a key out of
+it. An input goes on as it was.
 
 **History keeps the call the model wrote.** The tool header, the permission
 prompt, and the tool result show what ran. If a rewrite changes what the call

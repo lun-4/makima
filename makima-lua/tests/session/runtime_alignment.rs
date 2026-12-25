@@ -313,7 +313,7 @@ impl Fixture {
         let (mut context, _events, cancel) = support::ctx_with_provider(Arc::new(GatedProvider {
             requests: requests_tx,
         }));
-        context.tool_use_id = None;
+        context.call = None;
         context.config.max_turns = max_turns;
         if let Some(cwd) = cwd {
             context.cwd = cwd.to_path_buf();
@@ -989,7 +989,9 @@ fn lua_shared_turn_preserves_tool_group_wrapper_and_usage_once() {
             .observed
             .iter()
             .filter_map(|event| match event {
-                ActorEvent::End(ended) if ended.outcome.turn_id() == result.outcome.turn_id() => {
+                ActorEvent::End { result: ended, .. }
+                    if ended.outcome.turn_id() == result.outcome.turn_id() =>
+                {
                     Some(ended)
                 }
                 _ => None,
@@ -1120,7 +1122,7 @@ impl ActorBackend for ManagedDriver {
                 ));
             }
             self.started = true;
-            self.context.tool_use_id = None;
+            self.context.call = None;
             self.context.execution_agent_id = Some(context.agent_id);
             self.context.managed_turn = context.managed_turn;
             self.context.cancel = context.cancel;
@@ -1201,7 +1203,7 @@ impl ActorProbe {
             let mut ended = false;
             loop {
                 let event = self.events.recv_async().await.unwrap();
-                ended |= matches!(event, ActorEvent::End(_));
+                ended |= matches!(event, ActorEvent::End { .. });
                 let idle = ended && matches!(event, ActorEvent::Idle { .. });
                 self.observed.push(event);
                 if idle {

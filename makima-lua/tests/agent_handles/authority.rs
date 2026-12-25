@@ -2714,6 +2714,55 @@ fn managed_task_spawn_survives_origin_invocation_completion() {
     });
 }
 
+/// The context an agent spawns its own agents from outlives the call that
+/// spawned it.
+#[test]
+fn an_agent_spawns_its_own_after_the_call_that_spawned_it_ended() {
+    smol::block_on(async {
+        let fixture = Fixture::start_with_options(
+            "spawn_and_end",
+            FixtureOptions {
+                bundled_tasks: true,
+                ..Default::default()
+            },
+            r#"
+            local child = assert(makima.agent.spawn(ctx, {
+                inherit_provider = true,
+                tools = { { name = "task_spawn", description = "spawn", input_schema = { type = "object" } } },
+            }))
+            assert(child:send(ctx, "go on", { when = "join" }))
+        "#,
+        );
+        let request = || async {
+            bounded_at("agent request", fixture.requests.recv_async())
+                .await
+                .unwrap()
+        };
+        let child = request().await;
+        let ended = bounded_at("spawning turn", fixture.root_ticket.wait()).await;
+        assert!(matches!(ended, TurnOutcome::Completed { .. }));
+
+        let input = json!({ "description": "scout", "prompt": "look", "subagent_type": "general" });
+        child
+            .reply
+            .send(support::canned_tool_use("task_spawn", input))
+            .unwrap();
+        // The next requests are those of the child, told what it spawned, and
+        // of its own child.
+        for _ in 0..2 {
+            let next = request().await;
+            next.reply.send(support::canned_reply("done")).unwrap();
+        }
+        let root = fixture.manager.root().unwrap().id();
+        let nodes = fixture.manager.snapshot();
+        let nested = nodes
+            .iter()
+            .filter(|node| node.parent_id.is_some_and(|parent| parent != root));
+        assert_eq!(nested.count(), 1, "the child has an agent of its own");
+        shutdown_manager(&fixture.manager).await;
+    });
+}
+
 /// Replacing a plugin in place drops the pre-tool-call hooks it installed
 /// from the dispatch index at once, as unloading it does, so no call goes
 /// through the hook path of a plugin generation that is gone.

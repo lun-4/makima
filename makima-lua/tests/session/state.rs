@@ -454,6 +454,7 @@ fn start_and_restore_read_only_migrate_copies_of_captured_target() {
                 clicks: Vec::new(),
                 state: None,
                 state_target: captured,
+                header_only: false,
             },
             EventSender::new(tx),
         );
@@ -477,8 +478,11 @@ fn start_and_restore_read_only_migrate_copies_of_captured_target() {
     let start = |input| {
         let (tx, rx) = flume::unbounded();
         let mut invocation_ctx = ctx.clone();
-        invocation_ctx.tool_use_id = Some(RESTORE_ID.into());
         invocation_ctx.event_tx = EventSender::new(tx);
+        invocation_ctx.call = Some(makima_agent::tools::test_support::stub_call(
+            RESTORE_ID,
+            &invocation_ctx.event_tx,
+        ));
         let invocation = registry
             .get(READONLY_TOOL)
             .unwrap()

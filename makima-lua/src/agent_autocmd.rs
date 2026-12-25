@@ -3,11 +3,9 @@
 //! envelopes a frontend reads ([`dispatch`]), so a plugin sees the same events
 //! for every agent, children included, whichever way makima was started.
 
-use std::collections::HashMap;
-
 use makima_agent::{
-    ActorEvent, ActorWorkIdentity, AgentEvent, AgentId, AgentManagerHandle, AgentRef, DoneReason,
-    Envelope, TurnOutcome,
+    ActorEvent, AgentEvent, AgentManagerHandle, AgentRef, Answers, CallRef, DoneReason, Envelope,
+    TurnOutcome,
 };
 use serde_json::{Value, json};
 
@@ -28,6 +26,11 @@ pub const COMPACTION_DONE_EVENT: &str = "CompactionDone";
 pub const TOOL_START_EVENT: &str = "ToolStart";
 pub const TOOL_DONE_EVENT: &str = "ToolDone";
 pub const SESSION_CWD_CHANGED_EVENT: &str = "SessionCwdChanged";
+/// The call that made the one an event is about. Not `parent_id`, which every
+/// agent event has for the parent of the agent.
+const PARENT_TOOL_ID_KEY: &str = "parent_tool_id";
+/// Set when the call ended after its turn, in the background.
+const BACKGROUND_KEY: &str = "background";
 
 /// Fires the autocmd for one envelope a frontend read from {root}'s graph.
 pub fn dispatch(handle: &EventHandle, root: &AgentRef, envelope: &Envelope) {
@@ -54,11 +57,7 @@ pub(crate) fn observe(lua: &Lua, manager: &AgentManagerHandle) {
     };
     let tx = tx.0.clone();
     smol::spawn(async move {
-        let mut idle = IdleFilter::default();
         while let Some((agent, event)) = events.recv().await {
-            if !idle.passes(&event) {
-                continue;
-            }
             let Some((name, data)) = actor_autocmd(event) else {
                 continue;
             };
@@ -75,40 +74,30 @@ pub(crate) fn observe(lua: &Lua, manager: &AgentManagerHandle) {
     .detach();
 }
 
-/// Lets an actor's idle through only when work settled since the last one.
-/// A config-only commit passes through idle too, and an AgentIdle callback
-/// that changes config would otherwise wake itself forever.
-#[derive(Default)]
-struct IdleFilter(HashMap<AgentId, ActorWorkIdentity>);
-
-impl IdleFilter {
-    fn passes(&mut self, event: &ActorEvent) -> bool {
-        match event {
-            ActorEvent::Idle { agent_id, settled } => {
-                settled.is_some_and(|settled| self.0.insert(*agent_id, settled) != Some(settled))
-            }
-            ActorEvent::Close { agent_id, .. } => {
-                self.0.remove(agent_id);
-                true
-            }
-            _ => true,
-        }
+fn add_parent(data: &mut Value, call: &CallRef) {
+    if let Some(parent) = &call.parent {
+        data[PARENT_TOOL_ID_KEY] = json!(parent);
     }
 }
 
 fn envelope_autocmd(event: &AgentEvent) -> Option<(&'static str, Value)> {
     match event {
-        AgentEvent::ToolStart(e) => Some((
-            TOOL_START_EVENT,
-            json!({ "tool_id": e.id, "tool": e.tool, "summary": e.summary }),
-        )),
+        AgentEvent::ToolStart(e) => {
+            let mut data = json!({ "tool_id": e.call.id, "tool": e.tool, "summary": e.summary });
+            add_parent(&mut data, &e.call);
+            Some((TOOL_START_EVENT, data))
+        }
         AgentEvent::ToolDone(e) => {
             let mut data = json!({
-                "tool_id": e.id,
+                "tool_id": e.call.id,
                 "tool": e.tool,
                 "is_error": e.is_error,
                 "bytes": e.output.text_len(),
             });
+            add_parent(&mut data, &e.call);
+            if e.answers == Answers::Background {
+                data[BACKGROUND_KEY] = json!(true);
+            }
             if let Some(run) = &e.run {
                 data["input"] = Value::clone(&run.input);
                 data["duration_ms"] = json!(run.duration.as_millis() as u64);
@@ -148,8 +137,9 @@ fn actor_autocmd(event: ActorEvent) -> Option<(&'static str, Value)> {
                 "text": text,
             }),
         )),
-        ActorEvent::End(result) => {
+        ActorEvent::End { result, started } => {
             let mut data = result_json(&result);
+            data["started"] = started.into();
             let outcome = &result.outcome;
             if let TurnOutcome::Completed { reason, .. } = outcome {
                 data["reason"] = turn_end_reason(*reason)?.into();
@@ -161,10 +151,11 @@ fn actor_autocmd(event: ActorEvent) -> Option<(&'static str, Value)> {
             data["num_turns"] = outcome.num_turns().into();
             Some((TURN_END_EVENT, data))
         }
-        ActorEvent::Idle { settled, .. } => Some((
-            AGENT_IDLE_EVENT,
-            json!({ "settled": settled.map(|work| work.presentation_id) }),
-        )),
+        // A config-only commit passes through idle too, and an AgentIdle
+        // callback that changes config would otherwise wake itself forever.
+        ActorEvent::Idle { settled, .. } => {
+            settled.map(|work| (AGENT_IDLE_EVENT, json!({ "settled": work.presentation_id })))
+        }
         ActorEvent::Config(commit) => Some((
             CONFIG_CHANGED_EVENT,
             json!({
@@ -209,8 +200,9 @@ fn turn_end_reason(reason: DoneReason) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use makima_agent::{
-        AgentId, CompactionStatus, ToolDoneEvent, ToolOutput, ToolRun, ToolStartEvent,
-        TurnCancellationReason, TurnFailure, TurnFailureKind, TurnId, TurnProvenance, TurnResult,
+        ActorWorkIdentity, ActorWorkKind, AgentId, CompactionStatus, ToolDoneEvent, ToolOutput,
+        ToolRun, ToolStartEvent, TurnCancellationReason, TurnFailure, TurnFailureKind, TurnId,
+        TurnProvenance, TurnResult,
     };
     use std::sync::Arc;
     use std::time::Duration;
@@ -222,16 +214,20 @@ mod tests {
 
     const DIAGNOSTIC: &str = "turn diagnostic";
     const CONTEXT_SIZE: u32 = 1_234;
+    const PRESENTATION: u64 = 1;
 
     fn ended(outcome: TurnOutcome) -> ActorEvent {
-        ActorEvent::End(TurnResult {
-            outcome,
-            text: String::new(),
-            output: Vec::new(),
-            provenance: TurnProvenance::default(),
-            duration_ms: 0,
-            background_calls: Vec::new(),
-        })
+        ActorEvent::End {
+            result: TurnResult {
+                outcome,
+                text: String::new(),
+                output: Vec::new(),
+                provenance: TurnProvenance::default(),
+                duration_ms: 0,
+                background_calls: Vec::new(),
+            },
+            started: true,
+        }
     }
 
     fn failed(kind: TurnFailureKind) -> TurnOutcome {
@@ -350,6 +346,7 @@ mod tests {
         );
     }
 
+    const PARENT_ID: &str = "tool-parent";
     const TOOL_ID: &str = "t1";
     const TOOL_NAME: &str = "bash";
     const CALL_DURATION: Duration = Duration::from_millis(1500);
@@ -361,7 +358,7 @@ mod tests {
     #[test]
     fn tool_start_carries_the_header_summary() {
         let (event, data) = envelope_autocmd(&AgentEvent::ToolStart(Box::new(ToolStartEvent {
-            id: TOOL_ID.into(),
+            call: TOOL_ID.into(),
             tool: TOOL_NAME.into(),
             summary: TOOL_COMMAND.into(),
             render_header: None,
@@ -369,6 +366,7 @@ mod tests {
             input: None,
             raw_input: None,
             output: None,
+            children: None,
         })))
         .unwrap();
         assert_eq!(event, TOOL_START_EVENT);
@@ -378,6 +376,25 @@ mod tests {
         );
     }
 
+    /// A plugin that counts calls has to tell those of the model from those
+    /// that a tool made, and a late end from one the turn waited for.
+    #[test]
+    fn tool_events_say_who_made_the_call_and_who_it_answers() {
+        let call = CallRef::outermost(PARENT_ID).child(TOOL_ID.into());
+        let done = ToolDoneEvent {
+            answers: Answers::Background,
+            ..ToolDoneEvent::failed(call.clone(), TOOL_NAME.into(), TOOL_OUTPUT)
+        };
+        let (_, data) = envelope_autocmd(&AgentEvent::ToolDone(Box::new(done))).unwrap();
+        assert_eq!(data[PARENT_TOOL_ID_KEY], PARENT_ID);
+        assert_eq!(data[BACKGROUND_KEY], true);
+
+        let done = ToolDoneEvent::failed(TOOL_ID, TOOL_NAME.into(), TOOL_OUTPUT);
+        let (_, data) = envelope_autocmd(&AgentEvent::ToolDone(Box::new(done))).unwrap();
+        assert!(data.get(PARENT_TOOL_ID_KEY).is_none());
+        assert!(data.get(BACKGROUND_KEY).is_none());
+    }
+
     /// A budget plugin charges what ran, so a call that never started has no
     /// input or duration to charge.
     #[test_case(true ; "ran")]
@@ -385,7 +402,7 @@ mod tests {
     fn tool_done_carries_the_call_only_when_it_ran(ran: bool) {
         let input = json!({ "command": TOOL_COMMAND });
         let (event, data) = envelope_autocmd(&AgentEvent::ToolDone(Box::new(ToolDoneEvent {
-            id: TOOL_ID.into(),
+            call: TOOL_ID.into(),
             tool: TOOL_NAME.into(),
             output: ToolOutput::Plain(TOOL_OUTPUT.to_owned().into()),
             is_error: !ran,
@@ -395,6 +412,8 @@ mod tests {
                 input: Arc::new(input.clone()),
                 duration: CALL_DURATION,
             }),
+            cut_short: false,
+            answers: Answers::Turn,
         })))
         .unwrap();
         assert_eq!(event, TOOL_DONE_EVENT);
@@ -425,25 +444,33 @@ mod tests {
         assert_eq!(data["text"], PROMPT);
     }
 
-    /// Idle after a config-only commit settles no new work, so only the idle
-    /// that follows new work fires AgentIdle.
-    #[test]
-    fn agent_idle_fires_once_per_settled_work() {
+    /// Idle after a config-only commit settles no work.
+    #[test_case(Some(PRESENTATION) ; "after_work")]
+    #[test_case(None ; "after_a_config_change")]
+    fn agent_idle_fires_only_for_settled_work(presentation: Option<u64>) {
         let agent_id = AgentId::generate();
-        let work = |presentation| {
-            Some(ActorWorkIdentity::new(
+        let settled = presentation.map(|presentation| {
+            ActorWorkIdentity::new(
                 agent_id,
-                makima_agent::ActorWorkKind::Control { operation_id: 0 },
+                ActorWorkKind::Control { operation_id: 0 },
                 presentation,
-            ))
-        };
-        let idle = |settled| ActorEvent::Idle { agent_id, settled };
-        let mut filter = IdleFilter::default();
-        let fired: Vec<_> = [idle(None), idle(work(1)), idle(work(1)), idle(work(2))]
-            .iter()
-            .map(|event| filter.passes(event))
-            .collect();
-        assert_eq!(fired, [false, true, false, true]);
+            )
+        });
+        let fired = actor_autocmd(ActorEvent::Idle { agent_id, settled });
+        let expected =
+            presentation.map(|presentation| (AGENT_IDLE_EVENT, json!({ "settled": presentation })));
+        assert_eq!(fired, expected);
+    }
+
+    #[test_case(true ; "ran")]
+    #[test_case(false ; "never_started")]
+    fn turn_end_says_whether_the_turn_started(ran: bool) {
+        let mut event = ended(failed(TurnFailureKind::Internal));
+        if let ActorEvent::End { started, .. } = &mut event {
+            *started = ran;
+        }
+        let (_, data) = actor_autocmd(event).unwrap();
+        assert_eq!(data["started"], ran);
     }
 
     /// A budget watchdog reads the whole bill off this one payload, so the keys
