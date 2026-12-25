@@ -508,7 +508,7 @@ fn nothing_stays_on_screen_of_a_core_that_ended() {
         id: "ask".to_owned(),
         from: None,
         tool: "bash".to_owned(),
-        scope: SCOPE.to_owned(),
+        scopes: vec![SCOPE.to_owned()],
         choices: Vec::new(),
     }]));
     assert!(screen.text().contains(SCOPE));
