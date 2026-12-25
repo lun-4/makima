@@ -356,9 +356,9 @@ impl Open {
                 self.wants.extend(wanted);
             }
             ThreadPart::Live(live) => self.talk.live(&live),
-            ThreadPart::Body { call, styled, .. } => {
-                self.talk
-                    .body(&call, styled.as_ref().map(|styled| styled.text()));
+            ThreadPart::Body { call, text, styled } => {
+                let styled = styled.as_ref().map(|styled| styled.text());
+                self.talk.body(&call, text, styled);
             }
             ThreadPart::Asks(asks) => {
                 let is_same = asks.first() == self.asks.first();

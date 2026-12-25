@@ -173,12 +173,18 @@ impl Talk {
         }
     }
 
-    /// All that a call shows, once it is known.
-    pub(super) fn body(&mut self, call: &str, styled: Option<&str>) {
+    /// All that a call shows, once it is known. What no plugin draws is folded here.
+    pub(super) fn body(&mut self, call: &str, text: String, styled: Option<&str>) {
         match styled.map(passed_on::body) {
-            Some(Ok(body)) => self.panel.tool_snapshot(call, body, None),
+            Some(Ok(body)) => {
+                self.panel.set_output(call, None);
+                self.panel.tool_snapshot(call, body, None);
+            }
             Some(Err(error)) => tracing::warn!(%error, "a body cannot be read"),
-            None => {}
+            None => {
+                let text = Some(text).filter(|text| !text.is_empty());
+                self.panel.set_output(call, text);
+            }
         }
     }
 
@@ -242,7 +248,9 @@ impl Talk {
     }
 
     pub(super) fn click(&mut self, row: u16, area: Rect) -> Option<ThreadAction> {
-        if let Some((call, line)) = self.panel.call_at(row, area) {
+        if let Some((call, line)) = self.panel.call_at(row, area)
+            && self.panel.has_snapshot(call)
+        {
             let line = line.and_then(|line| u32::try_from(line).ok());
             let call = call.to_owned();
             return Some(ThreadAction::Click { call, line });
@@ -390,7 +398,11 @@ mod tests {
     #[test]
     fn a_call_that_ended_keeps_what_it_shows() {
         let mut talk = talk();
-        talk.body("call", Some(r#"{"version":1,"lines":[{"spans":[]}]}"#));
+        talk.body(
+            "call",
+            String::new(),
+            Some(r#"{"version":1,"lines":[{"spans":[]}]}"#),
+        );
         talk.show(12, 11, vec![call(ToolState::Done, "two")]);
         let message = &talk.panel.messages[1];
         assert!(message.render_snapshot.is_some());
@@ -406,9 +418,48 @@ mod tests {
     #[test_case(12, 10, vec![user("other"), call(ToolState::Done, "two")], 1 ; "it_changed_with_what_is_above")]
     fn a_call_keeps_what_it_shows_when(total: u32, at: u32, items: Vec<Item>, place: usize) {
         let mut talk = talk();
-        talk.body("call", Some(r#"{"version":1,"lines":[{"spans":[]}]}"#));
+        talk.body(
+            "call",
+            String::new(),
+            Some(r#"{"version":1,"lines":[{"spans":[]}]}"#),
+        );
         talk.show(total, at, items);
         assert!(talk.panel.messages[place].render_snapshot.is_some());
+    }
+
+    /// Such as a batch, whose calls the makima TUI draws as rows of their own.
+    #[test]
+    fn a_call_that_no_plugin_draws_unfolds_where_it_is_shown() {
+        const LAST: &str = "the end";
+        let area = Rect::new(0, 0, 60, 60);
+        let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+        let mut draw = |talk: &mut Talk| {
+            terminal
+                .draw(|frame| talk.draw(frame, area, false, false))
+                .unwrap();
+            let cells = terminal.backend().buffer().content();
+            let rows = cells.chunks(usize::from(area.width));
+            let rows = rows.map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>());
+            rows.collect::<Vec<_>>()
+        };
+        let mut talk = talk();
+        let text = format!("{}{LAST}", "line\n".repeat(30));
+        talk.body("call", text, None);
+        talk.show(12, 11, vec![call(ToolState::Done, "line")]);
+        let has = |rows: &[String], text: &str| rows.iter().any(|row| row.contains(text));
+        let folded = draw(&mut talk);
+        assert!(has(&folded, "true") && !has(&folded, LAST), "{folded:?}");
+        let row = folded.iter().rposition(|row| !row.trim().is_empty());
+        assert_eq!(talk.click(row.unwrap() as u16, area), None);
+        let opened = draw(&mut talk);
+        assert!(has(&opened, LAST), "{opened:?}");
+        // A plugin drew it after all.
+        talk.body(
+            "call",
+            LAST.to_owned(),
+            Some(r#"{"version":1,"lines":[{"spans":[]}]}"#),
+        );
+        assert!(!has(&draw(&mut talk), LAST));
     }
 
     #[test]

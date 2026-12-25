@@ -353,6 +353,10 @@ impl MessagesPanel {
             if let Some(known) = msg.role.tool_id().and_then(|id| before.remove(id)) {
                 msg.render_snapshot = known.render_snapshot;
                 msg.render_header = known.render_header;
+                if known.tool_output.is_some() {
+                    truncate_to_header(&mut msg.text);
+                }
+                msg.tool_output = known.tool_output;
                 msg.snapshot_theme_gen = known.snapshot_theme_gen;
             }
             self.push(msg);
@@ -366,6 +370,20 @@ impl MessagesPanel {
                 tool.status = status;
             }
             msg.text = text;
+            if msg.tool_output.is_some() {
+                truncate_to_header(&mut msg.text);
+            }
+        });
+    }
+
+    /// What the call says, for one that has nothing drawn.
+    pub(crate) fn set_output(&mut self, tool_id: &str, text: Option<String>) {
+        let output = text.map(|text| Arc::new(ToolOutput::Plain(text.into())));
+        self.update_tool(tool_id, |msg| {
+            if output.is_some() {
+                truncate_to_header(&mut msg.text);
+            }
+            msg.tool_output = output;
         });
     }
 
@@ -1751,7 +1769,7 @@ impl MessagesPanel {
         true
     }
 
-    fn has_snapshot(&self, tool_id: &str) -> bool {
+    pub(crate) fn has_snapshot(&self, tool_id: &str) -> bool {
         self.find_call(tool_id)
             .is_some_and(|msg| msg.render_snapshot.is_some())
     }
