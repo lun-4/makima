@@ -106,6 +106,9 @@ fn required_session(raw: Option<String>) -> Result<MakimaId, String> {
 /// true while another makima instance has the session open. `message_count`
 /// counts main transcript messages only and excludes subagent histories.
 ///
+/// In ukai it lists the threads of this project on this machine. A row has
+/// `machine` there, and no `message_count`.
+///
 /// @return (table|nil, string|nil) Array of `{id, title, updated_at, cwd, message_count, open_elsewhere}`, or nil and an error.
 /// @example
 /// local stored, err = makima.session.list()
@@ -120,6 +123,8 @@ async fn list(lua: Lua, #[ctx] tx: Option<flume::Sender<UiAction>>) -> LuaResult
 /// the session open. `message_count` counts main transcript messages only
 /// and excludes subagent histories.
 ///
+/// In ukai it lists the threads of all your machines.
+///
 /// @return (table|nil, string|nil) Array of `{id, title, updated_at, cwd, message_count, open_elsewhere}`, or nil and an error.
 /// @example
 /// local stored, err = makima.session.list_all()
@@ -133,6 +138,10 @@ async fn list_all(lua: Lua, #[ctx] tx: Option<flume::Sender<UiAction>>) -> LuaRe
 /// intermediate "idle" status.
 ///
 /// `message_count` counts main transcript messages only and excludes subagent histories.
+///
+/// In ukai these are the threads of this project on this machine that have a
+/// worker. `focused` is the one that the plugin runs in. A row has `machine`
+/// there, and no `message_count`.
 ///
 /// @return (table|nil, string|nil) Array of `{id, title, status, updated_at, message_count, focused}`, or nil and an error.
 /// @example
@@ -163,7 +172,8 @@ async fn focus(
 }
 
 /// Deletes a session and its stored history, cancelling it first if it
-/// is running. The focused session cannot be deleted.
+/// is running. The only session of a TUI is replaced by a new one, and a ukai
+/// thread cannot delete itself.
 ///
 /// @param id string Session id to delete.
 /// @return (boolean|nil, string|nil) true on success, or nil and an error.

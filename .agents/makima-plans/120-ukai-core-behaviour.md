@@ -200,7 +200,13 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **agents-2** Messages and stops are for the agent on screen.
 - **agents-3** One that has ended refuses, and the message is back.
 - **plugin-1** The worker asks its client to list, rename, start or read threads, and gets an answer. *A refuses, so `/rename` fails there. New.*
-- **plugin-2** Notices of plugins are told, errors as such.
+- **plugin-2** Notices of plugins are told, errors as such. The plugin that is on by default makes toasts of them. A screen that has no toasts tells what each of them says, once.
+- **plugin-3** `live` has the threads that run in this project on this machine and this one, `list` also those that rest there, and `list_all` those of all machines. `focused` is the one that the plugin runs in, and that one cannot be deleted from within. *Each was all threads of all machines.*
+- **plugin-4** The context and the cost that plugins see are those of the journal, so a thread that is opened again has them too.
+
+## Setup
+
+- **setup-1** Thinking offers the settings that the model has, and what it holds now if that is none of them, with what goes out for it. It is the same list as in the makima TUI.
 
 ## What the study said
 

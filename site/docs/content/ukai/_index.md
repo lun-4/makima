@@ -124,6 +124,7 @@ A few things are different from a session:
 - **The output of `!` is gone once you leave the thread.** The agent still knows it, unless you wrote `!!`. A command that runs when you leave goes on to its end, as long as the client is there.
 - **The splash stands still**, because each of its frames would have to cross the network.
 - **The list of models** has no recent ones on top. Thinking has a menu of its own.
+- **`/sessions` lists what runs in this project on this machine**, and what rests there. The list of threads in the client has all of them.
 - **`/theme` is for the TUI.** The other two have their own look.
 - **A thread cannot ask whether you trust its folder.** If nobody said so on its machine yet, the thread runs without the project's own `.makima/` settings, MCP servers and `.env`, and says so when it starts. Run `makima trust add` in the folder on that machine, then stop the thread and write to it.
 

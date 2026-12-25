@@ -1543,6 +1543,9 @@ pub(crate) struct ThreadRow<'a> {
     pub(crate) updated_at: u64,
     pub(crate) cwd: &'a str,
     pub(crate) machine: &'a str,
+    /// Whether it is the one that the plugin runs in.
+    pub(crate) focused: bool,
+    pub(crate) open_elsewhere: bool,
 }
 
 /// Of `makima_protocol::acp::ContentBlock`.

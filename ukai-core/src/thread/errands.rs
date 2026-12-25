@@ -23,6 +23,7 @@ use crate::{
 const SECOND_MS: u64 = 1_000;
 const DONE: &str = "true";
 const NO_THREAD: &str = "there is no such thread";
+const ITSELF: &str = "the thread on screen cannot be deleted from within it";
 
 /// What the worker hears.
 #[derive(Debug, Eq, PartialEq)]
@@ -117,12 +118,21 @@ pub(crate) fn refusal(reason: &str) -> Reply {
 /// `here` is the thread of the worker.
 pub(crate) fn begin(known: &Known, here: &Thread, ask: ThreadsAsk) -> Step {
     let find = |id: &str| known.thread(id).ok_or_else(|| refusal(NO_THREAD));
+    let is_near = |it: &&Thread| it.machine == here.machine && it.project == here.project;
     match ask {
-        ThreadsAsk::List => {
-            let is_near = |it: &&Thread| it.machine == here.machine && it.project == here.project;
-            Step::Reply(rows(known.threads.iter().filter(is_near)))
+        ThreadsAsk::List => Step::Reply(rows(here, known.threads.iter().filter(is_near))),
+        // A plugin may well delete all of these but its own.
+        ThreadsAsk::Live => {
+            let runs = |it: &&Thread| {
+                let rests = matches!(it.state, ThreadState::Resting | ThreadState::Failed { .. });
+                it.id == here.id || !rests
+            };
+            Step::Reply(rows(
+                here,
+                known.threads.iter().filter(is_near).filter(runs),
+            ))
         }
-        ThreadsAsk::ListAll | ThreadsAsk::Live => Step::Reply(rows(known.threads.iter())),
+        ThreadsAsk::ListAll => Step::Reply(rows(here, known.threads.iter())),
         ThreadsAsk::New { prompt, is_focused } => {
             let thread = &NewThread {
                 machine: Some(here.machine.clone()),
@@ -135,6 +145,7 @@ pub(crate) fn begin(known: &Known, here: &Thread, ask: ThreadsAsk) -> Step {
             Step::Ask(call, Errand::Start { is_focused })
         }
         ThreadsAsk::Focus { id } => Step::Go(Place::Thread { thread: id }, answer(DONE)),
+        ThreadsAsk::Delete { id } if id == here.id => Step::Reply(refusal(ITSELF)),
         ThreadsAsk::Delete { id } => match find(&id) {
             Ok(thread) => {
                 let of = ThreadOf {
@@ -190,8 +201,8 @@ pub(crate) fn end(
     }
 }
 
-fn rows<'a>(threads: impl Iterator<Item = &'a Thread>) -> Reply {
-    let rows: Vec<ThreadRow<'_>> = threads.map(row).collect();
+fn rows<'a>(here: &Thread, threads: impl Iterator<Item = &'a Thread>) -> Reply {
+    let rows: Vec<ThreadRow<'_>> = threads.map(|thread| row(here, thread)).collect();
     Reply::Answer(json(&rows))
 }
 
@@ -203,7 +214,7 @@ fn status<'a>(thread: &Thread) -> &'a str {
     }
 }
 
-fn row(thread: &Thread) -> ThreadRow<'_> {
+fn row<'a>(here: &Thread, thread: &'a Thread) -> ThreadRow<'a> {
     ThreadRow {
         id: &thread.id,
         title: &thread.title,
@@ -211,5 +222,8 @@ fn row(thread: &Thread) -> ThreadRow<'_> {
         updated_at: thread.updated_at.0 / SECOND_MS,
         cwd: &thread.cwd,
         machine: &thread.machine,
+        focused: thread.id == here.id,
+        // Whoever has it on screen shares it.
+        open_elsewhere: false,
     }
 }
