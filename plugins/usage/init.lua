@@ -63,7 +63,9 @@ local function close_modal(expected_generation)
   local win = modal.win
   modal = nil
   generation = generation + 1
-  win:close()
+  if win then
+    win:close()
+  end
 end
 
 local function render(current)
@@ -113,27 +115,27 @@ local function open(_, ctx)
   end
 
   generation = generation + 1
-  local buf = makima.ui.buf()
-  local win = makima.ui.open_win(buf, {
-    kind = "dialog",
-    content_rows = #helpers.lines(quota_state()),
-    title = " Usage ",
-    focus = true,
-    footer = { { "Ctrl+R", "refresh" }, { "q", "close" } },
-  })
   local current = {
     session_id = session_id,
     generation = generation,
-    buf = buf,
-    win = win,
+    buf = makima.ui.buf(),
     scroll = 0,
     line_count = 0,
     dirty = true,
   }
   modal = current
+  -- Read first, so the window opens with room for the rows of the session.
   if not update_session(current) then
     return
   end
+  local win = makima.ui.open_win(current.buf, {
+    kind = "dialog",
+    content_rows = #helpers.lines(quota_state(), current.session),
+    title = " Usage ",
+    focus = true,
+    footer = { { "Ctrl+R", "refresh" }, { "q", "close" } },
+  })
+  current.win = win
   render(current)
   refresh_modal(current, true)
 
