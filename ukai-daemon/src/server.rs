@@ -901,12 +901,7 @@ fn respond(id: Option<RequestId>, result: Result<Value, RpcError>) -> String {
 }
 
 /// `None` for what needs no answer.
-fn answer(
-    line: &str,
-    is_owner: bool,
-    client: Option<NodeId>,
-    shared: &Shared,
-) -> Option<String> {
+fn answer(line: &str, is_owner: bool, client: Option<NodeId>, shared: &Shared) -> Option<String> {
     let request = match Message::decode(line) {
         Ok(Message::Request(request)) => request,
         Ok(Message::Notification(_) | Message::Response(_)) => return None,
