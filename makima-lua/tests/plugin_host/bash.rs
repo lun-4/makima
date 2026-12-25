@@ -260,7 +260,9 @@ fn bash_that_cannot_start_tells_the_model_why() {
     );
 }
 
+#[cfg(unix)]
 const CD_DIR: &str = "src";
+#[cfg(unix)]
 const CD_SPACED_DIR: &str = "my dir";
 
 /// Each directory holds one file named like itself, so `ls` tells where it ran.
