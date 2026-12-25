@@ -41,6 +41,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -97,6 +98,9 @@ private const val PAST_END = 1_000_000
 @Composable
 fun ThreadScreen(client: Client, thread: OpenThread, back: () -> Unit, hold: (Thread) -> Unit) {
     val info = client.world?.threads?.find { it.id == thread.id }
+    // Out here, as an ask takes the place of the composer while the user picks.
+    val files = LocalContext.current.contentResolver
+    val picker = rememberLauncherForActivityResult(PickMultipleVisualMedia()) { client.attach(thread, files, it) }
     BoxWithConstraints(Modifier.fillMaxSize().background(Look.colors.background).statusBarsPadding()) {
         val tallestAsk = maxHeight * ASK_SHARE
         val tallestWaiting = maxHeight * WAITING_SHARE
@@ -111,9 +115,9 @@ fun ThreadScreen(client: Client, thread: OpenThread, back: () -> Unit, hold: (Th
             ) { info?.let { IconAction(Icons.more, "Go back, stop or delete") { hold(it) } } }
             LinkLine(client, thread)
             Agents(thread)
-            Transcript(thread, Modifier.weight(1f))
+            key(thread.agent) { Transcript(thread, Modifier.weight(1f)) }
             Waiting(thread, maxHeight = tallestWaiting)
-            Bottom(client, thread, info, tallestAsk)
+            Bottom(client, thread, info, tallestAsk) { picker.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly)) }
         }
     }
 }
@@ -459,7 +463,7 @@ private fun LiveThought(live: Live) {
 }
 
 @Composable
-private fun Bottom(client: Client, thread: OpenThread, info: Thread?, tallestAsk: Dp) {
+private fun Bottom(client: Client, thread: OpenThread, info: Thread?, tallestAsk: Dp, pick: () -> Unit) {
     val colors = Look.colors
     val asks = thread.asks
     val ask = asks.firstOrNull()
@@ -480,7 +484,7 @@ private fun Bottom(client: Client, thread: OpenThread, info: Thread?, tallestAsk
             Text("The folder of this thread is gone, so it can only be read.", Modifier.padding(SIDE), style = Look.small, color = colors.dim)
         } else {
             if (copying != null) Banner("The project is on its way. Messages wait for it.", isLive = true)
-            Composer(client, thread)
+            Composer(client, thread, pick)
         }
     }
 }
@@ -498,10 +502,8 @@ private fun AttachedPicture(picture: Attached, thread: OpenThread) {
 }
 
 @Composable
-private fun Composer(client: Client, thread: OpenThread) {
+private fun Composer(client: Client, thread: OpenThread, pick: () -> Unit) {
     val colors = Look.colors
-    val files = LocalContext.current.contentResolver
-    val picker = rememberLauncherForActivityResult(PickMultipleVisualMedia()) { client.attach(thread, files, it) }
     val canSend = !thread.isHeld && (thread.writing.value.text.isNotBlank() || thread.pictures.isNotEmpty())
     val isWorking = thread.status.isWorking
     if (thread.choices.isNotEmpty()) Choices(thread.choices, take = thread::choose)
@@ -517,7 +519,7 @@ private fun Composer(client: Client, thread: OpenThread) {
     }
     Row(Modifier.padding(start = 4.dp, end = 8.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.Bottom) {
         IconAction(Icons.plus, "Attach images", enabled = !thread.isHeld) {
-            picker.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly))
+            pick()
         }
         Field(
             thread.writing.value,

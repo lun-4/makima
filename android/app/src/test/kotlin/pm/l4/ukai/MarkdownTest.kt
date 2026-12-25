@@ -31,6 +31,12 @@ class MarkdownTest {
     }
 
     @Test
+    fun a_table_of_empty_cells_stays_text() {
+        val rows = listOf("|".repeat(1_000), "|---|") + List(1_000) { "|" }
+        assertEquals(listOf(Block.Code(rows.joinToString("\n"))), blocks(rows.joinToString("\n")))
+    }
+
+    @Test
     fun marks_nest_and_code_keeps_them() {
         assertEquals(
             listOf(

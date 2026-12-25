@@ -28,6 +28,7 @@ private val CELL_END = Regex("""(?<!\\)\|""")
 
 /** Quotes and lists inside each other beyond this are plain text. */
 private const val DEEPEST = 8
+private const val MOST_CELLS = 100_000
 
 fun blocks(text: String): List<Block> = Blocks(text.replace("\r\n", "\n").split("\n"), 0).read()
 
@@ -74,6 +75,7 @@ private class Blocks(private val lines: List<String>, private val depth: Int) {
     private fun isTable() = '|' in line && TABLE_RULE.matches(lines.getOrElse(at + 1) { "" })
 
     private fun table(): Block {
+        val from = at
         val rows = mutableListOf(cells(line))
         at += 2
         while (at < lines.size && '|' in line) {
@@ -81,6 +83,8 @@ private class Blocks(private val lines: List<String>, private val depth: Int) {
             at += 1
         }
         val width = rows.maxOf { it.size }
+        // A few long rows among many short ones would fill the memory with empty cells.
+        if (width.toLong() * rows.size > MOST_CELLS) return Block.Code(lines.subList(from, at).joinToString("\n"))
         return Block.Table(rows.map { row -> List(width) { row.getOrElse(it) { "" } } })
     }
 

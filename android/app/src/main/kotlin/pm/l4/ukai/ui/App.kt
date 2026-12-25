@@ -29,6 +29,7 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,6 +61,7 @@ private const val PEEK = 0.25f
 private const val NOTICE_MS = 5000L
 private const val TROUBLE_MS = 12_000L
 private const val ASK_SHARE = 0.34f
+private const val HOME = "home"
 /** An ask that comes right after the one just answered is shown in the same sheet. */
 private const val LINGER_MS = 700L
 
@@ -88,14 +90,18 @@ private fun Screens(navigation: Navigation) {
     val client = navigation.client
     val scope = rememberCoroutineScope()
     val list = rememberLazyListState()
+    // The filter stays while a thread covers the list.
+    val home = rememberSaveableStateHolder()
     val cover = remember { Animatable(if (navigation.screen == null) 0f else 1f) }
     var isForgetting by remember { mutableStateOf(false) }
     val screen = navigation.screen
     LaunchedEffect(screen == null) { if (screen != null) cover.animateTo(1f, tween(SLIDE_MS)) }
     val back: () -> Unit = {
+        val left = navigation.screen
         scope.launch {
             cover.animateTo(0f, tween(SLIDE_MS))
-            navigation.close()
+            // The list can be tapped while it comes into view.
+            if (navigation.screen === left) navigation.close() else cover.animateTo(1f, tween(SLIDE_MS))
         }
     }
     PredictiveBackHandler(enabled = screen != null) { gesture ->
@@ -111,7 +117,7 @@ private fun Screens(navigation: Navigation) {
         val actions = remember(navigation) {
             HomeActions(navigation::open, navigation::answer, client::write, navigation::machines) { navigation.held = it }
         }
-        HomeScreen(client, list, actions)
+        home.SaveableStateProvider(HOME) { HomeScreen(client, list, actions) }
     }
     if (screen != null) {
         Box(
