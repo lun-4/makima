@@ -203,6 +203,16 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "block_on",
         "the wait for the next event",
     ),
+    (
+        "makima-ui/src/ukai/shell.rs",
+        "block_on",
+        "for a task that was told to end",
+    ),
+    (
+        "makima-ui/src/ukai/shell.rs",
+        "block_on",
+        "for the last save, after the screen is gone",
+    ),
 ];
 const WORKER_SOURCE: &str = "src/cmd/worker.rs";
 const IN_PROCESS_WORKER: &[&str] = &["HostEnd", "Loopback", "ServedWorker", "SessionHost"];

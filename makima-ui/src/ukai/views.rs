@@ -4,16 +4,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ratatui::style::Style;
 use ratatui::text::Line;
-use ukai_protocol::{
-    Ask, CopyInfo, EntryInfo, EntryState, ProjectInfo, ThreadInfo, ThreadState, TransferState,
-};
+use ukai_core_host::view::{Copying, Project, ProjectCopy, Thread, ThreadState};
+use ukai_protocol::{EntryInfo, EntryState, PluginsInfo, jobs_running};
 
 use crate::animation::{animation_elapsed_ms, spinner_str};
 use crate::theme;
 
-use super::daemon::World;
-use super::parts::{Cell, date, percent, row, transfer};
+use super::parts::{Cell, date, format_size, percent, row};
+use super::world::World;
 
+const SECOND_MS: u64 = 1_000;
 const MINUTE: u64 = 60;
 const HOUR: u64 = 60 * MINUTE;
 const DAY: u64 = 24 * HOUR;
@@ -98,15 +98,15 @@ impl Tab {
 /// A row of the projects.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Spot<'a> {
-    Project(&'a ProjectInfo),
-    Primary(&'a ProjectInfo),
-    Copy(&'a ProjectInfo, &'a CopyInfo),
-    /// On its way to a machine that has none yet, or it did not get there.
-    Coming(&'a ProjectInfo, &'a str),
+    Project(&'a Project),
+    Primary(&'a Project),
+    Copy(&'a Project, &'a ProjectCopy),
+    /// On its way to a machine that has none yet.
+    Coming(&'a Project, &'a str),
 }
 
 impl<'a> Spot<'a> {
-    pub(super) fn project(self) -> &'a ProjectInfo {
+    pub(super) fn project(self) -> &'a Project {
         match self {
             Self::Project(project)
             | Self::Primary(project)
@@ -119,7 +119,7 @@ impl<'a> Spot<'a> {
         let machine = match self {
             Self::Project(_) => "",
             Self::Primary(_) => "primary",
-            Self::Copy(_, copy) => &copy.place.machine,
+            Self::Copy(_, copy) => &copy.machine,
             Self::Coming(_, machine) => machine,
         };
         format!("{} {machine}", self.project().id)
@@ -127,40 +127,28 @@ impl<'a> Spot<'a> {
 }
 
 pub(super) fn spots(world: &World) -> Vec<Spot<'_>> {
-    let of_project = |project| spots_of(world, project);
-    world.projects.iter().flat_map(of_project).collect()
+    world.projects.iter().flat_map(spots_of).collect()
 }
 
-fn spots_of<'a>(world: &'a World, project: &'a ProjectInfo) -> Vec<Spot<'a>> {
+fn spots_of(project: &Project) -> Vec<Spot<'_>> {
     let copies = project.copies.iter().map(|copy| Spot::Copy(project, copy));
-    let has_copy = |machine: &str| {
-        project
-            .copies
-            .iter()
-            .any(|copy| copy.place.machine == *machine)
-    };
-    let coming = world
-        .copies
-        .iter()
-        .filter(|((of, machine), state)| {
-            let is_over = matches!(state, TransferState::Copied { .. });
-            *of == project.id && !is_over && !has_copy(machine)
-        })
-        .map(|((_, machine), _)| Spot::Coming(project, machine));
+    let has_copy = |machine: &str| project.copies.iter().any(|copy| copy.machine == *machine);
+    let coming = project.copying.iter().map(|copy| copy.machine.as_str());
+    let coming = coming.filter(|machine| !has_copy(machine));
     [Spot::Project(project), Spot::Primary(project)]
         .into_iter()
         .chain(copies)
-        .chain(coming)
+        .chain(coming.map(|machine| Spot::Coming(project, machine)))
         .collect()
 }
 
 /// Names every row, so that the selection stays on its row in another list.
-pub(super) fn keys(world: &World, tab: Tab) -> Vec<String> {
+pub(super) fn keys(world: &World, plugins: &PluginsInfo, tab: Tab) -> Vec<String> {
     match tab {
         Tab::Threads => ids(world.threads.iter().map(|thread| &thread.id)),
         Tab::Projects => spots(world).into_iter().map(Spot::key).collect(),
-        Tab::Machines => ids(world.nodes.iter().map(|node| &node.id)),
-        Tab::Plugins => ids(world.plugins.entries.iter().map(|entry| &entry.path)),
+        Tab::Machines => ids(world.machines.iter().map(|machine| &machine.id)),
+        Tab::Plugins => ids(plugins.entries.iter().map(|entry| &entry.path)),
     }
 }
 
@@ -168,7 +156,12 @@ fn ids<'a>(ids: impl Iterator<Item = &'a String>) -> Vec<String> {
     ids.cloned().collect()
 }
 
-pub(super) fn rows(world: &World, tab: Tab, width: u16) -> Vec<Line<'static>> {
+pub(super) fn rows(
+    world: &World,
+    plugins: &PluginsInfo,
+    tab: Tab,
+    width: u16,
+) -> Vec<Line<'static>> {
     match tab {
         Tab::Threads => {
             let now = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -184,7 +177,7 @@ pub(super) fn rows(world: &World, tab: Tab, width: u16) -> Vec<Line<'static>> {
             .collect(),
         Tab::Machines => machine_rows(world, width),
         Tab::Plugins => {
-            let entries = world.plugins.entries.iter();
+            let entries = plugins.entries.iter();
             entries.map(|entry| plugin_row(entry, width)).collect()
         }
     }
@@ -196,22 +189,22 @@ pub(super) fn is_moving(world: &World) -> bool {
             thread.state,
             ThreadState::Working | ThreadState::Copying { .. }
         );
-        thread.online && works
+        thread.is_online && works
     })
 }
 
 /// How a thread is: a mark, words and their style.
-pub(super) fn state_of(thread: &ThreadInfo) -> (&'static str, String, Style) {
+pub(super) fn state_of(thread: &Thread) -> (&'static str, String, Style) {
     let t = theme::current();
     match &thread.state {
-        _ if !thread.online => ("○", "offline".to_owned(), t.tool_dim),
-        _ if thread.folder_missing => ("✖", THREAD_MISSING.to_owned(), t.error),
+        _ if !thread.is_online => ("○", "offline".to_owned(), t.tool_dim),
+        _ if thread.is_read_only => ("✖", THREAD_MISSING.to_owned(), t.error),
         ThreadState::Copying { bytes, total } => {
             let text = format!("copying {}%", percent(*bytes, *total));
             (spinner_str(animation_elapsed_ms()), text, t.active)
         }
         ThreadState::Resting => (" ", "resting".to_owned(), t.tool_dim),
-        ThreadState::Idle => match thread.jobs_only() {
+        ThreadState::Idle => match jobs_running(thread.jobs) {
             Some(jobs) => ("●", jobs, t.active),
             None => ("●", "idle".to_owned(), t.tool_dim),
         },
@@ -220,13 +213,8 @@ pub(super) fn state_of(thread: &ThreadInfo) -> (&'static str, String, Style) {
             "working".to_owned(),
             t.active,
         ),
-        ThreadState::Waiting { on } => {
-            let text = match on {
-                Ask::Permission => "asks permission",
-                Ask::Question => "asks a question",
-            };
-            ("!", text.to_owned(), t.todo_in_progress)
-        }
+        ThreadState::WaitsForPermission => ("!", "asks permission".to_owned(), t.todo_in_progress),
+        ThreadState::WaitsForAnswer => ("!", "asks a question".to_owned(), t.todo_in_progress),
         ThreadState::Failed { reason } => ("✖", format!("failed: {reason}"), t.error),
     }
 }
@@ -240,10 +228,10 @@ fn age(seconds: u64) -> String {
     }
 }
 
-fn thread_row(world: &World, thread: &ThreadInfo, now: u64, width: u16) -> Line<'static> {
+fn thread_row(world: &World, thread: &Thread, now: u64, width: u16) -> Line<'static> {
     let t = theme::current();
     let (mark, state, style) = state_of(thread);
-    let (text, dim) = match thread.online {
+    let (text, dim) = match thread.is_online {
         true => (t.item, t.item_desc),
         false => (t.tool_dim, t.tool_dim),
     };
@@ -264,7 +252,11 @@ fn thread_row(world: &World, thread: &ThreadInfo, now: u64, width: u16) -> Line<
             Cell::fixed(project, dim, names),
             Cell::fixed(machine, dim, names),
             Cell::fixed(state, style, states),
-            Cell::fixed(age(now.saturating_sub(thread.updated_at)), dim, 4),
+            Cell::fixed(
+                age(now.saturating_sub(thread.updated_at.0 / SECOND_MS)),
+                dim,
+                4,
+            ),
         ],
         width,
     )
@@ -275,8 +267,8 @@ fn spot_row(world: &World, spot: Spot<'_>, width: u16) -> Line<'static> {
     let project = spot.project();
     let gone = |machine: &str| project.missing.iter().any(|missing| missing == machine);
     let news = |machine: &str| {
-        let key = (project.id.clone(), machine.to_owned());
-        world.copies.get(&key).and_then(transfer)
+        let copy = project.copying.iter().find(|copy| copy.machine == machine);
+        copy.map(|copy| (progress(copy), t.active))
     };
     let place = |kind: &str, machine: &str, path: String, extra: String| {
         let (state, style) = match news(machine) {
@@ -303,49 +295,57 @@ fn spot_row(world: &World, spot: Spot<'_>, width: u16) -> Line<'static> {
             ],
             width,
         ),
-        Spot::Primary(project) => {
-            let at = &project.primary;
-            place("primary", &at.machine, at.path.clone(), String::new())
-        }
+        Spot::Primary(project) => place(
+            "primary",
+            &project.machine,
+            project.path.clone(),
+            String::new(),
+        ),
         Spot::Copy(_, copy) => {
-            let at = &copy.place;
             let copied = if width < WIDE {
-                format!("copied {}", date(copy.copied_at_ms))
+                format!("copied {}", date(copy.copied_at.0))
             } else {
                 copied_from(world, copy)
             };
-            place("copy", &at.machine, at.path.clone(), copied)
+            place("copy", &copy.machine, copy.path.clone(), copied)
         }
         Spot::Coming(_, machine) => place("copy", machine, String::new(), String::new()),
     }
 }
 
-fn copied_from(world: &World, copy: &CopyInfo) -> String {
+fn progress(Copying { bytes, total, .. }: &Copying) -> String {
+    let percent = percent(*bytes, *total);
+    format!("copying {percent}% of {}", format_size(*total))
+}
+
+fn copied_from(world: &World, copy: &ProjectCopy) -> String {
     let source = world.machine(&copy.from);
-    format!("copied {} from {source}", date(copy.copied_at_ms))
+    format!("copied {} from {source}", date(copy.copied_at.0))
 }
 
 /// All of a folder of a project, of which its row may have room for a part only.
 pub(super) fn about_folder(world: &World, selected: usize) -> Option<String> {
-    let (place, copied) = match *spots(world).get(selected)? {
-        Spot::Primary(project) => (&project.primary, String::new()),
-        Spot::Copy(_, copy) => (&copy.place, format!(" · {}", copied_from(world, copy))),
+    let (machine, path, copied) = match *spots(world).get(selected)? {
+        Spot::Primary(project) => (&project.machine, &project.path, String::new()),
+        Spot::Copy(_, copy) => {
+            let copied = format!(" · {}", copied_from(world, copy));
+            (&copy.machine, &copy.path, copied)
+        }
         Spot::Project(_) | Spot::Coming(..) => return None,
     };
-    let machine = world.machine(&place.machine);
-    Some(format!("{machine}:{}{copied}", place.path))
+    Some(format!("{}:{path}{copied}", world.machine(machine)))
 }
 
 fn machine_rows(world: &World, width: u16) -> Vec<Line<'static>> {
     let t = theme::current();
     world
-        .nodes
+        .machines
         .iter()
         .map(|node| {
-            let (state, style) = match (node.this, node.online) {
+            let (state, style) = match (node.answers, node.is_online) {
                 (true, _) => ("this machine", t.item_desc),
-                (_, true) if node.client_only => ("phone, online", t.todo_completed),
-                (_, false) if node.client_only => ("phone, away", t.tool_dim),
+                (_, true) if node.is_client => ("phone, online", t.todo_completed),
+                (_, false) if node.is_client => ("phone, away", t.tool_dim),
                 (_, true) => ("online", t.todo_completed),
                 (_, false) => ("offline", t.tool_dim),
             };

@@ -357,6 +357,16 @@ pub struct ThreadInfo {
     pub folder_missing: bool,
 }
 
+/// `None` without any.
+#[must_use]
+pub fn jobs_running(jobs: u64) -> Option<String> {
+    match jobs {
+        0 => None,
+        1 => Some("1 job running".to_owned()),
+        jobs => Some(format!("{jobs} jobs running")),
+    }
+}
+
 /// What brings back a thread whose folder is gone.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Remedy<'a> {
@@ -370,11 +380,8 @@ impl ThreadInfo {
     /// What to say of a thread that is idle but for its calls in the background.
     #[must_use]
     pub fn jobs_only(&self) -> Option<String> {
-        match (&self.state, self.jobs) {
-            (ThreadState::Idle, 1) => Some("1 job running".to_owned()),
-            (ThreadState::Idle, 2..) => Some(format!("{} jobs running", self.jobs)),
-            _ => None,
-        }
+        let is_idle = self.state == ThreadState::Idle;
+        is_idle.then(|| jobs_running(self.jobs)).flatten()
     }
 
     /// `None` also for a thread whose folder belongs to no project.

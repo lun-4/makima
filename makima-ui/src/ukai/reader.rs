@@ -7,14 +7,14 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::widgets::{Paragraph, Wrap};
-use ukai_protocol::{Remedy, ThreadInfo};
+use ukai_core_host::view::Thread;
 
 use crate::components::scrollbar::saturating_u16;
 use crate::markdown::{plain_lines, text_to_lines};
 use crate::theme;
 
-use super::daemon::World;
 use super::transcript::Said;
+use super::world::{Remedy, World};
 
 const COPY_AGAIN: &str =
     "The copy it worked in is gone, so nothing can run here. Press c to copy the project again.";
@@ -33,7 +33,7 @@ pub(super) const HINTS: &[(&str, &str)] = &[
 ];
 
 pub(super) struct Reader {
-    pub(super) thread: ThreadInfo,
+    pub(super) thread: Thread,
     said: Vec<Said>,
     /// From the end, where reading starts.
     above_end: u16,
@@ -42,7 +42,7 @@ pub(super) struct Reader {
 }
 
 impl Reader {
-    pub(super) fn new(thread: ThreadInfo, said: Vec<Said>) -> Self {
+    pub(super) fn new(thread: Thread, said: Vec<Said>) -> Self {
         Self {
             thread,
             said,
@@ -74,7 +74,7 @@ impl Reader {
 
     pub(super) fn draw(&mut self, frame: &mut Frame, area: Rect, world: &World) {
         let t = theme::current();
-        let why = match self.thread.remedy(&world.projects) {
+        let why = match world.remedy(&self.thread) {
             Some(Remedy::CopyAgain(_)) => COPY_AGAIN,
             Some(Remedy::Relocate(_)) => RELOCATE,
             None => ONLY_READ,

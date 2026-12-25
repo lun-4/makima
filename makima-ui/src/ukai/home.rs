@@ -1,13 +1,14 @@
 //! The screens around a thread: what they show, and what each key does.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{env, thread};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEventKind};
 use futures_lite::future::{or, pending};
+use makima_storage::{StateDir, now_millis};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Margin, Position, Rect};
 use ratatui::style::Style;
@@ -16,11 +17,10 @@ use ratatui::widgets::{Block, Paragraph, Wrap};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use smol::Timer;
-use ukai_client::{ClientError, Failure};
+use ukai_core_host::view::{Contact, Project, ProjectCopy, StartQuestion, Thread, ThreadState};
+use ukai_core_host::{Action, NewThreadAction, QuestionId, Raw, RevokeAction, SourceAnswer};
 use ukai_protocol::{
-    Asks, CommandInfo, CopyInfo, CopyPlan, EntryState, Invitation, Message, ModelInfo, NewThread,
-    ProjectInfo, Remedy, Request, RevocationImpact, Route, StartedThread, ThreadInfo, ThreadState,
-    ask,
+    Asks, CommandInfo, CopyPlan, EntryState, Invitation, PluginsInfo, Request, ask,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -33,18 +33,18 @@ use crate::components::{hint_line, is_alt, is_ctrl};
 use crate::event_loop::{Leaving, Left, Link, OpenedThread, Visit};
 use crate::theme;
 
-use super::compose::{self, Compose, Field, Wish};
-use super::daemon::{Contact, Daemon, Heard, World, text_of};
-use super::parts::{
-    Above, Choice, Decided, Deed, Fate, Purpose, Revocation, Rows, Wanted, date, format_size,
-};
+use super::compose::{Compose, Field, Wish};
+use super::daemon::Daemon;
+use super::parts::{Above, Choice, Deed, Purpose, Revoking, Rows, Wanted, date, format_size};
 use super::reader::{self, Reader};
+use super::shell::{Away, Happened, NAMELESS, News, Shell};
 use super::transcript::Said;
 use super::views::{self, Spot, Tab};
+use super::world::{Remedy, World};
 
 const TITLE: &str = " ukai ";
 const UNSENT_TITLE: &str = " What you sent ";
-/// Ages are in minutes, and the daemon may be gone for a while.
+/// Ages are in minutes, the daemon may be gone for a while, and nobody tells when a plugin changed.
 const REFRESH: Duration = Duration::from_secs(1);
 const OPENING: &str = "ukai-open";
 const READING: &str = "Reading the thread...";
@@ -60,21 +60,25 @@ const WHEEL_ROWS: isize = 3;
 pub(super) const LOOKING: &str = "Looking for this machine's daemon...";
 pub(super) const NO_DAEMON: &str = "No daemon to talk to";
 pub(super) const DAEMON_LOST: &str = "The daemon of this machine is gone";
+const SECOND_MS: u64 = 1_000;
 const START_AGAIN: &str = "Start it again with `makima daemon`.";
 const GOES_ON: &str = "This screen goes on by itself once there is one.";
 const THREADS_WAIT: &str = "Its threads stopped with it, and go on when it runs again. Threads on other machines go on without it.";
-const ASKING_MODELS: &str = "Asking for the models...";
-pub(super) const ASKING_MODELS_AGAIN: &str = "Asking the providers for their models...";
-const REVOKE_HELP: &str = "It is shut out of all your machines for good, for example because it was stolen. What it has open ends at once. It can only come back as a new machine, with a new ticket.";
+pub(super) const ASKING_MODELS: &str = "Asking for the models...";
+const UNUSABLE: &str = "ukai does not run here";
 const NOT_A_PROJECT: &str = "is not a project yet. Press a to add it.";
 const NOWHERE_TO_COPY: &str = "every machine that is online has this project already";
 const COPY_IS_THERE: &str = "a copy is not kept in sync: ask a thread on it to pull";
-const LEFT_STARTED: &str = "The thread that you left started";
-const LEFT_FAILED: &str = "The thread that you left did not start";
+const ALREADY_COMING: &str = "The copy is on its way";
 const MAYBE_LOST: &str = "The message may not have arrived";
 const NO_COPIES: &str = "no other machine has a copy to start from";
 const REMOVE_PRIMARY: &str =
     "the primary is the project itself: make a copy primary first, or remove the project";
+
+static NO_PLUGINS: PluginsInfo = PluginsInfo {
+    entries: Vec::new(),
+    problem: None,
+};
 
 /// What came of an errand.
 pub(super) enum Answer {
@@ -85,49 +89,18 @@ pub(super) enum Answer {
         text: Vec<String>,
     },
     Invitation(Invitation),
-    /// What revoking {node} means after that was {decided}.
-    Impact {
-        node: String,
-        decided: Decided,
-        impact: RevocationImpact,
-    },
-    /// Where the message goes that the form had at question {asked}.
-    Routed {
-        asked: u64,
-        route: Result<Route, String>,
-        starts: bool,
-    },
-    Planned {
-        project: String,
-        machine: String,
-        plan: Result<CopyPlan, String>,
-    },
     /// What was said in a thread whose folder is gone.
     Read {
-        thread: Box<ThreadInfo>,
+        thread: Box<Thread>,
         said: Vec<Said>,
-    },
-    /// What {machine} can run, or this one if there is none.
-    Models {
-        machine: Option<String>,
-        models: Vec<ModelInfo>,
-    },
-    /// What form number {form} sent off.
-    Started {
-        form: u64,
-        thread: String,
-    },
-    NotStarted {
-        form: u64,
-        thread: Box<NewThread>,
-        error: ClientError,
     },
     Copy {
         project: String,
         to: String,
-        plan: Result<CopyPlan, ClientError>,
+        plan: Result<CopyPlan, String>,
     },
     Commands(Vec<CommandInfo>),
+    Plugins(Result<PluginsInfo, String>),
     /// {text} is nowhere but here, unless only the answer got lost.
     NotSent {
         text: String,
@@ -135,22 +108,21 @@ pub(super) enum Answer {
     },
 }
 
-/// Hands answers to the screen, and wakes it.
-#[derive(Clone)]
-struct Teller {
-    answers: flume::Sender<Answer>,
-    daemon: Daemon,
-}
+type Reply = Box<dyn FnOnce(Result<Raw, String>) -> Answer>;
 
-impl Teller {
-    fn send(&self, answer: Answer) {
-        let _ = self.answers.send(answer);
-        self.daemon.ring();
+/// Wakes the screen for what a thread found out.
+#[derive(Clone)]
+struct Bell(flume::Sender<()>);
+
+impl Bell {
+    fn ring(&self) {
+        // One that rings already is enough.
+        let _ = self.0.try_send(());
     }
 }
 
 struct Opening {
-    thread: ThreadInfo,
+    thread: Thread,
     link: Arc<Link>,
     opened: flume::Receiver<Result<OpenedThread, String>>,
 }
@@ -163,28 +135,31 @@ pub(super) enum Go {
 
 /// To a thread, with all that its loop needs.
 pub(super) struct Departure {
-    pub(super) thread: ThreadInfo,
+    pub(super) thread: Thread,
     pub(super) opened: OpenedThread,
     pub(super) visit: Visit,
 }
 
 pub(super) struct Home {
-    daemon: Daemon,
-    heard: Heard,
+    state: StateDir,
+    /// Whoever has the core: this, or a task while a thread is on screen.
+    shell: Option<Shell>,
+    away: Option<Away>,
     world: Arc<World>,
+    /// Who waits for an answer of the daemon.
+    replies: BTreeMap<QuestionId, Reply>,
     /// Where the user started this.
     cwd: PathBuf,
     tab: Tab,
     lists: [Rows; Tab::ALL.len()],
+    /// The core does not follow them, so they are asked for while they are on screen.
+    plugins: Option<PluginsInfo>,
+    plugins_asked: Option<Instant>,
     above: Option<Above>,
     /// Boxes of late answers, which wait until the user is done typing.
     held: VecDeque<Above>,
     form: Option<Compose>,
-    /// Counts the forms. An answer for an earlier one leaves the open one alone.
-    forms: u64,
     reader: Option<Reader>,
-    /// Counts the questions of the form, whose last answer alone counts.
-    asked: u64,
     /// Opens once it can be: it may not be listed yet, or its project may still
     /// be on the way.
     awaited: Option<String>,
@@ -192,8 +167,10 @@ pub(super) struct Home {
     /// The last thing to say, and whether it is bad news.
     said: Option<(String, bool)>,
     clipboard: ClipboardState,
-    tell: Teller,
+    tell: flume::Sender<Answer>,
     answers: flume::Receiver<Answer>,
+    bell: Bell,
+    rings: flume::Receiver<()>,
     /// Where the tabs are drawn.
     tabs: Vec<Rect>,
 }
@@ -201,36 +178,45 @@ pub(super) struct Home {
 pub(super) enum Wake {
     Input(Event),
     InputGone,
-    News,
+    Core(News),
+    Look,
 }
 
 impl Home {
-    pub(super) fn new(daemon: Daemon, heard: Heard, cwd: PathBuf) -> Self {
+    pub(super) fn new(state: StateDir, shell: Shell, cwd: PathBuf) -> Self {
         let (tell, answers) = flume::unbounded();
-        let tell = Teller {
-            answers: tell,
-            daemon: daemon.clone(),
-        };
+        let (bell, rings) = flume::bounded(1);
         Self {
-            world: daemon.world(),
-            daemon,
-            heard,
+            state,
+            world: shell.world(),
+            shell: Some(shell),
+            away: None,
+            replies: BTreeMap::new(),
             cwd,
             tab: Tab::default(),
             lists: Default::default(),
+            plugins: None,
+            plugins_asked: None,
             above: None,
             held: VecDeque::new(),
             form: None,
-            forms: 0,
             reader: None,
-            asked: 0,
             awaited: None,
             opening: None,
             said: None,
             clipboard: ClipboardState::new(),
             tell,
             answers,
+            bell: Bell(bell),
+            rings,
             tabs: Vec::new(),
+        }
+    }
+
+    /// The threads go on, and what was typed is kept.
+    pub(super) fn close(self) {
+        if let Some(shell) = self.shell {
+            shell.close();
         }
     }
 
@@ -240,18 +226,86 @@ impl Home {
             let event = input.recv_async().await;
             event.map_or(Wake::InputGone, Wake::Input)
         };
-        let news = async {
-            match self.heard.bell.recv_async().await {
-                Ok(()) => Wake::News,
+        let core = async {
+            match &self.shell {
+                Some(shell) => Wake::Core(shell.heard().await),
+                None => pending().await,
+            }
+        };
+        let rung = async {
+            match self.rings.recv_async().await {
+                Ok(()) => Wake::Look,
                 Err(_) => pending().await,
             }
         };
         let moves = async {
             let moving = views::is_moving(&self.world) || self.awaited.is_some();
             Timer::after(if moving { SPINNER_FRAME } else { REFRESH }).await;
-            Wake::News
+            Wake::Look
         };
-        or(typed, or(news, moves)).await
+        or(typed, or(core, or(rung, moves))).await
+    }
+
+    pub(super) fn hear(&mut self, news: News) {
+        if let Some(shell) = &mut self.shell {
+            shell.hear(news);
+        }
+        self.follow_core();
+    }
+
+    /// What comes of it is on screen before the next key.
+    fn act(&mut self, action: Action) {
+        if let Some(shell) = &mut self.shell {
+            shell.act(action);
+        }
+        self.follow_core();
+    }
+
+    fn follow_core(&mut self) {
+        let Some(shell) = &mut self.shell else {
+            return;
+        };
+        let (world, happened) = (shell.world(), shell.take_happened());
+        if !Arc::ptr_eq(&world, &self.world) {
+            self.follow(world);
+        }
+        for happened in happened {
+            match happened {
+                Happened::Notice(notice) => self.said = Some((notice.text, notice.is_error)),
+                Happened::Started(thread) => self.awaited = Some(thread),
+                Happened::Answer { question, answer } => {
+                    if let Some(reply) = self.replies.remove(&question) {
+                        self.take(reply(answer));
+                    }
+                }
+            }
+        }
+        self.show_held();
+    }
+
+    fn plugins(&self) -> &PluginsInfo {
+        self.plugins.as_ref().unwrap_or(&NO_PLUGINS)
+    }
+
+    fn follow_plugins(&mut self) {
+        let is_fresh = self.plugins_asked.is_some_and(|at| at.elapsed() < REFRESH);
+        if self.tab == Tab::Plugins && self.world.is_connected() && !is_fresh {
+            self.plugins_asked = Some(Instant::now());
+            self.ask(ask::ListPlugins {}, Answer::Plugins);
+        }
+    }
+
+    /// How threads are reached.
+    fn daemon(&self) -> Daemon {
+        let this = self.world.this();
+        Daemon {
+            state: self.state.clone(),
+            client: this.map_or_else(|| NAMELESS.to_owned(), |this| this.name.clone()),
+        }
+    }
+
+    fn len(&self) -> usize {
+        views::keys(&self.world, self.plugins(), self.tab).len()
     }
 
     fn list(&mut self) -> &mut Rows {
@@ -273,10 +327,22 @@ impl Home {
         self.show_held();
     }
 
+    /// What the core asks goes first.
     fn show_held(&mut self) {
-        if self.above.is_none() && self.form.is_none() {
-            self.above = self.held.pop_front();
+        if self.above.is_some() {
+            return;
         }
+        self.above = match &self.form {
+            Some(Compose { form, .. }) => {
+                let to = form.machine.as_deref().unwrap_or_default();
+                let question = form.question.as_ref();
+                question.map(|question| asked(&self.world, question, to))
+            }
+            None => match &self.world.revocation {
+                Some(revocation) => Some(Above::Revoke(Revoking::new(revocation.clone()))),
+                None => self.held.pop_front(),
+            },
+        };
     }
 
     fn say(&mut self, text: impl Into<String>) {
@@ -289,13 +355,8 @@ impl Home {
 
     /// Takes all that came meanwhile.
     pub(super) fn catch_up(&mut self) -> Option<Go> {
-        let world = self.daemon.world();
-        if !Arc::ptr_eq(&world, &self.world) {
-            self.follow(world);
-        }
-        while let Ok(push) = self.heard.pushes.try_recv() {
-            self.say(text_of(&push));
-        }
+        self.follow_core();
+        self.follow_plugins();
         while let Ok(answer) = self.answers.try_recv() {
             self.take(answer);
         }
@@ -305,25 +366,59 @@ impl Home {
     }
 
     #[cfg(test)]
-    pub(super) fn selected_thread(&self) -> Option<&ThreadInfo> {
+    pub(super) fn shell(&mut self) -> &mut Shell {
+        self.shell.as_mut().expect("no thread is on screen")
+    }
+
+    #[cfg(test)]
+    pub(super) fn selected_thread(&self) -> Option<&Thread> {
         self.world.threads.get(self.selected())
     }
 
     /// Every list keeps the selection on its row.
     pub(super) fn follow(&mut self, world: Arc<World>) {
+        let plugins = self.plugins.as_ref().unwrap_or(&NO_PLUGINS);
         for (tab, list) in Tab::ALL.into_iter().zip(&mut self.lists) {
-            let (before, now) = (views::keys(&self.world, tab), views::keys(&world, tab));
-            let selected = before.get(list.selected());
-            let at = selected.and_then(|key| now.iter().position(|other| other == key));
-            if let Some(at) = at {
-                list.select(at, now.len());
-            }
+            let before = views::keys(&self.world, plugins, tab);
+            list.follow(&before, &views::keys(&world, plugins, tab));
         }
-        let was_up = matches!(self.world.contact, Contact::Up);
         self.world = world;
         self.follow_reader();
-        if !was_up && matches!(self.world.contact, Contact::Up) {
-            self.route();
+        self.follow_form();
+        self.follow_above();
+    }
+
+    fn follow_form(&mut self) {
+        match (&self.world.form, &mut self.form) {
+            (Some(form), Some(shown)) => shown.update(form),
+            (Some(form), None) => self.form = Some(Compose::new(form.clone())),
+            (None, Some(_)) => {
+                self.form = None;
+                self.above = None;
+            }
+            (None, None) => {}
+        }
+    }
+
+    fn follow_above(&mut self) {
+        match (&mut self.above, &self.form) {
+            (Some(Above::Revoke(revoking)), _) => match &self.world.revocation {
+                Some(revocation) => revoking.update(revocation),
+                None => self.above = None,
+            },
+            (
+                Some(Above::Pick {
+                    picker,
+                    purpose: Purpose::Field(field),
+                }),
+                Some(form),
+            ) => {
+                let items = form.items(*field, &self.world);
+                if picker.items() != Some(items.as_slice()) {
+                    picker.replace_items(items);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -337,7 +432,7 @@ impl Home {
             return;
         };
         reader.thread = thread.clone();
-        if thread.online && !thread.folder_missing {
+        if thread.is_online && !thread.is_read_only {
             self.awaited = Some(thread.id.clone());
             self.reader = None;
         }
@@ -353,12 +448,13 @@ impl Home {
         let Opening { thread, link, .. } = self.opening.take()?;
         match result {
             Ok(opened) => {
-                let daemon = self.daemon.clone();
-                let id = thread.id.clone();
+                let (away, news) = self.shell.take()?.go_on_beside(thread.id.clone());
+                self.away = Some(away);
+                let (daemon, id) = (self.daemon(), thread.id.clone());
                 let visit = Visit {
                     link,
                     place: self.world.place_of(&thread),
-                    news: self.daemon.give_news_to(&thread.id),
+                    news,
                     ask_daemon: Arc::new(move |request| daemon.answer(&id, request)),
                     leaving: Leaving::default(),
                 };
@@ -377,11 +473,11 @@ impl Home {
     }
 
     /// The user is back from {thread}.
-    pub(super) fn come_back(&mut self, thread: &ThreadInfo, left: Left) {
-        self.daemon.take_news_back();
+    pub(super) fn come_back(&mut self, thread: &Thread, left: Left) {
+        self.shell = self.away.take().map(Away::end);
         self.tab = Tab::Threads;
-        self.follow(self.daemon.world());
-        let keys = views::keys(&self.world, Tab::Threads);
+        self.follow_core();
+        let keys = views::keys(&self.world, self.plugins(), Tab::Threads);
         if let Some(at) = keys.iter().position(|id| *id == thread.id) {
             self.list().select(at, keys.len());
         }
@@ -418,23 +514,24 @@ impl Home {
         self.awaited = None;
     }
 
-    fn open(&mut self, thread: ThreadInfo) {
-        if !thread.online {
+    fn open(&mut self, thread: Thread) {
+        if !thread.is_online {
             let machine = self.world.machine(&thread.machine).to_owned();
             return self.complain(format!(
                 "{machine} is offline, and the thread's history is there"
             ));
         }
-        if thread.folder_missing {
+        if thread.is_read_only {
             return self.read(thread);
         }
         let (tell, opened) = flume::bounded(1);
         let link = Arc::<Link>::default();
-        let (daemon, known, connection) = (self.daemon.clone(), thread.clone(), Arc::clone(&link));
+        let (daemon, bell) = (self.daemon(), self.bell.clone());
+        let (known, connection) = (thread.clone(), Arc::clone(&link));
         let opens = move || {
             // Nobody waits for it when the user went back meanwhile.
             let _ = tell.send(daemon.open(&known, connection));
-            daemon.ring();
+            bell.ring();
         };
         if let Err(error) = thread::Builder::new().name(OPENING.to_owned()).spawn(opens) {
             return self.complain(error.to_string());
@@ -447,17 +544,18 @@ impl Home {
     }
 
     /// Shows what was said in a thread that cannot run.
-    fn read(&mut self, thread: ThreadInfo) {
+    fn read(&mut self, thread: Thread) {
         self.say(READING);
-        let (daemon, tell) = (self.daemon.clone(), self.tell.clone());
+        let (daemon, tell, bell) = (self.daemon(), self.tell.clone(), self.bell.clone());
         let reads = move || {
-            tell.send(match daemon.read(&thread) {
+            let _ = tell.send(match daemon.read(&thread) {
                 Ok(said) => Answer::Read {
                     thread: Box::new(thread),
                     said,
                 },
                 Err(error) => Answer::Failed(error),
             });
+            bell.ring();
         };
         if let Err(error) = thread::Builder::new().name(OPENING.to_owned()).spawn(reads) {
             self.complain(error.to_string());
@@ -473,7 +571,7 @@ impl Home {
         }
         let world = Arc::clone(&self.world);
         let machine = reader.thread.machine.clone();
-        match (key.code, reader.thread.remedy(&world.projects)) {
+        match (key.code, world.remedy(&reader.thread)) {
             (KeyCode::Esc | KeyCode::Char('q'), _) => self.reader = None,
             (KeyCode::Char('c'), Some(Remedy::CopyAgain(project))) => {
                 self.copy(project.id.clone(), machine, None);
@@ -483,12 +581,12 @@ impl Home {
         }
     }
 
-    fn ask_where(&mut self, project: &ProjectInfo) {
-        let machine = self.world.machine(&project.primary.machine);
+    fn ask_where(&mut self, project: &Project) {
+        let machine = self.world.machine(&project.machine);
         self.above = Some(Above::prompt(
             format!(" {} moved on {machine} ", project.name),
             "Its new folder there",
-            project.primary.path.clone(),
+            project.path.clone(),
             Wanted::MovedTo {
                 project: project.id.clone(),
             },
@@ -496,47 +594,54 @@ impl Home {
     }
 
     /// Asks the daemon, and says {done} or what went wrong.
-    fn send(&self, request: Request, done: String) {
-        let tell = self.tell.clone();
-        self.daemon.ask::<Value>(request, move |answer| {
-            tell.send(match answer {
-                Ok(_) => Answer::Done(done),
-                Err(error) => Answer::Failed(error.to_string()),
-            });
+    fn send(&mut self, request: Request, done: String) {
+        self.ask::<Value>(request, move |answer| match answer {
+            Ok(_) => Answer::Done(done),
+            Err(error) => Answer::Failed(error),
         });
     }
 
-    fn message(&self, machine: String, thread: String, text: String) {
-        let tell = self.tell.clone();
+    fn message(&mut self, machine: String, thread: String, text: String) {
         let request = ask::PromptThread {
             machine,
             thread,
             text: text.clone(),
         };
-        self.daemon.ask(request, move |answer| {
-            tell.send(match answer {
-                Ok(()) => Answer::Done("Sent".to_owned()),
-                Err(error) => Answer::NotSent {
-                    text,
-                    error: error.to_string(),
-                },
-            });
+        self.ask(request, move |answer| match answer {
+            Ok(()) => Answer::Done("Sent".to_owned()),
+            Err(error) => Answer::NotSent { text, error },
         });
     }
 
     /// Asks the daemon for something to show.
-    fn ask<T: DeserializeOwned + 'static>(
-        &self,
+    fn look_up<T: DeserializeOwned>(
+        &mut self,
         request: impl Asks<T>,
-        then: impl FnOnce(T) -> Answer + Send + 'static,
+        then: impl FnOnce(T) -> Answer + 'static,
     ) {
-        let tell = self.tell.clone();
-        self.daemon.ask(request, move |answer| {
-            tell.send(match answer {
-                Ok(answer) => then(answer),
-                Err(error) => Answer::Failed(error.to_string()),
-            });
-        });
+        self.ask(request, |answer| answer.map_or_else(Answer::Failed, then));
+    }
+
+    /// Asks through the core, which waits as long as it takes.
+    fn ask<T: DeserializeOwned>(
+        &mut self,
+        request: impl Asks<T>,
+        then: impl FnOnce(Result<T, String>) -> Answer + 'static,
+    ) {
+        let Some(shell) = &mut self.shell else {
+            return;
+        };
+        let (method, params) = match wire(&request.into_request()) {
+            Ok(wire) => wire,
+            Err(error) => return self.complain(error.to_string()),
+        };
+        let question = shell.ask(method, params);
+        let reply = move |answer: Result<Raw, String>| {
+            let read = |answer: Raw| serde_json::from_str(answer.text());
+            then(answer.and_then(|answer| read(answer).map_err(|error| error.to_string())))
+        };
+        self.replies.insert(question, Box::new(reply));
+        self.follow_core();
     }
 
     pub(super) fn take(&mut self, answer: Answer) {
@@ -548,54 +653,20 @@ impl Home {
                 self.said = None;
                 self.show(Above::Invite(invitation));
             }
-            Answer::Impact {
-                node,
-                decided,
-                impact,
-            } => {
-                self.confirm_revocation(node, &decided, &impact);
-            }
-            Answer::Routed {
-                asked,
-                route,
-                starts,
-            } => self.routed(asked, route, starts),
-            Answer::Planned {
-                project,
-                machine,
-                plan,
-            } => self.planned(project, machine, plan),
             Answer::Read { thread, said } => {
                 self.said = None;
                 self.reader = Some(Reader::new(*thread, said));
                 self.follow_reader();
             }
-            Answer::Models { machine, models } => {
-                self.said = None;
-                let wanted = self.form.as_ref().and_then(Compose::machine);
-                if let Some(Above::Pick {
-                    picker,
-                    purpose: Purpose::Model,
-                }) = &mut self.above
-                    && wanted == machine.as_deref()
-                {
-                    picker.replace_items(compose::models(models));
-                }
-            }
-            Answer::Started { form, thread } => {
-                let Some(form) = self.form.take_if(|_| form == self.forms) else {
-                    return self.say(LEFT_STARTED);
-                };
-                self.above = None;
-                self.awaited = Some(thread);
-                self.warn(form.copy_warnings());
-            }
-            Answer::NotStarted {
-                form,
-                thread,
-                error,
-            } => self.not_started(form, thread, error),
             Answer::Copy { project, to, plan } => self.copy_planned(project, to, plan),
+            Answer::Plugins(Ok(plugins)) => {
+                let list = &mut self.lists[Tab::Plugins.index()];
+                let known = self.plugins.as_ref().unwrap_or(&NO_PLUGINS);
+                let before = views::keys(&self.world, known, Tab::Plugins);
+                list.follow(&before, &views::keys(&self.world, &plugins, Tab::Plugins));
+                self.plugins = Some(plugins);
+            }
+            Answer::Plugins(Err(error)) => tracing::warn!(error, "the plugins are not known"),
             Answer::Commands(commands) => {
                 let choices = commands.into_iter().map(|command| Choice {
                     detail: Some(command.description),
@@ -618,219 +689,65 @@ impl Home {
     // A new thread
 
     fn begin(&mut self, project: Option<String>) {
-        self.form = Some(Compose::new(project));
-        self.forms += 1;
         self.said = None;
-        self.route();
-    }
-
-    fn route(&mut self) {
-        let question = self.form.as_ref().map(Compose::question);
-        if let Some(message) = question {
-            self.ask_route(message, false);
-        }
-    }
-
-    fn ask_route(&mut self, message: Message, starts: bool) {
-        self.asked += 1;
-        let (asked, tell) = (self.asked, self.tell.clone());
-        let message = Box::new(message);
-        let request = ask::RouteMessage { message };
-        self.daemon.ask(request, move |route| {
-            tell.send(Answer::Routed {
-                asked,
-                route: route.map_err(|error| error.to_string()),
-                starts,
-            });
-        });
-    }
-
-    fn routed(&mut self, asked: u64, route: Result<Route, String>, starts: bool) {
-        let Some(form) = self.form.as_mut().filter(|_| asked == self.asked) else {
-            return;
-        };
-        let route = match route {
-            Ok(route) => route,
-            Err(error) => {
-                form.not_routed(error);
-                return;
-            }
-        };
-        form.take_route(route.clone());
-        if starts {
-            let thread = form.thread(route);
-            return self.start(thread);
-        }
-        if let Some(machine) = form.needs_copy().map(str::to_owned) {
-            self.plan_copy(machine, None);
-        }
-    }
-
-    /// Asks what a copy of the form's project would send, once per project.
-    fn plan_copy(&mut self, machine: String, from: Option<String>) {
-        let form = self.form.as_mut();
-        let Some(project) = form.and_then(|form| form.asks_plan(&machine)) else {
-            return;
-        };
-        let request = ask::PlanCopy {
-            project: project.clone(),
-            to: machine.clone(),
-            from,
-        };
-        let tell = self.tell.clone();
-        self.daemon.ask(request, move |plan| {
-            tell.send(Answer::Planned {
-                project,
-                machine,
-                plan: plan.map_err(|error| error.to_string()),
-            });
-        });
-    }
-
-    fn planned(&mut self, project: String, machine: String, plan: Result<CopyPlan, String>) {
-        let Some(form) = &mut self.form else {
-            // The thread was started before this was known.
-            let awaited = self.awaited.as_deref();
-            let is_its_copy = awaited.is_some_and(|id| {
-                let thread = self.world.thread(id);
-                thread.is_none_or(|thread| thread.machine == machine)
-            });
-            if let Ok(plan) = plan
-                && is_its_copy
-            {
-                self.warn(&plan.warnings);
-            }
-            return;
-        };
-        form.take_plan(project, machine, plan);
-        if let Some(Above::Pick {
-            picker,
-            purpose: Purpose::Machine,
-        }) = &mut self.above
-        {
-            picker.replace_items(form.machines());
-        }
-        // It may have failed for a machine that is not the chosen one.
-        if let Some(machine) = form.needs_copy().map(str::to_owned) {
-            self.plan_copy(machine, None);
-        }
-    }
-
-    fn warn(&mut self, warnings: &[String]) {
-        if !warnings.is_empty() {
-            self.say(format!("! {}", warnings.join("; ")));
-        }
-    }
-
-    fn start(&mut self, thread: NewThread) {
-        if let Some(form) = &mut self.form {
-            form.starting = true;
-        }
-        if let Some(machine) = thread.machine.clone() {
-            self.plan_copy(machine, thread.from.clone());
-        }
-        let (thread, form, tell) = (Box::new(thread), self.forms, self.tell.clone());
-        let request = ask::StartThread {
-            thread: thread.clone(),
-        };
-        self.daemon.ask(request, move |started| {
-            tell.send(match started {
-                Ok(StartedThread { thread, .. }) => Answer::Started { form, thread },
-                Err(error) => Answer::NotStarted {
-                    form,
-                    thread,
-                    error,
-                },
-            });
-        });
-    }
-
-    fn not_started(&mut self, form: u64, mut thread: Box<NewThread>, error: ClientError) {
-        let Some(form) = self.form.as_mut().filter(|_| form == self.forms) else {
-            return self.complain(format!("{LEFT_FAILED}: {error}"));
-        };
-        form.starting = false;
-        let ClientError::Daemon(error) = error else {
-            form.problem = Some(error.to_string());
-            return;
-        };
-        let to = thread.machine.clone().unwrap_or_default();
-        match Failure::of(&error) {
-            Some(Failure::Confirm(plan)) => {
-                thread.confirmed = true;
-                let text = plan_text(&self.world, &plan, &to);
-                self.above = Some(Above::Confirm {
-                    title: " Copy the project first? ",
-                    text,
-                    deed: Deed::Start(thread),
-                });
-            }
-            Some(Failure::PrimaryOffline(copies)) => {
-                let choices = sources(&self.world, &copies.unwrap_or_default(), &to);
-                form.problem = Some(error.message);
-                if !choices.is_empty() {
-                    let purpose = Purpose::SourceOfThread(thread);
-                    self.above = Some(Above::pick(SOURCES, choices, purpose));
-                }
-            }
-            _ => form.problem = Some(error.message),
-        }
+        self.act(Action::NewThread(NewThreadAction::Open { project }));
     }
 
     fn choose_field(&mut self, field: Field) {
-        if field == Field::Machine {
-            let target = self.form.as_ref().and_then(Compose::copy_target);
-            if let Some(machine) = target.map(str::to_owned) {
-                self.plan_copy(machine, None);
-            }
-        }
         let Some(form) = &self.form else {
             return;
         };
-        let (title, choices, purpose) = match field {
+        let title = match field {
             Field::Message => return,
-            Field::Project => (
-                " Project ",
-                compose::projects(&self.world),
-                Purpose::Project,
-            ),
-            Field::Machine => (" Machine ", form.machines(), Purpose::Machine),
-            Field::Model => {
-                self.ask_models(false);
-                // A worker may have to start for the answer, and the user types meanwhile.
-                (" Model ", compose::models(Vec::new()), Purpose::Model)
-            }
+            Field::Project => " Project ",
+            // Nobody knows them before the daemon said where the message goes.
+            Field::Machine | Field::Model if form.form.machine.is_none() => return,
+            Field::Machine => " Machine ",
+            Field::Model => " Model ",
         };
-        self.above = Some(Above::pick(title, choices, purpose));
+        let choices = form.items(field, &self.world);
+        self.above = Some(Above::pick(title, choices, Purpose::Field(field)));
+        if field == Field::Model {
+            // A worker may have to start for the answer, and the user types meanwhile.
+            self.ask_models(false);
+        }
     }
 
     fn ask_models(&mut self, refresh: bool) {
-        let machine = self.form.as_ref().and_then(Compose::machine);
-        let machine = machine.map(str::to_owned);
-        self.say(match refresh {
-            true => ASKING_MODELS_AGAIN,
-            false => ASKING_MODELS,
-        });
-        let request = ask::ListModels {
-            machine: machine.clone(),
-            refresh,
-        };
-        self.ask(request, |models| Answer::Models { machine, models });
+        self.act(Action::NewThread(NewThreadAction::Models { refresh }));
     }
 
-    fn copy(&self, project: String, to: String, from: Option<String>) {
+    fn decide(&mut self, answer: SourceAnswer) {
+        self.act(Action::NewThread(NewThreadAction::Answer(answer)));
+    }
+
+    /// Without {from}, the primary is the source.
+    fn copy(&mut self, project: String, to: String, from: Option<String>) {
+        let world = Arc::clone(&self.world);
+        let known = world.project(&project).filter(|_| from.is_none());
+        if let Some(known) = known.filter(|known| !world.is_online(&known.machine)) {
+            let primary = world.machine(&known.machine);
+            let reason = format!(
+                "{primary} is offline, and has the primary of {}",
+                known.name
+            );
+            let choices = sources(&world, &known.copies, &to);
+            if choices.is_empty() {
+                return self.complain(format!("{reason}; {NO_COPIES}"));
+            }
+            self.complain(reason);
+            let purpose = Purpose::SourceOfCopy { project, to };
+            return self.show(Above::pick(SOURCES, choices, purpose));
+        }
         let request = ask::PlanCopy {
             project: project.clone(),
             to: to.clone(),
             from,
         };
-        let tell = self.tell.clone();
-        self.daemon.ask(request, move |plan| {
-            tell.send(Answer::Copy { project, to, plan });
-        });
+        self.ask(request, |plan| Answer::Copy { project, to, plan });
     }
 
-    fn copy_planned(&mut self, project: String, to: String, plan: Result<CopyPlan, ClientError>) {
+    fn copy_planned(&mut self, project: String, to: String, plan: Result<CopyPlan, String>) {
         match plan {
             Ok(plan) => {
                 let request = Request::StartCopy {
@@ -853,20 +770,7 @@ impl Home {
                     deed: Deed::Send { request, done },
                 });
             }
-            Err(ClientError::Daemon(error))
-                if matches!(Failure::of(&error), Some(Failure::PrimaryOffline(_))) =>
-            {
-                let known = self.world.project(&project);
-                let copies = known.map_or(&[][..], |known| &known.copies);
-                let choices = sources(&self.world, copies, &to);
-                if choices.is_empty() {
-                    return self.complain(format!("{}; {NO_COPIES}", error.message));
-                }
-                self.complain(error.message);
-                let purpose = Purpose::SourceOfCopy { project, to };
-                self.show(Above::pick(SOURCES, choices, purpose));
-            }
-            Err(error) => self.complain(error.to_string()),
+            Err(error) => self.complain(error),
         }
     }
 
@@ -891,20 +795,19 @@ impl Home {
         let project = spot.project();
         let id = project.id.clone();
         match (key, spot) {
-            ('c', Spot::Copy(_, copy)) if project.missing.contains(&copy.place.machine) => {
-                self.copy(id, copy.place.machine.clone(), None);
+            ('c', Spot::Copy(_, copy)) if project.missing.contains(&copy.machine) => {
+                self.copy(id, copy.machine.clone(), None);
             }
             ('c', Spot::Copy(..)) => self.say(COPY_IS_THERE),
-            ('c', Spot::Coming(_, machine)) => self.copy(id, machine.to_owned(), None),
+            ('c', Spot::Coming(..)) => self.say(ALREADY_COMING),
             ('c', _) => {
                 let has = |machine: &str| {
                     let mut copies = project.copies.iter();
-                    project.primary.machine == *machine
-                        || copies.any(|copy| copy.place.machine == *machine)
+                    project.machine == *machine || copies.any(|copy| copy.machine == *machine)
                 };
-                let nodes = world.nodes.iter();
+                let nodes = world.machines.iter();
                 let choices: Vec<Choice> = nodes
-                    .filter(|node| node.online && !node.client_only && !has(&node.id))
+                    .filter(|node| node.is_online && !node.is_client && !has(&node.id))
                     .map(|node| Choice {
                         label: node.name.clone(),
                         detail: None,
@@ -918,16 +821,16 @@ impl Home {
                 self.above = Some(Above::pick(" Copy to ", choices, purpose));
             }
             ('p', Spot::Copy(_, copy)) => {
-                let machine = copy.place.machine.clone();
+                let machine = copy.machine.clone();
                 let name = world.machine(&machine);
                 self.above = Some(Above::Confirm {
                     title: " Make it the primary? ",
                     text: vec![
-                        format!("{name}:{}", copy.place.path),
+                        format!("{name}:{}", copy.path),
                         format!(
                             "New threads and copies of {} start from there. The folder on {} becomes a copy and stays as it is.",
                             project.name,
-                            world.machine(&project.primary.machine)
+                            world.machine(&project.machine)
                         ),
                     ],
                     deed: Deed::Send {
@@ -955,20 +858,20 @@ impl Home {
                 });
             }
             ('x', Spot::Copy(_, copy)) => {
-                let machine = world.machine(&copy.place.machine);
-                let fate = if copy.created_by_ukai {
+                let machine = world.machine(&copy.machine);
+                let fate = if copy.is_made_by_ukai {
                     "This folder and everything in it is deleted."
                 } else {
                     "ukai did not make this folder, so it stays."
                 };
                 self.above = Some(Above::Confirm {
                     title: " Remove the copy? ",
-                    text: vec![format!("{machine}:{}", copy.place.path), fate.to_owned()],
+                    text: vec![format!("{machine}:{}", copy.path), fate.to_owned()],
                     deed: Deed::Send {
                         request: Request::RemoveCopy {
                             project: id,
-                            machine: copy.place.machine.clone(),
-                            path: copy.place.path.clone(),
+                            machine: copy.machine.clone(),
+                            path: copy.path.clone(),
                         },
                         done: format!("Removed the copy on {machine}"),
                     },
@@ -981,65 +884,11 @@ impl Home {
 
     // Machines and plugins
 
-    fn ask_impact(&mut self, node: String, decided: Decided) {
-        let request = ask::RevocationImpactOf {
-            node: node.clone(),
-            keep_nodes: decided.kept.clone(),
-            decline_revocations: decided.declined.clone(),
-        };
-        self.ask(request, move |impact| Answer::Impact {
-            node,
-            decided,
-            impact,
-        });
-    }
-
-    fn confirm_revocation(&mut self, node: String, decided: &Decided, impact: &RevocationImpact) {
-        let world = &self.world;
-        let name = world.machine(&node).to_owned();
-        let done = format!("Revoked {name}");
-        let fate = |id: &String, was_let_in: bool| Fate {
-            node: id.clone(),
-            name: world.machine(id).to_owned(),
-            was_let_in,
-            kept: !was_let_in,
-        };
-        let let_in = impact.introduced.iter().map(|id| fate(id, true));
-        let revoked = impact.revoked.iter().map(|id| fate(id, false));
-        let fates: Vec<Fate> = let_in.chain(revoked).collect();
-        if let Some(Above::Revoke { revocation, .. }) = &mut self.above
-            && revocation.node() == node
-        {
-            return revocation.update(decided, fates);
-        }
-        if *decided != Decided::default() {
-            // The question was taken back meanwhile.
-            return;
-        }
-        if !fates.is_empty() {
-            let revocation = Revocation::new(node, &name, fates);
-            return self.show(Above::Revoke { revocation, done });
-        }
-        let text = vec![name, REVOKE_HELP.to_owned()];
-        self.show(Above::Confirm {
-            title: " Revoke this machine? ",
-            text,
-            deed: Deed::Send {
-                request: Request::RevokeNode {
-                    node,
-                    keep_nodes: Vec::new(),
-                    decline_revocations: Vec::new(),
-                },
-                done,
-            },
-        });
-    }
-
     fn machine_key(&mut self, key: char) {
         match key {
             'a' => {
                 self.say("Asking for a way to reach this machine...");
-                self.ask(ask::Invite {}, Answer::Invitation);
+                self.look_up(ask::Invite {}, Answer::Invitation);
             }
             'e' => {
                 self.above = Some(Above::prompt(
@@ -1050,13 +899,14 @@ impl Home {
                 ));
             }
             'r' => {
-                let Some(node) = self.world.nodes.get(self.selected()) else {
+                let Some(node) = self.world.machines.get(self.selected()) else {
                     return;
                 };
-                if node.this {
+                if node.answers {
                     return self.say("Revoke this machine from another one");
                 }
-                self.ask_impact(node.id.clone(), Decided::default());
+                let machine = node.id.clone();
+                self.act(Action::Revoke(RevokeAction::Open { machine }));
             }
             _ => {}
         }
@@ -1065,9 +915,9 @@ impl Home {
     fn plugin_key(&mut self, key: char) {
         match key {
             'r' => self.send(Request::ReloadPlugins {}, "Reloaded".to_owned()),
-            'c' => self.ask(ask::ListCommands {}, Answer::Commands),
+            'c' => self.look_up(ask::ListCommands {}, Answer::Commands),
             'f' => {
-                let Some(entry) = self.world.plugins.entries.get(self.selected()) else {
+                let Some(entry) = self.plugins().entries.get(self.selected()) else {
                     return;
                 };
                 if entry.state != EntryState::Quarantined {
@@ -1170,10 +1020,13 @@ impl Home {
         let this = &self.world.this()?.id;
         let mut found: Option<(usize, &str)> = None;
         for project in &self.world.projects {
-            let copies = project.copies.iter().map(|copy| &copy.place);
-            for place in copies.chain([&project.primary]) {
-                let depth = Path::new(&place.path).components().count();
-                let is_here = place.machine == *this && self.cwd.starts_with(&place.path);
+            let copies = project
+                .copies
+                .iter()
+                .map(|copy| (&copy.machine, &copy.path));
+            for (machine, path) in copies.chain([(&project.machine, &project.path)]) {
+                let depth = Path::new(path).components().count();
+                let is_here = machine == this && self.cwd.starts_with(path);
                 if is_here && found.is_none_or(|(deepest, _)| depth > deepest) {
                     found = Some((depth, &project.id));
                 }
@@ -1184,7 +1037,7 @@ impl Home {
 
     /// This folder, if it could be a project and is in none.
     fn unknown_folder(&self) -> Option<&Path> {
-        let is_known = !matches!(self.world.contact, Contact::Up) || self.project_here().is_some();
+        let is_known = !self.world.is_connected() || self.project_here().is_some();
         let is_home = env::home_dir().is_some_and(|home| home.starts_with(&self.cwd));
         (!is_known && !is_home).then_some(self.cwd.as_path())
     }
@@ -1200,7 +1053,7 @@ impl Home {
                     picker.handle_paste(&text);
                 }
                 (None, Some(form)) => {
-                    let wish = form.paste(&text, &self.world);
+                    let wish = form.paste(&text);
                     self.grant(wish);
                 }
                 _ => {}
@@ -1225,7 +1078,7 @@ impl Home {
     }
 
     fn handle_mouse(&mut self, kind: MouseEventKind, position: Position) {
-        let len = views::keys(&self.world, self.tab).len();
+        let len = self.len();
         match kind {
             MouseEventKind::ScrollUp => self.list().step(-WHEEL_ROWS, len),
             MouseEventKind::ScrollDown => self.list().step(WHEEL_ROWS, len),
@@ -1249,7 +1102,7 @@ impl Home {
             self.handle_above(key, quits);
             return None;
         }
-        if !matches!(self.world.contact, Contact::Up) {
+        if !self.world.is_connected() {
             return (quits || key.code == KeyCode::Char('q')).then_some(Go::Quit);
         }
         if self.opening.is_some() || self.awaited.is_some() {
@@ -1260,11 +1113,10 @@ impl Home {
             return None;
         }
         if let Some(form) = &mut self.form {
-            if quits {
-                self.form = None;
-                return None;
-            }
-            let wish = form.handle_key(key, &self.world);
+            let wish = match quits {
+                true => Some(Wish::Act(NewThreadAction::Close)),
+                false => form.handle_key(key),
+            };
             self.grant(wish);
             return None;
         }
@@ -1278,7 +1130,7 @@ impl Home {
         }
         self.said = None;
         let shortcut = is_ctrl(&key) || is_alt(&key);
-        let len = views::keys(&self.world, self.tab).len();
+        let len = self.len();
         if self.list().handle_key(key, len) {
             return None;
         }
@@ -1310,7 +1162,7 @@ impl Home {
                 self.open_awaited();
             }
             Tab::Plugins => {
-                let Some(entry) = self.world.plugins.entries.get(self.selected()) else {
+                let Some(entry) = self.plugins().entries.get(self.selected()) else {
                     return;
                 };
                 let mut text = vec![format!("runs {}", entry.package)];
@@ -1327,10 +1179,8 @@ impl Home {
 
     fn grant(&mut self, wish: Option<Wish>) {
         match wish {
-            Some(Wish::Route(message)) => self.ask_route(message, false),
-            Some(Wish::Start(message)) => self.ask_route(message, true),
+            Some(Wish::Act(act)) => self.act(Action::NewThread(act)),
             Some(Wish::Choose(field)) => self.choose_field(field),
-            Some(Wish::Leave) => self.form = None,
             None => {}
         }
     }
@@ -1340,7 +1190,7 @@ impl Home {
         match self.above.take() {
             Some(
                 above @ Above::Pick {
-                    purpose: Purpose::Model,
+                    purpose: Purpose::Field(Field::Model),
                     ..
                 },
             ) if key::REFRESH.matches(key) => {
@@ -1352,25 +1202,28 @@ impl Home {
                 purpose,
             }) => match picker.handle_key(key) {
                 PickerAction::Select(choice) => self.chosen(purpose, choice.value),
-                PickerAction::Close => {}
-                _ if quits => {}
+                PickerAction::Close => self.refuse(&purpose),
+                _ if quits => self.refuse(&purpose),
                 _ => self.above = Some(Above::Pick { picker, purpose }),
             },
-            _ if closes => {}
-            Some(Above::Revoke {
-                mut revocation,
-                done,
-            }) => {
-                if key.code == KeyCode::Enter && !revocation.is_outdated() {
-                    return self.send(revocation.request(), done);
+            Some(Above::Revoke(mut revoking)) => {
+                let act = match closes {
+                    true => Some(RevokeAction::Close),
+                    false => revoking.handle_key(key),
+                };
+                self.above = Some(Above::Revoke(revoking));
+                if let Some(act) = act {
+                    self.act(Action::Revoke(act));
                 }
-                if key.code != KeyCode::Enter && revocation.handle_key(key) {
-                    self.ask_impact(revocation.node().to_owned(), revocation.decided());
-                }
-                self.above = Some(Above::Revoke { revocation, done });
             }
+            Some(Above::Confirm {
+                deed: Deed::CopyAndStart,
+                ..
+            }) if closes => self.decide(SourceAnswer::No),
+            _ if closes => {}
             Some(Above::Confirm { title, text, deed }) => match key.code {
                 KeyCode::Enter | KeyCode::Char('y') => self.perform(deed),
+                KeyCode::Char('n') if deed == Deed::CopyAndStart => self.decide(SourceAnswer::No),
                 KeyCode::Char('n') => {}
                 _ => self.above = Some(Above::Confirm { title, text, deed }),
             },
@@ -1424,21 +1277,23 @@ impl Home {
     fn perform(&mut self, deed: Deed) {
         match deed {
             Deed::Send { request, done } => self.send(request, done),
-            Deed::Start(thread) => self.start(*thread),
+            Deed::CopyAndStart => self.decide(SourceAnswer::Copy),
+        }
+    }
+
+    /// The user closed a list without a choice.
+    fn refuse(&mut self, purpose: &Purpose) {
+        if *purpose == Purpose::SourceOfThread {
+            self.decide(SourceAnswer::No);
         }
     }
 
     fn chosen(&mut self, purpose: Purpose, value: Option<String>) {
         let field = match purpose {
-            Purpose::Project => Field::Project,
-            Purpose::Machine => Field::Machine,
-            Purpose::Model => Field::Model,
-            Purpose::SourceOfThread(mut thread) => {
-                thread.from = value;
-                if let Some(form) = &mut self.form {
-                    form.forget_plan();
-                }
-                return self.start(*thread);
+            Purpose::Field(field) => field,
+            Purpose::SourceOfThread => {
+                let machine = value.unwrap_or_default();
+                return self.decide(SourceAnswer::From { machine });
             }
             Purpose::SourceOfCopy { project, to } => return self.copy(project, to, value),
             Purpose::CopyTo { project } => {
@@ -1455,13 +1310,9 @@ impl Home {
                 return;
             }
         };
-        self.said = None;
-        let question = self
-            .form
-            .as_mut()
-            .and_then(|form| form.choose(field, value));
-        if let Some(message) = question {
-            self.ask_route(message, false);
+        let form = self.form.as_mut();
+        if let Some(act) = form.and_then(|form| form.choose(field, value)) {
+            self.act(Action::NewThread(act));
         }
     }
 
@@ -1494,7 +1345,7 @@ impl Home {
                     name: command,
                     arguments: text,
                 };
-                return self.ask(request, move |shown| match shown {
+                return self.look_up(request, move |shown| match shown {
                     Some(text) => Answer::Note {
                         title,
                         text: text.lines().map(str::to_owned).collect(),
@@ -1520,8 +1371,13 @@ impl Home {
         .areas(area);
         self.draw_head(frame, head);
         let shown = self.draw_body(frame, body.inner(Margin::new(1, 0)));
-        if let Some((text, is_bad)) = &self.said {
-            let style = if *is_bad { t.error } else { t.item_desc };
+        let waits = self.waits_for_models().map(|text| (text, false));
+        let last = self
+            .said
+            .as_ref()
+            .map(|(text, is_bad)| (text.as_str(), *is_bad));
+        if let Some((text, is_bad)) = waits.or(last) {
+            let style = if is_bad { t.error } else { t.item_desc };
             let text = format!(" {}", text.replace('\n', " "));
             let text = ellipsize_end(&text, usize::from(said.width), ELLIPSIS).into_owned();
             let line = Line::styled(text, style);
@@ -1531,6 +1387,21 @@ impl Home {
         if let Some(above) = &mut self.above {
             above.draw(frame, area);
         }
+    }
+
+    fn waits_for_models(&self) -> Option<&str> {
+        let is_open = matches!(
+            &self.above,
+            Some(Above::Pick {
+                purpose: Purpose::Field(Field::Model),
+                ..
+            })
+        );
+        let form = &self.form.as_ref().filter(|_| is_open)?.form;
+        let problem = form.problem.as_deref();
+        form.models
+            .is_none()
+            .then(|| problem.unwrap_or(ASKING_MODELS))
     }
 
     fn draw_head(&mut self, frame: &mut Frame, area: Rect) {
@@ -1568,20 +1439,25 @@ impl Home {
     ) -> &'static [(&'static str, &'static str)] {
         let t = theme::current();
         let world = Arc::clone(&self.world);
+        if let Some(fault) = &world.fault {
+            page(frame, area, UNUSABLE, &[&capital(fault)]);
+            return LEAVE_HINTS;
+        }
         match &world.contact {
-            Contact::Up => {}
-            Contact::Looking => {
-                page(frame, area, LOOKING, &[]);
+            Contact::Connected { .. } => {}
+            Contact::Lost { since, reason } if world.was_connected => {
+                let seconds = now_millis().saturating_sub(since.0) / SECOND_MS;
+                let since = format!("For {seconds} s now: {reason}.");
+                let text = [since.as_str(), THREADS_WAIT, START_AGAIN, GOES_ON];
+                page(frame, area, DAEMON_LOST, &text);
                 return LEAVE_HINTS;
             }
-            Contact::None(reason) => {
+            Contact::Lost { reason, .. } | Contact::Refused { reason } => {
                 page(frame, area, NO_DAEMON, &[&capital(reason), GOES_ON]);
                 return LEAVE_HINTS;
             }
-            Contact::Lost { since, reason } => {
-                let since = format!("For {} s now: {reason}.", since.elapsed().as_secs());
-                let text = [since.as_str(), THREADS_WAIT, START_AGAIN, GOES_ON];
-                page(frame, area, DAEMON_LOST, &text);
+            Contact::Connecting | Contact::Out { .. } | Contact::Enrolling => {
+                page(frame, area, LOOKING, &[]);
                 return LEAVE_HINTS;
             }
         }
@@ -1625,7 +1501,7 @@ impl Home {
             notes.push(Line::styled(format!("! {warning}"), t.todo_in_progress));
         }
         if self.tab == Tab::Plugins
-            && let Some(problem) = &world.plugins.problem
+            && let Some(problem) = &self.plugins().problem
         {
             let problem = problem.lines().next().unwrap_or_default();
             notes.push(Line::styled(
@@ -1661,9 +1537,10 @@ impl Home {
         .areas(area);
         frame.render_widget(notes, above);
         frame.render_widget(about, below);
-        let len = views::keys(&world, self.tab).len();
-        let rows = views::rows(&world, self.tab, Rows::row_width(list, len));
-        if rows.is_empty() || (self.tab == Tab::Machines && rows.len() == 1) {
+        let len = self.len();
+        let rows = views::rows(&world, self.plugins(), self.tab, Rows::row_width(list, len));
+        let is_known = self.tab != Tab::Plugins || self.plugins.is_some();
+        if is_known && rows.is_empty() || (self.tab == Tab::Machines && rows.len() == 1) {
             let foot = Rect {
                 y: list.y.saturating_add(rows.len() as u16 + 1),
                 height: 1,
@@ -1679,18 +1556,54 @@ impl Home {
 
 const SOURCES: &str = " Copy from another copy? It may be older or differ ";
 
-fn sources(world: &World, copies: &[CopyInfo], to: &str) -> Vec<Choice> {
-    let others = copies.iter().filter(|copy| copy.place.machine != to);
+fn sources(world: &World, copies: &[ProjectCopy], to: &str) -> Vec<Choice> {
+    let others = copies.iter().filter(|copy| copy.machine != to);
     others
         .map(|copy| Choice {
-            label: world.machine(&copy.place.machine).to_owned(),
-            detail: Some(match world.is_online(&copy.place.machine) {
-                true => format!("copied {}", date(copy.copied_at_ms)),
+            label: world.machine(&copy.machine).to_owned(),
+            detail: Some(match world.is_online(&copy.machine) {
+                true => format!("copied {}", date(copy.copied_at.0)),
                 false => "offline".to_owned(),
             }),
-            value: Some(copy.place.machine.clone()),
+            value: Some(copy.machine.clone()),
         })
         .collect()
+}
+
+/// What the core wants to know before a thread starts on {to}.
+fn asked(world: &World, question: &StartQuestion, to: &str) -> Above {
+    match question {
+        StartQuestion::Copy {
+            from,
+            files,
+            bytes,
+            warnings,
+            question,
+        } => {
+            let from = world.machine(from);
+            let size = format_size(*bytes);
+            let mut text = vec![
+                format!("{files} files, {size}, from {from}"),
+                format!("to {}", world.machine(to)),
+            ];
+            text.extend(warnings.iter().map(|warning| format!("! {warning}")));
+            text.extend(question.clone());
+            Above::Confirm {
+                title: " Copy the project first? ",
+                text,
+                deed: Deed::CopyAndStart,
+            }
+        }
+        StartQuestion::ChooseSource { copies, .. } => {
+            Above::pick(SOURCES, sources(world, copies, to), Purpose::SourceOfThread)
+        }
+    }
+}
+
+fn wire(request: &Request) -> serde_json::Result<(String, Raw)> {
+    let wire = serde_json::to_value(request)?;
+    let method = wire["method"].as_str().unwrap_or_default().to_owned();
+    Ok((method, serde_json::from_str(&wire["params"].to_string())?))
 }
 
 fn plan_text(world: &World, plan: &CopyPlan, to: &str) -> Vec<String> {

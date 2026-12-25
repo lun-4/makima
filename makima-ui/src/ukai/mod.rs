@@ -4,8 +4,8 @@
 //! A thread on screen is a session like any other: the event loop of the makima
 //! TUI draws it, over a connection that the daemon carries to the thread's
 //! worker (`event_loop/visit.rs`). What is here are the screens around it. They
-//! know what `ukai-client` tells and ask for the rest; no protocol, plugin VM
-//! or network is in here.
+//! draw what the core shows, which every client of ukai runs, and `shell.rs`
+//! carries out what it says; no protocol, plugin VM or network is in here.
 
 mod compose;
 mod daemon;
@@ -15,10 +15,12 @@ mod look;
 mod parts;
 mod qr;
 mod reader;
+mod shell;
 #[cfg(test)]
 mod tests;
 mod transcript;
 mod views;
+mod world;
 
 use std::path::PathBuf;
 
@@ -34,12 +36,12 @@ use crate::event_loop::EventLoop;
 use crate::input::InputReader;
 use crate::terminal::{self, TerminalGuard};
 
-use daemon::Daemon;
 use home::{Departure, Go, Home, Wake};
 pub use local::{DaemonThread, LocalDaemon};
 pub use look::web_look;
 pub use parts::format_size;
 pub use qr::{invitation_help, qr_lines};
+use shell::Shell;
 pub use transcript::{Said, transcript};
 
 const WINDOW_TITLE: &str = "ukai";
@@ -65,12 +67,15 @@ fn show_threads(params: UkaiParams) -> Result<()> {
     color_compat::init(&ClientEnv::of_global_file());
     EventLoop::prepare_theme();
     let input = InputReader::spawn();
-    let (daemon, heard) = Daemon::watch(state).context("watch the daemon")?;
-    let mut home = Home::new(daemon, heard, cwd);
+    let shell = Shell::start(state.clone()).context("start the core of ukai")?;
+    let mut home = Home::new(state, shell, cwd);
     loop {
         name_window();
         match show(&mut home, &mut terminal, &input)? {
-            Go::Quit => return Ok(()),
+            Go::Quit => {
+                home.close();
+                return Ok(());
+            }
             Go::Suspend => {
                 let _paused = input.pause();
                 terminal::suspend(&mut terminal);
@@ -114,7 +119,11 @@ fn show(home: &mut Home, terminal: &mut DefaultTerminal, input: &InputReader) ->
                     }
                 }
                 Wake::InputGone => return Err(eyre!("terminal input reader stopped")),
-                Wake::News => break,
+                Wake::Core(news) => {
+                    home.hear(news);
+                    break;
+                }
+                Wake::Look => break,
             }
             match input.receiver().try_recv() {
                 Ok(event) => wake = Wake::Input(event),
