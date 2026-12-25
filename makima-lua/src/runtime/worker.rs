@@ -355,6 +355,9 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                         ),
                     )
                     .await;
+                    // Other threads drop registry keys without the VM. That only
+                    // notes them down, and their values end here.
+                    rt.lua.expire_registry_values();
                     let msg = match next {
                         Ok(Some(m)) => m,
                         Ok(None) => {

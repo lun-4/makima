@@ -201,7 +201,13 @@ fn call(src: &str, input: JsonValue) -> Result<String, String> {
     let lua = Lua::new();
     let f: Function = lua.load(src).eval().unwrap();
     let commit = Arc::new(Mutex::new(None));
-    call_local_tool(&lua.weak(), &f, &input, Some(&commit), false)
+    let tool = LuaLocalTool {
+        lua: lua.weak(),
+        handler: lua.create_registry_value(f).unwrap(),
+        owner: None,
+        capture_input: false,
+    };
+    tool.call(&input, Some(&commit))
 }
 
 #[test]

@@ -664,13 +664,17 @@ mod tests {
         assert_eq!(drops.drain().collect::<Vec<_>>(), vec![true; entries]);
     }
 
+    /// `tokens` counts the handlers of local tools that are left.
     const PLUGIN: &str = r#"
+        local tokens = setmetatable({}, { __mode = "k" })
         makima.api.register_command({ name = "/spawn", tui_only = false, handler = function(_, ctx)
+            local token = {}
+            tokens[token] = true
             local child = assert(makima.agent.spawn(ctx, {
                 inherit_provider = true, silent = true, tools = {},
                 local_tools = { probe = {
                     description = "probe", input_schema = { type = "object" },
-                    handler = function() return "" end,
+                    handler = function() return tostring(token) end,
                 } },
             }))
             assert(assert(child:send(ctx, "hello", { when = "idle" })):wait(ctx))
@@ -678,6 +682,11 @@ mod tests {
         makima.api.register_command({ name = "/ask", tui_only = false, handler = function()
             makima.notify("asking")
             while makima.ui.focused_agent() do end
+        end })
+        makima.api.register_command({ name = "/count", tui_only = false, handler = function()
+            local left = 0
+            for _ in pairs(tokens) do left += 1 end
+            makima.notify(tostring(left))
         end })
     "#;
 
@@ -724,15 +733,20 @@ mod tests {
     }
 
     /// Lua keeps its lock while it runs, and asks for the focused agent here
-    /// until there is none. So a session that ends meanwhile may not end under
-    /// the lock of the targets.
-    #[test]
-    fn a_session_ends_while_lua_asks_for_the_focused_agent() {
+    /// until there is none. So a session that ends meanwhile may neither need
+    /// that lock nor end under the lock of the targets.
+    #[test_case(false; "is_forgotten")]
+    #[test_case(true; "is_dropped")]
+    fn a_session_ends_while_lua_is_busy_and_it(holds_it: bool) {
         let services = Arc::new(AgentOrchestration::default());
         let (_, host) = spawn_host_for_tests(BUNDLE, &[]);
         let host = host.host();
         let focused = agents().root;
         let ended = ended_session(host, &services, &focused);
+        let held = holds_it.then(|| ended.upgrade().unwrap());
+        if holds_it {
+            services.select(Some(focused));
+        }
         run_command(&host.command_registry(), "/ask", 0, None);
         notice(host);
 
@@ -740,11 +754,27 @@ mod tests {
         std::thread::spawn({
             let ended = ended.clone();
             move || {
+                drop(held);
                 services.select(None);
                 let _ = done.send(ended.upgrade().is_none());
             }
         });
 
         assert_eq!(is_done.recv_timeout(HANG_GUARD), Ok(true));
+    }
+
+    #[test]
+    fn the_handler_of_a_tool_ends_with_its_session() {
+        let services = Arc::new(AgentOrchestration::default());
+        let (_, host) = spawn_host_for_tests(BUNDLE, &[]);
+        let host = host.host();
+        let ended = ended_session(host, &services, &agents().root);
+        services.select(None);
+        assert!(ended.upgrade().is_none());
+
+        host.collect_garbage_for_test().unwrap();
+
+        run_command(&host.command_registry(), "/count", 0, None);
+        assert_eq!(notice(host), "0");
     }
 }
