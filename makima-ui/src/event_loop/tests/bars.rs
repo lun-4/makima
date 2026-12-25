@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use makima_agent::RetryInfo;
 use makima_config::project::GatedFile;
 use makima_config::{PluginFileConfig, PluginsConfig};
 use makima_lua::test_support::{PluginHostTestExt, poll_until};
@@ -15,7 +16,6 @@ use super::views::spawn_child_chat;
 use super::*;
 use crate::app::App;
 use crate::click::ClickTarget;
-use crate::components::RetryInfo;
 use crate::components::bar::{self, BarRows, CUT_MARK};
 use crate::theme::{self, Theme};
 

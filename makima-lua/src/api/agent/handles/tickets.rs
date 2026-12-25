@@ -21,6 +21,7 @@ use super::authority::{authorize, observe};
 use super::projection::TurnResultView;
 use super::{LuaAgent, LuaAgentCompaction, LuaAgentTurn, compaction_guard};
 use crate::agent_errors::AgentApiError;
+use crate::api::ui::view::RetryView;
 use crate::api::util::ctx::LuaCtx;
 use crate::api::util::lua_serde::{from_lua, into_lua_serde};
 use crate::api::util::pair::{Pair, err_pair, try_pair};
@@ -165,6 +166,27 @@ fn ticket_text(
     let ticket = try_pair!(this.current_ticket(lua));
     Ok((
         Some(ticket.map(|ticket| ticket.text()).unwrap_or_default()),
+        None,
+    ))
+}
+
+/// Read the retry the turn waits for without waiting: a request to the
+/// provider failed and is sent again. It ends when a reply starts to arrive.
+/// @param ctx LuaCtx Invocation context.
+/// @return (table?, string?) `{ message, attempt, deadline_ms }` as in the `retry` of `makima.ui.agent_view`, with `deadline_ms` in unix milliseconds. Nil without an error while there is none.
+#[lua_fn(name = "retry")]
+fn ticket_retry(
+    lua: &Lua,
+    this: &LuaAgentTurn,
+    ctx: UserDataRef<LuaCtx>,
+) -> mlua::Result<Pair<RetryView>> {
+    compaction_guard(&ctx, None)?;
+    try_pair!(observe(lua, &ctx, &this.agent));
+    let ticket = try_pair!(this.current_ticket(lua));
+    Ok((
+        ticket
+            .and_then(|ticket| ticket.retry())
+            .map(RetryView::from),
         None,
     ))
 }
@@ -421,7 +443,8 @@ lua_class! {
     /// origin contains kind ("user", "plugin", or "internal"), plugin?,
     /// plugin_generation?, source_agent?, source_turn?. It conveys provenance only.
     "makima.agent.AgentTurn" => LuaAgentTurn, TURN_DOCS [
-        turn_id, turn_agent_id, ticket_result, ticket_text, ticket_wait, ticket_cancel,
+        turn_id, turn_agent_id, ticket_result, ticket_text, ticket_retry, ticket_wait,
+        ticket_cancel,
     ]
 }
 

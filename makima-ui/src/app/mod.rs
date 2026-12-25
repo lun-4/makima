@@ -59,7 +59,7 @@ use crate::components::theme_picker::{ThemePicker, ThemePickerAction};
 use crate::components::tool_display;
 use crate::components::truncate;
 use crate::components::{
-    Action, DisplayMessage, DisplayRole, ExitRequest, Overlay, RetryInfo, Status, is_ctrl,
+    Action, DisplayMessage, DisplayRole, ExitRequest, Overlay, Status, is_ctrl,
 };
 use crate::git_branch::GitBranch;
 use crate::image;
@@ -85,7 +85,7 @@ use makima_agent::tools::ToolFilter;
 use makima_agent::{
     ActorWorkKind, AgentConfig, AgentEvent, AgentId, AgentInput, AgentMode, AgentRef,
     CompactionStatus, Envelope, GraphLifecycle, HistorySnapshot, ImageMediaType, ImageSource,
-    McpConfigErrors, McpPromptRef, McpSnapshotReader, Post, SharedBuf, SharedMessages,
+    McpConfigErrors, McpPromptRef, McpSnapshotReader, Post, RetryInfo, SharedBuf, SharedMessages,
     SubagentInfo, ToolDoneEvent,
 };
 #[cfg(test)]

@@ -2967,6 +2967,23 @@ turn settles this is the result's `text`.
 
 ---
 
+### `AgentTurn:retry()` {#AgentTurn-retry}
+
+```lua
+AgentTurn:retry({ctx})
+```
+
+Read the retry the turn waits for without waiting: a request to the
+provider failed and is sent again. It ends when a reply starts to arrive.
+
+**Parameters:**
+
+- `{ctx}` ([`LuaCtx`](#LuaCtx)) Invocation context.
+
+**Returns:** (`table?`, `string?`) `{ message, attempt, deadline_ms }` as in the `retry` of `makima.ui.agent_view`, with `deadline_ms` in unix milliseconds. Nil without an error while there is none.
+
+---
+
 ### `AgentTurn:wait()` {#AgentTurn-wait}
 
 ```lua
