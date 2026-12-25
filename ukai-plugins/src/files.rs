@@ -60,13 +60,19 @@ impl Sources {
         };
         for entry in entries {
             let path = entry.map_err(|error| failed(folder, error))?.path();
-            let Some(name) = path.file_stem().and_then(|name| name.to_str()) else {
+            let is_folder = path.is_dir();
+            let name = if is_folder {
+                path.file_name()
+            } else {
+                path.file_stem()
+            };
+            let Some(name) = name.and_then(|name| name.to_str()) else {
                 continue;
             };
             if name.starts_with('.') {
                 continue;
             }
-            if path.is_dir() {
+            if is_folder {
                 self.add_folder(&path, &format!("{prefix}{name}/"))?;
             } else if path
                 .extension()

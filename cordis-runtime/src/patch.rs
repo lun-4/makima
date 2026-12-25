@@ -83,7 +83,9 @@ pub fn apply<P, C>(
                 contract,
                 layer,
             } => {
-                find(&mut entries, &entry)?.narrow.insert(contract, layer);
+                // Beside what the entry says itself: a limit never takes another one away.
+                let narrow = &mut find(&mut entries, &entry)?.narrow;
+                narrow.entry(contract).or_default().push(layer);
             }
             Patch::Insert(entry) => entries.push(entry),
         }

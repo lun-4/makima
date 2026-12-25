@@ -652,13 +652,19 @@ fn narrowing_changes_a_running_entry_in_place() {
         let allowed = commands.iter().map(|command| (*command).to_owned());
         entry.narrow.insert(
             "workers".to_owned(),
-            Layer(BTreeMap::from([("commands".to_owned(), allowed.collect())])),
+            vec![Layer(BTreeMap::from([(
+                "commands".to_owned(),
+                allowed.collect(),
+            )]))],
         );
         let mut group = Entry::group("tools", vec![entry]);
         let outer = ["git", "cargo"].map(str::to_owned);
         group.narrow.insert(
             "workers".to_owned(),
-            Layer(BTreeMap::from([("commands".to_owned(), outer.into())])),
+            vec![Layer(BTreeMap::from([(
+                "commands".to_owned(),
+                outer.into(),
+            )]))],
         );
         group
     };
@@ -682,6 +688,21 @@ fn narrowing_changes_a_running_entry_in_place() {
     );
     assert!(permits(&host, "cargo"));
     assert!(!permits(&host, "git"));
+
+    let also = Patch::Narrow {
+        entry: "tools/builder".to_owned(),
+        contract: "workers".to_owned(),
+        layer: Layer(BTreeMap::from([(
+            "commands".to_owned(),
+            ["cargo".to_owned()].into(),
+        )])),
+    };
+    let patched = apply(vec![limited(&["git"])], vec![also]).unwrap();
+    host.compose(&[vec![plugin("workers")], patched].concat());
+    assert!(
+        !permits(&host, "cargo"),
+        "a patch took away the limit of the entry"
+    );
 }
 
 #[test]
@@ -932,7 +953,7 @@ fn a_child_stays_in_the_realms_and_limits_of_its_entry() {
         "methods".to_owned(),
         ["wait".to_owned()].into(),
     )]));
-    user.narrow.insert("spawner".to_owned(), layer);
+    user.narrow.insert("spawner".to_owned(), vec![layer]);
     let inside = Entry::group("infra", vec![plugin("container"), user]);
     let inside = isolated(inside, "spawner", None);
     host.compose(&[plugin("native"), inside]);

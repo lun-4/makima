@@ -161,7 +161,7 @@ return plugin.compose {
   enable = { 'group/quiet' },
   disable = { 'notifications' },
   configure = { workers = { allowed_launchers = { 'bwrap', 'makima' } } },
-  replace = { routing = { package = 'quiet', config = {} }, ['transfer-policy'] = 'quiet' },
+  replace = { routing = { package = 'v1.2/quiet', config = {} }, ['transfer-policy'] = 'quiet' },
   narrow = { ['more/audit'] = { ['ukai/threads'] = { projects = { 'prj_1' } } } },
   grants = { audit = { 'ukai/threads' }, ['more/audit'] = { 'ukai/threads' } },
 }
@@ -178,6 +178,7 @@ fn a_composition_can_say_everything_that_its_types_allow() {
         ("more/work.luau", INCLUDED),
         ("ukai/audit.luau", AUDIT),
         ("ukai/quiet.luau", QUIET),
+        ("ukai/v1.2/quiet.luau", QUIET),
     ]);
     config.compose().unwrap();
     for path in ["group/quiet", "routing"] {
@@ -203,7 +204,7 @@ fn a_composition_can_say_everything_that_its_types_allow() {
     let roots: Vec<&str> = sources.files.keys().map(String::as_str).collect();
     let report = check(&sources, &roots, &files.into()).unwrap();
     assert!(report.problems.is_empty(), "{:#?}", report.problems);
-    assert_eq!(report.checked, 4);
+    assert_eq!(report.checked, 5);
 }
 
 /// Settings for a plugin of the user and for a bundled one, by the schema that each has.
@@ -285,6 +286,7 @@ fn an_entry_of_the_user_needs_a_grant() {
 #[test_case("return { disable = { 'workers' } }", PROTECTED ; "a_daemon_entry_disabled")]
 #[test_case("return { replace = { threads = 'quiet' } }", PROTECTED ; "a_daemon_entry_replaced")]
 #[test_case("return { replace = { spawner = 'nothing' } }", "no plugin 'nothing'" ; "unknown_package")]
+#[test_case("return { replace = { routing = { package = 'quiet', confg = {} } } }", "nothing else" ; "misspelled_in_a_replacement")]
 #[test_case("return { disable = { 'nothing' } }", "no entry 'nothing'" ; "unknown_entry")]
 #[test_case("return { grants = { nothing = { 'ukai/threads' } } }", "names no entry" ; "a_grant_for_nobody")]
 #[test_case("return { grant = {} }", "unknown field" ; "misspelled_field")]

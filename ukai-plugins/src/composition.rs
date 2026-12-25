@@ -44,7 +44,11 @@ struct Composition {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(untagged)]
+#[serde(
+    untagged,
+    deny_unknown_fields,
+    expecting = "a replacement is the name of a package, or has `package` and `config` and nothing else"
+)]
 enum Replacement {
     Package(String),
     Configured {
@@ -301,7 +305,7 @@ fn entry(added: Added, folder: &Path, sources: &Sources) -> Result<Item, String>
         disabled,
         isolate,
         narrow: narrow
-            .map(|(contract, limits)| (contract, layer(limits)))
+            .map(|(contract, limits)| (contract, vec![layer(limits)]))
             .collect(),
         ..Entry::new(id, body)
     })

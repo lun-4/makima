@@ -36,7 +36,7 @@ pub struct Entry<P, C> {
     /// Contracts private to this subtree. A name shares the realm with every subtree that uses it.
     pub isolate: BTreeMap<String, Option<String>>,
     /// Limits per contract name.
-    pub narrow: BTreeMap<String, Layer>,
+    pub narrow: BTreeMap<String, Vec<Layer>>,
     pub body: Body<P, C>,
 }
 
@@ -475,9 +475,11 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Flattening<'_, P, C> {
             };
             place.realms.insert(contract.clone(), realm);
         }
-        for (contract, layer) in &entry.narrow {
+        for (contract, layers) in &entry.narrow {
             let narrowing = place.narrowing.entry(contract.clone()).or_default();
-            *narrowing = narrowing.within(Some(layer));
+            for layer in layers {
+                *narrowing = narrowing.within(Some(layer));
+            }
         }
         place
     }

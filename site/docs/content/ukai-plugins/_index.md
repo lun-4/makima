@@ -100,7 +100,7 @@ return plugin.compose {
 }
 ```
 
-Only `~/.config/makima/ukai.luau` can grant. An included file cannot, and the daemon never reads a composition from a project. `narrow` goes one step further: here `audit` can watch threads, but not start or prompt one. A misspelled contract or dimension in `narrow` is an error, because it would limit nothing.
+Only `~/.config/makima/ukai.luau` can grant. An included file cannot, and the daemon never reads a composition from a project. `narrow` goes one step further: here `audit` can watch threads, but not start or prompt one. It comes on top of the limits that the entry was added with. A misspelled contract or dimension in `narrow` is an error, because it would limit nothing.
 
 A child that a plugin starts with `context:child` or `plugin.connectOptional` gets what its entry has, and no more. If it needs `ukai/spawner` or `ukai/transfer`, or serves a `ukai/` contract, the entry has to declare that itself, so that you see in the composition who decides.
 

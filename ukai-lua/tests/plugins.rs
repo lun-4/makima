@@ -411,7 +411,7 @@ fn narrowing_reaches_native_calls_at_once() {
         let allowed = lines.iter().map(|line| (*line).to_owned()).collect();
         entry.narrow.insert(
             "test/journal".to_owned(),
-            Layer(BTreeMap::from([("lines".to_owned(), allowed)])),
+            vec![Layer(BTreeMap::from([("lines".to_owned(), allowed)]))],
         );
         entry
     };
@@ -822,7 +822,7 @@ fn narrowed(contract: &str, dimension: &str, allowed: &str) -> Plugin {
     let mut entry = plugin("subject");
     let allowed = [allowed.to_owned()].into();
     let layer = Layer(BTreeMap::from([(dimension.to_owned(), allowed)]));
-    entry.narrow.insert(contract.to_owned(), layer);
+    entry.narrow.insert(contract.to_owned(), vec![layer]);
     entry
 }
 
