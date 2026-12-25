@@ -14,8 +14,8 @@ use std::{
 use tempfile::TempDir;
 use test_case::test_case;
 use ukai_transfer::{
-    CUT_OFF, INSIDE_REPOSITORY, Incoming, KEPT_CHANGING, NO_GIT, ReceiveError, SendError, Source,
-    WORKTREE, clean, incoming_folder, leaving_folder, remove,
+    BORROWED, BORROWS, CUT_OFF, INSIDE_REPOSITORY, Incoming, KEPT_CHANGING, NO_GIT, ReceiveError,
+    SendError, Source, WORKTREE, clean, incoming_folder, leaving_folder, remove,
 };
 
 const GIT: &str = "git";
@@ -397,6 +397,42 @@ fn a_worktree_whose_repository_is_elsewhere_is_copied() {
     assert_eq!(tree(&copy(&plain)), expected);
 }
 
+fn clone_that_borrows(desk: &Desk) -> PathBuf {
+    let clone = desk.temp.path().join("clone");
+    fs::rename(shared_clone(desk), &clone).unwrap();
+    clone
+}
+
+/// A clone in the app, without the objects that `library` has.
+fn shared_clone(desk: &Desk) -> PathBuf {
+    let library = desk.temp.path().join("library");
+    fs::create_dir(&library).unwrap();
+    git(&library, &["init", "-q"]);
+    git(&library, &["commit", "-qm", "lib", "--allow-empty"]);
+    let clone = desk.app().join("clone");
+    let [from, to] = [&library, &clone].map(|path| path.to_str().unwrap());
+    git(&library, &["clone", "-q", "--shared", from, to]);
+    clone
+}
+
+#[test]
+fn a_nested_repository_that_borrows_objects_is_named() {
+    let desk = Desk::new();
+    desk.write(&[("a", "a")]);
+    desk.repository("");
+    let alternates = shared_clone(&desk).join(".git/objects/info/alternates");
+    let warnings = || {
+        let source = Source::open(&desk.app(), OsStr::new(GIT)).unwrap();
+        source.plan().unwrap().warnings
+    };
+    assert_eq!(warnings(), [format!("clone {BORROWS}")]);
+    // Those are part of the project.
+    fs::write(&alternates, "# ours\n../../../.git/objects\n").unwrap();
+    assert!(warnings().is_empty());
+    fs::write(&alternates, "../../../../elsewhere\n").unwrap();
+    assert_eq!(warnings(), [format!("clone {BORROWS}")]);
+}
+
 fn second_jj_workspace(desk: &Desk) -> PathBuf {
     desk.write(&[(".jj/repo", "../../main/.jj/repo")]);
     desk.app()
@@ -414,6 +450,7 @@ fn jj_subfolder(desk: &Desk) -> PathBuf {
 
 #[test_case(linked_worktree, WORKTREE ; "git_worktree")]
 #[test_case(second_jj_workspace, WORKTREE ; "jj_workspace")]
+#[test_case(clone_that_borrows, BORROWED ; "shared_clone")]
 #[test_case(subfolder, INSIDE_REPOSITORY ; "folder_in_a_repository")]
 #[test_case(jj_subfolder, INSIDE_REPOSITORY ; "folder_in_a_jj_repository")]
 fn a_folder_without_its_history_is_refused(folder: fn(&Desk) -> PathBuf, message: &str) {

@@ -289,7 +289,7 @@ Every enrolled machine is fully trusted. `revoke` shuts one out for good, for ex
 
 Copies land in `projects/` in the [data directory](/docs/configuration/#directory-layout) of the machine that gets them, or in the `--projects-dir` its daemon was started with. That may be a folder you already use: ukai only deletes what it made itself. A copy is not kept in sync: run `git pull` in it. If the primary is offline, `copy` lists the other copies, and `--from` picks one of them. It may be older than the primary.
 
-Give `copy` the root of a repository. A folder inside one, a git worktree, or a second jj workspace has its history somewhere else, so it is refused. A git worktree of another repository further down in the project is copied with a warning, because git does not work there in the copy. Submodules come along whole.
+Give `copy` the root of a repository. A folder inside one, a git worktree, or a second jj workspace has its history somewhere else, so it is refused. A git worktree of another repository further down in the project is copied with a warning, because git does not work there in the copy. The same goes for a clone made with `git clone --shared` or `--reference`, which borrows objects from another repository: the project itself is refused, and one further down gets the warning. `git repack -a -d` brings the objects in, and then you can delete `.git/objects/info/alternates`. Submodules come along whole.
 
 `make-primary` turns a copy into the primary, for example when you moved to another machine for good. The old primary becomes a copy, and both folders stay as they are: what differs between them is up to you.
 

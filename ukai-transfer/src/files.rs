@@ -1,7 +1,7 @@
 //! Which files of a project are sent.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     ffi::OsStr,
     fs, io,
     path::{Component, Path, PathBuf},
@@ -18,6 +18,10 @@ const GIT_DIR: &str = ".git";
 const GIT_HEAD: &str = "HEAD";
 /// What a `.git` file starts with.
 const GIT_POINTER: &str = "gitdir:";
+/// In a git folder.
+const OBJECTS: &str = "objects";
+/// Other places with objects of the repository, one per line and relative to [`OBJECTS`].
+const ALTERNATES: &str = "objects/info/alternates";
 const JJ_DIR: &str = ".jj";
 const JJ_REPO: &str = "repo";
 /// Git allows no ref with this ending, so in history it is always a lock.
@@ -47,6 +51,9 @@ pub const INSIDE_REPOSITORY: &str =
     "the project is inside a repository: make the repository root the project";
 /// Said of a folder in the project. Its files are sent, and git finds no history for them there.
 pub const CUT_OFF: &str = "is a linked worktree. Its history is not part of the project, so git does not work there in the copy";
+/// As [`BORROWED`], of a repository further down. Said after its folder.
+pub const BORROWS: &str = "borrows objects from another repository, which is not part of the project, so git does not work there in the copy";
+pub const BORROWED: &str = "the repository borrows objects from another one, as after `git clone --shared` or `--reference`, and git would not work in a copy. Run `git repack -a -d` in it and delete .git/objects/info/alternates";
 pub const NO_GIT: &str =
     "git is not installed, so tracked files that match an ignore pattern are not sent";
 
@@ -83,8 +90,8 @@ pub(crate) struct FileSet {
     /// Everything in `.git` and `.jj`, which must not change while it is sent.
     pub(crate) history: Listing,
     history_roots: Vec<PathBuf>,
-    /// Folders in the project whose history is somewhere that the copy does not have.
-    cut_off: BTreeSet<PathBuf>,
+    /// Folders in the project whose history is somewhere that the copy does not have, and how.
+    cut_off: BTreeMap<PathBuf, &'static str>,
     git_missing: bool,
 }
 
@@ -106,7 +113,7 @@ impl FileSet {
                 .chain(
                     self.cut_off
                         .iter()
-                        .map(|folder| format!("{} {CUT_OFF}", folder.display())),
+                        .map(|(folder, how)| format!("{} {how}", folder.display())),
                 )
                 .collect(),
         }
@@ -218,6 +225,25 @@ fn named_in(pointer: &Path, label: Option<&str>) -> Option<PathBuf> {
     Some(PathBuf::from(path.trim()))
 }
 
+/// Whether the git folder `git` in the project at `root` takes objects from a place that means
+/// nothing in a copy.
+fn borrows(root: &Path, git: &Path) -> bool {
+    let objects = git.join(OBJECTS);
+    let named = fs::read_to_string(root.join(git).join(ALTERNATES)).unwrap_or_default();
+    let mut named = named
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'));
+    named.any(|line| {
+        let path = objects.join(line);
+        path.is_absolute() || leaves(&path)
+    })
+}
+
+/// Whether the project's own repository does, so that git would not work in the copy.
+pub(crate) fn is_borrowed(folder: &Path) -> bool {
+    borrows(folder, Path::new(GIT_DIR))
+}
+
 /// Whether a relative path goes above where it starts.
 fn leaves(path: &Path) -> bool {
     let mut depth = 0_i32;
@@ -258,6 +284,7 @@ pub(crate) fn list(root: &Path, git: Option<&OsStr>) -> Result<FileSet, SendErro
         return Err(SendError::Missing(root.to_owned()));
     }
     lister.add_contents(Path::new(""))?;
+    lister.name_borrowers();
     Ok(lister.set)
 }
 
@@ -268,6 +295,23 @@ struct Lister<'a> {
 }
 
 impl Lister<'_> {
+    /// Also submodules, whose objects are below the `.git` of the project.
+    fn name_borrowers(&mut self) {
+        for path in self.set.history.keys() {
+            let Some(git) = path.to_str().and_then(|path| path.strip_suffix(ALTERNATES)) else {
+                continue;
+            };
+            let git = Path::new(git);
+            if borrows(self.root, git) {
+                let folder = match git.file_name() {
+                    Some(name) if name == GIT_DIR => git.parent().unwrap_or(git),
+                    _ => git,
+                };
+                self.set.cut_off.insert(folder.to_owned(), BORROWS);
+            }
+        }
+    }
+
     fn add_contents(&mut self, dir: &Path) -> Result<(), SendError> {
         let folder = self.root.join(dir);
         match self.git {
@@ -299,7 +343,7 @@ impl Lister<'_> {
         self.set.tree.insert(dir.to_owned(), found);
         self.set.git_missing |= self.git.is_none() && is_git(&folder);
         if dir != Path::new("") && is_cut_off(self.root, dir) {
-            self.set.cut_off.insert(dir.to_owned());
+            self.set.cut_off.insert(dir.to_owned(), CUT_OFF);
         }
         for name in [GIT_DIR, JJ_DIR] {
             let path = dir.join(name);

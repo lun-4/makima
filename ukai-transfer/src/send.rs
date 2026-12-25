@@ -14,8 +14,8 @@ use zstd::Encoder;
 
 use crate::{
     files::{
-        FileSet, INSIDE_REPOSITORY, Kind, Plan, WORKTREE, check_root, is_gone, is_installed,
-        is_worktree, list, look,
+        BORROWED, FileSet, INSIDE_REPOSITORY, Kind, Plan, WORKTREE, check_root, is_borrowed,
+        is_gone, is_installed, is_worktree, list, look,
     },
     frames::{Control, FrameWriter, Total, write_control},
 };
@@ -43,6 +43,8 @@ pub enum SendError {
     Missing(PathBuf),
     #[error("{WORKTREE}")]
     Worktree,
+    #[error("{BORROWED}")]
+    Borrowed,
     #[error("{INSIDE_REPOSITORY}")]
     InsideRepository,
     #[error("{KEPT_CHANGING}")]
@@ -74,10 +76,14 @@ pub struct Source {
 }
 
 impl Source {
-    /// `git` is the program to list repositories with. Refuses a worktree.
+    /// `git` is the program to list repositories with. Refuses a worktree, and a
+    /// repository that borrows its objects.
     pub fn open(folder: &Path, git: &OsStr) -> Result<Self, SendError> {
         if is_worktree(folder) {
             return Err(SendError::Worktree);
+        }
+        if is_borrowed(folder) {
+            return Err(SendError::Borrowed);
         }
         Self::open_worktree(folder, git)
     }
