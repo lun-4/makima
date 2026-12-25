@@ -19,6 +19,9 @@ use crate::components::key;
 
 const PROMPTS: [&str; 2] = ["delete the first?", "delete the second?"];
 const ANSWER: &str = "Go ahead";
+const QUESTION: &str = "question";
+const BATCH: &str = "batch";
+const SCRIPT: &str = "code_execution";
 const LATE_COMMAND: &str = "/open-late";
 const LATE_EVENT: &str = "OpenLate";
 const LATE_PLUGIN: &str = "opens_late";
@@ -185,18 +188,27 @@ fn root(event_loop: &EventLoop<'_>, tab: usize) -> AgentRef {
     manager.lookup(root).unwrap()
 }
 
-#[test]
-fn questions_wait_in_the_tabs_of_the_agents_that_ask() {
+fn question(prompt: &str) -> serde_json::Value {
+    let options = [json!({ "label": ANSWER })];
+    json!({ "questions": [{ "question": prompt, "header": prompt, "options": options }] })
+}
+
+fn question_in_a_batch(prompt: &str) -> serde_json::Value {
+    json!({ "tool_calls": [{ "tool": QUESTION, "parameters": question(prompt) }] })
+}
+
+#[test_case(QUESTION, question ; "direct_call")]
+#[test_case(BATCH, question_in_a_batch ; "call_in_a_batch")]
+fn questions_wait_in_the_tabs_of_the_agents_that_ask(
+    tool: &'static str,
+    input: fn(&str) -> serde_json::Value,
+) {
     const ON_SCREEN: usize = 2;
-    fn question(prompt: &str) -> serde_json::Value {
-        let options = [json!({ "label": ANSWER })];
-        json!({ "questions": [{ "question": prompt, "header": prompt, "options": options }] })
-    }
     with_agents(
         3,
-        &["question"],
-        "question",
-        question,
+        &[QUESTION, BATCH],
+        tool,
+        input,
         |event_loop, _, actions, answered| {
             event_loop.set_focused(ON_SCREEN);
             for (tab, prompt) in PROMPTS.into_iter().enumerate() {
@@ -412,6 +424,81 @@ fn code_around_a_tool_call_opens_in_the_tab_of_its_agent(field: &str, layer: &st
             event_loop.set_focused(0);
             press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
             serve_until(event_loop, actions, |_| !answered.is_empty());
+        },
+    );
+}
+
+fn no_input(_: &str) -> serde_json::Value {
+    json!({})
+}
+
+fn late_tool_in_a_batch(_: &str) -> serde_json::Value {
+    json!({ "tool_calls": [{ "tool": LATE_TOOL, "parameters": {} }] })
+}
+
+fn late_tool_in_a_script(_: &str) -> serde_json::Value {
+    json!({ "code": format!("print(await {LATE_TOOL}())") })
+}
+
+/// In the background, the turn of the call is over when its window opens.
+#[test_case(LATE_TOOL, no_input, true ; "call_in_the_background")]
+#[test_case(BATCH, late_tool_in_a_batch, false ; "call_in_a_batch")]
+#[test_case(BATCH, late_tool_in_a_batch, true ; "call_in_a_batch_in_the_background")]
+#[test_case(SCRIPT, late_tool_in_a_script, false ; "call_in_a_script")]
+#[test_case(SCRIPT, late_tool_in_a_script, true ; "call_in_a_script_in_the_background")]
+fn a_call_opens_in_the_tab_of_its_agent_wherever_it_runs(
+    tool: &'static str,
+    input: fn(&str) -> serde_json::Value,
+    in_background: bool,
+) {
+    const PRESSED: &str = "pressed enter";
+    let source = format!(
+        r#"
+        makima.api.register_tool({{
+            name = "{LATE_TOOL}", description = "opens late", kind = "read",
+            schema = {{ type = "object", properties = {{}} }},
+            audiences = {{ "main", "interpreter" }},
+            handler = function()
+                assert(makima.fn.winsaveview())
+                return "pressed " .. {WINDOW}.key
+            end,
+        }})
+        "#
+    );
+    with_agents(
+        2,
+        &[BATCH, SCRIPT],
+        tool,
+        input,
+        |event_loop, host, actions, answered| {
+            host.load_source(LATE_PLUGIN, &source).unwrap();
+            event_loop.submit_text(0, PROMPTS[0].into()).unwrap();
+            pump_until(event_loop, |_| !actions.is_empty());
+            let gate = actions.recv().unwrap();
+            assert!(matches!(gate, UiAction::WinSaveView { .. }));
+            event_loop.set_focused(1);
+            if in_background {
+                let agent = root(event_loop, 0);
+                agent.manager().move_latest_call(None).unwrap();
+                serve_until(event_loop, actions, |_| !answered.is_empty());
+                assert!(!answered.recv().unwrap().contains(PRESSED));
+                serve_until(event_loop, actions, |event_loop| {
+                    event_loop.sessions[0].app.status == Status::Idle
+                });
+            }
+
+            event_loop.render(gate);
+            serve_until(event_loop, actions, |event_loop| {
+                !tabs_that(event_loop, something_is_open).is_empty()
+            });
+
+            assert_eq!(tabs_that(event_loop, something_is_open), [0]);
+            assert_eq!(status(event_loop, 0), STATUS_NEEDS_INPUT);
+            event_loop.set_focused(0);
+            press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
+            serve_until(event_loop, actions, |_| !answered.is_empty());
+            let told = answered.recv().unwrap();
+            assert!(told.contains(PRESSED), "{told}");
         },
     );
 }
