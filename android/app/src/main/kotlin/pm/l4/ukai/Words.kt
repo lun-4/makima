@@ -71,6 +71,20 @@ fun World.projectName(id: String?): String? = projects.find { it.id == id }?.nam
 /** Where threads can run. */
 val World.workMachines: List<Machine> get() = machines.filter { !it.isClient }
 
+/** Of which project and which machine threads are listed. */
+class Filter(world: World, wantedProject: String?, wantedMachine: String?) {
+    val projects = world.projects.filter { known -> world.threads.any { it.project == known.id } }
+    val machines = world.workMachines.filter { known -> world.threads.any { it.machine == known.id } }
+
+    /** Not one whose last thread is gone, as there is nothing left to take it away with. */
+    val project = wantedProject?.takeIf { id -> projects.any { it.id == id } }
+    val machine = wantedMachine?.takeIf { id -> machines.any { it.id == id } }
+    val isOn = project != null || machine != null
+
+    fun takes(thread: Thread): Boolean =
+        (project ?: thread.project) == thread.project && (machine ?: thread.machine) == thread.machine
+}
+
 val Thread.waits: Boolean
     get() = isOnline && (state is ThreadState.WaitsForPermission || state is ThreadState.WaitsForAnswer)
 

@@ -19,6 +19,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import java.util.concurrent.Executors
+import kotlinx.coroutines.CancellationException
 import pm.l4.ukai.codeIn
 
 /** The camera, reading QR codes. [found] is called on the main thread, once for each picture with a code. */
@@ -40,15 +41,16 @@ fun Scanner(modifier: Modifier, failed: (Exception) -> Unit, found: (String) -> 
             val camera = ProcessCameraProvider.awaitInstance(context)
             camera.unbindAll()
             camera.bindToLifecycle(owner, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
-        } catch (none: IllegalArgumentException) {
-            failed(none)
-        } catch (none: IllegalStateException) {
+        } catch (gone: CancellationException) {
+            throw gone
+        } catch (none: Exception) {
             failed(none)
         }
     }
     DisposableEffect(Unit) {
         onDispose {
-            ProcessCameraProvider.getInstance(context).let { if (it.isDone) it.get().unbindAll() }
+            // It throws if the camera never started.
+            runCatching { ProcessCameraProvider.getInstance(context).takeIf { it.isDone }?.get()?.unbindAll() }
             worker.shutdown()
         }
     }

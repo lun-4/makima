@@ -25,6 +25,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -74,10 +75,11 @@ fun App(navigation: Navigation) {
             is Contact.Connecting, is Contact.Connected, is Contact.Lost -> Screens(navigation)
         }
         val open = (navigation.screen as? Screen.InThread)?.thread?.id
-        val isInSight = client.notice?.let(navigation::showsItself) == true
-        LaunchedEffect(client.notice, isInSight) { if (isInSight) client.hush() }
-        val notice = client.notice.takeUnless { isInSight }
-        NoticeView(notice, open, client::hush, Modifier.align(Alignment.TopCenter)) { navigation.open(it) }
+        val notice = client.notice
+        val isInSight = notice?.let(navigation::showsItself) == true
+        val hush: () -> Unit = { notice?.let(client::hush) }
+        LaunchedEffect(notice, isInSight) { if (isInSight) hush() }
+        NoticeView(notice.takeUnless { isInSight }, open, hush, Modifier.align(Alignment.TopCenter)) { navigation.open(it) }
     }
 }
 
@@ -121,7 +123,7 @@ private fun Screens(navigation: Navigation) {
             },
         ) {
             when (screen) {
-                is Screen.InThread -> ThreadScreen(client, screen.thread, back) { navigation.held = it }
+                is Screen.InThread -> key(screen.thread.id) { ThreadScreen(client, screen.thread, back) { navigation.held = it } }
                 Screen.Machines -> MachinesScreen(client, back) { isForgetting = true }
             }
         }

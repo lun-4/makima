@@ -399,6 +399,11 @@ impl Form {
         Some((from, found.collect()))
     }
 
+    /// Whether a thread is on its way, also after the form was closed.
+    pub(crate) fn is_starting(&self) -> bool {
+        matches!(self.step, Step::Routing | Step::Starting { .. })
+    }
+
     fn view(&self) -> NewThread {
         let route = self.route.as_ref();
         let plan = route.and_then(|route| self.plans.get(route.project.as_ref()?));
@@ -437,7 +442,7 @@ impl Form {
             models: self.models.clone(),
             warnings,
             problem: self.problem.clone(),
-            is_starting: matches!(self.step, Step::Routing | Step::Starting { .. }),
+            is_starting: self.is_starting(),
             question: match &self.step {
                 Step::Asking { question, .. } => Some(question.clone()),
                 _ => None,

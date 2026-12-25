@@ -45,6 +45,7 @@ import net.ln4.ukai.core.Contact
 import net.ln4.ukai.core.Thread
 import net.ln4.ukai.core.ThreadState
 import pm.l4.ukai.Client
+import pm.l4.ukai.Filter
 import pm.l4.ukai.World
 import pm.l4.ukai.age
 import pm.l4.ukai.lostWords
@@ -55,7 +56,6 @@ import pm.l4.ukai.span
 import pm.l4.ukai.stateWords
 import pm.l4.ukai.trouble
 import pm.l4.ukai.waits
-import pm.l4.ukai.workMachines
 
 /** Connecting mostly takes less, and then there is nothing to say. */
 private const val PATIENCE_MS = 1500L
@@ -84,9 +84,8 @@ fun HomeScreen(client: Client, list: LazyListState, actions: HomeActions) {
             Box(Modifier.weight(1f))
         } else {
             val waiting = world.threads.filter { it.waits }
-            val others = world.threads.filter { thread ->
-                !thread.waits && (project ?: thread.project) == thread.project && (machine ?: thread.machine) == thread.machine
-            }
+            val filter = Filter(world, project, machine)
+            val others = world.threads.filter { !it.waits && filter.takes(it) }
             LazyColumn(Modifier.weight(1f), list, contentPadding = PaddingValues(bottom = 12.dp)) {
                 if (waiting.isNotEmpty()) {
                     item(key = "waiting") {
@@ -96,13 +95,12 @@ fun HomeScreen(client: Client, list: LazyListState, actions: HomeActions) {
                         WaitingCard(world, thread, client.waitingSince[thread.id] ?: thread.updatedAt, now, Modifier.animateItem()) { actions.answer(thread.id) }
                     }
                 }
-                item(key = "filters") { Filters(world, project, machine, { project = it }, { machine = it }) }
+                item(key = "filters") { Filters(world, filter, { project = it }, { machine = it }) }
                 items(others, key = { it.id }) { thread -> ThreadRow(world, thread, now, actions, Modifier.animateItem()) }
-                val isFiltered = project != null || machine != null
-                if (others.isEmpty() && (isFiltered || waiting.isEmpty())) {
+                if (others.isEmpty() && (filter.isOn || waiting.isEmpty())) {
                     item(key = "none") {
                         Text(
-                            if (isFiltered) "No other threads here." else "No threads yet. Say below what should be done.",
+                            if (filter.isOn) "No other threads here." else "No threads yet. Say below what should be done.",
                             Modifier.padding(horizontal = SIDE, vertical = 24.dp),
                             color = Look.colors.dim,
                         )
@@ -204,25 +202,22 @@ private fun ThreadRow(world: World, thread: Thread, now: Long, actions: HomeActi
 @Composable
 private fun Filters(
     world: World,
-    project: String?,
-    machine: String?,
+    filter: Filter,
     pickProject: (String?) -> Unit,
     pickMachine: (String?) -> Unit,
 ) {
-    val projects = world.projects.filter { known -> world.threads.any { it.project == known.id } }
-    val machines = world.workMachines.filter { known -> world.threads.any { it.machine == known.id } }
-    if (projects.size + machines.size <= 2) return
+    if (!filter.isOn && filter.projects.size + filter.machines.size <= 2) return
     Row(
         Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = SIDE, vertical = 2.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         // What is chosen comes first, or it could be out of sight.
-        projects.sortedByDescending { it.id == project }.forEach {
-            val isOn = it.id == project
+        filter.projects.sortedByDescending { it.id == filter.project }.forEach {
+            val isOn = it.id == filter.project
             Chip(it.name, Icons.folder, isOn) { pickProject(if (isOn) null else it.id) }
         }
-        machines.sortedByDescending { it.id == machine }.forEach {
-            val isOn = it.id == machine
+        filter.machines.sortedByDescending { it.id == filter.machine }.forEach {
+            val isOn = it.id == filter.machine
             Chip(world.machineName(it.id), Icons.machine, isOn) { pickMachine(if (isOn) null else it.id) }
         }
     }

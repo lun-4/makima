@@ -9582,6 +9582,7 @@ dependencies = [
  "smol",
  "thiserror 2.0.20",
  "tracing",
+ "tracing-subscriber",
  "ukai-core-host",
  "ukai-net",
  "uniffi",

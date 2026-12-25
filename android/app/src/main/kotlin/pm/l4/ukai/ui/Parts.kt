@@ -71,6 +71,7 @@ import net.ln4.ukai.core.Thread
 import net.ln4.ukai.core.ThreadState
 import pm.l4.ukai.percent
 import pm.l4.ukai.waits
+import pm.l4.ukai.whole
 
 val SIDE = 16.dp
 val CARD = RoundedCornerShape(16.dp)
@@ -251,7 +252,7 @@ fun Field(
     if (typed.text != value) typed = TextFieldValue(value, TextRange(value.length))
     val type = { next: TextFieldValue ->
         typed = next
-        if (next.text != value) onValueChange(next.text)
+        if (next.text != value) onValueChange(next.text.whole())
     }
     Field(typed, type, hint, modifier, style, singleLine, options, actions, shown = shown)
 }

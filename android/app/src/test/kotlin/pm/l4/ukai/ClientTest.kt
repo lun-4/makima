@@ -2,6 +2,7 @@ package pm.l4.ukai
 
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
@@ -12,8 +13,11 @@ import net.ln4.ukai.core.Contact
 import net.ln4.ukai.core.CoreInterface
 import net.ln4.ukai.core.Draft
 import net.ln4.ukai.core.Field
+import net.ln4.ukai.core.Machine
 import net.ln4.ukai.core.NewThreadAction
+import net.ln4.ukai.core.Notice
 import net.ln4.ukai.core.Place
+import net.ln4.ukai.core.Project
 import net.ln4.ukai.core.Thread
 import net.ln4.ukai.core.ThreadAction
 import net.ln4.ukai.core.ThreadPart
@@ -48,7 +52,8 @@ private class ScriptedCore : CoreInterface {
 @OptIn(ExperimentalCoroutinesApi::class)
 class ClientTest {
     private val core = ScriptedCore()
-    private val client = Client(TestScope(UnconfinedTestDispatcher())) { core }
+    private val dispatcher = UnconfinedTestDispatcher()
+    private val client = Client(TestScope(dispatcher), dispatcher) { core }
 
     private fun show(vararg views: View) = client.show(views.asList())
 
@@ -142,6 +147,59 @@ class ClientTest {
             ComposeAction.Unreadable(3u, "it is gone"),
         )
         assertEquals(expected, told)
+    }
+
+    @Test
+    fun pictures_are_read_one_after_the_other() {
+        client.open(THREAD)
+        val files = List(2) { CompletableDeferred<String>() }
+        val begun = mutableListOf<Int>()
+        files.forEachIndexed { at, file ->
+            val read: suspend () -> String = {
+                begun += at
+                file.await()
+            }
+            client.pictures.attach(THREAD, Chosen("$at.png", "image/png", 3, read))
+        }
+        val shown = listOf(Attached(1u, "0.png", false), Attached(2u, "1.png", false))
+        show(View.Thread(THREAD, ThreadPart.Draft(Draft(Field(1u, "", 0u), emptyList(), shown, false))))
+        assertEquals(listOf(0), begun)
+        files[0].complete("aW1n")
+        assertEquals(listOf(0, 1), begun)
+    }
+
+    @Test
+    fun every_notice_is_seen_and_none_twice() {
+        val first = Notice("a.png is too large", true, null)
+        val second = Notice("build: done", false, THREAD)
+        show(View.Notice(first), View.Notice(second), View.Notice(first))
+        assertEquals(first, client.notice)
+        client.hush(first)
+        // The time of the first was over just when the user tapped it.
+        client.hush(first)
+        assertEquals(second, client.notice)
+        client.hush(second)
+        assertNull(client.notice)
+    }
+
+    @Test
+    fun half_a_character_does_not_get_to_the_core() {
+        val written = mutableListOf<Written>()
+        Writing { written += it }.type(TextFieldValue("a\uD83D b", TextRange(4)))
+        assertEquals(listOf(Written(0u, "a? b", 4u)), written)
+    }
+
+    @Test
+    fun a_filter_goes_with_its_last_thread_and_can_be_taken_away_until_then() {
+        val project = Project("p", "app", "m", "/", emptyList(), emptyList(), emptyList())
+        val machine = Machine("m", "desk", true, false, true, false)
+        val other = thread("other", ThreadState.Idle)
+        val inProject = thread(THREAD, ThreadState.Idle).copy(project = project.id)
+        val world = World(listOf(machine), listOf(project), listOf(inProject, other))
+        val filter = Filter(world, project.id, null)
+        assertEquals(listOf(true, true, false), listOf(filter.isOn, filter.takes(inProject), filter.takes(other)))
+        val without = Filter(world.copy(threads = listOf(other)), project.id, null)
+        assertEquals(listOf(false, true), listOf(without.isOn, without.takes(other)))
     }
 
     @Test

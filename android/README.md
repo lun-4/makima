@@ -14,7 +14,11 @@ That needs:
 - `JAVA_HOME` (JDK 21), `ANDROID_HOME` (platform 35, build-tools 35) and `ANDROID_NDK_HOME` (r30)
 - Gradle 8.10, as `gradle` or in `GRADLE_BIN`
 
+These APKs are debug builds. Whoever has `adb` access to the unlocked phone can attach to the app and read its key, and that key can run commands on all your machines. So turn USB debugging off when you do not need it, and do not hand these APKs to others. There is no release build yet, as it needs a signing key of your own.
+
 A script named in `UKAI_ANDROID_ENV` can set these. Updates install over each other only with the same debug keystore (`ANDROID_USER_HOME`).
+
+`adb logcat -s ukai` says why a core ended.
 
 To work on a screen without a machine, start the debug app with example data:
 

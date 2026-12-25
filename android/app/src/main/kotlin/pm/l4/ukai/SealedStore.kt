@@ -5,6 +5,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
+import android.util.Log
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -25,8 +26,11 @@ private const val KEY_BITS = 256
 private const val TAG_BITS = 128
 private const val NONCE_BYTES = 12
 
+/** The slot without which this phone is nobody's. */
+private const val CORE = "ukai.core"
+
 /** Where each slot of the core is. The first one was all there was once, and still has its name. */
-private val FILES = mapOf("ukai.core" to "phone", "ukai.drafts" to "drafts")
+private val FILES = mapOf(CORE to "phone", "ukai.drafts" to "drafts")
 
 /**
  * The key of this phone, what it knows of the machines and what was not sent, encrypted by a key that
@@ -34,7 +38,16 @@ private val FILES = mapOf("ukai.core" to "phone", "ukai.drafts" to "drafts")
  */
 class SealedStore(private val context: Context) : Store {
     override fun load(): Map<String, String> =
-        FILES.keys.mapNotNull { slot -> read(file(slot))?.let { slot to it.decodeToString() } }.toMap()
+        FILES.keys.mapNotNull { slot -> opened(slot)?.let { slot to it.decodeToString() } }.toMap()
+
+    /** Drafts that cannot be read do not keep the rest from the core. */
+    private fun opened(slot: String): ByteArray? = try {
+        read(file(slot))
+    } catch (error: StoreException) {
+        if (slot == CORE) throw error
+        Log.w("ukai", "$slot cannot be read", error)
+        null
+    }
 
     override fun save(slot: String, text: String?) {
         val file = file(slot)
@@ -50,15 +63,15 @@ class SealedStore(private val context: Context) : Store {
             return null
         }
         return failing {
-            val key = known() ?: return null
+            val key = known() ?: throw StoreException.Gone("The key that sealed it is gone")
             try {
                 val cipher = Cipher.getInstance(CIPHER)
                 cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BITS, sealed, 0, NONCE_BYTES))
                 cipher.doFinal(sealed, NONCE_BYTES, sealed.size - NONCE_BYTES)
             } catch (_: AEADBadTagException) {
-                null
+                throw StoreException.Gone("Another key sealed it")
             } catch (_: KeyPermanentlyInvalidatedException) {
-                null
+                throw StoreException.Gone("The key that sealed it is not valid any more")
             }
         }
     }

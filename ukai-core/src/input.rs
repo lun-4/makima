@@ -51,7 +51,8 @@ pub enum Input {
     /// What lets this client in, if it is on the machine of the daemon and may read that. It is not
     /// stored. Whatever waits for the daemon is tried at once.
     Token(String),
-    /// The app went to the background, and lets go of the network until it is [`Self::Awake`].
+    /// The app went to the background, and lets go of the network until it is [`Self::Awake`]. What
+    /// is being sent goes out first, but gets no more than half a minute.
     Asleep,
     /// This device is on the network, as this node.
     Joined { node: String },
