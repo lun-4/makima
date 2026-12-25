@@ -317,20 +317,17 @@ fn drain_behind_a_retried_write_reports_the_failure(atomic: bool) {
 #[test]
 fn drain_while_the_journal_head_is_unreadable_reports_the_failure() {
     smol::block_on(async {
+        const AFTER: &str = "after";
         let tmp = tempfile::tempdir().unwrap();
+        let session = stored_session(tmp.path());
         let broken = Arc::new(AtomicBool::new(false));
         let gate_broken = Arc::clone(&broken);
-        let (writer, _store) =
-            gated_writer(
-                tmp.path(),
-                &stored_session(tmp.path()),
-                move |call| match call {
-                    GateCall::Head | GateCall::Append(_) if gate_broken.load(Ordering::SeqCst) => {
-                        Err(injected())
-                    }
-                    _ => Ok(()),
-                },
-            );
+        let (writer, store) = gated_writer(tmp.path(), &session, move |call| match call {
+            GateCall::Head | GateCall::Append(_) if gate_broken.load(Ordering::SeqCst) => {
+                Err(injected())
+            }
+            _ => Ok(()),
+        });
         writer.append(Vec::new()).await.unwrap();
         broken.store(true, Ordering::SeqCst);
         let error = writer.append_fork(fork()).await.unwrap_err();
@@ -340,7 +337,12 @@ fn drain_while_the_journal_head_is_unreadable_reports_the_failure() {
 
         assert!(error.contains(INJECTED), "{error}");
         broken.store(false, Ordering::SeqCst);
-        writer.append(vec![output("after")]).await.unwrap();
+        // A read that began before still fails, and answers this append. The
+        // record stays and is written with the next attempt.
+        let _ = writer.append(vec![output(AFTER)]).await;
+        writer.settle().await.unwrap();
+        let records = stored_records(&*store, &session, 0);
+        assert_eq!(outputs(&records).last().unwrap()["id"], AFTER);
     });
 }
 
