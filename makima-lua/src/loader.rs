@@ -27,7 +27,7 @@ use crate::api::top::HostNotice;
 use crate::api::ui::bar::BarReader;
 use crate::api::ui::label::{MessageLabel, MessageLabelContext};
 use crate::api::ui::toast::{ToastEvent, ToastReader};
-use crate::api::ui::view::{FrontendViewStore, ViewSnapshot};
+use crate::api::ui::view::{ViewPublisher, ViewSnapshot};
 #[cfg(debug_assertions)]
 use crate::api::util::command::CommandGenerationMap;
 use crate::api::util::command::{HintReader, UiAction};
@@ -44,6 +44,7 @@ use crate::runtime::{
 use crate::splash::{SPLASH_PULL_TIMEOUT, SplashFrame, SplashPull};
 use crate::ui_sink::HostUi;
 use makima_agent::agent::PromptSlotSource;
+use makima_agent::paths::home_path;
 use makima_agent::prompt::ResolvedSlots;
 #[cfg(debug_assertions)]
 use std::sync::Mutex;
@@ -254,7 +255,6 @@ impl PluginHost {
         for global_dir in global_dirs {
             self.run_init_file(
                 &global_dir.join(GatedFile::InitLua.file_name()),
-                "global/init.lua",
                 GLOBAL_INIT_OWNER,
                 true,
                 &mut merged,
@@ -265,14 +265,7 @@ impl PluginHost {
             }
         }
         if let InitFiles::GlobalAndProject(path) = &init_files {
-            self.run_init_file(
-                path,
-                "project/init.lua",
-                PROJECT_INIT_OWNER,
-                false,
-                &mut merged,
-                warnings,
-            )?;
+            self.run_init_file(path, PROJECT_INIT_OWNER, false, &mut merged, warnings)?;
         }
 
         Ok(merged)
@@ -295,7 +288,6 @@ impl PluginHost {
     fn run_init_file(
         &self,
         path: &Path,
-        source_name: &str,
         owner: &str,
         global: bool,
         merged: &mut Option<RawConfig>,
@@ -310,7 +302,7 @@ impl PluginHost {
         })?;
         let plugin_dir = path.parent().map(Path::to_path_buf);
         if let Some(mut raw) =
-            self.send_run_init_lua_as(source, source_name.to_owned(), Arc::from(owner), plugin_dir)?
+            self.send_run_init_lua_as(source, home_path(path), Arc::from(owner), plugin_dir)?
         {
             if !global && std::mem::take(&mut raw.trust).is_set() {
                 warnings.push(format!("{TRUST_SCOPE_WARNING} {owner}"));
@@ -574,7 +566,7 @@ impl PluginHost {
             modes: Arc::clone(&self.inner.modes),
             tools: Arc::clone(&self.registry),
             session_options: self.inner.session_options.clone(),
-            views: self.inner.views.clone(),
+            views: self.inner.views.publisher(),
             #[cfg(debug_assertions)]
             command_generations: Arc::clone(&self.inner.command_generations),
         }
@@ -624,7 +616,7 @@ pub struct EventHandle {
     pub(crate) modes: Arc<makima_agent::ModeRegistry>,
     pub(crate) tools: Arc<ToolRegistry>,
     pub(crate) session_options: SessionOptionCatalog,
-    pub(crate) views: FrontendViewStore,
+    pub(crate) views: ViewPublisher,
     #[cfg(debug_assertions)]
     pub(crate) command_generations: Arc<Mutex<CommandGenerationMap>>,
 }

@@ -162,7 +162,7 @@ impl PluginRegistrations {
     pub(crate) fn begin(lua: &Lua, plugin: &Arc<str>, generation: u64) -> LuaResult<Self> {
         let mut slots = lua
             .app_data_ref::<SlotStore>()
-            .map(|store| store.clone())
+            .map(|store| store.candidate())
             .unwrap_or_default();
         slots.clear_plugin(plugin);
         let mut autocmds = lua
@@ -233,7 +233,7 @@ impl PluginRegistrations {
             .map(|mut live| live.replace_plugin(plugin, timers))
             .unwrap_or_default();
         release_keys(lua, old_timers);
-        let slots = self.slots.lock_unpoisoned().clone();
+        let slots = std::mem::take(&mut *self.slots.lock_unpoisoned());
         if let Some(mut live) = lua.app_data_mut::<SlotStore>() {
             live.replace_plugin(plugin, slots);
         }

@@ -352,7 +352,6 @@ fn events_arrive_as_they_were_sent(wire: bool) {
                     fast: true,
                     ..Default::default()
                 }),
-                cancel: None,
             }),
             identity: Some(ActorWorkIdentity::new(
                 agent,

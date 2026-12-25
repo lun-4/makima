@@ -153,11 +153,18 @@ const FORBIDDEN_RUST_BAR_LABELS: &[&str] = &[
 ];
 /// `(file, label, reason)`: a string that holds a bar label but is no bar
 /// presentation.
-const ALLOWED_RUST_BAR_LABELS: &[(&str, &str, &str)] = &[(
-    "makima-ui/src/event_loop/runtime.rs",
-    "storage disconnected",
-    "the notice for an action an outage stopped",
-)];
+const ALLOWED_RUST_BAR_LABELS: &[(&str, &str, &str)] = &[
+    (
+        "makima-ui/src/event_loop/runtime.rs",
+        "storage disconnected",
+        "the notice for an action an outage stopped",
+    ),
+    (
+        "makima-ui/src/components/permission_prompt.rs",
+        "↳",
+        "the mark of a wrapped row",
+    ),
+];
 const BARS_PLUGIN: &str = "plugins/bars/init.lua";
 /// Built-in provider ids, which Rust must not name: every provider is
 /// registered from Lua by `plugins/providers`.
@@ -265,6 +272,16 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "the wait for the next event, with a limit",
     ),
     ("makima-ui/src/input.rs", "recv", "on the thread that reads"),
+    (
+        "makima-ui/src/stop.rs",
+        "block_on",
+        "right after a suspend, for a second at most",
+    ),
+    (
+        "makima-ui/src/terminal.rs",
+        "block_on",
+        "while an editor has the terminal",
+    ),
     (
         "makima-ui/src/terminal_image.rs",
         "recv",

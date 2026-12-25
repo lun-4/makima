@@ -11,6 +11,7 @@ mod file_tracker;
 pub mod grep;
 pub mod hook;
 pub(crate) mod hook_output;
+pub use hook_output::fields_are_whole;
 pub mod interpreter_bridge;
 mod names;
 pub mod offload;
@@ -484,12 +485,9 @@ impl TurnToolBindings {
             .entry(TOOL_SEARCH_TOOL_NAME.into())
             .or_insert(TurnToolRoute::ToolSearch);
         for binding in mcp.tool_bindings(&published) {
-            let qualified = binding.qualified_name().to_string();
+            let name = wire_tool_name(binding.qualified_name()).into_owned();
             self.routes
-                .entry(wire_tool_name(&qualified))
-                .or_insert_with(|| TurnToolRoute::Mcp(binding.clone()));
-            self.routes
-                .entry(qualified)
+                .entry(name)
                 .or_insert(TurnToolRoute::Mcp(binding));
         }
         self.mcp_published = Some(published);

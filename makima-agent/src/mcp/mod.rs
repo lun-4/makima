@@ -26,6 +26,7 @@ mod tool_search;
 pub mod transport;
 
 use makima_domain::LockExt;
+use std::borrow::Cow;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
@@ -82,9 +83,13 @@ const DEFAULT_DEFER_TOOLS: usize = 10;
 /// for LLM provider APIs that reject dots in tool names.
 ///
 /// Lossless: server names can't contain `__` (only alphanumeric + `-`),
-/// so the first `__` in the wire name is always the separator boundary.
-pub fn wire_tool_name(qualified: &str) -> String {
-    qualified.replacen(SEPARATOR, WIRE_SEPARATOR, 1)
+/// so the first `__` in the wire name is always the separator boundary. A name
+/// without a dot stays as it is.
+pub fn wire_tool_name(qualified: &str) -> Cow<'_, str> {
+    match qualified.split_once(SEPARATOR) {
+        Some((server, tool)) => Cow::Owned(format!("{server}{WIRE_SEPARATOR}{tool}")),
+        None => Cow::Borrowed(qualified),
+    }
 }
 
 /// Convert wire format (`server__tool`) back to internal qualified name (`server.tool`).

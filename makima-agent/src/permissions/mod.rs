@@ -91,6 +91,19 @@ pub enum PermissionError {
     Moved,
 }
 
+impl PermissionError {
+    /// The refusal without the scope, which quotes the call as the input hooks
+    /// left it.
+    pub(crate) fn without_scope(&self) -> String {
+        match self {
+            Self::Denied { tool, guidance, .. } => {
+                format!("{PERMISSION_DENIED_PREFIX} `{tool}`. {guidance}")
+            }
+            Self::Moved => self.to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum PermissionDecisionError {
     #[error(transparent)]

@@ -298,7 +298,6 @@ fn an_ask_names_the_subagent_that_waits() {
         prompt: None,
         model: None,
         opts: None,
-        cancel: None,
     };
     session.send(Kind::Permission.event(&pending), Some(info));
     let subagent = next_asked(&client).subagent.unwrap();

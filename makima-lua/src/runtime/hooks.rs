@@ -4,7 +4,7 @@ use super::plugins::PluginMap;
 use super::task::{TaskCell, TaskScope, run_awaited, run_scoped};
 use super::tool_call::strip_traceback;
 use super::{HookRun, PreToolHookRun};
-use crate::api::slot::run_host_chain;
+use crate::api::slot::{HostAnswer, run_host_chain};
 use crate::api::util::convert::{json_to_lua, lua_to_json_within};
 use crate::api::util::lua_serde::{LuaJson, from_lua_serde, to_lua};
 use crate::hook::no_verdict;
@@ -17,10 +17,11 @@ use serde_json::Value;
 use std::rc::Rc;
 use std::sync::Arc;
 
-const RUNTIME_ERROR_PREFIX: &str = "runtime error: ";
-const LUA_TRACEBACK_MARKER: &str = "\nstack traceback:";
+pub(crate) const RUNTIME_ERROR_PREFIX: &str = "runtime error: ";
+pub(crate) const LUA_TRACEBACK_MARKER: &str = "\nstack traceback:";
 /// The ctx method a cancelled compaction ctx makes raise `{ kind = "cancelled" }`.
 const CTX_AGENT_METHOD: &str = "agent";
+const EVERY_PERMISSION: &str = "every permission";
 const HOOK_INPUT_ERR: &str = "hook answered input with a non-table value";
 
 /// What a pre-tool-call hook answers besides `nil`: exactly one of
@@ -44,7 +45,7 @@ struct CompactionStrategyInput<'a> {
     request_tokens: u32,
 }
 
-/// Whether a plugin may layer this host slot at all.
+/// Whether a plugin may layer this host slot at all, or what it lacks.
 ///
 /// A layer on `tool.<name>.input` rewrites the call the tool then makes, so it
 /// borrows that call's [`Authority`] and has to already hold it. Without this,
@@ -54,7 +55,7 @@ fn layer_delegation<'a>(
     plugins: &'a PluginMap,
     authority: Authority,
     slot: &'a str,
-) -> impl Fn(&str) -> bool + 'a {
+) -> impl Fn(&str) -> Result<(), String> + 'a {
     move |plugin| {
         let loaded = plugins.borrow();
         let granted = loaded.get(plugin).map(|owner| &owner.permissions);
@@ -67,9 +68,18 @@ fn layer_delegation<'a>(
         if !held {
             // Every call of a layered tool re-decides this, so a warning here
             // would repeat for the life of the misconfiguration.
-            tracing::debug!(plugin, slot, ?authority, "slot layer skipped: not granted");
+            tracing::debug!(
+                plugin,
+                slot,
+                ?authority,
+                "slot layer may not run: not granted"
+            );
+            return Err(match authority {
+                Authority::Capability(required) => format!("the permission `{required}`"),
+                Authority::Unbounded => EVERY_PERMISSION.to_owned(),
+            });
         }
-        held
+        Ok(())
     }
 }
 
@@ -103,8 +113,9 @@ pub(super) async fn run_hook(
     let allow_layer = layer_delegation(plugins, authority, slot);
     let chain = run_host_chain(lua, slot, &value, args, &promised, &allow_layer);
     let returned = match run_awaited(lua, gate, cancel, deadline, caller, chain).await {
-        Ok(Ok(Some(values))) => values,
-        Ok(Ok(None)) => return Verdict::Unchanged,
+        Ok(Ok(HostAnswer::Values(values))) => values,
+        Ok(Ok(HostAnswer::Untouched)) => return Verdict::Unchanged,
+        Ok(Ok(HostAnswer::Broken(reason))) => return Verdict::Broken(reason),
         Ok(Err(e)) => {
             tracing::warn!(slot, error = %strip_traceback(&e), "slot chain failed");
             return no_verdict(stage, slot);

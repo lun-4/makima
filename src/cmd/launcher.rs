@@ -43,6 +43,8 @@ const KILL_TIMEOUT: Duration = Duration::from_secs(2);
 const KEPT_LINES: usize = 20;
 const NOT_STARTED: &str = "the session worker did not start";
 
+type AskTrust<'a> = &'a dyn Fn(&TrustQuestion) -> TrustAnswer;
+
 pub(super) struct ProcessLauncher {
     program: PathBuf,
     cli_args: Vec<OsString>,
@@ -66,6 +68,8 @@ struct Process {
     stdin: Mutex<Option<ChildStdin>>,
     /// Set once a daemon has the worker.
     released: AtomicBool,
+    /// Set once it could have a session.
+    is_ready: AtomicBool,
     kill: flume::Sender<()>,
     /// Closes once the process is over and `status` is there.
     gone: flume::Receiver<Infallible>,
@@ -88,7 +92,7 @@ impl ProcessLauncher {
     pub(super) fn launch_first(
         &self,
         cli: &Cli,
-        ask_trust: Option<fn(&TrustQuestion) -> TrustAnswer>,
+        ask_trust: Option<AskTrust<'_>>,
     ) -> Result<FirstWorker> {
         let mut command = self.command();
         command.args(cli.first_worker_args()).arg("worker");
@@ -109,10 +113,17 @@ impl ProcessLauncher {
     }
 
     /// Blocks until every worker is over, and kills those that take too long.
+    /// One that still starts, as for a reload, has nothing to save.
     pub(super) fn finish(&self) {
-        let deadline = Instant::now() + EXIT_TIMEOUT;
+        let now = Instant::now();
         for process in self.processes.lock_unpoisoned().drain(..) {
-            if !process.end(deadline) {
+            let is_ready = process.is_ready.load(Ordering::Acquire);
+            let time = if is_ready {
+                EXIT_TIMEOUT
+            } else {
+                Duration::ZERO
+            };
+            if !process.end(now + time) && is_ready {
                 error!(
                     pid = process.pid,
                     "a session worker was stuck and was killed"
@@ -135,7 +146,7 @@ impl ProcessLauncher {
     fn start(
         &self,
         command: StdCommand,
-        ask_trust: Option<fn(&TrustQuestion) -> TrustAnswer>,
+        ask_trust: Option<AskTrust<'_>>,
     ) -> Result<(Ready, Arc<Process>)> {
         let started = Instant::now();
         let mut command = Command::from(command);
@@ -161,6 +172,7 @@ impl ProcessLauncher {
         match ready {
             Ok((ready, stdin)) => {
                 *process.stdin.lock_unpoisoned() = Some(stdin);
+                process.is_ready.store(true, Ordering::Release);
                 info!(
                     pid = process.pid,
                     elapsed_ms = started.elapsed().as_millis() as u64,
@@ -215,7 +227,7 @@ enum Greeting {
 async fn greet(
     stdin: Option<ChildStdin>,
     stdout: Option<ChildStdout>,
-    ask_trust: Option<fn(&TrustQuestion) -> TrustAnswer>,
+    ask_trust: Option<AskTrust<'_>>,
 ) -> Result<(Ready, ChildStdin), Greeting> {
     let (Some(mut stdin), Some(stdout)) = (stdin, stdout) else {
         return Err(Greeting::Silent(eyre!("it has no pipes")));
@@ -324,6 +336,7 @@ impl Process {
             pid: child.id(),
             stdin: Mutex::default(),
             released: AtomicBool::new(false),
+            is_ready: AtomicBool::new(false),
             kill,
             gone,
             status: Mutex::default(),

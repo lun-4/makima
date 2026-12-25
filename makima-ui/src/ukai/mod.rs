@@ -29,6 +29,7 @@ use std::path::PathBuf;
 
 use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
+use futures_lite::future::or;
 use makima_config::env::ClientEnv;
 use makima_lua::passed_on;
 use makima_storage::StateDir;
@@ -38,6 +39,7 @@ use ukai_core_host::check_built;
 use crate::color_compat;
 use crate::event_loop::EventLoop;
 use crate::input::InputReader;
+use crate::stop::StopRequest;
 use crate::terminal::{self, TerminalGuard};
 use crate::theme::{self, ThemesProvider};
 
@@ -53,14 +55,18 @@ pub struct UkaiParams {
     pub state: StateDir,
     /// Where new threads belong, when a project is there.
     pub cwd: PathBuf,
+    pub stop: StopRequest,
 }
 
-/// Shows the threads until the user quits. They go on.
+/// Shows the threads until the user quits, or a signal or a closed terminal
+/// ends it. They go on.
 pub fn run_ukai(params: UkaiParams) -> Result<()> {
-    let UkaiParams { state, cwd } = params;
+    let UkaiParams { state, cwd, stop } = params;
     // On a screen of its own, it would be gone with the screen.
     check_built()?;
-    let (_guard, mut terminal) = TerminalGuard::init()?;
+    // The terminal prints when it is dropped, so a closed one must be known
+    // before that.
+    let (_guard, mut terminal) = TerminalGuard::init().inspect_err(|_| stop.check_terminal())?;
     let env = ClientEnv::of_global_file();
     color_compat::init(&env);
     EventLoop::prepare_theme();
@@ -73,20 +79,21 @@ pub fn run_ukai(params: UkaiParams) -> Result<()> {
     let mut home = Home::new(shell, themes, cwd);
     name_window(WINDOW_TITLE);
     loop {
-        match show(&mut home, &mut terminal, &input)? {
+        let shown = show(&mut home, &mut terminal, &input, &stop);
+        match shown.inspect_err(|_| stop.check_terminal())? {
             Go::Quit => {
                 home.close();
                 return Ok(());
             }
             Go::Suspend => {
                 let _paused = input.pause();
-                terminal::suspend(&mut terminal);
+                terminal::suspend(&mut terminal, &stop);
             }
             Go::Edit { what, name, text } => {
                 home.go_away();
                 let edited = {
                     let _paused = input.pause();
-                    terminal::edit_temp_content(&name, &text, &env, &mut terminal)
+                    terminal::edit_temp_content(&name, &text, &env, &mut terminal, &stop)
                 };
                 home.come_back(what, edited);
             }
@@ -101,8 +108,16 @@ fn name_window(title: &str) {
 }
 
 /// Draws the screens until the user goes elsewhere.
-fn show(home: &mut Home, terminal: &mut DefaultTerminal, input: &InputReader) -> Result<Go> {
+fn show(
+    home: &mut Home,
+    terminal: &mut DefaultTerminal,
+    input: &InputReader,
+    stop: &StopRequest,
+) -> Result<Go> {
     loop {
+        if stop.is_requested() {
+            return Ok(Go::Quit);
+        }
         if let Some(go) = home.catch_up() {
             return Ok(go);
         }
@@ -114,7 +129,10 @@ fn show(home: &mut Home, terminal: &mut DefaultTerminal, input: &InputReader) ->
         if let Some(title) = home.take_title() {
             name_window(&title);
         }
-        let mut wake = smol::block_on(home.wake(input.receiver()));
+        let mut wake = smol::block_on(or(home.wake(input.receiver()), async {
+            stop.requested().await;
+            Wake::Look
+        }));
         // What is typed fast is handled before the next frame.
         loop {
             match wake {

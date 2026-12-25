@@ -1,7 +1,9 @@
 use std::env;
 use std::io::{self, IsTerminal, Read};
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::thread;
 
 use color_eyre::Result;
 use color_eyre::eyre::{Context, bail, eyre};
@@ -9,12 +11,14 @@ use crossterm::style::Stylize;
 use makima_agent::model_tiers;
 use makima_agent::tools::ToolRegistry;
 use makima_config::StorageConfig;
+use makima_config::project::TrustQuestion;
 use makima_domain::id::MakimaId;
 use makima_lua::OpenSession;
 use makima_storage::StateDir;
 use makima_storage::store::CwdKey;
 use makima_ui::{
-    DaemonThread, EventLoopParams, Launcher, LocalDaemon, RunOutcome, StartupSessions,
+    DaemonThread, Deferral, EventLoopParams, Launcher, LocalDaemon, RunOutcome, StartupSessions,
+    StopRequest,
 };
 
 use super::launcher::{FirstWorker, ProcessLauncher, own_program};
@@ -159,16 +163,57 @@ fn attach_first(
     }))
 }
 
-pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
+/// Runs {ui}, which a signal or a closed terminal ends as the user does. While
+/// {ui} leaves a share in the [`Deferral`], it gets the time for that. Without
+/// one the process ends at once.
+pub(super) fn run_until_stopped(
+    ui: impl FnOnce(&StopRequest, &mut Option<Deferral>) -> Result<()>,
+) -> Result<()> {
+    let stop = StopRequest::watch().context("watch for signals")?;
+    let mut deferral = None;
+    let result = ui(&stop, &mut deferral);
+    // The process ends by itself now, and a signal must not cut that short.
+    mem::forget(deferral);
+    let Some(code) = stop.exit_code() else {
+        return result;
+    };
+    // A request is under way, so a failure is no news: the terminal may be gone.
+    if let Err(error) = result {
+        tracing::warn!(%error, "failed while asked to stop");
+    }
+    while !stop.is_deferred() {
+        // The watching thread is about to end the process.
+        thread::park();
+    }
+    crate::flush_defaults();
+    std::process::exit(code);
+}
+
+pub fn run(cli: Cli, launch_cwd: PathBuf) -> Result<()> {
     if cli.print && session_picker_requested(&cli) {
         bail!(PICKER_NEEDS_TUI_ERR);
     }
-    let storage = StateDir::resolve().context("resolve data directory")?;
-    let mut warnings = open_store(&cli.storage_selection()?, &storage, &mut io::stderr())?.warnings;
     if cli.print || cli.is_sdk_mode() {
+        let (storage, warnings) = open_state(&cli)?;
         return run_headless(cli, launch_cwd, &storage, warnings);
     }
+    run_until_stopped(|stop, deferral| run_tui(cli, launch_cwd, stop, deferral))
+}
 
+fn open_state(cli: &Cli) -> Result<(StateDir, Vec<String>)> {
+    let storage = StateDir::resolve().context("resolve data directory")?;
+    let opened = open_store(&cli.storage_selection()?, &storage, &mut io::stderr())?;
+    Ok((storage, opened.warnings))
+}
+
+/// Leaves a share in {deferral} once sessions are open.
+fn run_tui(
+    mut cli: Cli,
+    launch_cwd: PathBuf,
+    stop: &StopRequest,
+    deferral: &mut Option<Deferral>,
+) -> Result<()> {
+    let (storage, mut warnings) = open_state(&cli)?;
     let can_ask = io::stdin().is_terminal() && io::stderr().is_terminal();
     let daemon = LocalDaemon::new(storage.clone());
     let attached = attach_first(&cli, &launch_cwd, &storage, &daemon)?;
@@ -188,7 +233,10 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
         env,
     } = match attached {
         Some(first) => first,
-        None => launcher.launch_first(&cli, can_ask.then_some(makima_ui::ask_trust))?,
+        None => {
+            let ask = |question: &TrustQuestion| makima_ui::ask_trust(question, stop);
+            launcher.launch_first(&cli, can_ask.then_some(&ask))?
+        }
     };
     logging::init(&log_limits, &env);
     env::set_current_dir(&cwd).with_context(|| format!("enter {}", cwd.display()))?;
@@ -200,6 +248,9 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
         Some(session) => StartupSessions::Resume(worker, session),
         None => StartupSessions::New(worker),
     };
+    // A reload has the old workers until the new ones are there, so from here on
+    // there is always a session to save.
+    *deferral = Some(stop.defer());
     loop {
         let outcome = makima_ui::run(
             EventLoopParams {
@@ -209,6 +260,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
                 startup_warnings: std::mem::take(&mut warnings),
                 exit_on_done: cli.exit_on_done,
                 session_picker,
+                stop: stop.clone(),
             },
             initial_prompt.take(),
         )

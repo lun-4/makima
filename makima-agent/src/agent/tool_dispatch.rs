@@ -17,7 +17,8 @@ use crate::actor::calls::RegisteredCall;
 use crate::calls::{
     Answers, CallFeed, CallSaver, CallScope, CallSpec, ModelCall, MovedBy, StartedCall, ToolPass,
 };
-use crate::mcp::{McpSession, TOOL_SEARCH_TOOL_NAME};
+use crate::mcp::{McpSession, TOOL_SEARCH_TOOL_NAME, wire_tool_name};
+use crate::permissions::PermissionError;
 use crate::tools::hook::{
     Authority, HOOK_FAILED_REJECTION, HookCall, HookStage, Layers, OUTPUT_IS_ERROR, OUTPUT_TEXT,
     OUTPUT_TRAILER, PreToolCall, PreToolVerdict, Verdict,
@@ -34,7 +35,7 @@ use crate::{
 };
 use makima_config::ToolKey;
 use makima_domain::id::SessionRef;
-use makima_providers::StreamResponse;
+use makima_providers::{ContentBlock, StreamResponse};
 use makima_storage::session_state::{StoredCallResult, StoredCallStatus};
 
 const BACKGROUND_RECEIPT: &str =
@@ -42,8 +43,12 @@ const BACKGROUND_RECEIPT: &str =
 pub(crate) const USER_BACKGROUND_RECEIPT: &str = "The user moved this call to the background. Its result will arrive as a message when it finishes.";
 const DOOM_LOOP_THRESHOLD: usize = 3;
 const UNKNOWN_TOOL_PREFIX: &str = "unknown tool";
-/// Starts the error for a hook whose `output` is not one, before its slot.
-const BAD_HOOK_OUTPUT: &str = "invalid output from hook";
+/// Starts the error for a hook whose answer is no output, before its slot.
+const BAD_HOOK_OUTPUT: &str = "output held back: invalid answer from hook";
+const NO_OUTPUT_TEXT: &str = "it has no text";
+const BAD_OUTPUT_FIELDS: &str = "its diff does not parse";
+const MAY_HAVE_RUN: &str = "The call may have run all the same.";
+const DID_NOT_RUN: &str = "The call did not run.";
 const UNAVAILABLE_TOOL_PREFIX: &str = "tool not available for this agent";
 const MCP_PERM_SCOPE_MAX_BYTES: usize = 200;
 
@@ -139,7 +144,7 @@ pub async fn run(name: &str, input: &Value, ctx: &ToolContext) -> ToolDoneEvent 
 
 /// A call that a tool or a plugin makes from {ctx}.
 pub fn nested_call(ctx: &ToolContext, name: &str, input: &Value) -> Arc<CallScope> {
-    let spec = call_spec(&ctx.registry, name, input);
+    let spec = call_spec(&ctx.registry, &resolve(ctx, name).name, input);
     CallScope::nested(ctx.call.as_ref(), spec, &ctx.event_tx, &ctx.cancel)
 }
 
@@ -183,7 +188,7 @@ async fn judge<'a>(
 /// every call the agent makes; only a call it lets through is then stopped.
 async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) -> ToolDoneEvent {
     let resolved = resolve(ctx, name);
-    let name = resolved.name;
+    let name = &*resolved.name;
     if let Some(reason) = ctx.tool_abort.get() {
         return rejected(ctx, name, reason.clone());
     }
@@ -200,7 +205,7 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
     // The agent's hook judges every call it makes, so a budget it keeps
     // holds for calls that cannot run too; the gate still stops them.
     if unavailable {
-        return run_inner(resolved, &input, ctx).await;
+        return run_inner(&resolved, &input, ctx).await.done;
     }
     if let Some(reason) = denied {
         warn!(tool = %name, reason = %reason, "tool blocked by mode");
@@ -222,7 +227,7 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
             debug!(tool = %name, "input hook rewrote the call");
             Cow::Owned(value)
         }
-        Verdict::Denied(reason) => {
+        Verdict::Denied(reason) | Verdict::Broken(reason) => {
             warn!(tool = %name, reason = %reason, "input hook stopped the call");
             return rejected(ctx, name, reason);
         }
@@ -246,7 +251,7 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
     {
         call.feed().await_hook();
     }
-    let mut done = run_inner(resolved, &input, &execution_ctx).await;
+    let Finished { mut done, refusal } = run_inner(&resolved, &input, &execution_ctx).await;
     let mcp_succeeded = is_mcp && !done.is_error;
     let finalization = execution_ctx
         .pending_output_limits
@@ -282,7 +287,7 @@ async fn run_call(name: &str, input: &Value, ctx: &ToolContext, repeated: bool) 
         .instant()
         .or_else(|| pending.as_ref().and_then(|opts| opts.deadline));
     let denied = if let Some(hook) = &output_hook {
-        hook.filter_output(&mut done, deadline, pending.as_mut())
+        hook.filter_output(&mut done, refusal.as_deref(), deadline, pending.as_mut())
             .await
     } else {
         false
@@ -376,6 +381,44 @@ async fn pre_tool_call(ctx: &ToolContext, tool: &str, input: &Value) -> PreToolV
     }
 }
 
+/// Why an output is held back whose hook answered with {what}.
+fn bad_hook_output(tool: &str, what: &str) -> String {
+    let reason = format!("{BAD_HOOK_OUTPUT} tool.{tool}.output: {what}");
+    warn!(tool, reason, "output held back by a broken hook");
+    reason
+}
+
+/// A call that dispatch is done with.
+struct Finished {
+    done: ToolDoneEvent,
+    /// Why the host refused the call, in words that quote nothing of it. The text
+    /// in {done} can quote what an input hook put into the call.
+    refusal: Option<String>,
+}
+
+impl From<ToolDoneEvent> for Finished {
+    fn from(done: ToolDoneEvent) -> Self {
+        Self {
+            done,
+            refusal: None,
+        }
+    }
+}
+
+/// What the model reads of {done} when its hook broke in the way {broken} says.
+/// A text that nobody filtered can hold what the hook takes out, so all that
+/// stands is a {refusal}.
+fn unfiltered(done: &ToolDoneEvent, refusal: Option<&str>, broken: &str) -> String {
+    if let Some(refusal) = refusal {
+        return refusal.to_owned();
+    }
+    let ran = match done.run {
+        Some(_) => MAY_HAVE_RUN,
+        None => DID_NOT_RUN,
+    };
+    format!("{broken}. {ran}")
+}
+
 /// The hook installed on this registry, bound to one call. `None` when nobody
 /// installed one, or when the name routes nowhere to run.
 struct Hook<'a> {
@@ -388,13 +431,13 @@ struct Hook<'a> {
 }
 
 impl<'a> Hook<'a> {
-    fn of(ctx: &'a ToolContext, resolved: &Resolved<'a>) -> Option<Self> {
+    fn of(ctx: &'a ToolContext, resolved: &'a Resolved<'_>) -> Option<Self> {
         let installed = ctx.registry.hook()?;
         Some(Self {
             ctx,
-            tool: resolved.name,
+            tool: &resolved.name,
             authority: resolved.route.authority()?,
-            promised: installed.layers(resolved.name, HookStage::Output),
+            promised: installed.layers(&resolved.name, HookStage::Output),
             installed,
         })
     }
@@ -413,6 +456,7 @@ impl<'a> Hook<'a> {
     async fn filter_output(
         &self,
         done: &mut ToolDoneEvent,
+        refusal: Option<&str>,
         deadline: Option<Instant>,
         limits: Option<&mut OutputLimitOptions>,
     ) -> bool {
@@ -427,6 +471,10 @@ impl<'a> Hook<'a> {
         let verdict = self
             .fire(HookStage::Output, given.clone(), on_cancel, deadline)
             .await;
+        let broken = |reason: &str| {
+            let text = unfiltered(done, refusal, reason);
+            (json!({ OUTPUT_TEXT: text, OUTPUT_IS_ERROR: true }), true)
+        };
         let (answer, denied) = match verdict {
             Verdict::Unchanged => {
                 if let Some(call) = &self.ctx.call {
@@ -438,16 +486,11 @@ impl<'a> Hook<'a> {
             Verdict::Denied(reason) => {
                 (json!({ OUTPUT_TEXT: reason, OUTPUT_IS_ERROR: true }), true)
             }
-            Verdict::Replaced(answer) => (answer, false),
+            Verdict::Replaced(answer) if answer[OUTPUT_TEXT].is_string() => (answer, false),
+            Verdict::Replaced(_) => broken(&bad_hook_output(self.tool, NO_OUTPUT_TEXT)),
+            Verdict::Broken(reason) => broken(&reason),
         };
-        let Some(text) = answer[OUTPUT_TEXT].as_str().map(str::to_owned) else {
-            warn!(
-                tool = %self.tool,
-                field = OUTPUT_TEXT,
-                "output hook replaced the output without a text field, leaving it alone"
-            );
-            return false;
-        };
+        let text = answer[OUTPUT_TEXT].as_str().unwrap_or_default().to_owned();
         if let Some(opts) = limits {
             opts.trailer = answer[OUTPUT_TRAILER].as_str().map(str::to_owned);
         }
@@ -470,10 +513,10 @@ impl<'a> Hook<'a> {
                 done.output = output;
                 denied
             }
-            Err(error) => {
-                let reason = format!("{BAD_HOOK_OUTPUT} tool.{}.output: {error}", self.tool);
-                warn!(tool = %self.tool, %error, "output hook left an output that does not parse");
-                done.output = ToolOutput::Plain(reason.into());
+            // The error can quote the output.
+            Err(_) => {
+                let reason = bad_hook_output(self.tool, BAD_OUTPUT_FIELDS);
+                done.output = ToolOutput::Plain(unfiltered(done, refusal, &reason).into());
                 done.is_error = true;
                 true
             }
@@ -577,10 +620,12 @@ impl Route<'_> {
     }
 }
 
-/// A canonical name paired with where it goes. Only [`resolve`] builds one, so
-/// no caller can act on a name it forgot to canonicalize.
+/// The one name of a tool, whatever the call wrote, paired with where it goes.
+/// An MCP tool has the name it is offered under, `server__tool`. Hooks, modes and
+/// the turn's bindings decide by this name, so only [`resolve`] builds one, and no
+/// caller can act on a name it forgot to canonicalize.
 struct Resolved<'a> {
-    name: &'a str,
+    name: Cow<'a, str>,
     route: Route<'a>,
 }
 
@@ -590,21 +635,43 @@ struct Resolved<'a> {
 fn resolve<'a>(ctx: &'a ToolContext, name: &'a str) -> Resolved<'a> {
     // Names coming back from model JSON (batch children, `call_tool`, the
     // interpreter bridge) never passed through streaming.rs.
-    let name = canonical_tool_name(name);
-    let route = if let Some(local) = ctx.local_tools.get(name) {
-        Route::Local(local)
-    } else if let Some(entry) = ctx.registry.get(name) {
-        Route::Native(entry)
-    } else if let Some(mcp) = ctx.mcp.as_ref() {
-        match mcp.resolve(name) {
-            Some(qualified) => Route::Mcp(mcp, qualified),
-            None if name == TOOL_SEARCH_TOOL_NAME => Route::ToolSearch(mcp),
-            None => Route::Unknown,
-        }
-    } else {
-        Route::Unknown
+    let name = Cow::Borrowed(canonical_tool_name(name));
+    if let Some(route) = own_route(ctx, &name) {
+        return Resolved { name, route };
+    }
+    let Some(mcp) = ctx.mcp.as_ref() else {
+        let route = Route::Unknown;
+        return Resolved { name, route };
     };
+    let Some(qualified) = mcp.resolve(&name) else {
+        let route = if name == TOOL_SEARCH_TOOL_NAME {
+            Route::ToolSearch(mcp)
+        } else {
+            Route::Unknown
+        };
+        return Resolved { name, route };
+    };
+    let name = Cow::Owned(wire_tool_name(&qualified).into_owned());
+    // A tool that has this name hides the MCP tool under the other one too.
+    let route = own_route(ctx, &name).unwrap_or(Route::Mcp(mcp, qualified));
     Resolved { name, route }
+}
+
+fn own_route<'a>(ctx: &'a ToolContext, name: &str) -> Option<Route<'a>> {
+    match ctx.local_tools.get(name) {
+        Some(local) => Some(Route::Local(local)),
+        None => ctx.registry.get(name).map(Route::Native),
+    }
+}
+
+/// Whether {names}, as the user wrote them, have the tool {resolved}. Only an MCP
+/// tool can be there as `server.tool` too: a plugin tool that took the name
+/// `server__tool` is not the tool the user meant.
+fn lists_tool(names: &[String], resolved: &Resolved<'_>) -> bool {
+    names.iter().any(|listed| {
+        *listed == *resolved.name
+            || matches!(&resolved.route, Route::Mcp(_, qualified) if **listed == **qualified)
+    })
 }
 
 fn finished_run(input: &Value, started: Instant) -> Option<ToolRun> {
@@ -619,7 +686,7 @@ fn rejected(ctx: &ToolContext, name: &str, reason: impl Into<String>) -> ToolDon
 }
 
 fn binding_matches(resolved: &Resolved<'_>, ctx: &ToolContext) -> bool {
-    let Some(pinned) = ctx.turn_bindings.get(resolved.name) else {
+    let Some(pinned) = ctx.turn_bindings.get(&resolved.name) else {
         return false;
     };
     let same_route = match (pinned, &resolved.route) {
@@ -638,7 +705,7 @@ fn binding_matches(resolved: &Resolved<'_>, ctx: &ToolContext) -> bool {
     };
     same_route
         && ctx.turn_bindings.is_current(
-            resolved.name,
+            &resolved.name,
             &ctx.registry,
             &ctx.local_tools,
             ctx.mcp.as_ref(),
@@ -653,14 +720,14 @@ pub(crate) fn authorize_advertised(ctx: &ToolContext, name: &str) -> bool {
     if mode
         .tools
         .as_ref()
-        .is_some_and(|names| !names.iter().any(|allowed| allowed == resolved.name))
+        .is_some_and(|names| !lists_tool(names, &resolved))
     {
         return false;
     }
     let available = match &resolved.route {
         Route::Native(entry) => {
             entry.tool.audience().contains(ctx.audience)
-                && ctx.tool_filter.matches(resolved.name)
+                && ctx.tool_filter.matches(&resolved.name)
                 && (entry.tool.enabled_by_default() || ctx.advertised_attachment(entry).is_some())
         }
         Route::Local(local) => local.audience.contains(ctx.audience),
@@ -672,7 +739,7 @@ pub(crate) fn authorize_advertised(ctx: &ToolContext, name: &str) -> bool {
 }
 
 fn authorize_mode(resolved: &Resolved<'_>, ctx: &ToolContext) -> Result<(), String> {
-    if authorize_advertised(ctx, resolved.name) {
+    if authorize_advertised(ctx, &resolved.name) {
         Ok(())
     } else {
         Err(format!("{UNAVAILABLE_TOOL_PREFIX}: {}", resolved.name))
@@ -799,16 +866,20 @@ fn identifier_alias(name: &str) -> Option<String> {
 
 /// Pure router: every arm owns its own start event, permission gate and
 /// telemetry, so adding a source never means editing another one's path.
-async fn run_inner(resolved: Resolved<'_>, input: &Value, ctx: &ToolContext) -> ToolDoneEvent {
-    let name = resolved.name;
-    match resolved.route {
-        Route::Local(local) => run_local_tool(&local.handler, name, input, ctx).await,
-        Route::Native(entry) => run_native_tool(entry, name, input, ctx).await,
-        Route::ToolSearch(mcp) => run_tool_search(mcp, input, ctx),
-        Route::Mcp(mcp, qualified) => execute_mcp_tool(ctx, mcp, qualified, input).await,
+async fn run_inner(resolved: &Resolved<'_>, input: &Value, ctx: &ToolContext) -> Finished {
+    let name = &*resolved.name;
+    match &resolved.route {
+        Route::Local(local) => run_local_tool(&local.handler, name, input, ctx)
+            .await
+            .into(),
+        Route::Native(entry) => run_native_tool(entry.clone(), name, input, ctx).await,
+        Route::ToolSearch(mcp) => run_tool_search(mcp, input, ctx).into(),
+        Route::Mcp(mcp, qualified) => {
+            execute_mcp_tool(ctx, mcp, name, Arc::clone(qualified), input).await
+        }
         Route::Unknown => {
             warn!(tool = %name, "unknown tool");
-            rejected(ctx, name, format!("{UNKNOWN_TOOL_PREFIX}: {name}"))
+            rejected(ctx, name, format!("{UNKNOWN_TOOL_PREFIX}: {name}")).into()
         }
     }
 }
@@ -854,15 +925,20 @@ async fn run_native_tool(
     name: &str,
     input: &Value,
     ctx: &ToolContext,
-) -> ToolDoneEvent {
+) -> Finished {
     let tool_id: Arc<str> = Arc::from(entry.tool.name());
     let started = Instant::now();
 
-    let done_error = |msg: String| ToolDoneEvent::failed(ctx.call_ref(), Arc::clone(&tool_id), msg);
+    let failed = |msg: String| ToolDoneEvent::failed(ctx.call_ref(), Arc::clone(&tool_id), msg);
+    let done_error = |msg: String| Finished::from(failed(msg));
+    let refused = |reason: String| Finished {
+        done: failed(reason.clone()),
+        refusal: Some(reason),
+    };
 
     if !entry.tool.audience().contains(ctx.audience) {
         warn!(tool = %name, audience = ?ctx.audience, "tool blocked by audience");
-        return done_error(format!("{UNAVAILABLE_TOOL_PREFIX}: {name}"));
+        return refused(format!("{UNAVAILABLE_TOOL_PREFIX}: {name}"));
     }
 
     let invocation = match entry.tool.parse(input) {
@@ -888,7 +964,7 @@ async fn run_native_tool(
             let authorized = restricted_mutation_target(target, &allowed, ctx);
             if !authorized {
                 warn!(tool = %name, target = %target.display(), "blocked write in restricted mode");
-                return done_error(crate::tools::PLAN_WRITE_RESTRICTED.into());
+                return refused(crate::tools::PLAN_WRITE_RESTRICTED.into());
             }
         }
         if let Some(reason) = ctx.permissions.boundary_block_reason(target) {
@@ -899,15 +975,21 @@ async fn run_native_tool(
     start_native(ctx, &tool_id, invocation.as_ref(), input).await;
     invocation.start(ctx).await;
 
-    if let Err(e) = enforce_permission(invocation.as_ref(), name, ctx).await {
-        return done_error(e);
+    if name.contains('.') {
+        return done_error(format!("native tool with a dotted name: {name}"));
+    }
+    if let Err(error) = enforce_permission(invocation.as_ref(), name, ctx).await {
+        return Finished {
+            done: failed(error.to_string()),
+            refusal: Some(error.without_scope()),
+        };
     }
     let locked = match mutable_path {
         Some(target) => {
             if let Some(allowed) = ctx.restrict_write_to()
                 && !restricted_mutation_target(&target, &allowed, ctx)
             {
-                return done_error(crate::tools::PLAN_WRITE_RESTRICTED.into());
+                return refused(crate::tools::PLAN_WRITE_RESTRICTED.into());
             }
             let key = match crate::tools::file_locks::FileWriteLocks::lock_key(
                 &target.to_string_lossy(),
@@ -947,18 +1029,18 @@ async fn run_native_tool(
     if (!entry.tool.enabled_by_default() && ctx.advertised_attachment(&entry).is_none())
         || !binding_matches(
             &Resolved {
-                name,
+                name: Cow::Borrowed(name),
                 route: Route::Native(entry.clone()),
             },
             ctx,
         )
     {
-        return done_error(format!("{UNAVAILABLE_TOOL_PREFIX}: {name}"));
+        return refused(format!("{UNAVAILABLE_TOOL_PREFIX}: {name}"));
     }
     // A sibling may have aborted the turn while this call waited for its
     // permission or lock: nothing starts once the latch is set.
     if let Some(reason) = ctx.tool_abort.get() {
-        return done_error(reason.clone());
+        return refused(reason.clone());
     }
     if let Some(call) = &ctx.call {
         call.feed().execute();
@@ -1004,7 +1086,13 @@ async fn run_native_tool(
     }
     let result = match result_rx.recv_async().await {
         Ok(result) => result,
-        Err(_) => return done_error("Tool completion owner disconnected".into()),
+        Err(_) => {
+            return ToolDoneEvent {
+                run: finished_run(input, execution_started),
+                ..failed("Tool completion owner disconnected".into())
+            }
+            .into();
+        }
     };
     let run = finished_run(input, execution_started);
     let elapsed = started.elapsed();
@@ -1022,8 +1110,9 @@ async fn run_native_tool(
                 annotation: result.annotation,
                 written_path: result.written_path,
                 run,
-                ..done_error(String::new())
+                ..failed(String::new())
             }
+            .into()
         }
         Err(message) => {
             warn!(
@@ -1035,8 +1124,9 @@ async fn run_native_tool(
             );
             ToolDoneEvent {
                 run,
-                ..done_error(message)
+                ..failed(message)
             }
+            .into()
         }
     }
 }
@@ -1118,20 +1208,14 @@ async fn run_local_tool(
     }
 }
 
-/// Enforce permission for a native tool. MCP tools bypass this — they go
-/// through `execute_mcp_tool` which handles permission checking internally.
-///
-/// Returns an error if `name` contains dots (not a valid native tool name).
+/// Enforce permission for a native tool, whose {name} has no dots. MCP tools
+/// bypass this: they go through `execute_mcp_tool`, which handles permission
+/// checking internally.
 async fn enforce_permission(
     inv: &dyn ToolInvocation,
     name: &str,
     ctx: &ToolContext,
-) -> Result<(), String> {
-    if name.contains('.') {
-        return Err(format!(
-            "enforce_permission called with dotted name: {name}"
-        ));
-    }
+) -> Result<(), PermissionError> {
     if let Some(scopes) = inv.permission_scopes(ctx.session_id.as_ref()).await {
         let scopes = if is_file_write_tool(name) {
             crate::tools::PermissionScopes {
@@ -1150,8 +1234,7 @@ async fn enforce_permission(
                 ctx.permissions
                     .enforce(&ToolKey::native(name), &scopes, ctx),
             )
-            .await
-            .map_err(|error| error.to_string())?;
+            .await?;
     }
     Ok(())
 }
@@ -1159,19 +1242,24 @@ async fn enforce_permission(
 async fn execute_mcp_tool(
     ctx: &ToolContext,
     mcp: &McpSession,
+    name: &str,
     tool: Arc<str>,
     input: &Value,
-) -> ToolDoneEvent {
+) -> Finished {
     start_raw(ctx, &tool, format!("mcp: {tool}"), input);
     let done = |output: String, is_error: bool| ToolDoneEvent {
         is_error,
         ..ToolDoneEvent::failed(ctx.call_ref(), Arc::clone(&tool), output)
     };
+    let refused = |reason: String| Finished {
+        done: done(reason.clone(), true),
+        refusal: Some(reason),
+    };
 
     let perm_tool = match ToolKey::parse(&tool) {
         Ok(k) => k,
         Err(e) => {
-            return done(format!("invalid MCP tool key '{tool}': {e}"), true);
+            return done(format!("invalid MCP tool key '{tool}': {e}"), true).into();
         }
     };
     let perm_scope = truncate_scope(&input.to_string(), MCP_PERM_SCOPE_MAX_BYTES);
@@ -1181,10 +1269,13 @@ async fn execute_mcp_tool(
         ctx.deadline
             .paused_while(ctx.permissions.enforce(&perm_tool, &perm_scopes, ctx));
     if let Err(error) = decision.await {
-        return done(error.to_string(), true);
+        return Finished {
+            done: done(error.to_string(), true),
+            refusal: Some(error.without_scope()),
+        };
     }
     if let Some(reason) = ctx.tool_abort.get() {
-        return done(reason.clone(), true);
+        return refused(reason.clone());
     }
 
     if let Some(call) = &ctx.call {
@@ -1193,34 +1284,40 @@ async fn execute_mcp_tool(
 
     // A permitted call counts as loading the tool, so its definition joins the
     // next request; a denied one must not load anything.
-    let Some(TurnToolRoute::Mcp(binding)) = ctx.resolve_turn_route(&tool) else {
-        return done(format!("{UNAVAILABLE_TOOL_PREFIX}: {tool}"), true);
+    let Some(TurnToolRoute::Mcp(binding)) = ctx.resolve_turn_route(name) else {
+        return refused(format!("{UNAVAILABLE_TOOL_PREFIX}: {tool}"));
     };
     if ctx.cancel.is_cancelled() {
-        return done(ERROR_CANCELLED.into(), true);
+        return done(ERROR_CANCELLED.into(), true).into();
     }
     mcp.mark_loaded(&tool, ctx.origin());
     let started = Instant::now();
     let Ok(result) = ctx.cancel.race(mcp.call_bound_tool(binding, input)).await else {
-        return done(ERROR_CANCELLED.into(), true);
+        return done(ERROR_CANCELLED.into(), true).into();
     };
     let run = finished_run(input, started);
     let done = match result {
         Ok(text) => done(text, false),
         Err(e) => done(e.to_string(), true),
     };
-    ToolDoneEvent { run, ..done }
+    ToolDoneEvent { run, ..done }.into()
 }
 
-/// Flags doom-loop repeats, then runs the calls in parallel.
+/// Gives each call the one name of its tool, flags doom-loop repeats, then runs
+/// the calls in parallel.
 pub(super) async fn process_tool_calls(
-    response: StreamResponse,
+    mut response: StreamResponse,
     recent_calls: &mut RecentCalls,
     mut history: ActorHistory<'_>,
     event_tx: &EventSender,
     ctx: &ToolContext,
     cancel_reason: Option<&ReasonedCancelToken>,
 ) -> Result<(), AgentError> {
+    for block in &mut response.message.content {
+        if let ContentBlock::ToolUse { name, .. } = block {
+            *name = resolve(ctx, name).name.into_owned();
+        }
+    }
     let tool_uses: Vec<(String, String, Value)> = response
         .message
         .tool_uses()

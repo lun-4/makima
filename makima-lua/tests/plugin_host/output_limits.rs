@@ -419,6 +419,8 @@ const OFFLOAD_DENIED: &str = "output denied";
 
 const OFFLOAD_HOOK_ID: &str = "offload-hook-test";
 const HOOK_PLUGIN: &str = "output_hook";
+#[cfg(unix)]
+const SMALL_OUTPUT_LINES: usize = 5;
 
 struct OffloadOutputHook {
     deny: bool,
@@ -827,6 +829,55 @@ fn a_hook_that_changes_nothing_leaves_the_body() {
         shown.values().any(|text| text.contains(BASH_PARTIAL_PROBE)),
         "{shown:?}"
     );
+}
+
+/// A hook that breaks and quotes the output in its error. Nothing of the output
+/// is left in the reply, in a file or on the screen.
+#[cfg(unix)]
+#[test_case::test_case("bash", |command| json!({ "command": command }) ; "bash")]
+#[test_case::test_case("batch", |command| json!({ "tool_calls": [{ "tool": "bash", "parameters": { "command": command } }] }) ; "batch")]
+#[test_case::test_case("code_execution", |command| json!({ "code": format!("print(await bash(command={}))", json!(command)) }) ; "code_execution")]
+fn a_broken_hook_leaves_nothing_of_the_output(tool: &'static str, input: fn(&str) -> Value) {
+    let (reg, host) = builtins_host();
+    host.load_source(
+        HOOK_PLUGIN,
+        r#"makima.api.set_slot("tool.bash.output", function(prev, out, ctx)
+            error("cannot read " .. out.text)
+        end)"#,
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ctx, _session) = offload_ctx(&host, &disk_store(dir.path()));
+    ctx.config.max_output_lines = SMALL_OUTPUT_LINES;
+    ctx.registry = Arc::clone(&reg);
+    ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
+    let (events_tx, events) = flume::unbounded();
+    ctx.event_tx = EventSender::new(events_tx);
+    let lines = SMALL_OUTPUT_LINES * 2;
+
+    let done = block_on(run_as(
+        OFFLOAD_HOOK_ID.to_owned(),
+        tool,
+        &input(&format!(
+            "for i in $(seq {lines}); do {BASH_PROBE_COMMAND}; done"
+        )),
+        &ctx,
+        CallOrigin::Model,
+    ));
+
+    let mut shown = HashMap::new();
+    bodies_left(&events, &mut shown);
+    let reply = done.output.as_text();
+    assert!(reply.contains(HOOK_PLUGIN), "{reply}");
+    assert!(!reply.contains(BASH_PARTIAL_PROBE), "{reply}");
+    assert!(
+        !shown.values().any(|text| text.contains(BASH_PARTIAL_PROBE)),
+        "{shown:?}"
+    );
+    for file in std::fs::read_dir(dir.path()).unwrap() {
+        let saved = std::fs::read_to_string(file.unwrap().path()).unwrap();
+        assert!(!saved.contains(BASH_PARTIAL_PROBE), "{saved}");
+    }
 }
 
 #[cfg(unix)]
@@ -1252,23 +1303,43 @@ fn code_execution_cancel_deferred_output_offloads() {
 const TWO_SECRETS: &str = "alpha-key and beta-key";
 const FILTERS: [&str; 2] = ["alpha", "beta"];
 
-fn load_filter(host: &PluginHost, key: &str) {
-    let layer = format!(
+fn filter(key: &str) -> String {
+    format!(
         r#"makima.api.set_slot("tool.{CODE_EXECUTION_BLOCKED_TOOL}.output", function(prev, out, ctx)
             out.text = out.text:gsub("{key}%-key", "{key} hidden")
             return prev(out, ctx)
         end)"#
-    );
-    host.load_source(key, &layer).unwrap();
+    )
 }
 
-/// A call that starts under a layer is filtered by it or held back, also when
-/// the layer goes away while the tool runs.
-#[test_case::test_case(|_| (), "alpha hidden and beta hidden" ; "both_stay")]
-#[test_case::test_case(|host| load_filter(host, FILTERS[0]), "alpha hidden and beta hidden" ; "one_reloads")]
-#[test_case::test_case(|host| host.unload(FILTERS[0]).unwrap(), OUTPUT_HELD_BACK ; "one_goes")]
-#[test_case::test_case(|host| FILTERS.iter().for_each(|key| host.unload(key).unwrap()), OUTPUT_HELD_BACK ; "both_go")]
-fn output_never_passes_a_layer_that_is_gone(meanwhile: fn(&PluginHost), expected: &str) {
+fn load_filter(host: &PluginHost, key: &str) {
+    host.load_source(key, &filter(key)).unwrap();
+}
+
+/// The layer that hides alpha comes back broken.
+fn load_broken_filter(host: &PluginHost) {
+    let broken = format!(
+        r#"makima.api.set_slot("tool.{CODE_EXECUTION_BLOCKED_TOOL}.output", function() error("no") end)"#
+    );
+    host.load_source(FILTERS[0], &broken).unwrap();
+}
+
+/// The layer that hides alpha comes back without the permission to run.
+fn load_filter_without_permission(host: &PluginHost) {
+    let denied = PluginPermissions::denied();
+    host.load_source_with_permissions(FILTERS[0], &filter(FILTERS[0]), denied)
+        .unwrap();
+}
+
+/// A call that starts under a layer is filtered by it or held back, whatever
+/// becomes of the layer while the tool runs. The message names it each time.
+#[test_case::test_case(|_| (), None ; "both_stay")]
+#[test_case::test_case(|host| load_filter(host, FILTERS[0]), None ; "one_reloads")]
+#[test_case::test_case(|host| host.unload(FILTERS[0]).unwrap(), Some("went away while the call ran") ; "one_goes")]
+#[test_case::test_case(|host| FILTERS.iter().for_each(|key| host.unload(key).unwrap()), Some("went away while the call ran") ; "both_go")]
+#[test_case::test_case(load_broken_filter, Some("raised an error on line 1") ; "one_breaks")]
+#[test_case::test_case(load_filter_without_permission, Some("cannot run without every permission") ; "one_loses_its_permission")]
+fn output_never_passes_a_layer_that_is_gone(meanwhile: fn(&PluginHost), broke: Option<&str>) {
     let (reg, host) = builtins_host();
     FILTERS.iter().for_each(|key| load_filter(&host, key));
     let (entered_tx, entered) = flume::bounded(1);
@@ -1304,8 +1375,18 @@ fn output_never_passes_a_layer_that_is_gone(meanwhile: fn(&PluginHost), expected
 
     let done = block_on(call);
     let output = done.output.as_text();
-    assert!(output.starts_with(expected), "{output}");
-    assert_eq!(done.is_error, expected == OUTPUT_HELD_BACK, "{output}");
+    assert_eq!(done.is_error, broke.is_some(), "{output}");
+    match broke {
+        None => assert_eq!(output, "alpha hidden and beta hidden"),
+        Some(what) => {
+            let named = format!(
+                "{OUTPUT_HELD_BACK} '{}' on tool.{CODE_EXECUTION_BLOCKED_TOOL}.output",
+                FILTERS[0]
+            );
+            assert!(output.starts_with(&named), "{output}");
+            assert!(output.contains(what), "{output}");
+        }
+    }
 }
 
 const DEFERRED_CALLBACK_BODY: &str = "first\nsecond\nthird\nfourth";

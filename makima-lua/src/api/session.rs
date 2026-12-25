@@ -758,7 +758,7 @@ mod tests {
         let lua = lua_with_session(Some(tx));
         lua.globals().set("session_id", id.to_string()).unwrap();
         let views = FrontendViewStore::default();
-        views.publish(ViewSnapshot {
+        views.publisher().publish(ViewSnapshot {
             sessions: vec![Arc::new(SessionView {
                 session_id: id.to_string(),
                 ..SessionView::default()

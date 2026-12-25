@@ -92,6 +92,7 @@ fn startup_draws_and_quits_while_saved_model_is_preparing() {
                 reloads: false,
                 warnings: Vec::new(),
                 exit_on_done: false,
+                stop: StopRequest::default(),
                 session_picker: false,
             },
             || InputReader::from_receiver(input),

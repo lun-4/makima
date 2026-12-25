@@ -1388,7 +1388,6 @@ fn a_child_is_described_once_and_again_when_it_changed() {
             prompt: Some(FIRST.into()),
             model: None,
             opts: None,
-            cancel: None,
         };
         stream
             .send(Envelope {

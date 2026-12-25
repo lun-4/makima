@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use color_eyre::Result;
@@ -23,6 +24,7 @@ use crate::components::input::Submission;
 use crate::components::{Action, ExitRequest};
 use crate::input::InputReader;
 use crate::repaint::{Dirty, IDLE_POLL};
+use crate::stop::StopRequest;
 use crate::ukai::LocalDaemon;
 use crate::workers::{Launcher, TabWorker};
 
@@ -70,6 +72,7 @@ const SAVE_TIMEOUT: Duration = Duration::from_secs(3);
 const WORKER_SHUTDOWN_TIMEOUT: Duration = SHUTDOWN_LIMIT.saturating_add(Duration::from_secs(1));
 /// How long leaving waits for what the user just sent.
 const SEND_TIMEOUT: Duration = Duration::from_secs(3);
+const SEND_POLL: Duration = Duration::from_millis(10);
 const STILL_SENDING: &str = "Waiting until the session worker has what you sent";
 const WORKER_STUCK: &str = "the session worker did not finish in time";
 const NOT_LIVE_ERR: &str = "session not live";
@@ -148,6 +151,7 @@ pub struct EventLoopParams {
     pub exit_on_done: bool,
     /// One-shot startup request to open the session picker (bare `-c`).
     pub session_picker: bool,
+    pub stop: StopRequest,
 }
 
 /// What the loop starts with, once its workers are connected.
@@ -160,6 +164,7 @@ struct Start {
     warnings: Vec<String>,
     exit_on_done: bool,
     session_picker: bool,
+    stop: StopRequest,
 }
 
 impl From<EventLoopParams> for Start {
@@ -171,6 +176,7 @@ impl From<EventLoopParams> for Start {
             startup_warnings: warnings,
             exit_on_done,
             session_picker,
+            stop,
         } = params;
         let reloads = matches!(sessions, StartupSessions::Reload(_));
         let one = |session, worker| {
@@ -201,12 +207,14 @@ impl From<EventLoopParams> for Start {
             warnings,
             exit_on_done,
             session_picker,
+            stop,
         }
     }
 }
 
 pub(crate) struct EventLoop<'t> {
     terminal: &'t mut DefaultTerminal,
+    stop: StopRequest,
     sessions: Vec<SessionRuntime>,
     focused: usize,
     session_picker: bool,
@@ -288,6 +296,7 @@ impl<'t> EventLoop<'t> {
             mut warnings,
             exit_on_done,
             session_picker,
+            stop,
         } = start;
         let focused = focused.min(tabs.len().saturating_sub(1));
         let (_, ctx, _) = tabs.get(focused).ok_or_else(|| eyre!(NO_TABS_ERR))?;
@@ -324,6 +333,7 @@ impl<'t> EventLoop<'t> {
         }
 
         let mut event_loop = Self {
+            stop,
             focused,
             session_picker,
             daemon,
@@ -351,6 +361,7 @@ impl<'t> EventLoop<'t> {
         let (internal_tx, internal_rx) = flume::unbounded();
         Self {
             terminal,
+            stop: StopRequest::default(),
             focused: 0,
             session_picker: false,
             last_focused: None,
@@ -433,6 +444,11 @@ impl<'t> EventLoop<'t> {
             match self.drain_channels() {
                 Ok(d) => dirty |= d,
                 Err(e) => break Err(e),
+            }
+            // Before the next frame: an editor or a suspend that the request
+            // cut short did not take the terminal back.
+            if self.stop.is_requested() {
+                break self.finish_sending();
             }
             let now = Instant::now();
             for (index, runtime) in self.sessions.iter_mut().enumerate() {
@@ -821,6 +837,17 @@ impl<'t> EventLoop<'t> {
             }
         };
         now < until
+    }
+
+    /// Gives what the user sent the same moment when a signal ends the TUI, but
+    /// draws nothing: the terminal may be somebody else's by now.
+    fn finish_sending(&mut self) -> Result<()> {
+        while self.is_still_sending() {
+            thread::sleep(SEND_POLL);
+            let _ = self.tick();
+            let _ = self.drain_channels()?;
+        }
+        Ok(())
     }
 
     /// Every worker that still answers, once, with the title of a session it has.

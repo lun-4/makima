@@ -50,8 +50,8 @@ pub use api::ui::toast::{
 };
 pub use api::ui::view::{
     AGENT_VIEW_CHANGED, AgentStatus, AgentView, AgentViewEntry, ContextView, DaemonStatus,
-    DaemonView, FrontendViewStore, InputPrefix, ModeView, ModelView, RetryView,
-    SESSION_VIEW_CHANGED, SessionView, StorageView, ViewSnapshot,
+    DaemonView, InputPrefix, ModeView, ModelView, RetryView, SESSION_VIEW_CHANGED, SessionView,
+    StorageView, ViewSnapshot,
 };
 pub use api::util::command::{
     Anchor, Axis, Border, BuiltinAction, CommandArgumentItem, Dimension, Edge, FloatConfig,

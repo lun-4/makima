@@ -4795,6 +4795,7 @@ version = "0.7.0"
 dependencies = [
  "arboard",
  "arc-swap",
+ "async-lock",
  "base64 0.22.1",
  "color-eyre",
  "criterion",
@@ -4825,6 +4826,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shell-words",
+ "signal-hook-registry",
  "smol",
  "strum 0.27.2",
  "syntect",

@@ -490,6 +490,12 @@ impl WeakAgentManagerHandle {
     pub fn upgrade(&self) -> Option<AgentManagerHandle> {
         self.0.upgrade().map(AgentManagerHandle)
     }
+
+    /// How many handles are left, for tests that take the last one away.
+    #[cfg(debug_assertions)]
+    pub fn strong_count(&self) -> usize {
+        self.0.strong_count()
+    }
 }
 
 impl AgentManagerHandle {

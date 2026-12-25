@@ -126,7 +126,8 @@ impl EventLoop<'_> {
     /// Wait for the next event from any source, or time out so animations
     /// and periodic polls keep running. `Duration::ZERO` drains whatever is
     /// already pending. Sources take turns, starting after the last one that
-    /// woke, so a busy one cannot starve the rest.
+    /// woke, so a busy one cannot starve the rest. A stop request ends the wait
+    /// too; the loop looks for it on every turn.
     pub(super) fn next_wake(&mut self, timeout: Duration) -> Option<Wake> {
         let sources = self.wake_sources();
         let count = sources.len();
@@ -139,10 +140,16 @@ impl EventLoop<'_> {
             None if timeout.is_zero() => return None,
             None => smol::block_on(or(
                 async { Some(self.wait_for_wake(&sources).await) },
-                async {
-                    smol::Timer::after(timeout).await;
-                    None
-                },
+                or(
+                    async {
+                        self.stop.requested().await;
+                        None
+                    },
+                    async {
+                        smol::Timer::after(timeout).await;
+                        None
+                    },
+                ),
             ))?,
         };
         self.next_wake_source = (turn + 1) % count;

@@ -8,6 +8,7 @@ use makima_protocol::session::{CloseReason, SessionEnd, ShutdownResult};
 use makima_storage::defaults::flush_all as flush_defaults;
 use makima_storage::ordered_saves::OrderedSaves;
 use makima_storage::session_lock::LockHeartbeat;
+use smol::LocalExecutor;
 use tracing::{info, warn};
 
 use super::close::{bounded, drain_tool_lifecycles, suspend};
@@ -45,27 +46,22 @@ pub(super) fn unsaved_notice(writer: &SessionPersistence) -> Option<String> {
     Some(notice)
 }
 
-/// Waits for every writer at once, each at most `AGENT_SHUTDOWN_TIMEOUT`, so
-/// one stalled writer takes no time from the others.
-fn drain_writers(writers: &[SessionPersistence]) {
+/// Waits for every writer at once, at most {timeout}, so one stalled writer
+/// takes no time from the others. The wait and its limit run on this thread and
+/// a writer saves on its own, so a blocked executor holds up neither.
+pub(super) fn drain_writers(writers: &[SessionPersistence], timeout: Duration) {
+    let executor = LocalExecutor::new();
     let drains: Vec<_> = writers
         .iter()
-        .cloned()
-        .map(|writer| {
-            smol::spawn(async move {
-                bounded(
-                    async { writer.drain().await.map_err(|error| error.to_string()) },
-                    AGENT_SHUTDOWN_TIMEOUT,
-                )
-                .await
-            })
-        })
+        .map(|writer| executor.spawn(writer.drain()))
         .collect();
-    smol::block_on(async {
+    let drained = async {
         for drain in drains {
             let _ = drain.await;
         }
-    });
+        Ok(())
+    };
+    let _ = smol::block_on(executor.run(bounded(drained, timeout)));
 }
 
 /// False when {tasks} did not finish within {timeout}, which cancels the rest.
@@ -178,7 +174,7 @@ impl SessionHost {
             smol::block_on(mcp.shutdown());
         }
         let mcp_shutdown_ms = lap();
-        drain_writers(&writers);
+        drain_writers(&writers, AGENT_SHUTDOWN_TIMEOUT);
         unsaved.extend(writers.iter().filter_map(unsaved_notice));
         if !OrderedSaves::flush_all(AGENT_SHUTDOWN_TIMEOUT) {
             warn!("settings saves did not finish before shutdown");

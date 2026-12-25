@@ -290,15 +290,27 @@ impl SessionHost {
     /// Runs {work}, which stops a runtime and releases its lease. It goes on
     /// when nobody waits for it, and shutdown waits for it instead of exiting
     /// with the lease held. A retired {writer} that still holds unsaved records
-    /// keeps retrying them, and shutdown reports them.
+    /// keeps retrying them, and shutdown reports them. The runtime was live
+    /// until {work} stopped it, so it is still registered for plugins.
     pub(super) fn retire_in_background(
         &self,
         writer: Option<SessionPersistence>,
         work: impl Future<Output = Result<(), String>> + Send + 'static,
     ) -> BoxFuture<'static, Result<(), String>> {
         let (reply, done) = flume::bounded(1);
+        let orchestration = self
+            .0
+            .ctx
+            .as_ref()
+            .map(|ctx| Arc::clone(&ctx.orchestration));
+        // It may hold a whole runtime, which is too big to nest by value.
+        let work = Box::pin(work);
         let task = smol::spawn(async move {
-            let _ = reply.send(work.await);
+            let done = work.await;
+            if let Some(orchestration) = orchestration {
+                orchestration.forget_stopped();
+            }
+            let _ = reply.send(done);
         });
         let mut tasks = self.0.tasks.lock_unpoisoned();
         tasks.retiring.retain(|(task, writer)| {

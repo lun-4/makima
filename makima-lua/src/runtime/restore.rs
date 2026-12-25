@@ -228,7 +228,7 @@ async fn run_restore(lua: &Lua, func: Function, item: RestoreItem) -> Option<Res
 
     if !item.clicks.is_empty()
         && let Some(root) = resolve_root_buf(scope.handle())
-        && let Some(func) = crate::api::ui::buf::click_fn(&root)
+        && let Some(func) = crate::api::ui::buf::click_fn(lua, &root)
     {
         for &row in &item.clicks {
             let data = match to_lua(lua, &ReplayedClick { row }) {

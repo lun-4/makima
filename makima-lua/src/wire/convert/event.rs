@@ -117,7 +117,6 @@ pub(in crate::wire) fn wire_subagent(info: SubagentInfo) -> event::Subagent {
         model,
         opts,
         // A client cancels an agent by its id.
-        cancel: _,
     } = info;
     event::Subagent {
         agent: agent_id,
@@ -148,7 +147,6 @@ pub(in crate::wire) fn subagent_info(subagent: event::Subagent) -> SubagentInfo 
         prompt,
         model,
         opts: settings,
-        cancel: None,
     }
 }
 

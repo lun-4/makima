@@ -24,6 +24,7 @@ unicode-width = { workspace = true }
 serde_json = { workspace = true }
 arboard = { workspace = true }
 jiff = { workspace = true }
+async-lock = { workspace = true }
 smol = { workspace = true }
 flume = { workspace = true }
 serde = { workspace = true }
@@ -47,6 +48,9 @@ ukai-client = { workspace = true }
 ukai-core-host = { workspace = true }
 ukai-protocol = { workspace = true }
 
+
+[target.'cfg(unix)'.dependencies]
+signal-hook-registry = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true }

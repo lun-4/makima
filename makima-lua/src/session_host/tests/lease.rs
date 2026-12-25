@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use std::{fs, mem};
+use std::{fs, mem, thread};
 
 use makima_agent::session::SessionPersistence;
 use makima_agent::session::writer::{Record, SessionWriter, StoredSession};
@@ -29,12 +29,12 @@ use super::super::lock::{
     settle_lock_state,
 };
 use super::super::runtime::SessionRuntime;
-use super::super::shutdown::unsaved_notice;
+use super::super::shutdown::{drain_writers, unsaved_notice};
 use super::{
     Fixture, claim_as_another_process, current_seed, hand_lease_to_another_process,
     hold_next_claim, release, shut_down,
 };
-use crate::test_support::{HANG_GUARD, block_on_bounded, poll_until};
+use crate::test_support::{HANG_GUARD, PluginHostTestExt, block_on_bounded, poll_until};
 
 const STORE_COMPANION_SUFFIXES: [&str; 2] = ["-wal", "-shm"];
 const IMPORT_LOCK_FILE: &str = "import.lock";
@@ -202,6 +202,86 @@ fn shutdown_releases_the_lease_of_a_session_still_retiring() {
         assert!(!store.open_elsewhere(&id.to_string(), None).unwrap());
         assert!(session_lock::held(&fixture.storage, &id).is_none());
     }
+}
+
+/// The plugin host keeps the orchestration beyond the shutdown. So the session
+/// only ends here if the task that stops it ran to its end. The coordinator can
+/// hold it for a moment after it has answered.
+#[test]
+fn shutdown_waits_until_a_replaced_session_has_ended() {
+    let (unstick, stuck) = flume::bounded::<()>(0);
+    let fixture = Fixture::new();
+    let [old, new] = [(); 2].map(|()| fixture.open(fixture.saved_blank()));
+    fixture.host.stick_writer_for_test(old, stuck);
+    let journal = fixture.live(old, |runtime| {
+        Arc::downgrade(&runtime.session.manager.journal())
+    });
+    let shown = fixture.live(new, |runtime| runtime.session.root().clone());
+    drop(fixture.host.close(old, CloseReason::Replaced, async {}));
+    let unsticks = thread::spawn(move || {
+        poll_until("the shutdown to begin", || {
+            shown.validate_live().is_err().then_some(())
+        });
+        drop(unstick);
+    });
+
+    shut_down(&fixture.host);
+
+    assert!(session_lock::held(&fixture.storage, &old).is_none());
+    unsticks.join().unwrap();
+    poll_until("the old session to end", || {
+        (journal.strong_count() == 0).then_some(())
+    });
+}
+
+/// The old session is still live when its client leaves it, so what is
+/// registered for it goes once it has stopped, and not only at the next change.
+#[test_case(CloseReason::Replaced)]
+#[test_case(CloseReason::Reset)]
+#[test_case(CloseReason::Parked)]
+fn a_session_ends_without_another_change_of_tabs(reason: CloseReason) {
+    let fixture = Fixture::new();
+    let [old, _new] = [(); 2].map(|()| fixture.open(fixture.saved_blank()));
+    let journal = fixture.live(old, |runtime| {
+        Arc::downgrade(&runtime.session.manager.journal())
+    });
+    block_on_bounded(fixture.host.close(old, reason, async {})).unwrap();
+    fixture.plugins.collect_garbage_for_test().unwrap();
+    poll_until("the old session to end", || {
+        (journal.strong_count() == 0).then_some(())
+    });
+}
+
+/// A quit neither waits for the executor to save, nor for longer than its
+/// limit when the store hangs too.
+#[test_case(false; "saves_the_records")]
+#[test_case(true; "ends_at_the_limit_when_the_store_hangs")]
+fn a_blocked_executor_does_not_hold_up_the_storage_drain(store_hangs: bool) {
+    const LIMIT: Duration = Duration::from_millis(50);
+    let (unstick, stuck) = flume::bounded::<()>(0);
+    let fixture = Fixture::new();
+    let id = fixture.open(fixture.saved_blank());
+    fixture.host.stick_writer_for_test(id, stuck);
+    let writer = fixture.live(id, |runtime| runtime.checkpoint.clone());
+    let _unstick = store_hangs.then_some(unstick);
+    let (entered, blocked) = flume::bounded(1);
+    let (_unblock, end) = flume::bounded::<()>(0);
+    smol::spawn(async move {
+        entered.send(()).unwrap();
+        let _ = end.recv();
+    })
+    .detach();
+    blocked.recv().unwrap();
+    let limit = if store_hangs { LIMIT } else { HANG_GUARD * 2 };
+    let (drained, done) = flume::bounded(1);
+    let writers = vec![writer.clone()];
+    thread::spawn(move || {
+        drain_writers(&writers, limit);
+        let _ = drained.send(());
+    });
+
+    assert_eq!(done.recv_timeout(HANG_GUARD), Ok(()));
+    assert_eq!(unsaved_notice(&writer).is_some(), store_hangs);
 }
 
 /// Shutdown keeps each held lease beating until the writers drained and the

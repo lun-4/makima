@@ -7,7 +7,6 @@ use crate::context::root_context;
 use crate::manager::{AgentLimits, AgentManagerHandle, ResidentInitialization};
 use crate::modes::{ModeDef, ModeId};
 use crate::session::defaults::saved_prefs;
-use crate::session::options::OptionsCheckpoint;
 use crate::test_util::HANG_GUARD;
 use crate::test_util::MockBackend;
 use crate::tools::{LocalTools, NullProvider, ToolRegistry};
@@ -35,6 +34,7 @@ const FAST_TOGGLE_TIMEOUT: &str = "pending fast toggle did not complete publicat
 const OLD: &str = "ollama/old";
 const NEW: &str = "ollama/new";
 const FAILED: &str = "failed";
+const LEASE_KEPT: &str = "a coordinator that ended keeps the option lease";
 const CAPABLE_MODEL: &str = "anthropic/claude-opus-4-8";
 const FAST_TIER_TARGET: &str = "openai/gpt-5";
 const NO_THINKING_TARGET: &str = "ollama/llama3";
@@ -63,7 +63,7 @@ const THINKING_OFF: &str = "off";
 impl SessionCoordinatorHandle {
     async fn barrier(&self) {
         let (reply, response) = flume::bounded(1);
-        self.tx.send(Operation::Barrier(reply)).unwrap();
+        self.tx.try_send(Operation::Barrier(reply)).unwrap();
         response.recv_async().await.unwrap();
     }
 }
@@ -782,7 +782,7 @@ fn dropped_catalog_caller_before_claim_aborts_without_publication(abort: bool) {
         let first = register_with_catalog(ids[0], Arc::clone(&checkpoint), &catalog);
         let second = register_with_catalog(ids[1], checkpoint, &catalog);
         let before = first.read().options();
-        let (gate_tx, gate_rx) = flume::unbounded();
+        let (gate_tx, gate_rx) = channel::unbounded();
         catalog
             .state
             .lock_unpoisoned()
@@ -804,14 +804,14 @@ fn dropped_catalog_caller_before_claim_aborts_without_publication(abort: bool) {
             reservation,
             prepared,
             decision,
-        } = gate_rx.recv_async().await.unwrap()
+        } = gate_rx.recv().await.unwrap()
         else {
             unreachable!();
         };
         let (forward, forwarded) = flume::unbounded();
         second
             .tx
-            .send(Operation::PreparePluginOptions {
+            .try_send(Operation::PreparePluginOptions {
                 plugin,
                 definitions,
                 reservation,
@@ -1191,7 +1191,7 @@ fn catalog_release_failure_after_install_does_not_rollback_committed_values() {
             .unwrap()
             .agent
             .clone();
-        let (gate, requests) = flume::unbounded();
+        let (gate, requests) = channel::unbounded();
         catalog
             .state
             .lock_unpoisoned()
@@ -1213,14 +1213,14 @@ fn catalog_release_failure_after_install_does_not_rollback_committed_values() {
             reservation,
             prepared,
             decision,
-        } = requests.recv_async().await.unwrap()
+        } = requests.recv().await.unwrap()
         else {
             unreachable!()
         };
         let (forward, forwarded) = flume::unbounded();
         coordinator
             .tx
-            .send(Operation::PreparePluginOptions {
+            .try_send(Operation::PreparePluginOptions {
                 plugin,
                 definitions,
                 reservation,
@@ -3322,6 +3322,139 @@ fn a_waiting_change_gives_its_thread_back_when_the_session_closes(
         "the waiting change kept its thread"
     );
     executor.join().unwrap();
+}
+
+/// The change holds the lease when the session closes, and is sent only once
+/// the coordinator has emptied its queue.
+#[test]
+fn a_change_sent_after_the_last_look_at_the_queue_is_answered() {
+    let id = MakimaId::generate();
+    let coordinator = SessionCoordinatorHandle::register(params(id, writer(false))).unwrap();
+    let (emptied, end) = coordinator
+        .read
+        .options
+        .checkpoints
+        .pause(OptionsCheckpoint::QueueEmptied);
+    let (answered, answer) = mpsc::channel();
+    let sender = coordinator.clone();
+    thread::spawn(move || {
+        let mut change = std::pin::pin!(sender.update_model_values(|| {
+            sender.retire();
+            emptied.recv().unwrap();
+            Vec::new()
+        }));
+        let sent = smol::block_on(futures_lite::future::poll_once(&mut change));
+        drop(end);
+        let result = sent.unwrap_or_else(|| smol::block_on(change));
+        let _ = answered.send(result.map(drop));
+    });
+
+    assert_eq!(
+        answer.recv_timeout(HANG_GUARD),
+        Ok(Err(SessionCoordinatorError::StaleSession(id).into()))
+    );
+    assert!(coordinator.reserve_options().is_ok(), "{LEASE_KEPT}");
+}
+
+/// Queues an operation that panics once the returned sender is dropped.
+fn queue_a_panic(coordinator: &SessionCoordinatorHandle) -> mpsc::Sender<()> {
+    let agent = coordinator.actor_binding().unwrap().agent;
+    let (go, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let (reply, _response) = flume::bounded(1);
+    let panicking = Operation::ToggleYolo {
+        actor: agent.actor().unwrap(),
+        validate: Arc::new(move || {
+            let _ = wait.lock_unpoisoned().recv();
+            panic!("{FAILED}")
+        }),
+        publication: CheckpointPublication::default(),
+        claim: publication_claim(),
+        reservation: coordinator.reserve_options().unwrap(),
+        reply,
+    };
+    assert!(coordinator.tx.try_send(panicking).is_ok());
+    go
+}
+
+#[test]
+fn a_close_queued_behind_an_operation_that_panics_is_answered() {
+    let coordinator = register(MakimaId::generate());
+    let go = queue_a_panic(&coordinator);
+    let closed = coordinator.request_close().unwrap();
+
+    drop(go);
+
+    assert_eq!(closed.recv_timeout(HANG_GUARD), Ok(()));
+    assert!(coordinator.reserve_options().is_ok(), "{LEASE_KEPT}");
+}
+
+#[test]
+fn a_coordinator_that_panics_leaves_no_session_behind() {
+    let catalog = SessionOptionCatalog::default();
+    let id = MakimaId::generate();
+    let broken = register_with_catalog(id, writer(false), &catalog);
+    let healthy = register_with_catalog(MakimaId::generate(), writer(false), &catalog);
+    let go = queue_a_panic(&broken);
+    let closed = broken.request_close().unwrap();
+    drop(go);
+    closed.recv_timeout(HANG_GUARD).unwrap();
+
+    let options = vec![plugin_option(1, &["a"], "a")];
+    let replaced = smol::block_on(catalog.replace_plugin_options("test", options)).unwrap();
+    let changed: Vec<_> = replaced.into_iter().map(|(session, _)| session).collect();
+    assert_eq!(changed, [healthy.session_id()]);
+
+    let mut again = params(id, writer(false));
+    again.catalog = catalog;
+    assert!(SessionCoordinatorHandle::register(again).is_ok());
+}
+
+/// Sends another operation when the one that owns it is answered and dropped.
+struct SendsWhenDropped {
+    tx: Sender<Operation>,
+    refused: Arc<AtomicBool>,
+}
+
+impl Drop for SendsWhenDropped {
+    fn drop(&mut self) {
+        let (reply, _response) = flume::bounded(1);
+        let sent = self.tx.try_send(Operation::Close { reply });
+        self.refused.store(sent.is_err(), Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn a_queue_that_is_being_emptied_takes_no_more_operations() {
+    let prepared =
+        PreparedSessionCoordinator::new(params(MakimaId::generate(), writer(false))).unwrap();
+    let PreparedSessionCoordinator { handle, rx, .. } = prepared;
+    let refused = Arc::new(AtomicBool::new(false));
+    let late = SendsWhenDropped {
+        tx: handle.tx.clone(),
+        refused: Arc::clone(&refused),
+    };
+    let (reply, _response) = flume::bounded(1);
+    let queued = Operation::SetOption {
+        actor: None,
+        id: YOLO_OPTION_ID.into(),
+        value: ENABLED_VALUE.into(),
+        reservation: handle.reserve_options().unwrap(),
+        publication: CheckpointPublication::default(),
+        claim: Arc::new(move |_| {
+            let _ = &late;
+            Ok(())
+        }),
+        reply,
+    };
+    assert!(handle.tx.try_send(queued).is_ok());
+
+    drop(OperationQueue {
+        handle: &handle,
+        rx,
+    });
+
+    assert!(refused.load(Ordering::SeqCst));
 }
 
 #[test]

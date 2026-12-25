@@ -301,7 +301,12 @@ pub fn dispatch(mut cli: Cli) -> Result<()> {
             let state = select_store(&cli)?;
             logging::init(&StorageConfig::default(), &ClientEnv::default());
             let cwd = startup_cwd()?;
-            makima_ui::run_ukai(UkaiParams { state, cwd }).context("run the ukai TUI")?;
+            tui::run_until_stopped(|stop, deferral| {
+                *deferral = Some(stop.defer());
+                let stop = stop.clone();
+                let params = UkaiParams { state, cwd, stop };
+                makima_ui::run_ukai(params).context("run the ukai TUI")
+            })?;
         }
         Some(Command::Ukai {
             action: Some(action),

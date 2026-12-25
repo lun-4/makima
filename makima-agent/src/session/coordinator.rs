@@ -21,6 +21,7 @@ use makima_storage::defaults::DefaultsStore;
 use makima_storage::session_state::StateChange;
 use makima_storage::session_state::StoredOptions;
 use makima_storage::sessions::HistorySnapshot;
+use smol::channel::{self, Receiver, Sender};
 use thiserror::Error;
 
 use crate::actor::{
@@ -41,6 +42,8 @@ use crate::manager::{AgentRef, ManagerError};
 use crate::permissions::{PermissionManager, PermissionSnapshot};
 use crate::session::checkpoint::{CheckpointFailure, stored_agent_config};
 use crate::session::defaults::DefaultsChoice;
+#[cfg(test)]
+use crate::session::options::OptionsCheckpoint;
 use crate::session::options::{
     DISABLED_VALUE, ENABLED_VALUE, FAST_OPTION_ID, FreeValueDomain, MODEL_OPTION_ID,
     SessionOptionCategory, SessionOptionDefinition, SessionOptionError, SessionOptionOwner,
@@ -67,7 +70,7 @@ struct CatalogState {
 #[derive(Clone)]
 struct CatalogSession {
     generation: u64,
-    tx: flume::Sender<Operation>,
+    tx: Sender<Operation>,
 }
 
 #[derive(Clone, Default)]
@@ -180,7 +183,7 @@ pub struct SessionCheckpoint {
 pub struct SessionCoordinatorHandle {
     session_id: MakimaId,
     generation: u64,
-    tx: flume::Sender<Operation>,
+    tx: Sender<Operation>,
     read: SessionReadHandle,
     catalog: SessionOptionCatalog,
     publication_lifetime: Arc<PublicationLifetime>,
@@ -407,7 +410,7 @@ pub struct PreparedSessionCoordinator {
     handle: SessionCoordinatorHandle,
     catalog_revision: u64,
     mailbox: SessionMailbox,
-    rx: flume::Receiver<Operation>,
+    rx: Receiver<Operation>,
 }
 
 #[derive(Clone)]
@@ -642,14 +645,13 @@ impl SessionOptionCatalog {
                 let (prepared_tx, prepared_rx) = flume::bounded(1);
                 let (decision_tx, decision_rx) = flume::bounded(1);
                 if tx
-                    .send_async(Operation::PreparePluginOptions {
+                    .try_send(Operation::PreparePluginOptions {
                         plugin: Arc::clone(&plugin),
                         definitions: definitions.clone(),
                         reservation,
                         prepared: prepared_tx,
                         decision: decision_rx,
                     })
-                    .await
                     .is_err()
                 {
                     abort_plugin_options(prepared).await?;
@@ -1044,7 +1046,7 @@ impl SessionCoordinatorHandle {
             .transpose()?;
         let (reply, response) = flume::bounded(1);
         self.tx
-            .send(Operation::SetOption {
+            .try_send(Operation::SetOption {
                 actor,
                 id,
                 value,
@@ -1254,7 +1256,7 @@ impl SessionCoordinatorHandle {
         validate()?;
         let (reply, response) = flume::bounded(1);
         self.tx
-            .send(Operation::ToggleYolo {
+            .try_send(Operation::ToggleYolo {
                 actor,
                 validate,
                 publication,
@@ -1426,7 +1428,7 @@ impl SessionCoordinatorHandle {
             .collect();
         let (reply, response) = flume::bounded(1);
         self.tx
-            .send(Operation::UpdateModelValues {
+            .try_send(Operation::UpdateModelValues {
                 specs,
                 reservation,
                 reply,
@@ -1449,7 +1451,7 @@ impl SessionCoordinatorHandle {
         entry
             .handle
             .tx
-            .send(Operation::Close { reply })
+            .try_send(Operation::Close { reply })
             .map_err(|_| SessionCoordinatorError::StaleSession(self.session_id))?;
         Ok(response)
     }
@@ -1489,7 +1491,7 @@ impl SessionCoordinatorHandle {
         unregister(self.session_id, self.generation);
         self.catalog.unregister(self.session_id, self.generation);
         let (reply, _) = flume::bounded(1);
-        let _ = self.tx.send(Operation::Close { reply });
+        let _ = self.tx.try_send(Operation::Close { reply });
     }
 
     fn ensure_bindable(&self) -> Result<(), SessionCoordinatorError> {
@@ -1552,7 +1554,7 @@ impl PreparedSessionCoordinator {
                 history_revision: 0,
             })),
         };
-        let (tx, rx) = flume::unbounded();
+        let (tx, rx) = channel::unbounded();
         Ok(Self {
             handle: SessionCoordinatorHandle {
                 session_id,
@@ -1732,25 +1734,57 @@ fn reject_operation(operation: Operation, session_id: MakimaId, busy: bool) {
     }
 }
 
-async fn run(handle: SessionCoordinatorHandle, rx: flume::Receiver<Operation>) {
-    while let Ok(operation) = rx.recv_async().await {
-        if handle_operation(&handle, operation, &rx).await.is_break() {
-            while let Ok(operation) = rx.try_recv() {
-                reject_operation(operation, handle.session_id, false);
-            }
+/// The queue of a running coordinator. However the coordinator ends, also by a
+/// panic, this unregisters its session and closes the queue before it empties
+/// it. So an operation is refused at the send or answered here, and never left
+/// behind with its lease, and an answered close means the session is gone.
+struct OperationQueue<'a> {
+    handle: &'a SessionCoordinatorHandle,
+    rx: Receiver<Operation>,
+}
+
+impl Drop for OperationQueue<'_> {
+    fn drop(&mut self) {
+        let SessionCoordinatorHandle {
+            session_id,
+            generation,
+            catalog,
+            ..
+        } = self.handle;
+        unregister(*session_id, *generation);
+        catalog.unregister(*session_id, *generation);
+        self.rx.close();
+        while let Ok(operation) = self.rx.try_recv() {
+            reject_operation(operation, *session_id, false);
+        }
+        #[cfg(test)]
+        self.handle
+            .read
+            .options
+            .checkpoints
+            .hit(OptionsCheckpoint::QueueEmptied);
+    }
+}
+
+async fn run(handle: SessionCoordinatorHandle, rx: Receiver<Operation>) {
+    let queue = OperationQueue {
+        handle: &handle,
+        rx,
+    };
+    while let Ok(operation) = queue.rx.recv().await {
+        if handle_operation(&handle, operation, &queue.rx)
+            .await
+            .is_break()
+        {
             return;
         }
     }
-    unregister(handle.session_id, handle.generation);
-    handle
-        .catalog
-        .unregister(handle.session_id, handle.generation);
 }
 
 async fn handle_operation(
     ctx: &SessionCoordinatorHandle,
     operation: Operation,
-    rx: &flume::Receiver<Operation>,
+    rx: &Receiver<Operation>,
 ) -> ControlFlow<()> {
     match operation {
         Operation::SetOption {
@@ -1898,7 +1932,7 @@ async fn handle_operation(
             loop {
                 let event = futures_lite::future::or(
                     async { Either::Left(decision.recv_async().await) },
-                    async { Either::Right(rx.recv_async().await) },
+                    async { Either::Right(rx.recv().await) },
                 )
                 .await;
                 match event {

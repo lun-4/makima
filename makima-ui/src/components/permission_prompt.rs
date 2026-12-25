@@ -19,15 +19,26 @@ use crate::components::is_ctrl;
 use crate::components::keybindings::key;
 use crate::components::scrollbar::saturating_u16;
 use crate::components::truncate::{self, drawn_width};
-use crate::highlight::TAB_SPACES;
 use crate::text_buffer::TextBuffer;
 use crate::theme;
 use crate::wrap::{Measure, index_at, total_rows, window};
 
 const GUIDANCE_PREFIX: &str = "  guide ";
 const INDENT: &str = "  ";
-/// Goes before the further lines of a value, below the label of the first.
-const NEXT_LINE_LABEL: &str = "      ";
+/// These take the first columns of each row of a value. No value is drawn there,
+/// so nothing in it can pass for one of them.
+const TOOL_LABEL: &str = "  tool  ";
+const SCOPE_LABEL: &str = "  scope ";
+const ALLOW_LABEL: &str = "  allow ";
+const NEXT_VALUE_LABEL: &str = "      + ";
+const NEXT_LINE_LABEL: &str = "        ";
+const WRAPPED_LABEL: &str = "      ↳ ";
+/// The least room for a value: one wide character.
+const MIN_VALUE_COLUMNS: usize = 2;
+const TAB: &str = "⇥ ";
+const TAB_MARK: char = '⇥';
+/// Starts the code of a character that would not be seen.
+const CODE_START: &str = "\\u{";
 const MAIN_ASKER_LABEL: &str = "agent ";
 /// Goes before the name, as whatever comes after may be the model's.
 const MODEL_ASKER_LABEL: &str = "agent named by the model: ";
@@ -368,8 +379,9 @@ impl PermissionPrompt {
         false
     }
 
-    /// {asker} is the row that names the agent, when it needs naming.
-    fn body_lines(&self, asker: Option<Line<'static>>) -> Vec<Line<'static>> {
+    /// The request in {width} columns. {asker} is the agent, when it needs
+    /// naming. Only the guidance is left to wrap.
+    fn body_lines(&self, width: u16, asker: Option<&Asker>) -> Vec<Line<'static>> {
         let Self::Open {
             tool,
             scopes,
@@ -385,17 +397,16 @@ impl PermissionPrompt {
         let label_style = t.tool_dim;
 
         let mut lines = vec![Line::raw("")];
-        lines.extend(asker);
-        lines.push(request_row("tool  ", &tool.to_string()));
-        for (i, s) in scopes.iter().enumerate() {
-            let label = if i == 0 { "scope " } else { "    + " };
-            lines.extend(request_rows(label, s));
-        }
-
-        if !allow_scopes.is_empty() {
-            for (i, g) in allow_scopes.iter().enumerate() {
-                let label = if i == 0 { "allow " } else { "    + " };
-                lines.extend(request_rows(label, g));
+        lines.extend(asker.map(|asker| asker.row(width)));
+        lines.extend(value_rows(TOOL_LABEL, &tool.to_string(), width));
+        for (first_label, values) in [(SCOPE_LABEL, scopes), (ALLOW_LABEL, allow_scopes)] {
+            for (i, value) in values.iter().enumerate() {
+                let label = if i == 0 {
+                    first_label
+                } else {
+                    NEXT_VALUE_LABEL
+                };
+                lines.extend(value_rows(label, value, width));
             }
         }
 
@@ -508,7 +519,7 @@ impl PermissionPrompt {
         frame.render_widget(block, area);
         frame.render_widget(Block::default().style(Style::new().bg(t.background)), inner);
 
-        let body = self.body_lines(asker.map(|asker| asker.row(inner.width)));
+        let body = self.body_lines(inner.width, asker);
         let guidance_start = {
             let mut measure = Measure::new(inner.width);
             let mut row = 0u32;
@@ -619,30 +630,27 @@ impl PermissionPrompt {
     }
 
     pub fn click_guidance(&mut self, pos: ratatui::layout::Position) {
-        let Some(line) = self.body_lines(None).into_iter().rev().nth(1) else {
-            return;
-        };
         let Self::Open {
-            state,
-            buffer,
-            guidance,
+            state: PromptState::DenyEditing,
+            guidance: Some(guidance),
             ..
         } = self
         else {
             return;
         };
-        if *state != PromptState::DenyEditing {
+        let rect = guidance.rect;
+        if !rect.contains(pos) {
             return;
         }
-        let Some(guidance) = guidance.as_deref() else {
+        let Some(line) = self.body_lines(rect.width, None).into_iter().rev().nth(1) else {
             return;
         };
-        if !guidance.rect.contains(pos) {
+        let Self::Open { buffer, .. } = self else {
             return;
-        }
-        let row = pos.y.saturating_sub(guidance.rect.y);
-        let col = pos.x.saturating_sub(guidance.rect.x);
-        let index = index_at(&line, guidance.rect.width, row.into(), col)
+        };
+        let row = pos.y.saturating_sub(rect.y);
+        let col = pos.x.saturating_sub(rect.x);
+        let index = index_at(&line, rect.width, row.into(), col)
             .saturating_sub(GUIDANCE_PREFIX.len())
             .min(buffer.value().len());
         buffer.set_cursor_byte_offset(index);
@@ -650,8 +658,7 @@ impl PermissionPrompt {
 
     pub(crate) fn height(&self, width: u16, asker: Option<&Asker>) -> u16 {
         let inner_width = width.saturating_sub(2);
-        let asker = asker.map(|asker| asker.row(inner_width));
-        let body_rows = total_rows(&self.body_lines(asker), inner_width);
+        let body_rows = total_rows(&self.body_lines(inner_width, asker), inner_width);
         let hints = place_hints(&self.hint_rows(), inner_width);
         saturating_u16(body_rows).saturating_add(hints_height(&hints) + 3)
     }
@@ -706,24 +713,83 @@ struct FittedBody {
     mark: Option<String>,
 }
 
-/// One row for each line of {value}, so that it reads as it runs.
-fn request_rows(label: &'static str, value: &str) -> impl Iterator<Item = Line<'static>> {
-    value.split('\n').enumerate().map(move |(index, line)| {
-        let label = if index == 0 { label } else { NEXT_LINE_LABEL };
-        request_row(label, &visible(line))
-    })
+/// The rows of {value} in {width} columns. Each line of it starts a row, so that
+/// it reads as it runs, and a row that only goes on is marked.
+fn value_rows(label: &'static str, value: &str, width: u16) -> Vec<Line<'static>> {
+    let t = theme::current();
+    let columns = usize::from(width)
+        .saturating_sub(drawn_width(label))
+        .max(MIN_VALUE_COLUMNS);
+    let label_columns = usize::from(width).saturating_sub(columns);
+    let mut rows = Vec::new();
+    for (index, line) in value.split('\n').enumerate() {
+        let mut label = if index == 0 { label } else { NEXT_LINE_LABEL };
+        for text in wrapped(&visible(line, columns), columns) {
+            rows.push(Line::from(vec![
+                Span::styled(truncate::tail(label, label_columns), t.tool_dim),
+                Span::styled(text.to_owned(), Style::new().fg(t.foreground)),
+            ]));
+            label = WRAPPED_LABEL;
+        }
+    }
+    rows
 }
 
-/// {line} with nothing in it that would not be drawn: a tab becomes spaces,
-/// and a character that takes no column its code, like `\u{1b}`.
-fn visible(line: &str) -> String {
-    line.graphemes(true)
-        .map(|grapheme| match grapheme {
-            "\t" => Cow::Borrowed(TAB_SPACES),
-            _ if drawn_width(grapheme) == 0 => Cow::Owned(grapheme.escape_unicode().to_string()),
+/// {line} as text that no other line has in rows of {columns}: a tab gets a
+/// mark, and what is not drawn, or only looks like a space, its code. So does a
+/// character that would look like the start of a code or like the mark of a tab.
+fn visible(line: &str, columns: usize) -> String {
+    let is_blank = |c: char| c.is_whitespace() || BLANKS.contains(&c);
+    line.grapheme_indices(true)
+        .map(|(at, grapheme)| match grapheme {
+            "\t" => Cow::Borrowed(TAB),
+            " " if !ends_unseen(line, at, columns) => Cow::Borrowed(grapheme),
+            _ if !(1..=columns).contains(&drawn_width(grapheme))
+                || grapheme.chars().all(is_blank)
+                || grapheme.starts_with(TAB_MARK)
+                || line[at..].starts_with(CODE_START) =>
+            {
+                Cow::Owned(grapheme.escape_unicode().to_string())
+            }
             _ => Cow::Borrowed(grapheme),
         })
         .collect()
+}
+
+/// Whether the space at {at} is the last of a run whose end would not show: one
+/// at the end of {line}, or one that can fill a row of {columns}.
+fn ends_unseen(line: &str, at: usize, columns: usize) -> bool {
+    let (run, rest) = line.split_at(at + 1);
+    let run_length = || run.len() - run.trim_end_matches(' ').len();
+    !rest.starts_with(' ') && (rest.is_empty() || run_length() + 1 >= columns)
+}
+
+/// Cuts {text} into rows of {columns}, with nothing left out. A row breaks
+/// before a run of spaces where it can, so that all of them show in the next
+/// one, and never within a [`TAB`].
+fn wrapped(text: &str, columns: usize) -> Vec<&str> {
+    let mut rows = Vec::new();
+    let mut rest = text;
+    loop {
+        let row = truncate::head(rest, columns);
+        if row.len() == rest.len() {
+            rows.push(rest);
+            return rows;
+        }
+        let space_follows = rest[row.len()..].starts_with(' ');
+        let run_start = rest[..row.len() + usize::from(space_follows)]
+            .rmatch_indices(' ')
+            .map(|(at, _)| &rest[..at])
+            .find(|row| row.ends_with(TAB) || !(row.is_empty() || row.ends_with([' ', TAB_MARK])));
+        // A row takes at least this much, so that the loop always ends.
+        let first_char = rest.chars().next().map_or(0, char::len_utf8);
+        let end = run_start
+            .unwrap_or_else(|| row.trim_end_matches(TAB_MARK))
+            .len()
+            .max(first_char);
+        rows.push(&rest[..end]);
+        rest = &rest[end..];
+    }
 }
 
 fn request_row(label: &str, value: &str) -> Line<'static> {
@@ -804,6 +870,8 @@ fn render_hints(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use makima_agent::permissions::PermissionAnswer;
     use makima_config::ToolKey;
@@ -995,7 +1063,7 @@ mod tests {
             *buffer = TextBuffer::new("e\u{301}cole".to_string());
             buffer.set_cursor(0, 1);
         }
-        let lines = prompt.body_lines(None);
+        let lines = prompt.body_lines(80, None);
         let guide = &lines[lines.len() - 2];
         assert!(guide.spans.iter().any(|span| span.content == "e\u{301}"));
     }
@@ -1134,17 +1202,19 @@ mod tests {
     }
 
     const SCRIPT: &str = "if true; then # keep\n\trm -r build\n\nfi";
+    const LOOP: &str = "for f in *.log; do\n\tgzip --best --keep --verbose \"$f\"\ndone";
+    const LONG_NAME: &str = "a_tool_with_a_name_that_is_longer_than_a_row";
 
     /// A script reads line by line, and so does the rule that would allow it.
     #[test_case("bash", &[SCRIPT, "ls -l"], &[
         "  tool  bash",
         "  scope if true; then # keep",
-        "          rm -r build",
+        "        ⇥ rm -r build",
         "",
         "        fi",
         "      + ls -l",
         "  allow if true; then # keep",
-        "          rm -r build",
+        "        ⇥ rm -r build",
         "",
         "        fi",
         "      + ls *",
@@ -1156,9 +1226,27 @@ mod tests {
         "  allow /a",
         "        b/**",
     ] ; "path")]
-    fn each_line_of_a_scope_has_its_own_row(tool: &str, scopes: &[&str], expected: &[&str]) {
+    #[test_case("bash", &[LOOP, "ls -l"], &[
+        "  tool  bash",
+        "  scope for f in *.log; do",
+        "        ⇥ gzip --best --keep --verbose",
+        "      ↳  \"$f\"",
+        "        done",
+        "      + ls -l",
+        "  allow for f in *.log; do",
+        "        ⇥ gzip --best --keep --verbose",
+        "      ↳  \"$f\"",
+        "        done",
+        "      + ls *",
+    ] ; "wrapped_line")]
+    #[test_case(LONG_NAME, &["a     b"], &[
+        "  tool  a_tool_with_a_name_that_is_lon",
+        "      ↳ ger_than_a_row",
+        "  scope a     b",
+    ] ; "wrapped_tool")]
+    fn each_line_of_a_value_has_its_own_row(tool: &str, scopes: &[&str], expected: &[&str]) {
         let mut prompt = asking(tool, scopes.iter().map(|&scope| scope.into()).collect());
-        let rows = panel(&mut prompt, 80, 40);
+        let rows = panel(&mut prompt, 40, 40);
         let shown: Vec<&str> = rows
             .iter()
             .map(|row| row.trim_matches('│').trim_end())
@@ -1175,9 +1263,83 @@ mod tests {
     #[test_case("rm -r \u{202e}build", "rm -r build" ; "text_direction")]
     #[test_case("rm -r bu\u{200b}ild", "rm -r build" ; "zero_width_space")]
     #[test_case("rm -r \u{1}build", "rm -r \u{2}build" ; "two_control_characters")]
+    #[test_case("echo \\u{1b}[8m", "echo \u{1b}[8m" ; "code_as_text")]
+    #[test_case("rm a \\\nb", "rm a \\ \nb" ; "space_after_a_backslash")]
+    #[test_case(&"\u{915}\u{94d}".repeat(80), "" ; "cluster_wider_than_a_row")]
     fn different_commands_look_different(command: &str, other: &str) {
         let shown = |command: &str| panel(&mut asking("bash", vec![command.into()]), 80, 40);
         assert_ne!(shown(command), shown(other));
+    }
+
+    /// Draws {commands} at several widths, whole, and compares each with all
+    /// others. Every blank counts as a space, as it does to the eye.
+    fn assert_no_two_look_the_same(commands: &[String]) {
+        for width in [12, 20, 40, 80] {
+            let mut drawn = HashMap::new();
+            for command in commands {
+                let mut prompt = asking("webfetch", vec![command.clone()]);
+                let height = prompt.height(width, None);
+                let rows = panel(&mut prompt, width, height).join("\n");
+                let seen = rows.replace(|c: char| c != '\n' && c.is_whitespace(), " ");
+                if let Some(other) = drawn.insert(seen, command) {
+                    panic!("{width} columns show {command:?} like {other:?}:\n{rows}");
+                }
+            }
+        }
+    }
+
+    /// Whatever the number of spaces, the rest of a line does not look like the
+    /// next line, and the number can be seen.
+    #[test_case(1 ; "short_line")]
+    #[test_case(28 ; "line_that_fills_a_row")]
+    #[test_case(45 ; "long_line")]
+    fn no_run_of_spaces_looks_like_a_line_break(length: usize) {
+        const LONGEST_RUN: usize = 100;
+        let word = "x".repeat(length);
+        let gaps = ["\n".into(), "\n ".into(), " \n".into()].into_iter();
+        let gaps = gaps.chain((0..=LONGEST_RUN).map(|run| " ".repeat(run)));
+        let commands: Vec<String> = gaps.map(|gap| format!("{word}{gap}rm -r build")).collect();
+        assert_no_two_look_the_same(&commands);
+    }
+
+    /// Commands that differ in a single place.
+    #[test]
+    fn no_two_random_commands_look_the_same() {
+        const ROUNDS: usize = 60;
+        const WORDS: [&str; 6] = ["rm", "-r", "漢字", "a\\", "\t", "\n"];
+        const DIFFERENCES: [&str; 17] = [
+            "",
+            " ",
+            "  ",
+            "\t",
+            "\t ",
+            " \t",
+            "\n",
+            " \n",
+            "\n ",
+            "\n\t",
+            "\\",
+            "\u{1b}",
+            "\\u{1b}",
+            "\\u{5c}u{1b}",
+            "\u{21e5} ",
+            "\u{21b3} ",
+            "\u{a0}",
+        ];
+        let mut rng = fastrand::Rng::with_seed(0xC0FFEE);
+        for _ in 0..ROUNDS {
+            let mut text = || -> String {
+                let words = (0..rng.usize(..6)).map(|_| match rng.u8(..3) {
+                    0 => "x".repeat(rng.usize(1..60)),
+                    1 => " ".repeat(rng.usize(1..60)),
+                    _ => rng.choice(WORDS).unwrap().to_owned(),
+                });
+                words.collect()
+            };
+            let (before, after) = (text(), text());
+            let commands = DIFFERENCES.map(|between| format!("{before}{between}{after}"));
+            assert_no_two_look_the_same(&commands);
+        }
     }
 
     /// The blank rows around a request go before any of it does.

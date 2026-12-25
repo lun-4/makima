@@ -5,7 +5,9 @@ use std::sync::Arc;
 use makima_agent::types::InlineStyle;
 use makima_agent::{SharedBuf, SnapshotLine, SnapshotSpan, SpanStyle};
 use makima_lua_macro::{lua_class, lua_fn};
-use mlua::{AnyUserData, FromLua, Function, Lua, Result as LuaResult, Value as LuaValue};
+use mlua::{
+    AnyUserData, FromLua, Function, Lua, RegistryKey, Result as LuaResult, Value as LuaValue,
+};
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Unexpected, Visitor};
 use serde::ser::SerializeSeq;
@@ -81,14 +83,17 @@ pub(crate) struct BufHandle {
 }
 
 impl BufHandle {
-    fn set_click(&self, f: Function) {
-        self.buf.set_click(Arc::new(f));
+    /// The frontend holds the buf too, so the handler goes there by key: the
+    /// drop of a [`Function`] would wait for the VM.
+    fn set_click(&self, lua: &Lua, f: Function) -> LuaResult<()> {
+        self.buf.set_click(Arc::new(lua.create_registry_value(f)?));
+        Ok(())
     }
 }
 
-pub(crate) fn click_fn(buf: &SharedBuf) -> Option<Function> {
-    let f = buf.click()?.downcast::<Function>().ok()?;
-    Some((*f).clone())
+pub(crate) fn click_fn(lua: &Lua, buf: &SharedBuf) -> Option<Function> {
+    let key = buf.click()?.downcast::<RegistryKey>().ok()?;
+    lua.registry_value(&key).ok()
 }
 
 /// The buf a tool reply or restore return uses as its body: the value
@@ -216,7 +221,7 @@ fn get_lines(lua: &Lua, this: &BufHandle) -> LuaResult<LuaValue> {
 fn on(lua: &Lua, this: &BufHandle, event: String, callback: Function) -> LuaResult<()> {
     match event.as_str() {
         "click" => {
-            this.set_click(callback);
+            this.set_click(lua, callback)?;
             if let Some(task) = lua.app_data_ref::<TaskHandle>() {
                 lock_cell(&task).bufs.track_click(Arc::clone(&this.buf));
             }
@@ -506,6 +511,7 @@ pub fn parse_hex_color(text: &str) -> Option<(u8, u8, u8)> {
 mod tests {
     use super::*;
     use crate::api::util::lua_serde::from_lua;
+    use crate::test_support::HANG_GUARD;
     use test_case::test_case;
 
     const UNKNOWN_FIELD_MSG: &str = "unknown field `fromat`";
@@ -776,21 +782,46 @@ mod tests {
             let ud: mlua::AnyUserData = lua.globals().get("buf").unwrap();
             ud.borrow::<BufHandle>().unwrap().clone()
         };
-        assert!(click_fn(&handle.buf).is_none());
+        assert!(click_fn(&lua, &handle.buf).is_none());
 
         lua.load(r#"buf:on("click", function() return 1 end)"#)
             .exec()
             .unwrap();
-        let first = click_fn(&handle.buf).expect("handler stored in handle slot");
+        let first = click_fn(&lua, &handle.buf).expect("handler stored in handle slot");
 
         lua.load(r#"buf:on("click", function() return 2 end)"#)
             .exec()
             .unwrap();
-        let second = click_fn(&handle.buf).expect("second on() replaces, not removes");
+        let second = click_fn(&lua, &handle.buf).expect("second on() replaces, not removes");
         assert_ne!(
             first.call::<i64>(()).unwrap(),
             second.call::<i64>(()).unwrap()
         );
+    }
+
+    /// The frontend holds the buffers it shows, and lets go of them whenever.
+    #[test]
+    fn a_clickable_buffer_drops_while_lua_is_busy() {
+        let lua = test_lua();
+        set_buf_global(&lua);
+        let handle = lua.globals().get::<AnyUserData>("buf").unwrap();
+        lua.load(r#"buf:on("click", function() end)"#)
+            .exec()
+            .unwrap();
+        let shown = handle.take::<BufHandle>().unwrap();
+        lua.remove_app_data::<BufferStore>();
+
+        let (done, is_done) = flume::bounded(1);
+        let dropped = lua.exec_raw_lua(|_| {
+            std::thread::spawn(move || {
+                assert_eq!(Arc::strong_count(&shown.buf), 1);
+                drop(shown);
+                let _ = done.send(());
+            });
+            is_done.recv_timeout(HANG_GUARD)
+        });
+
+        assert_eq!(dropped, Ok(()));
     }
 
     #[test]

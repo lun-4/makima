@@ -695,6 +695,7 @@ fn event_loop_on<'t>(
     let (internal_tx, internal_rx) = flume::unbounded();
     EventLoop {
         terminal,
+        stop: StopRequest::default(),
         sessions: vec![runtime],
         focused: 0,
         session_picker: false,
@@ -740,7 +741,6 @@ pub(super) fn select_child_chat(event_loop: &mut EventLoop<'_>, child: AgentId, 
                 prompt: None,
                 model: Some(config.model.id.clone()),
                 opts: None,
-                cancel: None,
             }),
             identity: None,
         }),
