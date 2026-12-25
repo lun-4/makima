@@ -1470,6 +1470,111 @@ fn a_thread_that_waits_for_its_copy_outlives_the_daemon() {
     laptop.stop();
 }
 
+/// How often the thread was told `text`.
+fn times_told(machine: &mut Machine, started: &StartedThread, text: &str) -> usize {
+    let read: Records = machine.ask(&Request::ReadThread {
+        machine: started.machine.clone(),
+        thread: started.thread.clone(),
+        after_ord: None,
+    });
+    let records = read.records.iter();
+    records.filter(|(_, record)| record.contains(text)).count()
+}
+
+/// A client that lost its connection cannot know whether the thread is there. It asks again while
+/// the first request is under way, after it, and after the machine's daemon was started anew.
+#[test]
+fn a_thread_started_again_with_its_id_is_there_once() {
+    let (desk, mut laptop) = pair();
+    let new = New {
+        id: Some(MakimaId::generate().to_string()),
+        prompt: Some(PROMPT.to_owned()),
+        ..on(&desk.node)
+    };
+    let mut other = connect(&laptop.home.place, "other");
+    let (first, second) = thread::scope(|scope| {
+        let thread = Box::new(new.clone());
+        let second = scope.spawn(move || other.request(&Request::StartThread { thread }));
+        let first = laptop.start(new.clone()).unwrap();
+        let second: StartedThread = second.join().unwrap().unwrap();
+        (first, second)
+    });
+    assert_eq!(Some(&first.thread), new.id.as_ref());
+    assert_eq!(second, first);
+    desk.home.provider.next_turn().finish(ANSWER);
+    desk.host.wait_idle(&first.thread);
+    assert_eq!(laptop.start(new.clone()).unwrap(), first);
+
+    let Machine {
+        home, host, cli, ..
+    } = desk;
+    drop(cli);
+    host.stop();
+    let mut desk = {
+        let host = Host::start(&home.place);
+        Machine::on(home, host)
+    };
+    assert_eq!(desk.start(new).unwrap(), first);
+    assert_eq!(desk.threads().len(), 1);
+    assert_eq!(times_told(&mut desk, &first, PROMPT), 1);
+    desk.stop();
+    laptop.stop();
+}
+
+/// The daemon stopped after it wrote the thread down and before its worker was there.
+#[test]
+fn a_thread_that_was_about_to_start_goes_on_with_the_next_daemon() {
+    let home = Home::new();
+    let id = MakimaId::generate().to_string();
+    let waiting = json!({
+        "project": null, "cwd": home.place.project(), "model": null, "from": null, "since": 1,
+        "prompts": [PROMPT],
+    });
+    let store = UkaiStore::open(&home.place.ukai()).unwrap();
+    store
+        .set_waiting_thread(&id, Some(&waiting.to_string()))
+        .unwrap();
+    let mut machine = Machine::with(home);
+    let new = New {
+        id: Some(id.clone()),
+        prompt: Some(PROMPT.to_owned()),
+        ..on(&machine.node)
+    };
+    let started = machine.start(new).unwrap();
+    assert_eq!(started.thread, id);
+    machine.home.provider.next_turn().finish(ANSWER);
+    machine.host.wait_idle(&id);
+    assert_eq!(times_told(&mut machine, &started, PROMPT), 1);
+    machine.wait_for("the message to be out", |_| {
+        store.waiting_threads().unwrap().is_empty().then_some(())
+    });
+    machine.stop();
+}
+
+/// Nothing is left of it, so the same id starts it once that works.
+#[test]
+fn a_thread_that_cannot_start_can_be_started_again() {
+    let home = plugins::home();
+    plugins::compose(&home, &plugins::replaced("wrong = 'build'", ""));
+    let store = UkaiStore::open(&home.place.ukai()).unwrap();
+    let mut machine = Machine::with(home);
+    let new = New {
+        id: Some(MakimaId::generate().to_string()),
+        prompt: Some(PROMPT.to_owned()),
+        ..on(&machine.node)
+    };
+    let refused = machine.start(new.clone()).unwrap_err().to_string();
+    assert!(refused.contains("cannot start"), "{refused}");
+    assert!(machine.threads().is_empty());
+    assert!(store.waiting_threads().unwrap().is_empty());
+
+    plugins::compose(&machine.home, &plugins::replaced("", ""));
+    let started = machine.start(new).unwrap();
+    machine.home.provider.next_turn().finish(ANSWER);
+    machine.host.wait_idle(&started.thread);
+    machine.stop();
+}
+
 /// A thread that an earlier daemon began, which stopped before the message `first` was out. The
 /// spawner has these settings from now on.
 fn with_a_message_left(spawner: &str) -> (Machine, String, UkaiStore) {

@@ -11,8 +11,8 @@ pub enum Action {
     Enroll {
         ticket: String,
         name: String,
-        /// Fresh random bytes from the system. The only ones that the core ever needs. They are
-        /// dropped if this ticket was tried with another key before.
+        /// Fresh random bytes from the system. They are dropped if this
+        /// ticket was tried with another key before.
         key: Key,
     },
     /// What other devices call this one from now on.

@@ -288,6 +288,7 @@ mod tests {
     #[test_case(r#"{"type":"relocate","project":"p","path":"/p"}"#)]
     #[test_case(r#"{"type":"watch"}"#)]
     #[test_case(r#"{"type":"start","thread":{"machine":"n","project":null,"cwd":null,"model":"a/b","prompt":"hi","from":null,"confirmed":true}}"#)]
+    #[test_case(r#"{"type":"start","thread":{"id":"i","machine":null,"project":null,"cwd":null,"model":null,"prompt":null,"from":null,"confirmed":false}}"#)]
     #[test_case(r#"{"type":"prompt","thread":"t","text":"hi"}"#)]
     #[test_case(r#"{"type":"stop","thread":"t"}"#)]
     #[test_case(r#"{"type":"delete","thread":"t"}"#)]

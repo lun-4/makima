@@ -339,6 +339,7 @@ fn threads(
                 writeln!(out, "warning: {warning}")?;
             }
             let new = NewThread {
+                id: None,
                 machine: Some(route.machine),
                 project: route.project,
                 model,
