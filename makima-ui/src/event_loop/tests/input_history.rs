@@ -345,8 +345,10 @@ fn plugin_keys_list_filter_recall_and_step() {
                 event_loop.handle_input(Event::Key(key(KeyCode::Char(c))));
             }
             event_loop.handle_input(Event::Key(key(KeyCode::Enter)));
+            // The prompt and the end of the window come over two channels, and
+            // the window takes the keys until it is gone.
             run_until(event_loop, &plugin_actions, |app| {
-                app.input_box.buffer.value() == MATCHED
+                app.input_box.buffer.value() == MATCHED && !app.float_mgr.is_focused()
             });
 
             for (letter, expected) in [('n', NEWEST), ('n', DRAFT), ('p', NEWEST)] {
