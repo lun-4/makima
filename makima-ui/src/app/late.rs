@@ -197,7 +197,7 @@ mod tests {
         let kept = app.session_projection();
         assert_eq!(kept.draft().map(Draft::text), Some(draft.as_str()));
 
-        let told = app.leave_input(true);
+        let told = app.leave_input();
         assert!(!app.is_sending());
         assert_eq!(told.len(), 2);
         assert!(told[0].contains(DELIVERED), "{told:?}");
@@ -222,14 +222,6 @@ mod tests {
         again.restore_resumed_session();
         assert_eq!(again.input_box.buffer.value(), draft);
         assert_eq!(again.input_box.pending_images().len(), 1);
-    }
-
-    #[test]
-    fn what_cannot_be_kept_is_shown() {
-        let mut app = test_app();
-        let _expanded = send(&mut app, TEXT, false);
-        let told = app.leave_input(false).join("\n");
-        assert!(told.contains(TEXT) && told.contains("images: 1"), "{told}");
     }
 
     #[test]

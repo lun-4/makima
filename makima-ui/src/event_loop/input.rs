@@ -85,9 +85,6 @@ impl EventLoop<'_> {
     pub(super) fn handle_input(&mut self, raw: Event) {
         let mut pending = Some(raw);
         while let Some(ev) = pending.take() {
-            if self.leaves_with(&ev) {
-                return;
-            }
             self.sync_plan_forms();
             let (msg, leftover) = self.translate(ev);
             if let Some(msg) = msg {

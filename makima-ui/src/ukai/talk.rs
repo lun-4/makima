@@ -1,0 +1,354 @@
+//! The conversation of a thread, in the panel that every session of makima has. The core says which
+//! items there are; what is unfolded and where the user looks is the panel's.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use makima_config::UiConfig;
+use makima_lua::{WinView, passed_on};
+use makima_providers::ImageSource;
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ukai_core_host::ThreadAction;
+use ukai_core_host::view::{Item, Live, ToolState};
+
+use crate::components::messages::MessagesPanel;
+use crate::components::tool_display::{assistant_prefix, label_prefix, thinking_prefix};
+use crate::components::{DisplayMessage, DisplayRole, IMAGE_PLACEHOLDER, ToolRole, ToolStatus};
+use crate::selection::Selection;
+use crate::theme::ThemesProvider;
+
+pub(super) struct Talk {
+    pub(super) panel: MessagesPanel,
+    /// Where `items` begin in the conversation. Each has one message in the panel.
+    first: usize,
+    items: Vec<Item>,
+    /// Calls whose bodies the core follows.
+    looked: BTreeSet<String>,
+    /// More was asked for, and is not here yet.
+    wants_earlier: bool,
+    /// How many rows were below the top of the view before earlier items came.
+    below: Option<u16>,
+    /// Of pictures that nobody asked for yet: the item, and which of its pictures.
+    wanted: Vec<(u32, u32)>,
+    pictures: BTreeMap<u32, BTreeMap<u32, ImageSource>>,
+    /// The names of calls that the model still writes.
+    pub(super) coming: Vec<String>,
+    pub(super) retry: Option<String>,
+}
+
+impl Talk {
+    pub(super) fn new(config: UiConfig, themes: Arc<dyn ThemesProvider>) -> Self {
+        Self {
+            panel: MessagesPanel::new(config, None, themes),
+            first: 0,
+            items: Vec::new(),
+            looked: BTreeSet::new(),
+            wants_earlier: false,
+            below: None,
+            wanted: Vec::new(),
+            pictures: BTreeMap::new(),
+            coming: Vec::new(),
+            retry: None,
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// The conversation of another agent comes.
+    pub(super) fn clear(&mut self) {
+        self.first = 0;
+        self.items.clear();
+        self.panel.rewrite(0, Vec::new());
+        self.looked.clear();
+        self.wants_earlier = false;
+        self.pictures.clear();
+        self.panel.enable_auto_scroll();
+    }
+
+    /// `items` touch what is there on either side, or are within.
+    pub(super) fn show(&mut self, total: u32, at: u32, items: Vec<Item>) {
+        let (total, at) = (total as usize, at as usize);
+        if self.items.is_empty() {
+            self.first = at;
+        }
+        if at < self.first {
+            let panel = &self.panel;
+            self.below = Some(panel.content_len().saturating_sub(panel.scroll_top()));
+            self.wants_earlier = false;
+            let known = (at + items.len()).saturating_sub(self.first);
+            let known = self.items.split_off(known.min(self.items.len()));
+            self.items.clear();
+            self.first = at;
+            self.write(0, items.into_iter().chain(known).collect());
+            return self.cut(total);
+        }
+        let mut place = at - self.first;
+        let mut items = items.into_iter();
+        while let Some(known) = self.items.get_mut(place) {
+            let Some(item) = items.next() else {
+                return self.cut(total);
+            };
+            match (&item, &*known) {
+                (new, old) if new == old => {}
+                (Item::Tool { call, state, .. }, Item::Tool { call: old, .. }) if call == old => {
+                    let text = text_of(&item);
+                    self.panel.update_call(call, status_of(*state), text);
+                    *known = item;
+                }
+                _ => {
+                    self.items.truncate(place);
+                    self.write(place, [item].into_iter().chain(items).collect());
+                    return self.cut(total);
+                }
+            }
+            place += 1;
+        }
+        self.write(self.items.len(), items.collect());
+        self.cut(total);
+    }
+
+    fn cut(&mut self, total: usize) {
+        let kept = total.saturating_sub(self.first);
+        if kept < self.items.len() {
+            self.items.truncate(kept);
+            self.panel.rewrite(kept, Vec::new());
+        }
+    }
+
+    fn write(&mut self, from: usize, items: Vec<Item>) {
+        self.panel
+            .rewrite(from, items.iter().map(message_of).collect());
+        for (index, item) in items.iter().enumerate() {
+            let at = (self.first + from + index) as u32;
+            if let Item::User { pictures, .. } = item {
+                let pictures = (0..*pictures).map(|picture| (at, picture));
+                self.wanted.extend(pictures);
+            }
+        }
+        self.items.extend(items);
+    }
+
+    pub(super) fn take_wanted(&mut self) -> Vec<(u32, u32)> {
+        std::mem::take(&mut self.wanted)
+    }
+
+    pub(super) fn have_picture(&mut self, (item, picture): (u32, u32), source: ImageSource) {
+        let pictures = self.pictures.entry(item).or_default();
+        pictures.insert(picture, source);
+        let pictures = pictures.values().cloned().collect();
+        if let Some(index) = (item as usize).checked_sub(self.first) {
+            self.panel.set_images(index, pictures);
+        }
+    }
+
+    pub(super) fn live(&mut self, live: &Live) {
+        self.coming.clone_from(&live.coming);
+        self.retry.clone_from(&live.retry);
+        let panel = &mut self.panel;
+        if live.is_anew {
+            panel.streaming_text.clear();
+            panel.streaming_thinking.clear();
+        }
+        let prefix = |of: fn() -> Arc<str>| live.writer.as_deref().map_or_else(of, label_prefix);
+        panel.streaming_text.set_prefix(prefix(assistant_prefix));
+        panel.streaming_thinking.set_prefix(prefix(thinking_prefix));
+        if !live.text.is_empty() {
+            panel.streaming_text.push(&live.text);
+        }
+        if !live.thinking.is_empty() {
+            panel.streaming_thinking.push(&live.thinking);
+        }
+    }
+
+    /// All that a call shows, once it is known.
+    pub(super) fn body(&mut self, call: &str, styled: Option<&str>) {
+        match styled.map(passed_on::body) {
+            Some(Ok(body)) => self.panel.tool_snapshot(call, body, None),
+            Some(Err(error)) => tracing::warn!(%error, "a body cannot be read"),
+            None => {}
+        }
+    }
+
+    /// What the core has to hear of the last frame.
+    pub(super) fn drawn(&mut self) -> Vec<ThreadAction> {
+        let drawn = self.panel.drawn_calls();
+        let new = drawn.filter(|call| !self.looked.contains(*call));
+        let new: Vec<String> = new.map(str::to_owned).collect();
+        self.looked.extend(new.iter().cloned());
+        let looks = new.into_iter().map(|call| ThreadAction::Look {
+            call,
+            is_seen: true,
+        });
+        let mut acts: Vec<ThreadAction> = looks.collect();
+        if self.first > 0 && self.panel.scroll_top() == 0 && !self.wants_earlier {
+            self.wants_earlier = true;
+            acts.push(ThreadAction::Earlier);
+        }
+        acts
+    }
+
+    pub(super) fn draw(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        is_selecting: bool,
+        is_covered: bool,
+    ) {
+        self.panel.view(frame, area, is_selecting, !is_covered);
+        // The user goes on looking at the same row.
+        if let Some(below) = self.below.take() {
+            let top = self.panel.content_len().saturating_sub(below);
+            self.panel.set_scroll_top(top);
+            self.panel.view(frame, area, is_selecting, !is_covered);
+        }
+    }
+
+    pub(super) fn click(&mut self, row: u16, area: Rect) -> Option<ThreadAction> {
+        if let Some((call, line)) = self.panel.call_at(row, area) {
+            let line = line.and_then(|line| u32::try_from(line).ok());
+            let call = call.to_owned();
+            return Some(ThreadAction::Click { call, line });
+        }
+        self.panel.handle_click(row, area);
+        None
+    }
+
+    pub(super) fn selected(&self, selection: &Selection, area: Rect) -> String {
+        self.panel.extract_selection_text(selection, area)
+    }
+
+    pub(super) fn win_view(&self) -> WinView {
+        self.panel.win_view()
+    }
+}
+
+fn status_of(state: ToolState) -> ToolStatus {
+    match state {
+        ToolState::Running => ToolStatus::InProgress,
+        ToolState::Done => ToolStatus::Success,
+        ToolState::Failed => ToolStatus::Error,
+    }
+}
+
+fn text_of(item: &Item) -> String {
+    match item {
+        Item::User { text, pictures } if text.is_empty() && *pictures > 0 => {
+            IMAGE_PLACEHOLDER.to_owned()
+        }
+        Item::User { text, .. }
+        | Item::Agent { text, .. }
+        | Item::Thinking { text, .. }
+        | Item::Note { text, .. } => text.clone(),
+        Item::Tool { header, lines, .. } => {
+            let lines = lines.iter().map(String::as_str);
+            let text: Vec<&str> = [header.as_str()].into_iter().chain(lines).collect();
+            text.join("\n")
+        }
+    }
+}
+
+fn message_of(item: &Item) -> DisplayMessage {
+    let role = match item {
+        Item::User { .. } => DisplayRole::User,
+        Item::Agent { .. } => DisplayRole::Assistant,
+        Item::Thinking { .. } => DisplayRole::Thinking,
+        Item::Note { is_error: true, .. } => DisplayRole::Error,
+        Item::Note { .. } => DisplayRole::Done,
+        Item::Tool {
+            call, name, state, ..
+        } => DisplayRole::Tool(Box::new(ToolRole {
+            id: call.clone(),
+            status: status_of(*state),
+            name: name.as_str().into(),
+        })),
+    };
+    let mut message = DisplayMessage::new(role, text_of(item));
+    if let Item::Agent { writer, .. } | Item::Thinking { writer, .. } = item {
+        message.label = writer.as_deref().map(label_prefix);
+    }
+    message
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::*;
+    use crate::theme::InMemoryThemesProvider;
+
+    fn user(text: &str) -> Item {
+        Item::User {
+            text: text.to_owned(),
+            pictures: 0,
+        }
+    }
+
+    fn call(state: ToolState, line: &str) -> Item {
+        Item::Tool {
+            call: "call".to_owned(),
+            name: "bash".to_owned(),
+            header: "true".to_owned(),
+            state,
+            lines: vec![line.to_owned()],
+            duration_ms: None,
+        }
+    }
+
+    fn talk() -> Talk {
+        let themes = Arc::new(InMemoryThemesProvider::bundled());
+        let mut talk = Talk::new(UiConfig::default(), themes);
+        talk.show(12, 10, vec![user("ten"), call(ToolState::Running, "one")]);
+        talk
+    }
+
+    fn texts(talk: &Talk) -> Vec<&str> {
+        let messages = talk.panel.messages.iter();
+        messages.map(|message| message.text.as_str()).collect()
+    }
+
+    #[test_case(13, 12, vec![user("new")], &["ten", "true\none", "new"] ; "a new one")]
+    #[test_case(12, 11, vec![call(ToolState::Done, "two")], &["ten", "true\ntwo"] ; "a call that ended")]
+    #[test_case(12, 8, vec![user("eight"), user("nine")], &["eight", "nine", "ten", "true\none"] ; "earlier ones")]
+    #[test_case(12, 9, vec![user("nine"), user("other")], &["nine", "other", "true\none"] ; "earlier ones and a change")]
+    #[test_case(11, 11, Vec::new(), &["ten"] ; "a fork")]
+    #[test_case(12, 10, vec![user("other"), user("end")], &["other", "end"] ; "a fork that went on")]
+    fn items_take_their_place(total: u32, at: u32, items: Vec<Item>, expected: &[&str]) {
+        let mut talk = talk();
+        talk.show(total, at, items);
+        assert_eq!(texts(&talk), expected);
+        assert_eq!(talk.items.len(), expected.len());
+    }
+
+    #[test]
+    fn a_call_that_ended_keeps_what_it_shows() {
+        let mut talk = talk();
+        talk.body("call", Some(r#"{"version":1,"lines":[{"spans":[]}]}"#));
+        talk.show(12, 11, vec![call(ToolState::Done, "two")]);
+        let message = &talk.panel.messages[1];
+        assert!(message.render_snapshot.is_some());
+        let DisplayRole::Tool(tool) = &message.role else {
+            panic!("no call");
+        };
+        assert_eq!(tool.status, ToolStatus::Success);
+    }
+
+    #[test]
+    fn live_text_goes_on_until_it_is_void() {
+        let live = |is_anew, text: &str| Live {
+            is_anew,
+            text: text.to_owned(),
+            ..Live::default()
+        };
+        let mut talk = talk();
+        for part in [live(true, "Hel"), live(false, "lo")] {
+            talk.live(&part);
+        }
+        assert_eq!(talk.panel.streaming_text.take_all(), "Hello");
+        talk.live(&live(false, "more"));
+        talk.live(&live(true, ""));
+        assert!(talk.panel.streaming_text.is_empty());
+    }
+}

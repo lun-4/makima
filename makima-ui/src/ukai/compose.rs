@@ -9,19 +9,17 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
-use ukai_core_host::view::{self, NewThread, Placement};
-use ukai_core_host::{NewThreadAction, Written};
+use ukai_core_host::NewThreadAction;
+use ukai_core_host::view::{NewThread, Placement};
 
-use crate::components::input::{InputAction, InputBox, Placeholder};
-use crate::text_buffer::TextBuffer;
+use crate::components::input::{InputAction, Placeholder};
 use crate::theme;
 
+use super::field::{Picked, TextField};
 use super::parts::{Choice, format_size};
 use super::world::World;
 
-const INPUT_ROWS: u32 = 12;
 const LABEL_WIDTH: usize = 10;
-const MAX_CHOICES: usize = 6;
 pub(super) const NO_PROJECT: &str = "no project, an empty folder";
 const DEFAULT_MODEL: &str = "the machine's default";
 const ASKING: &str = "asking the daemon...";
@@ -53,76 +51,31 @@ pub(super) enum Wish {
 }
 
 pub(super) struct Compose {
-    input: InputBox,
+    text: TextField,
     pub(super) field: Field,
-    /// As the core showed it last. The input is ahead of its text.
+    /// As the core showed it last. The text is ahead of it.
     pub(super) form: NewThread,
-    /// What the core knows of the input: its text, and the letters before the caret.
-    written: (String, u32),
-    /// Of the choices for what is being typed.
-    selected: usize,
-    /// The user wants none of them.
-    is_hidden: bool,
 }
 
 impl Compose {
-    pub(super) fn new(form: NewThread) -> Self {
+    pub(super) fn new(form: &NewThread) -> Self {
         let mut compose = Self {
-            input: InputBox::new(Default::default(), INPUT_ROWS),
+            text: TextField::new(),
             field: Field::default(),
             form: NewThread::default(),
-            written: Default::default(),
-            selected: 0,
-            is_hidden: false,
         };
-        compose.replace(&form.field);
-        compose.form = form;
+        compose.update(form);
         compose
     }
 
     pub(super) fn update(&mut self, form: &NewThread) {
-        if form.field.revision != self.form.field.revision {
-            self.replace(&form.field);
-        }
-        if form.choices != self.form.choices {
-            self.selected = 0;
-        }
+        self.text.show(&form.field, &form.choices);
         self.form.clone_from(form);
     }
 
-    fn replace(&mut self, field: &view::Field) {
-        let caret = TextBuffer::char_to_byte(&field.text, field.caret as usize);
-        self.input.edit_input(&field.text, caret);
-        self.written = self.now();
-    }
-
-    fn now(&self) -> (String, u32) {
-        let text = self.input.buffer.value();
-        let before = &text[..self.input.buffer.cursor_byte_offset()];
-        let caret = u32::try_from(before.chars().count()).unwrap_or(u32::MAX);
-        (text, caret)
-    }
-
-    /// Tells the core what was typed, if anything was.
     fn typed(&mut self) -> Option<Wish> {
-        let now = self.now();
-        if now == self.written {
-            return None;
-        }
-        self.is_hidden = false;
-        self.written.clone_from(&now);
-        let (text, caret) = now;
-        Some(Wish::Act(NewThreadAction::Write(Written {
-            revision: self.form.field.revision,
-            text,
-            caret,
-        })))
-    }
-
-    fn choices(&self) -> &[view::Choice] {
-        let choices = self.form.choices.as_slice();
-        let shown = if self.is_hidden { 0 } else { MAX_CHOICES };
-        &choices[..choices.len().min(shown)]
+        let written = self.text.typed()?;
+        Some(Wish::Act(NewThreadAction::Write(written)))
     }
 
     pub(super) fn choose(
@@ -178,7 +131,7 @@ impl Compose {
             return None;
         }
         self.field = Field::Message;
-        self.input.handle_paste(text);
+        self.text.input.handle_paste(text);
         self.typed()
     }
 
@@ -186,27 +139,13 @@ impl Compose {
         if self.form.is_starting {
             return (key.code == KeyCode::Esc).then_some(Wish::Act(NewThreadAction::Close));
         }
-        let choices = self.choices().len();
-        if self.field == Field::Message && choices > 0 {
-            match key.code {
-                KeyCode::Up => {
-                    self.selected = self.selected.saturating_sub(1);
-                    return None;
-                }
-                KeyCode::Down => {
-                    self.selected = (self.selected + 1).min(choices - 1);
-                    return None;
-                }
-                KeyCode::Tab | KeyCode::Enter => {
-                    let choice = self.selected as u32;
-                    return Some(Wish::Act(NewThreadAction::Take { choice }));
-                }
-                KeyCode::Esc => {
-                    self.is_hidden = true;
-                    return None;
-                }
-                _ => {}
-            }
+        if self.field == Field::Message
+            && let Some(picked) = self.text.pick(key)
+        {
+            return match picked {
+                Picked::Moved => None,
+                Picked::Take(choice) => Some(Wish::Act(NewThreadAction::Take { choice })),
+            };
         }
         match key.code {
             KeyCode::Tab => self.field = self.field.step(1),
@@ -219,7 +158,7 @@ impl Compose {
                 _ => {}
             },
             _ => {
-                if let InputAction::Submit(_) = self.input.handle_key(key) {
+                if let InputAction::Submit(_) = self.text.input.handle_key(key) {
                     return Some(Wish::Act(NewThreadAction::Start));
                 }
                 return self.typed();
@@ -242,8 +181,8 @@ impl Compose {
         }
         let notes = Paragraph::new(notes).wrap(Wrap { trim: false });
         let note_rows = notes.line_count(area.width) as u16;
-        let input_rows = self.input.height(area.width);
-        let choice_rows = self.choices().len() as u16;
+        let input_rows = self.text.input.height(area.width);
+        let choice_rows = self.text.choices().len() as u16;
         let [fields, _, note_area, input, choices, _] = Layout::vertical([
             Constraint::Length(3),
             Constraint::Length(1),
@@ -255,7 +194,7 @@ impl Compose {
         .areas(area);
         frame.render_widget(Paragraph::new(self.fields(world)), fields);
         frame.render_widget(notes, note_area);
-        self.input.view(
+        self.text.input.view(
             frame,
             input,
             Placeholder::Suggestion,
@@ -265,20 +204,7 @@ impl Compose {
             "",
             None,
         );
-        let shown = self.choices().iter().enumerate();
-        let rows: Vec<Line> = shown
-            .map(|(index, choice)| {
-                let style = match index == self.selected {
-                    true => t.item_selected,
-                    false => t.item,
-                };
-                Line::from(vec![
-                    Span::styled(format!("  {}", choice.label), style),
-                    Span::styled(format!("  {}", choice.detail), t.tool_dim),
-                ])
-            })
-            .collect();
-        frame.render_widget(Paragraph::new(rows), choices);
+        self.text.draw_choices(frame, choices);
     }
 
     fn fields(&self, world: &World) -> Vec<Line<'static>> {

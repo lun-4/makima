@@ -62,9 +62,14 @@ impl World {
             View::Revocation(revocation) => self.revocation = revocation,
             View::NewThread(form) => self.form = form,
             View::Notice(notice) => return Some(Happened::Notice(notice)),
-            View::Go(Place::Thread { thread }) => return Some(Happened::Started(thread)),
-            // The daemon says what this machine is called, and threads are not opened in the core.
-            View::Name(_) | View::Thread { .. } | View::Go(Place::NewThread) => {}
+            View::Go(Place::Thread { thread }) => return Some(Happened::Go(thread)),
+            View::Go(Place::NewThread) => return Some(Happened::NewThread),
+            View::Thread { thread, part } => {
+                let part = Box::new(part);
+                return Some(Happened::Part { thread, part });
+            }
+            // The daemon says what this machine is called.
+            View::Name(_) => {}
         }
         None
     }

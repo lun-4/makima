@@ -1,19 +1,25 @@
 //! What the screens show and what their keys do, without a daemon.
 
+use std::sync::Arc;
+
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-use makima_storage::{StateDir, now_millis};
+use makima_storage::now_millis;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use serde_json::{Value, json};
 use test_case::test_case;
 use ukai_core_host::view::{
-    self, Contact, Copying, Fate, Machine, MachineChoice, Model, NewThread, Notice, Place,
-    Placement, Project, ProjectCopy, Revocation, StartQuestion, Thread, ThreadState,
+    self, Ask, Contact, Copying, Draft, Fate, Item, Machine, MachineChoice, Model, NewThread,
+    Notice, Place, Placement, Project, ProjectCopy, Queued, Revocation, StartQuestion, Status,
+    Thread, ThreadLink, ThreadPart, ThreadState, Waiting,
 };
 use ukai_core_host::{
-    Action, NewThreadAction, QuestionId, RevokeAction, SourceAnswer, Time, View, Written,
+    Action, ComposeAction, NewThreadAction, PermissionChoice, QuestionId, RevokeAction,
+    SourceAnswer, ThreadAction, Time, View, Written,
 };
 use ukai_protocol::{CopyPlan, EntryInfo, EntryState, Invitation, PluginsInfo};
+
+use crate::theme::InMemoryThemesProvider;
 
 use super::compose::NO_PROJECT;
 use super::home::{ASKING_MODELS, Answer, DAEMON_LOST, Go, Home, LOOKING, NO_DAEMON};
@@ -115,9 +121,9 @@ impl Screen {
     }
 
     fn at(cwd: &str, world: World) -> Self {
-        let state = StateDir::from_path("/nowhere".into());
+        let themes = Arc::new(InMemoryThemesProvider::bundled());
         Self {
-            home: Home::new(state, Shell::played(world), cwd.into()),
+            home: Home::new(Shell::played(world), themes, cwd.into()),
         }
     }
 
@@ -265,15 +271,193 @@ fn a_thread_goes_only_after_a_yes() {
     assert!(!screen.text().contains("Delete the thread?"));
 }
 
-#[test]
-fn a_thread_on_an_offline_machine_does_not_open() {
-    let mut world = world();
-    world.machines[1].is_online = false;
-    world.threads[0].is_online = false;
-    let mut screen = Screen::of(world);
-    assert!(screen.row("fix the tests").contains("offline"));
+/// The thread at the top of the list, on screen and ready.
+fn opened() -> Screen {
+    let mut screen = Screen::of(world());
     screen.key(KeyCode::Enter);
-    assert!(screen.text().contains("desk is offline"));
+    let thread = "one".to_owned();
+    assert_eq!(screen.acted(), [Action::Open { thread }]);
+    screen.part(ThreadPart::Link(ThreadLink::Ready));
+    screen
+}
+
+impl Screen {
+    fn part(&mut self, part: ThreadPart) {
+        let thread = "one".to_owned();
+        self.show(View::Thread { thread, part });
+    }
+
+    /// What the thread was told since the last look.
+    fn told(&mut self) -> Vec<ThreadAction> {
+        let acted = self.acted().into_iter();
+        let acts = acted.filter_map(|action| match action {
+            Action::Thread { thread, act } if thread == "one" => Some(act),
+            _ => None,
+        });
+        acts.collect()
+    }
+}
+
+#[test]
+fn a_thread_shows_what_was_said_and_where_it_is() {
+    let mut screen = opened();
+    let items = vec![
+        Item::User {
+            text: "a question".to_owned(),
+            pictures: 0,
+        },
+        Item::Agent {
+            text: "an answer".to_owned(),
+            writer: None,
+        },
+    ];
+    let (total, at) = (2, 0);
+    screen.part(ThreadPart::Items { total, at, items });
+    let shown = screen.text();
+    for text in ["shop on desk", "Alt+Q", "a question", "an answer"] {
+        assert!(shown.contains(text), "{text}: {shown}");
+    }
+    let since = Time(now_millis());
+    let reason = "desk is offline".to_owned();
+    screen.part(ThreadPart::Link(ThreadLink::Lost { since, reason }));
+    let shown = screen.text();
+    assert!(shown.contains("not connected") && shown.contains("desk is offline"));
+    assert!(shown.contains("an answer"), "{shown}");
+}
+
+#[test]
+fn a_message_is_written_and_sent() {
+    let mut screen = opened();
+    let draft = |revision, text: &str| {
+        ThreadPart::Draft(Draft {
+            field: view::Field {
+                revision,
+                text: text.to_owned(),
+                caret: text.len() as u32,
+            },
+            ..Draft::default()
+        })
+    };
+    screen.part(draft(1, ""));
+    screen.keys("hi");
+    let written = |text: &str| {
+        ThreadAction::Compose(ComposeAction::Write(Written {
+            revision: 1,
+            text: text.to_owned(),
+            caret: text.len() as u32,
+        }))
+    };
+    assert_eq!(screen.told(), [written("h"), written("hi")]);
+    screen.key(KeyCode::Enter);
+    assert_eq!(screen.told(), [ThreadAction::Compose(ComposeAction::Send)]);
+    screen.part(draft(2, ""));
+    screen.key(KeyCode::Up);
+    let recall = ComposeAction::Recall { is_older: true };
+    assert_eq!(screen.told(), [ThreadAction::Compose(recall)]);
+}
+
+#[test_case("y", PermissionChoice::AllowOnce)]
+#[test_case("sy", PermissionChoice::AllowThread)]
+#[test_case("ay", PermissionChoice::AllowProject)]
+#[test_case("Ay", PermissionChoice::AllowAlways)]
+fn a_permission_is_given(keys: &str, choice: PermissionChoice) {
+    let mut screen = opened();
+    screen.part(ThreadPart::Asks(vec![Ask::Permission {
+        id: "ask".to_owned(),
+        from: None,
+        tool: "bash".to_owned(),
+        scope: "rm -r *".to_owned(),
+        choices: Vec::new(),
+    }]));
+    let shown = screen.text();
+    assert!(shown.contains("Permission Required") && shown.contains("rm -r *"));
+    // The core has no answer that denies for good.
+    assert!(!shown.contains("Deny-always"), "{shown}");
+    screen.keys("d");
+    assert!(screen.told().is_empty());
+    screen.keys(keys);
+    let ask = "ask".to_owned();
+    assert_eq!(screen.told(), [ThreadAction::Permit { ask, choice }]);
+}
+
+#[test]
+fn a_question_is_answered() {
+    let mut screen = opened();
+    let option = |label: &str| view::QuestionOption {
+        label: label.to_owned(),
+        description: None,
+    };
+    screen.part(ThreadPart::Asks(vec![Ask::Question {
+        id: "ask".to_owned(),
+        from: None,
+        questions: vec![view::Question {
+            text: "Which way?".to_owned(),
+            takes_many: false,
+            options: vec![option("left"), option("right")],
+        }],
+    }]));
+    assert!(screen.text().contains("Which way?"));
+    screen.key(KeyCode::Down);
+    screen.key(KeyCode::Enter);
+    let ask = "ask".to_owned();
+    let answers = Some(vec![vec!["right".to_owned()]]);
+    assert_eq!(screen.told(), [ThreadAction::Answer { ask, answers }]);
+}
+
+#[test]
+fn what_waits_can_be_deleted_and_edited() {
+    let mut screen = opened();
+    let queued = ["first", "second"].map(|text| Queued {
+        id: text.to_owned(),
+        text: text.to_owned(),
+        pictures: 0,
+        goes_in: Some("goes in later".to_owned()),
+    });
+    screen.part(ThreadPart::Waiting(Waiting {
+        sending: Vec::new(),
+        queued: queued.into(),
+    }));
+    assert!(screen.row("first").contains("goes in later"));
+    screen.keys("/queue");
+    screen.key(KeyCode::Enter);
+    assert!(screen.text().contains("e to edit"));
+    screen.told();
+    screen.key(KeyCode::Down);
+    screen.keys("e");
+    let id = "second".to_owned();
+    assert_eq!(screen.told(), [ThreadAction::EditQueued { id }]);
+    assert!(!screen.text().contains("e to edit"));
+}
+
+/// The first key would otherwise leave a thread that works.
+#[test_case(true, ThreadAction::Stop, 1 ; "that works")]
+#[test_case(false, ThreadAction::Stop, 0 ; "that rests")]
+fn an_interrupt_stops_a_thread_first(is_working: bool, act: ThreadAction, stops: usize) {
+    let mut screen = opened();
+    screen.part(ThreadPart::Status(Status {
+        is_working,
+        failure: None,
+    }));
+    let interrupt = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    screen.home.handle(Event::Key(interrupt));
+    let acted = screen.acted();
+    let stop = |action: &&Action| matches!(action, Action::Thread { act: it, .. } if *it == act);
+    assert_eq!(acted.iter().filter(stop).count(), stops);
+    let is_left = matches!(acted.last(), Some(Action::Leave { .. }));
+    assert_eq!(is_left, !is_working);
+}
+
+#[test]
+fn a_thread_without_its_folder_says_what_brings_it_back() {
+    let mut world = world();
+    world.threads[0].is_read_only = true;
+    let mut screen = Screen::of(world);
+    screen.key(KeyCode::Enter);
+    screen.part(ThreadPart::Link(ThreadLink::ReadOnly));
+    let shown = screen.draw(BIG).join("\n");
+    assert!(shown.contains("Press l to say where it is now"), "{shown}");
+    screen.keys("l");
+    assert!(screen.text().contains("Its new folder there"));
 }
 
 fn lost(reason: &str) -> Contact {

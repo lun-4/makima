@@ -144,7 +144,7 @@ impl EventLoop<'_> {
     /// Lets go of {runtime}'s session, which goes on to be saved and released
     /// off the loop.
     pub(super) fn close(&mut self, mut runtime: SessionRuntime, reason: CloseReason) {
-        for told in runtime.app.leave_input(true) {
+        for told in runtime.app.leave_input() {
             self.focused_app().notify(Notice::warn(told));
         }
         if runtime.ctx.worker.state().is_lost {
@@ -506,9 +506,6 @@ impl EventLoop<'_> {
     /// The tab holds typed prompts from here on, until the replacement lands
     /// or fails; a second replacement meanwhile is refused.
     pub(super) fn request_replacement(&mut self, idx: usize, kind: SessionReplacementKind) {
-        if self.refuses_replacement(idx, &kind) {
-            return;
-        }
         let runtime = &mut self.sessions[idx];
         if let Some(reason) = runtime.app.phase.refusal() {
             return runtime.app.notify(Notice::warn(reason));

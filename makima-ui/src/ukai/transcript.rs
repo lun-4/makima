@@ -25,9 +25,7 @@ pub enum Said {
 }
 
 /// A session as its records tell it.
-pub(super) fn projection(
-    records: &[(u64, String)],
-) -> Result<Arc<SessionJournalSnapshot>, ReplicaError> {
+fn projection(records: &[(u64, String)]) -> Result<Arc<SessionJournalSnapshot>, ReplicaError> {
     let mut replica = JournalReplica::default();
     replica.receive(JournalMessage::Start { after_ord: None })?;
     for (ord, record) in records {

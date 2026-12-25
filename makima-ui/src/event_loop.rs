@@ -48,7 +48,6 @@ mod tests;
 mod toast_timers;
 mod ui_actions;
 mod views;
-mod visit;
 mod wake;
 
 use actions::WakeOperation;
@@ -62,7 +61,6 @@ use spawn::{Greeting, StartWorker, TabCtx};
 use startup::ShownNotices;
 use toast_timers::ToastTimers;
 use views::PublishedViews;
-pub(crate) use visit::{Leaving, Left, Link, OpenedThread, Visit};
 use wake::{InternalEvent, Wake};
 
 /// How long the worker gets to answer for the last input history and settings.
@@ -209,7 +207,7 @@ pub(crate) struct EventLoop<'t> {
     terminal_focused: bool,
     notifier: Option<terminal::TerminalNotifier>,
     start_worker: StartWorker,
-    /// See [`EventLoopParams::daemon`]. A visit asks its daemon itself.
+    /// See [`EventLoopParams::daemon`].
     daemon: Option<LocalDaemon>,
     /// Of the one worker that a test gives all its tabs.
     #[cfg(test)]
@@ -228,8 +226,6 @@ pub(crate) struct EventLoop<'t> {
     starting: Option<Starting>,
     /// When the user, who wants to leave, waits no longer for what was sent.
     leaving_by: Option<Instant>,
-    /// The one tab is a thread of a ukai daemon.
-    visit: Option<Visit>,
 }
 
 /// New workers for a reload, in the order of the tabs they are for.
@@ -353,7 +349,6 @@ impl<'t> EventLoop<'t> {
             reloaded: Reloaded::default(),
             starting: None,
             leaving_by: None,
-            visit: None,
         }
     }
 
@@ -442,8 +437,7 @@ impl<'t> EventLoop<'t> {
             }
             self.forget_reload();
             if let Some(i) = leaving.filter(|_| !self.is_still_sending()) {
-                let reloads = self.visit.is_none()
-                    && self.sessions[i].app.exit_request == ExitRequest::Reload;
+                let reloads = self.sessions[i].app.exit_request == ExitRequest::Reload;
                 let reload = match reloads {
                     true => self.follow_reload(i),
                     false => Reload::Ready,
@@ -659,7 +653,6 @@ impl<'t> EventLoop<'t> {
                 kind,
                 result,
             } => self.handle_session_op(runtime, kind, result),
-            InternalEvent::Leave(to) => self.leave(to),
             InternalEvent::StorageFlash(message) => {
                 self.focused_app().notify(Notice::error(message))
             }
@@ -671,7 +664,7 @@ impl<'t> EventLoop<'t> {
     /// still drain their floats, or a plugin writing to a window nobody is
     /// looking at would lose the output.
     fn tick(&mut self) -> Dirty {
-        let mut dirty = self.follow_visit();
+        let mut dirty = Dirty::NO;
         let now = Instant::now();
         let mut login_actions: Vec<(usize, Vec<Action>)> = Vec::new();
         for (i, rt) in self.sessions.iter_mut().enumerate() {
@@ -816,7 +809,7 @@ impl<'t> EventLoop<'t> {
         let exit = self.sessions[self.focused].app.exit_request;
         let mut unsaved = Vec::new();
         for rt in &mut self.sessions {
-            unsaved.extend(rt.app.leave_input(true));
+            unsaved.extend(rt.app.leave_input());
         }
         let workers = self.live_workers();
         let ended = smol::block_on(join_all(workers.iter().map(|(title, ctx)| async move {

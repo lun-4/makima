@@ -4,50 +4,62 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use std::{env, thread};
+use std::{env, fs};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEventKind};
 use futures_lite::future::{or, pending};
-use makima_storage::{StateDir, now_millis};
+use makima_providers::{ImageMediaType, ImageSource};
+use makima_storage::now_millis;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Margin, Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph, Wrap};
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use smol::Timer;
-use ukai_core_host::view::{Contact, Project, ProjectCopy, StartQuestion, Thread, ThreadState};
-use ukai_core_host::{Action, NewThreadAction, QuestionId, Raw, RevokeAction, SourceAnswer};
+use ukai_core_host::view::{Contact, Project, ProjectCopy, StartQuestion, ThreadState};
+use ukai_core_host::{
+    Action, ComposeAction, NewThreadAction, QuestionId, Raw, RevokeAction, SourceAnswer,
+    ThreadAction,
+};
 use ukai_protocol::{
     Asks, CommandInfo, CopyPlan, EntryState, Invitation, PluginsInfo, Request, ask,
 };
 use unicode_width::UnicodeWidthStr;
 
 use crate::animation::SPINNER_FRAME;
-use crate::clipboard::ClipboardState;
+use crate::clipboard::{ClipboardState, CopyResult};
 use crate::components::keybindings::key;
 use crate::components::list_picker::PickerAction;
 use crate::components::truncate::{ELLIPSIS, ellipsize_end};
 use crate::components::{hint_line, is_alt, is_ctrl};
-use crate::event_loop::{Leaving, Left, Link, OpenedThread, Visit};
-use crate::theme;
+use crate::image::load_clipboard_image;
+use crate::theme::{self, ThemesProvider};
 
 use super::compose::{Compose, Field, Wish};
-use super::daemon::Daemon;
+use super::daemon::ui_config;
 use super::parts::{Above, Choice, Deed, Purpose, Revoking, Rows, Wanted, date, format_size};
-use super::reader::{self, Reader};
-use super::shell::{Away, Happened, NAMELESS, News, Shell};
-use super::transcript::Said;
+use super::shell::{Away, Happened, News, Shell};
+use super::thread::{Edited, Open, Want};
 use super::views::{self, Spot, Tab};
 use super::world::{Remedy, World};
 
 const TITLE: &str = " ukai ";
+/// Of the terminal.
+pub(super) const WINDOW_TITLE: &str = "ukai";
 const UNSENT_TITLE: &str = " What you sent ";
+const NOTICE_TITLE: &str = " Notice ";
 /// Ages are in minutes, the daemon may be gone for a while, and nobody tells when a plugin changed.
 const REFRESH: Duration = Duration::from_secs(1);
-const OPENING: &str = "ukai-open";
-const READING: &str = "Reading the thread...";
+const COPY_AGAIN: &str =
+    "The copy it worked in is gone, so nothing can run here. Press c to copy the project again.";
+const RELOCATE: &str =
+    "The project's folder is gone, so nothing can run here. Press l to say where it is now.";
+const ONLY_READ: &str = "The folder it worked in is gone, so nothing can run here.";
 const FORM_HINTS: &[(&str, &str)] = &[
     ("Enter", "send"),
     ("Tab", "fields"),
@@ -89,10 +101,17 @@ pub(super) enum Answer {
         text: Vec<String>,
     },
     Invitation(Invitation),
-    /// What was said in a thread whose folder is gone.
-    Read {
-        thread: Box<Thread>,
-        said: Vec<Said>,
+    /// One of the pictures of an item of {thread}, if it is there.
+    Picture {
+        thread: String,
+        place: (u32, u32),
+        source: Option<ImageSource>,
+    },
+    /// What came of reading a picture for the message in {thread}, in base64.
+    Attached {
+        thread: String,
+        id: u32,
+        data: Result<String, String>,
     },
     Copy {
         project: String,
@@ -121,30 +140,29 @@ impl Bell {
     }
 }
 
-struct Opening {
-    thread: Thread,
-    link: Arc<Link>,
-    opened: flume::Receiver<Result<OpenedThread, String>>,
-}
-
 pub(super) enum Go {
     Quit,
     Suspend,
-    Visit(Box<Departure>),
+    /// Let the user write {text} in `$EDITOR`, where it is called {name}.
+    Edit {
+        what: Edited,
+        name: String,
+        text: String,
+    },
 }
 
-/// To a thread, with all that its loop needs.
-pub(super) struct Departure {
-    pub(super) thread: Thread,
-    pub(super) opened: OpenedThread,
-    pub(super) visit: Visit,
+/// As the core gives a picture.
+#[derive(Deserialize)]
+struct ShownPicture {
+    r#type: String,
+    data: String,
 }
 
 pub(super) struct Home {
-    state: StateDir,
-    /// Whoever has the core: this, or a task while a thread is on screen.
+    /// Whoever has the core: this, or a task while an editor has the terminal.
     shell: Option<Shell>,
     away: Option<Away>,
+    themes: Arc<dyn ThemesProvider>,
     world: Arc<World>,
     /// Who waits for an answer of the daemon.
     replies: BTreeMap<QuestionId, Reply>,
@@ -159,11 +177,13 @@ pub(super) struct Home {
     /// Boxes of late answers, which wait until the user is done typing.
     held: VecDeque<Above>,
     form: Option<Compose>,
-    reader: Option<Reader>,
+    thread: Option<Open>,
+    /// What the window of the terminal is to be called.
+    title: Option<String>,
+    editing: Option<Go>,
     /// Opens once it can be: it may not be listed yet, or its project may still
     /// be on the way.
     awaited: Option<String>,
-    opening: Option<Opening>,
     /// The last thing to say, and whether it is bad news.
     said: Option<(String, bool)>,
     clipboard: ClipboardState,
@@ -183,14 +203,14 @@ pub(super) enum Wake {
 }
 
 impl Home {
-    pub(super) fn new(state: StateDir, shell: Shell, cwd: PathBuf) -> Self {
+    pub(super) fn new(shell: Shell, themes: Arc<dyn ThemesProvider>, cwd: PathBuf) -> Self {
         let (tell, answers) = flume::unbounded();
         let (bell, rings) = flume::bounded(1);
         Self {
-            state,
             world: shell.world(),
             shell: Some(shell),
             away: None,
+            themes,
             replies: BTreeMap::new(),
             cwd,
             tab: Tab::default(),
@@ -200,9 +220,10 @@ impl Home {
             above: None,
             held: VecDeque::new(),
             form: None,
-            reader: None,
+            thread: None,
+            title: None,
+            editing: None,
             awaited: None,
-            opening: None,
             said: None,
             clipboard: ClipboardState::new(),
             tell,
@@ -239,7 +260,10 @@ impl Home {
             }
         };
         let moves = async {
-            let moving = views::is_moving(&self.world) || self.awaited.is_some();
+            let moving = match &self.thread {
+                Some(thread) => thread.is_moving(),
+                None => views::is_moving(&self.world) || self.awaited.is_some(),
+            };
             Timer::after(if moving { SPINNER_FRAME } else { REFRESH }).await;
             Wake::Look
         };
@@ -271,8 +295,31 @@ impl Home {
         }
         for happened in happened {
             match happened {
-                Happened::Notice(notice) => self.said = Some((notice.text, notice.is_error)),
-                Happened::Started(thread) => self.awaited = Some(thread),
+                Happened::Notice(notice) => {
+                    // More than a line is something to read, or a text that is nowhere else.
+                    if notice.text.trim_end().contains('\n') {
+                        let lines = notice.text.lines().map(str::to_owned).collect();
+                        let text = Some(notice.text.clone());
+                        self.held.push_back(Above::note(NOTICE_TITLE, lines, text));
+                    }
+                    self.said = Some((notice.text, notice.is_error));
+                }
+                Happened::Go(thread) => {
+                    self.leave();
+                    self.awaited = Some(thread);
+                }
+                Happened::NewThread => {
+                    let from = self.thread.as_ref().map(|thread| thread.id.clone());
+                    let from = from.and_then(|id| self.world.thread(&id)?.project.clone());
+                    self.leave();
+                    self.begin(from);
+                }
+                Happened::Part { thread, part } => {
+                    let open = self.thread.as_mut().filter(|open| open.id == thread);
+                    if let Some(open) = open {
+                        open.take(*part);
+                    }
+                }
                 Happened::Answer { question, answer } => {
                     if let Some(reply) = self.replies.remove(&question) {
                         self.take(reply(answer));
@@ -281,6 +328,82 @@ impl Home {
             }
         }
         self.show_held();
+        self.follow_thread();
+    }
+
+    /// Does what the thread on screen wants.
+    fn follow_thread(&mut self) {
+        let Some(thread) = &mut self.thread else {
+            return;
+        };
+        let id = thread.id.clone();
+        for want in thread.take_wants() {
+            self.fulfil(&id, want);
+        }
+    }
+
+    fn fulfil(&mut self, thread: &str, want: Want) {
+        let thread = thread.to_owned();
+        match want {
+            Want::Act(act) => self.act(Action::Thread { thread, act }),
+            Want::Leave => self.leave(),
+            Want::Title(title) => self.title = Some(title),
+            Want::Edit { what, name, text } => self.editing = Some(Go::Edit { what, name, text }),
+            Want::Copy(text) => self.copy_text(&text),
+            Want::Keep { title, text } => {
+                let lines = text.lines().map(str::to_owned).collect();
+                self.show(Above::note(title, lines, Some(text)));
+            }
+            Want::Picture(item, picture) => {
+                let of = thread.clone();
+                self.question(
+                    |question| Action::Thread {
+                        thread,
+                        act: ThreadAction::Picture {
+                            question,
+                            item,
+                            picture,
+                        },
+                    },
+                    move |answer| Answer::Picture {
+                        thread: of,
+                        place: (item, picture),
+                        source: answer.ok().and_then(|answer| picture_of(&answer)),
+                    },
+                );
+            }
+            Want::Read(id, path) => self.read(thread, id, move || {
+                let bytes = fs::read(path).map_err(|error| error.to_string())?;
+                Ok(BASE64.encode(bytes))
+            }),
+            Want::ReadClipboard(id) => self.read(thread, id, || {
+                load_clipboard_image().map(|image| image.data.to_string())
+            }),
+        }
+    }
+
+    /// Reads a picture off this thread.
+    fn read(
+        &self,
+        thread: String,
+        id: u32,
+        read: impl FnOnce() -> Result<String, String> + Send + 'static,
+    ) {
+        let (tell, bell) = (self.tell.clone(), self.bell.clone());
+        let reads = async move {
+            let data = smol::unblock(read).await;
+            let _ = tell.send(Answer::Attached { thread, id, data });
+            bell.ring();
+        };
+        smol::spawn(reads).detach();
+    }
+
+    fn copy_text(&mut self, text: &str) {
+        match self.clipboard.copy_text(text) {
+            Ok(CopyResult::Copied) => self.say("Copied"),
+            Ok(CopyResult::Noop) => {}
+            Err(error) => self.complain(error),
+        }
     }
 
     fn plugins(&self) -> &PluginsInfo {
@@ -292,15 +415,6 @@ impl Home {
         if self.tab == Tab::Plugins && self.world.is_connected() && !is_fresh {
             self.plugins_asked = Some(Instant::now());
             self.ask(ask::ListPlugins {}, Answer::Plugins);
-        }
-    }
-
-    /// How threads are reached.
-    fn daemon(&self) -> Daemon {
-        let this = self.world.this();
-        Daemon {
-            state: self.state.clone(),
-            client: this.map_or_else(|| NAMELESS.to_owned(), |this| this.name.clone()),
         }
     }
 
@@ -362,7 +476,8 @@ impl Home {
         }
         self.show_held();
         self.open_awaited();
-        self.go()
+        self.follow_thread();
+        self.editing.take()
     }
 
     #[cfg(test)]
@@ -371,7 +486,7 @@ impl Home {
     }
 
     #[cfg(test)]
-    pub(super) fn selected_thread(&self) -> Option<&Thread> {
+    pub(super) fn selected_thread(&self) -> Option<&ukai_core_host::view::Thread> {
         self.world.threads.get(self.selected())
     }
 
@@ -383,7 +498,6 @@ impl Home {
             list.follow(&before, &views::keys(&world, plugins, tab));
         }
         self.world = world;
-        self.follow_reader();
         self.follow_form();
         self.follow_above();
     }
@@ -391,7 +505,7 @@ impl Home {
     fn follow_form(&mut self) {
         match (&self.world.form, &mut self.form) {
             (Some(form), Some(shown)) => shown.update(form),
-            (Some(form), None) => self.form = Some(Compose::new(form.clone())),
+            (Some(form), None) => self.form = Some(Compose::new(form)),
             (None, Some(_)) => {
                 self.form = None;
                 self.above = None;
@@ -422,77 +536,46 @@ impl Home {
         }
     }
 
-    /// The thread on screen goes on once its folder is back.
-    fn follow_reader(&mut self) {
-        let Some(reader) = &mut self.reader else {
+    /// Back to the list, where the thread is selected.
+    fn leave(&mut self) {
+        let Some(Open { id: thread, .. }) = self.thread.take() else {
             return;
         };
-        let Some(thread) = self.world.thread(&reader.thread.id) else {
-            self.reader = None;
-            return;
-        };
-        reader.thread = thread.clone();
-        if thread.is_online && !thread.is_read_only {
-            self.awaited = Some(thread.id.clone());
-            self.reader = None;
-        }
-    }
-
-    fn go(&mut self) -> Option<Go> {
-        let opened = self.opening.as_ref()?.opened.try_recv();
-        let result = match opened {
-            Ok(result) => result,
-            Err(flume::TryRecvError::Empty) => return None,
-            Err(flume::TryRecvError::Disconnected) => Err("it could not be opened".to_owned()),
-        };
-        let Opening { thread, link, .. } = self.opening.take()?;
-        match result {
-            Ok(opened) => {
-                let (away, news) = self.shell.take()?.go_on_beside(thread.id.clone());
-                self.away = Some(away);
-                let (daemon, id) = (self.daemon(), thread.id.clone());
-                let visit = Visit {
-                    link,
-                    place: self.world.place_of(&thread),
-                    news,
-                    ask_daemon: Arc::new(move |request| daemon.answer(&id, request)),
-                    leaving: Leaving::default(),
-                };
-                self.said = None;
-                Some(Go::Visit(Box::new(Departure {
-                    thread,
-                    opened,
-                    visit,
-                })))
-            }
-            Err(error) => {
-                self.complain(error);
-                None
-            }
-        }
-    }
-
-    /// The user is back from {thread}.
-    pub(super) fn come_back(&mut self, thread: &Thread, left: Left) {
-        self.shell = self.away.take().map(Away::end);
+        self.title = Some(WINDOW_TITLE.to_owned());
         self.tab = Tab::Threads;
-        self.follow_core();
         let keys = views::keys(&self.world, self.plugins(), Tab::Threads);
-        if let Some(at) = keys.iter().position(|id| *id == thread.id) {
+        if let Some(at) = keys.iter().position(|id| *id == thread) {
             self.list().select(at, keys.len());
         }
-        match (left.to, left.ended) {
-            (_, Some(ended)) => self.complain(ended),
-            (Leaving::ToThreads, None) => {}
-            (Leaving::NewThread, None) => self.begin(thread.project.clone()),
-            (Leaving::Thread(id), None) => self.awaited = Some(id),
-            (Leaving::Again, None) => self.awaited = Some(thread.id.clone()),
+        self.act(Action::Leave { thread });
+    }
+
+    /// The core goes on while an editor has the terminal.
+    pub(super) fn go_away(&mut self) {
+        self.away = self.shell.take().map(Shell::go_on);
+    }
+
+    pub(super) fn come_back(&mut self, what: Edited, text: Result<String, String>) {
+        self.shell = self.away.take().map(Away::end);
+        if let Err(error) = &text {
+            self.complain(error.clone());
         }
-        if !left.unsent.is_empty() {
-            let text = left.unsent.join("\n\n");
-            let lines = text.lines().map(str::to_owned).collect();
-            self.note(UNSENT_TITLE.to_owned(), lines, Some(text));
+        if let Some(thread) = &mut self.thread {
+            thread.was_edited(what, text);
         }
+        self.follow_core();
+    }
+
+    pub(super) fn take_title(&mut self) -> Option<String> {
+        self.title.take()
+    }
+
+    /// After every frame.
+    pub(super) fn drawn(&mut self) {
+        if let Some(thread) = &mut self.thread {
+            thread.drawn();
+        }
+        self.follow_thread();
     }
 
     fn open_awaited(&mut self) {
@@ -509,76 +592,33 @@ impl Home {
                 let text = format!("{reason}. Press m: the next message tries again");
                 self.complain(text);
             }
-            _ => self.open(thread),
+            _ => self.open(thread.id),
         }
         self.awaited = None;
     }
 
-    fn open(&mut self, thread: Thread) {
-        if !thread.is_online {
-            let machine = self.world.machine(&thread.machine).to_owned();
-            return self.complain(format!(
-                "{machine} is offline, and the thread's history is there"
-            ));
-        }
-        if thread.is_read_only {
-            return self.read(thread);
-        }
-        let (tell, opened) = flume::bounded(1);
-        let link = Arc::<Link>::default();
-        let (daemon, bell) = (self.daemon(), self.bell.clone());
-        let (known, connection) = (thread.clone(), Arc::clone(&link));
-        let opens = move || {
-            // Nobody waits for it when the user went back meanwhile.
-            let _ = tell.send(daemon.open(&known, connection));
-            bell.ring();
-        };
-        if let Err(error) = thread::Builder::new().name(OPENING.to_owned()).spawn(opens) {
-            return self.complain(error.to_string());
-        }
-        self.opening = Some(Opening {
-            thread,
-            link,
-            opened,
-        });
+    fn open(&mut self, thread: String) {
+        self.said = None;
+        let themes = Arc::clone(&self.themes);
+        self.thread = Some(Open::new(thread.clone(), ui_config(), themes));
+        self.act(Action::Open { thread });
     }
 
-    /// Shows what was said in a thread that cannot run.
-    fn read(&mut self, thread: Thread) {
-        self.say(READING);
-        let (daemon, tell, bell) = (self.daemon(), self.tell.clone(), self.bell.clone());
-        let reads = move || {
-            let _ = tell.send(match daemon.read(&thread) {
-                Ok(said) => Answer::Read {
-                    thread: Box::new(thread),
-                    said,
-                },
-                Err(error) => Answer::Failed(error),
-            });
-            bell.ring();
-        };
-        if let Err(error) = thread::Builder::new().name(OPENING.to_owned()).spawn(reads) {
-            self.complain(error.to_string());
-        }
-    }
-
-    fn reader_key(&mut self, key: KeyEvent) {
-        let Some(reader) = &mut self.reader else {
-            return;
-        };
-        if reader.handle_key(key) {
-            return;
-        }
+    /// Whether the key brings back the folder of the thread on screen.
+    fn remedy_key(&mut self, key: KeyEvent) -> bool {
         let world = Arc::clone(&self.world);
-        let machine = reader.thread.machine.clone();
-        match (key.code, world.remedy(&reader.thread)) {
-            (KeyCode::Esc | KeyCode::Char('q'), _) => self.reader = None,
+        let open = self.thread.as_ref().filter(|open| open.is_read_only());
+        let Some(thread) = open.and_then(|open| world.thread(&open.id)) else {
+            return false;
+        };
+        match (key.code, world.remedy(thread)) {
             (KeyCode::Char('c'), Some(Remedy::CopyAgain(project))) => {
-                self.copy(project.id.clone(), machine, None);
+                self.copy(project.id.clone(), thread.machine.clone(), None);
             }
             (KeyCode::Char('l'), Some(Remedy::Relocate(project))) => self.ask_where(project),
-            _ => {}
+            _ => return false,
         }
+        true
     }
 
     fn ask_where(&mut self, project: &Project) {
@@ -628,20 +668,31 @@ impl Home {
         request: impl Asks<T>,
         then: impl FnOnce(Result<T, String>) -> Answer + 'static,
     ) {
-        let Some(shell) = &mut self.shell else {
-            return;
-        };
         let (method, params) = match wire(&request.into_request()) {
             Ok(wire) => wire,
             Err(error) => return self.complain(error.to_string()),
         };
-        let question = shell.ask(method, params);
-        let reply = move |answer: Result<Raw, String>| {
+        let act = |question| Action::Ask {
+            question: Some(question),
+            method,
+            params,
+        };
+        self.question(act, move |answer| {
             let read = |answer: Raw| serde_json::from_str(answer.text());
             then(answer.and_then(|answer| read(answer).map_err(|error| error.to_string())))
-        };
-        self.replies.insert(question, Box::new(reply));
-        self.follow_core();
+        });
+    }
+
+    fn question(
+        &mut self,
+        act: impl FnOnce(QuestionId) -> Action,
+        reply: impl FnOnce(Result<Raw, String>) -> Answer + 'static,
+    ) {
+        if let Some(shell) = &mut self.shell {
+            let question = shell.question(act);
+            self.replies.insert(question, Box::new(reply));
+            self.follow_core();
+        }
     }
 
     pub(super) fn take(&mut self, answer: Answer) {
@@ -653,10 +704,22 @@ impl Home {
                 self.said = None;
                 self.show(Above::Invite(invitation));
             }
-            Answer::Read { thread, said } => {
-                self.said = None;
-                self.reader = Some(Reader::new(*thread, said));
-                self.follow_reader();
+            Answer::Picture {
+                thread,
+                place,
+                source,
+            } => {
+                let open = self.thread.as_mut().filter(|open| open.id == thread);
+                if let Some((open, source)) = open.zip(source) {
+                    open.have_picture(place, source);
+                }
+            }
+            Answer::Attached { thread, id, data } => {
+                let act = ThreadAction::Compose(match data {
+                    Ok(data) => ComposeAction::Attached { id, data },
+                    Err(reason) => ComposeAction::Unreadable { id, reason },
+                });
+                self.act(Action::Thread { thread, act });
             }
             Answer::Copy { project, to, plan } => self.copy_planned(project, to, plan),
             Answer::Plugins(Ok(plugins)) => {
@@ -1043,6 +1106,9 @@ impl Home {
     }
 
     pub(super) fn handle(&mut self, event: Event) -> Option<Go> {
+        if self.above.is_none() && self.thread.is_some() {
+            return self.handle_in_thread(event);
+        }
         match event {
             Event::Key(key) if key.kind == KeyEventKind::Press => return self.handle_key(key),
             Event::Paste(text) => match (&mut self.above, &mut self.form) {
@@ -1058,16 +1124,6 @@ impl Home {
                 }
                 _ => {}
             },
-            Event::Mouse(mouse) if self.above.is_none() && self.reader.is_some() => {
-                let rows = match mouse.kind {
-                    MouseEventKind::ScrollUp => -WHEEL_ROWS,
-                    MouseEventKind::ScrollDown => WHEEL_ROWS,
-                    _ => 0,
-                };
-                if let Some(reader) = &mut self.reader {
-                    reader.scroll(rows as i32);
-                }
-            }
             Event::Mouse(mouse) if self.above.is_none() && self.form.is_none() => {
                 let position = Position::new(mouse.column, mouse.row);
                 self.handle_mouse(mouse.kind, position);
@@ -1075,6 +1131,25 @@ impl Home {
             _ => {}
         }
         None
+    }
+
+    fn handle_in_thread(&mut self, event: Event) -> Option<Go> {
+        if let Event::Key(key) = event
+            && key.kind == KeyEventKind::Press
+        {
+            if key::SUSPEND.matches(key) {
+                return Some(Go::Suspend);
+            }
+            self.said = None;
+            if self.remedy_key(key) {
+                return None;
+            }
+        }
+        if let Some(thread) = &mut self.thread {
+            thread.handle(event);
+        }
+        self.follow_thread();
+        self.editing.take()
     }
 
     fn handle_mouse(&mut self, kind: MouseEventKind, position: Position) {
@@ -1105,9 +1180,8 @@ impl Home {
         if !self.world.is_connected() {
             return (quits || key.code == KeyCode::Char('q')).then_some(Go::Quit);
         }
-        if self.opening.is_some() || self.awaited.is_some() {
+        if self.awaited.is_some() {
             if quits || key.code == KeyCode::Esc {
-                self.opening = None;
                 self.awaited = None;
             }
             return None;
@@ -1118,14 +1192,6 @@ impl Home {
                 false => form.handle_key(key),
             };
             self.grant(wish);
-            return None;
-        }
-        if self.reader.is_some() {
-            if quits {
-                self.reader = None;
-            } else {
-                self.reader_key(key);
-            }
             return None;
         }
         self.said = None;
@@ -1229,10 +1295,7 @@ impl Home {
             },
             Some(Above::Invite(invitation)) => {
                 if key.code == KeyCode::Char('c') {
-                    match self.clipboard.copy_text(&invitation.command()) {
-                        Ok(_) => self.say("Copied"),
-                        Err(error) => self.complain(error),
-                    }
+                    self.copy_text(&invitation.command());
                 }
                 if key.code != KeyCode::Enter {
                     self.above = Some(Above::Invite(invitation));
@@ -1244,10 +1307,7 @@ impl Home {
                 copies,
             }) => {
                 if let Some(copied) = copies.as_ref().filter(|_| key.code == KeyCode::Char('c')) {
-                    match self.clipboard.copy_text(copied) {
-                        Ok(_) => self.say("Copied"),
-                        Err(error) => self.complain(error),
-                    }
+                    self.copy_text(copied);
                 }
                 if key.code != KeyCode::Enter {
                     self.note(title, text, copies);
@@ -1361,6 +1421,13 @@ impl Home {
         let t = theme::current();
         let area = frame.area();
         frame.render_widget(Block::default().style(Style::new().bg(t.background)), area);
+        if self.thread.is_some() && self.world.fault.is_none() {
+            self.draw_thread(frame, area);
+            if let Some(above) = &mut self.above {
+                above.draw(frame, area);
+            }
+            return;
+        }
         let [head, _, body, said, hints] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
@@ -1376,16 +1443,41 @@ impl Home {
             .said
             .as_ref()
             .map(|(text, is_bad)| (text.as_str(), *is_bad));
-        if let Some((text, is_bad)) = waits.or(last) {
-            let style = if is_bad { t.error } else { t.item_desc };
-            let text = format!(" {}", text.replace('\n', " "));
-            let text = ellipsize_end(&text, usize::from(said.width), ELLIPSIS).into_owned();
-            let line = Line::styled(text, style);
-            frame.render_widget(Paragraph::new(line), said);
+        if let Some(last) = waits.or(last) {
+            draw_said(frame, said, last);
         }
         frame.render_widget(Paragraph::new(hint_line(shown)), hints);
         if let Some(above) = &mut self.above {
             above.draw(frame, area);
+        }
+    }
+
+    fn draw_thread(&mut self, frame: &mut Frame, area: Rect) {
+        let t = theme::current();
+        let world = Arc::clone(&self.world);
+        let Some(open) = &mut self.thread else {
+            return;
+        };
+        let known = world.thread(&open.id);
+        let why = known.filter(|_| open.is_read_only()).map(|thread| {
+            let why = match world.remedy(thread) {
+                Some(Remedy::CopyAgain(_)) => COPY_AGAIN,
+                Some(Remedy::Relocate(_)) => RELOCATE,
+                None => ONLY_READ,
+            };
+            let why = format!("{}: {why}", thread.cwd);
+            Paragraph::new(Line::styled(why, t.todo_in_progress)).wrap(Wrap { trim: false })
+        });
+        let place = known.map_or_else(String::new, |thread| world.place_of(thread));
+        let [body, said] = Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(u16::from(self.said.is_some())),
+        ])
+        .areas(area);
+        open.tick();
+        open.draw(frame, body, &place, why);
+        if let Some((text, is_bad)) = &self.said {
+            draw_said(frame, said, (text, *is_bad));
         }
     }
 
@@ -1461,11 +1553,6 @@ impl Home {
                 return LEAVE_HINTS;
             }
         }
-        if let Some(opening) = &self.opening {
-            let place = world.place_of(&opening.thread);
-            page(frame, area, "Opening the thread...", &[&place]);
-            return OPEN_HINTS;
-        }
         if let Some(id) = &self.awaited {
             let thread = world.thread(id);
             let state = thread.map(|thread| {
@@ -1491,10 +1578,6 @@ impl Home {
         if let Some(form) = &mut self.form {
             form.draw(frame, area, &world);
             return FORM_HINTS;
-        }
-        if let Some(reader) = &mut self.reader {
-            reader.draw(frame, area, &world);
-            return reader::HINTS;
         }
         let mut notes: Vec<Line> = Vec::new();
         if let Some(warning) = &world.warning {
@@ -1552,6 +1635,20 @@ impl Home {
         self.list().draw(frame, list, rows);
         self.tab.hints()
     }
+}
+
+fn draw_said(frame: &mut Frame, area: Rect, (text, is_bad): (&str, bool)) {
+    let t = theme::current();
+    let style = if is_bad { t.error } else { t.item_desc };
+    let text = format!(" {}", text.replace('\n', " "));
+    let text = ellipsize_end(&text, usize::from(area.width), ELLIPSIS).into_owned();
+    frame.render_widget(Paragraph::new(Line::styled(text, style)), area);
+}
+
+fn picture_of(answer: &Raw) -> Option<ImageSource> {
+    let ShownPicture { r#type, data } = serde_json::from_str(answer.text()).ok()?;
+    let media_type = ImageMediaType::from_mime(&r#type)?;
+    Some(ImageSource::new(media_type, data.into()))
 }
 
 const SOURCES: &str = " Copy from another copy? It may be older or differ ";

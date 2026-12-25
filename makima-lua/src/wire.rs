@@ -26,6 +26,7 @@ mod input;
 #[cfg(test)]
 mod input_tests;
 mod link;
+pub mod passed_on;
 mod patience;
 mod port;
 #[cfg(test)]
@@ -234,34 +235,25 @@ impl Frontend {
         })
     }
 
-    /// Like [`Self::connect`], through {passage}. This frontend never gives the
-    /// worker up: while the passage is closed, every call that wants an answer
-    /// fails at once.
-    pub fn through(passage: Arc<dyn Passage>) -> io::Result<Self> {
-        Self::through_within(passage, WireLimits::default())
-    }
-
-    /// Like [`Self::through`], but gives the worker up once {gone} closes while
-    /// there is no connection to it.
-    pub fn through_until(
+    /// Like [`Self::connect`], through {passage}. While the passage is closed,
+    /// every call that wants an answer fails at once. The worker is given up
+    /// once {gone} closes meanwhile.
+    pub fn through(
         passage: Arc<dyn Passage>,
         gone: flume::Receiver<Infallible>,
     ) -> io::Result<Self> {
-        Self::reach(Dialer {
-            way: Way::Passage(passage),
-            limits: WireLimits::default(),
-            gone: Some(gone),
-        })
+        Self::through_within(passage, Some(gone), WireLimits::default())
     }
 
     pub(crate) fn through_within(
         passage: Arc<dyn Passage>,
+        gone: Option<flume::Receiver<Infallible>>,
         limits: WireLimits,
     ) -> io::Result<Self> {
         Self::reach(Dialer {
             way: Way::Passage(passage),
             limits,
-            gone: None,
+            gone,
         })
     }
 

@@ -1,7 +1,7 @@
 //! Gives the core what happens and carries out what it says, as `ukai-core/src/lib.rs` asks of a
 //! shell. The screens have it on their own thread, so what the core shows is on screen before the
-//! next key: a field that both write into never loses one. While a thread is on screen, a task has
-//! it ([`Away`]).
+//! next key: a field that both write into never loses one. While another program has the terminal, a
+//! task has it ([`Away`]).
 //!
 //! A core that ends is begun anew from what was saved. One that ends too often stays down, and the
 //! screens say why.
@@ -21,7 +21,7 @@ use makima_storage::{StateDir, StorageError, atomic_write_owner_only, now_millis
 use smol::net::TcpStream;
 use smol::{Task, Timer, block_on};
 use ukai_client::{ClientError, find};
-use ukai_core_host::view::Notice;
+use ukai_core_host::view::{Notice, ThreadPart};
 use ukai_core_host::{
     Action, Effect, Fault, Host, Input, QuestionId, Raw, SaveId, Screen, Start, StreamId, Time, Via,
 };
@@ -45,7 +45,14 @@ const NOT_RUNNING: &str = "the core of ukai does not run";
 pub(super) enum Happened {
     Notice(Notice),
     /// This thread is to be on screen.
-    Started(String),
+    Go(String),
+    /// So is the form.
+    NewThread,
+    /// Of a thread that is open.
+    Part {
+        thread: String,
+        part: Box<ThreadPart>,
+    },
     Answer {
         question: QuestionId,
         answer: Result<Raw, String>,
@@ -67,6 +74,8 @@ struct Save {
     id: SaveId,
     slot: String,
     text: Option<String>,
+    /// What this makima read or wrote there last.
+    known: Option<String>,
     news: Sender<News>,
 }
 
@@ -84,6 +93,8 @@ struct Session {
     heard: Receiver<News>,
     streams: BTreeMap<StreamId, Stream>,
     questions: BTreeSet<QuestionId>,
+    /// How many saves are not answered yet.
+    saving: usize,
 }
 
 impl Session {
@@ -97,6 +108,7 @@ impl Session {
             heard,
             streams: BTreeMap::new(),
             questions: BTreeSet::new(),
+            saving: 0,
         })
     }
 
@@ -118,8 +130,10 @@ impl Session {
     }
 
     fn handle(&mut self, input: &Input, steady: Duration) -> Result<Vec<Effect>, Fault> {
-        if *input == Input::Tick {
-            self.wake_at = None;
+        match input {
+            Input::Tick => self.wake_at = None,
+            Input::Saved { .. } => self.saving -= 1,
+            _ => {}
         }
         let steady_ms = u64::try_from(steady.as_millis()).unwrap_or(u64::MAX);
         self.now = self.host.now(now_millis(), steady_ms)?;
@@ -150,16 +164,20 @@ pub(super) struct Shell {
     saves: Sender<Save>,
     saver: Task<()>,
     last_question: u32,
+    /// The thread on screen, which the next core has to open as well.
+    open: Option<String>,
     world: Arc<World>,
     happened: Vec<Happened>,
 }
 
 impl Shell {
     /// Starts the core on a thread, and follows the daemon from then on.
-    pub(super) fn start(state: StateDir) -> io::Result<Self> {
+    /// `appearance` is how tools are drawn here.
+    pub(super) fn start(state: StateDir, appearance: Raw) -> io::Result<Self> {
         let (begun, starting) = flume::bounded(1);
         let mut shell = Self::with(state.clone(), Core::Starting(starting));
         let mut start = shell.start.clone();
+        start.screen.appearance = appearance;
         thread::Builder::new()
             .name(STARTER.to_owned())
             .spawn(move || {
@@ -190,7 +208,7 @@ impl Shell {
                 screen: Screen {
                     name: NAMELESS.to_owned(),
                     needs_relay: false,
-                    is_rich: false,
+                    is_rich: true,
                     appearance: Raw::default(),
                 },
             },
@@ -200,6 +218,7 @@ impl Shell {
             saves,
             saver,
             last_question: 0,
+            open: None,
             world: Arc::default(),
             happened: Vec::new(),
         }
@@ -242,6 +261,11 @@ impl Shell {
     }
 
     pub(super) fn act(&mut self, action: Action) {
+        match &action {
+            Action::Open { thread } => self.open = Some(thread.clone()),
+            Action::Leave { .. } => self.open = None,
+            _ => {}
+        }
         #[cfg(test)]
         if let Core::Played(acted) = &mut self.core {
             return acted.push(action);
@@ -249,8 +273,8 @@ impl Shell {
         self.give(Input::Act(action));
     }
 
-    /// Asks the daemon. [`Happened::Answer`] has what it says.
-    pub(super) fn ask(&mut self, method: String, params: Raw) -> QuestionId {
+    /// Does something that [`Happened::Answer`] answers.
+    pub(super) fn question(&mut self, act: impl FnOnce(QuestionId) -> Action) -> QuestionId {
         self.last_question += 1;
         let question = QuestionId(self.last_question);
         match &mut self.core {
@@ -264,11 +288,7 @@ impl Shell {
             #[cfg(test)]
             Core::Played(_) => {}
         }
-        self.act(Action::Ask {
-            question: Some(question),
-            method,
-            params,
-        });
+        self.act(act(question));
         question
     }
 
@@ -281,6 +301,9 @@ impl Shell {
             self.give(Input::Token(token));
         }
         self.give(Input::Awake);
+        if let Some(thread) = self.open.clone() {
+            self.give(Input::Act(Action::Open { thread }));
+        }
     }
 
     fn ended(&mut self, fault: &Fault) {
@@ -349,14 +372,16 @@ impl Shell {
                 }
             }
             Effect::Save { save, slot, text } => {
-                match &text {
+                let known = match &text {
                     Some(text) => self.start.stored.insert(slot.clone(), text.clone()),
                     None => self.start.stored.remove(&slot),
                 };
+                session.saving += 1;
                 let _ = self.saves.send(Save {
                     id: save,
                     slot,
                     text,
+                    known,
                     news: session.news.clone(),
                 });
             }
@@ -389,10 +414,9 @@ impl Shell {
         None
     }
 
-    /// Goes on while `thread` is on screen, and tells it the news of all others.
-    pub(super) fn go_on_beside(mut self, thread: String) -> (Away, Receiver<String>) {
+    /// Goes on while nobody looks.
+    pub(super) fn go_on(mut self) -> Away {
         let (back, over) = flume::bounded::<Infallible>(0);
-        let (told, news) = flume::unbounded();
         let shell = smol::spawn(async move {
             loop {
                 let heard = {
@@ -402,26 +426,26 @@ impl Shell {
                     };
                     over.or(async { Some(self.heard().await) }).await
                 };
-                let Some(heard) = heard else {
-                    return self;
-                };
-                self.hear(heard);
-                self.happened.retain(|happened| {
-                    let Happened::Notice(notice) = happened else {
-                        return true;
-                    };
-                    if notice.thread.as_ref() != Some(&thread) {
-                        let _ = told.send(notice.text.clone());
-                    }
-                    false
-                });
+                match heard {
+                    Some(heard) => self.hear(heard),
+                    None => return self,
+                }
             }
         });
-        (Away { back, shell }, news)
+        Away { back, shell }
     }
 
     /// Whatever was typed is on the disk after this.
-    pub(super) fn close(mut self) {
+    pub(super) fn close(self) {
+        block_on(self.end());
+    }
+
+    async fn end(mut self) {
+        // The answer to a save comes after what another makima had there.
+        while matches!(&self.core, Core::Running(session) if session.saving > 0) {
+            let news = self.heard().await;
+            self.hear(news);
+        }
         // Another makima may have written since the last save, and nothing is told after this one.
         for (slot, text) in stored(&self.state.path().join(SLOTS_DIR)) {
             let text = Some(text);
@@ -430,7 +454,7 @@ impl Shell {
         self.give(Input::Asleep);
         drop(self.core);
         drop(self.saves);
-        block_on(self.saver);
+        self.saver.await;
     }
 
     #[cfg(test)]
@@ -557,24 +581,23 @@ async fn tell(news: &Sender<News>, input: Input) {
 /// One after the other, so that the newest text stays. The core hears first of what another makima
 /// wrote there, and saves again if both have something.
 async fn save(slots: PathBuf, saves: Receiver<Save>) {
-    let mut written = BTreeMap::new();
     while let Ok(Save {
         id,
         slot,
         text,
+        known,
         news,
     }) = saves.recv_async().await
     {
-        let (path, new) = (slots.join(&slot), text.clone());
+        let (path, new) = (slots.join(&slot), text);
         let (before, saved) = smol::unblock(move || {
             let before = fs::read_to_string(&path).ok();
             (before, write_slot(&path, new))
         })
         .await;
         let problem = saved.err().map(|error| error.to_string());
-        let known = written.insert(slot.clone(), text);
-        let is_known = known.is_none_or(|known| known == before);
-        let stored = before.filter(|_| !is_known).map(|text| Input::Stored {
+        let stored = before.filter(|before| known.as_ref() != Some(before));
+        let stored = stored.map(|text| Input::Stored {
             slot,
             text: Some(text),
         });
@@ -654,7 +677,7 @@ mod tests {
     }
 
     fn running(state: &StateDir) -> Shell {
-        let mut shell = Shell::start(state.clone()).unwrap();
+        let mut shell = Shell::start(state.clone(), Raw::default()).unwrap();
         hear_until(&mut shell, |shell| {
             matches!(shell.core, Core::Running(_)).then_some(())
         });
@@ -689,6 +712,8 @@ mod tests {
     #[test]
     fn two_that_close_keep_the_drafts_of_both() {
         const THREAD: &str = "a thread";
+        /// The core wrote into the field when it made it, and when the thread was opened.
+        const OPENED: u32 = 2;
         let dir = tempfile::tempdir().unwrap();
         let state = StateDir::from_path(dir.path().into());
         let (mut one, mut other) = (running(&state), running(&state));
@@ -698,7 +723,7 @@ mod tests {
             thread: thread.clone(),
         });
         let write = ComposeAction::Write(Written {
-            revision: REVISION,
+            revision: OPENED,
             text: THREAD.to_owned(),
             caret: 0,
         });
@@ -718,7 +743,11 @@ mod tests {
     fn without_a_daemon_there_is_a_reason_and_every_question_has_an_answer() {
         let dir = tempfile::tempdir().unwrap();
         let mut shell = running(&StateDir::from_path(dir.path().into()));
-        let asked = shell.ask("_ukai/nodes/list".to_owned(), Raw::default());
+        let asked = shell.question(|question| Action::Ask {
+            question: Some(question),
+            method: "_ukai/nodes/list".to_owned(),
+            params: Raw::default(),
+        });
         let reason = hear_until(&mut shell, |shell| {
             let happened = shell.take_happened().into_iter();
             let mut answers = happened.filter_map(|happened| match happened {

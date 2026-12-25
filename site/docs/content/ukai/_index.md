@@ -104,7 +104,7 @@ A thread stays on its machine and in its project for good. The row at the top sa
 
 ## In a thread
 
-A thread looks and works like a session of `makima`: the same input, commands, pickers and plugin windows. Plugins and keymaps are those of the machine it runs on, and so are the files behind `@`.
+A thread looks like a session of `makima`, with the commands, permissions and plugin windows you know. Plugins and keymaps are those of the machine it runs on, and so are the files behind `@`. Some things only a session has: `!` for shell commands, `Ctrl+F` to search, `/btw`, and going back to an earlier prompt.
 
 | Key | |
 |---|---|
@@ -135,7 +135,7 @@ Hints at the bottom show the keys of each list. `1` to `4` or `Tab` switch betwe
 - **Machines**. `r` revokes one for good, for example a stolen laptop or a lost phone. It tells you first which others go with it: every machine that you only know through it. `Space` keeps one of them. It also lists what the revoked machines had revoked themselves, and `Space` lets one of those back in. The list changes with what you choose, and what it says is what happens. If the machine you sit at would be out itself by this, for example because you keep one that had revoked it, nothing is changed and makima says why. If another machine had revoked the one you sit at and you undo that, what yours had revoked before counts again, and the list does not name it.
 - **Plugins** of this machine's daemon, with what is wrong with them. See [ukai Plugins](/docs/ukai-plugins/).
 
-If you leave a thread before the message you just sent has arrived, it waits as the draft of that thread, with its images. A file that you edit in a thread while the connection breaks is saved once it is back. If that is not possible any more, makima tells you which file it was and where your text is. When you open that same file again in that thread, the editor has your text, and nothing is saved until you save it there. In the web client, what you typed but did not send is there again when you come back to the thread, also after you closed the page and in other tabs of the same browser. Images that you attached are there until you close or reload the page.
+You can leave a thread right after you sent a message: it still goes out. If the connection breaks first, the message comes back into the input, and makima says that it may have arrived. What you typed but did not send is there again when you come back to the thread, also after you closed the TUI or the page, and in other tabs of the same browser. Images that you attached are there until you close the TUI or the page. A file that you edit in a thread while the connection breaks is saved once it is back. If it cannot be saved, makima shows you your text.
 
 If the folder of a thread is gone, you can still open the thread and read it, but nothing can run there. The thread says what helps: `l` if you moved the project, `c` to copy it again. After that it goes on where it stopped.
 

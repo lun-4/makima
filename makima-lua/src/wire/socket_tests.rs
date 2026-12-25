@@ -970,7 +970,8 @@ fn a_frontend_never_gives_up_on_a_passage_and_waits_for_nothing_meanwhile() {
     let address = sessions.served.address();
     let cable = Cable::to(address.port);
     let tunnel = Tunnel::through(&cable, &address);
-    let phone = Frontend::through(Arc::clone(&tunnel) as _).unwrap();
+    let phone =
+        Frontend::through_within(Arc::clone(&tunnel) as _, None, WireLimits::default()).unwrap();
     let id = sessions.open(&phone);
     let client = follow(&phone, &id.to_string());
     let root = client.projection().unwrap().root_agent_id().unwrap();
@@ -1005,7 +1006,8 @@ fn a_change_made_while_the_passage_is_lost_fails() {
     let address = sessions.served.address();
     let cable = Cable::to(address.port);
     let tunnel = Tunnel::through(&cable, &address);
-    let phone = Frontend::through(Arc::clone(&tunnel) as _).unwrap();
+    let phone =
+        Frontend::through_within(Arc::clone(&tunnel) as _, None, WireLimits::default()).unwrap();
     let id = sessions.open(&phone);
     let client = follow(&phone, &id.to_string());
     client.set_title(BEFORE.into()).unwrap();
@@ -1034,7 +1036,7 @@ fn a_passage_that_falls_silent_counts_as_lost() {
         silence: SHORT * 5,
         ..WireLimits::default()
     };
-    let phone = Frontend::through_within(Arc::clone(&tunnel) as _, limits).unwrap();
+    let phone = Frontend::through_within(Arc::clone(&tunnel) as _, None, limits).unwrap();
     let id = sessions.open(&phone);
     let client = follow(&phone, &id.to_string());
 
@@ -1060,7 +1062,7 @@ fn a_long_line_on_a_slow_passage_arrives(up: bool) {
         silence: SLOW_SILENCE,
         ..WireLimits::default()
     };
-    let phone = Frontend::through_within(Arc::clone(&tunnel) as _, limits).unwrap();
+    let phone = Frontend::through_within(Arc::clone(&tunnel) as _, None, limits).unwrap();
     let id = sessions.open(&phone);
     let client = follow(&phone, &id.to_string());
     let text = "x".repeat(LONG_TEXT);

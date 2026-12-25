@@ -1,23 +1,25 @@
 //! The TUI of ukai: the threads of all your machines through this machine's
 //! daemon.
 //!
-//! A thread on screen is a session like any other: the event loop of the makima
-//! TUI draws it, over a connection that the daemon carries to the thread's
-//! worker (`event_loop/visit.rs`). What is here are the screens around it. They
-//! draw what the core shows, which every client of ukai runs, and `shell.rs`
-//! carries out what it says; no protocol, plugin VM or network is in here.
+//! The screens draw what the core shows, which every client of ukai runs, and
+//! `shell.rs` carries out what it says; no protocol, plugin VM or network is in
+//! here. A thread on screen (`thread.rs`) is drawn with the components of the
+//! makima TUI.
 
 mod compose;
 mod daemon;
+mod field;
 mod home;
 mod local;
 mod look;
 mod parts;
 mod qr;
-mod reader;
 mod shell;
+mod surfaces;
+mod talk;
 #[cfg(test)]
 mod tests;
+mod thread;
 mod transcript;
 mod views;
 mod world;
@@ -27,7 +29,7 @@ use std::path::PathBuf;
 use color_eyre::Result;
 use color_eyre::eyre::{Context, eyre};
 use makima_config::env::ClientEnv;
-use makima_lua::unsaved_edits;
+use makima_lua::passed_on;
 use makima_storage::StateDir;
 use ratatui::DefaultTerminal;
 
@@ -35,16 +37,15 @@ use crate::color_compat;
 use crate::event_loop::EventLoop;
 use crate::input::InputReader;
 use crate::terminal::{self, TerminalGuard};
+use crate::theme;
 
-use home::{Departure, Go, Home, Wake};
+use home::{Go, Home, WINDOW_TITLE, Wake};
 pub use local::{DaemonThread, LocalDaemon};
 pub use look::web_look;
 pub use parts::format_size;
 pub use qr::{invitation_help, qr_lines};
 use shell::Shell;
 pub use transcript::{Said, transcript};
-
-const WINDOW_TITLE: &str = "ukai";
 
 pub struct UkaiParams {
     pub state: StateDir,
@@ -54,23 +55,18 @@ pub struct UkaiParams {
 
 /// Shows the threads until the user quits. They go on.
 pub fn run_ukai(params: UkaiParams) -> Result<()> {
-    let result = show_threads(params);
-    for edit in unsaved_edits() {
-        eprintln!("Warning: {edit}");
-    }
-    result
-}
-
-fn show_threads(params: UkaiParams) -> Result<()> {
     let UkaiParams { state, cwd } = params;
     let (_guard, mut terminal) = TerminalGuard::init()?;
-    color_compat::init(&ClientEnv::of_global_file());
+    let env = ClientEnv::of_global_file();
+    color_compat::init(&env);
     EventLoop::prepare_theme();
     let input = InputReader::spawn();
-    let shell = Shell::start(state.clone()).context("start the core of ukai")?;
-    let mut home = Home::new(state, shell, cwd);
+    let appearance = passed_on::appearance(daemon::ui_config().tool_output_lines)?;
+    let appearance = serde_json::from_str(&appearance)?;
+    let shell = Shell::start(state, appearance).context("start the core of ukai")?;
+    let mut home = Home::new(shell, theme::default_provider().clone(), cwd);
+    name_window(WINDOW_TITLE);
     loop {
-        name_window();
         match show(&mut home, &mut terminal, &input)? {
             Go::Quit => {
                 home.close();
@@ -80,21 +76,20 @@ fn show_threads(params: UkaiParams) -> Result<()> {
                 let _paused = input.pause();
                 terminal::suspend(&mut terminal);
             }
-            Go::Visit(departure) => {
-                let Departure {
-                    thread,
-                    opened,
-                    visit,
-                } = *departure;
-                let visiting = EventLoop::visiting(&mut terminal, input.clone(), opened, visit);
-                home.come_back(&thread, visiting.visit()?);
+            Go::Edit { what, name, text } => {
+                home.go_away();
+                let edited = {
+                    let _paused = input.pause();
+                    terminal::edit_temp_content(&name, &text, &env, &mut terminal)
+                };
+                home.come_back(what, edited);
             }
         }
     }
 }
 
-fn name_window() {
-    if let Err(error) = terminal::set_window_title(WINDOW_TITLE) {
+fn name_window(title: &str) {
+    if let Err(error) = terminal::set_window_title(title) {
         tracing::warn!(%error, "the window was not named");
     }
 }
@@ -109,6 +104,10 @@ fn show(home: &mut Home, terminal: &mut DefaultTerminal, input: &InputReader) ->
             home.draw(frame);
             color_compat::downgrade_if_needed(frame.buffer_mut());
         })?;
+        home.drawn();
+        if let Some(title) = home.take_title() {
+            name_window(&title);
+        }
         let mut wake = smol::block_on(home.wake(input.receiver()));
         // What is typed fast is handled before the next frame.
         loop {

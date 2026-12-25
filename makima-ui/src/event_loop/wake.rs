@@ -15,7 +15,7 @@ use makima_providers::provider::BoxFuture;
 
 use crate::app::shell::ShellEvent;
 
-use super::{EventLoop, Leaving, Opening, SessionOpKind, SessionRuntime, WakeOperation};
+use super::{EventLoop, Opening, SessionOpKind, SessionRuntime, WakeOperation};
 
 /// What came of work off the loop, for the runtime of generation `runtime`.
 pub(super) enum InternalEvent {
@@ -46,8 +46,6 @@ pub(super) enum InternalEvent {
         opening: Opening,
         result: Result<Box<SessionRuntime>, Refusal>,
     },
-    /// The user goes from the visited thread to somewhere else.
-    Leave(Leaving),
     /// A store failure from work off the loop the user must see.
     StorageFlash(String),
 }

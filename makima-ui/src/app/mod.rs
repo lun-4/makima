@@ -118,7 +118,6 @@ use makima_storage::session_state::StoredAgentLifecycle;
 use crate::theme::ThemesProvider;
 use crate::workers::WorkerState;
 use ratatui::layout::{Position, Rect};
-use ratatui::text::Line;
 
 const YOLO_ENABLED: &str = "YOLO mode enabled";
 const YOLO_DISABLED: &str = "YOLO mode disabled";
@@ -427,8 +426,6 @@ pub struct App {
     /// The config the root was seeded with, shown until the root answers.
     seed_config: Arc<ShownConfig>,
     pub exit_request: ExitRequest,
-    /// Says where a thread of a ukai daemon runs. Without one its row is not there.
-    pub(crate) banner: Option<Line<'static>>,
     pub(crate) exit_on_done: bool,
     pub(crate) queue: MessageQueue,
     pending_auth: VecDeque<AnswerKey>,
@@ -636,7 +633,6 @@ impl App {
             tool_filter: ToolFilter::configured(agent_config),
             seed_config: shown,
             exit_request: ExitRequest::None,
-            banner: None,
             exit_on_done: false,
             queue: MessageQueue::default(),
             pending_auth: VecDeque::new(),

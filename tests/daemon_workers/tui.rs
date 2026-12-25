@@ -87,10 +87,10 @@ fn pm_tui_remote() {
     laptop.stop();
 }
 
-/// The worker still looks at the references in the message. Once it is done with that, nobody is
-/// there any more who would send it.
+/// The worker still looks at the references in the message. The core stays until the worker has it,
+/// and what is only written waits as the draft of the thread, also for the next TUI.
 #[test]
-fn what_was_not_sent_when_the_thread_was_left_is_its_draft() {
+fn a_message_goes_out_after_the_thread_was_left_and_a_draft_stays() {
     let mut desk = Machine::new();
     let go = desk.home.place.0.join("go");
     desk.home.set_init(&format!(
@@ -113,18 +113,22 @@ fn what_was_not_sent_when_the_thread_was_left_is_its_draft() {
     tui.wait_for_text(ANSWER);
     tui.type_keys(b"@slow:x remember");
     tui.type_keys(ENTER);
-    // It left the input, and has not arrived.
-    tui.wait_for_frame("remember", false);
+    tui.wait_for_text("on its way");
+    tui.type_keys(b"not yet");
+    tui.wait_for_text("not yet");
     tui.type_keys(LEAVE);
-    tui.wait_for_text("What you sent");
-    tui.wait_for_text("remember");
-    fs::write(&go, "").unwrap();
-    tui.type_keys(b"\x1b");
     tui.wait_for_text(LIST);
+    fs::write(&go, "").unwrap();
+    let turn = desk.home.provider.next_turn();
+    assert!(turn.request.contains("released remember"));
+    turn.finish("it is remembered");
+    quit(tui);
+
+    let mut tui = open(&desk);
+    tui.wait_for_text(PROMPT);
     tui.type_keys(ENTER);
-    tui.wait_for_text(BACK);
-    tui.wait_for_text(" remember");
-    assert!(desk.home.provider.turns.is_empty(), "it was sent");
+    tui.wait_for_text("it is remembered");
+    tui.wait_for_text("not yet");
     tui.type_keys(LEAVE);
     quit(tui);
     desk.stop();
@@ -507,6 +511,8 @@ fn without_a_daemon_the_tui_says_how_to_start_one() {
 const EDIT: &[u8] = b"e";
 const BACKSPACE: &[u8] = b"\x7f";
 const FOCUSED: &str = "e to edit";
+/// What is drawn before the text of the field: the prompt, and the colors of the text.
+const IN_FIELD: &str = "\u{276f} \x1b[38;5;254;48;5;233m";
 
 struct Panel {
     tui: Tui,
@@ -563,6 +569,7 @@ impl Screen for Panel {
         self.focus(text);
         self.tui.type_keys(EDIT);
         self.tui.wait_for_frame(FOCUSED, false);
+        self.tui.wait_for_text(&format!("{IN_FIELD}{text}"));
         self.tui.type_keys(b"!");
         self.tui.wait_for_text(&format!("{text}!"));
         self.in_field = text.len() + 1;

@@ -78,7 +78,7 @@ fn panel_entry(entry: &PendingEntry, held: bool) -> QueueEntry {
             QueueEntryKind::Message { .. } => foreground,
             QueueEntryKind::Compact { .. } => theme::current().queue.fg.unwrap_or(foreground),
         },
-        waits: entry.waits(held),
+        waits: entry.waits(held).map(Into::into),
     }
 }
 

@@ -1,0 +1,1337 @@
+//! A thread on screen. The core follows it and decides everything in it; this draws its views, and
+//! says what keys and clicks mean. What there is to do outside of here comes out as a [`Want`].
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind,
+};
+use makima_agent::permissions::PermissionAnswer;
+use makima_config::{ToolKey, UiConfig};
+use makima_providers::{ImageSource, ThinkingConfig};
+use makima_storage::now_millis;
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Paragraph, Wrap};
+use serde_json::{Value, json};
+use ukai_core_host::view::{
+    Agent, Ask, Draft, Field, Setup, Status, ThreadLink, ThreadPart, Waiting,
+};
+use ukai_core_host::{ComposeAction, PermissionChoice, ThreadAction};
+
+use crate::animation::{animation_elapsed_ms, spinner_str};
+use crate::click::{ClickTarget, HitRegistry, HitTarget, Surface};
+use crate::components::bar;
+use crate::components::input::{InputAction, Placeholder};
+use crate::components::keybindings::{key, key_display};
+use crate::components::list_picker::{ListPicker, PickerAction};
+use crate::components::menu::{Menu, MenuAction};
+use crate::components::permission_prompt::PermissionPrompt;
+use crate::components::question_form::{QuestionAction, QuestionForm};
+use crate::components::queue_panel::{self, QueueEntry};
+use crate::components::split_layout::{MIN_CHAT_ROWS, SplitLayout, SplitReq, carve};
+use crate::components::{hint_line, toasts};
+use crate::image::try_parse_image_path;
+use crate::selection::{Selection, SelectionZone, apply_highlight};
+use crate::theme::{self, ThemesProvider};
+
+use super::field::{Picked, TextField};
+use super::parts::Choice;
+use super::surfaces::{
+    self, BARS, EDITOR, EditorState, MENU, MenuState, News, ONLY, Surfaces, TOASTS, Wish, close,
+    run_keymap, touch,
+};
+use super::talk::Talk;
+
+const WHEEL_ROWS: i32 = 3;
+const PAGE_OVERLAP: i32 = 2;
+const BACK_HINT: &str = "threads";
+const NOT_CONNECTED: &str = "not connected for";
+const GOES_ON: &str = "Goes on by itself.";
+const OPENING: &str = "opening...";
+const TRY_AGAIN: &[(&str, &str)] = &[("Enter", "try again"), ("Esc", "stop the turn")];
+const DEFERRED: &str = " answer what the agent asks";
+const FAILED_ROWS: u16 = 6;
+/// Only this client can do these, and the worker would not know who asked.
+const QUEUE_COMMAND: &str = "/queue";
+const EXIT_COMMAND: &str = "/exit";
+const SLASH: char = '/';
+const MARK: char = '@';
+const CLIPBOARD_IMAGE: &str = "clipboard.png";
+const MODEL_PICKER: &str = "model_picker";
+const MODE_MENU: &str = "mode_menu";
+const THINKING_MENU: &str = "thinking_menu";
+const PERMISSION_MENU: &str = "permission_menu";
+const TASKS: &str = "tasks";
+const HELP: &str = "help";
+const MAIN: &str = "Main";
+
+/// Something for whoever has the thread.
+#[derive(Debug, PartialEq)]
+pub(super) enum Want {
+    Act(ThreadAction),
+    /// One of the pictures of an item.
+    Picture(u32, u32),
+    /// Read it for the message, in which it has this name.
+    Read(u32, PathBuf),
+    ReadClipboard(u32),
+    /// Let the user write it in `$EDITOR`.
+    Edit {
+        what: Edited,
+        name: String,
+        text: String,
+    },
+    Copy(String),
+    Title(String),
+    /// Shown until the user has read it, since nobody else has the text.
+    Keep {
+        title: String,
+        text: String,
+    },
+    Leave,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Edited {
+    /// What is written to the agent.
+    Message,
+    /// A file, in this editor of the core.
+    File { id: u64, revision: u32 },
+}
+
+enum Asking {
+    Permission(PermissionPrompt),
+    Question(QuestionForm),
+    Other(String),
+}
+
+/// A list that the core has all data for.
+struct List {
+    of: &'static str,
+    picker: ListPicker<Choice>,
+    /// A plugin opened it, and the core waits until it is closed.
+    is_plugins: bool,
+}
+
+pub(super) struct Open {
+    pub(super) id: String,
+    link: ThreadLink,
+    pub(super) title: String,
+    agents: Vec<Agent>,
+    shown: Option<String>,
+    talk: Talk,
+    asks: Vec<Ask>,
+    asking: Option<Asking>,
+    /// The user writes first.
+    is_deferred: bool,
+    status: Status,
+    waiting: Waiting,
+    draft: Draft,
+    setup: Setup,
+    field: TextField,
+    queue_focus: Option<usize>,
+    surfaces: Surfaces,
+    menu: Menu,
+    is_plugins_menu: bool,
+    list: Option<List>,
+    /// The file that the user had in `$EDITOR` last.
+    edited: Option<u64>,
+    last_picture: u32,
+    hits: HitRegistry,
+    pressed: Option<(Option<ClickTarget>, Position)>,
+    selection: Option<Selection>,
+    copies: bool,
+    /// Where the conversation is, without its scrollbar.
+    talk_area: Rect,
+    wants: Vec<Want>,
+}
+
+fn id_of(ask: &Ask) -> &str {
+    match ask {
+        Ask::Permission { id, .. } | Ask::Question { id, .. } | Ask::Other { id, .. } => id,
+    }
+}
+
+fn asking(ask: &Ask) -> Asking {
+    match ask {
+        Ask::Permission {
+            from, tool, scope, ..
+        } => {
+            let tool =
+                ToolKey::parse(tool).unwrap_or_else(|_| ToolKey::Native(tool.as_str().into()));
+            let scopes = scope.lines().map(str::to_owned).collect();
+            Asking::Permission(PermissionPrompt::of_ukai(tool, scopes, from.clone()))
+        }
+        Ask::Question {
+            from, questions, ..
+        } => {
+            let questions = questions.iter().map(|question| {
+                let options = question.options.iter();
+                let options = options.map(
+                    |option| json!({ "label": option.label, "description": option.description }),
+                );
+                json!({
+                    "question": question.text,
+                    "multiSelect": question.takes_many,
+                    "options": options.collect::<Vec<_>>(),
+                })
+            });
+            match QuestionForm::new(&questions.collect(), from.as_deref()) {
+                Ok(form) => Asking::Question(form),
+                Err(error) => Asking::Other(error),
+            }
+        }
+        Ask::Other { text, .. } => Asking::Other(text.clone()),
+    }
+}
+
+fn permitted(answer: PermissionAnswer) -> PermissionChoice {
+    match answer {
+        PermissionAnswer::AllowOnce => PermissionChoice::AllowOnce,
+        PermissionAnswer::AllowSession => PermissionChoice::AllowThread,
+        PermissionAnswer::AllowAlwaysLocal | PermissionAnswer::AllowAlwaysProject => {
+            PermissionChoice::AllowProject
+        }
+        PermissionAnswer::AllowAlwaysGlobal => PermissionChoice::AllowAlways,
+        PermissionAnswer::DenyWithGuidance(guidance) => {
+            PermissionChoice::DenyWithGuidance { guidance }
+        }
+        // The prompt offers only the first for a thread of ukai.
+        PermissionAnswer::Deny
+        | PermissionAnswer::DenyAlwaysProject
+        | PermissionAnswer::DenyAlwaysLocal
+        | PermissionAnswer::DenyAlwaysGlobal => PermissionChoice::Deny,
+    }
+}
+
+impl Open {
+    pub(super) fn new(id: String, config: UiConfig, themes: Arc<dyn ThemesProvider>) -> Self {
+        Self {
+            id,
+            link: ThreadLink::Opening,
+            title: String::new(),
+            agents: Vec::new(),
+            shown: None,
+            talk: Talk::new(config, themes),
+            asks: Vec::new(),
+            asking: None,
+            is_deferred: false,
+            status: Status::default(),
+            waiting: Waiting::default(),
+            draft: Draft::default(),
+            setup: Setup::default(),
+            field: TextField::new(),
+            queue_focus: None,
+            surfaces: Surfaces::new(),
+            menu: Menu::default(),
+            is_plugins_menu: false,
+            list: None,
+            edited: None,
+            last_picture: 0,
+            hits: HitRegistry::default(),
+            pressed: None,
+            selection: None,
+            copies: false,
+            talk_area: Rect::default(),
+            wants: Vec::new(),
+        }
+    }
+
+    pub(super) fn take_wants(&mut self) -> Vec<Want> {
+        std::mem::take(&mut self.wants)
+    }
+
+    pub(super) fn is_read_only(&self) -> bool {
+        self.link == ThreadLink::ReadOnly
+    }
+
+    /// Something on screen moves by itself.
+    pub(super) fn is_moving(&self) -> bool {
+        self.status.is_working
+            || self.talk.panel.cadence().moves()
+            || self.surfaces.floats.is_open()
+    }
+
+    fn act(&mut self, act: ThreadAction) {
+        self.wants.push(Want::Act(act));
+    }
+
+    fn compose(&mut self, act: ComposeAction) {
+        self.act(ThreadAction::Compose(act));
+    }
+
+    fn configure(&mut self, change: &Value) {
+        let change = serde_json::from_str(&change.to_string()).unwrap_or_default();
+        self.act(ThreadAction::Configure(change));
+    }
+
+    // What the core shows
+
+    pub(super) fn take(&mut self, part: ThreadPart) {
+        match part {
+            ThreadPart::Link(link) => self.link = link,
+            ThreadPart::Title(title) => self.title = title,
+            ThreadPart::Agents { agents, shown } => {
+                if self.shown.is_some() && self.shown != shown {
+                    self.talk.clear();
+                }
+                self.agents = agents;
+                self.shown = shown;
+            }
+            ThreadPart::Items { total, at, items } => {
+                self.talk.show(total, at, items);
+                let wanted = self.talk.take_wanted().into_iter();
+                let wanted = wanted.map(|(item, picture)| Want::Picture(item, picture));
+                self.wants.extend(wanted);
+            }
+            ThreadPart::Live(live) => self.talk.live(&live),
+            ThreadPart::Body { call, styled, .. } => {
+                self.talk
+                    .body(&call, styled.as_ref().map(|styled| styled.text()));
+            }
+            ThreadPart::Asks(asks) => {
+                let is_same = asks.first() == self.asks.first();
+                if !is_same {
+                    self.asking = asks.first().map(asking);
+                    self.is_deferred &= !asks.is_empty();
+                }
+                self.asks = asks;
+            }
+            ThreadPart::Status(status) => self.status = status,
+            ThreadPart::Waiting(waiting) => {
+                let last = waiting.queued.len().checked_sub(1);
+                let focus = self.queue_focus.zip(last);
+                self.queue_focus = focus.map(|(focus, last)| focus.min(last));
+                self.waiting = waiting;
+            }
+            ThreadPart::Draft(draft) => {
+                self.field.show(&draft.field, &draft.choices);
+                self.draft = draft;
+            }
+            ThreadPart::Setup(setup) => {
+                self.setup = setup;
+                self.refresh_list();
+            }
+            ThreadPart::Surface(surface) => match self.surfaces.show(&surface) {
+                Some(News::Menu(menu)) => self.plugins_menu(menu),
+                Some(News::Editor(id, state)) => self.edit(id, state),
+                Some(News::Title(title)) => self.wants.push(Want::Title(title)),
+                None => {}
+            },
+        }
+    }
+
+    pub(super) fn have_picture(&mut self, place: (u32, u32), source: ImageSource) {
+        self.talk.have_picture(place, source);
+    }
+
+    fn plugins_menu(&mut self, menu: Option<MenuState>) {
+        match menu {
+            Some(MenuState { action, anchor }) => {
+                self.open_menu(&action, anchor, true);
+            }
+            None => {
+                if std::mem::take(&mut self.is_plugins_menu) {
+                    self.menu.close();
+                }
+                self.list.take_if(|list| list.is_plugins);
+            }
+        }
+    }
+
+    fn open_menu(&mut self, action: &str, anchor: Option<u32>, is_plugins: bool) {
+        if action == PERMISSION_MENU {
+            let anchor = anchor.and_then(|handle| self.hits.rect_of(ClickTarget::BarItem(handle)));
+            let yolo = self.setup.allows_everything;
+            self.menu.open_permission(anchor, yolo);
+            self.is_plugins_menu = is_plugins;
+            return;
+        }
+        let known = [
+            (MODEL_PICKER, " Model "),
+            (MODE_MENU, " Mode "),
+            (THINKING_MENU, " Thinking "),
+            (TASKS, " Agents "),
+            (HELP, " Keys of plugins "),
+        ];
+        let Some((of, title)) = known.into_iter().find(|(name, _)| *name == action) else {
+            return;
+        };
+        let (items, now) = self.items(of);
+        let mut picker = ListPicker::new();
+        picker.open(items, title);
+        if let Some(now) = now {
+            picker.select(now);
+        }
+        self.list = Some(List {
+            of,
+            picker,
+            is_plugins,
+        });
+    }
+
+    /// The models come after the list is open.
+    fn refresh_list(&mut self) {
+        let Some(of) = self.list.as_ref().map(|list| list.of) else {
+            return;
+        };
+        let (items, _) = self.items(of);
+        if let Some(list) = &mut self.list
+            && list.picker.items() != Some(items.as_slice())
+        {
+            list.picker.replace_items(items);
+        }
+    }
+
+    /// With the place of the one that is chosen now.
+    fn items(&self, of: &str) -> (Vec<Choice>, Option<usize>) {
+        let read = |raw: &str| serde_json::from_str::<Value>(raw).unwrap_or_default();
+        let config = self.setup.config.as_ref();
+        let config = config.map_or(Value::Null, |config| read(config.text()));
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let choice = |label: String, detail: Option<String>, value: String| Choice {
+            label,
+            detail,
+            value: Some(value),
+        };
+        let (items, now): (Vec<Choice>, String) = match of {
+            MODEL_PICKER => {
+                let models = read(self.setup.models.text());
+                let models = models.as_array().cloned().unwrap_or_default();
+                let models = models.iter().map(|entry| {
+                    let (provider, id) = (
+                        text(&entry["model"]["provider"]),
+                        text(&entry["model"]["id"]),
+                    );
+                    let name = text(&entry["provider_name"]);
+                    choice(id.clone(), Some(name), format!("{provider}/{id}"))
+                });
+                let now = &config["model"]["id"];
+                let now = format!("{}/{}", text(&now["provider"]), text(&now["id"]));
+                (models.collect(), now)
+            }
+            MODE_MENU => {
+                let modes = self.modes().into_iter();
+                let modes = modes.map(|(id, label)| choice(label, None, id));
+                (modes.collect(), text(&config["mode"]["id"]))
+            }
+            THINKING_MENU => {
+                let options = ThinkingConfig::options().iter();
+                let options =
+                    options.map(|name| choice((*name).to_owned(), None, (*name).to_owned()));
+                (options.collect(), text(&config["settings"]["thinking"]))
+            }
+            TASKS => {
+                let agents = self.agents.iter().enumerate();
+                let agents = agents.map(|(index, Agent { id, name })| {
+                    let label = match (index, name.is_empty()) {
+                        (0, _) => MAIN,
+                        (_, true) => id,
+                        (_, false) => name,
+                    };
+                    choice(label.to_owned(), None, id.clone())
+                });
+                (agents.collect(), self.shown.clone().unwrap_or_default())
+            }
+            _ => {
+                let entries = self.surfaces.keymaps.entries.iter();
+                let entries = entries.map(|entry| {
+                    let name = key_display(&KeyEvent::new(entry.key, entry.modifiers));
+                    let label = if entry.desc.is_empty() {
+                        entry.plugin.to_string()
+                    } else {
+                        entry.desc.clone()
+                    };
+                    choice(label, Some(name), entry.id.to_string())
+                });
+                (entries.collect(), String::new())
+            }
+        };
+        let now = items
+            .iter()
+            .position(|item| item.value.as_ref() == Some(&now));
+        (items, now)
+    }
+
+    fn modes(&self) -> Vec<(String, String)> {
+        let modes: Value = serde_json::from_str(self.setup.modes.text()).unwrap_or_default();
+        let modes = modes.as_array().into_iter().flatten();
+        let text = |value: &Value| Some(value.as_str()?.to_owned());
+        modes
+            .filter_map(|mode| Some((text(&mode["id"])?, text(&mode["label"])?)))
+            .collect()
+    }
+
+    fn chosen(&mut self, of: &str, value: String) {
+        match of {
+            MODEL_PICKER => {
+                if let Some((provider, id)) = value.split_once(SLASH) {
+                    let selection = json!({ "provider": provider, "id": id });
+                    self.configure(
+                        &json!({ "type": "model", "selection": selection, "save": "nothing" }),
+                    );
+                }
+            }
+            MODE_MENU => self.configure(&json!({ "type": "mode", "id": value })),
+            THINKING_MENU => {
+                let selection = json!({ "thinking": value });
+                self.configure(
+                    &json!({ "type": "model", "selection": selection, "save": "nothing" }),
+                );
+            }
+            TASKS => self.act(ThreadAction::Agent { agent: Some(value) }),
+            _ => {
+                if let Ok(id) = value.parse() {
+                    self.act(run_keymap(id));
+                }
+            }
+        }
+    }
+
+    // `$EDITOR`
+
+    /// The user writes each file once. What the worker does not take after that is shown to them.
+    fn edit(&mut self, id: u64, state: EditorState) {
+        let EditorState {
+            file_name,
+            field,
+            is_saving,
+            problem,
+        } = state;
+        let Field { revision, text, .. } = field;
+        if self.edited != Some(id) {
+            self.edited = Some(id);
+            return self.wants.push(Want::Edit {
+                what: Edited::File { id, revision },
+                name: file_name,
+                text,
+            });
+        }
+        // It is saved by itself once there is a link again.
+        if let Some(problem) = problem.filter(|_| !is_saving) {
+            let title = format!(" {file_name}: {problem} ");
+            self.wants.push(Want::Keep { title, text });
+            self.act(close(EDITOR, id));
+        }
+    }
+
+    pub(super) fn was_edited(&mut self, what: Edited, text: Result<String, String>) {
+        match (what, text) {
+            (Edited::Message, Ok(text)) => self.rewrite(text.trim_end()),
+            (Edited::Message, Err(_)) => {}
+            (Edited::File { id, .. }, Err(_)) => self.act(close(EDITOR, id)),
+            (Edited::File { id, revision }, Ok(text)) => {
+                let written =
+                    json!({ "type": "write", "revision": revision, "text": text, "caret": 0 });
+                self.act(touch(EDITOR, id, &written));
+                self.act(touch(EDITOR, id, &json!({ "type": "save" })));
+            }
+        }
+    }
+
+    // Keys
+
+    pub(super) fn handle(&mut self, event: Event) {
+        match event {
+            Event::Key(key) if key.kind == KeyEventKind::Press => self.handle_key(key),
+            Event::Paste(text) => self.paste(&text),
+            Event::Mouse(mouse) => self.handle_mouse(mouse),
+            _ => {}
+        }
+    }
+
+    fn asks_now(&mut self) -> Option<&mut Asking> {
+        self.asking.as_mut().filter(|_| !self.is_deferred)
+    }
+
+    fn is_covered(&self) -> bool {
+        self.menu.is_open()
+            || self.list.is_some()
+            || !self.surfaces.pickers.is_empty()
+            || self.surfaces.floats.is_focused()
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) {
+        self.selection = None;
+        if key::LEAVE_THREAD.matches(key) {
+            return self.wants.push(Want::Leave);
+        }
+        if key::DEFER_INPUT.matches(key) && self.asking.is_some() {
+            self.is_deferred = !self.is_deferred;
+            return;
+        }
+        if self.asks_now().is_some() {
+            return self.answer_key(key);
+        }
+        if self.menu.is_open() {
+            return self.menu_key(key);
+        }
+        if self.list.is_some() {
+            return self.list_key(key);
+        }
+        if let Some(picker) = self.surfaces.pickers.last_mut() {
+            let act = picker.handle_key(key);
+            return self.wants.extend(act.map(Want::Act));
+        }
+        if self.surfaces.floats.handle_key(key) {
+            return self.tell_windows();
+        }
+        if self.is_read_only() {
+            if !self.scroll_key(key) && matches!(key.code, KeyCode::Esc | KeyCode::Char('q'))
+                || key::QUIT.matches(key)
+            {
+                self.wants.push(Want::Leave);
+            }
+            return;
+        }
+        if let Some(act) = self.surfaces.keymap(key) {
+            return self.act(act);
+        }
+        if self.queue_focus.is_some() {
+            return self.queue_key(key);
+        }
+        self.own_key(key);
+    }
+
+    fn tell_windows(&mut self) {
+        let acts = self.surfaces.window_events();
+        self.wants.extend(acts.into_iter().map(Want::Act));
+    }
+
+    fn answer_key(&mut self, key: KeyEvent) {
+        let Some(ask) = self.asks.first().map(|ask| id_of(ask).to_owned()) else {
+            return;
+        };
+        let act = match self.asks_now() {
+            Some(Asking::Permission(prompt)) => prompt.handle_key(key).map(|answer| {
+                let choice = permitted(answer);
+                ThreadAction::Permit { ask, choice }
+            }),
+            Some(Asking::Question(form)) => answered(ask, form.handle_key(key)),
+            Some(Asking::Other(_)) => match key.code {
+                KeyCode::Enter => Some(ThreadAction::Done { ask }),
+                KeyCode::Esc => Some(ThreadAction::Stop),
+                _ => None,
+            },
+            None => None,
+        };
+        self.wants.extend(act.map(Want::Act));
+    }
+
+    fn menu_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Up => return self.menu.up(),
+            KeyCode::Down => return self.menu.down(),
+            KeyCode::Enter => {
+                let action = self.menu.take_action();
+                self.do_menu(action);
+            }
+            KeyCode::Esc => {}
+            _ => return,
+        }
+        self.close_menu();
+    }
+
+    fn do_menu(&mut self, action: Option<MenuAction>) {
+        if let Some(MenuAction::Permission(enabled)) = action {
+            self.configure(&json!({ "type": "yolo", "enabled": enabled }));
+        }
+    }
+
+    fn close_menu(&mut self) {
+        self.menu.close();
+        if std::mem::take(&mut self.is_plugins_menu) {
+            self.act(close(MENU, ONLY));
+        }
+    }
+
+    fn list_key(&mut self, key: KeyEvent) {
+        let Some(mut list) = self.list.take() else {
+            return;
+        };
+        match list.picker.handle_key(key) {
+            PickerAction::Select(choice) => self.chosen(list.of, choice.value.unwrap_or_default()),
+            PickerAction::Close => {}
+            _ if key::QUIT.matches(key) => {}
+            _ => {
+                self.list = Some(list);
+                return;
+            }
+        }
+        if list.is_plugins {
+            self.act(close(MENU, ONLY));
+        }
+    }
+
+    fn queue_key(&mut self, key: KeyEvent) {
+        let focus = self.queue_focus.unwrap_or_default();
+        let entry = self.waiting.queued.get(focus);
+        let id = entry.map(|entry| entry.id.clone());
+        match (key.code, id) {
+            (KeyCode::Up, _) => self.queue_focus = Some(focus.saturating_sub(1)),
+            (KeyCode::Down, _) => {
+                let last = self.waiting.queued.len().saturating_sub(1);
+                self.queue_focus = Some((focus + 1).min(last));
+            }
+            (KeyCode::Enter, Some(id)) => self.act(ThreadAction::DeleteQueued { id }),
+            (KeyCode::Char('e'), Some(id)) => {
+                self.queue_focus = None;
+                self.act(ThreadAction::EditQueued { id });
+            }
+            _ => self.queue_focus = None,
+        }
+    }
+
+    pub(super) fn scroll(&mut self, rows: i32) {
+        self.talk.panel.scroll(rows);
+    }
+
+    /// Whether the key was for looking around.
+    fn scroll_key(&mut self, key: KeyEvent) -> bool {
+        let half = self.talk.panel.half_page();
+        let page = (2 * half - PAGE_OVERLAP).max(1);
+        match key.code {
+            KeyCode::PageUp => self.scroll(page),
+            KeyCode::PageDown => self.scroll(-page),
+            KeyCode::Up if self.is_read_only() => self.scroll(1),
+            KeyCode::Down if self.is_read_only() => self.scroll(-1),
+            _ if key::SCROLL_HALF_UP.matches(key) => self.scroll(half),
+            _ if key::SCROLL_HALF_DOWN.matches(key) => self.scroll(-half),
+            _ if key::SCROLL_TOP.matches(key) => self.talk.panel.scroll_to_top(),
+            _ if key::SCROLL_BOTTOM.matches(key) => self.talk.panel.enable_auto_scroll(),
+            _ => return false,
+        }
+        true
+    }
+
+    fn own_key(&mut self, key: KeyEvent) {
+        if self.draft.is_held {
+            if key.code == KeyCode::Esc {
+                self.compose(ComposeAction::Unhold);
+            }
+            return;
+        }
+        if !(key.code == KeyCode::Enter && self.is_whole_command())
+            && let Some(picked) = self.field.pick(key)
+        {
+            if let Picked::Take(choice) = picked {
+                self.compose(ComposeAction::Take { choice });
+            }
+            return;
+        }
+        let is_working = self.status.is_working;
+        if key::QUIT.matches(key) {
+            return if is_working {
+                self.act(ThreadAction::Stop);
+            } else {
+                self.wants.push(Want::Leave);
+            };
+        }
+        if key::BACKGROUND.matches(key) {
+            return self.act(ThreadAction::Background);
+        }
+        if key::POP_QUEUE.matches(key) {
+            let newest = self.waiting.queued.last().map(|entry| entry.id.clone());
+            let act = newest.map(|id| ThreadAction::DeleteQueued { id });
+            return self.wants.extend(act.map(Want::Act));
+        }
+        let menus = [
+            (key::MODEL_PICKER, MODEL_PICKER),
+            (key::TASKS, TASKS),
+            (key::HELP, HELP),
+        ];
+        // In some terminals Enter and Backspace come with the letters of these.
+        let is_letter = matches!(key.code, KeyCode::Char(_));
+        if let Some((_, menu)) = menus
+            .iter()
+            .find(|(bind, _)| is_letter && bind.matches(key))
+        {
+            return self.open_menu(menu, None, false);
+        }
+        if key::SHOW_ALL_THINKING.matches(key) {
+            return self.talk.panel.show_all_thinking();
+        }
+        if key::COLLAPSE_ALL_THINKING.matches(key) {
+            return self.talk.panel.collapse_all_thinking();
+        }
+        if key::EDIT_INPUT.matches(key) {
+            let (name, text) = ("message.md".to_owned(), self.field.text());
+            let what = Edited::Message;
+            return self.wants.push(Want::Edit { what, name, text });
+        }
+        if key::FILE_PICKER.matches(key) {
+            self.field.input.handle_paste_with_spaces(&MARK.to_string());
+            return self.typed();
+        }
+        // The field has these for a text of its own.
+        if self.field.text().is_empty() && self.scroll_key(key)
+            || matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) && self.scroll_key(key)
+        {
+            return;
+        }
+        let buffer = &self.field.input.buffer;
+        match key.code {
+            KeyCode::Tab => self.next_mode(),
+            KeyCode::Esc if is_working => self.act(ThreadAction::Stop),
+            KeyCode::Up if key.modifiers.is_empty() && buffer.y() == 0 => {
+                self.compose(ComposeAction::Recall { is_older: true });
+            }
+            KeyCode::Down if key.modifiers.is_empty() && buffer.y() + 1 == buffer.line_count() => {
+                self.compose(ComposeAction::Recall { is_older: false });
+            }
+            KeyCode::Backspace if self.field.text().is_empty() => {
+                let last = self.draft.pictures.last().map(|picture| picture.id);
+                let act = last.map(|id| ThreadAction::Compose(ComposeAction::Detach { id }));
+                self.wants.extend(act.map(Want::Act));
+            }
+            KeyCode::Char('v') if crate::components::is_ctrl(&key) => self.paste_clipboard(),
+            _ => match self.field.input.handle_key(key) {
+                InputAction::Submit(_) => self.send(),
+                _ => self.typed(),
+            },
+        }
+    }
+
+    /// Enter sends such a command, whatever its arguments could be.
+    fn is_whole_command(&self) -> bool {
+        let text = self.field.text();
+        let is_chosen = self
+            .field
+            .chosen()
+            .is_some_and(|it| it.label == text.trim());
+        text.starts_with(SLASH) && (is_chosen || text.contains(char::is_whitespace))
+    }
+
+    fn typed(&mut self) {
+        if let Some(written) = self.field.typed() {
+            self.compose(ComposeAction::Write(written));
+        }
+    }
+
+    fn rewrite(&mut self, text: &str) {
+        self.field.input.edit_input(text, text.len());
+        self.typed();
+    }
+
+    fn send(&mut self) {
+        self.typed();
+        match self.field.text().trim() {
+            QUEUE_COMMAND => {
+                self.rewrite("");
+                self.queue_focus = (!self.waiting.queued.is_empty()).then_some(0);
+            }
+            EXIT_COMMAND => {
+                self.rewrite("");
+                self.wants.push(Want::Leave);
+            }
+            _ => {
+                self.talk.panel.enable_auto_scroll();
+                self.compose(ComposeAction::Send);
+            }
+        }
+    }
+
+    fn next_mode(&mut self) {
+        let modes = self.modes();
+        let (_, now) = self.items(MODE_MENU);
+        let next = now.map_or(0, |now| now + 1).checked_rem(modes.len());
+        if let Some((id, _)) = next.and_then(|next| modes.into_iter().nth(next)) {
+            self.chosen(MODE_MENU, id);
+        }
+    }
+
+    // Pictures and text from elsewhere
+
+    fn paste(&mut self, text: &str) {
+        match self.asks_now() {
+            Some(Asking::Permission(prompt)) => {
+                prompt.handle_paste(text);
+                return;
+            }
+            Some(Asking::Question(form)) => {
+                form.handle_paste(text);
+                return;
+            }
+            Some(Asking::Other(_)) => return,
+            None => {}
+        }
+        if let Some(list) = &mut self.list {
+            list.picker.handle_paste(text);
+        } else if let Some(picker) = self.surfaces.pickers.last_mut() {
+            picker.list.handle_paste(text);
+        } else if self.surfaces.floats.handle_paste(text) {
+            self.tell_windows();
+        } else if !self.is_read_only() && !self.draft.is_held {
+            if text.is_empty() {
+                return self.paste_clipboard();
+            }
+            let pictures: Vec<_> = text.lines().filter_map(try_parse_image_path).collect();
+            for (path, media_type) in &pictures {
+                let bytes = path.metadata().map_or(0, |about| about.len());
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                let id = self.attach(name.into_owned(), media_type.mime(), bytes);
+                self.wants.push(Want::Read(id, path.clone()));
+            }
+            if pictures.is_empty() {
+                self.field.input.handle_paste(text);
+                self.typed();
+            }
+        }
+    }
+
+    fn paste_clipboard(&mut self) {
+        let id = self.attach(CLIPBOARD_IMAGE.to_owned(), "image/png", 0);
+        self.wants.push(Want::ReadClipboard(id));
+    }
+
+    fn attach(&mut self, name: String, media_type: &str, bytes: u64) -> u32 {
+        self.last_picture += 1;
+        let id = self.last_picture;
+        self.compose(ComposeAction::Attach {
+            id,
+            name,
+            media_type: media_type.to_owned(),
+            bytes,
+        });
+        id
+    }
+
+    // The mouse
+
+    fn handle_mouse(&mut self, mouse: MouseEvent) {
+        let at = Position::new(mouse.column, mouse.row);
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let target = self.hits.target_at(at);
+                self.pressed = Some((target, at));
+                self.copies = false;
+                let is_free = target.is_none() && self.talk_area.contains(at);
+                self.selection = is_free.then(|| {
+                    let zone = SelectionZone::Messages;
+                    let top = u32::from(self.talk.panel.scroll_top());
+                    Selection::start(at.y, at.x, self.talk_area, zone, top)
+                });
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let top = u32::from(self.talk.panel.scroll_top());
+                if let Some(selection) = &mut self.selection {
+                    selection.update(at.y, at.x, top);
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let pressed = self.pressed.take();
+                self.copies = self.selection.as_ref().is_some_and(|it| !it.is_empty());
+                if self.copies {
+                    return;
+                }
+                self.selection = None;
+                if let Some((target, _)) = pressed.filter(|(it, _)| *it == self.hits.target_at(at))
+                {
+                    self.click(target, at);
+                }
+            }
+            MouseEventKind::ScrollUp => self.wheel(at, WHEEL_ROWS),
+            MouseEventKind::ScrollDown => self.wheel(at, -WHEEL_ROWS),
+            _ => {}
+        }
+    }
+
+    fn wheel(&mut self, at: Position, rows: i32) {
+        if let Some(list) = &mut self.list {
+            list.picker.scroll(rows);
+        } else if let Some(picker) = self.surfaces.pickers.last_mut() {
+            picker.list.scroll(rows);
+        } else if let Some(Surface::Float(id)) = self.hits.scroll_surface_at(at) {
+            self.surfaces.floats.scroll_window(id, rows);
+        } else if let Some(Asking::Question(form)) = self.asks_now() {
+            form.scroll(rows);
+        } else {
+            self.scroll(rows);
+        }
+    }
+
+    fn click(&mut self, target: Option<ClickTarget>, at: Position) {
+        let Some(target) = target else {
+            let act = match self.talk_area.contains(at) {
+                true => self.talk.click(at.y, self.talk_area),
+                false => None,
+            };
+            return self.wants.extend(act.map(Want::Act));
+        };
+        let ask = self.asks.first().map(|ask| id_of(ask).to_owned());
+        match target {
+            ClickTarget::BarItem(handle) => {
+                self.act(touch(
+                    BARS,
+                    ONLY,
+                    &json!({ "type": "click", "handle": handle }),
+                ));
+            }
+            ClickTarget::ToastClose(id) => {
+                self.act(touch(
+                    TOASTS,
+                    ONLY,
+                    &json!({ "type": "dismissed", "id": id }),
+                ));
+            }
+            ClickTarget::QueueRow(row) => self.queue_focus = Some(row),
+            ClickTarget::DeferInput => self.is_deferred = !self.is_deferred,
+            ClickTarget::MenuRow(row) => {
+                let action = self.menu.click_row(usize::from(row));
+                self.do_menu(action);
+                self.close_menu();
+            }
+            ClickTarget::PermissionHint { row, cell } => {
+                if let (Some(Asking::Permission(prompt)), Some(ask)) = (&mut self.asking, ask)
+                    && let Some(answer) = prompt.click_hint(row, cell)
+                {
+                    let choice = permitted(answer);
+                    self.act(ThreadAction::Permit { ask, choice });
+                }
+            }
+            ClickTarget::Question => {
+                if let (Some(Asking::Question(form)), Some(ask)) = (&mut self.asking, ask) {
+                    let act = answered(ask, form.click(at));
+                    self.wants.extend(act.map(Want::Act));
+                }
+            }
+            ClickTarget::WindowContent(id) | ClickTarget::WindowChrome(id) => {
+                self.surfaces.floats.click_at(id, at);
+                self.tell_windows();
+            }
+            ClickTarget::WindowFooter { id, index } => {
+                self.surfaces.floats.click_footer(id, index);
+                self.tell_windows();
+            }
+            _ => {}
+        }
+    }
+
+    // Drawing
+
+    /// Moves what moves by itself, before a frame.
+    pub(super) fn tick(&mut self) {
+        let _ = self.talk.panel.tick();
+    }
+
+    /// What the core and the plugins have to hear of the last frame.
+    pub(super) fn drawn(&mut self) {
+        for act in self.talk.drawn() {
+            self.act(act);
+        }
+        self.tell_windows();
+        for (id, wish) in self.surfaces.take_wishes() {
+            match wish {
+                Wish::Save => {}
+                Wish::Restore { scroll_top } => self.talk.panel.set_scroll_top(scroll_top),
+                Wish::Follow => self.talk.panel.enable_auto_scroll(),
+            }
+            self.act(surfaces::seen(id, self.talk.win_view()));
+        }
+    }
+
+    fn banner(&self, place: &str) -> Line<'static> {
+        let t = theme::current();
+        let mut spans = vec![Span::styled(format!(" {place} "), t.accent)];
+        match &self.link {
+            ThreadLink::Lost { since, reason } => {
+                let seconds = now_millis().saturating_sub(since.0) / 1_000;
+                spans.extend([
+                    Span::styled(format!(" {NOT_CONNECTED} {seconds}s: {reason}. "), t.error),
+                    Span::styled(GOES_ON, t.tool_dim),
+                ]);
+            }
+            ThreadLink::Opening => spans.push(Span::styled(format!("  {OPENING}"), t.tool_dim)),
+            ThreadLink::Ready | ThreadLink::ReadOnly => spans.extend([
+                Span::styled(format!("  {}", key::LEAVE_THREAD.label), t.keybind_key),
+                Span::styled(format!(" {BACK_HINT}"), t.tool_dim),
+            ]),
+        }
+        let agent = self.agents.iter().skip(1);
+        let mut agent = agent.filter(|agent| Some(&agent.id) == self.shown.as_ref());
+        if let Some(agent) = agent.next() {
+            spans.push(Span::styled(format!("  {}", agent.name), t.item_desc));
+        }
+        Line::from(spans)
+    }
+
+    /// What there is to say between the conversation and the field.
+    fn notes(&self) -> Vec<Line<'static>> {
+        let t = theme::current();
+        let mut notes = Vec::new();
+        for name in &self.talk.coming {
+            let mark = spinner_str(animation_elapsed_ms());
+            notes.push(Line::styled(format!("{mark} {name}"), t.tool_dim));
+        }
+        if let Some(retry) = &self.talk.retry {
+            notes.push(Line::styled(retry.clone(), t.todo_in_progress));
+        }
+        if let Some(failure) = &self.status.failure {
+            let lines = failure.lines();
+            notes.extend(lines.map(|line| Line::styled(format!("✖ {line}"), t.error)));
+        }
+        let pictures = self.draft.pictures.len();
+        if pictures > 0 {
+            let reading = self.draft.pictures.iter().filter(|it| !it.is_read).count();
+            let plural = if pictures == 1 { "" } else { "s" };
+            let mut text = format!("{pictures} image{plural}");
+            if reading > 0 {
+                text.push_str(", still being read");
+            }
+            if self.draft.is_held {
+                text.push_str(". The message goes out after that. Esc to go on writing.");
+            }
+            notes.push(Line::styled(text, t.item_desc));
+        }
+        let sending = self.waiting.sending.iter();
+        notes.extend(sending.map(|text| {
+            let text = text.replace('\n', " ");
+            Line::styled(format!("on its way: {text}"), t.tool_dim)
+        }));
+        if self.is_deferred {
+            notes.push(Line::from(vec![
+                Span::styled(key::DEFER_INPUT.label, t.keybind_key),
+                Span::styled(DEFERRED, t.tool_dim),
+            ]));
+        }
+        notes
+    }
+
+    /// `why` is what there is to know and do about a folder that is gone.
+    pub(super) fn draw(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        place: &str,
+        why: Option<Paragraph<'static>>,
+    ) {
+        self.hits.clear();
+        self.surfaces.floats.begin_frame();
+        let bars = bar::rows(&self.surfaces.bars.items, area.height.saturating_sub(1));
+        let [banner, top, content, bottom] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(u16::from(bars.top)),
+            Constraint::Min(1),
+            Constraint::Length(u16::from(bars.bottom)),
+        ])
+        .areas(area);
+        frame.render_widget(self.banner(place), banner);
+        let splits = self.split(content);
+        let inner = splits.inner;
+        self.draw_main(frame, inner, why);
+        for dir in makima_lua::Split::ALL {
+            if let Some(rect) = splits.rect(dir) {
+                self.surfaces.floats.view_split(frame, dir, rect);
+            }
+        }
+        self.draw_bars(frame, top, bottom);
+        self.draw_above(frame, area);
+        self.draw_toasts(frame, content);
+        self.draw_selection(frame);
+    }
+
+    fn split(&self, content: Rect) -> SplitLayout {
+        let asks = self.asking.is_some() && !self.is_deferred;
+        let splits = self.surfaces.floats.split_reqs(content).into_iter();
+        let splits = splits.filter(|req| !(asks && req.split == makima_lua::Split::Below));
+        carve(content, &splits.collect::<Vec<SplitReq>>())
+    }
+
+    fn draw_main(&mut self, frame: &mut Frame, area: Rect, why: Option<Paragraph<'static>>) {
+        let is_covered = self.is_covered();
+        let notes = Paragraph::new(self.notes()).wrap(Wrap { trim: false });
+        let note_rows = (notes.line_count(area.width) as u16).min(FAILED_ROWS);
+        let most = area.height.saturating_sub(MIN_CHAT_ROWS + note_rows);
+        let panels = self.surfaces.floats.panel_reqs();
+        let panel_rows: u16 = panels.iter().map(|(_, rows)| *rows).sum();
+        let queue_rows = queue_panel::height(self.waiting.queued.len());
+        let choice_rows = self.field.choices().len() as u16;
+        let input_rows = self.field.input.height(area.width);
+        let is_asked = self.asks_now().is_some();
+        let bottom_rows = match (&self.asking, &why) {
+            (Some(Asking::Permission(prompt)), _) if is_asked => prompt.height(area.width),
+            (Some(Asking::Question(form)), _) if is_asked => form.height(area.width, area.height),
+            (Some(Asking::Other(text)), _) if is_asked => {
+                Paragraph::new(text.as_str())
+                    .wrap(Wrap { trim: false })
+                    .line_count(area.width) as u16
+                    + 1
+            }
+            (_, Some(why)) => why.line_count(area.width) as u16,
+            _ => queue_rows + panel_rows + choice_rows + input_rows,
+        };
+        let [talk, note_area, bottom] = Layout::vertical([
+            Constraint::Min(1),
+            Constraint::Length(note_rows),
+            Constraint::Length(bottom_rows.min(most)),
+        ])
+        .areas(area);
+        self.talk_area = Rect {
+            width: talk.width.saturating_sub(1),
+            ..talk
+        };
+        let is_selecting = self.selection.is_some();
+        self.talk.draw(frame, talk, is_selecting, is_covered);
+        frame.render_widget(notes, note_area);
+        if is_asked {
+            return self.draw_ask(frame, bottom);
+        }
+        if let Some(why) = why {
+            return frame.render_widget(why, bottom);
+        }
+        let mut rows = vec![Constraint::Length(queue_rows)];
+        rows.extend(panels.iter().map(|(_, rows)| Constraint::Length(*rows)));
+        rows.extend([Constraint::Length(choice_rows), Constraint::Min(1)]);
+        let areas = Layout::vertical(rows).split(bottom);
+        self.draw_queue(frame, areas[0]);
+        for (index, (panel, _)) in panels.iter().enumerate() {
+            self.surfaces
+                .floats
+                .view_panel(frame, *panel, areas[1 + index]);
+        }
+        self.field.draw_choices(frame, areas[1 + panels.len()]);
+        let placeholder = match (self.status.is_working, self.talk.is_empty()) {
+            (true, _) => Placeholder::Queue,
+            (_, true) => Placeholder::Suggestion,
+            _ => Placeholder::Blank,
+        };
+        let hint = self.surfaces.hint_line();
+        let border = theme::current().input_border;
+        let has_focus = !is_covered && self.queue_focus.is_none();
+        let input = areas[2 + panels.len()];
+        self.field
+            .input
+            .view(frame, input, placeholder, border, has_focus, hint, "", None);
+    }
+
+    fn draw_ask(&mut self, frame: &mut Frame, area: Rect) {
+        let hits = match &mut self.asking {
+            Some(Asking::Permission(prompt)) => prompt.view(frame, area),
+            Some(Asking::Question(form)) => {
+                self.hits.push(area, ClickTarget::Question);
+                form.view(frame, area)
+            }
+            Some(Asking::Other(text)) => {
+                let t = theme::current();
+                let mut lines: Vec<Line> = text
+                    .lines()
+                    .map(|line| Line::styled(line.to_owned(), t.todo_in_progress))
+                    .collect();
+                lines.push(hint_line(TRY_AGAIN));
+                frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+                Vec::new()
+            }
+            None => Vec::new(),
+        };
+        self.absorb(hits);
+    }
+
+    fn draw_queue(&mut self, frame: &mut Frame, area: Rect) {
+        let color = theme::current().foreground;
+        let entries = self.waiting.queued.iter().map(|entry| {
+            let text = match entry.pictures {
+                0 => entry.text.clone(),
+                pictures => format!("[images: {pictures}] {}", entry.text),
+            };
+            QueueEntry {
+                text,
+                color,
+                waits: entry.goes_in.clone().map(Into::into),
+            }
+        });
+        let entries: Vec<QueueEntry> = entries.collect();
+        let hits = queue_panel::view(frame, area, &entries, self.queue_focus);
+        self.absorb(hits);
+    }
+
+    fn draw_bars(&mut self, frame: &mut Frame, top: Rect, bottom: Rect) {
+        let clock = bar::Clock::now();
+        let viewer = bar::Viewer {
+            session: &self.id,
+            agent: self.shown.as_ref().and_then(|agent| agent.parse().ok()),
+            suppress_provider: self.surfaces.bars.provider_stale,
+        };
+        let items = &self.surfaces.bars.items;
+        for (row, area) in [
+            (makima_lua::BarRow::Top, top),
+            (makima_lua::BarRow::Bottom, bottom),
+        ] {
+            if area.height == 0 {
+                continue;
+            }
+            let shown = bar::visible(items, &viewer);
+            let placed = bar::layout_bar(shown, row, top.height > 0, area.width, &clock);
+            bar::render(frame.buffer_mut(), area, &placed, &clock, None);
+            for item in placed {
+                let target = ClickTarget::BarItem(item.entry.handle);
+                self.hits.push(item.rect(area), target);
+            }
+        }
+    }
+
+    fn draw_above(&mut self, frame: &mut Frame, area: Rect) {
+        self.surfaces.floats.view(frame, area);
+        let hits = self.surfaces.floats.take_hits();
+        self.absorb(hits);
+        if let Some(picker) = self.surfaces.pickers.last_mut() {
+            let rect = picker.list.view(frame, area);
+            self.hits.push(rect, ClickTarget::Surface(Surface::Menu));
+        }
+        if let Some(list) = &mut self.list {
+            let rect = list.picker.view(frame, area);
+            self.hits.push(rect, ClickTarget::Surface(Surface::Menu));
+        }
+        if self.menu.is_open() {
+            let hits = self.menu.view(frame, area, None);
+            self.absorb(hits);
+        }
+    }
+
+    fn draw_toasts(&mut self, frame: &mut Frame, area: Rect) {
+        let shown = toasts::visible(&self.surfaces.toasts, &self.id);
+        let stack = toasts::layout(shown, area);
+        toasts::render(frame, &stack);
+        for toast in &stack {
+            let id = toast.entry.id;
+            self.hits.push(toast.rect, ClickTarget::Toast(id));
+            if let Some(close) = toast.close_rect() {
+                self.hits.push(close, ClickTarget::ToastClose(id));
+            }
+        }
+    }
+
+    fn draw_selection(&mut self, frame: &mut Frame) {
+        let Some(selection) = self.selection else {
+            return;
+        };
+        let top = u32::from(self.talk.panel.scroll_top());
+        if let Some(on_screen) = selection.to_screen(top) {
+            let area = selection.highlight_area();
+            apply_highlight(frame.buffer_mut(), area, &on_screen);
+        }
+        if std::mem::take(&mut self.copies) {
+            let text = self.talk.selected(&selection, self.talk_area);
+            self.wants.push(Want::Copy(text));
+            self.selection = None;
+        }
+    }
+
+    fn absorb(&mut self, hits: Vec<HitTarget>) {
+        for hit in hits {
+            self.hits.push(hit.rect, hit.target);
+        }
+    }
+}
+
+fn answered(ask: String, action: QuestionAction) -> Option<ThreadAction> {
+    let answers = match action {
+        QuestionAction::Answered(answer) => {
+            Some(serde_json::from_value(answer["answers"].clone()).unwrap_or_default())
+        }
+        QuestionAction::Dismissed => None,
+        QuestionAction::Consumed | QuestionAction::Ignored => return None,
+    };
+    Some(ThreadAction::Answer { ask, answers })
+}

@@ -178,11 +178,6 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "before there is a screen",
     ),
     (
-        "makima-ui/src/event_loop/visit.rs",
-        "block_on",
-        "on a thread of its own",
-    ),
-    (
         "makima-ui/src/event_loop/wake.rs",
         "block_on",
         "the wait for the next event, with a limit",
