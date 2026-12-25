@@ -4,7 +4,7 @@
 use std::sync::{Arc, Weak};
 
 use arc_swap::ArcSwapOption;
-use makima_agent::AgentRef;
+use makima_agent::{AgentRef, RetryInfo};
 use makima_lua_macro::lua_fn;
 use makima_providers::ThinkingConfig;
 use mlua::{IntoLua, Lua, Result as LuaResult, UserDataRef, Value as LuaValue};
@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use crate::api::agent::LuaAgentRef;
 use crate::api::util::command::NO_UI_ERR;
-use crate::api::util::lua_serde::to_lua;
+use crate::api::util::lua_serde::{into_lua_serde, to_lua};
 use crate::api::util::pair::{Pair, err_pair};
 
 const NO_AGENT_VIEW: &str = "no view for agent";
@@ -54,6 +54,18 @@ pub struct RetryView {
     pub message: String,
     pub attempt: u32,
     pub deadline_ms: u64,
+}
+
+into_lua_serde!(RetryView);
+
+impl From<RetryInfo> for RetryView {
+    fn from(retry: RetryInfo) -> Self {
+        Self {
+            message: retry.message,
+            attempt: retry.attempt,
+            deadline_ms: retry.deadline_ms,
+        }
+    }
 }
 
 /// One chat as the frontend shows it.

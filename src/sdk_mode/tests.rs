@@ -2,7 +2,7 @@ use crate::BUNDLE;
 use clap::Parser;
 use makima_domain::id::MakimaId;
 use makima_lua::orchestration::AgentOrchestration;
-use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt};
+use makima_lua::test_support::{EventHandleTestExt, PluginHostTestExt, poll_until};
 
 use super::*;
 use makima_agent::MovedBy;
@@ -17,7 +17,7 @@ use makima_agent::session::options::{
     SessionOptionValue,
 };
 use makima_agent::state::{StateError, StateRevision, StateScope, StateSlotSpec};
-use makima_agent::test_util::{GateCall, GateStore, HANG_GUARD};
+use makima_agent::test_util::{GateCall, GateStore, HANG_GUARD, TINY_PNG};
 use makima_agent::tools::{ToolAudience, ToolRegistry, local_tool};
 use makima_agent::{AgentConfig, PermissionsConfig};
 use makima_agent::{
@@ -1209,7 +1209,7 @@ fn sdk_startup_model_precedence(explicit: bool, reject_recorded: bool, expected:
     smol::block_on(runtime.close()).unwrap();
 }
 
-struct OutcomeBehavior(CommandOutcome);
+struct OutcomeBehavior<F>(F);
 
 struct ReplaceAttachment;
 struct RejectAttachment;
@@ -1260,12 +1260,14 @@ impl makima_commands::CommandBehavior for ReplaceAttachment {
     }
 }
 
-impl makima_commands::CommandBehavior for OutcomeBehavior {
+impl<F: Fn() -> CommandOutcome + Send + Sync + 'static> makima_commands::CommandBehavior
+    for OutcomeBehavior<F>
+{
     fn execute(
         &self,
         _invocation: makima_commands::CommandInvocation,
     ) -> CommandFuture<Result<CommandOutcome, CommandError>> {
-        let outcome = self.0.clone();
+        let outcome = self.0();
         Box::pin(async move { Ok(outcome) })
     }
 }
@@ -1360,7 +1362,7 @@ impl Provider for GatedProvider {
     }
 }
 
-struct GatedSdkBackend(Arc<GatedProvider>);
+struct GatedSdkBackend(Arc<dyn Provider>);
 
 impl ProviderBackend for GatedSdkBackend {
     fn prepare(
@@ -1368,7 +1370,7 @@ impl ProviderBackend for GatedSdkBackend {
         model: Model,
         _: ModelInfo,
     ) -> BoxFuture<'static, Result<PreparedProvider, AgentError>> {
-        let provider: Arc<dyn Provider> = self.0.clone();
+        let provider = Arc::clone(&self.0);
         Box::pin(async move { Ok(PreparedProvider { model, provider }) })
     }
 
@@ -1901,7 +1903,7 @@ fn command_runner_runs_on_the_pinned_agent_at_its_depth() {
     let root = smol::block_on(session.handle.initialized_root()).unwrap();
     let registry = CommandRegistry::new();
     let (seen_tx, seen) = flume::unbounded();
-    let mut pinned = registration(PINNED_COMMAND, CommandOutcome::Completed);
+    let mut pinned = registration(PINNED_COMMAND, || CommandOutcome::Completed);
     pinned.behavior = Arc::new(Pinned(seen_tx));
     let plugin = registry.create_producer(makima_commands::ProducerPrecedence::Plugin);
     plugin.replace(vec![pinned]).unwrap();
@@ -1928,6 +1930,10 @@ fn command_runner_runs_on_the_pinned_agent_at_its_depth() {
     session.end_input();
 }
 
+fn handler_error() -> CommandError {
+    CommandError::Producer(Arc::from(HANDLER_ERR))
+}
+
 #[test_case(true ; "model_turn_joins_the_root_turn")]
 #[test_case(false ; "handler_error_fails_the_call")]
 fn command_runner_runs_the_outcome_or_fails_with_the_handler(turn: bool) {
@@ -1935,14 +1941,15 @@ fn command_runner_runs_the_outcome_or_fails_with_the_handler(turn: bool) {
     let root = smol::block_on(session.handle.initialized_root()).unwrap();
     let actor = root.actor().unwrap();
     let running = actor.latest_ticket().unwrap().turn_id();
-    let failure = CommandError::Producer(Arc::from(HANDLER_ERR));
-    let outcome = if turn {
-        CommandOutcome::AgentTurn(makima_commands::AgentTurn {
-            content: CommandContent::from(SDK_ROOT_PROMPT),
-            prompt: None,
-        })
-    } else {
-        CommandOutcome::Failed(failure.clone())
+    let outcome = move || {
+        if turn {
+            CommandOutcome::AgentTurn(makima_commands::AgentTurn {
+                content: CommandContent::from(SDK_ROOT_PROMPT),
+                prompt: None,
+            })
+        } else {
+            CommandOutcome::Failed(handler_error())
+        }
     };
     let registry = CommandRegistry::new();
     let plugin = registry.create_producer(makima_commands::ProducerPrecedence::Plugin);
@@ -1970,7 +1977,7 @@ fn command_runner_runs_the_outcome_or_fails_with_the_handler(turn: bool) {
         session.release.send(()).unwrap();
         session.entering.recv_timeout(HANG_GUARD).unwrap();
     } else {
-        assert_eq!(result, Err(failure.to_string()));
+        assert_eq!(result, Err(handler_error().to_string()));
     }
     assert_eq!(session.end_input().len(), 1);
 }
@@ -2424,76 +2431,223 @@ fn protocol_interrupt_cancels_continuing_root_before_any_prompt() {
     smol::block_on(runtime.close()).unwrap();
 }
 
-#[test]
-fn isolated_question_runs_during_primary_and_interrupt_cancels_both() {
-    const QUESTION: &str = "/btw explain this";
-    const INTERRUPT_ID: &str = "stop-primary-and-question";
-    let directory = tempfile::tempdir().unwrap();
-    let cwd = directory.path().to_path_buf();
-    let (entered, requests) = flume::unbounded();
-    let (_release, released) = flume::unbounded();
-    let (out_tx, out_rx) = flume::unbounded();
-    let mut params = reset_sdk_params(cwd.clone());
-    params.providers = Arc::new(ProviderRegistry::new(
-        vec![RegisteredProvider {
-            id: RESET_PROVIDER.into(),
-            display_name: RESET_PROVIDER.into(),
-            models: vec![ModelInfo::id_only(params.model.id.id.to_string())],
-            backend: Arc::new(GatedSdkBackend(Arc::new(GatedProvider {
-                entered,
-                release: released,
-            }))),
-            auth: Default::default(),
-            docs: None,
-        }],
-        ModelTiers::default(),
-    ));
-    let session = SdkSession::new(params, StateDir::from_path(cwd), out_tx).unwrap();
-    let (user_tx, dispatcher) = session.spawn_dispatcher();
-    let send = |message| {
-        assert!(
-            handle_sdk_message(&session, &user_tx, serde_json::from_value(message).unwrap())
-                .unwrap()
-        );
-    };
-    let user = |content| send(serde_json::json!({"type": "user", "message": {"content": content}}));
-    let read =
-        || -> Value { serde_json::from_str(&out_rx.recv_timeout(HANG_GUARD).unwrap()).unwrap() };
-    user(SDK_ROOT_PROMPT);
-    requests.recv_timeout(HANG_GUARD).unwrap();
-    user(QUESTION);
-    requests.recv_timeout(HANG_GUARD).unwrap();
-    user(QUESTION);
-    let rejection = loop {
-        let message = read();
-        if message["type"] == "result" {
-            break message;
-        }
-    };
-    assert_eq!(rejection["result"], WORK_ACTIVE);
+/// One request, for the test to answer in its own time.
+struct AnsweredRequest {
+    messages: Vec<Message>,
+    answer: Sender<&'static str>,
+}
 
-    send(serde_json::json!({
-        "type": "control_request",
-        "request_id": INTERRUPT_ID,
-        "request": {"subtype": "interrupt"},
-    }));
-    let mut cancelled = Vec::new();
-    while cancelled.len() < 2 {
-        let message = read();
-        if message["type"] == "result" {
-            assert_eq!(message["is_error"], true);
-            cancelled.push(message);
+struct AnsweredProvider(Sender<AnsweredRequest>);
+
+impl Provider for AnsweredProvider {
+    fn stream_message<'a>(
+        &'a self,
+        _: &'a Model,
+        messages: &'a [Message],
+        _: &'a str,
+        _: &'a Value,
+        _: &'a Sender<ProviderEvent>,
+        _: ModelSettings,
+        _: Option<&'a SessionRef>,
+        _invocation: &'a Invocation,
+        _delivery: RequestDelivery,
+    ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+        Box::pin(async move {
+            let (answer, answered) = flume::bounded(1);
+            self.0
+                .send(AnsweredRequest {
+                    messages: messages.to_vec(),
+                    answer,
+                })
+                .unwrap();
+            let text = answered.recv_async().await.unwrap();
+            Ok(StreamResponse {
+                message: assistant_text(text),
+                usage: BTW_RESPONSE_USAGE,
+                stop_reason: Some(StopReason::EndTurn),
+            })
+        })
+    }
+}
+
+fn assistant_text(text: &str) -> Message {
+    Message {
+        role: Role::Assistant,
+        content: vec![ContentBlock::Text { text: text.into() }],
+        ..Default::default()
+    }
+}
+
+const BTW_RESPONSE_USAGE: TokenUsage = TokenUsage {
+    input: 5,
+    output: 3,
+    cache_creation: 0,
+    cache_read: 0,
+};
+
+/// An SDK session with the bundled `/btw`, whose root turn on
+/// {SDK_ROOT_PROMPT} waits for the provider's answer.
+struct BtwSession {
+    session: Arc<SdkSession>,
+    user_tx: Sender<UserInput>,
+    dispatcher: smol::Task<Result<()>>,
+    requests: Receiver<AnsweredRequest>,
+    turn: AnsweredRequest,
+    out_rx: Receiver<String>,
+    _host: PluginHost,
+}
+
+impl BtwSession {
+    fn open(state: &StateDir) -> Self {
+        let mut host = PluginHost::new(BUNDLE, Arc::clone(ToolRegistry::global())).unwrap();
+        host.load_builtin("btw");
+        let (requests_tx, requests) = flume::unbounded();
+        let (out_tx, out_rx) = flume::unbounded();
+        let mut params = reset_sdk_params(state.path().to_path_buf());
+        params.command_registry = host.command_registry();
+        params.lua_handle = host.event_handle();
+        params.providers = Arc::new(ProviderRegistry::new(
+            vec![RegisteredProvider {
+                id: RESET_PROVIDER.into(),
+                display_name: RESET_PROVIDER.into(),
+                models: vec![ModelInfo {
+                    supports_vision: Some(true),
+                    ..ModelInfo::id_only(params.model.id.id.to_string())
+                }],
+                backend: Arc::new(GatedSdkBackend(Arc::new(AnsweredProvider(requests_tx)))),
+                auth: Default::default(),
+                docs: None,
+            }],
+            ModelTiers::default(),
+        ));
+        params.model = params.providers.model(&params.model.id).unwrap();
+        let session = SdkSession::new(params, state.clone(), out_tx).unwrap();
+        host.wait_for_worker_barrier_for_test();
+        let (user_tx, dispatcher) = session.spawn_dispatcher();
+        send_user(&session, &user_tx, serde_json::json!(SDK_ROOT_PROMPT));
+        let turn = requests.recv_timeout(HANG_GUARD).unwrap();
+        Self {
+            session,
+            user_tx,
+            dispatcher,
+            requests,
+            turn,
+            out_rx,
+            _host: host,
         }
     }
+
+    fn user(&self, content: Value) {
+        send_user(&self.session, &self.user_tx, content);
+    }
+
+    fn request(&self) -> AnsweredRequest {
+        self.requests.recv_timeout(HANG_GUARD).unwrap()
+    }
+
+    fn next_result(&self) -> Value {
+        loop {
+            let line = self.out_rx.recv_timeout(HANG_GUARD).unwrap();
+            let message: Value = serde_json::from_str(&line).unwrap();
+            if message["type"] == "result" {
+                return message;
+            }
+        }
+    }
+
+    fn close(self) -> MakimaId {
+        let session_id = self.session.current().handle.session_id.id();
+        drop(self.user_tx);
+        smol::block_on(self.dispatcher).unwrap();
+        smol::block_on(self.session.current().close()).unwrap();
+        session_id
+    }
+}
+
+fn send_user(session: &Arc<SdkSession>, user_tx: &Sender<UserInput>, content: Value) {
+    let message = serde_json::json!({"type": "user", "message": {"content": content}});
+    assert!(
+        handle_sdk_message(session, user_tx, serde_json::from_value(message).unwrap()).unwrap()
+    );
+}
+
+/// The answer to `/btw` is the result of its own prompt, while the root's
+/// turn goes on. The conversation never hears of it, on disk either.
+#[test]
+fn btw_answers_with_an_image_during_a_turn() {
+    const QUESTION: &str = "what does this show?";
+    const ANSWER: &str = "a failing check";
+    let directory = tempfile::tempdir().unwrap();
+    let state = StateDir::from_path(directory.path().to_path_buf());
+    let session = BtwSession::open(&state);
+    session.user(serde_json::json!([
+        {"type": "text", "text": format!("/btw {QUESTION}")},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": TINY_PNG}},
+    ]));
+    let btw = session.request();
+    let (question, conversation) = btw.messages.split_last().unwrap();
+    assert_eq!(conversation, session.turn.messages);
+    assert!(matches!(
+        question.content.as_slice(),
+        [ContentBlock::Image { source }, ContentBlock::Text { text }]
+            if source.data.as_ref() == TINY_PNG && text.ends_with(QUESTION)
+    ));
+    btw.answer.send(ANSWER).unwrap();
+    let result = session.next_result();
+    assert_eq!(result["subtype"], "success");
+    assert_eq!(result["result"], ANSWER);
+    assert_eq!(result["num_turns"], 0);
+    assert_eq!(result["usage"]["input_tokens"], 0);
+
+    session.turn.answer.send(SDK_ROOT_RESPONSE).unwrap();
+    let result = session.next_result();
+    assert_eq!(result["result"], SDK_ROOT_RESPONSE);
+    assert_eq!(result["usage"]["input_tokens"], BTW_RESPONSE_USAGE.input);
+    let sent = session.turn.messages.clone();
+    let saved = StoredSession::load(session.close(), &state).unwrap();
+    assert_eq!(
+        saved.messages(),
+        [sent, vec![assistant_text(SDK_ROOT_RESPONSE)]].concat()
+    );
+    assert_eq!(saved.latest_state().unwrap().agents.len(), 1);
+    assert_eq!(saved.token_usage.input, 2 * BTW_RESPONSE_USAGE.input);
+}
+
+#[test]
+fn btw_runs_one_at_a_time_and_an_interrupt_cancels_it_with_the_turn() {
+    const QUESTION: &str = "/btw explain this";
+    let directory = tempfile::tempdir().unwrap();
+    let session = BtwSession::open(&StateDir::from_path(directory.path().to_path_buf()));
+    session.user(serde_json::json!(QUESTION));
+    let btw = session.request();
+    session.user(serde_json::json!(QUESTION));
+    assert_eq!(session.next_result()["result"], WORK_ACTIVE);
+
+    let interrupt = serde_json::json!({
+        "type": "control_request",
+        "request_id": "stop-turn-and-question",
+        "request": {"subtype": "interrupt"},
+    });
+    assert!(
+        handle_sdk_message(
+            &session.session,
+            &session.user_tx,
+            serde_json::from_value(interrupt).unwrap()
+        )
+        .unwrap()
+    );
+    let cancelled = [session.next_result(), session.next_result()];
+    assert!(cancelled.iter().all(|result| result["is_error"] == true));
     assert!(
         cancelled
             .iter()
-            .any(|message| message["result"] == "operation cancelled")
+            .any(|result| result["result"] == OPERATION_CANCELLED)
     );
-    assert!(session.current().shared.lock_unpoisoned().idle());
-    drop(user_tx);
-    smol::block_on(dispatcher).unwrap();
-    smol::block_on(session.current().close()).unwrap();
+    assert!(session.session.current().shared.lock_unpoisoned().idle());
+    poll_until("the question's request to end", || {
+        btw.answer.is_disconnected().then_some(())
+    });
+    session.close();
 }
 
 #[test]
@@ -2594,7 +2748,10 @@ fn unbound_coordinator(
     .unwrap()
 }
 
-fn registration(name: &str, outcome: CommandOutcome) -> makima_commands::Registration {
+fn registration(
+    name: &str,
+    outcome: impl Fn() -> CommandOutcome + Send + Sync + 'static,
+) -> makima_commands::Registration {
     makima_commands::Registration {
         spec: makima_commands::CommandSpec {
             name: Arc::from(name),
@@ -2978,10 +3135,10 @@ fn sdk_commands_projection_includes_shared_producers_and_session_builtins() {
     let registry = CommandRegistry::new();
     let plugin = registry.create_producer(makima_commands::ProducerPrecedence::Plugin);
     plugin
-        .replace(vec![registration("/lua", CommandOutcome::Completed)])
+        .replace(vec![registration("/lua", || CommandOutcome::Completed)])
         .unwrap();
     let mcp = registry.create_producer(makima_commands::ProducerPrecedence::Mcp);
-    let mut prompt = registration("/mcp:prompt", CommandOutcome::Completed);
+    let mut prompt = registration("/mcp:prompt", || CommandOutcome::Completed);
     prompt.spec.required_capabilities =
         TargetCapabilities::from_capability(TargetCapability::AgentTurns);
     mcp.replace(vec![prompt]).unwrap();
@@ -2997,7 +3154,6 @@ fn sdk_commands_projection_includes_shared_producers_and_session_builtins() {
             "clear",
             "model",
             "cd",
-            "btw",
             "yolo",
             "fast",
             "workflow",
@@ -3007,19 +3163,6 @@ fn sdk_commands_projection_includes_shared_producers_and_session_builtins() {
     assert!(matches!(
         smol::block_on(commands.dispatch_input("/mcp:prompt", &[])),
         InputDispatch::Dispatched(CommandOutcome::Completed)
-    ));
-    let InputDispatch::Dispatched(CommandOutcome::IsolatedTurn(turn)) =
-        smol::block_on(commands.dispatch_input("/btw explain this", &[]))
-    else {
-        panic!("quick question did not return an isolated turn");
-    };
-    assert_eq!(turn.content.text.as_ref(), "explain this");
-    assert!(matches!(
-        smol::block_on(commands.dispatch_input("/btw", &[])),
-        InputDispatch::Dispatched(CommandOutcome::Failed(CommandError::TypedArguments {
-            command,
-            error: makima_commands::ArgumentParseError::MissingRaw,
-        })) if command.as_ref() == "/btw"
     ));
     let projection = commands.projection();
     assert_eq!(projection[0]["description"], "/lua description");
@@ -4058,9 +4201,9 @@ fn sdk_bare_model_returns_shared_usage_error() {
 fn sdk_command_behavior_owns_attachment_policy() {
     let registry = CommandRegistry::new();
     let plugin = registry.create_producer(makima_commands::ProducerPrecedence::Plugin);
-    let mut inspect = registration("/inspect", CommandOutcome::Completed);
+    let mut inspect = registration("/inspect", || CommandOutcome::Completed);
     inspect.behavior = Arc::new(ReplaceAttachment);
-    let mut reject = registration("/reject", CommandOutcome::Completed);
+    let mut reject = registration("/reject", || CommandOutcome::Completed);
     reject.behavior = Arc::new(RejectAttachment);
     plugin.replace(vec![inspect, reject]).unwrap();
     let commands = sdk_commands(registry);
@@ -4095,7 +4238,7 @@ fn sdk_dispatch_returns_outcomes_and_preserves_literal_input() {
     let registry = CommandRegistry::new();
     let plugin = registry.create_producer(makima_commands::ProducerPrecedence::Plugin);
     plugin
-        .replace(vec![registration("/done", CommandOutcome::Completed)])
+        .replace(vec![registration("/done", || CommandOutcome::Completed)])
         .unwrap();
     let commands = sdk_commands(registry.clone());
 

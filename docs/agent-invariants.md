@@ -74,7 +74,7 @@ These invariants cover the actor, manager and agent frontends as they are curren
 
 ## Managed concurrency and descendant waits
 
-43. `max_concurrent_agent_turns` limits executing managed turns across one graph. It does not count live agents or merely queued turns.
+43. `max_concurrent_agent_turns` limits executing managed turns across one graph. It does not count live agents or merely queued turns. One temporary agent that no turn started, such as the fork that answers `/btw`, may execute beside these permits. Further ones take a permit, so a plugin cannot run many past the limit. An agent that a turn started always takes a permit.
 44. Per-agent serialization stays in the actor. The manager limiter orders only turns that wait for a permit, by agent depth and then by arrival, and must not become a second scheduler.
 45. Managed permit acquisition happens after actor active cancellation is installed and before backend execution. Cancellation while waiting for capacity must settle without entering the backend.
 46. While unsuspended, every opaque backend poll holds physical permit ownership for the entire poll. Capacity must not be released from underneath cleanup or a concurrent suspension race.
@@ -125,7 +125,7 @@ These invariants cover the actor, manager and agent frontends as they are curren
 ## Frontend boundary
 
 79. Frontends read the shared journal projection and call agent-layer operations. They never write session records or keep a competing session copy. Each session fact has one write path in the agent layer. Event observers do not derive or persist session facts from presentation events.
-80. Isolated questions never enter the actor queue or conversation history. They can run alongside an active turn.
+80. A temporary fork never changes the queue or the conversation history of its source agent. It can start and run alongside the source's active turn.
 81. Held input never continues automatically, including during recovery or a mailbox wake. An accepted user submission releases the hold. Cancellation can discard held input. A parent does not wait for a child's held turn, also when the hold arrives during the wait. It still waits for every other turn of that child.
 82. The plugin host owns the views that the TUI publishes for plugins. The views hold references to agents, and agents hold event handles of the host, so an event handle only writes to the views. A handle that owned them would keep a session alive after `/reload` dropped its host.
 83. What the plugin host keeps of a tool call or another task after its end does not lead to the agent, its turn or its journal. The host keeps the last tool calls so that their output answers clicks, which is longer than a session may live. The state that a plugin's agent keeps for its turns never holds the actor, because the actor holds that state.

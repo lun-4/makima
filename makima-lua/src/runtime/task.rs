@@ -11,6 +11,7 @@ use crate::api::r#fn::{JobOwner, JobStore, deliver_job_event};
 use crate::api::registry::release_keys;
 use crate::api::ui::buf::BufferStore;
 use crate::api::util::command::ArgumentValues;
+use crate::api::util::image::LuaImage;
 use crate::api::util::lua_serde::into_lua_serde;
 use crate::orchestration::{PinnedCommandTarget, TrustedTarget};
 use event_listener::Event;
@@ -517,14 +518,17 @@ pub(super) async fn run_awaited<F: Future>(
 }
 
 /// [`run_detached`] for a slash-command handler, seeding the hop count that
-/// `makima.api.run_command` checks before extending the chain.
-pub(crate) async fn run_command_scoped<F: Future>(
+/// `makima.api.run_command` checks before extending the chain. `Err` means
+/// {cancel} fired: the handler is dropped where it waits, and everything
+/// bound to its scope closes.
+pub(super) async fn run_command_scoped<F: Future>(
     lua: &Lua,
     invocation: CommandInvocation,
     target: Option<TrustedTarget>,
+    cancel: CancelToken,
     fut: F,
-) -> F::Output {
-    let scope = TaskScope::detached(lua);
+) -> Result<F::Output, String> {
+    let scope = TaskScope::new(lua, TaskCell::new(cancel.clone(), None, None));
     {
         let mut cell = lock_cell(scope.handle());
         cell.command_depth = invocation.depth as u8;
@@ -538,7 +542,7 @@ pub(crate) async fn run_command_scoped<F: Future>(
         cell.command_invocation = Some(CommandTaskInvocation { invocation });
         cell.pinned_target = target;
     }
-    run_scoped(lua, scope, fut).await
+    run_scoped(lua, scope, cancel.race(fut)).await
 }
 
 /// The `opts` a command handler receives: the raw argument remainder, plus
@@ -546,6 +550,7 @@ pub(crate) async fn run_command_scoped<F: Future>(
 #[derive(Serialize)]
 pub(super) struct CommandArgs {
     args: String,
+    images: Vec<LuaImage>,
     fargs: Option<Vec<String>>,
     values: Option<BTreeMap<String, Option<ArgumentValues>>>,
 }
@@ -557,6 +562,12 @@ impl CommandArgs {
         let parsed = invocation.parsed_arguments.as_ref();
         Self {
             args: invocation.arguments.as_ref().to_owned(),
+            images: invocation
+                .content
+                .attachments
+                .iter()
+                .map(LuaImage::from)
+                .collect(),
             fargs: parsed.map(|parsed| {
                 parsed
                     .tokens()

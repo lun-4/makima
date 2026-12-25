@@ -16,16 +16,15 @@ mod spec;
 /// Only guards against hangs; generous so a loaded runner cannot trip it.
 const LOCK_RELEASE_TIMEOUT: Duration = Duration::from_secs(30);
 
-struct OutcomeBehavior(CommandOutcome);
+struct CompletedBehavior;
 struct CountingBehavior(Arc<AtomicU64>);
 
-impl CommandBehavior for OutcomeBehavior {
+impl CommandBehavior for CompletedBehavior {
     fn execute(
         &self,
         _invocation: CommandInvocation,
     ) -> CommandFuture<Result<CommandOutcome, CommandError>> {
-        let outcome = self.0.clone();
-        Box::pin(async move { Ok(outcome) })
+        Box::pin(async { Ok(CommandOutcome::Completed) })
     }
 }
 
@@ -295,12 +294,7 @@ impl CommandHost for Host {
 }
 
 fn registration(name: &str, capabilities: TargetCapabilities) -> Registration {
-    registration_with(
-        name,
-        &[],
-        Arc::new(OutcomeBehavior(CommandOutcome::Completed)),
-        capabilities,
-    )
+    registration_with(name, &[], Arc::new(CompletedBehavior), capabilities)
 }
 
 fn registration_with(
@@ -330,7 +324,7 @@ fn completion_registration(completion: Arc<dyn CommandCompletion>) -> Registrati
         "/complete",
         Arc::from([PositionalArgument::required("value", ArgumentKind::String)
             .with_completion(CompletionPolicy::Replace)]),
-        Arc::new(OutcomeBehavior(CommandOutcome::Completed)),
+        Arc::new(CompletedBehavior),
         Some(completion),
     )
 }
@@ -438,7 +432,7 @@ fn snapshot_session(
             positional_registration(
                 "/snapshot",
                 Arc::from([argument]),
-                Arc::new(OutcomeBehavior(CommandOutcome::Completed)),
+                Arc::new(CompletedBehavior),
             )
             .with_argument_completion("value", provider),
         ])

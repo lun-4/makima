@@ -146,6 +146,7 @@ pub(crate) struct WinOpts {
     visible: Option<bool>,
     needs_input: Option<bool>,
     stack: Option<bool>,
+    close_on_click_outside: Option<bool>,
 }
 
 from_lua_serde!(WinOpts);
@@ -200,6 +201,9 @@ impl WinOpts {
             visible: self.visible.unwrap_or(defaults.visible),
             needs_input: self.needs_input.unwrap_or(defaults.needs_input),
             stack: self.stack.unwrap_or(defaults.stack),
+            close_on_click_outside: self
+                .close_on_click_outside
+                .unwrap_or(defaults.close_on_click_outside),
         }
     }
 
@@ -871,6 +875,7 @@ async fn open_list_picker(
 ///   - focus (boolean): whether the window takes keyboard focus on open. Default true.
 ///   - visible (boolean): whether the window is initially visible. Default true.
 ///   - needs_input (boolean): whether the window means the session needs user input. Default false.
+///   - close_on_click_outside (boolean): close the focused floating window when the user clicks outside it. Your loop gets a `close` event. Default false.
 /// @return (Win) Window handle.
 /// @example
 /// local buf = makima.ui.buf()

@@ -359,9 +359,9 @@ pub(super) fn start_event_pump(
             {
                 pending.take_all()
             } else {
-                let isolated = pending.isolated.take();
+                let background = pending.background.take();
                 pending.settled.notify(usize::MAX);
-                isolated.into_iter().collect()
+                background.into_iter().collect()
             }
         };
         for request_id in unanswered.iter().flat_map(PendingOperation::requests) {

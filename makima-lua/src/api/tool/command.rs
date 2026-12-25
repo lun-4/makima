@@ -91,6 +91,10 @@ struct CommandSpecFields {
     description: String,
     tui_only: Option<bool>,
     #[serde(default)]
+    images: bool,
+    #[serde(default)]
+    background: bool,
+    #[serde(default)]
     wakes_agent: bool,
 }
 
@@ -434,6 +438,17 @@ impl CompletionSpec {
 ///                            slash is added when missing).
 ///   description (string)   Optional. Short description shown in the command palette.
 ///   tui_only    (boolean)   Required. If true, the command is available only in the interactive TUI.
+///   images      (boolean)  Optional, default false. Accept images with the
+///                          command. The handler gets them as `opts.images`, a
+///                          list of `{ media_type, data }` that `Agent:send`
+///                          takes as is. Otherwise a command with an image fails.
+///   background  (boolean)  Optional, default false. Run the handler beside the
+///                          session's other work, so that the next prompts do
+///                          not wait for it. Closing the session stops it, and
+///                          in SDK mode and ACP so does cancelling the prompt.
+///                          Those two run one such command at a time and refuse
+///                          another. The TUI has no such limit, and waits for
+///                          no handler either way. Print waits for every one.
 ///   wakes_agent (boolean)   Optional, false by default. If true, the TUI wakes a
 ///                            dormant agent on screen first, so that `ctx`
 ///                            targets it. Without it the handler gets no `ctx`
@@ -497,7 +512,9 @@ impl CompletionSpec {
 ///                          Retaining ctx does not extend its authority beyond
 ///                          the handler. Existing one-argument handlers still work.
 ///                          The command finishes when the handler returns, and
-///                          fails with the handler's error if it raises.
+///                          fails with the handler's error if it raises. A
+///                          string it returns is the command's reply: a notice
+///                          in the TUI, the answer to the prompt elsewhere.
 ///                          `opts.args` is
 ///                          the outer-trimmed original argument remainder. It
 ///                          keeps inner whitespace and source quotes. For typed
@@ -595,17 +612,18 @@ pub(super) fn register_command(
 ///
 /// The command runs on the agent {ctx} is pinned to, through the frontend's
 /// own command target for it, the same way in every frontend: a model turn
-/// starts on that agent's session. Only `/btw` needs the TUI, because its
-/// answer has nowhere else to show. Inside another command's handler the
-/// nested command shares that handler's invocation, so one that needs more
-/// than its handler -- a model turn, a custom Markdown command, `/compact`,
-/// `/btw` -- reports an error instead of pretending it ran. Call it from a
-/// keybinding or an autocmd if you need those. Only a trusted ctx (command,
-/// keymap, autocmd) can run commands; delegated tool handlers cannot.
+/// starts on that agent's session. Only a `background` command needs the TUI,
+/// because its reply has nowhere else to show. Inside another command's
+/// handler the nested command shares that handler's invocation, so one that
+/// needs more than its handler -- a model turn, a custom Markdown command,
+/// `/compact`, a `background` command -- reports an error instead of
+/// pretending it ran. Call it from a keybinding or an autocmd if you need
+/// those. Only a trusted ctx (command, keymap, autocmd) can run commands;
+/// delegated tool handlers cannot.
 ///
 /// @param ctx LuaCtx? Trusted context naming the agent to run the command for. Required outside a command handler; a nested call shares its handler's invocation.
 /// @param cmdline string Command line, e.g. `"/new"` or `"/cd ~/src"`.
-/// @return (boolean|nil, string|nil) `true` once the command ran, or nil and an error message if it is unknown, failed or cannot run here.
+/// @return (boolean|nil, string|nil, string|nil) `true` once the command ran, or nil and an error message if it is unknown, failed or cannot run here. Inside another command's handler the third value is the text the command replied with, if any: show it or return it, since nothing else does.
 /// @example
 /// -- /resume as an alias for the built-in session picker:
 /// makima.api.register_command({
@@ -624,7 +642,17 @@ pub(super) async fn run_command(
     lua: Lua,
     ctx: Option<UserDataRef<LuaCtx>>,
     cmdline: String,
-) -> LuaResult<Pair<bool>> {
+) -> LuaResult<(Option<bool>, Option<String>, Option<String>)> {
+    let (reply, error) = dispatch_command(lua, ctx, cmdline).await?;
+    Ok((error.is_none().then_some(true), error, reply))
+}
+
+/// The command's reply, which many have none of, or an error.
+async fn dispatch_command(
+    lua: Lua,
+    ctx: Option<UserDataRef<LuaCtx>>,
+    cmdline: String,
+) -> LuaResult<Pair<String>> {
     if crate::runtime::in_delegated_tool(&lua) {
         return Ok(err_pair(AgentApiError::TrustedRunCommandRequired));
     }
@@ -642,8 +670,7 @@ pub(super) async fn run_command(
             .invocation
             .dispatch(CommandContent::from(cmdline.as_str()))
             .await;
-        try_pair!(detached_outcome(&cmdline, result));
-        return Ok((Some(true), None));
+        return Ok((try_pair!(detached_outcome(&cmdline, result)), None));
     }
     let Some(ctx) = ctx else {
         return Ok(err_pair(AgentApiError::TrustedRunCommandRequired));
@@ -663,7 +690,7 @@ pub(super) async fn run_command(
     let services = try_pair!(services(&lua).ok_or(AgentApiError::NoOrchestrationServices));
     let run = try_pair!(services.command_runner(&target.target));
     try_pair!(run(cmdline, depth, target).await);
-    Ok((Some(true), None))
+    Ok((None, None))
 }
 
 fn register_arguments(
@@ -767,6 +794,8 @@ pub(super) fn register_command_from_lua(
         description,
         arguments,
         tui_only,
+        images: fields.images,
+        background: fields.background,
         wakes_agent: fields.wakes_agent,
         argument_completions,
     };

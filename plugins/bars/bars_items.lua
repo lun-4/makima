@@ -6,6 +6,8 @@
 -- (model, mode, permission, cwd) take the outer edges, and items that change
 -- sit inward.
 
+local retry_text = require("makima.retry_text")
+
 local M = {}
 
 local TOP, BOTTOM = "top", "bottom"
@@ -16,8 +18,6 @@ local DIM = "status_dim"
 local FOREGROUND = "foreground"
 local NOTICE = "status_notice"
 local ERROR = "error"
-local RETRY_ERROR = "status_retry_error"
-local RETRY_INFO = "status_retry_info"
 local ACCENT = "accent"
 local SPINNER_STYLE = "spinner"
 
@@ -29,7 +29,6 @@ local MODE_STYLES = { build = "mode_build", plan = "mode_plan" }
 local CUSTOM_MODE_STYLE = "mode_custom"
 local STREAMING = "streaming"
 local AUTO_SCROLL_PAUSED = "auto-scroll paused"
-local RETRYING_IN = " · retrying in "
 local STORAGE_DISCONNECTED = "storage disconnected "
 local SWITCH_QUEUED = " [switch queued]"
 local THINKING_PENDING = "?"
@@ -281,15 +280,6 @@ local function spinner(agent, session)
   end
 end
 
-local function retry(info)
-  return item("retry", {
-    { info.message, RETRY_ERROR },
-    { RETRYING_IN, RETRY_INFO },
-    { countdown_to = info.deadline_ms, style = RETRY_INFO },
-    { " (#" .. tostring(info.attempt) .. ")", RETRY_INFO },
-  })
-end
-
 local function context(figures)
   local percent = figures.window > 0 and math.floor(figures.size / figures.window * PERCENT) or 0
   local text = string.format("%s/%s (%d%%)", M.format_tokens(figures.size), M.format_tokens(figures.window), percent)
@@ -308,7 +298,7 @@ function M.agent_items(agent, session)
     items.auto_scroll = item("auto_scroll", AUTO_SCROLL_PAUSED, DIM)
   end
   if agent.retry then
-    items.retry = retry(agent.retry)
+    items.retry = item("retry", retry_text.bar_spans(agent.retry))
   end
   if agent.cost then
     items.cost = item("cost", format_cost(agent.cost), FOREGROUND)

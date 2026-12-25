@@ -278,7 +278,7 @@ pub(super) async fn run_compaction_strategy(
     let result = match answer {
         Ok(Ok(())) => invocation.take_replacement(),
         _ if invocation.is_invalidated() => Err(CompactionError::Cancelled),
-        Ok(Err(error)) => Err(CompactionError::Failed(strategy_failure(&error))),
+        Ok(Err(error)) => Err(CompactionError::Failed(raised_message(&error))),
         Err(reason) => Err(CompactionError::Failed(reason.to_owned())),
     };
     if let Err(error) = &result {
@@ -287,9 +287,9 @@ pub(super) async fn run_compaction_strategy(
     result
 }
 
-/// What a strategy raised, as the user reads it: mlua's error kind prefix
-/// and the Lua stack trace say nothing the message does not.
-fn strategy_failure(error: &mlua::Error) -> String {
+/// What a strategy or command handler raised, as the user reads it: mlua's
+/// error kind prefix and the Lua stack trace say nothing the message does not.
+pub(super) fn raised_message(error: &mlua::Error) -> String {
     let message = strip_traceback(error);
     let message = message
         .strip_prefix(RUNTIME_ERROR_PREFIX)

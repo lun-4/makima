@@ -24,9 +24,9 @@ pub use completion::{
 };
 pub use completion_providers::{CompletionKind, CompletionProviders};
 pub use dispatch::{
-    AgentTurn, CommandAttachment, CommandBehavior, CommandContent, CommandError, CommandHost,
-    CommandInvocation, CommandOutcome, FrontendFeedback, HostRequest, HostResponse, InputDispatch,
-    IsolatedTurn, PromptReference, RegistrationError, ResolutionError, ResolvedCommand,
+    AgentTurn, BackgroundCommand, CommandAttachment, CommandBehavior, CommandContent, CommandError,
+    CommandHost, CommandInvocation, CommandOutcome, FrontendFeedback, HostRequest, HostResponse,
+    InputDispatch, PromptReference, RegistrationError, ResolutionError, ResolvedCommand,
     ResolvedInput, SlashClass, classify_input,
 };
 pub use registry::{

@@ -26,7 +26,6 @@ The active registry combines built-ins, custom Markdown commands, MCP prompts, a
 | `/mcp` | Configure MCP servers | none |  | TUI only |
 | `/login` | Authenticate with an LLM provider | none |  | TUI only |
 | `/cd` | Change working directory. Quote paths containing spaces. | typed | [path] | all |
-| `/btw` | Ask a quick question (tools are never run, no history pollution) | raw (required) | <question> | all |
 | `/yolo` | Toggle YOLO mode (skip all permission prompts) | none |  | all |
 | `/fast` | Toggle fast mode on models that offer it | none |  | all |
 | `/workflow` | Toggle workflow mode (task tools callable inside code_execution) | none |  | all |
@@ -35,7 +34,7 @@ The active registry combines built-ins, custom Markdown commands, MCP prompts, a
 | `/reload-context` | Reload the session's recorded context from any agent | none |  | all |
 | `/trust` | Trust this folder and load its shared project config | none |  | TUI only |
 
-The portable built-ins are `/compact`, `/reload-context`, `/model`, `/cd`, `/btw`, `/yolo`, `/fast`, and `/workflow`. ACP advertises these built-ins plus custom, MCP, and portable Lua commands. ACP hides `/new` and `/clear`. The ACP client owns session creation through `session/new`. A typed `/new` or `/clear` resolves locally and returns guidance to use `session/new`; it does not invoke model inference or reset model history. Commands that require TUI capabilities are omitted from ACP. Invoking an unavailable command returns an error; to send it as a literal prompt, escape the leading slash (`//help` sends `/help`).
+The portable built-ins are `/compact`, `/reload-context`, `/model`, `/cd`, `/yolo`, `/fast`, and `/workflow`. ACP advertises these built-ins plus custom, MCP, and portable Lua commands. ACP hides `/new` and `/clear`. The ACP client owns session creation through `session/new`. A typed `/new` or `/clear` resolves locally and returns guidance to use `session/new`; it does not invoke model inference or reset model history. Commands that require TUI capabilities are omitted from ACP. Invoking an unavailable command returns an error; to send it as a literal prompt, escape the leading slash (`//help` sends `/help`).
 
 ## Bundled plugin commands
 
@@ -44,6 +43,7 @@ Bundled Lua plugins register these commands at startup. Plugin commands have hig
 | Command | Description | Mode | Arguments | Frontends |
 |---------|-------------|------|-----------|-----------|
 | `/automode` | Toggle bash auto mode (classifier gates every bash command) | none |  | all |
+| `/btw` | Ask a quick question (tools are never run, no history pollution) | raw (required) | <question> | all |
 | `/build` | Switch to build mode (full tool access) | none |  | all |
 | `/goal` | Show, set, pause, resume, or clear the root session goal | raw (optional) | [objective] | TUI only |
 | `/history` | Browse and reuse earlier prompts | none |  | TUI only |
@@ -171,8 +171,9 @@ for _, alias in ipairs(aliases) do
     makima.api.register_command({
         name = alias.name,
         description = alias.description,
-        handler = function()
-            local ok, err = makima.api.run_command(alias.target)
+        tui_only = false,
+        handler = function(_, ctx)
+            local ok, err = makima.api.run_command(ctx, alias.target)
             if not ok then
                 makima.notify("could not run " .. alias.target .. ": " .. err)
             end

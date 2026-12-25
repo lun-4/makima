@@ -1229,7 +1229,7 @@ fn has_mcp_tool(tools: &Value) -> bool {
         .as_array()
         .unwrap()
         .iter()
-        .any(|tool| tool["name"] == wire_name)
+        .any(|tool| tool["name"] == *wire_name)
 }
 
 #[test]

@@ -4,6 +4,8 @@ use test_case::test_case;
 
 const SHADOWED_TOOL: &str = "skill";
 
+const EFFICIENT_TOOLS_LABEL: &str = "Most efficient tools: ";
+
 const OFF_TOOL: &str = "insert_lines";
 
 const BATCH_TOOL: &str = "batch";
@@ -720,4 +722,20 @@ fn plugins_loaded_registration_overrides_the_builtin() {
         .map(|entry| entry.plugin.to_string())
         .expect("Ctrl+P stays mapped");
     assert_ne!(owner, BUILTIN_KEY_OWNER);
+}
+
+#[test]
+fn the_prompt_lists_no_efficient_tool_twice() {
+    let (_reg, host) = builtins_host();
+    let slots = host.event_handle().collect_prompt_slots();
+    let prompt = assemble(PromptId::System, &slots, "", &Vars::new());
+    let tools = prompt
+        .lines()
+        .find_map(|line| line.strip_prefix(EFFICIENT_TOOLS_LABEL))
+        .unwrap()
+        .trim_end_matches('.')
+        .split(", ")
+        .collect::<Vec<_>>();
+    let unique = tools.iter().collect::<HashSet<_>>();
+    assert_eq!(unique.len(), tools.len(), "{tools:?}");
 }

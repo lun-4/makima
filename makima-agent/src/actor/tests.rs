@@ -16,7 +16,7 @@ use makima_domain::ModelId;
 use makima_providers::PreparedProvider;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use makima_domain::id::SessionRef;
 use makima_providers::provider::{BoxFuture, Provider};
@@ -52,7 +52,7 @@ use crate::tools::{
     ToolSource,
 };
 use crate::types::{
-    AgentId, DoneReason, Envelope, EventSender, TurnCancellationReason, TurnFailure,
+    AgentId, DoneReason, Envelope, EventSender, RetryInfo, TurnCancellationReason, TurnFailure,
     TurnFailureKind, TurnId, TurnOutcome,
 };
 use crate::{AgentEvent, AgentInput, AgentManagerHandle, AgentMode, RunLedger, SharedMessages};
@@ -1496,6 +1496,7 @@ fn text_attempt_retry_and_reconcile_returns_last_response(streamed: bool) {
     const FAILED: &str = "failed";
     const FINAL: &str = "final";
     const LATE: &str = "late";
+    let retry = || RetryInfo::new(1, FAILED.into(), Duration::ZERO);
     let ticket = super::TurnTicket::new(
         crate::TurnId::generate(),
         crate::actor::ActorIdentity::default(),
@@ -1504,7 +1505,7 @@ fn text_attempt_retry_and_reconcile_returns_last_response(streamed: bool) {
     output.append_text(PRIOR);
     output.begin_text_attempt();
     output.append_text(FAILED);
-    output.reset_text_attempt();
+    output.begin_retry(retry());
     if streamed {
         output.append_text(FINAL);
     }
@@ -1515,7 +1516,7 @@ fn text_attempt_retry_and_reconcile_returns_last_response(streamed: bool) {
         TurnCancellationReason::Closed,
     );
     ticket.resolve(outcome.clone());
-    output.reset_text_attempt();
+    output.begin_retry(retry());
     output.begin_text_attempt();
     output.reconcile_text_attempt(LATE);
     output.append_text(LATE);

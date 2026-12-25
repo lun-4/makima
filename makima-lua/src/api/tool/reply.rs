@@ -1,12 +1,11 @@
 use super::TOOL_HANDLER_RETURN_ERR;
 use crate::api::ui::buf::BufHandle;
+use crate::api::util::image::LuaImage;
 use crate::api::util::lua_serde::{LuaJson, from_lua, from_lua_data};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use makima_agent::cancel::CancelToken;
 use makima_agent::tools::offload::{OutputLimitOptions, OutputLimits, PreviewShape};
 use makima_agent::tools::{Deadline, OutputFinalization, ToolContext, ToolOutputMode};
-use makima_agent::{BufferSnapshot, ImageMediaType, ImageSource, InstructionBlock, SharedBuf};
+use makima_agent::{BufferSnapshot, ImageSource, InstructionBlock, SharedBuf};
 use makima_config::AgentConfig;
 use makima_domain::LockExt;
 use mlua::{FromLua, Lua, UserDataRef, Value as LuaValue};
@@ -33,7 +32,6 @@ const HEADER_KEY: &str = "header";
 const OUTPUT_LIMITS_KEY: &str = "output_limits";
 const OUTPUT_LIMITS_TEXT_ERR: &str = "requires a text llm_output";
 const OUTPUT_LIMITS_FORMAT_ERR: &str = "requires plain text format";
-const IMAGE_DATA_EMPTY_ERR: &str = "tool image 'data' is empty";
 
 pub(crate) struct DiffPayload {
     pub path: String,
@@ -98,7 +96,7 @@ impl ToolCallReply {
         };
         // A malformed image fails the call; dropping it silently would leave
         // a caption claiming pixels the model never receives.
-        let image = match fields.image.map(ToolImage::into_source).transpose() {
+        let image = match fields.image.map(LuaImage::into_source).transpose() {
             Ok(image) => image,
             Err(e) => {
                 result = Err(e);
@@ -244,7 +242,7 @@ struct ReplyFields {
     diff_path: Option<String>,
     diff_before: Option<String>,
     diff_after: Option<String>,
-    image: Option<ToolImage>,
+    image: Option<LuaImage>,
     state: Option<LuaJson>,
     agent: Option<String>,
 }
@@ -280,35 +278,6 @@ fn reply_error(error: mlua::Error) -> String {
     match error {
         mlua::Error::RuntimeError(message) => message,
         other => other.to_string(),
-    }
-}
-
-/// `image = { media_type, data }`, a base64 image the model sees.
-#[derive(Deserialize)]
-struct ToolImage {
-    media_type: String,
-    data: String,
-}
-
-impl ToolImage {
-    fn into_source(self) -> Result<ImageSource, String> {
-        let media_type = ImageMediaType::from_mime(&self.media_type).ok_or_else(|| {
-            let supported: Vec<&str> = ImageMediaType::ALL.iter().map(|m| m.mime()).collect();
-            format!(
-                "unsupported tool image media_type '{}' ({})",
-                self.media_type,
-                supported.join(", ")
-            )
-        })?;
-        // Bad base64 would land in history and fail every later request;
-        // validate once at the boundary.
-        if self.data.is_empty() {
-            return Err(IMAGE_DATA_EMPTY_ERR.to_owned());
-        }
-        BASE64
-            .decode(self.data.as_bytes())
-            .map_err(|e| format!("tool image 'data' is not valid base64: {e}"))?;
-        Ok(ImageSource::new(media_type, Arc::from(self.data)))
     }
 }
 

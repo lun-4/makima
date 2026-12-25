@@ -64,7 +64,9 @@ Under the hood a mode is a definition in a shared registry:
 - **restrict_write_to** (optional) - names the only write target for bundled native write and edit tools. The host compares normalized path keys before allowing those tools to write. Lua filesystem writes are not restricted to this path; they require the plugin's `fs_write` permission.
 - **tools** (optional) - when set, the model sees *only* this exact toolset for
   that mode. When absent, the mode inherits the default (build) set. This is how
-  a custom mode can limit the tools available to the model. Tools can also enforce their own mode requirements, as `plan_submit` does.
+  a custom mode can limit the tools available to the model. An MCP tool goes in
+  as `server__tool`, together with `tool_search` if your MCP tools are
+  [deferred](/docs/mcp/#tool-search). Tools can also enforce their own mode requirements, as `plan_submit` does.
 
 The built-in `build` and `plan` are pre-registered entries. Overriding one is
 the same call as defining a new mode: it fully replaces the definition.

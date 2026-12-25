@@ -28,6 +28,7 @@ pub enum AgentApiError {
     TurnWaitTimeout,
     UnknownSpawnOption,
     UnknownForkOption,
+    DurableForkContinuation,
     TypedOptionSetter,
     AgentBusy,
     EmptyHistory,
@@ -86,6 +87,7 @@ impl AgentApiError {
             Self::TurnWaitTimeout => "agent turn wait timed out",
             Self::UnknownSpawnOption => "unknown spawn option",
             Self::UnknownForkOption => "unknown fork option",
+            Self::DurableForkContinuation => "max_continuation_turns needs a temporary fork",
             Self::TypedOptionSetter => {
                 "model, thinking, fast and mode have typed setters: use Agent:set_model or Agent:set_mode"
             }

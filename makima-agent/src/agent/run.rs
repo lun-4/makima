@@ -1097,10 +1097,10 @@ impl<'h> Agent<'h> {
                 &*self.provider,
                 Conversation {
                     id: Arc::clone(self.history.conversation_id()),
-                    purpose: if self.serves_compaction() {
-                        InvocationPurpose::Compaction
-                    } else {
-                        InvocationPurpose::Agent
+                    purpose: match self.temporary_usage() {
+                        None => InvocationPurpose::Agent,
+                        Some(usage) if usage.serves_compaction() => InvocationPurpose::Compaction,
+                        Some(_) => InvocationPurpose::Temporary,
                     },
                     agent_id: Some(self.agent_id.to_string().into()),
                     previous: self.history.conversation().previous.clone(),
@@ -1372,7 +1372,10 @@ impl<'h> Agent<'h> {
     /// to try again, with [`Message::empty_marker`] in place of its reply.
     async fn recover_stalled_turn(&mut self) -> Result<bool, AgentError> {
         let nudges = self.history.recent_nudges();
-        if nudges >= MAX_NUDGES || !self.history.has_recent_tool_results(RECENT_TOOL_WINDOW) {
+        if self.config.max_continuation_turns == 0
+            || nudges >= MAX_NUDGES
+            || !self.history.has_recent_tool_results(RECENT_TOOL_WINDOW)
+        {
             return Ok(false);
         }
 

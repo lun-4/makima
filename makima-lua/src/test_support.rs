@@ -16,8 +16,8 @@ use makima_agent::session::coordinator::SessionOptionCatalog;
 use makima_agent::tools::ToolRegistry;
 use makima_agent::{AgentId, ModeRegistry};
 use makima_commands::{
-    CommandBehavior, CommandContent, CommandError, CommandFuture, CommandHost, CommandOutcome,
-    CommandRegistry, HostRequest, HostResponse, TargetCapabilities,
+    CommandAttachment, CommandBehavior, CommandContent, CommandError, CommandFuture, CommandHost,
+    CommandOutcome, CommandRegistry, HostRequest, HostResponse, TargetCapabilities,
 };
 use makima_config::PluginsConfig;
 use makima_domain::LockExt;
@@ -211,17 +211,57 @@ pub fn run_command(
     depth: usize,
     admission: Option<TrustedTarget>,
 ) -> flume::Receiver<Result<(), String>> {
-    let registry = registry.clone();
+    let dispatch = dispatch(registry, cmdline, Arc::default(), depth, admission);
+    let (result, finished) = flume::bounded(1);
+    smol::spawn(async move {
+        let outcome = dispatch.await.and_then(|outcome| match outcome {
+            CommandOutcome::Completed => Ok(()),
+            outcome => Err(unexpected_outcome(&outcome)),
+        });
+        let _ = result.send(outcome);
+    })
+    .detach();
+    finished
+}
+
+/// Dispatches the `background` command {cmdline} with {attachments}, and
+/// returns its reply for the test to run or drop.
+pub async fn background_reply(
+    registry: &CommandRegistry,
+    cmdline: &str,
+    attachments: Arc<[CommandAttachment]>,
+    admission: TrustedTarget,
+) -> Result<CommandFuture<Result<Option<Arc<str>>, CommandError>>, String> {
+    match dispatch(registry, cmdline, attachments, 0, Some(admission)).await? {
+        CommandOutcome::Background(command) => Ok(command.reply),
+        outcome => Err(unexpected_outcome(&outcome)),
+    }
+}
+
+fn unexpected_outcome(outcome: &CommandOutcome) -> String {
+    format!("unexpected Lua command outcome: {outcome:?}")
+}
+
+fn dispatch(
+    registry: &CommandRegistry,
+    cmdline: &str,
+    attachments: Arc<[CommandAttachment]>,
+    depth: usize,
+    admission: Option<TrustedTarget>,
+) -> impl Future<Output = Result<CommandOutcome, String>> + use<> {
     let target = registry.bind_target(TargetCapabilities::ALL, Arc::new(DetachedCommandHost));
+    let content = CommandContent {
+        attachments,
+        ..Default::default()
+    };
     let dispatch = registry
         .resolve_input_for(&target, cmdline)
-        .map_err(|error| error.to_string())
         .map(|resolved| match admission {
             Some(admission) => registry.dispatch_command_with_admission(
                 &target,
                 resolved.command,
                 resolved.arguments,
-                CommandContent::default(),
+                content,
                 depth,
                 Arc::new(admission),
             ),
@@ -229,25 +269,17 @@ pub fn run_command(
                 &target,
                 resolved.command,
                 resolved.arguments,
-                CommandContent::default(),
+                content,
                 depth,
             ),
         });
-    let (result, finished) = flume::bounded(1);
-    smol::spawn(async move {
+    async move {
         let _target = target;
-        let outcome = match dispatch {
-            Ok(dispatch) => match dispatch.await {
-                CommandOutcome::Completed => Ok(()),
-                CommandOutcome::Failed(error) => Err(error.to_string()),
-                outcome => Err(format!("unexpected Lua command outcome: {outcome:?}")),
-            },
-            Err(error) => Err(error),
-        };
-        let _ = result.send(outcome);
-    })
-    .detach();
-    finished
+        match dispatch.map_err(|error| error.to_string())?.await {
+            CommandOutcome::Failed(error) => Err(error.to_string()),
+            outcome => Ok(outcome),
+        }
+    }
 }
 
 /// Stands in for the Lua thread publishing a plugin's status hints.
@@ -337,7 +369,7 @@ impl RequestProbe {
                 ..
             } = self.0.recv_timeout(remaining).ok()?
             {
-                let _ = completion.send(Ok(()));
+                let _ = completion.send(Ok(None));
                 return Some((
                     command.to_string(),
                     invocation.arguments.to_string(),
@@ -707,6 +739,9 @@ pub trait PluginHostTestExt: Sized {
         ui: HostUi,
     ) -> Result<Self, PluginError>;
 
+    /// Loads the bundled plugin {name} with its default options.
+    fn load_builtin(&mut self, name: &str);
+
     /// Parks the worker on its priority lane until the returned sender sends
     /// or drops.
     fn pause_worker_for_test(&self) -> flume::Sender<()>;
@@ -766,6 +801,15 @@ impl PluginHostTestExt for PluginHost {
             session_provider_preparer,
             ui,
         )
+    }
+
+    fn load_builtin(&mut self, name: &str) {
+        self.load_builtins(&PluginsConfig {
+            enabled: true,
+            names: vec![name.to_owned()],
+            opts: HashMap::new(),
+        })
+        .unwrap();
     }
 
     fn pause_worker_for_test(&self) -> flume::Sender<()> {
@@ -912,6 +956,8 @@ impl EventHandleTestExt for EventHandle {
             plugin: Arc::from(plugin),
             command: Arc::from(command),
             generation: self.command_generation_for_test(plugin, command),
+            images: false,
+            background: false,
             wakes_agent: false,
             tx: self.lanes.tx.clone(),
         })
