@@ -1347,7 +1347,7 @@ fn a_message_that_was_taken_out_is_not_dropped_with_the_rest(taken: usize) {
     fixture.running(FIRST);
     let actor = fixture.root.actor().unwrap();
     actor.push_compact(1, None).unwrap();
-    WAITING.map(prompt);
+    WAITING.into_iter().for_each(prompt);
     let waiting = actor.pending_submissions();
     let turns: Vec<_> = waiting.iter().map(|message| message.turn_id).collect();
     assert_eq!(turns, [waiting[0].turn_id; 2]);
