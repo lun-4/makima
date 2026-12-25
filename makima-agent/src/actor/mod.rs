@@ -1592,7 +1592,8 @@ impl AgentActorHandle {
                     state.latest = Some(outcome.clone());
                 }
                 if !ticket.known_to_user_only() {
-                    *inner.latest_admitted.lock_unpoisoned() = Some(turn);
+                    let mut latest_admitted = inner.latest_admitted.lock_unpoisoned();
+                    *latest_admitted = (*latest_admitted).max(Some(turn));
                 }
                 state.retained_order.push_back(turn);
                 outcomes.insert(turn, outcome);

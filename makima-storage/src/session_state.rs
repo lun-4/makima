@@ -627,12 +627,16 @@ impl StoredScopeState {
         last_run(&self.results)
     }
 
-    /// The last turn that others know of: one that ran, or that they sent.
+    /// The turn admitted last of those that others know of: that ran, or that
+    /// they sent. A cancelled wait can end before an earlier turn does.
     pub fn last_known_turn(&self) -> Option<TurnId> {
         self.results
             .iter()
-            .rfind(|(_, result)| result.ran() || result.provenance.origin != StoredTurnOrigin::User)
+            .filter(|(_, result)| {
+                result.ran() || result.provenance.origin != StoredTurnOrigin::User
+            })
             .map(|(turn, _)| *turn)
+            .max()
     }
 
     pub fn holds_input(&self, origin: &StoredTurnOrigin) -> bool {

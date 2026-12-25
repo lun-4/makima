@@ -121,18 +121,19 @@ pub(super) fn retire_turn(
     state.pending_publications += 1;
     state.pending_terminal_publications += 1;
     let ticket = tickets.remove(&turn_id);
+    let mut retained = inner.retained_tickets.lock_unpoisoned();
     if ticket.as_ref().is_some_and(TurnTicket::known_to_user_only) {
         let mut latest_admitted = inner.latest_admitted.lock_unpoisoned();
         if *latest_admitted == Some(turn_id) {
-            let last_run = state.latest.as_ref().map(TurnOutcome::turn_id);
-            *latest_admitted = tickets.keys().max().copied().or(last_run);
+            let known = retained
+                .iter()
+                .filter(|(_, ticket)| !ticket.known_to_user_only())
+                .map(|(turn, _)| turn);
+            *latest_admitted = tickets.keys().chain(known).max().copied();
         }
     }
     if let Some(ticket) = &ticket {
-        inner
-            .retained_tickets
-            .lock_unpoisoned()
-            .insert(turn_id, ticket.clone());
+        retained.insert(turn_id, ticket.clone());
     }
     Some(ticket)
 }

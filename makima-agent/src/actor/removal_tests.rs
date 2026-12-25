@@ -601,6 +601,30 @@ fn a_parent_hears_of_a_removed_message(origins: &[TurnOrigin], reported: bool) {
 }
 
 #[test]
+fn the_parents_cancelled_message_stays_the_latest_after_a_deletion() {
+    smol::block_on(async {
+        let gate = Gate::new();
+        let (backend, _) = preparing(ScriptedBackend::gated(Arc::clone(&gate)));
+        let state = Arc::clone(&backend.state);
+        let (_manager, parent, child) = child_that_reports(backend).await;
+        submit_from_parent(&child, RUNNING);
+        until(|| state.entered.load(Ordering::SeqCst) == 1).await;
+        switch_to_plan(&child).await;
+        let cancelled = submit_from_parent(&child, NEXT);
+        child.cancel_turn(cancelled.turn_id()).unwrap();
+        cancelled.wait().await;
+        for message in [REMOVED, LAST] {
+            submit(&child, message);
+            assert!(remove(&child, message).is_some());
+            let latest = child.latest_ticket().unwrap();
+            assert_eq!(latest.turn_id(), cancelled.turn_id());
+        }
+        child.shutdown();
+        parent.shutdown();
+    });
+}
+
+#[test]
 fn esc_reports_the_running_task_and_not_what_the_user_had_queued() {
     smol::block_on(async {
         let gate = Gate::new();

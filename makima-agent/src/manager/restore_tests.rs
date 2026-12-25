@@ -634,6 +634,29 @@ fn a_dormant_child_offers_its_last_request(child: usize, kept: bool, offered: bo
     assert_eq!(manager.resendable_turn(id), offered.then_some(turn));
 }
 
+/// Saves the result of a turn of {id} that was cancelled.
+fn commit_cancelled(
+    journal: &Arc<SessionJournal>,
+    id: AgentId,
+    turn: TurnId,
+    origin: TurnOrigin,
+    reason: TurnCancellationReason,
+    duration_ms: u64,
+) {
+    let result = TurnResult {
+        outcome: TurnOutcome::cancelled(id, turn, Default::default(), 0, reason),
+        text: String::new(),
+        output: Vec::new(),
+        provenance: TurnProvenance {
+            origin,
+            ..Default::default()
+        },
+        duration_ms,
+        background_calls: Vec::new(),
+    };
+    drop(journal.record_terminal(result, None).unwrap());
+}
+
 /// A dormant child is asked for its last turn and its last request too. A
 /// turn that a restart ended may have run, so it is the last of both.
 #[test_case(TurnOrigin::User, TurnCancellationReason::User, false, true ; "of_the_user")]
@@ -651,24 +674,41 @@ fn a_dormant_child_passes_over_a_message_that_never_ran(
     let end = journal.snapshot().histories[&id].ids[0];
     let ran = commit_result(&journal, id, end, StoredPayload::Inline(String::new()));
     let removed = TurnId::generate();
-    let result = TurnResult {
-        outcome: TurnOutcome::cancelled(id, removed, Default::default(), 0, reason),
-        text: String::new(),
-        output: Vec::new(),
-        provenance: TurnProvenance {
-            origin,
-            ..Default::default()
-        },
-        duration_ms: 0,
-        background_calls: Vec::new(),
-    };
-    drop(journal.record_terminal(result, None).unwrap());
+    commit_cancelled(&journal, id, removed, origin, reason, 0);
     let manager = restore(&journal, AgentLimits::default()).unwrap();
     assert_eq!(manager.resendable_turn(id), resendable.then_some(ran));
     let child = manager.reference(id);
     let latest = manager.observe_retained_turn(&child, None, |_| unreachable!());
     let expected = if known { removed } else { ran };
     assert_eq!(latest.unwrap().unwrap().turn_id(), expected);
+}
+
+/// A message can be cancelled while an earlier turn still runs, whose result
+/// is then saved after it.
+#[test_case(false; "dormant")]
+#[test_case(true; "resident")]
+fn the_latest_restored_turn_is_the_one_admitted_last(awake: bool) {
+    smol::block_on(async {
+        let records = records();
+        let id = records[1].id;
+        let journal = journal(&records);
+        let [ran, waited] = [(); 2].map(|_| TurnId::generate());
+        for (turn, duration_ms) in [(waited, 0), (ran, 1)] {
+            let user = TurnCancellationReason::User;
+            commit_cancelled(&journal, id, turn, TurnOrigin::Plugin, user, duration_ms);
+        }
+        let manager = restore(&journal, AgentLimits::default()).unwrap();
+        if awake {
+            manager
+                .ensure_resident_with(id, |_| async { Ok(resident()) })
+                .await
+                .unwrap();
+        }
+        let child = manager.reference(id);
+        let latest = manager.observe_retained_turn(&child, None, |_| unreachable!());
+        assert_eq!(latest.unwrap().unwrap().turn_id(), waited);
+        manager.shutdown(HANG_GUARD).await;
+    });
 }
 
 #[test_case(false; "factory_failure")]
