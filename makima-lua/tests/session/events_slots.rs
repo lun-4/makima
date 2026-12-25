@@ -567,6 +567,7 @@ fn input_from(
         Verdict::Unchanged => (None, None),
         Verdict::Replaced(v) => (Some(v[COMMAND_FIELD].as_str().unwrap().to_owned()), None),
         Verdict::Denied(reason) => (None, Some(reason)),
+        Verdict::Broken(reason) => panic!("an input goes on without its broken hook: {reason}"),
     }
 }
 
@@ -574,7 +575,7 @@ fn output(reg: &ToolRegistry, tool: &str, text: &str, is_error: bool) -> Option<
     let value = serde_json::json!({ hook::OUTPUT_TEXT: text, hook::OUTPUT_IS_ERROR: is_error });
     match fire(reg, tool, CallOrigin::Model, HookStage::Output, value) {
         Verdict::Unchanged => None,
-        Verdict::Denied(reason) => Some((reason, true)),
+        Verdict::Denied(reason) | Verdict::Broken(reason) => Some((reason, true)),
         Verdict::Replaced(v) => Some((
             v[hook::OUTPUT_TEXT].as_str().unwrap().to_owned(),
             v[hook::OUTPUT_IS_ERROR].as_bool().unwrap_or(is_error),
@@ -1384,7 +1385,7 @@ fn no_value_for_prev_gets_past_the_layers_below(outer: &str, answered: bool) {
             assert_eq!(left["text"], "a clean");
             assert_eq!(left["is_error"], outer.contains("is_error"));
         }
-        Verdict::Denied(reason) if !answered => {
+        Verdict::Broken(reason) if !answered => {
             assert!(reason.contains(OUTER_LAYER), "{reason}");
             assert!(!reason.contains("secret"), "{reason}");
         }
@@ -1488,7 +1489,7 @@ fn a_layer_that_breaks_a_diff_holds_the_output_back(body: &str, passes: bool) {
     });
 
     match fire(&reg, SLOT_TOOL, CallOrigin::Model, HookStage::Output, value) {
-        Verdict::Denied(reason) if !passes => {
+        Verdict::Broken(reason) if !passes => {
             assert!(reason.contains(LAYER_PLUGIN), "{reason}");
             assert!(!reason.contains("secret"), "{reason}");
         }

@@ -220,6 +220,10 @@ one in `.makima`. Fix the layer or take it out, and run `/reload`. Neither the
 message nor the log has the text of an error, since that can quote the output. The
 message names the line, and the kind of an error that comes from Lua itself.
 
+A call that was refused did not run, so its refusal stands: "Permission denied for
+`bash`", with what you typed for the model, but without the command. An input layer
+can have put a value into the command that only your output layer takes out.
+
 If a layer only looks on, its mistakes need not cost you the output. Let it catch
 them:
 

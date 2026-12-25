@@ -4,7 +4,7 @@ use super::plugins::PluginMap;
 use super::task::{TaskCell, TaskScope, run_awaited, run_scoped};
 use super::tool_call::strip_traceback;
 use super::{HookRun, PreToolHookRun};
-use crate::api::slot::run_host_chain;
+use crate::api::slot::{HostAnswer, run_host_chain};
 use crate::api::util::convert::{json_to_lua, lua_to_json_within};
 use crate::api::util::lua_serde::{LuaJson, from_lua_serde, to_lua};
 use crate::hook::no_verdict;
@@ -113,8 +113,9 @@ pub(super) async fn run_hook(
     let allow_layer = layer_delegation(plugins, authority, slot);
     let chain = run_host_chain(lua, slot, &value, args, &promised, &allow_layer);
     let returned = match run_awaited(lua, gate, cancel, deadline, caller, chain).await {
-        Ok(Ok(Some(values))) => values,
-        Ok(Ok(None)) => return Verdict::Unchanged,
+        Ok(Ok(HostAnswer::Values(values))) => values,
+        Ok(Ok(HostAnswer::Untouched)) => return Verdict::Unchanged,
+        Ok(Ok(HostAnswer::Broken(reason))) => return Verdict::Broken(reason),
         Ok(Err(e)) => {
             tracing::warn!(slot, error = %strip_traceback(&e), "slot chain failed");
             return no_verdict(stage, slot);
