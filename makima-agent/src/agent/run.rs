@@ -1037,8 +1037,9 @@ impl<'h> Agent<'h> {
         if !self.repeat_request {
             self.consume_turn_inbox().await?;
         }
-        self.save_history().await?;
+        // A cancel while this is saved leaves what the request was to take in.
         self.mark_request();
+        self.save_history().await?;
         self.pending_instruction_request = false;
         self.reconcile_request_tools().await;
         let mut inputs = self.assemble_request_inputs()?;

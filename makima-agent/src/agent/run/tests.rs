@@ -1761,6 +1761,57 @@ fn a_prompt_is_saved_before_its_request(fails: bool) {
     });
 }
 
+/// The report counts as delivered and never comes again.
+#[test]
+fn a_cancel_while_a_report_is_saved_keeps_it_for_a_resend() {
+    smol::block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = StoredSession::new(default_model().id, TEST_CWD);
+        let root = AgentId::generate();
+        session.bind_root_id(root).unwrap();
+        let (entered, saving) = flume::unbounded();
+        let (release, gate) = flume::bounded::<()>(1);
+        let (writer, _store) = gated_writer(dir.path(), &session, move |call| {
+            if let GateCall::Append(records) = call
+                && records
+                    .iter()
+                    .any(|record| record.payload.contains(LATE_REPORT))
+            {
+                let _ = entered.send(());
+                let _ = gate.recv_timeout(HANG_GUARD);
+            }
+            Ok(())
+        });
+        let journal = Arc::new(SessionJournal::from_session(&session).unwrap());
+        journal.bind_writer(writer).unwrap();
+        let mut history = History::new(Vec::new()).with_journal(root, journal);
+        let inbox = LateReportInbox::new(false);
+        *inbox.refused.lock().unwrap() = true;
+        let (trigger, cancel) = CancelToken::new();
+        let (agent, _events) = make_agent(MockProvider::replying(Vec::new()), &mut history);
+        let mut agent = agent
+            .with_cancel(cancel)
+            .with_turn_inbox(Some(Arc::new(inbox)));
+
+        let run = run_admitted(&mut agent, TurnId::generate(), default_input());
+        let (outcome, ()) = futures_lite::future::zip(run, async {
+            saving.recv_async().await.unwrap();
+            trigger.cancel();
+        })
+        .await;
+        drop(release);
+
+        assert!(matches!(outcome, TurnOutcome::Cancelled { .. }));
+        let history = agent.history.snapshot();
+        let report = history
+            .messages
+            .iter()
+            .position(|message| format!("{message:?}").contains(LATE_REPORT))
+            .unwrap();
+        assert_eq!(outcome.request_end(), Some(history.ids[report]));
+    });
+}
+
 #[test]
 fn root_and_child_completions_write_cumulative_usage_once() {
     const INPUTS: [u32; 3] = [11, 22, 33];
