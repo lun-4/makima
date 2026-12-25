@@ -813,6 +813,11 @@ impl Open {
         self.answers != Answers::Taken && self.dialog.as_ref().is_some_and(Shown::is_plan)
     }
 
+    /// Whether nothing on screen takes letters.
+    pub(super) fn is_plain(&self) -> bool {
+        self.dialog.is_none() && self.asking.is_none() && !self.is_covered()
+    }
+
     fn is_covered(&self) -> bool {
         self.menu.is_open()
             || self.list.is_some()

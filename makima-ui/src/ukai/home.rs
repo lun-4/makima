@@ -695,6 +695,9 @@ impl Home {
         let Some(thread) = open.and_then(|open| world.thread(&open.id)) else {
             return false;
         };
+        if !open.is_some_and(Open::is_plain) || is_ctrl(&key) || is_alt(&key) {
+            return false;
+        }
         match (key.code, world.remedy(thread)) {
             (KeyCode::Char('c'), Some(Remedy::CopyAgain(project))) => {
                 self.copy(project.id.clone(), thread.machine.clone(), None);

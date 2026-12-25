@@ -848,6 +848,74 @@ fn a_thread_without_its_folder_says_what_brings_it_back() {
     assert!(screen.text().contains("Its new folder there"));
 }
 
+/// `c` alone would copy the project again.
+#[test]
+fn only_a_plain_key_brings_a_folder_back() {
+    let mut world = world();
+    let thread = &mut world.threads[1];
+    thread.is_read_only = true;
+    thread.state = ThreadState::Resting;
+    world.projects[0].missing = vec![LAPTOP.to_owned()];
+    let read_only = |screen: &mut Screen| {
+        screen.key(KeyCode::Down);
+        screen.key(KeyCode::Enter);
+        let (thread, part) = ("two".to_owned(), ThreadPart::Link(ThreadLink::ReadOnly));
+        screen.show(View::Thread { thread, part });
+        screen.acted();
+    };
+    let copies = |screen: &mut Screen| {
+        let acted = screen.acted();
+        let is_copy =
+            |act: &Action| matches!(act, Action::Ask { method, .. } if method == PLAN_COPY);
+        (acted.iter().any(is_copy), acted.last().cloned())
+    };
+    let control = |key| Event::Key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::CONTROL));
+
+    let mut screen = Screen::of(world.clone());
+    read_only(&mut screen);
+    screen.home.handle(control('f'));
+    screen.keys("cache");
+    assert!(!copies(&mut screen).0);
+    assert!(screen.text().contains("cache"));
+
+    let mut screen = Screen::of(world.clone());
+    read_only(&mut screen);
+    screen.home.handle(control('c'));
+    let (is_copied, last) = copies(&mut screen);
+    assert!(!is_copied && matches!(last, Some(Action::Leave { .. })));
+
+    let mut screen = Screen::of(world);
+    read_only(&mut screen);
+    screen.keys("c");
+    assert!(copies(&mut screen).0);
+}
+
+/// Many terminals paste the end of a line as a carriage return.
+#[test_case(false ; "into_a_thread")]
+#[test_case(true ; "into_the_form")]
+fn pasted_lines_stay_lines(in_the_form: bool) {
+    let mut screen = if in_the_form {
+        let mut screen = Screen::of(world());
+        screen.form(&form(Placement::Primary));
+        screen
+    } else {
+        opened()
+    };
+    screen.acted();
+    screen
+        .home
+        .handle(Event::Paste("one\rtwo\r\nthree".to_owned()));
+    let written = screen.acted().into_iter().find_map(|action| match action {
+        Action::Thread {
+            act: ThreadAction::Compose(ComposeAction::Write(written)),
+            ..
+        }
+        | Action::NewThread(NewThreadAction::Write(written)) => Some(written.text),
+        _ => None,
+    });
+    assert_eq!(written.unwrap(), "one\ntwo\nthree");
+}
+
 fn lost(reason: &str) -> Contact {
     Contact::Lost {
         since: Time(now_millis()),
