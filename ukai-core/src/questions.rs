@@ -18,6 +18,8 @@ pub(crate) enum Asker {
     Screen(QuestionId),
     /// Only a failure is told, as a notice.
     Nobody,
+    /// As [`Self::Nobody`], and this notice tells that it worked.
+    Told(String),
     NewThread(Topic),
     Revocation,
     /// An open thread, by its id.
@@ -99,7 +101,8 @@ fn answer(turn: &mut Turn<'_>, Asked { id, asker, .. }: Asked, answer: Result<Ra
             turn.out
                 .answer(question, answer.map_err(|error| error.message));
         }
-        (Asker::Nobody, Err(error)) => turn.out.notice(error.message, true),
+        (Asker::Nobody | Asker::Told(_), Err(error)) => turn.out.notice(error.message, true),
+        (Asker::Told(text), Ok(_)) => turn.out.notice(text, false),
         (Asker::Nobody, Ok(_)) => {}
         (asker @ (Asker::NewThread(_) | Asker::Revocation | Asker::Thread(_)), answer) => {
             turn.out.pass_on(Answered { id, asker, answer });

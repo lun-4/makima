@@ -146,7 +146,8 @@ impl Revoking {
                 if asking.asked.is_none() && asking.view() == self.shown =>
             {
                 let call = asking.call(REVOKE, asking.chosen(SHUT_OUT, false));
-                turn.out.ask(Asker::Nobody, call);
+                let done = format!("{} is shut out", asking.name);
+                turn.out.ask(Asker::Told(done), call);
                 self.asking = None;
             }
             (RevokeAction::Close, _) => self.asking = None,
@@ -313,6 +314,17 @@ mod tests {
         assert_eq!(shown(&mut desk), [None]);
         desk.fail(REVOKE, FAILED_CODE, REASON, &json!(null));
         assert_eq!(notices(&mut desk), [REASON]);
+    }
+
+    #[test]
+    fn the_user_hears_that_a_machine_is_shut_out() {
+        let mut desk = opened();
+        desk.answer(IMPACT_OF, &json!({ "introduced": [], "revoked": [] }));
+        shown(&mut desk);
+        act(&mut desk, RevokeAction::Confirm);
+        assert!(notices(&mut desk).is_empty());
+        desk.answer(REVOKE, &json!(null));
+        assert_eq!(notices(&mut desk), ["laptop is shut out"]);
     }
 
     #[test]

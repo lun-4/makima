@@ -706,6 +706,14 @@ fn a_device_is_added_from_the_page() {
     let _: Enrolled = laptop.ask(&Request::Enroll { ticket });
     page.wait_for_text("is one of your devices now");
     page.wait_until("document.querySelector('.dialog') === null");
+
+    page.click("Revoke");
+    page.wait_for_text("It is shut out of all your machines");
+    page.click("Revoke");
+    page.wait_until(
+        "[...document.querySelectorAll('.said')].some((it) => it.innerText.includes('is shut out'))",
+    );
+    page.wait_until("document.querySelector('.dialog') === null");
     assert_quiet(&page);
     drop(browser);
     desk.stop();
