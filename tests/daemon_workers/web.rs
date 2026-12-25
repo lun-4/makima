@@ -756,6 +756,51 @@ fn the_web_server_answers_nobody_else() {
 }
 
 /// A login address works once, what a browser gets for it lasts, and logging out ends it at once.
+/// What the daemon answers to a page that shows the code of {address}.
+fn says_hello(page: &Page, address: &str, protocol_version: u32) -> String {
+    let hello = json!({ "jsonrpc": "2.0", "id": 1, "method": ukai_protocol::HELLO, "params": Hello {
+        protocol_version,
+        token: address.split("#login=").nth(1).unwrap().to_owned(),
+        client: "another page".to_owned(),
+        ignores_pushes: false,
+    } });
+    let answer = page.eval(&format!(
+        "new Promise((done) => {{
+            const socket = new WebSocket(`ws://${{location.host}}/socket`);
+            socket.onopen = () => socket.send(new TextEncoder().encode({} + '\\n'));
+            socket.onmessage = (event) => event.data.text().then(done);
+        }})",
+        json!(hello.to_string())
+    ));
+    answer.as_str().unwrap().to_owned()
+}
+
+/// Only pages have it, and they come through the door for pages.
+#[test]
+fn the_token_of_a_browser_counts_only_for_the_page() {
+    let mut desk = Machine::new();
+    let address: String = desk.ask(&Request::LogInBrowser {});
+    let browser = Browser::start();
+    let page = browser.open(&format!("http://{}/", desk.web()), Screen::Desktop);
+    page.wait_for_text("not logged in");
+    let welcome: Value = serde_json::from_str(&says_hello(&page, &address, UKAI_VERSION)).unwrap();
+    let hello = Hello {
+        protocol_version: UKAI_VERSION,
+        token: welcome["result"]["device_token"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+        client: "no page".to_owned(),
+        ignores_pushes: false,
+    };
+    let port = ukai_client::find(&desk.home.place.state()).unwrap().port;
+    let refused = Ukai::connect_with(port, &hello).err().unwrap().to_string();
+    assert!(
+        refused.contains(&Refusal::WrongToken.to_string()),
+        "{refused}"
+    );
+}
+
 #[test]
 fn a_browser_is_let_in_once_and_stays_until_it_is_logged_out() {
     let mut desk = Machine::new();
@@ -763,26 +808,11 @@ fn a_browser_is_let_in_once_and_stays_until_it_is_logged_out() {
     let (first, second) = (Browser::start(), Browser::start());
     let old = first.open(&format!("http://{}/", desk.web()), Screen::Desktop);
     old.wait_for_text("not logged in");
-    let hello = json!({ "jsonrpc": "2.0", "id": 1, "method": ukai_protocol::HELLO, "params": Hello {
-        protocol_version: UKAI_VERSION + 1,
-        token: address.split("#login=").nth(1).unwrap().to_owned(),
-        client: "an old page".to_owned(),
-        ignores_pushes: false,
-    } });
-    let says_hello = format!(
-        "new Promise((done) => {{
-            const socket = new WebSocket(`ws://${{location.host}}/socket`);
-            socket.onopen = () => socket.send(new TextEncoder().encode({} + '\\n'));
-            socket.onmessage = (event) => event.data.text().then(done);
-        }})",
-        json!(hello.to_string())
-    );
     let refusal = Refusal::ProtocolVersion {
         daemon: UKAI_VERSION,
         client: UKAI_VERSION + 1,
     };
-    let refused = old.eval(&says_hello);
-    let refused = refused.as_str().unwrap();
+    let refused = says_hello(&old, &address, UKAI_VERSION + 1);
     assert!(refused.contains(&refusal.to_string()), "{refused}");
 
     // The code is still good.

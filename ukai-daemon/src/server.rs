@@ -623,7 +623,7 @@ async fn ended(connection: impl Future<Output = io::Result<()>>) {
 /// How a client got here, which says what lets it in.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Door {
-    /// The daemon's token, from a file that only the user reads, or that of a device.
+    /// The daemon's token, from a file that only the user reads, or that of another device.
     Local,
     /// A login code, or the token that one was exchanged for.
     Browser,
@@ -857,7 +857,12 @@ fn greet(line: &str, door: Door, shared: &Shared) -> (String, Option<Guest>) {
     } else {
         let trusted_device = || {
             let device = shared.state.device_of(token)?;
-            Ok(device.filter(|node| shared.state.directory().trusts(*node)))
+            // A browser of this machine has no other door than its own.
+            let is_welcome = |node: &NodeId| {
+                (door == Door::Browser || *node != shared.state.node)
+                    && shared.state.directory().trusts(*node)
+            };
+            Ok(device.filter(is_welcome))
         };
         match let_device_in(&shared.clients, trusted_device) {
             Ok(Some((node, connection))) => (node, Some(connection)),

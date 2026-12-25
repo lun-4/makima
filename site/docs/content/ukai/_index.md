@@ -182,6 +182,8 @@ The address works once and for two minutes. After that this browser stays logged
 
 `makima ukai web --log-out` ends all browser sessions of this machine at once.
 
+The browser keeps its login, and the port is open to everybody who has an account on this machine. So use the page on a machine whose users you trust, and start the daemon with `--web off` on one that you share with others.
+
 Only this machine can open the page. There is no way to serve it to your network: for that, make your phone one of your devices.
 
 ## On your phone
