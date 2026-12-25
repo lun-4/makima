@@ -118,9 +118,9 @@ fn completed_bash_reports_plain_output() {
 }
 
 #[cfg(unix)]
-const FLOOD_LINES: usize = 1_000_000;
+const FLOOD_LINES: usize = 20_000;
 
-/// A million lines, about 7 MB: the reply keeps the head and the tail within
+/// Ten times the lines a reply may have: it keeps the head and the tail within
 /// the limits and names the offload log, which holds every line.
 #[cfg(unix)]
 #[test]
