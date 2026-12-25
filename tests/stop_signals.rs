@@ -785,9 +785,13 @@ impl PseudoTerminal {
         self.stop_reading();
         let mut slave = File::from(self.slave.try_clone().unwrap());
         thread::spawn(move || slave.write_all(&[b'x'; MORE_THAN_A_TERMINAL_HOLDS]));
-        let master = self.master.as_ref().unwrap().as_raw_fd();
-        // SAFETY: the name stays valid until the next call, in this process.
-        let name = unsafe { CStr::from_ptr(libc::ptsname(master)) };
+        let mut name = [0; 128];
+        // SAFETY: the call writes at most the given length, with its end.
+        let name = unsafe {
+            let failed = libc::ttyname_r(self.slave.as_raw_fd(), name.as_mut_ptr(), name.len());
+            assert_eq!(failed, 0);
+            CStr::from_ptr(name.as_ptr())
+        };
         fill(&open_nonblocking(Path::new(name.to_str().unwrap()), false));
     }
 
