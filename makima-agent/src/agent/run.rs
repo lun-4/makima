@@ -169,6 +169,9 @@ pub struct Agent<'h> {
     /// A restart came after the answer of this turn was saved, so the turn
     /// goes on with what follows an answer instead of asking again.
     answered: bool,
+    /// The turn began with its saved answer, which needs no request. What
+    /// [`Self::prepare_turn`] checks waits until one is needed.
+    unprepared: bool,
 }
 
 impl<'h> Agent<'h> {
@@ -323,6 +326,7 @@ impl<'h> Agent<'h> {
             request_end: None,
             repeat_request: false,
             answered: false,
+            unprepared: false,
         }
     }
 
@@ -448,6 +452,7 @@ impl<'h> Agent<'h> {
         self.measured = None;
         let saved_answer = self.history.saved_answer(turn_id);
         self.answered = saved_answer.is_some();
+        self.unprepared = self.answered;
         self.compaction_pending = self.answered;
         if let Some(answer) = saved_answer
             && let Some(output) = self.event_tx.output()
@@ -463,6 +468,10 @@ impl<'h> Agent<'h> {
         // anything that can fail and before the new input, so whatever
         // happens next no user message ever separates a call from its result.
         let mut ready = match self.resume_pending_calls().await {
+            Ok(()) if self.unprepared => {
+                self.estimate_context();
+                Ok(())
+            }
             Ok(()) => self.prepare_turn().await,
             Err(error) => Err(error),
         };
@@ -471,7 +480,7 @@ impl<'h> Agent<'h> {
         {
             ready = self.rewind_to_request(end).await;
         }
-        if ready.is_ok() {
+        if ready.is_ok() && !self.unprepared {
             ready = match self.compact_before_turn().await {
                 Ok(()) => self.check_replacement_size(),
                 failed => failed,
@@ -508,6 +517,10 @@ impl<'h> Agent<'h> {
             self.restore_replaced().await;
             self.request_end = resend;
         }
+        // The preparation that the saved answer put off fails here instead of
+        // before the loop.
+        keep_accepted |=
+            self.unprepared && !matches!(loop_result, Ok(_) | Err(AgentError::Cancelled));
         if keep_accepted || matches!(loop_result, Err(AgentError::Compaction { .. })) {
             // What joined it and was not sent yet goes there too, and
             // admission closes in the same step so nothing joins after.
@@ -633,13 +646,17 @@ impl<'h> Agent<'h> {
         if let Some(ended) = ended {
             end_conversation_detached(&self.provider, ended, ConversationEnd::Rewound);
         }
-        if let Ok(context_size) = self.current_context(self.measurement) {
-            self.context_size = context_size;
-        }
+        self.estimate_context();
         self.event_tx.try_send(AgentEvent::HistoryRewound {
             history: self.history.snapshot().clone(),
             context_size: self.context_size,
         });
+    }
+
+    fn estimate_context(&mut self) {
+        if let Ok(context_size) = self.current_context(self.measurement) {
+            self.context_size = context_size;
+        }
     }
 
     /// Journals the turn's input after any compaction it waited for, so the
@@ -724,7 +741,7 @@ impl<'h> Agent<'h> {
         }
         self.reconcile_request_tools().await;
         self.context_size = self.current_context(self.measurement)?;
-        if self.answered || !self.over_threshold() {
+        if !self.over_threshold() {
             return Ok(());
         }
         info!(
@@ -1553,6 +1570,10 @@ impl<'h> Agent<'h> {
     /// round, counting the reply the provider did not measure.
     async fn compact_if_pending(&mut self) -> Result<(), AgentError> {
         if std::mem::take(&mut self.compaction_pending) {
+            if self.unprepared {
+                self.prepare_turn().await?;
+                self.unprepared = false;
+            }
             self.reconcile_request_tools().await;
             let context_size = self.current_context(self.measured)?;
             if self.exceeds_threshold(context_size) {

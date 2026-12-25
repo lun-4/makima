@@ -4356,14 +4356,45 @@ enum AfterAnswer {
     LateReport,
     RequiredOutput,
     JoinedInput,
+    InputAtTheEnd,
+}
+
+impl AfterAnswer {
+    fn follow<'h>(self, agent: Agent<'h>) -> Agent<'h> {
+        match self {
+            Self::LateReport => agent.with_turn_inbox(Some(Arc::new(LateReportInbox::new(true)))),
+            Self::RequiredOutput => {
+                let asked = AtomicBool::new(false);
+                agent.with_completion_check(Arc::new(move || {
+                    Ok((!asked.swap(true, Ordering::SeqCst)).then(|| RESTATE.to_owned()))
+                }))
+            }
+            Self::JoinedInput => {
+                let mut joined = default_input();
+                joined.message = STEERING_MESSAGE.into();
+                agent.with_turn_inbox(Some(Arc::new(FinishRaceInbox {
+                    pending: Mutex::new(vec![joined]),
+                    inject_on_finish: Mutex::default(),
+                    submitted: Mutex::default(),
+                })))
+            }
+            Self::InputAtTheEnd => agent.with_turn_inbox(Some(Arc::new(FinishRaceInbox {
+                pending: Mutex::default(),
+                inject_on_finish: Mutex::new(true),
+                submitted: Mutex::default(),
+            }))),
+        }
+    }
 }
 
 /// What can follow an answer still does after a restart. The request that it
 /// leads to ends with a message for the model to answer, and compacts first
-/// when the saved answer is over the threshold.
+/// when the saved answer is over the threshold of the model that the provider
+/// prepared for it.
 #[test_case(AfterAnswer::LateReport, LATE_REPORT ; "late_report")]
 #[test_case(AfterAnswer::RequiredOutput, RESTATE ; "required_output")]
 #[test_case(AfterAnswer::JoinedInput, STEERING_MESSAGE ; "joined_input")]
+#[test_case(AfterAnswer::InputAtTheEnd, STEERING_MESSAGE ; "input_at_the_end")]
 fn a_continued_turn_goes_on_from_its_saved_answer(after: AfterAnswer, expected: &str) {
     smol::block_on(async {
         for compacts in [false, true] {
@@ -4374,31 +4405,17 @@ fn a_continued_turn_goes_on_from_its_saved_answer(after: AfterAnswer, expected: 
 
             let provider = MockProvider::replying(vec![text_response(StopReason::EndTurn)]);
             let requests = provider.requests.clone();
-            let (agent, _events) = make_agent(provider, &mut history);
-            let mut agent = match after {
-                AfterAnswer::LateReport => {
-                    agent.with_turn_inbox(Some(Arc::new(LateReportInbox::new(true))))
-                }
-                AfterAnswer::RequiredOutput => {
-                    let asked = AtomicBool::new(false);
-                    agent.with_completion_check(Arc::new(move || {
-                        Ok((!asked.swap(true, Ordering::SeqCst)).then(|| RESTATE.to_owned()))
-                    }))
-                }
-                AfterAnswer::JoinedInput => {
-                    let mut joined = default_input();
-                    joined.message = STEERING_MESSAGE.into();
-                    agent.with_turn_inbox(Some(Arc::new(FinishRaceInbox {
-                        pending: Mutex::new(vec![joined]),
-                        inject_on_finish: Mutex::default(),
-                        submitted: Mutex::default(),
-                    })))
-                }
+            let model = if compacts {
+                compacting_model()
+            } else {
+                default_model()
             };
+            let preparing = Arc::new(PreparingProvider {
+                prepared: PreparedProvider { model, provider },
+            });
+            let (agent, _events) = make_agent(preparing, &mut history);
+            let mut agent = after.follow(agent);
             let strategy = ScriptedStrategy::install(&agent.registry);
-            if compacts {
-                agent.model = Arc::new(compacting_model());
-            }
             let outcome = run_admitted(&mut agent, turn, continued_input()).await;
             drop(agent);
 
@@ -4413,6 +4430,105 @@ fn a_continued_turn_goes_on_from_its_saved_answer(after: AfterAnswer, expected: 
             assert!(last.first_text_content().unwrap().contains(expected));
             assert_eq!(request.starts_with(&answered), !compacts);
         }
+    });
+}
+
+/// What a request needs and a restarted session does not have.
+#[derive(Clone, Copy)]
+enum Unready {
+    Setup,
+    Provider,
+}
+
+impl Unready {
+    fn agent(
+        self,
+        history: &mut History,
+    ) -> (
+        Agent<'_>,
+        flume::Receiver<Captured>,
+        flume::Receiver<Envelope>,
+    ) {
+        let inner = MockProvider::replying(Vec::new());
+        let requests = inner.requests.clone();
+        let (agent, events) = match self {
+            Self::Setup => make_agent(inner, history),
+            Self::Provider => {
+                let failed = AtomicBool::new(false);
+                make_agent(Arc::new(FlakyPreparation { inner, failed }), history)
+            }
+        };
+        let setup_error = matches!(self, Self::Setup).then(|| AgentError::Config {
+            message: self.reason().into(),
+        });
+        (agent.with_setup_error(setup_error), requests, events)
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Setup => PROVIDER_FAILED,
+            Self::Provider => PREPARATION_FAILURE,
+        }
+    }
+}
+
+/// A saved answer needs no request, so nothing that only a request needs can
+/// fail its turn.
+#[test_case(Unready::Setup ; "setup_error")]
+#[test_case(Unready::Provider ; "provider_not_ready")]
+fn a_saved_answer_stands_when_no_request_can_be_sent(unready: Unready) {
+    smol::block_on(async {
+        let mut history = journaled_history();
+        let turn = TurnId::generate();
+        answer_before_restart(&mut history, turn, text_response(StopReason::EndTurn)).await;
+        let answered = history.snapshot().ids.to_vec();
+        let (mut agent, requests, _events) = unready.agent(&mut history);
+        let outcome = run_admitted(&mut agent, turn, continued_input()).await;
+        drop(agent);
+        assert!(matches!(outcome, TurnOutcome::Completed { .. }));
+        assert!(requests.is_empty());
+        assert_eq!(history.snapshot().ids[..], answered);
+    });
+}
+
+/// When something follows the saved answer, the turn does need a request, and
+/// fails with the reason why it cannot be sent. What the user sent meanwhile
+/// goes to the history, as for every turn that fails before its request.
+#[test_case(Unready::Setup, AfterAnswer::LateReport, 0 ; "setup_error_and_late_report")]
+#[test_case(Unready::Setup, AfterAnswer::RequiredOutput, 0 ; "setup_error_and_required_output")]
+#[test_case(Unready::Setup, AfterAnswer::JoinedInput, 1 ; "setup_error_and_joined_input")]
+#[test_case(Unready::Setup, AfterAnswer::InputAtTheEnd, 1 ; "setup_error_and_input_at_the_end")]
+#[test_case(Unready::Provider, AfterAnswer::LateReport, 0 ; "provider_not_ready_and_late_report")]
+#[test_case(Unready::Provider, AfterAnswer::RequiredOutput, 0 ; "provider_not_ready_and_required_output")]
+#[test_case(Unready::Provider, AfterAnswer::JoinedInput, 1 ; "provider_not_ready_and_joined_input")]
+#[test_case(Unready::Provider, AfterAnswer::InputAtTheEnd, 1 ; "provider_not_ready_and_input_at_the_end")]
+fn a_request_after_a_saved_answer_fails_when_it_cannot_be_sent(
+    unready: Unready,
+    after: AfterAnswer,
+    kept: usize,
+) {
+    smol::block_on(async {
+        let mut history = journaled_history();
+        let turn = TurnId::generate();
+        answer_before_restart(&mut history, turn, text_response(StopReason::EndTurn)).await;
+        let answered = history.as_slice().to_vec();
+        let (agent, requests, _events) = unready.agent(&mut history);
+        let mut agent = after.follow(agent);
+        let outcome = run_admitted(&mut agent, turn, continued_input()).await;
+        drop(agent);
+        let TurnOutcome::Failed { failure, .. } = outcome else {
+            panic!("expected a failed turn, got {outcome:?}");
+        };
+        assert!(failure.diagnostic.contains(unready.reason()));
+        assert!(requests.is_empty());
+        let (before, added) = history.as_slice().split_at(answered.len());
+        assert_eq!(before, answered);
+        assert_eq!(added.len(), kept);
+        assert!(
+            texts(added)
+                .iter()
+                .all(|text| text.contains(STEERING_MESSAGE))
+        );
     });
 }
 
