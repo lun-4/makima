@@ -147,7 +147,7 @@ function Elsewhere({ here, ask: { id, text } }: { here: Here; ask: Of<"other"> }
         <button type="button" className="good" onClick={() => here.tell({ done: { ask: id } })}>
           Try again
         </button>
-        <button type="button" onClick={() => here.tell("stop")}>
+        <button type="button" onClick={() => here.tell({ stop_asker: { ask: id } })}>
           Stop
         </button>
       </div>

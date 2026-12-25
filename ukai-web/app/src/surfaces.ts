@@ -35,6 +35,7 @@ export type EditorState = {
   field: Field;
   is_saving: boolean;
   is_unsaved: boolean;
+  is_refused: boolean;
   problem: string | null;
   earlier: { name: string; text: string }[];
 };

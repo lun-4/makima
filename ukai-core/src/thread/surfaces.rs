@@ -12,7 +12,7 @@
 //! | `picker` | its own | a `ListPicker` | `change`, `choice`, `delete` with an `index`, and `close` |
 //! | `menu` | 0 | `action`, a `BuiltinAction` or one of [`Screen::own_menus`](crate::Screen::own_menus), its `anchor`, and the `name` of a theme | `close` |
 //! | `splash` | 0 | a `BufferSnapshot`, while there is one | `show` with `width`, `height` and `elapsed_secs`, and `hide` |
-//! | `editor` | another one for each file | `path`, `file_name`, `field`, `is_saving`, `is_unsaved`, `problem`, `earlier` | `write` with a [`Written`], `save`, `close` |
+//! | `editor` | another one for each file | `path`, `file_name`, `field`, `is_saving`, `is_unsaved`, `is_refused`, `problem`, `earlier` | `write` with a [`Written`], `save`, `close` |
 //! | `view` | another one for each wish | `type`: `save`, `restore` with `scroll_top`, or `follow` | once it is done: the `WinView` for `save`, else anything |
 //! | `toasts` | 0 | a list of `ToastEntry` | `dismissed` with an `id` |
 //! | `bars` | 0 | `items`, a list of `BarEntry`, and `provider_stale` | `click` with a `handle` |
@@ -33,6 +33,9 @@
 //!  |   \-- link lost, and it opens again with the same content --> Open, with what was written
 //!  +--- it was refused
 //! ```
+//!
+//! A screen that has the text in a program of its own writes it once, when the user is done. If
+//! another file took the place of that one meanwhile, the text is kept in `earlier`.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -200,6 +203,8 @@ struct Editor {
     writing: Writing,
     /// The user is done, and the worker did not say yet that it is in the file.
     is_saving: bool,
+    /// The worker did not take the text, so it is only here.
+    is_refused: bool,
     problem: Option<String>,
     /// What the user wrote into other files, or into this one before it changed.
     earlier: Vec<Unsaved>,
@@ -244,6 +249,8 @@ pub(crate) struct Surfaces {
     /// One after the other, as in a terminal.
     next_files: VecDeque<(File, Raw)>,
     last_editor: u64,
+    /// Files that lost their place to another one, by their editor.
+    replaced: BTreeMap<u64, File>,
     wishes: BTreeMap<u64, Wish>,
     last_wish: u64,
     toasts: Vec<Shown>,
@@ -275,6 +282,7 @@ struct EditorState<'a> {
     field: &'a Field,
     is_saving: bool,
     is_unsaved: bool,
+    is_refused: bool,
     problem: Option<&'a str>,
     earlier: &'a [Unsaved],
 }
@@ -450,6 +458,7 @@ impl Surfaces {
             editor: None,
             next_files: VecDeque::new(),
             last_editor: 0,
+            replaced: BTreeMap::new(),
             wishes: BTreeMap::new(),
             last_wish: 0,
             toasts: Vec::new(),
@@ -888,6 +897,11 @@ impl Surfaces {
                     self.edited(out, edited);
                 }
             }
+            EDITOR => {
+                if let Some(Edited::Write { text, .. }) = read(out, name, event) {
+                    self.written_late(out, id, text);
+                }
+            }
             VIEW => {
                 if let Some(Wish { request, .. }) = self.wishes.remove(&id) {
                     self.is_changed = true;
@@ -969,11 +983,13 @@ impl Surfaces {
             before => before,
         };
         self.is_changed = true;
+        let last = self.last_editor;
         self.last_editor += 1;
         let mut editor = Editor {
             writing: Writing::default(),
             request: Some(request),
             is_saving: false,
+            is_refused: false,
             problem: None,
             earlier: Vec::new(),
             file,
@@ -997,9 +1013,27 @@ impl Surfaces {
                     text: written,
                 });
             }
+            self.replaced.insert(last, before.file);
         }
         editor.writing.change(text, 0);
         self.editor = Some(editor);
+    }
+
+    /// The user was not done with a file when another one took its place.
+    fn written_late(&mut self, out: &mut Out, id: u64, text: String) {
+        let file = self.replaced.remove(&id);
+        let Some(file) = file.filter(|file| file.content != text) else {
+            return;
+        };
+        let name = file.place().to_owned();
+        let unsaved = Unsaved { name, text };
+        match &mut self.editor {
+            Some(editor) => {
+                editor.earlier.push(unsaved);
+                self.is_changed = true;
+            }
+            None => tell_unsaved(out, &[unsaved]),
+        }
     }
 
     fn edited(&mut self, out: &mut Out, edited: Edited) {
@@ -1037,6 +1071,7 @@ impl Surfaces {
         let editor = self.editor.as_mut().filter(|editor| editor.is_saving);
         if let Some(editor) = editor {
             self.is_changed = true;
+            editor.is_refused = false;
             editor.problem = (!is_linked).then(|| WAITS.to_owned());
             let params = SaveParams {
                 edit: &editor.file.edit,
@@ -1061,6 +1096,7 @@ impl Surfaces {
             }
             Err(failure) => {
                 editor.is_saving = false;
+                editor.is_refused = true;
                 let reason = &failure.message;
                 editor.problem = Some(format!(
                     "{reason}. Your text is only here now: copy it, or open the file again."
@@ -1218,6 +1254,7 @@ impl Surfaces {
                 field: editor.writing.field(),
                 is_saving: editor.is_saving,
                 is_unsaved: editor.is_unsaved(),
+                is_refused: editor.is_refused,
                 problem: editor.problem.as_deref(),
                 earlier: &editor.earlier,
             };
@@ -1716,6 +1753,9 @@ mod tests {
             (&shown["field"]["text"], &shown["is_saving"]),
             (&json!("after"), &json!(false))
         );
+        assert_eq!(shown["is_refused"], true);
+        worker.save();
+        assert_eq!(worker.editor()["is_refused"], false);
     }
 
     #[test]
@@ -1725,7 +1765,11 @@ mod tests {
         worker.write("after");
         worker.save();
         worker.surfaces.lost();
-        assert_eq!(worker.editor()["problem"], WAITS);
+        let shown = worker.editor();
+        assert_eq!(
+            (&shown["problem"], &shown["is_refused"]),
+            (&json!(WAITS), &json!(false))
+        );
         assert!(worker.todos().is_empty());
         worker.surfaces.ready();
         assert_eq!(worker.editor()["problem"], Value::Null);
@@ -1758,6 +1802,29 @@ mod tests {
             &json!({ "type": "close" }),
         );
         assert_eq!(worker.notices().len(), earlier.len());
+    }
+
+    #[test_case("after", &["after"] ; "is_kept")]
+    #[test_case("before", &[] ; "is_nothing_if_nothing_changed")]
+    fn what_is_written_after_another_file_took_the_place(text: &str, expected: &[&str]) {
+        let mut worker = Worker::new(true);
+        worker.asks(UI_ACTION, &file(EDIT, NOTE, "before"));
+        let id = worker.surfaces.last_editor;
+        let write = json!({ "type": "write", "revision": worker.editor()["field"]["revision"],
+            "text": text, "caret": 0 });
+        worker.surfaces.lost();
+        worker.surfaces.ready();
+        worker.asks(UI_ACTION, &file(NEXT_EDIT, "/tmp/next", "other"));
+        worker.user(EDITOR, id, &write);
+        worker.user(EDITOR, id, &json!({ "type": "save" }));
+        let shown = worker.editor();
+        assert_eq!(shown["field"]["text"], "other");
+        let kept = shown["earlier"].as_array().unwrap().iter();
+        assert_eq!(kept.map(|it| &it["text"]).collect::<Vec<_>>(), expected);
+        worker.save();
+        let told = expected.iter();
+        let told = told.map(|text| format!("{NOTE} was not saved:\n{text}"));
+        assert_eq!(worker.notices(), told.collect::<Vec<_>>());
     }
 
     #[test]

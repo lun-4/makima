@@ -125,6 +125,9 @@ class OpenThread(val id: String, private val core: CoreInterface, private val fi
 
     fun cancel() = act(ThreadAction.Stop)
 
+    /** Stops the agent that asks, which may be another one than the one on screen. */
+    fun cancel(ask: Ask.Other) = act(ThreadAction.StopAsker(ask.id))
+
     fun earlier() = act(ThreadAction.Earlier)
 
     fun turnTo(agent: Agent) = act(ThreadAction.Agent(agent.id))

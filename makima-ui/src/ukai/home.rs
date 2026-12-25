@@ -583,10 +583,19 @@ impl Home {
         if let Err(error) = &text {
             self.complain(error.clone());
         }
-        if let Some(thread) = &mut self.thread {
-            thread.was_edited(what, text);
-        }
+        let Some(thread) = &mut self.thread else {
+            return self.follow_core();
+        };
+        let id = thread.id.clone();
+        thread.was_edited(what.clone(), text.clone());
         self.follow_core();
+        let thread = self.thread.as_mut().filter(|thread| thread.id == id);
+        if let (Some(thread), Edited::Message { revision, before }, Ok(text)) =
+            (thread, &what, &text)
+        {
+            thread.keep_message(*revision, before, text);
+            self.follow_thread();
+        }
     }
 
     pub(super) fn take_title(&mut self) -> Option<String> {

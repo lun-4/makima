@@ -43,6 +43,47 @@ export function TextField({ field, write, grows = false, ...rest }: Props) {
   );
 }
 
+const LETTERS = ["font", "letterSpacing", "wordSpacing", "lineHeight", "tabSize"] as const;
+/** As wide as nothing, and still in a row. */
+const NOTHING = "\u200b";
+
+/** Whether the caret is in the first row on screen, or in the last one. A long line has many, and a
+ * box does not tell where they break, so the text is laid out again beside it. */
+export function isInEndRow(box: HTMLTextAreaElement, isFirst: boolean): boolean {
+  const { value, selectionStart, selectionEnd } = box;
+  const caret = isFirst ? selectionStart : selectionEnd;
+  const style = getComputedStyle(box);
+  const copy = document.createElement("div");
+  for (const name of LETTERS) copy.style[name] = style[name];
+  const beside = box.offsetWidth - box.clientWidth;
+  const width = parseFloat(style.width) - beside - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+  Object.assign(copy.style, {
+    position: "absolute",
+    top: "0",
+    left: "0",
+    visibility: "hidden",
+    boxSizing: "content-box",
+    width: `${width}px`,
+    whiteSpace: "pre-wrap",
+    overflowWrap: "break-word",
+  });
+  const mark = (text: string) => {
+    const span = document.createElement("span");
+    span.textContent = text;
+    return span;
+  };
+  // At a break, the caret is in the row of the letter behind it.
+  const next = /^[^\n]/u.exec(value.slice(caret))?.[0] ?? "";
+  const at = mark(next || NOTHING);
+  const end = mark(isFirst ? "" : NOTHING);
+  const rest = value.slice(caret + next.length);
+  copy.append(...(isFirst ? [end] : []), value.slice(0, caret), at, rest, ...(isFirst ? [] : [end]));
+  document.body.append(copy);
+  const isThere = at.offsetTop === end.offsetTop;
+  copy.remove();
+  return isThere;
+}
+
 /** On a phone, Enter begins a new line and a button sends. */
 export function isTouch(): boolean {
   return matchMedia("(pointer: coarse)").matches;

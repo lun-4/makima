@@ -144,6 +144,10 @@ pub enum ThreadAction {
     Compose(ComposeAction),
     /// End the turn. What waits comes back into the field.
     Stop,
+    /// End the turn of the agent that asks this, whichever is on screen.
+    StopAsker {
+        ask: String,
+    },
     /// Let the call that runs go on in the background.
     Background,
     DeleteQueued {

@@ -143,8 +143,10 @@ impl Composer {
 
     /// Whether it counts.
     pub(crate) fn write(&mut self, known: &mut Known, written: Written) -> bool {
+        let is_same = self.writing.field().text == written.text;
         let counts = self.writing.write(written);
-        if counts {
+        // Whoever only moves the caret still looks at an earlier message.
+        if counts && !is_same {
             self.recalled = None;
             self.keep(known);
         }
@@ -515,6 +517,20 @@ mod tests {
         assert_eq!(known.drafts.get(THREAD), TYPED);
         composer.take_back(&mut known, vec![message(BACK)]);
         assert_eq!(text(&composer), format!("{BACK}{BETWEEN}{TYPED}"));
+    }
+
+    #[test]
+    fn moving_through_an_earlier_message_does_not_leave_it() {
+        let mut known = known();
+        let mut composer = typing(&mut known, TYPED);
+        composer.remembers(vec!["a".to_owned(), "b".to_owned()]);
+        composer.recall(true);
+        write(&mut composer, &mut known, "b");
+        assert_eq!(known.drafts.get(THREAD), TYPED);
+        composer.recall(true);
+        assert_eq!(text(&composer), "a");
+        write(&mut composer, &mut known, "a!");
+        assert_eq!(known.drafts.get(THREAD), "a!");
     }
 
     #[test]
