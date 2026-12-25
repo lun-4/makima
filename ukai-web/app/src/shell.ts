@@ -13,6 +13,7 @@ import { Store } from "./store.ts";
 const DAEMON = "ukai-daemon";
 const SLOTS = "ukai.";
 const KEY_BYTES = 32;
+const SEED_BYTES = 10;
 /** Not an animation frame: those stop while the page is in the background. */
 const FRAME_MS = 16;
 /** A browser fires later timers at once. */
@@ -81,6 +82,7 @@ export class Shell {
       stored: Object.fromEntries(saved()),
       text,
       is_served: isServed,
+      seed: [...crypto.getRandomValues(new Uint8Array(SEED_BYTES))],
       screen: {
         name: isServed ? "web" : "phone",
         needs_relay: true,

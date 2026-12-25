@@ -23,7 +23,8 @@ use smol::{Task, Timer, block_on};
 use ukai_client::{ClientError, find};
 use ukai_core_host::view::{Notice, ThreadPart};
 use ukai_core_host::{
-    Action, Effect, Fault, Host, Input, QuestionId, Raw, SaveId, Screen, Start, StreamId, Time, Via,
+    Action, Effect, Fault, Host, Input, QuestionId, Raw, SaveId, Screen, Start, StreamId, Time,
+    Via, fresh_seed,
 };
 
 use super::world::World;
@@ -229,6 +230,7 @@ impl Shell {
                 stored: BTreeMap::new(),
                 text: String::new(),
                 is_served: true,
+                seed: fresh_seed(),
                 screen: Screen {
                     name: NAMELESS.to_owned(),
                     needs_relay: false,

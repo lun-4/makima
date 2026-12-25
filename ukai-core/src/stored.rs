@@ -9,6 +9,7 @@ use std::{collections::BTreeMap, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use ukai_json::record;
+use ukai_protocol::NewThread;
 
 use crate::{
     out::Out,
@@ -50,6 +51,9 @@ pub(crate) struct Stored {
     #[serde(rename = "phone")]
     pub(crate) device: Option<Device>,
     pub(crate) enrolling: Option<Enrolling>,
+    /// The thread that was started last, as long as nobody heard what came of it and its text is
+    /// still in the form. It may be there, so the same one again goes with the same id.
+    pub(crate) starting: Option<NewThread>,
 }
 
 /// This device as one of the user's.
@@ -187,6 +191,7 @@ fn of_browser(slots: &BTreeMap<String, String>) -> Result<Stored, String> {
         enrolling: enrolling.transpose()?,
         token: slots.get(BROWSER_TOKEN).cloned(),
         name,
+        starting: None,
     })
 }
 

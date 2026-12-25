@@ -11,8 +11,8 @@ use flate2::read::GzDecoder;
 use thiserror::Error;
 pub use ukai_core::{
     Action, ComposeAction, DialogAction, Effect, Input, Key, LinkId, NewThreadAction,
-    PermissionChoice, QuestionId, Raw, RevokeAction, SaveId, Screen, SourceAnswer, Start, StreamId,
-    ThreadAction, Time, Via, View, Written, view,
+    PermissionChoice, QuestionId, Raw, RevokeAction, SEED_BYTES, SaveId, Screen, SourceAnswer,
+    Start, StreamId, ThreadAction, Time, Via, View, Written, view,
 };
 use wasmtime::{
     Config, Engine, Instance, Memory, Module, Store, TypedFunc, WasmParams, WasmResults,
@@ -47,6 +47,18 @@ impl From<serde_json::Error> for Fault {
     fn from(error: serde_json::Error) -> Self {
         Self::Garbled(error.to_string())
     }
+}
+
+/// For [`Start::seed`].
+///
+/// # Panics
+///
+/// If the system has no random bytes.
+#[must_use]
+pub fn fresh_seed() -> [u8; SEED_BYTES] {
+    let mut seed = [0; SEED_BYTES];
+    getrandom::fill(&mut seed).expect("the system has random bytes");
+    seed
 }
 
 /// A running core.

@@ -501,7 +501,7 @@ mod tests {
     use std::{mem, sync::Mutex};
 
     use makima_domain::LockExt;
-    use ukai_core_host::Screen;
+    use ukai_core_host::{Screen, fresh_seed};
 
     use super::*;
 
@@ -540,6 +540,7 @@ mod tests {
                 stored: BTreeMap::new(),
                 text: String::new(),
                 is_served: false,
+                seed: fresh_seed(),
                 screen: Screen {
                     name: String::new(),
                     needs_relay: false,

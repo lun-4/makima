@@ -312,6 +312,11 @@ pub struct ProjectInfo {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default)]
 pub struct NewThread {
+    /// The id that the thread gets, from whoever starts it, in the form of a session's. The same
+    /// one again starts nothing: it is answered with the thread that is there, so a client that
+    /// heard no answer can ask again. Machines from before ignore it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     /// Without one, `routing` decides.
     pub machine: Option<String>,
     /// A thread without a project works in a new folder of its own.

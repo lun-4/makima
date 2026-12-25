@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-use crate::{Core, Effect, Input, Raw, SaveId, Screen, Start, StreamId, Ticket, Time, Via, View};
+use crate::{
+    Core, Effect, Input, Raw, SEED_BYTES, SaveId, Screen, Start, StreamId, Ticket, Time, Via, View,
+};
 
 const BEGIN: Time = Time(1_000_000);
 
@@ -47,6 +49,7 @@ impl Replay {
             stored: BTreeMap::new(),
             text: text.to_owned(),
             is_served: false,
+            seed: [0; SEED_BYTES],
             screen: Screen {
                 name: "test".to_owned(),
                 needs_relay: false,

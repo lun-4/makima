@@ -1,11 +1,15 @@
 use std::collections::BTreeMap;
 
+use makima_domain::id::RANDOM_BYTES;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     action::Action,
     values::{LinkId, Raw, SaveId, StreamId},
 };
+
+/// Of [`Start::seed`].
+pub const SEED_BYTES: usize = RANDOM_BYTES;
 
 /// What a [`Core`](crate::Core) begins with. The same again makes the same core, also after the
 /// shell was killed.
@@ -18,6 +22,9 @@ pub struct Start {
     pub text: String,
     /// A daemon sent this page, and takes streams without a link.
     pub is_served: bool,
+    /// Fresh random bytes from the system. With the time they become the ids of what is started
+    /// here.
+    pub seed: [u8; SEED_BYTES],
     pub screen: Screen,
 }
 

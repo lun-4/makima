@@ -1,9 +1,12 @@
 use std::collections::BTreeSet;
 
+use makima_domain::id::MakimaId;
+
 use crate::{
     effect::Via,
-    input::Start,
+    input::{SEED_BYTES, Start},
     stored::{Drafts, Stored},
+    time::Time,
     view::{Contact, Project, Thread},
     wire::Node,
 };
@@ -17,6 +20,7 @@ pub(crate) struct Known {
     /// Of the screen, until the user says another one.
     default_name: String,
     pub(crate) is_served: bool,
+    seed: [u8; SEED_BYTES],
     /// Where new streams to the daemon go, or why there is no way. Written by the network part. All
     /// parts [hear](crate::part::Part::moved) when it changes.
     pub(crate) way: Result<Via, String>,
@@ -55,6 +59,7 @@ impl Known {
         Self {
             default_name: start.screen.name.clone(),
             is_served: start.is_served,
+            seed: start.seed,
             way: if start.is_served {
                 Ok(Via::Daemon)
             } else {
@@ -75,6 +80,11 @@ impl Known {
             answering: None,
             open_threads: BTreeSet::new(),
         }
+    }
+
+    /// For something that is started at this time.
+    pub(crate) fn fresh_id(&self, now: Time) -> String {
+        MakimaId::from_parts(now.0, &self.seed).to_string()
     }
 
     pub(crate) fn name(&self) -> &str {

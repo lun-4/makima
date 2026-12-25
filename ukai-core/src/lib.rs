@@ -49,7 +49,7 @@ pub use self::{
     },
     core::Core,
     effect::{Effect, Via},
-    input::{Input, Screen, Start},
+    input::{Input, SEED_BYTES, Screen, Start},
     ticket::{Ticket, TicketError},
     time::{Clock, Time},
     values::{Key, LinkId, QuestionId, Raw, SaveId, StreamId},

@@ -1,7 +1,7 @@
 //! Starting threads on this machine: where they work, and the copy that has to be there first.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs, io,
     path::{Path, PathBuf},
     sync::{
@@ -11,7 +11,10 @@ use std::{
 };
 
 use event_listener::Event;
-use makima_domain::{LockExt, ModelId, id::MakimaId};
+use makima_domain::{
+    LockExt, ModelId,
+    id::{MakimaId, MakimaIdParseError},
+};
 use makima_protocol::rpc::RpcError;
 use makima_storage::store::{LeaseToken, StoreError};
 use serde::{Deserialize, Serialize};
@@ -39,6 +42,8 @@ pub(crate) enum StartError {
     PrimaryMissing { name: String, path: String },
     #[error("no folder for a thread without a project: {0}")]
     Scratch(io::Error),
+    #[error("`id`: {0}")]
+    Id(MakimaIdParseError),
     #[error("`model`: {0}")]
     Model(String),
     #[error("the project has to be copied first: {}", .0.confirm.as_deref().unwrap_or_default())]
@@ -77,9 +82,11 @@ impl From<StartError> for RpcError {
     }
 }
 
-/// A thread whose copy is on the way or failed, or whose messages were not taken.
+/// A thread that starts, whose copy is on the way or failed, or whose messages were not taken.
 struct Pending {
-    project: String,
+    project: Option<String>,
+    /// Where it works, if nothing has to be copied for that.
+    cwd: Option<PathBuf>,
     model: Option<ModelId>,
     from: Option<String>,
     /// In seconds since 1970.
@@ -94,7 +101,9 @@ struct Pending {
 /// A [`Pending`] as `ukai.db` has it.
 #[derive(Deserialize, Serialize)]
 struct Stored {
-    project: String,
+    project: Option<String>,
+    #[serde(default)]
+    cwd: Option<PathBuf>,
     model: Option<ModelId>,
     from: Option<String>,
     since: u64,
@@ -140,6 +149,7 @@ fn restored(state: &State) -> Result<BTreeMap<String, Arc<Pending>>, StateError>
     for (id, stored) in state.waiting_threads()? {
         let Stored {
             project,
+            cwd,
             model,
             from,
             since,
@@ -153,6 +163,7 @@ fn restored(state: &State) -> Result<BTreeMap<String, Arc<Pending>>, StateError>
         };
         let pending = Pending {
             project,
+            cwd,
             model,
             from,
             since,
@@ -176,7 +187,22 @@ pub(crate) struct Starter {
     /// Where threads without a project work.
     scratch: PathBuf,
     pending: Mutex<BTreeMap<String, Arc<Pending>>>,
+    /// The threads that somebody starts right now.
+    starting: Mutex<BTreeSet<MakimaId>>,
     changed: Arc<Event>,
+}
+
+/// Nobody else starts the thread with this id meanwhile.
+struct Starting<'a> {
+    starter: &'a Starter,
+    id: MakimaId,
+}
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        self.starter.starting.lock_unpoisoned().remove(&self.id);
+        self.starter.changed.notify(usize::MAX);
+    }
 }
 
 impl Starter {
@@ -190,6 +216,7 @@ impl Starter {
         Ok(Self {
             changed: threads.changes(),
             pending: Mutex::new(restored(&state)?),
+            starting: Mutex::default(),
             state,
             copies,
             threads,
@@ -225,6 +252,7 @@ impl Starter {
             let stored = prompts.as_ref().map(|prompts| {
                 serde_json::to_string(&Stored {
                     project: pending.project.clone(),
+                    cwd: pending.cwd.clone(),
                     model: pending.model.clone(),
                     from: pending.from.clone(),
                     since: pending.since,
@@ -237,7 +265,7 @@ impl Starter {
     }
 
     /// Threads that wait for their copy, as id, project, since when, and state.
-    pub(crate) fn pending(&self) -> Vec<(String, String, u64, ThreadState)> {
+    pub(crate) fn pending(&self) -> Vec<(String, Option<String>, u64, ThreadState)> {
         self.pending
             .lock_unpoisoned()
             .iter()
@@ -248,9 +276,22 @@ impl Starter {
             .collect()
     }
 
-    /// Starts a thread, or the copy that it needs, and returns its id.
+    /// Waits for whoever starts the same thread.
+    async fn claim(&self, id: MakimaId) -> Starting<'_> {
+        loop {
+            let changed = self.changed.listen();
+            if self.starting.lock_unpoisoned().insert(id) {
+                return Starting { starter: self, id };
+            }
+            changed.await;
+        }
+    }
+
+    /// Starts a thread, or the copy that it needs, and returns its id. One that is there already
+    /// has its message, or keeps it for later, since `ukai.db` had both before the thread began.
     pub(crate) async fn start(self: &Arc<Self>, new: NewThread) -> Result<String, StartError> {
         let NewThread {
+            id,
             machine: _,
             project,
             cwd,
@@ -263,28 +304,64 @@ impl Starter {
             .map(|model| model.parse())
             .transpose()
             .map_err(|error| StartError::Model(format!("{error}")))?;
-        let id = MakimaId::generate();
+        let id = id
+            .map(|id| id.parse())
+            .transpose()
+            .map_err(StartError::Id)?;
+        let id = id.unwrap_or_else(MakimaId::generate);
+        let _starting = self.claim(id).await;
+        let name = id.to_string();
+        if self.has_begun(&name) || self.pending.lock_unpoisoned().contains_key(&name) {
+            return Ok(name);
+        }
         let folder = match (cwd, &project) {
             (Some(cwd), _) => Some(PathBuf::from(cwd)),
             (None, None) => Some(self.scratch_folder(&id)?),
             (None, Some(project)) => self.folder(project)?,
         };
-        let Some(cwd) = folder else {
-            let project = project.unwrap_or_default();
-            return self
-                .copy_first(id.to_string(), project, model, from, prompt, confirmed)
-                .await;
-        };
-        let new = threads::NewThread {
+        let pending = Arc::new(Pending {
             project,
-            cwd,
+            cwd: folder.clone(),
             model,
-        };
-        let id = self.threads.start_as(id, new).await?;
-        if let Some(prompt) = prompt {
-            self.threads.prompt(&id, prompt).await?;
+            from,
+            since: (self.state.now)() / 1000,
+            state: Mutex::new(match folder {
+                Some(_) => ThreadState::Working,
+                None => ThreadState::Copying { bytes: 0, total: 0 },
+            }),
+            prompts: Mutex::new(Some(prompt.into_iter().map(Arc::from).collect())),
+            resumes: AtomicBool::new(false),
+        });
+        match folder {
+            Some(cwd) => self.start_in(&name, pending, cwd).await?,
+            None => self.copy_first(&name, pending, confirmed).await?,
         }
-        Ok(id)
+        Ok(name)
+    }
+
+    /// Fails only if there is no thread then.
+    async fn start_in(
+        &self,
+        id: &str,
+        pending: Arc<Pending>,
+        cwd: PathBuf,
+    ) -> Result<(), StartError> {
+        self.keep(id, &pending).await?;
+        let Err(error) = self.begin(id, &pending, cwd).await else {
+            return Ok(());
+        };
+        if self.has_begun(id) {
+            let mut all = self.pending.lock_unpoisoned();
+            all.insert(id.to_owned(), Arc::clone(&pending));
+            drop(all);
+            self.fail(id, &pending, error.to_string());
+            return Ok(());
+        }
+        *pending.prompts.lock_unpoisoned() = None;
+        if let Err(error) = self.keep(id, &pending).await {
+            tracing::error!(%error, thread = id, "a thread that did not start is still on record");
+        }
+        Err(error.into())
     }
 
     fn scratch_folder(&self, id: &MakimaId) -> Result<PathBuf, StartError> {
@@ -315,36 +392,33 @@ impl Starter {
 
     async fn copy_first(
         self: &Arc<Self>,
-        id: String,
-        project: String,
-        model: Option<ModelId>,
-        from: Option<String>,
-        prompt: Option<String>,
+        id: &str,
+        pending: Arc<Pending>,
         confirmed: bool,
-    ) -> Result<String, StartError> {
+    ) -> Result<(), StartError> {
         // Nobody wants to wait for a big copy only to hear this.
         if let Err(error @ ThreadError::NoProvider(_)) = self.threads.models(false).await {
             return Err(error.into());
         }
-        let starter = Arc::clone(self);
-        let (wanted, source) = (project.clone(), from.clone());
-        let news = smol::unblock(move || starter.copy(&wanted, source, confirmed)).await?;
-        let pending = Arc::new(Pending {
-            project,
-            model,
-            from,
-            since: (self.state.now)() / 1000,
-            state: Mutex::new(ThreadState::Copying { bytes: 0, total: 0 }),
-            prompts: Mutex::new(Some(prompt.into_iter().map(Arc::from).collect())),
-            resumes: AtomicBool::new(false),
-        });
-        self.keep(&id, &pending).await?;
+        let news = self.copy_for(&pending, confirmed).await?;
+        self.keep(id, &pending).await?;
         self.pending
             .lock_unpoisoned()
-            .insert(id.clone(), Arc::clone(&pending));
+            .insert(id.to_owned(), Arc::clone(&pending));
         self.changed.notify(usize::MAX);
-        self.wait_for_copy(id.clone(), pending, news);
-        Ok(id)
+        self.wait_for_copy(id.to_owned(), pending, news);
+        Ok(())
+    }
+
+    async fn copy_for(
+        self: &Arc<Self>,
+        pending: &Pending,
+        confirmed: bool,
+    ) -> Result<flume::Receiver<TransferState>, StartError> {
+        let starter = Arc::clone(self);
+        let project = pending.project.clone().unwrap_or_default();
+        let from = pending.from.clone();
+        smol::unblock(move || starter.copy(&project, from, confirmed)).await
     }
 
     /// Plans and starts a copy, or joins the one under way. Blocks.
@@ -395,23 +469,24 @@ impl Starter {
     }
 
     fn tries_again(&self, id: &str, pending: &Pending) -> bool {
-        pending.tries_again(match self.has_begun(id) {
+        pending.tries_again(match self.has_begun(id) || pending.cwd.is_some() {
             true => ThreadState::Working,
             false => ThreadState::Copying { bytes: 0, total: 0 },
         })
     }
 
-    /// Tries again what failed: the copy, or only the messages if the thread is there.
+    /// Tries again what failed: the copy, the start, or only the messages if the thread is there.
     async fn go_on(self: &Arc<Self>, id: &str, pending: &Arc<Pending>) -> Result<(), StartError> {
-        if !self.has_begun(id) {
-            return self.copy_again(id, pending).await;
-        }
         self.changed.notify(usize::MAX);
-        let delivered = self.deliver(id, pending).await;
-        if let Err(error) = &delivered {
+        let gone_on = match &pending.cwd {
+            _ if self.has_begun(id) => self.deliver(id, pending).await,
+            Some(cwd) => self.begin(id, pending, cwd.clone()).await,
+            None => return self.copy_again(id, pending).await,
+        };
+        if let Err(error) = &gone_on {
             self.fail(id, pending, error.to_string());
         }
-        Ok(delivered?)
+        Ok(gone_on?)
     }
 
     fn fail(&self, id: &str, pending: &Pending, reason: String) {
@@ -453,7 +528,7 @@ impl Starter {
         .detach();
     }
 
-    /// Starts the thread in its copy, and gives it the messages that came meanwhile.
+    /// Starts the thread in its folder, and gives it the messages that came meanwhile.
     async fn begin(
         &self,
         id: &str,
@@ -472,7 +547,7 @@ impl Starter {
         if self.threads.check_known(id).is_err() {
             let known = id.parse();
             let new = threads::NewThread {
-                project: Some(pending.project.clone()),
+                project: pending.project.clone(),
                 cwd,
                 model: pending.model.clone(),
             };
@@ -543,11 +618,7 @@ impl Starter {
         id: &str,
         pending: &Arc<Pending>,
     ) -> Result<(), StartError> {
-        self.changed.notify(usize::MAX);
-        let starter = Arc::clone(self);
-        let (project, from) = (pending.project.clone(), pending.from.clone());
-        let started = smol::unblock(move || starter.copy(&project, from, true)).await;
-        match started {
+        match self.copy_for(pending, true).await {
             Ok(news) => {
                 self.wait_for_copy(id.to_owned(), Arc::clone(pending), news);
                 Ok(())
@@ -683,7 +754,8 @@ mod tests {
 
     fn pending_with(texts: &[&str]) -> (Pending, Vec<Arc<str>>) {
         let pending = Pending {
-            project: String::new(),
+            project: None,
+            cwd: None,
             model: None,
             from: None,
             since: 0,

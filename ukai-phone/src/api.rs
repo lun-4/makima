@@ -21,7 +21,7 @@ pub use ukai_core_host::{
         ThreadState, ToolState, Waiting,
     },
 };
-use ukai_core_host::{Input, Screen, Start};
+use ukai_core_host::{Input, Screen, Start, fresh_seed};
 
 use crate::shell::{self, Asking, NO_CORE, Order};
 
@@ -94,6 +94,7 @@ impl Core {
             stored: BTreeMap::new(),
             text: String::new(),
             is_served: false,
+            seed: fresh_seed(),
             screen: Screen {
                 name,
                 needs_relay: false,

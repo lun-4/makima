@@ -840,7 +840,7 @@ fn threads_here(
             all.push(ThreadInfo {
                 id,
                 machine: here.clone(),
-                project: Some(project),
+                project,
                 cwd: String::new(),
                 title: String::new(),
                 updated_at: since,
