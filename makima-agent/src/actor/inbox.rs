@@ -173,7 +173,8 @@ impl ActorTurnInbox {
         };
         let inputs = {
             let mut state = inner.state.lock_unpoisoned();
-            if state.lifecycle != ActorLifecycle::Open {
+            if state.lifecycle != ActorLifecycle::Open && state.resumes_after_restart(self.turn_id)
+            {
                 return Vec::new();
             }
             let Some(inbox) = state.instructions.get_mut(&self.turn_id) else {

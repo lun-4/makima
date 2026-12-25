@@ -443,6 +443,20 @@ impl ActorState {
         })
     }
 
+    /// Why the turn has to stop, if it is being processed and has to.
+    pub(super) fn cancellation_reason(&self, turn_id: TurnId) -> Option<TurnCancellationReason> {
+        self.processing
+            .as_ref()
+            .filter(|processing| processing.turn_id == Some(turn_id))?
+            .cancellation_reason
+    }
+
+    /// Whether the turn stays admitted when it stops, so a restart runs it
+    /// again with what joined it: suspension stopped it, not the user.
+    pub(super) fn resumes_after_restart(&self, turn_id: TurnId) -> bool {
+        self.suspended && self.cancellation_reason(turn_id) != Some(TurnCancellationReason::User)
+    }
+
     /// The turn being processed while it has not taken its input yet.
     pub(super) fn pre_input_turn(&self) -> Option<TurnId> {
         let turn = self.processing.as_ref()?.turn_id?;
@@ -455,7 +469,8 @@ impl ActorState {
     /// The one way a cancel or close drops turn inboxes: it drops those `cut`
     /// selects but never the inbox of the turn that has not taken its input
     /// yet, which writes what joined it to its history together with its
-    /// input before it settles, so accepted input is never lost.
+    /// input before it settles, so accepted input is never lost. After a
+    /// suspension the journal keeps what joined it instead.
     pub(super) fn cut_inboxes(&mut self, cut: impl Fn(TurnId) -> bool) {
         let kept = self.pre_input_turn();
         self.instructions
