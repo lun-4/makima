@@ -570,8 +570,8 @@ impl Drop for CallGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::AgentEvent;
     use crate::calls::StartedCall;
+    use crate::{AgentEvent, SharedBuf};
     use test_case::test_case;
 
     const CALL_ID: &str = "toolu_1";
@@ -714,6 +714,45 @@ mod tests {
         let view = scope.feed().view();
         assert_eq!(view.status, CallStatus::Ended);
         assert!(view.body.is_none());
+    }
+
+    /// A caller that is cancelled drops its calls where they are, so one of them
+    /// can end before the hook saw its output. Nobody can say what the hook would
+    /// have taken out of the body.
+    #[test_case(false ; "hook_never_ran")]
+    #[test_case(true ; "hook_left_it_alone")]
+    fn a_body_stays_only_when_its_hook_saw_the_output(seen: bool) {
+        let (events, told) = flume::unbounded();
+        let events = EventSender::new(events);
+        let run = CancelToken::none();
+        let outer = CallScope::stub(CALL_ID, TOOL, CallOrigin::Model, &events, &run);
+        let spec = ModelCall::stub(CALL_ID, TOOL).spec;
+        let inner = CallScope::nested(Some(&outer), spec, &events, &run);
+        inner.feed().await_hook();
+        inner.feed().show_body(Arc::default());
+        if seen {
+            inner.feed().pass_hook();
+        }
+
+        outer.settle(ToolDoneEvent::error(CALL_ID, ""));
+        inner.feed().show_live_body(&SharedBuf::default());
+
+        let bodies: Vec<_> = told
+            .drain()
+            .filter_map(|envelope| match envelope.event {
+                AgentEvent::LiveToolBuf { .. } => Some("drawn"),
+                AgentEvent::ToolBodyCleared { .. } => Some("cleared"),
+                AgentEvent::ToolSnapshot { .. } => Some("drawn late"),
+                _ => None,
+            })
+            .collect();
+        let expected = if seen {
+            ["drawn", "drawn late"]
+        } else {
+            ["drawn", "cleared"]
+        };
+        assert_eq!(bodies, expected);
+        assert_eq!(inner.feed().view().body.is_some(), seen);
     }
 
     fn started() -> StartedCall {

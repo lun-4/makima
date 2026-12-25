@@ -22,8 +22,8 @@ use makima_agent::tools::{
     test_support::stub_ctx_with, timeout_annotation,
 };
 use makima_agent::{
-    AgentEvent, AgentId, AgentMode, CallScope, CancelToken, EventSender, Instructions, SharedBuf,
-    ToolOutput,
+    AgentEvent, AgentId, AgentMode, CallScope, CancelToken, Envelope, EventSender, Instructions,
+    SharedBuf, ToolOutput,
 };
 use makima_commands::{CommandOutcome, InputDispatch, TargetCapabilities};
 use makima_config::{
