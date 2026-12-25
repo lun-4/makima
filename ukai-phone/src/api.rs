@@ -50,8 +50,12 @@ pub enum CoreError {
 
 #[derive(Clone, Debug, Error, Eq, PartialEq, uniffi::Error)]
 pub enum StoreError {
+    /// It may work later.
     #[error("{reason}")]
     Failed { reason: String },
+    /// What was stored is lost for good.
+    #[error("{reason}")]
+    Gone { reason: String },
 }
 
 impl From<uniffi::UnexpectedUniFFICallbackError> for StoreError {
@@ -66,6 +70,7 @@ impl From<uniffi::UnexpectedUniFFICallbackError> for StoreError {
 /// app encrypts them.
 #[uniffi::export(with_foreign)]
 pub trait Store: Send + Sync {
+    /// Nothing runs until this worked, or said that all is gone. It is tried again and again.
     fn load(&self) -> Result<HashMap<String, String>, StoreError>;
     /// In place of what was in the slot. Without a text it is emptied. Called on any thread, one
     /// call after the other.
@@ -124,7 +129,7 @@ impl Core {
         self.give(Input::Awake);
     }
 
-    /// The app went to the background.
+    /// The app went to the background. What is being sent still goes out.
     pub fn asleep(&self) {
         self.give(Input::Asleep);
     }

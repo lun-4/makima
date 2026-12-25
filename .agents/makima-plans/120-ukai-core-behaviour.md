@@ -104,6 +104,7 @@ Where clients differ today, the line says how: **W** is the web page, **A** the 
 - **send-6** A turn that fails does not give the message back.
 - **send-7** Blanks at the ends go. Nothing is no message, but pictures alone are one.
 - **send-8** To leave a thread closes its stream once the worker has what was sent. If the link breaks before, it is the draft of that thread, and a notice says so. *W: notice only.*
+- **send-9** An app that goes to the background keeps the network until what was sent has arrived, for 30 seconds at most. After that it is as with a link that breaks. *A let go at once.*
 
 ## Pictures
 

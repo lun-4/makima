@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use crate::{
     action::Action,
     connection::Call,
@@ -17,6 +19,9 @@ use crate::{
     values::SaveId,
     view::View,
 };
+
+/// How long what is being sent keeps the network once the app is in the background.
+const SENDING_LIMIT: Duration = Duration::from_secs(30);
 
 /// A client of ukai. See the [crate] for what whoever holds it has to do.
 pub struct Core {
@@ -39,6 +44,8 @@ pub struct Core {
     network_save: Option<SaveId>,
     /// The screen has not drawn what it was shown last.
     is_drawing: bool,
+    /// The app is in the background, and what is being sent has until then.
+    sleeps_by: Option<Time>,
     wake_at: Option<Time>,
 }
 
@@ -70,6 +77,7 @@ impl Core {
             moving: None,
             network_save: None,
             is_drawing: false,
+            sleeps_by: None,
             wake_at: None,
         }
     }
@@ -78,6 +86,12 @@ impl Core {
     pub fn handle(&mut self, now: Time, input: Input) -> Vec<Effect> {
         self.known.drafts.now = now;
         self.take(now, input);
+        if self
+            .sleeps_by
+            .is_some_and(|by| by <= now || !self.is_sending())
+        {
+            self.fall_asleep(now);
+        }
         if self.network.deadline().is_some_and(|at| at <= now) {
             let mut turn = turn_of(now, &mut self.known, &mut self.out);
             self.network.late(&mut turn);
@@ -161,6 +175,7 @@ impl Core {
                 }
             }
             Input::Awake => {
+                self.sleeps_by = None;
                 let mut turn = turn_of(now, &mut self.known, &mut self.out);
                 self.network.awake(&mut turn);
                 self.daemon.awake(&mut turn);
@@ -172,11 +187,9 @@ impl Core {
                 self.daemon.let_in(&mut turn);
             }
             Input::Asleep => {
-                let mut turn = turn_of(now, &mut self.known, &mut self.out);
-                turn.known.drafts.hurry();
-                self.network.asleep(&mut turn);
-                self.daemon.asleep(&mut turn);
-                self.threads.asleep(&mut turn);
+                // The app may be killed any time from here on.
+                self.known.drafts.hurry();
+                self.sleeps_by.get_or_insert(now.after(SENDING_LIMIT));
             }
             Input::Joined { node } => self.known.node = Some(node),
             Input::Saved { save, problem } => self.was_saved(now, save, problem),
@@ -206,6 +219,20 @@ impl Core {
                 self.network.link_lost(&mut turn, link, reason);
             }
         }
+    }
+
+    /// Whether something of the user is on its way.
+    fn is_sending(&self) -> bool {
+        self.threads.is_sending() || self.new_thread.is_starting()
+    }
+
+    fn fall_asleep(&mut self, now: Time) {
+        self.sleeps_by = None;
+        let mut turn = turn_of(now, &mut self.known, &mut self.out);
+        turn.known.drafts.hurry();
+        self.network.asleep(&mut turn);
+        self.daemon.asleep(&mut turn);
+        self.threads.asleep(&mut turn);
     }
 
     fn act(&mut self, now: Time, action: Action) {
@@ -325,10 +352,12 @@ impl Core {
     }
 
     fn tell_deadline(&mut self, now: Time) {
+        let is_sending = self.is_sending();
+        let sleeps_at = self.sleeps_by.map(|by| if is_sending { by } else { now });
         let (turn, parts) = self.split(now);
         let of_drafts = turn.known.drafts.deadline();
         let of_parts = parts.into_iter().filter_map(|part| part.deadline());
-        let next = of_parts.chain(of_drafts).min();
+        let next = of_parts.chain(of_drafts).chain(sleeps_at).min();
         if self.wake_at != next {
             self.wake_at = next;
             self.out.push(Effect::WakeAt(next));

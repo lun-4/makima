@@ -260,6 +260,12 @@ impl Thread {
         matches!(self.step, Step::Ready)
     }
 
+    /// Whether the user would miss something if the link ended now.
+    fn is_busy(&self, composer: Option<&Composer>) -> bool {
+        let is_held = composer.is_some_and(Composer::is_held);
+        self.is_ready() && (is_held || !self.queue.is_settled() || self.surfaces.is_saving())
+    }
+
     /// The agent on screen, once one is known.
     fn agent(&self) -> Option<String> {
         let agent = self.items.agent(&self.journal);
@@ -1830,9 +1836,7 @@ impl Threads {
             ..
         } = self;
         leaving.retain_mut(|thread| {
-            let is_held = composers.get(&thread.id).is_some_and(Composer::is_held);
-            let is_busy = !thread.queue.is_settled() || thread.surfaces.is_saving();
-            let is_kept = thread.is_ready() && (is_held || is_busy);
+            let is_kept = thread.is_busy(composers.get(&thread.id));
             if !is_kept {
                 thread.surfaces.left(turn.out);
             }
@@ -1874,6 +1878,11 @@ impl Threads {
                 _ => {}
             }
         }
+    }
+
+    pub(crate) fn is_sending(&self) -> bool {
+        let mut threads = self.open.values().chain(&self.leaving);
+        threads.any(|thread| thread.is_busy(self.composers.get(&thread.id)))
     }
 
     pub(crate) fn asleep(&mut self, turn: &mut Turn<'_>) {
@@ -2164,6 +2173,58 @@ mod tests {
         assert!(Replay::opened(&replay.give(Input::Tick)).is_empty());
         // One for the lists, and one for the thread that is still known.
         assert_eq!(Replay::opened(&replay.give(Input::Awake)).len(), 2);
+    }
+
+    fn is_back(effects: &[Effect]) -> bool {
+        Replay::views(effects).iter().any(|view| match view {
+            View::Thread {
+                part: ThreadPart::Draft(draft),
+                ..
+            } => draft.field.text == TEXT,
+            _ => false,
+        })
+    }
+
+    /// Sends a message, and gives what the worker says once it has it.
+    fn sends(replay: &mut Replay) -> Value {
+        write(replay, TEXT);
+        let sent = compose(replay, ComposeAction::Send);
+        let request = &Replay::written(&sent, WORKER)[0]["id"];
+        let params = json!({ "request": request, "outcome": { "admitted": {} } });
+        json!({ "method": SESSION_ADMITTED, "params": params })
+    }
+
+    #[test]
+    fn asleep_it_lets_go_once_the_worker_has_the_message() {
+        let mut replay = ready();
+        let admitted = sends(&mut replay);
+        assert!(!closes(&replay.give(Input::Asleep)));
+        let effects = replay.says(WORKER, &admitted);
+        assert!(closes(&effects));
+        assert!(!is_back(&drawn(&mut replay, effects)));
+        replay.assert_same_again();
+    }
+
+    #[test]
+    fn asleep_it_waits_only_so_long_for_a_message() {
+        let mut replay = ready();
+        sends(&mut replay);
+        replay.give(Input::Asleep);
+        replay.wait(29_999);
+        assert!(!closes(&replay.give(Input::Tick)));
+        replay.wait(1);
+        let effects = replay.give(Input::Tick);
+        assert!(closes(&effects));
+        assert!(is_back(&drawn(&mut replay, effects)));
+    }
+
+    #[test]
+    fn awake_before_the_message_is_out_it_stays() {
+        let mut replay = ready();
+        let admitted = sends(&mut replay);
+        replay.give(Input::Asleep);
+        replay.give(Input::Awake);
+        assert!(!closes(&replay.says(WORKER, &admitted)));
     }
 
     #[test]

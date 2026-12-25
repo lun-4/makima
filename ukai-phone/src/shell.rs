@@ -25,7 +25,7 @@ use ukai_core_host::{
 use ukai_net::{Link, Streams};
 
 use crate::{
-    api::{Listener, Store},
+    api::{Listener, Store, StoreError},
     net::{Ends, Joined, News, Reader, Writer, carry, reach, tell},
 };
 
@@ -34,6 +34,8 @@ const FRAME: Duration = Duration::from_millis(16);
 /// Whatever ends the core so often may do it each time.
 const MOST_ENDS: usize = 3;
 const ENDS_WITHIN: Duration = Duration::from_secs(60);
+/// Until the store of the phone is asked again, after it failed.
+const UNREAD_PAUSE: Duration = Duration::from_secs(5);
 /// The next chunk of a stream waits until the core had the last one.
 const QUEUED_NEWS: usize = 1;
 pub(crate) const NO_CORE: &str =
@@ -150,6 +152,8 @@ struct Shell<'a> {
     executor: &'a LocalExecutor<'static>,
     listener: Arc<dyn Listener>,
     saves: Sender<Save>,
+    /// Until it was read. No core runs before that: one without its key would ask for a new one.
+    unread: Option<Arc<dyn Store>>,
     /// With what is saved by now.
     start: Start,
     began: Instant,
@@ -167,26 +171,19 @@ struct Shell<'a> {
 
 /// Until nobody can give an order any more.
 pub(crate) fn run(
-    mut start: Start,
+    start: Start,
     store: Arc<dyn Store>,
     listener: Arc<dyn Listener>,
     orders: &Receiver<Order>,
 ) {
-    match store.load() {
-        Ok(stored) => start.stored = stored.into_iter().collect(),
-        Err(error) => listener.show(vec![View::Notice(Notice {
-            text: format!("What this phone had stored cannot be read: {error}"),
-            is_error: true,
-            thread: None,
-        })]),
-    }
     let executor = LocalExecutor::new();
     let (saves, to_save) = flume::unbounded();
-    let saver = executor.spawn(save(store, to_save));
+    let saver = executor.spawn(save(Arc::clone(&store), to_save));
     let mut shell = Shell {
         executor: &executor,
         listener,
         saves,
+        unread: Some(store),
         start,
         began: Instant::now(),
         session: None,
@@ -243,8 +240,47 @@ impl Shell<'_> {
         order.or(news).await
     }
 
+    /// Whether the core can have what was stored.
+    fn load(&mut self) -> bool {
+        let Some(store) = self.unread.take() else {
+            return true;
+        };
+        let error = match store.load() {
+            Ok(stored) => {
+                self.start.stored = stored.into_iter().collect();
+                self.lost_since = None;
+                return true;
+            }
+            Err(error) => error,
+        };
+        tracing::error!(%error, "the store cannot be read");
+        let text = format!("What this phone had stored cannot be read: {error}");
+        if let StoreError::Failed { .. } = error {
+            self.unread = Some(store);
+            self.rest(UNREAD_PAUSE, text);
+            return false;
+        }
+        self.listener.show(vec![View::Notice(Notice {
+            text,
+            is_error: true,
+            thread: None,
+        })]);
+        true
+    }
+
+    /// Without a core, which is begun after `pause`.
+    fn rest(&mut self, pause: Duration, reason: String) {
+        let since = *self.lost_since.get_or_insert_with(|| Time(wall_ms()));
+        self.begin_at = Some(Instant::now() + pause);
+        self.listener
+            .show(vec![View::Contact(Contact::Lost { since, reason })]);
+    }
+
     fn begin(&mut self) {
         self.begin_at = None;
+        if !self.load() {
+            return;
+        }
         match Session::new(&self.start) {
             Ok(session) => self.session = Some(session),
             Err(fault) => return self.ended(&fault),
@@ -265,17 +301,13 @@ impl Shell<'_> {
             }
             self.executor.spawn(session.leave()).detach();
         }
-        let since = *self.lost_since.get_or_insert_with(|| Time(wall_ms()));
+        self.lost_since.get_or_insert_with(|| Time(wall_ms()));
         self.ends.retain(|at| at.elapsed() < ENDS_WITHIN);
         self.ends.push(Instant::now());
         if matches!(fault, Fault::Ended(_)) && self.ends.len() < MOST_ENDS {
             return self.begin();
         }
-        self.begin_at = Some(Instant::now() + ENDS_WITHIN);
-        self.listener.show(vec![View::Contact(Contact::Lost {
-            since,
-            reason: fault.to_string(),
-        })]);
+        self.rest(ENDS_WITHIN, fault.to_string());
     }
 
     fn follow(&mut self, order: Order) {
@@ -498,7 +530,7 @@ fn wall_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use std::{mem, sync::Mutex};
+    use std::{collections::HashMap, mem, sync::Mutex};
 
     use makima_domain::LockExt;
     use ukai_core_host::Screen;
@@ -527,15 +559,25 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_core_that_cannot_run_is_tried_again_after_a_rest() {
-        let executor = LocalExecutor::new();
-        let shown = Arc::new(Shown::default());
-        let (_orders, received) = flume::unbounded();
-        let mut shell = Shell {
-            executor: &executor,
+    /// Gives these answers, the last one first.
+    struct Stored(Mutex<Vec<Result<HashMap<String, String>, StoreError>>>);
+
+    impl Store for Stored {
+        fn load(&self) -> Result<HashMap<String, String>, StoreError> {
+            self.0.lock_unpoisoned().pop().unwrap()
+        }
+
+        fn save(&self, _slot: String, _text: Option<String>) -> Result<(), StoreError> {
+            Ok(())
+        }
+    }
+
+    fn shell<'a>(executor: &'a LocalExecutor<'static>, shown: &Arc<Shown>) -> Shell<'a> {
+        Shell {
+            executor,
             listener: shown.clone(),
             saves: flume::unbounded().0,
+            unread: None,
             start: Start {
                 stored: BTreeMap::new(),
                 text: String::new(),
@@ -557,7 +599,49 @@ mod tests {
             is_awake: false,
             open: BTreeSet::new(),
             last_question: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn a_store_that_fails_is_read_again_before_a_core_runs() {
+        const SLOT: &str = "a slot";
+        const REASON: &str = "the key store is busy";
+        let executor = LocalExecutor::new();
+        let shown = Arc::new(Shown::default());
+        let mut shell = shell(&executor, &shown);
+        let stored = HashMap::from([(SLOT.to_owned(), String::new())]);
+        let reason = REASON.to_owned();
+        let answers = vec![Ok(stored), Err(StoreError::Failed { reason })];
+        shell.unread = Some(Arc::new(Stored(Mutex::new(answers))));
+        shell.begin();
+        assert!(shell.session.is_none() && shell.begin_at.is_some());
+        shown.take_since();
+        shell.follow(Order::Begin);
+        assert!(shell.session.is_some() && shell.unread.is_none());
+        assert!(shell.start.stored.contains_key(SLOT));
+    }
+
+    #[test]
+    fn what_is_gone_for_good_is_told_and_a_core_runs_without_it() {
+        const REASON: &str = "another key sealed it";
+        let executor = LocalExecutor::new();
+        let shown = Arc::new(Shown::default());
+        let mut shell = shell(&executor, &shown);
+        let reason = REASON.to_owned();
+        let answers = vec![Err(StoreError::Gone { reason })];
+        shell.unread = Some(Arc::new(Stored(Mutex::new(answers))));
+        shell.begin();
+        assert!(shell.session.is_some());
+        let views = mem::take(&mut *shown.0.lock_unpoisoned());
+        assert!(matches!(views.as_slice(), [View::Notice(it)] if it.text.contains(REASON)));
+    }
+
+    #[test]
+    fn a_core_that_cannot_run_is_tried_again_after_a_rest() {
+        let executor = LocalExecutor::new();
+        let shown = Arc::new(Shown::default());
+        let (_orders, received) = flume::unbounded();
+        let mut shell = shell(&executor, &shown);
         let before = Instant::now();
         shell.ended(&Fault::NotBuilt);
         assert!(shown.take_since() > EARLIER);

@@ -8,6 +8,9 @@ import androidx.compose.ui.text.input.TextFieldValue
 import net.ln4.ukai.core.Field
 import net.ln4.ukai.core.Written
 
+/** With a question mark for each half of a character, which would not get across to the core. It stays as long. */
+fun String.whole(): String = encodeToByteArray().decodeToString()
+
 /** A field that the core writes into as well. The screen is ahead with what the user types. */
 class Writing(private val write: (Written) -> Unit) {
     var value by mutableStateOf(TextFieldValue())
@@ -19,7 +22,7 @@ class Writing(private val write: (Written) -> Unit) {
         this.value = value
         if (isSame) return
         val caret = value.text.codePointCount(0, value.selection.end)
-        write(Written(revision, value.text, caret.toUInt()))
+        write(Written(revision, value.text.whole(), caret.toUInt()))
     }
 
     fun take(field: Field) {

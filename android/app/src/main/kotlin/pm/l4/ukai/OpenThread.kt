@@ -99,9 +99,9 @@ class OpenThread(val id: String, private val core: CoreInterface, private val fi
     /** Goes on writing instead of waiting for pictures. */
     fun unhold() = compose(ComposeAction.Unhold)
 
-    /** Nothing if it is gone meanwhile. */
+    /** Nothing if it is gone meanwhile. The core has those that came back with their message. */
     suspend fun preview(picture: Attached): Bitmap? = try {
-        preview(core.attachment(id, picture.id))
+        files.preview(picture.id) ?: preview(core.attachment(id, picture.id))
     } catch (_: CoreException) {
         null
     }

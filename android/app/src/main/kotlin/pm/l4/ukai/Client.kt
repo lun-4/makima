@@ -3,11 +3,14 @@ package pm.l4.ukai
 import android.content.ContentResolver
 import android.net.Uri
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import java.security.SecureRandom
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import net.ln4.ukai.core.Action
 import net.ln4.ukai.core.Contact
@@ -37,7 +40,11 @@ data class World(
 )
 
 /** What the core shows, as state for the screens. It is written on the main thread only. */
-class Client(private val scope: CoroutineScope, makeCore: (Listener) -> CoreInterface) : Listener {
+class Client(
+    private val scope: CoroutineScope,
+    worker: CoroutineDispatcher = Dispatchers.Default,
+    makeCore: (Listener) -> CoreInterface,
+) : Listener {
     /** Absent until the core runs. */
     var contact by mutableStateOf<Contact?>(null)
         private set
@@ -49,8 +56,10 @@ class Client(private val scope: CoroutineScope, makeCore: (Listener) -> CoreInte
         private set
     var hasNetwork by mutableStateOf(true)
         private set
-    var notice by mutableStateOf<Notice?>(null)
-        private set
+    private val notices = mutableStateListOf<Notice>()
+
+    /** The oldest that was not hushed. The others wait behind it. */
+    val notice: Notice? get() = notices.firstOrNull()
     var form by mutableStateOf<NewThreadForm?>(null)
         private set
 
@@ -63,7 +72,7 @@ class Client(private val scope: CoroutineScope, makeCore: (Listener) -> CoreInte
     private var isInFront = false
     private val open = mutableMapOf<String, OpenThread>()
     val core = makeCore(this)
-    val pictures = Pictures(core, scope)
+    val pictures = Pictures(core, scope, worker)
 
     override fun show(views: List<View>) = onMain {
         val threads = known.threads
@@ -86,7 +95,7 @@ class Client(private val scope: CoroutineScope, makeCore: (Listener) -> CoreInte
             is View.Warning -> known = known.copy(warning = view.v1)
             is View.NewThread -> form = view.v1?.let { shown -> (form ?: NewThreadForm(core)).also { it.take(shown) } }
             is View.Thread -> open[view.thread]?.take(view.part)
-            is View.Notice -> notice = view.v1
+            is View.Notice -> tell(view.v1)
             is View.Go -> go(view.v1)
             is View.Name, is View.Revocation -> Unit
         }
@@ -107,8 +116,13 @@ class Client(private val scope: CoroutineScope, makeCore: (Listener) -> CoreInte
         if (isThere && isInFront) core.awake()
     }
 
-    fun hush() {
-        notice = null
+    fun hush(notice: Notice) {
+        notices -= notice
+    }
+
+    /** What waits already is not said twice. */
+    private fun tell(notice: Notice) {
+        if (notice !in notices) notices += notice
     }
 
     /** [code] is any text with a code in it. [contact] tells what comes of it. */
@@ -130,8 +144,8 @@ class Client(private val scope: CoroutineScope, makeCore: (Listener) -> CoreInte
         if (open.remove(thread.id, thread)) core.act(Action.Leave(thread.id))
     }
 
-    fun attach(thread: OpenThread, files: ContentResolver, chosen: List<Uri>) = trying {
-        chosen.forEach { pictures.attach(thread.id, files.chosen(it)) }
+    fun attach(thread: OpenThread, files: ContentResolver, chosen: List<Uri>) {
+        scope.launch { chosen.forEach { trying { pictures.attach(thread.id, files.chosen(it)) } } }
     }
 
     fun stop(thread: Thread) = ask(STOP, thread, "Stopped")
@@ -140,22 +154,20 @@ class Client(private val scope: CoroutineScope, makeCore: (Listener) -> CoreInte
 
     private fun ask(method: String, thread: Thread, done: String) {
         val params = JSONObject().put("machine", thread.machine).put("thread", thread.id).toString()
-        trying {
-            core.ask(method, params)
-            notice = Notice(done, false, null)
+        scope.launch {
+            trying {
+                core.ask(method, params)
+                tell(Notice(done, false, null))
+            }
         }
     }
 
-    private fun trying(work: suspend () -> Unit) {
-        scope.launch {
-            try {
-                work()
-            } catch (gone: CancellationException) {
-                throw gone
-            } catch (error: Exception) {
-                notice = Notice(textOf(error), true, null)
-            }
-        }
+    private suspend fun trying(work: suspend () -> Unit) = try {
+        work()
+    } catch (gone: CancellationException) {
+        throw gone
+    } catch (error: Exception) {
+        tell(Notice(textOf(error), true, null))
     }
 
     private fun onMain(work: () -> Unit) {

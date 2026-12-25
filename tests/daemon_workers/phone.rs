@@ -727,6 +727,20 @@ fn a_refused_message_comes_back() {
     });
     assert_eq!(app.open.written(), "");
 
+    // One that is on its way goes out before the app sleeps, and does not come back.
+    app.try_to_send("on the way");
+    app.core.asleep();
+    let turn = desk.home.provider.next_turn();
+    assert!(turn.request.contains("on the way"));
+    app.wait_for("the thread to rest", |app| {
+        (app.open.link != Some(ThreadLink::Ready)).then_some(())
+    });
+    app.core.awake();
+    app.wait_link(&ThreadLink::Ready);
+    assert_eq!(app.open.written(), "");
+    turn.finish("still there");
+    app.wait_said("still there");
+
     // What was sent goes out although nobody looks any more.
     app.try_to_send("the last one");
     app.leave();
