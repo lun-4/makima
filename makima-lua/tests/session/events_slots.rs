@@ -1266,8 +1266,6 @@ fn layers_compose_with_the_last_registered_outermost() {
 #[test_case(HookStage::Output, "prev(value, ctx)", false ; "output_seen_from_inside")]
 #[test_case(HookStage::Output, "", true ; "output_ignored_from_outside")]
 #[test_case(HookStage::Output, "", false ; "output_ignored_from_inside")]
-#[test_case(HookStage::Output, "return { is_error = true }", true ; "output_without_text_from_outside")]
-#[test_case(HookStage::Output, "return { is_error = true }", false ; "output_without_text_from_inside")]
 #[test_case(HookStage::Output, "value.text = 'mine'", true ; "output_changed_in_place_and_not_returned")]
 fn a_layer_without_an_answer_keeps_what_the_others_did(
     stage: HookStage,
@@ -1393,6 +1391,99 @@ fn no_value_for_prev_gets_past_the_layers_below(outer: &str, answered: bool) {
     }
 }
 
+/// A layer that breaks may be the one that takes a key out, so nobody gets the
+/// output. That holds wherever it stands in the chain, and whatever the layer
+/// around it answers. The one that broke is named, and nothing of the output is.
+#[test_case("error('boom')" ; "raises")]
+#[test_case("prev(value, ctx); error('boom')" ; "raises_after_prev")]
+#[test_case("error(value.text)" ; "raises_the_output")]
+#[test_case("error({ value.text })" ; "raises_a_table")]
+#[test_case("local none; return none[value.text]" ; "raises_with_the_output_as_a_key")]
+#[test_case("return value.text" ; "returns_a_string")]
+#[test_case("return 42" ; "returns_a_number")]
+#[test_case("return false" ; "returns_a_boolean")]
+#[test_case("return nil, 42" ; "returns_no_reason")]
+#[test_case("return { is_error = true }" ; "returns_no_text")]
+#[test_case(r"value.text = value.text .. '\255'; return value" ; "returns_a_text_that_is_not_utf_8")]
+#[test_case("prev('nope'); return value" ; "gives_prev_no_table")]
+fn a_broken_output_layer_holds_the_output_back(breaks: &str) {
+    const OTHERS: [&str; 3] = [
+        "return prev(value, ctx)",
+        "local left = prev(value, ctx); left.text = left.text .. '!'; return left",
+        "pcall(prev, value, ctx); return value",
+    ];
+    for other in OTHERS {
+        for broken_outside in [false, true] {
+            let (reg, host) = host();
+            slotted_tool(&host);
+            let broken = layer(SLOT_TOOL, HookStage::Output, breaks);
+            let works = layer(SLOT_TOOL, HookStage::Output, other);
+            let mut plugins = [(LAYER_PLUGIN, broken), (OUTER_LAYER, works)];
+            if broken_outside {
+                plugins.reverse();
+            }
+            for (plugin, source) in &plugins {
+                load(&host, plugin, source);
+            }
+
+            let (reason, is_error) =
+                output(&reg, SLOT_TOOL, "a secret", false).expect("the output is held back");
+
+            assert!(is_error);
+            assert!(reason.contains(LAYER_PLUGIN), "{reason}");
+            assert!(!reason.contains(OUTER_LAYER), "{reason}");
+            assert!(!reason.contains("secret"), "{reason}");
+        }
+    }
+}
+
+/// A diff has a text of its own, and an error about it could quote that.
+#[test_case("value.output = value.text; return value", false ; "returned")]
+#[test_case("value.output = { type = 'diff', path = value.text }; return prev(value, ctx)", false ; "handed_to_prev")]
+#[test_case("value.output = nil; return prev(value, ctx)", true ; "left_out")]
+fn a_layer_that_breaks_a_diff_holds_the_output_back(body: &str, passes: bool) {
+    let (reg, host) = host();
+    slotted_tool(&host);
+    let works = layer(SLOT_TOOL, HookStage::Output, "return prev(value, ctx)");
+    load(&host, INNER_LAYER, &works);
+    load(
+        &host,
+        LAYER_PLUGIN,
+        &layer(SLOT_TOOL, HookStage::Output, body),
+    );
+    let value = serde_json::json!({
+        "text": "secret",
+        "output": { "type": "diff", "path": "a", "before": "", "after": "secret" },
+    });
+
+    match fire(&reg, SLOT_TOOL, CallOrigin::Model, HookStage::Output, value) {
+        Verdict::Denied(reason) if !passes => {
+            assert!(reason.contains(LAYER_PLUGIN), "{reason}");
+            assert!(!reason.contains("secret"), "{reason}");
+        }
+        Verdict::Replaced(left) if passes => assert_eq!(left["output"], serde_json::Value::Null),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The message is all that the user has to find the layer.
+#[test_case("local none\n    return none.text", "raised an error on line 3: attempt to index nil" ; "an_error_of_lua")]
+#[test_case("\n    error('no ' .. value.text)", "raised an error on line 3" ; "an_error_of_its_own")]
+#[test_case("return value.text", "returned a value of type string, but" ; "a_bad_answer")]
+fn a_held_back_output_says_where_its_layer_broke(body: &str, what: &str) {
+    let (reg, host) = host();
+    slotted_tool(&host);
+    let source = format!("\n{}", layer(SLOT_TOOL, HookStage::Output, body));
+    load(&host, LAYER_PLUGIN, &source);
+
+    let (reason, _) = output(&reg, SLOT_TOOL, "a secret", false).unwrap();
+
+    let expected = format!(
+        "output held back: the layer of plugin '{LAYER_PLUGIN}' on tool.{SLOT_TOOL}.output ({LAYER_PLUGIN}:2) {what}"
+    );
+    assert!(reason.starts_with(&expected), "{reason}");
+}
+
 /// The host waits for a layer and not for what it left behind, so nothing knows
 /// what the layers below would have made of the output.
 #[test]
@@ -1411,8 +1502,10 @@ fn an_output_is_refused_when_its_layers_did_not_end() {
         OUTER_LAYER,
         &layer(SLOT_TOOL, HookStage::Output, leaves),
     );
-    let (_, is_error) = output(&reg, SLOT_TOOL, "secret", false).expect("the output is refused");
+    let (reason, is_error) =
+        output(&reg, SLOT_TOOL, "secret", false).expect("the output is refused");
     assert!(is_error);
+    assert!(reason.contains(OUTER_LAYER), "{reason}");
 }
 
 /// Entitlement is per layer, not per slot. The plugin holding the tool's

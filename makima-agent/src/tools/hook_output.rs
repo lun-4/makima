@@ -73,6 +73,13 @@ pub(crate) fn describe(output: &ToolOutput, is_error: bool, trailer: Option<&str
     value
 }
 
+/// Whether the parts of {given} that are not text are still whole in {answer},
+/// or left out.
+pub fn fields_are_whole(given: &Value, answer: &Value) -> bool {
+    let fields = &answer[OUTPUT_FIELDS];
+    given[OUTPUT_FIELDS].is_null() || fields.is_null() || Fields::deserialize(fields).is_ok()
+}
+
 /// {output} as a hook that got {given} left it in {answer}, with the text
 /// {text}. What the answer leaves out is gone, but instructions and the pixels
 /// of an image are not the hook's to drop. Fails if a diff is not one anymore.

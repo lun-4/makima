@@ -1134,7 +1134,7 @@ fn deny_the_output(stage: HookStage, _value: &Value) -> Verdict {
 /// Text and error flag move together, and a hook that has run out of call
 /// to stop has only the text left to say so with.
 #[test_case(replace_the_output,              true,  HOOK_OUTPUT_TEXT.to_owned() ; "a_replacement_moves_text_and_flag")]
-#[test_case(replace_the_output_without_text, false, ran(HOOK_PLAIN)             ; "a_replacement_without_text_changes_neither")]
+#[test_case(replace_the_output_without_text, true,  bad_hook_output(HOOK_TOOL_NAME, NO_OUTPUT_TEXT) ; "a_replacement_without_text_holds_the_output_back")]
 #[test_case(deny_the_output,                 true,  HOOK_DENY_REASON.to_owned() ; "a_denial_becomes_the_result")]
 fn the_output_stage_decides_what_the_model_reads(
     answer: fn(HookStage, &Value) -> Verdict,
@@ -1184,15 +1184,17 @@ fn a_diff_passes_the_output_stage(answer: fn(HookStage, &Value) -> Verdict, left
     });
 }
 
+/// Puts the text of the output where its diff was.
 fn break_the_diff(stage: HookStage, value: &Value) -> Verdict {
     match stage {
         HookStage::Input => Verdict::Unchanged,
         HookStage::Output => Verdict::Replaced(json!({
-            OUTPUT_TEXT: value[OUTPUT_TEXT], OUTPUT_FIELDS: { "type": "diff" },
+            OUTPUT_TEXT: value[OUTPUT_TEXT], OUTPUT_FIELDS: value[OUTPUT_TEXT],
         })),
     }
 }
 
+/// What does not parse can be the output, so the error does not quote it.
 #[test]
 fn a_hook_that_breaks_a_diff_is_named_in_the_error() {
     smol::block_on(async {
@@ -1200,9 +1202,10 @@ fn a_hook_that_breaks_a_diff_is_named_in_the_error() {
         let done = dispatch(&ctx, HOOK_TOOL_NAME, &call_input(HOOK_DIFF_COMMAND)).await;
 
         assert!(done.is_error);
-        let error = done.output.as_text();
-        let named = format!("{BAD_HOOK_OUTPUT} tool.{HOOK_TOOL_NAME}.output: ");
-        assert!(error.starts_with(&named), "{error}");
+        assert_eq!(
+            done.output.as_text(),
+            bad_hook_output(HOOK_TOOL_NAME, BAD_OUTPUT_FIELDS)
+        );
     });
 }
 

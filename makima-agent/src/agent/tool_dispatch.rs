@@ -43,8 +43,10 @@ const BACKGROUND_RECEIPT: &str =
 pub(crate) const USER_BACKGROUND_RECEIPT: &str = "The user moved this call to the background. Its result will arrive as a message when it finishes.";
 const DOOM_LOOP_THRESHOLD: usize = 3;
 const UNKNOWN_TOOL_PREFIX: &str = "unknown tool";
-/// Starts the error for a hook whose `output` is not one, before its slot.
-const BAD_HOOK_OUTPUT: &str = "invalid output from hook";
+/// Starts the error for a hook whose answer is no output, before its slot.
+const BAD_HOOK_OUTPUT: &str = "output held back: invalid answer from hook";
+const NO_OUTPUT_TEXT: &str = "it has no text";
+const BAD_OUTPUT_FIELDS: &str = "its diff does not parse";
 const UNAVAILABLE_TOOL_PREFIX: &str = "tool not available for this agent";
 const MCP_PERM_SCOPE_MAX_BYTES: usize = 200;
 
@@ -415,6 +417,13 @@ async fn finalize_output(
     result.map_err(|_| ERROR_CANCELLED)?
 }
 
+/// Why an output is held back whose hook answered with {what}.
+fn bad_hook_output(tool: &str, what: &str) -> String {
+    let reason = format!("{BAD_HOOK_OUTPUT} tool.{tool}.output: {what}");
+    warn!(tool, reason, "output held back by a broken hook");
+    reason
+}
+
 /// The hook installed on this registry, bound to one call. `None` when nobody
 /// installed one, or when the name routes nowhere to run.
 struct Hook<'a> {
@@ -473,16 +482,13 @@ impl<'a> Hook<'a> {
             Verdict::Denied(reason) => {
                 (json!({ OUTPUT_TEXT: reason, OUTPUT_IS_ERROR: true }), true)
             }
-            Verdict::Replaced(answer) => (answer, false),
+            Verdict::Replaced(answer) if answer[OUTPUT_TEXT].is_string() => (answer, false),
+            Verdict::Replaced(_) => {
+                let reason = bad_hook_output(self.tool, NO_OUTPUT_TEXT);
+                (json!({ OUTPUT_TEXT: reason, OUTPUT_IS_ERROR: true }), true)
+            }
         };
-        let Some(text) = answer[OUTPUT_TEXT].as_str().map(str::to_owned) else {
-            warn!(
-                tool = %self.tool,
-                field = OUTPUT_TEXT,
-                "output hook replaced the output without a text field, leaving it alone"
-            );
-            return false;
-        };
+        let text = answer[OUTPUT_TEXT].as_str().unwrap_or_default().to_owned();
         if let Some(opts) = limits {
             opts.trailer = answer[OUTPUT_TRAILER].as_str().map(str::to_owned);
         }
@@ -505,9 +511,9 @@ impl<'a> Hook<'a> {
                 done.output = output;
                 denied
             }
-            Err(error) => {
-                let reason = format!("{BAD_HOOK_OUTPUT} tool.{}.output: {error}", self.tool);
-                warn!(tool = %self.tool, %error, "output hook left an output that does not parse");
+            // The error can quote the output.
+            Err(_) => {
+                let reason = bad_hook_output(self.tool, BAD_OUTPUT_FIELDS);
                 done.output = ToolOutput::Plain(reason.into());
                 done.is_error = true;
                 true

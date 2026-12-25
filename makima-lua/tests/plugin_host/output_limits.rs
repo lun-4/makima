@@ -416,6 +416,8 @@ const OFFLOAD_REDACTED: &str = "redacted";
 const OFFLOAD_DENIED: &str = "output denied";
 
 const OFFLOAD_HOOK_ID: &str = "offload-hook-test";
+const HOOK_PLUGIN: &str = "output_hook";
+const SMALL_OUTPUT_LINES: usize = 5;
 
 struct OffloadOutputHook {
     deny: bool,
@@ -818,6 +820,55 @@ fn a_hook_that_changes_nothing_leaves_the_body() {
         shown.values().any(|text| text.contains(BASH_PARTIAL_PROBE)),
         "{shown:?}"
     );
+}
+
+/// A hook that breaks and quotes the output in its error. Nothing of the output
+/// is left in the reply, in a file or on the screen.
+#[cfg(unix)]
+#[test_case::test_case("bash", |command| json!({ "command": command }) ; "bash")]
+#[test_case::test_case("batch", |command| json!({ "tool_calls": [{ "tool": "bash", "parameters": { "command": command } }] }) ; "batch")]
+#[test_case::test_case("code_execution", |command| json!({ "code": format!("print(await bash(command={}))", json!(command)) }) ; "code_execution")]
+fn a_broken_hook_leaves_nothing_of_the_output(tool: &'static str, input: fn(&str) -> Value) {
+    let (reg, host) = builtins_host();
+    host.load_source(
+        HOOK_PLUGIN,
+        r#"makima.api.set_slot("tool.bash.output", function(prev, out, ctx)
+            error("cannot read " .. out.text)
+        end)"#,
+    )
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ctx, _session) = offload_ctx(&host, &disk_store(dir.path()));
+    ctx.config.max_output_lines = SMALL_OUTPUT_LINES;
+    ctx.registry = Arc::clone(&reg);
+    ctx.turn_bindings = Arc::new(TurnToolBindings::capture(&reg, &ctx.local_tools, None));
+    let (events_tx, events) = flume::unbounded();
+    ctx.event_tx = EventSender::new(events_tx);
+    let lines = SMALL_OUTPUT_LINES * 2;
+
+    let done = block_on(run_as(
+        OFFLOAD_HOOK_ID.to_owned(),
+        tool,
+        &input(&format!(
+            "for i in $(seq {lines}); do {BASH_PROBE_COMMAND}; done"
+        )),
+        &ctx,
+        CallOrigin::Model,
+    ));
+
+    let mut shown = HashMap::new();
+    bodies_left(&events, &mut shown);
+    let reply = done.output.as_text();
+    assert!(reply.contains(HOOK_PLUGIN), "{reply}");
+    assert!(!reply.contains(BASH_PARTIAL_PROBE), "{reply}");
+    assert!(
+        !shown.values().any(|text| text.contains(BASH_PARTIAL_PROBE)),
+        "{shown:?}"
+    );
+    for file in std::fs::read_dir(dir.path()).unwrap() {
+        let saved = std::fs::read_to_string(file.unwrap().path()).unwrap();
+        assert!(!saved.contains(BASH_PARTIAL_PROBE), "{saved}");
+    }
 }
 
 #[cfg(unix)]

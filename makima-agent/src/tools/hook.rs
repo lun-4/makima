@@ -94,8 +94,9 @@ pub struct HookCall<'a> {
     pub deadline: Instant,
 }
 
-/// How a hook answered. Broken layers can return `Unchanged`; dispatch denies
-/// output when its hook is cancelled or exceeds the deadline.
+/// How a hook answered. An implementation whose hook broke must deny an output,
+/// with a reason that quotes nothing of it. Dispatch denies one when the hook is
+/// cancelled or exceeds the deadline.
 #[derive(Debug)]
 pub enum Verdict {
     Unchanged,
