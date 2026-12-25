@@ -356,6 +356,13 @@ impl Worker {
     }
 }
 
+impl Drop for Worker {
+    /// One that nobody has any more leaves.
+    fn drop(&mut self) {
+        self.hang_up();
+    }
+}
+
 async fn after(limit: Duration) -> bool {
     Timer::after(limit).await;
     false

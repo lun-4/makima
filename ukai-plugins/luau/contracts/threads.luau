@@ -40,9 +40,10 @@ export type NewThread = {
   read model: string?,
 }
 
--- `permission` and `question` wait for the user. `finished` ends a turn. `state` comes whenever
--- the thread's `state` is another one, also beside the others.
-export type Happening = 'permission' | 'question' | 'finished' | 'state'
+-- `permission` and `question` wait for the user. `finished` ends a turn. `failed` comes when a
+-- crash cut a turn off and no other worker went on with it. `state` comes whenever the thread's
+-- `state` is another one, also beside the others.
+export type Happening = 'permission' | 'question' | 'finished' | 'failed' | 'state'
 
 export type ThreadEvent = {
   read thread: Thread,

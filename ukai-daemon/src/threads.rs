@@ -33,7 +33,10 @@ use makima_storage::{
     store::{LeaseToken, OwnedSession},
 };
 use makima_store_remote::Endpoint;
-use smol::{Timer, lock::Mutex as AsyncMutex};
+use smol::{
+    Timer,
+    lock::{Mutex as AsyncMutex, MutexGuardArc},
+};
 use thiserror::Error;
 use ukai_plugins::contracts::Happening;
 use ukai_protocol::{Ask, OfferedThread, Takeover};
@@ -55,6 +58,8 @@ pub const MODELS_LIFETIME: Duration = Duration::from_secs(60 * 60);
 /// How long a thread that was not continued waits for the next try at most. It starts with the time
 /// between two looks for idle workers.
 const LONGEST_RETRY: Duration = Duration::from_secs(10 * 60);
+/// A turn that a crash cut off goes on by itself, unless another crash was less than this ago.
+pub const RECOVERY_PAUSE: Duration = Duration::from_secs(60 * 60);
 const SHUTDOWN_LIMIT: Duration = Duration::from_secs(40);
 /// Some providers take their time to list what they have.
 const MODELS_TIMEOUT: Duration = Duration::from_secs(60);
@@ -198,12 +203,17 @@ struct Models {
     listed_ms: u64,
 }
 
+/// Holds the gate of a thread until the last clone is gone.
+type Gate = Arc<MutexGuardArc<()>>;
+
 struct Thread {
     owned: Mutex<OwnedSession>,
     activity: Arc<Activity>,
     worker: Mutex<Option<Arc<Worker>>>,
     /// Why the last worker did not start.
     failure: Mutex<Option<String>>,
+    /// When a crash last cut a turn off.
+    cut_off_ms: Mutex<Option<u64>>,
     /// Held while a worker starts, stops or takes a message, so none stops under a message.
     gate: Arc<AsyncMutex<()>>,
 }
@@ -216,8 +226,13 @@ impl Thread {
             activity,
             worker: Mutex::default(),
             failure: Mutex::default(),
+            cut_off_ms: Mutex::default(),
             gate: Arc::default(),
         }
+    }
+
+    async fn hold(&self) -> Gate {
+        Arc::new(self.gate.lock_arc().await)
     }
 
     fn running(&self) -> Option<Arc<Worker>> {
@@ -372,7 +387,10 @@ impl Threads {
             cwd: cwd.to_string_lossy().into_owned(),
         };
         // On disk before anything runs, so that a daemon that dies finds it again.
-        self.store(owned.clone()).await?;
+        if let Err(error) = self.store(owned.clone()).await {
+            worker.stop().await;
+            return Err(error.into());
+        }
         let worker = Arc::new(worker);
         let thread = Arc::new(Thread::new(owned, activity));
         *thread.worker.lock_unpoisoned() = Some(Arc::clone(&worker));
@@ -421,8 +439,8 @@ impl Threads {
     pub async fn prompt(&self, session_id: &str, text: String) -> Result<(), ThreadError> {
         let thread = self.find(session_id)?;
         let worker = {
-            let _gate = thread.gate.lock().await;
-            let worker = self.ensure(&thread).await?;
+            let gate = thread.hold().await;
+            let worker = self.ensure(&thread, &gate).await?;
             thread.activity.touch();
             worker.prompt(session_id, text).await?;
             worker
@@ -434,8 +452,8 @@ impl Threads {
     /// Only the worker of a session writes into it, so there has to be one.
     pub(crate) async fn rename(&self, session_id: &str, title: String) -> Result<(), ThreadError> {
         let thread = self.find(session_id)?;
-        let _gate = thread.gate.lock().await;
-        let worker = self.ensure(&thread).await?;
+        let gate = thread.hold().await;
+        let worker = self.ensure(&thread, &gate).await?;
         thread.activity.touch();
         worker.rename(session_id, title).await?;
         self.0.changed.notify(usize::MAX);
@@ -480,8 +498,8 @@ impl Threads {
         let thread = self.find(session_id)?;
         // First, so that the worker does not leave meanwhile.
         let attached = thread.activity.attach();
-        let _gate = thread.gate.lock().await;
-        let worker = self.ensure(&thread).await?;
+        let gate = thread.hold().await;
+        let worker = self.ensure(&thread, &gate).await?;
         let socket = worker.connect(client, &thread.activity).await?;
         Ok((socket, attached))
     }
@@ -729,11 +747,26 @@ impl Threads {
         Ok(Worker::launch(&spec, &workers.store.token, activity).await?)
     }
 
-    /// The thread's worker, started if there is none. The caller holds the gate.
-    async fn ensure(&self, thread: &Thread) -> Result<Arc<Worker>, ThreadError> {
+    /// The thread's worker, started if there is none. The start keeps the gate and goes on to its
+    /// end, also when the caller stops waiting for it.
+    async fn ensure(&self, thread: &Arc<Thread>, gate: &Gate) -> Result<Arc<Worker>, ThreadError> {
         if let Some(worker) = thread.running() {
             return Ok(worker);
         }
+        let (done, started) = flume::bounded(1);
+        let (threads, thread, gate) = (self.clone(), Arc::clone(thread), Arc::clone(gate));
+        smol::spawn(async move {
+            let _gate = gate;
+            let _ = done.send(threads.start_worker(&thread).await);
+        })
+        .detach();
+        started
+            .recv_async()
+            .await
+            .unwrap_or(Err(WorkerError::Gone.into()))
+    }
+
+    async fn start_worker(&self, thread: &Thread) -> Result<Arc<Worker>, ThreadError> {
         // One that lost its connection may still be on its way out.
         let last = thread.worker.lock_unpoisoned().take();
         if let Some(last) = last {
@@ -802,7 +835,11 @@ impl Threads {
 
     async fn store(&self, owned: OwnedSession) -> Result<(), StateError> {
         let state = Arc::clone(&self.0.state);
-        smol::unblock(move || state.own_session(&owned)).await
+        smol::unblock(move || {
+            halt_at("owning");
+            state.own_session(&owned)
+        })
+        .await
     }
 
     /// Forgets the lease: no worker has the session, and none is to continue it by itself.
@@ -819,18 +856,18 @@ impl Threads {
 
     /// Starts a worker for a thread that was in the middle of something, and tries again until there
     /// is one. Its lease on record is what tells a later daemon to do the same.
-    async fn go_on(&self, thread: &Thread) {
+    async fn go_on(&self, thread: &Arc<Thread>) {
         let mut pause = self.0.workers.idle_poll;
         loop {
             {
-                let _gate = thread.gate.lock().await;
+                let gate = thread.hold().await;
                 // The user stopped or deleted it, or this daemon ends.
                 if thread.owned.lock_unpoisoned().lease.is_none()
                     || self.0.closing.load(Ordering::Acquire)
                 {
                     return;
                 }
-                let Err(error) = self.ensure(thread).await else {
+                let Err(error) = self.ensure(thread, &gate).await else {
                     return;
                 };
                 let session = thread.session_id();
@@ -845,7 +882,36 @@ impl Threads {
         }
     }
 
-    /// Continues what a daemon before this one left, then stops workers that nobody needs.
+    /// Has another worker go on with a turn that a crash cut off. It tries once, so that a turn which
+    /// crashes every worker comes to rest, and then the user is told.
+    async fn recover(&self, thread: &Arc<Thread>) {
+        let gate = thread.hold().await;
+        let was_stopped =
+            thread.worker.lock_unpoisoned().is_none() && thread.failure.lock_unpoisoned().is_none();
+        if was_stopped || thread.running().is_some() || self.0.closing.load(Ordering::Acquire) {
+            return;
+        }
+        let now = (self.0.state.now)();
+        let last = thread.cut_off_ms.lock_unpoisoned().replace(now);
+        let is_rare = last
+            .is_none_or(|last| u128::from(now.saturating_sub(last)) >= RECOVERY_PAUSE.as_millis());
+        if is_rare {
+            let Err(error) = self.ensure(thread, &gate).await else {
+                return;
+            };
+            let session = thread.session_id();
+            tracing::error!(%error, session, "a thread was not continued after a crash");
+            // Told below, also when this worker crashed too.
+            thread.activity.take_cut_off();
+            if error.is_held_elsewhere() {
+                return self.rest(thread).await;
+            }
+        }
+        thread.activity.happened(Happening::Failed);
+    }
+
+    /// Continues what a daemon before this one left, then looks after the workers: those that nobody
+    /// needs are stopped, and those that crashed in a turn are replaced.
     pub(crate) async fn run(&self) {
         for thread in self.all() {
             if thread.owned.lock_unpoisoned().lease.is_none() {
@@ -859,6 +925,10 @@ impl Threads {
             for thread in self.all() {
                 if thread.activity.idle_for(IDLE_LIMIT) && thread.running().is_some() {
                     self.retire(&thread).await;
+                }
+                if thread.activity.take_cut_off() {
+                    let threads = self.clone();
+                    smol::spawn(async move { threads.recover(&thread).await }).detach();
                 }
             }
         }

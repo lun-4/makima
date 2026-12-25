@@ -385,24 +385,27 @@ fn until_there(file: &str) -> String {
     format!("for i in $(seq 6000); do [ -e {file} ] && break; sleep 0.01; done")
 }
 
-/// Ends what still runs in a folder, or with its home there.
-fn end_processes_in(folder: &Path) {
+/// What runs in a folder, or with its home there, besides this process.
+fn processes_in(folder: &Path) -> Vec<u32> {
     let home = format!("HOME={}", folder.display());
-    for process in fs::read_dir("/proc").into_iter().flatten().flatten() {
-        let name = process.file_name();
-        let Some(pid) = name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
-            continue;
-        };
+    let processes = fs::read_dir("/proc").into_iter().flatten().flatten();
+    let lives_in = |process: fs::DirEntry| {
+        let pid = process.file_name().to_str()?.parse::<u32>().ok()?;
         let env = fs::read(process.path().join("environ")).unwrap_or_default();
         let lives_there = env
             .split(|byte| *byte == 0)
             .any(|variable| variable.strip_suffix(b"/").unwrap_or(variable) == home.as_bytes());
         let works_there =
             fs::read_link(process.path().join("cwd")).is_ok_and(|cwd| cwd.starts_with(folder));
-        if pid != std::process::id() && (lives_there || works_there) {
-            // SAFETY: no memory is involved. It may be gone already.
-            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
-        }
+        (pid != process::id() && (lives_there || works_there)).then_some(pid)
+    };
+    processes.filter_map(lives_in).collect()
+}
+
+fn end_processes_in(folder: &Path) {
+    for pid in processes_in(folder) {
+        // SAFETY: no memory is involved. It may be gone already.
+        unsafe { libc::kill(pid as i32, libc::SIGKILL) };
     }
 }
 
@@ -682,6 +685,14 @@ impl Host {
             ThreadState::Running { pid, .. } => pid,
             state => panic!("no worker: {state:?}"),
         }
+    }
+
+    /// Kills the thread's worker in the middle of a turn. Returns its process id.
+    fn crash(&self, session: &str, turn: &Turn) -> u32 {
+        let pid = self.pid(session);
+        signal(pid, libc::SIGKILL);
+        turn.assert_cancelled();
+        pid
     }
 
     fn wait_for(&self, session: &str, what: &str, check: impl Fn(&ThreadState) -> bool) {
@@ -1397,11 +1408,11 @@ fn a_crashed_worker_is_replaced_by_the_next_client() {
     let home = Home::new();
     let host = Host::start(&home.place);
     let (session, turn) = host.asking(&home);
-    let crashed = host.pid(&session);
-
-    signal(crashed, libc::SIGKILL);
-
-    turn.assert_cancelled();
+    host.crash(&session, &turn);
+    // The daemon makes up for one crash by itself, and not for a second one so soon.
+    let turn = home.provider.next_turn();
+    host.wait_working(&session);
+    let crashed = host.crash(&session, &turn);
     host.wait_for(
         &session,
         "the crash",
@@ -1411,6 +1422,24 @@ fn a_crashed_worker_is_replaced_by_the_next_client() {
     home.provider.next_turn().finish(ANSWER);
     phone.wait_for_record(ANSWER);
     assert_ne!(host.pid(&session), crashed);
+    host.stop();
+}
+
+/// Nobody knows of the thread, so its worker has to go.
+#[test]
+fn a_thread_that_cannot_be_recorded_leaves_no_worker() {
+    let home = Home::new();
+    let host = Host::start(&home.place);
+    let store = UkaiStore::open(&home.place.ukai()).unwrap();
+    store.fail_owning_sessions(true).unwrap();
+    assert!(host.try_thread(&home.place).is_err());
+    assert!(host.threads.list().is_empty());
+    poll_until("the worker to leave", || {
+        processes_in(&home.place.0).is_empty()
+    });
+
+    store.fail_owning_sessions(false).unwrap();
+    host.thread(&home);
     host.stop();
 }
 

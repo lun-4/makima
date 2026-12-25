@@ -31,8 +31,8 @@ pub use self::{
     server::{Daemon, Network, Options, StartError, Web},
     state::Now,
     threads::{
-        Attachment, IDLE_LIMIT, MODELS_LIFETIME, NO_PROVIDER, NewThread, SHUTTING_DOWN,
-        ThreadError, ThreadInfo, ThreadState, Threads, WorkerOptions,
+        Attachment, IDLE_LIMIT, MODELS_LIFETIME, NO_PROVIDER, NewThread, RECOVERY_PAUSE,
+        SHUTTING_DOWN, ThreadError, ThreadInfo, ThreadState, Threads, WorkerOptions,
     },
     web::{CONTENT_POLICY, LOGIN_LIFETIME, SERVER, WRONG_HOST, WRONG_ORIGIN},
     worker::WorkerError,

@@ -26,7 +26,7 @@ What [ukai plugins](/docs/ukai-plugins/) can use, and the entries that run unles
 | `spawner` | Built in. Decides how a worker is started, for example in a sandbox. Replace the entry `spawner` to provide it. |
 | `routing` | What clients suggest for a new thread: the machine with the project's primary, or this one. |
 | `transfer-policy` | What may be copied between machines, what a copy is called, and when to ask first. |
-| `notifications` | Tells the user when a thread waits for them or is done, and what the daemon warns about. |
+| `notifications` | Tells the user when a thread waits for them, is done or failed, and what the daemon warns about. |
 
 `workers` has one setting, `allowed_launchers`: the programs that a spawner may start workers with. `makima` stands for this very makima, and is all that is allowed by default. A path allows that one program, and a name like `bwrap` allows a program of that name wherever it is.
 
@@ -50,6 +50,7 @@ local settings = schema.object {
   permission = schema.default(schema.boolean, true),
   question = schema.default(schema.boolean, true),
   finished = schema.default(schema.boolean, true),
+  failed = schema.default(schema.boolean, true),
 }
 ```
 
@@ -161,9 +162,10 @@ export type NewThread = {
   read model: string?,
 }
 
--- `permission` and `question` wait for the user. `finished` ends a turn. `state` comes whenever
--- the thread's `state` is another one, also beside the others.
-export type Happening = 'permission' | 'question' | 'finished' | 'state'
+-- `permission` and `question` wait for the user. `finished` ends a turn. `failed` comes when a
+-- crash cut a turn off and no other worker went on with it. `state` comes whenever the thread's
+-- `state` is another one, also beside the others.
+export type Happening = 'permission' | 'question' | 'finished' | 'failed' | 'state'
 
 export type ThreadEvent = {
   read thread: Thread,

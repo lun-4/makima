@@ -127,12 +127,14 @@ shared! {
 }
 
 shared! {
-    /// `permission` and `question` wait for the user. `finished` ends a turn. `state` comes whenever
-    /// the thread's `state` is another one, also beside the others.
+    /// `permission` and `question` wait for the user. `finished` ends a turn. `failed` comes when a
+    /// crash cut a turn off and no other worker went on with it. `state` comes whenever the thread's
+    /// `state` is another one, also beside the others.
     pub enum Happening {
         Permission = "permission",
         Question = "question",
         Finished = "finished",
+        Failed = "failed",
         State = "state",
     }
 }

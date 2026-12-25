@@ -705,6 +705,10 @@ fn missed<'a>(before: &Snapshot, now: &'a Snapshot) -> Vec<(&'a ThreadInfo, Happ
         let mut before = before.threads.iter();
         let before = before.find(|other| other.id == thread.id);
         let before = before.map(|other| &other.state);
+        let was_busy = matches!(
+            before,
+            Some(ThreadState::Working | ThreadState::Waiting { .. })
+        );
         match thread.state {
             _ if before == Some(&thread.state) => None,
             ThreadState::Waiting { on } => Some(match on {
@@ -712,11 +716,8 @@ fn missed<'a>(before: &Snapshot, now: &'a Snapshot) -> Vec<(&'a ThreadInfo, Happ
                 ukai_protocol::Ask::Question => Happening::Question,
             }),
             // Its worker may have gone to rest since.
-            ThreadState::Idle | ThreadState::Resting => matches!(
-                before,
-                Some(ThreadState::Working | ThreadState::Waiting { .. })
-            )
-            .then_some(Happening::Finished),
+            ThreadState::Idle | ThreadState::Resting => was_busy.then_some(Happening::Finished),
+            ThreadState::Failed { .. } => was_busy.then_some(Happening::Failed),
             _ => None,
         }
     };
@@ -935,6 +936,7 @@ mod tests {
 
     #[test_case(Some(ThreadState::Working), ThreadState::Idle => Some(Happening::Finished))]
     #[test_case(Some(PERMISSION), ThreadState::Resting => Some(Happening::Finished))]
+    #[test_case(Some(ThreadState::Working), ThreadState::Failed { reason: String::new() } => Some(Happening::Failed))]
     #[test_case(Some(ThreadState::Idle), ThreadState::Resting => None)]
     #[test_case(None, ThreadState::Idle => None ; "nobody knew that it worked")]
     #[test_case(Some(ThreadState::Idle), ThreadState::Working => None)]

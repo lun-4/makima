@@ -20,6 +20,7 @@ use ukai_protocol::{
 use ukai_daemon::INTERRUPTED;
 
 use super::follower::{LocalDoor, News, Thread};
+use super::rc::{DaemonProcess, Halt};
 use super::*;
 
 /// Messages with words that no prompt and no tool has.
@@ -1097,6 +1098,63 @@ fn plugins_hear_of_permissions_and_questions_elsewhere() {
     heard("question");
     drop(near);
     desk.stop();
+    laptop.stop();
+}
+
+/// The daemon stops serving a client while the worker that this client asked for starts. The worker
+/// has the session by then, so it must not get lost.
+#[test]
+fn a_worker_that_starts_for_a_client_that_leaves_is_kept() {
+    let (mut desk, mut laptop) = (Machine::new(), Machine::new());
+    let token = join(&mut desk, &mut laptop).device_token.unwrap();
+    let mut new = on(&desk.node);
+    new.prompt = Some(PROMPT.to_owned());
+    let thread = desk.start(new).unwrap().thread;
+    desk.home.provider.next_turn().finish(ANSWER);
+    desk.host.wait_idle(&thread);
+    let Machine {
+        home,
+        host,
+        cli,
+        node,
+    } = desk;
+    drop(cli);
+    host.stop();
+
+    let halt = Halt::at(&home, "owning");
+    let _daemon = DaemonProcess::start(&home.place, Some(&halt));
+    let hello = Hello {
+        protocol_version: UKAI_VERSION,
+        token,
+        client: TABLET.to_owned(),
+    };
+    let port = ukai_client::find(&home.place.state()).unwrap().port;
+    let mut device = Ukai::connect_with(port, &hello).unwrap();
+    let open = Request::OpenThread {
+        machine: node.clone(),
+        thread: thread.clone(),
+    };
+    device.send_request(&open).unwrap();
+    device.wait_at_most(HANG_GUARD).unwrap();
+    halt.wait();
+    let mut owner = connect(&home.place, "owner");
+    owner
+        .request::<Value>(&Request::RevokeNode {
+            node: laptop.node.clone(),
+            keep_nodes: Vec::new(),
+            decline_revocations: Vec::new(),
+        })
+        .unwrap();
+    let over = loop {
+        if let Err(over) = device.next_event() {
+            break over;
+        }
+    };
+    assert!(matches!(over, ClientError::Closed), "{over}");
+    halt.go_on();
+
+    let opened = owner.open(&node, &thread);
+    assert!(opened.is_ok(), "{}", opened.err().unwrap());
     laptop.stop();
 }
 
