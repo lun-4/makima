@@ -14,7 +14,6 @@ import net.ln4.ukai.core.Queued
 import net.ln4.ukai.core.Thread
 import net.ln4.ukai.core.ThreadState
 import net.ln4.ukai.core.ToolState
-import net.ln4.ukai.core.World
 
 private const val MINUTE = 60_000L
 private const val HOUR = 60 * MINUTE
@@ -28,7 +27,7 @@ object Sample {
     private fun ago(ms: Long) = (System.currentTimeMillis() - ms).toULong()
 
     val emptyWorld = World(
-        listOf(Machine(DESK, "desk", true, false, false), Machine("phone", "Pixel 9", true, true, true)),
+        listOf(machine(DESK, "desk", true), machine("phone", "Pixel 9", true, isClient = true, isThis = true)),
         emptyList(),
         emptyList(),
         null,
@@ -36,16 +35,16 @@ object Sample {
 
     fun world() = World(
         listOf(
-            Machine(DESK, "desk", true, false, false),
-            Machine(LAPTOP, "laptop", true, false, false),
-            Machine(NAS, "nas", false, false, false),
-            Machine("phone", "Pixel 9", true, true, true),
-            Machine("tablet", "Firefox on the tablet", false, true, false),
+            machine(DESK, "desk", true),
+            machine(LAPTOP, "laptop", true),
+            machine(NAS, "nas", false),
+            machine("phone", "Pixel 9", true, isClient = true, isThis = true),
+            machine("tablet", "Firefox on the tablet", false, isClient = true),
         ),
         listOf(
             Project(
                 "shop", "shop", DESK, "/home/luna/work/shop",
-                listOf(ProjectCopy(LAPTOP, "/home/luna/ukai/shop", DESK, ago(3 * HOUR))), emptyList(), emptyList(),
+                listOf(ProjectCopy(LAPTOP, "/home/luna/ukai/shop", DESK, ago(3 * HOUR), true)), emptyList(), emptyList(),
             ),
             Project(
                 "makima", "makima", DESK, "/home/luna/maki", emptyList(),
@@ -53,7 +52,7 @@ object Sample {
             ),
             Project(
                 "notes", "field-notes", NAS, "/srv/notes",
-                listOf(ProjectCopy(DESK, "/home/luna/ukai/field-notes", NAS, ago(6 * DAY))), emptyList(), listOf(DESK),
+                listOf(ProjectCopy(DESK, "/home/luna/ukai/field-notes", NAS, ago(6 * DAY), true)), emptyList(), listOf(DESK),
             ),
         ),
         listOf(
@@ -73,6 +72,9 @@ object Sample {
         ),
         null,
     )
+
+    private fun machine(id: String, name: String, isOnline: Boolean, isClient: Boolean = false, isThis: Boolean = false) =
+        Machine(id, name, isOnline, isClient, id == DESK, isThis)
 
     private fun thread(
         id: String,
@@ -145,10 +147,10 @@ object Sample {
         id.startsWith("new") -> listOf(Item.User(title, 0u))
         id == "build" -> earlier() + listOf(
             Item.User("Good. Now write a test that cuts the network in the middle of a payment, and commit when it passes.", 0u),
-            Item.Thinking("**Testing the cut**\nPlaywright can take the context offline. The payment has to be begun by then."),
+            Item.Thinking("**Testing the cut**\nPlaywright can take the context offline. The payment has to be begun by then.", null),
             call("c1", "read", "apps/checkout/src/pay.ts", 40),
             call("c2", "write", "apps/checkout/tests/offline.spec.ts", 60),
-            Item.Agent("The test is written. It takes the page offline right after `POST /pay` left, and expects the basket to be there once it is back."),
+            Item.Agent("The test is written. It takes the page offline right after `POST /pay` left, and expects the basket to be there once it is back.", null),
             call("run", "bash", "Run the offline test and commit", null, ToolState.RUNNING),
         )
         id == "docs" -> earlier() + Item.User("Write the page about remote machines. Keep it short.", 1u)
@@ -161,16 +163,16 @@ object Sample {
 
     private fun earlier() = listOf(
         Item.User("The checkout loses the basket when the train goes into a tunnel. Find out why, and fix it.", 0u),
-        Item.Thinking("**Looking for where the basket lives**\nIt may be kept in memory only."),
+        Item.Thinking("**Looking for where the basket lives**\nIt may be kept in memory only.", null),
         call("a1", "grep", "basket in apps/checkout/src", 120),
         call("a2", "read", "apps/checkout/src/basket.ts", 30),
         call("a3", "read", "apps/checkout/src/api/client.ts lines 40-122", 30),
-        Item.Thinking("The store is cleared on any failed request."),
+        Item.Thinking("The store is cleared on any failed request.", null),
         call("a4", "bash", "Run the checkout tests", 8_400),
         call("a5", "edit", "apps/checkout/src/basket.ts", 50),
         call("a6", "bash", "Run the checkout tests again", 65_000, ToolState.FAILED, "FAIL tests/basket.spec.ts > keeps items"),
         call("a7", "edit", "apps/checkout/src/api/client.ts", 50),
-        Item.Agent(ANSWER),
+        Item.Agent(ANSWER, null),
     )
 
     private val ANSWER = """

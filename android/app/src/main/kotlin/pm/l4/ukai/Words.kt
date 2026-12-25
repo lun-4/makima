@@ -5,7 +5,6 @@ import net.ln4.ukai.core.Machine
 import net.ln4.ukai.core.Placement
 import net.ln4.ukai.core.Thread
 import net.ln4.ukai.core.ThreadState
-import net.ln4.ukai.core.World
 
 private const val MINUTE = 60L
 private const val HOUR = 60 * MINUTE
@@ -70,10 +69,10 @@ fun World.machineName(id: String): String = machines.find { it.id == id }?.name 
 fun World.projectName(id: String?): String? = projects.find { it.id == id }?.name
 
 /** Where threads can run. */
-val World.workMachines: List<Machine> get() = machines.filter { !it.clientOnly }
+val World.workMachines: List<Machine> get() = machines.filter { !it.isClient }
 
 val Thread.waits: Boolean
-    get() = online && (state is ThreadState.WaitsForPermission || state is ThreadState.WaitsForAnswer)
+    get() = isOnline && (state is ThreadState.WaitsForPermission || state is ThreadState.WaitsForAnswer)
 
 val Thread.hasWorker: Boolean
     get() = state is ThreadState.Idle || state is ThreadState.Working || waits
@@ -88,8 +87,8 @@ fun World.placeOf(thread: Thread): String =
 fun trouble(thread: Thread): String? {
     val state = thread.state
     return when {
-        !thread.online -> "offline"
-        thread.readOnly -> "its folder is gone"
+        !thread.isOnline -> "offline"
+        thread.isReadOnly -> "its folder is gone"
         state is ThreadState.Failed -> "failed: ${state.reason}"
         state is ThreadState.Copying -> "copying ${percent(state.bytes, state.total)}%"
         state is ThreadState.Idle && thread.jobs == 1UL -> "1 job running"
@@ -115,14 +114,14 @@ fun lostWords(reason: String, sinceMs: ULong, nowMs: Long): String =
  * Since when each thread has waited, by id. A machine tells only when its turn began. What waited already when
  * the phone came to look gets that time, for want of a better one.
  */
-fun waitingSince(before: Map<String, ULong>, world: World, wasWatching: Boolean, nowMs: Long): Map<String, ULong> =
-    world.threads.filter { it.waits }.associate { thread ->
-        thread.id to (before[thread.id] ?: if (wasWatching) nowMs.toULong() else thread.updatedAtMs)
+fun waitingSince(before: Map<String, ULong>, threads: List<Thread>, wasWatching: Boolean, nowMs: Long): Map<String, ULong> =
+    threads.filter { it.waits }.associate { thread ->
+        thread.id to (before[thread.id] ?: if (wasWatching) nowMs.toULong() else thread.updatedAt)
     }
 
-fun placementWords(place: Placement, copyBytes: ULong?): String? = when (place) {
-    Placement.PRIMARY, Placement.SCRATCH -> null
-    Placement.HAS_COPY -> "has a copy"
-    Placement.WILL_COPY -> copyBytes?.let { "copies ${size(it)} first" } ?: "copies it first"
-    Placement.OFFLINE -> "offline"
+fun placementWords(place: Placement): String? = when (place) {
+    is Placement.Primary, is Placement.Scratch -> null
+    is Placement.HasCopy -> "has a copy"
+    is Placement.WillCopy -> place.bytes?.let { "copies ${size(it)} first" } ?: "copies it first"
+    is Placement.Offline -> "offline"
 }

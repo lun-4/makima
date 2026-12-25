@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -63,6 +65,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
+import net.ln4.ukai.core.Choice as Meant
 import net.ln4.ukai.core.Thread
 import net.ln4.ukai.core.ThreadState
 import pm.l4.ukai.percent
@@ -127,9 +130,9 @@ fun Mark(thread: Thread) {
     val colors = Look.colors
     val state = thread.state
     when {
-        !thread.online -> Dot(colors.dim.copy(alpha = FAINT), isFilled = true)
+        !thread.isOnline -> Dot(colors.dim.copy(alpha = FAINT), isFilled = true)
         thread.waits -> Dot(colors.needs, isFilled = true)
-        thread.readOnly || state is ThreadState.Failed -> Cross(colors.failed)
+        thread.isReadOnly || state is ThreadState.Failed -> Cross(colors.failed)
         state is ThreadState.Working -> Alive()
         state is ThreadState.Copying -> Progress(percent(state.bytes, state.total) / 100f)
         state is ThreadState.Idle && thread.jobs > 0UL -> Dot(colors.alive, isFilled = false)
@@ -241,16 +244,31 @@ fun Field(
     options: KeyboardOptions = KeyboardOptions.Default,
     actions: KeyboardActions = KeyboardActions.Default,
 ) {
-    val colors = Look.colors
     var typed by remember { mutableStateOf(TextFieldValue(value, TextRange(value.length))) }
     // Text that comes from elsewhere is gone on with at its end.
     if (typed.text != value) typed = TextFieldValue(value, TextRange(value.length))
+    val type = { next: TextFieldValue ->
+        typed = next
+        if (next.text != value) onValueChange(next.text)
+    }
+    Field(typed, type, hint, modifier, style, singleLine, options, actions)
+}
+
+@Composable
+fun Field(
+    value: TextFieldValue,
+    onValueChange: (TextFieldValue) -> Unit,
+    hint: String,
+    modifier: Modifier = Modifier,
+    style: TextStyle = Look.body,
+    singleLine: Boolean = false,
+    options: KeyboardOptions = KeyboardOptions.Default,
+    actions: KeyboardActions = KeyboardActions.Default,
+) {
+    val colors = Look.colors
     BasicTextField(
-        typed,
-        {
-            typed = it
-            if (it.text != value) onValueChange(it.text)
-        },
+        value,
+        onValueChange,
         modifier.semantics { contentDescription = hint },
         textStyle = style.copy(color = colors.text),
         cursorBrush = SolidColor(colors.needs),
@@ -268,7 +286,7 @@ fun Field(
                     .padding(horizontal = 14.dp, vertical = 11.dp),
                 contentAlignment = Alignment.CenterStart,
             ) {
-                if (value.isEmpty()) Text(hint, style = style, color = colors.dim)
+                if (value.text.isEmpty()) Text(hint, style = style, color = colors.dim)
                 inner()
             }
         },
@@ -386,6 +404,14 @@ fun Choice(
             detail?.let { Text(it, style = Look.small, color = colors.dim) }
         }
         if (isOn) Icon(Icons.check, "Chosen", Modifier.size(20.dp), tint = colors.text)
+    }
+}
+
+/** What may be meant by what is typed. */
+@Composable
+fun Choices(choices: List<Meant>, modifier: Modifier = Modifier, take: (Int) -> Unit) {
+    LazyColumn(modifier.heightIn(max = 220.dp).padding(horizontal = 8.dp)) {
+        itemsIndexed(choices) { index, choice -> Choice(choice.label, choice.detail.ifBlank { null }) { take(index) } }
     }
 }
 

@@ -1,24 +1,46 @@
 package pm.l4.ukai
 
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import java.security.SecureRandom
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
+import net.ln4.ukai.core.Action
 import net.ln4.ukai.core.Contact
 import net.ln4.ukai.core.CoreInterface
-import net.ln4.ukai.core.CoreListener
-import net.ln4.ukai.core.Ticket
-import net.ln4.ukai.core.World
+import net.ln4.ukai.core.Listener
+import net.ln4.ukai.core.Machine
+import net.ln4.ukai.core.NewThreadAction
+import net.ln4.ukai.core.Notice
+import net.ln4.ukai.core.Place
+import net.ln4.ukai.core.Project
+import net.ln4.ukai.core.Thread
+import net.ln4.ukai.core.View
+import org.json.JSONObject
 
-data class Notice(val text: String, val isError: Boolean, val thread: String?)
+private const val KEY_BYTES = 32
 
-/** A phone that is one of the user's devices, or is to become one. State is written on the main thread only. */
-class Client(private val scope: CoroutineScope, makeCore: (CoreListener) -> CoreInterface) : CoreListener {
-    var contact by mutableStateOf<Contact>(Contact.Connecting)
+/** As `ukai_protocol::Request` has them. */
+private const val STOP = "_ukai/threads/stop"
+private const val DELETE = "_ukai/threads/delete"
+
+data class World(
+    val machines: List<Machine> = emptyList(),
+    val projects: List<Project> = emptyList(),
+    /** The newest first. */
+    val threads: List<Thread> = emptyList(),
+    val warning: String? = null,
+)
+
+/** What the core shows, as state for the screens. It is written on the main thread only. */
+class Client(private val scope: CoroutineScope, makeCore: (Listener) -> CoreInterface) : Listener {
+    /** Absent until the core runs. */
+    var contact by mutableStateOf<Contact?>(null)
         private set
+
+    /** Absent until all of it is there. */
     var world by mutableStateOf<World?>(null)
         private set
     var waitingSince by mutableStateOf(emptyMap<String, ULong>())
@@ -27,96 +49,105 @@ class Client(private val scope: CoroutineScope, makeCore: (CoreListener) -> Core
         private set
     var notice by mutableStateOf<Notice?>(null)
         private set
-    val drafts = Drafts()
-
-    /** Whether the world is as it was a moment ago, and not from before a connection was lost. */
-    private var isWatching = false
-    val core = makeCore(this)
-    var isEnrolled by mutableStateOf(core.isEnrolled())
+    var form by mutableStateOf<NewThreadForm?>(null)
         private set
 
-    override fun contact(contact: Contact) = onMain {
-        this.contact = contact
-        if (contact !is Contact.Connected) isWatching = false
+    /** Shows what the core wants on screen. */
+    var go: (Place) -> Unit = {}
+    private var known = World()
+
+    /** Whether the threads are as they were a moment ago, and not from before a connection was lost. */
+    private var isWatching = false
+    private var isInFront = false
+    private val open = mutableMapOf<String, OpenThread>()
+    val core = makeCore(this)
+
+    override fun show(views: List<View>) = onMain {
+        val threads = known.threads
+        views.forEach(::take)
+        val isOut = contact == null || contact is Contact.Out || contact is Contact.Enrolling
+        val isConnected = contact is Contact.Connected
+        world = if (!isOut && (world != null || isConnected)) known else null
+        if (known.threads !== threads) {
+            waitingSince = waitingSince(waitingSince, known.threads, isWatching, System.currentTimeMillis())
+        }
+        isWatching = isConnected
     }
 
-    override fun world(world: World) = onMain {
-        waitingSince = waitingSince(waitingSince, world, isWatching, System.currentTimeMillis())
-        isWatching = contact is Contact.Connected
-        this.world = world
+    private fun take(view: View) {
+        when (view) {
+            is View.Contact -> contact = view.v1
+            is View.Machines -> known = known.copy(machines = view.v1)
+            is View.Projects -> known = known.copy(projects = view.v1)
+            is View.Threads -> known = known.copy(threads = view.v1)
+            is View.Warning -> known = known.copy(warning = view.v1)
+            is View.NewThread -> form = view.v1?.let { shown -> (form ?: NewThreadForm(core)).also { it.take(shown) } }
+            is View.Thread -> open[view.thread]?.take(view.part)
+            is View.Notice -> notice = view.v1
+            is View.Go -> go(view.v1)
+            is View.Name, is View.Revocation -> Unit
+        }
     }
 
-    override fun notice(text: String, isError: Boolean, thread: String?) = onMain { notice = Notice(text, isError, thread) }
+    fun start() {
+        isInFront = true
+        core.awake()
+    }
+
+    fun stop() {
+        isInFront = false
+        core.asleep()
+    }
 
     fun network(isThere: Boolean) = onMain {
         hasNetwork = isThere
-        if (isThere) core.networkChanged()
+        if (isThere && isInFront) core.awake()
     }
-
-    fun say(text: String) = notice(text, false, null)
-
-    fun complain(text: String) = notice(text, true, null)
 
     fun hush() {
         notice = null
     }
 
-    suspend fun enroll(ticket: Ticket, name: String) {
-        core.enroll(ticket, name)
-        isEnrolled = true
+    /** [code] is any text with a code in it. [contact] tells what comes of it. */
+    fun enroll(code: String, name: String) {
+        val key = ByteArray(KEY_BYTES).also(SecureRandom()::nextBytes)
+        core.act(Action.Enroll(code, name, key))
     }
 
-    fun forget() {
-        core.forget()
-        drafts.clear()
-        world = null
-        contact = Contact.Connecting
-        isEnrolled = false
+    fun forget() = core.act(Action.Forget)
+
+    fun write() = core.act(Action.NewThread(NewThreadAction.Open(null)))
+
+    fun open(id: String): OpenThread {
+        core.act(Action.Open(id))
+        return OpenThread(id, core).also { open[id] = it }
     }
 
-    fun start() {
-        if (isEnrolled) core.start()
+    fun leave(thread: OpenThread) {
+        if (open.remove(thread.id, thread)) core.act(Action.Leave(thread.id))
     }
 
-    /** Runs what the user asked for, and shows why it did not work. */
-    fun attempt(done: String? = null, work: suspend () -> Unit) {
+    fun stop(thread: Thread) = ask(STOP, thread, "Stopped")
+
+    fun delete(thread: Thread) = ask(DELETE, thread, "Deleted")
+
+    private fun ask(method: String, thread: Thread, done: String) {
+        val params = JSONObject().put("machine", thread.machine).put("thread", thread.id).toString()
         scope.launch {
-            try {
-                work()
-                done?.let(::say)
+            notice = try {
+                core.ask(method, params)
+                Notice(done, false, null)
             } catch (gone: CancellationException) {
                 throw gone
             } catch (error: Exception) {
-                complain(textOf(error))
+                Notice(textOf(error), true, null)
             }
         }
     }
 
-    fun onMain(work: () -> Unit) {
+    private fun onMain(work: () -> Unit) {
         scope.launch { work() }
     }
 }
 
 fun textOf(error: Throwable): String = error.message?.ifBlank { null } ?: error.javaClass.simpleName
-
-/** What is written in each thread and not sent. It outlives the screen it was written on. */
-class Drafts {
-    private val texts = mutableStateMapOf<String, String>()
-
-    operator fun get(thread: String): String = texts[thread].orEmpty()
-
-    operator fun set(thread: String, text: String) {
-        if (text.isEmpty()) texts.remove(thread) else texts[thread] = text
-    }
-
-    /** A message that was not taken goes before what was written since. */
-    fun giveBack(thread: String, text: String) {
-        this[thread] = listOf(text, this[thread]).filter(String::isNotBlank).joinToString("\n\n")
-    }
-
-    fun clear() = texts.clear()
-
-    fun saved(): HashMap<String, String> = HashMap(texts)
-
-    fun restore(saved: Map<String, String>) = texts.putAll(saved)
-}

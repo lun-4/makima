@@ -5,6 +5,19 @@ import net.ln4.ukai.core.ToolState
 
 private const val FEWEST_FOLDED = 2
 
+/** The items from [first] on. The core has the ones before, and shows them when it is asked to. */
+data class Conversation(val first: Int = 0, val items: List<Item> = emptyList()) {
+    /** Of [total] items, [news] are those from [at] on. All others stay as they are. */
+    fun with(total: Int, at: Int, news: List<Item>): Conversation {
+        val isApart = at > first + items.size || at + news.size < first
+        if (items.isEmpty() || isApart) return Conversation(at, news)
+        val before = items.take((at - first).coerceAtLeast(0))
+        val after = items.drop((at + news.size - first).coerceAtLeast(0))
+        val begin = minOf(first, at)
+        return Conversation(begin, (before + news + after).take((total - begin).coerceAtLeast(0)))
+    }
+}
+
 /** A line of the transcript. The key stays the same while the transcript grows. */
 sealed interface Row {
     val key: String
@@ -25,7 +38,8 @@ sealed interface Row {
  * Folds calls that follow each other, except those of the newest turn unless [foldNewest]: they are what
  * the user watches.
  */
-fun rows(items: List<Item>, foldNewest: Boolean): List<Row> {
+fun rows(conversation: Conversation, foldNewest: Boolean): List<Row> {
+    val (first, items) = conversation
     val newestTurn = if (foldNewest) items.size else items.indexOfLast { it is Item.User }
     val rows = mutableListOf<Row>()
     var at = 0
@@ -34,11 +48,11 @@ fun rows(items: List<Item>, foldNewest: Boolean): List<Row> {
         while (end < items.size && end < newestTurn && (items[end] is Item.Tool || items[end] is Item.Thinking)) end += 1
         val run = items.subList(at, end)
         if (run.count { it is Item.Tool } >= FEWEST_FOLDED) {
-            rows += Row.Calls(at, run)
+            rows += Row.Calls(first + at, run)
             at = end
         } else {
             val last = maxOf(end, at + 1)
-            (at until last).mapTo(rows) { Row.Single(it, items[it]) }
+            (at until last).mapTo(rows) { Row.Single(first + it, items[it]) }
             at = last
         }
     }

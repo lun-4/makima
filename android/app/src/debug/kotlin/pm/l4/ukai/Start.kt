@@ -3,8 +3,6 @@ package pm.l4.ukai
 import android.content.Context
 import android.content.Intent
 import kotlinx.coroutines.MainScope
-import net.ln4.ukai.core.Ticket
-import net.ln4.ukai.core.parseTicket
 
 /**
  * Shows the app without a machine:
@@ -24,11 +22,6 @@ fun begin(intent: Intent, navigation: Navigation) {
         "thread" -> navigation.open(id)
         "answer" -> navigation.answer(id)
         "machines" -> navigation.machines()
-        "new" -> navigation.write()
+        "new" -> navigation.client.write()
     }
-}
-
-fun ticketReader(client: Client): (String) -> Ticket = when (client.core) {
-    is FakeCore -> { _ -> Ticket("", "", "https://relay.example/", emptyList()) }
-    else -> ::parseTicket
 }

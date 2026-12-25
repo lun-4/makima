@@ -3,7 +3,7 @@ name = "ukai-phone"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-description = "ukai's client for a phone app, without its screens"
+description = "Runs the core of ukai for a phone app, without its screens"
 license.workspace = true
 
 [lib]
@@ -19,23 +19,18 @@ required-features = ["bindgen"]
 
 [dependencies]
 async-lock = { workspace = true }
-event-listener = { workspace = true }
 flume = { workspace = true }
 futures-lite = { workspace = true }
-getrandom = { workspace = true }
-makima-domain = { workspace = true }
-makima-protocol = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 smol = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+ukai-core-host = { workspace = true }
 ukai-net = { workspace = true }
-ukai-protocol = { workspace = true }
 uniffi = { workspace = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = { workspace = true }
 
 [dev-dependencies]
-test-case = { workspace = true }
+makima-protocol = { workspace = true }

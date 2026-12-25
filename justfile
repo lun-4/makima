@@ -64,7 +64,7 @@ web-core:
     node ukai-web/app/pack.mjs --current core || ukai-core-wasm/build.sh
 
 # The Android app. android/README.md says what it needs.
-android *ARGS:
+android *ARGS: web-core
     android/build.sh {{ARGS}}
 
 # What the page does without a browser. Needs node and nothing installed.
