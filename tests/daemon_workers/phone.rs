@@ -15,6 +15,8 @@ use ukai_phone::api::{
     ThreadPart, ThreadState as Shown, ToolState, View, Waiting, Written,
 };
 
+use super::super::rc::ENTER;
+use super::tui::{BACK, open};
 use super::waiting::{self, Screen};
 use super::web::PICTURE;
 use super::*;
@@ -752,6 +754,46 @@ fn a_refused_message_comes_back() {
     let turn = desk.home.provider.next_turn();
     assert!(turn.request.contains("the last one"));
     turn.finish(ANSWER);
+    desk.stop();
+}
+
+/// The app shows no windows of plugins, so `/btw` answers it in text, also while somebody else looks at
+/// the thread who has windows.
+#[test]
+fn a_plugin_answers_a_phone_in_text() {
+    const ASK: &str = "/btw why is that?";
+    let relay = TestRelay::start();
+    let mut desk = behind(&relay);
+    let mut app = App::enrolled(&Arc::default(), &mut desk);
+    let thread = app.start(PROMPT);
+    let turn = desk.home.provider.next_turn();
+    app.open(&thread);
+    app.wait_link(&ThreadLink::Ready);
+    let mut tui = open(&desk);
+    tui.wait_for_text(PROMPT);
+    tui.type_keys(ENTER);
+    tui.wait_for_text(BACK);
+
+    app.send(ASK);
+    let question = desk.home.provider.next_turn();
+    assert!(question.request.contains("why is that?") && question.request.contains(PROMPT));
+    question.finish("because\nof the milk");
+    app.wait_for("the answer", |app| {
+        let mut notices = app.notices.iter();
+        let answer = notices.find(|notice| notice.text.contains("because"))?;
+        assert_eq!(answer.text, format!("{ASK}\n\nbecause\nof the milk"));
+        assert!(answer.is_kept && !answer.is_error);
+        Some(())
+    });
+    tui.wait_for_frame(" /btw ", false);
+
+    desk.home.provider.refuse_next(400);
+    app.send(ASK);
+    app.wait_notice(REFUSED);
+    turn.finish(ANSWER);
+    app.wait_said(ANSWER);
+    assert_eq!(app.open.count(ASK), 0);
+    drop(tui);
     desk.stop();
 }
 

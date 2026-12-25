@@ -3,7 +3,7 @@
 
 use test_case::test_case;
 
-use super::super::rc::{ENTER, INTERRUPT, MODEL_ARG, open_attached};
+use super::super::rc::{ENTER, ESCAPE, INTERRUPT, MODEL_ARG, open_attached};
 use super::super::terminal::Tui;
 use super::waiting::{self, Screen};
 use super::*;
@@ -15,7 +15,7 @@ const DOWN: &[u8] = b"\x1b[B";
 const LEAVE: &[u8] = b"\x1bq";
 const AGENTS: &[u8] = b"\x18";
 /// On the row above a thread, while it is connected.
-const BACK: &str = "Alt+Q";
+pub(super) const BACK: &str = "Alt+Q";
 const NOT_CONNECTED: &str = "not connected";
 const TOO_EARLY: &str = "one moment...";
 const PERMISSION_TITLE: &str = " Permission Required ";
@@ -23,7 +23,7 @@ const PERMISSION_TITLE: &str = " Permission Required ";
 const LIST: &str = " delete";
 
 /// The TUI of {machine}, started in its project folder.
-fn open(machine: &Machine) -> Tui {
+pub(super) fn open(machine: &Machine) -> Tui {
     let mut command = machine.home.command();
     command.env("TERM", "xterm-256color").arg("ukai");
     Tui::open(command)
@@ -216,9 +216,9 @@ fn a_thread_has_all_that_a_session_has() {
     // A question that the conversation does not get to know.
     tui.type_keys(b"/btw why bread?");
     tui.type_keys(ENTER);
-    let aside = desk.home.provider.next_turn();
-    assert!(aside.request.contains("why bread?"));
-    aside.finish("because of the milk");
+    let question = desk.home.provider.next_turn();
+    assert!(question.request.contains("why bread?"));
+    question.finish("because of the milk");
     tui.wait_for_text("because of the milk");
     tui.type_keys(ESCAPE);
     tui.wait_for_frame("because of the milk", false);
@@ -249,6 +249,59 @@ fn a_thread_has_all_that_a_session_has() {
     tui.wait_for_text(&format!("{IN_FIELD}buy"));
     tui.type_keys(LEAVE);
     quit(tui);
+    desk.stop();
+}
+
+/// The window of a plugin is that of the thread, so whoever looks at it sees the answer of `/btw`,
+/// scrolls in it, and closes it.
+#[test]
+fn a_plugin_answers_in_its_window_for_every_tui() {
+    const QUESTION: &str = "Q: why bread?";
+    const WHEEL_UP: &[u8] = b"\x1b[<64;60;20M";
+    const CLICK_IN_THE_CORNER: &[u8] = b"\x1b[<0;1;3M\x1b[<0;1;3m";
+    const LAST: &str = "item 60";
+    let mut desk = Machine::new();
+    let new = New {
+        prompt: Some(PROMPT.to_owned()),
+        ..New::default()
+    };
+    desk.start(new).unwrap();
+    let turn = desk.home.provider.next_turn();
+    let mut tuis = [open(&desk), open(&desk)];
+    for tui in &mut tuis {
+        tui.wait_for_text(PROMPT);
+        tui.type_keys(ENTER);
+        tui.wait_for_text(BACK);
+    }
+    let [tui, other] = &mut tuis;
+    tui.type_keys(b"/btw why bread?");
+    tui.type_keys(ENTER);
+    let question = desk.home.provider.next_turn();
+    assert!(question.request.contains("why bread?") && question.request.contains(PROMPT));
+    tui.wait_for_text(QUESTION);
+    other.wait_for_text(QUESTION);
+    let rows: String = (1..=60).map(|row| format!("- item {row}\n")).collect();
+    question.say(&rows);
+    tui.wait_for_text(LAST);
+    other.wait_for_text(LAST);
+
+    for _ in 0..3 {
+        tui.type_keys(WHEEL_UP);
+    }
+    tui.wait_for_frame(LAST, false);
+    question.say("- the end\n");
+    tui.wait_for_frame("the end", false);
+    tui.type_keys(CLICK_IN_THE_CORNER);
+    tui.wait_for_frame(" /btw ", false);
+    other.wait_for_frame(" /btw ", false);
+    question.assert_cut_off();
+
+    turn.finish(ANSWER);
+    tui.wait_for_text(ANSWER);
+    for mut tui in tuis {
+        tui.type_keys(LEAVE);
+        quit(tui);
+    }
     desk.stop();
 }
 
@@ -516,7 +569,6 @@ makima.api.register_command({
   handler = function() assert(makima.ui.action("file_picker")) end,
 })
 "##;
-const ESCAPE: &[u8] = b"\x1b";
 
 /// Stands in for `$EDITOR`.
 fn editor(home: &Home) -> PathBuf {

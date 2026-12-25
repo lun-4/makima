@@ -10,6 +10,7 @@ use std::net::{Ipv4Addr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::thread;
+use std::time::Duration;
 
 use makima_lua::session_host::{CALLED_OFF, DAEMONS_ALREADY, HANDED_OVER, NOT_HANDED_OVER};
 use makima_protocol::acp::SESSION_PROMPT;
@@ -42,6 +43,7 @@ const DAEMON_FILE: &str = "daemon.json";
 const ELSEWHERE: &str = "elsewhere";
 const NEWER_PROTOCOL: u32 = 99;
 pub(super) const ENTER: &[u8] = b"\r";
+pub(super) const ESCAPE: &[u8] = b"\x1b";
 pub(super) const INTERRUPT: &[u8] = b"\x03";
 const PROMPT_MARK: &str = "❯";
 const ON_DAEMON: &str = "[daemon]";
@@ -52,6 +54,8 @@ const FOUND: &str = "nothing was found";
 const INTERRUPTED: &str = "interrupted turns";
 const DAEMON_LOST: &str = "The ukai daemon stopped";
 const LIVE: &str = "still-counting";
+/// By then a command that was entered has reached the provider.
+const ENTER_LOST: Duration = Duration::from_secs(10);
 
 /// One process that stops at a named step until the test lets it go on.
 pub(super) struct Halt {
@@ -841,6 +845,47 @@ fn rc_mid_turn() {
     host.wait_idle(&session);
     host.stop();
     assert!(!is_running(worker));
+}
+
+#[test]
+fn a_plugin_answers_in_its_window_after_rc() {
+    let home = Home::new();
+    let host = Host::start(&home.place);
+    let mut tui = open_tui(&home, &["--prompt", PROMPT]);
+    home.provider.next_turn().finish(ANSWER);
+    tui.wait_for_text(ANSWER);
+    command_line(&mut tui, RC);
+    tui.wait_for_text(ON_DAEMON);
+
+    // The list of commands takes no Enter while it asks the worker how the text
+    // could go on.
+    let ask = |tui: &mut Tui, command: &str| {
+        tui.type_keys(command.as_bytes());
+        tui.wait_for_text(" why");
+        loop {
+            tui.type_keys(ENTER);
+            if let Ok(turn) = home.provider.turns.recv_timeout(ENTER_LOST) {
+                return turn;
+            }
+        }
+    };
+    let question = ask(&mut tui, "/btw why is that?");
+    assert!(question.request.contains(ANSWER));
+    tui.wait_for_text("Q: why is that?");
+    question.say("because of");
+    tui.wait_for_text("because of");
+    question.finish(" the milk");
+    tui.wait_for_text("because of the milk");
+    tui.type_keys(ESCAPE);
+    tui.wait_for_frame("because of the milk", false);
+
+    let question = ask(&mut tui, "/btw why now?");
+    tui.wait_for_text("Q: why now?");
+    tui.type_keys(ESCAPE);
+    tui.wait_for_frame("Q: why now?", false);
+    question.assert_cut_off();
+    leave_to_daemon(tui);
+    host.stop();
 }
 
 #[test]

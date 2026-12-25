@@ -163,6 +163,13 @@ impl Turn {
         self.reply.send(format!("{body}{end}{DONE}")).unwrap();
     }
 
+    /// For a client that goes on after that. It hangs up when it hears more of
+    /// what it does not want.
+    fn assert_cut_off(&self) {
+        self.say("nobody reads it");
+        self.assert_cancelled();
+    }
+
     fn assert_cancelled(&self) {
         assert_eq!(
             self.running.recv_timeout(HANG_GUARD),

@@ -387,9 +387,9 @@ fn a_dialog_of_the_core_is_used_in_the_page() {
     page.wait_for_text(ANSWER);
 
     send(&page, "/btw why is that?");
-    let aside = desk.home.provider.next_turn();
-    assert!(aside.request.contains("why is that?"));
-    aside.finish("because of the milk");
+    let question = desk.home.provider.next_turn();
+    assert!(question.request.contains("why is that?"));
+    question.finish("because of the milk");
     page.wait_for_text("because of the milk");
     page.press("Escape");
     page.wait_until_gone("because of the milk");
@@ -406,6 +406,85 @@ fn a_dialog_of_the_core_is_used_in_the_page() {
         json!(PROMPT)
     );
     page.wait_until(&field);
+    assert_quiet(&page);
+    drop(browser);
+    desk.stop();
+}
+
+/// `/btw` is a plugin, and its window follows the answer until the user scrolls.
+#[test]
+fn a_plugin_answers_in_its_window_during_a_turn() {
+    const GRID: &str = "document.querySelector('.window .grid')";
+    const BESIDE: &str = "(() => {
+        const room = document.querySelector('.window-room');
+        room.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+        room.click();
+    })()";
+    let rows = |from: u32| -> String {
+        let rows = (from..from + 60).map(|row| format!("- item {row}\n"));
+        rows.collect()
+    };
+    let mut desk = Machine::new();
+    desk.home.let_it_see();
+    let new = New {
+        prompt: Some(PROMPT.to_owned()),
+        ..New::default()
+    };
+    desk.start(new).unwrap();
+    let turn = desk.home.provider.next_turn();
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Desktop);
+    page.click(PROMPT);
+    page.wait_for_text(WORKING);
+
+    let picture = desk.home.place.0.join("pixel.png");
+    fs::write(&picture, PICTURE).unwrap();
+    page.attach(&picture);
+    page.wait_until("document.querySelector('.composer img') !== null");
+    send(&page, "/btw why is that?");
+    let question = desk.home.provider.next_turn();
+    assert!(question.request.contains("why is that?") && question.request.contains(PROMPT));
+    assert!(question.request.contains("data:image/png;base64,iVBOR"));
+    page.wait_for_text("Q: why is that?");
+    question.say(&rows(1));
+    page.wait_for_text("item 60");
+    let is_at_the_end = format!(
+        "{GRID}.scrollTop > 0 && {GRID}.scrollTop + {GRID}.clientHeight >= {GRID}.scrollHeight - 2"
+    );
+    page.wait_until(&is_at_the_end);
+    page.picture("plugin-window-desktop");
+
+    // The browser tells of it with the next frame.
+    let scroll = format!(
+        "new Promise((done) => {{
+            {GRID}.scrollTop = Math.round({GRID}.scrollTop / 2);
+            requestAnimationFrame(() => requestAnimationFrame(() => done({GRID}.scrollTop)));
+        }})"
+    );
+    let scrolled = page.eval(&scroll);
+    // The plugin goes on from there, so it knows of it.
+    page.press("ArrowUp");
+    page.wait_until(&format!("{GRID}.scrollTop < {scrolled}"));
+    let place = page.eval(&format!("{GRID}.scrollTop"));
+    question.say(&rows(61));
+    page.wait_for_text("item 120");
+    question.say("- the last one\n");
+    page.wait_for_text("the last one");
+    assert_eq!(page.eval(&format!("{GRID}.scrollTop")), place);
+    page.press("Escape");
+    page.wait_until(&format!("{GRID} === null"));
+    question.assert_cut_off();
+
+    send(&page, "/btw and now?");
+    let question = desk.home.provider.next_turn();
+    page.wait_for_text("Q: and now?");
+    page.eval(BESIDE);
+    page.wait_until(&format!("{GRID} === null"));
+    question.assert_cut_off();
+
+    turn.finish(ANSWER);
+    page.wait_for_text(ANSWER);
+    assert!(!page.text().contains("why is that?"));
     assert_quiet(&page);
     drop(browser);
     desk.stop();
