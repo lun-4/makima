@@ -354,8 +354,13 @@ fn write_plan(event_loop: &mut EventLoop<'_>, tab: usize, plan: &str) {
 
 /// {plan} is in the chat that {turn} brings to the front, not in the one there
 /// now.
-fn shows_only_in(event_loop: &mut EventLoop<'_>, turn: BuiltinAction, plan: &str) {
-    pump_until(event_loop, |event_loop| {
+fn shows_only_in(
+    event_loop: &mut EventLoop<'_>,
+    actions: &flume::Receiver<UiAction>,
+    turn: BuiltinAction,
+    plan: &str,
+) {
+    serve_until(event_loop, actions, |event_loop| {
         let chats = event_loop.sessions[0].app.chats.iter();
         let mut messages = chats.flat_map(|chat| chat.messages());
         messages.any(|message| message.text.contains(plan))
@@ -380,12 +385,10 @@ fn plan_submit_shows_the_plan_of_its_agent_behind_another_chat() {
             spawn_child_chat(event_loop);
             assert!(!event_loop.sessions[0].app.is_main_chat());
             event_loop.submit_text(0, PROMPTS[0].into()).unwrap();
-            serve_until(event_loop, actions, |_| {
-                !answered.is_empty() && actions.is_empty()
-            });
+            serve_until(event_loop, actions, |_| !answered.is_empty());
 
             assert!(answered.recv().unwrap().contains(SUBMITTED));
-            shows_only_in(event_loop, BuiltinAction::PrevChat, PLAN);
+            shows_only_in(event_loop, actions, BuiltinAction::PrevChat, PLAN);
         },
     );
 }
@@ -397,7 +400,7 @@ fn plan_submit_of_a_subagent_shows_its_plan_in_its_chat() {
         1,
         &[],
         |_| {},
-        |event_loop, _, _| {
+        |event_loop, _, actions| {
             let subagent = spawn_child_chat(event_loop);
             write_plan(event_loop, 0, PLAN);
             event_loop.sessions[0]
@@ -417,7 +420,7 @@ fn plan_submit_of_a_subagent_shows_its_plan_in_its_chat() {
                 },
             );
 
-            shows_only_in(event_loop, BuiltinAction::NextChat, PLAN);
+            shows_only_in(event_loop, actions, BuiltinAction::NextChat, PLAN);
         },
     );
 }
