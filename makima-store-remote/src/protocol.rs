@@ -16,8 +16,9 @@ pub const PROTOCOL_VERSION: u32 = 3;
 pub const MAKIMA_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const STORE_PATH: &str = "/v1/store";
 pub const MAX_MESSAGE_BYTES: usize = 64 << 20;
-/// JSON escaping can double a payload on its way into a message.
-const _: () = assert!(MAX_RECORD_BYTES * 2 <= MAX_MESSAGE_BYTES);
+/// Room for what a message carries around its records.
+const ENVELOPE_BYTES: usize = 1 << 20;
+const _: () = assert!(MAX_RECORD_BYTES + ENVELOPE_BYTES <= MAX_MESSAGE_BYTES);
 pub const HELLO_ID: u64 = 0;
 /// Both ends ping this often and drop a peer that leaves
 /// [`MAX_MISSED_PONGS`] pings unanswered.
