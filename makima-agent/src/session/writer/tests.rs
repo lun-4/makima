@@ -458,8 +458,9 @@ fn plain_appends_retry_past_attempt_limit(error: StoreError) {
     });
 }
 
+/// Nothing is left to cut from a small record, so the store is broken.
 #[test]
-fn oversized_append_fails_without_retrying() {
+fn small_append_refused_as_too_large_ends_the_writer() {
     smol::block_on(async {
         let tmp = tempfile::tempdir().unwrap();
         let session = stored_session(tmp.path());
@@ -476,6 +477,61 @@ fn oversized_append_fails_without_retrying() {
         assert!(error.message.contains(&too_large.to_string()), "{error:?}");
         assert!(writer.append(vec![output("later")]).await.is_err());
         assert_eq!(appends.load(Ordering::SeqCst), 1);
+    });
+}
+
+/// A store that takes less than it says costs what it refused, not the records
+/// around it.
+#[test]
+fn refused_record_is_saved_smaller_and_the_writer_goes_on() {
+    smol::block_on(async {
+        const TAKES_BYTES: usize = OVERSIZED_BYTES / 8;
+        let tmp = tempfile::tempdir().unwrap();
+        let session = stored_session(tmp.path());
+        let (writer, store) = gated_writer(tmp.path(), &session, |call| match call {
+            GateCall::Append(records) => {
+                let bytes = records.iter().map(|record| record.payload.len()).sum();
+                match bytes > TAKES_BYTES {
+                    true => Err(StoreError::TooLarge {
+                        bytes,
+                        limit: TAKES_BYTES,
+                    }),
+                    false => Ok(()),
+                }
+            }
+            _ => Ok(()),
+        });
+        let refused = Record::Out {
+            id: "refused".into(),
+            d: ToolOutput::Plain("x".repeat(OVERSIZED_BYTES).into()),
+        };
+
+        writer
+            .append(vec![output("before"), refused, output("after")])
+            .await
+            .unwrap();
+        writer.append(vec![output("later")]).await.unwrap();
+
+        let records = stored_records(&*store, &session, 0);
+        let texts: Vec<_> = outputs(&records)
+            .into_iter()
+            .map(|record| {
+                let text = record["d"]["Plain"]["text"].as_str().unwrap();
+                (record["id"].as_str().unwrap(), text)
+            })
+            .collect();
+        let [before, (refused, left), after, later] = texts.as_slice() else {
+            panic!("expected every record once, got {texts:?}");
+        };
+        assert_eq!(
+            [*before, *after, *later],
+            ["before", "after", "later"].map(|id| (id, id))
+        );
+        assert_eq!(*refused, "refused");
+        assert!(left.contains(&OVERSIZED_BYTES.to_string()), "{left:?}");
+        let status = writer.status();
+        assert_eq!(status.unsaved_records, 0);
+        assert!(status.error.is_none());
     });
 }
 

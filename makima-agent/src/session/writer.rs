@@ -11,7 +11,7 @@ use crate::{ToolOutput, journal::SessionJournal};
 use event_listener::EventListener;
 use makima_domain::LockExt;
 use makima_domain::id::MakimaId;
-use makima_providers::{Message, TokenUsage};
+use makima_providers::{Message, TokenUsage, json_len};
 use makima_storage::{
     StateDir, StorageError,
     paths::canonicalize_clean,
@@ -370,7 +370,8 @@ enum Failure {
     /// journal head shows it committed; while the head cannot be read it
     /// retries, up to `MAX_UNKNOWN_ATOMIC_ATTEMPTS`.
     Transient,
-    /// Another owner took the session, or the journal moved underneath.
+    /// Another owner took the session, the journal moved underneath, or the
+    /// store refuses even what is left of a record.
     Terminal,
     /// The session no longer exists: what it still holds can never land.
     Deleted,
@@ -818,7 +819,7 @@ impl Actor {
     }
 
     /// Sends one chunk of `batch` until the store acknowledges it.
-    async fn write_chunk(&mut self, batch: &mut Batch, chunk: Vec<RecordIn>) -> Written {
+    async fn write_chunk(&mut self, batch: &mut Batch, mut chunk: Vec<RecordIn>) -> Written {
         let mut backoff = self.initial_backoff;
         let mut unknown = 0;
         loop {
@@ -844,6 +845,12 @@ impl Actor {
             let mut kind = failure(&error);
             if batch.atomic && matches!(error, SessionError::Store(StoreError::TooLarge { .. })) {
                 return Written::Ended(self.fail_batch(batch, error));
+            }
+            if matches!(error, SessionError::Store(StoreError::TooLarge { .. }))
+                && self.halve(&mut chunk)
+            {
+                warn!(session_id = %self.session_id, %error, "the store refused records within its limit; saving less of them");
+                continue;
             }
             if batch.atomic && kind == Failure::Transient {
                 match self.landed(base_ord, &chunk).await {
@@ -904,6 +911,13 @@ impl Actor {
                 self.fail_atomic(&error);
             }
         }
+    }
+
+    /// Cuts `chunk` to half its size. False when that is not possible, so a
+    /// store that takes nothing at all still ends the writer.
+    fn halve(&self, chunk: &mut [RecordIn]) -> bool {
+        let half = json_len(&chunk) / 2;
+        fit_records(self.session_id, chunk, half).is_ok() && json_len(&chunk) <= half
     }
 
     /// Fails every request of the atomic {batch}; the writer goes on.
