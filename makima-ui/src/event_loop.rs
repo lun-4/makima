@@ -61,6 +61,7 @@ use crate::repaint::{Dirty, IDLE_POLL};
 
 use crate::terminal;
 use ratatui::DefaultTerminal;
+use smol::LocalExecutor;
 
 /// Max events handled per frame so a flood cannot starve rendering.
 const DRAIN_BUDGET: usize = 256;
@@ -148,27 +149,22 @@ fn unsaved_notice(writer: &SessionPersistence) -> Option<String> {
     Some(notice)
 }
 
-/// Waits for every writer at once, each at most `AGENT_SHUTDOWN_TIMEOUT`, so
-/// one stalled writer takes no time from the others.
-fn drain_writers(writers: &[SessionPersistence]) {
+/// Waits for every writer at once, at most {timeout}, so one stalled writer
+/// takes no time from the others. The wait and its limit run on this thread and
+/// a writer saves on its own, so a blocked executor holds up neither.
+fn drain_writers(writers: &[SessionPersistence], timeout: Duration) {
+    let executor = LocalExecutor::new();
     let drains: Vec<_> = writers
         .iter()
-        .cloned()
-        .map(|writer| {
-            smol::spawn(async move {
-                bounded_session_op(
-                    async { writer.drain().await.map_err(|error| error.to_string()) },
-                    AGENT_SHUTDOWN_TIMEOUT,
-                )
-                .await
-            })
-        })
+        .map(|writer| executor.spawn(writer.drain()))
         .collect();
-    smol::block_on(async {
+    let drained = async {
         for drain in drains {
             let _ = drain.await;
         }
-    });
+        Ok(())
+    };
+    let _ = smol::block_on(executor.run(bounded_session_op(drained, timeout)));
 }
 
 /// Posts every change of the store's status until the loop is gone. Local
@@ -1134,7 +1130,7 @@ impl<'t> EventLoop<'t> {
             smol::block_on(h.shutdown());
         }
         let mcp_shutdown_ms = lap();
-        drain_writers(&writers);
+        drain_writers(&writers, AGENT_SHUTDOWN_TIMEOUT);
         unsaved.extend(writers.iter().filter_map(unsaved_notice));
         if !OrderedSaves::flush_all(AGENT_SHUTDOWN_TIMEOUT) {
             warn!("settings and input history saves did not finish before shutdown");
