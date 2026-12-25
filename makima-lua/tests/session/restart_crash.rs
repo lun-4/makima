@@ -1340,10 +1340,14 @@ fn a_subagent_does_not_wait_for_one_that_cannot_come_back(held: bool) {
     assert_eq!(result.text, REPLY);
 }
 
-#[test_case(false; "pending")]
-#[test_case(true; "already_consumed")]
-fn joined_input_survives_crash_exactly_once(consumed: bool) {
+/// A {follow_up} is a turn that a plugin starts with `after_turn`.
+#[test_case(false, false; "pending")]
+#[test_case(true, false; "already_consumed")]
+#[test_case(false, true; "pending_in_a_follow_up")]
+#[test_case(true, true; "already_consumed_in_a_follow_up")]
+fn joined_input_survives_crash_exactly_once(consumed: bool, follow_up: bool) {
     const FIRST: &str = TASK_PARENT;
+    const EARLIER: &str = "turn before the follow-up";
     const JOINED: &str = "joined request across restart";
     let tmp = tempfile::tempdir().unwrap();
     let state = StateDir::from_path(tmp.path().into());
@@ -1382,7 +1386,19 @@ fn joined_input_survives_crash_exactly_once(consumed: bool) {
             )
             .unwrap()
     };
-    let turn = submit(FIRST).turn_id();
+    let turn = if follow_up {
+        let earlier = submit(EARLIER);
+        let answered = request(&requests, "earlier request");
+        answered.reply.send(support::canned_reply(REPLY)).unwrap();
+        smol::block_on(async {
+            bounded(earlier.wait()).await;
+            bounded(actor.runtime_barrier()).await.unwrap();
+        });
+        actor.follow_up(FIRST).unwrap()
+    } else {
+        submit(FIRST)
+    }
+    .turn_id();
     let parked = request(&requests, "initial request");
     assert_eq!(submit(JOINED).turn_id(), turn);
     assert!(!contains(&parked, JOINED));
@@ -1421,6 +1437,8 @@ fn joined_input_survives_crash_exactly_once(consumed: bool) {
         smol::block_on(bounded(ticket.wait())),
         TurnOutcome::Completed { .. }
     ));
+    smol::block_on(bounded(host.manager.wait_settled()));
+    assert!(requests.is_empty());
 }
 
 const MEASURED_CONTEXT: u32 = 170_000;

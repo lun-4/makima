@@ -228,6 +228,70 @@ fn goal_queued_successor_observes_authoritative_tenth_settlement(claim: bool) {
     });
 }
 
+/// The model reports completion, and then a message joins the same follow-up.
+/// The report still counts once the turn has answered the message.
+#[test]
+fn goal_confirms_the_claim_of_a_follow_up_that_a_message_joined() {
+    const FOLLOW_UP: &str = "go on";
+    const MESSAGE: &str = "also check the docs";
+    smol::block_on(async {
+        let (host, _dir, _lease, sidecar, manager, root, target, requests, _events) =
+            goal_fixture();
+        let command = |cmd| run_command(&host.command_registry(), cmd, 0, Some(target.clone()));
+        let actor = root.actor().unwrap();
+        let request = || bounded_at("goal provider request", requests.recv_async());
+        let set = command("/goal Run tests");
+        bounded_at("set goal", set.recv_async())
+            .await
+            .unwrap()
+            .unwrap();
+        let first = request().await.unwrap();
+        first.reply.send(support::canned_reply("done")).unwrap();
+        let ticket = actor.latest_ticket().unwrap();
+        bounded_at("first turn", ticket.wait()).await;
+        bounded_at("idle root", actor.runtime_barrier())
+            .await
+            .unwrap();
+
+        let turn = actor.follow_up(FOLLOW_UP).unwrap();
+        let claiming = request().await.unwrap();
+        claiming
+            .reply
+            .send(support::canned_tool_use(
+                "goal",
+                json!({"op": "complete", "evidence": "Passed"}),
+            ))
+            .unwrap();
+        let claimed = request().await.unwrap();
+        assert!(last_attachment_output(&claimed).0.contains("Provisional"));
+        let message = actor
+            .submit(
+                AgentInput::new(MESSAGE.into(), Vec::new()),
+                None,
+                String::new(),
+                SubmitWhen::Join.into(),
+            )
+            .unwrap();
+        assert_eq!(message.turn_id(), turn.turn_id());
+        claimed.reply.send(support::canned_reply("done")).unwrap();
+        let answering = request().await.unwrap();
+        assert!(answering.mentions(MESSAGE));
+        answering.reply.send(support::canned_reply("done")).unwrap();
+        bounded_at("follow-up", turn.wait()).await;
+
+        let inspect = command("/goal");
+        bounded_at("inspect goal", inspect.recv_async())
+            .await
+            .unwrap()
+            .unwrap();
+        let saved = sidecar.read("goal", "goal").unwrap().unwrap();
+        assert_eq!(saved["state"], "complete", "{saved:?}");
+        assert_eq!(saved["count"], 2);
+        assert!(requests.is_empty());
+        shutdown_manager(&manager).await;
+    });
+}
+
 /// Records the turn of every exposure the goal reduces; `/pr_exposed <turn>`
 /// checks they all belong to that turn.
 const EXPOSURE_PROBE: &str = r#"

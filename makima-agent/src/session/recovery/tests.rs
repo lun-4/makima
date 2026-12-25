@@ -699,6 +699,62 @@ fn disabled_continuation_holds_joined_messages_of_the_main_agent_once() {
     assert!(second.records.is_empty(), "a held message stays as it is");
 }
 
+/// The user deleted the prompt of a plugin from a turn that had not started,
+/// so the message that had joined it starts the turn.
+#[test]
+fn disabled_continuation_holds_a_message_that_moved_up_in_a_plugin_turn() {
+    const PROMPT: &str = "prompt of the plugin";
+    const MOVED_UP: &str = "message that moved up";
+    const JOINED: &str = "message behind it";
+    let (mut session, root, _, _, _) = fixture();
+    let turn = TurnId::generate();
+    let (moved_up, joined) = (MakimaId::generate(), MakimaId::generate());
+    let input =
+        |text: &str| serde_json::to_value(AgentInput::new(text.into(), Vec::new())).unwrap();
+    let start = |text, promoted| StateChange::TurnInput {
+        turn,
+        input: Some(input(text)),
+        promoted,
+        preambles: Vec::new(),
+        after_message: None,
+        policy_generation: None,
+    };
+    let join = |id, text| StateChange::JoinedInput {
+        turn,
+        id,
+        input: Some(StoredJoinedInput { input: input(text) }),
+    };
+    for change in [
+        StateChange::Admitted {
+            turn,
+            origin: StoredTurnOrigin::Plugin,
+        },
+        start(PROMPT, None),
+        join(moved_up, MOVED_UP),
+        join(joined, JOINED),
+        start(MOVED_UP, Some(moved_up)),
+    ] {
+        session.push_state(StoredStateRecord {
+            seq: session.next_state_seq(),
+            agent: Some(root),
+            generation: 0,
+            change,
+        });
+    }
+
+    let recovered = RecoveryCandidate::prepare_with_continuation(session, false).unwrap();
+
+    let view = recovered.session().latest_state().unwrap();
+    let scope = &view.scopes[&Some(root)];
+    let held: Vec<_> = scope.admitted.iter().collect();
+    let [(held, origin)] = held[..] else {
+        panic!("{held:?}");
+    };
+    assert!(scope.holds_input(origin));
+    assert_eq!(scope.turn_inputs[held]["message"], MOVED_UP);
+    assert_eq!(scope.joined_inputs[held][&joined].input["message"], JOINED);
+}
+
 #[test]
 fn recovery_terminalization_is_durable_and_idempotent() {
     smol::block_on(async {
