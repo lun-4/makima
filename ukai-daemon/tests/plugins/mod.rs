@@ -3,6 +3,7 @@
 //! The plugins here register a command that counts its calls. A count that goes on shows that the
 //! entry was not restarted.
 
+use test_case::test_case;
 use ukai_protocol::{EntryInfo, EntryState, PluginsInfo};
 
 use super::*;
@@ -218,24 +219,35 @@ local plugin = require '@ukai-plugin'
 local commands = require '@ukai-contracts/commands'
 local state = require '@ukai-contracts/state'
 
+local function keep(context: plugin.Context, name: string)
+  local kept = context:require(state)
+  context:require(commands):register(context.owner, {
+    name = name,
+    description = 'Keeps a word',
+    run = function(_self: commands.Command, arguments: string): string
+      if arguments == 'forget' then
+        kept:set('word', nil)
+      elseif arguments == 'flood' then
+        kept:set('word', string.rep('x', 300000))
+      elseif arguments ~= '' then
+        kept:set('word', { said = arguments })
+      end
+      local word = kept:get 'word' :: { said: string }?
+      return if word then word.said else 'nothing'
+    end,
+  })
+end
+
 return plugin.consumer<<{ read name: string }>> {
   name = 'keeper',
   requires = { commands, state },
   init = function(context, settings)
-    local kept = context:require(state)
-    context:require(commands):register(context.owner, {
-      name = settings.name,
-      description = 'Keeps a word',
-      run = function(_self: commands.Command, arguments: string): string
-        if arguments == 'forget' then
-          kept:set('word', nil)
-        elseif arguments == 'flood' then
-          kept:set('word', string.rep('x', 300000))
-        elseif arguments ~= '' then
-          kept:set('word', { said = arguments })
-        end
-        local word = kept:get 'word' :: { said: string }?
-        return if word then word.said else 'nothing'
+    keep(context, settings.name)
+    context:child(plugin.consumer<<unknown>> {
+      name = 'inner',
+      requires = { commands, state },
+      init = function(child)
+        keep(child, settings.name .. '-child')
       end,
     })
   end,
@@ -256,7 +268,10 @@ fn what_a_plugin_keeps_outlives_the_daemon_and_is_its_own() {
     let (up, mut client) = machine.up();
     assert_eq!(run(&mut client, "one", "").unwrap(), "nothing");
     assert_eq!(run(&mut client, "one", "hello").unwrap(), "hello");
-    assert_eq!(run(&mut client, "two", "").unwrap(), "nothing");
+    assert_eq!(run(&mut client, "one-child", "").unwrap(), "hello");
+    for name in ["two", "two-child"] {
+        assert_eq!(run(&mut client, name, "").unwrap(), "nothing");
+    }
     drop(client);
     up.stop();
 
@@ -466,6 +481,72 @@ fn pending_deadlines() {
         .request::<Value>(&Request::ForceRelease { entry })
         .unwrap();
     assert_eq!(state(&mut client, "tasks"), EntryState::Disabled);
+    drop(client);
+    up.stop();
+}
+
+const TROUBLE: &str = "no luck";
+
+#[test_case("context:child(plugin.consumer<<unknown>> { name = 'inner', init = function() error 'no luck' end })", "tasks.inner" ; "in its setup")]
+#[test_case("context:child(plugin.consumer<<unknown>> { name = 'inner', init = function(child) child:spawn(function() error 'no luck' end) end })", "tasks.inner" ; "in a task")]
+#[test_case("plugin.connectOptional(context, require '@ukai-contracts/directory', function() error 'no luck' end)", "tasks.ukai/directory" ; "while it connects")]
+fn an_entry_shows_what_went_wrong_in_its_child(child: &str, name: &str) {
+    let machine = Machine::new();
+    let publishing = |rest: &str| TASKS.replace("%s", &format!("publish(contract, {{}}) {rest}"));
+    machine.plugin("tasks", &publishing(child));
+    machine.compose(&added(
+        TASK_ENTRY,
+        "grants = { tasks = { 'ukai/directory' } }",
+    ));
+    let (up, mut client) = machine.up();
+    wait_for(&mut client, "the trouble of the child", |client| {
+        let said = diagnostic(client, "tasks");
+        said.contains(TROUBLE) && said.contains(name)
+    });
+    assert_eq!(state(&mut client, "tasks"), EntryState::Active);
+
+    let waiting = "plugin.connectOptional(context, plugin.contract<<{}>> { name = 'test/nobody', version = 1 }, function() end)";
+    machine.plugin("tasks", &publishing(waiting));
+    reload(&mut client).unwrap();
+    assert_eq!(entry(&mut client, "tasks").diagnostic, None);
+    drop(client);
+    up.stop();
+}
+
+const LISTENER: &str = "--!strict
+local plugin = require '@ukai-plugin'
+local directory = require '@ukai-contracts/directory'
+return plugin.consumer<<unknown>> {
+  name = 'listener',
+  requires = { directory },
+  init = function(context)
+    local known = context:require(directory)
+    known:subscribe(context.owner, function()
+      if #known:projects() == 1 then
+        error 'no luck'
+      end
+    end)
+  end,
+}
+";
+
+#[test]
+fn a_handler_that_works_again_is_no_trouble_any_more() {
+    let machine = Machine::new();
+    machine.plugin("listener", LISTENER);
+    machine.compose(&added(
+        "{ id = 'listener', package = 'listener' }",
+        "grants = { listener = { 'ukai/directory' } }",
+    ));
+    let (up, mut client) = machine.up();
+    add(&mut client, &machine.folder("one")).unwrap();
+    wait_for(&mut client, "the failed event", |client| {
+        diagnostic(client, "listener").contains(TROUBLE)
+    });
+    add(&mut client, &machine.folder("two")).unwrap();
+    wait_for(&mut client, "the event that was handled", |client| {
+        entry(client, "listener").diagnostic.is_none()
+    });
     drop(client);
     up.stop();
 }

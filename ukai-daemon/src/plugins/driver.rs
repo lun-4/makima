@@ -44,8 +44,8 @@ const NAME: &str = contracts::Command::NAME;
 const DESCRIPTION: &str = contracts::Command::DESCRIPTION;
 const RUN: &str = contracts::Command::RUN.name;
 
-/// What a handler or a task did wrong, by entry.
-type Complaint = (String, String);
+/// A handler that ran, and what went wrong.
+type Handled = (Handler, Option<String>);
 
 pub(super) fn run(unstarted: Unstarted, backing: Backing) {
     let Unstarted {
@@ -93,7 +93,6 @@ pub(super) fn run(unstarted: Unstarted, backing: Backing) {
         waiting: Vec::new(),
         settling: Vec::new(),
         running: FuturesUnordered::new(),
-        complaints: BTreeMap::new(),
         online: BTreeSet::new(),
         backing,
         options,
@@ -128,14 +127,13 @@ struct Driver {
     /// Questions whose answer depends on something that still starts or stops.
     waiting: Vec<Command>,
     settling: Vec<Reply<()>>,
-    running: FuturesUnordered<LocalBoxFuture<'static, Option<Complaint>>>,
-    complaints: BTreeMap<String, String>,
+    running: FuturesUnordered<LocalBoxFuture<'static, Option<Handled>>>,
     online: BTreeSet<String>,
 }
 
 enum Wake {
     Command(Command),
-    Answered(Option<Complaint>),
+    Answered(Option<Handled>),
     Moved,
     Closed,
 }
@@ -175,7 +173,7 @@ impl Driver {
                         self.answer(command);
                     }
                 }
-                Wake::Answered(complaint) => self.note(complaint),
+                Wake::Answered(handled) => self.note(handled),
                 Wake::Command(_) | Wake::Moved => {}
                 Wake::Closed => break,
             }
@@ -211,7 +209,7 @@ impl Driver {
         let running = &mut self.running;
         let answered = async {
             match running.next().await {
-                Some(complaint) => Wake::Answered(complaint),
+                Some(handled) => Wake::Answered(handled),
                 None => pending().await,
             }
         };
@@ -229,15 +227,6 @@ impl Driver {
         let events = self.host.take_events();
         for event in &events {
             report(event);
-            match event {
-                Happened::Active { entry } => {
-                    self.complaints.remove(entry);
-                }
-                Happened::TaskFailed { entry, reason } => {
-                    self.complaints.insert(entry.clone(), reason.clone());
-                }
-                _ => {}
-            }
         }
         if !events.is_empty() {
             self.tell_clients();
@@ -468,9 +457,7 @@ impl Driver {
                     (None, None) => EntryState::Disabled,
                 },
                 released: entry.released,
-                diagnostic: doubt
-                    .or(entry.diagnostic)
-                    .or_else(|| self.complaints.get(&entry.path).cloned()),
+                diagnostic: doubt.or(entry.diagnostic),
                 path: entry.path,
             }
         });
@@ -494,16 +481,19 @@ impl Driver {
         }
     }
 
-    fn note(&mut self, complaint: Option<Complaint>) {
-        let Some((entry, error)) = complaint else {
+    fn note(&self, handled: Option<Handled>) {
+        let Some((handler, failure)) = handled else {
             return;
         };
-        // The same thing goes wrong with every event.
-        if self.complaints.get(&entry) != Some(&error) {
-            tracing::warn!(entry, error, "a plugin failed to handle an event");
-            self.complaints.insert(entry, error);
-            self.tell_clients();
+        // The same thing may go wrong with every event.
+        if !self.host.handled(&handler, failure.clone()) {
+            return;
         }
+        if let Some(error) = failure {
+            let entry = handler.entry;
+            tracing::warn!(entry, error, "a plugin failed to handle an event");
+        }
+        self.tell_clients();
     }
 
     fn spread(&mut self, news: News) {
@@ -544,8 +534,8 @@ impl Driver {
             let limit = self.options.limits.work;
             self.running.push(
                 async move {
-                    let failed = within(limit, handled).await.err()?;
-                    Some((handler.entry, failed))
+                    let failure = within(limit, handled).await.err();
+                    Some((handler, failure))
                 }
                 .boxed_local(),
             );

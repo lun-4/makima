@@ -446,6 +446,9 @@ fn a_plugin_may_do_harmless_things() {
 }
 
 #[test_case("require '@ukai-native'", "cannot require" ; "host_functions")]
+#[test_case("getfenv((require '@ukai-plugin').define).require '@ukai-native'", "nil value" ; "host_functions_through_the_environment_of_the_facade")]
+#[test_case("setfenv((require '@ukai-plugin').define, {})", "nil value" ; "the_environment_of_another_module")]
+#[test_case("debug.info(1, 'f')", "nil value" ; "functions_on_the_stack")]
 #[test_case("require '../../etc/passwd'", "cannot require" ; "a_path_above_the_root")]
 #[test_case("os.execute('true')", "nil value" ; "processes")]
 #[test_case("string.format = nil", "readonly" ; "shared_globals")]
@@ -454,6 +457,26 @@ fn a_plugin_cannot_reach(line: &str, reason: &str) {
     let mut fixture = Fixture::new(sources(&[("@test/bad", &reaching(line))]));
     let error = fixture.host.compose(&plan(&[plugin("bad")])).unwrap_err();
     assert!(error.to_string().contains(reason), "{error}");
+}
+
+/// The host's functions take any activation, so whoever holds one is not bound by its own grants.
+#[test]
+fn a_plugin_cannot_take_a_host_function_from_the_stack() {
+    let body = "
+        local found
+        local key = setmetatable({}, { __tostring = function()
+            found = debug.info(2, 'f')
+            return 'note'
+        end })
+        local _ = (log :: any)[key]
+        for raw = 0, 9 do
+          if pcall(found, raw, 'test/journal@1', 'note') then
+            log:note('reached')
+          end
+        end";
+    let mut fixture = Fixture::new(sources(&[("@test/subject", &noting(body))]));
+    fixture.compose(&[journal(), plugin("subject")]);
+    assert!(fixture.lines().is_empty());
 }
 
 #[test]

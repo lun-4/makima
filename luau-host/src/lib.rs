@@ -6,7 +6,7 @@ mod watchdog;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use mlua::{Compiler, Lua, Value};
+use mlua::{Compiler, Lua, Table, Value};
 
 pub use watchdog::{
     INTERRUPT_DEADLINE_MSG, INTERRUPT_SHUTDOWN_MSG, InterruptCheck, InterruptFn, KILL_GRACE,
@@ -18,6 +18,9 @@ const OPT_LEVEL_DEBUGGABLE: u8 = 1;
 const DEBUG_INFO_FULL: u8 = 2;
 const TYPE_INSTANTIATION_FLAG: &str = "LuauExplicitTypeInstantiationSyntax";
 const REMOVED_GLOBALS: &[&str] = &["require", "io", "package"];
+const ENVIRONMENT_GLOBALS: &[&str] = &["getfenv", "setfenv"];
+const DEBUG_LIBRARY: &str = "debug";
+const DEBUG_INFO: &str = "info";
 
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
@@ -48,6 +51,10 @@ pub struct HostConfig {
     /// turning this on affects every VM in it, and `false` leaves the flag as
     /// it is.
     pub explicit_type_instantiation: bool,
+    /// Keeps `getfenv`, `setfenv` and `debug.info`. They reach the environment of
+    /// any function and the functions on the stack, so a host whose modules keep
+    /// something from each other goes without them.
+    pub introspection: bool,
 }
 
 pub struct LuauHost {
@@ -70,6 +77,14 @@ impl LuauHost {
         let globals = lua.globals();
         for name in REMOVED_GLOBALS {
             globals.set(*name, Value::Nil)?;
+        }
+        if !config.introspection {
+            for name in ENVIRONMENT_GLOBALS {
+                globals.set(*name, Value::Nil)?;
+            }
+            globals
+                .get::<Table>(DEBUG_LIBRARY)?
+                .set(DEBUG_INFO, Value::Nil)?;
         }
         drop(globals);
         lua.sandbox(true)?;
@@ -142,6 +157,7 @@ mod tests {
             shutdown: Arc::new(AtomicBool::new(shutdown)),
             interrupt_check,
             explicit_type_instantiation,
+            introspection: true,
         })
         .unwrap()
     }

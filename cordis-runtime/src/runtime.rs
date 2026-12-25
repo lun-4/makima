@@ -7,7 +7,7 @@ use std::{
 
 use cordis_graph::{
     Action, ActivationId, Binding, ContractKey, Diagnostic, Graph, GraphError, InstanceId, Intent,
-    LifecycleState, LoadOutcome, LoadResolution, Slot,
+    LifecycleState, LoadOutcome, LoadResolution, Severity, Slot,
 };
 use thiserror::Error;
 
@@ -187,14 +187,21 @@ struct Other {
     /// The path of the entry that it belongs to, however many parents are between them.
     entry: String,
     realms: Realms,
+    /// Only of a child. The rest say it in their entry.
+    last_error: Option<String>,
 }
 
 impl Other {
+    fn is_child(&self) -> bool {
+        self.label != self.entry
+    }
+
     fn leaving(entry: &str) -> Self {
         Self {
             label: entry.to_owned(),
             entry: entry.to_owned(),
             realms: Realms::new(),
+            last_error: None,
         }
     }
 }
@@ -204,6 +211,8 @@ struct Activation {
     instance: InstanceId,
     effects: BTreeMap<EffectId, EffectKind>,
     phase: Phase,
+    /// Why the last task that failed did.
+    task_error: Option<String>,
 }
 
 #[derive(Debug)]
@@ -457,6 +466,7 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
                 label,
                 entry,
                 realms,
+                last_error: None,
             },
         );
         self.waiting.insert(instance);
@@ -630,6 +640,7 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
                         phase: Phase::Loading {
                             deadline: now + self.limits.load,
                         },
+                        task_error: None,
                     },
                 );
                 self.steps.push_back(Step::Load {
@@ -716,7 +727,10 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
 
     fn published(&mut self, instance: InstanceId) {
         let entry = self.entry_of(instance);
-        if let Some(fiber) = self.fibers.get_mut(&entry) {
+        let other = self.others.get_mut(&instance);
+        if let Some(child) = other.filter(|other| other.is_child()) {
+            child.last_error = None;
+        } else if let Some(fiber) = self.fibers.get_mut(&entry) {
             if let Some(successor) = fiber
                 .successor
                 .take_if(|successor| successor.instance == instance)
@@ -768,12 +782,24 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
             ending.failed = true;
         }
         self.graph.mark_cleanup_failed(instance, activation)?;
-        let entry = self.entry_of(instance);
-        if let Some(fiber) = self.fibers.get_mut(&entry) {
-            fiber.last_error = Some(reason.clone());
+        if let Some(last_error) = self.last_error(instance) {
+            *last_error = Some(reason.clone());
         }
+        let entry = self.entry_of(instance);
         self.events.push(Event::CleanupFailed { entry, reason });
         Ok(())
+    }
+
+    /// Where an instance says what is wrong with it.
+    fn last_error(&mut self, instance: InstanceId) -> Option<&mut Option<String>> {
+        let entry = self.entry_of(instance);
+        match self.others.get_mut(&instance) {
+            Some(other) if other.is_child() => Some(&mut other.last_error),
+            _ => {
+                let fiber = self.fibers.get_mut(&entry)?;
+                Some(&mut fiber.last_error)
+            }
+        }
     }
 
     fn end(
@@ -845,15 +871,16 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
     }
 
     fn load_failed(&mut self, instance: InstanceId, reason: String) {
+        if let Some(last_error) = self.last_error(instance) {
+            *last_error = Some(reason.clone());
+        }
         let entry = self.entry_of(instance);
-        let mut fell_back = false;
-        if let Some(fiber) = self.fibers.get_mut(&entry) {
-            fiber.last_error = Some(reason.clone());
-            fell_back = [Some(&fiber.current), fiber.successor.as_ref()]
+        let fell_back = self.fibers.get(&entry).is_some_and(|fiber| {
+            [Some(&fiber.current), fiber.successor.as_ref()]
                 .into_iter()
                 .flatten()
-                .any(|installed| installed.instance == instance && installed.previous.is_some());
-        }
+                .any(|installed| installed.instance == instance && installed.previous.is_some())
+        });
         self.events.push(Event::LoadFailed {
             entry,
             reason,
@@ -928,18 +955,26 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
     fn report_diagnostics(&mut self) {
         for Diagnostic { instance, kind } in self.graph.take_diagnostics() {
             let reason = kind.describe(&|id| self.entry_of(id));
-            self.blocked(instance, reason);
+            match self.others.get_mut(&instance) {
+                // It may wait for good, which is what an optional dependency is for.
+                Some(child) if child.is_child() && kind.severity() == Severity::Waiting => {
+                    child.last_error = None;
+                    let entry = self.entry_of(instance);
+                    self.events.push(Event::Blocked { entry, reason });
+                }
+                _ => self.blocked(instance, reason),
+            }
         }
     }
 
     fn blocked(&mut self, instance: InstanceId, reason: String) {
-        let entry = self.entry_of(instance);
-        if let Some(fiber) = self.fibers.get_mut(&entry) {
-            if fiber.last_error.as_ref() == Some(&reason) {
+        if let Some(last_error) = self.last_error(instance) {
+            if last_error.as_ref() == Some(&reason) {
                 return;
             }
-            fiber.last_error = Some(reason.clone());
+            *last_error = Some(reason.clone());
         }
+        let entry = self.entry_of(instance);
         self.events.push(Event::Blocked { entry, reason });
     }
 
@@ -979,6 +1014,9 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
         let fallback = fiber.wanted.fallback.as_deref().cloned();
         let idle = stuck == fiber.current.instance && fiber.successor.is_none();
         self.graph.request(Intent::ForceRelease(stuck))?;
+        if let Some(other) = self.others.get_mut(&stuck) {
+            other.last_error = None;
+        }
         if let Some(fiber) = self.fibers.get_mut(entry)
             && idle
         {
@@ -1095,13 +1133,45 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
     }
 
     fn diagnostic(&self, fiber: &Fiber<P, C>) -> Option<String> {
-        let error = fiber.last_error.as_ref()?;
+        let Some(error) = &fiber.last_error else {
+            return self.trouble(&fiber.wanted.path);
+        };
         let older = !fiber.current.spec.same_activation(&fiber.wanted);
         Some(if older && self.serves(fiber.current.instance) {
             format!("{error}; {OLD_SOURCE_RUNS}")
         } else {
             error.clone()
         })
+    }
+
+    /// What is wrong in an entry beside its own setup: with a child, or with a task.
+    fn trouble(&self, entry: &str) -> Option<String> {
+        let mut children = self.others.values().filter(|other| other.entry == entry);
+        let child = children.find_map(|child| {
+            let error = child.last_error.as_ref()?;
+            Some(format!("'{}': {error}", child.label))
+        });
+        child.or_else(|| {
+            self.activations.iter().find_map(|(id, live)| {
+                let error = live.task_error.as_ref()?;
+                self.belongs(*id, entry).then(|| self.attribute(*id, error))
+            })
+        })
+    }
+
+    /// Whether an activation is one of an entry or its children, and not on its way out.
+    #[must_use]
+    pub fn belongs(&self, activation: ActivationId, entry: &str) -> bool {
+        self.owner(activation) == Some(entry) && self.check(activation).is_ok()
+    }
+
+    /// Says which child of an entry an error is from.
+    #[must_use]
+    pub fn attribute(&self, activation: ActivationId, error: &str) -> String {
+        match self.entry_name(activation) {
+            Some(name) if self.owner(activation) != Some(&name) => format!("'{name}': {error}"),
+            _ => error.to_owned(),
+        }
     }
 
     /// Instances outside the composition that hold on to their contracts, by entry.
@@ -1180,6 +1250,9 @@ impl<P: Clone + PartialEq, C: Clone + PartialEq> Runtime<P, C> {
     /// those are not reported.
     pub fn task_failed(&mut self, activation: ActivationId, reason: String) {
         if let Ok(instance) = self.live_instance(activation) {
+            if let Some(live) = self.activations.get_mut(&activation) {
+                live.task_error = Some(reason.clone());
+            }
             let entry = self.entry_of(instance);
             self.events.push(Event::TaskFailed { entry, reason });
         }
