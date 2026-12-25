@@ -1586,14 +1586,17 @@ impl AgentActorHandle {
                 .rev()
             {
                 let turn = result.outcome.turn_id();
-                state.latest = Some(result.outcome.clone());
+                let outcome = result.outcome.clone();
+                let ticket = TurnTicket::from_result_for_actor(result, inner.identity.clone());
+                if ticket.has_started() {
+                    state.latest = Some(outcome.clone());
+                }
+                if !ticket.known_to_user_only() {
+                    *inner.latest_admitted.lock_unpoisoned() = Some(turn);
+                }
                 state.retained_order.push_back(turn);
-                outcomes.insert(turn, result.outcome.clone());
-                tickets.insert(
-                    turn,
-                    TurnTicket::from_result_for_actor(result, inner.identity.clone()),
-                );
-                *inner.latest_admitted.lock_unpoisoned() = Some(turn);
+                outcomes.insert(turn, outcome);
+                tickets.insert(turn, ticket);
                 inner.coverage.lock_unpoisoned().insert(turn, None);
             }
             if let Some(turn) = latest_continuation {

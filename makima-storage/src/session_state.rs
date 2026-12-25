@@ -336,6 +336,32 @@ pub struct StoredTurnResult {
     pub background_calls: Vec<StoredCall>,
 }
 
+/// Whether a turn ran, from what its result keeps. A turn that ran has a
+/// duration of at least 1 ms. Without one, a cancelled turn had not started,
+/// unless a restart interrupted it. A failure counts as a run: a restart also
+/// fails turns that did run.
+pub fn turn_ran(duration_ms: u64, cancelled: Option<&StoredCancellationReason>) -> bool {
+    duration_ms > 0
+        || matches!(
+            cancelled,
+            None | Some(StoredCancellationReason::Interrupted)
+        )
+}
+
+impl StoredTurnResult {
+    fn ran(&self) -> bool {
+        let cancelled = match &self.outcome.status {
+            StoredTurnStatus::Cancelled { reason } => Some(reason),
+            _ => None,
+        };
+        turn_ran(self.duration_ms, cancelled)
+    }
+}
+
+fn last_run(results: &VecDeque<(TurnId, StoredTurnResult)>) -> Option<&(TurnId, StoredTurnResult)> {
+    results.iter().rfind(|(_, result)| result.ran())
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredTurnOutcome {
     pub agent_id: AgentId,
@@ -596,6 +622,19 @@ pub struct StoredScopeState {
 }
 
 impl StoredScopeState {
+    /// The last turn that ran, and its result.
+    pub fn last_run(&self) -> Option<&(TurnId, StoredTurnResult)> {
+        last_run(&self.results)
+    }
+
+    /// The last turn that others know of: one that ran, or that they sent.
+    pub fn last_known_turn(&self) -> Option<TurnId> {
+        self.results
+            .iter()
+            .rfind(|(_, result)| result.ran() || result.provenance.origin != StoredTurnOrigin::User)
+            .map(|(turn, _)| *turn)
+    }
+
     pub fn holds_input(&self, origin: &StoredTurnOrigin) -> bool {
         self.input_held && (self.hold_every_origin || *origin == StoredTurnOrigin::User)
     }
@@ -831,8 +870,8 @@ impl SessionStateReducer {
             .map(|(_, result)| result)
     }
 
-    pub fn last_result(&self, agent: AgentId) -> Option<&(TurnId, StoredTurnResult)> {
-        self.scopes.get(&Some(agent))?.results.back()
+    pub fn last_run(&self, agent: AgentId) -> Option<&(TurnId, StoredTurnResult)> {
+        last_run(&self.scopes.get(&Some(agent))?.results)
     }
 
     pub fn apply_agent(

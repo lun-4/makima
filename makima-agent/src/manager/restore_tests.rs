@@ -45,7 +45,7 @@ use crate::SubmitWhen;
 use crate::{
     ActorBackend, ActorLifecycle, AgentId, AgentInput, AgentMode, BackendResult, DoneReason,
     History, HistorySnapshot, ModeDef, ModeId, ModeRegistry, ReasonedCancelToken, RunSettings,
-    TurnContext, TurnId, TurnOutcome, WorkKind,
+    TurnCancellationReason, TurnContext, TurnId, TurnOutcome, WorkKind,
     actor::{
         ActiveCancel, ActorCheckpoint, ActorHistory, AgentActorHandle, ChildDelivery,
         EffectiveAgentConfig, TurnAdmissionOptions, TurnOrigin, TurnProvenance, TurnResult,
@@ -632,6 +632,37 @@ fn a_dormant_child_offers_its_last_request(child: usize, kept: bool, offered: bo
     let turn = commit_result(&journal, id, end, StoredPayload::Inline(String::new()));
     let manager = restore(&journal, AgentLimits::default()).unwrap();
     assert_eq!(manager.resendable_turn(id), offered.then_some(turn));
+}
+
+/// A dormant child is asked for its last turn and its last request too.
+#[test_case(TurnOrigin::User, false ; "of_the_user")]
+#[test_case(TurnOrigin::Plugin, true ; "of_the_parent")]
+fn a_dormant_child_passes_over_a_message_that_never_ran(origin: TurnOrigin, known: bool) {
+    let records = records();
+    let id = records[1].id;
+    let journal = journal(&records);
+    let end = journal.snapshot().histories[&id].ids[0];
+    let ran = commit_result(&journal, id, end, StoredPayload::Inline(String::new()));
+    let removed = TurnId::generate();
+    let user = TurnCancellationReason::User;
+    let result = TurnResult {
+        outcome: TurnOutcome::cancelled(id, removed, Default::default(), 0, user),
+        text: String::new(),
+        output: Vec::new(),
+        provenance: TurnProvenance {
+            origin,
+            ..Default::default()
+        },
+        duration_ms: 0,
+        background_calls: Vec::new(),
+    };
+    drop(journal.record_terminal(result, None).unwrap());
+    let manager = restore(&journal, AgentLimits::default()).unwrap();
+    assert_eq!(manager.resendable_turn(id), Some(ran));
+    let child = manager.reference(id);
+    let latest = manager.observe_retained_turn(&child, None, |_| unreachable!());
+    let expected = if known { removed } else { ran };
+    assert_eq!(latest.unwrap().unwrap().turn_id(), expected);
 }
 
 #[test_case(false; "factory_failure")]

@@ -16,7 +16,7 @@ use makima_domain::LockExt;
 use makima_domain::StoredTokenUsage;
 use makima_providers::TokenUsage;
 use makima_storage::session_state::{
-    StateChange, StoredAgentLifecycle, StoredAgentRecord, StoredDeliveryOp,
+    StateChange, StoredAgentLifecycle, StoredAgentRecord, StoredDeliveryOp, StoredScopeState,
 };
 use std::collections::HashSet;
 use std::future::{Future, poll_fn};
@@ -372,7 +372,7 @@ impl AgentManagerHandle {
             history,
             results,
             last_request: scope
-                .and_then(|scope| scope.results.back())
+                .and_then(StoredScopeState::last_run)
                 .and_then(|(turn, result)| Some((*turn, result.outcome.request_end?))),
             deliveries,
             delivery_seen,

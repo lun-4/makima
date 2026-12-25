@@ -3374,6 +3374,67 @@ fn a_resend_replaces_the_saved_answer_across_restarts(cancelled: bool) {
     });
 }
 
+/// A turn that never ran sent no request and is not the agent's last work,
+/// whether it waited with a message or with a resend. The session file does
+/// not lose that.
+#[test_case(false, true ; "message_removed")]
+#[test_case(false, false ; "message_cancelled")]
+#[test_case(true, true ; "resend_removed")]
+#[test_case(true, false ; "resend_cancelled")]
+fn a_turn_that_never_ran_keeps_the_last_request(resend: bool, removed: bool) {
+    smol::block_on(async {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(directory.path().to_path_buf());
+        let session = answered_session(&storage);
+        let session_id = session.id;
+        let (handle, journal, requests) = reopen(&storage, session, scripted_registry()).await;
+        let actor = resident_root(&handle).await;
+        let checkpoints = actor.checkpoints();
+        let (executed, go_on) = checkpoints.pause(ActorCheckpoint::AfterWorkExecution);
+        let ran = bounded(handle.input_tx.admit(first_input())).await.unwrap();
+        bounded(executed.recv_async()).await.unwrap();
+        // A starting runner drains too, so this waits until it has worked.
+        let (drained, release) = checkpoints.pause(ActorCheckpoint::Drained);
+        go_on.send(()).unwrap();
+        bounded(ran.wait()).await;
+        bounded(drained.recv_async()).await.unwrap();
+        let last = |actor: &AgentActorHandle| {
+            let latest = actor.snapshot().latest.map(|outcome| outcome.turn_id());
+            (latest, actor.resendable_turn())
+        };
+        let expected = (Some(ran.turn_id()), Some(ran.turn_id()));
+        assert_eq!(last(&actor), expected);
+
+        let waiting = if resend {
+            resend_request(&actor, ran.turn_id()).unwrap()
+        } else {
+            bounded(handle.input_tx.admit(first_input())).await.unwrap()
+        };
+        if removed {
+            let [submission] = &actor.pending_submissions()[..] else {
+                panic!("only the new turn must wait");
+            };
+            assert!(actor.remove_submission(submission.id).is_some());
+        } else {
+            actor.cancel_turn(waiting.turn_id()).unwrap();
+        }
+        release.send(()).unwrap();
+        assert!(matches!(
+            bounded(waiting.wait()).await,
+            TurnOutcome::Cancelled { .. }
+        ));
+        assert_eq!(last(&actor), expected);
+        assert_eq!(requests.drain().count(), 1);
+        bounded(journal.flush()).await.unwrap();
+        bounded(handle.task.cancel()).await;
+
+        let session = Session::load(session_id, &storage).unwrap();
+        let (handle, ..) = reopen(&storage, session, scripted_registry()).await;
+        assert_eq!(last(&resident_root(&handle).await), expected);
+        bounded(handle.task.cancel()).await;
+    });
+}
+
 #[derive(Clone, Copy)]
 enum HistoryCut {
     Rewind,
