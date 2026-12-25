@@ -533,8 +533,10 @@ impl<'t> EventLoop<'t> {
         let result = loop {
             self.sync_orchestration();
             dirty |= self.tick();
-            if self.sessions[self.focused].app.take_pending_bell() {
-                terminal::ring_bell();
+            for runtime in &mut self.sessions {
+                if runtime.app.take_pending_bell() {
+                    terminal::ring_bell();
+                }
             }
             match self.drain_channels() {
                 Ok(d) => dirty |= d,

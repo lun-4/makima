@@ -104,11 +104,14 @@ local function update_session(current)
 end
 
 local function open(_, ctx)
-  if modal then
-    close_modal(modal.generation)
-    return
-  end
   local session_id, session_err = ctx and ctx:session_id()
+  if modal then
+    local here = modal.session_id == session_id
+    close_modal(modal.generation)
+    if here then
+      return
+    end
+  end
   if not session_id then
     makima.notify("Usage: " .. tostring(session_err or "no session"))
     return

@@ -502,6 +502,7 @@ pub(crate) fn dispatch(lua: &Lua, target: AgentRef, event: StateChangeEvent) -> 
             "StateChanged",
             makima_agent::cancel::CancelToken::none(),
             Some(target.clone()),
+            Some(agent.clone()),
         )?;
     }
     Ok(())

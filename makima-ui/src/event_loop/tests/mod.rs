@@ -54,6 +54,7 @@ use makima_domain::id::SessionRef;
 use makima_storage::StorageError;
 use makima_storage::sessions::{SESSIONS_DIR, SessionError, SessionRecord};
 
+mod agent_tabs;
 mod bars;
 mod calls;
 mod config;

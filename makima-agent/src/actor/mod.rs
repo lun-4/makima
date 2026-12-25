@@ -579,6 +579,40 @@ impl ActorInner {
         Ok(())
     }
 
+    /// Drops the user's messages from a turn which a cancel leaves waiting. The
+    /// log has to say so, or a restart would bring them back. Other agents
+    /// have a ticket for theirs, which the turn goes on to answer.
+    fn drop_user_input(&self, state: &mut ActorState, turn: TurnId) {
+        let generation = state.policy_generation;
+        let Some(inbox) = state.instructions.get_mut(&turn) else {
+            return;
+        };
+        let (dropped, kept): (VecDeque<_>, _) = inbox
+            .pending
+            .drain(..)
+            .partition(|entry| entry.provenance.origin == TurnOrigin::User);
+        inbox.pending = kept;
+        if inbox.pending.is_empty() {
+            inbox.correlations.clear();
+        }
+        let dropped = dropped
+            .into_iter()
+            .filter_map(|entry| entry.journal_id)
+            .map(|id| JournalChange {
+                agent: Some(self.agent_id),
+                generation,
+                change: StateChange::JoinedInput {
+                    turn,
+                    id,
+                    input: None,
+                },
+            })
+            .collect();
+        if let Err(error) = self.commit_changes(dropped) {
+            warn!(%error, agent_id = %self.agent_id, %turn, "cancelled messages could not be journaled");
+        }
+    }
+
     /// A compaction that settled its request and was then rolled back leaves
     /// no pending request. While suspending the request is queued again so it
     /// runs after restart; otherwise it stays discarded like a failed one.
@@ -1118,14 +1152,12 @@ fn materialize(
             identity,
             ..
         } => {
-            if !state.delivery_runs.contains_key(&ticket.turn_id()) {
-                state
-                    .instructions
-                    .entry(ticket.turn_id())
-                    .or_insert_with(|| {
-                        inbox::InstructionInbox::new((*ticket).clone(), identity.presentation_id)
-                    });
-            }
+            state
+                .instructions
+                .entry(ticket.turn_id())
+                .or_insert_with(|| {
+                    inbox::InstructionInbox::new((*ticket).clone(), identity.presentation_id)
+                });
             if state
                 .instructions
                 .get(&ticket.turn_id())
@@ -2238,8 +2270,9 @@ impl AgentActorHandle {
                         .then_some(*id)
                     })
                 });
-            if let Some(target) = target.filter(|_| {
-                options.provenance.origin != TurnOrigin::User || state.preambles.is_empty()
+            if let Some(target) = target.filter(|id| {
+                !state.is_cancelling(*id)
+                    && (options.provenance.origin != TurnOrigin::User || state.preambles.is_empty())
             }) {
                 if state.cancelled_correlations.contains_key(&correlation) {
                     return Err(ActorError::Busy);
@@ -2265,6 +2298,7 @@ impl AgentActorHandle {
                         || state.next_operation_id != operation_boundary
                         || state.cancelled_correlations.contains_key(&correlation)
                         || state.lifecycle != ActorLifecycle::Open
+                        || state.is_cancelling(target)
                         || state.instructions.get(&target).is_none_or(|inbox| {
                             !inbox.open
                                 || !batchable
@@ -2339,6 +2373,7 @@ impl AgentActorHandle {
                     inbox.correlations.push(correlation.clone());
                 }
                 inbox.ticket.note_joined(&options.provenance.origin);
+                inbox.ticket.await_end();
                 inbox.pending.push_back(inbox::InstructionEntry {
                     journal_id,
                     presentation,

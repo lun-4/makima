@@ -4,7 +4,7 @@ use std::slice::from_ref;
 
 use flume::Receiver;
 use makima_agent::Envelope;
-use makima_agent::actor::{ActorLifecycle, ActorStatus, TurnResult};
+use makima_agent::actor::{ActorCheckpoint, ActorLifecycle, ActorStatus, TurnResult};
 use makima_agent::agent::PromptSlotSource;
 use makima_agent::agent::compaction::{
     CompactionCall, CompactionError, CompactionReplacement, CompactionStrategy, ContinueMessage,
@@ -5288,6 +5288,193 @@ fn compact_prompt_cancellation_completes_once() {
             .unwrap();
         assert!(turns.requests.is_empty(), "cancelled compaction retried");
         assert!(out_rx.is_empty(), "cancelled compaction terminated twice");
+    });
+}
+
+/// The turn that handles the report of a subagent has no prompt of its own. A
+/// prompt that joins it gets one answer, after everything the turn says.
+#[test_case(false; "completed")]
+#[test_case(true; "cancelled")]
+fn a_prompt_that_joins_the_turn_of_a_report_is_answered_when_it_ends(cancel: bool) {
+    const REPORT: &str = "report of the subagent";
+    const PROMPT: &str = "typed while the report is handled";
+    const PROMPT_ID: i64 = 51;
+    const NO_ANSWER: &str = "the joined prompt got no answer";
+    smol::block_on(async {
+        let (mut srv, _, out, turns) = server_awaiting_answer();
+        attach_parked_event_pump(&mut srv);
+        turns.actor.receive_report(REPORT).unwrap();
+        assert!(turns.next_text().await.contains(REPORT));
+        let turn = turns.latest();
+
+        dispatch_prompt(&mut srv, PROMPT, false, &RequestId::Number(PROMPT_ID))
+            .await
+            .unwrap();
+        assert_eq!(turns.latest().turn_id(), turn.turn_id());
+        if cancel {
+            let session_id = srv.session.as_ref().unwrap().handle.session_id.to_string();
+            handle_notification(
+                &srv,
+                SESSION_CANCEL_METHOD,
+                &serde_json::json!({ "params": { "sessionId": session_id } }),
+            );
+        } else {
+            turns.release();
+            assert!(turns.next_text().await.contains(PROMPT));
+            turns.release();
+        }
+
+        let mut replies = 0;
+        let answer = loop {
+            let frame = within(out.recv_async(), NO_ANSWER).await.unwrap();
+            if frame["id"] == PROMPT_ID {
+                break frame;
+            }
+            replies += usize::from(frame["params"]["update"]["content"]["text"] == PARKED_REPLY);
+        };
+        let (reason, expected) = if cancel {
+            ("cancelled", 0)
+        } else {
+            ("end_turn", 2)
+        };
+        assert_eq!(answer["result"]["stopReason"], reason);
+        assert_eq!(replies, expected);
+        let session = srv.session.as_ref().unwrap();
+        assert!(session.pending.lock().unwrap().operation.is_none());
+        assert!(turn.wait().await == turn.peek().unwrap());
+        assert!(out.try_iter().all(|frame| frame["id"] != PROMPT_ID));
+    });
+}
+
+/// The provider fails while a prompt waits for the next request of the turn.
+/// The prompt gets that error as its one answer, and its text is saved, so
+/// the next prompt sends it along.
+#[test_case(true; "turn_of_a_report")]
+#[test_case(false; "turn_of_a_prompt")]
+fn a_prompt_that_waits_when_the_provider_fails_is_answered_once_and_kept(report: bool) {
+    const REPORT: &str = "report of the subagent";
+    const FIRST_ID: i64 = 60;
+    const WAITING_ID: i64 = 61;
+    const NEXT_ID: i64 = 62;
+    const FIRST: &str = "prompt that starts a turn";
+    const WAITING: &str = "prompt that waits for the next request";
+    const NEXT: &str = "prompt after the failure";
+    const NO_ANSWER: &str = "a prompt got no answer";
+    smol::block_on(async {
+        let (mut srv, _, out, turns) = server_awaiting_answer();
+        attach_parked_event_pump(&mut srv);
+        let session = srv.session.as_ref().unwrap();
+        let stored_id = session.handle.session_id.id();
+        let journal = session.manager().journal();
+        if report {
+            turns.actor.receive_report(REPORT).unwrap();
+        } else {
+            dispatch_prompt(&mut srv, FIRST, false, &RequestId::Number(FIRST_ID))
+                .await
+                .unwrap();
+        }
+        turns.next().await;
+        let turn = turns.latest();
+        dispatch_prompt(&mut srv, WAITING, false, &RequestId::Number(WAITING_ID))
+            .await
+            .unwrap();
+        assert_eq!(turns.latest().turn_id(), turn.turn_id());
+        turns.reject_auth();
+        assert_auth_failure(&turn).await;
+
+        dispatch_prompt(&mut srv, NEXT, false, &RequestId::Number(NEXT_ID))
+            .await
+            .unwrap();
+        assert!(turns.next_text().await.contains(NEXT));
+        turns.release();
+        let mut answers = Vec::new();
+        while answers.last().is_none_or(|(id, _)| *id != NEXT_ID) {
+            let frame = within(out.recv_async(), NO_ANSWER).await.unwrap();
+            if let Some(id) = frame["id"].as_i64() {
+                answers.push((id, frame["error"].is_null()));
+            }
+        }
+        let mut expected = vec![(WAITING_ID, false), (NEXT_ID, true)];
+        if !report {
+            expected.insert(0, (FIRST_ID, false));
+        }
+        assert_eq!(answers, expected);
+
+        within(journal.flush(), NO_ANSWER).await.unwrap();
+        let directory = srv.session.as_mut().unwrap().test._storage.take().unwrap();
+        close_session(&mut srv).await;
+        let storage = StateDir::from_path(directory.path().to_path_buf());
+        let saved = open_stored_session_for_test(&storage, stored_id).unwrap();
+        let texts = saved.history_snapshot();
+        let at = |text: &str| {
+            let found = texts.messages.iter().enumerate();
+            let found: Vec<_> = found
+                .filter(|(_, message)| text_of(message).contains(text))
+                .map(|(at, _)| at)
+                .collect();
+            assert_eq!(found.len(), 1, "{text}");
+            found[0]
+        };
+        assert!(at(WAITING) < at(NEXT));
+    });
+}
+
+/// A turn that handles a report has nothing to say before it starts. A prompt
+/// that joined it by then is answered all the same when it is cancelled, and
+/// the session takes the next prompt.
+#[test]
+fn a_prompt_that_joined_a_turn_cancelled_before_it_starts_is_answered_once() {
+    const REPORT: &str = "report of the subagent";
+    const PROMPTS: [(i64, &str); 2] = [(52, "typed before the start"), (53, "typed after it")];
+    const NO_ANSWER: &str = "a joined prompt got no answer";
+    smol::block_on(async {
+        let (mut srv, _, out, turns) = server_awaiting_answer();
+        attach_parked_event_pump(&mut srv);
+        let (popped, start) = turns.actor.checkpoints().pause(ActorCheckpoint::AfterPop);
+        turns.actor.receive_report(REPORT).unwrap();
+        within(popped.recv_async(), NO_ANSWER).await.unwrap();
+        let turn = turns.latest();
+        let [(id, prompt), (next_id, next_prompt)] = PROMPTS;
+        dispatch_prompt(&mut srv, prompt, false, &RequestId::Number(id))
+            .await
+            .unwrap();
+        assert_eq!(turns.latest().turn_id(), turn.turn_id());
+
+        let session_id = srv.session.as_ref().unwrap().handle.session_id.to_string();
+        handle_notification(
+            &srv,
+            SESSION_CANCEL_METHOD,
+            &serde_json::json!({ "params": { "sessionId": session_id } }),
+        );
+        start.send(()).unwrap();
+        assert!(matches!(
+            within(turn.wait(), NO_ANSWER).await,
+            TurnOutcome::Cancelled { .. }
+        ));
+        let mut answers = Vec::new();
+        let mut answer = async || loop {
+            let frame = within(out.recv_async(), NO_ANSWER).await.unwrap();
+            if !frame["id"].is_null() {
+                let reason = frame["result"]["stopReason"].as_str().unwrap().to_owned();
+                answers.push((frame["id"].as_i64().unwrap(), reason));
+                break;
+            }
+        };
+        answer().await;
+
+        // The report was not taken, so it starts another turn.
+        assert!(turns.next_text().await.contains(REPORT));
+        dispatch_prompt(&mut srv, next_prompt, false, &RequestId::Number(next_id))
+            .await
+            .unwrap();
+        turns.release();
+        assert!(turns.next_text().await.contains(next_prompt));
+        turns.release();
+        answer().await;
+        assert_eq!(
+            answers,
+            [(id, "cancelled".into()), (next_id, "end_turn".into())]
+        );
     });
 }
 

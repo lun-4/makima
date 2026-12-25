@@ -3,12 +3,11 @@ use std::sync::Arc;
 use makima_domain::LockExt;
 
 use super::{
-    ActorError, ActorInner, ActorLifecycle, AgentActorHandle, PendingSubmission, lifecycle_error,
+    ActorError, ActorInner, ActorLifecycle, AgentActorHandle, ChildDelivery, DeliveryRejection,
+    PendingSubmission, TurnProvenance, TurnResult, delivery, lifecycle_error,
 };
 use crate::test_util::Checkpoints;
-use crate::types::TurnId;
-#[cfg(test)]
-use crate::types::TurnOutcome;
+use crate::types::{AgentId, DoneReason, TurnId, TurnOutcome};
 
 const QUIESCENCE_BARRIER_ROUNDS: usize = 256;
 
@@ -118,6 +117,29 @@ impl AgentActorHandle {
         let captured = (cut.turn_id, cut.fence);
         self.settle_local_cancel(cut);
         captured
+    }
+
+    /// Hands this agent the report of a child that finished with {text}.
+    pub fn receive_report(&self, text: &str) -> Result<(), DeliveryRejection> {
+        let result = TurnResult {
+            outcome: TurnOutcome::completed(
+                AgentId::generate(),
+                TurnId::generate(),
+                Default::default(),
+                1,
+                DoneReason::EndTurn,
+            ),
+            text: text.into(),
+            output: Vec::new(),
+            provenance: TurnProvenance::default(),
+            duration_ms: 0,
+            background_calls: Vec::new(),
+        };
+        let report = Arc::new(ChildDelivery {
+            label: None,
+            result,
+        });
+        delivery::admit_delivery_bound(&self.inner, report, Vec::new(), None)
     }
 
     pub fn committed_message_count(&self) -> usize {

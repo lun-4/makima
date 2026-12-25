@@ -247,6 +247,7 @@ fn an_agent_focused_by_a_plugin_brings_its_own_input() {
 
         event_loop.render(UiAction::FocusAgent(child));
         event_loop.render(UiAction::Builtin {
+            target: None,
             action: BuiltinAction::HistoryPrev,
             anchor: None,
         });

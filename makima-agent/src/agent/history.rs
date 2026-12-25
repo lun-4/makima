@@ -11,19 +11,21 @@ use makima_domain::conversation::ConversationState;
 use makima_domain::id::MakimaId;
 use makima_providers::{
     ContentBlock, ConversationLink, ConversationRelation, EMPTY_RESPONSE_MARKER, Message,
-    MessageKind, Role, TokenUsage, json_len,
+    MessageKind, Role, TokenUsage,
 };
 use makima_storage::session_state::{HistoryTip, StateChange, StoredDeliveryOp};
 use makima_storage::sessions::{RetainedMessage, SessionRecord, next_epoch};
 use serde_json::Value;
 use tracing::warn;
 
+use super::streaming::reply_text;
 use crate::actor::HistoryMutationError;
 use crate::calls::{CallIdSource, CallIds};
 use crate::journal::{
     JournalChange, JournalCommit, JournalError, JournalIncarnation, SessionJournal,
     take_history_changes,
 };
+use crate::session::writer::payload_len;
 use crate::{AgentId, TurnId};
 
 pub const CANCEL_MARKER: &str = "[Cancelled by user]";
@@ -429,14 +431,32 @@ impl History {
             });
         }
         let last = messages.pop();
-        let count = messages.len();
-        Arc::make_mut(&mut self.snapshot.messages).extend(messages);
-        Arc::make_mut(&mut self.snapshot.ids).extend((0..count).map(|_| MakimaId::generate()));
+        self.extend_unpublished(messages);
         if let Some(last) = last {
             self.push_with_changes(last, changes);
         } else if let Err(error) = self.publish_with_epoch(false, changes) {
             warn!(%error, %turn, "turn input could not be journaled");
         }
+    }
+
+    /// Adds {messages} that the next push saves together with its own.
+    fn extend_unpublished(&mut self, messages: Vec<Message>) {
+        let ids = messages.iter().map(|_| MakimaId::generate());
+        Arc::make_mut(&mut self.snapshot.ids).extend(ids);
+        Arc::make_mut(&mut self.snapshot.messages).extend(messages);
+    }
+
+    /// Saves a {reply} the turn does not end with in one commit with the
+    /// {prompt} for the next one. A reply at the end of a saved history is
+    /// therefore always the last one of its turn.
+    pub(crate) fn push_unfinished_reply(&mut self, reply: Message, prompt: Message) {
+        self.extend_unpublished(vec![reply]);
+        self.push(prompt);
+    }
+
+    pub(crate) fn saved_answer(&self, turn: TurnId) -> Option<String> {
+        let (_, journal) = self.journal.as_ref()?;
+        saved_answer(&self.snapshot, journal, turn)
     }
 
     pub fn len(&self) -> usize {
@@ -636,8 +656,9 @@ impl History {
         self.replaced.is_some()
     }
 
-    /// The bytes of text in the record that will save the cut. The images are
-    /// left out, as the writer shrinks them until they fit.
+    /// The bytes of text in the record that will save the cut, counted as the
+    /// session writer does. The images are left out, as it shrinks them until
+    /// they fit.
     pub(crate) fn replacement_text_bytes(&self) -> usize {
         let Some((agent, _)) = self
             .journal
@@ -662,7 +683,7 @@ impl History {
             covered: self.snapshot.covered,
             retained: self.snapshot.retained.to_vec(),
         };
-        json_len(&record).saturating_sub(images)
+        payload_len(&record).saturating_sub(images)
     }
 
     /// Takes back a cut that no message followed. The conversation the cut
@@ -846,6 +867,34 @@ pub fn remove_orphaned_tool_results(messages: &mut Vec<Message>) -> bool {
     }
 
     changed
+}
+
+/// The text of the answer {turn} already has in {history}, when a restart
+/// came between the answer and the result of the turn. An answer at the end
+/// can also belong to an earlier turn, if {turn} has added nothing yet. An
+/// assistant message that no request came before is part of an MCP prompt.
+pub(crate) fn saved_answer(
+    history: &HistorySnapshot,
+    journal: &SessionJournal,
+    turn: TurnId,
+) -> Option<String> {
+    let answer = history.messages.last().filter(|last| is_reply(last))?;
+    if history.conversation.as_ref()?.sent != Some(history.messages.len() - 1) {
+        return None;
+    }
+    let before_turn = journal.message_before_turn(turn)?;
+    (before_turn != history.ids.last().copied()).then(|| {
+        if is_empty_marker(answer) {
+            String::new()
+        } else {
+            reply_text(answer)
+        }
+    })
+}
+
+/// An assistant message no tool result has to follow.
+fn is_reply(message: &Message) -> bool {
+    message.role == Role::Assistant && !message.has_tool_calls()
 }
 
 /// Empty markers and synthetic prompts (empty `display_text`) are
