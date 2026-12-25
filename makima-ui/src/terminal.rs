@@ -428,14 +428,16 @@ fn pop_keyboard_enhancement() {
     stdout().execute(PopKeyboardEnhancementFlags).ok();
 }
 
+/// {name} is at the end of the name that the user sees.
 pub(crate) fn edit_temp_content(
+    name: &str,
     content: &str,
     env: &ClientEnv,
     terminal: &mut ratatui::DefaultTerminal,
 ) -> Result<String, String> {
     let tmp = tempfile::Builder::new()
-        .prefix("makima-input-")
-        .suffix(".md")
+        .prefix("makima-")
+        .suffix(&format!("-{name}"))
         .tempfile()
         .map_err(|e| format!("Failed to create temp file: {e}"))?;
 

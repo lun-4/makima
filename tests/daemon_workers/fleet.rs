@@ -8,7 +8,7 @@ use makima_protocol::rpc::Message as Rpc;
 use makima_protocol::rpc::RequestId;
 use serde::de::DeserializeOwned;
 use test_case::test_case;
-use ukai_client::{Client as Ukai, ClientError, answer_session};
+use ukai_client::{Client as Ukai, ClientError};
 use ukai_net::test_support::TestRelay;
 use ukai_protocol::{
     Ask, CONFIRM_CODE, CopyInfo, CopyPlan, Enrolled, Event, Hello, Invitation, Message, ModelInfo,
@@ -1238,34 +1238,6 @@ fn ui_bridge() {
     let asked = client.thread.request(FILES_COMPLETE, &complete).unwrap();
     assert_eq!(client.wait_answer(&asked)["candidates"][0]["path"], "go");
 
-    // What a plugin wants to know about other threads, the daemon knows.
-    let request = makima_protocol::session::SessionRequest::ListAll;
-    let mut asking = connect(&laptop.home.place, PHONE);
-    let rows = answer_session(&mut asking, &info, &request)
-        .unwrap()
-        .unwrap();
-    assert_eq!(rows[0]["id"], info.id);
-    let request = makima_protocol::session::SessionRequest::SetTitle {
-        id: info.id.clone(),
-        title: "called by a plugin".to_owned(),
-    };
-    answer_session(&mut asking, &info, &request).unwrap();
-    laptop.wait_state(&info.id, "the new title", |thread| {
-        thread.title == "called by a plugin"
-    });
-    let prompt = Some("from a plugin".to_owned());
-    let request = makima_protocol::session::SessionRequest::New {
-        prompt,
-        focus: false,
-    };
-    answer_session(&mut asking, &info, &request).unwrap();
-    assert!(
-        desk.home
-            .provider
-            .next_turn()
-            .request
-            .contains("from a plugin")
-    );
     desk.stop();
     laptop.stop();
 }

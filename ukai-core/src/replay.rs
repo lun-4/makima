@@ -52,6 +52,8 @@ impl Replay {
                 needs_relay: false,
                 is_rich: true,
                 appearance: Raw::default(),
+                themes: Vec::new(),
+                own_menus: Vec::new(),
             },
         }
     }

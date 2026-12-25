@@ -563,6 +563,18 @@ tagged! {
             call: Option<JobCall>,
             result: Option<JobResult>,
         },
+        "plugin" => Plugin { key: String, value: Option<Raw> },
+    }
+}
+
+record! {
+    /// Of `makima_storage::plans::PlanEntry`.
+    #[derive(Clone, Debug, Default, Eq, PartialEq)]
+    pub(crate) struct PlanEntry {
+        pub(crate) is_written = "written": bool,
+        /// A `ModelSelectionPatch`.
+        pub(crate) staged = "staged_model": Option<Raw>,
+        pub(crate) is_model_picked = "model_picked": bool = default,
     }
 }
 
@@ -1116,6 +1128,8 @@ record! {
     #[derive(Debug, Eq, PartialEq)]
     pub(crate) struct ModeId {
         pub(crate) id: String,
+        /// Where the agent writes its plan.
+        pub(crate) plan_path: Option<String>,
     }
 }
 
@@ -1157,6 +1171,8 @@ record! {
         /// With its slash.
         pub(crate) name: String,
         pub(crate) description: String,
+        /// What its arguments are of that only a client knows.
+        pub(crate) completed_here = "client_completion": Option<String>,
     }
 }
 
@@ -1165,7 +1181,7 @@ tagged! {
     #[derive(Debug, Eq, PartialEq)]
     pub(crate) enum CommandOutcome by "type" {
         "text" => Text { text: String },
-        "aside" => Aside,
+        "aside" => Aside { agent: String, incarnation: Option<Raw>, question: Raw },
     }
 }
 
@@ -1190,7 +1206,7 @@ record! {
     #[derive(Debug, Eq, PartialEq)]
     pub(crate) struct Completion {
         pub(crate) question: u64,
-        pub(crate) items: Vec<CompletionItem>,
+        pub(crate) items: Vec<Scoped<CompletionItem>>,
     }
 }
 
@@ -1201,6 +1217,214 @@ record! {
         pub(crate) insertion: String,
         pub(crate) description: Option<String>,
         pub(crate) goes_on = "descend": bool = default,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::reference::ReferenceList`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct References {
+        pub(crate) items: Vec<Reference>,
+    }
+}
+
+record! {
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    pub(crate) struct Reference {
+        /// Without the `@`.
+        pub(crate) label: String,
+        pub(crate) insertion: String,
+        pub(crate) description: Option<String>,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::input::ShellNewsParams`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct ShellReport {
+        pub(crate) id: String,
+        pub(crate) news: ShellNews,
+    }
+}
+
+tagged! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) enum ShellNews by "type" {
+        "output" => Output { content: String },
+        "done" => Done { output: String, is_error: bool },
+    }
+}
+
+record! {
+    /// Of `makima_protocol::splash::SplashUpdate`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct SplashFrame {
+        pub(crate) show: u64,
+        pub(crate) update: BufferUpdate,
+    }
+}
+
+// For what the core itself has open.
+
+record! {
+    /// Of `makima_protocol::rewind::RewindOffer`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Offer {
+        pub(crate) rewind: u64,
+        /// The oldest first.
+        pub(crate) targets: Vec<GoBack>,
+    }
+}
+
+tagged! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) enum GoBack by "type" {
+        "prompt" => Prompt { text: Option<String>, is_cut_off = "cut_off": bool = default },
+        "planning_session" => Planning,
+    }
+}
+
+tagged! {
+    /// Of `makima_protocol::rewind::RewindResult`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) enum Rewound by "type" {
+        "forked" => Forked { draft: String },
+        "planning_session" => Planning { session: String },
+    }
+}
+
+record! {
+    /// Of `makima_protocol::plan::PlanContent`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct PlanText {
+        pub(crate) content: String,
+    }
+}
+
+tagged! {
+    /// Of `makima_protocol::plan::Approved`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) enum Approval by "type" {
+        "implementing" => Implementing,
+        "linked" => Linked { session: String },
+        "cancelled" => Cancelled,
+    }
+}
+
+tagged! {
+    /// Of `makima_protocol::acp::ContentBlock`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) enum TextBlock by "type" {
+        "text" => Text { text: String },
+    }
+}
+
+record! {
+    /// Of `makima_protocol::aside::AsideNewsParams`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct AsideReport {
+        pub(crate) aside: u64,
+        pub(crate) news: AsideNews,
+    }
+}
+
+tagged! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) enum AsideNews by "type" {
+        "text" => Text { text: String },
+        "discard" => Discard,
+        "done" => Done,
+        "error" => Error { message: String },
+    }
+}
+
+record! {
+    /// Of `makima_protocol::login::LoginNewsParams`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct LoginReport {
+        pub(crate) login: u64,
+        pub(crate) news: LoginNews,
+    }
+}
+
+tagged! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) enum LoginNews by "type" {
+        "asked" => Asked { question: u64, prompt: LoginPrompt },
+        "told" => Told { notice: LoginNotice },
+        "done" => Done { provider: String, name = "display_name": String, model: Option<Raw> },
+        "cancelled" => Cancelled,
+        "failed" => Failed { message: String },
+    }
+}
+
+tagged! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) enum LoginPrompt by "type" {
+        "input" => Input {
+            prompt: String,
+            is_secret = "secret": bool = default,
+            offered = "default": Option<String>,
+        },
+        "choice" => Choice { prompt: String, options: Vec<LoginOption> },
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct LoginOption {
+        pub(crate) id: String,
+        pub(crate) label: String,
+        pub(crate) detail: Option<String>,
+        pub(crate) section: Option<String>,
+    }
+}
+
+tagged! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) enum LoginNotice by "type" {
+        "instructions" => Instructions { text: String },
+        "device_code" => DeviceCode { url: String, code: String },
+        "open_browser" => OpenBrowser { url: String },
+    }
+}
+
+record! {
+    /// Of `makima_protocol::mcp::McpList`.
+    #[derive(Debug, Default, Eq, PartialEq)]
+    pub(crate) struct Servers {
+        pub(crate) servers: Vec<Server>,
+        pub(crate) config_error: Option<String>,
+    }
+}
+
+record! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Server {
+        pub(crate) name: String,
+        pub(crate) transport: String,
+        pub(crate) tools: u32,
+        pub(crate) prompts: u32,
+        pub(crate) status: ServerStatus,
+    }
+}
+
+tagged! {
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) enum ServerStatus by "type" {
+        "connecting" => Connecting,
+        "running" => Running,
+        "disabled" => Disabled,
+        "failed" => Failed { message: String },
+        "needs_auth" => NeedsAuth,
+    }
+}
+
+record! {
+    /// Of `makima_protocol::reference::Expansion`.
+    #[derive(Debug, Eq, PartialEq)]
+    pub(crate) struct Expansion {
+        pub(crate) text: String,
     }
 }
 
@@ -1413,6 +1637,7 @@ record! {
         pub(crate) models: Vec<Scoped<ListedModel>>,
         /// For agents that may not use all of them.
         pub(crate) limits: Vec<AgentModels> = default,
+        pub(crate) tiers = "assigned": Option<Raw>,
     }
 }
 
@@ -1521,6 +1746,9 @@ record! {
     #[derive(Debug, Eq, PartialEq)]
     pub(crate) struct CommandWish {
         pub(crate) kind = "type": String,
+        /// Of a theme.
+        pub(crate) name: Option<String>,
+        pub(crate) question: Option<Raw>,
     }
 }
 
@@ -1680,8 +1908,10 @@ impl Eq for Key {}
 mod tests {
     use std::fmt::Debug;
 
+    use makima_domain::ModelId;
     use makima_protocol::{
         acp::{self, ContentBlock, PermissionParams, PermissionToolCall},
+        aside,
         ask::{self, Answered, AuthRequiredParams},
         buffer::{self, BufferDiff, BufferSnapshot, Span, Style},
         command, config,
@@ -1689,8 +1919,9 @@ mod tests {
             self, CompactionStatus, SessionEvent, SessionEventParams, ToolFinished, ToolStarted,
             WorkKind,
         },
-        files, input,
+        files, input, login, mcp, plan,
         queue::{self, GoesIn, QueueEntry, QueueEntryId, QueueEntryKind},
+        reference, rewind,
         rpc::{RequestId, RpcError},
         session::SessionRequest,
         state::{StateGetParams, StateSetParams, StateValue},
@@ -2661,6 +2892,7 @@ mod tests {
             cwd: NODE.to_owned(),
             mode: ModeId {
                 id: NAME.to_owned(),
+                plan_path: None,
             },
             model: Sight { has_vision: true },
         };
@@ -2678,12 +2910,13 @@ mod tests {
                 required: false,
                 name: None,
             },
-            client_completion: None,
+            client_completion: Some(command::ClientCompletion::Themes),
         };
         let commands = vec![info];
         let expected = CommandInfo {
             name: NAME.to_owned(),
             description: MESSAGE.to_owned(),
+            completed_here: Some("themes".to_owned()),
         };
         let written = command::CommandList { commands };
         let commands = vec![expected];
@@ -2712,8 +2945,216 @@ mod tests {
             request: command::FrontendRequest::ResetSession,
         };
         let kind = "reset_session".to_owned();
-        let request = CommandWish { kind };
+        let request = CommandWish {
+            kind,
+            name: None,
+            question: None,
+        };
         assert_read(&written, CommandWants { request });
+    }
+
+    #[test]
+    fn what_a_dialog_needs_is_read_as_written() {
+        let text = || MESSAGE.to_owned();
+        let model = ModelId::new(NAME, NODE);
+        let rewind_offer = rewind::RewindOffer {
+            rewind: 1,
+            targets: vec![
+                rewind::RewindTarget::Prompt {
+                    text: Some(text()),
+                    cut_off: true,
+                },
+                rewind::RewindTarget::PlanningSession,
+            ],
+        };
+        let prompt = GoBack::Prompt {
+            text: Some(text()),
+            is_cut_off: true,
+        };
+        let targets = vec![prompt, GoBack::Planning];
+        assert_read(&rewind_offer, Offer { rewind: 1, targets });
+        let forked = rewind::RewindResult::Forked { draft: text() };
+        assert_read(&forked, Rewound::Forked { draft: text() });
+        let content = plan::PlanContent {
+            path: text(),
+            content: text(),
+        };
+        assert_read(&content, PlanText { content: text() });
+        assert_read(&plan::Approved::Cancelled, Approval::Cancelled);
+        let news = |news| aside::AsideNewsParams {
+            session_id: text(),
+            aside: 2,
+            news,
+        };
+        for (written, news_read) in [
+            (
+                aside::AsideNews::Text { text: text() },
+                AsideNews::Text { text: text() },
+            ),
+            (aside::AsideNews::Discard, AsideNews::Discard),
+            (aside::AsideNews::Done, AsideNews::Done),
+            (
+                aside::AsideNews::Error { message: text() },
+                AsideNews::Error { message: text() },
+            ),
+        ] {
+            let expected = AsideReport {
+                aside: 2,
+                news: news_read,
+            };
+            assert_read(&news(written), expected);
+        }
+        let field = login::LoginPrompt::Input {
+            prompt: text(),
+            secret: true,
+            default: Some(text()),
+        };
+        let field_read = LoginPrompt::Input {
+            prompt: text(),
+            is_secret: true,
+            offered: Some(text()),
+        };
+        let option = login::LoginOption {
+            id: text(),
+            label: text(),
+            detail: None,
+            section: Some(text()),
+        };
+        let choice = login::LoginPrompt::Choice {
+            prompt: text(),
+            options: vec![option],
+        };
+        let option_read = LoginOption {
+            id: text(),
+            label: text(),
+            detail: None,
+            section: Some(text()),
+        };
+        let choice_read = LoginPrompt::Choice {
+            prompt: text(),
+            options: vec![option_read],
+        };
+        let code = login::LoginNotice::DeviceCode {
+            url: text(),
+            code: text(),
+        };
+        let code_read = LoginNotice::DeviceCode {
+            url: text(),
+            code: text(),
+        };
+        let done = login::LoginNews::Done {
+            provider: text(),
+            display_name: text(),
+            model: Some(model.clone()),
+        };
+        let done_read = LoginNews::Done {
+            provider: text(),
+            name: text(),
+            model: from_str(&to_string(&model).unwrap()).ok(),
+        };
+        for (written, news_read) in [
+            (
+                login::LoginNews::Asked {
+                    question: 3,
+                    prompt: field,
+                },
+                LoginNews::Asked {
+                    question: 3,
+                    prompt: field_read,
+                },
+            ),
+            (
+                login::LoginNews::Asked {
+                    question: 3,
+                    prompt: choice,
+                },
+                LoginNews::Asked {
+                    question: 3,
+                    prompt: choice_read,
+                },
+            ),
+            (
+                login::LoginNews::Told { notice: code },
+                LoginNews::Told { notice: code_read },
+            ),
+            (done, done_read),
+            (login::LoginNews::Cancelled, LoginNews::Cancelled),
+        ] {
+            let params = login::LoginNewsParams {
+                session_id: text(),
+                login: 4,
+                news: written,
+            };
+            let expected = LoginReport {
+                login: 4,
+                news: news_read,
+            };
+            assert_read(&params, expected);
+        }
+        for (written, status) in [
+            (mcp::McpStatus::Connecting, ServerStatus::Connecting),
+            (mcp::McpStatus::Running, ServerStatus::Running),
+            (mcp::McpStatus::Disabled, ServerStatus::Disabled),
+            (mcp::McpStatus::NeedsAuth, ServerStatus::NeedsAuth),
+        ] {
+            let server = mcp::McpServer {
+                name: text(),
+                transport: text(),
+                tools: 1,
+                prompts: 2,
+                status: written,
+            };
+            let list = mcp::McpList {
+                servers: vec![server],
+                config_error: Some(text()),
+            };
+            let server_read = Server {
+                name: text(),
+                transport: text(),
+                tools: 1,
+                prompts: 2,
+                status,
+            };
+            let expected = Servers {
+                servers: vec![server_read],
+                config_error: Some(text()),
+            };
+            assert_read(&list, expected);
+        }
+    }
+
+    #[test]
+    fn what_is_typed_and_run_is_read_as_written() {
+        let text = || MESSAGE.to_owned();
+        let item = reference::ReferenceItem {
+            label: text(),
+            kind: text(),
+            insertion: text(),
+            description: None,
+        };
+        let items = vec![Reference {
+            label: text(),
+            insertion: text(),
+            description: None,
+        }];
+        assert_read(
+            &reference::ReferenceList { items: vec![item] },
+            References { items },
+        );
+        let done = input::ShellNews::Done {
+            output: text(),
+            is_error: true,
+        };
+        let params = input::ShellNewsParams {
+            session_id: text(),
+            id: text(),
+            news: done,
+        };
+        let news = ShellNews::Done {
+            output: text(),
+            is_error: true,
+        };
+        assert_read(&params, ShellReport { id: text(), news });
     }
 
     #[test]
@@ -2737,9 +3178,10 @@ mod tests {
             description: Some(MESSAGE.to_owned()),
             goes_on: true,
         };
+        let raw = from_str(&to_string(&written.items[0]).unwrap()).unwrap();
         let expected = Completion {
             question: 2,
-            items: vec![item],
+            items: vec![Scoped { raw, known: item }],
         };
         assert_read(&written, expected);
         let paths = vec![NAME.to_owned()];
@@ -2760,6 +3202,9 @@ mod tests {
         };
         let candidates = vec![candidate];
         assert_read(&written, PathCompletion { candidates });
+        let text = MESSAGE.to_owned();
+        let written = reference::Expansion { text: text.clone() };
+        assert_read(&written, Expansion { text });
         let entries = vec![NAME.to_owned()];
         let written = StateValue::InputHistory { entries };
         let entries = vec![NAME.to_owned()];

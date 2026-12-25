@@ -5,7 +5,7 @@
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::{fs, thread};
@@ -305,10 +305,10 @@ fn pace(slow: &AtomicBool, bytes: usize) {
     }
 }
 
-/// Leads through a cable, and keeps what its client says of it.
+/// Leads through a cable, and counts how often its client tried.
 struct Tunnel {
     address: WorkerAddress,
-    told: Mutex<Vec<Option<String>>>,
+    dials: AtomicUsize,
 }
 
 impl Tunnel {
@@ -318,22 +318,25 @@ impl Tunnel {
                 port: cable.port,
                 token: worker.token.clone(),
             },
-            told: Mutex::default(),
+            dials: AtomicUsize::new(0),
         })
     }
 
-    fn wait_told(&self, lost: bool) {
-        poll_until("the client to tell of its passage", || {
-            let told = self.told.lock_unpoisoned();
-            told.last()
-                .is_some_and(|last| last.is_some() == lost)
-                .then_some(())
+    fn dials(&self) -> usize {
+        self.dials.load(Ordering::Acquire)
+    }
+
+    /// A client only dials again once it gave up the connection before.
+    fn wait_dialed(&self, before: usize) {
+        poll_until("the client to dial again", || {
+            (self.dials() > before).then_some(())
         });
     }
 }
 
 impl Passage for Tunnel {
     fn open(&self) -> Result<(BufReader<TcpStream>, TcpStream), String> {
+        self.dials.fetch_add(1, Ordering::AcqRel);
         let told = |error: io::Error| error.to_string();
         let mut stream =
             TcpStream::connect((Ipv4Addr::LOCALHOST, self.address.port)).map_err(told)?;
@@ -348,10 +351,13 @@ impl Passage for Tunnel {
         }
         Ok((lines, stream))
     }
+}
 
-    fn lost(&self, reason: Option<&str>) {
-        self.told.lock_unpoisoned().push(reason.map(str::to_owned));
-    }
+/// Whatever happened in the session meanwhile is there after this.
+fn wait_back(client: &SessionClient) {
+    poll_until("the session goes on", || {
+        client.sync().recv_timeout(HANG_GUARD).ok()
+    });
 }
 
 fn next_notice(frontend: &Frontend) -> String {
@@ -970,17 +976,17 @@ fn a_frontend_never_gives_up_on_a_passage_and_waits_for_nothing_meanwhile() {
     let address = sessions.served.address();
     let cable = Cable::to(address.port);
     let tunnel = Tunnel::through(&cable, &address);
-    let phone = Frontend::through(Arc::clone(&tunnel) as _).unwrap();
+    let phone =
+        Frontend::through_within(Arc::clone(&tunnel) as _, None, WireLimits::default()).unwrap();
     let id = sessions.open(&phone);
     let client = follow(&phone, &id.to_string());
     let root = client.projection().unwrap().root_agent_id().unwrap();
     sessions.post(id, "before");
     client.sync().recv_timeout(HANG_GUARD).unwrap();
 
+    let dials = tunnel.dials();
     cable.cut();
-    tunnel.wait_told(true);
-    let told = |tunnel: &Tunnel| tunnel.told.lock_unpoisoned().len();
-    let attempts = told(&tunnel);
+    tunnel.wait_dialed(dials);
     let asking = client.clone();
     let prompted = block_on_bounded(smol::unblock(move || asking.prompt(prompt(root))));
     assert!(prompted.is_err());
@@ -988,14 +994,11 @@ fn a_frontend_never_gives_up_on_a_passage_and_waits_for_nothing_meanwhile() {
     let refused = block_on_bounded(phone.port().list_sessions(true));
     assert!(refused.is_err());
     sessions.post(id, "meanwhile");
-    poll_until("another attempt", || {
-        (told(&tunnel) > attempts).then_some(())
-    });
+    tunnel.wait_dialed(tunnel.dials());
     assert!(!phone.port().is_disconnected());
 
     cable.plug_in();
-    tunnel.wait_told(false);
-    client.sync().recv_timeout(HANG_GUARD).unwrap();
+    wait_back(&client);
     assert_eq!(posts(&client), ["before", "meanwhile"]);
 }
 
@@ -1005,21 +1008,22 @@ fn a_change_made_while_the_passage_is_lost_fails() {
     let address = sessions.served.address();
     let cable = Cable::to(address.port);
     let tunnel = Tunnel::through(&cable, &address);
-    let phone = Frontend::through(Arc::clone(&tunnel) as _).unwrap();
+    let phone =
+        Frontend::through_within(Arc::clone(&tunnel) as _, None, WireLimits::default()).unwrap();
     let id = sessions.open(&phone);
     let client = follow(&phone, &id.to_string());
     client.set_title(BEFORE.into()).unwrap();
 
+    let dials = tunnel.dials();
     cable.cut();
-    tunnel.wait_told(true);
+    tunnel.wait_dialed(dials);
     let gone = || Err(Unanswered::Refused(WORKER_GONE.into()));
     assert_eq!(client.set_title(AFTER.into()), gone());
     let model = ModelId::new("test", "model");
     assert_eq!(client.assign_tier(model, ModelTier::Strong, true), gone());
 
     cable.plug_in();
-    tunnel.wait_told(false);
-    client.sync().recv_timeout(HANG_GUARD).unwrap();
+    wait_back(&client);
     assert_eq!(client.projection().unwrap().title(), BEFORE);
 }
 
@@ -1034,17 +1038,17 @@ fn a_passage_that_falls_silent_counts_as_lost() {
         silence: SHORT * 5,
         ..WireLimits::default()
     };
-    let phone = Frontend::through_within(Arc::clone(&tunnel) as _, limits).unwrap();
+    let phone = Frontend::through_within(Arc::clone(&tunnel) as _, None, limits).unwrap();
     let id = sessions.open(&phone);
     let client = follow(&phone, &id.to_string());
 
+    let dials = tunnel.dials();
     cable.lose();
     assert!(client.sync().recv_timeout(HANG_GUARD).is_err());
-    tunnel.wait_told(true);
+    tunnel.wait_dialed(dials);
     // Whatever the client says on a new connection gets through again.
     *cable.losing.lock_unpoisoned() = None;
-    tunnel.wait_told(false);
-    client.sync().recv_timeout(HANG_GUARD).unwrap();
+    wait_back(&client);
 }
 
 /// A line that takes longer than the client's patience is no silence, whichever
@@ -1060,7 +1064,7 @@ fn a_long_line_on_a_slow_passage_arrives(up: bool) {
         silence: SLOW_SILENCE,
         ..WireLimits::default()
     };
-    let phone = Frontend::through_within(Arc::clone(&tunnel) as _, limits).unwrap();
+    let phone = Frontend::through_within(Arc::clone(&tunnel) as _, None, limits).unwrap();
     let id = sessions.open(&phone);
     let client = follow(&phone, &id.to_string());
     let text = "x".repeat(LONG_TEXT);
@@ -1079,7 +1083,7 @@ fn a_long_line_on_a_slow_passage_arrives(up: bool) {
         client.sync().recv_timeout(HANG_GUARD).unwrap();
         assert_eq!(posts(&client), [text]);
     }
-    assert!(tunnel.told.lock_unpoisoned().is_empty(), "it was cut");
+    assert_eq!(tunnel.dials(), 1, "it was cut");
 }
 
 /// The call that lets the agents run may be lost with the connection.

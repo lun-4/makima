@@ -32,6 +32,13 @@ pub struct Screen {
     pub is_rich: bool,
     /// How tool output is drawn, in the shape of `makima_protocol::tool::Appearance`.
     pub appearance: Raw,
+    /// The names of its themes, if the user can choose one.
+    #[serde(default)]
+    pub themes: Vec<String>,
+    /// What it can do besides, by the names in `ukai-core/src/thread/surfaces.rs`. What is not in
+    /// here is refused for it.
+    #[serde(default)]
+    pub own_menus: Vec<String>,
 }
 
 /// Something that happened outside. Each comes with the [`Time`](crate::Time) it happened at.
@@ -41,6 +48,9 @@ pub enum Input {
     /// The app is there for the user, maybe again or on another network: whatever looks alive may
     /// not be. Nothing is connected before the first one.
     Awake,
+    /// What lets this client in, if it is on the machine of the daemon and may read that. It is not
+    /// stored. Whatever waits for the daemon is tried at once.
+    Token(String),
     /// The app went to the background, and lets go of the network until it is [`Self::Awake`].
     Asleep,
     /// This device is on the network, as this node.

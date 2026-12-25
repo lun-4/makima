@@ -31,6 +31,8 @@ pub(crate) struct Known {
     pub(crate) drafts: Drafts,
     /// Save it even if nothing changed: the network part waits until it is safe.
     pub(crate) must_save: bool,
+    /// Of a client on the machine of the daemon. Goes before any other.
+    pub(crate) local_token: Option<String>,
     /// Lets a browser in once. Written by the daemon part.
     pub(crate) code: Option<String>,
     /// This device, once it is on the network. Written by the network part.
@@ -63,6 +65,7 @@ impl Known {
             stored,
             drafts: Drafts::default(),
             must_save: false,
+            local_token: None,
             code: login_code(&start.text),
             node: None,
             nodes: Vec::new(),
@@ -81,7 +84,8 @@ impl Known {
 
     /// What lets this client in. A node needs none.
     pub(crate) fn token(&self) -> &str {
-        let token = self.code.as_ref().or(self.stored.token.as_ref());
+        let known = [&self.local_token, &self.code, &self.stored.token];
+        let token = known.into_iter().flatten().next();
         token.map_or("", String::as_str)
     }
 

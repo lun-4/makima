@@ -44,8 +44,8 @@ mod wire;
 
 pub use self::{
     action::{
-        Action, ComposeAction, NewThreadAction, PermissionChoice, RevokeAction, SourceAnswer,
-        ThreadAction, Written,
+        Action, ComposeAction, DialogAction, NewThreadAction, PermissionChoice, RevokeAction,
+        SourceAnswer, ThreadAction, Written,
     },
     core::Core,
     effect::{Effect, Via},

@@ -87,10 +87,10 @@ fn pm_tui_remote() {
     laptop.stop();
 }
 
-/// The worker still looks at the references in the message. Once it is done with that, nobody is
-/// there any more who would send it.
+/// The worker still looks at the references in the message. The core stays until the worker has it,
+/// and what is only written waits as the draft of the thread, also for the next TUI.
 #[test]
-fn what_was_not_sent_when_the_thread_was_left_is_its_draft() {
+fn a_message_goes_out_after_the_thread_was_left_and_a_draft_stays() {
     let mut desk = Machine::new();
     let go = desk.home.place.0.join("go");
     desk.home.set_init(&format!(
@@ -113,21 +113,159 @@ fn what_was_not_sent_when_the_thread_was_left_is_its_draft() {
     tui.wait_for_text(ANSWER);
     tui.type_keys(b"@slow:x remember");
     tui.type_keys(ENTER);
-    // It left the input, and has not arrived.
-    tui.wait_for_frame("remember", false);
+    tui.wait_for_text("on its way");
+    tui.type_keys(b"not yet");
+    tui.wait_for_text("not yet");
     tui.type_keys(LEAVE);
-    tui.wait_for_text("What you sent");
-    tui.wait_for_text("remember");
-    fs::write(&go, "").unwrap();
-    tui.type_keys(b"\x1b");
     tui.wait_for_text(LIST);
+    fs::write(&go, "").unwrap();
+    let turn = desk.home.provider.next_turn();
+    assert!(turn.request.contains("released remember"));
+    turn.finish("it is remembered");
+    quit(tui);
+
+    let mut tui = open(&desk);
+    tui.wait_for_text(PROMPT);
     tui.type_keys(ENTER);
-    tui.wait_for_text(BACK);
-    tui.wait_for_text(" remember");
-    assert!(desk.home.provider.turns.is_empty(), "it was sent");
+    tui.wait_for_text("it is remembered");
+    tui.wait_for_text("not yet");
     tui.type_keys(LEAVE);
     quit(tui);
     desk.stop();
+}
+
+/// What a session of makima can, a thread can as well: these need the core and the worker together.
+#[test]
+fn a_thread_has_all_that_a_session_has() {
+    const LEARNED: &str = "learned";
+    let mut desk = Machine::new();
+    desk.home.set_init(
+        "makima.setup({ always_yolo = true })
+        makima.api.register_completion_source('note', {
+            get_items = function() return {
+                { label = 'note:shopping', kind = 'note', insertion = '@note:shopping' },
+            } end,
+        })
+        makima.api.register_expander('note', function() return 'milk and bread' end)",
+    );
+    let new = New {
+        prompt: Some(PROMPT.to_owned()),
+        ..New::default()
+    };
+    desk.start(new).unwrap();
+    desk.home.provider.next_turn().finish(ANSWER);
+    let mut tui = open(&desk);
+    tui.wait_for_text(PROMPT);
+    tui.type_keys(ENTER);
+    tui.wait_for_text(ANSWER);
+
+    // A command beside the agent, which reads of it with the next message.
+    tui.type_keys(b"!echo $((40 + 2)) apples");
+    tui.type_keys(ENTER);
+    tui.wait_for_text("42 apples");
+    // What plugins offer behind an `@`.
+    tui.type_keys(b"buy @note:sh");
+    tui.wait_for_text("note:shopping");
+    tui.type_keys(TAB);
+    tui.type_keys(ENTER);
+    let turn = desk.home.provider.next_turn();
+    for part in ["42 apples", "buy milk and bread"] {
+        assert!(turn.request.contains(part), "{part}: {}", turn.request);
+    }
+    turn.finish(LEARNED);
+    tui.wait_for_text(LEARNED);
+
+    // A question that the conversation does not get to know.
+    tui.type_keys(b"/btw why bread?");
+    tui.type_keys(ENTER);
+    let aside = desk.home.provider.next_turn();
+    assert!(aside.request.contains("why bread?"));
+    aside.finish("because of the milk");
+    tui.wait_for_text("because of the milk");
+    tui.type_keys(ESCAPE);
+    tui.wait_for_frame("because of the milk", false);
+
+    tui.type_keys(SEARCH);
+    tui.type_keys(b"learned");
+    tui.wait_for_text(" Search ");
+    tui.type_keys(ESCAPE);
+    tui.wait_for_frame(" Search ", false);
+    tui.type_keys(b"/mcp");
+    tui.type_keys(ENTER);
+    tui.wait_for_text("No MCP servers are configured");
+    tui.type_keys(ESCAPE);
+    tui.wait_for_frame("No MCP servers are configured", false);
+    tui.type_keys(b"/login");
+    tui.type_keys(ENTER);
+    tui.wait_for_text(" Log in ");
+    tui.type_keys(ESCAPE);
+    tui.wait_for_frame(" Log in ", false);
+
+    // Back to before the shopping.
+    tui.type_keys(ESCAPE);
+    tui.wait_for_text("again to rewind");
+    tui.type_keys(ESCAPE);
+    tui.type_keys(ESCAPE);
+    // The prompts come after the dialog.
+    tui.wait_for_text("Current context");
+    tui.type_keys(ENTER);
+    tui.wait_for_frame(LEARNED, false);
+    tui.wait_for_text(&format!("{IN_FIELD}buy"));
+    tui.type_keys(LEAVE);
+    quit(tui);
+    desk.stop();
+}
+
+/// The agent writes a plan, and the user has it implemented.
+#[test]
+fn a_plan_is_implemented_from_the_tui() {
+    let mut desk = Machine::new();
+    desk.home.set_init(YOLO);
+    let new = New {
+        prompt: Some(PROMPT.to_owned()),
+        ..New::default()
+    };
+    desk.start(new).unwrap();
+    desk.home.provider.next_turn().finish(ANSWER);
+    let mut tui = open(&desk);
+    tui.wait_for_text(PROMPT);
+    tui.type_keys(ENTER);
+    tui.wait_for_text(ANSWER);
+    tui.type_keys(TAB);
+    tui.wait_for_text("[PLAN]");
+    tui.type_keys(b"think first");
+    tui.type_keys(ENTER);
+    let turn = desk.home.provider.next_turn();
+    let path = plan_path(&turn.request).to_owned();
+    turn.call(
+        "write",
+        &json!({ "path": path, "content": "# First the tests" }),
+    );
+    desk.home.provider.next_turn().finish("it is written");
+    tui.wait_for_text("Implement the plan");
+    tui.wait_for_text("First the tests");
+    tui.type_keys(DOWN);
+    tui.type_keys(ENTER);
+    let turn = desk.home.provider.next_turn();
+    assert!(turn.request.contains("First the tests"));
+    turn.finish("it is implemented");
+    tui.wait_for_text("it is implemented");
+    tui.wait_for_frame("Implement the plan", false);
+    tui.type_keys(LEAVE);
+    quit(tui);
+    desk.stop();
+}
+
+/// Where the agent was told to write its plan.
+fn plan_path(request: &str) -> &str {
+    let end = request.find(".md").into_iter().chain(
+        request
+            .match_indices("/plans/")
+            .filter_map(|(at, _)| Some(at + request[at..].find(".md")?)),
+    );
+    let end = end.last().unwrap() + ".md".len();
+    let begin = request[..end].rfind(|letter: char| " `\"\\'(".contains(letter));
+    &request[begin.unwrap() + 1..end]
 }
 
 /// The question goes to every client, and its form is the one of the makima TUI.
@@ -294,8 +432,8 @@ fn editor(home: &Home) -> PathBuf {
 }
 
 /// Everything that a worker draws and asks, with a model that sees pictures. `folder` is where the
-/// worker is, and `provider` who it asks.
-fn use_everything(tui: &mut Tui, folder: &Path, provider: &Provider) {
+/// worker is, and `provider` who it asks. `found` is drawn once `/files` has looked for "needle".
+fn use_everything(tui: &mut Tui, folder: &Path, provider: &Provider, found: &str) {
     let command = |tui: &mut Tui, text: &str| {
         tui.type_keys(text.as_bytes());
         tui.type_keys(ENTER);
@@ -335,7 +473,7 @@ fn use_everything(tui: &mut Tui, folder: &Path, provider: &Provider) {
     tui.type_keys(b"needle");
     // Enter takes the first row, so the others have to be gone.
     tui.wait_for_frame("note.txt", false);
-    tui.wait_for_text("-in-there");
+    tui.wait_for_text(found);
     tui.type_keys(ENTER);
     let picture = folder.join("pixel.png");
     fs::write(&picture, super::web::PICTURE).unwrap();
@@ -373,7 +511,12 @@ fn ui_bridge() {
     desk.home.provider.next_turn().finish(ANSWER);
     tui.wait_for_text(ANSWER);
     tui.wait_for_text("printed there");
-    use_everything(&mut tui, Path::new(&info.cwd), &desk.home.provider);
+    use_everything(
+        &mut tui,
+        Path::new(&info.cwd),
+        &desk.home.provider,
+        "needle-in-there",
+    );
 
     // Files are those of the other machine.
     tui.type_keys(b"@need");
@@ -395,7 +538,13 @@ fn ui_bridge_in_makima() {
     command.env("TERM", "xterm-256color").arg(MODEL_ARG);
     command.env("EDITOR", format!("sh {}", editor(&home).display()));
     let mut tui = Tui::open(command);
-    use_everything(&mut tui, &home.place.project(), &home.provider);
+    // The picker takes no Enter before the whole word counts. Then the style changes right behind it.
+    use_everything(
+        &mut tui,
+        &home.place.project(),
+        &home.provider,
+        "m-in-there",
+    );
     tui.type_keys(INTERRUPT);
     tui.type_keys(INTERRUPT);
     assert!(tui.wait().success());
@@ -505,8 +654,11 @@ fn without_a_daemon_the_tui_says_how_to_start_one() {
 }
 
 const EDIT: &[u8] = b"e";
+const SEARCH: &[u8] = b"\x06";
 const BACKSPACE: &[u8] = b"\x7f";
 const FOCUSED: &str = "e to edit";
+/// What is drawn before the text of the field: the prompt, and the colors of the text.
+const IN_FIELD: &str = "\u{276f} \x1b[38;5;254;48;5;233m";
 
 struct Panel {
     tui: Tui,
@@ -563,6 +715,7 @@ impl Screen for Panel {
         self.focus(text);
         self.tui.type_keys(EDIT);
         self.tui.wait_for_frame(FOCUSED, false);
+        self.tui.wait_for_text(&format!("{IN_FIELD}{text}"));
         self.tui.type_keys(b"!");
         self.tui.wait_for_text(&format!("{text}!"));
         self.in_field = text.len() + 1;

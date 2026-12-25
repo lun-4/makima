@@ -32,6 +32,12 @@ impl Call {
         Self::of(method, NO_PARAMS)
     }
 
+    /// Without the braces around it.
+    #[cfg(test)]
+    pub(crate) fn text(&self) -> &str {
+        &self.0
+    }
+
     fn of(method: &str, params: &str) -> Self {
         // In JSON, one can only be a blank between values, and here it would end the message.
         let params = params.replace(LINE_END, " ");

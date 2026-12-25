@@ -493,7 +493,7 @@ fn a_draft_of_nothing_but_an_image_comes_back_every_time() {
     runtime.app.input_box.attach_image(image);
     let id = runtime.id();
     for visit in 0..3 {
-        assert!(runtime.app.leave_input(true).is_empty());
+        assert!(runtime.app.leave_input().is_empty());
         runtime.app.refresh_session_projection();
         assert!(runtime.app.has_content(), "visit {visit}");
         smol::block_on(runtime.handles.manager_and_root().0.journal().flush()).unwrap();

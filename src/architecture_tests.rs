@@ -178,11 +178,6 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "before there is a screen",
     ),
     (
-        "makima-ui/src/event_loop/visit.rs",
-        "block_on",
-        "on a thread of its own",
-    ),
-    (
         "makima-ui/src/event_loop/wake.rs",
         "block_on",
         "the wait for the next event, with a limit",
@@ -202,6 +197,16 @@ const ALLOWED_WAITS: &[(&str, &str, &str)] = &[
         "makima-ui/src/ukai/mod.rs",
         "block_on",
         "the wait for the next event",
+    ),
+    (
+        "makima-ui/src/ukai/shell.rs",
+        "block_on",
+        "for a task that was told to end",
+    ),
+    (
+        "makima-ui/src/ukai/shell.rs",
+        "block_on",
+        "for the last save, after the screen is gone",
     ),
 ];
 const WORKER_SOURCE: &str = "src/cmd/worker.rs";

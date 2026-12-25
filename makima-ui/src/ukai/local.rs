@@ -72,8 +72,7 @@ impl LocalDaemon {
             thread: id,
             here: Mutex::new(Some(here)),
         };
-        let frontend =
-            Frontend::through_until(Arc::new(way), gone).map_err(|error| error.to_string())?;
+        let frontend = Frontend::through(Arc::new(way), gone).map_err(|error| error.to_string())?;
         Ok(Some(DaemonThread {
             worker: TabWorker {
                 frontend,
@@ -109,6 +108,4 @@ impl Passage for Way {
                 error.to_string()
             })
     }
-
-    fn lost(&self, _reason: Option<&str>) {}
 }

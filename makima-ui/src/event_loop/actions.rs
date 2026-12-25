@@ -19,6 +19,8 @@ use super::{
     prepare_terminal_handoff,
 };
 
+/// What an editor shows for the text of the input.
+const INPUT_FILE: &str = "input.md";
 const MOVED_BACKGROUND_PREFIX: &str = "Moved to the background: ";
 
 pub(super) enum WakeOperation {
@@ -298,7 +300,7 @@ impl EventLoop<'_> {
                 let current_text = self.sessions[idx].app.input_box.buffer.value();
                 let env = self.sessions[idx].ctx.env.clone();
                 match self.hand_off_terminal(|terminal| {
-                    terminal::edit_temp_content(&current_text, &env, terminal)
+                    terminal::edit_temp_content(INPUT_FILE, &current_text, &env, terminal)
                 }) {
                     Ok(edited) => {
                         self.sessions[idx].app.refresh_at_ref_labels(&edited);

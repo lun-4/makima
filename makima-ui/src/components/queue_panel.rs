@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::click::{ClickTarget, HitTarget};
 use crate::components::keybindings::key;
 use crate::components::truncate;
@@ -20,7 +22,7 @@ pub struct QueueEntry {
     pub text: String,
     pub color: ratatui::style::Color,
     /// When it goes in.
-    pub waits: Option<&'static str>,
+    pub waits: Option<Cow<'static, str>>,
 }
 
 pub fn height(queue_len: usize) -> u16 {
@@ -47,7 +49,7 @@ pub fn view(
         .map(|(i, entry)| {
             let flat = entry.text.replace('\n', " ");
             let mut hint = Vec::new();
-            if let Some(waits) = entry.waits {
+            if let Some(waits) = entry.waits.as_deref() {
                 hint.extend([SEPARATOR, waits]);
             }
             let style = if focus == Some(i) {
@@ -95,12 +97,7 @@ pub fn view(
         .collect()
 }
 
-fn truncate_line(
-    text: &str,
-    max_width: usize,
-    style: Style,
-    hint: &[&'static str],
-) -> Line<'static> {
+fn truncate_line(text: &str, max_width: usize, style: Style, hint: &[&str]) -> Line<'static> {
     let hint_style = theme::current().tool_dim;
     let hint_len: usize = hint.iter().map(|part| part.width()).sum();
     let available = max_width.saturating_sub(hint_len);
@@ -117,7 +114,10 @@ fn truncate_line(
 
     let mut spans = vec![text_span];
     spans.extend(ellipsis);
-    spans.extend(hint.iter().map(|part| Span::styled(*part, hint_style)));
+    spans.extend(
+        hint.iter()
+            .map(|part| Span::styled((*part).to_owned(), hint_style)),
+    );
     Line::from(spans)
 }
 

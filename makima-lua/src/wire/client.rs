@@ -327,7 +327,7 @@ impl Client {
         let minds = self
             .dialer
             .as_ref()
-            .is_some_and(|dialer| dialer.passage().is_some());
+            .is_some_and(|dialer| dialer.is_passage());
         if !(minds && is_due) {
             self.silent = None;
         } else if heard || self.silent.is_none() {
@@ -367,6 +367,7 @@ impl Client {
         let Some(dialer) = self.dialer.clone() else {
             return false;
         };
+        tracing::warn!(reason, "the connection to the worker is lost");
         self.silent = None;
         self.link += 1;
         self.worker.out.close();
@@ -374,11 +375,7 @@ impl Client {
         for (_, window) in self.windows.drain() {
             let _ = window.commands.send(WinCommand::Close);
         }
-        let passage = dialer.passage();
-        if let Some(passage) = passage {
-            passage.lost(Some(reason));
-        }
-        let last = REDIAL_DELAYS.last().filter(|_| passage.is_some());
+        let last = REDIAL_DELAYS.last().filter(|_| dialer.is_passage());
         while let Some(delay) = REDIAL_DELAYS.get(self.redials).or(last) {
             self.redials += 1;
             let mut dialing = pin!(async {
@@ -398,7 +395,7 @@ impl Client {
                     },
                 );
                 let call = async {
-                    if passage.is_none() {
+                    if !dialer.is_passage() {
                         return pending().await;
                     }
                     let call = self.calls.next().await;
@@ -425,9 +422,6 @@ impl Client {
                 }
                 Some(Err(error)) => {
                     tracing::warn!(%error, attempt = self.redials, "the worker is not back yet");
-                    if let Some(passage) = passage {
-                        passage.lost(Some(&error.to_string()));
-                    }
                 }
                 None => return false,
             }
@@ -497,9 +491,6 @@ impl Client {
         }
         if self.resuming.is_empty() {
             self.redials = 0;
-            if let Some(passage) = self.dialer.as_ref().and_then(|dialer| dialer.passage()) {
-                passage.lost(None);
-            }
         }
     }
 

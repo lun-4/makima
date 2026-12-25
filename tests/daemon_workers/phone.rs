@@ -127,6 +127,7 @@ impl Open {
             ThreadPart::Draft(draft) => self.draft = Some(draft),
             ThreadPart::Title(_)
             | ThreadPart::Agents { .. }
+            | ThreadPart::Dialog(_)
             | ThreadPart::Setup(_)
             | ThreadPart::Surface(_) => {}
         }

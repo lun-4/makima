@@ -1,6 +1,6 @@
 # The shared core of ukai
 
-The web client, the Android app and the TUI of `makima ukai` should do the same thing when a link breaks while you send a message. So that is decided once, in `ukai-core`, and built once, as `ukai-core.wasm`. The web client and the Android app run that file today. The TUI still has logic of its own, and moves over next.
+The web client, the Android app and the TUI of `makima ukai` should do the same thing when a link breaks while you send a message. So that is decided once, in `ukai-core`, and built once, as `ukai-core.wasm`. The web client, the Android app and the TUI all run that file.
 
 ```text
           ukai-core            decides. No I/O, no clock, no random bytes
@@ -9,12 +9,13 @@ The web client, the Android app and the TUI of `makima ukai` should do the same 
               |
        ukai-core.wasm
         /             \
-  browser          ukai-core-host          wasmtime
-     |                   |
-  ukai-web           ukai-phone            carry out what it says
-  app/src/shell.ts   src/shell.rs
-     |                   |
-  React            Kotlin, over UniFFI     show what it says
+  browser          ukai-core-host                  wasmtime
+     |              /          \
+  ukai-web     ukai-phone     makima-ui           carry out what it says
+  app/src/     src/shell.rs   src/ukai/shell.rs
+  shell.ts
+     |              |              |
+  React     Kotlin, over UniFFI  ratatui          show what it says
 ```
 
 One file, and not one source that each client compiles, so that no client can differ through a feature, a target or code that only it links.
@@ -51,8 +52,8 @@ The rules between core and shell are in `ukai-core/src/lib.rs`, and all inputs a
 | You want to change | Go to |
 |---|---|
 | What a client does: sending, the queue, drafts, asks, reconnecting, what a notice says | `ukai-core/`. Every client that runs the core has it after the next build |
-| How something looks, or which key does it | `ukai-web/app/src/ui/`, `android/` |
-| How an effect is carried out | `ukai-web/app/src/shell.ts`, `ukai-phone/src/shell.rs` |
+| How something looks, or which key does it | `ukai-web/app/src/ui/`, `android/`, `makima-ui/src/ukai/` |
+| How an effect is carried out | `ukai-web/app/src/shell.ts`, `ukai-phone/src/shell.rs`, `makima-ui/src/ukai/shell.rs` |
 | An input, action, effect or view | `ukai-core/`, then `just gen-docs` for the types of the page, and `ukai-phone/src/api.rs`, which does not compile until it says the same |
 | What a message on the wire has | The protocol crate, and the small type in `ukai-core/src/wire.rs` that reads it |
 

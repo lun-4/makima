@@ -270,6 +270,8 @@ impl Form {
                 refresh,
             };
             let asker = Asker::NewThread(Topic::Models);
+            // The same ones may come again, and the screen has to say that it waits.
+            self.models = None;
             self.listing = Some(turn.out.ask(asker, Call::new(LIST_MODELS, &of)));
         }
     }

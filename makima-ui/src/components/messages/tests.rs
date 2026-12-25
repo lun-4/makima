@@ -125,10 +125,15 @@ fn finish(panel: &mut MessagesPanel, start: ToolStartEvent, done: ToolDoneEvent)
     let root =
         smol::block_on(manager.create_root(history, None, Box::new(MockBackend::STRICT))).unwrap();
     let (_stream, raw) = flume::unbounded();
-    panel.lua_event_handle.sessions_for_test().serve(
-        start.id.clone(),
-        SessionSource::new(root, &SessionEventPump::new(raw)),
-    );
+    panel
+        .lua_event_handle
+        .as_ref()
+        .unwrap()
+        .sessions_for_test()
+        .serve(
+            start.id.clone(),
+            SessionSource::new(root, &SessionEventPump::new(raw)),
+        );
     panel.tool_start(start);
     panel.tool_done(done);
 }
@@ -3279,7 +3284,7 @@ fn plugin_labels_render_and_select_by_display_width() {
             copy_markdown: false,
             ..UiConfig::default()
         },
-        host.event_handle().into(),
+        LuaPort::from(host.event_handle()),
         Arc::new(InMemoryThemesProvider::bundled()),
     );
     panel.push(labelled(DisplayRole::Assistant, LABELLED_TEXT, config));

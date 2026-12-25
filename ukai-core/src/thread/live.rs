@@ -65,6 +65,8 @@ pub(crate) struct Lives {
     /// The last presentation that counts for nothing, of agents that were stopped.
     fences: BTreeMap<String, u64>,
     was_ready: bool,
+    /// Agents beside which a command of the user runs. It can be stopped like a turn.
+    shells: BTreeSet<String>,
     writer: Option<String>,
     told: Told,
 }
@@ -220,6 +222,10 @@ impl Lives {
         self.working.contains(agent)
     }
 
+    pub(crate) fn has_shells(&mut self, agents: BTreeSet<String>) {
+        self.shells = agents;
+    }
+
     /// What plugins call the agent on screen, as [`Items`](super::items::Items) knows it.
     pub(crate) fn written_by(&mut self, writer: Option<String>) {
         self.writer = writer;
@@ -260,7 +266,7 @@ impl Lives {
             told.retry.clone_from(&writing.retry);
         }
         let status = Status {
-            is_working: self.working.contains(agent),
+            is_working: self.working.contains(agent) || self.shells.contains(agent),
             failure: self.failures.get(agent).cloned(),
         };
         if status != told.status {

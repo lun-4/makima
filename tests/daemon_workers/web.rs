@@ -305,6 +305,42 @@ fn a_refused_login_is_tried_again_and_a_failed_turn_says_why() {
     desk.stop();
 }
 
+/// One view of the page shows whatever the core has open.
+#[test]
+fn a_dialog_of_the_core_is_used_in_the_page() {
+    let mut desk = Machine::new();
+    desk.home.set_init(YOLO);
+    start_threads(&mut desk, &[PROMPT]);
+    let browser = Browser::start();
+    let page = desk.browse(&browser, Screen::Phone);
+    page.click(PROMPT);
+    page.wait_for_text(ANSWER);
+
+    send(&page, "/btw why is that?");
+    let aside = desk.home.provider.next_turn();
+    assert!(aside.request.contains("why is that?"));
+    aside.finish("because of the milk");
+    page.wait_for_text("because of the milk");
+    page.press("Escape");
+    page.wait_until_gone("because of the milk");
+    send(&page, "!echo $((40 + 2)) apples");
+    page.wait_for_text("42 apples");
+
+    page.click("Go back");
+    page.wait_for_text("Go back to an earlier prompt");
+    page.wait_until("!!document.querySelector('[role=dialog] .option')");
+    page.eval("document.querySelector('[role=dialog] .option').click()");
+    page.wait_until_gone(ANSWER);
+    let field = format!(
+        "document.querySelector('[aria-label=Message]').value === {}",
+        json!(PROMPT)
+    );
+    page.wait_until(&field);
+    assert_quiet(&page);
+    drop(browser);
+    desk.stop();
+}
+
 const PLUGIN: &str = r##"
 makima.setup({ always_yolo = true })
 makima.api.register_command({

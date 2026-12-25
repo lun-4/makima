@@ -166,6 +166,11 @@ impl Core {
                 self.daemon.awake(&mut turn);
                 self.threads.awake(&mut turn);
             }
+            Input::Token(token) => {
+                let mut turn = turn_of(now, &mut self.known, &mut self.out);
+                turn.known.local_token = Some(token);
+                self.daemon.let_in(&mut turn);
+            }
             Input::Asleep => {
                 let mut turn = turn_of(now, &mut self.known, &mut self.out);
                 turn.known.drafts.hurry();
@@ -239,6 +244,10 @@ impl Core {
             Action::Open { thread } => {
                 let mut turn = turn_of(now, &mut self.known, &mut self.out);
                 self.threads.open(&mut turn, thread);
+            }
+            Action::Appear { appearance } => {
+                let mut turn = turn_of(now, &mut self.known, &mut self.out);
+                self.threads.appear(&mut turn, appearance);
             }
             Action::Leave { thread } => {
                 let mut turn = turn_of(now, &mut self.known, &mut self.out);
@@ -364,6 +373,26 @@ mod tests {
         start
     }
 
+    /// The daemon may come long after the client that reads its token.
+    #[test_case(false ; "that_waits")]
+    #[test_case(true ; "that_was_refused")]
+    fn a_local_client_is_let_in_at_once_and_stores_no_token(was_refused: bool) {
+        let mut replay = Replay::new(served("", None));
+        replay.give(Input::Awake);
+        if was_refused {
+            replay.says(MAIN, &refusal());
+        } else {
+            let (stream, reason) = (MAIN, None);
+            replay.give(Input::Closed { stream, reason });
+        }
+        let effects = replay.give(Input::Token(TOKEN.to_owned()));
+        assert_eq!(Replay::opened(&effects), [SECOND]);
+        let hello = &Replay::written(&effects, SECOND)[0];
+        assert_eq!(hello["params"]["token"], TOKEN);
+        let effects = replay.says(SECOND, &welcome(None));
+        assert!(Replay::saves(&effects).is_empty());
+    }
+
     fn answer(id: u64, result: Value) -> Value {
         json!({ "jsonrpc": "2.0", "id": id, "result": result })
     }
@@ -455,8 +484,10 @@ mod tests {
     fn a_change_that_comes_while_a_list_is_asked_for_is_seen() {
         let mut replay = connected();
         let changed = json!({ "jsonrpc": "2.0", "method": "_ukai/event", "params": { "type": "threads_changed" } });
-        assert_eq!(Replay::written(&replay.says(MAIN, &changed), MAIN).len(), 1);
-        assert_eq!(Replay::written(&replay.says(MAIN, &changed), MAIN).len(), 0);
+        let asked = Replay::written(&replay.says(MAIN, &changed), MAIN);
+        let methods: Vec<&Value> = asked.iter().map(|asked| &asked["method"]).collect();
+        assert_eq!(methods, [LIST_THREADS, LIST_PROJECTS]);
+        assert!(Replay::written(&replay.says(MAIN, &changed), MAIN).is_empty());
         let effects = replay.says(MAIN, &answer(5, json!([])));
         assert_eq!(Replay::written(&effects, MAIN).len(), 1);
     }

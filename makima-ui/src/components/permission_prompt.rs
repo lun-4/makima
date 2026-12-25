@@ -7,7 +7,6 @@ use ratatui::widgets::{Block, Paragraph, Wrap};
 
 use makima_agent::permissions::{DEFAULT_DENY_GUIDANCE, PermissionAnswer, generalized_scopes};
 use makima_config::ToolKey;
-#[cfg(test)]
 use makima_domain::id::{AgentId, MakimaId};
 use makima_lua::AnswerKey;
 
@@ -155,6 +154,17 @@ impl PermissionPrompt {
             ask_id: MakimaId::generate(),
         };
         self.open_request(ask, tool, scopes, asker);
+    }
+
+    /// For a thread of ukai, whose core knows the ask by a name of its own.
+    pub(crate) fn of_ukai(tool: ToolKey, scopes: Vec<String>, asker: Option<String>) -> Self {
+        let ask = AnswerKey {
+            agent_id: AgentId::generate(),
+            ask_id: MakimaId::generate(),
+        };
+        let mut prompt = Self::Closed;
+        prompt.open_request(ask, tool, scopes, asker);
+        prompt
     }
 
     pub(crate) fn open_request(

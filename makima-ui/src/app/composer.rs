@@ -226,10 +226,7 @@ impl App {
     /// the draft, with its images, which are too large to be kept with every
     /// key. Hands out what the user has to know: a message that may have
     /// arrived or not is no draft, or it would be sent twice.
-    ///
-    /// {is_connected} is false for a session that goes on without this client,
-    /// and that it does not reach now.
-    pub(crate) fn leave_input(&mut self, is_connected: bool) -> Vec<String> {
+    pub(crate) fn leave_input(&mut self) -> Vec<String> {
         if !self.is_shown() {
             return Vec::new();
         }
@@ -241,7 +238,7 @@ impl App {
         if self.reads_images() {
             told.push(IMAGE_NOT_KEPT.to_owned());
         }
-        if !is_connected || !self.phase.has_draft() {
+        if !self.phase.has_draft() {
             told.extend(self.typed_after(NOT_KEPT));
             return told;
         }
@@ -357,7 +354,7 @@ mod tests {
         journal.set_draft(other, Some(TRANSCRIPT.into()), None);
         app.refresh_session_projection();
         app.persist_input();
-        assert!(app.leave_input(true).is_empty());
+        assert!(app.leave_input().is_empty());
         let kept = journal.projection();
         assert_eq!(kept.draft().map(Draft::text), Some(TRANSCRIPT));
 
@@ -406,12 +403,12 @@ mod tests {
             kept("unrelated").is_empty(),
             "it was sent with the next one"
         );
-        assert!(app.leave_input(true).is_empty());
+        assert!(app.leave_input().is_empty());
         assert!(kept("unrelated").is_empty());
 
         // Neither loses its own when they take turns, which are not sent again.
         app.input_box.attach_image(mine.clone());
-        assert!(app.leave_input(true).is_empty());
+        assert!(app.leave_input().is_empty());
         journal.set_draft(other, Some("caption 2".into()), Some(theirs.clone()));
         app.input_box.set_input("mine".into());
         app.persist_input();
@@ -461,7 +458,7 @@ mod tests {
         app.persist_input();
         app.phase.end_replacement();
         app.persist_input();
-        assert!(app.leave_input(true).is_empty());
+        assert!(app.leave_input().is_empty());
         assert_eq!(app.phase, Phase::Live);
         let kept = journal.projection();
         assert_eq!(kept.draft().map(Draft::text), Some(TRANSCRIPT));
@@ -477,7 +474,7 @@ mod tests {
         app.input_box.set_input("mine".into());
         app.input_box.attach_image(screenshot("bWluZQ=="));
         app.phase.rewind(stage);
-        let told = app.leave_input(true).join("\n");
+        let told = app.leave_input().join("\n");
         let kept = app.journal().unwrap().projection();
         let told_if_unsaved = app.draft_not_kept();
         match stage {
@@ -529,7 +526,7 @@ mod tests {
         app.refresh_session_projection();
         let journal = app.journal().unwrap();
         journal.set_draft(MakimaId::generate(), Some(TRANSCRIPT.into()), None);
-        let told = app.leave_input(true).join("\n");
+        let told = app.leave_input().join("\n");
         assert!(told.contains(REPLACED) && told.contains("mine"), "{told}");
         let kept = journal.projection();
         assert_eq!(kept.draft().map(Draft::text), Some(TRANSCRIPT));
@@ -559,7 +556,7 @@ mod tests {
         let _ = next.poll_image_paste();
         assert_eq!(next.input_box.buffer.value(), TYPED);
         assert_eq!(next.input_box.pending_images().len(), 2);
-        assert!(old.leave_input(true).is_empty());
+        assert!(old.leave_input().is_empty());
         let kept = old.journal().unwrap().projection();
         let images = kept.draft().map(|draft| draft.images().len());
         assert_eq!(images, stays.then_some(1));
@@ -623,7 +620,7 @@ mod tests {
         old.phase.replace();
         next.take_over_input(&mut old);
         assert_eq!(next.input_box.buffer.value(), TRANSCRIPT);
-        assert!(old.leave_input(true).is_empty());
+        assert!(old.leave_input().is_empty());
         let kept = old.journal().unwrap().projection();
         assert_eq!(kept.draft().map(Draft::text), Some("mine"));
     }
@@ -929,7 +926,13 @@ mod tests {
         /// Whoever comes back finds the draft, whose ever it is, and goes on
         /// with it.
         fn leave_and_come_back(&mut self) {
-            let told = self.app.leave_input(!self.is_cut).join("\n");
+            let before = self.draft();
+            let mut told = self.app.leave_input();
+            if self.is_cut {
+                self.write_as(self.network, &before);
+                told.extend(self.app.draft_not_kept());
+            }
+            let told = told.join("\n");
             self.reading.retain(|(read, _)| !read.is_disconnected());
             for (_, unread) in mem::take(&mut self.reading) {
                 assert!(told.contains(IMAGE_NOT_KEPT), "{}", self.story());

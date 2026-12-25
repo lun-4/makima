@@ -10,9 +10,9 @@ use std::{fmt::Display, io::Read, sync::LazyLock};
 use flate2::read::GzDecoder;
 use thiserror::Error;
 pub use ukai_core::{
-    Action, ComposeAction, Effect, Input, Key, LinkId, NewThreadAction, PermissionChoice,
-    QuestionId, Raw, RevokeAction, SaveId, Screen, SourceAnswer, Start, StreamId, ThreadAction,
-    Time, Via, View, Written, view,
+    Action, ComposeAction, DialogAction, Effect, Input, Key, LinkId, NewThreadAction,
+    PermissionChoice, QuestionId, Raw, RevokeAction, SaveId, Screen, SourceAnswer, Start, StreamId,
+    ThreadAction, Time, Via, View, Written, view,
 };
 use wasmtime::{
     Config, Engine, Instance, Memory, Module, Store, TypedFunc, WasmParams, WasmResults,

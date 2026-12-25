@@ -38,6 +38,35 @@ pub struct PickerEntry {
     age: Option<Duration>,
 }
 
+impl From<PickerItemSpec> for PickerEntry {
+    fn from(item: PickerItemSpec) -> Self {
+        Self {
+            label: item.label,
+            detail: item.detail,
+            section: item.section,
+            section_detail: item.section_detail,
+            age: item.age,
+        }
+    }
+}
+
+/// The dialog as {config} wants it, open.
+pub(crate) fn dialog(items: Vec<PickerItemSpec>, config: &PickerConfig) -> ListPicker<PickerEntry> {
+    let mut picker = ListPicker::new()
+        .with_picker(PickerId::Lua)
+        .with_submit_keys(config.submit_keys.clone())
+        .with_delete_key(KeyEvent::new(DELETE_KEY, KeyModifiers::CONTROL));
+    if let Some(footer) = &config.footer {
+        picker = picker.with_footer_line(hint_footer(footer));
+    }
+    let items = items.into_iter().map(Into::into).collect();
+    picker.open(items, config.title.clone().unwrap_or_default());
+    if let Some(cursor) = config.cursor {
+        picker.select(cursor);
+    }
+    picker
+}
+
 impl PickerItem for PickerEntry {
     fn label(&self) -> &str {
         &self.label
@@ -102,27 +131,7 @@ impl LuaPicker {
         config: PickerConfig,
         reply_tx: Sender<PickerResult>,
     ) {
-        let entries: Vec<PickerEntry> = items
-            .iter()
-            .map(|s| PickerEntry {
-                label: s.label.clone(),
-                detail: s.detail.clone(),
-                section: s.section.clone(),
-                section_detail: s.section_detail.clone(),
-                age: s.age,
-            })
-            .collect();
-        let mut picker = ListPicker::new()
-            .with_picker(PickerId::Lua)
-            .with_submit_keys(config.submit_keys.clone())
-            .with_delete_key(KeyEvent::new(DELETE_KEY, KeyModifiers::CONTROL));
-        if let Some(footer) = &config.footer {
-            picker = picker.with_footer_line(hint_footer(footer));
-        }
-        picker.open(entries, config.title.clone().unwrap_or_default());
-        if let Some(cursor) = config.cursor {
-            picker.select(cursor);
-        }
+        let picker = dialog(items, &config);
 
         // The dialog slot is single: a second open wins it. The replaced
         // call's reply_tx is dropped (it wakes with Close), so send its

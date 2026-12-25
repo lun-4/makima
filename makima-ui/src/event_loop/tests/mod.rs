@@ -717,7 +717,6 @@ fn event_loop_on<'t>(
         reloaded: Reloaded::default(),
         starting: None,
         leaving_by: None,
-        visit: None,
     }
 }
 

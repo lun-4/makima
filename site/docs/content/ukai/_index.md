@@ -104,13 +104,28 @@ A thread stays on its machine and in its project for good. The row at the top sa
 
 ## In a thread
 
-A thread looks and works like a session of `makima`: the same input, commands, pickers and plugin windows. Plugins and keymaps are those of the machine it runs on, and so are the files behind `@`.
+A thread looks like a session of `makima`, with the commands, permissions and plugin windows you know. Plugins and keymaps are those of the machine it runs on, and so are the files behind `@`. `!` runs a shell command there, `/btw` asks something beside the conversation, and `/login` logs that machine in.
 
 | Key | |
 |---|---|
 | `Alt+Q` | Back to the threads. Whatever the thread does goes on |
+| `Esc` twice | Go back to an earlier prompt, when the agent rests |
+| `Ctrl+T` | Show the plan, or hide it |
+| `Ctrl+O` | Edit the plan |
+| `Ctrl+F` | Search in the thread |
 | `Shift` + mouse wheel | Moves a plugin window sideways that is wider than your terminal |
 | `Ctrl+C` | As always: clears the input, cancels the turn, and with nothing left to do goes back to the threads |
+
+The web client and the Android app can do the same. **Go back** and **Plan** are buttons in the browser, and in the menu of the thread in the app. To search, use the search of the browser. The app has none.
+
+A few things are different from a session:
+
+- **A plan starts with the context it was written in.** A session can also clear the context first. A thread cannot, because that begins a new session, and a thread is one session for good. Start a new thread and give it the plan instead.
+- **The output of `!` is gone once you leave the thread.** The agent still knows it, unless you wrote `!!`.
+- **The splash stands still**, because each of its frames would have to cross the network.
+- **The list of models** has no recent ones on top. Thinking has a menu of its own.
+- **`/theme` is for the TUI.** The other two have their own look.
+- **`/trust` has nothing to do.** A thread has no question about trust.
 
 Several of your machines can look at one thread. A permission or a question shows up on all of them, and the first answer counts. The others see who gave it, as in `answered on laptop`.
 
@@ -135,7 +150,7 @@ Hints at the bottom show the keys of each list. `1` to `4` or `Tab` switch betwe
 - **Machines**. `r` revokes one for good, for example a stolen laptop or a lost phone. It tells you first which others go with it: every machine that you only know through it. `Space` keeps one of them. It also lists what the revoked machines had revoked themselves, and `Space` lets one of those back in. The list changes with what you choose, and what it says is what happens. If the machine you sit at would be out itself by this, for example because you keep one that had revoked it, nothing is changed and makima says why. If another machine had revoked the one you sit at and you undo that, what yours had revoked before counts again, and the list does not name it.
 - **Plugins** of this machine's daemon, with what is wrong with them. See [ukai Plugins](/docs/ukai-plugins/).
 
-If you leave a thread before the message you just sent has arrived, it waits as the draft of that thread, with its images. A file that you edit in a thread while the connection breaks is saved once it is back. If that is not possible any more, makima tells you which file it was and where your text is. When you open that same file again in that thread, the editor has your text, and nothing is saved until you save it there.
+You can leave a thread right after you sent a message: it still goes out. If the connection breaks first, the message comes back into the input, and makima says that it may have arrived. What you typed but did not send is there again when you come back to the thread, also after you closed the TUI or the page, and in other tabs of the same browser. Images that you attached are there until you close the TUI or the page. A file that you edit in a thread while the connection breaks is saved once it is back. If it cannot be saved, makima shows you your text.
 
 If the folder of a thread is gone, you can still open the thread and read it, but nothing can run there. The thread says what helps: `l` if you moved the project, `c` to copy it again. After that it goes on where it stopped.
 
@@ -207,7 +222,7 @@ There is also an app for Android. It is an experiment, and you [build it yoursel
 
 ## Good to know
 
-- `ui` settings in `init.lua` do not count here, because this TUI runs no plugins of its own. The theme is the one you picked last with `/theme` in `makima`.
+- `ui` settings in `init.lua` do not count here, because this TUI runs no plugins of its own. The theme is the one you picked last with `/theme`, here or in `makima`.
 - "no provider configured on desk" means that nobody logged in there yet: run `makima auth login` on that machine.
 - Hand a running `makima` session to the daemon with [`/rc`](/docs/cli/#hand-a-session-to-the-daemon-with-rc), and it shows up as a thread. On the machine that runs a thread, `makima -c <ID>`, `makima -l` and the session picker open it in the makima TUI too.
 - Everything here also works from [scripts](/docs/cli/#threads-on-any-machine).

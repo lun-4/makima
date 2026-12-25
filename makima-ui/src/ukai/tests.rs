@@ -1,22 +1,33 @@
 //! What the screens show and what their keys do, without a daemon.
 
+use std::sync::Arc;
+
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
-use makima_agent::test_util::{HANG_GUARD, poll_until};
+use makima_storage::now_millis;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use serde_json::{Value, json};
 use test_case::test_case;
-use ukai_client::ClientError;
-use ukai_protocol::{
-    Ask, CopyInfo, CopyPlan, EntryInfo, EntryState, Invitation, MachineChoice, Message, ModelInfo,
-    NodeInfo, Place, Placement, ProjectInfo, Request, RevocationImpact, Route, ThreadInfo,
-    ThreadState, TransferState,
+use ukai_core_host::view::{
+    self, Ask, Contact, Copying, Dialog, DialogField, DialogKind, DialogOption, Draft, Fate, Item,
+    Machine, MachineChoice, Model, NewThread, Notice, Place, Placement, Project, ProjectCopy,
+    Queued, Revocation, StartQuestion, Status, Thread, ThreadLink, ThreadPart, ThreadState,
+    Waiting,
 };
+use ukai_core_host::{
+    Action, ComposeAction, DialogAction, NewThreadAction, PermissionChoice, QuestionId,
+    RevokeAction, SourceAnswer, ThreadAction, Time, View, Written,
+};
+use ukai_protocol::{CopyPlan, EntryInfo, EntryState, Invitation, PluginsInfo};
 
-use super::compose::{Compose, Field, NO_PROJECT, Wish};
-use super::daemon::{Contact, World, telling};
-use super::home::{ASKING_MODELS_AGAIN, Answer, DAEMON_LOST, Go, Home, LOOKING, NO_DAEMON};
-use super::parts::{Decided, Fate, Revocation, percent};
+use crate::theme::InMemoryThemesProvider;
+
+use super::compose::NO_PROJECT;
+use super::home::{ASKING_MODELS, Answer, DAEMON_LOST, Go, Home, LOOKING, NO_DAEMON};
+use super::parts::percent;
 use super::qr::qr_lines;
+use super::shell::Shell;
+use super::world::World;
 
 const DESK: &str = "desk-id";
 const LAPTOP: &str = "laptop-id";
@@ -25,59 +36,68 @@ const FOLDER: &str = "/work/shop";
 const WARNING: &str = "git is missing there";
 const QUESTION: &str = "more than 1 GiB";
 const OPENS: &str = "Starting the thread";
+const REASON: &str = "the disk is full";
+const MESSAGE: &str = "hello there";
+const PROMPT_THREAD: &str = "_ukai/threads/prompt";
+const PLAN_COPY: &str = "_ukai/transfer/plan";
+const DIALOG: u32 = 4;
 const SMALL: (u16, u16) = (80, 24);
 const BIG: (u16, u16) = (200, 60);
 
-fn node(id: &str, name: &str, this: bool, online: bool) -> NodeInfo {
-    NodeInfo {
+fn machine(id: &str, name: &str, answers: bool) -> Machine {
+    Machine {
         id: id.to_owned(),
         name: name.to_owned(),
-        online,
-        this,
-        client_only: false,
+        is_online: true,
+        is_client: false,
+        answers,
+        is_this_device: false,
     }
 }
 
-fn place(machine: &str, path: &str) -> Place {
-    Place {
-        machine: machine.to_owned(),
-        path: path.to_owned(),
-    }
-}
-
-fn thread(id: &str, title: &str, machine: &str, state: ThreadState) -> ThreadInfo {
-    ThreadInfo {
+fn thread(id: &str, title: &str, machine: &str, state: ThreadState) -> Thread {
+    Thread {
         id: id.to_owned(),
         machine: machine.to_owned(),
         project: Some(SHOP.to_owned()),
-        cwd: FOLDER.to_owned(),
         title: title.to_owned(),
-        updated_at: 0,
+        cwd: FOLDER.to_owned(),
+        updated_at: Time(0),
         state,
-        attached: 0,
+        is_online: true,
+        is_read_only: false,
         jobs: 0,
-        online: true,
-        folder_missing: false,
+    }
+}
+
+fn copy(machine: &str, path: &str) -> ProjectCopy {
+    ProjectCopy {
+        machine: machine.to_owned(),
+        path: path.to_owned(),
+        from: DESK.to_owned(),
+        copied_at: Time(0),
+        is_made_by_ukai: true,
     }
 }
 
 fn world() -> World {
     World {
-        contact: Contact::Up,
-        nodes: vec![
-            node(LAPTOP, "laptop", true, true),
-            node(DESK, "desk", false, true),
+        contact: Contact::Connected {
+            machine: LAPTOP.to_owned(),
+            is_direct: true,
+        },
+        was_connected: true,
+        machines: vec![
+            machine(LAPTOP, "laptop", true),
+            machine(DESK, "desk", false),
         ],
-        projects: vec![ProjectInfo {
+        projects: vec![Project {
             id: SHOP.to_owned(),
             name: "shop".to_owned(),
-            primary: place(DESK, FOLDER),
-            copies: vec![CopyInfo {
-                place: place(LAPTOP, "/copies/shop"),
-                copied_at_ms: 0,
-                from: DESK.to_owned(),
-                created_by_ukai: true,
-            }],
+            machine: DESK.to_owned(),
+            path: FOLDER.to_owned(),
+            copies: vec![copy(LAPTOP, "/copies/shop")],
+            copying: Vec::new(),
             missing: Vec::new(),
         }],
         threads: vec![
@@ -86,9 +106,7 @@ fn world() -> World {
                 "two",
                 "rename things",
                 LAPTOP,
-                ThreadState::Waiting {
-                    on: Ask::Permission,
-                },
+                ThreadState::WaitsForPermission,
             ),
         ],
         ..World::default()
@@ -101,10 +119,60 @@ struct Screen {
 
 impl Screen {
     fn of(world: World) -> Self {
-        let (daemon, heard) = telling(world);
+        Self::at(FOLDER, world)
+    }
+
+    fn at(cwd: &str, world: World) -> Self {
+        let themes = Arc::new(InMemoryThemesProvider::bundled());
         Self {
-            home: Home::new(daemon, heard, FOLDER.into()),
+            home: Home::new(Shell::played(world), themes, cwd.into()),
         }
+    }
+
+    /// The core shows something.
+    fn show(&mut self, view: View) {
+        self.home.shell().show(view);
+        self.home.catch_up();
+    }
+
+    fn form(&mut self, form: &NewThread) {
+        self.show(View::NewThread(Some(form.clone())));
+    }
+
+    /// What the core was told since the last look.
+    fn acted(&mut self) -> Vec<Action> {
+        self.home.shell().take_acted()
+    }
+
+    /// What the form was told since the last look.
+    fn chosen(&mut self) -> Vec<NewThreadAction> {
+        let acted = self.acted().into_iter();
+        let acts = acted.filter_map(|action| match action {
+            Action::NewThread(act) => Some(act),
+            _ => None,
+        });
+        acts.collect()
+    }
+
+    /// The one question with this method that the daemon was asked, and its parameters.
+    fn asked(&mut self, method: &str) -> (QuestionId, Value) {
+        let mut acted = self.acted().into_iter();
+        let asked = acted.find_map(|action| match action {
+            Action::Ask {
+                question: Some(question),
+                method: asked,
+                params,
+            } if asked == method => Some((question, serde_json::from_str(params.text()).unwrap())),
+            _ => None,
+        });
+        asked.unwrap_or_else(|| panic!("{method} was not asked"))
+    }
+
+    fn answer(&mut self, question: QuestionId, answer: Result<Value, &str>) {
+        let answer = answer.map(|answer| serde_json::from_str(&answer.to_string()).unwrap());
+        let shell = self.home.shell();
+        shell.answer(question, answer.map_err(str::to_owned));
+        self.home.catch_up();
     }
 
     fn key(&mut self, code: KeyCode) -> Option<Go> {
@@ -163,7 +231,7 @@ fn a_thread_shows_its_state_project_and_machine(size: (u16, u16)) {
 #[test_case(ThreadState::Idle, 2 => "2 jobs running")]
 #[test_case(ThreadState::Working, 1 => "working")]
 fn a_thread_says_what_runs_in_the_background(state: ThreadState, jobs: u64) -> String {
-    let thread = ThreadInfo {
+    let thread = Thread {
         jobs,
         ..thread("one", "x", DESK, state)
     };
@@ -171,13 +239,13 @@ fn a_thread_says_what_runs_in_the_background(state: ThreadState, jobs: u64) -> S
 }
 
 #[test_case(ThreadState::Copying { bytes: 1, total: 4 } => "copying 25%")]
-#[test_case(ThreadState::Waiting { on: Ask::Question } => "asks a question")]
+#[test_case(ThreadState::WaitsForAnswer => "asks a question")]
 #[test_case(ThreadState::Resting => "resting")]
 #[test_case(ThreadState::Failed { reason: "disk".to_owned() } => "failed: disk")]
 fn a_thread_says_how_it_is(state: ThreadState) -> String {
     let mut one = thread("one", "", DESK, state);
     let text = super::views::state_of(&one).1;
-    one.online = false;
+    one.is_online = false;
     assert_eq!(super::views::state_of(&one).1, "offline");
     text
 }
@@ -205,37 +273,359 @@ fn a_thread_goes_only_after_a_yes() {
     assert!(!screen.text().contains("Delete the thread?"));
 }
 
-#[test]
-fn a_thread_on_an_offline_machine_does_not_open() {
-    let mut world = world();
-    world.nodes[1].online = false;
-    world.threads[0].online = false;
-    let mut screen = Screen::of(world);
-    assert!(screen.row("fix the tests").contains("offline"));
+/// The thread at the top of the list, on screen and ready.
+fn opened() -> Screen {
+    let mut screen = Screen::of(world());
     screen.key(KeyCode::Enter);
-    assert!(screen.text().contains("desk is offline"));
+    let thread = "one".to_owned();
+    assert_eq!(screen.acted(), [Action::Open { thread }]);
+    screen.part(ThreadPart::Link(ThreadLink::Ready));
+    screen
 }
 
-#[test_case(Contact::Looking, &[LOOKING] ; "at first")]
+impl Screen {
+    fn part(&mut self, part: ThreadPart) {
+        let thread = "one".to_owned();
+        self.show(View::Thread { thread, part });
+    }
+
+    /// What the thread was told since the last look.
+    fn told(&mut self) -> Vec<ThreadAction> {
+        let acted = self.acted().into_iter();
+        let acts = acted.filter_map(|action| match action {
+            Action::Thread { thread, act } if thread == "one" => Some(act),
+            _ => None,
+        });
+        acts.collect()
+    }
+}
+
+#[test]
+fn a_thread_shows_what_was_said_and_where_it_is() {
+    let mut screen = opened();
+    let items = vec![
+        Item::User {
+            text: "a question".to_owned(),
+            pictures: 0,
+        },
+        Item::Agent {
+            text: "an answer".to_owned(),
+            writer: None,
+        },
+    ];
+    let (total, at) = (2, 0);
+    screen.part(ThreadPart::Items { total, at, items });
+    let shown = screen.text();
+    for text in ["shop on desk", "Alt+Q", "a question", "an answer"] {
+        assert!(shown.contains(text), "{text}: {shown}");
+    }
+    let since = Time(now_millis());
+    let reason = "desk is offline".to_owned();
+    screen.part(ThreadPart::Link(ThreadLink::Lost { since, reason }));
+    let shown = screen.text();
+    assert!(shown.contains("not connected") && shown.contains("desk is offline"));
+    assert!(shown.contains("an answer"), "{shown}");
+}
+
+#[test]
+fn a_message_is_written_and_sent() {
+    let mut screen = opened();
+    let draft = |revision, text: &str| {
+        ThreadPart::Draft(Draft {
+            field: view::Field {
+                revision,
+                text: text.to_owned(),
+                caret: text.len() as u32,
+            },
+            ..Draft::default()
+        })
+    };
+    screen.part(draft(1, ""));
+    screen.keys("hi");
+    let written = |text: &str| {
+        ThreadAction::Compose(ComposeAction::Write(Written {
+            revision: 1,
+            text: text.to_owned(),
+            caret: text.len() as u32,
+        }))
+    };
+    assert_eq!(screen.told(), [written("h"), written("hi")]);
+    screen.key(KeyCode::Enter);
+    assert_eq!(screen.told(), [ThreadAction::Compose(ComposeAction::Send)]);
+    screen.part(draft(2, ""));
+    screen.key(KeyCode::Up);
+    let recall = ComposeAction::Recall { is_older: true };
+    assert_eq!(screen.told(), [ThreadAction::Compose(recall)]);
+}
+
+#[test_case("y", PermissionChoice::AllowOnce)]
+#[test_case("sy", PermissionChoice::AllowThread)]
+#[test_case("ay", PermissionChoice::AllowProject)]
+#[test_case("Ay", PermissionChoice::AllowAlways)]
+#[test_case("dy", PermissionChoice::DenyProject)]
+#[test_case("Dy", PermissionChoice::DenyAlways)]
+fn a_permission_is_given(keys: &str, choice: PermissionChoice) {
+    let mut screen = opened();
+    screen.part(ThreadPart::Asks(vec![Ask::Permission {
+        id: "ask".to_owned(),
+        from: None,
+        tool: "bash".to_owned(),
+        scope: "rm -r *".to_owned(),
+        choices: Vec::new(),
+    }]));
+    let shown = screen.text();
+    assert!(shown.contains("Permission Required") && shown.contains("rm -r *"));
+    screen.keys(keys);
+    let ask = "ask".to_owned();
+    assert_eq!(screen.told(), [ThreadAction::Permit { ask, choice }]);
+}
+
+fn dialog(kind: DialogKind, options: &[&str]) -> Dialog {
+    let options = options.iter().map(|label| DialogOption {
+        label: (*label).to_owned(),
+        detail: None,
+        section: None,
+        is_on: None,
+    });
+    Dialog {
+        id: DIALOG,
+        kind,
+        title: "What now?".to_owned(),
+        text: "read this".to_owned(),
+        url: None,
+        field: None,
+        options: options.collect(),
+        is_waiting: false,
+    }
+}
+
+fn in_dialog(act: DialogAction) -> ThreadAction {
+    ThreadAction::Dialog { id: DIALOG, act }
+}
+
+#[test_case(DialogKind::Rewind ; "above_everything")]
+#[test_case(DialogKind::Plan ; "below_the_conversation")]
+fn a_dialog_is_read_and_chosen_from(kind: DialogKind) {
+    let mut screen = opened();
+    screen.part(ThreadPart::Dialog(Some(dialog(kind, &["one", "other"]))));
+    let shown = screen.draw(BIG).join("\n");
+    for text in ["What now?", "read this", "one", "other"] {
+        assert!(shown.contains(text), "{text}: {shown}");
+    }
+    screen.told();
+    screen.key(KeyCode::Down);
+    screen.key(KeyCode::Enter);
+    let choose = in_dialog(DialogAction::Choose { option: 1 });
+    assert_eq!(screen.told(), [choose]);
+    screen.key(KeyCode::Esc);
+    assert_eq!(screen.told(), [in_dialog(DialogAction::Close)]);
+    screen.part(ThreadPart::Dialog(None));
+    assert!(!screen.text().contains("What now?"));
+}
+
+#[test]
+fn a_secret_is_not_seen_while_it_is_typed() {
+    let mut screen = opened();
+    let field = Some(DialogField {
+        prompt: "API key".to_owned(),
+        text: String::new(),
+        is_secret: true,
+    });
+    screen.part(ThreadPart::Dialog(Some(Dialog {
+        field,
+        ..dialog(DialogKind::Login, &[])
+    })));
+    screen.keys("hush");
+    let shown = screen.text();
+    assert!(shown.contains("API key") && shown.contains("****"));
+    assert!(!shown.contains("hush"), "{shown}");
+    screen.told();
+    screen.key(KeyCode::Enter);
+    let text = "hush".to_owned();
+    assert_eq!(screen.told(), [in_dialog(DialogAction::Write { text })]);
+}
+
+fn said(texts: &[&str]) -> ThreadPart {
+    let items = texts.iter().map(|text| Item::User {
+        text: (*text).to_owned(),
+        pictures: 0,
+    });
+    ThreadPart::Items {
+        total: texts.len() as u32,
+        at: 0,
+        items: items.collect(),
+    }
+}
+
+#[test]
+fn the_second_escape_goes_back() {
+    let mut screen = opened();
+    screen.part(said(&["a question"]));
+    screen.key(KeyCode::Esc);
+    assert!(screen.told().is_empty());
+    assert!(screen.text().contains("again to rewind"));
+    screen.key(KeyCode::Esc);
+    assert_eq!(screen.told(), [ThreadAction::Rewind]);
+}
+
+#[test]
+fn what_was_said_is_searched() {
+    let mut screen = opened();
+    screen.part(said(&["about apples", "about pears"]));
+    screen.text();
+    let search = KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL);
+    screen.home.handle(Event::Key(search));
+    screen.keys("pears");
+    let rows = screen.draw(SMALL);
+    let found = rows
+        .iter()
+        .filter(|row| row.contains("about pears"))
+        .count();
+    let other = rows
+        .iter()
+        .filter(|row| row.contains("about apples"))
+        .count();
+    assert!(found > other, "{rows:#?}");
+    screen.key(KeyCode::Enter);
+    assert!(!screen.text().contains(" Search "));
+}
+
+/// The worker draws it, and says it again once something was said.
+#[test]
+fn an_empty_thread_has_a_splash() {
+    let mut screen = opened();
+    screen.draw(SMALL);
+    screen.home.drawn();
+    let events = |screen: &mut Screen| {
+        let acts = screen.told().into_iter().filter_map(|act| match act {
+            ThreadAction::Surface { name, event, .. } if name == "splash" => {
+                let event: Value = serde_json::from_str(event.text()).unwrap();
+                event["type"].as_str().map(str::to_owned)
+            }
+            _ => None,
+        });
+        acts.collect::<Vec<_>>()
+    };
+    assert_eq!(events(&mut screen), ["show"]);
+    let state = json!({ "version": 1, "lines": [{ "spans": [{ "text": "welcome" }] }] });
+    screen.part(ThreadPart::Surface(view::Surface {
+        name: "splash".to_owned(),
+        id: 0,
+        state: serde_json::from_str(&state.to_string()).ok(),
+    }));
+    assert!(screen.text().contains("welcome"));
+    screen.part(said(&["a question"]));
+    screen.draw(SMALL);
+    screen.home.drawn();
+    assert_eq!(events(&mut screen), ["hide"]);
+}
+
+#[test]
+fn a_question_is_answered() {
+    let mut screen = opened();
+    let option = |label: &str| view::QuestionOption {
+        label: label.to_owned(),
+        description: None,
+    };
+    screen.part(ThreadPart::Asks(vec![Ask::Question {
+        id: "ask".to_owned(),
+        from: None,
+        questions: vec![view::Question {
+            text: "Which way?".to_owned(),
+            takes_many: false,
+            options: vec![option("left"), option("right")],
+        }],
+    }]));
+    assert!(screen.text().contains("Which way?"));
+    screen.key(KeyCode::Down);
+    screen.key(KeyCode::Enter);
+    let ask = "ask".to_owned();
+    let answers = Some(vec![vec!["right".to_owned()]]);
+    assert_eq!(screen.told(), [ThreadAction::Answer { ask, answers }]);
+}
+
+#[test]
+fn what_waits_can_be_deleted_and_edited() {
+    let mut screen = opened();
+    let queued = ["first", "second"].map(|text| Queued {
+        id: text.to_owned(),
+        text: text.to_owned(),
+        pictures: 0,
+        goes_in: Some("goes in later".to_owned()),
+    });
+    screen.part(ThreadPart::Waiting(Waiting {
+        sending: Vec::new(),
+        queued: queued.into(),
+    }));
+    assert!(screen.row("first").contains("goes in later"));
+    screen.keys("/queue");
+    screen.key(KeyCode::Enter);
+    assert!(screen.text().contains("e to edit"));
+    screen.told();
+    screen.key(KeyCode::Down);
+    screen.keys("e");
+    let id = "second".to_owned();
+    assert_eq!(screen.told(), [ThreadAction::EditQueued { id }]);
+    assert!(!screen.text().contains("e to edit"));
+}
+
+/// The first key would otherwise leave a thread that works.
+#[test_case(true, ThreadAction::Stop, 1 ; "that works")]
+#[test_case(false, ThreadAction::Stop, 0 ; "that rests")]
+fn an_interrupt_stops_a_thread_first(is_working: bool, act: ThreadAction, stops: usize) {
+    let mut screen = opened();
+    screen.part(ThreadPart::Status(Status {
+        is_working,
+        failure: None,
+    }));
+    let interrupt = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    screen.home.handle(Event::Key(interrupt));
+    let acted = screen.acted();
+    let stop = |action: &&Action| matches!(action, Action::Thread { act: it, .. } if *it == act);
+    assert_eq!(acted.iter().filter(stop).count(), stops);
+    let is_left = matches!(acted.last(), Some(Action::Leave { .. }));
+    assert_eq!(is_left, !is_working);
+}
+
+#[test]
+fn a_thread_without_its_folder_says_what_brings_it_back() {
+    let mut world = world();
+    world.threads[0].is_read_only = true;
+    let mut screen = Screen::of(world);
+    screen.key(KeyCode::Enter);
+    screen.part(ThreadPart::Link(ThreadLink::ReadOnly));
+    let shown = screen.draw(BIG).join("\n");
+    assert!(shown.contains("Press l to say where it is now"), "{shown}");
+    screen.keys("l");
+    assert!(screen.text().contains("Its new folder there"));
+}
+
+fn lost(reason: &str) -> Contact {
+    Contact::Lost {
+        since: Time(now_millis()),
+        reason: reason.to_owned(),
+    }
+}
+
+#[test_case(Contact::Connecting, false, &[LOOKING] ; "at first")]
 #[test_case(
-    Contact::None("no ukai daemon runs; start one".to_owned()),
+    lost("no ukai daemon runs; start one"), false,
     &[NO_DAEMON, "No ukai daemon runs; start one"] ; "none"
 )]
-#[test_case(
-    Contact::Lost { since: std::time::Instant::now(), reason: "closed".to_owned() },
-    &[DAEMON_LOST, "closed", "makima daemon"] ; "lost"
-)]
-fn without_a_daemon_there_is_one_page(contact: Contact, expected: &[&str]) {
-    let mut world = world();
-    world.contact = contact;
-    let mut screen = Screen::of(world);
+#[test_case(lost("closed"), true, &[DAEMON_LOST, "closed", "makima daemon"] ; "gone")]
+fn without_a_daemon_there_is_one_page(contact: Contact, was_connected: bool, expected: &[&str]) {
+    let mut screen = Screen::of(World {
+        contact,
+        was_connected,
+        ..world()
+    });
     let shown = screen.text();
     for text in expected {
         assert!(shown.contains(text), "{text}: {shown}");
     }
     assert!(!shown.contains("fix the tests"));
     screen.keys("n");
-    assert!(screen.text().contains(expected[0]), "no key leads away");
+    assert!(screen.acted().is_empty(), "no key leads away");
     assert!(matches!(screen.key(KeyCode::Char('q')), Some(Go::Quit)));
 }
 
@@ -243,10 +633,11 @@ fn without_a_daemon_there_is_one_page(contact: Contact, expected: &[&str]) {
 fn a_project_shows_where_it_is_and_what_is_gone() {
     let mut world = world();
     world.projects[0].missing = vec![LAPTOP.to_owned()];
-    let coming = TransferState::Copying { bytes: 1, total: 2 };
-    world
-        .copies
-        .insert((SHOP.to_owned(), "tablet-id".to_owned()), coming);
+    world.projects[0].copying = vec![Copying {
+        machine: "tablet-id".to_owned(),
+        bytes: 1,
+        total: 2,
+    }];
     let mut screen = Screen::of(world);
     screen.key(KeyCode::Char('2'));
     let primary = screen.row("primary");
@@ -266,52 +657,57 @@ fn a_selected_copy_says_where_it_came_from() {
     assert!(about.contains("laptop:/copies/shop · copied "), "{about}");
 }
 
+fn revocation(fates: &[(&str, bool)], is_asking: bool) -> View {
+    let fates = fates.iter().map(|(key, is_kept)| Fate {
+        key: (*key).to_owned(),
+        label: format!("Keep {key}"),
+        is_kept: *is_kept,
+    });
+    View::Revocation(Some(Revocation {
+        machine: DESK.to_owned(),
+        name: "desk".to_owned(),
+        fates: fates.collect(),
+        is_asking,
+    }))
+}
+
+fn revoke(act: RevokeAction) -> Vec<Action> {
+    vec![Action::Revoke(act)]
+}
+
 #[test]
 fn a_revocation_asks_what_happens_to_the_others() {
     let mut screen = Screen::of(world());
-    screen.home.take(Answer::Impact {
-        node: "stolen".to_owned(),
-        decided: Decided::default(),
-        impact: RevocationImpact {
-            introduced: vec![DESK.to_owned()],
-            revoked: vec!["tablet".to_owned()],
-        },
-    });
-    assert!(screen.row("is revoked too").contains("desk"));
-    assert!(screen.row("stays out").contains("tablet"));
-    screen.keys(" ");
+    screen.show(revocation(&[("tablet", false), ("camera", true)], false));
+    let shown = screen.text();
+    assert!(shown.contains("Revoke desk?"), "{shown}");
+    assert!(shown.contains("Keep tablet") && shown.contains("Keep camera"));
     screen.key(KeyCode::Down);
     screen.keys(" ");
-    let shown = screen.text();
-    assert!(!shown.contains("is revoked too"), "{shown}");
-    assert!(screen.row("comes back").contains("tablet"));
-    screen.key(KeyCode::Enter);
-    assert!(
-        screen.text().contains("comes back"),
-        "sent before it was all known"
+    let key = "camera".to_owned();
+    let is_kept = false;
+    assert_eq!(
+        screen.acted(),
+        revoke(RevokeAction::Choose { key, is_kept })
     );
-
-    // With the desk kept, somebody else turns up. An answer about another choice comes too late.
-    let decided = Decided {
-        kept: vec![DESK.to_owned()],
-        declined: vec!["tablet".to_owned()],
-    };
-    for (decided, revoked) in [(Decided::default(), "late"), (decided, "camera")] {
-        screen.home.take(Answer::Impact {
-            node: "stolen".to_owned(),
-            decided,
-            impact: RevocationImpact {
-                introduced: vec![DESK.to_owned()],
-                revoked: vec!["tablet".to_owned(), revoked.to_owned()],
-            },
-        });
-    }
-    assert!(!screen.text().contains("late"));
-    assert!(screen.row("stays out").contains("camera"));
-    assert!(screen.row("comes back").contains("tablet"));
-    assert!(screen.row("stays ").contains("desk"));
+    screen.show(revocation(&[("tablet", false), ("camera", false)], true));
+    assert!(screen.text().contains("Asking what that changes"));
     screen.key(KeyCode::Enter);
-    assert!(!screen.text().contains("comes back"));
+    assert_eq!(screen.acted(), revoke(RevokeAction::Confirm));
+    screen.show(View::Revocation(None));
+    assert!(!screen.text().contains("Revoke desk?"));
+}
+
+#[test_case(KeyCode::Char('y'), RevokeAction::Confirm)]
+#[test_case(KeyCode::Char('n'), RevokeAction::Close)]
+#[test_case(KeyCode::Esc, RevokeAction::Close)]
+fn a_revocation_without_consequences_only_asks_for_a_yes(key: KeyCode, expected: RevokeAction) {
+    let mut screen = Screen::of(world());
+    screen.show(revocation(&[], false));
+    let asked = screen.text();
+    assert!(asked.contains("Revoke this machine?") && !asked.contains("Space"));
+    screen.key(key);
+    assert_eq!(screen.acted(), revoke(expected));
 }
 
 #[test_case(BIG, true ; "big")]
@@ -339,49 +735,6 @@ fn a_device_is_added_with_a_code_or_with_its_text(size: (u16, u16), has_room: bo
 }
 
 #[test]
-fn a_revocation_without_consequences_only_asks_for_a_yes() {
-    let mut screen = Screen::of(world());
-    screen.home.take(Answer::Impact {
-        node: DESK.to_owned(),
-        decided: Decided::default(),
-        impact: RevocationImpact {
-            introduced: Vec::new(),
-            revoked: Vec::new(),
-        },
-    });
-    let asked = screen.text();
-    assert!(asked.contains("Revoke this machine?") && !asked.contains("Space"));
-}
-
-#[test_case(false, &[], &[] ; "by default")]
-#[test_case(true, &["friend"], &["foe"] ; "toggled")]
-fn a_revocation_sends_what_was_decided(toggles: bool, kept: &[&str], declined: &[&str]) {
-    let fate = |node: &str, was_let_in: bool| Fate {
-        node: node.to_owned(),
-        name: node.to_owned(),
-        was_let_in,
-        kept: !was_let_in,
-    };
-    let fates = vec![fate("friend", true), fate("foe", false)];
-    let mut revocation = Revocation::new("stolen".to_owned(), "stolen", fates);
-    if toggles {
-        for code in [KeyCode::Char(' '), KeyCode::Down, KeyCode::Char(' ')] {
-            revocation.handle_key(code.into());
-        }
-    }
-    let Request::RevokeNode {
-        keep_nodes,
-        decline_revocations,
-        ..
-    } = revocation.request()
-    else {
-        panic!("another request");
-    };
-    assert_eq!(keep_nodes, kept);
-    assert_eq!(decline_revocations, declined);
-}
-
-#[test]
 fn removing_a_copy_names_the_folder_that_goes() {
     let mut screen = Screen::of(world());
     screen.key(KeyCode::Char('2'));
@@ -398,24 +751,26 @@ fn removing_a_copy_names_the_folder_that_goes() {
 #[test_case("/copies/shop/src", false ; "inside of a copy")]
 #[test_case("/", false ; "root")]
 fn an_unknown_folder_is_offered(cwd: &str, offered: bool) {
-    let (daemon, heard) = telling(world());
-    let mut screen = Screen {
-        home: Home::new(daemon, heard, cwd.into()),
-    };
+    let mut screen = Screen::at(cwd, world());
     assert_eq!(screen.text().contains("is not a project yet"), offered);
+}
+
+fn plugins(entries: Vec<EntryInfo>) -> Answer {
+    let problem = None;
+    Answer::Plugins(Ok(PluginsInfo { entries, problem }))
 }
 
 #[test]
 fn a_plugin_shows_what_is_wrong_with_it() {
-    let mut world = world();
-    world.plugins.entries = vec![EntryInfo {
+    let mut screen = Screen::of(world());
+    let entries = vec![EntryInfo {
         path: "group/child".to_owned(),
         package: "mine".to_owned(),
         state: EntryState::Failed,
         released: false,
         diagnostic: Some("line one\nline two".to_owned()),
     }];
-    let mut screen = Screen::of(world);
+    screen.home.take(plugins(entries));
     screen.key(KeyCode::Char('4'));
     assert!(screen.row("group/child").contains("failed"));
     screen.key(KeyCode::Enter);
@@ -427,196 +782,303 @@ fn a_plugin_shows_what_is_wrong_with_it() {
 #[test_case(EntryState::Unloading, "stopping")]
 #[test_case(EntryState::Quarantined, "quarantined")]
 fn a_plugin_has_the_state_that_the_command_line_shows(state: EntryState, expected: &str) {
-    let mut world = world();
-    world.plugins.entries = vec![EntryInfo {
+    let mut screen = Screen::of(world());
+    let entries = vec![EntryInfo {
         path: "group/child".to_owned(),
         package: "mine".to_owned(),
         state,
         released: false,
         diagnostic: None,
     }];
-    let mut screen = Screen::of(world);
+    screen.home.take(plugins(entries));
     screen.key(KeyCode::Char('4'));
     assert!(screen.row("group/child").contains(expected));
 }
 
-fn route(machine: &str, place: Placement) -> Route {
-    Route {
-        text: String::new(),
+fn form(placement: Placement) -> NewThread {
+    NewThread {
         project: Some(SHOP.to_owned()),
-        machine: machine.to_owned(),
-        machine_chosen: false,
-        warning: None,
+        machine: Some(DESK.to_owned()),
         machines: vec![MachineChoice {
-            machine: machine.to_owned(),
-            name: machine.to_owned(),
-            place,
+            machine: DESK.to_owned(),
+            name: "desk".to_owned(),
+            placement,
         }],
+        ..NewThread::default()
     }
 }
 
-fn plan(bytes: u64) -> CopyPlan {
-    CopyPlan {
+fn plan(confirm: Option<&str>) -> Value {
+    json!(CopyPlan {
         from: DESK.to_owned(),
         path: "/copies/shop".to_owned(),
         files: 1,
-        bytes,
+        bytes: 1,
         warnings: vec![WARNING.to_owned()],
-        confirm: None,
-    }
+        confirm: confirm.map(str::to_owned),
+    })
 }
 
-fn typed(form: &mut Compose, text: &str, world: &World) -> Option<Wish> {
-    let keys = text.chars();
-    let mut wish = None;
-    for key in keys {
-        let key = KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE);
-        wish = form.handle_key(key, world).or(wish);
-    }
-    wish
+fn written(revision: u32, text: &str, caret: u32) -> NewThreadAction {
+    NewThreadAction::Write(Written {
+        revision,
+        text: text.to_owned(),
+        caret,
+    })
 }
 
-fn shown(form: &mut Compose, world: &World) -> String {
-    let mut terminal = Terminal::new(TestBackend::new(SMALL.0, SMALL.1)).unwrap();
-    terminal
-        .draw(|frame| form.draw(frame, frame.area(), world))
-        .unwrap();
-    crate::components::buffer_text(terminal.backend().buffer())
-}
-
-fn press(form: &mut Compose, code: KeyCode, world: &World) -> Option<Wish> {
-    form.handle_key(KeyEvent::new(code, KeyModifiers::NONE), world)
-}
-
-/// A mention is a choice: it leaves the message once it is whole.
 #[test]
-fn a_mention_leaves_the_text_and_asks_the_daemon() {
-    let world = world();
-    let mut form = Compose::new(None);
-    let wish = typed(&mut form, "fix @project:shop it", &world);
-    let Some(Wish::Route(message)) = wish else {
-        panic!("{wish:?}");
-    };
-    assert_eq!(message.text, "@project:shop");
-    form.take_route(route(DESK, Placement::Primary));
-    let wish = press(&mut form, KeyCode::Enter, &world);
-    let expected = Message {
-        text: "fix it".to_owned(),
-        project: Some(SHOP.to_owned()),
-        machine: None,
-        machine_chosen: false,
-    };
-    assert_eq!(wish, Some(Wish::Start(expected)));
+fn a_form_starts_on_the_project_of_the_folder() {
+    let mut screen = Screen::at("/copies/shop/src", world());
+    screen.keys("n");
+    let project = Some(SHOP.to_owned());
+    assert_eq!(screen.chosen(), [NewThreadAction::Open { project }]);
+    screen.form(&form(Placement::Primary));
+    let shown = screen.text();
+    assert!(
+        shown.contains("shop ▾") && !shown.contains(NO_PROJECT),
+        "{shown}"
+    );
 }
 
-/// The daemon was asked already where the message goes.
+/// Both write into the field, and the core goes first.
 #[test]
-fn nothing_is_pasted_while_a_thread_starts() {
-    let world = world();
-    let mut form = Compose::new(None);
-    typed(&mut form, "go", &world);
-    let wish = press(&mut form, KeyCode::Enter, &world);
-    assert!(matches!(wish, Some(Wish::Start(_))));
-    assert_eq!(form.paste("later @project:shop ", &world), None);
-    assert!(!shown(&mut form, &world).contains("later"));
+fn the_core_replaces_the_text_only_with_a_new_revision() {
+    let mut screen = Screen::of(world());
+    let mut form = form(Placement::Primary);
+    form.field = view::Field {
+        revision: 1,
+        text: "é!".to_owned(),
+        caret: 1,
+    };
+    screen.form(&form);
+    screen.keys("ab");
+    assert_eq!(
+        screen.chosen(),
+        [written(1, "éa!", 2), written(1, "éab!", 3)]
+    );
+    form.problem = Some(REASON.to_owned());
+    screen.form(&form);
+    assert!(screen.row("éab!").contains("éab!") && screen.text().contains(REASON));
+
+    form.field = view::Field {
+        revision: 2,
+        text: "short".to_owned(),
+        caret: 5,
+    };
+    screen.form(&form);
+    screen.keys("er");
+    let shown = screen.text();
+    assert!(
+        shown.contains("shorter") && !shown.contains("éab"),
+        "{shown}"
+    );
+    assert_eq!(screen.chosen().last(), Some(&written(2, "shorter", 7)));
+    screen.key(KeyCode::Enter);
+    assert_eq!(screen.chosen(), [NewThreadAction::Start]);
 }
 
 #[test]
 fn a_mention_can_be_picked_while_it_is_typed() {
-    let world = world();
-    let mut form = Compose::new(None);
-    assert_eq!(typed(&mut form, "go @des", &world), None);
-    assert!(shown(&mut form, &world).contains("@node:desk"));
-    let wish = press(&mut form, KeyCode::Tab, &world);
-    assert!(matches!(wish, Some(Wish::Route(message)) if message.text == "@node:desk"));
-    assert!(!shown(&mut form, &world).contains("@des"));
-}
-
-#[test_case(Placement::Primary, None => "desk · primary")]
-#[test_case(Placement::HasCopy, None => "desk · has copy")]
-#[test_case(Placement::WillCopy, Some(3 << 20) => "desk · will copy · 3.0 MiB")]
-#[test_case(Placement::Offline, None => "desk · offline")]
-#[test_case(Placement::Scratch, None => "desk ▾")]
-fn the_machine_says_what_it_takes_to_run_there(place: Placement, size: Option<u64>) -> String {
-    let world = world();
-    let mut form = Compose::new(Some(SHOP.to_owned()));
-    form.take_route(route(DESK, place));
-    assert_eq!(form.needs_copy().is_some(), size.is_some());
-    if let Some(size) = size {
-        form.take_plan(SHOP.to_owned(), DESK.to_owned(), Ok(plan(size)));
-    }
-    let shown = shown(&mut form, &world);
-    let from = shown.find("desk").unwrap();
-    let text = shown[from..].split("  ").next().unwrap();
-    text.strip_suffix(" ▾")
-        .filter(|text| *text != "desk")
-        .unwrap_or(text)
-        .trim()
-        .to_owned()
+    let mut screen = Screen::of(world());
+    let mut form = form(Placement::Primary);
+    let choice = |label: &str| view::Choice {
+        label: label.to_owned(),
+        detail: String::new(),
+    };
+    form.choices = vec![choice("@node:desk"), choice("@node:laptop")];
+    screen.form(&form);
+    assert!(screen.text().contains("@node:laptop"));
+    screen.key(KeyCode::Down);
+    screen.key(KeyCode::Tab);
+    assert_eq!(screen.chosen(), [NewThreadAction::Take { choice: 1 }]);
+    screen.key(KeyCode::Esc);
+    assert!(!screen.text().contains("@node:laptop"));
+    assert!(screen.chosen().is_empty(), "only the choices are closed");
+    screen.key(KeyCode::Esc);
+    assert_eq!(screen.chosen(), [NewThreadAction::Close]);
 }
 
 #[test]
-fn every_machine_without_a_copy_says_how_big_it_would_be() {
+fn nothing_is_typed_while_a_thread_starts() {
     let mut screen = Screen::of(world());
-    screen.keys("n");
-    let mut route = route(LAPTOP, Placement::Primary);
-    route
-        .machines
-        .extend([DESK, "tablet"].map(|machine| MachineChoice {
-            machine: machine.to_owned(),
-            name: machine.to_owned(),
-            place: Placement::WillCopy,
-        }));
-    screen.home.take(Answer::Routed {
-        asked: 1,
-        route: Ok(route),
-        starts: false,
-    });
+    let starting = NewThread {
+        is_starting: true,
+        ..form(Placement::Primary)
+    };
+    screen.form(&starting);
+    screen.home.handle(Event::Paste("later".to_owned()));
+    screen.keys("more");
+    assert!(screen.chosen().is_empty());
+    screen.key(KeyCode::Esc);
+    assert_eq!(screen.chosen(), [NewThreadAction::Close]);
+}
+
+#[test_case(Placement::Primary => "desk · primary")]
+#[test_case(Placement::HasCopy => "desk · has copy")]
+#[test_case(Placement::WillCopy { bytes: Some(3 << 20) } => "desk · will copy · 3.0 MiB")]
+#[test_case(Placement::Offline => "desk · offline")]
+#[test_case(Placement::Scratch => "desk")]
+fn the_machine_says_what_it_takes_to_run_there(placement: Placement) -> String {
+    let mut screen = Screen::of(world());
+    screen.form(&form(placement));
+    let row = screen.row(" Machine ");
+    let place = row.split_once("Machine").unwrap().1;
+    place.split_once('▾').unwrap().0.trim().to_owned()
+}
+
+#[test]
+fn an_open_list_of_machines_follows_what_the_core_learns() {
+    let mut screen = Screen::of(world());
+    screen.form(&form(Placement::WillCopy { bytes: None }));
     screen.key(KeyCode::BackTab);
     screen.key(KeyCode::BackTab);
     screen.key(KeyCode::Enter);
-    assert_eq!(screen.text().matches("will copy").count(), 2);
-    screen.home.take(Answer::Planned {
-        project: SHOP.to_owned(),
-        machine: DESK.to_owned(),
-        plan: Ok(plan(3 << 20)),
+    assert!(!screen.text().contains("3.0 MiB"));
+    let bytes = Some(3 << 20);
+    screen.form(&form(Placement::WillCopy { bytes }));
+    assert_eq!(screen.text().matches("will copy · 3.0 MiB").count(), 2);
+    screen.key(KeyCode::Enter);
+    let machine = Some(DESK.to_owned());
+    assert_eq!(screen.chosen(), [NewThreadAction::Machine { machine }]);
+}
+
+/// A machine may take seconds to tell its models.
+#[test]
+fn models_that_come_late_meet_what_was_typed() {
+    let mut screen = Screen::of(world());
+    let mut form = form(Placement::Primary);
+    screen.form(&form);
+    screen.key(KeyCode::BackTab);
+    screen.key(KeyCode::Enter);
+    assert_eq!(
+        screen.chosen(),
+        [NewThreadAction::Models { refresh: false }]
+    );
+    let shown = screen.text();
+    assert!(shown.contains(ASKING_MODELS) && shown.contains("Ctrl+R refresh"));
+    screen.keys("slow");
+    let models = ["mock/fast", "mock/slow"].map(|id| Model {
+        id: id.to_owned(),
+        provider: "mock".to_owned(),
+    });
+    form.models = Some(models.into());
+    screen.form(&form);
+    let shown = screen.text();
+    assert!(
+        shown.contains("mock/slow") && !shown.contains("mock/fast"),
+        "{shown}"
+    );
+    assert!(!shown.contains(ASKING_MODELS));
+
+    let refresh = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
+    screen.home.handle(Event::Key(refresh));
+    assert_eq!(screen.chosen(), [NewThreadAction::Models { refresh: true }]);
+    screen.key(KeyCode::Enter);
+    let model = Some("mock/slow".to_owned());
+    assert_eq!(screen.chosen(), [NewThreadAction::Model { model }]);
+}
+
+#[test_case(KeyCode::Enter, SourceAnswer::Copy ; "yes")]
+#[test_case(KeyCode::Char('n'), SourceAnswer::No ; "no")]
+#[test_case(KeyCode::Esc, SourceAnswer::No ; "closed")]
+fn a_copy_that_a_thread_needs_is_asked_about(key: KeyCode, expected: SourceAnswer) {
+    let mut screen = Screen::of(world());
+    let question = Some(StartQuestion::Copy {
+        from: DESK.to_owned(),
+        files: 7,
+        bytes: 1,
+        warnings: vec![WARNING.to_owned()],
+        question: Some(QUESTION.to_owned()),
+    });
+    screen.form(&NewThread {
+        question,
+        ..form(Placement::Primary)
     });
     let shown = screen.text();
-    assert_eq!(shown.matches("will copy · 3.0 MiB").count(), 2, "{shown}");
-    assert!(!shown.contains(WARNING), "the primary needs no copy");
+    for text in ["7 files", "from desk", WARNING, QUESTION] {
+        assert!(shown.contains(text), "{text}: {shown}");
+    }
+    screen.key(key);
+    assert_eq!(screen.chosen(), [NewThreadAction::Answer(expected)]);
+}
+
+#[test_case(KeyCode::Enter, SourceAnswer::From { machine: LAPTOP.to_owned() } ; "chosen")]
+#[test_case(KeyCode::Esc, SourceAnswer::No ; "closed")]
+fn another_copy_stands_in_for_a_primary_that_is_offline(key: KeyCode, expected: SourceAnswer) {
+    let mut screen = Screen::of(world());
+    let question = Some(StartQuestion::ChooseSource {
+        reason: REASON.to_owned(),
+        copies: vec![copy(LAPTOP, "/copies/shop")],
+    });
+    screen.form(&NewThread {
+        question,
+        ..form(Placement::Primary)
+    });
+    screen.key(key);
+    assert_eq!(screen.chosen(), [NewThreadAction::Answer(expected)]);
+}
+
+#[test]
+fn a_thread_that_started_is_opened() {
+    let mut screen = Screen::of(world());
+    screen.form(&form(Placement::Primary));
+    screen.show(View::NewThread(None));
+    let thread = "new".to_owned();
+    screen.show(View::Go(Place::Thread { thread }));
+    assert!(screen.text().contains(OPENS));
+}
+
+#[test]
+fn a_notice_is_told() {
+    let mut screen = Screen::of(world());
+    screen.show(View::Notice(Notice {
+        text: REASON.to_owned(),
+        is_error: true,
+        thread: None,
+    }));
+    assert!(screen.text().contains(REASON));
+}
+
+/// The copy to the laptop is gone, and made again.
+fn copying(world: World) -> Screen {
+    let mut screen = Screen::of(world);
+    screen.keys("2");
+    screen.key(KeyCode::Down);
+    screen.key(KeyCode::Down);
+    screen.keys("c");
+    screen
+}
+
+fn without_a_copy() -> World {
+    let mut world = world();
+    world.projects[0].missing = vec![LAPTOP.to_owned()];
+    world
 }
 
 #[test]
 fn a_copy_that_needs_no_yes_still_shows_its_warnings() {
-    let mut form = Compose::new(Some(SHOP.to_owned()));
-    form.take_route(route(DESK, Placement::WillCopy));
-    form.take_plan(SHOP.to_owned(), DESK.to_owned(), Ok(plan(1)));
-    assert!(shown(&mut form, &world()).contains(WARNING));
-
-    let mut screen = Screen::of(world());
-    screen.home.take(Answer::Copy {
-        project: SHOP.to_owned(),
-        to: LAPTOP.to_owned(),
-        plan: Ok(plan(1)),
-    });
+    let mut screen = copying(without_a_copy());
+    let (question, asked) = screen.asked(PLAN_COPY);
+    assert_eq!(asked["to"], LAPTOP);
+    screen.answer(question, Ok(plan(None)));
     assert!(screen.text().contains(WARNING));
 }
 
 /// The next key would answer a question that the user has not even seen.
-#[test_case("m" ; "in a prompt")]
-#[test_case("n" ; "in a form")]
-fn a_late_question_waits_until_the_user_is_done_typing(opens: &str) {
-    let mut screen = Screen::of(world());
-    screen.keys(opens);
+#[test_case(false ; "in a prompt")]
+#[test_case(true ; "in a form")]
+fn a_late_question_waits_until_the_user_is_done_typing(in_a_form: bool) {
+    let mut screen = copying(without_a_copy());
+    let (question, _) = screen.asked(PLAN_COPY);
+    screen.keys("1");
+    if in_a_form {
+        screen.form(&form(Placement::Primary));
+    } else {
+        screen.keys("m");
+    }
     screen.keys("hell");
-    screen.home.take(Answer::Copy {
-        project: SHOP.to_owned(),
-        to: LAPTOP.to_owned(),
-        plan: Ok(CopyPlan {
-            confirm: Some(QUESTION.to_owned()),
-            ..plan(1)
-        }),
-    });
+    screen.answer(question, Ok(plan(Some(QUESTION))));
     screen.keys("y");
     let shown = screen.text();
     assert!(
@@ -624,147 +1086,41 @@ fn a_late_question_waits_until_the_user_is_done_typing(opens: &str) {
         "{shown}"
     );
     screen.key(KeyCode::Esc);
+    if in_a_form {
+        screen.show(View::NewThread(None));
+    }
     screen.home.catch_up();
     assert!(screen.text().contains(QUESTION));
 }
 
-fn started(form: u64) -> Answer {
-    Answer::Started {
-        form,
-        thread: "new".to_owned(),
-    }
-}
-
-fn not_started(form: u64) -> Answer {
-    Answer::NotStarted {
-        form,
-        thread: Box::default(),
-        error: ClientError::Closed,
-    }
-}
-
-#[test_case(started, "started" ; "it started")]
-#[test_case(not_started, "did not start" ; "it failed")]
-fn a_start_that_the_user_left_does_not_touch_the_next_form(answer: fn(u64) -> Answer, told: &str) {
-    let mut screen = Screen::of(world());
-    screen.keys("nfirst");
-    screen.key(KeyCode::Enter);
-    screen.key(KeyCode::Esc);
-    screen.keys("nsecond");
-    screen.home.take(answer(1));
+#[test]
+fn a_copy_from_an_offline_primary_asks_for_another_source() {
+    let mut world = without_a_copy();
+    world.machines[1].is_online = false;
+    world.machines.push(machine("tablet-id", "tablet", false));
+    world.projects[0].copies.push(copy("tablet-id", "/shop"));
+    let mut screen = copying(world);
     let shown = screen.text();
-    assert!(shown.contains("second") && shown.contains(told), "{shown}");
-    assert!(!shown.contains(OPENS) && !shown.contains('✖'), "{shown}");
-
-    screen.home.take(not_started(2));
-    assert!(screen.text().contains('✖'));
-    screen.home.take(started(2));
-    assert!(screen.text().contains(OPENS));
+    assert!(shown.contains("desk is offline"), "{shown}");
+    screen.key(KeyCode::Enter);
+    let (_, asked) = screen.asked(PLAN_COPY);
+    assert_eq!(asked["from"], "tablet-id");
 }
 
-/// There is no daemon behind the screen, so nothing arrives.
 #[test]
 fn a_message_that_was_not_sent_is_shown_again() {
     let mut screen = Screen::of(world());
-    screen.keys("mhello there");
+    screen.keys("m");
+    screen.keys(MESSAGE);
     screen.key(KeyCode::Enter);
-    assert!(!screen.text().contains("hello there"));
-    let shown = poll_until(HANG_GUARD, || {
-        screen.home.catch_up();
-        Some(screen.text()).filter(|shown| shown.contains("hello there"))
-    });
-    let shown = smol::block_on(shown).expect("the text came back");
+    assert!(!screen.text().contains(MESSAGE));
+    let (question, asked) = screen.asked(PROMPT_THREAD);
+    assert_eq!(asked["text"], MESSAGE);
+    screen.answer(question, Err(REASON));
+    let shown = screen.text();
+    assert!(shown.contains(MESSAGE), "{shown}");
     assert!(shown.contains("may not have arrived"), "{shown}");
     assert!(shown.contains("copy the command"), "{shown}");
-}
-
-#[test]
-fn the_models_are_asked_for_again_with_a_key() {
-    let mut screen = Screen::of(world());
-    screen.keys("n");
-    screen.key(KeyCode::BackTab);
-    screen.key(KeyCode::Enter);
-    let shown = screen.text();
-    assert!(shown.contains("Ctrl+R refresh"), "{shown}");
-    assert!(!shown.contains(ASKING_MODELS_AGAIN));
-    let refresh = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL);
-    screen.home.handle(Event::Key(refresh));
-    let shown = screen.text();
-    assert!(shown.contains(ASKING_MODELS_AGAIN) && shown.contains("Ctrl+R refresh"));
-}
-
-/// A machine may take seconds to tell its models.
-#[test]
-fn models_that_come_late_meet_what_was_typed() {
-    let answer = |machine: Option<&str>| Answer::Models {
-        machine: machine.map(str::to_owned),
-        models: ["mock/fast", "mock/slow"]
-            .map(|id| ModelInfo {
-                id: id.to_owned(),
-                provider: "mock".to_owned(),
-            })
-            .into(),
-    };
-    let mut screen = Screen::of(world());
-    screen.keys("n");
-    screen.key(KeyCode::BackTab);
-    screen.key(KeyCode::Enter);
-    screen.keys("slow");
-    screen.home.take(answer(Some(DESK)));
-    assert!(!screen.text().contains("mock/"), "of another machine");
-    screen.home.take(answer(None));
-    let text = screen.text();
-    assert!(
-        text.contains("mock/slow") && !text.contains("mock/fast"),
-        "{text}"
-    );
-    screen.key(KeyCode::Enter);
-    assert!(screen.row("Model").contains("mock/slow"));
-
-    screen.home.take(answer(None));
-    assert!(!screen.text().contains("mock/fast"), "nobody asks any more");
-}
-
-/// Another project goes back to its primary, unless the user chose a machine.
-#[test]
-fn a_chosen_machine_outlives_another_project() {
-    let mut form = Compose::new(None);
-    let asked = form.choose(Field::Project, Some(SHOP.to_owned())).unwrap();
-    assert!(!asked.machine_chosen);
-    let mut chosen = route(LAPTOP, Placement::HasCopy);
-    chosen.machine_chosen = true;
-    let asked = form
-        .choose(Field::Machine, Some(LAPTOP.to_owned()))
-        .unwrap();
-    assert_eq!(asked.machine.as_deref(), Some(LAPTOP));
-    form.take_route(chosen);
-    let asked = form.choose(Field::Project, None).unwrap();
-    assert!(asked.machine_chosen && asked.project.is_none());
-}
-
-#[test]
-fn a_model_does_not_follow_to_another_machine() {
-    let mut form = Compose::new(None);
-    form.take_route(route(DESK, Placement::Scratch));
-    form.choose(Field::Model, Some("mock/slow".to_owned()));
-    form.take_route(route(DESK, Placement::Scratch));
-    assert_eq!(form.model.as_deref(), Some("mock/slow"));
-    form.take_route(route(LAPTOP, Placement::Scratch));
-    assert_eq!(form.model, None);
-}
-
-#[test]
-fn a_form_starts_on_the_project_of_the_folder() {
-    let (daemon, heard) = telling(world());
-    let mut screen = Screen {
-        home: Home::new(daemon, heard, "/copies/shop/src".into()),
-    };
-    screen.keys("n");
-    let shown = screen.text();
-    assert!(
-        shown.contains("shop ▾") && !shown.contains(NO_PROJECT),
-        "{shown}"
-    );
 }
 
 #[test_case(0, 0 => 0 ; "nothing known yet")]

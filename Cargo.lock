@@ -4833,6 +4833,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "ukai-client",
+ "ukai-core-host",
  "ukai-protocol",
  "unicode-width",
  "wait-timeout",

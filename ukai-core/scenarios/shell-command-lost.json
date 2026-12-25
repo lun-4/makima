@@ -1,0 +1,12 @@
+{
+  "about": "a command of the user that the link was lost for has failed, as far as anybody knows",
+  "behaviour": ["shell-2"],
+  "steps": [
+    {"include": "parts/lists.json"},
+    {"include": "parts/open.json"},
+    {"user": "send", "text": "!!make"},
+    {"on": "thread", "expect": {"method": "_makima/session/shell/run", "params": {"session_id": "CiM7Wiw1Z99zn1uHHFCRj", "command": "make", "visible": false}}},
+    {"on": "thread", "cut": "the machine hung up"},
+    {"see": {"thread": {"items": [{"user": "a question for the model"}, {"user": "!! make"}, {"call": "shell-1", "state": "failed"}]}}}
+  ]
+}

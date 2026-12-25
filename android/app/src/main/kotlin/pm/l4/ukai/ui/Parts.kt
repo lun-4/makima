@@ -60,6 +60,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -243,6 +244,7 @@ fun Field(
     singleLine: Boolean = false,
     options: KeyboardOptions = KeyboardOptions.Default,
     actions: KeyboardActions = KeyboardActions.Default,
+    shown: VisualTransformation = VisualTransformation.None,
 ) {
     var typed by remember { mutableStateOf(TextFieldValue(value, TextRange(value.length))) }
     // Text that comes from elsewhere is gone on with at its end.
@@ -251,7 +253,7 @@ fun Field(
         typed = next
         if (next.text != value) onValueChange(next.text)
     }
-    Field(typed, type, hint, modifier, style, singleLine, options, actions)
+    Field(typed, type, hint, modifier, style, singleLine, options, actions, shown = shown)
 }
 
 @Composable
@@ -265,6 +267,7 @@ fun Field(
     options: KeyboardOptions = KeyboardOptions.Default,
     actions: KeyboardActions = KeyboardActions.Default,
     readOnly: Boolean = false,
+    shown: VisualTransformation = VisualTransformation.None,
 ) {
     val colors = Look.colors
     BasicTextField(
@@ -278,6 +281,7 @@ fun Field(
         maxLines = if (singleLine) 1 else 8,
         keyboardOptions = options,
         keyboardActions = actions,
+        visualTransformation = shown,
         decorationBox = { inner ->
             Box(
                 Modifier

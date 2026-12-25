@@ -11,13 +11,14 @@ use flume::Sender;
 use serde_json::{from_str, json};
 use thiserror::Error;
 pub use ukai_core_host::{
-    Action, ComposeAction, Key, NewThreadAction, PermissionChoice, QuestionId, Raw, RevokeAction,
-    SourceAnswer, ThreadAction, Time, View, Written,
+    Action, ComposeAction, DialogAction, Key, NewThreadAction, PermissionChoice, QuestionId, Raw,
+    RevokeAction, SourceAnswer, ThreadAction, Time, View, Written,
     view::{
-        Agent, Ask, Attached, Choice, Contact, Copying, Draft, Fate, Field, Item, Live, Machine,
-        MachineChoice, Model, NewThread, Notice, Place, Placement, Project, ProjectCopy, Question,
-        QuestionOption, Queued, Revocation, Setup, StartQuestion, Status, Surface, Thread,
-        ThreadLink, ThreadPart, ThreadState, ToolState, Waiting,
+        Agent, Ask, Attached, Choice, Contact, Copying, Dialog, DialogField, DialogKind,
+        DialogOption, Draft, Fate, Field, Item, Live, Machine, MachineChoice, Model, NewThread,
+        Notice, Place, Placement, Project, ProjectCopy, Question, QuestionOption, Queued,
+        Revocation, Setup, StartQuestion, Status, Surface, Thread, ThreadLink, ThreadPart,
+        ThreadState, ToolState, Waiting,
     },
 };
 use ukai_core_host::{Input, Screen, Start};
@@ -97,6 +98,8 @@ impl Core {
                 name,
                 needs_relay: false,
                 is_rich: false,
+                themes: Vec::new(),
+                own_menus: Vec::new(),
                 appearance: appearance(),
             },
         };
@@ -224,6 +227,9 @@ pub enum Action {
     },
     Revoke(RevokeAction),
     NewThread(NewThreadAction),
+    Appear {
+        appearance: Raw,
+    },
     Open {
         thread: String,
     },
@@ -316,6 +322,18 @@ pub enum ThreadAction {
         ask: String,
     },
     Configure(Raw),
+    Rewind,
+    Plan,
+    EditPlan,
+    Dialog {
+        id: u32,
+        act: DialogAction,
+    },
+    Tier {
+        model: String,
+        tier: String,
+        is_assigned: bool,
+    },
     Surface {
         name: String,
         id: u64,
@@ -324,9 +342,19 @@ pub enum ThreadAction {
 }
 
 #[uniffi::remote(Enum)]
+pub enum DialogAction {
+    Choose { option: u32 },
+    Write { text: String },
+    Close,
+}
+
+#[uniffi::remote(Enum)]
 pub enum ComposeAction {
     Write(Written),
     Take {
+        choice: u32,
+    },
+    Highlight {
         choice: u32,
     },
     Recall {
@@ -361,6 +389,8 @@ pub enum PermissionChoice {
     AllowAlways,
     Deny,
     DenyWithGuidance { guidance: String },
+    DenyProject,
+    DenyAlways,
 }
 
 #[uniffi::remote(Enum)]
@@ -579,6 +609,7 @@ pub enum ThreadPart {
     Waiting(Waiting),
     Draft(Draft),
     Setup(Setup),
+    Dialog(Option<Dialog>),
     Surface(Surface),
 }
 
@@ -716,6 +747,44 @@ pub struct Setup {
     pub allows_everything: bool,
     pub modes: Raw,
     pub models: Raw,
+    pub tiers: Raw,
+}
+
+#[uniffi::remote(Record)]
+pub struct Dialog {
+    pub id: u32,
+    pub kind: DialogKind,
+    pub title: String,
+    pub text: String,
+    pub url: Option<String>,
+    pub field: Option<DialogField>,
+    pub options: Vec<DialogOption>,
+    pub is_waiting: bool,
+}
+
+#[uniffi::remote(Enum)]
+pub enum DialogKind {
+    Rewind,
+    Plan,
+    Model,
+    Aside,
+    Login,
+    Servers,
+}
+
+#[uniffi::remote(Record)]
+pub struct DialogField {
+    pub prompt: String,
+    pub text: String,
+    pub is_secret: bool,
+}
+
+#[uniffi::remote(Record)]
+pub struct DialogOption {
+    pub label: String,
+    pub detail: Option<String>,
+    pub section: Option<String>,
+    pub is_on: Option<bool>,
 }
 
 #[uniffi::remote(Record)]

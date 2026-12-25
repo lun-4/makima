@@ -45,6 +45,7 @@ import kotlinx.coroutines.launch
 import net.ln4.ukai.core.Contact
 import net.ln4.ukai.core.Notice
 import net.ln4.ukai.core.Thread
+import net.ln4.ukai.core.ThreadLink
 import pm.l4.ukai.Navigation
 import pm.l4.ukai.OpenThread
 import pm.l4.ukai.Screen
@@ -212,6 +213,16 @@ private fun Held(navigation: Navigation, thread: Thread, back: () -> Unit) {
             Text(thread.shownTitle, Modifier.padding(horizontal = 12.dp, vertical = 4.dp), style = Look.title)
             if (!thread.isOnline) {
                 Text("Its machine is offline.", Modifier.padding(horizontal = 12.dp, vertical = 4.dp), color = Look.colors.dim)
+            }
+            (navigation.screen as? Screen.InThread)?.thread?.takeIf { it.id == thread.id && it.link == ThreadLink.Ready }?.let { open ->
+                Choice("Go back to an earlier prompt", "The agent forgets what came after it. Files stay as they are.") {
+                    close()
+                    open.rewind()
+                }
+                Choice("Show the plan", "And what to do with it, if the agent has one.") {
+                    close()
+                    open.showPlan()
+                }
             }
             if (thread.isOnline && thread.hasWorker) {
                 Choice("Stop it", "Ends what runs, in the background too. The next message goes on from there.") {

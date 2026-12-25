@@ -13,6 +13,8 @@ import net.ln4.ukai.core.Choice
 import net.ln4.ukai.core.ComposeAction
 import net.ln4.ukai.core.CoreException
 import net.ln4.ukai.core.CoreInterface
+import net.ln4.ukai.core.Dialog
+import net.ln4.ukai.core.DialogAction
 import net.ln4.ukai.core.Live
 import net.ln4.ukai.core.PermissionChoice
 import net.ln4.ukai.core.Queued
@@ -44,6 +46,10 @@ class OpenThread(val id: String, private val core: CoreInterface, private val fi
     var status by mutableStateOf(Status(false, null))
         private set
     var waiting by mutableStateOf(Waiting(emptyList(), emptyList()))
+        private set
+
+    /** What the core has open: a plan, a prompt to go back to, a login. */
+    var dialog by mutableStateOf<Dialog?>(null)
         private set
 
     /** What may be meant by what is typed. */
@@ -79,6 +85,7 @@ class OpenThread(val id: String, private val core: CoreInterface, private val fi
                 files.follow(id, pictures)
                 writing.take(part.v1.field)
             }
+            is ThreadPart.Dialog -> dialog = part.v1
             is ThreadPart.Setup, is ThreadPart.Surface -> Unit
         }
     }
@@ -109,6 +116,12 @@ class OpenThread(val id: String, private val core: CoreInterface, private val fi
     fun answer(ask: Ask.Question, answers: List<List<String>>?) = act(ThreadAction.Answer(ask.id, answers))
 
     fun answer(ask: Ask.Other) = act(ThreadAction.Done(ask.id))
+
+    fun rewind() = act(ThreadAction.Rewind)
+
+    fun showPlan() = act(ThreadAction.Plan)
+
+    fun answer(dialog: Dialog, answer: DialogAction) = act(ThreadAction.Dialog(dialog.id, answer))
 
     fun cancel() = act(ThreadAction.Stop)
 

@@ -34,6 +34,7 @@ use makima_storage::version;
 use ratatui_image::picker::Picker;
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::sync::Arc;
 #[cfg(test)]
 use std::time::Duration;
@@ -45,7 +46,6 @@ use makima_agent::{
     AgentId, BufferSnapshot, ImageSource, InstructionBlock, NO_FILES_FOUND, SharedBuf,
     ToolDoneEvent, ToolOutput, ToolStartEvent,
 };
-#[cfg(test)]
 use makima_lua::SplashLines;
 use makima_lua::{
     BodySink, LuaPort, MessageLabel, RestoreBatch, SplashFeed, ToolBodyRequest, ToolClickRequest,
@@ -98,6 +98,8 @@ pub struct MessagesPanel {
     viewport_height: u16,
     viewport_width: u16,
     cache: SegmentCache,
+    /// The segments of the last frame.
+    drawn: Range<usize>,
     last_total_lines: u16,
     scrollbar_hit: Option<ScrollbarHit>,
     hl_worker: RenderWorker,
@@ -120,7 +122,8 @@ pub struct MessagesPanel {
     /// so we never track what it keeps warm.
     watched_bufs: VecDeque<(String, Arc<SharedBuf>)>,
     tool_output_lines: ToolOutputLines,
-    lua_event_handle: LuaPort,
+    /// Without one, whoever has the panel hears of clicks and brings bodies.
+    lua_event_handle: Option<LuaPort>,
     body_sink: Option<BodySink>,
     /// Whose chat this is, for the host to find its tool calls.
     restore_agent: Option<AgentId>,
@@ -156,7 +159,7 @@ pub struct MessagesPanel {
 impl MessagesPanel {
     pub fn new(
         ui_config: UiConfig,
-        lua_event_handle: LuaPort,
+        lua_event_handle: impl Into<Option<LuaPort>>,
         provider: Arc<dyn ThemesProvider>,
     ) -> Self {
         let thinking = thinking_style();
@@ -183,6 +186,7 @@ impl MessagesPanel {
             viewport_height: 24,
             viewport_width: crossterm::terminal::size().map_or(80, |(w, _)| w.saturating_sub(1)),
             cache: SegmentCache::new(),
+            drawn: 0..0,
             last_total_lines: 0,
             scrollbar_hit: None,
             hl_worker: RenderWorker::new(),
@@ -200,7 +204,7 @@ impl MessagesPanel {
             live_bufs: HashMap::new(),
             watched_bufs: VecDeque::new(),
             tool_output_lines: ui_config.tool_output_lines,
-            lua_event_handle,
+            lua_event_handle: lua_event_handle.into(),
             body_sink: None,
             restore_agent: None,
             copy_markdown: ui_config.copy_markdown,
@@ -325,6 +329,54 @@ impl MessagesPanel {
         {
             self.reflow_text_segment(seg_idx, self.viewport_width);
         }
+    }
+
+    /// Puts {msgs} in place of everything from {from} on. What the user
+    /// unfolded stays so.
+    pub(crate) fn rewrite(&mut self, from: usize, msgs: Vec<DisplayMessage>) {
+        if from < self.messages.len() {
+            self.messages.truncate(from);
+            self.cache.clear();
+        }
+        for msg in msgs {
+            self.push(msg);
+        }
+    }
+
+    /// {text} has the header, and below it what there is without a body.
+    pub(crate) fn update_call(&mut self, tool_id: &str, status: ToolStatus, text: String) {
+        self.update_tool(tool_id, |msg| {
+            if let DisplayRole::Tool(tool) = &mut msg.role {
+                tool.status = status;
+            }
+            msg.text = text;
+        });
+    }
+
+    pub(crate) fn set_images(&mut self, index: usize, images: Vec<ImageSource>) {
+        if let Some(msg) = self.messages.get_mut(index) {
+            msg.images = images;
+            self.cache.clear();
+        }
+    }
+
+    /// The calls that the last frame drew.
+    pub(crate) fn drawn_calls(&self) -> impl Iterator<Item = &str> {
+        let segments = self.cache.segments().get(self.drawn.clone());
+        let segments = segments.unwrap_or_default().iter();
+        segments.filter_map(|segment| segment.tool_id.as_deref())
+    }
+
+    /// The call at {row}, and the line of its body, which counts from 1.
+    pub(crate) fn call_at(&self, row: u16, area: Rect) -> Option<(&str, Option<usize>)> {
+        let doc_row = u32::from(row.checked_sub(area.y)?) + u32::from(self.scroll_top);
+        let width = self.viewport_width;
+        let (_, segment, start) = self.cache.segment_at_row(doc_row, width)?;
+        let call = segment.tool_id.as_deref()?;
+        let rel = u16::try_from(doc_row - start).ok()?;
+        let line = segment.source_line_at(rel, width);
+        let line = line.map_or(0, |line| segment.buf_row(line));
+        Some((call, (line > 0).then_some(line)))
     }
 
     pub fn load_messages(&mut self, mut msgs: Vec<DisplayMessage>) {
@@ -927,8 +979,10 @@ impl MessagesPanel {
             let rel = u16::try_from(doc_row - seg_start).unwrap_or(u16::MAX);
             let buf_row = seg.source_line_at(rel, width).map_or(0, |l| seg.buf_row(l));
             if self.tool_in_progress(tool_id) {
-                if let Some(sink) = self.body_sink.clone() {
-                    self.lua_event_handle.click_tool(
+                if let Some((port, sink)) =
+                    self.lua_event_handle.as_ref().zip(self.body_sink.clone())
+                {
+                    port.click_tool(
                         ToolClickRequest {
                             row: buf_row,
                             body: self.body_request(tool_id, Vec::new(), self.theme_generation),
@@ -946,7 +1000,8 @@ impl MessagesPanel {
                 .or_default()
                 .push(buf_row);
             let clicks = self.lua_clicks[tool_id].clone();
-            let Some(sink) = self.body_sink.clone() else {
+            let Some((port, sink)) = self.lua_event_handle.as_ref().zip(self.body_sink.clone())
+            else {
                 return true;
             };
             let restorable = self.has_plugin_body(tool_id);
@@ -955,7 +1010,7 @@ impl MessagesPanel {
             // result.
             let detached = !self.watching(tool_id);
             if restorable || !detached {
-                self.lua_event_handle.click_tool(
+                port.click_tool(
                     ToolClickRequest {
                         row: buf_row,
                         body: self.body_request(
@@ -1077,10 +1132,13 @@ impl MessagesPanel {
     /// worker drew since. A new size or version shows it afresh, so a still
     /// splash draws its update notice too.
     fn follow_splash(&mut self) -> Dirty {
+        let Some(port) = &self.lua_event_handle else {
+            return Dirty::NO;
+        };
         let latest = self.latest_version.get();
         if self.seeded_latest != Some(latest) {
             self.seeded_latest = Some(latest);
-            self.lua_event_handle.set_version(version::CURRENT, latest);
+            port.set_version(version::CURRENT, latest);
             self.shown_splash = None;
         }
         let area = self.last_splash_area;
@@ -1092,8 +1150,7 @@ impl MessagesPanel {
             .as_ref()
             .is_none_or(|shown| shown.area != area)
         {
-            self.shown_splash = self
-                .lua_event_handle
+            self.shown_splash = port
                 .show_splash(
                     area.width,
                     area.height,
@@ -1128,6 +1185,18 @@ impl MessagesPanel {
         self.last_splash_area = Rect::default();
     }
 
+    /// For whoever has the panel without a worker, and gets the splash in another way: how large it
+    /// is, and since when it is up.
+    pub(crate) fn wanted_splash(&self) -> Option<(u16, u16, f32)> {
+        let area = self.last_splash_area;
+        let is_drawn = self.show_idle_splash() && area.width > 0;
+        is_drawn.then(|| (area.width, area.height, self.idle_splash.elapsed_secs()))
+    }
+
+    pub(crate) fn set_splash_frame(&mut self, frame: Option<SplashLines>) {
+        self.idle_splash.set_frame(frame);
+    }
+
     /// The app drains this each tick and fires the matching autocmd.
     pub fn take_splash_event(&mut self) -> Option<bool> {
         self.pending_splash_event.take()
@@ -1136,11 +1205,6 @@ impl MessagesPanel {
     #[cfg(test)]
     pub fn splash_frame(&self) -> Option<&SplashLines> {
         self.idle_splash.frame()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_splash_frame(&mut self, frame: Option<SplashLines>) {
-        self.idle_splash.set_frame(frame);
     }
 
     #[cfg(test)]
@@ -1321,6 +1385,7 @@ impl MessagesPanel {
             last_drawn = i;
         }
         self.release_images_outside(first_drawn, last_drawn);
+        self.drawn = first_drawn..(last_drawn + 1).min(self.cache.len());
 
         let mut height_idx = 0usize;
         let streamed: [(&StreamingContent, bool); 2] = [
@@ -1537,12 +1602,12 @@ impl MessagesPanel {
 
     /// Asks for the bodies of {calls} of a transcript just loaded.
     pub(crate) fn request_bodies(&self, calls: Vec<String>, batch: Option<&Arc<RestoreBatch>>) {
-        let Some(sink) = &self.body_sink else {
+        let Some((port, sink)) = self.lua_event_handle.as_ref().zip(self.body_sink.as_ref()) else {
             return;
         };
         let theme = self.provider.generation();
         for id in calls {
-            self.lua_event_handle.request_tool_body(
+            port.request_tool_body(
                 self.body_request(&id, Vec::new(), theme),
                 sink.clone(),
                 batch.cloned(),
@@ -1553,7 +1618,7 @@ impl MessagesPanel {
     /// Re-restores every snapshot still painted with old-theme colors.
     /// Replies carry a generation so stale ones can't overwrite fresher colors.
     fn rebake_stale_snapshots(&mut self, current_gen: u64) {
-        let Some(sink) = self.body_sink.clone() else {
+        let Some((port, sink)) = self.lua_event_handle.as_ref().zip(self.body_sink.clone()) else {
             return;
         };
         self.rebake_requested.retain(|_, g| *g >= current_gen);
@@ -1570,7 +1635,7 @@ impl MessagesPanel {
                 )
             {
                 let clicks = self.lua_clicks.get(&role.id).cloned().unwrap_or_default();
-                self.lua_event_handle.request_tool_body(
+                port.request_tool_body(
                     self.body_request(&role.id, clicks, current_gen),
                     sink.clone(),
                     None,
