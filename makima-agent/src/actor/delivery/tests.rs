@@ -2,7 +2,7 @@ use crate::SubmitWhen;
 use makima_domain::ModelId;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 
 use makima_providers::TokenUsage;
 use makima_storage::StateDir;
@@ -14,7 +14,7 @@ use test_case::test_case;
 use super::{ChildDelivery, DeliveryRejection, DeliveryStatus, admit_delivery};
 use crate::actor::inbox::ActorTurnInbox;
 use crate::actor::{
-    ActorBackend, ActorEvent, ActorHistory, BackendResult, MAX_PENDING_DELIVERIES,
+    ActorBackend, ActorCheckpoint, ActorEvent, ActorHistory, BackendResult, MAX_PENDING_DELIVERIES,
     MAX_PENDING_PREVIEW_BYTES, TurnAdmissionOptions, TurnContext, TurnOrigin, TurnProvenance,
     TurnResult, TurnTicket, WorkKind,
 };
@@ -1391,6 +1391,95 @@ fn a_message_after_a_cancel_does_not_join_the_cancelled_continuation() {
             within(next.wait()).await,
             TurnOutcome::Completed { .. }
         ));
+        actor.close();
+        task.await;
+    });
+}
+
+/// The runner has taken the turn, but it has not started when `Esc` cancels
+/// it. {checks_policy} lets the cancel land while the message is checked
+/// against the policy of the turn it is about to join.
+#[test_case(true, false; "turn_of_a_report")]
+#[test_case(false, false; "turn_of_a_user")]
+#[test_case(true, true; "turn_of_a_report_during_the_policy_check")]
+fn a_message_does_not_join_a_turn_that_is_being_cancelled(report: bool, checks_policy: bool) {
+    smol::block_on(async {
+        const FIRST: &str = "first message";
+        let (taken, messages) = flume::unbounded();
+        let backend = MockBackend::STRICT.with_turn(move |_, context, input, _| {
+            let taken = taken.clone();
+            Box::pin(async move {
+                let inbox = context.inbox.unwrap();
+                inbox.take_initial_submission();
+                let joined = inbox.drain_instructions().into_iter();
+                for message in [input].into_iter().chain(joined).map(|input| input.message) {
+                    taken.send(message).unwrap();
+                }
+                inbox.drain_completions();
+                inbox.instructions_submitted();
+                inbox.close();
+                BackendResult::EnteredRun(TurnOutcome::completed(
+                    context.agent_id,
+                    context.turn_id.unwrap(),
+                    TokenUsage::default(),
+                    1,
+                    crate::DoneReason::EndTurn,
+                ))
+            })
+        });
+        let config = crate::EffectiveAgentConfig::new(
+            crate::RunSettings {
+                provider: makima_providers::provider::unconfigured(),
+                model: makima_providers::Model::from_id(ModelId::new("test", "model")),
+                fast: false,
+                workflow: false,
+                thinking: Default::default(),
+            },
+            crate::AgentMode::Build,
+        );
+        let (actor, task) = AgentActorHandle::spawn_inner(
+            AgentId::generate(),
+            Vec::new(),
+            None,
+            Box::new(backend),
+            None,
+            Some(Arc::new(config)),
+            None,
+        );
+        let (popped, start) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
+        if report {
+            admit_delivery(&actor.inner, delivery(AgentId::generate())).unwrap();
+        } else {
+            say(&actor, FIRST);
+        }
+        within(popped.recv_async()).await.unwrap();
+        let cancelled = actor.latest_ticket().unwrap();
+
+        let next = if checks_policy {
+            let cancelling = actor.clone();
+            let cancel = Once::new();
+            let options = TurnAdmissionOptions {
+                policy_constraint: Some(Arc::new(move |_| {
+                    cancel.call_once(|| drop(cancelling.cancel_local(0)));
+                    Ok(())
+                })),
+                ..Default::default()
+            };
+            let input = AgentInput::new(NEXT_MESSAGE.into(), Vec::new());
+            actor
+                .submit(input, None, NEXT_MESSAGE.into(), options)
+                .unwrap()
+        } else {
+            actor.cancel_local(0);
+            say(&actor, NEXT_MESSAGE)
+        };
+        assert_ne!(next.turn_id(), cancelled.turn_id());
+        start.send(()).unwrap();
+        assert!(matches!(
+            within(next.wait()).await,
+            TurnOutcome::Completed { .. }
+        ));
+        assert!(messages.try_iter().any(|message| message == NEXT_MESSAGE));
         actor.close();
         task.await;
     });

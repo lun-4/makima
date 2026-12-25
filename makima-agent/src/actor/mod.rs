@@ -2270,8 +2270,9 @@ impl AgentActorHandle {
                         .then_some(*id)
                     })
                 });
-            if let Some(target) = target.filter(|_| {
-                options.provenance.origin != TurnOrigin::User || state.preambles.is_empty()
+            if let Some(target) = target.filter(|id| {
+                !state.is_cancelling(*id)
+                    && (options.provenance.origin != TurnOrigin::User || state.preambles.is_empty())
             }) {
                 if state.cancelled_correlations.contains_key(&correlation) {
                     return Err(ActorError::Busy);
@@ -2297,6 +2298,7 @@ impl AgentActorHandle {
                         || state.next_operation_id != operation_boundary
                         || state.cancelled_correlations.contains_key(&correlation)
                         || state.lifecycle != ActorLifecycle::Open
+                        || state.is_cancelling(target)
                         || state.instructions.get(&target).is_none_or(|inbox| {
                             !inbox.open
                                 || !batchable
