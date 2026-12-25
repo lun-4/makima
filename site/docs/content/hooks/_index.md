@@ -294,7 +294,7 @@ and the calls in it share them. If a layer needs longer, the output is
 [held back](#broken-output-layers). You can type and send your next message right
 away. Its request waits for the layers, since it holds the results of the calls. To
 not wait, press Esc twice again. That holds the output back at once, and so does
-closing the session.
+closing the session. In SDK mode and ACP, a second cancel does not shorten the time.
 
 **A broken input layer is skipped.** If it throws, or returns something that is no
 answer, the chain continues as if it had passed the value along, and the mistake
