@@ -185,7 +185,6 @@ mod tests {
 
     use super::*;
     use crate::{
-        Action,
         effect::{Effect, Via},
         known::NOT_CONNECTED,
         out::Out,
@@ -260,21 +259,6 @@ mod tests {
         assert!(turn.out.take_answered().is_empty());
     }
 
-    /// A lost laptop is to be shut out, also if the phone goes into a pocket at once.
-    #[test]
-    fn what_the_user_wants_done_goes_on_when_the_app_is_hidden() {
-        let mut desk = desk::Desk::new(&["desk"], &[]);
-        desk.act(Action::Ask {
-            question: None,
-            method: METHOD.to_owned(),
-            params: Raw::default(),
-        });
-        desk.sleep();
-        assert_eq!(desk.asked(METHOD).len(), 1);
-        desk.answer(METHOD, &json!(null));
-        assert!(desk.is_away());
-    }
-
     #[test]
     fn without_a_way_the_answer_is_why() {
         let mut known = Known::new(&Replay::start(""), Stored::default());
@@ -292,7 +276,7 @@ mod tests {
 /// A page with a daemon that answers what a test says.
 #[cfg(test)]
 pub(crate) mod desk {
-    use std::collections::{BTreeSet, VecDeque};
+    use std::collections::VecDeque;
 
     use serde_json::{Value, json};
     use ukai_protocol::HELLO;
@@ -314,7 +298,6 @@ pub(crate) mod desk {
         /// What was asked and not answered yet.
         waiting: Vec<(StreamId, Value)>,
         views: Vec<View>,
-        streams: BTreeSet<StreamId>,
     }
 
     impl Desk {
@@ -329,7 +312,6 @@ pub(crate) mod desk {
                 projects: projects.iter().map(ToString::to_string).collect(),
                 waiting: Vec::new(),
                 views: Vec::new(),
-                streams: BTreeSet::new(),
             };
             desk.connect();
             desk
@@ -340,7 +322,6 @@ pub(crate) mod desk {
             self.replay = Replay::new(self.start.clone());
             self.waiting.clear();
             self.views.clear();
-            self.streams.clear();
             self.connect();
         }
 
@@ -379,7 +360,6 @@ pub(crate) mod desk {
                 for effect in self.replay.give(input) {
                     match effect {
                         Effect::Open { stream, .. } => {
-                            self.streams.insert(stream);
                             let welcome = json!({ "id": 1, "result": { "node": "" } });
                             inputs.push_back(said(stream, &welcome));
                         }
@@ -389,10 +369,7 @@ pub(crate) mod desk {
                                 self.waiting.push((stream, asked));
                             }
                         }
-                        Effect::Close { stream } => {
-                            self.streams.remove(&stream);
-                            self.waiting.retain(|(of, _)| *of != stream);
-                        }
+                        Effect::Close { stream } => self.waiting.retain(|(of, _)| *of != stream),
                         Effect::Save { slot, text, .. } => {
                             self.start.stored.remove(&slot);
                             self.start.stored.extend(text.map(|text| (slot, text)));
@@ -405,11 +382,6 @@ pub(crate) mod desk {
                     }
                 }
             }
-        }
-
-        /// Whether it has let go of the daemon.
-        pub(crate) fn is_away(&self) -> bool {
-            self.streams.is_empty()
         }
 
         /// The parameters of every such question that waits for its answer.

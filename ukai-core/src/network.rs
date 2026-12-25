@@ -570,7 +570,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::{action::Action, input::Input, replay::Replay, stored::SLOT, values::SaveId};
+    use crate::{Raw, action::Action, input::Input, replay::Replay, stored::SLOT, values::SaveId};
 
     const RELAY: &str = "https://relay.example/";
     const DESK: &str = "desk";
@@ -711,6 +711,24 @@ mod tests {
         let effects = replay.give(Input::Awake);
         assert!(matches!(effects[0], Effect::Join { key: KEY, .. }));
         assert_eq!(dialed(&effects), [(SECOND, DESK)]);
+    }
+
+    /// A lost laptop is to be shut out, also if the phone goes into a pocket at once.
+    #[test]
+    fn what_the_user_wants_done_keeps_the_network() {
+        let mut replay = enrolled();
+        replay.give(Input::Awake);
+        greet(&mut replay, FIRST);
+        let effects = replay.give(Input::Act(Action::Ask {
+            question: None,
+            method: "_ukai/threads/delete".to_owned(),
+            params: Raw::default(),
+        }));
+        let stream = *Replay::opened(&effects).last().unwrap();
+        assert!(!replay.give(Input::Asleep).contains(&Effect::Leave));
+        replay.says(stream, &json!({ "id": 1, "result": { "node": DESK } }));
+        let effects = replay.says(stream, &json!({ "id": 2, "result": null }));
+        assert!(effects.contains(&Effect::Leave));
     }
 
     #[test_case(None ; "it_is_safe")]
