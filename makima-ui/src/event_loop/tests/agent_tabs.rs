@@ -3,24 +3,33 @@
 use std::cell::Cell;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use makima_agent::AgentRef;
+use makima_agent::session::AnswerRouter;
+use makima_agent::{ActorWorkIdentity, ActorWorkKind, AgentRef};
+use makima_config::ToolKey;
 use makima_lua::orchestration::OrchestrationServices;
 use makima_lua::session_snapshot::STATUS_NEEDS_INPUT;
 use makima_lua::test_support::PluginHostTestExt;
-use makima_lua::{FloatConfig, Split};
+use makima_lua::{FloatConfig, Split, WinCommand, WinEvent};
 use makima_providers::StopReason;
 use test_case::test_case;
 
 use super::bars::{draw_sized, load_builtins, row};
 use super::input_history::send_elsewhere;
 use super::views::spawn_child_chat;
+use super::windows::click;
 use super::*;
 use crate::app::{App, RESTORE_IN_PROGRESS};
 use crate::components::key;
+use crate::event_loop::input::ENTER_PAUSE;
 use crate::input::InputReader;
 
 const PROMPTS: [&str; 2] = ["delete the first?", "delete the second?"];
 const ANSWER: &str = "Go ahead";
+const OTHER_ANSWER: &str = "Leave it";
+const SUBMIT_KEY: &str = "Enter";
+const SUBMIT_LABEL: &str = "submit";
+/// Longer than any test, so that a moment this far ahead stays in the future.
+const STOPPED: Duration = Duration::from_secs(3600);
 const QUESTION: &str = "question";
 const BATCH: &str = "batch";
 const SCRIPT: &str = "code_execution";
@@ -258,6 +267,7 @@ fn questions_wait_in_the_tabs_of_the_agents_that_ask(
             assert_eq!(input.buffer.value(), "x");
 
             event_loop.set_focused(1);
+            read_the_screen(event_loop);
             press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
             serve_until(event_loop, actions, |_| !answered.is_empty());
             let told = answered.recv().unwrap();
@@ -281,26 +291,301 @@ fn a_question_held_back_by_typing_is_announced_from_the_background() {
         |event_loop, _, _| {
             press(event_loop, KeyCode::Char('x'), KeyModifiers::NONE);
             event_loop.set_focused(1);
-            let (event_tx, _events) = flume::unbounded();
-            let (_commands, cmd_rx) = flume::unbounded();
-            event_loop.render(UiAction::OpenWin {
-                target: Some(root(event_loop, 0)),
-                buf: Arc::new(makima_agent::SharedBuf::new()),
-                config: FloatConfig {
-                    split: Split::Below,
-                    needs_input: true,
-                    ..Default::default()
-                },
-                focus: true,
-                event_tx,
-                cmd_rx,
-            });
+            let _question = ask(event_loop);
             assert_eq!(status(event_loop, 0), STATUS_IDLE);
 
             event_loop.sessions[0].app.forget_last_input();
             let _ = event_loop.tick();
 
             assert_eq!(status(event_loop, 0), STATUS_NEEDS_INPUT);
+        },
+    );
+}
+
+/// The two ends of a question that its plugin holds.
+struct Question {
+    events: flume::Receiver<WinEvent>,
+    _commands: flume::Sender<WinCommand>,
+}
+
+impl Question {
+    fn keys(&self) -> Vec<String> {
+        let events = self.events.try_iter();
+        events
+            .filter_map(|event| match event {
+                WinEvent::Key { key } => Some(key),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// Opens a question of the main agent of the first tab.
+fn ask(event_loop: &mut EventLoop<'_>) -> Question {
+    let (event_tx, events) = flume::unbounded();
+    let (commands, cmd_rx) = flume::unbounded();
+    event_loop.render(UiAction::OpenWin {
+        target: Some(root(event_loop, 0)),
+        buf: Arc::new(makima_agent::SharedBuf::new()),
+        config: FloatConfig {
+            split: Split::Below,
+            needs_input: true,
+            footer: vec![(SUBMIT_KEY.into(), SUBMIT_LABEL.into())],
+            ..Default::default()
+        },
+        focus: true,
+        event_tx,
+        cmd_rx,
+    });
+    Question {
+        events,
+        _commands: commands,
+    }
+}
+
+/// Draws a frame, from which on no time passes, however slow the machine is.
+fn draw_and_stop_the_clock(event_loop: &mut EventLoop<'_>) {
+    event_loop.note_drawn_chat();
+    event_loop.drawn_chat.as_mut().unwrap().1 = Instant::now() + STOPPED;
+}
+
+/// As if the last frame was drawn long enough ago for an Enter.
+fn let_the_pause_pass(event_loop: &mut EventLoop<'_>) {
+    if let Some((_, since)) = &mut event_loop.drawn_chat {
+        *since = Instant::now() - ENTER_PAUSE;
+    }
+}
+
+fn read_the_screen(event_loop: &mut EventLoop<'_>) {
+    event_loop.note_drawn_chat();
+    let_the_pause_pass(event_loop);
+}
+
+fn ask_behind_another_tab(event_loop: &mut EventLoop<'_>) -> Question {
+    event_loop.set_focused(1);
+    read_the_screen(event_loop);
+    ask(event_loop)
+}
+
+fn switch_to_its_tab(event_loop: &mut EventLoop<'_>) -> Question {
+    let question = ask_behind_another_tab(event_loop);
+    event_loop.set_focused(0);
+    question
+}
+
+fn close_the_tab_in_front(event_loop: &mut EventLoop<'_>) -> Question {
+    let question = ask_behind_another_tab(event_loop);
+    release_runtime(event_loop.remove_runtime(1));
+    question
+}
+
+/// The question came up while the user moved through the task list.
+fn pick_a_subagent_in_the_task_list(event_loop: &mut EventLoop<'_>) -> Question {
+    spawn_child_chat(event_loop);
+    let app = &mut event_loop.sessions[0].app;
+    app.run_builtin(BuiltinAction::PrevChat);
+    read_the_screen(event_loop);
+    press(event_loop, KeyCode::Char('x'), KeyModifiers::CONTROL);
+    press(event_loop, KeyCode::Down, KeyModifiers::NONE);
+    event_loop.sessions[0].app.last_input = Some(Instant::now() + STOPPED);
+    let question = ask(event_loop);
+    press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(!event_loop.sessions[0].app.is_main_chat());
+    question
+}
+
+fn ask_behind_a_subagent(event_loop: &mut EventLoop<'_>) -> Question {
+    spawn_child_chat(event_loop);
+    read_the_screen(event_loop);
+    ask(event_loop)
+}
+
+fn go_to_the_previous_chat(event_loop: &mut EventLoop<'_>) -> Question {
+    let question = ask_behind_a_subagent(event_loop);
+    event_loop.render(UiAction::Builtin {
+        target: None,
+        action: BuiltinAction::PrevChat,
+        anchor: None,
+    });
+    question
+}
+
+fn open_the_chat_of_an_agent(event_loop: &mut EventLoop<'_>) -> Question {
+    let question = ask_behind_a_subagent(event_loop);
+    let main = root(event_loop, 0).id();
+    event_loop.render(UiAction::FocusAgent(main));
+    question
+}
+
+#[test_case(switch_to_its_tab ; "another_tab")]
+#[test_case(close_the_tab_in_front ; "closed_tab")]
+#[test_case(pick_a_subagent_in_the_task_list ; "task_list")]
+#[test_case(go_to_the_previous_chat ; "previous_chat")]
+#[test_case(open_the_chat_of_an_agent ; "chat_of_an_agent")]
+fn an_enter_right_after_a_switch_does_not_answer(switch: fn(&mut EventLoop<'_>) -> Question) {
+    with_tabs(
+        2,
+        &[],
+        |_| {},
+        |event_loop, _, _| {
+            let question = switch(event_loop);
+            assert!(event_loop.sessions[0].app.question_active());
+            press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(question.keys().is_empty(), "before the first frame");
+
+            draw_and_stop_the_clock(event_loop);
+            press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(question.keys().is_empty(), "right after the first frame");
+            assert!(event_loop.sessions[0].app.question_active());
+
+            let_the_pause_pass(event_loop);
+            press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(question.keys().is_empty(), "a repeated Enter");
+
+            read_the_screen(event_loop);
+            press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(question.keys(), ["enter"]);
+        },
+    );
+}
+
+#[test_case(KeyCode::Down, KeyModifiers::NONE, "down" ; "arrow")]
+#[test_case(KeyCode::Char('2'), KeyModifiers::NONE, "2" ; "number")]
+#[test_case(KeyCode::Esc, KeyModifiers::NONE, "esc" ; "escape")]
+#[test_case(KeyCode::Enter, KeyModifiers::SHIFT, "shift+enter" ; "newline")]
+fn other_keys_reach_a_question_right_after_a_switch(
+    code: KeyCode,
+    modifiers: KeyModifiers,
+    key: &str,
+) {
+    with_tabs(
+        2,
+        &[],
+        |_| {},
+        |event_loop, _, _| {
+            let question = switch_to_its_tab(event_loop);
+            draw_and_stop_the_clock(event_loop);
+            press(event_loop, code, modifiers);
+            assert_eq!(question.keys(), [key]);
+        },
+    );
+}
+
+#[test]
+fn a_click_answers_a_question_right_after_a_switch() {
+    with_tabs(
+        2,
+        &[],
+        |_| {},
+        |event_loop, _, _| {
+            let question = switch_to_its_tab(event_loop);
+            draw_and_stop_the_clock(event_loop);
+            let screen = draw_sized(&mut event_loop.sessions[0].app, SCREEN.0, SCREEN.1);
+            let (x, y) = (0..SCREEN.1)
+                .find_map(|y| {
+                    let row = row(&screen, y);
+                    let start = row.find(SUBMIT_LABEL)?;
+                    Some((row[..start].chars().count() as u16, y))
+                })
+                .unwrap();
+            click(event_loop, x, y);
+            assert_eq!(question.keys(), ["enter"]);
+        },
+    );
+}
+
+#[test]
+fn an_enter_answers_a_question_that_came_up_in_front() {
+    with_tabs(
+        1,
+        &[],
+        |_| {},
+        |event_loop, _, _| {
+            read_the_screen(event_loop);
+            let question = ask(event_loop);
+            event_loop.note_drawn_chat();
+            press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
+            assert_eq!(question.keys(), ["enter"]);
+        },
+    );
+}
+
+#[test]
+fn a_permission_prompt_takes_its_keys_right_after_a_switch() {
+    with_tabs(
+        2,
+        &[],
+        |_| {},
+        |event_loop, _, _| {
+            event_loop.set_focused(1);
+            read_the_screen(event_loop);
+            let agent = root(event_loop, 0).id();
+            let request = Envelope {
+                event: AgentEvent::PermissionRequest {
+                    call: "call".into(),
+                    ask: AnswerRouter::default().register(agent).key(),
+                    called: LATE_TOOL.into(),
+                    input: Default::default(),
+                    tool: ToolKey::native(LATE_TOOL),
+                    scopes: Vec::new(),
+                },
+                subagent: None,
+                identity: Some(ActorWorkIdentity::new(
+                    agent,
+                    ActorWorkKind::Control { operation_id: 0 },
+                    event_loop.sessions[0].app.run_id,
+                )),
+            };
+            event_loop.handle_agent(0, Box::new(request));
+            event_loop.set_focused(0);
+            draw_and_stop_the_clock(event_loop);
+
+            press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
+            assert!(event_loop.sessions[0].app.permission_active());
+            press(event_loop, KeyCode::Char('y'), KeyModifiers::NONE);
+            assert!(!event_loop.sessions[0].app.permission_active());
+        },
+    );
+}
+
+fn two_answers(prompt: &str) -> serde_json::Value {
+    let mut input = question(prompt);
+    let options = input["questions"][0]["options"].as_array_mut().unwrap();
+    options.push(json!({ "label": OTHER_ANSWER }));
+    input
+}
+
+/// The steps of the report: the session list, and Enter twice.
+#[test]
+fn a_second_enter_in_the_session_list_does_not_answer() {
+    with_agents(
+        2,
+        &[QUESTION, "sessions"],
+        QUESTION,
+        two_answers,
+        |event_loop, _, actions, answered| {
+            event_loop.set_focused(1);
+            event_loop.submit_text(0, PROMPTS[0].into()).unwrap();
+            serve_until(event_loop, actions, |event_loop| {
+                shows(&mut event_loop.sessions[0].app, OTHER_ANSWER)
+            });
+            read_the_screen(event_loop);
+            press(event_loop, KeyCode::Char('p'), KeyModifiers::CONTROL);
+            turn_until(event_loop, actions, |event_loop| {
+                lists_sessions(event_loop, 1)
+            });
+            pick_the_next_tab(event_loop);
+            turn_until(event_loop, actions, |event_loop| event_loop.focused == 0);
+
+            press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
+            press(event_loop, KeyCode::Down, KeyModifiers::NONE);
+            read_the_screen(event_loop);
+            press(event_loop, KeyCode::Enter, KeyModifiers::NONE);
+
+            serve_until(event_loop, actions, |_| !answered.is_empty());
+            let told = answered.recv().unwrap();
+            let answer = format!("{}: {OTHER_ANSWER}", PROMPTS[0]);
+            assert!(told.contains(&answer), "{told}");
         },
     );
 }

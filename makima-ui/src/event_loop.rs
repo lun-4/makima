@@ -265,6 +265,9 @@ pub(crate) struct EventLoop<'t> {
     focused: usize,
     session_picker: bool,
     last_focused: Option<MakimaId>,
+    /// The session and chat in front in the last frame, and when a frame first
+    /// showed them. `None` also after an ignored Enter, until the next frame.
+    drawn_chat: Option<((MakimaId, usize), Instant)>,
     terminal_focused: bool,
     notifier: Option<terminal::TerminalNotifier>,
     ctx: SpawnCtx,
@@ -469,6 +472,7 @@ impl<'t> EventLoop<'t> {
             focused,
             session_picker,
             last_focused: None,
+            drawn_chat: None,
             terminal_focused: false,
             notifier,
             ctx,
@@ -567,6 +571,7 @@ impl<'t> EventLoop<'t> {
                 }) {
                     break Err(e.into());
                 }
+                self.note_drawn_chat();
             }
             self.expire_toasts();
 

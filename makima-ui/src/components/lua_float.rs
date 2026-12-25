@@ -320,6 +320,13 @@ impl FloatManager {
             .any(|w| w.visible && w.config.split == Split::Below && w.config.needs_input)
     }
 
+    /// True when the focused window is a below-split input window.
+    pub fn is_input_focused(&self) -> bool {
+        self.windows.iter().any(|w| {
+            self.focused_id == Some(w.id) && w.config.split == Split::Below && w.config.needs_input
+        })
+    }
+
     /// Promotes the below-split input window to focused (used on deferral
     /// promotion). No-op if none exists.
     pub fn focus_input_window(&mut self) {

@@ -4333,6 +4333,11 @@ impl App {
         self.active_input == Some(InputKind::Question) && self.float_mgr.below_is_input()
     }
 
+    /// Whether the next key goes to the question, and not to another window.
+    pub(crate) fn question_has_keys(&self) -> bool {
+        self.question_active() && self.float_mgr.is_input_focused()
+    }
+
     pub(crate) fn any_input_active(&self) -> bool {
         self.permission_active() || self.question_active()
     }
