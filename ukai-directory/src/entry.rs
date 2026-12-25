@@ -105,6 +105,10 @@ pub struct Node {
     /// A phone or a browser: nobody can dial it, and it runs no threads.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub client_only: bool,
+    /// Who had the author let it in, if that was another node: it goes when that one goes. Nodes of
+    /// older versions overlook this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_by: Option<NodeId>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -142,7 +146,11 @@ pub enum Body {
         #[serde(default)]
         declined: BTreeSet<NodeId>,
     },
-    Anchor,
+    Anchor {
+        /// As in [`Node::asked_by`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asked_by: Option<NodeId>,
+    },
     /// The key was removed.
     Tombstone,
 }
@@ -169,7 +177,7 @@ impl Entry {
             | (Key::Project { .. }, Body::Project(_) | Body::Tombstone)
             | (Key::Copy { .. }, Body::Copy(_) | Body::Tombstone)
             | (Key::Revocation { .. }, Body::Revocation { .. })
-            | (Key::Anchor { .. }, Body::Anchor) => Ok(()),
+            | (Key::Anchor { .. }, Body::Anchor { .. }) => Ok(()),
             _ => Err(EntryError::WrongBody),
         }
     }

@@ -579,6 +579,7 @@ impl Actor {
             name: "actor".to_owned(),
             introduced_by: node,
             client_only: false,
+            asked_by: None,
         });
         let mut directory = Directory::new(node);
         directory
@@ -900,6 +901,131 @@ fn an_impact_covers_everybody_who_leaves() {
     for running in [desk_up, phone_up, tablet_up, laptop_up] {
         running.stop();
     }
+}
+
+/// Lets a phone in, with the token that it was given.
+fn admit_phone(desk_up: &Running, at_desk: &mut Client, phone: &Actor) -> (Link, String) {
+    let ticket = ticket(at_desk);
+    let link = phone.dial(desk_up);
+    let mut hello = hello(Some(copies::secret_of(&ticket)));
+    hello["client_only"] = json!(true);
+    say(&link, &hello);
+    say(&link, &json!({ "type": "welcome" }));
+    assert_eq!(hear(&link)["type"], "hello");
+    let welcome = hear(&link);
+    let id = phone.node();
+    wait_until(at_desk, |client| sees_online(client, &id, true));
+    (link, welcome["device_token"].as_str().unwrap().to_owned())
+}
+
+fn hello_with(token: &str) -> Hello {
+    Hello {
+        protocol_version: PROTOCOL_VERSION,
+        token: token.to_owned(),
+        client: "phone".to_owned(),
+    }
+}
+
+/// Asks a daemon as the page on a phone does.
+fn ask_over(link: &Link, request: &Request) -> Value {
+    let mut stream = link.streams.open().recv().unwrap().unwrap();
+    let mut lines = vec![json!({ "type": "client" })];
+    let request = json!(request);
+    let calls = [
+        (HELLO, json!(hello_with(""))),
+        (
+            request["method"].as_str().unwrap(),
+            request["params"].clone(),
+        ),
+    ];
+    for (id, (method, params)) in calls.into_iter().enumerate() {
+        lines.push(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+    }
+    for line in lines {
+        stream
+            .writer
+            .write_all(format!("{line}\n").as_bytes())
+            .unwrap();
+    }
+    let answers = BufReader::new(stream.reader).lines();
+    let mut answers = answers.map(|line| serde_json::from_str::<Value>(&line.unwrap()).unwrap());
+    let answer = answers.find(|answer| answer["id"] == 1).unwrap();
+    assert_eq!(answer.get("error"), None);
+    answer["result"].clone()
+}
+
+fn brought_in_by(client: &mut Client, node: &str) -> Vec<String> {
+    let request = Request::RevocationImpactOf {
+        node: node.to_owned(),
+        keep_nodes: Vec::new(),
+        decline_revocations: Vec::new(),
+    };
+    let impact: RevocationImpact = client.request(&request).unwrap();
+    impact.introduced
+}
+
+/// The desk made the tickets and signed for whoever used them, but it was the phone that asked.
+#[test_case(false ; "over its link")]
+#[test_case(true ; "with its token")]
+fn a_revoked_phone_takes_along_whoever_used_a_ticket_it_asked_for(by_token: bool) {
+    let (desk, laptop, tablet) = (Machine::new(), Machine::new(), Machine::new());
+    let (desk_up, mut at_desk) = desk.up();
+    let (laptop_up, mut at_laptop) = laptop.up();
+    let (tablet_up, mut at_tablet) = tablet.up();
+    let phone = Actor::new(9);
+    let (link, token) = admit_phone(&desk_up, &mut at_desk, &phone);
+    let invite = || -> String {
+        let invitation = if by_token {
+            let port = find(&desk.state()).unwrap().port;
+            let mut at_phone = Client::connect_with(port, &hello_with(&token)).unwrap();
+            at_phone.request(&Request::Invite {}).unwrap()
+        } else {
+            ask_over(&link, &Request::Invite {})
+        };
+        let Invitation { ticket, .. } = serde_json::from_value(invitation).unwrap();
+        ticket
+    };
+    let (used, open) = (invite(), invite());
+    enroll(&mut at_laptop, &used).unwrap();
+    let (phone_id, laptop_id) = (phone.node(), at_laptop.welcome.node.clone());
+    assert_eq!(
+        brought_in_by(&mut at_desk, &phone_id),
+        slice::from_ref(&laptop_id)
+    );
+
+    revoke(&mut at_desk, &phone_id);
+    assert_eq!(nodes(&mut at_desk).len(), 1);
+    let desk_id = at_desk.welcome.node.clone();
+    wait_until(&mut at_laptop, |client| {
+        !sees_online(client, &desk_id, true)
+    });
+    let refused = enroll(&mut at_tablet, &open).unwrap_err().to_string();
+    assert!(refused.contains(BAD_SECRET), "{refused}");
+    enroll(&mut at_tablet, &ticket(&mut at_desk)).unwrap();
+    drop((link, phone, at_desk, at_laptop, at_tablet));
+    for running in [desk_up, laptop_up, tablet_up] {
+        running.stop();
+    }
+}
+
+/// The other way in: the phone has the desk use a ticket.
+#[test]
+fn a_revoked_phone_takes_along_whom_it_had_the_desk_enroll_with() {
+    let (desk, other) = (Machine::new(), Machine::new());
+    let (desk_up, mut at_desk) = desk.up();
+    let (other_up, mut at_other) = other.up();
+    let phone = Actor::new(9);
+    let (link, _) = admit_phone(&desk_up, &mut at_desk, &phone);
+    let ticket = ticket(&mut at_other);
+    ask_over(&link, &Request::Enroll { ticket });
+    let (phone_id, other_id) = (phone.node(), at_other.welcome.node.clone());
+    assert!(sees_online(&mut at_desk, &other_id, true));
+    assert_eq!(brought_in_by(&mut at_desk, &phone_id), [other_id]);
+    revoke(&mut at_desk, &phone_id);
+    assert_eq!(nodes(&mut at_desk).len(), 1);
+    drop((link, phone, at_desk, at_other));
+    desk_up.stop();
+    other_up.stop();
 }
 
 #[test]

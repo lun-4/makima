@@ -514,11 +514,11 @@ impl Daemon {
             }
         };
         let answer_nodes = async {
-            while let Ok(stream) = self.shared.mesh.asks().recv_async().await {
+            while let Ok((node, stream)) = self.shared.mesh.asks().recv_async().await {
                 let (fleet, shared) = (Arc::clone(&self.fleet), self.shared.clone());
                 let hearing = async move {
                     if let Some((incoming, outgoing)) = fleet.hear(stream).await {
-                        ended(attend(incoming, outgoing, Door::Node, shared)).await;
+                        ended(attend(incoming, outgoing, Door::Node(node), shared)).await;
                     }
                 };
                 smol::spawn(hearing).detach();
@@ -616,7 +616,7 @@ enum Door {
     /// A login code, or the token that one was exchanged for.
     Browser,
     /// It is a node, and its link ends with its welcome.
-    Node,
+    Node(NodeId),
 }
 
 async fn serve(stream: TcpStream, shared: Shared) -> io::Result<()> {
@@ -699,7 +699,8 @@ async fn converse(
                     }
                     None => {
                         let (shared, is_owner) = (shared.clone(), guest.is_owner);
-                        smol::unblock(move || answer(&line, is_owner, &shared)).await
+                        let node = guest.node;
+                        smol::unblock(move || answer(&line, is_owner, node, &shared)).await
                     }
                 };
                 let Some(answer) = answer else {
@@ -761,6 +762,8 @@ struct Guest {
     name: String,
     /// It showed the daemon's own token.
     is_owner: bool,
+    /// The node that it is, unless it is this one.
+    node: Option<NodeId>,
     /// Of one that has a token of its own. Closes when that is revoked.
     device: Option<flume::Receiver<()>>,
 }
@@ -782,12 +785,12 @@ fn log_in(code: &str, shared: &Shared) -> Result<Option<String>, StateError> {
 fn let_device_in(
     clients: &Clients,
     trusted_device: impl Fn() -> Result<Option<NodeId>, StateError>,
-) -> Result<Option<flume::Receiver<()>>, StateError> {
+) -> Result<Option<(NodeId, flume::Receiver<()>)>, StateError> {
     let Some(node) = trusted_device()? else {
         return Ok(None);
     };
     let connection = clients.device(node);
-    Ok(trusted_device()?.map(|_| connection))
+    Ok(trusted_device()?.map(|_| (node, connection)))
 }
 
 fn greet(line: &str, door: Door, shared: &Shared) -> (String, Option<Guest>) {
@@ -812,19 +815,23 @@ fn greet(line: &str, door: Door, shared: &Shared) -> (String, Option<Guest>) {
             tracing::error!(%error, "a browser was not logged in");
             None
         }),
-        Door::Local | Door::Node => None,
+        Door::Local | Door::Node(_) => None,
     };
     let token = device_token.as_ref().unwrap_or(&hello.token);
     let is_owner = door == Door::Local && token_matches(&shared.token, token);
-    let device = if is_owner || door == Door::Node {
-        None
+    let known = match door {
+        Door::Node(node) => Some(node),
+        Door::Local | Door::Browser => is_owner.then_some(shared.state.node),
+    };
+    let (node, device) = if let Some(node) = known {
+        (node, None)
     } else {
         let trusted_device = || {
             let device = shared.state.device_of(token)?;
             Ok(device.filter(|node| shared.state.directory().trusts(*node)))
         };
         match let_device_in(&shared.clients, trusted_device) {
-            Ok(Some(connection)) => Some(connection),
+            Ok(Some((node, connection))) => (node, Some(connection)),
             Ok(None) => return (refuse(id, &Refusal::WrongToken), None),
             Err(error) => {
                 tracing::error!(%error, "a device token was not looked up");
@@ -841,6 +848,7 @@ fn greet(line: &str, door: Door, shared: &Shared) -> (String, Option<Guest>) {
     let guest = Guest {
         name: hello.client,
         is_owner,
+        node: Some(node).filter(|node| *node != shared.state.node),
         device,
     };
     (respond(id, Ok(json!(welcome))), Some(guest))
@@ -863,7 +871,12 @@ fn respond(id: Option<RequestId>, result: Result<Value, RpcError>) -> String {
 }
 
 /// `None` for what needs no answer.
-fn answer(line: &str, is_owner: bool, shared: &Shared) -> Option<String> {
+fn answer(
+    line: &str,
+    is_owner: bool,
+    client: Option<NodeId>,
+    shared: &Shared,
+) -> Option<String> {
     let request = match Message::decode(line) {
         Ok(Message::Request(request)) => request,
         Ok(Message::Notification(_) | Message::Response(_)) => return None,
@@ -876,14 +889,18 @@ fn answer(line: &str, is_owner: bool, shared: &Shared) -> Option<String> {
         Ok(request) if request.is(Mark::OwnerOnly) && !is_owner => {
             Err(RequestError::OwnerOnly.into())
         }
-        Ok(request) => smol::block_on(perform(request, shared)).map_err(RpcError::from),
+        Ok(request) => smol::block_on(perform(request, client, shared)).map_err(RpcError::from),
         Err(error) => Err(RpcError::new(INVALID_REQUEST, error.to_string())),
     };
     Some(respond(Some(request.id), result))
 }
 
-/// Blocks between its awaits too.
-async fn perform(request: Request, shared: &Shared) -> Result<Value, RequestError> {
+/// Does what a client asks, which may be another node. Blocks between its awaits too.
+async fn perform(
+    request: Request,
+    client: Option<NodeId>,
+    shared: &Shared,
+) -> Result<Value, RequestError> {
     let Shared {
         state,
         mesh,
@@ -898,8 +915,8 @@ async fn perform(request: Request, shared: &Shared) -> Result<Value, RequestErro
     let changes_directory = request.is(Mark::ChangesDirectory);
     let answer = match request {
         Request::ListNodes {} => ask::ListNodes::written(mesh.nodes()),
-        Request::Invite {} => ask::Invite::written(mesh.invite()),
-        Request::Enroll { ticket } => ask::Enroll::written(mesh.enroll(&ticket)?),
+        Request::Invite {} => ask::Invite::written(mesh.invite(client)),
+        Request::Enroll { ticket } => ask::Enroll::written(mesh.enroll(&ticket, client)?),
         Request::RevocationImpactOf {
             node,
             keep_nodes,
@@ -1081,7 +1098,7 @@ mod tests {
         assert!(let_in.unwrap().is_none());
 
         let connection = let_device_in(&clients, || Ok(Some(phone))).unwrap();
-        assert!(!connection.unwrap().is_disconnected());
+        assert!(!connection.unwrap().1.is_disconnected());
     }
 
     #[test]

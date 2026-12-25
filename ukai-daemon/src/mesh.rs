@@ -149,7 +149,16 @@ struct Connected {
 pub(crate) struct Arrival {
     link: Link,
     secret: Option<String>,
+    /// The node that had this one enroll, if it was another.
+    asked_by: Option<NodeId>,
     report: Option<flume::Sender<Result<Enrolled, MeshError>>>,
+}
+
+/// What is known of an unused ticket.
+struct Ticketed {
+    expires_ms: u64,
+    /// The node that had this one make it, if it was another. The ticket is void without its trust.
+    asked_by: Option<NodeId>,
 }
 
 pub(crate) struct Mesh {
@@ -157,11 +166,14 @@ pub(crate) struct Mesh {
     clients: Arc<Clients>,
     net: Net,
     connected: Mutex<Vec<Connected>>,
-    /// Secrets of unused tickets and when they expire.
-    tickets: Arc<Mutex<BTreeMap<String, u64>>>,
+    /// Unused tickets by their secrets.
+    tickets: Arc<Mutex<BTreeMap<String, Ticketed>>>,
     arrivals: (flume::Sender<Arrival>, flume::Receiver<Arrival>),
-    /// Streams that welcomed nodes opened.
-    asks: (flume::Sender<ByteStream>, flume::Receiver<ByteStream>),
+    /// Streams that welcomed nodes opened, and who did.
+    asks: (
+        flume::Sender<(NodeId, ByteStream)>,
+        flume::Receiver<(NodeId, ByteStream)>,
+    ),
     /// Nodes that a link was just made to.
     joined: (flume::Sender<NodeId>, flume::Receiver<NodeId>),
     redial: Duration,
@@ -216,7 +228,7 @@ impl Mesh {
     }
 
     /// Streams that other nodes open once they are welcome.
-    pub(crate) fn asks(&self) -> flume::Receiver<ByteStream> {
+    pub(crate) fn asks(&self) -> flume::Receiver<(NodeId, ByteStream)> {
         self.asks.1.clone()
     }
 
@@ -335,6 +347,7 @@ impl Mesh {
                 let _ = self.arrivals.0.send(Arrival {
                     link,
                     secret: None,
+                    asked_by: None,
                     report: None,
                 });
             }
@@ -383,6 +396,7 @@ impl Mesh {
                     let _ = arrivals.send(Arrival {
                         link,
                         secret: None,
+                        asked_by: None,
                         report: None,
                     });
                 }
@@ -395,13 +409,14 @@ impl Mesh {
         let Arrival {
             link,
             secret,
+            asked_by,
             report,
         } = arrival;
         if self.unreachable.load(Ordering::Acquire) {
             return link.streams.cut();
         }
         let node = NodeId::from_bytes(link.peer);
-        let greeted = self.greet(node, &link, secret).or(async {
+        let greeted = self.greet(node, &link, secret, asked_by).or(async {
             Timer::after(HANDSHAKE_TIMEOUT).await;
             Err(MeshError::Closed)
         });
@@ -450,7 +465,7 @@ impl Mesh {
         let accepted = link.streams.accept();
         let take_streams = async {
             while let Ok(stream) = accepted.recv_async().await {
-                let _ = self.asks.0.send(stream);
+                let _ = self.asks.0.send((node, stream));
             }
             pending().await
         };
@@ -489,6 +504,7 @@ impl Mesh {
         node: NodeId,
         link: &Link,
         secret: Option<String>,
+        asked_by: Option<NodeId>,
     ) -> Result<(Contracts, Enrolled), MeshError> {
         let enrolling = secret.is_some();
         send(
@@ -539,7 +555,7 @@ impl Mesh {
             Peer::Welcome { device_token } => {
                 if enrolling {
                     let state = Arc::clone(&self.state);
-                    smol::unblock(move || state.anchor(node)).await?;
+                    smol::unblock(move || state.anchor(node, asked_by)).await?;
                 }
                 Ok((contracts, Enrolled { device_token }))
             }
@@ -568,21 +584,27 @@ impl Mesh {
         }
         // One that was let in and never heard of it comes back with the ticket that it used up.
         if let Some(secret) = secret.filter(|_| !trusted) {
-            let entry = Node {
-                name,
-                introduced_by: self.state.node,
-                client_only,
-            };
             let (state, tickets) = (Arc::clone(&self.state), Arc::clone(&self.tickets));
             // In one step, however the link ends: the ticket is spent only once the node is let in.
             let admitted = smol::unblock(move || {
-                let expires = tickets.lock_unpoisoned().remove(&secret);
-                let Some(expires) = expires.filter(|expires| *expires > (state.now)()) else {
+                let ticketed = tickets.lock_unpoisoned().remove(&secret);
+                let is_good = |ticketed: &Ticketed| {
+                    let asker = ticketed.asked_by;
+                    ticketed.expires_ms > (state.now)()
+                        && asker.is_none_or(|asker| state.directory().trusts(asker))
+                };
+                let Some(ticketed) = ticketed.filter(is_good) else {
                     return Ok(Err(BAD_SECRET));
+                };
+                let entry = Node {
+                    name,
+                    introduced_by: state.node,
+                    client_only,
+                    asked_by: ticketed.asked_by,
                 };
                 let written = state.write(vec![(Key::Node { node }, Body::Node(entry))]);
                 if written.is_err() {
-                    tickets.lock_unpoisoned().insert(secret, expires);
+                    tickets.lock_unpoisoned().insert(secret, ticketed);
                 }
                 written.map(Ok)
             })
@@ -641,8 +663,8 @@ impl Mesh {
         self.clients.cut_distrusted(&directory);
     }
 
-    /// Makes a ticket. Blocks for a moment if no relay is known yet.
-    pub(crate) fn invite(&self) -> Invitation {
+    /// Makes a ticket, for another node if one asked. Blocks for a moment if no relay is known yet.
+    pub(crate) fn invite(&self, asked_by: Option<NodeId>) -> Invitation {
         let address = self.net.address_with_relay();
         let mut secret = generate_token();
         secret.truncate(TICKET_SECRET_CHARS);
@@ -650,8 +672,12 @@ impl Mesh {
         let expires_ms = now + TICKET_LIFETIME.as_millis() as u64;
         {
             let mut tickets = self.tickets.lock_unpoisoned();
-            tickets.retain(|_, expires| *expires > now);
-            tickets.insert(secret.clone(), expires_ms);
+            tickets.retain(|_, ticketed| ticketed.expires_ms > now);
+            let ticketed = Ticketed {
+                expires_ms,
+                asked_by,
+            };
+            tickets.insert(secret.clone(), ticketed);
         }
         let ticket = Ticket { address, secret }.to_string();
         // Nobody but the page itself sees what is behind the `#`.
@@ -664,8 +690,13 @@ impl Mesh {
         }
     }
 
-    /// Joins the mesh of the node that made the ticket. Blocks until it answered.
-    pub(crate) fn enroll(&self, ticket: &str) -> Result<Enrolled, MeshError> {
+    /// Joins the mesh of the node that made the ticket, for another node if one asked. Blocks until
+    /// it answered.
+    pub(crate) fn enroll(
+        &self,
+        ticket: &str,
+        asked_by: Option<NodeId>,
+    ) -> Result<Enrolled, MeshError> {
         let Ticket { address, secret } = Ticket::find(ticket).ok_or(MeshError::BadTicket)?;
         let node = address.node();
         if node == *self.state.node.as_bytes() {
@@ -681,6 +712,7 @@ impl Mesh {
         let _ = self.arrivals.0.send(Arrival {
             link,
             secret: Some(secret),
+            asked_by,
             report: Some(report),
         });
         reported.recv().map_err(|_| MeshError::Closed)?

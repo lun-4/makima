@@ -134,12 +134,13 @@ impl Directory {
     fn ways(&self) -> Ways {
         let mut ways = Ways::default();
         for ((key, author), held) in &self.held {
-            let to = match (key, &held.entry.body) {
-                (Key::Node { node }, Body::Node(_)) | (Key::Anchor { node }, Body::Anchor) => node,
+            let (to, asked_by) = match (key, &held.entry.body) {
+                (Key::Node { node }, Body::Node(Node { asked_by, .. }))
+                | (Key::Anchor { node }, Body::Anchor { asked_by }) => (node, asked_by),
                 _ => continue,
             };
             if to != author {
-                ways.add(*author, *to);
+                ways.add(*author, *to, *asked_by);
             }
         }
         ways
@@ -159,20 +160,34 @@ impl Directory {
             .collect()
     }
 
-    /// Whose tickets a node came in with.
-    fn anchors(&self, author: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    /// Whose tickets a node came in with, but for those that somebody who is `out` had it use: a
+    /// stolen phone must not choose where a machine holds on.
+    fn anchors<'a>(
+        &'a self,
+        author: NodeId,
+        out: &'a BTreeSet<NodeId>,
+    ) -> impl Iterator<Item = NodeId> + 'a {
         self.held
             .iter()
             .filter(move |((_, by), _)| *by == author)
-            .filter_map(|((key, _), _)| match key {
-                Key::Anchor { node } => Some(*node),
+            .filter_map(|((key, _), held)| match (key, &held.entry.body) {
+                (Key::Anchor { node }, Body::Anchor { asked_by })
+                    if asked_by.is_none_or(|asker| !out.contains(&asker)) =>
+                {
+                    Some(*node)
+                }
                 _ => None,
             })
     }
 
+    /// Whether the owner trusts `node` for good already, by its own word or at the wish of the same
+    /// node.
     #[must_use]
-    pub fn is_anchored_to(&self, node: NodeId) -> bool {
-        self.anchors(self.owner).any(|anchor| anchor == node)
+    pub fn is_anchored_to(&self, node: NodeId, asked_by: Option<NodeId>) -> bool {
+        let anchor = self.held.get(&(Key::Anchor { node }, self.owner));
+        anchor.is_some_and(|held| {
+            [Body::Anchor { asked_by: None }, Body::Anchor { asked_by }].contains(&held.entry.body)
+        })
     }
 
     /// Who the owner is to trust from now on because everybody that it came in through was revoked
@@ -183,7 +198,7 @@ impl Directory {
     /// may be a friend of the thief, and nobody can tell which. Then the user has to enroll again.
     #[must_use]
     pub fn way_back(&self, before: &Self) -> Option<NodeId> {
-        let lost: BTreeSet<NodeId> = self.anchors(self.owner).collect();
+        let lost: BTreeSet<NodeId> = self.anchors(self.owner, &self.revoked).collect();
         if lost.is_empty() || !lost.is_subset(&self.revoked) || self.revoked.contains(&self.owner) {
             return None;
         }
@@ -199,7 +214,7 @@ impl Directory {
         let mut above = BTreeSet::new();
         let mut pending: Vec<NodeId> = lost.iter().copied().collect();
         while let Some(node) = pending.pop() {
-            for anchor in before.anchors(node) {
+            for anchor in before.anchors(node, &self.revoked) {
                 // Past one that stands nobody has to look.
                 if above.insert(anchor) && !stands(&anchor) {
                     pending.push(anchor);
@@ -472,7 +487,7 @@ impl Directory {
     ) -> BTreeSet<NodeId> {
         let mut ways = self.ways();
         for node in kept {
-            ways.add(self.owner, *node);
+            ways.add(self.owner, *node, None);
         }
         let mut revocations = self.revocations_without(silent);
         let nothing = BTreeSet::new();
@@ -488,7 +503,7 @@ impl Directory {
     fn revoked_after(&self, departure: &Departure) -> BTreeSet<NodeId> {
         let mut ways = self.ways();
         for node in departure.lets_in.iter().chain(&departure.above) {
-            ways.add(self.owner, *node);
+            ways.add(self.owner, *node, None);
         }
         let said = self.says_out(departure);
         let mut revocations = self.revocations_without(&BTreeSet::new());
@@ -509,15 +524,18 @@ impl Directory {
             .collect()
     }
 
-    /// Whom those of the `leaving` that are heard had let in, and who stays. The owner lets them in
-    /// itself, whoever described them last, or they would leave with that one some day.
+    /// Whom those of the `leaving` that are heard had let in, or had others let in, and who stays.
+    /// The owner lets them in itself, whoever described them last, or they would leave with that one
+    /// some day.
     fn let_in_by(&self, leaving: &[NodeId], out: &BTreeSet<NodeId>) -> BTreeSet<NodeId> {
         let members = self.ways().reach([self.owner], out);
         let introductions = self.held.iter().filter_map(|((key, author), held)| {
-            let (Key::Node { node }, Body::Node(_)) = (key, &held.entry.body) else {
+            let (Key::Node { node }, Body::Node(entry)) = (key, &held.entry.body) else {
                 return None;
             };
-            (leaving.contains(author) && members.contains(author)).then_some(*node)
+            let mut by = [Some(*author), entry.asked_by].into_iter().flatten();
+            let is_heard = by.clone().all(|node| members.contains(&node));
+            (is_heard && by.any(|node| leaving.contains(&node))).then_some(*node)
         });
         let stays =
             |node: &NodeId| *node != self.owner && !leaving.contains(node) && !out.contains(node);
@@ -539,13 +557,13 @@ impl Directory {
         out: &BTreeSet<NodeId>,
         cut_off: &BTreeSet<NodeId>,
     ) -> Option<NodeId> {
-        let own: BTreeSet<NodeId> = self.anchors(self.owner).collect();
+        let own: BTreeSet<NodeId> = self.anchors(self.owner, out).collect();
         if !own.is_subset(out) || own.is_subset(cut_off) {
             return None;
         }
         let mut above: BTreeSet<NodeId> = leaving
             .iter()
-            .flat_map(|node| self.anchors(*node))
+            .flat_map(|node| self.anchors(*node, out))
             .filter(|anchor| *anchor != self.owner && !out.contains(anchor))
             .collect();
         above.pop_first().filter(|_| above.is_empty())
@@ -588,6 +606,7 @@ impl Directory {
             name,
             introduced_by: self.owner,
             client_only,
+            asked_by: None,
         })
     }
 
@@ -632,7 +651,7 @@ impl Directory {
         let taken_over: Vec<Key> = adopted.keys().cloned().collect();
         let mut entries: Vec<(Key, Body)> = Vec::new();
         let above = departure.above;
-        entries.extend(above.map(|node| (Key::Anchor { node }, Body::Anchor)));
+        entries.extend(above.map(|node| (Key::Anchor { node }, Body::Anchor { asked_by: None })));
         entries.extend(adopted);
         for (target, declined) in self.says_out(&departure) {
             let kept = match target == node {
