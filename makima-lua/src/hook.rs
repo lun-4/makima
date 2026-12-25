@@ -23,7 +23,7 @@ use crate::api::util::ctx::LuaCtx;
 use crate::orchestration::PluginAuthority;
 use crate::runtime::{HookRun, PreToolHookRun, Request};
 
-pub const OUTPUT_HELD_BACK: &str = "output held back: the layers on";
+const OUTPUT_HELD_BACK: &str = "output held back: the layers on";
 const NO_VERDICT: &str = "gave no answer";
 
 pub(crate) struct SlotHook {

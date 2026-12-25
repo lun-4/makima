@@ -212,14 +212,13 @@ its output, whatever the other layers say. You and the model read which plugin i
 was, and where:
 
 ```
-output held back: the layer of plugin 'makima_init.global' on tool.bash.output (global/init.lua:3) raised an error on line 5: attempt to index nil. The call may have run all the same. Its output stays held back until this plugin is fixed or removed.
+output held back: the layer of plugin 'makima_init.global' on tool.bash.output (global/init.lua:3) raised an error on line 5: attempt to index nil. This can happen to every output of the tool until the plugin is fixed or removed. The call may have run all the same.
 ```
 
 `global/init.lua` is the one in your config directory, and `project/init.lua` the
-one in `.makima`. Every call of that tool can end like this until you fix the layer
-or take it out, and run `/reload`. Neither the message nor the log has the text of
-an error, since that can quote the output. The message names the line, and the kind
-of an error that comes from Lua itself.
+one in `.makima`. Fix the layer or take it out, and run `/reload`. Neither the
+message nor the log has the text of an error, since that can quote the output. The
+message names the line, and the kind of an error that comes from Lua itself.
 
 If a layer only looks on, its mistakes need not cost you the output. Let it catch
 them:
@@ -281,7 +280,7 @@ can leave it.
 **No output gets past its layers.** If the chain itself gives no answer, the call
 fails and the output is held back, since a layer could have taken a key out of
 it. The same goes for a call that began under a layer whose plugin was unloaded
-before the call ended. An input goes on as it was.
+before the call ended, and the message names the plugin. An input goes on as it was.
 
 **History keeps the call the model wrote.** The tool header, the permission
 prompt, and the tool result show what ran. If a rewrite changes what the call
