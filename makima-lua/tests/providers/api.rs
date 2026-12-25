@@ -11,10 +11,10 @@ use futures_lite::future;
 use makima_agent::tools::ToolRegistry;
 use makima_config::providers::{ProviderDef, ProvidersConfig};
 use makima_domain::Timeouts;
-use makima_lua::PluginHost;
 use makima_lua::test_support::HANG_GUARD;
 use makima_lua::test_support::bounded;
-use makima_lua::test_support::poll_until;
+use makima_lua::test_support::{poll_until, run_command};
+use makima_lua::{PluginHost, UiAction};
 use makima_providers::{
     AgentError, ContentBlock, ConversationEnd, ConversationLink, ConversationRelation, Effort,
     ImageLimits, Invocation, InvocationPurpose, Message, ModelId, ModelSettings, ModelTiers,
@@ -864,6 +864,43 @@ fn an_image_limit_comes_from_the_model_then_the_provider_then_the_host(
             ..undeclared
         }
     );
+}
+
+/// Every session prepares its own, so one that stays is a leak per session.
+#[test]
+fn a_provider_instance_ends_with_its_provider() {
+    let instance = "local token = {} tokens[token] = true
+        return { stream = function() return token end }";
+    let source = format!(
+        r#"
+        local tokens = setmetatable({{}}, {{ __mode = "k" }})
+        {}
+        makima.api.register_command({{ name = "/count", tui_only = false, handler = function()
+            local left = 0
+            for _ in pairs(tokens) do left += 1 end
+            makima.notify(tostring(left))
+        end }})
+        "#,
+        spec_source(PROVIDER, "", instance)
+    );
+    let host = host();
+    host.load_source(PLUGIN, &source).unwrap();
+    let providers = registry(&host);
+    let left = || {
+        host.collect_garbage_for_test().unwrap();
+        run_command(&host.command_registry(), "/count", 0, None);
+        match host.ui_action_rx().recv_timeout(HANG_GUARD) {
+            Ok(UiAction::Notice { text, .. }) => text,
+            _ => panic!("no notice"),
+        }
+    };
+    let model = providers.model(&ModelId::new(PROVIDER, MODEL)).unwrap();
+    let prepared = smol::block_on(bounded(providers.prepare(model))).unwrap();
+    assert_eq!(left(), "1");
+
+    drop(prepared);
+
+    assert_eq!(left(), "0");
 }
 
 #[test_case(false ; "cached")]

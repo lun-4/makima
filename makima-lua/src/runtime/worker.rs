@@ -760,7 +760,7 @@ pub fn spawn(registry: Arc<ToolRegistry>, config: SpawnConfig) -> Result<LuaThre
                             let func = handle
                                 .as_ref()
                                 .and_then(resolve_root_buf)
-                                .and_then(|root| crate::api::ui::buf::click_fn(&root));
+                                .and_then(|root| crate::api::ui::buf::click_fn(&rt.lua, &root));
                             let (Some(handle), Some(func)) = (handle, func) else {
                                 // No handle, or a buf without a click handler
                                 // (some plugins wire clicks only in restore):

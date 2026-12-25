@@ -1077,9 +1077,9 @@ fn task_scope_drop_clears_click_handlers() {
     lua.load(r#"buf:on("click", function() end)"#)
         .exec()
         .unwrap();
-    assert!(click_fn(&handle.buf).is_some());
+    assert!(click_fn(&lua, &handle.buf).is_some());
     drop(scope);
-    assert!(click_fn(&handle.buf).is_none());
+    assert!(click_fn(&lua, &handle.buf).is_none());
 }
 
 fn task_cell(live: Option<Arc<CallFeed>>) -> TaskCell {
