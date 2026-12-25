@@ -61,6 +61,8 @@ use crate::{
     web::{self, Logins},
 };
 
+/// What a client hears that asks for something of [`Mark::OwnerOnly`] without the daemon's token.
+pub const OWNER_ONLY: &str = "only a makima on the daemon's own machine may ask for this";
 const TOKEN_FILE: &str = "daemon.token";
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 /// A client that has not shown the token may not make the daemon buffer much.
@@ -154,6 +156,8 @@ enum RequestError {
     Web(Arc<str>),
     #[error("{0}")]
     Plugins(String),
+    #[error("{OWNER_ONLY}")]
+    OwnerOnly,
     #[error(transparent)]
     Fleet(#[from] RpcError),
 }
@@ -648,11 +652,11 @@ async fn attend(
     let known = shared.clone();
     let (greeting, guest) = smol::unblock(move || greet(&hello, door, &known)).await;
     outgoing.send(greeting.into_bytes()).await?;
-    let Some(Guest { name, device }) = guest else {
+    let Some(guest) = guest else {
         return outgoing.finish().await;
     };
     let revoked = async {
-        match &device {
+        match &guest.device {
             Some(revoked) => {
                 let _ = revoked.recv_async().await;
                 Ok(())
@@ -661,7 +665,7 @@ async fn attend(
         }
     };
     revoked
-        .or(converse(incoming, outgoing, &name, &shared))
+        .or(converse(incoming, outgoing, &guest, &shared))
         .await
 }
 
@@ -669,7 +673,7 @@ async fn attend(
 async fn converse(
     mut incoming: Incoming,
     mut outgoing: Outgoing,
-    client: &str,
+    guest: &Guest,
     shared: &Shared,
 ) -> io::Result<()> {
     let (outbox, queue) = flume::bounded::<String>(MAX_QUEUED);
@@ -688,14 +692,14 @@ async fn converse(
             while let Some(line) = incoming.next_line(MAX_MESSAGE_BYTES).await? {
                 let answer = match asks_for_channel(&line) {
                     Some((id, machine, thread)) => {
-                        match shared.fleet.open(&machine, &thread, client).await {
+                        match shared.fleet.open(&machine, &thread, &guest.name).await {
                             Ok(pipe) => return Ok(Some((id, pipe))),
                             Err(error) => Some(respond(Some(id), Err(error))),
                         }
                     }
                     None => {
-                        let shared = shared.clone();
-                        smol::unblock(move || answer(&line, &shared)).await
+                        let (shared, is_owner) = (shared.clone(), guest.is_owner);
+                        smol::unblock(move || answer(&line, is_owner, &shared)).await
                     }
                 };
                 let Some(answer) = answer else {
@@ -755,6 +759,8 @@ fn parse(request: &RpcRequest) -> Result<Request, serde_json::Error> {
 /// Who said hello.
 struct Guest {
     name: String,
+    /// It showed the daemon's own token.
+    is_owner: bool,
     /// Of one that has a token of its own. Closes when that is revoked.
     device: Option<flume::Receiver<()>>,
 }
@@ -809,12 +815,8 @@ fn greet(line: &str, door: Door, shared: &Shared) -> (String, Option<Guest>) {
         Door::Local | Door::Node => None,
     };
     let token = device_token.as_ref().unwrap_or(&hello.token);
-    let is_known = match door {
-        Door::Node => true,
-        Door::Local => token_matches(&shared.token, token),
-        Door::Browser => false,
-    };
-    let device = if is_known {
+    let is_owner = door == Door::Local && token_matches(&shared.token, token);
+    let device = if is_owner || door == Door::Node {
         None
     } else {
         let trusted_device = || {
@@ -838,6 +840,7 @@ fn greet(line: &str, door: Door, shared: &Shared) -> (String, Option<Guest>) {
     };
     let guest = Guest {
         name: hello.client,
+        is_owner,
         device,
     };
     (respond(id, Ok(json!(welcome))), Some(guest))
@@ -860,7 +863,7 @@ fn respond(id: Option<RequestId>, result: Result<Value, RpcError>) -> String {
 }
 
 /// `None` for what needs no answer.
-fn answer(line: &str, shared: &Shared) -> Option<String> {
+fn answer(line: &str, is_owner: bool, shared: &Shared) -> Option<String> {
     let request = match Message::decode(line) {
         Ok(Message::Request(request)) => request,
         Ok(Message::Notification(_) | Message::Response(_)) => return None,
@@ -870,6 +873,9 @@ fn answer(line: &str, shared: &Shared) -> Option<String> {
         }
     };
     let result = match parse(&request) {
+        Ok(request) if request.is(Mark::OwnerOnly) && !is_owner => {
+            Err(RequestError::OwnerOnly.into())
+        }
         Ok(request) => smol::block_on(perform(request, shared)).map_err(RpcError::from),
         Err(error) => Err(RpcError::new(INVALID_REQUEST, error.to_string())),
     };
