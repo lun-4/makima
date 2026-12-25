@@ -5183,7 +5183,6 @@ fn subagent_activity(event: AgentEvent) -> Envelope {
             prompt: Some("reuse actor".to_owned()),
             model: Some(model_id(OFFLINE_SPEC)),
             opts: None,
-            cancel: None,
         }),
         identity: None,
     }

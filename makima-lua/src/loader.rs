@@ -25,7 +25,7 @@ use crate::api::top::HostNotice;
 use crate::api::ui::bar::BarReader;
 use crate::api::ui::label::{MessageLabel, MessageLabelContext};
 use crate::api::ui::toast::{ToastEvent, ToastReader};
-use crate::api::ui::view::{FrontendViewStore, ViewSnapshot};
+use crate::api::ui::view::{ViewPublisher, ViewSnapshot};
 #[cfg(debug_assertions)]
 use crate::api::util::command::CommandGenerationMap;
 use crate::api::util::command::{HintReader, UiAction};
@@ -564,7 +564,7 @@ impl PluginHost {
             modes: Arc::clone(&self.inner.modes),
             tools: Arc::clone(&self.registry),
             session_options: self.inner.session_options.clone(),
-            views: self.inner.views.clone(),
+            views: self.inner.views.publisher(),
             #[cfg(debug_assertions)]
             command_generations: Arc::clone(&self.inner.command_generations),
         }
@@ -614,7 +614,7 @@ pub struct EventHandle {
     pub(crate) modes: Arc<makima_agent::ModeRegistry>,
     pub(crate) tools: Arc<ToolRegistry>,
     pub(crate) session_options: SessionOptionCatalog,
-    pub(crate) views: FrontendViewStore,
+    pub(crate) views: ViewPublisher,
     #[cfg(debug_assertions)]
     pub(crate) command_generations: Arc<Mutex<CommandGenerationMap>>,
 }

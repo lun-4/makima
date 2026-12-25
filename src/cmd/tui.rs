@@ -1,6 +1,7 @@
 use crate::BUNDLE;
 use std::env;
 use std::io::{self, IsTerminal, Read};
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -23,7 +24,7 @@ use makima_providers::model::Model;
 use makima_providers::{ModelTiers, ProviderRegistry};
 use makima_storage::StateDir;
 use makima_storage::sessions::SessionError;
-use makima_ui::{AppSession, RunOutcome, StartupSessions};
+use makima_ui::{AppSession, Deferral, RunOutcome, StartupSessions, StopRequest};
 
 use super::load_config;
 use crate::cli::Cli;
@@ -366,10 +367,59 @@ fn build_startup_stack(
     Ok((stack, trust, startup_warnings, notice))
 }
 
-pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
+/// Tears the last generation down and ends the process with {code}.
+fn leave(stack: Stack, mut teardown: Teardown, code: i32) -> Result<()> {
+    let started = Instant::now();
+    drop(stack);
+    let stack_ms = started.elapsed().as_millis() as u64;
+    teardown.join();
+    tracing::info!(
+        stack_ms,
+        teardown_ms = started.elapsed().as_millis() as u64 - stack_ms,
+        "plugin host and teardown joined"
+    );
+    if code != 0 {
+        crate::flush_defaults();
+        std::process::exit(code);
+    }
+    Ok(())
+}
+
+pub fn run(cli: Cli, launch_cwd: PathBuf) -> Result<()> {
     if cli.print && session_picker_requested(&cli) {
         bail!(PICKER_NEEDS_TUI_ERR);
     }
+    let stop = if cli.print || cli.is_sdk_mode() {
+        StopRequest::default()
+    } else {
+        StopRequest::watch().context("watch for signals")?
+    };
+    let mut deferral = None;
+    let result = run_until(cli, launch_cwd, &stop, &mut deferral);
+    // The process ends by itself now, and a signal must not cut that short.
+    mem::forget(deferral);
+    let Some(code) = stop.exit_code() else {
+        return result;
+    };
+    // A request is under way, so a failure is no news: the terminal may be gone.
+    if let Err(error) = result {
+        tracing::warn!(%error, "failed while asked to stop");
+    }
+    while !stop.is_deferred() {
+        // The watching thread is about to end the process.
+        thread::park();
+    }
+    crate::flush_defaults();
+    std::process::exit(code);
+}
+
+/// Leaves a share in {deferral} while a UI is open or was closed for good.
+fn run_until(
+    mut cli: Cli,
+    launch_cwd: PathBuf,
+    stop: &StopRequest,
+    deferral: &mut Option<Deferral>,
+) -> Result<()> {
     let explicit_model = cli.model.is_some();
     let mut apply_explicit_model = explicit_model;
     let storage = StateDir::resolve().context("resolve data directory")?;
@@ -387,7 +437,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
         !cli.print && !cli.is_sdk_mode() && io::stdin().is_terminal() && io::stderr().is_terminal();
     let (mut stack, mut trust, mut startup_warnings, mut notice) =
         build_startup_stack(&cli, &cwd, &storage, &tiers, |question| {
-            can_ask.then(|| makima_ui::ask_trust(question))
+            can_ask.then(|| makima_ui::ask_trust(question, stop))
         })?;
     startup_warnings.extend(store_warnings);
     startup_warnings.extend(super::unmatched_permission_rules(&stack.config.permissions));
@@ -451,6 +501,10 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
     let mut warnings = startup_warnings;
     let mut teardown = Teardown::default();
     loop {
+        *deferral = Some(stop.defer());
+        if let Some(code) = stop.exit_code() {
+            return leave(stack, teardown, code);
+        }
         let outcome = makima_ui::run(
             makima_ui::EventLoopParams {
                 cwd: cwd.clone(),
@@ -489,6 +543,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
                 project_config: trust.project_config.clone(),
                 trust_question: trust.state.question().cloned(),
                 startup_notice: notice.take(),
+                stop: stop.clone(),
             },
             initial_prompt.take(),
         )
@@ -501,20 +556,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
                     let colored = io::stderr().is_terminal();
                     eprintln!("{}", exit_resume_hint(&session_id.to_string(), colored));
                 }
-                let started = Instant::now();
-                drop(stack);
-                let stack_ms = started.elapsed().as_millis() as u64;
-                teardown.join();
-                tracing::info!(
-                    stack_ms,
-                    teardown_ms = started.elapsed().as_millis() as u64 - stack_ms,
-                    "plugin host and teardown joined"
-                );
-                if code != 0 {
-                    crate::flush_defaults();
-                    std::process::exit(code);
-                }
-                return Ok(());
+                return leave(stack, teardown, code);
             }
             RunOutcome::Reload {
                 tabs: reloaded,
@@ -536,12 +578,19 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
                 ToolRegistry::global().clear_lua();
                 let load_env =
                     should_load_project_env(was_trusted, trust.project_config.is_trusted());
+                // The new host may take long to load, and no session is open
+                // meanwhile. One that is still being saved defers on its own.
+                let deferral = deferral.take();
+                let end_old = move || {
+                    drop(stack);
+                    drop(deferral);
+                };
                 if load_env {
                     teardown.join();
-                    drop(stack);
+                    end_old();
                     load_env_files(&trust.project_config);
                 } else {
-                    teardown.defer(move || drop(stack));
+                    teardown.defer(end_old);
                 }
                 let (new_stack, new_warnings) =
                     build_stack(&cli, &cwd, &storage, &tiers, &trust, Some(last_good))?;

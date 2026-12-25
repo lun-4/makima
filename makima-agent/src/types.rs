@@ -1356,25 +1356,6 @@ impl RunLedger {
     }
 }
 
-#[derive(Clone)]
-pub struct SubagentCancel(Arc<dyn Fn() + Send + Sync>);
-
-impl SubagentCancel {
-    pub fn new(cancel: impl Fn() + Send + Sync + 'static) -> Self {
-        Self(Arc::new(cancel))
-    }
-
-    pub fn cancel(&self) {
-        (self.0)();
-    }
-}
-
-impl std::fmt::Debug for SubagentCancel {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("SubagentCancel")
-    }
-}
-
 #[derive(Debug, Clone, Serialize)]
 pub struct SubagentInfo {
     #[serde(skip)]
@@ -1393,9 +1374,6 @@ pub struct SubagentInfo {
     /// the parent's settings.
     #[serde(skip)]
     pub opts: Option<makima_providers::ModelSettings>,
-    /// Cancel currently executing and queued work without closing the session.
-    #[serde(skip)]
-    pub cancel: Option<SubagentCancel>,
 }
 
 #[cfg(test)]

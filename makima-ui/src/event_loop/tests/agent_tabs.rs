@@ -892,3 +892,76 @@ fn the_session_list_outlives_the_tab_it_deletes() {
         },
     );
 }
+
+/// The host keeps the last tool calls, so that their output still answers
+/// clicks. A call must not keep its session that long.
+#[test]
+fn a_session_ends_before_its_last_tool_call_is_forgotten() {
+    const CLICKABLE: &str = "clickable";
+    with_agents(
+        1,
+        &[],
+        CLICKABLE,
+        |_| json!({}),
+        |event_loop, host, actions, answered| {
+            host.load_source(
+                CLICKABLE,
+                &format!(
+                    r#"
+                    makima.api.register_tool({{
+                        name = "{CLICKABLE}", description = "answers clicks",
+                        schema = {{ type = "object", properties = {{}} }},
+                        handler = function(_, ctx)
+                            ctx:live_buf(makima.ui.buf())
+                            return "done"
+                        end,
+                    }})
+                    "#
+                ),
+            )
+            .unwrap();
+            event_loop.submit_text(0, PROMPTS[0].into()).unwrap();
+            serve_until(event_loop, actions, |_| !answered.is_empty());
+            let (manager, _) = event_loop.sessions[0].handles.manager_and_root();
+            let journal = Arc::downgrade(&manager.journal());
+            drop(manager);
+
+            replace_tab(event_loop);
+            event_loop.sync_orchestration();
+            host.collect_garbage_for_test().unwrap();
+
+            pump_until(event_loop, |_| journal.strong_count() == 0);
+        },
+    );
+}
+
+/// The old session is still live when the tabs change, so what is registered
+/// for it goes once it has stopped, and not only at the next change.
+#[test_case(|event_loop| {
+    let model = event_loop.ctx.model_slot.load().model.id.clone();
+    let session = AppSession::new(model, &event_loop.ctx.workspace_cwd);
+    let prepared = event_loop.ctx.prepare_runtime(session).unwrap();
+    event_loop.replace_prepared_runtime(0, prepared).unwrap();
+}; "after_a_reset")]
+#[test_case(|event_loop| {
+    let old = event_loop.remove_runtime(0);
+    event_loop.sync_orchestration();
+    event_loop.retire_in_background(Some(old.checkpoint.clone()), old.park());
+}; "after_its_tab_closed")]
+fn a_session_ends_without_another_change_of_tabs(leave: fn(&mut EventLoop<'_>)) {
+    with_tabs(
+        2,
+        &[],
+        |_| {},
+        |event_loop, host, _| {
+            let (manager, _) = event_loop.sessions[0].handles.manager_and_root();
+            let journal = Arc::downgrade(&manager.journal());
+            drop(manager);
+
+            leave(event_loop);
+            host.collect_garbage_for_test().unwrap();
+
+            pump_until(event_loop, |_| journal.strong_count() == 0);
+        },
+    );
+}
