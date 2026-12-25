@@ -21,7 +21,7 @@ const MIDDLE_SCROLL_MAX_RATE: f64 = 120.0;
 const MIDDLE_SCROLL_MAX_ELAPSED: Duration = Duration::from_millis(100);
 pub(super) const MIDDLE_SCROLL_ANCHOR: &str = "+";
 
-fn result_action_hit(action: &str, width: u16, row: u16, col: u16) -> bool {
+fn result_action_hit(action: &str, width: u16, row: u32, col: u16) -> bool {
     let line = ratatui::text::Line::raw(action);
     crate::wrap::index_at(&line, width, row, col) < action.len()
 }
@@ -68,7 +68,7 @@ impl MiddleScroll {
 pub(super) struct ScrollDrag {
     pub(super) owner: ScrollOwner,
     pub(super) area: Rect,
-    pub(super) content_len: u16,
+    pub(super) content_len: u32,
     pub(super) grab: u16,
     chat: usize,
 }
@@ -122,7 +122,7 @@ impl App {
         let before = chat.scroll_top();
         chat.scroll(delta);
         let after = chat.scroll_top();
-        if u32::from(before.abs_diff(after)) < delta.unsigned_abs() {
+        if before.abs_diff(after) < delta.unsigned_abs() {
             state.fractional_lines = 0.0;
         }
         dirty | Dirty::from(before != after)
@@ -379,9 +379,9 @@ impl App {
         let line = ratatui::text::Line::raw(action);
         let height = crate::wrap::total_rows(std::slice::from_ref(&line), width);
         let wrapped_row = if last_row + 1 < area.bottom() {
-            height.saturating_sub(1 + last_row - row)
+            height.saturating_sub(u32::from(1 + last_row - row))
         } else {
-            row - first_row
+            u32::from(row - first_row)
         };
         result_action_hit(action, width, wrapped_row, col - area.x)
     }
@@ -667,8 +667,8 @@ impl App {
 
     pub(super) fn scroll_offset(&self, zone: SelectionZone) -> u32 {
         match zone {
-            SelectionZone::Messages => self.chats[self.active_chat].scroll_top() as u32,
-            SelectionZone::Input => self.input_box.scroll_y() as u32,
+            SelectionZone::Messages => self.chats[self.active_chat].win_view().scroll_top,
+            SelectionZone::Input => self.input_box.scroll_y(),
             SelectionZone::Overlay => 0,
         }
     }
@@ -701,7 +701,7 @@ mod result_action_tests {
     #[test_case(80, 0, 22, true; "last_column")]
     #[test_case(80, 0, 23, false; "blank_after_action")]
     #[test_case(10, 2, 9, true; "wrapped_text")]
-    fn action_bounds(width: u16, row: u16, col: u16, expected: bool) {
+    fn action_bounds(width: u16, row: u32, col: u16, expected: bool) {
         assert_eq!(
             result_action_hit("[View child transcript]", width, row, col),
             expected

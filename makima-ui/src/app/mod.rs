@@ -1366,7 +1366,7 @@ impl App {
         self.chats[self.active_chat].win_view()
     }
 
-    pub(crate) fn set_scroll_top(&mut self, top: u16) {
+    pub(crate) fn set_scroll_top(&mut self, top: u32) {
         self.active_chat().set_scroll_top(top);
     }
 
@@ -1501,7 +1501,7 @@ impl App {
             .or_else(|| self.root_agent.as_ref()?.manager().lookup(id).ok())
     }
 
-    pub(super) fn scroll_content_len(&self, owner: ScrollOwner) -> Option<u16> {
+    pub(super) fn scroll_content_len(&self, owner: ScrollOwner) -> Option<u32> {
         match owner {
             ScrollOwner::Messages => Some(self.chats[self.resolve_render_chat()].content_len()),
             ScrollOwner::Input => Some(self.input_box.content_len()),
@@ -1535,7 +1535,7 @@ impl App {
         }
     }
 
-    pub(super) fn scroll_line(&self, owner: ScrollOwner) -> u16 {
+    pub(super) fn scroll_line(&self, owner: ScrollOwner) -> u32 {
         match owner {
             ScrollOwner::Messages => self.chats[self.resolve_render_chat()].scroll_top(),
             ScrollOwner::Input => self.input_box.scroll_y(),
@@ -1556,7 +1556,7 @@ impl App {
         }
     }
 
-    pub(super) fn scroll_owner_to(&mut self, owner: ScrollOwner, line: u16) {
+    pub(super) fn scroll_owner_to(&mut self, owner: ScrollOwner, line: u32) {
         let chat = self.resolve_render_chat();
         match owner {
             ScrollOwner::Messages => self.chats[chat].scroll_to_line(line),
