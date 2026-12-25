@@ -314,6 +314,8 @@ impl State {
 mod tests {
     use std::thread;
 
+    use ukai_directory::{Entry, Stamp};
+
     use super::*;
 
     const PATIENCE: std::time::Duration = std::time::Duration::from_secs(20);
@@ -401,6 +403,45 @@ mod tests {
         state.revoke(phone, &Choices::default()).unwrap();
         assert!(!state.directory().trusts(phone));
         assert_eq!(state.written.drain().flatten().count(), 1);
+    }
+
+    /// The stamp is the last one that a machine takes, and it is still there after a restart.
+    #[test]
+    fn whoever_wrote_the_last_stamp_can_be_revoked() {
+        const LAST_MS: u64 = 253_402_300_799_999;
+        let root = tempfile::tempdir().unwrap();
+        let load = || {
+            let store = UkaiStore::open(root.path()).unwrap();
+            State::load(store, "desk", Arc::new(|| 1)).unwrap()
+        };
+        let state = load();
+        let secret = SigningKey::from_bytes(&[7; 32]);
+        let phone = NodeId::of(&secret);
+        let entry = Node {
+            name: "phone".to_owned(),
+            introduced_by: state.node,
+            client_only: true,
+        };
+        let let_in = vec![(Key::Node { node: phone }, Body::Node(entry))];
+        state.write(let_in).unwrap();
+        let last = Entry {
+            key: key("p"),
+            body: Body::Tombstone,
+            stamp: Stamp {
+                wall_ms: LAST_MS,
+                counter: u32::MAX,
+            },
+            author: phone,
+        };
+        let last = SignedEntry::sign(&last, &secret).unwrap();
+        assert_eq!(state.accept(vec![last]).unwrap().len(), 1);
+        drop(state);
+
+        let state = load();
+        state.write(vec![(key("q"), Body::Tombstone)]).unwrap();
+        state.revoke(phone, &Choices::default()).unwrap();
+        drop(state);
+        assert!(load().directory().is_revoked(phone));
     }
 
     #[test]

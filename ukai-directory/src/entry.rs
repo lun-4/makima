@@ -6,12 +6,10 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::clock::Stamp;
+use crate::clock::{LATEST_WALL_MS, Stamp};
 
 const HEX_RADIX: u32 = 16;
 const SHORT_ID_BYTES: usize = 5;
-/// The end of the year 9999. One entry from the end of time would leave no later stamp for anybody.
-pub(crate) const LATEST_WALL_MS: u64 = 253_402_300_799_999;
 
 /// A node's public key.
 #[derive(Clone, Copy, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -216,6 +214,11 @@ pub enum EntryError {
     ForgedIntroduction,
     #[error("the entry was written thousands of years from now")]
     FarFuture,
+    #[error(
+        "nothing can replace what the machine {0} wrote here, its date is too far ahead: change it \
+         there, or revoke that machine"
+    )]
+    OutOfReach(NodeId),
     #[error("a node cannot revoke itself")]
     SelfRevocation,
     #[error(

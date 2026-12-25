@@ -9,6 +9,9 @@ use ukai_directory::{
 };
 
 const NOW: u64 = 1_000_000;
+/// The last millisecond that an entry may name.
+const LAST_MS: u64 = 253_402_300_799_999;
+const YEAR_2099_MS: u64 = 4_070_908_800_000;
 
 fn key(seed: u8) -> SigningKey {
     SigningKey::from_bytes(&[seed; 32])
@@ -384,6 +387,90 @@ fn an_entry_from_the_end_of_time_is_refused() {
     let signed = SignedEntry::sign(&entry, &key(1)).unwrap();
     let refused = Directory::new(id(1)).accept(signed).unwrap_err();
     assert!(matches!(refused, EntryError::FarFuture));
+}
+
+/// A stolen phone chooses its stamps so that nothing can be newer.
+#[test_case(LAST_MS, u32::MAX; "the last stamp")]
+#[test_case(LAST_MS, u32::MAX - 1; "the last but one")]
+#[test_case(LAST_MS, 0; "the last millisecond")]
+#[test_case(LAST_MS - 1, u32::MAX; "just before the last millisecond")]
+#[test_case(YEAR_2099_MS, 0; "a clock that is wrong")]
+fn no_stamp_keeps_others_from_writing_and_revoking(wall_ms: u64, counter: u32) {
+    let mut desk = Device::founder(1);
+    let mut laptop = desk.enroll(2);
+    let mut phone = desk.enroll(3);
+    desk.write(project("p"), at(1, "/old"), NOW);
+    pull(&mut phone, &desk);
+    for key_of in [project("p"), project("new")] {
+        let entry = Entry {
+            key: key_of,
+            body: at(3, "/phone"),
+            stamp: Stamp { wall_ms, counter },
+            author: id(3),
+        };
+        let signed = SignedEntry::sign(&entry, &key(3)).unwrap();
+        phone.directory.accept(signed).unwrap();
+    }
+    sync(&mut desk, &mut phone);
+    pull(&mut laptop, &desk);
+
+    laptop.write(project("q"), at(2, "/q"), NOW);
+    let tablet = desk.enroll(4);
+    assert!(tablet.directory.trusts(id(1)));
+    desk.revoke(3, &Choices::default());
+    sync(&mut laptop, &mut desk);
+    for device in [&laptop, &desk] {
+        assert!(!device.directory.trusts(id(3)));
+        // What the phone wrote last was taken over, and can be changed again.
+        assert_eq!(device.directory.get(&project("p")), Some(&at(3, "/phone")));
+        assert!(device.directory.get(&project("q")).is_some());
+    }
+    laptop.write(project("p"), at(2, "/laptop"), NOW);
+    pull(&mut desk, &laptop);
+    assert_eq!(
+        desk.directory.get(&project("p")),
+        laptop.directory.get(&project("p"))
+    );
+    desk.write(project("p"), at(1, "/desk"), NOW);
+    pull(&mut laptop, &desk);
+    assert_eq!(laptop.directory.get(&project("p")), Some(&at(1, "/desk")));
+}
+
+/// Nobody is told that something was changed while the entry of another one still counts.
+#[test]
+fn a_change_that_would_not_count_is_refused() {
+    let mut desk = Device::founder(1);
+    let mut phone = desk.enroll(2);
+    phone.write(project("p"), at(2, "/phone"), LAST_MS);
+    pull(&mut desk, &phone);
+    let change = |desk: &mut Device| {
+        let body = at(1, "/desk");
+        desk.directory.write(project("p"), body, &key(1), NOW)
+    };
+    let refused = change(&mut desk).unwrap_err();
+    assert!(matches!(refused, EntryError::OutOfReach(by) if by == id(2)));
+    phone.write(project("p"), at(2, "/again"), NOW);
+    pull(&mut desk, &phone);
+    assert_eq!(desk.directory.get(&project("p")), Some(&at(2, "/again")));
+
+    desk.revoke(2, &Choices::default());
+    change(&mut desk).unwrap();
+    assert_eq!(desk.directory.get(&project("p")), Some(&at(1, "/desk")));
+}
+
+#[test]
+fn a_machine_whose_own_clock_is_past_the_end_can_revoke() {
+    let mut desk = Device::founder(1);
+    let mut laptop = desk.enroll(2);
+    desk.enroll(3);
+    desk.write(project("p"), at(1, "/p"), u64::MAX);
+    desk.directory
+        .revoke(id(3), &Choices::default(), &key(1), u64::MAX)
+        .unwrap();
+    desk.write(project("p"), at(1, "/later"), NOW);
+    pull(&mut laptop, &desk);
+    assert!(laptop.directory.is_revoked(id(3)));
+    assert_eq!(laptop.directory.get(&project("p")), Some(&at(1, "/later")));
 }
 
 #[test]
