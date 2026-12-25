@@ -350,7 +350,7 @@ fn dialogs_fit_their_content() {
 }
 
 /// The outcomes of commands that ran before can still be in the queue.
-fn start_background_command(event_loop: &mut EventLoop<'_>) {
+pub(super) fn start_background_command(event_loop: &mut EventLoop<'_>) {
     let runtime = Arc::clone(&event_loop.ctx.command_runtime);
     let mut started = false;
     while !started {
@@ -366,7 +366,7 @@ fn start_background_command(event_loop: &mut EventLoop<'_>) {
     }
 }
 
-fn slash(event_loop: &mut EventLoop<'_>, command: &str) {
+pub(super) fn slash(event_loop: &mut EventLoop<'_>, command: &str) {
     event_loop.sync_orchestration();
     let runtime = Arc::clone(&event_loop.ctx.command_runtime);
     runtime.dispatch_input(&event_loop.sessions[0].app.command_target, command.into());
