@@ -381,6 +381,8 @@ fn restore() {
     if !hold(Held::Nothing) {
         return;
     }
+    #[cfg(unix)]
+    allow_from_background();
     pop_terminal_modes();
     if let Err(error) = ratatui::try_restore() {
         tracing::warn!(%error, "terminal not restored");
@@ -467,7 +469,10 @@ pub(crate) fn suspend(terminal: &mut ratatui::DefaultTerminal, stop: &StopReques
         unsafe { libc::raise(libc::SIGTSTP) };
         // Taking the terminal back from the background would stop the process
         // again before it can act on the signal it was continued for.
-        if !stop.in_background() || stop.requested_within(CONTINUED_SIGNAL_WAIT) {
+        if !stop.in_background()
+            || stop.requested_within(CONTINUED_SIGNAL_WAIT)
+            || !stop.in_background()
+        {
             break;
         }
     }

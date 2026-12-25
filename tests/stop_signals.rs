@@ -42,6 +42,7 @@ const DRAFT: &str = "a draft\u{a7}";
 const DRAFT_END: &str = "\u{a7}";
 /// One word that only the question has, since blank cells are not drawn.
 const TRUST_QUESTION: &str = "remember";
+const ENTER_ALTERNATE_SCREEN: &str = "\u{1b}[?1049h";
 const LEAVE_ALTERNATE_SCREEN: &str = "\u{1b}[?1049l";
 const SHOW_CURSOR: &str = "\u{1b}[?25h";
 const CURSOR_QUERY: &[u8] = b"\x1b[6n";
@@ -79,6 +80,16 @@ status=148
 while [ $status -gt 143 ]; do wait $job; status=$?; done
 exit $status
 "#;
+/// Changes its mind about where the stopped TUI goes on. The pause only lets
+/// the TUI see that it is in the background; without it nothing is tested.
+const CONTINUE_STOPPED_JOB: &str = r#"
+set -m
+"$0" "$@"
+bg %1
+sleep 0.3
+fg %1
+"#;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum End {
     Signal(i32),
@@ -160,6 +171,7 @@ fn an_open_editor_can_save_before_the_tui_ends() {
 /// Suspended by the user, or stopped from outside, which leaves the terminal
 /// as the UI has it.
 #[test_case(true ; "suspended")]
+#[test_case(false ; "stopped")]
 fn a_stopped_tui_shuts_down_from_the_background(suspended: bool) {
     let world = World::new();
     let mut shell = world.start_from_shell(KILL_STOPPED_JOB);
@@ -179,6 +191,21 @@ fn a_stopped_tui_shuts_down_from_the_background(suspended: bool) {
     world.assert_session_saved_and_free();
     world.assert_saved(DRAFT);
     shell.terminal.assert_restored();
+}
+
+#[test]
+fn a_suspended_tui_comes_back_right_after_bg() {
+    let world = World::new();
+    let mut shell = world.start_from_shell(CONTINUE_STOPPED_JOB);
+    let command = world.running_command();
+    let makima = Stray(command.parent);
+
+    shell.terminal.write(CTRL_Z);
+
+    shell.terminal.wait_for(LEAVE_ALTERNATE_SCREEN);
+    shell.terminal.wait_for(ENTER_ALTERNATE_SCREEN);
+    makima.signal(libc::SIGTERM);
+    assert_eq!(shell.exit_code(), 128 + libc::SIGTERM);
 }
 
 /// No session is open yet, so nothing waits for the answer.
