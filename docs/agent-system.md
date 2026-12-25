@@ -125,13 +125,15 @@ A restored call result never starts a turn or reactivates an agent, so that open
 
 ### Answers saved before a restart
 
-A final reply is saved at once. The result of its turn follows only after the steps that can still extend the turn: joined messages, the check for required output, and the wait for reporting children, which can take many minutes. A turn that a restart stops in between goes on with these steps. `History::saved_answer` finds the reply, the result takes its text from there, and no request goes out unless one of the steps needs one. The compaction that a long reply calls for waits for that request too.
+A final reply is saved at once. The result of its turn follows only after the steps that can still extend the turn: joined messages, the check for required output, and the wait for reporting children, which can take many minutes. A turn that a restart stops in between goes on with these steps. `History::saved_answer` finds the reply, the result takes its text from there, and no request goes out unless one of the steps needs one. The compaction that a long reply calls for waits for that request too, and so do the errors of the setup and the preparation of the provider. A subagent that cannot be reactivated fails its turn, and the failure carries the saved answer.
 
-Nothing in a saved reply says why it ended, so three rules make the one at the end of a history the answer of its turn:
+Nothing in a saved reply says why it ended or which turn it belongs to. A message at the end of a history counts as the answer of the turn that continues under three rules:
 
 - A reply that the turn goes on from, because the token limit cut it off or because it was empty after tool calls, is saved in one record with the prompt for the next request (`History::push_unfinished_reply`).
 - The reply must be newer than the turn. The oldest `TurnInput` record of the turn names the message before its input. A turn that a child report started has added nothing until it takes the report, and the reply at the end is then from an earlier turn.
 - The last request must have held every message but the reply (`ConversationState::sent`). An MCP prompt can end with an assistant message, which looks like a reply but was never asked for.
+
+One case passes all three rules without being an answer: an MCP prompt that is a single assistant message, sent right after a turn that failed once its request was out, when makima stops before the request of the prompt goes out. The history looks the same as after a resend. The prompt then ends its turn as its own answer. Text that a user typed cannot get there, because it is a user message.
 
 Makima versions before these rules wrote the cut-off reply and its prompt as two records, one right after the other. If such a version died between the two, its reply counts as the answer. This is the cheap mistake: the user sees a reply that breaks off and can send a message or `/resend`, while the other choice would repeat every finished answer in older files.
 
