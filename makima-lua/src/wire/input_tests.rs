@@ -47,11 +47,13 @@ use test_case::test_case;
 use super::input::{NOT_CONFIGURABLE, REWIND_OVER, SessionInput, Shared};
 use super::socket_tests::Cable;
 use super::*;
+#[cfg(unix)]
+use crate::ShellNews;
 use crate::test_support::{HANG_GUARD, hostless_handle};
 use crate::{
     Admission, AgentLifecycle, AsideNews, ConfigureChange, GoesIn, InputState, Interrupted,
     PlanChange, PromptWhen, QueueEntryKind, SessionNews, SessionServices, SessionSource,
-    SessionState, ShellNews, TurnStatus, Unanswered,
+    SessionState, TurnStatus, Unanswered,
 };
 
 const SESSION: &str = "session";

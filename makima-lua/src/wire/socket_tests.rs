@@ -7,7 +7,7 @@ use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{fs, thread};
 
 use flume::RecvTimeoutError;
@@ -233,11 +233,10 @@ impl Cable {
                 let mut sent = client.try_clone().unwrap();
                 let mut to_worker = worker.try_clone().unwrap();
                 let losing = Arc::clone(&losing);
-                let slow_up = Arc::clone(&slow);
+                let mut up = Pacer::new(&slow);
                 thread::spawn(move || {
                     let mut bytes = [0; SMALL_FRAME];
-                    while let Ok(read @ 1..) = sent.read(&mut bytes) {
-                        pace(&slow_up, read);
+                    while let Ok(read @ 1..) = up.read(&mut sent, &mut bytes) {
                         if let Some(lost) = &mut *losing.lock_unpoisoned() {
                             *lost += 1;
                         } else if to_worker.write_all(&bytes[..read]).is_err() {
@@ -248,11 +247,10 @@ impl Cable {
                 });
                 let mut told = worker.try_clone().unwrap();
                 let mut to_client = client.try_clone().unwrap();
-                let slow_down = Arc::clone(&slow);
+                let mut down = Pacer::new(&slow);
                 thread::spawn(move || {
                     let mut bytes = [0; SMALL_FRAME];
-                    while let Ok(read @ 1..) = told.read(&mut bytes) {
-                        pace(&slow_down, read);
+                    while let Ok(read @ 1..) = down.read(&mut told, &mut bytes) {
                         if to_client.write_all(&bytes[..read]).is_err() {
                             break;
                         }
@@ -298,10 +296,33 @@ impl Cable {
     }
 }
 
-/// Takes as long as a slow link does for {bytes}.
-fn pace(slow: &AtomicBool, bytes: usize) {
-    if slow.load(Ordering::Acquire) {
-        thread::sleep(Duration::from_secs(1) * bytes as u32 / SLOW_LINK as u32);
+/// Brings one direction of a [`Cable`] as fast as its link is.
+struct Pacer {
+    slow: Arc<AtomicBool>,
+    /// When the link has brought all that was read. A sleep that takes too long, as on
+    /// a busy machine, is made up for and does not make the link slower.
+    brought: Instant,
+}
+
+impl Pacer {
+    fn new(slow: &Arc<AtomicBool>) -> Self {
+        Self {
+            slow: Arc::clone(slow),
+            brought: Instant::now(),
+        }
+    }
+
+    fn read(&mut self, from: &mut TcpStream, bytes: &mut [u8]) -> io::Result<usize> {
+        let asked = Instant::now();
+        let read = from.read(bytes)?;
+        if self.slow.load(Ordering::Acquire) {
+            let takes = Duration::from_secs(1) * read as u32 / SLOW_LINK as u32;
+            self.brought += asked.elapsed() + takes;
+            thread::sleep(self.brought.saturating_duration_since(Instant::now()));
+        } else {
+            self.brought = Instant::now();
+        }
+        Ok(read)
     }
 }
 
