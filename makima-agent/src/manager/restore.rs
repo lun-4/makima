@@ -296,7 +296,7 @@ impl AgentManagerHandle {
                 })
                 .transpose()?;
             let messages = if hold_unstarted {
-                scope.hold_joined_input(&turn, child)
+                scope.hold_joined_input(&turn)
             } else {
                 Vec::new()
             };

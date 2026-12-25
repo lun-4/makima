@@ -105,7 +105,7 @@ These invariants cover the actor, manager and agent frontends as they are curren
 ## Current scope boundary
 
 67. Actor config covers model, prompt, tools, permissions, modes, and request options. Do not add a second writable copy of those values in a frontend or coordinator; read them from the actor.
-68. Active invocations, live resources, and pending permission prompts do not survive restart. Recovery continues unfinished root and child turns by default. It retries only in-flight tools marked resumable; other calls get the restart interruption result. A background call without a saved result gets an interruption notice. Neither that notice nor an undelivered background result starts a turn. `MAKIMA_CONTINUE_ALL_AGENTS=0` records unfinished turns as `Interrupted`. Messages that had joined such a turn and that it had not taken are admitted again in the same commit, as input held for the user.
+68. Active invocations, live resources, and pending permission prompts do not survive restart. Recovery continues unfinished root and child turns by default. It retries only in-flight tools marked resumable; other calls get the restart interruption result. A background call without a saved result gets an interruption notice. Neither that notice nor an undelivered background result starts a turn. `MAKIMA_CONTINUE_ALL_AGENTS=0` records unfinished turns as `Interrupted`. Messages that had joined such a turn of the main agent and that it had not taken are admitted again in the same commit, as input held for the user.
 69. Do not weaken these current invariants to imitate a future design. Land the future ownership model first, migrate all affected callers, and update these docs with the new verified contract.
 
 ## Journal and recovery

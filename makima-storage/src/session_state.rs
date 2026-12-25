@@ -645,8 +645,9 @@ impl StoredScopeState {
 
     /// Admits the messages again that joined {turn}, which ends before it took
     /// them. They become a turn that is held for the user. The log does not
-    /// say who sent them.
-    pub fn hold_joined_input(&self, turn: &TurnId, child: bool) -> Vec<StateChange> {
+    /// say who sent them, so this is for the main agent only: the parent of a
+    /// subagent hears that the turn failed and can send its message again.
+    pub fn hold_joined_input(&self, turn: &TurnId) -> Vec<StateChange> {
         let mut messages = self.joined_inputs.get(turn).into_iter().flatten();
         let Some((&first, input)) = messages.next() else {
             return Vec::new();
@@ -673,7 +674,7 @@ impl StoredScopeState {
         });
         let hold = StateChange::InputHold {
             held: true,
-            every_origin: child,
+            every_origin: false,
         };
         start.into_iter().chain(joined).chain([hold]).collect()
     }

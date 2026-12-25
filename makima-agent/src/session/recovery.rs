@@ -714,7 +714,11 @@ impl RecoveryCandidate {
                     }
                 }
 
-                let messages = scope.hold_joined_input(&turn, child.is_some());
+                let messages = if child.is_none() {
+                    scope.hold_joined_input(&turn)
+                } else {
+                    Vec::new()
+                };
                 for change in [StateChange::Turn { turn, result }]
                     .into_iter()
                     .chain(messages)
