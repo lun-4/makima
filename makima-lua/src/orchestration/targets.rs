@@ -1,6 +1,6 @@
 use makima_agent::actor::ActorIdentity;
 use makima_agent::config_change::ConfigChangeError;
-use makima_agent::manager::AgentIncarnation;
+use makima_agent::manager::{AgentIncarnation, AgentResidency};
 use makima_agent::session::coordinator::ConfigMutation;
 use makima_agent::{
     AgentActorHandle, AgentReactivator, AgentRef,
@@ -48,6 +48,19 @@ struct Targets {
 pub struct AgentOrchestration {
     targets: Mutex<Targets>,
     completion: Option<TurnCompletion>,
+}
+
+impl ChildTarget {
+    /// Whether the registration still stands. An agent that wakes registers
+    /// before it is live, so a wake that is under way counts too. It is checked
+    /// first, since an agent that ends its wake in between is live by then.
+    fn is_current(&self) -> bool {
+        let agent = &self.target.target;
+        agent
+            .snapshot()
+            .is_ok_and(|node| node.residency == AgentResidency::Activating)
+            || agent.validate_live().is_ok()
+    }
 }
 
 fn same_agent(left: &AgentRef, right: &AgentRef) -> bool {
@@ -146,7 +159,7 @@ impl AgentOrchestration {
             .map(|entry| entry.target.target.clone())
             .collect::<Vec<_>>();
         targets.children.retain(|entry| {
-            entry.target.target.validate_live().is_ok()
+            entry.is_current()
                 && roots
                     .iter()
                     .any(|root| root.same_manager(&entry.target.target))
@@ -256,8 +269,7 @@ impl OrchestrationServices for AgentOrchestration {
             return Err("root template registration is owned by the host".into());
         }
         targets.children.retain(|entry| {
-            entry.target.target.validate_live().is_ok()
-                && !same_agent(&entry.target.target, &target.target)
+            entry.is_current() && !same_agent(&entry.target.target, &target.target)
         });
         let actor_identity = target
             .target
@@ -362,5 +374,155 @@ impl OrchestrationServices for AgentOrchestration {
             .find(|root| root.target.target.same_manager(target))
             .and_then(|root| root.commands.clone())
             .ok_or_else(|| NO_COMMAND_RUNNER.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AgentOrchestration, OrchestrationServices, TrustedTarget};
+    use makima_agent::actor::EffectiveAgentConfig;
+    use makima_agent::agent::RunSettings;
+    use makima_agent::journal::{JournalCommit, SessionJournal};
+    use makima_agent::manager::{ManagerError, ReactivationError, ResidentAgent};
+    use makima_agent::test_util::MockBackend;
+    use makima_agent::tools::test_support::stub_ctx;
+    use makima_agent::{AgentId, AgentLimits, AgentManagerHandle, AgentMode, AgentRef};
+    use makima_storage::sessions::HistorySnapshot;
+    use makima_storage::test_util::test_record;
+    use smol::future::block_on;
+    use std::sync::Arc;
+    use test_case::test_case;
+
+    const HISTORY_KEY: &str = "history";
+    const FAILURE: &str = "the wake failed";
+
+    /// What an activation does once its agent is registered.
+    type Meanwhile = fn(&AgentOrchestration, &Agents) -> Result<(), String>;
+
+    struct Agents {
+        root: AgentRef,
+        waking: AgentRef,
+        live: AgentRef,
+    }
+
+    fn target(agent: &AgentRef) -> TrustedTarget {
+        TrustedTarget {
+            target: agent.clone(),
+            template: stub_ctx(&AgentMode::Build),
+        }
+    }
+
+    fn resident() -> ResidentAgent {
+        let template = stub_ctx(&AgentMode::Build);
+        let settings = RunSettings {
+            provider: Arc::clone(&template.provider),
+            model: (*template.model).clone(),
+            thinking: template.opts.thinking,
+            fast: template.opts.fast,
+            workflow: false,
+        };
+        ResidentAgent {
+            backend: Box::new(MockBackend::STRICT),
+            config: EffectiveAgentConfig::new(settings, AgentMode::Build),
+            shared_messages: None,
+            start: None,
+            initialize: None,
+        }
+    }
+
+    /// A live root with one live and one dormant child.
+    fn agents() -> Agents {
+        let [root, waking, live] = [(); 3].map(|()| AgentId::generate());
+        let journal = Arc::new(SessionJournal::default());
+        journal
+            .commit(JournalCommit {
+                agents: vec![
+                    test_record(root, None),
+                    test_record(waking, Some(root)),
+                    test_record(live, Some(root)),
+                ],
+                histories: [root, waking, live]
+                    .map(|agent| (agent, HistorySnapshot::new(Vec::new())))
+                    .into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let saved = journal.checkpoint_snapshot().unwrap();
+        let view = saved.fold().unwrap();
+        let limits = AgentLimits::default();
+        let manager =
+            AgentManagerHandle::restore_graph(limits, journal, view, saved.histories).unwrap();
+        for agent in [root, live] {
+            block_on(manager.ensure_resident_with(agent, |_| async { Ok(resident()) })).unwrap();
+        }
+        let [root, waking, live] = [root, waking, live].map(|agent| manager.reference(agent));
+        Agents { root, waking, live }
+    }
+
+    fn wake(
+        services: &Arc<AgentOrchestration>,
+        agents: Agents,
+        meanwhile: Meanwhile,
+    ) -> Result<AgentRef, ManagerError> {
+        let waking = agents.waking.clone();
+        let services = Arc::clone(services);
+        block_on(
+            waking
+                .manager()
+                .ensure_resident_with(waking.id(), |_| async {
+                    Ok(ResidentAgent {
+                        initialize: Some(Box::new(move |activation| {
+                            Box::pin(async move {
+                                services
+                                    .register_child_activation(
+                                        target(&activation.agent),
+                                        HISTORY_KEY.into(),
+                                        &activation.actor,
+                                        &activation.incarnation,
+                                    )
+                                    .and_then(|()| meanwhile(&services, &agents))
+                                    .map_err(ReactivationError::Initialization)
+                            })
+                        })),
+                        ..resident()
+                    })
+                }),
+        )
+    }
+
+    fn chat_switched(services: &AgentOrchestration, agents: &Agents) -> Result<(), String> {
+        services.select(Some(agents.root.clone()));
+        Ok(())
+    }
+
+    fn other_child_registered(
+        services: &AgentOrchestration,
+        agents: &Agents,
+    ) -> Result<(), String> {
+        services.register_child_target(target(&agents.live), HISTORY_KEY.into())
+    }
+
+    #[test_case(chat_switched; "the_user_switches_chats")]
+    #[test_case(other_child_registered; "another_child_registers")]
+    fn an_agent_keeps_its_registration_while_it_wakes_and(meanwhile: Meanwhile) {
+        let agents = agents();
+        let services = Arc::new(AgentOrchestration::bind_root(target(&agents.root)));
+
+        let awake = wake(&services, agents, meanwhile).unwrap();
+
+        assert_eq!(services.template(&awake).err(), None);
+    }
+
+    #[test]
+    fn an_agent_that_failed_to_wake_loses_its_registration() {
+        let agents = agents();
+        let root = agents.root.clone();
+        let services = Arc::new(AgentOrchestration::bind_root(target(&root)));
+        let failed = wake(&services, agents, |_, _| Err(FAILURE.into()));
+        assert!(failed.is_err());
+
+        services.select(Some(root));
+
+        assert!(services.targets.lock().unwrap().children.is_empty());
     }
 }
