@@ -336,7 +336,9 @@ fn plan_submit_shows_the_plan_of_its_agent_behind_another_chat() {
             spawn_child_chat(event_loop);
             assert!(!event_loop.sessions[0].app.is_main_chat());
             event_loop.submit_text(0, PROMPTS[0].into()).unwrap();
-            serve_until(event_loop, actions, |_| !answered.is_empty());
+            serve_until(event_loop, actions, |_| {
+                !answered.is_empty() && actions.is_empty()
+            });
 
             assert!(answered.recv().unwrap().contains(SUBMITTED));
             let app = &mut event_loop.sessions[0].app;
@@ -668,7 +670,9 @@ fn leaving_a_tab_with_the_session_list_does_not_mark_it(leave: fn(&mut EventLoop
 fn a_window_that_did_not_ask_for_the_keys_does_not_mark_its_tab() {
     const SIDE_WINDOW: &str = r#"
         makima.keymap.set("n", "<C-y>", function()
-            makima.ui.open_win(makima.ui.buf(), { split = "right", width = 20, focus = false }):recv()
+            local opts = { split = "right", width = 20, focus = false }
+            local win = makima.ui.open_win(makima.ui.buf(), opts)
+            while win:recv() do end
         end)
     "#;
     with_tabs(
