@@ -246,8 +246,8 @@ pub struct SessionJournalSnapshot {
     rootless_history: Option<HistorySnapshot>,
     context_events: Arc<Vec<serde_json::Value>>,
     seed_meta: Arc<SessionMeta>,
-    draft: Option<Arc<str>>,
-    draft_changed: bool,
+    drafts: OrdMap<Option<AgentId>, Arc<str>>,
+    drafts_changed: bool,
     usage: Arc<SessionUsage>,
     reducer: Option<ReducerCache>,
     prepared_installed: Option<Arc<AtomicBool>>,
@@ -295,13 +295,24 @@ impl SessionJournalSnapshot {
         &self.seed_meta
     }
 
-    pub fn draft(&self) -> Option<&str> {
-        self.draft.as_deref()
+    /// The unsent prompt in the chat of `agent`. `None` is the main chat.
+    pub fn draft(&self, agent: Option<AgentId>) -> Option<&str> {
+        self.drafts.get(&agent).map(Arc::as_ref)
     }
 
-    fn update_draft(&mut self, draft: Option<&str>) {
-        self.draft = draft.map(Arc::from);
-        self.draft_changed = true;
+    fn update_draft(&mut self, agent: Option<AgentId>, draft: Option<&str>) {
+        match draft {
+            Some(draft) => self.drafts.insert(agent, Arc::from(draft)),
+            None => self.drafts.remove(&agent),
+        };
+        self.drafts_changed = true;
+    }
+
+    /// How posts name the chat of `agent`, and the key of its draft: the main
+    /// chat goes without an id.
+    fn chat_id(&self, agent: AgentId) -> Option<AgentId> {
+        self.latest_agent(agent)
+            .and_then(|record| record.parent.map(|_| agent))
     }
 
     pub fn usage(&self) -> &SessionUsage {
@@ -358,8 +369,13 @@ impl SessionJournalSnapshot {
         self.rootless_history = self.root.is_none().then(|| session.history_snapshot());
         self.context_events = Arc::new(session.context_events().to_vec());
         self.seed_meta = Arc::new(session.meta.clone());
-        self.draft = session.meta.input_draft.as_deref().map(Arc::from);
-        self.draft_changed = false;
+        let main = session.meta.input_draft.iter().map(|draft| (None, draft));
+        let children = session.meta.child_drafts.iter();
+        self.drafts = main
+            .chain(children.map(|(agent, draft)| (Some(*agent), draft)))
+            .map(|(agent, draft)| (agent, Arc::from(draft.as_str())))
+            .collect();
+        self.drafts_changed = false;
         self.usage = Arc::new(SessionUsage::from_session(session));
         self.tool_outputs = Arc::new(session.tool_outputs().clone());
         self.posts = Arc::new(session.posts().to_vec());
@@ -474,8 +490,8 @@ impl SessionJournalSnapshot {
             rootless_history: None,
             context_events: Arc::default(),
             seed_meta: Arc::default(),
-            draft: None,
-            draft_changed: false,
+            drafts: OrdMap::new(),
+            drafts_changed: false,
             usage: Arc::default(),
             reducer: None,
             prepared_installed: None,
@@ -560,8 +576,13 @@ impl SessionJournalSnapshot {
         if let Some(title) = &self.title {
             session.set_title(title.to_string());
         }
-        if self.draft_changed {
-            session.meta.input_draft = self.draft().map(str::to_owned);
+        if self.drafts_changed {
+            session.meta.input_draft = self.draft(None).map(str::to_owned);
+            session.meta.child_drafts = self
+                .drafts
+                .iter()
+                .filter_map(|(agent, draft)| Some(((*agent)?, draft.to_string())))
+                .collect();
         }
     }
 }
@@ -819,7 +840,8 @@ impl JournalPrepared {
             let snapshot = Arc::make_mut(&mut state.ready);
             Arc::make_mut(&mut snapshot.context_events).push(event.clone());
             if let Some(draft) = event["input_draft"].as_str() {
-                snapshot.update_draft(Some(draft).filter(|draft| !draft.is_empty()));
+                let chat = snapshot.chat_id(*agent);
+                snapshot.update_draft(chat, Some(draft).filter(|draft| !draft.is_empty()));
             }
             state.staged[index].histories.remove(agent);
             state.emitted_histories.insert(
@@ -1270,20 +1292,26 @@ impl SessionJournal {
         }
     }
 
-    pub fn set_draft(&self, draft: Option<String>) {
+    /// Keeps `draft` as the unsent prompt in the chat of `agent`. `None` is
+    /// the main chat, whose record names the root: a record without an agent
+    /// is how older builds wrote the one draft they had.
+    pub fn set_draft(&self, agent: Option<AgentId>, draft: Option<String>) {
         let draft = draft.filter(|text| !text.is_empty());
         let mut state = self.lock();
-        if state.ready.draft() == draft.as_deref() {
+        if state.ready.draft(agent) == draft.as_deref() {
             return;
         }
         let snapshot = Arc::make_mut(&mut state.ready);
-        snapshot.update_draft(draft.as_deref());
+        snapshot.update_draft(agent, draft.as_deref());
         snapshot.updated_at = now_epoch();
+        let agent = agent.or(snapshot.root);
         if self.persistent {
             match state.unwritten.last_mut() {
                 // Every keystroke changes the draft of a held session.
-                Some(SessionRecord::Draft { text }) => *text = draft,
-                _ => state.unwritten.push(SessionRecord::Draft { text: draft }),
+                Some(SessionRecord::Draft { agent: held, text }) if *held == agent => *text = draft,
+                _ => state
+                    .unwritten
+                    .push(SessionRecord::Draft { agent, text: draft }),
             }
             Self::emit_unwritten(&mut state);
         }
@@ -1334,10 +1362,7 @@ impl SessionJournal {
 
     pub fn record_post(&self, target: AgentId, post: Post) {
         let mut state = self.lock();
-        let agent = state
-            .ready
-            .latest_agent(target)
-            .and_then(|record| record.parent.map(|_| target));
+        let agent = state.ready.chat_id(target);
         let after_message = state
             .ready
             .histories
@@ -2930,8 +2955,8 @@ impl SessionJournal {
     fn collect_entry(state: &mut JournalState, mut entry: StagedCommit) {
         entry.snapshot.id = state.ready.id;
         entry.snapshot.updated_at = now_epoch();
-        entry.snapshot.draft.clone_from(&state.ready.draft);
-        entry.snapshot.draft_changed = state.ready.draft_changed;
+        entry.snapshot.drafts = state.ready.drafts.clone();
+        entry.snapshot.drafts_changed = state.ready.drafts_changed;
         entry.snapshot.context_events = Arc::clone(&state.ready.context_events);
         entry.snapshot.title = state.ready.title.clone();
         entry.snapshot.cwd = Arc::clone(&state.ready.cwd);

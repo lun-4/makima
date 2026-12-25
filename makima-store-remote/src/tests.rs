@@ -896,7 +896,11 @@ fn image_saved_on_the_host_can_be_read_remotely() {
     let store = Arc::clone(&harness.store) as Arc<dyn Store>;
     // A new session reaches the store with its first record.
     let writer = SessionWriter::with_store(store, &session);
-    smol::block_on(writer.append(vec![Record::Draft { text: None }])).unwrap();
+    smol::block_on(writer.append(vec![Record::Draft {
+        agent: None,
+        text: None,
+    }]))
+    .unwrap();
 
     let client = harness.client();
     let records = client.load_all(&session.id.to_string()).unwrap();
