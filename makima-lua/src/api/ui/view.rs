@@ -154,7 +154,7 @@ pub struct ViewSnapshot {
 /// a frontend publishes, so a host without one answers the no-UI error. Only
 /// the host and its Lua thread own the store, so the views end with them.
 #[derive(Clone, Default)]
-pub struct FrontendViewStore(Arc<ArcSwapOption<ViewSnapshot>>);
+pub(crate) struct FrontendViewStore(Arc<ArcSwapOption<ViewSnapshot>>);
 
 /// Writes the views of a host without keeping them. The views hold agents
 /// and agents hold event handles, so a handle that owned the views would
