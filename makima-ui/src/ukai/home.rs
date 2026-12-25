@@ -43,6 +43,7 @@ use crate::components::truncate::{ELLIPSIS, ellipsize_end};
 use crate::components::{hint_line, is_alt, is_ctrl};
 use crate::image::load_clipboard_image;
 use crate::theme::{self, ThemesProvider};
+use crate::wrap::total_rows;
 
 use super::compose::{Compose, Field, Wish};
 use super::daemon::ui_config;
@@ -73,6 +74,8 @@ const FORM_HINTS: &[(&str, &str)] = &[
 const OPEN_HINTS: &[(&str, &str)] = &[("Esc", "back to the threads")];
 const LEAVE_HINTS: &[(&str, &str)] = &[("q", "quit")];
 const WHEEL_ROWS: isize = 3;
+/// Of the height of the screen, for what there is to say.
+const SAID_SHARE: u16 = 3;
 pub(super) const LOOKING: &str = "Looking for this machine's daemon...";
 pub(super) const NO_DAEMON: &str = "No daemon to talk to";
 pub(super) const DAEMON_LOST: &str = "The daemon of this machine is gone";
@@ -193,7 +196,7 @@ pub(super) struct Home {
     /// be on the way.
     awaited: Option<String>,
     /// The last thing to say, and whether it is bad news.
-    said: Option<(String, bool)>,
+    said: Vec<(String, bool)>,
     clipboard: ClipboardState,
     tell: flume::Sender<Answer>,
     answers: flume::Receiver<Answer>,
@@ -234,7 +237,7 @@ impl Home {
             title: None,
             editing: None,
             awaited: None,
-            said: None,
+            said: Vec::new(),
             clipboard: ClipboardState::new(),
             tell,
             answers,
@@ -319,7 +322,7 @@ impl Home {
                         let text = Some(notice.text.clone());
                         self.held.push_back(Above::note(NOTICE_TITLE, lines, text));
                     }
-                    self.said = Some((notice.text, notice.is_error));
+                    self.told(notice.text, notice.is_error);
                 }
                 Happened::Go(thread) => {
                     self.leave();
@@ -521,11 +524,17 @@ impl Home {
     }
 
     fn say(&mut self, text: impl Into<String>) {
-        self.said = Some((text.into(), false));
+        self.told(text.into(), false);
     }
 
     fn complain(&mut self, text: impl Into<String>) {
-        self.said = Some((text.into(), true));
+        self.told(text.into(), true);
+    }
+
+    /// What comes before the next key is read together.
+    fn told(&mut self, text: String, is_bad: bool) {
+        self.said.retain(|(said, _)| *said != text);
+        self.said.push((text, is_bad));
     }
 
     /// Takes all that came meanwhile.
@@ -670,7 +679,7 @@ impl Home {
     }
 
     fn open(&mut self, thread: String) {
-        self.said = None;
+        self.said.clear();
         self.thread = Some(self.blank(thread.clone()));
         self.act(Action::Open { thread });
     }
@@ -776,7 +785,7 @@ impl Home {
             Answer::Failed(text) => self.complain(text),
             Answer::Note { title, text } => self.show(Above::note(title, text, None)),
             Answer::Invitation(invitation) => {
-                self.said = None;
+                self.said.clear();
                 self.show(Above::Invite(invitation));
             }
             Answer::Picture {
@@ -827,7 +836,7 @@ impl Home {
     // A new thread
 
     fn begin(&mut self, project: Option<String>) {
-        self.said = None;
+        self.said.clear();
         self.act(Action::NewThread(NewThreadAction::Open { project }));
     }
 
@@ -1225,7 +1234,7 @@ impl Home {
             if key::SUSPEND.matches(key) {
                 return Some(Go::Suspend);
             }
-            self.said = None;
+            self.said.clear();
             if self.remedy_key(key) {
                 return None;
             }
@@ -1282,7 +1291,7 @@ impl Home {
             self.grant(wish);
             return None;
         }
-        self.said = None;
+        self.said.clear();
         let shortcut = is_ctrl(&key) || is_alt(&key);
         let len = self.len();
         if self.list().handle_key(key, len) {
@@ -1516,24 +1525,21 @@ impl Home {
             }
             return;
         }
-        let [head, _, body, said, hints] = Layout::vertical([
+        let (said, rows) = match self.waits_for_models() {
+            Some(waits) => said(&[(waits.to_owned(), false)], area),
+            None => said(&self.said, area),
+        };
+        let [head, _, body, below, hints] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Min(1),
-            Constraint::Length(1),
+            Constraint::Length(rows.max(1)),
             Constraint::Length(1),
         ])
         .areas(area);
         self.draw_head(frame, head);
         let shown = self.draw_body(frame, body.inner(Margin::new(1, 0)));
-        let waits = self.waits_for_models().map(|text| (text, false));
-        let last = self
-            .said
-            .as_ref()
-            .map(|(text, is_bad)| (text.as_str(), *is_bad));
-        if let Some(last) = waits.or(last) {
-            draw_said(frame, said, last);
-        }
+        frame.render_widget(said, below);
         frame.render_widget(Paragraph::new(hint_line(shown)), hints);
         if let Some(above) = &mut self.above {
             above.draw(frame, area);
@@ -1557,16 +1563,12 @@ impl Home {
             Paragraph::new(Line::styled(why, t.todo_in_progress)).wrap(Wrap { trim: false })
         });
         let place = known.map_or_else(String::new, |thread| world.place_of(thread));
-        let [body, said] = Layout::vertical([
-            Constraint::Min(1),
-            Constraint::Length(u16::from(self.said.is_some())),
-        ])
-        .areas(area);
+        let (said, rows) = said(&self.said, area);
+        let [body, below] =
+            Layout::vertical([Constraint::Min(1), Constraint::Length(rows)]).areas(area);
         open.tick();
         open.draw(frame, body, &place, why);
-        if let Some((text, is_bad)) = &self.said {
-            draw_said(frame, said, (text, *is_bad));
-        }
+        frame.render_widget(said, below);
     }
 
     fn waits_for_models(&self) -> Option<&str> {
@@ -1725,12 +1727,26 @@ impl Home {
     }
 }
 
-fn draw_said(frame: &mut Frame, area: Rect, (text, is_bad): (&str, bool)) {
+/// Each begins on a line of its own, and one that is in a box anyway has only that. If there is no
+/// room for all of them, the newest stay.
+fn said(told: &[(String, bool)], area: Rect) -> (Paragraph<'static>, u16) {
     let t = theme::current();
-    let style = if is_bad { t.error } else { t.item_desc };
-    let text = format!(" {}", text.replace('\n', " "));
-    let text = ellipsize_end(&text, usize::from(area.width), ELLIPSIS).into_owned();
-    frame.render_widget(Paragraph::new(Line::styled(text, style)), area);
+    let lines = told.iter().map(|(text, is_bad)| {
+        let style = if *is_bad { t.error } else { t.item_desc };
+        let mut text = format!(" {}", text.trim_end());
+        if text.contains('\n') {
+            text = text.replace('\n', " ");
+            text = ellipsize_end(&text, usize::from(area.width), ELLIPSIS).into_owned();
+        }
+        Line::styled(text, style)
+    });
+    let mut lines: Vec<Line<'static>> = lines.collect();
+    let most = area.height / SAID_SHARE;
+    while lines.len() > 1 && total_rows(&lines, area.width) > most {
+        lines.remove(0);
+    }
+    let rows = total_rows(&lines, area.width).min(most.max(1));
+    (Paragraph::new(lines).wrap(Wrap { trim: false }), rows)
 }
 
 fn picture_of(answer: &Raw) -> Option<ImageSource> {

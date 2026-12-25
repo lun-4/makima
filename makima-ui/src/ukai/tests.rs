@@ -1289,6 +1289,35 @@ fn a_notice_is_told() {
     assert!(screen.text().contains(REASON));
 }
 
+/// A stop and a message that nobody confirmed come at once, and each is a line that is longer than
+/// the screen is wide.
+#[test_case(false ; "above_the_list")]
+#[test_case(true ; "in_a_thread")]
+fn notices_that_come_together_are_all_seen(in_a_thread: bool) {
+    let mut screen = if in_a_thread {
+        opened()
+    } else {
+        Screen::of(world())
+    };
+    let notice = |begin: &str, end: &str| {
+        let middle = "and so on ".repeat(8);
+        View::Notice(Notice {
+            text: format!("{begin} {middle}{end}"),
+            is_error: true,
+            thread: None,
+            is_kept: false,
+        })
+    };
+    screen.show(notice("stopped?", "look-again"));
+    screen.show(notice("arrived?", "send-again"));
+    let shown = screen.text();
+    for part in ["stopped?", "look-again", "arrived?", "send-again"] {
+        assert!(shown.contains(part), "{part}: {shown}");
+    }
+    screen.key(KeyCode::Down);
+    assert!(!screen.text().contains("stopped?"));
+}
+
 /// The copy to the laptop is gone, and made again.
 fn copying(world: World) -> Screen {
     let mut screen = Screen::of(world);
