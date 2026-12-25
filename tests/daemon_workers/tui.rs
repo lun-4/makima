@@ -139,6 +139,39 @@ fn a_message_goes_out_after_the_thread_was_left_and_a_draft_stays() {
     desk.stop();
 }
 
+/// Closing the terminal or `kill` ends only the TUI. The thread works on, and what was typed is
+/// there in the next one.
+#[test]
+fn a_signal_ends_the_tui_and_no_thread() {
+    const TYPED: &str = "half a thought";
+    let mut desk = Machine::new();
+    let new = New {
+        prompt: Some(PROMPT.to_owned()),
+        ..New::default()
+    };
+    let id = desk.start(new).unwrap().thread;
+    let turn = desk.home.provider.next_turn();
+    let mut tui = open(&desk);
+    tui.wait_for_text(PROMPT);
+    tui.type_keys(ENTER);
+    tui.wait_for_text(BACK);
+    tui.type_keys(TYPED.as_bytes());
+    tui.wait_for_text(TYPED);
+    signal(tui.child.id(), libc::SIGTERM);
+    assert_eq!(tui.wait().code(), Some(128 + libc::SIGTERM));
+
+    turn.finish(ANSWER);
+    desk.host.wait_idle(&id);
+    let mut tui = open(&desk);
+    tui.wait_for_text(PROMPT);
+    tui.type_keys(ENTER);
+    tui.wait_for_text(ANSWER);
+    tui.wait_for_text(TYPED);
+    tui.type_keys(LEAVE);
+    quit(tui);
+    desk.stop();
+}
+
 /// What a session of makima can, a thread can as well: these need the core and the worker together.
 #[test]
 fn a_thread_has_all_that_a_session_has() {
