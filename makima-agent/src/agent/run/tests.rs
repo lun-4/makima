@@ -4303,6 +4303,7 @@ fn a_continued_turn_ends_with_its_saved_answer(reply: fn() -> StreamResponse) {
             assert!(strategy.calls.lock().unwrap().is_empty());
             assert_eq!(history.snapshot().ids[..], answered);
             assert_eq!(outcome.request_end(), interrupted.request_end());
+            assert_ne!(outcome.context_size(), 0);
             assert_eq!(mailbox.drain().len(), 1);
             ticket.resolve(outcome);
             assert_eq!(
@@ -4532,39 +4533,46 @@ fn a_request_after_a_saved_answer_fails_when_it_cannot_be_sent(
     });
 }
 
-/// Says when the turn begins to wait for its children, which never report.
-struct EndlessWaitInbox(flume::Sender<()>);
+/// Children that never report. A message joins the turn as its wait begins.
+struct EndlessWaitInbox {
+    waiting: flume::Sender<()>,
+    joined: FinishRaceInbox,
+}
 
 impl TurnInbox for EndlessWaitInbox {
     fn drain_instructions(&self) -> Vec<AgentInput> {
-        Vec::new()
+        self.joined.drain_instructions()
     }
     fn drain_presented_instructions(&self) -> Vec<(PendingSubmission, AgentInput)> {
-        Vec::new()
+        self.joined.drain_presented_instructions()
     }
     fn drain_completions(&self) -> Vec<Message> {
         Vec::new()
     }
     fn finish(&self) -> bool {
-        true
+        self.joined.finish()
     }
     fn finish_instructions(&self) -> bool {
-        true
+        self.joined.finish_instructions()
     }
     fn join_children(&self) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async {
-            self.0.send(()).unwrap();
+            self.joined.pending.lock().unwrap().push(default_input());
+            self.waiting.send(()).unwrap();
             future::pending().await
         })
     }
-    fn instructions_submitted(&self) {}
+    fn instructions_submitted(&self) {
+        self.joined.instructions_submitted();
+    }
     fn has_unsubmitted_instructions(&self) -> bool {
-        false
+        self.joined.has_unsubmitted_instructions()
     }
 }
 
 /// The model learns of a cancel during the wait for subagents, also when the
-/// answer before it was saved by an earlier process.
+/// answer before it was saved by an earlier process. The cancel drops a message
+/// that the turn had not taken yet.
 #[test_case(false ; "same_process")]
 #[test_case(true ; "after_a_restart")]
 fn a_cancel_during_the_wait_leaves_its_marker(restarted: bool) {
@@ -4582,7 +4590,14 @@ fn a_cancel_during_the_wait_leaves_its_marker(restarted: bool) {
         let provider = MockProvider::replying(vec![text_response(StopReason::EndTurn)]);
         let (agent, _events) = make_agent(provider, &mut history);
         let mut agent = agent
-            .with_turn_inbox(Some(Arc::new(EndlessWaitInbox(waiting))))
+            .with_turn_inbox(Some(Arc::new(EndlessWaitInbox {
+                waiting,
+                joined: FinishRaceInbox {
+                    pending: Mutex::default(),
+                    inject_on_finish: Mutex::default(),
+                    submitted: Mutex::default(),
+                },
+            })))
             .with_cancel(cancel);
         let cancelled = async {
             waits.recv_async().await.unwrap();
