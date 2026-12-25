@@ -860,12 +860,14 @@ fn a_client_that_leaves_does_not_end_a_try_to_deliver() {
         thread: SESSION.to_owned(),
         text: "still there?".to_owned(),
     };
-    // The last try may not be over when the first of them comes.
+    // The last try may not be over when the first of them comes. The one that begins another try is
+    // answered only after that.
     let tries_again = (0..50).any(|_| {
-        at_desk.request::<Value>(&prompt).unwrap();
+        at_desk.send_request(&prompt).unwrap();
         starting.recv_timeout(Duration::from_millis(100)).is_ok()
     });
     assert!(tries_again, "nobody delivers what the thread takes");
+    end.send(()).unwrap();
     drop((end, at_desk));
     desk_up.stop();
 }

@@ -863,12 +863,16 @@ fn a_subagent_goes_on_too_after_a_crash() {
     for turn in after {
         turn.finish(ANSWER);
     }
-    // The main agent hears of what the other one found.
-    host.wait_for(&session, "the end of all turns", |state| {
+    // The main agent hears of what the other one found, in a turn that the daemon knows of
+    // before the provider does.
+    poll_until("the end of all turns", || {
         while home.provider.has_turn() {
             home.provider.next_turn().finish(ANSWER);
         }
-        matches!(state, ThreadState::Running { working: false, .. })
+        matches!(
+            host.info(&session).state,
+            ThreadState::Running { working: false, .. }
+        )
     });
     host.stop();
 }
@@ -1571,8 +1575,12 @@ fn a_thread_that_waits_for_its_copy_outlives_the_daemon() {
         let host = Host::start(&home.place);
         Machine::on(home, host)
     };
-    let waits = laptop.thread(&started.thread).unwrap();
-    assert!(matches!(waits.state, State::Failed { reason } if reason == INTERRUPTED));
+    // It says that it copies while it looks for that machine.
+    laptop.wait_state(
+        &started.thread,
+        "the other machine",
+        |thread| matches!(&thread.state, State::Failed { reason } if reason == INTERRUPTED),
+    );
     laptop.host.daemon.learn(desk.host.daemon.address());
     let turn = laptop.home.provider.next_turn();
     assert!(turn.request.contains(FIRST));
