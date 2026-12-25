@@ -384,7 +384,7 @@ fn leave(stack: Stack, mut teardown: Teardown, code: i32) -> Result<()> {
     Ok(())
 }
 
-pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
+pub fn run(cli: Cli, launch_cwd: PathBuf) -> Result<()> {
     if cli.print && session_picker_requested(&cli) {
         bail!(PICKER_NEEDS_TUI_ERR);
     }
@@ -393,6 +393,23 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
     } else {
         StopRequest::watch().context("watch for signals")?
     };
+    let result = run_until(cli, launch_cwd, &stop);
+    let Some(code) = stop.exit_code() else {
+        return result;
+    };
+    // A request is under way, so a failure is no news: the terminal may be gone.
+    if let Err(error) = result {
+        tracing::warn!(%error, "failed while asked to stop");
+    }
+    while !stop.is_deferred() {
+        // The watching thread is about to end the process.
+        thread::park();
+    }
+    crate::flush_defaults();
+    std::process::exit(code);
+}
+
+fn run_until(mut cli: Cli, launch_cwd: PathBuf, stop: &StopRequest) -> Result<()> {
     let explicit_model = cli.model.is_some();
     let mut apply_explicit_model = explicit_model;
     let storage = StateDir::resolve().context("resolve data directory")?;
@@ -410,7 +427,7 @@ pub fn run(mut cli: Cli, launch_cwd: PathBuf) -> Result<()> {
         !cli.print && !cli.is_sdk_mode() && io::stdin().is_terminal() && io::stderr().is_terminal();
     let (mut stack, mut trust, mut startup_warnings, mut notice) =
         build_startup_stack(&cli, &cwd, &storage, &tiers, |question| {
-            can_ask.then(|| makima_ui::ask_trust(question))
+            can_ask.then(|| makima_ui::ask_trust(question, stop))
         })?;
     startup_warnings.extend(store_warnings);
     startup_warnings.extend(super::unmatched_permission_rules(&stack.config.permissions));

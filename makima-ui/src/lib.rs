@@ -99,17 +99,7 @@ fn show(params: EventLoopParams, initial_prompt: Option<String>) -> Result<Shutd
 
 pub fn run(params: EventLoopParams, initial_prompt: Option<String>) -> Result<RunOutcome> {
     let stop = params.stop.clone();
-    let report = match (show(params, initial_prompt), stop.exit_code()) {
-        (Ok(report), _) => report,
-        (Err(error), None) => return Err(error),
-        (Err(error), Some(code)) => {
-            tracing::warn!(%error, "the UI failed while it was asked to stop");
-            return Ok(RunOutcome::Exit {
-                session: None,
-                code,
-            });
-        }
-    };
+    let report = show(params, initial_prompt)?;
     for notice in &report.unsaved {
         eprintln!("Warning: {notice}");
     }

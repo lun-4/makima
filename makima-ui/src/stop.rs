@@ -52,8 +52,7 @@ impl StopRequest {
         self.0.deferrals.fetch_sub(1, Ordering::AcqRel);
     }
 
-    #[cfg(any(unix, test))]
-    pub(crate) fn is_deferred(&self) -> bool {
+    pub fn is_deferred(&self) -> bool {
         self.0.deferrals.load(Ordering::Acquire) > 0
     }
 }

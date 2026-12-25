@@ -17,10 +17,11 @@ use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Paragraph, Wrap};
-use ratatui::{Frame, Terminal, TerminalOptions, Viewport};
+use ratatui::{DefaultTerminal, Frame, Terminal, TerminalOptions, Viewport};
 
 use crate::components::modal::{framed_height, panel_block};
 use crate::components::{hint_line, is_ctrl};
+use crate::stop::StopRequest;
 use crate::terminal::{Held, hold};
 use crate::theme;
 
@@ -69,9 +70,9 @@ const DEFAULT_CHOICE: usize = 1;
 
 /// Asks, and answers `NotNow` if anything at all goes wrong. There is no path
 /// through this module that yields `Trust` without a keypress that says so.
-pub fn ask_trust(question: &TrustQuestion) -> TrustAnswer {
+pub fn ask_trust(question: &TrustQuestion, stop: &StopRequest) -> TrustAnswer {
     let mut card = TrustCard::new(question);
-    match draw_and_read(&mut card) {
+    match draw_and_read(&mut card, stop) {
         Ok(answer) => answer,
         Err(error) => {
             tracing::warn!(%error, "could not draw the folder trust card, staying restricted");
@@ -164,23 +165,33 @@ impl TrustCard {
     }
 }
 
-fn draw_and_read(card: &mut TrustCard) -> io::Result<TrustAnswer> {
+fn draw_and_read(card: &mut TrustCard, stop: &StopRequest) -> io::Result<TrustAnswer> {
     let width = terminal::size().map_or(FALLBACK_WIDTH, |(width, _)| width);
     let height = card.height(width);
     hold(Held::RawMode);
-    let result = terminal::enable_raw_mode().and_then(|()| run(card, height));
+    let result = terminal::enable_raw_mode().and_then(|()| run(card, height, stop));
     terminal::disable_raw_mode().ok();
     hold(Held::Nothing);
     result
 }
 
-fn run(card: &mut TrustCard, height: u16) -> io::Result<TrustAnswer> {
+fn run(card: &mut TrustCard, height: u16, stop: &StopRequest) -> io::Result<TrustAnswer> {
     let mut terminal = Terminal::with_options(
         CrosstermBackend::new(stdout()),
         TerminalOptions {
             viewport: Viewport::Inline(height),
         },
     )?;
+    // The terminal prints when it is dropped, so a closed one must be known
+    // before that.
+    ask(&mut terminal, card, height).inspect_err(|_| stop.check_terminal())
+}
+
+fn ask(
+    terminal: &mut DefaultTerminal,
+    card: &mut TrustCard,
+    height: u16,
+) -> io::Result<TrustAnswer> {
     terminal.hide_cursor()?;
 
     let answer = loop {
