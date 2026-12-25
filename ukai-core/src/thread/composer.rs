@@ -318,8 +318,11 @@ impl Composer {
         let text = self.writing.field().text.trim().to_owned();
         let pictures = self.attachments.drain(..).map(|it| it.picture).collect();
         self.held_for = None;
-        self.recalled = None;
-        self.writing.change(String::new(), 0);
+        // An earlier message that goes out as it was gives the field back to what was there.
+        let written = self.recalled.take().map(|recalled| recalled.written);
+        let written = written.unwrap_or_default();
+        let caret = written.len();
+        self.writing.change(written, caret);
         self.keep(known);
         Message { text, pictures }
     }
@@ -517,6 +520,19 @@ mod tests {
         assert_eq!(known.drafts.get(THREAD), TYPED);
         composer.take_back(&mut known, vec![message(BACK)]);
         assert_eq!(text(&composer), format!("{BACK}{BETWEEN}{TYPED}"));
+    }
+
+    #[test]
+    fn an_earlier_message_that_goes_out_again_leaves_what_was_written() {
+        let mut known = known();
+        let mut composer = typing(&mut known, TYPED);
+        composer.remembers(vec!["a".to_owned()]);
+        composer.recall(true);
+        assert_eq!(composer.take(&mut known).text, "a");
+        assert_eq!(text(&composer), TYPED);
+        assert_eq!(known.drafts.get(THREAD), TYPED);
+        assert_eq!(composer.take(&mut known).text, TYPED);
+        assert_eq!(text(&composer), "");
     }
 
     #[test]
