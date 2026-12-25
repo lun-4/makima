@@ -466,9 +466,10 @@ fn with_goal_after_its_first_turn(
     );
 }
 
-/// The TUI still shows an idle agent, so it draws the message at once.
+/// The agent looks idle until the follow-up starts, and its prompt is not on
+/// screen yet.
 #[test]
-fn a_message_typed_before_a_goal_follow_up_starts_is_shown_and_sent_once() {
+fn a_message_typed_before_a_goal_follow_up_starts_is_drawn_once_behind_it() {
     let host = goal_host("");
     with_goal_after_its_first_turn(&host, |event_loop, actor, wake, _, requests| {
         let (popped, start) = actor.checkpoints().pause(ActorCheckpoint::AfterPop);
@@ -489,10 +490,12 @@ fn a_message_typed_before_a_goal_follow_up_starts_is_shown_and_sent_once() {
         let shown: Vec<_> = (0..chat.message_count())
             .map(|index| chat.message_at(index).unwrap().text.clone())
             .collect();
-        for text in [GOAL_MESSAGE, GOAL_FOLLOW_UP] {
-            let count = shown.iter().filter(|shown| shown.contains(text)).count();
-            assert_eq!(count, 1, "{shown:?}");
-        }
+        let texts = [GOAL_FOLLOW_UP, GOAL_MESSAGE];
+        let order: Vec<_> = shown
+            .iter()
+            .filter_map(|shown| texts.into_iter().find(|text| shown.contains(text)))
+            .collect();
+        assert_eq!(order, texts, "{shown:?}");
         assert!(requests.is_empty());
     });
 }

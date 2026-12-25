@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use makima_domain::LockExt;
 use test_case::test_case;
 
 use super::{
@@ -287,5 +288,44 @@ fn removing_one_message_keeps_the_follow_up_for_the_other(removed: &str, kept: &
         assert_eq!(setup.ran(), [FIRST, kept]);
         assert!(setup.joined().is_empty());
         setup.actor.shutdown();
+    });
+}
+
+/// The user cancelled the follow-up before its admission. A message between
+/// that and its end does not go down with it.
+#[test]
+fn a_message_does_not_join_a_follow_up_that_was_cancelled_before() {
+    const CANCELLED: &str = "cancelled before it was sent";
+    smol::block_on(async {
+        let setup = idle_root().await;
+        let actor = &setup.actor;
+        actor.cancel_correlation(CANCELLED, TurnCancellationReason::User);
+        let options = TurnAdmissionOptions {
+            when: SubmitWhen::After {
+                turn: actor.snapshot().latest.unwrap().turn_id(),
+                tool_fence: None,
+            },
+            ..Default::default()
+        };
+        // The end of a turn takes this lock first, so it waits here.
+        let ending = actor.inner.outcomes.lock_unpoisoned();
+        let admission = std::thread::spawn({
+            let actor = actor.clone();
+            move || actor.submit(input(FOLLOW_UP), None, CANCELLED.into(), options)
+        });
+        while actor.inner.tickets.lock_unpoisoned().is_empty() {
+            std::thread::yield_now();
+        }
+        let message = say(actor, MESSAGE);
+        drop(ending);
+
+        let turn = admission.join().unwrap().unwrap();
+        assert!(matches!(turn.wait().await, TurnOutcome::Cancelled { .. }));
+        setup.prepare.send(()).unwrap();
+        setup.gate.opened.store(true, Ordering::Release);
+        setup.gate.open();
+        assert!(completed(&message.wait().await));
+        assert_eq!(setup.ran(), [FIRST, MESSAGE]);
+        actor.shutdown();
     });
 }
