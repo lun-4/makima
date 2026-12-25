@@ -30,7 +30,7 @@ fn thinking_action_sends_builtin(name: &str, expected: BuiltinAction) {
     );
     assert!(matches!(
         rx.try_recv(),
-        Ok(UiAction::Builtin { action, anchor: None }) if action == expected
+        Ok(UiAction::Builtin { action, anchor: None, .. }) if action == expected
     ));
 }
 

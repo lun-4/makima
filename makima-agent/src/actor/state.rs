@@ -411,6 +411,14 @@ impl ActorState {
             .then_some(turn)
     }
 
+    /// Whether a cancel has reached the turn being processed. Its inbox can
+    /// still be open then, for the input it had accepted before.
+    pub(super) fn is_cancelling(&self, turn: TurnId) -> bool {
+        self.processing.as_ref().is_some_and(|processing| {
+            processing.turn_id == Some(turn) && processing.cancellation_reason.is_some()
+        })
+    }
+
     /// The one way a cancel or close drops turn inboxes: it drops those `cut`
     /// selects but never the inbox of the turn that has not taken its input
     /// yet, which writes what joined it to its history together with its

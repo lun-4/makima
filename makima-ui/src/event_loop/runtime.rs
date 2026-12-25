@@ -4,12 +4,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use color_eyre::Result;
 use color_eyre::eyre::eyre;
+use color_eyre::{Report, Result};
 
 use arc_swap::ArcSwap;
 use makima_agent::actor::{ActorEvent, ActorIdentity, ConfigCommit, ToolLifecycleTrigger};
 use makima_agent::session::coordinator::{SessionCoordinatorError, SessionCoordinatorHandle};
+use makima_agent::session::recovery::OpenSessionError;
 use makima_agent::session::{PreparedSession, SessionPersistence};
 use makima_agent::{AgentId, AgentRef, CancelToken, CancelTrigger, McpHandle};
 use makima_domain::StoredThinking;
@@ -76,6 +77,11 @@ pub(super) fn session_store_disconnected(error: &SessionError) -> bool {
         SessionError::Store(StoreError::Disconnected)
             | SessionError::Storage(StorageError::Store(StoreError::Disconnected))
     )
+}
+
+/// Whether an open failed because the log of the session cannot be loaded.
+pub(super) fn is_unreadable(error: &Report) -> bool {
+    matches!(error.downcast_ref(), Some(OpenSessionError::Load(error)) if !session_store_disconnected(error))
 }
 
 pub(super) fn rollback_startup_runtimes(mut runtimes: Vec<SessionRuntime>) {
@@ -556,6 +562,17 @@ impl SessionRuntime {
         self.handles.release_runner();
     }
 
+    /// The restore ends when Lua has drawn every old tool call again and the
+    /// results it sent are in the chats, long after the first frame.
+    pub(super) fn poll_restore_end(&self) {
+        if !self.restore_pending
+            && !self.app.restoring.load(Ordering::Relaxed)
+            && self.handles.events.is_empty()
+        {
+            self.handles.release_load_memory();
+        }
+    }
+
     /// New work cancels an `exit_on_done` exit still waiting on its drain.
     pub(super) fn reset_run_notifications(&mut self) {
         if self.notifications.waiting_for_drain() {
@@ -615,6 +632,7 @@ pub(super) fn tick_session(app: &mut App, focused: bool, now: Instant) -> (Dirty
         dirty |= app.tick_at(now);
     } else {
         dirty |= app.float_mgr.tick();
+        dirty |= app.promote_deferred_if_ready();
         dirty |= app.tick_edge_scroll();
         dirty |= app.tick_error_expiry();
         dirty |= app.poll_image_paste();

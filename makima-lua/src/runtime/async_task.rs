@@ -12,7 +12,7 @@ use crate::orchestration::{PluginAuthority, TrustedTarget, plugin_authority};
 use makima_agent::calls::CallStatus;
 use makima_agent::cancel::CancelToken;
 use makima_agent::manager::AgentIncarnation;
-use makima_agent::{CallFeed, CurrentManagedTurn, SharedBuf};
+use makima_agent::{AgentRef, CallFeed, CurrentManagedTurn, SharedBuf};
 use makima_domain::LockExt;
 use mlua::{Function, Lua, RegistryKey, Value as LuaValue};
 use std::future::Future;
@@ -39,6 +39,7 @@ pub(crate) struct PendingAsyncTask {
     pub command_depth: u8,
     pub command_invocation: Option<CommandTaskInvocation>,
     pub pinned_target: Option<TrustedTarget>,
+    pub caller: Option<AgentRef>,
     pub call: TaskCall,
 }
 
@@ -328,6 +329,7 @@ pub(super) fn spawn_async_task(
         cell.command_depth = task.command_depth;
         cell.command_invocation = task.command_invocation;
         cell.pinned_target = task.pinned_target;
+        cell.caller = task.caller;
         if let TaskCall::Event { depth, .. } = &task.call {
             cell.event_depth = *depth;
         }
