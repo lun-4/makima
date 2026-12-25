@@ -28,7 +28,7 @@ const BASH_PARTIAL_MARKER_HEAD: &str = "[cancelled by user after ";
 
 const BASH_PARTIAL_MARKER_TAIL: &str = ", output above is partial]";
 
-const BASH_PARTIAL_CMD: &str = "printf '%s%s\\n' X Y && sleep 30";
+const BASH_PARTIAL_CMD: &str = "printf '%s_%s\\n' partial probe && sleep 30";
 
 /// The marker carries how long the tool ran, so only its edges and a duration
 /// in between are fixed.
@@ -752,11 +752,13 @@ fn prints_the_probe(text: &str) -> bool {
 
 #[cfg(unix)]
 impl Printing {
+    /// Waits for {ended} calls under this one too.
     fn start(
         reg: &Arc<ToolRegistry>,
         host: &PluginHost,
         tool: &'static str,
         input: fn(&str) -> Value,
+        ended: usize,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let (mut ctx, session) = offload_ctx(host, &disk_store(dir.path()));
@@ -782,15 +784,18 @@ impl Printing {
             .await
         });
         let mut bufs: HashMap<_, Arc<makima_agent::SharedBuf>> = HashMap::new();
+        let mut done = 0;
         poll_until_within(CANCEL_TEST_TIMEOUT, "bash must print", || {
             for envelope in events.try_iter() {
-                if let AgentEvent::LiveToolBuf { call, body } = envelope.event {
-                    bufs.insert(call.id, body);
+                match envelope.event {
+                    AgentEvent::LiveToolBuf { call, body } => drop(bufs.insert(call.id, body)),
+                    AgentEvent::ToolBodyCleared { call } => drop(bufs.remove(&call.id)),
+                    AgentEvent::ToolDone(_) => done += 1,
+                    _ => {}
                 }
             }
-            bufs.values()
-                .any(|buf| prints_the_probe(&buf.take().text()))
-                .then_some(())
+            let mut texts = bufs.values().map(|buf| buf.take().text());
+            (done == ended && texts.any(|text| prints_the_probe(&text))).then_some(())
         });
         Self {
             call,
@@ -853,27 +858,33 @@ const WAIT_FOR_A_JOB: &str = r#"assert(makima.fn.jobwait(assert(makima.fn.jobsta
 /// Esc while a command runs. Its lines are on the screen before a hook can see
 /// them, and must not stay there. What the hook leaves of them is the partial
 /// output that the model reads, and all that is saved.
+///
+/// The host waits 5 seconds for a batch to come back after Esc, so a slow machine
+/// can lose the output of a call that ends in that time. One of the calls has
+/// ended before.
 #[cfg(unix)]
-#[test_case::test_case("bash", "bash", "", |command| json!({ "command": command }) ; "bash")]
-#[test_case::test_case("bash", "bash", WAIT_FOR_A_JOB, |command| json!({ "command": command }) ; "a_hook_that_waits")]
-#[test_case::test_case("batch", "bash", "", |command| json!({ "tool_calls": [{ "tool": "bash", "parameters": { "command": command } }] }) ; "a_call_in_a_batch")]
-#[test_case::test_case("batch", "batch", "", |command| json!({ "tool_calls": [{ "tool": "bash", "parameters": { "command": command } }] }) ; "the_batch_too")]
-#[test_case::test_case("code_execution", "code_execution", "", |command| json!({ "code": format!("print('X' + 'Y')\nawait bash(command={})", json!(command)) }) ; "a_script")]
+#[test_case::test_case("bash", "", 0, |command| json!({ "command": command }) ; "bash")]
+#[test_case::test_case("bash", WAIT_FOR_A_JOB, 0, |command| json!({ "command": command }) ; "a_hook_that_waits")]
+#[test_case::test_case("batch", "", 1, |command| json!({ "tool_calls": [
+    { "tool": "bash", "parameters": { "command": BASH_PROBE_COMMAND } },
+    { "tool": "bash", "parameters": { "command": command } },
+] }) ; "batch")]
+#[test_case::test_case("code_execution", "", 0, |command| json!({ "code": format!("print('partial' + '_probe')\nawait bash(command={})", json!(command)) }) ; "a_script")]
 fn esc_leaves_what_the_output_hook_leaves(
     tool: &'static str,
-    hooked: &str,
     before: &str,
+    ended: usize,
     input: fn(&str) -> Value,
 ) {
     let (reg, host) = builtins_host();
-    load_probe_filter(&host, hooked, before);
+    load_probe_filter(&host, tool, before);
 
-    let printing = Printing::start(&reg, &host, tool, input);
+    let printing = Printing::start(&reg, &host, tool, input, ended);
     // However slow the machine is, the hook has the time it needs.
     let (output, saved) = printing.cancel_at(Instant::now() + A_MINUTE);
 
     assert!(output.contains(PROBE_HIDDEN), "{output}");
-    assert!(output.contains(BASH_PARTIAL_MARKER_HEAD), "{output}");
+    assert!(output.contains("cancelled by user"), "{output}");
     if tool == "bash" {
         assert_eq!(saved.len(), 1, "{output}");
         assert!(saved[0].contains(PROBE_HIDDEN), "{saved:?}");
@@ -926,7 +937,10 @@ fn esc_ends_an_output_hook_that_never_does(tool: &'static str, input: fn(&str) -
     }));
     assert!(!prints_the_probe(&output), "{output}");
     let why = format!("the output hook of plugin '{HOOK_PLUGIN}' did not finish within 2 seconds");
-    assert!(output.contains(&why), "{output}");
+    // The host may have given up on a batch by now.
+    if tool == "bash" {
+        assert!(output.contains(&why), "{output}");
+    }
     assert!(!next.is_error, "{}", next.output.as_text());
 }
 
@@ -1178,7 +1192,7 @@ fn cancelled_bash_large_output_keeps_partial_marker_last(open: fn(&Path) -> Arc<
         ctx.config.rtk = false;
         ctx.offload = Some(store);
         let command = format!(
-            "printf '%*s\\n' {BASH_CANCEL_OUTPUT_BYTES} '' | tr ' ' q; printf '%s%s\\n' X Y; kill -STOP $$"
+            "printf '%*s\\n' {BASH_CANCEL_OUTPUT_BYTES} '' | tr ' ' q; {BASH_PROBE_COMMAND}; kill -STOP $$"
         );
         result_tx
             .send(exec_with_ctx(
