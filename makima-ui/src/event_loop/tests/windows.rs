@@ -9,6 +9,7 @@ use makima_lua::{PickerConfig, PickerItemSpec};
 use makima_providers::login::{ChoiceOption, InteractionRequest};
 use ratatui::layout::Rect;
 use strum::IntoEnumIterator;
+use test_case::test_case;
 
 use super::bars::{draw_sized, load_builtins, row};
 use super::input_history::{run_until, send_elsewhere};
@@ -269,6 +270,31 @@ fn every_list_window_has_the_same_rectangle() {
                 assert_eq!(window_rect(app, LOW), Some(LOW_LIST), "{window:?} filtered");
             }
             event_loop.sessions[0].app.close_all_overlays();
+        }
+    });
+}
+
+/// Like a long prompt pasted into the filter to find it again.
+#[test_case(ListWindow::History ; "filter_below_the_list")]
+#[test_case(ListWindow::Sessions ; "filter_above_the_list")]
+fn the_end_of_a_filter_taller_than_its_window_stays_on_screen(window: ListWindow) {
+    const PASTED_ROWS: usize = 60;
+    const TYPED: &str = "typed after it";
+    with_windows(|event_loop, _, plugin_actions| {
+        let text = window.open(event_loop).to_lowercase();
+        run_until(event_loop, plugin_actions, |app| {
+            shows(app, &text) && !shows(app, LOADING)
+        });
+
+        event_loop.handle_input(Event::Paste("pasted\n".repeat(PASTED_ROWS)));
+        event_loop.handle_input(Event::Paste(TYPED.into()));
+
+        run_until(event_loop, plugin_actions, |app| shows(app, TYPED));
+        let app = &mut event_loop.sessions[0].app;
+        for (width, height) in [(140, 50), (80, 24), LOW] {
+            let screen = draw_sized(app, width, height);
+            let shown = (0..height).any(|y| row(&screen, y).contains(TYPED));
+            assert!(shown, "not on a terminal of {width}x{height}");
         }
     });
 }

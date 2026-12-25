@@ -195,8 +195,8 @@ fn win_extra<M: mlua::UserDataMethods<WinHandle>>(methods: &mut M) {
 ///   - height (integer|string): new height; integer or "N%".
 ///   - zindex (integer): stacking order.
 ///   - cursor_line (boolean): highlight the focused row.
-///   - reserved_top (integer): rows reserved at the top of the content area.
-///   - reserved_bottom (integer): rows reserved at the bottom of the content area.
+///   - reserved_top (integer): how many of the first rows stay at the top while the others scroll.
+///   - reserved_bottom (integer): how many of the last rows stay at the bottom while the others scroll.
 ///   - split (string): edge docking, "above", "below", "left", "right", "panel", or "".
 ///   - order (integer): paint order among split windows.
 ///   - needs_input (boolean): whether the window means the session needs user input.

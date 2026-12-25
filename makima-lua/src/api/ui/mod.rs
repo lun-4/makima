@@ -810,8 +810,8 @@ async fn open_list_picker(
 ///   - footer (table): key-hint pairs shown in the bottom border. Each entry is {key, label}.
 ///   - zindex (integer): stacking order. Default 50.
 ///   - cursor_line (boolean): highlight the focused row. Default false.
-///   - reserved_top (integer): rows reserved at the top of the content area. Default 0.
-///   - reserved_bottom (integer): rows reserved at the bottom of the content area. Default 0.
+///   - reserved_top (integer): how many of the first rows stay at the top while the others scroll. Default 0.
+///   - reserved_bottom (integer): how many of the last rows stay at the bottom while the others scroll. In a window too short for all reserved rows, one row is left to scroll, the bottom goes before the top, and of a part that is cut the last rows stay. Default 0.
 ///   - split (string): dock the window to an edge instead of floating. One of "above", "below", "left", "right", "panel", or "" (floating, default).
 ///   - order (integer): paint order among split windows at the same edge. Default 50.
 ///   - focus (boolean): whether the window takes keyboard focus on open. Default true.

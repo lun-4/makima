@@ -30,7 +30,8 @@ const STACK_GAP: u16 = 1;
 
 /// A top band, a bottom band, and the scrollable middle. When the window is too
 /// short for both bands the bottom wins, so footers like keybind hints survive
-/// even when the header gets squeezed out.
+/// even when the header gets squeezed out. Of a band that is cut, the last rows
+/// stay, because text typed in it ends there.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 struct Layout {
     reserved_top: usize,
@@ -82,8 +83,8 @@ struct FloatWindow {
     viewport_h: u16,
     last_content: Rect,
     scroll_area: Rect,
-    pinned_top: Option<Rect>,
-    pinned_bot: Option<Rect>,
+    pinned_top: Rect,
+    pinned_bot: Rect,
     scrollbar_hit: Option<ScrollbarHit>,
     cursor: usize,
     visible: bool,
@@ -244,8 +245,8 @@ impl FloatManager {
             viewport_h: 1,
             last_content: Rect::default(),
             scroll_area: Rect::default(),
-            pinned_top: None,
-            pinned_bot: None,
+            pinned_top: Rect::default(),
+            pinned_bot: Rect::default(),
             scrollbar_hit: None,
             cursor: 0,
             visible,
@@ -487,16 +488,19 @@ impl FloatManager {
         let (row, col) = if !win.last_content.contains(pos) || below_content {
             (0, 1)
         } else {
-            let row = if win.pinned_top.is_some_and(|rect| rect.contains(pos)) {
-                1 + usize::from(pos.y.saturating_sub(win.pinned_top.unwrap_or_default().y))
-            } else if win.pinned_bot.is_some_and(|rect| rect.contains(pos)) {
-                1 + top
-                    + scrollable
-                    + usize::from(pos.y.saturating_sub(win.pinned_bot.unwrap_or_default().y))
+            // The buffer can have changed since the frame that was clicked.
+            let from_end = |band: Rect, end: usize| {
+                (1 + end).saturating_sub(usize::from(band.bottom() - pos.y))
+            };
+            let lines = win.cached_lines.len();
+            let row = if win.pinned_top.contains(pos) {
+                from_end(win.pinned_top, top)
+            } else if win.pinned_bot.contains(pos) {
+                from_end(win.pinned_bot, lines)
             } else {
                 1 + top + scrolled_row
             };
-            let max_row = win.cached_lines.len().max(1).min(usize::from(u16::MAX));
+            let max_row = lines.max(1).min(usize::from(u16::MAX));
             let col = 1 + pos.x.saturating_sub(win.last_content.x);
             (
                 row.clamp(1, max_row) as u16,
@@ -619,38 +623,24 @@ impl FloatManager {
         }
 
         let layout = win.layout();
-        let reserved_top_h = layout.reserved_top as u16;
-        let reserved_bot_h = layout.reserved_bot as u16;
-        let chrome_h = reserved_top_h + reserved_bot_h;
-
-        let (pinned_top_area, scroll_area, pinned_bot_area) =
-            if chrome_h > 0 && content_area.height > chrome_h {
-                let top_area = (layout.reserved_top > 0).then_some(Rect {
-                    x: content_area.x,
-                    y: content_area.y,
-                    width: content_area.width,
-                    height: reserved_top_h,
-                });
-                let sa = Rect {
-                    x: content_area.x,
-                    y: content_area.y + reserved_top_h,
-                    width: content_area.width,
-                    height: content_area.height - chrome_h,
-                };
-                let bot_area = (layout.reserved_bot > 0).then_some(Rect {
-                    x: content_area.x,
-                    y: sa.y + sa.height,
-                    width: content_area.width,
-                    height: reserved_bot_h,
-                });
-                (top_area, sa, bot_area)
-            } else {
-                (None, content_area, None)
-            };
-
+        let pinnable = content_area.height.saturating_sub(1);
+        let bot_h = saturating_u16(layout.reserved_bot).min(pinnable);
+        let top_h = saturating_u16(layout.reserved_top).min(pinnable - bot_h);
+        let scroll_area = Rect {
+            y: content_area.y + top_h,
+            height: content_area.height - top_h - bot_h,
+            ..content_area
+        };
         win.scroll_area = scroll_area;
-        win.pinned_top = pinned_top_area;
-        win.pinned_bot = pinned_bot_area;
+        win.pinned_top = Rect {
+            height: top_h,
+            ..content_area
+        };
+        win.pinned_bot = Rect {
+            y: scroll_area.bottom(),
+            height: bot_h,
+            ..content_area
+        };
         win.refresh_layout(scroll_area.height);
         let top = layout.reserved_top;
         let scrollable = layout.scrollable;
@@ -673,20 +663,15 @@ impl FloatManager {
 
         frame.render_widget(Paragraph::new(lines), scroll_area);
 
-        if let Some(pa) = pinned_top_area {
-            let pinned: Vec<Line<'_>> = win.cached_lines[..top]
+        for (area, end) in [
+            (win.pinned_top, top),
+            (win.pinned_bot, win.cached_lines.len()),
+        ] {
+            let pinned: Vec<Line<'_>> = win.cached_lines[end - usize::from(area.height)..end]
                 .iter()
                 .map(snapshot_to_line)
                 .collect();
-            frame.render_widget(Paragraph::new(pinned), pa);
-        }
-
-        if let Some(pa) = pinned_bot_area {
-            let pinned: Vec<Line<'_>> = win.cached_lines[top + scrollable..]
-                .iter()
-                .map(snapshot_to_line)
-                .collect();
-            frame.render_widget(Paragraph::new(pinned), pa);
+            frame.render_widget(Paragraph::new(pinned), area);
         }
 
         win.scrollbar_hit = if scrollable > usize::from(win.viewport_h) {
@@ -1352,6 +1337,55 @@ mod tests {
                 _ => None,
             })
             .unwrap()
+    }
+
+    /// A window of {rows} content rows with one entry between {top} and {bottom}
+    /// pinned rows. A click has to report the row that is drawn there.
+    #[test_case(3, 2, 6 => "t0 t1 t2 entry b0 b1" ; "all_fit")]
+    #[test_case(3, 2, 5 => "t1 t2 entry b0 b1" ; "top_one_too_many")]
+    #[test_case(0, 9, 4 => "entry b6 b7 b8" ; "tall_bottom")]
+    #[test_case(9, 0, 4 => "t6 t7 t8 entry" ; "tall_top")]
+    #[test_case(3, 9, 4 => "entry b6 b7 b8" ; "bottom_wins")]
+    #[test_case(3, 2, 1 => "entry" ; "one_row")]
+    fn the_last_pinned_rows_stay_when_not_all_fit(top: usize, bottom: usize, rows: u16) -> String {
+        const CHROME: u16 = 2;
+        let mut lines: Vec<_> = (0..top).map(|n| format!("t{n}")).collect();
+        lines.push("entry".into());
+        lines.extend((0..bottom).map(|n| format!("b{n}")));
+        let buf = make_buf(&lines.iter().map(String::as_str).collect::<Vec<_>>());
+        let config = FloatConfig {
+            height: Dimension::Abs(rows + CHROME),
+            reserved_top: top,
+            reserved_bottom: bottom,
+            ..FloatConfig::default()
+        };
+        let mut mgr = FloatManager::new();
+        let (event_tx, cmd_rx, events, _commands) = make_channels();
+        mgr.open(buf, config, true, event_tx, cmd_rx);
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                mgr.view(frame, frame.area());
+            })
+            .unwrap();
+        let content = mgr.windows[0].last_content;
+        events.drain();
+
+        let drawn: Vec<String> = (content.y..content.bottom())
+            .map(|y| {
+                let cells = content.x..content.right();
+                let text: String = cells
+                    .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                    .collect();
+                mgr.click_at(0, Position::new(content.x, y));
+                let Some(WinEvent::Click { row, .. }) = events.drain().next() else {
+                    panic!("expected a click");
+                };
+                assert_eq!(lines[usize::from(row) - 1], text.trim_end());
+                text.trim_end().to_owned()
+            })
+            .collect();
+        drawn.join(" ")
     }
 
     #[test_case(true ; "visible")]
@@ -2208,8 +2242,8 @@ mod tests {
             viewport_h: 1,
             last_content: Rect::default(),
             scroll_area: Rect::default(),
-            pinned_top: None,
-            pinned_bot: None,
+            pinned_top: Rect::default(),
+            pinned_bot: Rect::default(),
             scrollbar_hit: None,
             cursor: 0,
             visible: true,
