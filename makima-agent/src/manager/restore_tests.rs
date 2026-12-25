@@ -34,6 +34,7 @@ use makima_storage::session_state::{
 };
 use makima_storage::sessions::Session;
 use makima_storage::test_util::test_record;
+use serde_json::Value;
 use test_case::test_case;
 
 use super::{
@@ -707,6 +708,105 @@ fn the_latest_restored_turn_is_the_one_admitted_last(awake: bool) {
         let child = manager.reference(id);
         let latest = manager.observe_retained_turn(&child, None, |_| unreachable!());
         assert_eq!(latest.unwrap().unwrap().turn_id(), waited);
+        manager.shutdown(HANG_GUARD).await;
+    });
+}
+
+/// Wakes {id} with the turns in {journal}, which wait until the sender drops.
+async fn wake_with_waiting_turns(
+    journal: &Arc<SessionJournal>,
+    id: AgentId,
+) -> (AgentManagerHandle, AgentActorHandle, flume::Sender<()>) {
+    let manager = restore(journal, AgentLimits::default()).unwrap();
+    let (start, started) = flume::bounded(1);
+    manager
+        .ensure_resident_with(id, |_| async {
+            Ok(ResidentAgent {
+                start: Some(started),
+                initialize: Some(Box::new(|initialization| {
+                    Box::pin(async move {
+                        initialization
+                            .configure_parent_delivery(true)
+                            .map_err(|error| ReactivationError::Initialization(error.to_string()))
+                    })
+                })),
+                ..resident()
+            })
+        })
+        .await
+        .unwrap();
+    let actor = manager.actor(id).unwrap();
+    (manager, actor, start)
+}
+
+fn turn_input(turn: TurnId, input: Option<Value>, after_message: Option<MakimaId>) -> StateChange {
+    StateChange::TurnInput {
+        turn,
+        input,
+        promoted: None,
+        preambles: Vec::new(),
+        after_message,
+        policy_generation: None,
+    }
+}
+
+fn commit_changes<const N: usize>(
+    journal: &SessionJournal,
+    id: AgentId,
+    changes: [StateChange; N],
+) {
+    let changes = changes.map(|change| JournalChange {
+        agent: Some(id),
+        generation: 0,
+        change,
+    });
+    journal
+        .commit(JournalCommit {
+            changes: changes.into(),
+            ..Default::default()
+        })
+        .unwrap();
+}
+
+/// The history has its messages, which a resend of the turn before it would
+/// drop.
+#[test_case(false; "going_on")]
+#[test_case(true; "held")]
+fn a_turn_that_ran_before_a_restart_still_counts_as_run(held: bool) {
+    smol::block_on(async {
+        let records = records();
+        let id = records[1].id;
+        let journal = journal(&records);
+        let end = journal.snapshot().histories[&id].ids[0];
+        commit_result(&journal, id, end, StoredPayload::Inline(String::new()));
+        let turn = TurnId::generate();
+        let admitted = StateChange::Admitted {
+            turn,
+            origin: StoredTurnOrigin::User,
+        };
+        let hold = StateChange::InputHold {
+            held,
+            every_origin: held,
+        };
+        commit_changes(
+            &journal,
+            id,
+            [admitted, turn_input(turn, None, Some(end)), hold],
+        );
+        let (manager, actor, _start) = wake_with_waiting_turns(&journal, id).await;
+        let ticket = actor.turn_ticket(turn).unwrap();
+        let shown = actor.pending_submissions();
+        assert_eq!(shown.len(), usize::from(held));
+        for submission in shown {
+            assert!(actor.remove_submission(submission.id).is_none());
+        }
+        actor.cancel_turn(turn).unwrap();
+        ticket.wait().await;
+        let latest = actor.snapshot().latest.map(|outcome| outcome.turn_id());
+        assert_eq!((latest, actor.resendable_turn()), (Some(turn), None));
+        let view = journal.snapshot().fold().unwrap();
+        let (saved, _) = view.scopes[&Some(id)].last_run().unwrap();
+        assert_eq!(*saved, turn);
         manager.shutdown(HANG_GUARD).await;
     });
 }

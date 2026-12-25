@@ -207,7 +207,8 @@ impl TurnTicket {
     }
 
     /// Whether the turn ran. This is the one record of it: a turn starts in
-    /// the critical section that emits [`super::ActorEvent::Start`].
+    /// the critical section that emits [`super::ActorEvent::Start`]. A restored
+    /// turn that goes on has started before.
     pub(crate) fn has_started(&self) -> bool {
         self.output.0.lock_unpoisoned().started.is_some()
     }

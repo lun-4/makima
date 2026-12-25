@@ -1511,6 +1511,12 @@ impl AgentActorHandle {
                 let mut inbox = inbox::InstructionInbox::new(ticket.clone(), presentation);
                 inbox.operation = operation_id;
                 let queued = admission.input.is_some();
+                if !queued {
+                    // No input waits, so the turn may have worked before the
+                    // restart, and its messages may follow the last request.
+                    ticket.mark_started();
+                    state.last_request = None;
+                }
                 let input = admission
                     .input
                     .unwrap_or_else(|| AgentInput::new(String::new(), Vec::new()));
@@ -1968,7 +1974,8 @@ impl AgentActorHandle {
             }
             return inbox.pending.remove(index).map(|entry| entry.presentation);
         }
-        let submission = inbox.initial.clone().filter(|_| waits)?;
+        let removable = waits && !inbox.ticket.has_started();
+        let submission = inbox.initial.clone().filter(|_| removable)?;
         let change = |change| JournalChange {
             agent: Some(self.inner.agent_id),
             generation,
