@@ -174,6 +174,8 @@ pub enum JournalError {
     PreparedAgents,
     #[error("pending journal conversion does not match its reserved records")]
     InvalidPending,
+    #[error("the terminal record of turn {0} cannot carry other changes")]
+    TerminalChanges(TurnId),
     #[error(transparent)]
     State(#[from] StateError),
 }
@@ -1644,6 +1646,7 @@ impl SessionJournal {
 
     /// Stages the record that ends a turn, with {changes} in the same commit.
     /// While the record is held, a second call returns another guard for it.
+    /// {changes} that no new record would carry are an error.
     pub(crate) fn stage_terminal(
         self: &Arc<Self>,
         incarnation: Option<JournalIncarnation>,
@@ -1652,11 +1655,14 @@ impl SessionJournal {
         generation: u64,
         changes: Vec<JournalChange>,
     ) -> Result<Option<TerminalGuard>, JournalError> {
+        let key = (result.outcome.agent_id(), result.outcome.turn_id());
+        let mut state = self.lock();
+        if !changes.is_empty() && (!self.persistent || state.results.contains_key(&key)) {
+            return Err(JournalError::TerminalChanges(key.1));
+        }
         if !self.persistent {
             return Ok(None);
         }
-        let key = (result.outcome.agent_id(), result.outcome.turn_id());
-        let mut state = self.lock();
         Self::validate_incarnations(&state, &incarnation.clone().into_iter().collect::<Vec<_>>())?;
         if let Some(staged) = state.results.get(&key) {
             return Ok((!staged.released).then(|| TerminalGuard {
