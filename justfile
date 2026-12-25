@@ -49,10 +49,10 @@ gen-contracts:
     cargo run -p ukai-plugins --example gen-contracts
 
 # ukai's web client, which the next cargo build embeds. Builds only what changed.
-web-all: web-net web-core web
+web-all: web-net web
 
-# The page alone, enough for browsers of this machine. Needs node and the network.
-web:
+# The page and the core that it runs, enough for browsers of this machine. Needs node and the network.
+web: web-core
     node ukai-web/app/pack.mjs --current app || (cd ukai-web/app && npm ci && npm run build)
 
 # iroh in wasm, for phones. build.sh says what it needs.
@@ -63,7 +63,7 @@ web-net:
 web-core:
     node ukai-web/app/pack.mjs --current core || ukai-core-wasm/build.sh
 
-# The Android app. android/README.md says what it needs.
+# The Android app, with the core that it runs. android/README.md says what it needs.
 android *ARGS:
     android/build.sh {{ARGS}}
 
@@ -87,5 +87,6 @@ bench *ARGS:
 
 # Full CI check (`test` covers `gen-docs-check` through makima-docgen's `committed_docs_match_sources`,
 # and what `lint` does after clippy)
+# `test` builds the web client and ukai-core.wasm first, and CONTRIBUTING.md says what that needs.
 # The tests of the web client need an installed Chromium or Chrome, and fail without one.
 ci: fmt-check clippy pylint web-test test test-socket machete
